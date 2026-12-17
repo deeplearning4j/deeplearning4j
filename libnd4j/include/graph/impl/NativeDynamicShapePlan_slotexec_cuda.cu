@@ -183,33 +183,11 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
   // GAP slots execute live — their outputs must NOT be prezeroed because
   // islands captured after them read the live GAP results. Zeroing them
   // would cause e.g. tanh/sigmoid to see 0 inputs and produce wrong values.
-  bool hasComposite = !seg.exec.compositeReplaySchedule.units.empty();
-  std::vector<bool> isGapSlot;
-  if (hasComposite) {
-    isGapSlot.resize(numSlots_, false);
-    for (const auto& unit : seg.exec.compositeReplaySchedule.units) {
-      if (unit.kind == REPLAY_UNIT_GAP) {
-        for (int gs = unit.startSlot; gs <= unit.endSlot && gs < numSlots_; gs++) {
-          if (gs >= 0) isGapSlot[gs] = true;
-        }
-      }
-    }
-  }
+  const bool hasComposite = !seg.exec.compositeReplaySchedule.units.empty();
+  const size_t compositeUnitCount = seg.exec.compositeReplaySchedule.units.size();
 
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-    if (s < 0 || s >= numSlots_) continue;
+  auto collectSlotTargets = [&](int s) {
     NativeSlot& slot = slots_[s];
-
-    if (!slot.needsPrezero()) continue;
-
-    // GAP slots in a composite replay schedule execute live; their outputs
-    // are inputs to subsequently captured islands. Never zero them here.
-    if (hasComposite && isGapSlot[s]) {
-      DSP_DIAG(MEMORY, "prezeroSegmentOutputs: SKIP slot=%d op=%s (GAP slot in composite schedule)",
-               s, slot.ident.opName.c_str());
-      continue;
-    }
-
     for (int o = 0; o < slot.wiring.numOutputs; o++) {
       int outIdx = slot.wiring.outputSlotIndices[o];
       if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
@@ -250,6 +228,98 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
         stackBuf[targetCount] = t;
       }
       targetCount++;
+    }
+  };
+
+  if (!planLifecycle_.isSlotBySlot()) {
+    // Once shapes are frozen, which slots have needsPrezero() and are not GAP slots
+    // is static for this segment. Cache that compact list so steady-state replays
+    // avoid scanning 800+ slots when 0 (or a handful) require prezero.
+    struct CachedPrezeroSlotsEntry {
+      const NativeDynamicShapePlan* plan = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int numSlots = 0;
+      int startSlot = 0;
+      int endSlot = 0;
+      bool hasComposite = false;
+      size_t compositeUnits = 0;
+      std::vector<int> candidateSlots;
+    };
+    static thread_local std::vector<CachedPrezeroSlotsEntry> tl_prezeroSlotsCache;
+    const CachedPrezeroSlotsEntry* cached = nullptr;
+    for (const auto& e : tl_prezeroSlotsCache) {
+      if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
+          e.startSlot == seg.def.startSlot && e.endSlot == seg.def.endSlot &&
+          e.hasComposite == hasComposite && e.compositeUnits == compositeUnitCount) {
+        cached = &e;
+        break;
+      }
+    }
+    if (cached == nullptr) {
+      std::vector<bool> isGapSlot;
+      if (hasComposite) {
+        isGapSlot.resize(numSlots_, false);
+        for (const auto& unit : seg.exec.compositeReplaySchedule.units) {
+          if (unit.kind == REPLAY_UNIT_GAP) {
+            for (int gs = unit.startSlot; gs <= unit.endSlot && gs < numSlots_; gs++) {
+              if (gs >= 0) isGapSlot[gs] = true;
+            }
+          }
+        }
+      }
+      CachedPrezeroSlotsEntry entry;
+      entry.plan = this;
+      entry.slotsPtr = slots_;
+      entry.numSlots = numSlots_;
+      entry.startSlot = seg.def.startSlot;
+      entry.endSlot = seg.def.endSlot;
+      entry.hasComposite = hasComposite;
+      entry.compositeUnits = compositeUnitCount;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+        if (s < 0 || s >= numSlots_) continue;
+        if (!slots_[s].needsPrezero()) continue;
+        if (hasComposite && isGapSlot[s]) continue;
+        entry.candidateSlots.push_back(s);
+      }
+      if (tl_prezeroSlotsCache.size() >= 64) tl_prezeroSlotsCache.clear();
+      tl_prezeroSlotsCache.push_back(std::move(entry));
+      cached = &tl_prezeroSlotsCache.back();
+    }
+    if (cached->candidateSlots.empty() && !DSP_DIAG_ENABLED(STREAM_SYNC)) {
+      return;
+    }
+    for (int s : cached->candidateSlots) {
+      if (!slots_[s].needsPrezero()) continue;
+      collectSlotTargets(s);
+    }
+  } else {
+    std::vector<bool> isGapSlot;
+    if (hasComposite) {
+      isGapSlot.resize(numSlots_, false);
+      for (const auto& unit : seg.exec.compositeReplaySchedule.units) {
+        if (unit.kind == REPLAY_UNIT_GAP) {
+          for (int gs = unit.startSlot; gs <= unit.endSlot && gs < numSlots_; gs++) {
+            if (gs >= 0) isGapSlot[gs] = true;
+          }
+        }
+      }
+    }
+
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+      if (s < 0 || s >= numSlots_) continue;
+      NativeSlot& slot = slots_[s];
+
+      if (!slot.needsPrezero()) continue;
+
+      // GAP slots in a composite replay schedule execute live; their outputs
+      // are inputs to subsequently captured islands. Never zero them here.
+      if (hasComposite && isGapSlot[s]) {
+        DSP_DIAG(MEMORY, "prezeroSegmentOutputs: SKIP slot=%d op=%s (GAP slot in composite schedule)",
+                 s, slot.ident.opName.c_str());
+        continue;
+      }
+
+      collectSlotTargets(s);
     }
   }
 

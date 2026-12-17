@@ -4837,7 +4837,77 @@ Status NativeDynamicShapePlan::execute(
       }
     }
 
+    // Fast zero-allocation steady-state check: when no frozen pin was destroyed
+    // and every external slot holds the exact same valid non-closed DataBuffer*
+    // as the last verified snapshot for this plan, protectedWeightBuffers_ is
+    // unchanged without allocating a 500-entry std::unordered_set every token.
+    struct ProtectedWeightSnap {
+      const NativeDynamicShapePlan* plan = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int numExt = 0;
+      size_t protectedCount = 0;
+      DataBuffer* firstDb = nullptr;
+      std::vector<DataBuffer*> dbs;
+    };
+    static thread_local std::vector<ProtectedWeightSnap> tl_protectedWeightSnaps;
+    ProtectedWeightSnap* snap = nullptr;
+    for (auto& entry : tl_protectedWeightSnaps) {
+      if (entry.plan == this && entry.slotsPtr == slots_ && entry.numExt == numExternalInputs) {
+        snap = &entry;
+        break;
+      }
+    }
+    if (destroyed == 0 && executeCount_ > 0 && snap != nullptr &&
+        snap->protectedCount == protectedWeightBuffers_.size() &&
+        static_cast<int>(snap->dbs.size()) == numExternalInputs &&
+        (snap->firstDb == nullptr || protectedWeightBuffers_.count(snap->firstDb) > 0)) {
+      bool allMatch = true;
+      for (int i = 0; i < numExternalInputs; i++) {
+        NDArray* arr = externalInputs[i];
+        DataBuffer* curDb = nullptr;
+        if (arr != nullptr && isProtectedExternalInput(i)) {
+          DataBuffer* db = arr->dataBuffer();
+          if (db != nullptr && !db->isClosed() && db->isValid()) {
+            curDb = db;
+          }
+        }
+        if (curDb != snap->dbs[static_cast<size_t>(i)]) {
+          allMatch = false;
+          break;
+        }
+      }
+      if (allMatch) {
+        return;
+      }
+    }
+
     std::unordered_set<DataBuffer*> current = buildCurrentProtectedWeightBuffers();
+
+    auto updateProtectedSnap = [&]() {
+      if (snap == nullptr) {
+        if (tl_protectedWeightSnaps.size() >= 16) tl_protectedWeightSnaps.clear();
+        tl_protectedWeightSnaps.push_back(ProtectedWeightSnap{});
+        snap = &tl_protectedWeightSnaps.back();
+        snap->plan = this;
+        snap->slotsPtr = slots_;
+        snap->numExt = numExternalInputs;
+      }
+      snap->protectedCount = protectedWeightBuffers_.size();
+      snap->firstDb = nullptr;
+      snap->dbs.resize(static_cast<size_t>(std::max(0, numExternalInputs)));
+      for (int i = 0; i < numExternalInputs; i++) {
+        NDArray* arr = externalInputs[i];
+        DataBuffer* curDb = nullptr;
+        if (arr != nullptr && isProtectedExternalInput(i)) {
+          DataBuffer* db = arr->dataBuffer();
+          if (db != nullptr && !db->isClosed() && db->isValid()) {
+            curDb = db;
+            if (snap->firstDb == nullptr) snap->firstDb = db;
+          }
+        }
+        snap->dbs[static_cast<size_t>(i)] = curDb;
+      }
+    };
 
     bool changed = destroyed > 0 || current.size() != protectedWeightBuffers_.size();
     if (!changed) {
@@ -4849,7 +4919,10 @@ Status NativeDynamicShapePlan::execute(
       }
     }
 
-    if (!changed) return;
+    if (!changed) {
+      updateProtectedSnap();
+      return;
+    }
 
     int added = 0;
     int removed = destroyed;
@@ -4906,6 +4979,7 @@ Status NativeDynamicShapePlan::execute(
     }
 
     protectedWeightBuffers_.swap(current);
+    updateProtectedSnap();
 
     DSP_DIAG(MEMORY,
              "PROTECTED_EXT_REFRESH: protected=%d added=%d removed=%d destroyed=%d "
@@ -4995,7 +5069,6 @@ Status NativeDynamicShapePlan::execute(
     }
     lifecycleExternalInputPtrs = lifecycleExternalInputs.data();
   };
-  refreshLifecycleExternalInputs();
 
   platformDumpExternalInputDiagnostics(externalInputs, numExternalInputs, executeCount_);
 
@@ -5029,12 +5102,15 @@ Status NativeDynamicShapePlan::execute(
     int skippedDevicePending = 0;
     int skippedAlreadyDeviceActual = 0;
     int skippedEmpty = 0;
-    const bool hasVariableInputs = !cachedVariableExtIndices_.empty();
     // weightRebindBroadSyncPending: read-only peek — a cached-plan reuse rebound
     // the weight DataBuffers, so this prepare must be broad even in steady state.
     // Consumption (flag clear) is owned by performPreReplaySync's broad branch.
+    // On steady-state frozen/replay steps, prepare every variable input plus any
+    // non-variable input whose device copy is not already actual; skip immutable
+    // weights that are already device-actual instead of preparing/registering
+    // hundreds of static weights every token.
     const bool broadPrepare = !frozenOrReplayAtEntry || executeCount_ <= 1
-                              || anySegmentNeedsWarmup() || hasVariableInputs
+                              || anySegmentNeedsWarmup()
                               || weightRebindBroadSyncPending();
 
     for (int i = 0; i < numExternalInputs; i++) {
@@ -5056,12 +5132,14 @@ Status NativeDynamicShapePlan::execute(
       // prepareSpecialUse calls syncToDevice, which relocates the caller's
       // DataBuffer. Cross-device writable state must instead pass through the
       // segment's bidirectional replica boundary, preserving caller storage.
-      if (externalInputIsVariable_[i] && !externalInputIsPlaceholder_[i] &&
+      const bool isVar = i < static_cast<int>(externalInputIsVariable_.size()) &&
+                         externalInputIsVariable_[i];
+      if (isVar && !externalInputIsPlaceholder_[i] &&
           db->deviceId() != execCtx->deviceId) {
         continue;
       }
 
-      if (broadPrepare || !db->isSpecialActual()) {
+      if (broadPrepare || isVar || !db->isSpecialActual()) {
         reads.push_back(arr);
       } else {
         skippedAlreadyDeviceActual++;
@@ -5197,6 +5275,8 @@ Status NativeDynamicShapePlan::execute(
     platformEndExecution(executionStatePtr, stream, planLifecycle_.isInFrozenOrReplayState(), executeCount_);
     return fastPathResult;
   }
+
+  refreshLifecycleExternalInputs();
 
   // ── Phase-aware lifecycle validation ─────────────────────────────────────
   // Hard errors (not logs) when buffer lifecycle is violated during frozen execution.
@@ -7681,6 +7761,109 @@ static constexpr LongType kMaxKeyedExternalValues = LongType{1} << 16;
 
 void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int numExternalInputs) {
   const int count = (externalInputs != nullptr && numExternalInputs > 0) ? numExternalInputs : 0;
+
+  // Fast steady-state path: when every external input has the exact same
+  // (NDArray*, DataBuffer*, device/host addr, offset, bufferBytes, shapeInfo*)
+  // as the previous call on this plan, rebindExternalInputAliases has zero
+  // changes and all record/shapeInfo/address tables are already identical.
+  // Refresh only keyed control/unrecorded-constant values (0..few entries)
+  // instead of running 4 full O(numExt) passes + 500+ sameSemanticLayout/memcmp.
+  struct RecordExtSnap {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int count = 0;
+    const ExternalInputRecord* recordsData = nullptr;
+    std::vector<const LongType*> rawShapeInfos;
+    std::vector<int> refreshValueIndices;
+  };
+  static thread_local std::vector<RecordExtSnap> tl_recordExtSnaps;
+  RecordExtSnap* snap = nullptr;
+  for (auto& entry : tl_recordExtSnaps) {
+    if (entry.plan == this && entry.slotsPtr == slots_ && entry.count == count) {
+      snap = &entry;
+      break;
+    }
+  }
+  if (count > 0 && snap != nullptr &&
+      snap->recordsData == lastExternalInputRecords_.data() &&
+      static_cast<int>(lastExternalInputsCopy_.size()) == count &&
+      static_cast<int>(lastExternalInputRecords_.size()) == count &&
+      static_cast<int>(lastExternalInputAddrs_.size()) == count &&
+      static_cast<int>(lastExternalInputShapeInfoPtrs_.size()) == count &&
+      static_cast<int>(lastExternalInputOffsets_.size()) == count &&
+      static_cast<int>(keyedExternalInputs_.size()) == count &&
+      static_cast<int>(lastExternalInputValuePtrs_.size()) == count &&
+      static_cast<int>(lastExternalInputValueCounts_.size()) == count &&
+      static_cast<int>(snap->rawShapeInfos.size()) == count) {
+    bool allIdentical = true;
+    for (int e = 0; e < count; e++) {
+      NDArray* arr = externalInputs[e];
+      if (arr != lastExternalInputsCopy_[e]) {
+        allIdentical = false;
+        break;
+      }
+      const ExternalInputRecord& record = lastExternalInputRecords_[e];
+      DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+      if (db != record.buffer) {
+        allIdentical = false;
+        break;
+      }
+      void* sp = db != nullptr ? db->special() : nullptr;
+      void* addr = sp != nullptr ? sp : (db != nullptr ? db->primary() : nullptr);
+      const LongType offset = arr != nullptr ? arr->offset() : 0;
+      const LongType bufBytes = db != nullptr ? db->getLenInBytes() : 0;
+      const LongType* shapeInfo = arr != nullptr ? arr->shapeInfo() : nullptr;
+      if (reinterpret_cast<long long>(addr) != lastExternalInputAddrs_[e] ||
+          offset != record.offset ||
+          bufBytes != record.bufferBytes ||
+          shapeInfo != snap->rawShapeInfos[static_cast<size_t>(e)]) {
+        allIdentical = false;
+        break;
+      }
+    }
+    if (allIdentical) {
+      lastExternalInputs_ = lastExternalInputsCopy_.data();
+      lastNumExternalInputs_ = count;
+      for (int e : snap->refreshValueIndices) {
+        ExternalInputRecord& record = lastExternalInputRecords_[e];
+        NDArray* arr = externalInputs[e];
+        const DataBuffer* source = arr != nullptr ? arr->dataBuffer() : nullptr;
+        const LongType offset = arr != nullptr ? arr->offset() : 0;
+        const bool unchangedConstant = keyedExternalInputs_[e] == 1 && record.valuesRecorded &&
+                                       record.valuesSource == source && record.valuesOffset == offset;
+        if (!unchangedConstant) {
+          record.values.clear();
+          record.valuesRecorded = false;
+          record.valuesSource = nullptr;
+          record.valuesOffset = 0;
+          const bool isEmptyArr = arr != nullptr && (arr->isEmpty() || arr->lengthOf() == 0);
+          const bool keyable = keyedExternalInputs_[e] != 0 && arr != nullptr &&
+                               (isEmptyArr || arr->dataBuffer() != nullptr) &&
+                               arr->lengthOf() <= kMaxKeyedExternalValues && !DataTypeUtils::isS(arr->dataType());
+          const bool hostConsumed = keyable && !isEmptyArr && keyedExternalInputs_[e] == 2;
+          if (hostConsumed) NDArray::preparePrimaryUse({}, {arr});
+          if (keyable && (isEmptyArr || hostConsumed || kernelspec::hostCurrentValues(arr))) {
+            const LongType length = isEmptyArr ? 0 : arr->lengthOf();
+            record.values.resize(static_cast<size_t>(length));
+            for (LongType j = 0; j < length; j++) record.values[static_cast<size_t>(j)] = arr->e<double>(j);
+            record.valuesRecorded = true;
+            record.valuesSource = source;
+            record.valuesOffset = offset;
+          }
+          if (hostConsumed) NDArray::registerPrimaryUse({}, {arr});
+        }
+        if (record.valuesRecorded) {
+          lastExternalInputValuePtrs_[e] = record.values.data();
+          lastExternalInputValueCounts_[e] = static_cast<LongType>(record.values.size());
+        } else {
+          lastExternalInputValuePtrs_[e] = nullptr;
+          lastExternalInputValueCounts_[e] = -1;
+        }
+      }
+      return;
+    }
+  }
+
   rebindExternalInputAliases(externalInputs, count);
   // The array-of-pointers may be stack-allocated by the caller, so keep a copy.
   lastExternalInputsCopy_.assign(externalInputs, externalInputs + count);
@@ -7806,6 +7989,27 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     }
   }
   recordLastExternalInputAddresses(externalInputs, count);
+  if (count > 0) {
+    if (snap == nullptr) {
+      if (tl_recordExtSnaps.size() >= 16) tl_recordExtSnaps.clear();
+      tl_recordExtSnaps.push_back(RecordExtSnap{});
+      snap = &tl_recordExtSnaps.back();
+      snap->plan = this;
+      snap->slotsPtr = slots_;
+      snap->count = count;
+    }
+    snap->recordsData = lastExternalInputRecords_.data();
+    snap->rawShapeInfos.resize(static_cast<size_t>(count));
+    snap->refreshValueIndices.clear();
+    for (int e = 0; e < count; e++) {
+      NDArray* arr = externalInputs[e];
+      snap->rawShapeInfos[static_cast<size_t>(e)] = arr != nullptr ? arr->shapeInfo() : nullptr;
+      if (keyedExternalInputs_[e] == 2 ||
+          (keyedExternalInputs_[e] == 1 && !lastExternalInputRecords_[e].valuesRecorded)) {
+        snap->refreshValueIndices.push_back(e);
+      }
+    }
+  }
 }
 
 NDArray* NativeDynamicShapePlan::ensurePlaceholderStagingFromRecord(int extIdx) {

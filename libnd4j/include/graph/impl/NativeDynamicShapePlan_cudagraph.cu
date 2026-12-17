@@ -4871,7 +4871,8 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   //       segment with stale baked device addresses (→ err700).
   // markArgsCurrent() is called unconditionally so case (b) is always cleared
   // after the segment is successfully replayed in the normal path.
-  if (seg.exec.needsArgRefresh()) {
+  const bool argsRefreshedThisCall = seg.exec.needsArgRefresh();
+  if (argsRefreshedThisCall) {
 #if HAVE_TRITON
     auto* tritonBackend =
         dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
@@ -4893,46 +4894,71 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   }
 
   // ── Step 1b: Slot address drift guard for monolithic CUDA graph ───────────
-  // The monolithic CUDA graph has cuBLAS (and other native op) kernel nodes with
-  // device pointers baked in at capture time. Unlike Triton kernels (whose arg
-  // tables are refreshed above), cuBLAS args are immutable after capture.
-  //
-  // If any output slot's specialBuffer() changed since capture — e.g., because
-  // refreshStaleViewWrappersInSegment installed a new view NDArray with a
-  // different offset into a different DataBuffer — the cuBLAS nodes have stale
-  // pointers. Launching the graph would read freed / garbage GPU memory → err700.
-  //
-  // Detection: re-compute the FNV1a hash of all slot specialBuffer() addresses
-  // in this segment and compare against capturedSlotAddrHash (set at sealCapture).
-  // Mismatch is detected before graph launch. Return the typed pre-launch rebuild
-  // signal; the caller owns the atomic invalidate -> warmup -> recompile cycle.
-  //
-  // This mirrors the SLOT_ADDR_DRIFT check in executeSegmentWithCudaGraph (the
-  // composite-replay path) but is placed here for the monolithic-replay path.
+  // Match compositeReplay's stability contract (kMonolithicAddrStableSkipThreshold=3,
+  // kMonolithicAddrRecheckInterval=64): once slot addresses have matched across >=3
+  // replays and no arg refresh ran on this call, skip the O(numSlots) hash except
+  // on every 64th execution. platformTryFrozenFastPath already forces a full hash
+  // whenever any view wrapper was refreshed before entering this function.
+  static constexpr int kMonolithicAddrStableSkipThreshold = 3;
+  static constexpr int kMonolithicAddrRecheckInterval = 64;
   if (seg.exec.capturedSlotAddrHash != 0) {
-    LongType currentSlotHash = dspObservedSlotAddrHash(
-        slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
-        totalOutputSlots_);
-    if (seg.exec.slotAddrDrifted(currentSlotHash)) {
-      DSP_DIAG(EXECUTE,
-               "%s: MONOLITHIC_SLOT_ADDR_DRIFT seg[%d-%d] "
-               "captured=0x%llx current=0x%llx — cuBLAS args are stale, "
-               "requesting pre-launch rebuild",
+    const bool skipSlotHash =
+        !argsRefreshedThisCall &&
+        (seg.exec.slotAddrStableCount >= kMonolithicAddrStableSkipThreshold) &&
+        ((seg.exec.executionCount % kMonolithicAddrRecheckInterval) != 0);
+    if (skipSlotHash) {
+      seg.exec.slotAddrStableCount++;
+    } else {
+      LongType currentSlotHash = dspObservedSlotAddrHash(
+          slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
+          totalOutputSlots_);
+      if (seg.exec.slotAddrDrifted(currentSlotHash)) {
+        seg.exec.slotAddrStableCount = 0;
+        DSP_DIAG(EXECUTE,
+                 "%s: MONOLITHIC_SLOT_ADDR_DRIFT seg[%d-%d] "
+                 "captured=0x%llx current=0x%llx — cuBLAS args are stale, "
+                 "requesting pre-launch rebuild",
+                 diagTag, seg.def.startSlot, seg.def.endSlot,
+                 (long long)seg.exec.capturedSlotAddrHash,
+                 (long long)currentSlotHash);
+        return Status::MAYBE;
+      }
+      seg.exec.slotAddrStableCount++;
+      DSP_DIAG(EXECUTE, "%s: slot addr hash stable seg[%d-%d] hash=0x%llx",
                diagTag, seg.def.startSlot, seg.def.endSlot,
-               (long long)seg.exec.capturedSlotAddrHash,
                (long long)currentSlotHash);
-      return Status::MAYBE;
     }
-    DSP_DIAG(EXECUTE, "%s: slot addr hash stable seg[%d-%d] hash=0x%llx",
-             diagTag, seg.def.startSlot, seg.def.endSlot,
-             (long long)currentSlotHash);
   }
 
   // Incoming boundary copies and immutable external inputs are also baked
   // into native graph nodes. Validate after migration, before any launch.
-  if (seg.exec.capturedInputAddrKey != 0 &&
-      computeSegmentInputAddrKey(seg, externalArrays, numExt) != seg.exec.capturedInputAddrKey) {
-    return Status::MAYBE;
+  // Match compositeReplay's managed-only steady-state verification: validate
+  // every device-managed external (KV/state caches) on every step while skipping
+  // hundreds of immutable weights except on every 64th execution.
+  if (seg.exec.capturedInputAddrKey != 0) {
+    const bool stableWindow =
+        !argsRefreshedThisCall &&
+        (seg.exec.addrKeyStableCount >= kMonolithicAddrStableSkipThreshold) &&
+        ((seg.exec.executionCount % kMonolithicAddrRecheckInterval) != 0);
+    const bool hasManagedExt = hasDeviceManagedExternalInputs(externalArrays, numExt);
+    if (stableWindow && !hasManagedExt) {
+      seg.exec.addrKeyStableCount++;
+    } else {
+      struct ScopedMonolithicManagedOnlyAddrKey {
+        bool prev;
+        explicit ScopedMonolithicManagedOnlyAddrKey(bool enable)
+            : prev(tl_addrKeyVerifyManagedOnly) {
+          tl_addrKeyVerifyManagedOnly = enable;
+        }
+        ~ScopedMonolithicManagedOnlyAddrKey() { tl_addrKeyVerifyManagedOnly = prev; }
+      } managedOnlyGuard(stableWindow && hasManagedExt);
+      if (computeSegmentInputAddrKey(seg, externalArrays, numExt) !=
+          seg.exec.capturedInputAddrKey) {
+        seg.exec.addrKeyStableCount = 0;
+        return Status::MAYBE;
+      }
+      seg.exec.addrKeyStableCount++;
+    }
   }
 
   // ── Step 1.5: Live execution of value-shape create ops ──
@@ -5087,6 +5113,46 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   }
 
   return Status::OK;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Batched small same-device D2D staging copy kernel — coalesces multiple small
+// placeholder D2D copies (e.g. input_ids, position_ids, attention_mask,
+// cache_position) into a single kernel launch with by-value arguments (zero
+// H2D pointer-table upload and 1 driver launch instead of N cudaMemcpyAsync).
+// ═══════════════════════════════════════════════════════════════════════════
+struct DspSmallD2dCopyBatch {
+  static constexpr int kMaxCopies = 16;
+  static constexpr size_t kMaxBytesPerCopy = 65536;
+  void* dst[kMaxCopies];
+  const void* src[kMaxCopies];
+  size_t bytes[kMaxCopies];
+  int extIdx[kMaxCopies];
+  int count;
+};
+
+static SD_KERNEL void dspBatchSmallD2dCopyKernel(DspSmallD2dCopyBatch batch) {
+  const int idx = blockIdx.x;
+  if (idx >= batch.count) return;
+  uint8_t* dst = static_cast<uint8_t*>(batch.dst[idx]);
+  const uint8_t* src = static_cast<const uint8_t*>(batch.src[idx]);
+  const size_t n = batch.bytes[idx];
+  if (dst == src || n == 0) return;
+  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 7u) == 0u) {
+    const size_t n8 = n >> 3;
+    uint64_t* dst8 = reinterpret_cast<uint64_t*>(dst);
+    const uint64_t* src8 = reinterpret_cast<const uint64_t*>(src);
+    for (size_t i = threadIdx.x; i < n8; i += blockDim.x) {
+      dst8[i] = src8[i];
+    }
+    for (size_t i = (n8 << 3) + threadIdx.x; i < n; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+  } else {
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -5932,6 +5998,22 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       return writtenInPlaceOnThisDevice(extIdx, ext);
     };
 
+    DspSmallD2dCopyBatch smallD2dBatch{};
+    smallD2dBatch.count = 0;
+    auto flushSmallD2dBatch = [&]() -> cudaError_t {
+      const int n = smallD2dBatch.count;
+      if (n <= 0) return cudaSuccess;
+      DspSmallD2dCopyBatch launchBatch = smallD2dBatch;
+      smallD2dBatch.count = 0;
+      if (n == 1) {
+        return cudaMemcpyAsync(launchBatch.dst[0], launchBatch.src[0],
+                               launchBatch.bytes[0], cudaMemcpyDeviceToDevice, cudaStr);
+      }
+      void* kernelArgs[] = {&launchBatch};
+      return cudaLaunchKernel(reinterpret_cast<const void*>(&dspBatchSmallD2dCopyKernel),
+                              dim3(static_cast<unsigned int>(n)), dim3(128u), kernelArgs, 0, cudaStr);
+    };
+
     for (int i : cachedVariableExtIndices_) {
       NDArray* ext = externalArrays[i];
       effectiveExternals_[i] = externalArrays[i];  // default passthrough
@@ -6156,37 +6238,65 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               int dbDevice = -1;
               int targetDevice = -1;
               int sourceDevice = -1;
+              bool isDeviceMem = false;
             };
             static thread_local CachedSrcDevice tl_srcDevCache[16];
             static thread_local int tl_srcDevNext = 0;
             const DataBuffer* srcDb = ext->dataBuffer();
             const int srcDbDev = srcDb != nullptr ? srcDb->deviceId() : -1;
             int sourceDevice = -1;
+            bool srcIsDeviceMem = false;
             for (int ci = 0; ci < 16; ++ci) {
               if (tl_srcDevCache[ci].ptr == srcBuf &&
                   tl_srcDevCache[ci].db == srcDb &&
                   tl_srcDevCache[ci].dbDevice == srcDbDev &&
                   tl_srcDevCache[ci].targetDevice == currentDevice) {
                 sourceDevice = tl_srcDevCache[ci].sourceDevice;
+                srcIsDeviceMem = tl_srcDevCache[ci].isDeviceMem;
                 break;
               }
             }
             if (sourceDevice < 0) {
               cudaPointerAttributes srcAttrs;
               auto srcAttrErr = cudaPointerGetAttributes(&srcAttrs, srcBuf);
-              sourceDevice = (srcAttrErr == cudaSuccess &&
-                              srcAttrs.type == cudaMemoryTypeDevice)
-                  ? srcAttrs.device : currentDevice;
+              srcIsDeviceMem = (srcAttrErr == cudaSuccess &&
+                                srcAttrs.type == cudaMemoryTypeDevice);
+              sourceDevice = srcIsDeviceMem ? srcAttrs.device : currentDevice;
               if (srcAttrErr != cudaSuccess) {
                 DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
               } else {
-                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcDb, srcDbDev, currentDevice, sourceDevice};
+                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcDb, srcDbDev, currentDevice, sourceDevice, srcIsDeviceMem};
                 tl_srcDevNext = (tl_srcDevNext + 1) & 15;
               }
             }
-            // Same-device/host copy, peer copy, or the bounded pinned relay with
-            // event hand-offs - all stream-ordered on cudaStr, no host wait.
-            cudaError_t copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
+            cudaError_t copyErr = cudaSuccess;
+            if (!fpRingEnabled_ && srcIsDeviceMem && sourceDevice == currentDevice &&
+                bytes <= DspSmallD2dCopyBatch::kMaxBytesPerCopy) {
+              // Preserve exact RAW stream ordering before deferring the small same-device D2D copy.
+              DataBuffer* sourceBuffer = ext->dataBuffer();
+              try {
+                if (sourceBuffer != nullptr) sourceBuffer->waitForSpecialWriteEvent(cudaStr);
+              } catch (const std::exception&) {
+                const cudaError_t waitErr = cudaGetLastError();
+                copyErr = waitErr != cudaSuccess ? waitErr : cudaErrorUnknown;
+              }
+              if (copyErr == cudaSuccess) {
+                if (smallD2dBatch.count == DspSmallD2dCopyBatch::kMaxCopies) {
+                  copyErr = flushSmallD2dBatch();
+                }
+                if (copyErr == cudaSuccess) {
+                  const int slot = smallD2dBatch.count++;
+                  smallD2dBatch.dst[slot] = dstBuf;
+                  smallD2dBatch.src[slot] = srcBuf;
+                  smallD2dBatch.bytes[slot] = bytes;
+                  smallD2dBatch.extIdx[slot] = i;
+                }
+              }
+            } else {
+              // Same-device large/host copy, peer copy, or the bounded pinned relay with
+              // event hand-offs - all stream-ordered on cudaStr, no host wait.
+              copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
+            }
             if (sourceDevice != currentDevice) {
               DSP_DIAG(MULTI_DEVICE,
                        "STAGING_D2D[%d]: cross-device copy source=%d target=%d "
@@ -6278,6 +6388,20 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
       queueStagingInPlaceWriteback(i, ext, staging);
       effectiveExternals_[i] = staging;
+    }
+
+    if (smallD2dBatch.count > 0) {
+      const int lastIdx = smallD2dBatch.extIdx[smallD2dBatch.count - 1];
+      const void* lastSrc = smallD2dBatch.src[smallD2dBatch.count - 1];
+      void* lastDst = smallD2dBatch.dst[smallD2dBatch.count - 1];
+      const size_t lastBytes = smallD2dBatch.bytes[smallD2dBatch.count - 1];
+      cudaError_t batchErr = flushSmallD2dBatch();
+      if (batchErr != cudaSuccess) {
+        DebugHelper::clearExpectedCudaError(batchErr, "STAGING_D2D: batched small D2D copy failed");
+        return failTransfer(DspStagingSyncStatus::TRANSFER_FAILED,
+                            batchErr, "fast_path_batched_transfer", lastIdx, lastSrc,
+                            lastDst, lastBytes, currentDevice, currentDevice);
+      }
     }
 
     // Detect silent D2D skip conditions — O(1) counter checks, zero perf impact.

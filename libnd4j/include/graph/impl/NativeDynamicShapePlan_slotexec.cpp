@@ -1614,8 +1614,18 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
 
   int refreshedCount = 0;
   // Cache the compact list of view-capable slots and their last verified
-  // (input0, cached) identity tuple for non-value-dependent views so steady-state
-  // replay confirms unchanged views in O(1) pointer checks (~2us vs 94us on Qwen3.5).
+  // (input0, cached, extra inputs) identity tuple so steady-state replay
+  // confirms unchanged views (including multi-input strided_slice with static
+  // begin/end/strides tensors) in O(1) pointer+generation checks.
+  struct VerifiedExtraInput {
+    NDArray* arr = nullptr;
+    const DataBuffer* db = nullptr;
+    const LongType* shape = nullptr;
+    LongType offset = 0;
+    uint64_t contentGen = 0;
+    LongType lastWriteTick = 0;
+  };
+  static constexpr int kMaxFastViewExtraInputs = 4;
   struct VerifiedViewIdentity {
     NDArray* input0 = nullptr;
     const DataBuffer* input0Db = nullptr;
@@ -1626,6 +1636,8 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const LongType* cachedShape = nullptr;
     LongType cachedOffset = 0;
     const LongType* cachedOutShape = nullptr;
+    int numExtraInputs = 0;
+    VerifiedExtraInput extra[kMaxFastViewExtraInputs];
     bool valid = false;
   };
   struct CachedViewSlotsEntry {
@@ -1676,19 +1688,24 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const bool slotHasViewOffsetFn = viewEntry->hasViewOffsetFn[viIdx] != 0;
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
 
-    // Fast path for stable single-output view slots whose input[0] has no migration
-    // buffer override: if the op has no ViewOffsetFn (e.g. reshape, permute, transpose)
-    // OR has only a single input (e.g. static-iArgs strided_slice with no runtime
-    // begin/end/stride tensors in input[1+]), its existing view validity depends ONLY
-    // on (input0, cached, cachedOutShape) — so even value-dependent-shape views confirm
-    // exact identity in O(1) pointer checks.
+    // Fast path for stable single-output view slots whose inputs have no migration
+    // buffer override:
+    //  - If the op has no ViewOffsetFn (reshape, permute, transpose) OR has only a
+    //    single input (static-iArgs strided_slice), view validity depends ONLY on
+    //    (input0, cached, cachedOutShape).
+    //  - If the op has ViewOffsetFn with 2..5 inputs (e.g. strided_slice with tensor
+    //    begin/end/strides), view validity depends on (input0, cached, cachedOutShape)
+    //    PLUS exact unchanged (arr, db, shape, offset, contentGeneration, lastWriteTick)
+    //    on extra inputs 1..numInputs-1.
     const int fastIn0SrcIdx = slot.wiring.numInputs >= 1 ? slot.wiring.inputSourceIndices[0] : -1;
     const bool input0HasMigration =
         hasMigrationBuffers && fastIn0SrcIdx >= 0 && slot.targetDeviceId >= 0 &&
         migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
                                static_cast<uint32_t>(fastIn0SrcIdx)) != migrationBuffers_.end();
+    const bool needsExtraInputCheck =
+        slot.hasValueDependentShape() && slotHasViewOffsetFn && slot.wiring.numInputs > 1;
     const bool allowFastViewIdentity =
-        !slot.hasValueDependentShape() || !slotHasViewOffsetFn || slot.wiring.numInputs == 1;
+        !needsExtraInputCheck || (slot.wiring.numInputs <= 1 + kMaxFastViewExtraInputs);
     if (!input0HasMigration && vIdent.valid && allowFastViewIdentity &&
         slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
         slot.wiring.numInputs >= 1) {
@@ -1708,7 +1725,40 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
               inDb != nullptr && cDb != nullptr && inDb->isValid() && cDb->isValid() &&
               fastIn0->shapeInfo() == vIdent.input0Shape && fastIn0->offset() == vIdent.input0Offset &&
               fastCached->shapeInfo() == vIdent.cachedShape && fastCached->offset() == vIdent.cachedOffset) {
-            continue;
+            bool extrasMatch = true;
+            if (needsExtraInputCheck) {
+              const int expectedExtra = slot.wiring.numInputs - 1;
+              if (vIdent.numExtraInputs != expectedExtra) {
+                extrasMatch = false;
+              } else {
+                for (int ei = 0; ei < expectedExtra; ++ei) {
+                  const int eSrcIdx = slot.wiring.inputSourceIndices[ei + 1];
+                  if (hasMigrationBuffers && eSrcIdx >= 0 && slot.targetDeviceId >= 0 &&
+                      migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
+                                             static_cast<uint32_t>(eSrcIdx)) != migrationBuffers_.end()) {
+                    extrasMatch = false;
+                    break;
+                  }
+                  NDArray* curExtra = resolveViewInput(eSrcIdx, externalArrays, numExt);
+                  const auto& ve = vIdent.extra[ei];
+                  if (curExtra != ve.arr || curExtra == nullptr) {
+                    extrasMatch = false;
+                    break;
+                  }
+                  const DataBuffer* eDb = curExtra->dataBuffer();
+                  if (eDb != ve.db || eDb == nullptr || !eDb->isValid() ||
+                      curExtra->shapeInfo() != ve.shape || curExtra->offset() != ve.offset ||
+                      eDb->contentGeneration() != ve.contentGen ||
+                      eDb->lastWriteTick() != ve.lastWriteTick) {
+                    extrasMatch = false;
+                    break;
+                  }
+                }
+              }
+            }
+            if (extrasMatch) {
+              continue;
+            }
           }
         }
       }
@@ -1842,16 +1892,45 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
             slot.wiring.numOutputs == 1 && outIdx == 0 &&
             input0 != nullptr && cached != nullptr && cachedOutShape != nullptr &&
             input0->dataBuffer() != nullptr && cached->dataBuffer() != nullptr) {
-          vIdent.input0 = input0;
-          vIdent.input0Db = input0->dataBuffer();
-          vIdent.input0Shape = input0->shapeInfo();
-          vIdent.input0Offset = input0->offset();
-          vIdent.cached = cached;
-          vIdent.cachedDb = cached->dataBuffer();
-          vIdent.cachedShape = cached->shapeInfo();
-          vIdent.cachedOffset = cached->offset();
-          vIdent.cachedOutShape = cachedOutShape;
-          vIdent.valid = true;
+          bool extrasCacheable = true;
+          int extraCount = 0;
+          if (needsExtraInputCheck) {
+            extraCount = slot.wiring.numInputs - 1;
+            for (int ei = 0; ei < extraCount; ++ei) {
+              const int eSrcIdx = slot.wiring.inputSourceIndices[ei + 1];
+              if (hasMigrationBuffers && eSrcIdx >= 0 && slot.targetDeviceId >= 0 &&
+                  migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
+                                         static_cast<uint32_t>(eSrcIdx)) != migrationBuffers_.end()) {
+                extrasCacheable = false;
+                break;
+              }
+              NDArray* eArr = viewInputs[ei + 1];
+              const DataBuffer* eDb = eArr != nullptr ? eArr->dataBuffer() : nullptr;
+              if (eArr == nullptr || eDb == nullptr || !eDb->isValid()) {
+                extrasCacheable = false;
+                break;
+              }
+              vIdent.extra[ei].arr = eArr;
+              vIdent.extra[ei].db = eDb;
+              vIdent.extra[ei].shape = eArr->shapeInfo();
+              vIdent.extra[ei].offset = eArr->offset();
+              vIdent.extra[ei].contentGen = eDb->contentGeneration();
+              vIdent.extra[ei].lastWriteTick = eDb->lastWriteTick();
+            }
+          }
+          if (extrasCacheable) {
+            vIdent.input0 = input0;
+            vIdent.input0Db = input0->dataBuffer();
+            vIdent.input0Shape = input0->shapeInfo();
+            vIdent.input0Offset = input0->offset();
+            vIdent.cached = cached;
+            vIdent.cachedDb = cached->dataBuffer();
+            vIdent.cachedShape = cached->shapeInfo();
+            vIdent.cachedOffset = cached->offset();
+            vIdent.cachedOutShape = cachedOutShape;
+            vIdent.numExtraInputs = extraCount;
+            vIdent.valid = true;
+          }
         }
         continue;
       }
