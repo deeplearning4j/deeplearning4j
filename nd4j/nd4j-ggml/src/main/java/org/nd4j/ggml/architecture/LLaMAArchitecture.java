@@ -1401,16 +1401,16 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable beta;
         if (betaWeight != null) {
             SDVariable wBeta = sd.var(attnPrefix + "beta.weight", betaWeight);
-            beta = QuantizedLinear.matMul(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, "blk." + layerIdx + ".ssm_beta.weight", dtype);
+            beta = matMulAccumOutput(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, "blk." + layerIdx + ".ssm_beta.weight", dtype);
         } else if (ssmBa != null) {
             SDVariable wBa = sd.var(attnPrefix + "ba.weight", ssmBa);
             // The fused tensor's row h names beta when h % 2g < g: the split gather selects
             // the beta rows, and the projection reads them from one matmul of the whole
             // tensor (the rows the alpha side selects are the complement).
-            beta = QuantizedLinear.matMul(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_ba.weight", dtype);
+            beta = matMulAccumOutput(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_ba.weight", dtype);
         } else if (ssmBetaAlpha != null) {
             SDVariable wBa = sd.var(attnPrefix + "beta_alpha", ssmBetaAlpha);
-            beta = QuantizedLinear.matMul(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_beta_alpha", dtype);
+            beta = matMulAccumOutput(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_beta_alpha", dtype);
         } else {
             throw new IllegalStateException("Layer " + layerIdx + " GDN has no beta source"
                     + " (ssm_beta.weight, ssm_ba.weight or ssm_beta_alpha): the update gate"
@@ -1459,9 +1459,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
         if (alphaWeight != null) {
             SDVariable wAlpha = sd.var(attnPrefix + "alpha.weight", alphaWeight);
             aProj = GGMLDTypePolicy.castForAccumulation(
-                    QuantizedLinear.matMul(sd, "gdn_alpha_proj_" + layerIdx, input, wAlpha,
+                    matMulAccumOutput(sd, "gdn_alpha_proj_" + layerIdx, input, wAlpha,
                             weights, "blk." + layerIdx + ".ssm_alpha.weight", dtype),
-                    "gdn_alpha_proj_" + layerIdx); // [B,L,H]
+                    "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H]
         } else {
             // One matmul of the fused tensor supplies the alpha rows (the complement of the
             // beta side's gather on the same projection).
@@ -1469,12 +1469,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable wBa = sd.var(attnPrefix + (ssmBa != null ? "ba.alpha" : "beta_alpha.alpha"),
                     fusedAlpha);
             aProj = GGMLDTypePolicy.castForAccumulation(
-                    QuantizedLinear.matMul(sd,
+                    matMulAccumOutput(sd,
                             ssmBa != null ? "gdn_ba_alpha_proj_" + layerIdx : "gdn_beta_alpha_proj_" + layerIdx,
                             input, wBa, weights,
                             ssmBa != null ? "blk." + layerIdx + ".ssm_ba.weight"
                                           : "blk." + layerIdx + ".ssm_beta_alpha", dtype),
-                    "gdn_alpha_proj_" + layerIdx); // [B,L,H or 2H]
+                    "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H or 2H]
         }
         if (alphaRowGather != null) {
             aProj = gatherHeadRows(sd, "gdn_alpha_gather_" + layerIdx, aProj, alphaRowGather, 2);
@@ -1537,7 +1537,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         if (gateWeight != null) {
             SDVariable wGate = sd.var(attnPrefix + "gate.weight", gateWeight);
-            SDVariable z = QuantizedLinear.matMul(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
+            SDVariable z = matMulAccumOutput(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
             SDVariable zReshaped = sd.reshape("gdn_z_reshaped_" + layerIdx, z, vHeadShape); // [B,L,H,headDimV]
             if (valueHeadGather != null) {
                 zReshaped = gatherHeadRows(sd, "gdn_z_gather_" + layerIdx, zReshaped, valueHeadGather, 2);
@@ -1557,6 +1557,18 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // 11. Output projection: [B, L, vDim] -> [B, L, hidden]
         SDVariable wOut = sd.var(attnPrefix + "out.weight", outWeight);
         return QuantizedLinear.matMul(sd, "gdn_proj_" + layerIdx, gdnOut, wOut, weights, "blk." + layerIdx + ".ssm_out.weight", dtype);
+    }
+
+    /**
+     * Linear projection whose consumer immediately operates in the accumulation dtype (FP32 for
+     * HALF/BFLOAT16/FP8 models). Keeping the matmul's FP32 accumulator output avoids emitting a
+     * redundant {@code FLOAT -> dtype -> FLOAT} cast round-trip around dense projections.
+     */
+    private static SDVariable matMulAccumOutput(SameDiff sd, String name, SDVariable activation,
+            SDVariable weightVar, Map<String, INDArray> weights, String ggufWeightName, DataType dtype) {
+        return GGMLDTypePolicy.requiresFp32Accumulation(dtype)
+                ? QuantizedLinear.matMulFloatOutput(sd, name, activation, weightVar, weights, ggufWeightName, dtype)
+                : QuantizedLinear.matMul(sd, name, activation, weightVar, weights, ggufWeightName, dtype);
     }
 
     /**
