@@ -5006,23 +5006,48 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
     }
     if (spec.warps > 1 && spec.rowsM >= 2) {
       if (vecFastA && mExactRows) {
+        const int aIters = (spec.rowsM + spec.warps - 1) / spec.warps;
         os << "  @!%p_vecA bra " << pfx << "_LA_GEN_M;\n"
            << "  mul.wide.u32 %rd_kOff, " << kBaseReg << ", " << aB << ";\n"
            << "  cvt.u64.u32 %rd_tmp, %r_laneBytesA;\n"
            << "  add.u64 %rd_kOff, %rd_kOff, %rd_tmp;\n"
            << "  add.u64 %rd_gRow, %rd_aBase, %rd_kOff;\n"
-           << "  add.u32 %r_sRow, " << sABaseReg << ", %r_laneBytesA;\n"
-           << "  mov.u32 %r_c, %r_warp;\n"
-           << pfx << "_LA_FAST_LOOP:\n"
-           << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
-           << "  @%p_inM bra " << pfx << "_LOAD_B;\n"
-           << "  cvt.u64.u32 %rd_tmp, %r_c;\n"
-           << "  mad.lo.u64 %rd_g, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_gRow;\n"
-           << "  mad.lo.u32 %r_s, %r_c, " << (spec.shStrideA * aB) << ", %r_sRow;\n";
-        emitCpOrVecStore(vecBytesA, false);
-        os << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
-           << "  bra " << pfx << "_LA_FAST_LOOP;\n"
-           << pfx << "_LA_GEN_M:\n";
+           << "  add.u32 %r_sRow, " << sABaseReg << ", %r_laneBytesA;\n";
+        if (aIters <= 8) {
+          os << "  cvt.u64.u32 %rd_tmp, %r_warp;\n"
+             << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_gRow;\n"
+             << "  mad.lo.u32 %r_sRow, %r_warp, " << (spec.shStrideA * aB) << ", %r_sRow;\n";
+          for (int i = 0; i < aIters; ++i) {
+            const int rowBase = i * spec.warps;
+            const bool isTailIter = (rowBase + spec.warps > spec.rowsM);
+            if (isTailIter) {
+              os << "  add.u32 %r_c, %r_warp, " << rowBase << ";\n"
+                 << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
+                 << "  @%p_inM bra " << pfx << "_LOAD_B;\n";
+            }
+            if (i == 0) {
+              os << "  mov.u64 %rd_g, %rd_gRow;\n"
+                 << "  mov.u32 %r_s, %r_sRow;\n";
+            } else {
+              os << "  add.u64 %rd_g, %rd_gRow, " << (static_cast<int64_t>(rowBase) * spec.aStrideM * aB) << ";\n"
+                 << "  add.u32 %r_s, %r_sRow, " << (rowBase * spec.shStrideA * aB) << ";\n";
+            }
+            emitCpOrVecStore(vecBytesA, false);
+          }
+          os << "  bra " << pfx << "_LOAD_B;\n";
+        } else {
+          os << "  mov.u32 %r_c, %r_warp;\n"
+             << pfx << "_LA_FAST_LOOP:\n"
+             << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
+             << "  @%p_inM bra " << pfx << "_LOAD_B;\n"
+             << "  cvt.u64.u32 %rd_tmp, %r_c;\n"
+             << "  mad.lo.u64 %rd_g, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_gRow;\n"
+             << "  mad.lo.u32 %r_s, %r_c, " << (spec.shStrideA * aB) << ", %r_sRow;\n";
+          emitCpOrVecStore(vecBytesA, false);
+          os << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+             << "  bra " << pfx << "_LA_FAST_LOOP;\n";
+        }
+        os << pfx << "_LA_GEN_M:\n";
       }
       os << "  mov.u32 %r_c, %r_warp;\n"
          << pfx << "_LA_LOOP:\n"
@@ -5058,25 +5083,54 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
     }
 
     os << pfx << "_LOAD_B:\n";
-    if (vecFastB && nExactCols && spec.warps == 1 && spec.cols <= 4) {
+    const int bIters = (spec.cols + spec.warps - 1) / spec.warps;
+    if (vecFastB && ((spec.cols % spec.warps) == 0) && bIters <= 8) {
       os << "  @!%p_vecB bra " << pfx << "_LB_GEN;\n"
          << "  mul.wide.u32 %rd_kOff, " << kBaseReg << ", " << bB << ";\n"
          << "  cvt.u64.u32 %rd_tmp, %r_laneBytesB;\n"
          << "  add.u64 %rd_kOff, %rd_kOff, %rd_tmp;\n"
          << "  add.u64 %rd_gRow, %rd_bBase, %rd_kOff;\n"
          << "  add.u32 %r_sRow, " << sBBaseReg << ", %r_laneBytesB;\n";
-      for (int c = 0; c < spec.cols; ++c) {
-        if (c == 0) {
+      if (!nExactCols) {
+        os << "  add.u32 %r_c, %r_nBase, " << spec.cols << ";\n"
+           << "  setp.gt.u32 %p_oob, %r_c, " << spec.n << ";\n"
+           << "  @%p_oob bra " << pfx << "_LB_FAST_TAIL;\n";
+      }
+      if (spec.warps > 1) {
+        os << "  cvt.u64.u32 %rd_tmp, %r_warp;\n"
+           << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_gRow;\n"
+           << "  mad.lo.u32 %r_sRow, %r_warp, " << (spec.shStrideB * bB) << ", %r_sRow;\n";
+      }
+      for (int i = 0; i < bIters; ++i) {
+        const int colBase = i * spec.warps;
+        if (i == 0) {
           os << "  mov.u64 %rd_g, %rd_gRow;\n"
              << "  mov.u32 %r_s, %r_sRow;\n";
         } else {
-          os << "  add.u64 %rd_g, %rd_gRow, " << (static_cast<int64_t>(c) * spec.bStrideN * bB) << ";\n"
-             << "  add.u32 %r_s, %r_sRow, " << (c * spec.shStrideB * bB) << ";\n";
+          os << "  add.u64 %rd_g, %rd_gRow, " << (static_cast<int64_t>(colBase) * spec.bStrideN * bB) << ";\n"
+             << "  add.u32 %r_s, %r_sRow, " << (colBase * spec.shStrideB * bB) << ";\n";
         }
         emitCpOrVecStore(vecBytesB, true);
       }
-      os << "  bra " << pfx << "_LB_DONE;\n"
-         << pfx << "_LB_GEN:\n";
+      os << "  bra " << pfx << "_LB_DONE;\n";
+      if (!nExactCols) {
+        os << pfx << "_LB_FAST_TAIL:\n"
+           << "  mov.u32 %r_c, %r_warp;\n"
+           << pfx << "_LB_FAST_LOOP:\n"
+           << "  setp.ge.u32 %p_inN, %r_c, " << spec.cols << ";\n"
+           << "  @%p_inN bra " << pfx << "_LB_DONE;\n"
+           << "  add.u32 %r_colIdx, %r_nBase, %r_c;\n"
+           << "  setp.ge.u32 %p_oob, %r_colIdx, " << spec.n << ";\n"
+           << "  @%p_oob bra " << pfx << "_LB_FAST_NEXT;\n"
+           << "  cvt.u64.u32 %rd_tmp, %r_c;\n"
+           << "  mad.lo.u64 %rd_g, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_gRow;\n"
+           << "  mad.lo.u32 %r_s, %r_c, " << (spec.shStrideB * bB) << ", %r_sRow;\n";
+        emitCpOrVecStore(vecBytesB, true);
+        os << pfx << "_LB_FAST_NEXT:\n"
+           << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+           << "  bra " << pfx << "_LB_FAST_LOOP;\n";
+      }
+      os << pfx << "_LB_GEN:\n";
     } else if (vecFastB) {
       os << "  @!%p_vecB bra " << pfx << "_LB_GEN;\n"
          << "  mul.wide.u32 %rd_kOff, " << kBaseReg << ", " << bB << ";\n"
@@ -6281,8 +6335,35 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
   if (spec.hasGamma) os << "  .reg .u64 %rd_G;\n";
   if (spec.hasBias) os << "  .reg .u64 %rd_B;\n";
   if (spec.hasHidden) os << "  .reg .u64 %rd_H, %rd_hRow;\n";
+  const bool preloadGamma = spec.hasGamma && (iters <= 8);
+  const auto fitsImm32 = [&](int64_t strideElems, int elemBytes) {
+    const int64_t maxOff = std::abs(strideElems) * static_cast<int64_t>(elemBytes) *
+                           static_cast<int64_t>(iters) * static_cast<int64_t>(spec.blockThreads);
+    return maxOff < (1LL << 28);
+  };
+  const bool useBasePtrImm =
+      fitsImm32(spec.xElemStride, xB) &&
+      fitsImm32(spec.outElemStride, oB) &&
+      (!spec.isSkip || fitsImm32(spec.skipElemStride, sB)) &&
+      (!spec.hasGamma || fitsImm32(spec.gammaStride, gB)) &&
+      (!spec.hasBias || fitsImm32(spec.biasStride, bB)) &&
+      (!spec.hasHidden || fitsImm32(spec.hiddenElemStride, hB));
+  const auto emitStoreOff = [&](DataType dt, const char* gAddr64, int immOff, const char* srcF) {
+    if (dt == DataType::HALF) {
+      os << "  cvt.rn.f16.f32 %h_out, " << srcF << ";\n"
+         << "  st.global.b16 [" << gAddr64 << " + " << immOff << "], %h_out;\n";
+    } else if (dt == DataType::BFLOAT16) {
+      os << "  cvt.rn.bf16.f32 %h_out, " << srcF << ";\n"
+         << "  st.global.b16 [" << gAddr64 << " + " << immOff << "], %h_out;\n";
+    } else {
+      os << "  st.global.f32 [" << gAddr64 << " + " << immOff << "], " << srcF << ";\n";
+    }
+  };
   os << "  .reg .f32 %f_sum, %f_sq, %f_shfl, %f_tot, %f_inv, %f_tmp, %f_add;\n"
      << "  .reg .f32 %v<" << iters << ">;\n";
+  if (preloadGamma) {
+    os << "  .reg .f32 %g<" << iters << ">;\n";
+  }
   if (numWarps > 1) {
     os << "  .reg .f32 %w<" << numWarps << ">;\n";
   }
@@ -6307,7 +6388,9 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
   }
   auto emitRowPtr = [&](const char* dstRow, const char* basePtr, bool contig, int64_t rowStride,
                         const std::vector<int64_t>& outerStrides, int elemBytes) {
-    if (contig || !needOuterDecomp) {
+    if (spec.rows == 1) {
+      os << "  mov.u64 " << dstRow << ", " << basePtr << ";\n";
+    } else if (contig || !needOuterDecomp) {
       os << "  cvt.u64.u32 %rd_tmp, %r_row;\n"
          << "  mad.lo.u64 " << dstRow << ", %rd_tmp, " << (rowStride * elemBytes) << ", " << basePtr << ";\n";
     } else {
@@ -6329,32 +6412,84 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
   if (spec.hasHidden) {
     emitRowPtr("%rd_hRow", "%rd_H", spec.hiddenContigRows, spec.hiddenRowStride, spec.hiddenOuterStrides, hB);
   }
+  if (useBasePtrImm) {
+    os << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+       << "  mad.lo.u64 %rd_xRow, %rd_tmp, " << (spec.xElemStride * xB) << ", %rd_xRow;\n"
+       << "  mad.lo.u64 %rd_oRow, %rd_tmp, " << (spec.outElemStride * oB) << ", %rd_oRow;\n";
+    if (spec.isSkip) {
+      os << "  mad.lo.u64 %rd_sRow, %rd_tmp, " << (spec.skipElemStride * sB) << ", %rd_sRow;\n";
+    }
+    if (spec.hasGamma) {
+      os << "  mad.lo.u64 %rd_G, %rd_tmp, " << (spec.gammaStride * gB) << ", %rd_G;\n";
+    }
+    if (spec.hasBias) {
+      os << "  mad.lo.u64 %rd_B, %rd_tmp, " << (spec.biasStride * bB) << ", %rd_B;\n";
+    }
+    if (spec.hasHidden) {
+      os << "  mad.lo.u64 %rd_hRow, %rd_tmp, " << (spec.hiddenElemStride * hB) << ", %rd_hRow;\n";
+    }
+  }
 
   os << "  mov.f32 %f_sum, 0f00000000;\n";
   for (int k = 0; k < iters; ++k) {
     const std::string vReg = "%v" + std::to_string(k);
+    const std::string gReg = "%g" + std::to_string(k);
     const bool isTail = (k >= fullIters);
-    if (k == 0) {
-      os << "  mov.u32 %r_col, %r_tid;\n";
+    const int kBase = k * spec.blockThreads;
+    if (isTail || !useBasePtrImm) {
+      if (k == 0) {
+        os << "  mov.u32 %r_col, %r_tid;\n";
+      } else {
+        os << "  add.u32 %r_col, %r_tid, " << kBase << ";\n";
+      }
+      if (isTail) {
+        os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+           << "  @!%p_in bra L_LOAD_END_" << k << ";\n";
+      }
+    }
+    if (useBasePtrImm) {
+      emitPtxLoadGlobalToF32(os, spec.xType, vReg.c_str(), "%rd_xRow",
+                             static_cast<int>(kBase * spec.xElemStride * xB));
+      if (spec.isSkip) {
+        emitPtxLoadGlobalToF32(os, spec.skipType, "%f_add", "%rd_sRow",
+                               static_cast<int>(kBase * spec.skipElemStride * sB));
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      if (spec.hasBias) {
+        emitPtxLoadGlobalToF32(os, spec.biasType, "%f_add", "%rd_B",
+                               static_cast<int>(kBase * spec.biasStride * bB));
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      if (preloadGamma) {
+        emitPtxLoadGlobalToF32(os, spec.gammaType, gReg.c_str(), "%rd_G",
+                               static_cast<int>(kBase * spec.gammaStride * gB));
+      }
+      if (spec.hasHidden) {
+        emitStoreOff(spec.hiddenType, "%rd_hRow",
+                     static_cast<int>(kBase * spec.hiddenElemStride * hB), vReg.c_str());
+      }
     } else {
-      os << "  add.u32 %r_col, %r_tid, " << (k * spec.blockThreads) << ";\n";
-    }
-    if (isTail) {
-      os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
-         << "  @!%p_in bra L_LOAD_END_" << k << ";\n";
-    }
-    os << "  cvt.u64.u32 %rd_tmp, %r_col;\n"
-       << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.xElemStride * xB) << ", %rd_xRow;\n";
-    emitPtxLoadGlobalToF32(os, spec.xType, vReg.c_str(), "%rd_ptr", 0);
-    if (spec.isSkip) {
-      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.skipElemStride * sB) << ", %rd_sRow;\n";
-      emitPtxLoadGlobalToF32(os, spec.skipType, "%f_add", "%rd_ptr", 0);
-      os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
-    }
-    if (spec.hasBias) {
-      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.biasStride * bB) << ", %rd_B;\n";
-      emitPtxLoadGlobalToF32(os, spec.biasType, "%f_add", "%rd_ptr", 0);
-      os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      os << "  cvt.u64.u32 %rd_tmp, %r_col;\n"
+         << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.xElemStride * xB) << ", %rd_xRow;\n";
+      emitPtxLoadGlobalToF32(os, spec.xType, vReg.c_str(), "%rd_ptr", 0);
+      if (spec.isSkip) {
+        os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.skipElemStride * sB) << ", %rd_sRow;\n";
+        emitPtxLoadGlobalToF32(os, spec.skipType, "%f_add", "%rd_ptr", 0);
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      if (spec.hasBias) {
+        os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.biasStride * bB) << ", %rd_B;\n";
+        emitPtxLoadGlobalToF32(os, spec.biasType, "%f_add", "%rd_ptr", 0);
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      if (preloadGamma) {
+        os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.gammaStride * gB) << ", %rd_G;\n";
+        emitPtxLoadGlobalToF32(os, spec.gammaType, gReg.c_str(), "%rd_ptr", 0);
+      }
+      if (spec.hasHidden) {
+        os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.hiddenElemStride * hB) << ", %rd_hRow;\n";
+        emitPtxStoreGlobalFromF32(os, spec.hiddenType, "%rd_ptr", vReg.c_str());
+      }
     }
     os << "  mul.rn.f32 %f_sq, " << vReg << ", " << vReg << ";\n"
        << "  add.rn.f32 %f_sum, %f_sum, %f_sq;\n";
@@ -6411,29 +6546,42 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
 
   for (int k = 0; k < iters; ++k) {
     const std::string vReg = "%v" + std::to_string(k);
+    const std::string gReg = "%g" + std::to_string(k);
     const bool isTail = (k >= fullIters);
-    if (k == 0) {
-      os << "  mov.u32 %r_col, %r_tid;\n";
-    } else {
-      os << "  add.u32 %r_col, %r_tid, " << (k * spec.blockThreads) << ";\n";
-    }
-    if (isTail) {
-      os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
-         << "  @!%p_in bra L_STORE_END_" << k << ";\n";
-    }
-    os << "  cvt.u64.u32 %rd_tmp, %r_col;\n";
-    if (spec.hasHidden) {
-      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.hiddenElemStride * hB) << ", %rd_hRow;\n";
-      emitPtxStoreGlobalFromF32(os, spec.hiddenType, "%rd_ptr", vReg.c_str());
+    const int kBase = k * spec.blockThreads;
+    if (isTail || !useBasePtrImm) {
+      if (k == 0) {
+        os << "  mov.u32 %r_col, %r_tid;\n";
+      } else {
+        os << "  add.u32 %r_col, %r_tid, " << kBase << ";\n";
+      }
+      if (isTail) {
+        os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+           << "  @!%p_in bra L_STORE_END_" << k << ";\n";
+      }
     }
     os << "  mul.rn.f32 %f_tmp, " << vReg << ", %f_inv;\n";
-    if (spec.hasGamma) {
-      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.gammaStride * gB) << ", %rd_G;\n";
-      emitPtxLoadGlobalToF32(os, spec.gammaType, "%f_add", "%rd_ptr", 0);
+    if (preloadGamma) {
+      os << "  mul.rn.f32 %f_tmp, %f_tmp, " << gReg << ";\n";
+    } else if (spec.hasGamma) {
+      if (useBasePtrImm) {
+        emitPtxLoadGlobalToF32(os, spec.gammaType, "%f_add", "%rd_G",
+                               static_cast<int>(kBase * spec.gammaStride * gB));
+      } else {
+        os << "  cvt.u64.u32 %rd_tmp, %r_col;\n"
+           << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.gammaStride * gB) << ", %rd_G;\n";
+        emitPtxLoadGlobalToF32(os, spec.gammaType, "%f_add", "%rd_ptr", 0);
+      }
       os << "  mul.rn.f32 %f_tmp, %f_tmp, %f_add;\n";
     }
-    os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.outElemStride * oB) << ", %rd_oRow;\n";
-    emitPtxStoreGlobalFromF32(os, spec.outType, "%rd_ptr", "%f_tmp");
+    if (useBasePtrImm) {
+      emitStoreOff(spec.outType, "%rd_oRow",
+                   static_cast<int>(kBase * spec.outElemStride * oB), "%f_tmp");
+    } else {
+      os << "  cvt.u64.u32 %rd_tmp, %r_col;\n"
+         << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.outElemStride * oB) << ", %rd_oRow;\n";
+      emitPtxStoreGlobalFromF32(os, spec.outType, "%rd_ptr", "%f_tmp");
+    }
     if (isTail) {
       os << "L_STORE_END_" << k << ":\n";
     }
