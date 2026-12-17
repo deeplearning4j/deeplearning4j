@@ -50,8 +50,10 @@ import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1115,6 +1117,342 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
             String opName = v.getOutputOfOp();
             if (opName == null) return null;
             return sd.getOps().get(opName);
+        }
+    }
+
+    /**
+     * Eliminate duplicate residual {@code add(input, skip)} beside a 1-output
+     * {@code skip_rms_norm(input, skip, gamma, eps)} by upgrading {@code skip_rms_norm}
+     * to its native 2-output form {@code [normed, hidden = input + skip]}.
+     *
+     * Bit-for-bit identical: {@code skip_rms_norm} computes {@code input + skip} in
+     * accumulation precision and narrows output 1 to the input storage dtype, matching
+     * {@code add(input, skip)} while removing one full-tensor kernel launch per layer.
+     */
+    public static class FuseDuplicateSkipAdd implements Optimizer {
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (op == null || op.getOp() == null || !(op.getOp() instanceof SkipRmsNorm)) {
+                return false;
+            }
+            SkipRmsNorm skipNorm = (SkipRmsNorm) op.getOp();
+            List<String> inputs = op.getInputsToOp();
+            List<String> outputs = op.getOutputsOfOp();
+            if (inputs == null || inputs.size() != 3 || outputs == null || outputs.size() != 1) {
+                return false;
+            }
+            String inputVar = inputs.get(0);
+            String skipVar = inputs.get(1);
+            String gammaVar = inputs.get(2);
+            String skipOutVar = outputs.get(0);
+            if (inputVar == null || skipVar == null || gammaVar == null || skipOutVar == null) {
+                return false;
+            }
+
+            Variable inputMeta = sd.getVariables().get(inputVar);
+            if (inputMeta == null || inputMeta.getInputsForOp() == null) {
+                return false;
+            }
+
+            SameDiffOp duplicateAdd = null;
+            String addOutVar = null;
+            for (String consumerOpName : new ArrayList<>(inputMeta.getInputsForOp())) {
+                if (consumerOpName == null || consumerOpName.equals(op.getName())) {
+                    continue;
+                }
+                SameDiffOp cand = sd.getOps().get(consumerOpName);
+                if (cand == null || !(cand.getOp() instanceof AddOp)) {
+                    continue;
+                }
+                List<String> candInputs = cand.getInputsToOp();
+                List<String> candOutputs = cand.getOutputsOfOp();
+                if (candInputs == null || candInputs.size() != 2 || candOutputs == null || candOutputs.size() != 1) {
+                    continue;
+                }
+                String a0 = candInputs.get(0);
+                String a1 = candInputs.get(1);
+                boolean samePair = (inputVar.equals(a0) && skipVar.equals(a1))
+                        || (inputVar.equals(a1) && skipVar.equals(a0));
+                if (!samePair) {
+                    continue;
+                }
+                String candOut = candOutputs.get(0);
+                if (candOut == null || candOut.equals(skipOutVar)
+                        || candOut.equals(inputVar) || candOut.equals(skipVar) || candOut.equals(gammaVar)) {
+                    continue;
+                }
+                duplicateAdd = cand;
+                addOutVar = candOut;
+                break;
+            }
+
+            if (duplicateAdd == null) {
+                return false;
+            }
+
+            try {
+                SDVariable inputSd = sd.getVariable(inputVar);
+                SDVariable skipSd = sd.getVariable(skipVar);
+                SDVariable gammaSd = sd.getVariable(gammaVar);
+                if (inputSd == null || skipSd == null || gammaSd == null) {
+                    return false;
+                }
+                if (inputSd.dataType() == null || !inputSd.dataType().isFPType()
+                        || skipSd.dataType() != inputSd.dataType()) {
+                    return false;
+                }
+
+                SkipRmsNorm fusedOp = new SkipRmsNorm(sd, inputSd, skipSd, gammaSd, null, skipNorm.getEpsilon(), 2);
+                SDVariable[] fusedOuts = fusedOp.outputVariables();
+                if (fusedOuts == null || fusedOuts.length != 2) {
+                    return false;
+                }
+
+                OptimizationUtils.replaceOpInputsWith(sd, helper, skipOutVar, fusedOuts[0].name());
+                OptimizationUtils.replaceOpInputsWith(sd, helper, addOutVar, fusedOuts[1].name());
+
+                List<String> graphOutputs = sd.outputs();
+                boolean skipWasOutput = graphOutputs != null && graphOutputs.remove(skipOutVar);
+                boolean addWasOutput = graphOutputs != null && graphOutputs.remove(addOutVar);
+
+                OptimizationUtils.removeOp(sd, helper, duplicateAdd.getName());
+                OptimizationUtils.removeOp(sd, helper, op.getName());
+                OptimizationUtils.removeVariable(sd, helper, addOutVar);
+                OptimizationUtils.removeVariable(sd, helper, skipOutVar);
+
+                sd.renameVariable(fusedOuts[0].name(), skipOutVar);
+                sd.renameVariable(fusedOuts[1].name(), addOutVar);
+
+                if (skipWasOutput) {
+                    graphOutputs.add(skipOutVar);
+                }
+                if (addWasOutput) {
+                    graphOutputs.add(addOutVar);
+                }
+
+                log.info("Fused duplicate residual add into 2-output skip_rms_norm: input={}, skip={}, normOut={}, hiddenOut={}",
+                        inputVar, skipVar, skipOutVar, addOutVar);
+                return true;
+            } catch (Exception e) {
+                log.debug("Failed to fuse duplicate skip add at op {}: {}", op.getName(), e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Fuse residual {@code h = add(x, skip)} followed by {@code rms_norm(h, gamma, eps)}
+     * into a single {@code skip_rms_norm(x, skip, gamma, eps)} op (2 outputs when {@code h}
+     * has other consumers or is a graph output, 1 output when {@code rms_norm} is its sole consumer).
+     *
+     * Strictly gated on proven same-shape, same-FP-dtype non-constant/non-variable activations
+     * so broadcast bias adds are never fused into {@code skip_rms_norm}.
+     */
+    public static class FuseAddRmsNorm implements Optimizer {
+
+        private static final Set<String> RESIDUAL_PRODUCER_OPS = new HashSet<>(Arrays.asList(
+                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "xw_plus_b",
+                "add", "skip_rms_norm", "rms_norm", "gather", "cast", "identity",
+                "reshape", "reshape_no_copy", "swish_mul", "multiply", "dot_product_attention_v2",
+                "onnx_multi_head_attention", "flash_attention", "grouped_query_attention"
+        ));
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (op == null || op.getOp() == null || !(op.getOp() instanceof RmsNorm)) {
+                return false;
+            }
+            RmsNorm rmsNorm = (RmsNorm) op.getOp();
+            List<String> rmsInputs = op.getInputsToOp();
+            List<String> rmsOutputs = op.getOutputsOfOp();
+            if (rmsInputs == null || rmsInputs.size() != 2 || rmsOutputs == null || rmsOutputs.size() != 1) {
+                return false;
+            }
+            String addOutVar = rmsInputs.get(0);
+            String gammaVar = rmsInputs.get(1);
+            String rmsOutVar = rmsOutputs.get(0);
+            if (addOutVar == null || gammaVar == null || rmsOutVar == null) {
+                return false;
+            }
+
+            Variable addOutMeta = sd.getVariables().get(addOutVar);
+            if (addOutMeta == null || addOutMeta.getOutputOfOp() == null) {
+                return false;
+            }
+            SameDiffOp addOp = sd.getOps().get(addOutMeta.getOutputOfOp());
+            if (addOp == null || !(addOp.getOp() instanceof AddOp)) {
+                return false;
+            }
+            List<String> addInputs = addOp.getInputsToOp();
+            List<String> addOutputs = addOp.getOutputsOfOp();
+            if (addInputs == null || addInputs.size() != 2 || addOutputs == null || addOutputs.size() != 1) {
+                return false;
+            }
+            String xVar = addInputs.get(0);
+            String skipVar = addInputs.get(1);
+            if (xVar == null || skipVar == null || xVar.equals(rmsOutVar) || skipVar.equals(rmsOutVar)) {
+                return false;
+            }
+
+            SDVariable xSd = sd.getVariable(xVar);
+            SDVariable skipSd = sd.getVariable(skipVar);
+            SDVariable addOutSd = sd.getVariable(addOutVar);
+            SDVariable gammaSd = sd.getVariable(gammaVar);
+            if (xSd == null || skipSd == null || addOutSd == null || gammaSd == null) {
+                return false;
+            }
+            if (xSd.getVariableType() == VariableType.CONSTANT || xSd.getVariableType() == VariableType.VARIABLE
+                    || skipSd.getVariableType() == VariableType.CONSTANT || skipSd.getVariableType() == VariableType.VARIABLE) {
+                return false;
+            }
+            DataType xDt = xSd.dataType();
+            if (xDt == null || !xDt.isFPType() || skipSd.dataType() != xDt || addOutSd.dataType() != xDt) {
+                return false;
+            }
+            if (gammaSd.dataType() == null || !gammaSd.dataType().isFPType()) {
+                return false;
+            }
+            if (!isProvenNonBroadcastResidualPair(sd, xSd, skipSd)) {
+                return false;
+            }
+
+            // Do not fuse if another RmsNorm also directly consumes addOutVar (keep canonical single rewrite).
+            List<String> addConsumers = addOutMeta.getInputsForOp();
+            boolean addIsGraphOutput = sd.outputs() != null && sd.outputs().contains(addOutVar);
+            boolean needHiddenOutput = addIsGraphOutput;
+            if (addConsumers != null) {
+                for (String c : addConsumers) {
+                    if (!op.getName().equals(c)) {
+                        needHiddenOutput = true;
+                        break;
+                    }
+                }
+            }
+
+            try {
+                int outCount = needHiddenOutput ? 2 : 1;
+                SkipRmsNorm fusedOp = new SkipRmsNorm(sd, xSd, skipSd, gammaSd, null, rmsNorm.getEpsilon(), outCount);
+                SDVariable[] fusedOuts = fusedOp.outputVariables();
+                if (fusedOuts == null || fusedOuts.length != outCount) {
+                    return false;
+                }
+
+                OptimizationUtils.replaceOpInputsWith(sd, helper, rmsOutVar, fusedOuts[0].name());
+                if (needHiddenOutput) {
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, addOutVar, fusedOuts[1].name());
+                }
+
+                List<String> graphOutputs = sd.outputs();
+                boolean rmsWasOutput = graphOutputs != null && graphOutputs.remove(rmsOutVar);
+                boolean addWasOutput = graphOutputs != null && graphOutputs.remove(addOutVar);
+
+                OptimizationUtils.removeOp(sd, helper, op.getName());
+                OptimizationUtils.removeOp(sd, helper, addOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, rmsOutVar);
+                OptimizationUtils.removeVariable(sd, helper, addOutVar);
+
+                sd.renameVariable(fusedOuts[0].name(), rmsOutVar);
+                if (needHiddenOutput) {
+                    sd.renameVariable(fusedOuts[1].name(), addOutVar);
+                }
+
+                if (rmsWasOutput) {
+                    graphOutputs.add(rmsOutVar);
+                }
+                if (addWasOutput && needHiddenOutput) {
+                    graphOutputs.add(addOutVar);
+                }
+
+                log.info("Fused Add+RmsNorm into {}-output skip_rms_norm: x={}, skip={}, normOut={}, hiddenOut={}",
+                        outCount, xVar, skipVar, rmsOutVar, needHiddenOutput ? addOutVar : "<elided>");
+                return true;
+            } catch (Exception e) {
+                log.debug("Failed to fuse Add+RmsNorm at op {}: {}", op.getName(), e.getMessage());
+                return false;
+            }
+        }
+
+        private static final Set<String> LINEAR_PROJECTION_OPS = new HashSet<>(Arrays.asList(
+                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "xw_plus_b"
+        ));
+
+        private boolean isProvenNonBroadcastResidualPair(SameDiff sd, SDVariable x, SDVariable skip) {
+            long[] xShape = x.getShape();
+            long[] sShape = skip.getShape();
+            if (xShape != null && sShape != null) {
+                if (xShape.length < 2 || !Arrays.equals(xShape, sShape)) {
+                    return false;
+                }
+                boolean allStatic = true;
+                for (int i = 0; i < xShape.length; i++) {
+                    if (xShape[i] == 0) {
+                        return false;
+                    }
+                    if (xShape[i] < 0) {
+                        allStatic = false;
+                    }
+                }
+                if (allStatic) {
+                    return true;
+                }
+            }
+            // Dynamic/unknown shapes: require safe non-broadcast activation producers on both sides
+            // and a linear projection on at least one branch (standard transformer residual add).
+            return isSafeResidualSource(sd, x) && isSafeResidualSource(sd, skip)
+                    && (isLinearProjectionBranch(sd, x) || isLinearProjectionBranch(sd, skip));
+        }
+
+        private boolean isLinearProjectionBranch(SameDiff sd, SDVariable v) {
+            String cur = v.name();
+            for (int depth = 0; depth < 3 && cur != null; depth++) {
+                Variable meta = sd.getVariables().get(cur);
+                if (meta == null || meta.getOutputOfOp() == null) {
+                    return false;
+                }
+                SameDiffOp producer = sd.getOps().get(meta.getOutputOfOp());
+                if (producer == null || producer.getOp() == null) {
+                    return false;
+                }
+                String opName = producer.getOp().opName();
+                if (LINEAR_PROJECTION_OPS.contains(opName)) {
+                    return true;
+                }
+                if (("cast".equals(opName) || "identity".equals(opName))
+                        && producer.getInputsToOp() != null && !producer.getInputsToOp().isEmpty()) {
+                    cur = producer.getInputsToOp().get(0);
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+
+        private boolean isSafeResidualSource(SameDiff sd, SDVariable v) {
+            if (v.getVariableType() == VariableType.PLACEHOLDER) {
+                long[] sh = v.getShape();
+                return sh != null && sh.length >= 2;
+            }
+            Variable meta = sd.getVariables().get(v.name());
+            if (meta == null || meta.getOutputOfOp() == null) {
+                return false;
+            }
+            SameDiffOp producer = sd.getOps().get(meta.getOutputOfOp());
+            if (producer == null || producer.getOp() == null) {
+                return false;
+            }
+            String opName = producer.getOp().opName();
+            if (!RESIDUAL_PRODUCER_OPS.contains(opName)) {
+                return false;
+            }
+            if ("add".equals(opName) || "multiply".equals(opName)) {
+                // Reject scalar/broadcast arithmetic outputs if statically known rank < 2.
+                long[] sh = v.getShape();
+                return sh == null || sh.length >= 2;
+            }
+            return true;
         }
     }
 

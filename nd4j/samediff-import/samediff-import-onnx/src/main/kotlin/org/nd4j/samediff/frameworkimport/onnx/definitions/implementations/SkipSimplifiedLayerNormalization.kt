@@ -22,6 +22,7 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -89,16 +90,26 @@ class SkipSimplifiedLayerNormalization : PreImportHook {
         // Check if output 3 (pre-norm hidden states) is consumed by the graph
         val needsHiddenOut = outputNames.size > 3 && outputNames[3].isNotEmpty()
 
-        // Use fused skip_rms_norm op — single kernel for add + rms_norm
-        val result = sd.nn().skipRmsNorm(outputNames[0], input, skip, gamma, bias, epsilon)
-
         val outputMap = mutableMapOf<String, List<SDVariable>>()
-        outputMap[outputNames[0]] = listOf(result)
+        val result: SDVariable
+        if (needsHiddenOut) {
+            // Single 2-output fused skip_rms_norm produces both normalized output and
+            // pre-norm hidden states (input + skip [+ bias]) with no duplicate add op.
+            val skipOutputs = SkipRmsNorm(sd, input, skip, gamma, bias, epsilon, 2).outputVariables()
+            result = skipOutputs[0].rename(outputNames[0])
+            val hiddenStates = skipOutputs[1].rename(outputNames[3])
+            outputMap[outputNames[0]] = listOf(result)
+            outputMap[outputNames[3]] = listOf(hiddenStates)
+        } else {
+            // Single-output fused skip_rms_norm op — single kernel for add + rms_norm
+            result = sd.nn().skipRmsNorm(outputNames[0], input, skip, gamma, bias, epsilon)
+            outputMap[outputNames[0]] = listOf(result)
+        }
 
         // Handle optional outputs (some models use them for backward pass)
         // Output 1: mean (placeholder - SimplifiedLayerNorm doesn't compute mean)
         // Output 2: inv_std_var (inverse of rms for backward)
-        // Output 3: input_skip_bias_sum (the sum before normalization)
+        // Output 3: input_skip_bias_sum (handled above via 2-output skip_rms_norm)
 
         if (outputNames.size > 1 && outputNames[1].isNotEmpty()) {
             val placeholder = sd.zerosLike(outputNames[1], input)
@@ -108,19 +119,6 @@ class SkipSimplifiedLayerNormalization : PreImportHook {
         if (outputNames.size > 2 && outputNames[2].isNotEmpty()) {
             val placeholder = sd.zerosLike(outputNames[2], input)
             outputMap[outputNames[2]] = listOf(placeholder)
-        }
-
-        if (needsHiddenOut) {
-            // Pre-norm hidden states: input + skip [+ bias]
-            // For now, emit the add explicitly since the fused op's second output
-            // requires wiring through the graph. The add is still needed when
-            // downstream ops consume this intermediate.
-            var hiddenStates = sd.math.add(input, skip)
-            if (bias != null) {
-                hiddenStates = sd.math.add(hiddenStates, bias)
-            }
-            hiddenStates.rename(outputNames[3])
-            outputMap[outputNames[3]] = listOf(hiddenStates)
         }
 
         return outputMap
