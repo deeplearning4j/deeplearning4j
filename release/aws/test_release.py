@@ -4288,6 +4288,21 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertIn("-DJAVA_HOME_PATH=/opt/temurin-11-aarch64", sbsa_args)
         self.assertIn("-DBLAS_LIBRARIES=/tmp/openblas/linux-arm64/libopenblas.so.0", sbsa_args)
         self.assertNotIn("linux-arm64/lib/libopenblas.so", sbsa_args)
+        self.assertNotIn("-DCUDNN_INCLUDE_DIR=", sbsa_args)
+        self.assertNotIn("-DCUDNN_LIBRARY=", sbsa_args)
+        sbsa_cudnn_args = build_platform.cuda_sbsa_cross_cmake_args(
+            root,
+            {
+                "CUDA_SBSA_TARGET_ROOT": "/usr/local/cuda/targets/sbsa-linux",
+                "JAVA_AARCH64_HOME": "/opt/temurin-11-aarch64",
+                "OPENBLAS_PATH": "/tmp/openblas/linux-arm64",
+                "OPENBLAS_LIBRARY": "/tmp/openblas/linux-arm64/libopenblas.so.0",
+                "CUDNN_INCLUDE_DIR": "/usr/include/aarch64-linux-gnu",
+                "CUDNN_LIBRARY": "/usr/lib/aarch64-linux-gnu/libcudnn.so.9",
+            },
+        )
+        self.assertIn("-DCUDNN_INCLUDE_DIR=/usr/include/aarch64-linux-gnu", sbsa_cudnn_args)
+        self.assertIn("-DCUDNN_LIBRARY=/usr/lib/aarch64-linux-gnu/libcudnn.so.9", sbsa_cudnn_args)
 
         with tempfile.TemporaryDirectory() as temp:
             openblas_root = Path(temp)

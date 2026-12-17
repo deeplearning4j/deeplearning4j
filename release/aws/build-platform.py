@@ -3769,13 +3769,20 @@ def cuda_sbsa_cross_cmake_args(source: Path, env: dict[str, str]) -> str:
     target_root = Path(env.get("CUDA_SBSA_TARGET_ROOT", "/usr/local/cuda/targets/sbsa-linux"))
     target_jdk = Path(env.get("JAVA_AARCH64_HOME", "/opt/temurin-11-aarch64"))
     openblas_library = Path(env["OPENBLAS_LIBRARY"])
-    return " ".join([
+    args = [
         f"-DCMAKE_TOOLCHAIN_FILE={source / 'libnd4j/cmake/linux-arm64-cuda-cross.cmake'}",
         f"-DCUDAToolkit_TARGET_DIR={target_root}",
         f"-DJAVA_HOME_PATH={target_jdk}",
         f"-DBLAS_LIBRARIES={openblas_library}",
         f"-DLAPACK_LIBRARIES={openblas_library}",
-    ])
+    ]
+    cudnn_include_dir = env.get("CUDNN_INCLUDE_DIR", "").strip()
+    cudnn_library = env.get("CUDNN_LIBRARY", "").strip()
+    if cudnn_include_dir:
+        args.append(f"-DCUDNN_INCLUDE_DIR={cudnn_include_dir}")
+    if cudnn_library:
+        args.append(f"-DCUDNN_LIBRARY={cudnn_library}")
+    return " ".join(args)
 
 
 def shared_variant_helper(variant: dict) -> str:

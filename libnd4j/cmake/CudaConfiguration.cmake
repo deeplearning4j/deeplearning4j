@@ -125,13 +125,31 @@ function(setup_modern_cudnn)
 
     find_package(CUDAToolkit REQUIRED)
 
-    # Search paths for cuDNN
-    set(CUDNN_SEARCH_PATHS
+    # Honor explicit CUDNN_INCLUDE_DIR / CUDNN_LIBRARY (CLI or env) before searching,
+    # e.g. cross-compilation toolchains where CMAKE_FIND_ROOT_PATH_MODE_* is ONLY.
+    if(NOT CUDNN_INCLUDE_DIR AND DEFINED ENV{CUDNN_INCLUDE_DIR} AND EXISTS "$ENV{CUDNN_INCLUDE_DIR}/cudnn.h")
+        set(CUDNN_INCLUDE_DIR "$ENV{CUDNN_INCLUDE_DIR}" CACHE PATH "cuDNN include directory" FORCE)
+    endif()
+    if(NOT CUDNN_LIBRARY AND DEFINED ENV{CUDNN_LIBRARY} AND EXISTS "$ENV{CUDNN_LIBRARY}")
+        set(CUDNN_LIBRARY "$ENV{CUDNN_LIBRARY}" CACHE FILEPATH "cuDNN library" FORCE)
+    endif()
+
+    # Explicit user/toolchain target roots searched directly (without CMAKE_FIND_ROOT_PATH
+    # re-rooting, which otherwise double-prefixes paths like /usr/local/cuda/targets/sbsa-linux
+    # under CMAKE_FIND_ROOT_PATH_MODE_INCLUDE/LIBRARY=ONLY cross-compilation toolchains).
+    set(_CUDNN_EXPLICIT_PATHS
             $ENV{CUDNN_ROOT_DIR}
             $ENV{CUDNN_ROOT}
+            $ENV{CUDA_SBSA_TARGET_ROOT}
+            ${CUDNN_ROOT_DIR}
+            ${CUDAToolkit_TARGET_DIR}
+    )
+
+    # Search paths for cuDNN
+    set(CUDNN_SEARCH_PATHS
+            ${_CUDNN_EXPLICIT_PATHS}
             $ENV{CUDA_PATH}
             $ENV{CUDA_HOME}
-            ${CUDNN_ROOT_DIR}
             ${CUDAToolkit_ROOT}
     )
 
@@ -162,28 +180,81 @@ function(setup_modern_cudnn)
         )
     endif()
 
-    find_path(CUDNN_INCLUDE_DIR
-            NAMES cudnn.h
-            HINTS ${CUDNN_SEARCH_PATHS}
-            PATHS ${CUDNN_SEARCH_PATHS}
-            PATH_SUFFIXES include targets/x86_64-linux/include targets/aarch64-linux/include
-            NO_DEFAULT_PATH
+    set(_CUDNN_INCLUDE_SUFFIXES
+            include
+            include/aarch64-linux-gnu
+            include/sbsa-linux
+            targets/sbsa-linux/include
+            targets/x86_64-linux/include
+            targets/aarch64-linux/include
+    )
+    set(_CUDNN_LIB_SUFFIXES
+            lib64
+            lib
+            lib/x64
+            lib/aarch64-linux-gnu
+            lib/sbsa-linux
+            targets/sbsa-linux/lib
+            targets/x86_64-linux/lib
+            targets/aarch64-linux/lib
     )
 
-    if(NOT CUDNN_INCLUDE_DIR)
-        find_path(CUDNN_INCLUDE_DIR NAMES cudnn.h PATHS /usr/include /usr/local/include PATH_SUFFIXES cudnn)
+    if(NOT CUDNN_INCLUDE_DIR AND _CUDNN_EXPLICIT_PATHS)
+        find_path(CUDNN_INCLUDE_DIR
+                NAMES cudnn.h
+                HINTS ${_CUDNN_EXPLICIT_PATHS}
+                PATHS ${_CUDNN_EXPLICIT_PATHS}
+                PATH_SUFFIXES ${_CUDNN_INCLUDE_SUFFIXES}
+                NO_DEFAULT_PATH
+                NO_CMAKE_FIND_ROOT_PATH
+        )
     endif()
 
-    find_library(CUDNN_LIBRARY
-            NAMES cudnn libcudnn cudnn8 libcudnn8
-            HINTS ${CUDNN_SEARCH_PATHS}
-            PATHS ${CUDNN_SEARCH_PATHS}
-            PATH_SUFFIXES lib64 lib lib/x64 targets/x86_64-linux/lib
-            NO_DEFAULT_PATH
-    )
+    if(NOT CUDNN_INCLUDE_DIR)
+        find_path(CUDNN_INCLUDE_DIR
+                NAMES cudnn.h
+                HINTS ${CUDNN_SEARCH_PATHS}
+                PATHS ${CUDNN_SEARCH_PATHS}
+                PATH_SUFFIXES ${_CUDNN_INCLUDE_SUFFIXES}
+                NO_DEFAULT_PATH
+        )
+    endif()
+
+    if(NOT CUDNN_INCLUDE_DIR)
+        find_path(CUDNN_INCLUDE_DIR
+                NAMES cudnn.h
+                PATHS / /usr/include /usr/local/include
+                PATH_SUFFIXES cudnn include include/aarch64-linux-gnu aarch64-linux-gnu
+        )
+    endif()
+
+    if(NOT CUDNN_LIBRARY AND _CUDNN_EXPLICIT_PATHS)
+        find_library(CUDNN_LIBRARY
+                NAMES cudnn libcudnn cudnn8 libcudnn8
+                HINTS ${_CUDNN_EXPLICIT_PATHS}
+                PATHS ${_CUDNN_EXPLICIT_PATHS}
+                PATH_SUFFIXES ${_CUDNN_LIB_SUFFIXES}
+                NO_DEFAULT_PATH
+                NO_CMAKE_FIND_ROOT_PATH
+        )
+    endif()
 
     if(NOT CUDNN_LIBRARY)
-        find_library(CUDNN_LIBRARY NAMES cudnn libcudnn PATHS /usr/lib64 /usr/lib /usr/local/lib64 /usr/local/lib)
+        find_library(CUDNN_LIBRARY
+                NAMES cudnn libcudnn cudnn8 libcudnn8
+                HINTS ${CUDNN_SEARCH_PATHS}
+                PATHS ${CUDNN_SEARCH_PATHS}
+                PATH_SUFFIXES ${_CUDNN_LIB_SUFFIXES}
+                NO_DEFAULT_PATH
+        )
+    endif()
+
+    if(NOT CUDNN_LIBRARY)
+        find_library(CUDNN_LIBRARY
+                NAMES cudnn libcudnn
+                PATHS / /usr/lib64 /usr/lib /usr/local/lib64 /usr/local/lib
+                PATH_SUFFIXES lib lib64 lib/aarch64-linux-gnu aarch64-linux-gnu
+        )
     endif()
 
     # The CUDA SDK supplies headers while compiling a ZLUDA classifier, but its
@@ -221,9 +292,15 @@ function(setup_modern_cudnn)
     endif()
 
     if(CUDNN_INCLUDE_DIR AND CUDNN_LIBRARY)
-        # Extract version
-        if(EXISTS "${CUDNN_INCLUDE_DIR}/cudnn.h")
-            file(READ "${CUDNN_INCLUDE_DIR}/cudnn.h" CUDNN_HEADER_CONTENTS)
+        # Extract version (cuDNN 8/9 split version macros into cudnn_version.h)
+        set(_cudnn_ver_header "")
+        if(EXISTS "${CUDNN_INCLUDE_DIR}/cudnn_version.h")
+            set(_cudnn_ver_header "${CUDNN_INCLUDE_DIR}/cudnn_version.h")
+        elseif(EXISTS "${CUDNN_INCLUDE_DIR}/cudnn.h")
+            set(_cudnn_ver_header "${CUDNN_INCLUDE_DIR}/cudnn.h")
+        endif()
+        if(_cudnn_ver_header)
+            file(READ "${_cudnn_ver_header}" CUDNN_HEADER_CONTENTS)
             string(REGEX MATCH "define CUDNN_MAJOR[ \t]+([0-9]+)" CUDNN_VERSION_MAJOR_MATCH "${CUDNN_HEADER_CONTENTS}")
             string(REGEX MATCH "define CUDNN_MINOR[ \t]+([0-9]+)" CUDNN_VERSION_MINOR_MATCH "${CUDNN_HEADER_CONTENTS}")
             string(REGEX MATCH "define CUDNN_PATCHLEVEL[ \t]+([0-9]+)" CUDNN_VERSION_PATCH_MATCH "${CUDNN_HEADER_CONTENTS}")

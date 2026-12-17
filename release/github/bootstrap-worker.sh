@@ -439,6 +439,57 @@ ensure_cuda_sbsa_cross() {
   printf 'LIBRARY_PATH=%s:%s\n' "${sbsa_root}/lib" "${LIBRARY_PATH:-}" >>"${GITHUB_ENV}"
   printf 'CUDNN_ROOT=%s\n' "${sbsa_root}" >>"${GITHUB_ENV}"
 
+  if [ "${variant}" = cudnn ]; then
+    # Discover the exact installed SBSA cuDNN header and AArch64 shared library from dpkg
+    # rather than assuming a single path (libcudnn9-cross-sbsa-cuda-13 may install under
+    # /usr/local/cuda/targets/sbsa-linux or /usr/{include,lib}/aarch64-linux-gnu, and CMake
+    # cross toolchains set CMAKE_FIND_ROOT_PATH_MODE_INCLUDE/LIBRARY=ONLY).
+    local cudnn_pkg_files cudnn_header="" cudnn_lib="" cand
+    cudnn_pkg_files="$(dpkg -L libcudnn9-cross-sbsa-cuda-13 cudnn9-cross-sbsa 2>/dev/null || true)"
+    for cand in \
+      $(printf '%s\n' "${cudnn_pkg_files}" | grep -E '/cudnn(_v9)?\.h$' || true) \
+      "${sbsa_root}/include/cudnn.h" \
+      /usr/local/cuda-13.1/targets/sbsa-linux/include/cudnn.h \
+      /usr/include/aarch64-linux-gnu/cudnn.h \
+      /usr/aarch64-linux-gnu/include/cudnn.h \
+      /usr/include/cudnn.h; do
+      if [ -f "${cand}" ]; then
+        if [ -f "$(dirname "${cand}")/cudnn.h" ]; then
+          cudnn_header="$(dirname "${cand}")/cudnn.h"
+        else
+          cudnn_header="${cand}"
+        fi
+        break
+      fi
+    done
+    for cand in \
+      $(printf '%s\n' "${cudnn_pkg_files}" | grep -E '/libcudnn(_v9)?\.so(\.9(\.[0-9]+)*)?$' || true) \
+      "${sbsa_root}/lib/libcudnn.so" \
+      "${sbsa_root}/lib/libcudnn.so.9" \
+      /usr/local/cuda-13.1/targets/sbsa-linux/lib/libcudnn.so \
+      /usr/local/cuda-13.1/targets/sbsa-linux/lib/libcudnn.so.9 \
+      /usr/lib/aarch64-linux-gnu/libcudnn.so \
+      /usr/lib/aarch64-linux-gnu/libcudnn.so.9 \
+      /usr/aarch64-linux-gnu/lib/libcudnn.so \
+      /usr/aarch64-linux-gnu/lib/libcudnn.so.9; do
+      if [ -f "${cand}" ] && readelf -h "${cand}" 2>/dev/null | grep -qi 'AArch64'; then
+        cudnn_lib="${cand}"
+        break
+      fi
+    done
+    if [ -z "${cudnn_header}" ] || [ -z "${cudnn_lib}" ]; then
+      printf 'SBSA cuDNN cross target incomplete: header=%s lib=%s\n' "${cudnn_header:-<missing>}" "${cudnn_lib:-<missing>}" >&2
+      printf 'dpkg -L libcudnn9-cross-sbsa-cuda-13:\n%s\n' "${cudnn_pkg_files}" >&2
+      return 1
+    fi
+    local cudnn_inc_dir
+    cudnn_inc_dir="$(dirname "${cudnn_header}")"
+    printf '[dl4j-sbsa-cudnn] header=%s library=%s\n' "${cudnn_header}" "${cudnn_lib}"
+    printf 'CUDNN_INCLUDE_DIR=%s\n' "${cudnn_inc_dir}" >>"${GITHUB_ENV}"
+    printf 'CUDNN_LIBRARY=%s\n' "${cudnn_lib}" >>"${GITHUB_ENV}"
+    printf 'LIBRARY_PATH=%s:%s:%s\n' "$(dirname "${cudnn_lib}")" "${sbsa_root}/lib" "${LIBRARY_PATH:-}" >>"${GITHUB_ENV}"
+  fi
+
   target_jdk="${toolchain_root}/temurin-11-aarch64"
   if [ ! -f "${target_jdk}/include/jni.h" ] || [ ! -f "${target_jdk}/lib/server/libjvm.so" ]; then
     jdk_archive=OpenJDK11U-jdk_aarch64_linux_hotspot_11.0.32.1_1.tar.gz
