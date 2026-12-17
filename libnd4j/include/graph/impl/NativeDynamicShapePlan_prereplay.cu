@@ -573,6 +573,36 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                     static_cast<int>(cudaErrorUnknown), false};
           }
           if (tl_lastStagingIssuedDeviceWrites) {
+            // Single-segment fully-merged replay executes every kernel (and Step 2
+            // fixup via ScopedDspGapStream) strictly on cudaStr. No eager/gap op
+            // runs on lcStream, launchStream, or cudaStreamPerThread, so skip the
+            // 5-reader cudaStreamIsCapturing + event record/wait fan-out.
+            bool singleSegAllOnCudaStr = false;
+            if (segments_.size() == 1 && !DebugHelper::inCaptureRegion()) {
+              const auto& seg0 = segments_[0];
+              if (seg0.exec.replayHandle != nullptr) {
+                singleSegAllOnCudaStr = true;
+              } else {
+                const auto& sched0 = seg0.exec.compositeReplaySchedule;
+                if (!sched0.units.empty() && !sched0.mergedReplayHandles.empty()) {
+                  bool allMerged = true;
+                  for (const auto& u : sched0.units) {
+                    if (u.mergedGroupId < 0 ||
+                        u.mergedGroupId >= static_cast<int>(sched0.mergedReplayHandles.size()) ||
+                        sched0.mergedReplayHandles[u.mergedGroupId] == nullptr) {
+                      allMerged = false;
+                      break;
+                    }
+                  }
+                  singleSegAllOnCudaStr = allMerged;
+                }
+              }
+            }
+            if (singleSegAllOnCudaStr) {
+              DSP_DIAG(STREAM_SYNC,
+                       "%s: single-segment fully-merged replay on stream=%p — cross-reader staging wait skipped",
+                       diagTag, (void*)cudaStr);
+            } else {
             cudaStream_t readers[5] = {nullptr, nullptr, nullptr, nullptr, cudaStreamPerThread};
             {
               auto* lcStreamPtr = LaunchContext::defaultContext()->getCudaStream();
@@ -626,6 +656,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
             DSP_DIAG(STREAM_SYNC,
                      "%s: slot dispatch streams ordered after staging stream=%p (readers=%d, no host wait)",
                      diagTag, (void*)cudaStr, ordered);
+            }
           } else {
             DSP_DIAG(STREAM_SYNC,
                      "%s: staging issued zero D2D/rebound writes on stream=%p — reader stream wait skipped",

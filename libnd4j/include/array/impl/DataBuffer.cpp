@@ -37,12 +37,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <execution/Threads.h>
-#if defined(__linux__)
+#endif
+#if defined(__linux__) && !defined(SD_VULKAN)
 #include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_map>
-#endif
 #endif
 
 #if defined(SD_GCC_FUNCTRACE)
@@ -60,7 +60,7 @@ SD_LIB_EXPORT void vulkanDataBufferTrackSpecialHolder(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferForget(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferTransfer(DataBuffer* from, DataBuffer* to);
 #endif
-#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if defined(__linux__) && !defined(SD_VULKAN)
 namespace {
 struct CpuLargeMmapRegistry_ {
   std::mutex mtx;
@@ -904,7 +904,7 @@ void DataBuffer::allocatePrimary() {
     // (allocateCanaryPaddedHostBuffer); ALLOCATE would zero-fill the whole padding as well.
     size_t allocSize = getLenInBytes() + (_workspace == nullptr ? static_cast<size_t>(HOST_ALLOC_PADDING) : 0);
     if (_workspace == nullptr) {
-#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if defined(__linux__) && !defined(SD_VULKAN)
       const size_t dataBytes = static_cast<size_t>(getLenInBytes());
       if (dataBytes >= 262144u) {
         _primaryBuffer = cpuAllocateZeroedLargePrimaryBuffer(dataBytes, static_cast<size_t>(HOST_ALLOC_PADDING));
@@ -1030,7 +1030,7 @@ void DataBuffer::deletePrimary() {
 #endif
       auto p = reinterpret_cast<int8_t*>(_primaryBuffer);
       bool releasedMapped = false;
-#if defined(__linux__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if defined(__linux__) && !defined(SD_VULKAN)
       if (_workspace == nullptr) {
         releasedMapped = cpuReleaseLargePrimaryBufferIfMapped(_primaryBuffer);
       }

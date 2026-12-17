@@ -62,6 +62,10 @@ sd::ContextBuffers& contextBuffersForCurrentDevice();
 extern thread_local cudaStream_t tl_dspGapStream;
 
 namespace sd {
+#if defined(__linux__)
+int8_t* cpuAllocateZeroedLargePrimaryBuffer(size_t dataBytes, size_t paddingBytes);
+bool cpuReleaseLargePrimaryBufferIfMapped(void* ptr);
+#endif
 namespace memory {
 // Defined in CudaMemoryPool.cu: the MemoryCounter charge of the next allocate()
 // request on this thread, admitted against the device's cap (-1: uncharged).
@@ -737,7 +741,16 @@ void DataBuffer::expand(const uint64_t size) {
   struct PrimaryAllocation {
     memory::Workspace* workspace;
     int8_t* pointer = nullptr;
-    ~PrimaryAllocation() noexcept { RELEASE(pointer, workspace); }
+    ~PrimaryAllocation() noexcept {
+      if (pointer == nullptr) return;
+#if defined(__linux__)
+      if (workspace == nullptr && sd::cpuReleaseLargePrimaryBufferIfMapped(pointer)) {
+        pointer = nullptr;
+        return;
+      }
+#endif
+      RELEASE(pointer, workspace);
+    }
   };
   validateOldPrimaryCanary();
   PrimaryAllocation primary{_workspace};
@@ -796,8 +809,16 @@ void DataBuffer::expand(const uint64_t size) {
   if (oldPrimary != nullptr) {
     if (_workspace == nullptr) {
       // Zeroes the data and writes the canary prefix only (same region as allocatePrimary).
-      primary.pointer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(bytes),
-                                                           static_cast<size_t>(HOST_ALLOC_PADDING));
+#if defined(__linux__)
+      if (static_cast<size_t>(bytes) >= 262144u) {
+        primary.pointer = sd::cpuAllocateZeroedLargePrimaryBuffer(static_cast<size_t>(bytes),
+                                                                  static_cast<size_t>(HOST_ALLOC_PADDING));
+      }
+#endif
+      if (primary.pointer == nullptr) {
+        primary.pointer = sd::allocateCanaryPaddedHostBuffer(static_cast<size_t>(bytes),
+                                                             static_cast<size_t>(HOST_ALLOC_PADDING));
+      }
       if (primary.pointer == nullptr) THROW_EXCEPTION("DataBuffer::expand: host allocation failed");
     } else {
       ALLOCATE(primary.pointer, _workspace, hostAllocSize, int8_t);

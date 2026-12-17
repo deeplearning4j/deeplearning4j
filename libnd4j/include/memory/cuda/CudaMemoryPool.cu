@@ -49,6 +49,9 @@
 #include <vector>
 
 namespace sd {
+#if defined(__linux__)
+bool cpuReleaseLargePrimaryBufferIfMapped(void* ptr);
+#endif
 namespace memory {
 
 // kFailoverFloorMinBytes and the candidate admission/ordering/host-limit policy
@@ -2830,7 +2833,13 @@ void CudaMemoryPool::unregisterCaptureWorkspace(void* basePtr) {
       if (record->committed) {
         MemoryCounter::getInstance().releaseHostGrowth(record->logicalBytes);
         auto* host = static_cast<int8_t*>(record->pointer);
+#if defined(__linux__)
+        if (!sd::cpuReleaseLargePrimaryBufferIfMapped(host)) {
+          RELEASE(host, nullptr);
+        }
+#else
         RELEASE(host, nullptr);
+#endif
       }
       delete record;
       continue;

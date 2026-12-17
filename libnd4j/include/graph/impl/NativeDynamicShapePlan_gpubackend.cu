@@ -3440,13 +3440,17 @@ Status NativeDynamicShapePlan::compositeReplay(
         rangeMin = unit.startSlot;
         rangeMax = unit.endSlot;
       }
-      for (int stepIdx = rangeMin; stepIdx <= rangeMax; stepIdx++) {
-        if (stepIdx < 0 || stepIdx >= numSlots_) continue;
-        const NativeSlot& slot = slots_[stepIdx];
-        for (int o = 0; o < slot.wiring.numOutputs; o++) {
-          int outIdx = slot.wiring.outputSlotIndices[o];
-          if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
-          dirtySlotGenerations_[outIdx] = currentDirtyGeneration_;
+      if (rangeMin == 0 && rangeMax == numSlots_ - 1) {
+        std::fill(dirtySlotGenerations_.begin(), dirtySlotGenerations_.end(), currentDirtyGeneration_);
+      } else {
+        for (int stepIdx = rangeMin; stepIdx <= rangeMax; stepIdx++) {
+          if (stepIdx < 0 || stepIdx >= numSlots_) continue;
+          const NativeSlot& slot = slots_[stepIdx];
+          for (int o = 0; o < slot.wiring.numOutputs; o++) {
+            int outIdx = slot.wiring.outputSlotIndices[o];
+            if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+            dirtySlotGenerations_[outIdx] = currentDirtyGeneration_;
+          }
         }
       }
       auto mergedFixupStatus = postReplayFixupRange(
