@@ -3916,7 +3916,10 @@ static void fusedGQADecodeImplLauncher(
      }
 
      const LongType qTiles = (seqQ + GQA_PREFILL_BQ - 1) / GQA_PREFILL_BQ;
-     if (qTiles <= 65535) {
+     // Keep short FP32 single-tile attention (seqKV <= 256) on fusedGQADecodeKernel so
+     // native CUDA and Triton's AttentionStageHooks single-tile lowering share the exact
+     // same 1-lane dot and 256-key single-pass softmax contract (0 ULP parity).
+     if (qTiles <= 65535 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
        const LongType paddedDim = maxDim <= 64 ? 64 : (maxDim <= 128 ? 128 : 256);
        const size_t layoutSmem = static_cast<size_t>(
            GQA_PREFILL_BKV * paddedDim + GQA_PREFILL_BQ * (GQA_PREFILL_BKV + 1)) * sizeof(float);
