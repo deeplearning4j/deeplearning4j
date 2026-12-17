@@ -81,6 +81,11 @@
 
 namespace sd {
 
+extern thread_local cudaStream_t tl_dspWaiterStream;
+extern thread_local int tl_dspWaiterDevice;
+extern thread_local cudaStream_t tl_dspWaiterPreOrderedLcStream;
+extern thread_local bool tl_dspWaiterLegacyOrdered;
+
 namespace graph {
 
 static Status cudaGraphFailure(const char* format, ...) {
@@ -553,6 +558,8 @@ static const char* postReplayFixupSkipReason(const NativeSlot& slot) {
 
 // ─── Segment input address key computation ──────────────────────────────────
 
+thread_local bool tl_addrKeyVerifyManagedOnly = false;
+
 LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     GraphSegment& seg, NDArray** externalInputs, int numExt) {
   uint64_t key = dsp::FNV1A64_OFFSET_BASIS;
@@ -592,7 +599,9 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     int snapVarSize = 0;
     uint64_t snapKey = 0;
     std::vector<UniqueInputAddrSnap> snapEntries;
+    std::vector<size_t> managedSnapIndices;
   };
+  extern thread_local bool tl_addrKeyVerifyManagedOnly;
   static thread_local std::vector<AddrKeySourceCacheEntry> tl_addrKeyCache;
   const uint64_t addrPlacementEpoch = dspGetPlacementEpoch();
   AddrKeySourceCacheEntry* cached = nullptr;
@@ -647,8 +656,7 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
   const int varSize = static_cast<int>(externalInputIsVariable_.size());
   if (cached->snapValid && cached->snapCanClassify == canClassifyExternals &&
       cached->snapNumExt == numExt && cached->snapVarSize == varSize) {
-    bool exactMatch = true;
-    for (const auto& e : cached->snapEntries) {
+    auto snapEntryMatches = [&](const UniqueInputAddrSnap& e) -> bool {
       NDArray* arr = nullptr;
       uint8_t curVar = 0;
       uint8_t curManaged = 0;
@@ -667,27 +675,45 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
         arr = outputSlots_[e.srcIdx];
       }
       if (arr != e.arr || curVar != e.isVar || curManaged != e.isManaged) {
-        exactMatch = false;
-        break;
+        return false;
       }
       if (arr != nullptr && (!curVar || curManaged)) {
         DataBuffer* db = arr->dataBuffer();
         if (e.validDb == nullptr) {
           if (db != nullptr && db->isValid()) {
-            exactMatch = false;
-            break;
+            return false;
           }
         } else {
           if (db != e.validDb || !db->isValid() || db->special() != e.special ||
               arr->shapeInfo() != e.shapeInfo || arr->offset() != e.offset) {
-            exactMatch = false;
-            break;
+            return false;
           }
         }
       }
-    }
-    if (exactMatch) {
-      return cached->snapKey;
+      return true;
+    };
+    if (tl_addrKeyVerifyManagedOnly && !cached->managedSnapIndices.empty()) {
+      bool managedMatch = true;
+      for (size_t idx : cached->managedSnapIndices) {
+        if (!snapEntryMatches(cached->snapEntries[idx])) {
+          managedMatch = false;
+          break;
+        }
+      }
+      if (managedMatch) {
+        return cached->snapKey;
+      }
+    } else {
+      bool exactMatch = true;
+      for (const auto& e : cached->snapEntries) {
+        if (!snapEntryMatches(e)) {
+          exactMatch = false;
+          break;
+        }
+      }
+      if (exactMatch) {
+        return cached->snapKey;
+      }
     }
   }
 
@@ -713,6 +739,7 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
   }
 
   cached->snapEntries.clear();
+  cached->managedSnapIndices.clear();
   cached->snapEntries.reserve(cached->uniqueSources.size());
   for (int srcIdx : cached->uniqueSources) {
     UniqueInputAddrSnap s{};
@@ -741,6 +768,9 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
         s.shapeInfo = arr->shapeInfo();
         s.offset = arr->offset();
       }
+    }
+    if (s.isManaged) {
+      cached->managedSnapIndices.push_back(cached->snapEntries.size());
     }
     cached->snapEntries.push_back(s);
   }
@@ -5076,9 +5106,12 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   const bool lcAlreadyOrderedHint = tl_preReplayLcAlreadyOrdered;
   const cudaStream_t alreadyOrderedLcStream = tl_preReplayOrderedLcStream;
   const cudaStream_t alreadyOrderedDspStream = tl_preReplayOrderedDspStream;
+  extern thread_local int tl_preReplayCurrentDevice;
+  const int hintedCurrentDevice = tl_preReplayCurrentDevice;
   tl_preReplayLcAlreadyOrdered = false;
   tl_preReplayOrderedLcStream = nullptr;
   tl_preReplayOrderedDspStream = nullptr;
+  tl_preReplayCurrentDevice = -1;
   tl_lastStagingIssuedDeviceWrites = true;
   if (planLifecycle_.isSlotBySlot() || externalInputIsVariable_.empty() || numExt <= 0) {
     tl_lastStagingIssuedDeviceWrites = false;
@@ -5155,12 +5188,16 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
                 cudaErrorUnknown, "cuda_get_device_injected");
   }
-  auto deviceStatus = cudaGetDevice(&currentDevice);
-  if (deviceStatus != cudaSuccess) {
-    DSP_DIAG(MEMORY, "STAGING_DEVICE: cudaGetDevice failed: %s",
-             cudaGetErrorString(deviceStatus));
-    return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
-                deviceStatus, "cuda_get_device");
+  if (hintedCurrentDevice >= 0) {
+    currentDevice = hintedCurrentDevice;
+  } else {
+    auto deviceStatus = cudaGetDevice(&currentDevice);
+    if (deviceStatus != cudaSuccess) {
+      DSP_DIAG(MEMORY, "STAGING_DEVICE: cudaGetDevice failed: %s",
+               cudaGetErrorString(deviceStatus));
+      return fail(DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
+                  deviceStatus, "cuda_get_device");
+    }
   }
 
   // ── LC→DSP ordering barrier ─────────────────────────────────────────────
@@ -5174,14 +5211,19 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // capture: waiting on an outside-capture event on a capturing stream is a
   // capture violation, and pre-capture staging is ordered by the capture
   // machinery itself.
+  cudaStream_t orderedLcStreamForWaiter = nullptr;
+  bool waiterStreamNotCapturing = false;
   {
     cudaStream_t captureProbe = cudaStr;
     auto* lcStreamPtr2 = LaunchContext::defaultContext()->getCudaStream();
     cudaStream_t lcStream2 = (lcStreamPtr2 != nullptr) ? *lcStreamPtr2 : nullptr;
     const bool skipRedundantLcOrder =
         lcAlreadyOrderedHint && lcStream2 == alreadyOrderedLcStream && cudaStr == alreadyOrderedDspStream;
-    if (!skipRedundantLcOrder && lcStream2 != nullptr && lcStream2 != cudaStr &&
-        !DebugHelper::streamIsBeingCaptured(&captureProbe)) {
+    const bool isCapturing = (cudaStr != nullptr) && DebugHelper::streamIsBeingCaptured(&captureProbe);
+    waiterStreamNotCapturing = (cudaStr != nullptr) && !isCapturing;
+    if (skipRedundantLcOrder || (lcStream2 != nullptr && lcStream2 == cudaStr)) {
+      orderedLcStreamForWaiter = lcStream2;
+    } else if (lcStream2 != nullptr && lcStream2 != cudaStr && !isCapturing) {
       // An event belongs to the device current at its creation and cannot be
       // recorded on another device's stream; one thread stages for every GPU
       // its plans' segments are bound to.
@@ -5218,6 +5260,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           return fail(DspStagingSyncStatus::SYNCHRONIZATION_FAILED,
                       waitErr, "cross_stream_event_wait");
         }
+        orderedLcStreamForWaiter = lcStream2;
         DSP_DIAG(EXECUTE,
                  "STAGING_D2D: LC->DSP order event (lc=%p dsp=%p) — H2D of fresh "
                  "externals ordered before staging D2D",
@@ -5225,6 +5268,30 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       }
     }
   }
+  struct ScopedDspWaiterHints {
+    cudaStream_t prevStream;
+    int prevDevice;
+    cudaStream_t prevLc;
+    bool prevLegacy;
+    ScopedDspWaiterHints(bool enable, cudaStream_t stream, int dev, cudaStream_t orderedLc)
+        : prevStream(::sd::tl_dspWaiterStream),
+          prevDevice(::sd::tl_dspWaiterDevice),
+          prevLc(::sd::tl_dspWaiterPreOrderedLcStream),
+          prevLegacy(::sd::tl_dspWaiterLegacyOrdered) {
+      if (enable) {
+        ::sd::tl_dspWaiterStream = stream;
+        ::sd::tl_dspWaiterDevice = dev;
+        ::sd::tl_dspWaiterPreOrderedLcStream = orderedLc;
+        ::sd::tl_dspWaiterLegacyOrdered = false;
+      }
+    }
+    ~ScopedDspWaiterHints() {
+      ::sd::tl_dspWaiterStream = prevStream;
+      ::sd::tl_dspWaiterDevice = prevDevice;
+      ::sd::tl_dspWaiterPreOrderedLcStream = prevLc;
+      ::sd::tl_dspWaiterLegacyOrdered = prevLegacy;
+    }
+  } dspWaiterHintsGuard(waiterStreamNotCapturing, cudaStr, currentDevice, orderedLcStreamForWaiter);
 
   if (activeStagingDevice_ != -1 && activeStagingDevice_ != currentDevice) {
     // Address checks are per-device; comparing a dev0 capture against a dev1
@@ -5976,7 +6043,55 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         alreadyStagedCount++;
         continue;
       }
-      if (!stagingStorageMatches(staging, ext)) {
+      struct CachedStagingMatch {
+        const NativeDynamicShapePlan* plan = nullptr;
+        int device = -1;
+        int extIdx = -1;
+        const NDArray* staging = nullptr;
+        const DataBuffer* stagingDb = nullptr;
+        const LongType* stagingShape = nullptr;
+        LongType stagingOffset = 0;
+        size_t stagingBytes = 0;
+        const NDArray* ext = nullptr;
+        const DataBuffer* extDb = nullptr;
+        const LongType* extShape = nullptr;
+        LongType extOffset = 0;
+        size_t extBytes = 0;
+      };
+      static thread_local CachedStagingMatch tl_stagingMatchCache[16];
+      static thread_local int tl_stagingMatchNext = 0;
+      bool storageMatched = false;
+      {
+        const DataBuffer* sDb = staging->dataBuffer();
+        const DataBuffer* eDb = ext->dataBuffer();
+        if (sDb != nullptr && eDb != nullptr && sDb->isValid() && eDb->isValid()) {
+          const LongType* sShape = staging->shapeInfo();
+          const LongType* eShape = ext->shapeInfo();
+          const LongType sOff = staging->offset();
+          const LongType eOff = ext->offset();
+          const size_t sBytes = static_cast<size_t>(sDb->getLenInBytes());
+          const size_t eBytes = static_cast<size_t>(eDb->getLenInBytes());
+          for (int mi = 0; mi < 16; ++mi) {
+            const auto& m = tl_stagingMatchCache[mi];
+            if (m.plan == this && m.device == currentDevice && m.extIdx == i &&
+                m.staging == staging && m.stagingDb == sDb && m.stagingShape == sShape &&
+                m.stagingOffset == sOff && m.stagingBytes == sBytes &&
+                m.ext == ext && m.extDb == eDb && m.extShape == eShape &&
+                m.extOffset == eOff && m.extBytes == eBytes) {
+              storageMatched = true;
+              break;
+            }
+          }
+          if (!storageMatched && stagingStorageMatches(staging, ext)) {
+            storageMatched = true;
+            tl_stagingMatchCache[tl_stagingMatchNext] = {
+                this, currentDevice, i, staging, sDb, sShape, sOff, sBytes,
+                ext, eDb, eShape, eOff, eBytes};
+            tl_stagingMatchNext = (tl_stagingMatchNext + 1) & 15;
+          }
+        }
+      }
+      if (!storageMatched) {
         if (deviceWritePending_.size() > static_cast<size_t>(i) && deviceWritePending_[i]) {
           return fail(DspStagingSyncStatus::TRANSFER_FAILED,
                       cudaErrorInvalidValue, "fast_path_staging_storage_contract_changed_jni_write");
@@ -6030,22 +6145,27 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             // External inputs can be allocated on a different GPU from this
             // graph island. A raw DeviceToDevice copy is only valid for
             // same-device pointers, so use peer transfer or bounded pinned
-            // host chunks as appropriate. Cache (srcBuf, contentGeneration,
+            // host chunks as appropriate. Cache (srcBuf, extDb, extDb->deviceId(),
             // currentDevice) -> sourceDevice across steady-state steps to avoid
-            // repeated cudaPointerGetAttributes driver calls on unchanged buffers.
+            // repeated cudaPointerGetAttributes driver calls. Note: do NOT key on
+            // contentGeneration(), which bumps on every token write to the same
+            // allocation on the same GPU (forcing 4 driver calls per decode step).
             struct CachedSrcDevice {
               const void* ptr = nullptr;
-              uint64_t contentGen = 0;
+              const DataBuffer* db = nullptr;
+              int dbDevice = -1;
               int targetDevice = -1;
               int sourceDevice = -1;
             };
             static thread_local CachedSrcDevice tl_srcDevCache[16];
             static thread_local int tl_srcDevNext = 0;
-            const uint64_t srcGen = ext->dataBuffer()->contentGeneration();
+            const DataBuffer* srcDb = ext->dataBuffer();
+            const int srcDbDev = srcDb != nullptr ? srcDb->deviceId() : -1;
             int sourceDevice = -1;
             for (int ci = 0; ci < 16; ++ci) {
               if (tl_srcDevCache[ci].ptr == srcBuf &&
-                  tl_srcDevCache[ci].contentGen == srcGen &&
+                  tl_srcDevCache[ci].db == srcDb &&
+                  tl_srcDevCache[ci].dbDevice == srcDbDev &&
                   tl_srcDevCache[ci].targetDevice == currentDevice) {
                 sourceDevice = tl_srcDevCache[ci].sourceDevice;
                 break;
@@ -6060,7 +6180,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               if (srcAttrErr != cudaSuccess) {
                 DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
               } else {
-                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcGen, currentDevice, sourceDevice};
+                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcDb, srcDbDev, currentDevice, sourceDevice};
                 tl_srcDevNext = (tl_srcDevNext + 1) & 15;
               }
             }
@@ -6375,22 +6495,27 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             // External inputs can be allocated on a different GPU from this
             // graph island. A raw DeviceToDevice copy is only valid for
             // same-device pointers, so use peer transfer or bounded pinned
-            // host chunks as appropriate. Cache (srcBuf, contentGeneration,
+            // host chunks as appropriate. Cache (srcBuf, extDb, extDb->deviceId(),
             // currentDevice) -> sourceDevice across steady-state steps to avoid
-            // repeated cudaPointerGetAttributes driver calls on unchanged buffers.
+            // repeated cudaPointerGetAttributes driver calls. Note: do NOT key on
+            // contentGeneration(), which bumps on every token write to the same
+            // allocation on the same GPU (forcing 4 driver calls per decode step).
             struct CachedSrcDevice {
               const void* ptr = nullptr;
-              uint64_t contentGen = 0;
+              const DataBuffer* db = nullptr;
+              int dbDevice = -1;
               int targetDevice = -1;
               int sourceDevice = -1;
             };
             static thread_local CachedSrcDevice tl_srcDevCache[16];
             static thread_local int tl_srcDevNext = 0;
-            const uint64_t srcGen = ext->dataBuffer()->contentGeneration();
+            const DataBuffer* srcDb = ext->dataBuffer();
+            const int srcDbDev = srcDb != nullptr ? srcDb->deviceId() : -1;
             int sourceDevice = -1;
             for (int ci = 0; ci < 16; ++ci) {
               if (tl_srcDevCache[ci].ptr == srcBuf &&
-                  tl_srcDevCache[ci].contentGen == srcGen &&
+                  tl_srcDevCache[ci].db == srcDb &&
+                  tl_srcDevCache[ci].dbDevice == srcDbDev &&
                   tl_srcDevCache[ci].targetDevice == currentDevice) {
                 sourceDevice = tl_srcDevCache[ci].sourceDevice;
                 break;
@@ -6405,7 +6530,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               if (srcAttrErr != cudaSuccess) {
                 DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
               } else {
-                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcGen, currentDevice, sourceDevice};
+                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcDb, srcDbDev, currentDevice, sourceDevice};
                 tl_srcDevNext = (tl_srcDevNext + 1) & 15;
               }
             }

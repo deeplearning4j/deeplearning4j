@@ -213,6 +213,7 @@ thread_local bool tl_preReplayLcAlreadyOrdered = false;
 thread_local cudaStream_t tl_preReplayOrderedLcStream = nullptr;
 thread_local cudaStream_t tl_preReplayOrderedDspStream = nullptr;
 thread_local bool tl_lastStagingIssuedDeviceWrites = true;
+thread_local int tl_preReplayCurrentDevice = -1;
 
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
@@ -408,8 +409,11 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   bool step2AnyH2dNeeded = false;
   if (!execCtx->isExtInputsSynced()) {
     int prepared = 0, skipped = 0;
-    std::vector<NDArray*> readList;
-    readList.reserve(static_cast<size_t>(numExt));
+    static thread_local std::vector<NDArray*> readList;
+    readList.clear();
+    if (static_cast<int>(readList.capacity()) < numExt) {
+      readList.reserve(static_cast<size_t>(numExt));
+    }
     bool useVariableFilter = !planLifecycle_.isSlotBySlot() &&
                              !externalInputIsVariable_.empty();
 
@@ -550,6 +554,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       tl_preReplayLcAlreadyOrdered = step1OrderedLcToDsp && !step2AnyH2dNeeded && (executeCount_ >= 2);
       tl_preReplayOrderedLcStream = step1OrderedLcStream;
       tl_preReplayOrderedDspStream = cudaStr;
+      tl_preReplayCurrentDevice = currentDevice;
       tl_lastStagingIssuedDeviceWrites = true;
       DspStagingSyncResult stagingResult =
           ensureAndSyncStagingBuffers(externalArrays, numExt, activeStreamPtr);

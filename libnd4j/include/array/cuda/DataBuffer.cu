@@ -1462,21 +1462,39 @@ alloc_done:  // Target for capture-workspace goto (skips pool alloc + counters a
   }
 }
 
+// Set by NativeDynamicShapePlan::ensureAndSyncStagingBuffers (via RAII guard)
+// when performPreReplaySync has already verified `tl_dspWaiterStream` is not
+// capturing, resolved its device (`tl_dspWaiterDevice`), and ordered
+// `tl_dspWaiterPreOrderedLcStream -> tl_dspWaiterStream`. Deduplicates
+// per-input stream-capture/device queries and repeated LC/legacy stream waits
+// across the 4+ staged variable inputs of a single replay step.
+thread_local cudaStream_t tl_dspWaiterStream = nullptr;
+thread_local int tl_dspWaiterDevice = -1;
+thread_local cudaStream_t tl_dspWaiterPreOrderedLcStream = nullptr;
+thread_local bool tl_dspWaiterLegacyOrdered = false;
+
 void DataBuffer::waitForSpecialWriteEvent(void* streamPtr) const {
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(streamPtr);
-  // Write events are never recorded during capture (recordSpecialWriteEvent), so this one predates
-  // any capture on `stream`. A capturing stream cannot wait on it: the wait fails with
-  // cudaErrorStreamCaptureIsolation and invalidates the capture. An external wait node is no
-  // answer either, since the event dies with this buffer while the graph lives on.
-  if (DebugHelper::streamIsBeingCaptured(&stream)) return;
-  // Copies are consumers too. Order them after the producer/use streams, not only after
-  // previous copies that happened to publish a write event. This also prevents a write
-  // into an allocation while a copy on another stream is still reading it.
-  int currentDevice = -1;
-  auto deviceErr = cudaGetDevice(&currentDevice);
-  if (deviceErr != cudaSuccess)
-    throwCudaStatus("DataBuffer::waitForSpecialWriteEvent: cudaGetDevice failed", deviceErr);
-  const int copyDevice = streamDevice(stream, currentDevice, "DataBuffer::waitForSpecialWriteEvent");
+  // Fast path: caller (DSP staging pass) already confirmed non-capturing stream
+  // and resolved its owning device.
+  int copyDevice = -1;
+  if (tl_dspWaiterStream != nullptr && stream == tl_dspWaiterStream && tl_dspWaiterDevice >= 0) {
+    copyDevice = tl_dspWaiterDevice;
+  } else {
+    // Write events are never recorded during capture (recordSpecialWriteEvent), so this one predates
+    // any capture on `stream`. A capturing stream cannot wait on it: the wait fails with
+    // cudaErrorStreamCaptureIsolation and invalidates the capture. An external wait node is no
+    // answer either, since the event dies with this buffer while the graph lives on.
+    if (DebugHelper::streamIsBeingCaptured(&stream)) return;
+    // Copies are consumers too. Order them after the producer/use streams, not only after
+    // previous copies that happened to publish a write event. This also prevents a write
+    // into an allocation while a copy on another stream is still reading it.
+    int currentDevice = -1;
+    auto deviceErr = cudaGetDevice(&currentDevice);
+    if (deviceErr != cudaSuccess)
+      throwCudaStatus("DataBuffer::waitForSpecialWriteEvent: cudaGetDevice failed", deviceErr);
+    copyDevice = streamDevice(stream, currentDevice, "DataBuffer::waitForSpecialWriteEvent");
+  }
   orderStreamAfterUses(streamPtr, copyDevice, /*forFree=*/false);
   if (!_writeEventRecorded.load(std::memory_order_acquire) || _writeEvent == nullptr) return;
   auto err = cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(_writeEvent), 0);
@@ -2035,15 +2053,23 @@ void DataBuffer::noteSpecialUse() const {
 
 void DataBuffer::orderStreamAfterUses(void* streamHandle, int device, bool forFree) const {
   const cudaStream_t waiter = reinterpret_cast<cudaStream_t>(streamHandle);
+  const bool dspPreOrderedWaiter =
+      !forFree && tl_dspWaiterStream != nullptr && waiter == tl_dspWaiterStream && tl_dspWaiterDevice == device;
   // A capturing stream cannot wait on eager work (cudaErrorStreamCaptureIsolation would
   // invalidate the capture). Nothing captured has run yet, so the recorded uses stay recorded.
-  cudaStream_t waiterProbe = waiter;
-  if (DebugHelper::streamIsBeingCaptured(&waiterProbe)) return;
+  if (!dspPreOrderedWaiter) {
+    cudaStream_t waiterProbe = waiter;
+    if (DebugHelper::streamIsBeingCaptured(&waiterProbe)) return;
+  }
 
   std::lock_guard<std::mutex> lock(_useStreamsMutex);
   for (int i = 0; i < _useStreamCount; i++) {
     const auto use = reinterpret_cast<cudaStream_t>(_useStreams[i]);
     if (use == waiter) continue;
+    if (dspPreOrderedWaiter && tl_dspWaiterPreOrderedLcStream != nullptr &&
+        use == tl_dspWaiterPreOrderedLcStream) {
+      continue;
+    }
     // Thread launch streams are never captured in this runtime (captures run on plan-owned
     // streams under the capture thread-locals); a capturing one cannot be recorded on.
     cudaStream_t useProbe = use;
@@ -2069,10 +2095,17 @@ void DataBuffer::orderStreamAfterUses(void* streamHandle, int device, bool forFr
   // A read of a buffer whose writers are unknown (no recorded use) or include plan-owned streams:
   // order after the legacy stream, which DSP end and every blocking stream publish to. GPU-side
   // event wait; the host still waits for `waiter` only.
+  // Within one DSP staging pass, ordering `cudaStreamLegacy -> waiter` once covers every staged
+  // input in that pass (nothing issues to `cudaStreamLegacy` between staged inputs).
   if (_useStreamCount == 0 || _untrackedUse.load(std::memory_order_relaxed)) {
-    auto err = tl_streamOrderEvents.tryOrderOn(cudaStreamLegacy, device, waiter, device);
-    if (err != cudaSuccess)
-      failStreamOrdering("DataBuffer::orderStreamAfterUses: ordering after the legacy stream failed", err);
+    if (!(dspPreOrderedWaiter && tl_dspWaiterLegacyOrdered)) {
+      auto err = tl_streamOrderEvents.tryOrderOn(cudaStreamLegacy, device, waiter, device);
+      if (err != cudaSuccess)
+        failStreamOrdering("DataBuffer::orderStreamAfterUses: ordering after the legacy stream failed", err);
+      if (dspPreOrderedWaiter) {
+        tl_dspWaiterLegacyOrdered = true;
+      }
+    }
   }
 }
 

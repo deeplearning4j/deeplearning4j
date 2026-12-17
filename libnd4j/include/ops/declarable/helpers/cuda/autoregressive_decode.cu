@@ -526,6 +526,73 @@ static void updateMtpStepInputsLauncher(const cudaStream_t* stream,
 }
 
 /**
+ * Fused 1-thread scalar post-sample state update: combines generated-token store,
+ * causal/reformat mask unmasking, position_ids update, and (when non-terminal)
+ * next-step input_ids + GGUF position_offset/cache_position updates into a single
+ * launch before cudaStreamSynchronize.
+ */
+template <typename T>
+static SD_KERNEL void fusedScalarPostSampleUpdateKernel(const LongType* dSampledToken,
+                                                        LongType* generatedTokenDst,
+                                                        void* vCausalMask,
+                                                        LongType causalPos,
+                                                        LongType causalLen,
+                                                        void* vAttnMaskReformat,
+                                                        LongType attnReformatPos,
+                                                        LongType attnReformatLen,
+                                                        LongType* positionIdsDst,
+                                                        LongType currentPosition,
+                                                        LongType* inputIdsDst,
+                                                        LongType logitsVocab,
+                                                        LongType* posScalar0,
+                                                        LongType* posScalar1) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const LongType tok = *dSampledToken;
+        if (generatedTokenDst != nullptr) *generatedTokenDst = tok;
+        if (vCausalMask != nullptr && causalPos >= 0 && causalPos < causalLen) {
+            reinterpret_cast<T*>(vCausalMask)[causalPos] = static_cast<T>(0);
+        }
+        if (vAttnMaskReformat != nullptr && attnReformatPos >= 0 && attnReformatPos < attnReformatLen) {
+            reinterpret_cast<T*>(vAttnMaskReformat)[attnReformatPos] = static_cast<T>(0);
+        }
+        if (positionIdsDst != nullptr) positionIdsDst[0] = currentPosition;
+        if (inputIdsDst != nullptr && tok >= 0 && tok < logitsVocab) {
+            inputIdsDst[0] = tok;
+        }
+        if (posScalar0 != nullptr) posScalar0[0] = currentPosition;
+        if (posScalar1 != nullptr) posScalar1[0] = currentPosition;
+    }
+}
+
+template <typename T>
+static void fusedScalarPostSampleUpdateLauncher(const cudaStream_t* stream,
+                                                const void* dSampledToken,
+                                                void* generatedTokenDst,
+                                                void* vCausalMask,
+                                                LongType causalPos,
+                                                LongType causalLen,
+                                                void* vAttnMaskReformat,
+                                                LongType attnReformatPos,
+                                                LongType attnReformatLen,
+                                                void* positionIdsDst,
+                                                LongType currentPosition,
+                                                void* inputIdsDst,
+                                                LongType logitsVocab,
+                                                void* posScalar0,
+                                                void* posScalar1) {
+    const dim3 dims = getLaunchDims("decode_scalar_update");
+    fusedScalarPostSampleUpdateKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+        reinterpret_cast<const LongType*>(dSampledToken),
+        reinterpret_cast<LongType*>(generatedTokenDst),
+        vCausalMask, causalPos, causalLen,
+        vAttnMaskReformat, attnReformatPos, attnReformatLen,
+        reinterpret_cast<LongType*>(positionIdsDst), currentPosition,
+        reinterpret_cast<LongType*>(inputIdsDst), logitsVocab,
+        reinterpret_cast<LongType*>(posScalar0),
+        reinterpret_cast<LongType*>(posScalar1));
+}
+
+/**
  * CUDA kernel: remask a rejected speculative suffix in a scalar predictor cache.
  *
  * Predictor KV writes are harmless past the accepted prefix only while the
@@ -6206,21 +6273,11 @@ void autoregressiveDecode(
                      tokensGenerated, (long long)emitted, hash);
         }
 
-        // -- Tier 1a: Store token via D2D copy (avoids p() hidden H2D + stream 0 sync) --
-        // generatedTokenIds->p() does host write -> syncToDevice() -> cudaMemcpyAsync
-        // on stream 0 + cudaStreamSynchronize(stream_0) - a hidden pipeline drain.
-        // Direct D2D from sampledToken to generatedTokenIds stays on the decode stream.
-        {
-            void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
-                           + tokensGenerated * sizeof(LongType);
-            NDArray::prepareSpecialUse({generatedTokenIds}, {sampledToken});
-            auto scalarStoreErr = sd::memory::CudaMemoryPool::memcpyAsync(dstPtr, sampledToken->specialBuffer(),
-                            sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
-            REQUIRE_TRUE(scalarStoreErr == cudaSuccess, 0,
-                         "autoregressive_decode: sampled token store failed at step %d: %s",
-                         step, cudaGetErrorString(scalarStoreErr));
-            NDArray::registerSpecialUse({generatedTokenIds}, {sampledToken});
-        }
+        // -- Tier 1a: Record output slot for fused pre-sync token store --
+        // Stored directly on the decode stream by fusedScalarPostSampleUpdateKernel
+        // below (alongside mask/position/input_ids updates) so we eliminate a separate
+        // 8-byte D2D cudaMemcpyAsync driver call per decode step.
+        const int generatedTokenSlot = tokensGenerated;
         tokensGenerated++;
 
         // -- Tier 1b: Pre-sync GPU work --
@@ -6363,29 +6420,78 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse({attentionMask}, {attentionMask});
         }
 
-        // Update causal mask: for ONNX/external-scatter path (planOwnsKvScatter == false),
-        // unmask currentPosition (the NEXT write position), matching Java's advance-one-ahead
-        // pattern in runJavaDecodeLoop (causalMask[cachePos] where cachePos is already incremented).
-        // For GGUF (planOwnsKvScatter == true), unmask kvJustWritten (the just-written position)
-        // because the in-graph attention already unmasked currentPosition via the pre-unmask above.
+        // Fused scalar post-sample state update: combines generatedTokenIds store,
+        // causalMask unmask, attnMaskReformat unmask (when dtype matches causalMask),
+        // positionIds update, and (when more tokens remain) next-step inputIds +
+        // GGUF position scalars into a single 1-thread launch before sync.
+        const bool preSyncNextStepUpdated = (tokensGenerated < maxNewTokens);
         {
             const LongType causalMaskUnmaskPos = position.causal;
-            if (causalMask != nullptr && causalMaskUnmaskPos >= 0 && causalMaskUnmaskPos < causalMaskLen) {
-                NDArray::prepareSpecialUse({causalMask}, {causalMask});
-                BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskLauncher,
-                                      (stream, causalMask->specialBuffer(), causalMaskUnmaskPos, causalMaskLen),
-                                      SD_FLOAT_TYPES);
-                NDArray::registerSpecialUse({causalMask}, {causalMask});
-            }
-        }
+            const bool doCausal = (causalMask != nullptr && causalMaskUnmaskPos >= 0 && causalMaskUnmaskPos < causalMaskLen);
+            const LongType attnReformatUnmaskPos = kvJustWritten;
+            const bool doAttnReformat = (attnMaskReformat != nullptr && attnReformatUnmaskPos >= 0 && attnReformatUnmaskPos < attnMaskReformatLen);
+            const bool fuseAttnReformat = doAttnReformat && (!doCausal || attnMaskReformat->dataType() == causalMask->dataType());
 
-        // Update attn_mask_reformat: explicit padded bias mirrors attention_mask.
-        // The current query is represented by the final appended slot in the graph,
-        // so after external scatter the newly written static KV position becomes
-        // visible on the next step.
-        {
-            LongType attnReformatUnmaskPos = kvJustWritten;
-            if (attnMaskReformat != nullptr && attnReformatUnmaskPos >= 0 && attnReformatUnmaskPos < attnMaskReformatLen) {
+            NDArray* posScalar0Arr = nullptr;
+            NDArray* posScalar1Arr = nullptr;
+            if (preSyncNextStepUpdated) {
+                decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+                    [&](NDArray* scalar, LongType) {
+                        if (posScalar0Arr == nullptr) posScalar0Arr = scalar;
+                        else if (posScalar1Arr == nullptr) posScalar1Arr = scalar;
+                    });
+            }
+
+            static thread_local std::vector<NDArray*> fuseReads;
+            static thread_local std::vector<NDArray*> fuseWrites;
+            fuseReads.clear();
+            fuseWrites.clear();
+            fuseReads.push_back(sampledToken);
+            fuseWrites.push_back(generatedTokenIds);
+            if (doCausal) {
+                fuseReads.push_back(causalMask);
+                fuseWrites.push_back(causalMask);
+            }
+            if (fuseAttnReformat) {
+                fuseReads.push_back(attnMaskReformat);
+                fuseWrites.push_back(attnMaskReformat);
+            }
+            fuseWrites.push_back(positionIds);
+            if (preSyncNextStepUpdated) {
+                fuseReads.push_back(inputIds);
+                fuseWrites.push_back(inputIds);
+                if (posScalar0Arr != nullptr) fuseWrites.push_back(posScalar0Arr);
+                if (posScalar1Arr != nullptr) fuseWrites.push_back(posScalar1Arr);
+            }
+
+            NDArray::prepareSpecialUse(fuseWrites, fuseReads);
+            void* genDst = static_cast<char*>(generatedTokenIds->specialBuffer()) +
+                           static_cast<size_t>(generatedTokenSlot) * sizeof(LongType);
+            void* causalBuf = doCausal ? causalMask->specialBuffer() : nullptr;
+            void* reformatBuf = fuseAttnReformat ? attnMaskReformat->specialBuffer() : nullptr;
+            void* inputIdsBuf = preSyncNextStepUpdated ? inputIds->specialBuffer() : nullptr;
+            void* posScalar0Buf = posScalar0Arr != nullptr ? posScalar0Arr->specialBuffer() : nullptr;
+            void* posScalar1Buf = posScalar1Arr != nullptr ? posScalar1Arr->specialBuffer() : nullptr;
+
+            if (doCausal || fuseAttnReformat) {
+                const DataType maskDtype = doCausal ? causalMask->dataType() : attnMaskReformat->dataType();
+                BUILD_SINGLE_SELECTOR(maskDtype, fusedScalarPostSampleUpdateLauncher,
+                                      (stream, sampledToken->specialBuffer(), genDst,
+                                       causalBuf, causalMaskUnmaskPos, causalMaskLen,
+                                       reformatBuf, attnReformatUnmaskPos, attnMaskReformatLen,
+                                       positionIds->specialBuffer(), currentPosition,
+                                       inputIdsBuf, logitsVocab, posScalar0Buf, posScalar1Buf),
+                                      SD_FLOAT_TYPES);
+            } else {
+                fusedScalarPostSampleUpdateLauncher<float>(
+                    stream, sampledToken->specialBuffer(), genDst,
+                    nullptr, 0, 0, nullptr, 0, 0,
+                    positionIds->specialBuffer(), currentPosition,
+                    inputIdsBuf, logitsVocab, posScalar0Buf, posScalar1Buf);
+            }
+            NDArray::registerSpecialUse(fuseWrites, fuseReads);
+
+            if (doAttnReformat && !fuseAttnReformat) {
                 NDArray::prepareSpecialUse({attnMaskReformat}, {attnMaskReformat});
                 BUILD_SINGLE_SELECTOR(attnMaskReformat->dataType(), updateCausalMaskLauncher,
                                       (stream, attnMaskReformat->specialBuffer(), attnReformatUnmaskPos, attnMaskReformatLen),
@@ -6394,6 +6500,11 @@ void autoregressiveDecode(
             }
         }
 
+        // Keep embedLookupKernel post-sync so cudaStreamSynchronize does NOT wait for
+        // embedding gather GPU execution; embedLookup overlaps with step N+1's CPU
+        // preReplaySync while fusedScalarPostSampleUpdateKernel handles all 1-thread
+        // scalar updates pre-sync.
+
         // The token budget is exhausted (tokensGenerated was advanced above):
         // this step is the terminal publication, so the window mask must expose
         // only the committed prefix - the proposing path's terminal rule. A
@@ -6401,13 +6512,6 @@ void autoregressiveDecode(
         if (useWindowSubstrate && tokensGenerated == maxNewTokens) {
             publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
         }
-
-        // Update position_ids: set to next step's position
-        NDArray::prepareSpecialUse({positionIds}, {});
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            positionIds->specialBuffer(),
-            currentPosition);
-        NDArray::registerSpecialUse({positionIds}, {});
 
         // -- D2H token readback via pinned memory --
         // Read sampled token ID back to host (single int64).
@@ -6509,10 +6613,11 @@ void autoregressiveDecode(
         }
 
             }, [&](decode::Clock::time_point) {  // Non-terminal backend continuation.
-        // -- Step 6: Embedding lookup for next token --
-        // Only perform embedding lookup if we have an embeddings ext input to update.
-        // In single-model mode (embeddingsExtIdx == -1), the model handles its own
-        // embedding lookup internally, so we skip this step.
+        // -- Step 6: Embedding lookup + next-step scalars --
+        // Embedding lookup stays post-sync so cudaStreamSynchronize returns as soon as
+        // sampledToken D2H completes and embedLookup overlaps with next-step preReplaySync.
+        // When preSyncNextStepUpdated is true, fusedScalarPostSampleUpdateKernel already
+        // wrote input_ids and GGUF position scalars before sync.
         if (config->embeddingsExtIdx >= 0) {
             REQUIRE_TRUE(nextTokenId >= 0 && nextTokenId < vocabSize, 0,
                          "autoregressive_decode: nextTokenId=%lld out of range [0,%lld) at step %d. "
@@ -6526,24 +6631,25 @@ void autoregressiveDecode(
                                   SD_COMMON_TYPES);
             NDArray::registerSpecialUse({decodeEmbedding}, {embeddingTable});
         }
+        if (!preSyncNextStepUpdated) {
+            // Update input_ids: set to next token (needs nextTokenId from D2H)
+            // inputIds is W-wide in window mode and the kernel writes element 0 only: read AND write.
+            NDArray::prepareSpecialUse({inputIds}, {inputIds});
+            updateInputIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                inputIds->specialBuffer(),
+                nextTokenId);
+            NDArray::registerSpecialUse({inputIds}, {inputIds});
 
-        // Update input_ids: set to next token (needs nextTokenId from D2H)
-        // inputIds is W-wide in window mode and the kernel writes element 0 only: read AND write.
-        NDArray::prepareSpecialUse({inputIds}, {inputIds});
-        updateInputIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            inputIds->specialBuffer(),
-            nextTokenId);
-        NDArray::registerSpecialUse({inputIds}, {inputIds});
-
-        // -- Update in-graph KV cache scalars (GGUF pattern) --
-        // position_offset and cache_position are scalar ext inputs that the
-        // attention op reads for RoPE position and KV write position.
-        decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
-            [&](NDArray* scalar, LongType value) {
-                NDArray::prepareSpecialUse({scalar}, {});
-                updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(scalar->specialBuffer(), value);
-                NDArray::registerSpecialUse({scalar}, {});
-            });
+            // -- Update in-graph KV cache scalars (GGUF pattern) --
+            // position_offset and cache_position are scalar ext inputs that the
+            // attention op reads for RoPE position and KV write position.
+            decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+                [&](NDArray* scalar, LongType value) {
+                    NDArray::prepareSpecialUse({scalar}, {});
+                    updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(scalar->specialBuffer(), value);
+                    NDArray::registerSpecialUse({scalar}, {});
+                });
+        }
 
         // Per-step timing breakdown (gated behind executionTimingEnabled only - print every step)
         // Note: "preSyncGpu" = argmax + KV scatter + mask/posId updates (all before sync).

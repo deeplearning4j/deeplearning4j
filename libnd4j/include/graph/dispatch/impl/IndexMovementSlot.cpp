@@ -1023,6 +1023,7 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     int gruLengthsOperand = -1;
     bool gruLengthsBackprop = false;
     bool isReverseSequence = false;
+    bool hasOnlyIndexGuard = false;
     // Cached verified verdict for immutable/content-versioned index guards
     // (e.g. 122x gather(shape_of(...), const_idx) in transformer decode graphs).
     bool verifiedIndexHolds = false;
@@ -1044,11 +1045,24 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     std::vector<CachedSlotGuardMeta> entries;
   };
   static thread_local std::vector<CachedPlanGuardTable> tl_guardTables;
+  static thread_local const graph::NativeSlot* tl_lastGuardSlots = nullptr;
+  static thread_local int tl_lastGuardTotalSlots = 0;
+  static thread_local size_t tl_lastGuardTableIdx = 0;
   CachedPlanGuardTable* table = nullptr;
-  for (auto& t : tl_guardTables) {
-    if (t.slots == slots && t.totalSlots == totalSlots) {
-      table = &t;
-      break;
+  if (tl_lastGuardSlots == slots && tl_lastGuardTotalSlots == totalSlots &&
+      tl_lastGuardTableIdx < tl_guardTables.size() &&
+      tl_guardTables[tl_lastGuardTableIdx].slots == slots &&
+      tl_guardTables[tl_lastGuardTableIdx].totalSlots == totalSlots) {
+    table = &tl_guardTables[tl_lastGuardTableIdx];
+  } else {
+    for (size_t ti = 0; ti < tl_guardTables.size(); ++ti) {
+      if (tl_guardTables[ti].slots == slots && tl_guardTables[ti].totalSlots == totalSlots) {
+        table = &tl_guardTables[ti];
+        tl_lastGuardSlots = slots;
+        tl_lastGuardTotalSlots = totalSlots;
+        tl_lastGuardTableIdx = ti;
+        break;
+      }
     }
   }
   if (table == nullptr) {
@@ -1059,6 +1073,9 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     fresh.populated.assign(static_cast<size_t>(totalSlots), 0);
     fresh.entries.resize(static_cast<size_t>(totalSlots));
     tl_guardTables.push_back(std::move(fresh));
+    tl_lastGuardTableIdx = tl_guardTables.size() - 1;
+    tl_lastGuardSlots = slots;
+    tl_lastGuardTotalSlots = totalSlots;
     table = &tl_guardTables.back();
   }
   CachedSlotGuardMeta& meta = table->entries[static_cast<size_t>(slotIdx)];
@@ -1111,6 +1128,16 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     freshMeta.gruLengthsOperand = gruSequenceLengthsOperand(row, slot);
     freshMeta.gruLengthsBackprop = (row != nullptr && row->name == "gru_bp");
     freshMeta.isReverseSequence = (row != nullptr && row->name == "reverse_sequence" && slot.wiring.numInputs >= 2);
+    freshMeta.hasOnlyIndexGuard =
+        (freshMeta.indexGuard.guardCase != IndexCheckGuardCase::NONE &&
+         freshMeta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) &&
+        !freshMeta.isReproducibleMatmul &&
+        freshMeta.positionGuard.guardCase != IndexCheckGuardCase::FROZEN_CONSTANT &&
+        freshMeta.positionGuard.guardCase != IndexCheckGuardCase::EXTERNAL_INPUT &&
+        !freshMeta.isBandMask && !freshMeta.isPolygamma && !freshMeta.isInvertPermutation &&
+        !freshMeta.isConfusionMatrix && !freshMeta.isCompatSparseToDense &&
+        !freshMeta.isModelOptFp8 && !freshMeta.isModelOptNvfp4 &&
+        freshMeta.gruLengthsOperand < 0 && !freshMeta.isReverseSequence;
     meta = std::move(freshMeta);
     table->populated[static_cast<size_t>(slotIdx)] = 1;
   }
@@ -1166,10 +1193,22 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
       const bool idxTrackable =
           meta.indexGuard.literalIndicesPresent ||
           (indicesArr != nullptr && indicesArr->isEmpty()) ||
-          (idxDb != nullptr && idxDb->tracksContentWrites() && indicesArr->isActualOnHostSide());
+          (idxDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+           true
+#else
+           idxDb->tracksContentWrites()
+#endif
+           && indicesArr->isActualOnHostSide());
       const bool axisTrackable =
           axisArr == nullptr ||
-          (axisDb != nullptr && axisDb->tracksContentWrites() && axisArr->isActualOnHostSide());
+          (axisDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+           true
+#else
+           axisDb->tracksContentWrites()
+#endif
+           && axisArr->isActualOnHostSide());
       if (meta.verifiedIndexHolds && idxTrackable && axisTrackable &&
           shapeRefArr != nullptr && shapeRefArr == meta.verifiedShapeRef &&
           shapeRefArr->shapeInfo() == meta.verifiedRefShape &&
@@ -1181,6 +1220,7 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
           (axisDb == nullptr ||
            (axisDb->contentGeneration() == meta.verifiedAxisGen &&
             axisDb->lastWriteTick() == meta.verifiedAxisTick))) {
+        if (meta.hasOnlyIndexGuard) return HostGuardVerdict::holds();
         indexFastVerified = true;
       }
     }

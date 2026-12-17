@@ -9427,10 +9427,100 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
   Status status = checkSlots(seg.def.externalInputIndexGuardSlots, "checkIndices");
   if (status != Status::OK) return status;
   // Many transformer layers share the exact same cache_position tensor and identical
-  // K/V/cache shape descriptors. Deduplicate identical (op, position, kvQuantFormat,
-  // queryRank, key/value/cache shapeInfos) within a single replay check so 30 identical
-  // layers evaluate checkCachePositionOnHost once instead of 30 times.
+  // K/V/cache shape descriptors. Cache the static op-kind/source-index classification
+  // per segment so steady-state replays avoid 30+ virtual getOpName() + std::string
+  // comparisons, and deduplicate identical (op, position, kvQuantFormat, queryRank,
+  // key/value/cache shapeInfos) within a single replay check.
   if (seg.def.cachePositionGuardSlots.size() > 1) {
+    enum class CachePosOpKind : uint8_t { OTHER = 0, DPA_V2 = 1, ONNX_MHA = 2 };
+    struct CachedCachePosSlot {
+      int slotIdx = -1;
+      CachePosOpKind kind = CachePosOpKind::OTHER;
+      LongType opHash = 0;
+      LongType kvQuantFormat = 0;
+      int qSrc = 0;
+      int kSrc = 0;
+      int vSrc = 0;
+      int kcSrc = 0;
+      int vcSrc = 0;
+      int posSrc = 0;
+    };
+    struct CachedCachePosList {
+      const NativeDynamicShapePlan* plan = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int numSlots = 0;
+      int startSlot = 0;
+      int endSlot = 0;
+      size_t count = 0;
+      int firstSlot = -1;
+      int lastSlot = -1;
+      std::vector<CachedCachePosSlot> items;
+    };
+    static thread_local std::vector<CachedCachePosList> tl_cachePosListCache;
+    const size_t nGuardSlots = seg.def.cachePositionGuardSlots.size();
+    const int firstGuardSlot = seg.def.cachePositionGuardSlots.front();
+    const int lastGuardSlot = seg.def.cachePositionGuardSlots.back();
+    const CachedCachePosList* cachedList = nullptr;
+    for (const auto& entry : tl_cachePosListCache) {
+      if (entry.plan == this && entry.slotsPtr == slots_ && entry.numSlots == numSlots_ &&
+          entry.startSlot == seg.def.startSlot && entry.endSlot == seg.def.endSlot &&
+          entry.count == nGuardSlots && entry.firstSlot == firstGuardSlot &&
+          entry.lastSlot == lastGuardSlot) {
+        cachedList = &entry;
+        break;
+      }
+    }
+    if (cachedList == nullptr) {
+      CachedCachePosList fresh;
+      fresh.plan = this;
+      fresh.slotsPtr = slots_;
+      fresh.numSlots = numSlots_;
+      fresh.startSlot = seg.def.startSlot;
+      fresh.endSlot = seg.def.endSlot;
+      fresh.count = nGuardSlots;
+      fresh.firstSlot = firstGuardSlot;
+      fresh.lastSlot = lastGuardSlot;
+      fresh.items.reserve(nGuardSlots);
+      for (int slotIdx : seg.def.cachePositionGuardSlots) {
+        CachedCachePosSlot item;
+        item.slotIdx = slotIdx;
+        if (slotIdx >= 0 && slotIdx < numSlots_) {
+          const NativeSlot& s = slots_[slotIdx];
+          const std::string* opName = s.ident.op != nullptr ? s.ident.op->getOpName() : &s.ident.opName;
+          if (opName != nullptr && s.wiring.inputSourceIndices != nullptr) {
+            if (*opName == "dot_product_attention_v2" && s.wiring.numInputs >= 8) {
+              item.kind = CachePosOpKind::DPA_V2;
+              item.opHash = s.ident.opHash;
+              item.kvQuantFormat =
+                  (s.args.iArgs != nullptr && s.args.numIArgs > sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG)
+                      ? s.args.iArgs[sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG]
+                      : 0;
+              item.qSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_QUERY_INPUT];
+              item.kSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_KEY_INPUT];
+              item.vSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_VALUE_INPUT];
+              item.kcSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_KEY_CACHE_INPUT];
+              item.vcSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_VALUE_CACHE_INPUT];
+              item.posSrc = s.wiring.inputSourceIndices[sd::ops::helpers::DPA_V2_CACHE_POSITION_INPUT];
+            } else if (*opName == "onnx_multi_head_attention" &&
+                       s.wiring.numInputs > sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT) {
+              item.kind = CachePosOpKind::ONNX_MHA;
+              item.opHash = s.ident.opHash;
+              item.kvQuantFormat = -1;
+              item.kSrc = s.wiring.inputSourceIndices[sd::ops::helpers::ONNX_MHA_KEY_INPUT];
+              item.vSrc = s.wiring.inputSourceIndices[sd::ops::helpers::ONNX_MHA_VALUE_INPUT];
+              item.kcSrc = s.wiring.inputSourceIndices[sd::ops::helpers::ONNX_MHA_PAST_KEY_INPUT];
+              item.vcSrc = s.wiring.inputSourceIndices[sd::ops::helpers::ONNX_MHA_PAST_VALUE_INPUT];
+              item.posSrc = s.wiring.inputSourceIndices[sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT];
+            }
+          }
+        }
+        fresh.items.push_back(item);
+      }
+      if (tl_cachePosListCache.size() >= 64) tl_cachePosListCache.clear();
+      tl_cachePosListCache.push_back(std::move(fresh));
+      cachedList = &tl_cachePosListCache.back();
+    }
+
     struct VerifiedCachePosSig {
       LongType opHash = 0;
       const NDArray* position = nullptr;
@@ -9448,60 +9538,51 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
     };
     VerifiedCachePosSig verifiedSigs[8];
     int numVerifiedSigs = 0;
-    auto resolveInput = [&](const NativeSlot& s, int operand) -> NDArray* {
-      if (operand >= s.wiring.numInputs || s.wiring.inputSourceIndices == nullptr) return nullptr;
-      const int src = s.wiring.inputSourceIndices[operand];
+    auto resolveSrc = [&](int src) -> NDArray* {
       if (src < 0) {
         const int extIdx = -(src + 1);
         return (externalArrays != nullptr && extIdx < numExt) ? externalArrays[extIdx] : nullptr;
       }
       return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
     };
-    for (int slotIdx : seg.def.cachePositionGuardSlots) {
+    for (const auto& item : cachedList->items) {
+      const int slotIdx = item.slotIdx;
       bool canDedup = false;
       VerifiedCachePosSig sig;
-      if (slotIdx >= 0 && slotIdx < numSlots_) {
-        const NativeSlot& s = slots_[slotIdx];
-        const std::string* opName = s.ident.op != nullptr ? s.ident.op->getOpName() : &s.ident.opName;
-        if (opName != nullptr && *opName == "dot_product_attention_v2" && s.wiring.numInputs >= 8) {
-          NDArray* q = resolveInput(s, sd::ops::helpers::DPA_V2_QUERY_INPUT);
-          NDArray* v = resolveInput(s, sd::ops::helpers::DPA_V2_VALUE_INPUT);
-          NDArray* k = resolveInput(s, sd::ops::helpers::DPA_V2_KEY_INPUT);
-          NDArray* kc = resolveInput(s, sd::ops::helpers::DPA_V2_KEY_CACHE_INPUT);
-          NDArray* vc = resolveInput(s, sd::ops::helpers::DPA_V2_VALUE_CACHE_INPUT);
-          NDArray* pos = resolveInput(s, sd::ops::helpers::DPA_V2_CACHE_POSITION_INPUT);
-          if (q != nullptr && k != nullptr && v != nullptr && kc != nullptr && vc != nullptr && pos != nullptr) {
-            sig.opHash = s.ident.opHash;
-            sig.position = pos;
-            sig.kvQuantFormat =
-                (s.args.iArgs != nullptr && s.args.numIArgs > sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG)
-                    ? s.args.iArgs[sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG]
-                    : 0;
-            sig.queryRank = q->rankOf();
-            sig.keyShape = k->shapeInfo();
-            sig.valShape = v->shapeInfo();
-            sig.kCacheShape = kc->shapeInfo();
-            sig.vCacheShape = vc->shapeInfo();
-            canDedup = true;
-          }
-        } else if (opName != nullptr && *opName == "onnx_multi_head_attention" &&
-                   s.wiring.numInputs > sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT) {
-          NDArray* k = resolveInput(s, sd::ops::helpers::ONNX_MHA_KEY_INPUT);
-          NDArray* v = resolveInput(s, sd::ops::helpers::ONNX_MHA_VALUE_INPUT);
-          NDArray* pk = resolveInput(s, sd::ops::helpers::ONNX_MHA_PAST_KEY_INPUT);
-          NDArray* pv = resolveInput(s, sd::ops::helpers::ONNX_MHA_PAST_VALUE_INPUT);
-          NDArray* pos = resolveInput(s, sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT);
-          if (k != nullptr && v != nullptr && pk != nullptr && pv != nullptr && pos != nullptr) {
-            sig.opHash = s.ident.opHash;
-            sig.position = pos;
-            sig.kvQuantFormat = -1;
-            sig.queryRank = 4;
-            sig.keyShape = k->shapeInfo();
-            sig.valShape = v->shapeInfo();
-            sig.kCacheShape = pk->shapeInfo();
-            sig.vCacheShape = pv->shapeInfo();
-            canDedup = true;
-          }
+      if (item.kind == CachePosOpKind::DPA_V2) {
+        NDArray* q = resolveSrc(item.qSrc);
+        NDArray* k = resolveSrc(item.kSrc);
+        NDArray* v = resolveSrc(item.vSrc);
+        NDArray* kc = resolveSrc(item.kcSrc);
+        NDArray* vc = resolveSrc(item.vcSrc);
+        NDArray* pos = resolveSrc(item.posSrc);
+        if (q != nullptr && k != nullptr && v != nullptr && kc != nullptr && vc != nullptr && pos != nullptr) {
+          sig.opHash = item.opHash;
+          sig.position = pos;
+          sig.kvQuantFormat = item.kvQuantFormat;
+          sig.queryRank = q->rankOf();
+          sig.keyShape = k->shapeInfo();
+          sig.valShape = v->shapeInfo();
+          sig.kCacheShape = kc->shapeInfo();
+          sig.vCacheShape = vc->shapeInfo();
+          canDedup = true;
+        }
+      } else if (item.kind == CachePosOpKind::ONNX_MHA) {
+        NDArray* k = resolveSrc(item.kSrc);
+        NDArray* v = resolveSrc(item.vSrc);
+        NDArray* pk = resolveSrc(item.kcSrc);
+        NDArray* pv = resolveSrc(item.vcSrc);
+        NDArray* pos = resolveSrc(item.posSrc);
+        if (k != nullptr && v != nullptr && pk != nullptr && pv != nullptr && pos != nullptr) {
+          sig.opHash = item.opHash;
+          sig.position = pos;
+          sig.kvQuantFormat = -1;
+          sig.queryRank = 4;
+          sig.keyShape = k->shapeInfo();
+          sig.valShape = v->shapeInfo();
+          sig.kCacheShape = pk->shapeInfo();
+          sig.vCacheShape = pv->shapeInfo();
+          canDedup = true;
         }
       }
       if (canDedup) {

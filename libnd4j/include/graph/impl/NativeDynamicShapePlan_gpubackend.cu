@@ -2643,14 +2643,27 @@ Status NativeDynamicShapePlan::compositeReplay(
       seg.exec.capturedInputAddrKey != 0) {
     // Skip the O(N) hash when addresses have been stable for multiple consecutive steps.
     // Periodic recheck (every kAddrRecheckInterval steps) catches pathological cases.
-    bool skipAddrCheck = !mergedAddressValidationRequired &&
-                         !hasDeviceManagedExternalInputs(effectiveExternals, numExt) &&
-                         (seg.exec.addrKeyStableCount >= kAddrStableSkipThreshold) &&
-                         ((seg.exec.executionCount % kAddrRecheckInterval) != 0);
+    // When device-managed external inputs (e.g. static KV caches) are present, validate
+    // ONLY those device-managed entries on steady-state steps (keeping 100% exact per-step
+    // drift detection on every KV/state buffer while skipping hundreds of immutable weights).
+    const bool stableWindow =
+        !mergedAddressValidationRequired &&
+        (seg.exec.addrKeyStableCount >= kAddrStableSkipThreshold) &&
+        ((seg.exec.executionCount % kAddrRecheckInterval) != 0);
+    const bool hasManagedExt = hasDeviceManagedExternalInputs(effectiveExternals, numExt);
+    bool skipAddrCheck = stableWindow && !hasManagedExt;
     if (skipAddrCheck) {
       seg.exec.addrKeyStableCount++;
       inputAddressesVerified = true;
     } else {
+    extern thread_local bool tl_addrKeyVerifyManagedOnly;
+    struct ScopedManagedOnlyAddrKey {
+      bool prev;
+      explicit ScopedManagedOnlyAddrKey(bool enable) : prev(tl_addrKeyVerifyManagedOnly) {
+        tl_addrKeyVerifyManagedOnly = enable;
+      }
+      ~ScopedManagedOnlyAddrKey() { tl_addrKeyVerifyManagedOnly = prev; }
+    } managedOnlyGuard(stableWindow && hasManagedExt);
     LongType currentAddrKey = computeSegmentInputAddrKey(seg, effectiveExternals, numExt);
     if (currentAddrKey != seg.exec.capturedInputAddrKey) {
       driftDetected = true;
