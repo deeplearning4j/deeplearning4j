@@ -201,6 +201,129 @@ static void execTransformAnyFromFp8(sd::DataType zType, dim3 launchDims, cudaStr
 }
 #endif
 
+namespace {
+
+// Collapse a C-order tensor into a 1D contiguous span or a 2D row-strided span
+// (numRows rows of rowElems contiguous elements spaced by rowStride >= rowElems)
+// matching C-order INDEX2COORDS/COORDS2INDEX traversal exactly.
+bool extractCOrderStrided2D(const sd::LongType* shapeInfo,
+                            sd::LongType& numRows,
+                            sd::LongType& rowElems,
+                            sd::LongType& rowStride,
+                            bool& isContig) {
+  if (shapeInfo == nullptr || shape::order(shapeInfo) != 'c') return false;
+  const int rank = shape::rank(shapeInfo);
+  if (rank <= 0) {
+    numRows = 1;
+    rowElems = 1;
+    rowStride = 1;
+    isContig = true;
+    return true;
+  }
+  const sd::LongType* sh = shape::shapeOf(shapeInfo);
+  const sd::LongType* st = shape::stride(shapeInfo);
+  sd::LongType expectedStride = 1;
+  rowElems = 1;
+  numRows = 1;
+  rowStride = 1;
+  bool inInner = true;
+  bool foundOuter = false;
+  for (int d = rank - 1; d >= 0; --d) {
+    const sd::LongType dim = sh[d];
+    if (dim <= 1) continue;
+    const sd::LongType stride = st[d];
+    if (stride <= 0) return false;
+    if (inInner && stride == expectedStride) {
+      rowElems *= dim;
+      expectedStride *= dim;
+    } else if (!foundOuter) {
+      inInner = false;
+      foundOuter = true;
+      numRows = dim;
+      rowStride = stride;
+    } else if (stride == rowStride * numRows) {
+      numRows *= dim;
+    } else {
+      return false;
+    }
+  }
+  if (!foundOuter) {
+    numRows = 1;
+    rowStride = rowElems;
+    isContig = true;
+    return true;
+  }
+  if (rowStride < rowElems) return false;
+  isContig = (rowStride == rowElems);
+  return true;
+}
+
+bool tryFastSameDtypeAssignCuda(cudaStream_t* stream,
+                                sd::DataType xType,
+                                const sd::LongType* hXShapeInfo,
+                                const void* dX,
+                                const sd::LongType* hZShapeInfo,
+                                void* dZ) {
+  if (stream == nullptr || dX == nullptr || dZ == nullptr) return false;
+  if (shape::isEmptyConst(hXShapeInfo) || shape::isEmptyConst(hZShapeInfo)) return false;
+  const sd::LongType xLen = shape::length(hXShapeInfo);
+  const sd::LongType zLen = shape::length(hZShapeInfo);
+  if (xLen <= 0 || xLen != zLen) return false;
+  const size_t elemSize = sd::DataTypeUtils::sizeOf(xType);
+  if (elemSize == 0) return false;
+
+  sd::LongType xRows = 0, xRowElems = 0, xRowStride = 0;
+  sd::LongType zRows = 0, zRowElems = 0, zRowStride = 0;
+  bool xContig = false, zContig = false;
+  if (!extractCOrderStrided2D(hXShapeInfo, xRows, xRowElems, xRowStride, xContig)) return false;
+  if (!extractCOrderStrided2D(hZShapeInfo, zRows, zRowElems, zRowStride, zContig)) return false;
+
+  const auto xBeg = reinterpret_cast<uintptr_t>(dX);
+  const auto zBeg = reinterpret_cast<uintptr_t>(dZ);
+
+  if (xContig && zContig) {
+    if (dX == dZ) return true;
+    const size_t totalBytes = static_cast<size_t>(xLen) * elemSize;
+    if (xBeg + totalBytes <= zBeg || zBeg + totalBytes <= xBeg) {
+      const cudaError_t err = cudaMemcpyAsync(dZ, dX, totalBytes, cudaMemcpyDeviceToDevice, *stream);
+      if (err == cudaSuccess) return true;
+      sd::DebugHelper::checkErrorCode(stream, "execTransformAny Assign cudaMemcpyAsync failed");
+    }
+    return false;
+  }
+
+  if (xContig) {
+    xRows = zRows;
+    xRowElems = zRowElems;
+    xRowStride = zRowElems;
+  } else if (zContig) {
+    zRows = xRows;
+    zRowElems = xRowElems;
+    zRowStride = xRowElems;
+  }
+  if (xRows != zRows || xRowElems != zRowElems || xRows <= 0 || xRowElems <= 0) return false;
+
+  const size_t widthBytes = static_cast<size_t>(xRowElems) * elemSize;
+  // Require >= 32 bytes per contiguous row so narrow stride-k 1D gathers stay on the GPU kernel.
+  if (widthBytes < 32) return false;
+  const size_t sPitch = static_cast<size_t>(xRowStride) * elemSize;
+  const size_t dPitch = static_cast<size_t>(zRowStride) * elemSize;
+  const size_t height = static_cast<size_t>(xRows);
+  if (dX == dZ && sPitch == dPitch) return true;
+
+  const size_t srcSpan = (height - 1) * sPitch + widthBytes;
+  const size_t dstSpan = (height - 1) * dPitch + widthBytes;
+  if (xBeg + srcSpan <= zBeg || zBeg + dstSpan <= xBeg) {
+    const cudaError_t err =
+        cudaMemcpy2DAsync(dZ, dPitch, dX, sPitch, widthBytes, height, cudaMemcpyDeviceToDevice, *stream);
+    if (err == cudaSuccess) return true;
+    sd::DebugHelper::checkErrorCode(stream, "execTransformAny Assign cudaMemcpy2DAsync failed");
+  }
+  return false;
+}
+
+}  // namespace
+
 ////////////////////////////////////////////////////////////////////////
 void NativeOpExecutioner::execTransformAny(sd::LaunchContext *lc, int opNum, const void *hX,
                                            const sd::LongType *hXShapeInfo, const void *dX,
@@ -218,6 +341,10 @@ void NativeOpExecutioner::execTransformAny(sd::LaunchContext *lc, int opNum, con
     THROW_EXCEPTION(
         "NativeOpExecutioner::execTransformAny:: unable to execute on strings. Please write logic higher level in each "
         "op for the string data type.")
+  }
+  if (opNum == sd::transform::Assign && xType == zType && extraParams == nullptr &&
+      tryFastSameDtypeAssignCuda(stream, xType, hXShapeInfo, dX, hZShapeInfo, dZ)) {
+    return;
   }
   dim3 launchDims = getLaunchDims("transformScan");
 #if defined(HAS_FLOAT8)
