@@ -4350,13 +4350,15 @@ void emitPtxFmaPacked8Pair(std::ostringstream& os, DataType leftType, DataType r
 }
 
 void emitPtxWarpLoadRow(std::ostringstream& os, DataType dt, int tileK,
+                        const char* kBaseReg,
                         const char* gRowPtr64, const char* sRowBase32,
-                        const char* pVecAligned, const std::string& tag) {
+                        const char* pVecAligned, const std::string& tag,
+                        bool useCpAsync, bool streamingCg) {
   const int eB = cudaSerialMatmulElemBytes(dt);
   const int chunkElems = tileK / 32;
   const int vecBytes = chunkElems * eB;
   os << "  mul.lo.u32 %r_kOff, %r_lane, " << chunkElems << ";\n"
-     << "  add.u32 %r_kAbs, %r_kBase, %r_kOff;\n"
+     << "  add.u32 %r_kAbs, " << kBaseReg << ", %r_kOff;\n"
      << "  add.u32 %r_kEnd, %r_kAbs, " << chunkElems << ";\n"
      << "  setp.le.u32 %p_fullChunk, %r_kEnd, %r_K;\n";
   if (vecBytes == 16 || vecBytes == 8 || vecBytes == 4) {
@@ -4365,7 +4367,13 @@ void emitPtxWarpLoadRow(std::ostringstream& os, DataType dt, int tileK,
        << "  mul.wide.u32 %rd_off, %r_kAbs, " << eB << ";\n"
        << "  add.u64 %rd_g, " << gRowPtr64 << ", %rd_off;\n"
        << "  mad.lo.u32 %r_s, %r_kOff, " << eB << ", " << sRowBase32 << ";\n";
-    if (vecBytes == 16) {
+    if (useCpAsync) {
+      if (streamingCg && vecBytes == 16) {
+        os << "  cp.async.cg.shared.global [%r_s], [%rd_g], 16;\n";
+      } else {
+        os << "  cp.async.ca.shared.global [%r_s], [%rd_g], " << vecBytes << ";\n";
+      }
+    } else if (vecBytes == 16) {
       os << "  ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd_g];\n"
          << "  st.shared.v4.u32 [%r_s], {%v0, %v1, %v2, %v3};\n";
     } else if (vecBytes == 8) {
@@ -4791,6 +4799,9 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
   const int unrollStep = unroll8 ? 8 : 4;
   const int sABytes = spec.rowsM * spec.shStrideA * aB;
   const int sBBytes = spec.cols * spec.shStrideB * bB;
+  const bool useCpAsync = (spec.smVersion >= 80);
+  const bool useDoubleBuf = useCpAsync && (spec.k > spec.tileK) && (2 * (sABytes + sBBytes) <= 32768);
+  const int numStages = useDoubleBuf ? 2 : 1;
   const int vecBytesA = (spec.tileK / 32) * aB;
   const int vecBytesB = (spec.tileK / 32) * bB;
   const bool strideAAligned = (vecBytesA >= 4) && ((spec.aStrideM * aB) % vecBytesA == 0) &&
@@ -4809,16 +4820,17 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
      << "  .param .u64 param_scratch,\n"
      << "  .param .u64 param_profile\n"
      << ") {\n"
-     << "  .shared .align 16 .b8 sA[" << sABytes << "];\n"
-     << "  .shared .align 16 .b8 sB[" << sBBytes << "];\n"
+     << "  .shared .align 16 .b8 sA[" << (sABytes * numStages) << "];\n"
+     << "  .shared .align 16 .b8 sB[" << (sBBytes * numStages) << "];\n"
      << "  .reg .pred %p_vecA, %p_vecB, %p_fullChunk, %p_doVec, %p_oob, %p_more;\n"
-     << "  .reg .pred %p_inM, %p_inN, %p_active, %p_warp0, %p_kLoop, %p_fullTile, %p_k4, %p_k1;\n"
+     << "  .reg .pred %p_inM, %p_inN, %p_active, %p_warp0, %p_kLoop, %p_fullTile, %p_k4, %p_k1, %p_hasNext;\n"
      << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
      << "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_bid, %r_tmp, %r_bf;\n"
      << "  .reg .b32 %r_batch, %r_mGroup, %r_nGroup, %r_mBase, %r_nBase, %r_myCol, %r_myRow;\n"
      << "  .reg .b32 %r_colLocal, %r_rowLocal, %r_sArow;\n"
-     << "  .reg .b32 %r_K, %r_kBase, %r_activeK, %r_k, %r_kOff, %r_kAbs, %r_kEnd, %r_j, %r_kj, %r_sj;\n"
+     << "  .reg .b32 %r_K, %r_kBase, %r_kNext, %r_activeK, %r_k, %r_kOff, %r_kAbs, %r_kEnd, %r_j, %r_kj, %r_sj;\n"
      << "  .reg .b32 %r_c, %r_colIdx, %r_rowIdx, %r_sA, %r_sB, %r_sRow, %r_s, %r_sBcol, %r_sAcur, %r_sBcur;\n"
+     << "  .reg .b32 %r_sAcomp, %r_sBcomp, %r_sAload, %r_sBload;\n"
      << "  .reg .b32 %v0, %v1, %v2, %v3, %vb0, %vb1, %vb2, %vb3;\n"
      << "  .reg .u64 %rd_tbl, %rd_A, %rd_B, %rd_C, %rd_aB, %rd_bB, %rd_cB, %rd_gRow, %rd_off, %rd_g, %rd_tmp;\n"
      << "  .reg .f32 %fa, %fb, %fa<4>, %fb<8>, %acc<" << accRows << ">;\n\n"
@@ -4886,70 +4898,112 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
        << "  setp.lt.u32 %p_active, %r_myCol, " << spec.n << ";\n"
        << "  setp.lt.u32 %p_inM, %r_myRow, " << spec.m << ";\n"
        << "  and.pred %p_active, %p_inN, %p_active;\n"
-       << "  and.pred %p_active, %p_active, %p_inM;\n"
-       << "  mad.lo.u32 %r_sBcol, %r_colLocal, " << (spec.shStrideB * bB) << ", %r_sB;\n"
-       << "  mad.lo.u32 %r_sArow, %r_rowLocal, " << (spec.shStrideA * aB) << ", %r_sA;\n";
+       << "  and.pred %p_active, %p_active, %p_inM;\n";
+    if (useDoubleBuf) {
+      os << "  mul.lo.u32 %r_sBcol, %r_colLocal, " << (spec.shStrideB * bB) << ";\n"
+         << "  mul.lo.u32 %r_sArow, %r_rowLocal, " << (spec.shStrideA * aB) << ";\n";
+    } else {
+      os << "  mad.lo.u32 %r_sBcol, %r_colLocal, " << (spec.shStrideB * bB) << ", %r_sB;\n"
+         << "  mad.lo.u32 %r_sArow, %r_rowLocal, " << (spec.shStrideA * aB) << ", %r_sA;\n";
+    }
   } else {
     os << "  add.u32 %r_myCol, %r_nBase, %r_tid;\n"
        << "  setp.lt.u32 %p_inN, %r_tid, " << spec.cols << ";\n"
        << "  setp.lt.u32 %p_active, %r_myCol, " << spec.n << ";\n"
-       << "  and.pred %p_active, %p_inN, %p_active;\n"
-       << "  mad.lo.u32 %r_sBcol, %r_tid, " << (spec.shStrideB * bB) << ", %r_sB;\n"
-       << "  mov.u32 %r_sArow, %r_sA;\n";
-  }
-  os << "  mov.u32 %r_kBase, 0;\n"
-     << "K_LOOP:\n"
-     << "  setp.ge.u32 %p_kLoop, %r_kBase, %r_K;\n"
-     << "  @%p_kLoop bra K_DONE;\n";
-
-  if (spec.warps > 1 && spec.rowsM >= 2) {
-    os << "  mov.u32 %r_c, %r_warp;\n"
-       << "LA_LOOP:\n"
-       << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
-       << "  @%p_inM bra LOAD_B;\n"
-       << "  add.u32 %r_rowIdx, %r_mBase, %r_c;\n"
-       << "  setp.ge.u32 %p_oob, %r_rowIdx, " << spec.m << ";\n"
-       << "  @%p_oob bra LA_NEXT;\n"
-       << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
-       << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
-       << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideA * aB) << ", %r_sA;\n";
-    emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecA", "LA");
-    os << "LA_NEXT:\n"
-       << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
-       << "  bra LA_LOOP;\n";
-  } else {
-    if (spec.warps > 1) {
-      os << "  setp.ne.u32 %p_warp0, %r_warp, 0;\n"
-         << "  @%p_warp0 bra LOAD_B;\n";
+       << "  and.pred %p_active, %p_inN, %p_active;\n";
+    if (useDoubleBuf) {
+      os << "  mul.lo.u32 %r_sBcol, %r_tid, " << (spec.shStrideB * bB) << ";\n"
+         << "  mov.u32 %r_sArow, 0;\n";
+    } else {
+      os << "  mad.lo.u32 %r_sBcol, %r_tid, " << (spec.shStrideB * bB) << ", %r_sB;\n"
+         << "  mov.u32 %r_sArow, %r_sA;\n";
     }
-    for (int r = 0; r < spec.rowsM; ++r) {
-      os << "  add.u32 %r_rowIdx, %r_mBase, " << r << ";\n"
-         << "  setp.ge.u32 %p_inM, %r_rowIdx, " << spec.m << ";\n"
-         << "  @%p_inM bra LA_" << r << "_skip;\n"
+  }
+
+  auto emitLoadTile = [&](const char* kBaseReg, const char* sABaseReg, const char* sBBaseReg,
+                          const std::string& pfx) {
+    if (spec.warps > 1 && spec.rowsM >= 2) {
+      os << "  mov.u32 %r_c, %r_warp;\n"
+         << pfx << "_LA_LOOP:\n"
+         << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
+         << "  @%p_inM bra " << pfx << "_LOAD_B;\n"
+         << "  add.u32 %r_rowIdx, %r_mBase, %r_c;\n"
+         << "  setp.ge.u32 %p_oob, %r_rowIdx, " << spec.m << ";\n"
+         << "  @%p_oob bra " << pfx << "_LA_NEXT;\n"
          << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
          << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
-         << "  add.u32 %r_sRow, %r_sA, " << (r * spec.shStrideA * aB) << ";\n";
-      emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecA", "LA_" + std::to_string(r));
-      os << "LA_" << r << "_skip:\n";
+         << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideA * aB) << ", " << sABaseReg << ";\n";
+      emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, kBaseReg, "%rd_gRow", "%r_sRow", "%p_vecA",
+                         pfx + "_LA", useCpAsync, false);
+      os << pfx << "_LA_NEXT:\n"
+         << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+         << "  bra " << pfx << "_LA_LOOP;\n";
+    } else {
+      if (spec.warps > 1) {
+        os << "  setp.ne.u32 %p_warp0, %r_warp, 0;\n"
+           << "  @%p_warp0 bra " << pfx << "_LOAD_B;\n";
+      }
+      for (int r = 0; r < spec.rowsM; ++r) {
+        os << "  add.u32 %r_rowIdx, %r_mBase, " << r << ";\n"
+           << "  setp.ge.u32 %p_inM, %r_rowIdx, " << spec.m << ";\n"
+           << "  @%p_inM bra " << pfx << "_LA_" << r << "_skip;\n"
+           << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
+           << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
+           << "  add.u32 %r_sRow, " << sABaseReg << ", " << (r * spec.shStrideA * aB) << ";\n";
+        emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, kBaseReg, "%rd_gRow", "%r_sRow", "%p_vecA",
+                           pfx + "_LA_" + std::to_string(r), useCpAsync, false);
+        os << pfx << "_LA_" << r << "_skip:\n";
+      }
+    }
+
+    os << pfx << "_LOAD_B:\n"
+       << "  mov.u32 %r_c, %r_warp;\n"
+       << pfx << "_LB_LOOP:\n"
+       << "  setp.ge.u32 %p_inN, %r_c, " << spec.cols << ";\n"
+       << "  @%p_inN bra " << pfx << "_LB_DONE;\n"
+       << "  add.u32 %r_colIdx, %r_nBase, %r_c;\n"
+       << "  setp.ge.u32 %p_oob, %r_colIdx, " << spec.n << ";\n"
+       << "  @%p_oob bra " << pfx << "_LB_NEXT;\n"
+       << "  cvt.u64.u32 %rd_tmp, %r_colIdx;\n"
+       << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_bB;\n"
+       << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideB * bB) << ", " << sBBaseReg << ";\n";
+    emitPtxWarpLoadRow(os, spec.rightType, spec.tileK, kBaseReg, "%rd_gRow", "%r_sRow", "%p_vecB",
+                       pfx + "_LB", useCpAsync, true);
+    os << pfx << "_LB_NEXT:\n"
+       << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+       << "  bra " << pfx << "_LB_LOOP;\n"
+       << pfx << "_LB_DONE:\n";
+    if (useCpAsync) {
+      os << "  cp.async.commit_group;\n";
+    }
+  };
+
+  os << "  mov.u32 %r_kBase, 0;\n";
+  if (useDoubleBuf) {
+    os << "  mov.u32 %r_sAcomp, %r_sA;\n"
+       << "  mov.u32 %r_sBcomp, %r_sB;\n"
+       << "  add.u32 %r_sAload, %r_sA, " << sABytes << ";\n"
+       << "  add.u32 %r_sBload, %r_sB, " << sBBytes << ";\n";
+    emitLoadTile("%r_kBase", "%r_sAcomp", "%r_sBcomp", "PRO");
+    os << "K_LOOP:\n"
+       << "  add.u32 %r_kNext, %r_kBase, " << spec.tileK << ";\n"
+       << "  setp.lt.u32 %p_hasNext, %r_kNext, %r_K;\n"
+       << "  @!%p_hasNext bra WAIT_LAST;\n";
+    emitLoadTile("%r_kNext", "%r_sAload", "%r_sBload", "PF");
+    os << "  cp.async.wait_group 1;\n"
+       << "  bra SYNC_COMP;\n"
+       << "WAIT_LAST:\n"
+       << "  cp.async.wait_group 0;\n"
+       << "SYNC_COMP:\n";
+  } else {
+    os << "K_LOOP:\n"
+       << "  setp.ge.u32 %p_kLoop, %r_kBase, %r_K;\n"
+       << "  @%p_kLoop bra K_DONE;\n";
+    emitLoadTile("%r_kBase", "%r_sA", "%r_sB", "S0");
+    if (useCpAsync) {
+      os << "  cp.async.wait_group 0;\n";
     }
   }
-
-  os << "LOAD_B:\n"
-     << "  mov.u32 %r_c, %r_warp;\n"
-     << "LB_LOOP:\n"
-     << "  setp.ge.u32 %p_inN, %r_c, " << spec.cols << ";\n"
-     << "  @%p_inN bra LB_DONE;\n"
-     << "  add.u32 %r_colIdx, %r_nBase, %r_c;\n"
-     << "  setp.ge.u32 %p_oob, %r_colIdx, " << spec.n << ";\n"
-     << "  @%p_oob bra LB_NEXT;\n"
-     << "  cvt.u64.u32 %rd_tmp, %r_colIdx;\n"
-     << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_bB;\n"
-     << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideB * bB) << ", %r_sB;\n";
-  emitPtxWarpLoadRow(os, spec.rightType, spec.tileK, "%rd_gRow", "%r_sRow", "%p_vecB", "LB");
-  os << "LB_NEXT:\n"
-     << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
-     << "  bra LB_LOOP;\n"
-     << "LB_DONE:\n";
 
   if (spec.warps == 1) {
     os << "  bar.warp.sync 0xffffffff;\n";
@@ -4960,10 +5014,15 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
   os << "  @!%p_active bra ACC_DONE;\n"
      << "  sub.u32 %r_activeK, %r_K, %r_kBase;\n"
      << "  min.u32 %r_activeK, %r_activeK, " << spec.tileK << ";\n"
-     << "  mov.u32 %r_k, 0;\n"
-     << "  mov.u32 %r_sAcur, %r_sArow;\n"
-     << "  mov.u32 %r_sBcur, %r_sBcol;\n"
-     << "  setp.eq.u32 %p_fullTile, %r_activeK, " << spec.tileK << ";\n"
+     << "  mov.u32 %r_k, 0;\n";
+  if (useDoubleBuf) {
+    os << "  add.u32 %r_sAcur, %r_sAcomp, %r_sArow;\n"
+       << "  add.u32 %r_sBcur, %r_sBcomp, %r_sBcol;\n";
+  } else {
+    os << "  mov.u32 %r_sAcur, %r_sArow;\n"
+       << "  mov.u32 %r_sBcur, %r_sBcol;\n";
+  }
+  os << "  setp.eq.u32 %p_fullTile, %r_activeK, " << spec.tileK << ";\n"
      << "  @!%p_fullTile bra ACC_TAIL;\n"
      << "ACC_UNROLL:\n";
   if (unroll8) {
@@ -5030,14 +5089,31 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
      << "  bra ACC_TAIL;\n"
      << "ACC_DONE:\n";
 
-  if (spec.warps == 1) {
-    os << "  bar.warp.sync 0xffffffff;\n";
+  if (useDoubleBuf) {
+    os << "  @!%p_hasNext bra K_DONE;\n";
+    if (spec.warps == 1) {
+      os << "  bar.warp.sync 0xffffffff;\n";
+    } else {
+      os << "  bar.sync 0;\n";
+    }
+    os << "  mov.u32 %r_tmp, %r_sAcomp;\n"
+       << "  mov.u32 %r_sAcomp, %r_sAload;\n"
+       << "  mov.u32 %r_sAload, %r_tmp;\n"
+       << "  mov.u32 %r_tmp, %r_sBcomp;\n"
+       << "  mov.u32 %r_sBcomp, %r_sBload;\n"
+       << "  mov.u32 %r_sBload, %r_tmp;\n"
+       << "  mov.u32 %r_kBase, %r_kNext;\n"
+       << "  bra K_LOOP;\n";
   } else {
-    os << "  bar.sync 0;\n";
+    if (spec.warps == 1) {
+      os << "  bar.warp.sync 0xffffffff;\n";
+    } else {
+      os << "  bar.sync 0;\n";
+    }
+    os << "  add.u32 %r_kBase, %r_kBase, " << spec.tileK << ";\n"
+       << "  bra K_LOOP;\n";
   }
-  os << "  add.u32 %r_kBase, %r_kBase, " << spec.tileK << ";\n"
-     << "  bra K_LOOP;\n"
-     << "K_DONE:\n"
+  os << "K_DONE:\n"
      << "  @!%p_active bra EXIT;\n";
 
   if (spec.mParallel) {
