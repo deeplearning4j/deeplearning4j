@@ -525,17 +525,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             v = applyInGraphRuntimeLora(sd, input, v, "lora_v", layerIdx, hiddenSize, numKVHeads * headDim, dtype);
         }
 
-        SDVariable batchDim = sd.sizeAt(input, 0);
-        SDVariable seqDim = sd.sizeAt(input, 1);
-
-        SDVariable qShapeVar = sd.stack("q_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) actualNumHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
-        SDVariable kvShapeVar = sd.stack("kv_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numKVHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable qShapeVar = sharedShapeVector(sd, input, layerIdx, config, actualNumHeads, headDim);
+        SDVariable kvShapeVar = sharedShapeVector(sd, input, layerIdx, config, numKVHeads, headDim);
 
         q = sd.reshape("q_heads_" + layerIdx, q, qShapeVar);
         k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
@@ -573,9 +564,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         attnOut = sd.identity("attn_out_" + layerIdx, attnOut);
 
         int attnOutDim = actualNumHeads * headDim;
-        SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) attnOutDim)));
+        SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnOutDim);
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
         SDVariable attnProj = QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
         if (enableRuntimeLoraHooks) {
@@ -853,6 +842,52 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return storageResult.mul(outputName, gamma);
     }
 
+    /**
+     * Reuse a single {@code size_at(0)} and {@code size_at(1)} node per independent graph branch
+     * (trunk layers vs auxiliary/MTP branches) for {@code [batch, seq, ...]} reshape shape vectors
+     * instead of emitting redundant per-layer {@code size_at} and {@code stack} kernels.
+     *
+     * <p>Scoping by branch is required because bundled NextN/MTP layers live in the same
+     * {@link SameDiff} instance with independent {@code mtp_*} placeholders and must never depend
+     * on the trunk's {@code input_ids} placeholder.</p>
+     */
+    protected static String shapeScope(int layerIdx, ArchitectureConfig config) {
+        return (layerIdx >= 0 && layerIdx < config.getNumLayers()) ? "trunk" : ("aux_" + layerIdx);
+    }
+
+    protected static SDVariable sharedBatchDim(SameDiff sd, SDVariable reference, String scope) {
+        final String name = "shared_batch_dim_" + scope;
+        return sd.hasVariable(name) ? sd.getVariable(name) : sd.sizeAt(name, reference, 0);
+    }
+
+    protected static SDVariable sharedSeqDim(SameDiff sd, SDVariable reference, String scope) {
+        final String name = "shared_seq_dim_" + scope;
+        return sd.hasVariable(name) ? sd.getVariable(name) : sd.sizeAt(name, reference, 1);
+    }
+
+    protected static SDVariable sharedShapeVector(SameDiff sd, SDVariable reference,
+            int layerIdx, ArchitectureConfig config, long... trailingDims) {
+        String scope = shapeScope(layerIdx, config);
+        StringBuilder key = new StringBuilder("shared_shape_").append(scope);
+        for (long d : trailingDims) {
+            key.append('_').append(d);
+        }
+        String name = key.toString();
+        if (sd.hasVariable(name)) {
+            return sd.getVariable(name);
+        }
+        SDVariable[] parts = new SDVariable[2 + trailingDims.length];
+        parts[0] = sharedBatchDim(sd, reference, scope);
+        parts[1] = sharedSeqDim(sd, reference, scope);
+        for (int i = 0; i < trailingDims.length; i++) {
+            String constName = "shared_dim_const_" + trailingDims[i];
+            parts[2 + i] = sd.hasVariable(constName)
+                    ? sd.getVariable(constName)
+                    : sd.constant(constName, Nd4j.scalar(trailingDims[i]));
+        }
+        return sd.stack(name, 0, parts);
+    }
+
     // ========================================================================
     // Attention variants
     // ========================================================================
@@ -917,17 +952,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         if (kBias != null) k = k.add(sd.var(attnPrefix + "k_proj.bias", kBias));
         if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
 
-        SDVariable batchDim = sd.sizeAt(input, 0);
-        SDVariable seqDim = sd.sizeAt(input, 1);
-
-        SDVariable qShapeVar = sd.stack("q_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) actualNumHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
-        SDVariable kvShapeVar = sd.stack("kv_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numKVHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable qShapeVar = sharedShapeVector(sd, input, layerIdx, config, actualNumHeads, headDim);
+        SDVariable kvShapeVar = sharedShapeVector(sd, input, layerIdx, config, numKVHeads, headDim);
 
         q = sd.reshape("q_heads_" + layerIdx, q, qShapeVar);
         k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
@@ -939,24 +965,36 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // writes them and this builder dropped them silently, changing the model).
         INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
         INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
-        if (qNormWeight != null) {
-            q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm", qNormWeight,
-                    config.getLayerNormEpsilon());
-        }
-        if (kNormWeight != null) {
-            k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm", kNormWeight,
-                    config.getLayerNormEpsilon());
-        }
+        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()) {
+            SDVariable wQNorm = sd.var("model.layers." + layerIdx + ".self_attn.q_norm.weight", qNormWeight);
+            SDVariable wKNorm = sd.var("model.layers." + layerIdx + ".self_attn.k_norm.weight", kNormWeight);
+            SDVariable[] qkRope = sd.nn().fusedQkNormRope(
+                    new String[]{"q_rope_" + layerIdx, "k_rope_" + layerIdx},
+                    q, k, wQNorm, wKNorm, positionOffset,
+                    config.getRopeType(), 0, config.getRopeDimensionCount(),
+                    config.getLayerNormEpsilon(), config.getRopeFreqBase(), 1.0);
+            q = qkRope[0];
+            k = qkRope[1];
+        } else {
+            if (qNormWeight != null) {
+                q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm", qNormWeight,
+                        config.getLayerNormEpsilon());
+            }
+            if (kNormWeight != null) {
+                k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm", kNormWeight,
+                        config.getLayerNormEpsilon());
+            }
 
-        // Apply RoPE with dynamic position offset (enables DSP replay)
-        if (config.isUseRotaryEmbeddings()) {
-            q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
-                    config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                    config.getRopeDimensionCount());
+            // Apply RoPE with dynamic position offset (enables DSP replay)
+            if (config.isUseRotaryEmbeddings()) {
+                q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
+                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                        config.getRopeDimensionCount());
 
-            k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
-                    config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                    config.getRopeDimensionCount());
+                k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
+                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                        config.getRopeDimensionCount());
+            }
         }
 
         // FusedRoPE promotes HALF->FLOAT internally; V must match Q/K dtype
@@ -970,9 +1008,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 0.0, 0.0, false, false);
 
         int attnOutDim = actualNumHeads * headDim;
-        SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) attnOutDim)));
+        SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnOutDim);
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
 
         return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
@@ -1036,16 +1072,10 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, "blk." + layerIdx + ".attn_k.weight", dtype);
         SDVariable v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, "blk." + layerIdx + ".attn_v.weight", dtype);
 
-        SDVariable batchDim = sd.sizeAt(input, 0);
-        SDVariable seqDim = sd.sizeAt(input, 1);
-
         // Split Q into attention Q and gate per-head (interleaved layout):
         // Reference: view(B, L, num_heads, head_dim*2) then chunk along last dim
         // Each head has [Q_dims | gate_dims], NOT [all_Q | all_gate]
-        SDVariable qgShapeVar = sd.stack("qg_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numHeads)),
-                sd.constant(Nd4j.scalar((long) (headDim * 2))));
+        SDVariable qgShapeVar = sharedShapeVector(sd, input, layerIdx, config, numHeads, headDim * 2L);
         SDVariable qgReshaped = sd.reshape("qg_reshaped_" + layerIdx, qFull, qgShapeVar);
         // Split each head's 2*headDim into Q[headDim] and gate[headDim]
         SDVariable q = qgReshaped.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
@@ -1054,9 +1084,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable gatePerHead = qgReshaped.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
                 SDIndex.interval(headDim, headDim * 2));
         // Flatten gate back to [B, L, attnDim] for later use
-        SDVariable gateShapeVar = sd.stack("gate_flat_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) attnDim)));
+        SDVariable gateShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnDim);
         SDVariable gate = sd.reshape("attn_gate_" + layerIdx, gatePerHead, gateShapeVar);
 
         // Reshape K, V to [batch, seq, kv_heads, headDim]
@@ -1069,37 +1097,43 @@ public class LLaMAArchitecture implements ModelArchitecture {
         log.info("Layer {} V reshape: vWeight.shape={}, vOutDim={}, actualVHeads={}, headDim={}, target=[B,seq,{},{}]",
                 layerIdx, Arrays.toString(vWeight.shape()), vOutDim, actualVHeads, headDim, actualVHeads, headDim);
 
-        SDVariable kShapeVar = sd.stack("k_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) actualKHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
-        SDVariable vShapeVar = sd.stack("v_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) actualVHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable kShapeVar = sharedShapeVector(sd, input, layerIdx, config, actualKHeads, headDim);
+        SDVariable vShapeVar = sharedShapeVector(sd, input, layerIdx, config, actualVHeads, headDim);
 
         // Q is already [B, L, numHeads, headDim] from the split above
         k = sd.reshape("k_heads_" + layerIdx, k, kShapeVar);
         v = sd.reshape("v_heads_" + layerIdx, v, vShapeVar);
         log.info("Layer {} v_heads shape info: varName={}", layerIdx, v.name());
 
-        // Apply QK norms (per-head RMS normalization)
-        if (qNormWeight != null) {
-            q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layerIdx, qNormWeight, config.getLayerNormEpsilon());
-        }
-        if (kNormWeight != null) {
-            k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layerIdx, kNormWeight, config.getLayerNormEpsilon());
-        }
+        // Apply QK norms + RoPE in one fused op when both QK norms and RoPE are present
+        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()) {
+            SDVariable wQNorm = sd.var(attnPrefix + "q_norm_" + layerIdx + ".weight", qNormWeight);
+            SDVariable wKNorm = sd.var(attnPrefix + "k_norm_" + layerIdx + ".weight", kNormWeight);
+            SDVariable[] qkRope = sd.nn().fusedQkNormRope(
+                    new String[]{"q_rope_" + layerIdx, "k_rope_" + layerIdx},
+                    q, k, wQNorm, wKNorm, positionOffset,
+                    config.getRopeType(), 0, config.getRopeDimensionCount(),
+                    config.getLayerNormEpsilon(), config.getRopeFreqBase(), 1.0);
+            q = qkRope[0];
+            k = qkRope[1];
+        } else {
+            if (qNormWeight != null) {
+                q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layerIdx, qNormWeight, config.getLayerNormEpsilon());
+            }
+            if (kNormWeight != null) {
+                k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layerIdx, kNormWeight, config.getLayerNormEpsilon());
+            }
 
-        // Apply RoPE after QK norms with dynamic position offset (enables DSP replay)
-        if (config.isUseRotaryEmbeddings()) {
-            q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
-                    config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                    config.getRopeDimensionCount());
+            // Apply RoPE after QK norms with dynamic position offset (enables DSP replay)
+            if (config.isUseRotaryEmbeddings()) {
+                q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
+                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                        config.getRopeDimensionCount());
 
-            k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
-                    config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                    config.getRopeDimensionCount());
+                k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
+                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                        config.getRopeDimensionCount());
+            }
         }
 
         // FusedRoPE promotes HALF->FLOAT internally; V must match Q/K dtype
@@ -1112,9 +1146,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 0.0, 0.0, false, false);
 
         // Reshape: [batch, seq, numHeads, headDim] -> [batch, seq, attnDim]
-        SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) attnDim)));
+        SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnDim);
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
 
         // Gate: output = attn_flat * sigmoid(gate)
@@ -1303,16 +1335,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         sd.updateVariableNameAndReference(vProj, "gdn_v_" + layerIdx);
 
         // 4. Reshape to [B, L, H, D] - Q/K share D_k, V has D_v
-        SDVariable batchDim = sd.sizeAt(input, 0);
-        SDVariable seqDim = sd.sizeAt(input, 1);
-        SDVariable qkHeadShape = sd.stack("gdn_qk_head_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numKeyHeads)),
-                sd.constant(Nd4j.scalar((long) headDimQK)));
-        SDVariable vHeadShape = sd.stack("gdn_v_head_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numGdnHeads)),
-                sd.constant(Nd4j.scalar((long) headDimV)));
+        SDVariable qkHeadShape = sharedShapeVector(sd, input, layerIdx, config, numKeyHeads, headDimQK);
+        SDVariable vHeadShape = sharedShapeVector(sd, input, layerIdx, config, numGdnHeads, headDimV);
 
         SDVariable q = sd.reshape("gdn_q_reshaped_" + layerIdx, qProj, qkHeadShape);
         SDVariable k = sd.reshape("gdn_k_reshaped_" + layerIdx, kProj, qkHeadShape);
@@ -1527,9 +1551,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 gdnOut, "gdn_output_cast_" + layerIdx, dtype);
 
         // 10. Reshape from [B, L, H, D_v] to [B, L, H*D_v]
-        SDVariable flatShape = sd.stack("gdn_flat_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) vDim)));
+        SDVariable flatShape = sharedShapeVector(sd, input, layerIdx, config, vDim);
         gdnOut = sd.reshape("gdn_flat_" + layerIdx, gdnOut, flatShape);
 
         // 11. Output projection: [B, L, vDim] -> [B, L, hidden]
@@ -1633,17 +1655,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable v = qkv.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qDim + kDim, qDim + kDim + vDim));
         sd.updateVariableNameAndReference(v, "v_split_" + layerIdx);
 
-        SDVariable batchDim = sd.sizeAt(input, 0);
-        SDVariable seqDim = sd.sizeAt(input, 1);
-
-        SDVariable qShapeVar = sd.stack("q_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
-        SDVariable kvShapeVar = sd.stack("kv_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) numKVHeads)),
-                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable qShapeVar = sharedShapeVector(sd, input, layerIdx, config, numHeads, headDim);
+        SDVariable kvShapeVar = sharedShapeVector(sd, input, layerIdx, config, numKVHeads, headDim);
 
         q = sd.reshape("q_heads_" + layerIdx, q, qShapeVar);
         k = sd.reshape("k_heads_" + layerIdx, k, kvShapeVar);
@@ -1669,9 +1682,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         );
 
         int attnOutDim = numHeads * headDim;
-        SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,
-                batchDim, seqDim,
-                sd.constant(Nd4j.scalar((long) attnOutDim)));
+        SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnOutDim);
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
 
         return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, attnFlat, wo, weights, prefix + ".attn_output.weight", dtype);
