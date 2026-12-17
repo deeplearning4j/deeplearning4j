@@ -33,8 +33,11 @@ import org.nd4j.ggml.format.GGUFReader;
 
 import java.io.File;
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -70,10 +73,45 @@ public class GGMLPipelineLoader implements PipelineLoader {
         if (weightFiles == null || weightFiles.isEmpty()) {
             throw new IOException("No GGUF weight files found in manifest");
         }
-        if (weightFiles.size() > 1) {
-            log.warn("Multiple GGUF files found, loading first: {}", weightFiles.get(0));
+        File primary = selectPrimaryGgufFile(weightFiles);
+        return loadModel(primary, config);
+    }
+
+    static File selectPrimaryGgufFile(List<File> weightFiles) {
+        List<File> nonSidecars = new ArrayList<>();
+        for (File file : weightFiles) {
+            if (!isAuxiliaryGgufSidecar(file.getName())) {
+                nonSidecars.add(file);
+            }
         }
-        return loadModel(weightFiles.get(0), config);
+        List<File> candidates = nonSidecars.isEmpty() ? new ArrayList<>(weightFiles) : nonSidecars;
+        candidates.sort(Comparator
+                .comparingInt((File f) -> {
+                    int idx = GGUFReader.splitShardIndex(f.getName());
+                    return idx > 0 ? idx : Integer.MAX_VALUE;
+                })
+                .thenComparing(File::getName));
+
+        File selected = candidates.get(0);
+        if (candidates.size() > 1) {
+            String firstGroup = GGUFReader.splitGroupKey(selected.getName());
+            boolean singleSplitGroup = firstGroup != null && candidates.stream()
+                    .allMatch(f -> firstGroup.equals(GGUFReader.splitGroupKey(f.getName())));
+            if (singleSplitGroup) {
+                log.info("Loading split GGUF model ({} shards) from {}", candidates.size(), selected.getName());
+            } else {
+                log.warn("Multiple GGUF files found, loading first: {}", selected);
+            }
+        }
+        return selected;
+    }
+
+    private static boolean isAuxiliaryGgufSidecar(String fileName) {
+        if (fileName == null) {
+            return false;
+        }
+        String lower = fileName.toLowerCase(Locale.ROOT);
+        return lower.contains("mmproj") || lower.startsWith("mtp-") || lower.startsWith("mtp_");
     }
 
     @Override

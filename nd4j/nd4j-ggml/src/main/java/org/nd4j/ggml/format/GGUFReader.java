@@ -32,16 +32,26 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Reader for GGUF (GGML Universal Format) files.
- * Supports GGUF versions 1, 2, and 3.
+ * Supports GGUF versions 1, 2, and 3, including llama.cpp multi-part split GGUF
+ * archives ({@code <prefix>-00001-of-0000N.gguf} .. {@code <prefix>-0000N-of-0000N.gguf}).
  */
 @Slf4j
 public class GGUFReader implements Closeable {
+
+    /**
+     * Standard llama.cpp split GGUF filename pattern: {@code <prefix>-00001-of-00004.gguf}.
+     */
+    private static final Pattern SPLIT_FILENAME_PATTERN =
+            Pattern.compile("^(.*)-([0-9]{5})-of-([0-9]{5})(\\.gguf)$", Pattern.CASE_INSENSITIVE);
 
     /**
      * Metadata is consumed sequentially through a bounded window. Tensor payloads
@@ -67,6 +77,7 @@ public class GGUFReader implements Closeable {
     private static final int GGUF_TYPE_FLOAT64 = 12;
 
     private final File file;
+    private final boolean expandSplits;
     private final RandomAccessFile raf;
     private final FileChannel channel;
     private final ByteBuffer buffer;
@@ -74,15 +85,28 @@ public class GGUFReader implements Closeable {
     private long readPosition;
 
     private GGUFHeader header;
+    private long ownTensorCount;
     private List<GGMLTensorInfo> tensorInfos;
     private long dataOffset;
     private int alignment;
 
+    private final List<GGUFReader> siblingReaders = new ArrayList<>();
+    private List<GGUFReader> orderedShards;
+    private Map<String, GGUFReader> tensorOwners;
+
     /**
-     * Create a new GGUF reader for the given file
+     * Create a new GGUF reader for the given file.
+     * When the file is part of a multi-part split GGUF ({@code *-00001-of-0000N.gguf} or
+     * {@code split.count > 1}), all sibling shards in the same directory are discovered and
+     * exposed transparently as a single logical GGUF model.
      */
     public GGUFReader(File file) throws IOException {
+        this(file, true);
+    }
+
+    private GGUFReader(File file, boolean expandSplits) throws IOException {
         this.file = file;
+        this.expandSplits = expandSplits;
         this.raf = new RandomAccessFile(file, "r");
         this.channel = raf.getChannel();
         this.buffer = ByteBuffer.allocate(READ_BUFFER_BYTES).order(ByteOrder.LITTLE_ENDIAN);
@@ -92,9 +116,150 @@ public class GGUFReader implements Closeable {
     }
 
     /**
+     * Return a stable group key for a split GGUF filename (e.g. {@code prefix::00004}),
+     * or {@code null} if {@code fileName} does not match the llama.cpp split GGUF pattern
+     * with shard count &gt; 1.
+     */
+    public static String splitGroupKey(String fileName) {
+        if (fileName == null) {
+            return null;
+        }
+        Matcher matcher = SPLIT_FILENAME_PATTERN.matcher(fileName);
+        if (!matcher.matches()) {
+            return null;
+        }
+        int total = Integer.parseInt(matcher.group(3));
+        if (total <= 1) {
+            return null;
+        }
+        return matcher.group(1) + "::" + matcher.group(3);
+    }
+
+    /**
+     * Return the 1-based shard index for a split GGUF filename, or {@code 0} if not a split shard.
+     */
+    public static int splitShardIndex(String fileName) {
+        if (fileName == null) {
+            return 0;
+        }
+        Matcher matcher = SPLIT_FILENAME_PATTERN.matcher(fileName);
+        if (!matcher.matches()) {
+            return 0;
+        }
+        int total = Integer.parseInt(matcher.group(3));
+        return total > 1 ? Integer.parseInt(matcher.group(2)) : 0;
+    }
+
+    /**
+     * Resolve every shard file belonging to a split GGUF archive in shard order (1..N).
+     * For a non-split GGUF file, returns a singleton list containing {@code file}.
+     * Fails closed with {@link IOException} if any referenced shard is missing on disk.
+     */
+    public static List<File> resolveSplitShardFiles(File file) throws IOException {
+        Matcher matcher = SPLIT_FILENAME_PATTERN.matcher(file.getName());
+        if (!matcher.matches()) {
+            return Collections.singletonList(file);
+        }
+        int shardIndex = Integer.parseInt(matcher.group(2));
+        int shardCount = Integer.parseInt(matcher.group(3));
+        if (shardCount <= 1) {
+            return Collections.singletonList(file);
+        }
+        if (shardIndex < 1 || shardIndex > shardCount) {
+            throw new IOException("Invalid GGUF split shard index " + shardIndex
+                    + " of " + shardCount + " in " + file.getName());
+        }
+        String prefix = matcher.group(1);
+        String suffix = matcher.group(4);
+        File parent = file.getParentFile();
+        List<File> shards = new ArrayList<>(shardCount);
+        List<String> missing = new ArrayList<>();
+        for (int i = 1; i <= shardCount; i++) {
+            String name = String.format("%s-%05d-of-%05d%s", prefix, i, shardCount, suffix);
+            File shard = parent != null ? new File(parent, name) : new File(name);
+            if (!shard.isFile()) {
+                missing.add(name);
+            }
+            shards.add(shard);
+        }
+        if (!missing.isEmpty()) {
+            throw new IOException("Missing " + missing.size() + " of " + shardCount
+                    + " GGUF split shard(s) for " + file.getName() + ": "
+                    + String.join(", ", missing));
+        }
+        return shards;
+    }
+
+    /**
      * Read and parse the GGUF header
      */
     public GGUFHeader readHeader() throws IOException, GGMLImportException {
+        GGUFHeader localHeader = readLocalHeader();
+        if (!expandSplits) {
+            header = localHeader;
+            return header;
+        }
+
+        int metaSplitCount = extractSplitInt(localHeader, GGUFHeader.KEY_SPLIT_COUNT, 0);
+        Matcher nameMatcher = SPLIT_FILENAME_PATTERN.matcher(file.getName());
+        int filenameSplitCount = nameMatcher.matches() ? Integer.parseInt(nameMatcher.group(3)) : 0;
+
+        if (filenameSplitCount <= 1 && metaSplitCount <= 1) {
+            header = localHeader;
+            return header;
+        }
+        if (filenameSplitCount <= 1) {
+            throw new GGMLImportException("GGUF file declares split.count=" + metaSplitCount
+                    + " but filename does not follow the llama.cpp split pattern (<prefix>-00001-of-"
+                    + String.format("%05d", metaSplitCount) + ".gguf): " + file.getName());
+        }
+        if (metaSplitCount > 1 && metaSplitCount != filenameSplitCount) {
+            throw new GGMLImportException("GGUF split shard count mismatch in " + file.getName()
+                    + ": filename indicates " + filenameSplitCount + " shards but metadata split.count="
+                    + metaSplitCount);
+        }
+
+        List<File> shardFiles = resolveSplitShardFiles(file);
+        int selfIndex = Integer.parseInt(nameMatcher.group(2)) - 1;
+        List<GGUFReader> shards = new ArrayList<>(shardFiles.size());
+        long combinedTensorCount = 0;
+        GGUFHeader primaryHeader = null;
+
+        closeSiblingReadersQuietly();
+        for (int i = 0; i < shardFiles.size(); i++) {
+            GGUFReader shardReader;
+            GGUFHeader shardHeader;
+            if (i == selfIndex) {
+                shardReader = this;
+                shardHeader = localHeader;
+            } else {
+                shardReader = new GGUFReader(shardFiles.get(i), false);
+                siblingReaders.add(shardReader);
+                shardHeader = shardReader.readHeader();
+            }
+            shards.add(shardReader);
+            combinedTensorCount += shardReader.ownTensorCount;
+            if (i == 0) {
+                primaryHeader = shardHeader;
+            }
+        }
+
+        orderedShards = shards;
+        Map<String, Object> mergedMetadata = new HashMap<>(primaryHeader.getMetadata());
+        header = GGUFHeader.builder()
+                .magic(primaryHeader.getMagic())
+                .version(primaryHeader.getVersion())
+                .tensorCount(combinedTensorCount)
+                .metadataKVCount(mergedMetadata.size())
+                .metadata(mergedMetadata)
+                .build();
+        alignment = localHeader.getAlignment();
+        log.info("Opened split GGUF archive ({} shards, {} total tensors) starting at {}",
+                shards.size(), combinedTensorCount, shardFiles.get(0).getName());
+        return header;
+    }
+
+    private GGUFHeader readLocalHeader() throws IOException, GGMLImportException {
         seek(0);
 
         // Read magic
@@ -113,6 +278,7 @@ public class GGUFReader implements Closeable {
         // Read counts
         long tensorCount = readUInt64();
         long metadataKVCount = readUInt64();
+        ownTensorCount = tensorCount;
 
         log.debug("GGUF version {}: {} tensors, {} metadata entries",
                 version, tensorCount, metadataKVCount);
@@ -130,7 +296,7 @@ public class GGUFReader implements Closeable {
             }
         }
 
-        header = GGUFHeader.builder()
+        GGUFHeader parsed = GGUFHeader.builder()
                 .magic(magic)
                 .version(version)
                 .tensorCount(tensorCount)
@@ -139,22 +305,56 @@ public class GGUFReader implements Closeable {
                 .build();
 
         // Get alignment from metadata (default 32)
-        alignment = header.getAlignment();
+        alignment = parsed.getAlignment();
 
-        return header;
+        return parsed;
+    }
+
+    private static int extractSplitInt(GGUFHeader hdr, String key, int defaultValue) {
+        if (hdr == null || hdr.getMetadata() == null) {
+            return defaultValue;
+        }
+        Object raw = hdr.getMetadata().get(key);
+        if (raw instanceof Number) {
+            return ((Number) raw).intValue();
+        }
+        return defaultValue;
     }
 
     /**
-     * Read tensor information from the file
+     * Read tensor information from the file (or across all shards for a split GGUF).
      */
     public List<GGMLTensorInfo> readTensorInfos() throws IOException, GGMLImportException {
         if (header == null) {
             readHeader();
         }
 
-        tensorInfos = new ArrayList<>();
+        if (orderedShards == null) {
+            tensorInfos = readLocalTensorInfos();
+            return tensorInfos;
+        }
 
-        for (long i = 0; i < header.getTensorCount(); i++) {
+        List<GGMLTensorInfo> combined = new ArrayList<>();
+        Map<String, GGUFReader> owners = new HashMap<>();
+        for (GGUFReader shard : orderedShards) {
+            List<GGMLTensorInfo> shardTensors = shard == this
+                    ? readLocalTensorInfos()
+                    : shard.readTensorInfos();
+            for (GGMLTensorInfo info : shardTensors) {
+                owners.put(info.getName(), shard);
+                combined.add(info);
+            }
+        }
+        tensorOwners = owners;
+        tensorInfos = combined;
+        header.setTensorCount(combined.size());
+        return tensorInfos;
+    }
+
+    private List<GGMLTensorInfo> readLocalTensorInfos() throws IOException, GGMLImportException {
+        List<GGMLTensorInfo> localInfos = new ArrayList<>();
+
+        for (long i = 0; i < ownTensorCount; i++) {
             String name = readString();
             int numDimensions = readInt();
 
@@ -181,7 +381,7 @@ public class GGUFReader implements Closeable {
                     .dataOffset(offset)
                     .build();
 
-            tensorInfos.add(tensorInfo);
+            localInfos.add(tensorInfo);
 
             if (log.isDebugEnabled()) {
                 log.debug("Tensor {}: {} {} at offset {}",
@@ -195,13 +395,28 @@ public class GGUFReader implements Closeable {
 
         log.debug("Data section starts at offset {} (aligned from {})", dataOffset, headerEnd);
 
-        return tensorInfos;
+        return localInfos;
+    }
+
+    private GGUFReader resolveOwner(GGMLTensorInfo tensorInfo) throws IOException {
+        if (tensorOwners == null) {
+            return this;
+        }
+        GGUFReader owner = tensorOwners.get(tensorInfo.getName());
+        if (owner == null) {
+            throw new IOException("No GGUF split shard owns tensor: " + tensorInfo.getName());
+        }
+        return owner;
     }
 
     /**
      * Read the raw data for a tensor
      */
     public byte[] readTensorData(GGMLTensorInfo tensorInfo) throws IOException {
+        GGUFReader owner = resolveOwner(tensorInfo);
+        if (owner != this) {
+            return owner.readTensorData(tensorInfo);
+        }
         long absoluteOffset = dataOffset + tensorInfo.getDataOffset();
         long dataSize = tensorInfo.getDataSize();
 
@@ -221,6 +436,10 @@ public class GGUFReader implements Closeable {
      * This is faster for non-quantized tensors where the data can be used directly.
      */
     public ByteBuffer readTensorDataDirect(GGMLTensorInfo tensorInfo) throws IOException {
+        GGUFReader owner = resolveOwner(tensorInfo);
+        if (owner != this) {
+            return owner.readTensorDataDirect(tensorInfo);
+        }
         long absoluteOffset = dataOffset + tensorInfo.getDataOffset();
         long dataSize = tensorInfo.getDataSize();
 
@@ -246,6 +465,11 @@ public class GGUFReader implements Closeable {
     public void readTensorDataRange(GGMLTensorInfo tensorInfo, long tensorByteOffset,
                                     byte[] destination, int destinationOffset, int length)
             throws IOException {
+        GGUFReader owner = resolveOwner(tensorInfo);
+        if (owner != this) {
+            owner.readTensorDataRange(tensorInfo, tensorByteOffset, destination, destinationOffset, length);
+            return;
+        }
         if (tensorByteOffset < 0 || length < 0
                 || tensorByteOffset > tensorInfo.getDataSize()
                 || length > tensorInfo.getDataSize() - tensorByteOffset) {
@@ -276,6 +500,11 @@ public class GGUFReader implements Closeable {
     public void readTensorDataRange(GGMLTensorInfo tensorInfo, long tensorByteOffset,
                                     ByteBuffer destination)
             throws IOException {
+        GGUFReader owner = resolveOwner(tensorInfo);
+        if (owner != this) {
+            owner.readTensorDataRange(tensorInfo, tensorByteOffset, destination);
+            return;
+        }
         int length = destination.remaining();
         if (tensorByteOffset < 0 || length < 0
                 || tensorByteOffset > tensorInfo.getDataSize()
@@ -584,13 +813,56 @@ public class GGUFReader implements Closeable {
         return ((offset + alignment - 1) / alignment) * alignment;
     }
 
+    private void closeSiblingReadersQuietly() {
+        for (GGUFReader sibling : siblingReaders) {
+            try {
+                sibling.close();
+            } catch (IOException ignored) {
+                // Best-effort cleanup before re-opening or failing.
+            }
+        }
+        siblingReaders.clear();
+    }
+
     @Override
     public void close() throws IOException {
-        if (channel != null && channel.isOpen()) {
-            channel.close();
+        IOException firstFailure = null;
+        for (GGUFReader sibling : siblingReaders) {
+            try {
+                sibling.close();
+            } catch (IOException e) {
+                if (firstFailure == null) {
+                    firstFailure = e;
+                } else {
+                    firstFailure.addSuppressed(e);
+                }
+            }
         }
-        if (raf != null) {
-            raf.close();
+        siblingReaders.clear();
+        try {
+            if (channel != null && channel.isOpen()) {
+                channel.close();
+            }
+        } catch (IOException e) {
+            if (firstFailure == null) {
+                firstFailure = e;
+            } else {
+                firstFailure.addSuppressed(e);
+            }
+        }
+        try {
+            if (raf != null) {
+                raf.close();
+            }
+        } catch (IOException e) {
+            if (firstFailure == null) {
+                firstFailure = e;
+            } else {
+                firstFailure.addSuppressed(e);
+            }
+        }
+        if (firstFailure != null) {
+            throw firstFailure;
         }
     }
 }

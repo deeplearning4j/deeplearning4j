@@ -71,6 +71,11 @@ public class GGUFHeader {
     public static final String KEY_GENERAL_QUANTIZATION_VERSION = "general.quantization_version";
     public static final String KEY_GENERAL_ALIGNMENT = "general.alignment";
 
+    // Split GGUF keys (llama.cpp multi-shard GGUF spec)
+    public static final String KEY_SPLIT_NO = "split.no";
+    public static final String KEY_SPLIT_COUNT = "split.count";
+    public static final String KEY_SPLIT_TENSORS_COUNT = "split.tensors.count";
+
     // Architecture-specific keys (prefix with architecture name)
     public static final String KEY_CONTEXT_LENGTH = ".context_length";
     public static final String KEY_EMBEDDING_LENGTH = ".embedding_length";

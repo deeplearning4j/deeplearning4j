@@ -42,6 +42,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -285,6 +288,161 @@ class GGUFReaderTest {
         metadata.getTensors().add(tensor2);
 
         assertEquals(12500, metadata.getTotalParameters()); // 10000 + 2500
+    }
+
+    @Test
+    @DisplayName("Split GGUF reads metadata from shard 1 and tensors across all shards")
+    void testSplitGgufReadsMetadataAndTensorsAcrossShards() throws IOException, GGMLImportException {
+        Map<String, Object> shard1Meta = new LinkedHashMap<>();
+        shard1Meta.put(GGUFHeader.KEY_GENERAL_ARCHITECTURE, "qwen4exp");
+        shard1Meta.put(GGUFHeader.KEY_GENERAL_NAME, "Qwen3.8-Flash-Next-Test");
+        shard1Meta.put(GGUFHeader.KEY_SPLIT_NO, (short) 0);
+        shard1Meta.put(GGUFHeader.KEY_SPLIT_COUNT, (short) 3);
+        shard1Meta.put(GGUFHeader.KEY_SPLIT_TENSORS_COUNT, 2);
+
+        Map<String, Object> shard2Meta = new LinkedHashMap<>();
+        shard2Meta.put(GGUFHeader.KEY_SPLIT_NO, (short) 1);
+        shard2Meta.put(GGUFHeader.KEY_SPLIT_COUNT, (short) 3);
+
+        Map<String, Object> shard3Meta = new LinkedHashMap<>();
+        shard3Meta.put(GGUFHeader.KEY_SPLIT_NO, (short) 2);
+        shard3Meta.put(GGUFHeader.KEY_SPLIT_COUNT, (short) 3);
+
+        // Shard 1 carries model metadata and 0 tensors (matches Unsloth split GGUF layout)
+        File shard1 = writeCustomGGUF("qwen4-UD-Q4_K_XL-00001-of-00003.gguf", shard1Meta, null, null);
+        File shard2 = writeCustomGGUF("qwen4-UD-Q4_K_XL-00002-of-00003.gguf", shard2Meta,
+                "blk.0.attn_q.weight", new float[]{1.25f, 2.5f, 3.75f, 5.0f});
+        File shard3 = writeCustomGGUF("qwen4-UD-Q4_K_XL-00003-of-00003.gguf", shard3Meta,
+                "blk.1.attn_k.weight", new float[]{-1.0f, -2.0f, -3.0f, -4.0f});
+
+        // Opening either shard 1 or shard 3 must expose identical metadata and all tensors
+        for (File entryPoint : List.of(shard1, shard3)) {
+            try (GGUFReader reader = new GGUFReader(entryPoint)) {
+                GGMLMetadata metadata = reader.getMetadata();
+                assertEquals("qwen4exp", metadata.getArchitecture());
+                assertEquals("Qwen3.8-Flash-Next-Test", metadata.getModelName());
+                assertEquals(2, reader.getHeader().getTensorCount());
+                List<GGMLTensorInfo> tensors = metadata.getTensors();
+                assertEquals(2, tensors.size());
+                assertEquals("blk.0.attn_q.weight", tensors.get(0).getName());
+                assertEquals("blk.1.attn_k.weight", tensors.get(1).getName());
+
+                ByteBuffer t0 = ByteBuffer.wrap(reader.readTensorData(tensors.get(0)))
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                assertEquals(1.25f, t0.getFloat(), 0.0f);
+                assertEquals(2.5f, t0.getFloat(), 0.0f);
+                assertEquals(3.75f, t0.getFloat(), 0.0f);
+                assertEquals(5.0f, t0.getFloat(), 0.0f);
+
+                ByteBuffer t1Direct = reader.readTensorDataDirect(tensors.get(1));
+                assertEquals(-1.0f, t1Direct.getFloat(), 0.0f);
+                assertEquals(-2.0f, t1Direct.getFloat(), 0.0f);
+                assertEquals(-3.0f, t1Direct.getFloat(), 0.0f);
+                assertEquals(-4.0f, t1Direct.getFloat(), 0.0f);
+
+                byte[] rangeBytes = new byte[Float.BYTES];
+                reader.readTensorDataRange(tensors.get(1), Float.BYTES * 2L, rangeBytes, 0, Float.BYTES);
+                assertEquals(-3.0f, ByteBuffer.wrap(rangeBytes).order(ByteOrder.LITTLE_ENDIAN).getFloat(), 0.0f);
+
+                ByteBuffer rangeBuf = ByteBuffer.allocateDirect(Float.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                reader.readTensorDataRange(tensors.get(0), Float.BYTES * 3L, rangeBuf);
+                rangeBuf.flip();
+                assertEquals(5.0f, rangeBuf.getFloat(), 0.0f);
+            }
+        }
+        assertTrue(shard2.isFile());
+    }
+
+    @Test
+    @DisplayName("Split GGUF fails closed when any sibling shard is missing")
+    void testSplitGgufFailsClosedWhenShardMissing() throws IOException {
+        Map<String, Object> shard1Meta = new LinkedHashMap<>();
+        shard1Meta.put(GGUFHeader.KEY_GENERAL_ARCHITECTURE, "llama");
+        shard1Meta.put(GGUFHeader.KEY_SPLIT_NO, (short) 0);
+        shard1Meta.put(GGUFHeader.KEY_SPLIT_COUNT, (short) 3);
+
+        File shard1 = writeCustomGGUF("missing-test-00001-of-00003.gguf", shard1Meta, null, null);
+        writeCustomGGUF("missing-test-00003-of-00003.gguf", Map.of(GGUFHeader.KEY_SPLIT_COUNT, (short) 3), null, null);
+
+        IOException err = assertThrows(IOException.class, () -> {
+            try (GGUFReader reader = new GGUFReader(shard1)) {
+                reader.readHeader();
+            }
+        });
+        assertTrue(err.getMessage().contains("missing-test-00002-of-00003.gguf"),
+                "Error must identify the missing shard: " + err.getMessage());
+    }
+
+    @Test
+    @DisplayName("Split GGUF rejects split.count > 1 on non-split filename")
+    void testSplitGgufRejectsNonSplitFilename() throws IOException {
+        File nonSplit = writeCustomGGUF("renamed.gguf",
+                Map.of(GGUFHeader.KEY_SPLIT_COUNT, (short) 2), null, null);
+
+        assertThrows(GGMLImportException.class, () -> {
+            try (GGUFReader reader = new GGUFReader(nonSplit)) {
+                reader.readHeader();
+            }
+        });
+    }
+
+    private File writeCustomGGUF(String fileName, Map<String, Object> metadata,
+                                 String tensorName, float[] tensorValues) throws IOException {
+        File file = tempDir.resolve(fileName).toFile();
+        ByteBuffer buf = ByteBuffer.allocate(64 * 1024).order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0x46554747);
+        buf.putInt(3);
+        buf.putLong(tensorName == null ? 0L : 1L);
+        buf.putLong(metadata.size());
+
+        for (Map.Entry<String, Object> entry : metadata.entrySet()) {
+            byte[] keyBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
+            buf.putLong(keyBytes.length);
+            buf.put(keyBytes);
+            Object val = entry.getValue();
+            if (val instanceof String) {
+                byte[] valBytes = ((String) val).getBytes(StandardCharsets.UTF_8);
+                buf.putInt(8); // STRING
+                buf.putLong(valBytes.length);
+                buf.put(valBytes);
+            } else if (val instanceof Short) {
+                buf.putInt(2); // UINT16
+                buf.putShort((Short) val);
+            } else if (val instanceof Integer) {
+                buf.putInt(5); // INT32
+                buf.putInt((Integer) val);
+            } else {
+                throw new IllegalArgumentException("Unsupported test metadata value: " + val);
+            }
+        }
+
+        if (tensorName != null) {
+            byte[] nameBytes = tensorName.getBytes(StandardCharsets.UTF_8);
+            buf.putLong(nameBytes.length);
+            buf.put(nameBytes);
+            buf.putInt(1);
+            buf.putLong(tensorValues.length);
+            buf.putInt(GGMLDataType.GGML_TYPE_F32.getTypeId());
+            buf.putLong(0L);
+        }
+
+        int aligned = ((buf.position() + 31) / 32) * 32;
+        while (buf.position() < aligned) {
+            buf.put((byte) 0);
+        }
+        if (tensorValues != null) {
+            for (float v : tensorValues) {
+                buf.putFloat(v);
+            }
+        }
+
+        byte[] out = new byte[buf.position()];
+        buf.flip();
+        buf.get(out);
+        try (FileOutputStream fos = new FileOutputStream(file)) {
+            fos.write(out);
+        }
+        return file;
     }
 
     private File createMinimalGGUFFile() throws IOException {
