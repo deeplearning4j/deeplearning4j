@@ -1677,11 +1677,13 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
 
     // Fast path for stable single-output view slots when no migration buffers exist:
-    // if the op has no ViewOffsetFn (e.g. reshape, permute, transpose), its existing
-    // view validity depends ONLY on (input0, cached, cachedOutShape) — never on runtime
-    // shape-tensor values in input[1+] — so even value-dependent-shape views like
-    // reshape(x, stack(...)) can confirm exact identity in O(1) pointer checks.
-    const bool allowFastViewIdentity = !slot.hasValueDependentShape() || !slotHasViewOffsetFn;
+    // if the op has no ViewOffsetFn (e.g. reshape, permute, transpose) OR has only a
+    // single input (e.g. static-iArgs strided_slice with no runtime begin/end/stride
+    // tensors in input[1+]), its existing view validity depends ONLY on
+    // (input0, cached, cachedOutShape) — so even value-dependent-shape views confirm
+    // exact identity in O(1) pointer checks.
+    const bool allowFastViewIdentity =
+        !slot.hasValueDependentShape() || !slotHasViewOffsetFn || slot.wiring.numInputs == 1;
     if (!hasMigrationBuffers && vIdent.valid && allowFastViewIdentity &&
         slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
         slot.wiring.numInputs >= 1) {

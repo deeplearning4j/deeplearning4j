@@ -2068,14 +2068,6 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
   // exercised for any otherwise capturable gap.
   const bool blockExtWorkspace = Environment::getInstance().dspGapCaptureBlockExternalWorkspace();
 
-  int gapSize = endSlot - startSlot + 1;
-  if (gapSize > maxCapturableGapSlots) {
-    DSP_DIAG(SEGMENT,
-             "isGapRangeCaptureSafe [%d-%d] UNSAFE: gapSize=%d > maxCapturableGapSlots=%d",
-             startSlot, endSlot, gapSize, maxCapturableGapSlots);
-    return false;
-  }
-
   int computeSlots = 0;
   int externalWorkspaceSlots = 0;
   int firstExternalWorkspaceSlot = -1;
@@ -2096,12 +2088,19 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
                startSlot, endSlot, s, slots[s].ident.opName.c_str());
       return false;
     }
-    // Zero-compute view/identity/frozen slots are capture-safe. For a
-    // value-dependent view, the shape descriptor and ConstantShapeBuffer are
-    // sealed during warmup, while the segment create-value replay key detects
+    // Zero-compute view/identity/frozen slots are capture-safe and record no
+    // CUDA graph nodes, so they do not count against maxCapturableGapSlots.
+    // For a value-dependent view, the shape descriptor and ConstantShapeBuffer
+    // are sealed during warmup, while the segment create-value replay key detects
     // any changed graph-baked control values before replay.
     if (slots[s].aliasesInput() || slots[s].frozenConstantSlot()) continue;
     computeSlots++;
+    if (computeSlots > maxCapturableGapSlots) {
+      DSP_DIAG(SEGMENT,
+               "isGapRangeCaptureSafe [%d-%d] UNSAFE: computeSlots=%d > maxCapturableGapSlots=%d",
+               startSlot, endSlot, computeSlots, maxCapturableGapSlots);
+      return false;
+    }
 
     bool usesExternalWorkspace = slots[s].hasOpTrait(sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE);
     if (slots[s].hasOpTrait(sd::ops::OP_TRAIT_ATTENTION) &&
@@ -3117,13 +3116,14 @@ Status NativeDynamicShapePlan::compositeReplay(
   };
   bool gapSlotsExecutedSinceArgCopy = false;
   for (auto& unit : sched.units) {
-    checkReplayCudaError("unit-entry", unit.startSlot, unit.endSlot);
     // ── Merged group: non-leader units skip entirely ──
     // The leader does dirty-mark + tickWriteDevice for ALL slots in the group
-    // using pre-computed mergedGroupSlotRanges, so non-leaders are pure no-ops.
+    // using pre-computed mergedGroupSlotRanges, so non-leaders are pure no-ops
+    // and need no per-unit cudaPeekAtLastError() TLS check.
     if (unit.mergedGroupId >= 0 && !unit.isMergedLeader) {
       continue;
     }
+    checkReplayCudaError("unit-entry", unit.startSlot, unit.endSlot);
 
     // ── Merged group leader: launch the merged graph ──
     if (unit.mergedGroupId >= 0 && unit.isMergedLeader) {
