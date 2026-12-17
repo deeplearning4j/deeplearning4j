@@ -543,6 +543,166 @@ SD_KERNEL void causalConv1dWindowFusedKernel(
     }
 }
 
+template <typename W, typename AccT>
+SD_DEVICE SD_INLINE void loadCausalConvWeight4(
+    const W* __restrict__ weight,
+    const LongType wBase,
+    const LongType wDimStride,
+    AccT& w0, AccT& w1, AccT& w2, AccT& w3) {
+    if (wDimStride == 1) {
+        const W* wPtr = weight + wBase;
+        if constexpr (std::is_same<W, float>::value) {
+            if ((reinterpret_cast<uintptr_t>(wPtr) & 15u) == 0u) {
+                const float4 v = *reinterpret_cast<const float4*>(wPtr);
+                w3 = static_cast<AccT>(v.x);
+                w2 = static_cast<AccT>(v.y);
+                w1 = static_cast<AccT>(v.z);
+                w0 = static_cast<AccT>(v.w);
+                return;
+            }
+        } else if constexpr (sizeof(W) == 2) {
+            if ((reinterpret_cast<uintptr_t>(wPtr) & 7u) == 0u) {
+                const uint2 raw = *reinterpret_cast<const uint2*>(wPtr);
+                W tmp[4];
+                memcpy(tmp, &raw, sizeof(tmp));
+                w3 = static_cast<AccT>(tmp[0]);
+                w2 = static_cast<AccT>(tmp[1]);
+                w1 = static_cast<AccT>(tmp[2]);
+                w0 = static_cast<AccT>(tmp[3]);
+                return;
+            }
+        }
+        w3 = static_cast<AccT>(wPtr[0]);
+        w2 = static_cast<AccT>(wPtr[1]);
+        w1 = static_cast<AccT>(wPtr[2]);
+        w0 = static_cast<AccT>(wPtr[3]);
+        return;
+    }
+    w3 = static_cast<AccT>(weight[wBase]);
+    w2 = static_cast<AccT>(weight[wBase + wDimStride]);
+    w1 = static_cast<AccT>(weight[wBase + 2 * wDimStride]);
+    w0 = static_cast<AccT>(weight[wBase + 3 * wDimStride]);
+}
+
+// Register-resident K == 4 specialization of causalConv1dWindowFusedKernel:
+// eliminates all runtime-indexed local arrays (wReg/sReg/xReg/hist) so NVCC keeps
+// weights, convolution history, and prefix/final state strictly in registers (zero
+// local-memory spills), while preserving the exact reproducible::add/multiply order.
+template <typename X, typename W, typename S>
+SD_KERNEL void causalConv1dWindowFusedK4Kernel(
+    const X* __restrict__ x,
+    const W* __restrict__ weight,
+    const X* __restrict__ bias,
+    const S* stateIn,
+    const LongType* __restrict__ actualLen,
+    X* __restrict__ out,
+    S* stateOut,
+    S* __restrict__ prefixOut,
+    const LongType prefixW,
+    const LongType B, const LongType L, const LongType D,
+    const int activation,
+    const LongType xS0, const LongType xS1, const LongType xS2,
+    const LongType wChanStride, const LongType wDimStride,
+    const LongType biasStride,
+    const LongType oS0, const LongType oS1, const LongType oS2,
+    const LongType siS0, const LongType siS1, const LongType siS2,
+    const LongType soS0, const LongType soS1, const LongType soS2,
+    const LongType pS0, const LongType pS1, const LongType pS2, const LongType pS3) {
+
+    using PromotedT = typename sd::math::promote_type3<X, W, S>::type;
+    using AccT = typename simdOps::AggregateType<PromotedT>::type;
+
+    const LongType row = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= B * D) return;
+
+    const LongType b = (B == 1) ? 0 : (row / D);
+    const LongType d = (B == 1) ? row : (row - b * D);
+
+    AccT w0, w1, w2, w3;
+    loadCausalConvWeight4<W, AccT>(weight, d * wChanStride, wDimStride, w0, w1, w2, w3);
+
+    const bool hasBias = (bias != nullptr);
+    const AccT biasVal = hasBias ? static_cast<AccT>(bias[d * biasStride]) : static_cast<AccT>(0);
+
+    const LongType xBD = b * xS0 + d * xS2;
+    const LongType oBD = b * oS0 + d * oS2;
+    const LongType siBD = b * siS0 + d * siS1;
+    const LongType soBD = b * soS0 + d * soS1;
+
+    S st0 = static_cast<S>(0);
+    S st1 = static_cast<S>(0);
+    S st2 = static_cast<S>(0);
+    if (stateIn != nullptr) {
+        st0 = stateIn[siBD];
+        st1 = stateIn[siBD + siS2];
+        st2 = stateIn[siBD + 2 * siS2];
+    }
+
+    LongType effectiveLen = L;
+    if (actualLen != nullptr) {
+        effectiveLen = actualLen[0];
+        if (effectiveLen < 0) effectiveLen = 0;
+        if (effectiveLen > L) effectiveLen = L;
+    }
+
+    const LongType activePrefixes =
+        (prefixOut != nullptr && prefixW > 0) ? (effectiveLen < prefixW ? effectiveLen : prefixW) : 0;
+    const LongType pBD = (activePrefixes > 0) ? (b * pS1 + d * pS2) : 0;
+
+    AccT h1 = static_cast<AccT>(st2);
+    AccT h2 = static_cast<AccT>(st1);
+    AccT h3 = static_cast<AccT>(st0);
+
+    S final0 = st0;
+    S final1 = st1;
+    S final2 = st2;
+
+    for (LongType t = 0; t < L; ++t) {
+        const X xRaw = x[xBD + t * xS1];
+        const AccT xVal = static_cast<AccT>(xRaw);
+
+        AccT sum = static_cast<AccT>(0);
+        sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w0, xVal));
+        sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w1, h1));
+        sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w2, h2));
+        sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w3, h3));
+        if (hasBias) {
+            sum = reproducible::add<AccT>(sum, biasVal);
+        }
+        if (activation == 1) {
+            const AccT one = static_cast<AccT>(1);
+            const AccT sigmoid = reproducible::divide<AccT>(
+                one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
+            sum = reproducible::multiply<AccT>(sum, sigmoid);
+        }
+        out[oBD + t * oS1] = static_cast<X>(sum);
+
+        h3 = h2;
+        h2 = h1;
+        h1 = xVal;
+
+        st0 = st1;
+        st1 = st2;
+        st2 = static_cast<S>(xRaw);
+
+        if (t < activePrefixes) {
+            const LongType pBase = t * pS0 + pBD;
+            prefixOut[pBase] = st0;
+            prefixOut[pBase + pS3] = st1;
+            prefixOut[pBase + 2 * pS3] = st2;
+        }
+        if (t + 1 == effectiveLen) {
+            final0 = st0;
+            final1 = st1;
+            final2 = st2;
+        }
+    }
+
+    stateOut[soBD] = final0;
+    stateOut[soBD + soS2] = final1;
+    stateOut[soBD + 2 * soS2] = final2;
+}
+
 template <typename X, typename W, typename S>
 static void launchCausalConv1d(
     const X* x, const W* weight, const X* bias, const S* stateIn,
@@ -560,6 +720,21 @@ static void launchCausalConv1d(
     cudaStream_t stream) {
 
     const LongType stateLen = (K - 1) * dilation;
+
+    // Fast path 0: register-resident K == 4 decode/MTP window (1 <= L <= 8, dilation == 1)
+    // eliminates local-memory array spills and handles both L == 1 (with or without prefix) and short windows.
+    if (dilation == 1 && K == 4 && L >= 1 && L <= 8 && B * D > 0 &&
+        xOutDisjoint && xStateOutDisjoint && xPrefixDisjoint) {
+        const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
+        causalConv1dWindowFusedK4Kernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
+            x, weight, bias, stateIn, actualLen, out, stateOut, prefixOut, prefixW,
+            B, L, D, activation,
+            xS0, xS1, xS2, wChanStride, wDimStride, biasStride,
+            oS0, oS1, oS2, siS0, siS1, siS2, soS0, soS1, soS2,
+            pS0, pS1, pS2, pS3);
+        DebugHelper::checkGlobalErrorCode("causalConv1dWindowFusedK4Kernel failed");
+        return;
+    }
 
     // Fast path 1: single-step decode (L == 1, no prefix capture, K > 1, dilation == 1) fuses conv + state shift into one launch.
     if (dilation == 1 && L == 1 && prefixOut == nullptr && K > 1 && B * D > 0 && xOutDisjoint && xStateOutDisjoint) {

@@ -5833,7 +5833,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // afresh. A segment still sealed or holding any graph handle on this device
   // counts as baking it (conservative). This pass already published and
   // cleared this device's pending write-backs, so none refers to the baseline.
-  auto pruneUncapturedManagedBaseline = [&](int extIdx) -> bool {
+  auto hasLiveCaptureReadingExt = [&](int extIdx) -> bool {
     for (const auto& seg : segments_) {
       bool holdsCapture = seg.exec.replayHandle != nullptr || seg.exec.segPhase.isSealed();
       for (const auto& h : seg.exec.compositeReplaySchedule.mergedReplayHandles) {
@@ -5854,10 +5854,14 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         const SlotWiring& w = slots_[s].wiring;
         if (w.inputSourceIndices == nullptr) continue;
         for (int j = 0; j < w.numInputs; j++) {
-          if (w.inputSourceIndices[j] == -(extIdx + 1)) return false;
+          if (w.inputSourceIndices[j] == -(extIdx + 1)) return true;
         }
       }
     }
+    return false;
+  };
+  auto pruneUncapturedManagedBaseline = [&](int extIdx) -> bool {
+    if (hasLiveCaptureReadingExt(extIdx)) return false;
     auto deviceBaked = managedExtBakedAddrs_.find(currentDevice);
     if (deviceBaked == managedExtBakedAddrs_.end()) return false;
     auto baked = deviceBaked->second.find(extIdx);
@@ -5881,6 +5885,20 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     if (routed && drifted && pruneUncapturedManagedBaseline(i)) {
       routed = isDeviceManagedExternalInputIdentityChecked(currentDevice, i, ext, drifted,
                                                            bakedAddr, reboundEvent);
+    }
+    // If ext[i] was registered as device-managed AFTER a live capture on this device
+    // already baked its staging buffer (no raw baked baseline in managedExtBakedAddrs_
+    // for (currentDevice, i), while a staging buffer exists and a live capture reads i),
+    // skipping staging would leave the captured graph reading stale pre-registration
+    // bytes from the staging buffer forever. Route through staging until re-captured.
+    if (routed && !drifted && existingStagingFor(i) != nullptr) {
+      auto deviceBaked = managedExtBakedAddrs_.find(currentDevice);
+      const bool hasBakedRaw =
+          deviceBaked != managedExtBakedAddrs_.end() &&
+          deviceBaked->second.find(i) != deviceBaked->second.end();
+      if (!hasBakedRaw && hasLiveCaptureReadingExt(i)) {
+        return false;
+      }
     }
     return routed;
   };
