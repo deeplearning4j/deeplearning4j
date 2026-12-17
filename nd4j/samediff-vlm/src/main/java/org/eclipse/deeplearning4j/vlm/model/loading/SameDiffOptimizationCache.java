@@ -78,7 +78,8 @@ public class SameDiffOptimizationCache {
             SmolDoclingExternalKvToInPlacePatch.SCHEMA_VERSION
                     + "+" + OnnxGqaPresentKvToInPlacePatch.SCHEMA_VERSION
                     + "+" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION
-                    + "+" + SameDiffSerializer.loadSemanticsVersion();
+                    + "+" + SameDiffSerializer.loadSemanticsVersion()
+                    + "+" + GraphOptimizer.SCHEMA_VERSION;
 
     /**
      * Per-JVM cached optimizer fingerprint.  Computed once from buildInfo() on first

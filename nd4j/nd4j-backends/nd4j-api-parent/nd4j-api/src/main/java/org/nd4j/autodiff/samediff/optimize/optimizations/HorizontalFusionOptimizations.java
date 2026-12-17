@@ -38,6 +38,7 @@ import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -46,22 +47,26 @@ import java.util.*;
 /**
  * Horizontal fusion optimizations: batching multiple independent ops of the same type.
  *
- * Primary pattern: Parallel Matmul Fusion
+ * Primary patterns:
+ * 1. Parallel Matmul Fusion:
  * When multiple matmuls share the same activation input but use different constant weight matrices,
  * fuse them into a single matmul with concatenated weights, then split the output.
  *
- * Example (Q/K/V projections in attention):
- *   Q = matmul(X, Wq)    [X: (B,D), Wq: (D,Hq)]
- *   K = matmul(X, Wk)    [X: (B,D), Wk: (D,Hk)]
- *   V = matmul(X, Wv)    [X: (B,D), Wv: (D,Hv)]
- * Becomes:
- *   QKV = matmul(X, concat(Wq, Wk, Wv, axis=1))  [X: (B,D), W: (D, Hq+Hk+Hv)]
- *   Q = slice(QKV, 0, Hq)
- *   K = slice(QKV, Hq, Hk)
- *   V = slice(QKV, Hq+Hk, Hv)
+ * 2. Adjacent FusedRoPE Fusion:
+ * When multiple FusedRoPE ops operate on contiguous adjacent last-axis slices of the same 3D
+ * projection tensor (e.g. Q and K sliced from a fused QKV matmul) with identical RoPE parameters
+ * and head dimension, fuse them into a single FusedRoPE launch over the combined heads and slice
+ * the rotated outputs back.
  */
 @Slf4j
 public class HorizontalFusionOptimizations extends BaseOptimizerSet {
+
+    @Override
+    public List<Optimizer> getOptimizers() {
+        // Deterministic ordering: fuse parallel Q/K/V matmuls first so FuseAdjacentFusedRoPE
+        // immediately sees the contiguous Q/K strided_slice outputs in the same optimizer iteration.
+        return Arrays.asList(new FuseParallelMatmuls(), new FuseAdjacentFusedRoPE());
+    }
 
     /**
      * Fuses parallel matmuls that share the same activation input.
@@ -724,6 +729,604 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             }
             // matmul output can never be 1D — enforce minimum of 2
             return Math.max(rank, 2);
+        }
+    }
+
+    /**
+     * Fuses adjacent {@link FusedRoPE} ops whose inputs are contiguous last-axis slices of the same
+     * rank-3 tensor (typically Q and K produced by {@link FuseParallelMatmuls} over QKV projections).
+     *
+     * <p>Because RoPE rotates every head independently with identical cos/sin or position arguments,
+     * fusing Q ([B, S, Hq, D]) and K ([B, S, Hk, D]) into a single {@code fused_rope} over
+     * {@code [B, S, Hq + Hk, D]} followed by zero-copy {@code strided_slice} views is 0-ULP
+     * bit-identical while halving RoPE kernel launches and dynamic reshape/shape-arithmetic ops.</p>
+     */
+    public static class FuseAdjacentFusedRoPE implements Optimizer {
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return Collections.singleton(FusedRoPE.class);
+        }
+
+        private static final class RopeBranch {
+            final SameDiffOp ropeOp;
+            final String ropeOutName;
+            final List<String> auxInputs;
+            final long[] iArgs;
+            final double[] tArgs;
+
+            final SameDiffOp inReshapeOp;
+            final String inReshapeOutName;
+            final String targetShapeVarName;
+            final SameDiffOp stackOp;
+            final String dim0VarName;
+            final String dim1VarName;
+            final boolean dim0FromSliceShape;
+            final boolean dim1FromSliceShape;
+            final String sliceShapeVarName;
+            final SameDiffOp sliceShapeOp;
+
+            final SameDiffOp sliceOp;
+            final String sliceOutName;
+            final String baseVarName;
+            final long begin;
+            final long end;
+            final long width;
+            final long numHeads;
+            final long headDim;
+
+            final boolean hasOutReshape;
+            final SameDiffOp outReshapeOp;
+            final String finalOutputName;
+
+            RopeBranch(SameDiffOp ropeOp, String ropeOutName, List<String> auxInputs,
+                       long[] iArgs, double[] tArgs,
+                       SameDiffOp inReshapeOp, String inReshapeOutName,
+                       String targetShapeVarName, SameDiffOp stackOp,
+                       String dim0VarName, String dim1VarName,
+                       boolean dim0FromSliceShape, boolean dim1FromSliceShape,
+                       String sliceShapeVarName, SameDiffOp sliceShapeOp,
+                       SameDiffOp sliceOp, String sliceOutName, String baseVarName,
+                       long begin, long end, long width, long numHeads, long headDim,
+                       boolean hasOutReshape, SameDiffOp outReshapeOp, String finalOutputName) {
+                this.ropeOp = ropeOp;
+                this.ropeOutName = ropeOutName;
+                this.auxInputs = auxInputs;
+                this.iArgs = iArgs;
+                this.tArgs = tArgs;
+                this.inReshapeOp = inReshapeOp;
+                this.inReshapeOutName = inReshapeOutName;
+                this.targetShapeVarName = targetShapeVarName;
+                this.stackOp = stackOp;
+                this.dim0VarName = dim0VarName;
+                this.dim1VarName = dim1VarName;
+                this.dim0FromSliceShape = dim0FromSliceShape;
+                this.dim1FromSliceShape = dim1FromSliceShape;
+                this.sliceShapeVarName = sliceShapeVarName;
+                this.sliceShapeOp = sliceShapeOp;
+                this.sliceOp = sliceOp;
+                this.sliceOutName = sliceOutName;
+                this.baseVarName = baseVarName;
+                this.begin = begin;
+                this.end = end;
+                this.width = width;
+                this.numHeads = numHeads;
+                this.headDim = headDim;
+                this.hasOutReshape = hasOutReshape;
+                this.outReshapeOp = outReshapeOp;
+                this.finalOutputName = finalOutputName;
+            }
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!(op.getOp() instanceof FusedRoPE)) return false;
+
+            RopeBranch anchor = parseBranch(sd, helper, op, constantArrays, variablesArrays);
+            if (anchor == null) return false;
+
+            Variable baseVar = getVar(sd, helper, anchor.baseVarName);
+            if (baseVar == null || baseVar.getInputsForOp() == null || baseVar.getInputsForOp().size() < 2) {
+                return false;
+            }
+
+            List<RopeBranch> compatible = new ArrayList<>();
+            Set<String> seenRopeOps = new HashSet<>();
+            compatible.add(anchor);
+            seenRopeOps.add(anchor.ropeOp.getName());
+
+            for (String consumerName : new ArrayList<>(baseVar.getInputsForOp())) {
+                SameDiffOp candSliceOp = sd.getOps().get(consumerName);
+                if (candSliceOp == null || candSliceOp.getOp() == null
+                        || !"strided_slice".equals(candSliceOp.getOp().opName())) {
+                    continue;
+                }
+                List<String> sliceOuts = candSliceOp.getOutputsOfOp();
+                if (sliceOuts == null || sliceOuts.size() != 1) continue;
+                Variable sliceVar = getVar(sd, helper, sliceOuts.get(0));
+                if (sliceVar == null || sliceVar.getInputsForOp() == null) continue;
+
+                for (String sliceConsumerName : new ArrayList<>(sliceVar.getInputsForOp())) {
+                    SameDiffOp candReshapeOp = sd.getOps().get(sliceConsumerName);
+                    if (candReshapeOp == null || candReshapeOp.getOp() == null
+                            || !"reshape".equals(candReshapeOp.getOp().opName())) {
+                        continue;
+                    }
+                    List<String> reshapeOuts = candReshapeOp.getOutputsOfOp();
+                    if (reshapeOuts == null || reshapeOuts.size() != 1) continue;
+                    Variable reshapeVar = getVar(sd, helper, reshapeOuts.get(0));
+                    if (reshapeVar == null || reshapeVar.getInputsForOp() == null
+                            || reshapeVar.getInputsForOp().size() != 1) {
+                        continue;
+                    }
+                    String candRopeOpName = reshapeVar.getInputsForOp().get(0);
+                    if (!seenRopeOps.add(candRopeOpName)) continue;
+                    SameDiffOp candRopeOp = sd.getOps().get(candRopeOpName);
+                    if (candRopeOp == null || !(candRopeOp.getOp() instanceof FusedRoPE)) continue;
+
+                    RopeBranch cand = parseBranch(sd, helper, candRopeOp, constantArrays, variablesArrays);
+                    if (cand != null && isCompatible(anchor, cand)) {
+                        compatible.add(cand);
+                    }
+                }
+            }
+
+            if (compatible.size() < 2) return false;
+
+            compatible.sort(Comparator.comparingLong(b -> b.begin));
+
+            // Find the maximal contiguous slice run containing the anchor branch.
+            int anchorIdx = -1;
+            for (int i = 0; i < compatible.size(); i++) {
+                if (compatible.get(i).ropeOp.getName().equals(anchor.ropeOp.getName())) {
+                    anchorIdx = i;
+                    break;
+                }
+            }
+            if (anchorIdx < 0) return false;
+
+            int runStart = anchorIdx;
+            while (runStart > 0 && compatible.get(runStart - 1).end == compatible.get(runStart).begin) {
+                runStart--;
+            }
+            int runEnd = anchorIdx;
+            while (runEnd + 1 < compatible.size() && compatible.get(runEnd).end == compatible.get(runEnd + 1).begin) {
+                runEnd++;
+            }
+            if (runEnd - runStart + 1 < 2) return false;
+
+            List<RopeBranch> group = compatible.subList(runStart, runEnd + 1);
+            long combinedBegin = group.get(0).begin;
+            long combinedEnd = group.get(group.size() - 1).end;
+            long combinedWidth = combinedEnd - combinedBegin;
+            long headDim = anchor.headDim;
+            if (combinedWidth <= 0 || combinedWidth % headDim != 0) return false;
+            long combinedHeads = combinedWidth / headDim;
+
+            // Validate FusedRoPE constructor support before mutating the graph.
+            if (!supportsFusedRopeClone(anchor)) return false;
+
+            log.debug("FuseAdjacentFusedRoPE: fusing {} adjacent FusedRoPE ops on '{}' [{}..{}) (heads={}, headDim={}, out3d={})",
+                    group.size(), anchor.baseVarName, combinedBegin, combinedEnd,
+                    combinedHeads, headDim, anchor.hasOutReshape);
+
+            // 1. Create combined contiguous 3D slice [B, S, combinedWidth]
+            SDVariable baseSdVar = sd.getVariable(anchor.baseVarName);
+            String qkSliceName = uniqueVarName(sd, anchor.baseVarName + "_hfused_rope_slice");
+            SDVariable qkSlice = sd.stridedSlice(qkSliceName, baseSdVar,
+                    new long[]{0L, 0L, combinedBegin},
+                    new long[]{0L, 0L, combinedEnd},
+                    new long[]{1L, 1L, 1L},
+                    3, 3, 0, 0, 0);
+
+            // 2. Build dynamic target shape [B, S, combinedHeads, headDim]
+            SDVariable qkShape = null;
+            SDVariable dim0Var;
+            SDVariable dim1Var;
+            boolean shareLeadingVars = true;
+            for (int i = 1; i < group.size(); i++) {
+                if (!group.get(0).dim0VarName.equals(group.get(i).dim0VarName)
+                        || !group.get(0).dim1VarName.equals(group.get(i).dim1VarName)) {
+                    shareLeadingVars = false;
+                    break;
+                }
+            }
+            boolean needQkShape = anchor.hasOutReshape || !shareLeadingVars;
+            if (needQkShape) {
+                qkShape = sd.shape(uniqueVarName(sd, qkSliceName + "_shape"), qkSlice);
+            }
+            if (shareLeadingVars) {
+                dim0Var = sd.getVariable(anchor.dim0VarName);
+                dim1Var = sd.getVariable(anchor.dim1VarName);
+            } else {
+                SDVariable idx0 = sd.constant(uniqueVarName(sd, qkSliceName + "_idx0"), Nd4j.scalar(0L));
+                SDVariable idx1 = sd.constant(uniqueVarName(sd, qkSliceName + "_idx1"), Nd4j.scalar(1L));
+                dim0Var = sd.gather(uniqueVarName(sd, qkSliceName + "_dim0"), qkShape, idx0, 0);
+                dim1Var = sd.gather(uniqueVarName(sd, qkSliceName + "_dim1"), qkShape, idx1, 0);
+            }
+            DataType dimDtype = (dim0Var != null && dim0Var.dataType() != null && dim0Var.dataType().isIntType())
+                    ? dim0Var.dataType() : DataType.INT64;
+            SDVariable headsConst = sd.constant(uniqueVarName(sd, qkSliceName + "_heads"),
+                    Nd4j.scalar(dimDtype, combinedHeads));
+            SDVariable headDimConst = sd.constant(uniqueVarName(sd, qkSliceName + "_headdim"),
+                    Nd4j.scalar(dimDtype, headDim));
+            SDVariable qkTargetShape = sd.stack(uniqueVarName(sd, qkSliceName + "_target4d"), 0,
+                    dim0Var, dim1Var, headsConst, headDimConst);
+
+            // 3. Reshape [B, S, combinedWidth] -> [B, S, combinedHeads, headDim] and run single FusedRoPE
+            SDVariable qkHeads = sd.reshape(uniqueVarName(sd, qkSliceName + "_heads4d"), qkSlice, qkTargetShape);
+            SDVariable qkRoped = createClonedFusedRope(sd, qkHeads, anchor, uniqueVarName(sd, qkSliceName + "_rope"));
+
+            // 4. Slice each branch's rotated output (either 3D after single un-reshape, or 4D along heads axis)
+            SDVariable sliceOutSource = anchor.hasOutReshape
+                    ? sd.reshape(uniqueVarName(sd, qkSliceName + "_out3d"), qkRoped, qkShape)
+                    : qkRoped;
+
+            List<String> tempOutNames = new ArrayList<>(group.size());
+            long widthOffset = 0;
+            long headOffset = 0;
+            for (RopeBranch branch : group) {
+                String tempOutName = uniqueVarName(sd, branch.finalOutputName + "__hfrslice");
+                if (anchor.hasOutReshape) {
+                    sd.stridedSlice(tempOutName, sliceOutSource,
+                            new long[]{0L, 0L, widthOffset},
+                            new long[]{0L, 0L, widthOffset + branch.width},
+                            new long[]{1L, 1L, 1L},
+                            3, 3, 0, 0, 0);
+                } else {
+                    // Rank-4 slice along axis 2 (numHeads); mask dims 0, 1, 3 (0b1011 = 11)
+                    sd.stridedSlice(tempOutName, sliceOutSource,
+                            new long[]{0L, 0L, headOffset, 0L},
+                            new long[]{0L, 0L, headOffset + branch.numHeads, 0L},
+                            new long[]{1L, 1L, 1L, 1L},
+                            11, 11, 0, 0, 0);
+                }
+                tempOutNames.add(tempOutName);
+                widthOffset += branch.width;
+                headOffset += branch.numHeads;
+            }
+
+            // 5. Redirect consumers, remove replaced ops/vars, rename outputs back to original names
+            List<String> graphOutputs = sd.outputs();
+            for (int i = 0; i < group.size(); i++) {
+                RopeBranch branch = group.get(i);
+                String origOutName = branch.finalOutputName;
+                String tempOutName = tempOutNames.get(i);
+
+                OptimizationUtils.replaceOpInputsWith(sd, helper, origOutName, tempOutName);
+
+                boolean wasOutput = graphOutputs != null && graphOutputs.remove(origOutName);
+
+                if (branch.hasOutReshape) {
+                    OptimizationUtils.removeOp(sd, helper, branch.outReshapeOp.getName());
+                    OptimizationUtils.removeVariable(sd, helper, origOutName);
+                }
+                OptimizationUtils.removeOp(sd, helper, branch.ropeOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, branch.ropeOutName);
+
+                OptimizationUtils.removeOp(sd, helper, branch.inReshapeOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, branch.inReshapeOutName);
+
+                // Clean up now-dead per-branch shape-derivation chain and original slice in reverse dependency order
+                removeIfDead(sd, helper, graphOutputs, branch.stackOp.getName(), branch.targetShapeVarName);
+                if (branch.dim0FromSliceShape) {
+                    SameDiffOp g0 = producerOp(sd, helper, branch.dim0VarName);
+                    if (g0 != null) removeIfDead(sd, helper, graphOutputs, g0.getName(), branch.dim0VarName);
+                }
+                if (branch.dim1FromSliceShape) {
+                    SameDiffOp g1 = producerOp(sd, helper, branch.dim1VarName);
+                    if (g1 != null) removeIfDead(sd, helper, graphOutputs, g1.getName(), branch.dim1VarName);
+                }
+                if (branch.sliceShapeOp != null && branch.sliceShapeVarName != null) {
+                    removeIfDead(sd, helper, graphOutputs, branch.sliceShapeOp.getName(), branch.sliceShapeVarName);
+                }
+                removeIfDead(sd, helper, graphOutputs, branch.sliceOp.getName(), branch.sliceOutName);
+
+                sd.renameVariable(tempOutName, origOutName);
+                if (wasOutput) {
+                    graphOutputs.add(origOutName);
+                }
+            }
+
+            return true;
+        }
+
+        private RopeBranch parseBranch(SameDiff sd, OptimizationHelper helper, SameDiffOp ropeOp,
+                                       ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (ropeOp == null || !(ropeOp.getOp() instanceof FusedRoPE)) return null;
+            List<String> ropeInputs = ropeOp.getInputsToOp();
+            List<String> ropeOutputs = ropeOp.getOutputsOfOp();
+            if (ropeInputs == null || ropeInputs.isEmpty() || ropeOutputs == null || ropeOutputs.size() != 1) {
+                return null;
+            }
+            FusedRoPE ropeFn = (FusedRoPE) ropeOp.getOp();
+            if ((ropeFn.bArgs() != null && ropeFn.bArgs().length > 0)
+                    || (ropeFn.dArgs() != null && ropeFn.dArgs().length > 0)) {
+                return null;
+            }
+
+            String inReshapeOutName = ropeInputs.get(0);
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(inReshapeOutName)) return null;
+
+            Variable inReshapeVar = getVar(sd, helper, inReshapeOutName);
+            if (inReshapeVar == null || inReshapeVar.getOutputOfOp() == null
+                    || inReshapeVar.getInputsForOp() == null
+                    || inReshapeVar.getInputsForOp().size() != 1
+                    || !ropeOp.getName().equals(inReshapeVar.getInputsForOp().get(0))) {
+                return null;
+            }
+            SameDiffOp inReshapeOp = sd.getOps().get(inReshapeVar.getOutputOfOp());
+            if (inReshapeOp == null || inReshapeOp.getOp() == null
+                    || !"reshape".equals(inReshapeOp.getOp().opName())) {
+                return null;
+            }
+            List<String> reshapeInputs = inReshapeOp.getInputsToOp();
+            if (reshapeInputs == null || reshapeInputs.size() != 2) return null;
+
+            String sliceOutName = reshapeInputs.get(0);
+            String targetShapeVarName = reshapeInputs.get(1);
+
+            // Check that sliceOutName is a rank-3 contiguous last-axis strided_slice on a single base tensor
+            Variable sliceVar = getVar(sd, helper, sliceOutName);
+            if (sliceVar == null || sliceVar.getOutputOfOp() == null) return null;
+            SameDiffOp sliceOp = sd.getOps().get(sliceVar.getOutputOfOp());
+            if (sliceOp == null || sliceOp.getOp() == null
+                    || !"strided_slice".equals(sliceOp.getOp().opName())
+                    || !(sliceOp.getOp() instanceof DynamicCustomOp)) {
+                return null;
+            }
+            List<String> sliceInputs = sliceOp.getInputsToOp();
+            if (sliceInputs == null || sliceInputs.size() != 1) return null;
+            long[] sliceIArgs = ((DynamicCustomOp) sliceOp.getOp()).iArgs();
+            // Rank-3 strided_slice: [beginMask, ellipsisMask, endMask, newAxisMask, shrinkAxisMask,
+            //                        b0, b1, b2, e0, e1, e2, s0, s1, s2]
+            if (sliceIArgs == null || sliceIArgs.length != 14) return null;
+            if (sliceIArgs[0] != 3L || sliceIArgs[1] != 0L || sliceIArgs[2] != 3L
+                    || sliceIArgs[3] != 0L || sliceIArgs[4] != 0L) {
+                return null;
+            }
+            if (sliceIArgs[11] != 1L || sliceIArgs[12] != 1L || sliceIArgs[13] != 1L) return null;
+            long begin = sliceIArgs[7];
+            long end = sliceIArgs[10];
+            if (begin < 0 || end <= begin) return null;
+            long width = end - begin;
+            String baseVarName = sliceInputs.get(0);
+
+            // Parse targetShapeVarName = stack(axis=0, dim0, dim1, dim2Const, dim3Const)
+            Variable targetShapeVar = getVar(sd, helper, targetShapeVarName);
+            if (targetShapeVar == null || targetShapeVar.getOutputOfOp() == null) return null;
+            SameDiffOp stackOp = sd.getOps().get(targetShapeVar.getOutputOfOp());
+            if (stackOp == null || stackOp.getOp() == null
+                    || !"stack".equals(stackOp.getOp().opName())
+                    || !(stackOp.getOp() instanceof DynamicCustomOp)) {
+                return null;
+            }
+            long[] stackIArgs = ((DynamicCustomOp) stackOp.getOp()).iArgs();
+            if (stackIArgs != null && stackIArgs.length > 0 && stackIArgs[0] != 0L) return null;
+            List<String> stackInputs = stackOp.getInputsToOp();
+            if (stackInputs == null || stackInputs.size() != 4) return null;
+
+            Long dim2 = getConstIntScalar(sd, constantArrays, variablesArrays, stackInputs.get(2));
+            Long dim3 = getConstIntScalar(sd, constantArrays, variablesArrays, stackInputs.get(3));
+            if (dim2 == null || dim3 == null) return null;
+
+            long numHeads;
+            long headDim;
+            if (dim2 == -1L && dim3 > 0L && width % dim3 == 0L) {
+                headDim = dim3;
+                numHeads = width / dim3;
+            } else if (dim2 > 0L && dim3 == -1L && width % dim2 == 0L) {
+                numHeads = dim2;
+                headDim = width / dim2;
+            } else if (dim2 > 0L && dim3 > 0L && dim2 * dim3 == width) {
+                numHeads = dim2;
+                headDim = dim3;
+            } else {
+                return null;
+            }
+            if (headDim <= 0 || headDim % 2 != 0 || numHeads <= 0) return null;
+
+            String dim0VarName = stackInputs.get(0);
+            String dim1VarName = stackInputs.get(1);
+
+            String shapeFromDim0 = sliceShapeOfGatherAxis(sd, helper, constantArrays, variablesArrays,
+                    dim0VarName, sliceOutName, 0L);
+            String shapeFromDim1 = sliceShapeOfGatherAxis(sd, helper, constantArrays, variablesArrays,
+                    dim1VarName, sliceOutName, 1L);
+            boolean dim0FromSliceShape = shapeFromDim0 != null;
+            boolean dim1FromSliceShape = shapeFromDim1 != null;
+            String sliceShapeVarName = (dim0FromSliceShape && shapeFromDim0.equals(shapeFromDim1))
+                    ? shapeFromDim0 : null;
+            SameDiffOp sliceShapeOp = sliceShapeVarName != null ? producerOp(sd, helper, sliceShapeVarName) : null;
+
+            // Detect optional 3D un-reshape: reshape(ropeOut, shape_of(sliceOut))
+            String ropeOutName = ropeOutputs.get(0);
+            boolean hasOutReshape = false;
+            SameDiffOp outReshapeOp = null;
+            String finalOutputName = ropeOutName;
+            if (graphOutputs == null || !graphOutputs.contains(ropeOutName)) {
+                Variable ropeOutVar = getVar(sd, helper, ropeOutName);
+                if (ropeOutVar != null && ropeOutVar.getInputsForOp() != null
+                        && ropeOutVar.getInputsForOp().size() == 1) {
+                    SameDiffOp candOutReshape = sd.getOps().get(ropeOutVar.getInputsForOp().get(0));
+                    if (candOutReshape != null && candOutReshape.getOp() != null
+                            && "reshape".equals(candOutReshape.getOp().opName())) {
+                        List<String> outReshapeIns = candOutReshape.getInputsToOp();
+                        List<String> outReshapeOuts = candOutReshape.getOutputsOfOp();
+                        if (outReshapeIns != null && outReshapeIns.size() == 2
+                                && ropeOutName.equals(outReshapeIns.get(0))
+                                && outReshapeOuts != null && outReshapeOuts.size() == 1
+                                && isShapeOf(sd, helper, outReshapeIns.get(1), sliceOutName)) {
+                            hasOutReshape = true;
+                            outReshapeOp = candOutReshape;
+                            finalOutputName = outReshapeOuts.get(0);
+                            if (sliceShapeVarName == null) {
+                                sliceShapeVarName = outReshapeIns.get(1);
+                                sliceShapeOp = producerOp(sd, helper, sliceShapeVarName);
+                            }
+                        }
+                    }
+                }
+            }
+
+            List<String> auxInputs = ropeInputs.size() > 1
+                    ? new ArrayList<>(ropeInputs.subList(1, ropeInputs.size()))
+                    : Collections.emptyList();
+            long[] iArgs = ropeFn.iArgs() != null ? ropeFn.iArgs().clone() : new long[0];
+            double[] tArgs = ropeFn.tArgs() != null ? ropeFn.tArgs().clone() : new double[0];
+
+            return new RopeBranch(ropeOp, ropeOutName, auxInputs, iArgs, tArgs,
+                    inReshapeOp, inReshapeOutName, targetShapeVarName, stackOp,
+                    dim0VarName, dim1VarName, dim0FromSliceShape, dim1FromSliceShape,
+                    sliceShapeVarName, sliceShapeOp,
+                    sliceOp, sliceOutName, baseVarName, begin, end, width, numHeads, headDim,
+                    hasOutReshape, outReshapeOp, finalOutputName);
+        }
+
+        private boolean isCompatible(RopeBranch a, RopeBranch b) {
+            if (!a.baseVarName.equals(b.baseVarName)) return false;
+            if (a.hasOutReshape != b.hasOutReshape) return false;
+            if (a.headDim != b.headDim) return false;
+            if (!a.auxInputs.equals(b.auxInputs)) return false;
+            if (!Arrays.equals(a.iArgs, b.iArgs)) return false;
+            if (!Arrays.equals(a.tArgs, b.tArgs)) return false;
+
+            boolean sameVars = a.dim0VarName.equals(b.dim0VarName) && a.dim1VarName.equals(b.dim1VarName);
+            boolean bothFromSliceShape = a.dim0FromSliceShape && a.dim1FromSliceShape
+                    && b.dim0FromSliceShape && b.dim1FromSliceShape;
+            return sameVars || bothFromSliceShape;
+        }
+
+        private boolean supportsFusedRopeClone(RopeBranch anchor) {
+            int auxCount = anchor.auxInputs.size();
+            long[] ia = anchor.iArgs;
+            double[] ta = anchor.tArgs;
+            if (auxCount == 2) {
+                // 3-input cached cos/sin form: C++ only uses iArgs[0] (ropeType); FlatBuffers
+                // round-trips may also carry default [ropeType, 0, 0] / [10000.0, 1.0] field args.
+                return ia.length >= 1;
+            }
+            if (auxCount == 1) {
+                if (ia.length == 3 && ia[1] == 0L && ta.length == 2) return true;
+                return ia.length == 2 && ia[0] == FusedRoPE.ROPE_TYPE_STANDARD
+                        && ta.length == 2 && ta[0] == 10000.0 && ta[1] == 1.0;
+            }
+            if (auxCount == 0) {
+                return ia.length == 3 && ta.length == 2;
+            }
+            return false;
+        }
+
+        private SDVariable createClonedFusedRope(SameDiff sd, SDVariable qkHeads, RopeBranch anchor, String outName) {
+            int auxCount = anchor.auxInputs.size();
+            long[] ia = anchor.iArgs;
+            double[] ta = anchor.tArgs;
+            SDVariable out;
+            if (auxCount == 2) {
+                SDVariable cos = sd.getVariable(anchor.auxInputs.get(0));
+                SDVariable sin = sd.getVariable(anchor.auxInputs.get(1));
+                out = new FusedRoPE(sd, qkHeads, cos, sin, (int) ia[0]).outputVariable();
+            } else if (auxCount == 1) {
+                SDVariable aux = sd.getVariable(anchor.auxInputs.get(0));
+                if (ia.length == 3 && ia[1] == 0L && ta.length == 2) {
+                    out = new FusedRoPE(sd, qkHeads, aux, (int) ia[0], ta[0], ta[1], (int) ia[2]).outputVariable();
+                } else {
+                    out = new FusedRoPE(sd, qkHeads, aux, (int) ia[1]).outputVariable();
+                }
+            } else {
+                out = new FusedRoPE(sd, qkHeads, (int) ia[0], (int) ia[1], ta[0], ta[1], (int) ia[2]).outputVariable();
+            }
+            out.rename(outName);
+            return out;
+        }
+
+        private String sliceShapeOfGatherAxis(SameDiff sd, OptimizationHelper helper,
+                                              ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                              String dimVarName, String sliceOutName, long expectedIndex) {
+            SameDiffOp gatherOp = producerOp(sd, helper, dimVarName);
+            if (gatherOp == null || gatherOp.getOp() == null || !"gather".equals(gatherOp.getOp().opName())) {
+                return null;
+            }
+            List<String> gInputs = gatherOp.getInputsToOp();
+            if (gInputs == null || gInputs.isEmpty()) return null;
+            long[] gIArgs = (gatherOp.getOp() instanceof DynamicCustomOp)
+                    ? ((DynamicCustomOp) gatherOp.getOp()).iArgs() : null;
+            long axis = (gIArgs != null && gIArgs.length > 0) ? gIArgs[0] : 0L;
+            if (axis != 0L) return null;
+
+            long idx;
+            if (gInputs.size() == 2) {
+                Long c = getConstIntScalar(sd, constantArrays, variablesArrays, gInputs.get(1));
+                if (c == null) return null;
+                idx = c;
+            } else if (gInputs.size() == 1 && gIArgs != null && gIArgs.length == 2) {
+                idx = gIArgs[1];
+            } else {
+                return null;
+            }
+            if (idx != expectedIndex) return null;
+
+            String shapeVarName = gInputs.get(0);
+            return isShapeOf(sd, helper, shapeVarName, sliceOutName) ? shapeVarName : null;
+        }
+
+        private boolean isShapeOf(SameDiff sd, OptimizationHelper helper, String shapeVarName, String targetInput) {
+            SameDiffOp op = producerOp(sd, helper, shapeVarName);
+            if (op == null || op.getOp() == null || !"shape_of".equals(op.getOp().opName())) return false;
+            List<String> ins = op.getInputsToOp();
+            return ins != null && ins.size() == 1 && targetInput.equals(ins.get(0));
+        }
+
+        private void removeIfDead(SameDiff sd, OptimizationHelper helper, List<String> graphOutputs,
+                                  String opName, String varName) {
+            if (opName == null || varName == null) return;
+            if (graphOutputs != null && graphOutputs.contains(varName)) return;
+            Variable v = getVar(sd, helper, varName);
+            if (v != null && (v.getInputsForOp() == null || v.getInputsForOp().isEmpty())) {
+                OptimizationUtils.removeOp(sd, helper, opName);
+                OptimizationUtils.removeVariable(sd, helper, varName);
+            }
+        }
+
+        private Variable getVar(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = helper != null ? helper.getVariable(varName) : null;
+            return v != null ? v : sd.getVariables().get(varName);
+        }
+
+        private SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = getVar(sd, helper, varName);
+            if (v == null || v.getOutputOfOp() == null) return null;
+            return sd.getOps().get(v.getOutputOfOp());
+        }
+
+        private Long getConstIntScalar(SameDiff sd, ArrayHolder constantArrays,
+                                       ArrayHolder variablesArrays, String varName) {
+            Variable v = sd.getVariables().get(varName);
+            if (v == null || v.getVariable() == null) return null;
+            VariableType vt = v.getVariable().getVariableType();
+            if (vt != VariableType.CONSTANT && vt != VariableType.VARIABLE) return null;
+            INDArray arr = constantArrays != null ? constantArrays.getArray(varName) : null;
+            if (arr == null && variablesArrays != null) arr = variablesArrays.getArray(varName);
+            if (arr == null) {
+                try {
+                    arr = sd.getArrForVarName(varName);
+                } catch (Exception ignored) {
+                    return null;
+                }
+            }
+            if (arr == null || !arr.dataType().isIntType() || arr.length() != 1 || arr.rank() > 1) return null;
+            return arr.getLong(0);
+        }
+
+        private static String uniqueVarName(SameDiff sd, String base) {
+            String candidate = base;
+            int suffix = 0;
+            while (sd.hasVariable(candidate)) {
+                candidate = base + "_" + (suffix++);
+            }
+            return candidate;
         }
     }
 }

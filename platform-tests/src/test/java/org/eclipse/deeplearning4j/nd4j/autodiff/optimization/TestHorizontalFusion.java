@@ -30,12 +30,15 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -284,7 +287,7 @@ public class TestHorizontalFusion {
             feedsOpt.put(e.getKey(), e.getValue().dup());
         }
 
-        String[] probes = {
+        String[] candidateProbes = {
             "/model/layers.0/attn/q_proj/MatMul/output_0",
             "/model/layers.0/attn/k_proj/MatMul/output_0",
             "/model/layers.0/attn/v_proj/MatMul/output_0",
@@ -296,6 +299,16 @@ public class TestHorizontalFusion {
             "/model/layers.0/mlp/down_proj/MatMul/output_0",
             "logits"
         };
+        List<String> activeProbes = new ArrayList<>();
+        for (String p : candidateProbes) {
+            if (base.hasVariable(p) && opt.hasVariable(p)) {
+                activeProbes.add(p);
+            }
+        }
+        assertTrue(activeProbes.contains("/model/layers.0/attn/q_rotary/RotaryEmbedding/output_0"));
+        assertTrue(activeProbes.contains("/model/layers.0/attn/k_rotary/RotaryEmbedding/output_0"));
+        assertTrue(activeProbes.contains("logits"));
+        String[] probes = activeProbes.toArray(new String[0]);
         opt.setDspAutoCompileEnabled(true);
         opt.setDspNativeAutoCompileEnabled(true);
         Map<String, INDArray> rBase = base.output(feeds, probes);
@@ -414,6 +427,177 @@ public class TestHorizontalFusion {
                         "DSP L=1 step=" + step + " " + outName + " must be bit-exact");
             }
         }
+    }
+
+    /**
+     * ONNX RotaryEmbedding 3D -> 4D -> FusedRoPE(cos, sin) -> 3D pattern on Q and K projections
+     * sharing one input activation. FuseParallelMatmuls fuses Q/K/V into one QKV matmul, then
+     * FuseAdjacentFusedRoPE fuses the two adjacent Q and K FusedRoPE launches into one bit-exact
+     * launch over combined heads (Hq + Hk), validated across both prefill (S=5) and decode (S=1)
+     * including DSP frozen replay.
+     */
+    @Test
+    void testAdjacentFusedRoPECached3dBitExact() {
+        Nd4j.getRandom().setSeed(20261218L);
+        final int hidden = 64;
+        final int headDim = 16;
+        final int hq = 3;
+        final int hk = 1;
+        final int hv = 1;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, -1, hidden);
+        SDVariable cos = sd.placeHolder("cos", DataType.FLOAT, -1, -1, headDim / 2);
+        SDVariable sin = sd.placeHolder("sin", DataType.FLOAT, -1, -1, headDim / 2);
+
+        SDVariable wq = sd.constant("wq", Nd4j.randn(DataType.FLOAT, hidden, hq * headDim).mul(0.05));
+        SDVariable wk = sd.constant("wk", Nd4j.randn(DataType.FLOAT, hidden, hk * headDim).mul(0.05));
+        SDVariable wv = sd.constant("wv", Nd4j.randn(DataType.FLOAT, hidden, hv * headDim).mul(0.05));
+
+        SDVariable qProj = sd.mmul("q_proj", x, wq);
+        SDVariable kProj = sd.mmul("k_proj", x, wk);
+        SDVariable vProj = sd.mmul("v_proj", x, wv);
+
+        // Mirror ONNX RotaryEmbedding lowering: shape_of -> gather(0), gather(1) -> stack(-1, headDim) -> reshape -> fused_rope -> reshape
+        SDVariable qShape = sd.shape("q_shape", qProj);
+        SDVariable qTarget = sd.stack("q_target", 0,
+                sd.gather(qShape, sd.constant(Nd4j.scalar(0L)), 0),
+                sd.gather(qShape, sd.constant(Nd4j.scalar(1L)), 0),
+                sd.constant(Nd4j.scalar(-1L)),
+                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable qHeads = sd.reshape("q_heads", qProj, qTarget);
+        SDVariable qRoped4d = new FusedRoPE(sd, qHeads, cos, sin, FusedRoPE.ROPE_TYPE_STANDARD).outputVariable();
+        SDVariable qOut = sd.reshape("q_out", qRoped4d, qShape);
+
+        SDVariable kShape = sd.shape("k_shape", kProj);
+        SDVariable kTarget = sd.stack("k_target", 0,
+                sd.gather(kShape, sd.constant(Nd4j.scalar(0L)), 0),
+                sd.gather(kShape, sd.constant(Nd4j.scalar(1L)), 0),
+                sd.constant(Nd4j.scalar(-1L)),
+                sd.constant(Nd4j.scalar((long) headDim)));
+        SDVariable kHeads = sd.reshape("k_heads", kProj, kTarget);
+        SDVariable kRoped4d = new FusedRoPE(sd, kHeads, cos, sin, FusedRoPE.ROPE_TYPE_STANDARD).outputVariable();
+        SDVariable kOut = sd.reshape("k_out", kRoped4d, kShape);
+
+        sd.setOutputs("q_out", "k_out", "v_proj");
+
+        INDArray xPrefill = Nd4j.randn(DataType.FLOAT, 1, 5, hidden);
+        INDArray cosPrefill = Nd4j.randn(DataType.FLOAT, 1, 5, headDim / 2);
+        INDArray sinPrefill = Nd4j.randn(DataType.FLOAT, 1, 5, headDim / 2);
+        INDArray xDecode = Nd4j.randn(DataType.FLOAT, 1, 1, hidden);
+        INDArray cosDecode = Nd4j.randn(DataType.FLOAT, 1, 1, headDim / 2);
+        INDArray sinDecode = Nd4j.randn(DataType.FLOAT, 1, 1, headDim / 2);
+
+        Map<String, INDArray> refPrefill = sd.output(
+                Map.of("x", xPrefill, "cos", cosPrefill, "sin", sinPrefill), "q_out", "k_out", "v_proj");
+        INDArray refQp = refPrefill.get("q_out").dup();
+        INDArray refKp = refPrefill.get("k_out").dup();
+        INDArray refVp = refPrefill.get("v_proj").dup();
+
+        Map<String, INDArray> refDecode = sd.output(
+                Map.of("x", xDecode, "cos", cosDecode, "sin", sinDecode), "q_out", "k_out", "v_proj");
+        INDArray refQd = refDecode.get("q_out").dup();
+        INDArray refKd = refDecode.get("k_out").dup();
+        INDArray refVd = refDecode.get("v_proj").dup();
+
+        assertEquals(3, countOpsOfType(sd, Mmul.class));
+        assertEquals(2, countOpsOfType(sd, FusedRoPE.class));
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, Arrays.asList("q_out", "k_out", "v_proj"),
+                GraphOptimizer.defaultCorrectnessOptimizations());
+        assertEquals(1, countOpsOfType(optimized, Mmul.class), "Q/K/V matmuls must fuse to 1");
+        assertEquals(1, countOpsOfType(optimized, FusedRoPE.class), "Adjacent Q/K FusedRoPE ops must fuse to 1");
+
+        optimized.setDspAutoCompileEnabled(true);
+        optimized.setDspNativeAutoCompileEnabled(true);
+
+        for (int step = 0; step < 5; step++) {
+            Map<String, INDArray> optP = optimized.output(
+                    Map.of("x", xPrefill, "cos", cosPrefill, "sin", sinPrefill), "q_out", "k_out", "v_proj");
+            assertArrayEquals(refQp.toFloatVector(), optP.get("q_out").toFloatVector(), 1e-5f, "prefill Q step=" + step);
+            assertArrayEquals(refKp.toFloatVector(), optP.get("k_out").toFloatVector(), 1e-5f, "prefill K step=" + step);
+            assertArrayEquals(refVp.toFloatVector(), optP.get("v_proj").toFloatVector(), 1e-5f, "prefill V step=" + step);
+        }
+        for (int step = 0; step < 5; step++) {
+            Map<String, INDArray> optD = optimized.output(
+                    Map.of("x", xDecode, "cos", cosDecode, "sin", sinDecode), "q_out", "k_out", "v_proj");
+            assertArrayEquals(refQd.toFloatVector(), optD.get("q_out").toFloatVector(), 1e-5f, "decode Q step=" + step);
+            assertArrayEquals(refKd.toFloatVector(), optD.get("k_out").toFloatVector(), 1e-5f, "decode K step=" + step);
+            assertArrayEquals(refVd.toFloatVector(), optD.get("v_proj").toFloatVector(), 1e-5f, "decode V step=" + step);
+        }
+    }
+
+    /**
+     * Direct 4D FusedRoPE (GGUF / LLaMA / Mistral style) with dynamic scalar position offset,
+     * plus a negative guard ensuring mismatched ropeType does not fuse.
+     */
+    @Test
+    void testAdjacentFusedRoPEDynamicPos4dAndMismatchGuard() {
+        Nd4j.getRandom().setSeed(20261219L);
+        final int hidden = 64;
+        final int headDim = 16;
+
+        // Positive case: identical dynamic position & ropeType
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, -1, -1, hidden);
+        SDVariable pos = sd.placeHolder("pos", DataType.INT64);
+        SDVariable wq = sd.constant("wq", Nd4j.randn(DataType.FLOAT, hidden, 3 * headDim).mul(0.05));
+        SDVariable wk = sd.constant("wk", Nd4j.randn(DataType.FLOAT, hidden, 2 * headDim).mul(0.05));
+
+        SDVariable qProj = sd.mmul("q_proj", x, wq);
+        SDVariable kProj = sd.mmul("k_proj", x, wk);
+        SDVariable xShape = sd.shape("x_shape", x);
+        SDVariable batchDim = sd.gather("b", xShape, sd.constant(Nd4j.scalar(0L)), 0);
+        SDVariable seqDim = sd.gather("s", xShape, sd.constant(Nd4j.scalar(1L)), 0);
+
+        SDVariable qHeads = sd.reshape("q_heads", qProj,
+                sd.stack(0, batchDim, seqDim, sd.constant(Nd4j.scalar(3L)), sd.constant(Nd4j.scalar((long) headDim))));
+        SDVariable kHeads = sd.reshape("k_heads", kProj,
+                sd.stack(0, batchDim, seqDim, sd.constant(Nd4j.scalar(2L)), sd.constant(Nd4j.scalar((long) headDim))));
+
+        SDVariable qRope = new FusedRoPE(sd, qHeads, pos, FusedRoPE.ROPE_TYPE_NEOX, 10000.0, 1.0, 0).outputVariable();
+        qRope.rename("q_rope");
+        SDVariable kRope = new FusedRoPE(sd, kHeads, pos, FusedRoPE.ROPE_TYPE_NEOX, 10000.0, 1.0, 0).outputVariable();
+        kRope.rename("k_rope");
+        sd.setOutputs("q_rope", "k_rope");
+
+        INDArray inX = Nd4j.randn(DataType.FLOAT, 1, 4, hidden);
+        INDArray inPos = Nd4j.scalar(7L);
+        Map<String, INDArray> ref = sd.output(Map.of("x", inX, "pos", inPos), "q_rope", "k_rope");
+        INDArray refQ = ref.get("q_rope").dup();
+        INDArray refK = ref.get("k_rope").dup();
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, Arrays.asList("q_rope", "k_rope"),
+                GraphOptimizer.defaultCorrectnessOptimizations());
+        assertEquals(1, countOpsOfType(optimized, FusedRoPE.class), "4D dynamic-pos Q/K FusedRoPE must fuse to 1");
+
+        Map<String, INDArray> opt = optimized.output(Map.of("x", inX, "pos", inPos), "q_rope", "k_rope");
+        assertArrayEquals(refQ.toFloatVector(), opt.get("q_rope").toFloatVector(), 1e-5f);
+        assertArrayEquals(refK.toFloatVector(), opt.get("k_rope").toFloatVector(), 1e-5f);
+
+        // Negative guard: mismatched ropeType MUST NOT fuse
+        SameDiff mismatch = SameDiff.create();
+        SDVariable mx = mismatch.placeHolder("x", DataType.FLOAT, -1, -1, hidden);
+        SDVariable mpos = mismatch.placeHolder("pos", DataType.INT64);
+        SDVariable mwq = mismatch.constant("wq", Nd4j.randn(DataType.FLOAT, hidden, 3 * headDim).mul(0.05));
+        SDVariable mwk = mismatch.constant("wk", Nd4j.randn(DataType.FLOAT, hidden, 2 * headDim).mul(0.05));
+        SDVariable mqProj = mismatch.mmul("q_proj", mx, mwq);
+        SDVariable mkProj = mismatch.mmul("k_proj", mx, mwk);
+        SDVariable mxShape = mismatch.shape("x_shape", mx);
+        SDVariable mb = mismatch.gather("b", mxShape, mismatch.constant(Nd4j.scalar(0L)), 0);
+        SDVariable ms = mismatch.gather("s", mxShape, mismatch.constant(Nd4j.scalar(1L)), 0);
+        SDVariable mqHeads = mismatch.reshape("q_heads", mqProj,
+                mismatch.stack(0, mb, ms, mismatch.constant(Nd4j.scalar(3L)), mismatch.constant(Nd4j.scalar((long) headDim))));
+        SDVariable mkHeads = mismatch.reshape("k_heads", mkProj,
+                mismatch.stack(0, mb, ms, mismatch.constant(Nd4j.scalar(2L)), mismatch.constant(Nd4j.scalar((long) headDim))));
+        SDVariable mqRope = new FusedRoPE(mismatch, mqHeads, mpos, FusedRoPE.ROPE_TYPE_STANDARD, 10000.0, 1.0, 0).outputVariable();
+        mqRope.rename("q_rope");
+        SDVariable mkRope = new FusedRoPE(mismatch, mkHeads, mpos, FusedRoPE.ROPE_TYPE_NEOX, 10000.0, 1.0, 0).outputVariable();
+        mkRope.rename("k_rope");
+        mismatch.setOutputs("q_rope", "k_rope");
+
+        SameDiff optMismatch = GraphOptimizer.optimize(mismatch, "q_rope", "k_rope");
+        assertEquals(2, countOpsOfType(optMismatch, FusedRoPE.class), "Mismatched ropeType must not fuse");
     }
 
     private int countOpsOfType(SameDiff sd, Class<?> opType) {

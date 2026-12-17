@@ -45,6 +45,13 @@ import java.util.stream.Collectors;
 public class GraphOptimizer {
 
     /**
+     * Schema version for graph-optimizer rewrites that change the optimized graph structure.
+     * Included in {@code SameDiffOptimizationCache}'s fingerprint so cached {@code .opt.sdz}
+     * artifacts are regenerated whenever new Java-only optimization passes land.
+     */
+    public static final String SCHEMA_VERSION = "graph-optimizer-v2-horizontal-rope";
+
+    /**
      * Maximum number of optimization iterations. Can be overridden via system property.
      */
     private static final int MAX_ITERATIONS = Integer.getInteger(ND4JSystemProperties.OPTIMIZER_MAX_ITERATIONS, 3);
