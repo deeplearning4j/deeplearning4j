@@ -264,7 +264,7 @@ template <typename T, typename G, typename W>
 SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* weight, T* output,
                                        LongType K, LongType N, LongType xs, LongType gs, LongType zs,
                                        LongType ws0, LongType ws1, double epsilon,
-                                       bool useKSplitVec4) {
+                                       int kSplitMode) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     extern __shared__ double linearShared[];
     AccT* normX = reinterpret_cast<AccT*>(linearShared);
@@ -366,11 +366,116 @@ SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* wei
         return;
     }
 
-    // Fast path 2: N-contiguous C-order weight (ws1 == 1) with 4-way K-split and 4-column
+    // Fast path 2a: N-contiguous C-order weight (ws1 == 1) with half-warp 16-way K-split
+    // (64 output cols/tile, 128B coalesced LDG.64 per half-warp, 4x K unroll, in-warp
+    // shuffle fold + bank-conflict-free warp reduction). Eliminates the 1.5-wave tail loss
+    // on wide vocab heads (e.g. N=49280 with 256 blocks = 3.008 tiles/block across 128 SMs).
+    if (kSplitMode == 2) {
+        constexpr unsigned int colThreads = 16u;
+        constexpr LongType tileCols = 64;
+        const unsigned int numSplits = blockDim.x >> 4;
+        const unsigned int kSplit = threadIdx.x >> 4;
+        const unsigned int colTid = threadIdx.x & 15u;
+        const unsigned int warpId = threadIdx.x >> 5;
+        const unsigned int lane = threadIdx.x & 31u;
+        const unsigned int numWarps = blockDim.x >> 5;
+        const unsigned int numOtherWarps = numWarps - 1u;
+        const unsigned int planeStride = numOtherWarps * colThreads;
+        const LongType kChunk = (K + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+        const LongType kStart = static_cast<LongType>(kSplit) * kChunk;
+        const LongType kEnd = kStart + kChunk < K ? kStart + kChunk : K;
+        const LongType tileStride = static_cast<LongType>(gridDim.x) * tileCols;
+        for (LongType jTile = static_cast<LongType>(blockIdx.x) * tileCols; jTile < N; jTile += tileStride) {
+            const LongType j = jTile + static_cast<LongType>(colTid) * 4;
+            AccT acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+            if (j + 3 < N && kStart < kEnd) {
+                const W* wPtr = weight + kStart * ws0 + j;
+                LongType k = kStart;
+                for (; k + 3 < kEnd; k += 4) {
+                    const AccT nx0 = normX[k];
+                    const AccT nx1 = normX[k + 1];
+                    const AccT nx2 = normX[k + 2];
+                    const AccT nx3 = normX[k + 3];
+                    AccT a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3;
+                    rmsLoad4Ldg<W, AccT>(wPtr, a0, a1, a2, a3);
+                    rmsLoad4Ldg<W, AccT>(wPtr + ws0, b0, b1, b2, b3);
+                    rmsLoad4Ldg<W, AccT>(wPtr + ws0 * 2, c0, c1, c2, c3);
+                    rmsLoad4Ldg<W, AccT>(wPtr + ws0 * 3, d0, d1, d2, d3);
+                    acc0 += nx0 * a0 + nx1 * b0 + nx2 * c0 + nx3 * d0;
+                    acc1 += nx0 * a1 + nx1 * b1 + nx2 * c1 + nx3 * d1;
+                    acc2 += nx0 * a2 + nx1 * b2 + nx2 * c2 + nx3 * d2;
+                    acc3 += nx0 * a3 + nx1 * b3 + nx2 * c3 + nx3 * d3;
+                    wPtr += ws0 * 4;
+                }
+                for (; k < kEnd; ++k, wPtr += ws0) {
+                    const AccT nx0 = normX[k];
+                    AccT a0, a1, a2, a3;
+                    rmsLoad4Ldg<W, AccT>(wPtr, a0, a1, a2, a3);
+                    acc0 += nx0 * a0;
+                    acc1 += nx0 * a1;
+                    acc2 += nx0 * a2;
+                    acc3 += nx0 * a3;
+                }
+            } else if (j < N && kStart < kEnd) {
+                const int rem = static_cast<int>(N - j);
+                for (LongType k = kStart; k < kEnd; ++k) {
+                    const AccT nx = normX[k];
+                    const W* wPtr = weight + k * ws0 + j;
+                    acc0 += nx * rmsLoadLdgScalar<W, AccT>(wPtr);
+                    if (rem > 1) acc1 += nx * rmsLoadLdgScalar<W, AccT>(wPtr + 1);
+                    if (rem > 2) acc2 += nx * rmsLoadLdgScalar<W, AccT>(wPtr + 2);
+                }
+            }
+            // Fold upper half-warp (odd kSplit) into lower half-warp (even kSplit) in registers.
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, 16);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, 16);
+            acc2 += __shfl_down_sync(0xffffffffu, acc2, 16);
+            acc3 += __shfl_down_sync(0xffffffffu, acc3, 16);
+            if (warpId > 0u && lane < colThreads) {
+                const unsigned int base = (warpId - 1u) * colThreads + lane;
+                scratch[0u * planeStride + base] = acc0;
+                scratch[1u * planeStride + base] = acc1;
+                scratch[2u * planeStride + base] = acc2;
+                scratch[3u * planeStride + base] = acc3;
+            }
+            __syncthreads();
+            if (warpId == 0u && lane < colThreads && j < N) {
+                AccT s0 = acc0, s1 = acc1, s2 = acc2, s3 = acc3;
+                for (unsigned int w = 0u; w < numOtherWarps; ++w) {
+                    const unsigned int base = w * colThreads + lane;
+                    s0 += scratch[0u * planeStride + base];
+                    s1 += scratch[1u * planeStride + base];
+                    s2 += scratch[2u * planeStride + base];
+                    s3 += scratch[3u * planeStride + base];
+                }
+                if constexpr (std::is_same<T, float>::value) {
+                    if (zs == 1 && j + 3 < N && ((reinterpret_cast<uintptr_t>(output + j) & 15u) == 0u)) {
+                        *reinterpret_cast<float4*>(output + j) = make_float4(
+                            static_cast<float>(s0), static_cast<float>(s1),
+                            static_cast<float>(s2), static_cast<float>(s3));
+                    } else {
+                        output[j * zs] = static_cast<T>(s0);
+                        if (j + 1 < N) output[(j + 1) * zs] = static_cast<T>(s1);
+                        if (j + 2 < N) output[(j + 2) * zs] = static_cast<T>(s2);
+                        if (j + 3 < N) output[(j + 3) * zs] = static_cast<T>(s3);
+                    }
+                } else {
+                    output[j * zs] = static_cast<T>(s0);
+                    if (j + 1 < N) output[(j + 1) * zs] = static_cast<T>(s1);
+                    if (j + 2 < N) output[(j + 2) * zs] = static_cast<T>(s2);
+                    if (j + 3 < N) output[(j + 3) * zs] = static_cast<T>(s3);
+                }
+            }
+            if (jTile + tileStride < N) __syncthreads();
+        }
+        return;
+    }
+
+    // Fast path 2b: N-contiguous C-order weight (ws1 == 1) with 4-way K-split and 4-column
     // vectorized loads (uint2 for FP16/BF16, float4 for FP32, double2x2 for FP64).
     // Preserves blockDim.x output columns per block while issuing full-cache-line loads
     // and 4 independent accumulators per thread.
-    if (useKSplitVec4) {
+    if (kSplitMode == 1) {
         const unsigned int colThreads = blockDim.x >> 2;
         const unsigned int kSplit = threadIdx.x / colThreads;
         const unsigned int colTid = threadIdx.x - kSplit * colThreads;
@@ -488,15 +593,25 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
                                    (kSplitShared <= maxShared) &&
                                    ((reinterpret_cast<uintptr_t>(weightPtr) & (vec4Align - 1)) == 0) &&
                                    (((static_cast<size_t>(ws0) * sizeof(W)) & (vec4Align - 1)) == 0);
-        const size_t requiredShared = useKSplitVec4 ? kSplitShared : baseShared;
+        const bool useHalfWarpKSplit = useKSplitVec4 &&
+                                       (dims.y >= 128) && ((dims.y & 31) == 0) &&
+                                       (K >= 64) &&
+                                       (N >= static_cast<LongType>(dims.x) * 64);
+        const int kSplitMode = useHalfWarpKSplit ? 2 : (useKSplitVec4 ? 1 : 0);
+        const size_t halfWarpShared =
+            static_cast<size_t>(K + ((dims.y / RMS_WARP_SIZE) > 1 ? ((dims.y / RMS_WARP_SIZE) - 1) * 64 : 0)) * sizeof(AccT);
+        const size_t requiredShared =
+            (kSplitMode == 2) ? std::max(baseShared, halfWarpShared) : (kSplitMode == 1 ? kSplitShared : baseShared);
         const LongType numWarps = dims.y / RMS_WARP_SIZE;
-        const LongType neededBlocks = (ws0 == 1) ? ((N + numWarps - 1) / numWarps) : ((N - 1) / dims.y + 1);
+        const LongType neededBlocks = (ws0 == 1)
+                                          ? ((N + numWarps - 1) / numWarps)
+                                          : (kSplitMode == 2 ? ((N + 63) / 64) : ((N - 1) / dims.y + 1));
         const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, neededBlocks));
         rmsNormLinearFusedKernel<T, G, W><<<blocks, dims.y, requiredShared, *stream>>>(
             static_cast<const T*>(input->specialBuffer()), gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
             weightPtr, static_cast<T*>(output->specialBuffer()),
             K, N, input->strideAt(-1), gamma != nullptr ? gamma->strideAt(0) : 1,
-            output->strideAt(-1), ws0, ws1, epsilon, useKSplitVec4);
+            output->strideAt(-1), ws0, ws1, epsilon, kSplitMode);
         if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormLinearFusedKernel failed");
         NDArray::registerSpecialUse({output}, {input, gamma, weight});
         return;
