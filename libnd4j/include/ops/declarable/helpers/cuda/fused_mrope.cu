@@ -72,30 +72,42 @@ SD_KERNEL static void fusedMRoPEKernel(
     bool interleaved, double freqBase) {
   using AccT = MRopeAccT<T, P>;
 
-  const LongType halfDim = headDim / 2;
+  const LongType halfHead = headDim / 2;
+  const LongType halfRot = sectionT + sectionH + sectionW;
+  const LongType rotaryDim = halfRot * 2;
   const LongType tid   = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (tid >= tokens * halfDim) return;
+  if (tid >= tokens * halfHead) return;
 
-  const LongType token = tid / halfDim;
-  const LongType p     = tid - token * halfDim;
+  const LongType token = tid / halfHead;
+  const LongType p     = tid - token * halfHead;
 
-  const int stream = mropeStreamOfPair(p, sectionT, sectionH, sectionW, interleaved);
-  const P* positions = stream == 0 ? posT : (stream == 1 ? posH : posW);
-  const AccT angle = static_cast<AccT>(positions[token]) *
-                     ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(1),
-                                                static_cast<AccT>(p), static_cast<AccT>(headDim));
-  const AccT cosVal = sd::math::sd_cos<AccT, AccT>(angle);
-  const AccT sinVal = sd::math::sd_sin<AccT, AccT>(angle);
+  if (p < halfRot) {
+    const int stream = mropeStreamOfPair(p, sectionT, sectionH, sectionW, interleaved);
+    const P* positions = stream == 0 ? posT : (stream == 1 ? posH : posW);
+    const AccT angle = static_cast<AccT>(positions[token]) *
+                       ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(1),
+                                                  static_cast<AccT>(p), static_cast<AccT>(rotaryDim));
+    const AccT cosVal = sd::math::sd_cos<AccT, AccT>(angle);
+    const AccT sinVal = sd::math::sd_sin<AccT, AccT>(angle);
 
-  const LongType tokenBase = token * heads * headDim + p;
-  for (LongType h = 0; h < heads; ++h) {
-    const LongType idx1 = tokenBase + h * headDim;
-    const LongType idx2 = idx1 + halfDim;
-    AccT first, second;
-    ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]),
-                         cosVal, sinVal, first, second);
-    output[idx1] = static_cast<T>(first);
-    output[idx2] = static_cast<T>(second);
+    const LongType tokenBase = token * heads * headDim + p;
+    for (LongType h = 0; h < heads; ++h) {
+      const LongType idx1 = tokenBase + h * headDim;
+      const LongType idx2 = idx1 + halfRot;
+      AccT first, second;
+      ropeRotatePair<AccT>(static_cast<AccT>(input[idx1]), static_cast<AccT>(input[idx2]),
+                           cosVal, sinVal, first, second);
+      output[idx1] = static_cast<T>(first);
+      output[idx2] = static_cast<T>(second);
+    }
+  } else {
+    const LongType d1 = rotaryDim + (p - halfRot) * 2;
+    const LongType tokenBase = token * heads * headDim + d1;
+    for (LongType h = 0; h < heads; ++h) {
+      const LongType idx = tokenBase + h * headDim;
+      output[idx] = input[idx];
+      output[idx + 1] = input[idx + 1];
+    }
   }
 }
 

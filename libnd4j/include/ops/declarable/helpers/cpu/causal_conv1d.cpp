@@ -1194,7 +1194,7 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
 template <typename X, typename W, typename S>
 static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                            NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                           NDArray* prefixOut, int activation, int wFormat) {
+                           NDArray* prefixOut, int activation, int wFormat, LongType dilation) {
     using PromotedT = typename sd::math::promote_type3<X, W, S>::type;
     using AccT = typename simdOps::AggregateType<PromotedT>::type;
 
@@ -1202,6 +1202,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
     const auto L = x->sizeAt(1);
     const auto D = x->sizeAt(2);
     const auto K = (wFormat == 0) ? weight->sizeAt(1) : weight->sizeAt(0);
+    const LongType stateLen = (K - 1) * dilation;
     LongType effectiveLen = L;
     if (actualLen != nullptr) {
         if (actualLen->dataType() == DataType::INT64 && actualLen->buffer() != nullptr) {
@@ -1248,7 +1249,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     if constexpr (std::is_same<AccT, float>::value) {
         static const bool hasAvx2 = __builtin_cpu_supports("avx2");
-        if (hasAvx2 && K >= 1 && K <= CONV_AVX2_MAX_K && L >= 1 && xS2 == 1 && oS2 == 1 &&
+        if (hasAvx2 && dilation == 1 && K >= 1 && K <= CONV_AVX2_MAX_K && L >= 1 && xS2 == 1 && oS2 == 1 &&
             (bBuf == nullptr || bS0 == 1)) {
             S* prefixBase = prefixOut != nullptr ? prefixOut->bufferAsT<S>() : nullptr;
             const LongType prefixW = prefixOut != nullptr ? prefixOut->sizeAt(0) : 0;
@@ -1292,12 +1293,12 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
             for (LongType t = 0; t < L; ++t) {
                 AccT sum = static_cast<AccT>(0);
                 for (LongType kk = 0; kk < K; ++kk) {
-                    LongType srcT = t - kk;
+                    LongType srcT = t - kk * dilation;
                     AccT xVal;
                     if (srcT >= 0) {
                         xVal = static_cast<AccT>(xBuf[b * xS0 + srcT * xS1 + d * xS2]);
                     } else if (sInBuf != nullptr) {
-                        LongType stateIdx = (K - 1) + srcT;
+                        LongType stateIdx = stateLen + srcT;
                         xVal = stateIdx >= 0
                             ? static_cast<AccT>(sInBuf[b * siS0 + d * siS1 + stateIdx * siS2])
                             : static_cast<AccT>(0);
@@ -1325,7 +1326,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
                 outBuf[b * oS0 + t * oS1 + d * oS2] = static_cast<X>(sum);
             }
 
-            // Update conv state from the last K-1 real timesteps, not fixed-buffer padding.
+            // Update conv state from the last (K-1)*dilation real timesteps, not fixed-buffer padding.
             // The slots are walked in ascending order, and slot kk reads stateIn slots effectiveLen + kk and m + kk
             // (m >= 1), both >= kk, which no earlier step of this row has written: stateIn and stateOut may be the
             // same view (ArrayByteOverlap::IN_PLACE).
@@ -1337,13 +1338,13 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
             }
             const LongType prefixW =
                 prefixOut != nullptr ? prefixOut->sizeAt(0) : 0;
-            for (LongType kk = 0; kk < K - 1; ++kk) {
-                LongType srcT = effectiveLen - (K - 1) + kk;
+            for (LongType kk = 0; kk < stateLen; ++kk) {
+                LongType srcT = effectiveLen - stateLen + kk;
                 S val = static_cast<S>(0);
                 if (srcT >= 0) {
                     val = static_cast<S>(xBuf[b * xS0 + srcT * xS1 + d * xS2]);
                 } else if (sInBuf != nullptr) {
-                    LongType stateIdx = (K - 1) + srcT;
+                    LongType stateIdx = stateLen + srcT;
                     if (stateIdx >= 0) {
                         val = sInBuf[b * siS0 + d * siS1 + stateIdx * siS2];
                     }
@@ -1352,13 +1353,13 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
 
                 if (prefixBase != nullptr) {
                     for (LongType m = 1; m <= effectiveLen && m - 1 < prefixW; ++m) {
-                        // history_m: slot kk stores concat(stateIn, x)[m - (K-1) + kk].
-                        LongType pSrcT = m - (K - 1) + kk;
+                        // history_m: slot kk stores concat(stateIn, x)[m - stateLen + kk].
+                        LongType pSrcT = m - stateLen + kk;
                         S pVal = static_cast<S>(0);
                         if (pSrcT >= 0) {
                             pVal = static_cast<S>(xBuf[b * xS0 + pSrcT * xS1 + d * xS2]);
                         } else if (sInBuf != nullptr) {
-                            LongType pStateIdx = (K - 1) + pSrcT;
+                            LongType pStateIdx = stateLen + pSrcT;
                             if (pStateIdx >= 0) {
                                 pVal = sInBuf[b * siS0 + d * siS1 + pStateIdx * siS2];
                             }
@@ -1384,18 +1385,22 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
 
 void causalConv1d(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                    NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                   int activation, int wFormat) {
+                   int activation, int wFormat, LongType dilation) {
     causalConv1dWithPrefix(context, x, weight, bias, stateIn, actualLen,
-                           output, stateOut, nullptr, activation, wFormat);
+                           output, stateOut, nullptr, activation, wFormat, dilation);
 }
 
 void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                             NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                            NDArray* prefixOut, int activation, int wFormat) {
+                            NDArray* prefixOut, int activation, int wFormat, LongType dilation) {
     if (prefixOut != nullptr && actualLen == nullptr) {
         THROW_EXCEPTION("causalConv1dWithPrefix: prefix capture requires an actualLen input");
     }
+    if (dilation < 1) {
+        THROW_EXCEPTION("causalConv1d: dilation must be >= 1");
+    }
     const auto K = (wFormat == 0) ? weight->sizeAt(1) : weight->sizeAt(0);
+    const LongType stateLen = (K - 1) * dilation;
     // The storage contract, on the bytes each view addresses (array/ArrayByteOverlap.h, ADR-0141). Every operand is
     // read and written through its own strides, so two views of one buffer that share no byte -- disjoint
     // interleavings included -- are independent. The former flat [buffer(), buffer() + length * width) test refused
@@ -1404,9 +1409,9 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
     if (prefixOut != nullptr) {
         // Prefix snapshots share no byte with the retained history, the incoming history or the activations.
         if (prefixOut->rankOf() != 4 || prefixOut->sizeAt(1) != x->sizeAt(0)
-                || prefixOut->sizeAt(2) != x->sizeAt(2) || prefixOut->sizeAt(3) != K - 1
+                || prefixOut->sizeAt(2) != x->sizeAt(2) || prefixOut->sizeAt(3) != stateLen
                 || prefixOut->sizeAt(0) < x->sizeAt(1)) {
-            THROW_EXCEPTION("causalConv1dWithPrefix: prefixOut capacity/layout mismatch for [W,B,D,K-1]");
+            THROW_EXCEPTION("causalConv1dWithPrefix: prefixOut capacity/layout mismatch for [W,B,D,(K-1)*dilation]");
         }
         const bool aliasesStateIn =
             stateIn != nullptr && classifyArrayByteOverlap(stateIn, prefixOut) != ArrayByteOverlap::DISJOINT;
@@ -1433,7 +1438,7 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
 
     const auto stateType = stateIn != nullptr ? stateIn->dataType() : x->dataType();
     BUILD_TRIPLE_SELECTOR(x->dataType(), weight->dataType(), stateType, causalConv1d_,
-        (context, x, weight, bias, stateIn, actualLen, output, stateOut, prefixOut, activation, wFormat),
+        (context, x, weight, bias, stateIn, actualLen, output, stateOut, prefixOut, activation, wFormat, dilation),
         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
 #if defined(SD_CUDA) || defined(SD_VULKAN)

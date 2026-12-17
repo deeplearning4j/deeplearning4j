@@ -96,6 +96,24 @@ public class GGUFHeader {
     public static final String KEY_EXPERT_FEED_FORWARD_LENGTH = ".expert_feed_forward_length";
     public static final String KEY_EXPERT_SHARED_FEED_FORWARD_LENGTH = ".expert_shared_feed_forward_length";
     public static final String KEY_ATTENTION_RECURRENT_LAYERS = ".attention.recurrent_layers";
+    public static final String KEY_HYPER_CONNECTION_COUNT = ".hyper_connection.count";
+    public static final String KEY_HYPER_CONNECTION_LOW_RANK = ".hyper_connection.low_rank";
+    public static final String KEY_ATTENTION_INDEXER_HEAD_COUNT = ".attention.indexer.head_count";
+    public static final String KEY_ATTENTION_INDEXER_KEY_LENGTH = ".attention.indexer.key_length";
+    public static final String KEY_ATTENTION_INDEXER_TOP_K = ".attention.indexer.top_k";
+    public static final String KEY_ATTENTION_INDEXER_KPOOL = ".attention.indexer.kpool";
+    public static final String KEY_ATTENTION_COMPRESS_RATIOS = ".attention.compress_ratios";
+    public static final String KEY_PLE_LAYERS = ".ple.layers";
+    public static final String KEY_PLE_NGRAM_SIZE = ".ple.ngram_size";
+    public static final String KEY_PLE_HEADS_PER_NGRAM = ".ple.heads_per_ngram";
+    public static final String KEY_PLE_CONV_KERNEL = ".ple.conv_kernel";
+    public static final String KEY_PLE_LAYER_MULTIPLIERS = ".ple.layer_multipliers";
+    public static final String KEY_PLE_HEAD_OFFSETS = ".ple.head_offsets";
+    public static final String KEY_PLE_HEAD_VOCAB_SIZES = ".ple.head_vocab_sizes";
+    public static final String KEY_PLE_EOS_TOKEN_ID = ".ple.eos_token_id";
+    public static final String KEY_PLE_IMAGE_TOKEN_ID = ".ple.image_token_id";
+    public static final String KEY_EMBEDDING_LENGTH_PER_LAYER = ".embedding_length_per_layer_input";
+    public static final String KEY_ROPE_DIMENSION_SECTIONS = ".rope.dimension_sections";
 
     // Tokenizer keys
     public static final String KEY_TOKENIZER_MODEL = "tokenizer.ggml.model";
@@ -575,5 +593,145 @@ public class GGUFHeader {
             return (Boolean) value;
         }
         return null;
+    }
+
+    /** Extract a GGUF integer array metadata value (handles {@code int[]}, {@code long[]}, or {@code List<Number>}). */
+    public List<Integer> getMetadataIntList(String key) {
+        Object raw = metadata.get(key);
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        List<Integer> out = new ArrayList<>();
+        if (raw instanceof int[]) {
+            for (int v : (int[]) raw) {
+                out.add(v);
+            }
+        } else if (raw instanceof long[]) {
+            for (long v : (long[]) raw) {
+                out.add((int) v);
+            }
+        } else if (raw instanceof List) {
+            for (Object entry : (List<?>) raw) {
+                if (entry instanceof Number) {
+                    out.add(((Number) entry).intValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Extract a GGUF 64-bit integer array metadata value (handles {@code long[]}, {@code int[]}, or {@code List<Number>}). */
+    public List<Long> getMetadataLongList(String key) {
+        Object raw = metadata.get(key);
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        List<Long> out = new ArrayList<>();
+        if (raw instanceof long[]) {
+            for (long v : (long[]) raw) {
+                out.add(v);
+            }
+        } else if (raw instanceof int[]) {
+            for (int v : (int[]) raw) {
+                out.add((long) v);
+            }
+        } else if (raw instanceof List) {
+            for (Object entry : (List<?>) raw) {
+                if (entry instanceof Number) {
+                    out.add(((Number) entry).longValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    public int getHyperConnectionCount() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_HYPER_CONNECTION_COUNT, 0);
+    }
+
+    public int getHyperConnectionLowRank() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_HYPER_CONNECTION_LOW_RANK, 0);
+    }
+
+    public int getIndexerHeadCount() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_ATTENTION_INDEXER_HEAD_COUNT, 0);
+    }
+
+    public int getIndexerKeyLength() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_ATTENTION_INDEXER_KEY_LENGTH, 0);
+    }
+
+    public int getIndexerTopK() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_ATTENTION_INDEXER_TOP_K, 0);
+    }
+
+    public int getIndexerKpool() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_ATTENTION_INDEXER_KPOOL, 0);
+    }
+
+    public List<Integer> getAttentionCompressRatios() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataIntList(arch + KEY_ATTENTION_COMPRESS_RATIOS);
+    }
+
+    public List<Integer> getPleLayers() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataIntList(arch + KEY_PLE_LAYERS);
+    }
+
+    public int getPleNgramSize() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_PLE_NGRAM_SIZE, 0);
+    }
+
+    public int getPleHeadsPerNgram() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_PLE_HEADS_PER_NGRAM, 0);
+    }
+
+    public int getPleConvKernel() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_PLE_CONV_KERNEL, 0);
+    }
+
+    public List<Long> getPleLayerMultipliers() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataLongList(arch + KEY_PLE_LAYER_MULTIPLIERS);
+    }
+
+    public List<Long> getPleHeadOffsets() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataLongList(arch + KEY_PLE_HEAD_OFFSETS);
+    }
+
+    public List<Long> getPleHeadVocabSizes() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataLongList(arch + KEY_PLE_HEAD_VOCAB_SIZES);
+    }
+
+    public int getPleEosTokenId() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_PLE_EOS_TOKEN_ID, 0);
+    }
+
+    public int getPleImageTokenId() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_PLE_IMAGE_TOKEN_ID, 0);
+    }
+
+    public int getEmbeddingLengthPerLayer() {
+        String arch = getArchitecture();
+        return arch == null ? 0 : getMetadataInt(arch + KEY_EMBEDDING_LENGTH_PER_LAYER, 0);
+    }
+
+    public List<Integer> getRopeDimensionSections() {
+        String arch = getArchitecture();
+        return arch == null ? Collections.emptyList() : getMetadataIntList(arch + KEY_ROPE_DIMENSION_SECTIONS);
     }
 }

@@ -938,16 +938,18 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
   const std::vector<LongType>& x = inputs[static_cast<size_t>(b.data)];
   const std::vector<LongType>& w = inputs[static_cast<size_t>(b.weights)];
   if (x.size() != 3 || w.size() != 2) return reject("temporal convolution needs [B,L,D] data and rank-2 weights");
-  const LongType batch = x[0], steps = x[1], channels = x[2], kernel = c.kernel[0];
+  const LongType batch = x[0], steps = x[1], channels = x[2], kernel = c.kernel[0], dilation = c.dilation[0];
   // A zero-length sequence (L == 0) is declined, so native runs it: the STATE output of such a call is the history
   // carried through unchanged and the PREFIX output depends on actualLen, and neither path is stated by the carried
   // program yet (a decline, never a wrong value; admitting it needs those two contracts read from native).
-  if (batch <= 0 || steps <= 0 || channels <= 0 || kernel <= 0) return reject("temporal convolution has an empty operand");
+  if (batch <= 0 || steps <= 0 || channels <= 0 || kernel <= 0 || dilation <= 0)
+    return reject("temporal convolution has an empty operand");
+  const LongType stateLen = (kernel - 1) * dilation;
   const std::vector<LongType> weightShape =
       c.wFormat == 0 ? std::vector<LongType>{channels, kernel} : std::vector<LongType>{kernel, channels};
   if (w != weightShape)
     return reject("temporal convolution weights do not have the [D,K] / [K,D] shape its wFormat gives");
-  const std::vector<LongType> stateShape{batch, channels, kernel - 1};
+  const std::vector<LongType> stateShape{batch, channels, stateLen};
   const std::vector<LongType> biasShape{channels};
   if (b.bias >= 0) {
     if (inputs[static_cast<size_t>(b.bias)] != biasShape)
@@ -974,9 +976,9 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
                   DataTypeUtils::asString(outputTypes[static_cast<size_t>(b.historyOutput)]));
   if (c.prefixCapture) {
     const std::vector<LongType>& prefix = outputs[static_cast<size_t>(b.prefixOutput)];
-    if (prefix.size() != 4 || prefix[1] != batch || prefix[2] != channels || prefix[3] != kernel - 1 ||
+    if (prefix.size() != 4 || prefix[1] != batch || prefix[2] != channels || prefix[3] != stateLen ||
         prefix[0] < steps)
-      return reject("a temporal convolution's prefix snapshot is [W,B,D,K-1] with W >= L");
+      return reject("a temporal convolution's prefix snapshot is [W,B,D,(K-1)*dilation] with W >= L");
     if (outputTypes[static_cast<size_t>(b.prefixOutput)] != c.stateCompute)
       return reject("a temporal convolution's prefix snapshot must be its state's floating compute type " +
                     DataTypeUtils::asString(c.stateCompute) + ", got " +
@@ -1009,8 +1011,8 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
     s.biasOperand = b.bias;
     s.biasType = inputTypes[static_cast<size_t>(b.bias)];
   }
-  // A history wired with K == 1 holds no element: no window reaches back into it.
-  const bool history = b.history >= 0 && kernel > 1;
+  // A history wired with stateLen == 0 (K == 1) holds no element: no window reaches back into it.
+  const bool history = b.history >= 0 && stateLen > 0;
   if (history) {
     s.historyOperand = b.history;
     s.historyType = inputTypes[static_cast<size_t>(b.history)];
@@ -1050,7 +1052,7 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
     const Expr k = g.input(1);
     const std::vector<Expr> at = coordinatesOf(g, position, written);
     const Expr always = eq(g.c(0.0), g.c(0.0));
-    if (fold) return {at[0], at[2], at[1] - k, always};
+    if (fold) return {at[0], at[2], at[1] - k * static_cast<double>(dilation), always};
     // effLen = clamp(actualLen, 0, L): a comparison-and-select chain, the vocabulary every address graph uses.
     Expr length = g.c(static_cast<double>(steps));
     if (hasLength) {
@@ -1058,9 +1060,9 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
       length = select(atMost < 0.0, g.c(0.0), atMost);
     }
     if (s.carry == ConvolutionCarry::STATE)
-      return {at[0], at[1], length - static_cast<double>(kernel - 1) + at[2], always};
+      return {at[0], at[1], length - static_cast<double>(stateLen) + at[2], always};
     const Expr consumed = at[0] + 1.0;
-    return {at[1], at[2], consumed - static_cast<double>(kernel - 1) + at[3], consumed <= length};
+    return {at[1], at[2], consumed - static_cast<double>(stateLen) + at[3], consumed <= length};
   };
 
   // (position, k) -> (safe data flat position, in-range[, covered by actualLen])
@@ -1073,12 +1075,12 @@ ConvolutionSchedule temporalConvolutionScheduleOf(const ConvolutionContract& c, 
     if (s.carry == ConvolutionCarry::PREFIX) g.addOutput(window.covered);
   }
 
-  // (position, k) -> (safe history flat position, in-range): the retained state at (K-1) + src, for the lags
+  // (position, k) -> (safe history flat position, in-range): the retained state at stateLen + src, for the lags
   // that reach back before this call's first row.
   if (history) {
     ExprGraph& g = s.historyAddress;
     const Window window = windowOf(g);
-    const Expr slot = window.source + static_cast<double>(kernel - 1);
+    const Expr slot = window.source + static_cast<double>(stateLen);
     const Expr inside = logicalAnd(window.covered, logicalAnd(window.source < 0.0, slot >= 0.0));
     g.setRoot(select(inside, flatOf(g, {window.batch, window.channel, slot}, stateShape), g.c(0.0)));
     g.addOutput(inside);

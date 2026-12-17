@@ -70,13 +70,25 @@ public final class QwenFamilyChatTemplate implements FamilyChatTemplate {
             "Reasoning effort is set to low. Keep your thinking brief and focused, "
                     + "moving directly to the conclusion without unnecessary elaboration.";
 
-    private static final QwenFamilyChatTemplate V38 = new QwenFamilyChatTemplate(true);
-    private static final QwenFamilyChatTemplate V35 = new QwenFamilyChatTemplate(false);
+    private enum Variant {
+        V35,
+        V38_FLASH_NEXT,
+        V4
+    }
 
-    private final boolean flashNext;
+    private static final QwenFamilyChatTemplate V38 = new QwenFamilyChatTemplate(Variant.V38_FLASH_NEXT);
+    private static final QwenFamilyChatTemplate V35 = new QwenFamilyChatTemplate(Variant.V35);
+    private static final QwenFamilyChatTemplate V4 = new QwenFamilyChatTemplate(Variant.V4);
 
-    private QwenFamilyChatTemplate(boolean flashNext) {
-        this.flashNext = flashNext;
+    private final Variant variant;
+
+    private QwenFamilyChatTemplate(Variant variant) {
+        this.variant = variant;
+    }
+
+    /** Qwen4 official chat template ({@code Qwen/Qwen4-35B-A3B} {@code encoding_qwen4.py}). */
+    public static QwenFamilyChatTemplate qwen4() {
+        return V4;
     }
 
     /** Qwen3.8-Flash-Next style template (reasoning_effort + preserve_thinking knobs). */
@@ -99,6 +111,10 @@ public final class QwenFamilyChatTemplate implements FamilyChatTemplate {
         if (messages == null || messages.isEmpty()) {
             throw new IllegalArgumentException("Qwen chat template requires at least one message");
         }
+        if (variant == Variant.V4) {
+            return applyQwen4(messages, options);
+        }
+        boolean flashNext = (variant == Variant.V38_FLASH_NEXT);
         if (FamilyChatOptions.QwenReasoningEffort.XHIGH != options.getQwenReasoningEffort()
                 && FamilyChatOptions.QwenReasoningEffort.MEDIUM != options.getQwenReasoningEffort()
                 && FamilyChatOptions.QwenReasoningEffort.LOW != options.getQwenReasoningEffort()) {
@@ -138,7 +154,7 @@ public final class QwenFamilyChatTemplate implements FamilyChatTemplate {
                         .append(message.getContent())
                         .append(IM_END).append('\n');
             } else if (FamilyMessage.ROLE_ASSISTANT.equals(role)) {
-                appendAssistant(sb, message, i, lastQueryIndex, options, first);
+                appendAssistant(sb, message, i, lastQueryIndex, options, first, flashNext);
             } else {
                 throw new IllegalArgumentException(
                         "Qwen chat template does not support role: " + role);
@@ -160,8 +176,101 @@ public final class QwenFamilyChatTemplate implements FamilyChatTemplate {
         return sb.toString();
     }
 
+    /**
+     * Renders the official Qwen4 protocol ({@code encoding_qwen4.py} / {@code chat_template.jinja}):
+     * <ul>
+     *   <li>Leading system turn {@code Reasoning effort is set to <effort>.} where effort is one of
+     *       {@code xhigh}, {@code high}, {@code low}, {@code off}.</li>
+     *   <li>{@code developer} maps to {@code system}; {@code tool} renders
+     *       {@code <|im_start|>tool\ncontent\n<|im_end|>\n}.</li>
+     *   <li>Assistant turns render {@code <|im_start|>assistant\n<think>reasoning</think>content<|im_end|>\n}
+     *       (no inner newlines around think tags); when {@code preserveThinking} is false, reasoning
+     *       on turns before the last user turn is cleared.</li>
+     *   <li>Generation prompt renders {@code <|im_start|>assistant\n<think>} (or
+     *       {@code <|im_start|>assistant\n<think></think>} when effort is {@code off}).</li>
+     * </ul>
+     */
+    private static String applyQwen4(List<FamilyMessage> messages, FamilyChatOptions options) {
+        String effort = resolveQwen4Effort(options);
+        StringBuilder sb = new StringBuilder();
+
+        // Qwen4 inserts a leading system turn announcing the effective reasoning effort.
+        sb.append(IM_START).append("system\n")
+                .append("Reasoning effort is set to ").append(effort).append('.')
+                .append(IM_END).append('\n');
+
+        int lastUserIndex = -1;
+        if (!options.isPreserveThinking()) {
+            for (int i = 0; i < messages.size(); i++) {
+                if (FamilyMessage.ROLE_USER.equals(messages.get(i).getRole())) {
+                    lastUserIndex = i;
+                }
+            }
+        }
+
+        for (int i = 0; i < messages.size(); i++) {
+            FamilyMessage message = messages.get(i);
+            String rawRole = message.getRole();
+            String role = FamilyMessage.ROLE_DEVELOPER.equals(rawRole) ? FamilyMessage.ROLE_SYSTEM : rawRole;
+            if (FamilyMessage.ROLE_SYSTEM.equals(role) || FamilyMessage.ROLE_USER.equals(role)) {
+                sb.append(IM_START).append(role).append('\n')
+                        .append(message.getContent())
+                        .append(IM_END).append('\n');
+            } else if (FamilyMessage.ROLE_ASSISTANT.equals(role)) {
+                String reasoning = (!options.isPreserveThinking() && i < lastUserIndex)
+                        ? ""
+                        : strip(message.getReasoningContent());
+                String content = strip(message.getContent());
+                sb.append(IM_START).append("assistant\n")
+                        .append(THINK_START).append(reasoning).append(THINK_END)
+                        .append(content)
+                        .append(IM_END).append('\n');
+            } else if (FamilyMessage.ROLE_TOOL.equals(role)) {
+                sb.append(IM_START).append("tool\n")
+                        .append(message.getContent()).append('\n')
+                        .append(IM_END).append('\n');
+            } else {
+                throw new IllegalArgumentException(
+                        "Unexpected message role " + rawRole
+                                + ". Supported roles are system, developer, user, assistant and tool.");
+            }
+        }
+
+        if (options.isAddGenerationPrompt()) {
+            sb.append(IM_START).append("assistant\n").append(THINK_START);
+            if ("off".equals(effort)) {
+                sb.append(THINK_END);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String resolveQwen4Effort(FamilyChatOptions options) {
+        if (!options.isEnableThinking()) {
+            return "off";
+        }
+        FamilyChatOptions.QwenReasoningEffort effort = options.getQwenReasoningEffort();
+        if (effort == null) {
+            return "high";
+        }
+        switch (effort) {
+            case XHIGH:
+                return "xhigh";
+            case HIGH:
+                return "high";
+            case LOW:
+                return "low";
+            case OFF:
+                return "off";
+            default:
+                throw new IllegalArgumentException(
+                        "Unsupported Qwen4 reasoning_effort: " + effort
+                                + ". Supported levels are xhigh, high, low, off.");
+        }
+    }
+
     private void appendAssistant(StringBuilder sb, FamilyMessage message, int index,
-                                 int lastQueryIndex, FamilyChatOptions options, boolean first) {
+                                 int lastQueryIndex, FamilyChatOptions options, boolean first, boolean flashNext) {
         String content = strip(message.getContent());
         String reasoning = strip(message.getReasoningContent());
         if (!flashNext && reasoning.isEmpty()) {

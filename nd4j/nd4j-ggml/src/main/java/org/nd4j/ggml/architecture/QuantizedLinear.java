@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 
+import java.util.Arrays;
 import java.util.Map;
 
 /**
@@ -58,6 +59,10 @@ public final class QuantizedLinear {
     public static final String MODELOPT_GLOBAL_SCALE = ".__modelopt_global_scale__";
     public static final String MODELOPT_FP8_SCALE = ".__modelopt_fp8_scale__";
     public static final String MODELOPT_INPUT_SCALE = ".__modelopt_input_scale__";
+    /** Fine-grained block-wise FP8 (e.g. Qwen4-FP8 / DeepSeek-V3 FP8): [ceil(N/bN), ceil(K/bK)] scale_inv. */
+    public static final String FP8_BLOCK_SCALE = ".__fp8_block_scale__";
+    /** Optional LONG[2] = [blockN, blockK] companion for {@link #FP8_BLOCK_SCALE}; defaults to [128, 128]. */
+    public static final String FP8_BLOCK_SIZE = ".__fp8_block_size__";
 
     private QuantizedLinear() {}
 
@@ -96,7 +101,7 @@ public final class QuantizedLinear {
             long[] shape = weight.shape();
             if (shape == null || shape.length <= denseShapeIndex) {
                 throw new IllegalArgumentException("Linear weight " + ggufWeightName
-                        + " must have dense [N,K] shape, got " + java.util.Arrays.toString(shape));
+                        + " must have dense [N,K] shape, got " + Arrays.toString(shape));
             }
             value = shape[denseShapeIndex];
             if (denseShapeIndex == 1 && weights != null
@@ -145,10 +150,13 @@ public final class QuantizedLinear {
         if (weights != null && ggufWeightName != null) {
             boolean nvfp4 = weights.containsKey(ggufWeightName + MODELOPT_BLOCK_SCALE);
             boolean fp8 = weights.containsKey(ggufWeightName + MODELOPT_FP8_SCALE);
+            boolean fp8Block = weights.containsKey(ggufWeightName + FP8_BLOCK_SCALE);
+            boolean ggmlPacked = weights.containsKey(ggufWeightName + ".__q__");
+            int quantModes = (nvfp4 ? 1 : 0) + (fp8 ? 1 : 0) + (fp8Block ? 1 : 0) + (ggmlPacked ? 1 : 0);
+            if (quantModes > 1) {
+                throw new IllegalArgumentException("Conflicting quantization metadata: " + ggufWeightName);
+            }
             if (nvfp4 || fp8) {
-                if (nvfp4 && fp8 || weights.containsKey(ggufWeightName + ".__q__")) {
-                    throw new IllegalArgumentException("Conflicting quantization metadata: " + ggufWeightName);
-                }
                 SDVariable scale = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName,
                         nvfp4 ? MODELOPT_BLOCK_SCALE : MODELOPT_FP8_SCALE);
                 SDVariable secondScale = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName,
@@ -159,6 +167,11 @@ public final class QuantizedLinear {
                         : new ModelOptFp8Linear(sd, activation, weightVar, scale, secondScale,
                                 outputDtype == DataType.FLOAT).outputVariable();
                 return sd.updateVariableNameAndReference(result, name);
+            }
+            if (fp8Block) {
+                SDVariable deqWeight = dequantizeBlockFp8Weight(
+                        sd, name + "_fp8_deq", weightVar, weights, ggufWeightName, computeDtype);
+                return linearMmul(sd, name, activation, deqWeight, computeDtype, outputDtype);
             }
         }
         INDArray meta = (ggufWeightName != null && weights != null) ? weights.get(ggufWeightName + ".__q__") : null;
@@ -178,6 +191,100 @@ public final class QuantizedLinear {
                     name, activation, weightVar, quantType, n, k, ggmlOutputDtype);
         }
         return linearMmul(sd, name, activation, weightVar, computeDtype, outputDtype);
+    }
+
+    /**
+     * Dequantizes a fine-grained block-wise FP8 weight tensor ({@code [N, K]} or stacked 3-D
+     * {@code [E, N, K]}) using its companion {@link #FP8_BLOCK_SCALE} ({@code [ceil(N/bN), ceil(K/bK)]}
+     * or {@code [E, ceil(N/bN), ceil(K/bK)]}) and optional {@link #FP8_BLOCK_SIZE} ({@code [bN, bK]},
+     * default {@code [128, 128]}).
+     *
+     * <p>Dequantization runs in FP32 (or FP64 when {@code targetDtype == DOUBLE}) using portable
+     * reshape/broadcast/tile ops so every backend (CPU, CUDA/Triton/NVRTC/PTX, Vulkan, LevelZero,
+     * TPU, Metal/MLX, Hexagon) lowers it natively through KernelSpec.</p>
+     */
+    public static SDVariable dequantizeBlockFp8Weight(SameDiff sd, String name, SDVariable weightVar,
+                                                      Map<String, INDArray> weights, String ggufWeightName,
+                                                      DataType targetDtype) {
+        INDArray scaleArr = weights.get(ggufWeightName + FP8_BLOCK_SCALE);
+        if (scaleArr == null) {
+            return weightVar;
+        }
+        long[] wShape = weightVar.getShape();
+        if (wShape == null && weights.containsKey(ggufWeightName)) {
+            wShape = weights.get(ggufWeightName).shape();
+        }
+        if (wShape == null || (wShape.length != 2 && wShape.length != 3)) {
+            throw new IllegalArgumentException("Block-wise FP8 weight " + ggufWeightName
+                    + " must be 2D [N,K] or 3D [E,N,K], got " + Arrays.toString(wShape));
+        }
+        long[] sShape = scaleArr.shape();
+        if (sShape == null || sShape.length != wShape.length) {
+            throw new IllegalArgumentException("Block-wise FP8 scale rank mismatch for " + ggufWeightName
+                    + ": weight=" + Arrays.toString(wShape)
+                    + ", scale=" + Arrays.toString(sShape));
+        }
+        long blockN = 128L;
+        long blockK = 128L;
+        INDArray blockSizeArr = weights.get(ggufWeightName + FP8_BLOCK_SIZE);
+        if (blockSizeArr != null && blockSizeArr.length() >= 2) {
+            blockN = blockSizeArr.getLong(0);
+            blockK = blockSizeArr.getLong(1);
+        }
+        if (blockN <= 0 || blockK <= 0) {
+            throw new IllegalArgumentException("Invalid FP8 block size [" + blockN + ", " + blockK
+                    + "] for " + ggufWeightName);
+        }
+        boolean is3d = wShape.length == 3;
+        long experts = is3d ? wShape[0] : 1L;
+        long n = wShape[is3d ? 1 : 0];
+        long k = wShape[is3d ? 2 : 1];
+        long nb = sShape[is3d ? 1 : 0];
+        long kb = sShape[is3d ? 2 : 1];
+        long expectedNb = (n + blockN - 1L) / blockN;
+        long expectedKb = (k + blockK - 1L) / blockK;
+        if ((is3d && sShape[0] != experts) || nb != expectedNb || kb != expectedKb) {
+            throw new IllegalArgumentException("Block-wise FP8 scale shape mismatch for " + ggufWeightName
+                    + ": weight=" + Arrays.toString(wShape)
+                    + ", scale=" + Arrays.toString(sShape)
+                    + ", blockSize=[" + blockN + ", " + blockK + "]");
+        }
+        SDVariable scaleVar = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName, FP8_BLOCK_SCALE);
+        DataType accumType = targetDtype == DataType.DOUBLE ? DataType.DOUBLE : DataType.FLOAT;
+        SDVariable wF = GGMLDTypePolicy.castTo(weightVar, name + "_w_f", accumType);
+        SDVariable sF = GGMLDTypePolicy.castTo(scaleVar, name + "_s_f", accumType);
+
+        SDVariable deqF;
+        if (n % blockN == 0 && k % blockK == 0) {
+            if (is3d) {
+                SDVariable w5 = wF.reshape(experts, nb, blockN, kb, blockK);
+                SDVariable s5 = sF.reshape(experts, nb, 1, kb, 1);
+                deqF = w5.mul(s5).reshape(experts, n, k);
+            } else {
+                SDVariable w4 = wF.reshape(nb, blockN, kb, blockK);
+                SDVariable s4 = sF.reshape(nb, 1, kb, 1);
+                deqF = w4.mul(s4).reshape(n, k);
+            }
+        } else {
+            if (is3d) {
+                SDVariable s5 = sF.reshape(experts, nb, 1, kb, 1);
+                SDVariable sTiled = sd.tile(s5, 1, 1, (int) blockN, 1, (int) blockK)
+                        .reshape(experts, nb * blockN, kb * blockK);
+                SDVariable sCropped = sd.slice(sTiled, new int[]{0, 0, 0},
+                        new int[]{(int) experts, (int) n, (int) k});
+                deqF = wF.mul(sCropped);
+            } else {
+                SDVariable s4 = sF.reshape(nb, 1, kb, 1);
+                SDVariable sTiled = sd.tile(s4, 1, (int) blockN, 1, (int) blockK)
+                        .reshape(nb * blockN, kb * blockK);
+                SDVariable sCropped = sd.slice(sTiled, new int[]{0, 0}, new int[]{(int) n, (int) k});
+                deqF = wF.mul(sCropped);
+            }
+        }
+        if (targetDtype != accumType) {
+            return GGMLDTypePolicy.castTo(deqF, name, targetDtype);
+        }
+        return deqF.rename(name);
     }
 
     /**

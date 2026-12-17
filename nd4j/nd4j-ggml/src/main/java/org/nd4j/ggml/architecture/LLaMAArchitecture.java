@@ -1181,6 +1181,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         String attnPrefix = "model.layers." + layerIdx + ".gdn.";
 
         // Load all GDN weights
+        INDArray qkvGateWeight = weights.get(prefix + ".attn_qkv_gate.weight");
         INDArray qkvWeight = weights.get(prefix + ".attn_qkv.weight");
         INDArray gateWeight = weights.get(prefix + ".attn_gate.weight");
         INDArray convWeight = weights.get(prefix + ".ssm_conv1d.weight");
@@ -1191,16 +1192,17 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray ssmNormWeight = weights.get(prefix + ".ssm_norm.weight");
         INDArray outWeight = weights.get(prefix + ".ssm_out.weight");
 
-        if (qkvWeight == null && weights.containsKey(prefix + ".ssm_in.weight")) {
+        if (qkvWeight == null && qkvGateWeight == null && weights.containsKey(prefix + ".ssm_in.weight")) {
             throw new IllegalStateException("Layer " + layerIdx + " GDN carries the legacy fused "
                     + prefix + ".ssm_in.weight ([2 x key_dim + 2 x value_dim, hidden], per key head"
                     + " [q k v z] groups) instead of attn_qkv.weight + attn_gate.weight: the loader"
                     + " must split it per key head or convert it, and this builder refuses the"
                     + " unsplit form");
         }
-        if (qkvWeight == null || outWeight == null) {
+        if ((qkvWeight == null && qkvGateWeight == null) || outWeight == null) {
             throw new IllegalStateException("Layer " + layerIdx + " GDN is missing "
-                    + (qkvWeight == null ? prefix + ".attn_qkv.weight" : prefix + ".ssm_out.weight")
+                    + ((qkvWeight == null && qkvGateWeight == null)
+                            ? prefix + ".attn_qkv.weight" : prefix + ".ssm_out.weight")
                     + ": the gated-delta builder needs the fused QKV projection and the output projection");
         }
 
@@ -1210,8 +1212,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // GatedDeltaRule requires Q and K to share D_k, while V has D_v (may differ).
         // The gate/output weights have size H*D_v (the value/output dimension).
         // QKV layout: [Q(H*D_k), K(H*D_k), V(H*D_v)] where 2*H*D_k + H*D_v = qkvDim.
-        int qkvDim = QuantizedLinear.logicalOutputDim(
-                weights, prefix + ".attn_qkv.weight", qkvWeight);
+        // Merged attn_qkv_gate.weight (qwen4exp wqkv_z) stores [qkv | z] with z of width vDim.
         int numGdnHeads = ssmA == null ? 0 : Math.toIntExact(ssmA.length());
 
         // Derive D_v from gate/output weights, then solve for D_k.
@@ -1226,6 +1227,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
             throw new IllegalStateException("Layer " + layerIdx
                     + " GDN has neither gate nor output projection weights");
         }
+        int qkvDim = qkvGateWeight != null
+                ? QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_qkv_gate.weight", qkvGateWeight) - vDim
+                : QuantizedLinear.logicalOutputDim(weights, prefix + ".attn_qkv.weight", qkvWeight);
 
         int combinedQkDim = qkvDim - vDim;
         if (numGdnHeads <= 0) {
@@ -1303,8 +1307,21 @@ public class LLaMAArchitecture implements ModelArchitecture {
 
         // 1. QKV projection: [B, L, hidden] -> [B, L, qkvDim]
         // Upcast to FP32 to prevent FP16 overflow (hidden=1024 dot products saturate in FP16).
-        SDVariable wqkv = sd.var(attnPrefix + "qkv.weight", qkvWeight);
-        SDVariable qkv = QuantizedLinear.matMul(sd, "gdn_qkv_" + layerIdx, input, wqkv, weights, "blk." + layerIdx + ".attn_qkv.weight", dtype);
+        SDVariable qkv;
+        SDVariable fusedZ = null;
+        if (qkvGateWeight != null) {
+            SDVariable wQkvGate = sd.var(attnPrefix + "qkv_gate.weight", qkvGateWeight);
+            SDVariable qkvz = QuantizedLinear.matMul(sd, "gdn_qkvz_" + layerIdx, input, wQkvGate,
+                    weights, "blk." + layerIdx + ".attn_qkv_gate.weight", dtype);
+            qkv = qkvz.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qkvDim));
+            sd.updateVariableNameAndReference(qkv, "gdn_qkv_" + layerIdx);
+            fusedZ = qkvz.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qkvDim, qkvDim + vDim));
+            sd.updateVariableNameAndReference(fusedZ, "gdn_gate_proj_" + layerIdx);
+        } else {
+            SDVariable wqkv = sd.var(attnPrefix + "qkv.weight", qkvWeight);
+            qkv = QuantizedLinear.matMul(sd, "gdn_qkv_" + layerIdx, input, wqkv,
+                    weights, "blk." + layerIdx + ".attn_qkv.weight", dtype);
+        }
 
         // 2. Causal conv1d with SiLU activation
         if (convWeight != null) {
@@ -1535,16 +1552,23 @@ public class LLaMAArchitecture implements ModelArchitecture {
             gdnOut = applyHeadNorm(sd, gdnOut, attnPrefix + "ssm_norm_" + layerIdx,
                     ssmNormWeight, config.getLayerNormEpsilon());
         }
-        if (gateWeight != null) {
-            SDVariable wGate = sd.var(attnPrefix + "gate.weight", gateWeight);
-            SDVariable z = matMulAccumOutput(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
+        if (fusedZ != null || gateWeight != null) {
+            SDVariable z;
+            if (fusedZ != null) {
+                z = fusedZ;
+            } else {
+                SDVariable wGate = sd.var(attnPrefix + "gate.weight", gateWeight);
+                z = matMulAccumOutput(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
+            }
             SDVariable zReshaped = sd.reshape("gdn_z_reshaped_" + layerIdx, z, vHeadShape); // [B,L,H,headDimV]
             if (valueHeadGather != null) {
                 zReshaped = gatherHeadRows(sd, "gdn_z_gather_" + layerIdx, zReshaped, valueHeadGather, 2);
             }
             SDVariable zAccum = GGMLDTypePolicy.castForAccumulation(
                     zReshaped, "gdn_gate_input_" + layerIdx);
-            SDVariable gateAct = sd.nn.swish("gdn_gate_act_" + layerIdx, zAccum);
+            SDVariable gateAct = "sigmoid".equalsIgnoreCase(config.getGdnOutputGateType())
+                    ? sd.nn.sigmoid("gdn_gate_act_" + layerIdx, zAccum)
+                    : sd.nn.swish("gdn_gate_act_" + layerIdx, zAccum);
             gdnOut = gdnOut.mul("gdn_gated_" + layerIdx, gateAct);
         }
         gdnOut = GGMLDTypePolicy.castTo(

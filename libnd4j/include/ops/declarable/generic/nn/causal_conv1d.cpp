@@ -68,6 +68,8 @@ CUSTOM_OP_IMPL(causal_conv1d, 2, 2, false, 0, 0) {
     // INT_ARG is 64-bit: the weights layout is decided on the full value (any non-zero is [K,D]) before narrowing, so a
     // value such as 2^32 is not read as [D,K] through a truncated int.
     const int wFormat = block.getIArguments()->size() > 1 && INT_ARG(1) != 0 ? 1 : 0;
+    const LongType dilation = block.getIArguments()->size() > 2 ? INT_ARG(2) : 1;
+    REQUIRE_TRUE(dilation >= 1, 0, "causal_conv1d: dilation must be >= 1, got %lld", (long long)dilation);
 
     // Auto-cast integer inputs to a floating compute type (same pattern as xw_plus_b.cpp /
     // meanSqErr.cpp): DECLARE_TYPES admits {ALL_FLOATS, ALL_INTS} but the output stays
@@ -103,7 +105,7 @@ CUSTOM_OP_IMPL(causal_conv1d, 2, 2, false, 0, 0) {
     }
 
     helpers::causalConv1d(block.launchContext(), x, weight, bias, stateIn, actualLen,
-                          output, stateOut, activation, wFormat);
+                          output, stateOut, activation, wFormat, dilation);
 
     // The cast scratch arrays are read by the helper's kernels asynchronously on the op's stream: retire them on it
     // (MmulHelper::deleteTemporary) instead of returning their storage to the pool with a plain delete.
@@ -139,11 +141,14 @@ DECLARE_SHAPE_FN(causal_conv1d) {
 
     // decided on the full 64-bit argument (any non-zero is [K,D]), as the op body decides it
     const int wFormat = block.getIArguments()->size() > 1 && INT_ARG(1) != 0 ? 1 : 0;
+    const LongType dilation = block.getIArguments()->size() > 2 ? INT_ARG(2) : 1;
+    REQUIRE_TRUE(dilation >= 1, 0, "causal_conv1d: dilation must be >= 1, got %lld", (long long)dilation);
 
     auto B = shape::sizeAt(xShape, 0);
     auto L = shape::sizeAt(xShape, 1);
     auto D = shape::sizeAt(xShape, 2);
     auto K = (wFormat == 0) ? shape::sizeAt(weightShape, 1) : shape::sizeAt(weightShape, 0);
+    const LongType stateLen = (K - 1) * dilation;
     // The op body auto-casts an integer x/stateIn to a floating compute type before the
     // float-only kernel runs (see CUSTOM_OP_IMPL above), so the allocated output/state must be
     // that same floating type -- never the raw (possibly integer) input dtype, which would
@@ -157,7 +162,7 @@ DECLARE_SHAPE_FN(causal_conv1d) {
         DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape)), 'c', {B, L, D});
 
     auto stateShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        stateType, 'c', {B, D, K - 1});
+        stateType, 'c', {B, D, stateLen});
 
     return SHAPELIST(outputShape, stateShape);
 }
@@ -216,6 +221,8 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
     const int activation = block.getIArguments()->size() > 0 && INT_ARG(0) == 1 ? 1 : 0;
     // decided on the full 64-bit argument (any non-zero is [K,D]) before narrowing, as causal_conv1d decides it
     const int wFormat = block.getIArguments()->size() > 1 && INT_ARG(1) != 0 ? 1 : 0;
+    const LongType dilation = block.getIArguments()->size() > 2 ? INT_ARG(2) : 1;
+    REQUIRE_TRUE(dilation >= 1, 0, "causal_conv1d_with_prefix: dilation must be >= 1, got %lld", (long long)dilation);
 
     // Auto-cast integer inputs to a floating compute type -- see causal_conv1d's CUSTOM_OP_IMPL
     // above for the full rationale. Never mutate the caller's arrays.
@@ -246,7 +253,7 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
     }
 
     helpers::causalConv1dWithPrefix(block.launchContext(), x, weight, bias, stateIn, actualLen,
-                                    output, stateOut, prefixOut, activation, wFormat);
+                                    output, stateOut, prefixOut, activation, wFormat, dilation);
 
     // The cast scratch arrays are read by the helper's kernels asynchronously on the op's stream: retire them on it
     // (MmulHelper::deleteTemporary) instead of returning their storage to the pool with a plain delete.
@@ -284,11 +291,14 @@ DECLARE_SHAPE_FN(causal_conv1d_with_prefix) {
 
     // decided on the full 64-bit argument (any non-zero is [K,D]), as the op body decides it
     const int wFormat = block.getIArguments()->size() > 1 && INT_ARG(1) != 0 ? 1 : 0;
+    const LongType dilation = block.getIArguments()->size() > 2 ? INT_ARG(2) : 1;
+    REQUIRE_TRUE(dilation >= 1, 0, "causal_conv1d_with_prefix: dilation must be >= 1, got %lld", (long long)dilation);
 
     auto B = shape::sizeAt(xShape, 0);
     auto L = shape::sizeAt(xShape, 1);
     auto D = shape::sizeAt(xShape, 2);
     auto K = (wFormat == 0) ? shape::sizeAt(weightShape, 1) : shape::sizeAt(weightShape, 0);
+    const LongType stateLen = (K - 1) * dilation;
     // See causal_conv1d's shape fn above: output/state/prefix are the floating compute type the
     // op body casts into, never the raw (possibly integer) input dtype.
     const auto stateType = DataTypeUtils::pickFloatingType(inputRoles.stateIn >= 0
@@ -299,11 +309,11 @@ DECLARE_SHAPE_FN(causal_conv1d_with_prefix) {
         DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape)), 'c', {B, L, D});
 
     auto stateShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        stateType, 'c', {B, D, K - 1});
+        stateType, 'c', {B, D, stateLen});
 
     // Physical prefix capacity W = L at shape time (verification window width).
     auto prefixShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        stateType, 'c', {L, B, D, K - 1});
+        stateType, 'c', {L, B, D, stateLen});
 
     return SHAPELIST(outputShape, stateShape, prefixShape);
 }

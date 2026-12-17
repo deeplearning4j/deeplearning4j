@@ -1,0 +1,972 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.ggml.architecture;
+
+import org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder;
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
+import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
+import org.eclipse.deeplearning4j.llm.template.FamilyChatOptions;
+import org.eclipse.deeplearning4j.llm.template.FamilyChatTemplates;
+import org.eclipse.deeplearning4j.llm.template.FamilyMessage;
+import org.eclipse.deeplearning4j.safetensors.architecture.Qwen4SafeTensorsBuilder;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitecture;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitectureRegistry;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.ggml.architecture.ArchitectureConfig;
+import org.nd4j.ggml.architecture.ArchitectureRegistry;
+import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.QuantizedLinear;
+import org.nd4j.ggml.architecture.Qwen4Architecture;
+import org.nd4j.ggml.architecture.Qwen4PleHasher;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLDataType;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.quantization.QuantizerFactory;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * End-to-end tests for Qwen4 operations, architecture, SafeTensors/FP8 import, packed INT4 weights,
+ * PLE hashing, and chat template rendering.
+ */
+@DisplayName("Qwen4 Ops, Architecture, FP8, SafeTensors, and Chat Template")
+public class TestQwen4OpsAndArchitecture {
+
+    @BeforeEach
+    void seed() {
+        Nd4j.getRandom().setSeed(42);
+    }
+
+    @Test
+    @DisplayName("Dilated causal_conv1d and causal_conv1d_with_prefix (K=4, dilation=3): reference + streaming parity")
+    void testDilatedCausalConv1dPrefillAndDecode() {
+        int batch = 2;
+        int channels = 16;
+        int seqLen = 10;
+        int kernel = 4;
+        int dilation = 3;
+        int stateLen = (kernel - 1) * dilation; // 9
+
+        INDArray x = Nd4j.randn(DataType.FLOAT, batch, seqLen, channels).muli(0.3f);
+        INDArray w = Nd4j.randn(DataType.FLOAT, channels, kernel).muli(0.25f);
+        INDArray b = Nd4j.randn(DataType.FLOAT, channels).muli(0.1f);
+        INDArray initState = Nd4j.randn(DataType.FLOAT, batch, channels, stateLen).muli(0.2f);
+
+        // Reference math: out[n, t, d] = silu(b[d] + sum_{k=0..K-1} w[d, k] * src[t - (K-1-k)*dilation])
+        INDArray expectedOut = Nd4j.zeros(DataType.FLOAT, batch, seqLen, channels);
+        INDArray expectedState = Nd4j.zeros(DataType.FLOAT, batch, channels, stateLen);
+        INDArray expectedPrefix = Nd4j.zeros(DataType.FLOAT, seqLen, batch, channels, stateLen);
+
+        for (int n = 0; n < batch; n++) {
+            for (int d = 0; d < channels; d++) {
+                float biasVal = b.getFloat(d);
+                for (int t = 0; t < seqLen; t++) {
+                    float acc = biasVal;
+                    for (int k = 0; k < kernel; k++) {
+                        int kk = kernel - 1 - k;
+                        int srcT = t - kk * dilation;
+                        float xVal = srcT >= 0
+                                ? x.getFloat(n, srcT, d)
+                                : initState.getFloat(n, d, stateLen + srcT);
+                        acc += xVal * w.getFloat(d, k);
+                    }
+                    float silu = (float) (acc / (1.0 + Math.exp(-acc)));
+                    expectedOut.putScalar(new int[]{n, t, d}, silu);
+
+                    // Prefix checkpoint after step t (effective length t+1)
+                    for (int s = 0; s < stateLen; s++) {
+                        int srcT = (t + 1) - stateLen + s;
+                        float val = srcT >= 0
+                                ? x.getFloat(n, srcT, d)
+                                : initState.getFloat(n, d, stateLen + srcT);
+                        expectedPrefix.putScalar(new int[]{t, n, d, s}, val);
+                    }
+                }
+                for (int s = 0; s < stateLen; s++) {
+                    int srcT = seqLen - stateLen + s;
+                    float val = srcT >= 0
+                            ? x.getFloat(n, srcT, d)
+                            : initState.getFloat(n, d, stateLen + srcT);
+                    expectedState.putScalar(new int[]{n, d, s}, val);
+                }
+            }
+        }
+
+        // 1. Single-shot CausalConv1dWithPrefix
+        SameDiff sdPrefix = SameDiff.create();
+        SDVariable xVar = sdPrefix.placeHolder("x", DataType.FLOAT, -1, -1, channels);
+        SDVariable wVar = sdPrefix.constant("w", w);
+        SDVariable bVar = sdPrefix.constant("b", b);
+        SDVariable sVar = sdPrefix.placeHolder("state", DataType.FLOAT, -1, channels, stateLen);
+        SDVariable lenVar = sdPrefix.placeHolder("actual_len", DataType.INT64);
+        SDVariable[] prefixOuts = new CausalConv1dWithPrefix(
+                sdPrefix, xVar, wVar, bVar, sVar, lenVar, 1, 0, dilation).outputVariables();
+        sdPrefix.updateVariableNameAndReference(prefixOuts[0], "y");
+        sdPrefix.updateVariableNameAndReference(prefixOuts[1], "state_out");
+        sdPrefix.updateVariableNameAndReference(prefixOuts[2], "prefix_out");
+        Map<String, INDArray> res = sdPrefix.output(
+                Map.of("x", x, "state", initState, "actual_len", Nd4j.scalar(DataType.INT64, (long) seqLen)),
+                "y", "state_out", "prefix_out");
+
+        assertArrayEquals(new long[]{batch, seqLen, channels}, res.get("y").shape());
+        assertArrayEquals(new long[]{batch, channels, stateLen}, res.get("state_out").shape());
+        assertArrayEquals(new long[]{seqLen, batch, channels, stateLen}, res.get("prefix_out").shape());
+        assertClose(expectedOut, res.get("y"), 1e-4f, "dilated causal_conv1d_with_prefix y");
+        assertClose(expectedState, res.get("state_out"), 1e-5f, "dilated causal_conv1d_with_prefix state_out");
+        assertClose(expectedPrefix, res.get("prefix_out"), 1e-5f, "dilated causal_conv1d_with_prefix prefix_out");
+
+        // 2. Chunked prefill + step-by-step decode using CausalConv1d must match single-shot exactly
+        SameDiff sdStream = SameDiff.create();
+        SDVariable sx = sdStream.placeHolder("x", DataType.FLOAT, -1, -1, channels);
+        SDVariable sw = sdStream.constant("w", w);
+        SDVariable sb = sdStream.constant("b", b);
+        SDVariable ss = sdStream.placeHolder("state", DataType.FLOAT, -1, channels, stateLen);
+        SDVariable[] streamOuts = new CausalConv1d(
+                sdStream, sx, sw, sb, ss, null, 1, 0, dilation).outputVariables();
+        sdStream.updateVariableNameAndReference(streamOuts[0], "y");
+        sdStream.updateVariableNameAndReference(streamOuts[1], "state_out");
+
+        int[] chunks = new int[]{4, 1, 1, 1, 3};
+        INDArray curState = initState.dup();
+        int offset = 0;
+        for (int chunk : chunks) {
+            INDArray xChunk = x.get(NDArrayIndex.all(), NDArrayIndex.interval(offset, offset + chunk), NDArrayIndex.all()).dup();
+            Map<String, INDArray> step = sdStream.output(Map.of("x", xChunk, "state", curState), "y", "state_out");
+            INDArray expectedChunk = expectedOut.get(
+                    NDArrayIndex.all(), NDArrayIndex.interval(offset, offset + chunk), NDArrayIndex.all());
+            assertClose(expectedChunk, step.get("y"), 1e-4f, "streaming chunk at offset " + offset);
+            curState = step.get("state_out");
+            offset += chunk;
+        }
+        assertClose(expectedState, curState, 1e-5f, "final streaming conv state");
+    }
+
+    @Test
+    @DisplayName("Partial interleaved M-RoPE (head_dim=256 and 128, sections=[11,11,10], rotary_dim=64)")
+    void testPartialInterleavedMRoPE() {
+        for (int headDim : new int[]{256, 128}) {
+            int batch = 1;
+            int seqLen = 5;
+            int numHeads = 4;
+            int secT = 11;
+            int secH = 11;
+            int secW = 10;
+            int halfRot = secT + secH + secW; // 32
+            int rotaryDim = halfRot * 2;      // 64
+            double base = 10_000_000.0;
+
+            INDArray x = Nd4j.randn(DataType.FLOAT, batch, seqLen, numHeads, headDim);
+            INDArray posT = Nd4j.createFromArray(new long[][]{{0, 1, 2, 3, 4}});
+            INDArray posH = Nd4j.createFromArray(new long[][]{{0, 0, 1, 2, 3}});
+            INDArray posW = Nd4j.createFromArray(new long[][]{{0, 1, 1, 0, 2}});
+
+            SameDiff sd = SameDiff.create();
+            SDVariable xVar = sd.placeHolder("x", DataType.FLOAT, -1, -1, numHeads, headDim);
+            SDVariable ptVar = sd.placeHolder("pt", DataType.INT64, -1, -1);
+            SDVariable phVar = sd.placeHolder("ph", DataType.INT64, -1, -1);
+            SDVariable pwVar = sd.placeHolder("pw", DataType.INT64, -1, -1);
+            SDVariable outVar = new FusedMRoPE(sd, xVar, ptVar, phVar, pwVar,
+                    secT, secH, secW, true, base).outputVariable();
+            sd.updateVariableNameAndReference(outVar, "out");
+            INDArray actual = sd.outputSingle(Map.of("x", x, "pt", posT, "ph", posH, "pw", posW), "out");
+
+            // Reference calculation
+            INDArray expected = x.dup();
+            int hBound = secH * 3;
+            int wBound = secW * 3;
+            for (int b = 0; b < batch; b++) {
+                for (int s = 0; s < seqLen; s++) {
+                    long pt = posT.getLong(b, s);
+                    long ph = posH.getLong(b, s);
+                    long pw = posW.getLong(b, s);
+                    for (int h = 0; h < numHeads; h++) {
+                        for (int p = 0; p < halfRot; p++) {
+                            long pVal;
+                            if (p % 3 == 1 && p < hBound) {
+                                pVal = ph;
+                            } else if (p % 3 == 2 && p < wBound) {
+                                pVal = pw;
+                            } else {
+                                pVal = pt;
+                            }
+                            double angle = pVal / Math.pow(base, (2.0 * p) / (double) rotaryDim);
+                            float cos = (float) Math.cos(angle);
+                            float sin = (float) Math.sin(angle);
+                            float x1 = x.getFloat(b, s, h, p);
+                            float x2 = x.getFloat(b, s, h, p + halfRot);
+                            expected.putScalar(new int[]{b, s, h, p}, x1 * cos - x2 * sin);
+                            expected.putScalar(new int[]{b, s, h, p + halfRot}, x2 * cos + x1 * sin);
+                        }
+                        // Unrotated pass-through tail [rotaryDim..headDim) must remain untouched
+                        for (int d = rotaryDim; d < headDim; d++) {
+                            assertEquals(x.getFloat(b, s, h, d), actual.getFloat(b, s, h, d), 0.0f,
+                                    "Unrotated tail channel " + d + " modified for headDim=" + headDim);
+                        }
+                    }
+                }
+            }
+            assertClose(expected, actual, 1e-4f, "partial interleaved M-RoPE headDim=" + headDim);
+        }
+    }
+
+    @Test
+    @DisplayName("Block-wise FP8 QuantizedLinear supports divisible [128, 128] and non-divisible blocks")
+    void testBlockWiseFp8QuantizedLinear() {
+        // Case 1: divisible [128, 128]
+        verifyBlockFp8Matmul(2, 3, 256, 256, 128, 128);
+        // Case 2: non-divisible [4, 4] over [10, 14]
+        verifyBlockFp8Matmul(1, 2, 10, 14, 4, 4);
+    }
+
+    private void verifyBlockFp8Matmul(int batch, int seq, int n, int k, int blockN, int blockK) {
+        int nb = (n + blockN - 1) / blockN;
+        int kb = (k + blockK - 1) / blockK;
+
+        INDArray x = Nd4j.randn(DataType.FLOAT, batch, seq, k).muli(0.25f);
+        INDArray wFp8 = Nd4j.randn(DataType.FLOAT, n, k).muli(2.0f).castTo(DataType.FLOAT8);
+        INDArray scaleInv = Nd4j.rand(DataType.FLOAT, nb, kb).addi(0.1f);
+
+        // Reference dequantization
+        INDArray wFloat = wFp8.castTo(DataType.FLOAT);
+        INDArray wRef = Nd4j.zeros(DataType.FLOAT, n, k);
+        for (int i = 0; i < n; i++) {
+            for (int j = 0; j < k; j++) {
+                wRef.putScalar(new int[]{i, j}, wFloat.getFloat(i, j) * scaleInv.getFloat(i / blockN, j / blockK));
+            }
+        }
+        INDArray expected = x.reshape(batch * seq, k).mmul(wRef.transpose()).reshape(batch, seq, n);
+
+        Map<String, INDArray> weights = new HashMap<>();
+        weights.put("blk.0.test.weight", wFp8);
+        weights.put("blk.0.test.weight" + QuantizedLinear.FP8_BLOCK_SCALE, scaleInv);
+        weights.put("blk.0.test.weight" + QuantizedLinear.FP8_BLOCK_SIZE, Nd4j.createFromArray(new long[]{blockN, blockK}));
+
+        SameDiff sd = SameDiff.create();
+        SDVariable xVar = sd.placeHolder("x", DataType.FLOAT, -1, -1, k);
+        SDVariable wVar = sd.var("test.weight", wFp8);
+        QuantizedLinear.matMul(sd, "out", xVar, wVar, weights, "blk.0.test.weight", DataType.FLOAT);
+        INDArray actual = sd.outputSingle(Map.of("x", x), "out");
+
+        assertClose(expected, actual, 1e-4f, "block FP8 matmul [" + n + "," + k + "] block=[" + blockN + "," + blockK + "]");
+    }
+
+    @Test
+    @DisplayName("Qwen4PleHasher: deterministic SplitMix64 multipliers, prime vocabs, EOS cut, streaming parity")
+    void testQwen4PleHasherParity() {
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .vocabSize(248320)
+                .pleNgramSize(3)
+                .pleHeadsPerNgram(8)
+                .pleEosTokenId(248044)
+                .build();
+        Qwen4PleHasher hasher = Qwen4PleHasher.fromConfig(cfg, 1000L, Qwen4PleHasher.DEFAULT_SEED, 0);
+        assertEquals(16, hasher.getTotalHeads());
+        assertEquals(3, hasher.getMultipliers().length);
+        for (long m : hasher.getMultipliers()) {
+            assertTrue(m > 0 && (m & 1L) == 1L, "Multiplier must be positive odd: " + m);
+        }
+        for (long v : hasher.getHeadVocabSizes()) {
+            assertTrue(Qwen4PleHasher.isPrime(v) && v >= 1000L, "Head vocab size must be prime >= base: " + v);
+        }
+
+        // Test EOS reset: token 248044 at position 2 should NOT cut its own context,
+        // but token at position 3 sees EOS as its immediate predecessor (cut=true -> [t3, eos, eos]).
+        long[][] tokens = new long[][]{{10, 20, 248044, 30, 40, 50}};
+        INDArray singleShot = hasher.computeHashIds(tokens, null, false);
+        assertArrayEquals(new long[]{1, 6, 16}, singleShot.shape());
+
+        // Compare position 3 against a fresh sequence starting at [30] (whose predecessors are all EOS)
+        INDArray fresh30 = hasher.computeHashIds(new long[][]{{30}}, null, false);
+        for (int h = 0; h < 16; h++) {
+            assertEquals(fresh30.getLong(0, 0, h), singleShot.getLong(0, 3, h),
+                    "Post-EOS token must match start-of-sequence hash at head " + h);
+        }
+
+        // Streaming chunked prefill (2) + decode (1, 1, 1, 1) must match single-shot bit-for-bit
+        long[][] history = new long[1][];
+        INDArray part1 = hasher.computeHashIds(new long[][]{{10, 20}}, history, true);
+        for (int t = 0; t < 2; t++) {
+            for (int h = 0; h < 16; h++) {
+                assertEquals(singleShot.getLong(0, t, h), part1.getLong(0, t, h));
+            }
+        }
+        for (int t = 2; t < 6; t++) {
+            INDArray step = hasher.computeHashIds(new long[][]{{tokens[0][t]}}, history, true);
+            for (int h = 0; h < 16; h++) {
+                assertEquals(singleShot.getLong(0, t, h), step.getLong(0, 0, h),
+                        "Streaming PLE hash mismatch at pos=" + t + " head=" + h);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Qwen4Architecture: registry, MoE + HC + GDN(sigmoid) + QSA + PLE + MTP, and Dense prefill+decode")
+    void testQwen4ArchitectureDenseAndMoeAndMtp() {
+        // Verify registry detection for all variants
+        for (String name : new String[]{"qwen4exp", "qwen4", "qwen4_moe", "qwen4_exp"}) {
+            GGMLMetadata meta = GGMLMetadata.builder().architecture(name).build();
+            ModelArchitecture detected = ArchitectureRegistry.detectArchitecture(meta);
+            assertInstanceOf(Qwen4Architecture.class, detected, "Variant " + name);
+        }
+
+        // 1. Synthetic Qwen4 MoE (2 layers: layer 0 = GDN + PLE, layer 1 = QSA + MoE, plus 1 MTP layer)
+        int hidden = 32;
+        int hc = 2;
+        int hcLowRank = 16;
+        int vocab = 64;
+        int numHeads = 4;
+        int numKvHeads = 2;
+        int headDim = 16;
+        int rotaryDim = 8;
+        int idxHeads = 2;
+        int idxDim = 16;
+        int compressRatio = 2;
+        int budget = 4; // topKBlocks = 2 -> with maxKvLen=8 (4 blocks), QSA actively prunes blocks!
+        int gdnKeyHeads = 2;
+        int gdnValHeads = 4;
+        int gdnHeadDim = 8;
+        int gdnConvK = 4;
+        int pleNgramSize = 3;
+        int pleHeadsPerNgram = 2; // totalHeads = 4
+        int pleHeadDim = 8;
+        int pleEmbedDim = 32;
+        int pleConvK = 4;
+        int pleTableRows = 128;
+        int numExperts = 4;
+        int numExpertsPerTok = 2;
+        int moeInter = 16;
+        int sharedInter = 16;
+
+        ArchitectureConfig moeCfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(1)
+                .hiddenSize(hidden)
+                .intermediateSize(moeInter)
+                .numAttentionHeads(numHeads)
+                .numKVHeads(numKvHeads)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-6f)
+                .ropeFreqBase(10_000_000.0f)
+                .ropeDimensionCount(rotaryDim)
+                .ropeType(1)
+                .useRmsNorm(true)
+                .useSwiGLU(true)
+                .useRotaryEmbeddings(true)
+                .decoderOnly(true)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(hcLowRank)
+                .indexerNumHeads(idxHeads)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxDim)
+                .indexerBudget(budget)
+                .indexerCompressRatio(compressRatio)
+                .pleLayerIds(List.of(0))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(pleConvK)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(0)
+                .pleLayerMultipliers(List.of(3L, 5L, 7L))
+                .pleHeadOffsets(List.of(0L, 32L, 64L, 96L))
+                .pleHeadVocabSizes(List.of(31L, 31L, 31L, 31L))
+                .numExperts(numExperts)
+                .numExpertsPerToken(numExpertsPerTok)
+                .expertFeedForwardLength(moeInter)
+                .sharedIntermediateSize(sharedInter)
+                .expertWeightsNorm(true)
+                .expertGatingFunc(ArchitectureConfig.EXPERT_GATING_SOFTMAX)
+                .build();
+
+        Map<String, INDArray> weights = buildSyntheticQwen4Weights(
+                moeCfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, gdnConvK, pleTableRows, pleHeadDim, true);
+
+        Qwen4Architecture arch = new Qwen4Architecture();
+        SameDiff sd = arch.buildGraph(moeCfg, weights, ConversionOptions.forInference());
+
+        // Verify recurrent state auto-discovery (GDN + GDN conv + PLE dilated conv!)
+        ModelIOConfig io = ModelIOConfig.discover(sd);
+        List<ModelIOConfig.RecurrentStatePair> pairs = ModelIOConfig.findRecurrentStatePairs(sd, io);
+        assertEquals(3, pairs.size(), "Expected GDN state, GDN conv state, and PLE dilated conv state: " + pairs);
+        long[] pleStateShape = GenerationPipeline.deriveRecurrentStateShape(sd, Qwen4Architecture.PLE_CONV_STATE_PREFIX + 0);
+        assertArrayEquals(new long[]{1, (long) hc * hidden, (long) (pleConvK - 1) * pleNgramSize}, pleStateShape,
+                "PLE dilated conv state must be [1, hc*D, (K-1)*dilation]");
+
+        // Prefill S=6 into maxKvLen=8 buffer (4 blocks of size 2 > topKBlocks=2 -> exercises active QSA pruning)
+        int prefillLen = 6;
+        int maxKvLen = 8;
+        INDArray promptIds = Nd4j.createFromArray(new long[][]{{1, 5, 12, 3, 7, 9}});
+        Qwen4PleHasher hasher = Qwen4PleHasher.fromConfig(moeCfg);
+        long[][] pleHist = new long[1][];
+        INDArray pleIds = hasher.computeHashIds(promptIds, pleHist, true);
+
+        Map<String, INDArray> feed = new HashMap<>();
+        feed.put("input_ids", promptIds);
+        feed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        feed.put("_causal_mask", DecoderInputBuilder.buildInGraphCausalMask(prefillLen, maxKvLen, DataType.FLOAT));
+        feed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, pleIds);
+        feed.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, 1, gdnValHeads, gdnHeadDim, gdnHeadDim));
+        feed.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, 1, 2 * gdnKeyHeads * gdnHeadDim + gdnValHeads * gdnHeadDim, gdnConvK - 1));
+        feed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 0, Nd4j.zeros(DataType.FLOAT, 1, hc * hidden, (pleConvK - 1) * pleNgramSize));
+        feed.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        feed.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        feed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, idxDim));
+
+        Map<String, INDArray> prefillOut = sd.output(feed,
+                "lm_logits", "lm_logits_last", "target_hidden_states",
+                "gdn_state_out_0", "conv_state_out_0", Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 0,
+                Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+
+        assertArrayEquals(new long[]{1, prefillLen, vocab}, prefillOut.get("lm_logits").shape());
+        assertArrayEquals(new long[]{1, 1, vocab}, prefillOut.get("lm_logits_last").shape());
+        assertArrayEquals(new long[]{1, prefillLen, hc * hidden}, prefillOut.get("target_hidden_states").shape());
+        assertAllFinite(prefillOut.get("lm_logits"), "Qwen4 MoE prefill lm_logits");
+        assertAllFinite(prefillOut.get("target_hidden_states"), "Qwen4 MoE target_hidden_states");
+
+        // Run a single decode step (pos=6) carrying all recurrent + QSA + KV states
+        INDArray nextTok = Nd4j.createFromArray(new long[][]{{11}});
+        Map<String, INDArray> decodeFeed = new HashMap<>();
+        decodeFeed.put("input_ids", nextTok);
+        decodeFeed.put("position_offset", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        decodeFeed.put("cache_position", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        decodeFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 1L));
+        decodeFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphDecodeMask(prefillLen, maxKvLen, DataType.FLOAT));
+        decodeFeed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, hasher.computeHashIds(nextTok, pleHist, true));
+        decodeFeed.put("past_gdn_state.0", prefillOut.get("gdn_state_out_0"));
+        decodeFeed.put("past_conv_state.0", prefillOut.get("conv_state_out_0"));
+        decodeFeed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 0, prefillOut.get(Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 0));
+        decodeFeed.put("past_key_values.1.key", feed.get("past_key_values.1.key"));
+        decodeFeed.put("past_key_values.1.value", feed.get("past_key_values.1.value"));
+        decodeFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, prefillOut.get(Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1));
+
+        INDArray decodeLogits = sd.outputSingle(decodeFeed, "lm_logits_last");
+        assertArrayEquals(new long[]{1, 1, vocab}, decodeLogits.shape());
+        assertAllFinite(decodeLogits, "Qwen4 MoE decode logits");
+
+        // Execute bundled NextN MTP predictor branch
+        Map<String, INDArray> mtpFeed = new HashMap<>();
+        mtpFeed.put("mtp_input_ids", nextTok);
+        mtpFeed.put("mtp_target_hidden_states",
+                prefillOut.get("target_hidden_states").get(NDArrayIndex.all(), NDArrayIndex.interval(prefillLen - 1, prefillLen), NDArrayIndex.all()).dup());
+        mtpFeed.put("mtp_position_offset", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        mtpFeed.put("mtp_cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        mtpFeed.put("mtp_causal_mask", DecoderInputBuilder.buildInGraphDecodeMask(0, maxKvLen, DataType.FLOAT));
+        mtpFeed.put("mtp_past_key_values.key", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        mtpFeed.put("mtp_past_key_values.value", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        mtpFeed.put("mtp_past_qsa_k_cache", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, idxDim));
+        Map<String, INDArray> mtpOut = sd.output(mtpFeed,
+                "mtp_logits", "mtp_hidden_states", "mtp_key_states", "mtp_value_states");
+        assertArrayEquals(new long[]{1, 1, vocab}, mtpOut.get("mtp_logits").shape());
+        assertArrayEquals(new long[]{1, 1, hc * hidden}, mtpOut.get("mtp_hidden_states").shape());
+        assertAllFinite(mtpOut.get("mtp_logits"), "Qwen4 MTP logits");
+
+        // 2. Synthetic Qwen4 Dense (no MoE, no PLE, no MTP)
+        ArchitectureConfig denseCfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(0)
+                .hiddenSize(hidden)
+                .intermediateSize(48)
+                .numAttentionHeads(numHeads)
+                .numKVHeads(numKvHeads)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-6f)
+                .ropeFreqBase(10_000_000.0f)
+                .ropeDimensionCount(rotaryDim)
+                .ropeType(1)
+                .useRmsNorm(true)
+                .useSwiGLU(true)
+                .useRotaryEmbeddings(true)
+                .decoderOnly(true)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(hcLowRank)
+                .indexerNumHeads(idxHeads)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxDim)
+                .indexerBudget(budget)
+                .indexerCompressRatio(compressRatio)
+                .build();
+        Map<String, INDArray> denseWeights = buildSyntheticQwen4Weights(
+                denseCfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, gdnConvK, 0, 0, false);
+        SameDiff sdDense = arch.buildGraph(denseCfg, denseWeights, ConversionOptions.forInference());
+        Map<String, INDArray> denseFeed = new HashMap<>();
+        denseFeed.put("input_ids", promptIds);
+        denseFeed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        denseFeed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        denseFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        denseFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphCausalMask(prefillLen, maxKvLen, DataType.FLOAT));
+        denseFeed.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, 1, gdnValHeads, gdnHeadDim, gdnHeadDim));
+        denseFeed.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, 1, 2 * gdnKeyHeads * gdnHeadDim + gdnValHeads * gdnHeadDim, gdnConvK - 1));
+        denseFeed.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        denseFeed.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        denseFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, idxDim));
+        INDArray denseLogits = sdDense.outputSingle(denseFeed, "lm_logits_last");
+        assertArrayEquals(new long[]{1, 1, vocab}, denseLogits.shape());
+        assertAllFinite(denseLogits, "Qwen4 Dense logits");
+    }
+
+    @Test
+    @DisplayName("Qwen4Architecture accepts runtime-packed INT4 (Q8_0/Q4_K BYTE + .__q__) linear weights everywhere")
+    void testQwen4PackedInt4Weights() {
+        // Use widths divisible by 256 so every 2D linear is Q4_K-packable
+        int hidden = 256;
+        int hc = 2;
+        int hcLowRank = 256;
+        int vocab = 64;
+        int numHeads = 4;
+        int numKvHeads = 2;
+        int headDim = 64;
+        int idxHeads = 2;
+        int idxDim = 64;
+        int gdnKeyHeads = 4;
+        int gdnValHeads = 4;
+        int gdnHeadDim = 64;
+
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(256)
+                .numAttentionHeads(numHeads)
+                .numKVHeads(numKvHeads)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(32)
+                .layerNormEpsilon(1e-6f)
+                .ropeFreqBase(10_000_000.0f)
+                .ropeDimensionCount(16)
+                .ropeType(1)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(hcLowRank)
+                .indexerNumHeads(idxHeads)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxDim)
+                .indexerBudget(16)
+                .indexerCompressRatio(4)
+                .pleLayerIds(List.of(0))
+                .pleEmbedDim(256)
+                .pleConvKernelSize(4)
+                .pleNgramSize(3)
+                .pleHeadsPerNgram(2)
+                .pleEosTokenId(0)
+                .pleLayerMultipliers(List.of(3L, 5L, 7L))
+                .pleHeadOffsets(List.of(0L, 16L, 32L, 48L))
+                .pleHeadVocabSizes(List.of(13L, 13L, 13L, 13L))
+                .build();
+
+        Map<String, INDArray> dense = buildSyntheticQwen4Weights(
+                cfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, 4, 64, 64, false);
+        Map<String, INDArray> packed = new LinkedHashMap<>();
+        int packedCount = 0;
+        for (Map.Entry<String, INDArray> e : dense.entrySet()) {
+            String k = e.getKey();
+            INDArray v = e.getValue();
+            if (k.endsWith(".weight") && v.rank() == 2
+                    && !k.contains("embd") && !k.contains("norm") && !k.contains("conv1d")
+                    && v.size(1) % 256 == 0) {
+                byte[] qBytes = QuantizerFactory.quantize(v, GGMLDataType.GGML_TYPE_Q4_K);
+                packed.put(k, Nd4j.createFromArray(qBytes));
+                packed.put(k + ".__q__", Nd4j.createFromArray(
+                        (long) GGMLDataType.GGML_TYPE_Q4_K.toGgmlQuantType(), v.size(0), v.size(1)));
+                packedCount++;
+            } else {
+                packed.put(k, v);
+            }
+        }
+        assertTrue(packedCount >= 18, "Expected >= 18 packed 2D linear weights in Qwen4, got " + packedCount);
+
+        SameDiff sd = new Qwen4Architecture().buildGraph(cfg, packed, ConversionOptions.forInference());
+        long qMatmulOps = Arrays.stream(sd.ops()).filter(op -> "ggml_qmatmul".equals(op.opName())).count();
+        assertTrue(qMatmulOps >= 18, "Every packed 2D linear must lower to ggml_qmatmul, got " + qMatmulOps);
+    }
+
+    @Test
+    @DisplayName("Qwen4SafeTensorsBuilder: config detection, HF->GGUF weight translation, FP8 block scales, forward pass")
+    void testQwen4SafeTensorsBuilderAndFp8() {
+        Map<String, Object> textCfg = new HashMap<>();
+        textCfg.put("model_type", "qwen4_text");
+        textCfg.put("num_hidden_layers", 2);
+        textCfg.put("hidden_size", 32);
+        textCfg.put("intermediate_size", 32);
+        textCfg.put("num_attention_heads", 4);
+        textCfg.put("num_key_value_heads", 2);
+        textCfg.put("head_dim", 16);
+        textCfg.put("vocab_size", 64);
+        textCfg.put("max_position_embeddings", 64);
+        textCfg.put("rms_norm_eps", 1e-6);
+        textCfg.put("layer_types", List.of("linear_attention", "full_attention"));
+        textCfg.put("hc_count", 2);
+        textCfg.put("hc_lowrank", 16);
+        textCfg.put("linear_num_key_heads", 2);
+        textCfg.put("output_gate_type", "sigmoid");
+        textCfg.put("indexer_n_heads", 2);
+        textCfg.put("indexer_kv_heads", 1);
+        textCfg.put("indexer_head_dim", 16);
+        textCfg.put("indexer_budget", 8);
+        textCfg.put("indexer_compress_ratio", 2);
+        textCfg.put("ple_layer_ids", List.of(1)); // 1-indexed -> 0-indexed layer 0!
+        textCfg.put("ple_embed_dim", 32);
+        textCfg.put("ple_conv_kernel_size", 4);
+        textCfg.put("ngram_size", 3);
+        textCfg.put("heads_per_ngram", 2);
+        textCfg.put("eos_token_id", 0);
+        textCfg.put("rope_parameters", Map.of(
+                "rope_theta", 10_000_000.0,
+                "partial_rotary_factor", 0.5,
+                "mrope_section", List.of(2, 1, 1)
+        ));
+
+        Map<String, Object> rootCfg = new HashMap<>();
+        rootCfg.put("architectures", List.of("Qwen4ForConditionalGeneration"));
+        rootCfg.put("model_type", "qwen4");
+        rootCfg.put("text_config", textCfg);
+        rootCfg.put("quantization_config", Map.of("quant_method", "fp8", "weight_block_size", List.of(16, 16)));
+
+        SafeTensorsArchitecture detected = SafeTensorsArchitectureRegistry.detect(rootCfg);
+        assertInstanceOf(Qwen4SafeTensorsBuilder.class, detected);
+
+        ArchitectureConfig parsed = Qwen4SafeTensorsBuilder.parseArchitectureConfig(rootCfg);
+        assertEquals(List.of(0), parsed.getPleLayerIds(), "1-indexed HF ple_layer_ids=[1] must map to [0]");
+        assertEquals("sigmoid", parsed.getGdnOutputGateType());
+        assertEquals(8, parsed.getRopeDimensionCount());
+
+        // Populate HF SafeTensors weights including FP8 weight_scale_inv and sharded PLE embedding
+        Map<String, INDArray> hf = new LinkedHashMap<>();
+        String p = "model.language_model.";
+        int D = 32, hc = 2, hcD = hc * D, lo = 16;
+        hf.put(p + "embed_tokens.weight", rand(64, D));
+        hf.put("lm_head.weight", rand(64, D));
+        hf.put(p + "hyper_connection_mixer.norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+        hf.put(p + "hyper_connection_mixer.down.weight", rand(lo, hcD));
+        hf.put(p + "hyper_connection_mixer.up.weight", rand(hcD, lo));
+
+        // Sharded PLE table (2 shards of 32x8 = 64x8)
+        hf.put(p + "layers.0.ple.ple_embedding.ngram_embedding_parts.0.weight", rand(32, 8));
+        hf.put(p + "layers.0.ple.ple_embedding.ngram_embedding_parts.1.weight", rand(32, 8));
+        hf.put(p + "layers.0.ple.key_proj.weight", rand(hcD, 32));
+        hf.put(p + "layers.0.ple.value_proj.weight", rand(D, 32));
+        hf.put(p + "layers.0.ple.key_norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+        hf.put(p + "layers.0.ple.query_norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+        hf.put(p + "layers.0.ple.conv_norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+        hf.put(p + "layers.0.ple.conv.weight", rand(hcD, 1, 4));
+
+        // Layer 0 (GDN) + Layer 1 (QSA) with FP8 block-quantized dense MLP weights
+        for (int i = 0; i < 2; i++) {
+            String lp = p + "layers." + i + ".";
+            hf.put(lp + "attn_hyper_connection.norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+            hf.put(lp + "attn_hyper_connection.down.weight", rand(lo, hcD));
+            hf.put(lp + "attn_hyper_connection.up.weight", rand(hcD, lo));
+            hf.put(lp + "attn_hyper_connection.block_inject_weight.weight", rand(hc, hcD));
+            hf.put(lp + "mlp_hyper_connection.norm.weight", Nd4j.zeros(DataType.FLOAT, hcD));
+            hf.put(lp + "mlp_hyper_connection.down.weight", rand(lo, hcD));
+            hf.put(lp + "mlp_hyper_connection.up.weight", rand(hcD, lo));
+            hf.put(lp + "mlp_hyper_connection.block_inject_weight.weight", rand(hc, hcD));
+
+            // FP8 [16, 16] block-quantized MLP
+            for (String proj : new String[]{"gate_proj", "up_proj", "down_proj"}) {
+                hf.put(lp + "mlp." + proj + ".weight", rand(D, D).castTo(DataType.FLOAT8));
+                hf.put(lp + "mlp." + proj + ".weight_scale_inv", Nd4j.ones(DataType.FLOAT, D / 16, D / 16).muli(0.5f));
+            }
+        }
+        // Layer 0 GDN
+        String l0 = p + "layers.0.linear_attn.";
+        int qkDim = 2 * 8, vDim = 4 * 8, qkvDim = 2 * qkDim + vDim;
+        hf.put(l0 + "in_proj_qkv.weight", rand(qkvDim, D));
+        hf.put(l0 + "in_proj_z.weight", rand(vDim, D));
+        hf.put(l0 + "in_proj_b.weight", rand(4, D));
+        hf.put(l0 + "in_proj_a.weight", rand(4, D));
+        hf.put(l0 + "conv1d.weight", rand(qkvDim, 1, 4));
+        hf.put(l0 + "A_log", Nd4j.zeros(DataType.FLOAT, 4));
+        hf.put(l0 + "dt_bias", Nd4j.zeros(DataType.FLOAT, 4));
+        hf.put(l0 + "norm.weight", Nd4j.ones(DataType.FLOAT, 8));
+        hf.put(l0 + "out_proj.weight", rand(D, vDim));
+
+        // Layer 1 QSA (with fused index_qk_proj in FP8!)
+        String l1 = p + "layers.1.self_attn.";
+        hf.put(l1 + "q_proj.weight", rand(2 * 4 * 16, D));
+        hf.put(l1 + "k_proj.weight", rand(2 * 16, D));
+        hf.put(l1 + "v_proj.weight", rand(2 * 16, D));
+        hf.put(l1 + "o_proj.weight", rand(D, 4 * 16));
+        hf.put(l1 + "q_norm.weight", Nd4j.zeros(DataType.FLOAT, 16));
+        hf.put(l1 + "k_norm.weight", Nd4j.zeros(DataType.FLOAT, 16));
+        hf.put(l1 + "indexer.index_qk_proj.weight", rand(3 * 16, D).castTo(DataType.FLOAT8));
+        hf.put(l1 + "indexer.index_qk_proj.weight_scale_inv", Nd4j.ones(DataType.FLOAT, 3, 2).muli(0.25f));
+        hf.put(l1 + "indexer.q_layernorm.weight", Nd4j.zeros(DataType.FLOAT, 16));
+        hf.put(l1 + "indexer.k_layernorm.weight", Nd4j.zeros(DataType.FLOAT, 16));
+
+        SameDiff sd = detected.buildGraph(hf, rootCfg);
+        assertNotNull(sd);
+
+        Map<String, INDArray> feed = new HashMap<>();
+        feed.put("input_ids", Nd4j.createFromArray(new long[][]{{1, 2, 3, 4}}));
+        feed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 4L));
+        feed.put("_causal_mask", DecoderInputBuilder.buildInGraphCausalMask(4, 4, DataType.FLOAT));
+        feed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, Nd4j.zeros(DataType.INT64, 1, 4, 4));
+        feed.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, 1, 4, 8, 8));
+        feed.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, 1, qkvDim, 3));
+        feed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 0, Nd4j.zeros(DataType.FLOAT, 1, hcD, 9));
+        feed.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, 1, 4, 2, 16));
+        feed.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, 1, 4, 2, 16));
+        feed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, 4, 16));
+
+        INDArray logits = sd.outputSingle(feed, "lm_logits_last");
+        assertArrayEquals(new long[]{1, 1, 64}, logits.shape());
+        assertAllFinite(logits, "Qwen4 SafeTensors FP8 logits");
+    }
+
+    @Test
+    @DisplayName("Qwen4 chat template matches official encoding_qwen4.py protocol")
+    void testQwen4ChatTemplate() {
+        List<FamilyMessage> msgs = List.of(
+                FamilyMessage.developer("Be concise."),
+                FamilyMessage.user("2+2?"),
+                FamilyMessage.assistantThinking("4", "2 plus 2 is 4"),
+                FamilyMessage.toolResult("call_1", "{\"ok\":true}"),
+                FamilyMessage.user("Now 3+3?")
+        );
+
+        // High effort + preserve_thinking=true
+        FamilyChatOptions highOpts = FamilyChatOptions.builder()
+                .qwenReasoningEffort(FamilyChatOptions.QwenReasoningEffort.HIGH)
+                .preserveThinking(true)
+                .enableThinking(true)
+                .addGenerationPrompt(true)
+                .build();
+        String renderedHigh = FamilyChatTemplates.qwen4().apply(msgs, highOpts);
+        assertEquals(
+                "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+                        + "<|im_start|>system\nBe concise.<|im_end|>\n"
+                        + "<|im_start|>user\n2+2?<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>2 plus 2 is 4</think>4<|im_end|>\n"
+                        + "<|im_start|>tool\n{\"ok\":true}\n<|im_end|>\n"
+                        + "<|im_start|>user\nNow 3+3?<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think>",
+                renderedHigh);
+
+        // Off effort + preserve_thinking=false clears earlier reasoning and closes <think></think>
+        FamilyChatOptions offOpts = FamilyChatOptions.builder()
+                .enableThinking(false)
+                .preserveThinking(false)
+                .addGenerationPrompt(true)
+                .build();
+        String renderedOff = FamilyChatTemplates.qwen4().apply(msgs, offOpts);
+        assertEquals(
+                "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                        + "<|im_start|>system\nBe concise.<|im_end|>\n"
+                        + "<|im_start|>user\n2+2?<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think></think>4<|im_end|>\n"
+                        + "<|im_start|>tool\n{\"ok\":true}\n<|im_end|>\n"
+                        + "<|im_start|>user\nNow 3+3?<|im_end|>\n"
+                        + "<|im_start|>assistant\n<think></think>",
+                renderedOff);
+    }
+
+    // ========================================================================
+    // Helpers
+    // ========================================================================
+
+    private static Map<String, INDArray> buildSyntheticQwen4Weights(
+            ArchitectureConfig cfg, int gdnKeyHeads, int gdnValHeads, int gdnHeadDim, int gdnConvK,
+            int pleTableRows, int pleHeadDim, boolean includeMtp) {
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        int D = cfg.getHiddenSize();
+        int hc = cfg.getHyperConnectionCount();
+        int hcD = hc * D;
+        int lo = cfg.getHyperConnectionLowRank();
+        int H = cfg.getNumAttentionHeads();
+        int Hkv = cfg.getNumKVHeads();
+        int headDim = cfg.getHeadDimension();
+        int idxH = cfg.getIndexerNumHeads();
+        int idxD = cfg.getIndexerHeadDim();
+
+        w.put("token_embd.weight", rand(cfg.getVocabSize(), D));
+        w.put("output.weight", rand(cfg.getVocabSize(), D));
+        w.put("output_hc_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+        w.put("output_hc_down.weight", rand(lo, hcD));
+        w.put("output_hc_up.weight", rand(hcD, lo));
+
+        if (cfg.getPleLayerIds() != null && !cfg.getPleLayerIds().isEmpty()) {
+            w.put("per_layer_token_embd.weight", rand(pleTableRows, pleHeadDim));
+        }
+
+        int totalLayers = cfg.getNumLayers() + (includeMtp ? cfg.getNumMtpLayers() : 0);
+        for (int i = 0; i < totalLayers; i++) {
+            String blk = "blk." + i + ".";
+            boolean isMtp = i >= cfg.getNumLayers();
+            boolean isLinear = !isMtp && i < cfg.getLayerTypes().size()
+                    && "linear_attention".equals(cfg.getLayerTypes().get(i));
+
+            // HC weights (test both split and merged down_inject!)
+            w.put(blk + "hc_attn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            if (i % 2 == 0) {
+                w.put(blk + "hc_attn_down.weight", rand(lo, hcD));
+                w.put(blk + "hc_attn_inject.weight", rand(hc, hcD));
+            } else {
+                w.put(blk + "hc_attn_down_inject.weight", rand(lo + hc, hcD));
+            }
+            w.put(blk + "hc_attn_up.weight", rand(hcD, lo));
+
+            w.put(blk + "hc_ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            w.put(blk + "hc_ffn_down.weight", rand(lo, hcD));
+            w.put(blk + "hc_ffn_inject.weight", rand(hc, hcD));
+            w.put(blk + "hc_ffn_up.weight", rand(hcD, lo));
+
+            if (cfg.getPleLayerIds() != null && cfg.getPleLayerIds().contains(i)) {
+                w.put(blk + "ple_key.weight", rand(hcD, cfg.getPleEmbedDim()));
+                w.put(blk + "ple_value.weight", rand(D, cfg.getPleEmbedDim()));
+                w.put(blk + "ple_norm_key.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_norm_query.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_norm_conv.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_conv1d.weight", rand(hcD, cfg.getPleConvKernelSize()));
+            }
+
+            if (isLinear) {
+                int qkDim = gdnKeyHeads * gdnHeadDim;
+                int vDim = gdnValHeads * gdnHeadDim;
+                int qkvDim = 2 * qkDim + vDim;
+                w.put(blk + "attn_qkv.weight", rand(qkvDim, D));
+                w.put(blk + "attn_gate.weight", rand(vDim, D));
+                w.put(blk + "ssm_conv1d.weight", rand(qkvDim, gdnConvK));
+                w.put(blk + "ssm_a", Nd4j.valueArrayOf(new long[]{gdnValHeads}, -0.5f, DataType.FLOAT));
+                w.put(blk + "ssm_beta.weight", rand(gdnValHeads, D));
+                w.put(blk + "ssm_alpha.weight", rand(gdnValHeads, D));
+                w.put(blk + "ssm_dt.bias", Nd4j.zeros(DataType.FLOAT, gdnValHeads));
+                w.put(blk + "ssm_norm.weight", Nd4j.ones(DataType.FLOAT, gdnHeadDim));
+                w.put(blk + "ssm_out.weight", rand(D, vDim));
+            } else {
+                w.put(blk + "attn_q.weight", rand(2 * H * headDim, D));
+                w.put(blk + "attn_k.weight", rand(Hkv * headDim, D));
+                w.put(blk + "attn_v.weight", rand(Hkv * headDim, D));
+                w.put(blk + "attn_output.weight", rand(D, H * headDim));
+                w.put(blk + "attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                w.put(blk + "attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                if (idxH > 0) {
+                    w.put(blk + "indexer.q_proj.weight", rand(idxH * idxD, D));
+                    w.put(blk + "indexer.k_proj.weight", rand(idxD, D));
+                    w.put(blk + "indexer.q_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+                    w.put(blk + "indexer.k_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+                }
+            }
+
+            if (cfg.getNumExperts() > 0) {
+                int E = cfg.getNumExperts();
+                int expInter = cfg.getExpertFeedForwardLength();
+                int shInter = cfg.getSharedIntermediateSize();
+                w.put(blk + "ffn_gate_inp.weight", rand(E, D));
+                w.put(blk + "ffn_gate_exps.weight", rand(E, expInter, D));
+                w.put(blk + "ffn_up_exps.weight", rand(E, expInter, D));
+                w.put(blk + "ffn_down_exps.weight", rand(E, D, expInter));
+                w.put(blk + "ffn_gate_shexp.weight", rand(shInter, D));
+                w.put(blk + "ffn_up_shexp.weight", rand(shInter, D));
+                w.put(blk + "ffn_down_shexp.weight", rand(D, shInter));
+                w.put(blk + "ffn_gate_inp_shexp.weight", rand(1, D));
+            } else {
+                int inter = cfg.getIntermediateSize();
+                w.put(blk + "ffn_gate.weight", rand(inter, D));
+                w.put(blk + "ffn_up.weight", rand(inter, D));
+                w.put(blk + "ffn_down.weight", rand(D, inter));
+            }
+
+            if (isMtp) {
+                String np = blk + "nextn.";
+                w.put(np + "enorm.weight", Nd4j.ones(DataType.FLOAT, D));
+                w.put(np + "hnorm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(np + "eh_proj.weight", rand(D, 2 * D));
+                w.put(np + "hc_head_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(np + "hc_head_down.weight", rand(lo, hcD));
+                w.put(np + "hc_head_up.weight", rand(hcD, lo));
+            }
+        }
+        return w;
+    }
+
+    private static INDArray rand(long... shape) {
+        return Nd4j.randn(DataType.FLOAT, shape).muli(0.05f);
+    }
+
+    private static void assertAllFinite(INDArray arr, String label) {
+        INDArray f = arr.castTo(DataType.FLOAT);
+        float[] data = f.data().asFloat();
+        boolean anyNonZero = false;
+        for (int i = 0; i < data.length; i++) {
+            assertFalse(Float.isNaN(data[i]), label + " has NaN at index " + i);
+            assertFalse(Float.isInfinite(data[i]), label + " has Inf at index " + i);
+            if (Math.abs(data[i]) > 1e-12f) {
+                anyNonZero = true;
+            }
+        }
+        assertTrue(anyNonZero, label + " should not be all zeros");
+    }
+
+    private static void assertClose(INDArray expected, INDArray actual, float tol, String label) {
+        assertArrayEquals(expected.shape(), actual.shape(), label + " shape mismatch");
+        float[] e = expected.castTo(DataType.FLOAT).ravel().toFloatVector();
+        float[] a = actual.castTo(DataType.FLOAT).ravel().toFloatVector();
+        float maxDiff = 0f;
+        int worstIdx = -1;
+        for (int i = 0; i < e.length; i++) {
+            float d = Math.abs(e[i] - a[i]);
+            if (d > maxDiff) {
+                maxDiff = d;
+                worstIdx = i;
+            }
+        }
+        assertTrue(maxDiff <= tol, label + " maxDiff=" + maxDiff + " > tol=" + tol
+                + (worstIdx >= 0 ? " at idx " + worstIdx + " (expected=" + e[worstIdx] + ", actual=" + a[worstIdx] + ")" : ""));
+    }
+}

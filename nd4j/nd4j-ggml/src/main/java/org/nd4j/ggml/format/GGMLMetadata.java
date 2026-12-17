@@ -24,6 +24,7 @@ import lombok.Builder;
 import lombok.Data;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -241,9 +242,10 @@ public class GGMLMetadata {
     private static int inferRopeType(String architecture) {
         if (architecture == null) return 0;
         String arch = architecture.toLowerCase(Locale.ROOT);
-        // Qwen3.5 / Qwen3VL use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
+        // Qwen3.5 / Qwen3VL / Qwen4 use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
         // Qwen / Qwen2 / Qwen3 / Qwen3Next use split-half NEOX (type 0).
-        if (arch.contains("qwen35") || arch.contains("qwen3.5") || arch.contains("qwen3vl")) {
+        if (arch.contains("qwen35") || arch.contains("qwen3.5") || arch.contains("qwen3vl")
+                || arch.contains("qwen4")) {
             return 1;
         }
         if (arch.contains("qwen") || arch.contains("gemma") || arch.contains("granite")
@@ -374,6 +376,56 @@ public class GGMLMetadata {
     /** Whether the GGUF declares {@code <architecture>.<suffix>}. */
     public boolean hasArchKey(String suffix) {
         return rawArchValue(suffix) != null;
+    }
+
+    /** Raw GGUF integer array {@code <architecture>.<suffix>}, or empty list when absent. */
+    public List<Integer> getArchIntList(String suffix) {
+        Object raw = rawArchValue(suffix);
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        List<Integer> out = new ArrayList<>();
+        if (raw instanceof int[]) {
+            for (int v : (int[]) raw) {
+                out.add(v);
+            }
+        } else if (raw instanceof long[]) {
+            for (long v : (long[]) raw) {
+                out.add((int) v);
+            }
+        } else if (raw instanceof List) {
+            for (Object entry : (List<?>) raw) {
+                if (entry instanceof Number) {
+                    out.add(((Number) entry).intValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Raw GGUF 64-bit integer array {@code <architecture>.<suffix>}, or empty list when absent. */
+    public List<Long> getArchLongList(String suffix) {
+        Object raw = rawArchValue(suffix);
+        if (raw == null) {
+            return Collections.emptyList();
+        }
+        List<Long> out = new ArrayList<>();
+        if (raw instanceof long[]) {
+            for (long v : (long[]) raw) {
+                out.add(v);
+            }
+        } else if (raw instanceof int[]) {
+            for (int v : (int[]) raw) {
+                out.add((long) v);
+            }
+        } else if (raw instanceof List) {
+            for (Object entry : (List<?>) raw) {
+                if (entry instanceof Number) {
+                    out.add(((Number) entry).longValue());
+                }
+            }
+        }
+        return out;
     }
 
     private Object rawArchValue(String suffix) {

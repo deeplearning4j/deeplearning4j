@@ -118,7 +118,8 @@ static void fusedMRoPE_(
   const LongType seq     = input->sizeAt(1);
   const LongType heads   = input->sizeAt(2);
   const LongType headDim = input->sizeAt(3);
-  const LongType halfDim = headDim / 2;
+  const LongType halfDim = static_cast<LongType>(sectionT) + sectionH + sectionW;
+  const LongType rotaryDim = halfDim * 2;
   const LongType totalTokens = batch * seq;
   const LongType totalElems = totalTokens * heads * headDim;
 
@@ -132,7 +133,7 @@ static void fusedMRoPE_(
   const P* streams[3] = {posT->bufferAsT<P>(), posH->bufferAsT<P>(), posW->bufferAsT<P>()};
   const AccT frequencyBase = static_cast<AccT>(freqBase);
   const AccT unitScale = static_cast<AccT>(1);
-  const AccT width = static_cast<AccT>(headDim);
+  const AccT width = static_cast<AccT>(rotaryDim);
 
   // Precompute pair stream selection and inverse frequency once instead of calling pow() per (b, s, h, p).
   std::vector<AccT> invFreq(static_cast<size_t>(halfDim));
@@ -169,6 +170,9 @@ static void fusedMRoPE_(
           out[base + p] = static_cast<T>(first);
           out[base + p + halfDim] = static_cast<T>(second);
         }
+        for (LongType d = rotaryDim; d < headDim; ++d) {
+          out[base + d] = in[base + d];
+        }
       }
     });
     return;
@@ -203,6 +207,9 @@ static void fusedMRoPE_(
                                cosPtr[p], sinPtr[p], first, second);
           out[base + p] = static_cast<T>(first);
           out[base + p + halfDim] = static_cast<T>(second);
+        }
+        for (LongType d = rotaryDim; d < headDim; ++d) {
+          out[base + d] = in[base + d];
         }
       }
     }

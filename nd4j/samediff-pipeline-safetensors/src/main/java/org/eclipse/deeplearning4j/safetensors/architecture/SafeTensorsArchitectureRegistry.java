@@ -47,6 +47,7 @@ public class SafeTensorsArchitectureRegistry {
 
     static {
         register(new Qwen3VLSafeTensorsBuilder());
+        register(new Qwen4SafeTensorsBuilder());
         register(new SmolVLM2SafeTensorsBuilder());
     }
 

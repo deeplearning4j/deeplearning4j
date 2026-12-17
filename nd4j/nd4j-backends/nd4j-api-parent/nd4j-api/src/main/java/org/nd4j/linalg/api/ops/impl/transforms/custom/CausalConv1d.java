@@ -68,24 +68,42 @@ public class CausalConv1d extends DynamicCustomOp {
 
     public CausalConv1d(INDArray x, INDArray weight, INDArray bias, INDArray stateIn,
                         INDArray actualLen, int activation, int wFormat) {
+        this(x, weight, bias, stateIn, actualLen, activation, wFormat, 1);
+    }
+
+    public CausalConv1d(INDArray x, INDArray weight, INDArray bias, INDArray stateIn,
+                        INDArray actualLen, int activation, int wFormat, int dilation) {
         super(buildInputs(x, weight, bias, stateIn, actualLen), null);
-        addIArgument(activation, wFormat);
+        if (dilation == 1) {
+            addIArgument(activation, wFormat);
+        } else {
+            addIArgument(activation, wFormat, dilation);
+        }
     }
 
     public CausalConv1d(SameDiff sd, SDVariable x, SDVariable weight, SDVariable bias,
                         SDVariable stateIn, int activation) {
-        this(sd, x, weight, bias, stateIn, null, activation, 0);
+        this(sd, x, weight, bias, stateIn, null, activation, 0, 1);
     }
 
     public CausalConv1d(SameDiff sd, SDVariable x, SDVariable weight, SDVariable bias,
                         SDVariable stateIn, int activation, int wFormat) {
-        this(sd, x, weight, bias, stateIn, null, activation, wFormat);
+        this(sd, x, weight, bias, stateIn, null, activation, wFormat, 1);
     }
 
     public CausalConv1d(SameDiff sd, SDVariable x, SDVariable weight, SDVariable bias,
                         SDVariable stateIn, SDVariable actualLen, int activation, int wFormat) {
+        this(sd, x, weight, bias, stateIn, actualLen, activation, wFormat, 1);
+    }
+
+    public CausalConv1d(SameDiff sd, SDVariable x, SDVariable weight, SDVariable bias,
+                        SDVariable stateIn, SDVariable actualLen, int activation, int wFormat, int dilation) {
         super(null, sd, buildSdInputs(x, weight, bias, stateIn, actualLen));
-        addIArgument(activation, wFormat);
+        if (dilation == 1) {
+            addIArgument(activation, wFormat);
+        } else {
+            addIArgument(activation, wFormat, dilation);
+        }
     }
 
     private static INDArray[] buildInputs(INDArray x, INDArray weight, INDArray bias, INDArray stateIn,

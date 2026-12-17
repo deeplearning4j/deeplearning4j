@@ -40,6 +40,7 @@ public final class FamilyMessage {
 
     /** Roles understood by the supported template families. */
     public static final String ROLE_SYSTEM = "system";
+    public static final String ROLE_DEVELOPER = "developer";
     public static final String ROLE_USER = "user";
     public static final String ROLE_ASSISTANT = "assistant";
     public static final String ROLE_TOOL = "tool";
@@ -69,6 +70,10 @@ public final class FamilyMessage {
 
     public static FamilyMessage system(String content) {
         return builder().role(ROLE_SYSTEM).content(content).build();
+    }
+
+    public static FamilyMessage developer(String content) {
+        return builder().role(ROLE_DEVELOPER).content(content).build();
     }
 
     public static FamilyMessage user(String content) {

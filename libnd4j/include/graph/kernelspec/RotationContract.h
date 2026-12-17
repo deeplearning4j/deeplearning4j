@@ -177,11 +177,14 @@ inline RotationContract describeRotationContract(
     // The op's double tArg base (HF rope_theta), in both layouts.
     c.frequencyBase = tArgs && numTArgs > 0 ? tArgs[0] : 10000.0;
     c.frequencyScale = 1.0f;
-    c.rotaryDims = dataShape.back();
-    if (c.rotaryDims % 2 != 0) return reject("rotation width must be nonnegative and even");
-    c.halfDims = c.rotaryDims / 2;
-    if (c.sectionT < 0 || c.sectionH < 0 || c.sectionW < 0 || c.sectionT + c.sectionH + c.sectionW != c.halfDims)
-      return reject("sectioned rotation sections must be nonnegative and sum to half the head width");
+    const LongType head = dataShape.back();
+    if (head % 2 != 0) return reject("rotation width must be nonnegative and even");
+    if (c.sectionT < 0 || c.sectionH < 0 || c.sectionW < 0)
+      return reject("sectioned rotation sections must be nonnegative");
+    c.halfDims = c.sectionT + c.sectionH + c.sectionW;
+    c.rotaryDims = c.halfDims * 2;
+    if (c.halfDims <= 0 || c.rotaryDims > head)
+      return reject("sectioned rotation sections must sum to a positive value <= half the head width");
     c.scalars = {c.frequencyBase, c.frequencyScale, static_cast<double>(c.rotaryDims)};
     return c;
   }

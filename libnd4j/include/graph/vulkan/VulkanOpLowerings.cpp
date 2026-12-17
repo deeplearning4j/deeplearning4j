@@ -6826,6 +6826,7 @@ bool planVulkanCausalConv1d(const kernelspec::RowDispatch& d, const kernelspec::
   const kernelspec::ConvolutionContract& c = d.convolution;
   const kernelspec::ConvolutionBindings& b = c.bindings;
   if (c.accumulatorType != DataType::FLOAT32 || (c.wFormat != 0 && c.wFormat != 1)) return false;
+  if (c.dilation[0] != 1) return false;
   if (c.activation != 0 && c.activation != 1) return false;
   if (c.activation == 0 && !c.epilogue.nodes().empty()) return false;
 

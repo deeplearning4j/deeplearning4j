@@ -151,6 +151,8 @@ public class ArchitectureRegistry {
         register(new Qwen3NextArchitecture());
         // Qwen3.5-MoE (GGUF architecture "qwen35moe"): the qwen35 hybrid layers with a routed FFN + NextN/MTP
         register(new Qwen35MoeArchitecture());
+        // Qwen4 / Qwen4-MoE / Qwen4-Exp (GGUF "qwen4exp"): Hyper-Connections + GDN(sigmoid) + QSA + PLE + MoE/Dense + MTP
+        register(new Qwen4Architecture());
         register(new GenericArchitecture());
     }
 

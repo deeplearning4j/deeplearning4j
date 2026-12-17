@@ -280,7 +280,13 @@ ConvolutionContract describeConvolutionContract(const KernelSpec* row, const Lon
       c.reason = "temporal convolution kernel/channel extent is invalid";
       return c;
     }
-    c.padBefore[0] = c.kernel[0] - 1;
+    const LongType dilation = (!fixedArgs && numIArgs > 2) ? iarg(2) : 1;
+    if (dilation < 1) {
+      c.reason = "temporal convolution dilation must be >= 1";
+      return c;
+    }
+    c.dilation[0] = dilation;
+    c.padBefore[0] = (c.kernel[0] - 1) * dilation;
     c.padAfter[0] = 0;
     // Native's AccT: simdOps::AggregateType<promote_type3<X, W, S>> over the COMPUTE types -- double when any of the
     // three is double, float otherwise (HALF and BFLOAT16 aggregate in float).

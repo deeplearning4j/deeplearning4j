@@ -159,11 +159,13 @@ public final class FamilyChatOptions {
                 + ", addBosToken=" + addBosToken + '}';
     }
 
-    /** Qwen3.8 reasoning_effort values accepted by the official template. */
+    /** Qwen3.8 / Qwen4 reasoning_effort values accepted by the official templates. */
     public enum QwenReasoningEffort {
         XHIGH("xhigh"),
+        HIGH("high"),
         MEDIUM("medium"),
-        LOW("low");
+        LOW("low"),
+        OFF("off");
 
         private final String label;
 

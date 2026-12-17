@@ -53,6 +53,7 @@ SD_KERNEL void causalConv1dKernel(
     const S* __restrict__ stateIn,
     X* __restrict__ out,
     const LongType B, const LongType L, const LongType D, const LongType K,
+    const LongType dilation,
     const int activation,
     const LongType xS0, const LongType xS1, const LongType xS2,
     const LongType wChanStride, const LongType wDimStride,
@@ -70,19 +71,20 @@ SD_KERNEL void causalConv1dKernel(
     const LongType d = idx % D;
     const LongType t = (idx / D) % L;
     const LongType b = idx / (L * D);
+    const LongType stateLen = (K - 1) * dilation;
 
     // Causal convolution matching PyTorch F.conv1d with left-padding:
-    //   F.conv1d(x, w.unsqueeze(1), padding=K-1)[:, :, :L]
-    // weight[K-1] multiplies x[t] (current), weight[0] multiplies x[t-K+1] (oldest)
+    //   F.conv1d(x, w.unsqueeze(1), padding=(K-1)*dilation, dilation=dilation)[:, :, :L]
+    // weight[K-1] multiplies x[t] (current), weight[0] multiplies x[t-(K-1)*dilation] (oldest)
     // Accumulate in AccT (double for T=double, float otherwise) for precision.
     AccT sum = static_cast<AccT>(0);
     for (LongType kk = 0; kk < K; ++kk) {
-        LongType srcT = t - kk;
+        LongType srcT = t - kk * dilation;
         AccT x_val;
         if (srcT >= 0) {
             x_val = static_cast<AccT>(x[b * xS0 + srcT * xS1 + d * xS2]);
         } else if (stateIn != nullptr) {
-            LongType stateIdx = (K - 1) + srcT;
+            LongType stateIdx = stateLen + srcT;
             x_val = (stateIdx >= 0) ? static_cast<AccT>(stateIn[b * siS0 + d * siS1 + stateIdx * siS2]) : static_cast<AccT>(0);
         } else {
             x_val = static_cast<AccT>(0);
@@ -119,7 +121,7 @@ SD_KERNEL void convStateUpdateKernel(
     const S* stateIn,
     const LongType* __restrict__ actualLen,
     S* stateOut,
-    const LongType B, const LongType L, const LongType D, const LongType K,
+    const LongType B, const LongType L, const LongType D, const LongType stateLen,
     const LongType xS0, const LongType xS1, const LongType xS2,
     const LongType siS0, const LongType siS1, const LongType siS2,
     const LongType soS0, const LongType soS1, const LongType soS2) {
@@ -136,13 +138,13 @@ SD_KERNEL void convStateUpdateKernel(
         if (effectiveLen < 0) effectiveLen = 0;
         if (effectiveLen > L) effectiveLen = L;
     }
-    for (LongType kk = 0; kk < K - 1; ++kk) {
-        const LongType srcT = effectiveLen - (K - 1) + kk;
+    for (LongType kk = 0; kk < stateLen; ++kk) {
+        const LongType srcT = effectiveLen - stateLen + kk;
         S val = static_cast<S>(0);
         if (srcT >= 0) {
             val = static_cast<S>(x[b * xS0 + srcT * xS1 + d * xS2]);
         } else if (stateIn != nullptr) {
-            const LongType stateIdx = (K - 1) + srcT;
+            const LongType stateIdx = stateLen + srcT;
             if (stateIdx >= 0) {
                 val = stateIn[b * siS0 + d * siS1 + stateIdx * siS2];
             }
@@ -152,8 +154,8 @@ SD_KERNEL void convStateUpdateKernel(
 }
 
 // Prefix history capture: for every prefix boundary m, slot m-1 stores the same
-// history element resolution the final state performs at srcT = m - (K-1) + kk.
-// prefixOut [W, B, D, K-1] is written through its own strides (pS*): a caller's view is written where its coordinates
+// history element resolution the final state performs at srcT = m - stateLen + kk.
+// prefixOut [W, B, D, stateLen] is written through its own strides (pS*): a caller's view is written where its coordinates
 // are, never at a dense row-major offset.
 template <typename X, typename S>
 SD_KERNEL void convPrefixHistoryKernel(
@@ -162,19 +164,19 @@ SD_KERNEL void convPrefixHistoryKernel(
     const LongType* __restrict__ actualLen,
     S* __restrict__ prefixOut,
     const LongType prefixW,
-    const LongType B, const LongType L, const LongType D, const LongType K,
+    const LongType B, const LongType L, const LongType D, const LongType stateLen,
     const LongType xS0, const LongType xS1, const LongType xS2,
     const LongType siS0, const LongType siS1, const LongType siS2,
     const LongType pS0, const LongType pS1, const LongType pS2, const LongType pS3) {
 
     const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const LongType total = prefixW * B * D * (K - 1);
+    const LongType total = prefixW * B * D * stateLen;
     if (idx >= total) return;
 
-    const LongType kk = idx % (K - 1);
-    const LongType d = (idx / (K - 1)) % D;
-    const LongType b = (idx / (D * (K - 1))) % B;
-    const LongType mIdx = idx / (B * D * (K - 1));  // slot index, history for m = mIdx+1
+    const LongType kk = idx % stateLen;
+    const LongType d = (idx / stateLen) % D;
+    const LongType b = (idx / (D * stateLen)) % B;
+    const LongType mIdx = idx / (B * D * stateLen);  // slot index, history for m = mIdx+1
 
     LongType effectiveLen = L;
     if (actualLen != nullptr) {
@@ -185,12 +187,12 @@ SD_KERNEL void convPrefixHistoryKernel(
     if (mIdx >= effectiveLen) return;  // inactive slots stay untouched (deterministic)
 
     const LongType m = mIdx + 1;
-    const LongType srcT = m - (K - 1) + kk;
+    const LongType srcT = m - stateLen + kk;
     S val = static_cast<S>(0);
     if (srcT >= 0) {
         val = static_cast<S>(x[b * xS0 + srcT * xS1 + d * xS2]);
     } else if (stateIn != nullptr) {
-        const LongType stateIdx = (K - 1) + srcT;
+        const LongType stateIdx = stateLen + srcT;
         if (stateIdx >= 0) {
             val = stateIn[b * siS0 + d * siS1 + stateIdx * siS2];
         }
@@ -546,7 +548,7 @@ static void launchCausalConv1d(
     const X* x, const W* weight, const X* bias, const S* stateIn,
     const LongType* actualLen,
     X* out, S* stateOut, S* prefixOut, LongType prefixW,
-    LongType B, LongType L, LongType D, LongType K, int activation,
+    LongType B, LongType L, LongType D, LongType K, LongType dilation, int activation,
     LongType xS0, LongType xS1, LongType xS2,
     LongType wChanStride, LongType wDimStride,
     LongType biasStride,
@@ -557,8 +559,10 @@ static void launchCausalConv1d(
     bool xOutDisjoint, bool xStateOutDisjoint, bool xPrefixDisjoint,
     cudaStream_t stream) {
 
-    // Fast path 1: single-step decode (L == 1, no prefix capture, K > 1) fuses conv + state shift into one launch.
-    if (L == 1 && prefixOut == nullptr && K > 1 && B * D > 0 && xOutDisjoint && xStateOutDisjoint) {
+    const LongType stateLen = (K - 1) * dilation;
+
+    // Fast path 1: single-step decode (L == 1, no prefix capture, K > 1, dilation == 1) fuses conv + state shift into one launch.
+    if (dilation == 1 && L == 1 && prefixOut == nullptr && K > 1 && B * D > 0 && xOutDisjoint && xStateOutDisjoint) {
         const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
         causalConv1dDecodeFusedKernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
             x, weight, bias, stateIn, actualLen, out, stateOut, B, D, K, activation,
@@ -568,9 +572,9 @@ static void launchCausalConv1d(
         return;
     }
 
-    // Fast path 1b: short decode/MTP window (1 <= L <= 8, 2 <= K <= 8) fuses conv + prefix capture + state update
+    // Fast path 1b: short decode/MTP window (1 <= L <= 8, 2 <= K <= 8, dilation == 1) fuses conv + prefix capture + state update
     // into one launch instead of 2-3 separate kernels and eliminates 3x redundant global reads of x and stateIn.
-    if (L >= 1 && L <= 8 && K >= 2 && K <= 8 && B * D > 0 && xOutDisjoint && xStateOutDisjoint && xPrefixDisjoint) {
+    if (dilation == 1 && L >= 1 && L <= 8 && K >= 2 && K <= 8 && B * D > 0 && xOutDisjoint && xStateOutDisjoint && xPrefixDisjoint) {
         const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
         causalConv1dWindowFusedKernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
             x, weight, bias, stateIn, actualLen, out, stateOut, prefixOut, prefixW,
@@ -582,8 +586,8 @@ static void launchCausalConv1d(
         return;
     }
 
-    // Fast path 2: prefill / multi-step (L > 1, K <= 8) with register-cached weights & sliding input window.
-    if (L > 1 && K >= 1 && K <= 8 && B * D > 0 && xOutDisjoint) {
+    // Fast path 2: prefill / multi-step (L > 1, K <= 8, dilation == 1) with register-cached weights & sliding input window.
+    if (dilation == 1 && L > 1 && K >= 1 && K <= 8 && B * D > 0 && xOutDisjoint) {
         constexpr LongType kTileT = 8;
         const LongType numTimeTiles = (L + kTileT - 1) / kTileT;
         const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
@@ -595,7 +599,7 @@ static void launchCausalConv1d(
         // The named geometry was validated by the public entry before the bracket opened; the same helper call re-derives it.
         const dim3 convDims = causalConvItemDims("causal_conv1d", B * L * D);
         causalConv1dKernel<X, W, S><<<convDims.x, convDims.y, convDims.z, stream>>>(
-            x, weight, bias, stateIn, out, B, L, D, K, activation,
+            x, weight, bias, stateIn, out, B, L, D, K, dilation, activation,
             xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
         DebugHelper::checkGlobalErrorCode("causalConv1dKernel failed");
     }
@@ -604,21 +608,21 @@ static void launchCausalConv1d(
     // (ArrayByteOverlap::IN_PLACE): the convolution above, then the prefix history capture, then the update, in stream
     // order.
     if (prefixOut != nullptr) {
-        const LongType prefixTotal = prefixW * B * D * (K - 1);
+        const LongType prefixTotal = prefixW * B * D * stateLen;
         if (prefixTotal > 0) {
             const dim3 prefixDims = causalConvItemDims("causal_conv1d", prefixTotal);
             convPrefixHistoryKernel<X, S><<<prefixDims.x, prefixDims.y, prefixDims.z, stream>>>(
-                x, stateIn, actualLen, prefixOut, prefixW, B, L, D, K,
+                x, stateIn, actualLen, prefixOut, prefixW, B, L, D, stateLen,
                 xS0, xS1, xS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3);
             DebugHelper::checkGlobalErrorCode("convPrefixHistoryKernel failed");
         }
     }
 
     // One thread per (batch, channel) row (convStateUpdateKernel).
-    if (K > 1 && B * D > 0) {
+    if (stateLen > 0 && B * D > 0) {
         const dim3 stateDims = causalConvItemDims("causal_conv1d", B * D);
         convStateUpdateKernel<X, S><<<stateDims.x, stateDims.y, stateDims.z, stream>>>(
-            x, stateIn, actualLen, stateOut, B, L, D, K,
+            x, stateIn, actualLen, stateOut, B, L, D, stateLen,
             xS0, xS1, xS2, siS0, siS1, siS2, soS0, soS1, soS2);
         DebugHelper::checkGlobalErrorCode("convStateUpdateKernel failed");
     }
@@ -630,7 +634,7 @@ template <typename X, typename W, typename S>
 static void launchCausalConv1dFromArrays(
     LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
     NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-    NDArray* prefixOut, int activation, int wFormat) {
+    NDArray* prefixOut, int activation, int wFormat, LongType dilation) {
     const auto B = x->sizeAt(0);
     const auto L = x->sizeAt(1);
     const auto D = x->sizeAt(2);
@@ -668,7 +672,7 @@ static void launchCausalConv1dFromArrays(
         reinterpret_cast<S*>(stateOut->specialBuffer()),
         prefixOut != nullptr ? reinterpret_cast<S*>(prefixOut->specialBuffer()) : nullptr,
         prefixOut != nullptr ? prefixOut->sizeAt(0) : 0,
-        B, L, D, K, activation,
+        B, L, D, K, dilation, activation,
         x->strideAt(0), x->strideAt(1), x->strideAt(2),
         wChanStride, wDimStride,
         bias != nullptr ? bias->strideAt(0) : 0,
@@ -682,18 +686,22 @@ static void launchCausalConv1dFromArrays(
 
 void causalConv1d(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                    NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                   int activation, int wFormat) {
+                   int activation, int wFormat, LongType dilation) {
     causalConv1dWithPrefix(context, x, weight, bias, stateIn, actualLen,
-                           output, stateOut, nullptr, activation, wFormat);
+                           output, stateOut, nullptr, activation, wFormat, dilation);
 }
 
 void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                             NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                            NDArray* prefixOut, int activation, int wFormat) {
+                            NDArray* prefixOut, int activation, int wFormat, LongType dilation) {
     if (prefixOut != nullptr && actualLen == nullptr) {
         THROW_EXCEPTION("causalConv1dWithPrefix: prefix capture requires an actualLen input");
     }
+    if (dilation < 1) {
+        THROW_EXCEPTION("causalConv1d: dilation must be >= 1");
+    }
     const auto K = (wFormat == 0) ? weight->sizeAt(1) : weight->sizeAt(0);
+    const LongType stateLen = (K - 1) * dilation;
     // The storage contract, on the bytes each view addresses (array/ArrayByteOverlap.h, ADR-0141). Every kernel reads
     // and writes each operand through its own strides, so two views of one buffer that share no byte -- disjoint
     // interleavings included -- are independent. The former flat [specialBuffer(), + length * width) test refused
@@ -702,9 +710,9 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
     if (prefixOut != nullptr) {
         // Prefix snapshots share no byte with the retained history, the incoming history or the activations.
         if (prefixOut->rankOf() != 4 || prefixOut->sizeAt(1) != x->sizeAt(0)
-                || prefixOut->sizeAt(2) != x->sizeAt(2) || prefixOut->sizeAt(3) != K - 1
+                || prefixOut->sizeAt(2) != x->sizeAt(2) || prefixOut->sizeAt(3) != stateLen
                 || prefixOut->sizeAt(0) < x->sizeAt(1)) {
-            THROW_EXCEPTION("causalConv1dWithPrefix: prefixOut capacity/layout mismatch for [W,B,D,K-1]");
+            THROW_EXCEPTION("causalConv1dWithPrefix: prefixOut capacity/layout mismatch for [W,B,D,(K-1)*dilation]");
         }
         const bool aliasesStateIn =
             stateIn != nullptr && classifyArrayByteOverlap(stateIn, prefixOut) != ArrayByteOverlap::DISJOINT;
@@ -723,9 +731,9 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
     // Named geometry is validated before the bracket opens; the launchers re-derive the identical dims.
     (void)causalConvItemDims("causal_conv1d", x->sizeAt(0) * x->sizeAt(1) * x->sizeAt(2));
     // The state update: one thread per (batch, channel) row.
-    (void)causalConvItemDims("causal_conv1d", K > 1 ? x->sizeAt(0) * x->sizeAt(2) : 0);
+    (void)causalConvItemDims("causal_conv1d", stateLen > 0 ? x->sizeAt(0) * x->sizeAt(2) : 0);
     if (prefixOut != nullptr)
-        (void)causalConvItemDims("causal_conv1d", prefixOut->sizeAt(0) * x->sizeAt(0) * x->sizeAt(2) * (K - 1));
+        (void)causalConvItemDims("causal_conv1d", prefixOut->sizeAt(0) * x->sizeAt(0) * x->sizeAt(2) * stateLen);
 
     NDArray::prepareSpecialUse({output, stateOut}, {x, weight, bias, actualLen});
     if (stateIn != nullptr) NDArray::prepareSpecialUse({}, {stateIn});
@@ -735,7 +743,7 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
     const auto stateType = stateIn != nullptr ? stateIn->dataType() : x->dataType();
     BUILD_TRIPLE_SELECTOR(
         x->dataType(), weight->dataType(), stateType, launchCausalConv1dFromArrays,
-        (context, x, weight, bias, stateIn, actualLen, output, stateOut, prefixOut, activation, wFormat),
+        (context, x, weight, bias, stateIn, actualLen, output, stateOut, prefixOut, activation, wFormat, dilation),
         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({output, stateOut}, {x, weight, bias, actualLen});

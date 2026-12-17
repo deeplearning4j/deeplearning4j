@@ -46,6 +46,7 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.common.config.ND4JSystemProperties;
 
+import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
@@ -7235,7 +7236,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
-     * Derive conv state shape [1, D, K-1] from a CausalConv1d op's weight input.
+     * Derive conv state shape [1, D, (K-1)*dilation] from a CausalConv1d op's weight input and iArgs.
      */
     private static long[] deriveConvStateShapeFromOp(SameDiff sd, DifferentialFunction op) {
         String[] inputNames = sd.getInputsForOp(op);
@@ -7245,7 +7246,14 @@ public class GenerationPipeline implements AutoCloseable {
         if (weightVar != null && weightVar.getArr() != null) {
             long[] wShape = weightVar.getArr().shape();
             if (wShape.length == 2) {
-                return new long[]{1, wShape[0], wShape[1] - 1};
+                long dilation = 1L;
+                if (op instanceof CustomOp) {
+                    long[] iArgs = ((CustomOp) op).iArgs();
+                    if (iArgs != null && iArgs.length > 2 && iArgs[2] > 0) {
+                        dilation = iArgs[2];
+                    }
+                }
+                return new long[]{1, wShape[0], (wShape[1] - 1) * dilation};
             }
         }
         return null;

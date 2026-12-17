@@ -139,6 +139,9 @@ public class ModelIOConfig {
                     ? "gdn_state_prefix_" + outputName.substring("gdn_state_out_".length())
                     : null;
             }
+            if (outputName.startsWith("ple_conv_state_out_")) {
+                return "ple_conv_state_prefix_" + outputName.substring("ple_conv_state_out_".length());
+            }
             return outputName.startsWith("conv_state_out_")
                 ? "conv_state_prefix_" + outputName.substring("conv_state_out_".length())
                 : null;

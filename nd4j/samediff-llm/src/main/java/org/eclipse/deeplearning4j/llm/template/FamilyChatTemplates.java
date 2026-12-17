@@ -56,6 +56,11 @@ public final class FamilyChatTemplates {
         }
     }
 
+    /** Qwen4 (Qwen/Qwen4-35B-A3B) official chat template (encoding_qwen4.py protocol). */
+    public static QwenFamilyChatTemplate qwen4() {
+        return QwenFamilyChatTemplate.qwen4();
+    }
+
     /** Qwen3.8-Flash-Next style template (reasoning_effort + preserve_thinking). */
     public static QwenFamilyChatTemplate qwen38FlashNext() {
         return QwenFamilyChatTemplate.flashNext();

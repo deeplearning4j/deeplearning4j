@@ -611,6 +611,19 @@ public class DecoderInputBuilder {
             inputs.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, Nd4j.scalar(DataType.INT, 0));
         }
 
+        // Feed zero-filled QSA indexer raw-key cache buffers (Qwen4 indexed attention layers):
+        // shape [batch, seqLen, idxDim], matching the attention KV buffer length during scoring.
+        long qsaBatch = inputIds.size(0);
+        for (String inputName : decoder.inputs()) {
+            if (inputName != null && inputName.startsWith("past_qsa_k_cache.") && !inputs.containsKey(inputName)) {
+                SDVariable var = decoder.getVariable(inputName);
+                long[] shape = var != null ? var.getShape() : null;
+                if (var != null && shape != null && shape.length == 3 && shape[2] > 0) {
+                    inputs.put(inputName, Nd4j.zeros(var.dataType(), qsaBatch, seqLen, shape[2]));
+                }
+            }
+        }
+
         return inputs;
     }
 

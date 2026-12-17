@@ -411,4 +411,79 @@ public class ArchitectureConfig {
     public void setRecurrentAttentionLayers(List<Integer> indices) {
         this.recurrentAttentionLayers = indices;
     }
+
+    // ========================================================================
+    // Qwen4 / Qwen4-Exp extensions: Hyper-Connections, GDN output gate,
+    // QSA sparse attention indexer, Per-Layer Embedding (PLE / Engram), M-RoPE
+    // ========================================================================
+
+    /** Number of parallel residual streams in Hyper-Connections (1 = standard single residual). */
+    @Builder.Default
+    private int hyperConnectionCount = 1;
+
+    /** Bottleneck projection width of the Hyper-Connection gating MLP (e.g. 256 for Qwen4-35B-A3B). */
+    private int hyperConnectionLowRank;
+
+    /**
+     * Output gate activation for Gated DeltaNet layers: {@code "silu"} (Qwen3.5 default) or
+     * {@code "sigmoid"} (Qwen4).
+     */
+    @Builder.Default
+    private String gdnOutputGateType = "silu";
+
+    /** QSA indexer query head count (0 = dense full attention without QSA indexer). */
+    private int indexerNumHeads;
+
+    /** QSA indexer key/value head count (default 1 when QSA is enabled). */
+    @Builder.Default
+    private int indexerKvHeads = 1;
+
+    /** QSA indexer per-head dimension (e.g. 128 for Qwen4-35B-A3B, 256 for Qwen4 dense). */
+    private int indexerHeadDim;
+
+    /** QSA token budget (e.g. 2048); selected blocks = budget / compressRatio. */
+    private int indexerBudget;
+
+    /** QSA key pooling compression ratio (e.g. 4); <= 1 disables block pooling. */
+    private int indexerCompressRatio;
+
+    /**
+     * 0-indexed layer IDs that run Per-Layer Embedding (PLE / Engram) before attention HC.
+     * Note: HuggingFace {@code ple_layer_ids} is 1-indexed; converters normalize to 0-indexed here.
+     */
+    @Builder.Default
+    private List<Integer> pleLayerIds = new ArrayList<>();
+
+    /** Per-layer embedding width (concatenated across all n-gram hash heads, e.g. 2048). */
+    private int pleEmbedDim;
+
+    /** Dilated depthwise causal Conv1d kernel size inside PLE (e.g. 4). */
+    private int pleConvKernelSize;
+
+    /** Maximum n-gram size for PLE hashing (e.g. 3 -> bigrams + trigrams, also conv dilation). */
+    private int pleNgramSize;
+
+    /** Number of hash heads per n-gram order (e.g. 8 -> (3-1)*8 = 16 total heads). */
+    private int pleHeadsPerNgram;
+
+    /** EOS token ID that resets PLE n-gram context history. */
+    private int pleEosTokenId;
+
+    /** Optional image token ID handled by PLE hashing (0 if unset). */
+    private int pleImageTokenId;
+
+    /** Explicit PLE SplitMix64 multipliers from GGUF {@code ple.layer_multipliers} (empty = derive). */
+    @Builder.Default
+    private List<Long> pleLayerMultipliers = new ArrayList<>();
+
+    /** Explicit PLE per-head table offsets from GGUF {@code ple.head_offsets} (empty = derive). */
+    @Builder.Default
+    private List<Long> pleHeadOffsets = new ArrayList<>();
+
+    /** Explicit PLE per-head prime vocab sizes from GGUF {@code ple.head_vocab_sizes} (empty = derive). */
+    @Builder.Default
+    private List<Long> pleHeadVocabSizes = new ArrayList<>();
+
+    /** M-RoPE [T, H, W] section pair counts (e.g. [11, 11, 10] for Qwen4 rotary_dim=64). */
+    private int[] mropeSection;
 }

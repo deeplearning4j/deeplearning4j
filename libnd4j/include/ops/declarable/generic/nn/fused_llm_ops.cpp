@@ -774,11 +774,14 @@ CUSTOM_OP_IMPL(fused_mrope, 4, 1, false, 0, 0) {
     // their elements, so any shapes of position_t's length do); the output has an element per input element.
     const LongType headDim = input->sizeAt(3);
     REQUIRE_TRUE(headDim % 2 == 0, 0, "fused_mrope: head_dim must be even, got %lld", headDim);
-    // The sections count rotation pairs, as HF's mrope_section does: they sum to head_dim / 2.
+    // The sections count rotation pairs, as HF's mrope_section does: they sum to rotary_dim / 2 <= head_dim / 2.
+    // When sum(sections) < head_dim / 2 (partial M-RoPE, e.g. Qwen4 partial_rotary_factor=0.25), only the leading
+    // rotary_dim = 2 * (sectionT + sectionH + sectionW) elements are rotated and [rotary_dim .. head_dim) pass through unchanged.
     REQUIRE_TRUE(sectionT >= 0 && sectionH >= 0 && sectionW >= 0, 0,
         "fused_mrope: sections must be nonnegative, got [%d, %d, %d]", sectionT, sectionH, sectionW);
-    REQUIRE_TRUE(static_cast<LongType>(sectionT) + sectionH + sectionW == headDim / 2, 0,
-        "fused_mrope: sections (%d + %d + %d) count rotation pairs and must sum to head_dim / 2 (%lld)",
+    const LongType totalSectionPairs = static_cast<LongType>(sectionT) + sectionH + sectionW;
+    REQUIRE_TRUE(totalSectionPairs > 0 && totalSectionPairs <= headDim / 2, 0,
+        "fused_mrope: sections (%d + %d + %d) count rotation pairs and must sum to a positive value <= head_dim / 2 (%lld)",
         sectionT, sectionH, sectionW, headDim / 2);
     REQUIRE_TRUE(posT->sizeAt(0) == input->sizeAt(0) && posT->sizeAt(1) == input->sizeAt(1), 0,
         "fused_mrope: position_t must be [batch, seq] of the input");
