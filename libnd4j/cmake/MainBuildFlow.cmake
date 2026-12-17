@@ -1798,12 +1798,31 @@ function(create_and_link_library)
             endif()
         endif()
 
-        # CUTLASS header-only templates
+        # CUTLASS header-only templates — scope include dirs strictly to CUTLASS
+        # consumer TUs rather than globally onto ${OBJECT_LIB_NAME}, because CUTLASS
+        # is auto-enabled only on Triton (-compile) builds and global -I.../cutlass_install/include
+        # breaks base/cudnn <-> -compile sccache sharing for all ordinary kernels.
         if(HAVE_CUTLASS AND TARGET cutlass_external)
             add_dependencies(${OBJECT_LIB_NAME} cutlass_external)
             if(TARGET cutlass_interface)
-                target_link_libraries(${OBJECT_LIB_NAME} PUBLIC cutlass_interface)
-                message(STATUS "CUTLASS include dirs added to ${OBJECT_LIB_NAME} (HAVE_CUTLASS via config.h)")
+                get_target_property(_cutlass_inc_dirs cutlass_interface INTERFACE_INCLUDE_DIRECTORIES)
+                if(_cutlass_inc_dirs)
+                    get_target_property(_obj_sources_for_cutlass ${OBJECT_LIB_NAME} SOURCES)
+                    set(_cutlass_consumer_sources "")
+                    foreach(_src IN LISTS _obj_sources_for_cutlass)
+                        if(_src MATCHES "(^|/)include/helpers/cuda/(CutlassGemmHelper|WeightOnlyGemm|CutlassHelper|MmulHelper)\\.cu$")
+                            list(APPEND _cutlass_consumer_sources "${_src}")
+                        endif()
+                    endforeach()
+                    if(_cutlass_consumer_sources)
+                        set_property(SOURCE ${_cutlass_consumer_sources}
+                            APPEND PROPERTY INCLUDE_DIRECTORIES ${_cutlass_inc_dirs})
+                    endif()
+                    unset(_obj_sources_for_cutlass)
+                    unset(_cutlass_consumer_sources)
+                endif()
+                unset(_cutlass_inc_dirs)
+                message(STATUS "🔧 Scoped CUTLASS include dirs to CUTLASS consumer sources (HAVE_CUTLASS via config.h)")
             endif()
         endif()
 

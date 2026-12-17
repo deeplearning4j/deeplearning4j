@@ -12,7 +12,7 @@ endif()
 #    0-evaluation when transitive <config.h> is removed from core headers.
 
 set(_feature_macro_regex
-    "(^|\n)[ \t]*#[ \t]*(if|elif|ifdef|ifndef)[^\n]*(^|[^A-Za-z0-9_])(HAVE_ONEDNN|HAVE_ARMCOMPUTE|HAVE_CUDNN|HAVE_TRITON|HAVE_TRITON_CPU|HAVE_MLIR|HAVE_MLX|HAVE_NNAPI|HAVE_OPENVINO)([^A-Za-z0-9_]|$)")
+    "(^|\n)[ \t]*#[ \t]*(if|elif|ifdef|ifndef)[^\n]*(^|[^A-Za-z0-9_])(HAVE_ONEDNN|HAVE_ARMCOMPUTE|HAVE_CUDNN|HAVE_TRITON|HAVE_TRITON_CPU|HAVE_MLIR|HAVE_MLX|HAVE_NNAPI|HAVE_CUTLASS|HAVE_OPENVINO)([^A-Za-z0-9_]|$)")
 
 file(GLOB_RECURSE _all_include_files
     "${LIBND4J_SOURCE_DIR}/include/*.h"
@@ -72,7 +72,7 @@ endforeach()
 
 file(READ "${LIBND4J_SOURCE_DIR}/include/config_base.h.in" _base_template)
 foreach(_forbidden_macro IN ITEMS
-        HAVE_ONEDNN HAVE_ARMCOMPUTE HAVE_CUDNN HAVE_TRITON HAVE_TRITON_CPU HAVE_MLIR HAVE_MLX HAVE_NNAPI HAVE_OPENVINO)
+        HAVE_ONEDNN HAVE_ARMCOMPUTE HAVE_CUDNN HAVE_TRITON HAVE_TRITON_CPU HAVE_MLIR HAVE_MLX HAVE_NNAPI HAVE_CUTLASS HAVE_OPENVINO)
     if(_base_template MATCHES "(^|\n)[ \t]*#[ \t]*(cmakedefine01|cmakedefine|define)[ \t]+${_forbidden_macro}([^A-Za-z0-9_]|$)")
         message(FATAL_ERROR
             "include/config_base.h.in must remain flavor-invariant and must not declare ${_forbidden_macro}")

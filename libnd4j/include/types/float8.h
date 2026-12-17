@@ -42,8 +42,9 @@
 #include <cuda_fp8.h>
 #endif
 
-// CUTLASS interop: on CUDA builds with CUTLASS, include cutlass float8 types
-#if defined(HAVE_CUTLASS) && HAVE_CUTLASS && defined(__CUDACC__)
+// CUTLASS interop: opt-in only for TUs that explicitly request CuTe/CUTLASS float8 conversions.
+// Keeping this off by default prevents every .cu TU from depending on HAVE_CUTLASS or CuTe headers.
+#if defined(SD_ENABLE_FLOAT8_CUTLASS_INTEROP) && defined(__CUDACC__)
 #include <cute/numeric/numeric_types.hpp>
 #endif
 
@@ -443,7 +444,7 @@ struct float8_e4m3 {
     return denorm_min();
   }
 
-#if defined(HAVE_CUTLASS) && HAVE_CUTLASS && defined(__CUDACC__)
+#if defined(SD_ENABLE_FLOAT8_CUTLASS_INTEROP) && defined(__CUDACC__)
   SD_INLINE SD_HOST_DEVICE operator cutlass::float_e4m3_t() const {
     cutlass::float_e4m3_t result;
     result.storage = data.x;
@@ -629,7 +630,7 @@ struct float8_e5m2 {
     return denorm_min();
   }
 
-#if defined(HAVE_CUTLASS) && HAVE_CUTLASS && defined(__CUDACC__)
+#if defined(SD_ENABLE_FLOAT8_CUTLASS_INTEROP) && defined(__CUDACC__)
   SD_INLINE SD_HOST_DEVICE operator cutlass::float_e5m2_t() const {
     cutlass::float_e5m2_t result;
     result.storage = data.x;

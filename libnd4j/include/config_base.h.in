@@ -8,7 +8,6 @@
 // exclusively in <config.h> so ordinary kernels share sccache keys across flavors.
 #cmakedefine01 HAVE_OPENBLAS
 #cmakedefine01 HAVE_FLATBUFFERS
-#cmakedefine01 HAVE_CUTLASS
 
 #define SD_LIBRARY_NAME "@SD_LIBRARY_NAME@"
 #define OPENBLAS_PATH "@OPENBLAS_PATH@"
