@@ -31,6 +31,7 @@ import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
 import org.nd4j.autodiff.samediff.optimize.Optimizer;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
 import org.nd4j.linalg.factory.Nd4j;
@@ -87,10 +88,10 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             String activationVar = inputs.get(0);
             String weightVar = inputs.get(1);
 
-            // Weight must be a constant
+            // Weight must be a frozen model parameter (CONSTANT or VARIABLE, not a dynamic activation/placeholder)
             Variable wv = helper.getVariable(weightVar);
             if (wv == null) wv = sd.getVariables().get(weightVar);
-            if (wv == null || wv.getVariable().getVariableType() != VariableType.CONSTANT) return false;
+            if (!isStaticWeight(wv)) return false;
 
             // Check for transpose — skip if either input is transposed
             Mmul mmul = (Mmul) op.getOp();
@@ -119,7 +120,7 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 String sibWeight = sibInputs.get(1);
                 Variable sibWv = helper.getVariable(sibWeight);
                 if (sibWv == null) sibWv = sd.getVariables().get(sibWeight);
-                if (sibWv == null || sibWv.getVariable().getVariableType() != VariableType.CONSTANT) continue;
+                if (!isStaticWeight(sibWv)) continue;
 
                 List<String> sibOutputs = consumerOp.getOutputsOfOp();
                 if (sibOutputs == null || sibOutputs.isEmpty()) continue;
@@ -135,9 +136,9 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             // Only fuse if the anchor op is the first in the group (avoid double-processing)
             if (!siblings.get(0).getName().equals(op.getName())) return false;
 
-            // Validate all weights have compatible shapes: same rank and same inner dimension
-            INDArray firstWeight = getConstantArray(sd, constantArrays, siblingWeightVars.get(0));
-            if (firstWeight == null || firstWeight.rank() != 2) return false;
+            // Validate all weights have compatible shapes and floating-point dtype
+            INDArray firstWeight = getWeightArray(sd, constantArrays, variablesArrays, siblingWeightVars.get(0));
+            if (firstWeight == null || firstWeight.rank() != 2 || !firstWeight.dataType().isFPType()) return false;
             long innerDim = firstWeight.shape()[0];
 
             long[] outputWidths = new long[siblings.size()];
@@ -146,15 +147,16 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             outputWidths[0] = firstWeight.shape()[1];
 
             for (int i = 1; i < siblings.size(); i++) {
-                INDArray w = getConstantArray(sd, constantArrays, siblingWeightVars.get(i));
-                if (w == null || w.rank() != 2 || w.shape()[0] != innerDim) return false;
+                INDArray w = getWeightArray(sd, constantArrays, variablesArrays, siblingWeightVars.get(i));
+                if (w == null || w.rank() != 2 || w.shape()[0] != innerDim
+                        || w.dataType() != firstWeight.dataType()) return false;
                 weightArrays[i] = w;
                 outputWidths[i] = w.shape()[1];
             }
 
             // Determine output rank from sibling matmul outputs — these have known shapes
             // at execution time and their rank equals the activation rank.
-            // This is more reliable than BFS (which can follow reshape/weight chains to wrong ranks).
+            // This is more reliable than unconstrained BFS.
             int outRank = -1;
             for (String sibOut : siblingOutputVars) {
                 SDVariable ov = sd.getVariable(sibOut);
@@ -166,9 +168,9 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                     }
                 }
             }
-            // Fallback to BFS-based resolution if no sibling output has known shape
+            // Fallback to strictly rank-preserving backward trace if no sibling output has known shape
             if (outRank < 0) {
-                outRank = resolveRankSafe(sd, activationVar, firstWeight);
+                outRank = resolveRankSafe(sd, constantArrays, variablesArrays, activationVar, firstWeight);
             }
             if (outRank < 0) {
                 log.debug("Horizontal fusion: skipping group for '{}' — cannot determine activation rank", activationVar);
@@ -252,12 +254,18 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 OptimizationUtils.removeOp(sd, helper, siblings.get(i).getName());
                 OptimizationUtils.removeVariable(sd, helper, origOutput);
 
-                // Only remove weight constant if no other ops consume it
+                // Only remove weight constant/variable if no other ops consume it
                 String wName = siblingWeightVars.get(i);
                 Variable wVar = helper.getVariable(wName);
                 if (wVar == null) wVar = sd.getVariables().get(wName);
                 if (wVar != null && (wVar.getInputsForOp() == null || wVar.getInputsForOp().isEmpty())) {
+                    VariableType wType = wVar.getVariable().getVariableType();
                     OptimizationUtils.removeVariable(sd, helper, wName);
+                    if (wType == VariableType.CONSTANT && constantArrays != null) {
+                        constantArrays.removeArray(wName);
+                    } else if (wType == VariableType.VARIABLE && variablesArrays != null) {
+                        variablesArrays.removeArray(wName);
+                    }
                 }
 
                 // Rename slice to original output name so downstream name-based lookups work
@@ -272,6 +280,12 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             return true;
         }
 
+        private boolean isStaticWeight(Variable v) {
+            if (v == null || v.getVariable() == null) return false;
+            VariableType vt = v.getVariable().getVariableType();
+            return vt == VariableType.CONSTANT || vt == VariableType.VARIABLE;
+        }
+
         private boolean isTransposed(Mmul mmul) {
             // Check transpose flags stored in iArgs: [transposeA, transposeB, transposeResult]
             if (mmul.numIArguments() > 0 && mmul.getIArgument(0) > 0) return true;  // transposeA
@@ -280,10 +294,12 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             return false;
         }
 
-        private INDArray getConstantArray(SameDiff sd, ArrayHolder constantArrays, String varName) {
-            INDArray arr = constantArrays.getArray(varName);
+        private INDArray getWeightArray(SameDiff sd, ArrayHolder constantArrays,
+                                        ArrayHolder variablesArrays, String varName) {
+            INDArray arr = constantArrays != null ? constantArrays.getArray(varName) : null;
             if (arr != null) return arr;
-            // Fallback: check SameDiff constant arrays
+            arr = variablesArrays != null ? variablesArrays.getArray(varName) : null;
+            if (arr != null) return arr;
             try {
                 return sd.getArrForVarName(varName);
             } catch (Exception e) {
@@ -292,30 +308,159 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
         }
 
         /**
-         * Resolve the rank of the matmul output by checking:
-         * 1. The activation variable's shape (from placeholder declarations)
-         * 2. Tracing back through producer ops to find known shapes
-         * 3. Using the weight matrix shape as fallback:
-         *    - For matmul(X, W) where W is 2D [D, H], output rank = activation rank
-         *    - Weight is always 2D, so if activation shape is unknown, we know the
-         *      output has at least 2 dimensions. For transformers it's typically 3 (batch, seq, hidden).
+         * Sound backward rank resolution through strictly rank-preserving ops only.
+         * Never crosses reshape/squeeze/expand_dims/reduction boundaries and never guesses.
+         * Uses DFS cycle detection ({@code visiting}) + DAG memoization ({@code memo}) so
+         * deep residual networks resolve in O(V) linear time instead of exponential time.
          */
-        private int resolveRank(SameDiff sd, String varName, INDArray weight) {
-            // Only use the direct shape lookup — BFS through producer chains is unreliable
-            // because it can follow reshape boundaries or reach weight matrices (2D) and
-            // return the wrong rank.
-            SDVariable directVar = sd.getVariable(varName);
-            if (directVar != null) {
-                long[] shape = directVar.getShape();
-                if (shape != null && shape.length > 0) {
-                    return shape.length;
-                }
+        private int resolveRank(SameDiff sd, ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                String varName, Set<String> visiting, Map<String, Integer> memo, int depth) {
+            if (varName == null || depth > 4096) {
+                return -1;
             }
+            Integer cached = memo.get(varName);
+            if (cached != null) {
+                return cached;
+            }
+            if (!visiting.add(varName)) {
+                return -1;
+            }
+            int result = -1;
+            try {
+                SDVariable directVar = sd.getVariable(varName);
+                if (directVar != null) {
+                    long[] shape = directVar.getShape();
+                    if (shape != null && shape.length > 0) {
+                        result = shape.length;
+                        return result;
+                    }
+                    VariableType vt = directVar.getVariableType();
+                    if (vt == VariableType.CONSTANT || vt == VariableType.VARIABLE) {
+                        INDArray arr = getWeightArray(sd, constantArrays, variablesArrays, varName);
+                        if (arr != null) {
+                            result = arr.rank();
+                            return result;
+                        }
+                    }
+                }
 
-            // Could not determine rank from any source.
-            // Return -1 to signal "unknown" — caller must skip fusion rather than
-            // guess wrong (guessing 2 when truth is 3 causes stridedSlice misconfiguration).
-            return -1;
+                Variable internal = sd.getVariables().get(varName);
+                if (internal == null || internal.getOutputOfOp() == null) {
+                    return -1;
+                }
+                SameDiffOp producer = sd.getOps().get(internal.getOutputOfOp());
+                if (producer == null || producer.getOp() == null) {
+                    return -1;
+                }
+                List<String> inputs = producer.getInputsToOp();
+                if (inputs == null || inputs.isEmpty()) {
+                    return -1;
+                }
+                String opName = producer.getOp().opName();
+                if (opName == null) {
+                    return -1;
+                }
+
+                switch (opName) {
+                    // Strictly rank-preserving on input[0]
+                    case "skip_rms_norm":
+                    case "rms_norm":
+                    case "layer_norm":
+                    case "fused_layer_norm":
+                    case "batch_norm":
+                    case "cast":
+                    case "identity":
+                    case "swish":
+                    case "silu":
+                    case "sigmoid":
+                    case "relu":
+                    case "gelu":
+                    case "precise_gelu":
+                    case "tanh":
+                    case "elu":
+                    case "selu":
+                    case "softplus":
+                    case "dropout":
+                    case "fused_rope":
+                    case "swish_mul":
+                    case "clipbyvalue":
+                    case "abs":
+                    case "neg":
+                    case "exp":
+                    case "log":
+                    case "sqrt":
+                    case "rsqrt":
+                    case "square":
+                    case "slice":
+                    case "permute":
+                    case "transpose":
+                        result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
+                        return result;
+
+                    case "strided_slice": {
+                        DifferentialFunction fn = producer.getOp();
+                        if (fn instanceof CustomOp) {
+                            long[] iArgs = ((CustomOp) fn).iArgs();
+                            // Only rank-preserving when ellipsis, new_axis, and shrink_axis masks are all 0
+                            if (iArgs != null && iArgs.length >= 5
+                                    && iArgs[1] == 0 && iArgs[3] == 0 && iArgs[4] == 0) {
+                                result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
+                                return result;
+                            }
+                        }
+                        return -1;
+                    }
+
+                    case "matmul": {
+                        if (inputs.size() == 2) {
+                            INDArray w = getWeightArray(sd, constantArrays, variablesArrays, inputs.get(1));
+                            if (w != null && w.rank() == 2) {
+                                result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
+                                return result;
+                            }
+                        }
+                        return -1;
+                    }
+
+                    case "add":
+                    case "subtract":
+                    case "multiply":
+                    case "divide":
+                    case "realdiv":
+                    case "squaredsubtract": {
+                        if (inputs.size() == 2) {
+                            int r0 = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0),
+                                    visiting, memo, depth + 1);
+                            int r1 = resolveRank(sd, constantArrays, variablesArrays, inputs.get(1),
+                                    visiting, memo, depth + 1);
+                            if (r0 >= 0 && r1 >= 0) {
+                                result = Math.max(r0, r1);
+                                return result;
+                            }
+                        }
+                        return -1;
+                    }
+
+                    case "gather": {
+                        if (inputs.size() >= 2) {
+                            INDArray params = getWeightArray(sd, constantArrays, variablesArrays, inputs.get(0));
+                            int rIdx = resolveRank(sd, constantArrays, variablesArrays, inputs.get(1),
+                                    visiting, memo, depth + 1);
+                            if (params != null && params.rank() >= 1 && rIdx > 0) {
+                                result = params.rank() - 1 + rIdx;
+                                return result;
+                            }
+                        }
+                        return -1;
+                    }
+
+                    default:
+                        return -1;
+                }
+            } finally {
+                visiting.remove(varName);
+                memo.put(varName, result);
+            }
         }
 
         /**
@@ -324,8 +469,9 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
          * stridedSlice configuration unsafe — guessing 2 when truth is 3 causes
          * strided_slice end_index &gt; dimension errors at runtime).
          */
-        private int resolveRankSafe(SameDiff sd, String varName, INDArray weight) {
-            int rank = resolveRank(sd, varName, weight);
+        private int resolveRankSafe(SameDiff sd, ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                    String varName, INDArray weight) {
+            int rank = resolveRank(sd, constantArrays, variablesArrays, varName, new HashSet<>(), new HashMap<>(), 0);
             if (rank <= 0) {
                 return -1;  // unknown — caller must skip fusion
             }

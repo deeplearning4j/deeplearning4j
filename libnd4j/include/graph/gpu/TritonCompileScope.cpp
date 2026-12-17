@@ -176,6 +176,25 @@ std::string tritonCompileScopeRejection(const kernelspec::KernelSpec* row) {
   return tritonCompileScopeRejection(row, tritonLiveScopePolicy(), false);
 }
 
+namespace {
+
+bool tritonIncludeTypesExplicitlyNamesCategory(const std::string& csv, kernelspec::KernelCategory category) {
+  if (csv.empty()) return false;
+  const char* canonical = kernelspec::kernelCategoryName(category);
+  if (canonical == nullptr || canonical[0] == '\0') return false;
+  std::istringstream iss(csv);
+  std::string token;
+  while (std::getline(iss, token, ',')) {
+    const size_t start = token.find_first_not_of(" \t");
+    if (start == std::string::npos) continue;
+    const size_t end = token.find_last_not_of(" \t");
+    if (token.compare(start, end - start + 1, canonical) == 0) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 std::string tritonCompileScopeRejection(const NativeSlot& slot, const kernelspec::KernelSpec* row,
                                         const TritonScopePolicy& policy, NDArray* const* outputSlots,
                                         int totalOutputSlots) {
@@ -185,7 +204,21 @@ std::string tritonCompileScopeRejection(const NativeSlot& slot, const kernelspec
   // iArgs[3]) has no cuBLAS fallback at all, so the default-scope floor does
   // not apply to it.
   if (dsp::hasNonLegacyMatmulArithmetic(slot)) return "";
-  return tritonCompileScopeRejection(row, policy, tritonSlotLiftedByRoutingPolicy(slot, outputSlots, totalOutputSlots));
+  const bool lifted = tritonSlotLiftedByRoutingPolicy(slot, outputSlots, totalOutputSlots);
+  // A resolved zero-copy view producer (slotPhase.isViewProducer == true, e.g.
+  // strided_slice/reshape/permute/expand_dims/squeeze that NativeDynamicShapePlan
+  // already verified produces an alias view with zero device work) must not be
+  // pulled into Triton as a GPU memory-copy kernel solely because a fine-grained
+  // pre-ADR-0141 token (e.g. GATHER/CONCAT/SPLIT/STACK -> DATA_MOVEMENT) matched
+  // its coarse category. Explicit segment overrides (scopeLiftedByPin), ADR-0167
+  // routing policy pins (lifted == true), and callers that explicitly name the
+  // canonical category (e.g. "DATA_MOVEMENT" / "SHAPE_MANIPULATION" in
+  // LaneUnderTest's catalogCategoryNames()) still compile it normally.
+  if (!lifted && slot.slotPhase.isViewProducer &&
+      !tritonIncludeTypesExplicitlyNamesCategory(Environment::getInstance().tritonIncludeTypes(), row->category)) {
+    return "resolved zero-copy view producer stays native (zero device work)";
+  }
+  return tritonCompileScopeRejection(row, policy, lifted);
 }
 
 namespace {

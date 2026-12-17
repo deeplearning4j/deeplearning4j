@@ -1882,7 +1882,7 @@ static bool isCaptureSafeInPlaceOnnxMha(const NativeSlot& slot,
   };
   auto isCContiguous = [](NDArray* arr) {
     return arr != nullptr && arr->shapeInfo() != nullptr &&
-           arr->ordering() == 'c' && shape::strideDescendingCAscendingF(arr->shapeInfo());
+           shape::isDenseRowMajor(arr->shapeInfo());
   };
 
   NDArray* q = resolveIn(0);

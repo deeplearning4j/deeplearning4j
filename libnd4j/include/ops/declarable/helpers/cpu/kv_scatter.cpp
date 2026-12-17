@@ -335,9 +335,6 @@ static void kvInPlaceWrite_(NDArray* pastKv, NDArray* newKv,
     auto numKvHeads = newKv->sizeAt(2);
     auto headDim = newKv->sizeAt(3);
 
-    // pastKv is BHSD [batch, numKvHeads, maxSeqLen, headDim]
-    auto pastMaxSeqLen = pastKv->sizeAt(2);
-
     // Read cache position from host pointer
     LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
 
@@ -350,18 +347,33 @@ static void kvInPlaceWrite_(NDArray* pastKv, NDArray* newKv,
     const LongType totalElems = batch * seqKV * numKvHeads * headDim;
     const LongType totalHeads = batch * numKvHeads;
     const size_t rowBytes = static_cast<size_t>(headDim) * sizeof(T);
-    const LongType srcSeqStride = numKvHeads * headDim;
-    const LongType srcBatchStride = seqKV * srcSeqStride;
-    const LongType dstHeadStride = pastMaxSeqLen * headDim;
-    const LongType dstBatchStride = numKvHeads * dstHeadStride;
+    const LongType srcBatchStride = newKv->strideAt(0);
+    const LongType srcSeqStride = newKv->strideAt(1);
+    const LongType srcHeadStride = newKv->strideAt(2);
+    const LongType srcDimStride = newKv->strideAt(3);
+    const LongType dstBatchStride = pastKv->strideAt(0);
+    const LongType dstHeadStride = pastKv->strideAt(1);
+    const LongType dstSeqStride = pastKv->strideAt(2);
+    const LongType dstDimStride = pastKv->strideAt(3);
+    const bool contigDim = (srcDimStride == 1 && dstDimStride == 1);
 
     auto copyHeadRange = [&](LongType bh, LongType sStart, LongType sStop) {
         const LongType b = bh / numKvHeads;
         const LongType h = bh % numKvHeads;
-        const T* srcHead = srcBuf + b * srcBatchStride + h * headDim;
-        T* dstHead = dstBuf + b * dstBatchStride + h * dstHeadStride + cachePos * headDim;
-        for (LongType s = sStart; s < sStop; ++s) {
-            std::memcpy(dstHead + s * headDim, srcHead + s * srcSeqStride, rowBytes);
+        const T* srcHead = srcBuf + b * srcBatchStride + h * srcHeadStride;
+        T* dstHead = dstBuf + b * dstBatchStride + h * dstHeadStride + cachePos * dstSeqStride;
+        if (contigDim) {
+            for (LongType s = sStart; s < sStop; ++s) {
+                std::memcpy(dstHead + s * dstSeqStride, srcHead + s * srcSeqStride, rowBytes);
+            }
+        } else {
+            for (LongType s = sStart; s < sStop; ++s) {
+                const T* srcRow = srcHead + s * srcSeqStride;
+                T* dstRow = dstHead + s * dstSeqStride;
+                for (LongType d = 0; d < headDim; ++d) {
+                    dstRow[d * dstDimStride] = srcRow[d * srcDimStride];
+                }
+            }
         }
     };
 

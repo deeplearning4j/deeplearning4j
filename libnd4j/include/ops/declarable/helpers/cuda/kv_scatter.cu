@@ -735,12 +735,13 @@ SD_KERNEL void kvInPlaceWriteKernel(const X* __restrict__ newKv,
                                      LongType numKvHeads,
                                      LongType headDim,
                                      const KvWindow window,
+                                     LongType src0, LongType src1, LongType src2, LongType src3,
+                                     LongType dst0, LongType dst1, LongType dst2, LongType dst3,
                                      int32_t* __restrict__ status) {
     // Read cache position from device memory (updated between graph replays)
     LongType cachePos = *cachePosPtr;
     // newKv's rows and pastKv's sequence capacity, as describeKvWindow decoded them on the host.
     const LongType seqKV = window.rows;
-    const LongType pastMaxSeqLen = window.capacity;
 
     // The decision is uniform over the grid: either the whole window is written or none of it.
     if (!window.admits(cachePos)) {
@@ -760,19 +761,14 @@ SD_KERNEL void kvInPlaceWriteKernel(const X* __restrict__ newKv,
     LongType s = bsh % seqKV;
     LongType b = bsh / seqKV;
 
-    // newKv is BSHD: offset = b * seqKV * numKvHeads * headDim + s * numKvHeads * headDim + h * headDim
-    LongType srcOffset = b * seqKV * numKvHeads * headDim
-                       + s * numKvHeads * headDim
-                       + h * headDim;
-
-    // pastKv is BHSD: offset = b * numKvHeads * pastMaxSeqLen * headDim + h * pastMaxSeqLen * headDim + (cachePos+s) * headDim
-    LongType dstOffset = b * numKvHeads * pastMaxSeqLen * headDim
-                       + h * pastMaxSeqLen * headDim
-                       + (cachePos + s) * headDim;
+    // newKv is logical BSHD [b, s, h, d] indexed via explicit strides (view-safe for strided slices)
+    const LongType srcBase = b * src0 + s * src1 + h * src2;
+    // pastKv is logical BHSD [b, h, cachePos + s, d] indexed via explicit strides
+    const LongType dstBase = b * dst0 + h * dst1 + (cachePos + s) * dst2;
 
     // Grid-stride loop over headDim
     for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        pastKv[dstOffset + d] = static_cast<Y>(newKv[srcOffset + d]);
+        pastKv[dstBase + d * dst3] = static_cast<Y>(newKv[srcBase + d * src3]);
     }
 }
 
@@ -782,7 +778,10 @@ static void kvInPlaceWriteCudaLauncher(const cudaStream_t* stream,
                                         const void* cachePosPtr,
                                         LongType batch,
                                         LongType numKvHeads, LongType headDim,
-                                        const KvWindow& window, int32_t* status) {
+                                        const KvWindow& window,
+                                        LongType src0, LongType src1, LongType src2, LongType src3,
+                                        LongType dst0, LongType dst1, LongType dst2, LongType dst3,
+                                        int32_t* status) {
     auto newKv = reinterpret_cast<const X*>(vNewKv);
     auto pastKv = reinterpret_cast<Y*>(vPastKv);
     auto posPtr = reinterpret_cast<const LongType*>(cachePosPtr);
@@ -793,14 +792,17 @@ static void kvInPlaceWriteCudaLauncher(const cudaStream_t* stream,
     dim3 launchDims = getLaunchDims("kv_scatter");
 
     kvInPlaceWriteKernel<X, Y><<<blocks, launchDims.y, launchDims.z, *stream>>>(
-        newKv, pastKv, posPtr, batch, numKvHeads, headDim, window, status);
+        newKv, pastKv, posPtr, batch, numKvHeads, headDim, window,
+        src0, src1, src2, src3, dst0, dst1, dst2, dst3, status);
     DebugHelper::checkGlobalErrorCode("kvInPlaceWrite kernel failed");
 }
 
 BUILD_DOUBLE_TEMPLATE(void kvInPlaceWriteCudaLauncher,
     (const cudaStream_t* stream, const void* vNewKv, void* vPastKv,
      const void* cachePosPtr, LongType batch,
-     LongType numKvHeads, LongType headDim, const KvWindow& window, int32_t* status),
+     LongType numKvHeads, LongType headDim, const KvWindow& window,
+     LongType src0, LongType src1, LongType src2, LongType src3,
+     LongType dst0, LongType dst1, LongType dst2, LongType dst3, int32_t* status),
     SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
 void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
@@ -824,11 +826,21 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
     // rows (a call that adds no key) launches one block that only checks it.
     int32_t* status = kernelStatusDeviceWords(context);
 
+    const LongType src0 = newKv->strideAt(0);
+    const LongType src1 = newKv->strideAt(1);
+    const LongType src2 = newKv->strideAt(2);
+    const LongType src3 = newKv->strideAt(3);
+    const LongType dst0 = pastKv->strideAt(0);
+    const LongType dst1 = pastKv->strideAt(1);
+    const LongType dst2 = pastKv->strideAt(2);
+    const LongType dst3 = pastKv->strideAt(3);
+
     NDArray::prepareSpecialUse({pastKv}, {newKv});
 
     BUILD_DOUBLE_SELECTOR(newKv->dataType(), pastKv->dataType(), kvInPlaceWriteCudaLauncher,
                           (stream, newKv->specialBuffer(), pastKv->specialBuffer(),
-                           cachePosPtr, batch, numKvHeads, headDim, window, status),
+                           cachePosPtr, batch, numKvHeads, headDim, window,
+                           src0, src1, src2, src3, dst0, dst1, dst2, dst3, status),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({pastKv}, {newKv});
@@ -1016,6 +1028,10 @@ SD_KERNEL void kvInPlaceWritePairKernel(const X* __restrict__ newK,
                                          LongType headDimV,
                                          const KvWindow windowK,
                                          const KvWindow windowV,
+                                         LongType srcK0, LongType srcK1, LongType srcK2, LongType srcK3,
+                                         LongType dstK0, LongType dstK1, LongType dstK2, LongType dstK3,
+                                         LongType srcV0, LongType srcV1, LongType srcV2, LongType srcV3,
+                                         LongType dstV0, LongType dstV1, LongType dstV2, LongType dstV3,
                                          int32_t* __restrict__ status) {
     const LongType cachePos = *cachePosPtr;
     const bool isV = (blockIdx.y != 0);
@@ -1031,7 +1047,6 @@ SD_KERNEL void kvInPlaceWritePairKernel(const X* __restrict__ newK,
     }
 
     const LongType seqKV = window.rows;
-    const LongType pastMaxSeqLen = window.capacity;
     const LongType slice = blockIdx.x;
     if (slice >= batch * seqKV * numKvHeads) return;
 
@@ -1044,16 +1059,20 @@ SD_KERNEL void kvInPlaceWritePairKernel(const X* __restrict__ newK,
     const X* __restrict__ src = isV ? newV : newK;
     Y* __restrict__ dst = isV ? pastV : pastK;
     const LongType headDim = isV ? headDimV : headDimK;
+    const LongType s0 = isV ? srcV0 : srcK0;
+    const LongType s1 = isV ? srcV1 : srcK1;
+    const LongType s2 = isV ? srcV2 : srcK2;
+    const LongType s3 = isV ? srcV3 : srcK3;
+    const LongType d0 = isV ? dstV0 : dstK0;
+    const LongType d1 = isV ? dstV1 : dstK1;
+    const LongType d2 = isV ? dstV2 : dstK2;
+    const LongType d3 = isV ? dstV3 : dstK3;
 
-    const LongType srcOffset = b * seqKV * numKvHeads * headDim
-                             + s * numKvHeads * headDim
-                             + h * headDim;
-    const LongType dstOffset = b * numKvHeads * pastMaxSeqLen * headDim
-                             + h * pastMaxSeqLen * headDim
-                             + (cachePos + s) * headDim;
+    const LongType srcBase = b * s0 + s * s1 + h * s2;
+    const LongType dstBase = b * d0 + h * d1 + (cachePos + s) * d2;
 
     for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
-        dst[dstOffset + d] = static_cast<Y>(src[srcOffset + d]);
+        dst[dstBase + d * d3] = static_cast<Y>(src[srcBase + d * s3]);
     }
 }
 
@@ -1065,6 +1084,10 @@ static void kvInPlaceWritePairCudaLauncher(const cudaStream_t* stream,
                                             LongType batch, LongType numKvHeads,
                                             LongType headDimK, LongType headDimV,
                                             const KvWindow& windowK, const KvWindow& windowV,
+                                            LongType srcK0, LongType srcK1, LongType srcK2, LongType srcK3,
+                                            LongType dstK0, LongType dstK1, LongType dstK2, LongType dstK3,
+                                            LongType srcV0, LongType srcV1, LongType srcV2, LongType srcV3,
+                                            LongType dstV0, LongType dstV1, LongType dstV2, LongType dstV3,
                                             int32_t* status) {
     const LongType numSlices = batch * windowK.rows * numKvHeads;
     const LongType blocks = numSlices > 0 ? numSlices : 1;
@@ -1075,7 +1098,10 @@ static void kvInPlaceWritePairCudaLauncher(const cudaStream_t* stream,
         reinterpret_cast<const X*>(vNewK), reinterpret_cast<Y*>(vPastK),
         reinterpret_cast<const X*>(vNewV), reinterpret_cast<Y*>(vPastV),
         reinterpret_cast<const LongType*>(cachePosPtr),
-        batch, numKvHeads, headDimK, headDimV, windowK, windowV, status);
+        batch, numKvHeads, headDimK, headDimV, windowK, windowV,
+        srcK0, srcK1, srcK2, srcK3, dstK0, dstK1, dstK2, dstK3,
+        srcV0, srcV1, srcV2, srcV3, dstV0, dstV1, dstV2, dstV3,
+        status);
     DebugHelper::checkGlobalErrorCode("kvInPlaceWritePair kernel failed");
 }
 
@@ -1084,7 +1110,12 @@ BUILD_DOUBLE_TEMPLATE(void kvInPlaceWritePairCudaLauncher,
      const void* vNewK, void* vPastK, const void* vNewV, void* vPastV,
      const void* cachePosPtr,
      LongType batch, LongType numKvHeads, LongType headDimK, LongType headDimV,
-     const KvWindow& windowK, const KvWindow& windowV, int32_t* status),
+     const KvWindow& windowK, const KvWindow& windowV,
+     LongType srcK0, LongType srcK1, LongType srcK2, LongType srcK3,
+     LongType dstK0, LongType dstK1, LongType dstK2, LongType dstK3,
+     LongType srcV0, LongType srcV1, LongType srcV2, LongType srcV3,
+     LongType dstV0, LongType dstV1, LongType dstV2, LongType dstV3,
+     int32_t* status),
     SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
 void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
@@ -1109,13 +1140,34 @@ void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
     const KvWindow windowV = describeKvWindow(KvWindowLayout::BHSD, pastV, newV->sizeAt(1));
     int32_t* status = kernelStatusDeviceWords(context);
 
+    const LongType srcK0 = newK->strideAt(0);
+    const LongType srcK1 = newK->strideAt(1);
+    const LongType srcK2 = newK->strideAt(2);
+    const LongType srcK3 = newK->strideAt(3);
+    const LongType dstK0 = pastK->strideAt(0);
+    const LongType dstK1 = pastK->strideAt(1);
+    const LongType dstK2 = pastK->strideAt(2);
+    const LongType dstK3 = pastK->strideAt(3);
+
+    const LongType srcV0 = newV->strideAt(0);
+    const LongType srcV1 = newV->strideAt(1);
+    const LongType srcV2 = newV->strideAt(2);
+    const LongType srcV3 = newV->strideAt(3);
+    const LongType dstV0 = pastV->strideAt(0);
+    const LongType dstV1 = pastV->strideAt(1);
+    const LongType dstV2 = pastV->strideAt(2);
+    const LongType dstV3 = pastV->strideAt(3);
+
     NDArray::prepareSpecialUse({pastK, pastV}, {newK, newV});
 
     BUILD_DOUBLE_SELECTOR(newK->dataType(), pastK->dataType(), kvInPlaceWritePairCudaLauncher,
                           (stream, newK->specialBuffer(), pastK->specialBuffer(),
                            newV->specialBuffer(), pastV->specialBuffer(),
                            cachePosPtr, batch, numKvHeads, headDimK, headDimV,
-                           windowK, windowV, status),
+                           windowK, windowV,
+                           srcK0, srcK1, srcK2, srcK3, dstK0, dstK1, dstK2, dstK3,
+                           srcV0, srcV1, srcV2, srcV3, dstV0, dstV1, dstV2, dstV3,
+                           status),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     NDArray::registerSpecialUse({pastK, pastV}, {newK, newV});
