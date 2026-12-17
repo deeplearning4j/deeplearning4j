@@ -4605,10 +4605,11 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
   if (a.m == 1) {
     rowsM = 1;
     warps = 1;
-    // Keep >= 7-8 warps/SM on RTX-class GPUs (128 SMs) for small/medium N
-    // (1024..8192) to hide HBM latency without tail-wave idle SMs, while
-    // keeping cols=16 for huge N (e.g. LM head 248320, ~942 GB/s).
-    if (a.n <= 1024) cols = 1;
+    // Keep >= 4-8 warps/SM on RTX-class GPUs (128 SMs) for small/medium N
+    // (1024..8192); with sm_80+ cp.async double-buffering hiding HBM latency per
+    // block, cols=2 at N=1024 (g=512 = 4 blocks/SM = 1 warp/SMSP) halves A-row
+    // reloads and warp FMA issue pressure while keeping cols=16 for huge N.
+    if (a.n <= 512) cols = 1;
     else if (a.n <= 2048) cols = 2;
     else if (a.n <= 8192) cols = 4;
     else cols = 16;
@@ -4662,14 +4663,11 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = std::max(1, std::min<int>({4, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
     } else if (a.n > 512) {
-      // For N <= 1024 with deep K (>= 2048, e.g. Qwen3.5 1024x3584 down_proj/o_proj),
-      // cols=1 doubles block count to 2.0 warps/SMSP on 128-SM GPUs (g=1024 vs 512)
-      // to hide HBM weight latency while A (<= 35 KB for M<=8) stays L2-resident.
-      // Otherwise cols=2 doubles active threads & halves A-row loads (g=1024 at N=2048).
+      // With sm_80+ cp.async double-buffering hiding HBM weight latency inside
+      // each block, cols=2 (g=512 = 4 blocks/SM = 1 warp/SMSP at N=1024) doubles
+      // active lanes and halves A-row reloads + warp FMA issue pressure.
       warps = 1;
-      cols = (a.n <= 1024 && a.k >= 2048)
-                 ? 1
-                 : std::max(1, std::min<int>({2, 32 / rowsM, static_cast<int>(a.n)}));
+      cols = std::max(1, std::min<int>({2, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
     } else {
       // Small N (<= 512, e.g. 512 K/V, 16 alpha/beta): cols=1 maximizes SM count.
