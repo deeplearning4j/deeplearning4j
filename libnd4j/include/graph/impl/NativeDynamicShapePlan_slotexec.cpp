@@ -1676,15 +1676,20 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const bool slotHasViewOffsetFn = viewEntry->hasViewOffsetFn[viIdx] != 0;
     VerifiedViewIdentity& vIdent = viewEntry->verified[viIdx];
 
-    // Fast path for stable single-output view slots when no migration buffers exist:
-    // if the op has no ViewOffsetFn (e.g. reshape, permute, transpose) OR has only a
-    // single input (e.g. static-iArgs strided_slice with no runtime begin/end/stride
-    // tensors in input[1+]), its existing view validity depends ONLY on
-    // (input0, cached, cachedOutShape) — so even value-dependent-shape views confirm
+    // Fast path for stable single-output view slots whose input[0] has no migration
+    // buffer override: if the op has no ViewOffsetFn (e.g. reshape, permute, transpose)
+    // OR has only a single input (e.g. static-iArgs strided_slice with no runtime
+    // begin/end/stride tensors in input[1+]), its existing view validity depends ONLY
+    // on (input0, cached, cachedOutShape) — so even value-dependent-shape views confirm
     // exact identity in O(1) pointer checks.
+    const int fastIn0SrcIdx = slot.wiring.numInputs >= 1 ? slot.wiring.inputSourceIndices[0] : -1;
+    const bool input0HasMigration =
+        hasMigrationBuffers && fastIn0SrcIdx >= 0 && slot.targetDeviceId >= 0 &&
+        migrationBuffers_.find((static_cast<uint64_t>(slot.targetDeviceId) << 32) |
+                               static_cast<uint32_t>(fastIn0SrcIdx)) != migrationBuffers_.end();
     const bool allowFastViewIdentity =
         !slot.hasValueDependentShape() || !slotHasViewOffsetFn || slot.wiring.numInputs == 1;
-    if (!hasMigrationBuffers && vIdent.valid && allowFastViewIdentity &&
+    if (!input0HasMigration && vIdent.valid && allowFastViewIdentity &&
         slot.slotPhase.isViewProducer && slot.wiring.numOutputs == 1 &&
         slot.wiring.numInputs >= 1) {
       const int outSi0 = slot.wiring.outputSlotIndices[0];
@@ -1833,7 +1838,7 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       if (cachedValid && isExactExistingViewForSlot(
               slot, input0, cachedOutShape, viewInputs.data(),
               slot.wiring.numInputs, cached, &viewOffset)) {
-        if (!hasMigrationBuffers && allowFastViewIdentity &&
+        if (!input0HasMigration && allowFastViewIdentity &&
             slot.wiring.numOutputs == 1 && outIdx == 0 &&
             input0 != nullptr && cached != nullptr && cachedOutShape != nullptr &&
             input0->dataBuffer() != nullptr && cached->dataBuffer() != nullptr) {

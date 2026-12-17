@@ -1749,6 +1749,188 @@ static SD_DEVICE SD_INLINE bool mixedGemvArriveSplitTicket(unsigned int* __restr
 }
 
 static constexpr int mixedGemvVec2StagedLoads = 4;
+static constexpr int mixedGemvVec4StagedLoads = 4;
+
+// Vectorized 4-column-per-thread (256B/warp coalesced LDG.64) row-major W GEMV for HALF/BFLOAT16 weights.
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvColumnVec4Kernel(const W* __restrict__ w, const X* __restrict__ x,
+                                                Y* __restrict__ y, ops::helpers::MixedGemvLayout layout,
+                                                double alpha, double beta) {
+  extern __shared__ double mixedGemvVec4Shared[];
+  float* partials = reinterpret_cast<float*>(mixedGemvVec4Shared);
+  const LongType depthStrideQuads = layout.depthStride / 4;
+  const uint2* __restrict__ wQuads = reinterpret_cast<const uint2*>(w);
+  const LongType tiles = (layout.rows + 4 * sd::device::WARP_SIZE - 1) / (4 * sd::device::WARP_SIZE);
+  const LongType step = blockDim.y;
+  const LongType unrollSpan = step * (mixedGemvVec4StagedLoads - 1);
+
+  for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const LongType colQuad = tile * sd::device::WARP_SIZE + threadIdx.x;
+    const LongType row0 = colQuad * 4;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    float sum2 = 0.0f;
+    float sum3 = 0.0f;
+    if (row0 < layout.rows) {
+      LongType first = threadIdx.y;
+      for (; first + unrollSpan < layout.depth; first += step * mixedGemvVec4StagedLoads) {
+        uint2 rawW[mixedGemvVec4StagedLoads];
+        float xVal[mixedGemvVec4StagedLoads];
+#pragma unroll
+        for (int j = 0; j < mixedGemvVec4StagedLoads; ++j) {
+          const LongType k = first + j * step;
+          rawW[j] = __ldg(&wQuads[k * depthStrideQuads + colQuad]);
+          xVal[j] = static_cast<float>(x[k]);
+        }
+#pragma unroll
+        for (int j = 0; j < mixedGemvVec4StagedLoads; ++j) {
+          const float2 fw01 = MixedGemvVec2Loader<W>::unpack(rawW[j].x);
+          const float2 fw23 = MixedGemvVec2Loader<W>::unpack(rawW[j].y);
+          sum0 = fmaf(fw01.x, xVal[j], sum0);
+          sum1 = fmaf(fw01.y, xVal[j], sum1);
+          sum2 = fmaf(fw23.x, xVal[j], sum2);
+          sum3 = fmaf(fw23.y, xVal[j], sum3);
+        }
+      }
+      for (LongType k = first; k < layout.depth; k += step) {
+        const uint2 raw = __ldg(&wQuads[k * depthStrideQuads + colQuad]);
+        const float2 fw01 = MixedGemvVec2Loader<W>::unpack(raw.x);
+        const float2 fw23 = MixedGemvVec2Loader<W>::unpack(raw.y);
+        const float xv = static_cast<float>(x[k]);
+        sum0 = fmaf(fw01.x, xv, sum0);
+        sum1 = fmaf(fw01.y, xv, sum1);
+        sum2 = fmaf(fw23.x, xv, sum2);
+        sum3 = fmaf(fw23.y, xv, sum3);
+      }
+    }
+    const unsigned int slot = (threadIdx.y * sd::device::WARP_SIZE + threadIdx.x) * 4u;
+    partials[slot] = sum0;
+    partials[slot + 1u] = sum1;
+    partials[slot + 2u] = sum2;
+    partials[slot + 3u] = sum3;
+    __syncthreads();
+    if (threadIdx.y == 0 && row0 < layout.rows) {
+      float total0 = 0.0f;
+      float total1 = 0.0f;
+      float total2 = 0.0f;
+      float total3 = 0.0f;
+      for (unsigned int part = 0; part < blockDim.y; ++part) {
+        const unsigned int pSlot = (part * sd::device::WARP_SIZE + threadIdx.x) * 4u;
+        total0 += partials[pSlot];
+        total1 += partials[pSlot + 1u];
+        total2 += partials[pSlot + 2u];
+        total3 += partials[pSlot + 3u];
+      }
+      storeMixedGemvRow(y + row0 * layout.yStride, total0, alpha, beta);
+      storeMixedGemvRow(y + (row0 + 1) * layout.yStride, total1, alpha, beta);
+      storeMixedGemvRow(y + (row0 + 2) * layout.yStride, total2, alpha, beta);
+      storeMixedGemvRow(y + (row0 + 3) * layout.yStride, total3, alpha, beta);
+    }
+    __syncthreads();
+  }
+}
+
+// Single-kernel deterministic Split-K vectorized 4-column-per-thread GEMV for HALF/BFLOAT16 weights.
+template <typename W, typename X, typename Y>
+static SD_KERNEL void mixedGemvColumnVec4SplitKernel(
+    const W* __restrict__ w, const X* __restrict__ x,
+    float* __restrict__ splitOut, unsigned int* __restrict__ tickets,
+    Y* __restrict__ y, ops::helpers::MixedGemvLayout layout, int splitK,
+    double alpha, double beta) {
+  extern __shared__ double mixedGemvVec4SplitShared[];
+  __shared__ int isLastBlock;
+  float* partials = reinterpret_cast<float*>(mixedGemvVec4SplitShared);
+  const LongType colQuad = static_cast<LongType>(blockIdx.x) * sd::device::WARP_SIZE + threadIdx.x;
+  const LongType row0 = colQuad * 4;
+  const int splitIdx = static_cast<int>(blockIdx.y);
+  const LongType perSplit = (layout.depth + splitK - 1) / splitK;
+  const LongType kStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType kEnd = (kStart + perSplit < layout.depth) ? (kStart + perSplit) : layout.depth;
+
+  float sum0 = 0.0f;
+  float sum1 = 0.0f;
+  float sum2 = 0.0f;
+  float sum3 = 0.0f;
+  if (row0 < layout.rows && kStart < kEnd) {
+    const LongType depthStrideQuads = layout.depthStride / 4;
+    const uint2* __restrict__ wQuads = reinterpret_cast<const uint2*>(w);
+    const LongType step = blockDim.y;
+    const LongType unrollSpan = step * (mixedGemvVec4StagedLoads - 1);
+    LongType first = kStart + threadIdx.y;
+    for (; first + unrollSpan < kEnd; first += step * mixedGemvVec4StagedLoads) {
+      uint2 rawW[mixedGemvVec4StagedLoads];
+      float xVal[mixedGemvVec4StagedLoads];
+#pragma unroll
+      for (int j = 0; j < mixedGemvVec4StagedLoads; ++j) {
+        const LongType k = first + j * step;
+        rawW[j] = __ldg(&wQuads[k * depthStrideQuads + colQuad]);
+        xVal[j] = static_cast<float>(x[k]);
+      }
+#pragma unroll
+      for (int j = 0; j < mixedGemvVec4StagedLoads; ++j) {
+        const float2 fw01 = MixedGemvVec2Loader<W>::unpack(rawW[j].x);
+        const float2 fw23 = MixedGemvVec2Loader<W>::unpack(rawW[j].y);
+        sum0 = fmaf(fw01.x, xVal[j], sum0);
+        sum1 = fmaf(fw01.y, xVal[j], sum1);
+        sum2 = fmaf(fw23.x, xVal[j], sum2);
+        sum3 = fmaf(fw23.y, xVal[j], sum3);
+      }
+    }
+    for (LongType k = first; k < kEnd; k += step) {
+      const uint2 raw = __ldg(&wQuads[k * depthStrideQuads + colQuad]);
+      const float2 fw01 = MixedGemvVec2Loader<W>::unpack(raw.x);
+      const float2 fw23 = MixedGemvVec2Loader<W>::unpack(raw.y);
+      const float xv = static_cast<float>(x[k]);
+      sum0 = fmaf(fw01.x, xv, sum0);
+      sum1 = fmaf(fw01.y, xv, sum1);
+      sum2 = fmaf(fw23.x, xv, sum2);
+      sum3 = fmaf(fw23.y, xv, sum3);
+    }
+  }
+  const unsigned int slot = (threadIdx.y * sd::device::WARP_SIZE + threadIdx.x) * 4u;
+  partials[slot] = sum0;
+  partials[slot + 1u] = sum1;
+  partials[slot + 2u] = sum2;
+  partials[slot + 3u] = sum3;
+  __syncthreads();
+  if (threadIdx.y == 0 && row0 < layout.rows) {
+    float total0 = 0.0f;
+    float total1 = 0.0f;
+    float total2 = 0.0f;
+    float total3 = 0.0f;
+    for (unsigned int part = 0; part < blockDim.y; ++part) {
+      const unsigned int pSlot = (part * sd::device::WARP_SIZE + threadIdx.x) * 4u;
+      total0 += partials[pSlot];
+      total1 += partials[pSlot + 1u];
+      total2 += partials[pSlot + 2u];
+      total3 += partials[pSlot + 3u];
+    }
+    const LongType splitBase = static_cast<LongType>(splitIdx) * layout.rows + row0;
+    splitOut[splitBase] = total0;
+    splitOut[splitBase + 1] = total1;
+    splitOut[splitBase + 2] = total2;
+    splitOut[splitBase + 3] = total3;
+  }
+  __syncthreads();
+  if (mixedGemvArriveSplitTicket(tickets, blockIdx.x, splitK, isLastBlock) &&
+      threadIdx.y == 0 && row0 < layout.rows) {
+    float total0 = 0.0f;
+    float total1 = 0.0f;
+    float total2 = 0.0f;
+    float total3 = 0.0f;
+    for (int s = 0; s < splitK; ++s) {
+      const LongType splitBase = static_cast<LongType>(s) * layout.rows + row0;
+      total0 += mixedGemvLoadSplitPartial(splitOut + splitBase);
+      total1 += mixedGemvLoadSplitPartial(splitOut + splitBase + 1);
+      total2 += mixedGemvLoadSplitPartial(splitOut + splitBase + 2);
+      total3 += mixedGemvLoadSplitPartial(splitOut + splitBase + 3);
+    }
+    storeMixedGemvRow(y + row0 * layout.yStride, total0, alpha, beta);
+    storeMixedGemvRow(y + (row0 + 1) * layout.yStride, total1, alpha, beta);
+    storeMixedGemvRow(y + (row0 + 2) * layout.yStride, total2, alpha, beta);
+    storeMixedGemvRow(y + (row0 + 3) * layout.yStride, total3, alpha, beta);
+  }
+}
 
 // Vectorized 2-column-per-thread (128B/warp coalesced) row-major W GEMV for HALF/BFLOAT16 weights.
 template <typename W, typename X, typename Y>
@@ -2044,6 +2226,43 @@ static void launchMixedGemv(dim3 dims, cudaStream_t* stream, const void* w, cons
    mixedGemvRowKernel<W, X, Y><<<blocks, effThreads, 0, *stream>>>(weights, vector, output, layout, alpha, beta);
  } else {
    const unsigned int splitWarps = warps >= 4u ? 4u : warps;
+   const bool canVec4 = MixedGemvVec2Loader<W>::supported &&
+                        std::is_same<AccT, float>::value &&
+                        layout.rowStride == 1 && layout.xStride == 1 &&
+                        (layout.depthStride % 4 == 0) && (layout.rows % 4 == 0) &&
+                        layout.rows >= 128 &&
+                        (reinterpret_cast<uintptr_t>(w) % 8 == 0);
+   if (canVec4) {
+     const LongType vec4Tiles = (layout.rows + 4 * sd::device::WARP_SIZE - 1) / (4 * sd::device::WARP_SIZE);
+     const int maxVec4SplitByDepth = static_cast<int>(layout.depth / 64 < 16 ? layout.depth / 64 : 16);
+     if (haveDev && vec4Tiles >= 1 && vec4Tiles < smCount && vec4Tiles <= 65535 &&
+         layout.depth >= 256 && vec4Tiles * maxVec4SplitByDepth >= smCount) {
+       const int desired = static_cast<int>((smCount * 2) / vec4Tiles);
+       const int splitK = desired < maxVec4SplitByDepth ? desired : maxVec4SplitByDepth;
+       if (splitK >= 2) {
+         const size_t scratchBytes = static_cast<size_t>(splitK) * static_cast<size_t>(layout.rows) * sizeof(float);
+         void* scratch = nullptr;
+         unsigned int* tickets = nullptr;
+         if (ensureMixedGemvSplitScratch(dev, scratchBytes, static_cast<size_t>(vec4Tiles),
+                                         stream, scratch, tickets)) {
+           auto* splitOut = reinterpret_cast<float*>(scratch);
+           const size_t splitShared = static_cast<size_t>(4 * sd::device::WARP_SIZE * splitWarps) * sizeof(float);
+           const dim3 splitGrid(static_cast<unsigned int>(vec4Tiles), static_cast<unsigned int>(splitK), 1u);
+           mixedGemvColumnVec4SplitKernel<W, X, Y><<<splitGrid, dim3(sd::device::WARP_SIZE, splitWarps), splitShared, *stream>>>(
+               weights, vector, splitOut, tickets, output, layout, splitK, alpha, beta);
+           return;
+         }
+       }
+     }
+     if (vec4Tiles >= smCount) {
+       const unsigned int vec4Warps = warps >= 8u ? 8u : warps;
+       const auto blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, vec4Tiles));
+       const size_t shared = std::max<size_t>(dims.z, static_cast<size_t>(4 * sd::device::WARP_SIZE * vec4Warps) * sizeof(float));
+       mixedGemvColumnVec4Kernel<W, X, Y><<<blocks, dim3(sd::device::WARP_SIZE, vec4Warps), shared, *stream>>>(
+           weights, vector, output, layout, alpha, beta);
+       return;
+     }
+   }
    const bool canVec2 = MixedGemvVec2Loader<W>::supported &&
                         std::is_same<AccT, float>::value &&
                         layout.rowStride == 1 && layout.xStride == 1 &&
@@ -2054,7 +2273,10 @@ static void launchMixedGemv(dim3 dims, cudaStream_t* stream, const void* w, cons
      const LongType vec2Tiles = (layout.rows + 2 * sd::device::WARP_SIZE - 1) / (2 * sd::device::WARP_SIZE);
      if (haveDev && vec2Tiles >= 1 && vec2Tiles < smCount && vec2Tiles <= 65535 &&
          layout.depth >= 256) {
-       const int maxByDepth = static_cast<int>(layout.depth / 64 < 16 ? layout.depth / 64 : 16);
+       const int baseMaxByDepth = static_cast<int>(layout.depth / 64 < 16 ? layout.depth / 64 : 16);
+       const int maxByDepth = (vec2Tiles * baseMaxByDepth < smCount)
+                                  ? static_cast<int>(layout.depth / 32 < 16 ? layout.depth / 32 : 16)
+                                  : baseMaxByDepth;
        const int desired = static_cast<int>((smCount * 2) / vec2Tiles);
        const int splitK = desired < maxByDepth ? desired : maxByDepth;
        if (splitK >= 2) {
