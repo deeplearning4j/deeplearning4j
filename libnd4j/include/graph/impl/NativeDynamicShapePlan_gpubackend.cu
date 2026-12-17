@@ -2352,7 +2352,7 @@ Status NativeDynamicShapePlan::compositeReplay(
   }
 
   // Entry: log unit count and type breakdown so the replay trace is self-contained.
-  {
+  if (DSP_DIAG_ENABLED(EXECUTE)) {
     int nIslands = 0, nGaps = 0, nMergedLeaders = 0;
     for (const auto& u : sched.units) {
       if (u.kind == REPLAY_UNIT_TRITON_ISLAND) nIslands++;

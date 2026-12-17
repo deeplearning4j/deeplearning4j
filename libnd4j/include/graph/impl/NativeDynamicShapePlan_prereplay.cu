@@ -252,6 +252,25 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                            target == ExecTarget::GRAPH_REPLAY);
   static const char* const injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
 
+  // Fast exit for single-segment GRAPH_REPLAY re-entry within the same execute()
+  // (e.g. compositeReplay called right after platformTryFrozenFastPath): staging
+  // and cross-stream ordering are already done on this single device, so skip the
+  // redundant cudaGetDevice() driver call.
+  if (target == ExecTarget::GRAPH_REPLAY &&
+      segments_.size() == 1 &&
+      execCtx->isStagingBuffersSynced() &&
+      activeStagingDevice_ >= 0 &&
+      effectiveExternals_ != nullptr &&
+      !planLifecycle_.isSlotBySlot() &&
+      !externalInputIsVariable_.empty() &&
+      injectedFault == nullptr &&
+      !fpRingEnabled_ &&
+      !DSP_DIAG_ENABLED(VERIFY) &&
+      !DSP_DIAG_ENABLED(EXECUTE) &&
+      !DSP_DIAG_ENABLED(STREAM_SYNC)) {
+    return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, effectiveExternals_ != externalArrays};
+  }
+
   // A single plan can dispatch adjacent graph segments on different CUDA
   // devices.  The per-execution sync phase is otherwise deduplicated across
   // those segments, which would leave effectiveExternals_ pointing at the

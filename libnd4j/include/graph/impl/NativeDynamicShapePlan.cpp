@@ -120,6 +120,7 @@ void endBuildSegmentsConstSourceMemo();
 #include <ops/declarable/OwnedOutputShapes.h>
 #include <graph/NativeSlotRegion.h>
 #include <ops/declarable/helpers/kv_scatter.h>
+#include <ops/declarable/helpers/kv_window.h>
 #include <execution/KernelStatusRecord.h>
 
 #include <algorithm>
@@ -9463,21 +9464,42 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         const NativeSlot& s = slots_[slotIdx];
         const std::string* opName = s.ident.op != nullptr ? s.ident.op->getOpName() : &s.ident.opName;
         if (opName != nullptr && *opName == "dot_product_attention_v2" && s.wiring.numInputs >= 8) {
-          NDArray* q = resolveInput(s, 0);
-          NDArray* k = resolveInput(s, 1);
-          NDArray* v = resolveInput(s, 2);
-          NDArray* kc = resolveInput(s, 5);
-          NDArray* vc = resolveInput(s, 6);
-          NDArray* pos = resolveInput(s, 7);
+          NDArray* q = resolveInput(s, sd::ops::helpers::DPA_V2_QUERY_INPUT);
+          NDArray* v = resolveInput(s, sd::ops::helpers::DPA_V2_VALUE_INPUT);
+          NDArray* k = resolveInput(s, sd::ops::helpers::DPA_V2_KEY_INPUT);
+          NDArray* kc = resolveInput(s, sd::ops::helpers::DPA_V2_KEY_CACHE_INPUT);
+          NDArray* vc = resolveInput(s, sd::ops::helpers::DPA_V2_VALUE_CACHE_INPUT);
+          NDArray* pos = resolveInput(s, sd::ops::helpers::DPA_V2_CACHE_POSITION_INPUT);
           if (q != nullptr && k != nullptr && v != nullptr && kc != nullptr && vc != nullptr && pos != nullptr) {
             sig.opHash = s.ident.opHash;
             sig.position = pos;
-            sig.kvQuantFormat = (s.args.iArgs != nullptr && s.args.numIArgs > 1) ? s.args.iArgs[1] : 0;
+            sig.kvQuantFormat =
+                (s.args.iArgs != nullptr && s.args.numIArgs > sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG)
+                    ? s.args.iArgs[sd::ops::helpers::DPA_V2_KV_QUANT_FORMAT_IARG]
+                    : 0;
             sig.queryRank = q->rankOf();
             sig.keyShape = k->shapeInfo();
             sig.valShape = v->shapeInfo();
             sig.kCacheShape = kc->shapeInfo();
             sig.vCacheShape = vc->shapeInfo();
+            canDedup = true;
+          }
+        } else if (opName != nullptr && *opName == "onnx_multi_head_attention" &&
+                   s.wiring.numInputs > sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT) {
+          NDArray* k = resolveInput(s, sd::ops::helpers::ONNX_MHA_KEY_INPUT);
+          NDArray* v = resolveInput(s, sd::ops::helpers::ONNX_MHA_VALUE_INPUT);
+          NDArray* pk = resolveInput(s, sd::ops::helpers::ONNX_MHA_PAST_KEY_INPUT);
+          NDArray* pv = resolveInput(s, sd::ops::helpers::ONNX_MHA_PAST_VALUE_INPUT);
+          NDArray* pos = resolveInput(s, sd::ops::helpers::ONNX_MHA_CACHE_POSITION_INPUT);
+          if (k != nullptr && v != nullptr && pk != nullptr && pv != nullptr && pos != nullptr) {
+            sig.opHash = s.ident.opHash;
+            sig.position = pos;
+            sig.kvQuantFormat = -1;
+            sig.queryRank = 4;
+            sig.keyShape = k->shapeInfo();
+            sig.valShape = v->shapeInfo();
+            sig.kCacheShape = pk->shapeInfo();
+            sig.vCacheShape = pv->shapeInfo();
             canDedup = true;
           }
         }

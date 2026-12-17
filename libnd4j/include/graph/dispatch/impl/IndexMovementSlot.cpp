@@ -1037,61 +1037,83 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
     uint64_t verifiedAxisGen = 0;
     LongType verifiedAxisTick = 0;
   };
-  static thread_local std::unordered_map<const graph::NativeSlot*, CachedSlotGuardMeta> tl_guardMetaCache;
-  if (tl_guardMetaCache.size() > 4096) tl_guardMetaCache.clear();
-  auto it = tl_guardMetaCache.find(&slot);
-  const bool hit = it != tl_guardMetaCache.end() &&
-                   it->second.opHash == slot.ident.opHash &&
-                   it->second.opPtr == static_cast<const void*>(slot.ident.op) &&
-                   it->second.numInputs == slot.wiring.numInputs &&
-                   it->second.numOutputs == slot.wiring.numOutputs &&
-                   it->second.inputSourceIndices == slot.wiring.inputSourceIndices &&
-                   it->second.inputSourceTypes == static_cast<const void*>(slot.wiring.inputSourceTypes) &&
-                   it->second.outputSlotIndices == slot.wiring.outputSlotIndices &&
-                   it->second.iArgs == slot.args.iArgs &&
-                   it->second.numIArgs == slot.args.numIArgs &&
-                   it->second.bArgs == slot.args.bArgs &&
-                   it->second.numBArgs == slot.args.numBArgs &&
-                   it->second.opName == slot.ident.opName;
-  if (!hit) {
-    CachedSlotGuardMeta meta;
-    meta.opHash = slot.ident.opHash;
-    meta.opPtr = static_cast<const void*>(slot.ident.op);
-    meta.numInputs = slot.wiring.numInputs;
-    meta.numOutputs = slot.wiring.numOutputs;
-    meta.inputSourceIndices = slot.wiring.inputSourceIndices;
-    meta.inputSourceTypes = static_cast<const void*>(slot.wiring.inputSourceTypes);
-    meta.outputSlotIndices = slot.wiring.outputSlotIndices;
-    meta.iArgs = slot.args.iArgs;
-    meta.numIArgs = slot.args.numIArgs;
-    meta.bArgs = slot.args.bArgs;
-    meta.numBArgs = slot.args.numBArgs;
-    meta.opName = slot.ident.opName;
-    meta.indexGuard = describeIndexCheckGuard(slot);
-    if (meta.indexGuard.guardCase != IndexCheckGuardCase::NONE &&
-        meta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) {
-      meta.extentDefinedByIds =
-          meta.indexGuard.sortedSegments && !meta.indexGuard.rowShapedSegments && hostShapesDataDependentExtent(slot);
+  struct CachedPlanGuardTable {
+    const graph::NativeSlot* slots = nullptr;
+    int totalSlots = 0;
+    std::vector<uint8_t> populated;
+    std::vector<CachedSlotGuardMeta> entries;
+  };
+  static thread_local std::vector<CachedPlanGuardTable> tl_guardTables;
+  CachedPlanGuardTable* table = nullptr;
+  for (auto& t : tl_guardTables) {
+    if (t.slots == slots && t.totalSlots == totalSlots) {
+      table = &t;
+      break;
     }
-    meta.positionGuard = describeCachePositionGuard(slot);
+  }
+  if (table == nullptr) {
+    if (tl_guardTables.size() >= 16) tl_guardTables.clear();
+    CachedPlanGuardTable fresh;
+    fresh.slots = slots;
+    fresh.totalSlots = totalSlots;
+    fresh.populated.assign(static_cast<size_t>(totalSlots), 0);
+    fresh.entries.resize(static_cast<size_t>(totalSlots));
+    tl_guardTables.push_back(std::move(fresh));
+    table = &tl_guardTables.back();
+  }
+  CachedSlotGuardMeta& meta = table->entries[static_cast<size_t>(slotIdx)];
+  const bool hit = table->populated[static_cast<size_t>(slotIdx)] != 0 &&
+                   meta.opHash == slot.ident.opHash &&
+                   meta.opPtr == static_cast<const void*>(slot.ident.op) &&
+                   meta.numInputs == slot.wiring.numInputs &&
+                   meta.numOutputs == slot.wiring.numOutputs &&
+                   meta.inputSourceIndices == slot.wiring.inputSourceIndices &&
+                   meta.inputSourceTypes == static_cast<const void*>(slot.wiring.inputSourceTypes) &&
+                   meta.outputSlotIndices == slot.wiring.outputSlotIndices &&
+                   meta.iArgs == slot.args.iArgs &&
+                   meta.numIArgs == slot.args.numIArgs &&
+                   meta.bArgs == slot.args.bArgs &&
+                   meta.numBArgs == slot.args.numBArgs &&
+                   (meta.opPtr != nullptr || meta.opName == slot.ident.opName);
+  if (!hit) {
+    CachedSlotGuardMeta freshMeta;
+    freshMeta.opHash = slot.ident.opHash;
+    freshMeta.opPtr = static_cast<const void*>(slot.ident.op);
+    freshMeta.numInputs = slot.wiring.numInputs;
+    freshMeta.numOutputs = slot.wiring.numOutputs;
+    freshMeta.inputSourceIndices = slot.wiring.inputSourceIndices;
+    freshMeta.inputSourceTypes = static_cast<const void*>(slot.wiring.inputSourceTypes);
+    freshMeta.outputSlotIndices = slot.wiring.outputSlotIndices;
+    freshMeta.iArgs = slot.args.iArgs;
+    freshMeta.numIArgs = slot.args.numIArgs;
+    freshMeta.bArgs = slot.args.bArgs;
+    freshMeta.numBArgs = slot.args.numBArgs;
+    freshMeta.opName = slot.ident.opName;
+    freshMeta.indexGuard = describeIndexCheckGuard(slot);
+    if (freshMeta.indexGuard.guardCase != IndexCheckGuardCase::NONE &&
+        freshMeta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) {
+      freshMeta.extentDefinedByIds =
+          freshMeta.indexGuard.sortedSegments && !freshMeta.indexGuard.rowShapedSegments && hostShapesDataDependentExtent(slot);
+    }
+    freshMeta.positionGuard = describeCachePositionGuard(slot);
     const KernelSpec* row = metaOpRow(slot);
-    meta.isBandMask = (row != nullptr && row->layoutExpansion == LayoutExpansion::BAND_MASK && slot.wiring.numInputs == 3);
-    meta.isPolygamma = (row != nullptr && row->name == "polygamma" && slot.wiring.numInputs >= 2);
-    meta.isInvertPermutation = (row != nullptr && row->name == "invert_permutation" && slot.wiring.numInputs >= 1);
-    meta.isConfusionMatrix = (row != nullptr && row->name == "confusion_matrix" && slot.wiring.numInputs >= 2);
-    meta.isCompatSparseToDense =
+    freshMeta.isBandMask = (row != nullptr && row->layoutExpansion == LayoutExpansion::BAND_MASK && slot.wiring.numInputs == 3);
+    freshMeta.isPolygamma = (row != nullptr && row->name == "polygamma" && slot.wiring.numInputs >= 2);
+    freshMeta.isInvertPermutation = (row != nullptr && row->name == "invert_permutation" && slot.wiring.numInputs >= 1);
+    freshMeta.isConfusionMatrix = (row != nullptr && row->name == "confusion_matrix" && slot.wiring.numInputs >= 2);
+    freshMeta.isCompatSparseToDense =
         (row != nullptr && row->name == "compat_sparse_to_dense" && slot.wiring.numInputs >= 3);
-    meta.isModelOptFp8 = (row != nullptr && row->name == "modelopt_fp8_linear" && slot.wiring.numInputs >= 4);
-    meta.isModelOptNvfp4 = (row != nullptr && row->name == "modelopt_nvfp4_linear" && slot.wiring.numInputs >= 4);
-    meta.isReproducibleMatmul =
+    freshMeta.isModelOptFp8 = (row != nullptr && row->name == "modelopt_fp8_linear" && slot.wiring.numInputs >= 4);
+    freshMeta.isModelOptNvfp4 = (row != nullptr && row->name == "modelopt_nvfp4_linear" && slot.wiring.numInputs >= 4);
+    freshMeta.isReproducibleMatmul =
         (row != nullptr && row->name == "matmul" && slot.wiring.numInputs >= 2 && slot.wiring.numOutputs >= 1 &&
          slot.args.iArgs != nullptr && slot.args.numIArgs >= 4 && slot.args.iArgs[3] != 0);
-    meta.gruLengthsOperand = gruSequenceLengthsOperand(row, slot);
-    meta.gruLengthsBackprop = (row != nullptr && row->name == "gru_bp");
-    meta.isReverseSequence = (row != nullptr && row->name == "reverse_sequence" && slot.wiring.numInputs >= 2);
-    it = tl_guardMetaCache.insert_or_assign(&slot, std::move(meta)).first;
+    freshMeta.gruLengthsOperand = gruSequenceLengthsOperand(row, slot);
+    freshMeta.gruLengthsBackprop = (row != nullptr && row->name == "gru_bp");
+    freshMeta.isReverseSequence = (row != nullptr && row->name == "reverse_sequence" && slot.wiring.numInputs >= 2);
+    meta = std::move(freshMeta);
+    table->populated[static_cast<size_t>(slotIdx)] = 1;
   }
-  CachedSlotGuardMeta& meta = it->second;
 
   // A host-actual violation returns at once; otherwise a device-resident value
   // of any guard makes the slot's verdict DEVICE_RESIDENT.

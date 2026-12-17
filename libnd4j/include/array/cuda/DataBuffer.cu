@@ -1877,8 +1877,8 @@ SD_INLINE bool onPlanOwnedStreams() {
   // Region (not ground truth): plan-owned streams must stay unrecorded for the whole region.
   // currentCaptureStream() != nullptr is the composite stream or the per-group stream, read only here
   // through the routing helper.
-  return tl_dspGapStream != nullptr || DebugHelper::inCaptureRegion() ||
-         DebugHelper::currentCaptureStream() != nullptr || tl_dspReplayActive;
+  return tl_dspReplayActive || tl_dspGapStream != nullptr ||
+         DebugHelper::inCaptureRegion() || DebugHelper::currentCaptureStream() != nullptr;
 }
 
 // A free from a thread without launch buffers for `device` goes on a process-lifetime per-device
@@ -1953,7 +1953,9 @@ cudaStream_t threadStreamForDevice(int device, bool forFree) {
 void DataBuffer::noteSpecialUse() const {
   if (_specialBuffer == nullptr) return;
   if (onPlanOwnedStreams()) {
-    _untrackedUse.store(true, std::memory_order_relaxed);
+    if (!_untrackedUse.load(std::memory_order_relaxed)) {
+      _untrackedUse.store(true, std::memory_order_relaxed);
+    }
     return;
   }
   // Every launch on this thread (LaunchContext::getCudaStream) went to this stream.
@@ -3904,24 +3906,36 @@ void DataBuffer::migrate() {
 }
 
 ////////////////////////////////////////////////////////////////////////
-void DataBuffer::writePrimary() const { _writePrimary = ++_counter; }
+void DataBuffer::writePrimary() const {
+  const LongType tick = _counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  _writePrimary.store(tick, std::memory_order_release);
+}
 void DataBuffer::writeSpecial() const {
-  _writeSpecial = ++_counter;
+  const LongType tick = _counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  _writeSpecial.store(tick, std::memory_order_release);
   // Remember the launching stream so the free/readback of this buffer is ordered after it
   // (noteSpecialUse). The allocator's readiness event covers allocation, not later writes.
   noteSpecialUse();
 }
-void DataBuffer::readPrimary() const { _readPrimary = ++_counter; }
+void DataBuffer::readPrimary() const {
+  const LongType tick = _counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  _readPrimary.store(tick, std::memory_order_release);
+}
 void DataBuffer::readSpecial() const {
-  _readSpecial = ++_counter;
+  const LongType tick = _counter.fetch_add(1, std::memory_order_relaxed) + 1;
+  _readSpecial.store(tick, std::memory_order_release);
   noteSpecialUse();
 }
 bool DataBuffer::tracksContentWrites() const { return true; }
 bool DataBuffer::isPrimaryActual() const {
-  return (_writePrimary.load() > _writeSpecial.load() || _readPrimary.load() > _writeSpecial.load());
+  const LongType ws = _writeSpecial.load(std::memory_order_acquire);
+  return (_writePrimary.load(std::memory_order_acquire) > ws ||
+          _readPrimary.load(std::memory_order_acquire) > ws);
 }
 bool DataBuffer::isSpecialActual() const {
-  return (_writeSpecial.load() > _writePrimary.load() || _readSpecial.load() > _writePrimary.load());
+  const LongType wp = _writePrimary.load(std::memory_order_acquire);
+  return (_writeSpecial.load(std::memory_order_acquire) > wp ||
+          _readSpecial.load(std::memory_order_acquire) > wp);
 }
 
 }  // namespace sd

@@ -4090,6 +4090,16 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       const DataBuffer* verifiedIn0Db = nullptr;
       bool verifiedStable = false;
     };
+    struct CachedWrittenInputSlot {
+      int stepIdx = -1;
+      int numInputs = 0;
+      const NDArray* inArrs[10] = {};
+      const LongType* inShapes[10] = {};
+      int numWritten = 0;
+      int writtenInput[4] = {};
+      int writtenSource[4] = {};
+      bool valid = false;
+    };
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
     int numSlots = 0;
@@ -4103,6 +4113,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     bool coversRange = false;
     std::vector<int> outputSlotsToTick;
     std::vector<int> writtenInputSlots;
+    std::vector<CachedWrittenInputSlot> writtenInputSlotCache;
     std::vector<size_t> step2AuditIndices;
     std::vector<VerifiedZeroNodeEntry> step2ZeroNodeCache;
   };
@@ -4168,6 +4179,9 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
             if (descriptor != nullptr &&
                 (!descriptor->getInputWriteGroups().empty() || descriptor->hasInPlaceWrittenInputs())) {
               planEntry.writtenInputSlots.push_back(stepIdx);
+              CachedPostReplayFixupPlan::CachedWrittenInputSlot wCache;
+              wCache.stepIdx = stepIdx;
+              planEntry.writtenInputSlotCache.push_back(wCache);
             }
           }
         }
@@ -4220,15 +4234,80 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
         arr->tickWriteDevice();
       }
     }
-    for (int stepIdx : cachedPlan->writtenInputSlots) {
-      dsp::forEachOpWrittenInput(slots_[stepIdx], externalArrays, numExt, outputSlots_, totalOutputSlots_,
-          [&](int input, int source, NDArray* array) {
-            if (array->dataBuffer() == nullptr || array->dataBuffer()->isClosed()) return;
-            array->tickWriteDevice();
-            if (source >= 0) dirtySlotGenerations_[source] = currentDirtyGeneration_;
-            DSP_DIAG(EXECUTE, "%s: input-write publication slot=%d input=%d source=%d",
-                     diagTag, stepIdx, input, source);
-          });
+    for (size_t wi = 0; wi < cachedPlan->writtenInputSlots.size(); ++wi) {
+      const int stepIdx = cachedPlan->writtenInputSlots[wi];
+      const NativeSlot& wSlot = slots_[stepIdx];
+      const int nIn = wSlot.wiring.numInputs;
+      auto& wCache = cachedPlan->writtenInputSlotCache[wi];
+      if (nIn > 0 && nIn <= 10 && wSlot.wiring.inputSourceIndices != nullptr) {
+        auto resolveIn = [&](int k) -> NDArray* {
+          const int src = wSlot.wiring.inputSourceIndices[k];
+          if (src >= 0) return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
+          const int eIdx = -(src + 1);
+          return (externalArrays != nullptr && eIdx < numExt) ? externalArrays[eIdx] : nullptr;
+        };
+        if (wCache.valid && wCache.numInputs == nIn) {
+          bool inputsMatch = true;
+          for (int k = 0; k < nIn; ++k) {
+            NDArray* a = resolveIn(k);
+            if (a != wCache.inArrs[k] || (a != nullptr && a->shapeInfo() != wCache.inShapes[k])) {
+              inputsMatch = false;
+              break;
+            }
+          }
+          if (inputsMatch) {
+            for (int r = 0; r < wCache.numWritten; ++r) {
+              const int input = wCache.writtenInput[r];
+              const int source = wCache.writtenSource[r];
+              NDArray* array = resolveIn(input);
+              if (array == nullptr || array->dataBuffer() == nullptr || array->dataBuffer()->isClosed()) continue;
+              array->tickWriteDevice();
+              if (source >= 0) dirtySlotGenerations_[source] = currentDirtyGeneration_;
+              DSP_DIAG(EXECUTE, "%s: input-write publication slot=%d input=%d source=%d",
+                       diagTag, stepIdx, input, source);
+            }
+            continue;
+          }
+        }
+        int numWritten = 0;
+        bool cacheable = true;
+        dsp::forEachOpWrittenInput(wSlot, externalArrays, numExt, outputSlots_, totalOutputSlots_,
+            [&](int input, int source, NDArray* array) {
+              if (numWritten < 4) {
+                wCache.writtenInput[numWritten] = input;
+                wCache.writtenSource[numWritten] = source;
+                ++numWritten;
+              } else {
+                cacheable = false;
+              }
+              if (array->dataBuffer() == nullptr || array->dataBuffer()->isClosed()) return;
+              array->tickWriteDevice();
+              if (source >= 0) dirtySlotGenerations_[source] = currentDirtyGeneration_;
+              DSP_DIAG(EXECUTE, "%s: input-write publication slot=%d input=%d source=%d",
+                       diagTag, stepIdx, input, source);
+            });
+        if (cacheable) {
+          wCache.numInputs = nIn;
+          for (int k = 0; k < nIn; ++k) {
+            NDArray* a = resolveIn(k);
+            wCache.inArrs[k] = a;
+            wCache.inShapes[k] = a != nullptr ? a->shapeInfo() : nullptr;
+          }
+          wCache.numWritten = numWritten;
+          wCache.valid = true;
+        } else {
+          wCache.valid = false;
+        }
+      } else {
+        dsp::forEachOpWrittenInput(wSlot, externalArrays, numExt, outputSlots_, totalOutputSlots_,
+            [&](int input, int source, NDArray* array) {
+              if (array->dataBuffer() == nullptr || array->dataBuffer()->isClosed()) return;
+              array->tickWriteDevice();
+              if (source >= 0) dirtySlotGenerations_[source] = currentDirtyGeneration_;
+              DSP_DIAG(EXECUTE, "%s: input-write publication slot=%d input=%d source=%d",
+                       diagTag, stepIdx, input, source);
+            });
+      }
     }
   } else {
     for (int stepIdx = startSlot; stepIdx <= endSlot; stepIdx++) {
@@ -5714,14 +5793,16 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       const NDArray* inArrs[10] = {};
       const LongType* inShapes[10] = {};
       bool writes = false;
+      bool valid = false;
     };
-    static thread_local std::unordered_map<int, CachedExtWriteContract> tl_extWriteContractCache;
+    static thread_local std::vector<CachedExtWriteContract> tl_extWriteContractCache;
     static thread_local const NativeDynamicShapePlan* tl_extWriteContractPlan = nullptr;
     static thread_local uint64_t tl_extWriteContractEpoch = 0;
     static thread_local int tl_extWriteContractDevice = -1;
     if (tl_extWriteContractPlan != this || tl_extWriteContractEpoch != stagingPlacementEpoch ||
-        tl_extWriteContractDevice != currentDevice) {
-      tl_extWriteContractCache.clear();
+        tl_extWriteContractDevice != currentDevice ||
+        static_cast<int>(tl_extWriteContractCache.size()) < numExt) {
+      tl_extWriteContractCache.assign(static_cast<size_t>(std::max(0, numExt)), CachedExtWriteContract{});
       tl_extWriteContractPlan = this;
       tl_extWriteContractEpoch = stagingPlacementEpoch;
       tl_extWriteContractDevice = currentDevice;
@@ -5745,26 +5826,22 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               const int eIdx = -(src + 1);
               return (externalArrays != nullptr && eIdx < numExt) ? externalArrays[eIdx] : nullptr;
             };
-            auto it = tl_extWriteContractCache.find(extIdx);
-            if (it != tl_extWriteContractCache.end()) {
-              const auto& c = it->second;
-              if (c.slotsPtr == slots_ && c.writerSlot == writer && c.numInputs == nIn &&
-                  c.launchedDevice == launchedDev && c.extArr == ext && c.extDb == ext->dataBuffer()) {
-                bool inputsMatch = true;
-                for (int k = 0; k < nIn; ++k) {
-                  NDArray* a = resolveIn(k);
-                  if (a != c.inArrs[k] || (a != nullptr && a->shapeInfo() != c.inShapes[k])) {
-                    inputsMatch = false;
-                    break;
-                  }
+            auto& c = tl_extWriteContractCache[static_cast<size_t>(extIdx)];
+            if (c.valid && c.slotsPtr == slots_ && c.writerSlot == writer && c.numInputs == nIn &&
+                c.launchedDevice == launchedDev && c.extArr == ext && c.extDb == ext->dataBuffer()) {
+              bool inputsMatch = true;
+              for (int k = 0; k < nIn; ++k) {
+                NDArray* a = resolveIn(k);
+                if (a != c.inArrs[k] || (a != nullptr && a->shapeInfo() != c.inShapes[k])) {
+                  inputsMatch = false;
+                  break;
                 }
-                if (inputsMatch) {
-                  return c.writes;
-                }
+              }
+              if (inputsMatch) {
+                return c.writes;
               }
             }
             const bool result = writtenInPlaceOnThisDevice(extIdx, ext);
-            CachedExtWriteContract c;
             c.plan = this;
             c.slotsPtr = slots_;
             c.device = currentDevice;
@@ -5780,7 +5857,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
               c.inShapes[k] = a != nullptr ? a->shapeInfo() : nullptr;
             }
             c.writes = result;
-            tl_extWriteContractCache[extIdx] = c;
+            c.valid = true;
             return result;
           }
         }
@@ -5953,13 +6030,40 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             // External inputs can be allocated on a different GPU from this
             // graph island. A raw DeviceToDevice copy is only valid for
             // same-device pointers, so use peer transfer or bounded pinned
-            // host chunks as appropriate.
-            cudaPointerAttributes srcAttrs;
-            auto srcAttrErr = cudaPointerGetAttributes(&srcAttrs, srcBuf);
-            int sourceDevice = (srcAttrErr == cudaSuccess &&
-                                srcAttrs.type == cudaMemoryTypeDevice)
-                ? srcAttrs.device : currentDevice;
-            if (srcAttrErr != cudaSuccess) DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
+            // host chunks as appropriate. Cache (srcBuf, contentGeneration,
+            // currentDevice) -> sourceDevice across steady-state steps to avoid
+            // repeated cudaPointerGetAttributes driver calls on unchanged buffers.
+            struct CachedSrcDevice {
+              const void* ptr = nullptr;
+              uint64_t contentGen = 0;
+              int targetDevice = -1;
+              int sourceDevice = -1;
+            };
+            static thread_local CachedSrcDevice tl_srcDevCache[16];
+            static thread_local int tl_srcDevNext = 0;
+            const uint64_t srcGen = ext->dataBuffer()->contentGeneration();
+            int sourceDevice = -1;
+            for (int ci = 0; ci < 16; ++ci) {
+              if (tl_srcDevCache[ci].ptr == srcBuf &&
+                  tl_srcDevCache[ci].contentGen == srcGen &&
+                  tl_srcDevCache[ci].targetDevice == currentDevice) {
+                sourceDevice = tl_srcDevCache[ci].sourceDevice;
+                break;
+              }
+            }
+            if (sourceDevice < 0) {
+              cudaPointerAttributes srcAttrs;
+              auto srcAttrErr = cudaPointerGetAttributes(&srcAttrs, srcBuf);
+              sourceDevice = (srcAttrErr == cudaSuccess &&
+                              srcAttrs.type == cudaMemoryTypeDevice)
+                  ? srcAttrs.device : currentDevice;
+              if (srcAttrErr != cudaSuccess) {
+                DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
+              } else {
+                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcGen, currentDevice, sourceDevice};
+                tl_srcDevNext = (tl_srcDevNext + 1) & 15;
+              }
+            }
             // Same-device/host copy, peer copy, or the bounded pinned relay with
             // event hand-offs - all stream-ordered on cudaStr, no host wait.
             cudaError_t copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
@@ -6271,13 +6375,40 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             // External inputs can be allocated on a different GPU from this
             // graph island. A raw DeviceToDevice copy is only valid for
             // same-device pointers, so use peer transfer or bounded pinned
-            // host chunks as appropriate.
-            cudaPointerAttributes srcAttrs;
-            auto srcAttrErr = cudaPointerGetAttributes(&srcAttrs, srcBuf);
-            int sourceDevice = (srcAttrErr == cudaSuccess &&
-                                srcAttrs.type == cudaMemoryTypeDevice)
-                ? srcAttrs.device : currentDevice;
-            if (srcAttrErr != cudaSuccess) DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
+            // host chunks as appropriate. Cache (srcBuf, contentGeneration,
+            // currentDevice) -> sourceDevice across steady-state steps to avoid
+            // repeated cudaPointerGetAttributes driver calls on unchanged buffers.
+            struct CachedSrcDevice {
+              const void* ptr = nullptr;
+              uint64_t contentGen = 0;
+              int targetDevice = -1;
+              int sourceDevice = -1;
+            };
+            static thread_local CachedSrcDevice tl_srcDevCache[16];
+            static thread_local int tl_srcDevNext = 0;
+            const uint64_t srcGen = ext->dataBuffer()->contentGeneration();
+            int sourceDevice = -1;
+            for (int ci = 0; ci < 16; ++ci) {
+              if (tl_srcDevCache[ci].ptr == srcBuf &&
+                  tl_srcDevCache[ci].contentGen == srcGen &&
+                  tl_srcDevCache[ci].targetDevice == currentDevice) {
+                sourceDevice = tl_srcDevCache[ci].sourceDevice;
+                break;
+              }
+            }
+            if (sourceDevice < 0) {
+              cudaPointerAttributes srcAttrs;
+              auto srcAttrErr = cudaPointerGetAttributes(&srcAttrs, srcBuf);
+              sourceDevice = (srcAttrErr == cudaSuccess &&
+                              srcAttrs.type == cudaMemoryTypeDevice)
+                  ? srcAttrs.device : currentDevice;
+              if (srcAttrErr != cudaSuccess) {
+                DebugHelper::clearExpectedCudaError(srcAttrErr, "STAGING_D2D: cudaPointerGetAttributes failed");
+              } else {
+                tl_srcDevCache[tl_srcDevNext] = {srcBuf, srcGen, currentDevice, sourceDevice};
+                tl_srcDevNext = (tl_srcDevNext + 1) & 15;
+              }
+            }
             // Same-device/host copy, peer copy, or the bounded pinned relay with
             // event hand-offs - all stream-ordered on cudaStr, no host wait.
             cudaError_t copyErr = orderedStagingCopy(ext, dstBuf, srcBuf, sourceDevice, bytes);
