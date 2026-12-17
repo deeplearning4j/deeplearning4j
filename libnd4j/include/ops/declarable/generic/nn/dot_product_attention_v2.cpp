@@ -351,8 +351,11 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   if (cachePosInput != nullptr && (cachePosInput->isEmpty() || cachePosInput->lengthOf() == 0)) cachePosInput = nullptr;
 
   bool useInPlaceKv = false;
+  bool pendingInPlaceKvWrite = false;
   NDArray* keyCache = nullptr;
   NDArray* valueCache = nullptr;
+  NDArray* pendingKeysSrc = nullptr;
+  NDArray* pendingValuesSrc = nullptr;
   NDArray* currentKeyWindow = nullptr;
   NDArray* currentValueWindow = nullptr;
   const void* currentKvPosition = nullptr;
@@ -487,10 +490,11 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
       helpers::kvInPlaceWriteQuantisedBSHD(valueCache, valScaleCache, values, cachePosPtr, block.launchContext(),
                                            kvQuantFormat);
     } else {
-      // Float path (unchanged)
-      // Write current K/V at cache_position in the buffers (in-place).
-      // kvInPlaceWriteBSHDPair handles both rank-4 BSHD and rank-3 BSF layouts in one launch.
-      helpers::kvInPlaceWriteBSHDPair(keyCache, keys, valueCache, values, cachePosPtr, block.launchContext());
+      // Float path: defer the in-place write until mask/dropout/dtype decisions are resolved below,
+      // so CUDA direct decode/verify can fuse it into FlashAttentionHelper with zero extra launch.
+      pendingInPlaceKvWrite = true;
+      pendingKeysSrc = keys;
+      pendingValuesSrc = values;
     }
 
     // Use full cache buffers as K/V for attention (float path only; quantised handled below)
@@ -793,6 +797,31 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     return castBuf;
   };
 #endif
+  if (pendingInPlaceKvWrite) {
+    bool fuseKvWrite = false;
+#if defined(SD_CUDA)
+    if (!hasInputMasks && !applyDropout && isRank4 &&
+        queries->sizeAt(0) > 0 && queries->sizeAt(1) >= 1 && queries->sizeAt(1) < 32 &&
+        queries->sizeAt(2) > 0 && queries->sizeAt(3) > 0 &&
+        values->sizeAt(3) > 0 && validGqaHeads &&
+        attentionScores == nullptr && attentionLogits == nullptr &&
+        currentKeyWindow != nullptr && currentValueWindow != nullptr &&
+        !currentKeyWindow->isEmpty() && !currentValueWindow->isEmpty() &&
+        currentKeyWindow->dataType() == queries->dataType() &&
+        currentValueWindow->dataType() == queries->dataType() &&
+        currentKeyWindow->dataBuffer() != keyCache->dataBuffer() &&
+        currentValueWindow->dataBuffer() != valueCache->dataBuffer() &&
+        (keys->dataType() == queries->dataType() || nativeMixedKvCuda)) {
+      fuseKvWrite = true;
+    }
+#endif
+    if (fuseKvWrite) {
+      config.writeCurrentToCacheCode = KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD;
+    } else {
+      helpers::kvInPlaceWriteBSHDPair(keyCache, pendingKeysSrc, valueCache, pendingValuesSrc,
+                                       currentKvPosition, block.launchContext());
+    }
+  }
   if (keys->dataType() != queries->dataType()) {
 #if defined(SD_CUDA)
     if (!nativeMixedKvCuda) {

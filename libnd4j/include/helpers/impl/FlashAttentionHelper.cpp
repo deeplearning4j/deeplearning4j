@@ -5254,14 +5254,22 @@ void FlashAttentionHelper::forward4D(
 
     if (cudaBuild) {
       if (scores != nullptr || logits != nullptr) {
+        REQUIRE_TRUE(config.writeCurrentToCacheCode == 0, 0,
+                     "FlashAttentionHelper::forward4D: fused KV cache write requires output-only path");
         // The with-scores kernel skips an unrequested (null) aux output on a uniform flag: no
         // scratch rows, no extra launch.
         fusedGQAAttentionCudaWithScores(query, k, v, out, logits, scores, scale, config.isCausal,
                                         context, bias, curK, curV, config.currentKvPosition,
                                         config.windowSize);
       } else {
+        if (config.writeCurrentToCacheCode != 0) {
+          REQUIRE_TRUE(k == key && v == value && seqLenQ >= 1 && seqLenQ < 32 &&
+                           !curK->isEmpty() && !curV->isEmpty(),
+                       0,
+                       "FlashAttentionHelper::forward4D: fused KV cache write requires direct CUDA decode/verify path");
+        }
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
-                           config.currentKvPosition, config.windowSize);
+                           config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode);
       }
     } else {
       const bool tiledHandled =

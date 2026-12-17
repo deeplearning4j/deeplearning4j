@@ -1251,6 +1251,38 @@ static SD_DEVICE SD_INLINE void stageGqaDecodeRows(
   }
 }
 
+// Fused in-place KV cache write executed by one designated block per (batch, kvHead) inside the
+// direct decode/verify kernels. Safe without inter-block sync because every block reads
+// [currentStart, currentStart + currentSeq) exclusively from currentKBase/currentVBase (never from
+// Kbase/Vbase), and past history [0, currentStart) is strictly disjoint from the written rows.
+template <typename T, typename KV>
+SD_DEVICE SD_INLINE void flashWriteCurrentKvWindow(
+    const T* __restrict__ currentKBase,
+    const T* __restrict__ currentVBase,
+    KV* __restrict__ Kbase,
+    KV* __restrict__ Vbase,
+    const LongType currentStart,
+    const LongType currentSeq,
+    const LongType headDim,
+    const LongType valueDim,
+    const LongType currentKStride1, const LongType currentKStride3,
+    const LongType currentVStride1, const LongType currentVStride3,
+    const LongType kStride1, const LongType kStride3,
+    const LongType vStride1, const LongType vStride3) {
+  for (LongType s = 0; s < currentSeq; ++s) {
+    const T* __restrict__ srcK = currentKBase + s * currentKStride1;
+    KV* __restrict__ dstK = Kbase + (currentStart + s) * kStride1;
+    for (LongType d = static_cast<LongType>(threadIdx.x); d < headDim; d += static_cast<LongType>(blockDim.x)) {
+      dstK[d * kStride3] = static_cast<KV>(srcK[d * currentKStride3]);
+    }
+    const T* __restrict__ srcV = currentVBase + s * currentVStride1;
+    KV* __restrict__ dstV = Vbase + (currentStart + s) * vStride1;
+    for (LongType d = static_cast<LongType>(threadIdx.x); d < valueDim; d += static_cast<LongType>(blockDim.x)) {
+      dstV[d * vStride3] = static_cast<KV>(srcV[d * currentVStride3]);
+    }
+  }
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Direct GQA attention kernel — 4D BSHD inputs, tiled online softmax.
 // Each block handles one (batch, qHead, queryIdx) tuple.
@@ -1266,8 +1298,8 @@ static SD_DEVICE SD_INLINE void stageGqaDecodeRows(
 template <typename T, typename KV, typename B>
 SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    const T* __restrict__ query,      // [batch, seqQ, numQHeads, headDim] BSHD
-   const KV* __restrict__ key,       // [batch, seqKV, numKvHeads, headDim] BSHD
-   const KV* __restrict__ value,     // [batch, seqKV, numKvHeads, headDim] BSHD
+   KV* __restrict__ key,             // [batch, seqKV, numKvHeads, headDim] BSHD
+   KV* __restrict__ value,           // [batch, seqKV, numKvHeads, headDim] BSHD
    const T* __restrict__ currentKeyWindow,
    const T* __restrict__ currentValueWindow,
    const LongType* __restrict__ currentKvPosition,
@@ -1307,6 +1339,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    const LongType biasStride3,
    // K/V rows staged per pass
    const int stageRows,
+   // Non-zero kernel status code enables fused in-place KV write in block 0 per (batch, kvHead)
+   const int32_t writeCurrentToCacheCode,
    // The device's kernel status record (execution/KernelStatusRecord.h)
    int32_t* __restrict__ status) {
 
@@ -1352,8 +1386,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  const T* Q = query + batchIdx * qStride0 + queryIdx * qStride1 + qHead * qStride2;
 
  // K/V base: key[batchIdx, :, kvHead, :] — stride-based indexing
- const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
- const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+ KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+ KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
  // The shared cache-window rule (AttentionCacheWindow.h). The launcher hands currentKvPosition only with a
  // window; a window without rows (currentSeq 0) reads no row and bounds the written prefix at the position.
  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
@@ -1363,7 +1397,9 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  // thread records the refusal in the device's kernel status record for the next consumer.
  if (cacheWindow.positionOutOfRange && status != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
      blockIdx.z == 0 && threadIdx.x == 0) {
-   recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+   recordKernelStatus(status,
+                      writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
+                      cacheWindow.requestedStart, cacheWindow.startLimit);
  }
  const T* currentKBase = validCurrentWindow
      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
@@ -1371,6 +1407,14 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  const T* currentVBase = validCurrentWindow
      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
      : nullptr;
+ if (writeCurrentToCacheCode != 0 && validCurrentWindow &&
+     queryIdx == 0 && (qHead % headsPerKvHead) == 0) {
+   flashWriteCurrentKvWindow<T, KV>(
+       currentKBase, currentVBase, Kbase, Vbase,
+       currentStart, currentSeq, headDim, valueDim,
+       currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+       kStride1, kStride3, vStride1, vStride3);
+ }
 
  // Output: output[batchIdx, queryIdx, qHead, :]
  T* O = output + batchIdx * oStride0 + queryIdx * oStride1 + qHead * oStride2;
@@ -1792,8 +1836,8 @@ constexpr int GQA_WARPREG_TILE_KV = 256;
 template <typename T, typename KV, typename B, int kCols>
 SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKernel(
     const T* __restrict__ query,
-    const KV* __restrict__ key,
-    const KV* __restrict__ value,
+    KV* __restrict__ key,
+    KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
     const LongType* __restrict__ currentKvPosition,
@@ -1818,6 +1862,7 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
     const LongType currentVStride2, const LongType currentVStride3,
     const LongType oStride0, const LongType oStride1, const LongType oStride2, const LongType oStride3,
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride2, const LongType biasStride3,
+    const int32_t writeCurrentToCacheCode,
     int32_t* __restrict__ status) {
   constexpr int kDim = kCols * WARP_SIZE;
   const LongType qHead = static_cast<LongType>(blockIdx.x);
@@ -1830,7 +1875,9 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
   const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
       blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
-    recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+    recordKernelStatus(status,
+                       writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
+                       cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
   const FlashSoftmaxLane<float> softmax{};
@@ -1846,8 +1893,8 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
   const int lane = tid % WARP_SIZE;
 
   const T* Q = query + batchIdx * qStride0 + queryIdx * qStride1 + qHead * qStride2;
-  const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
-  const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   const T* currentKBase = validCurrentWindow
@@ -1856,6 +1903,14 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
   const T* currentVBase = validCurrentWindow
       ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
       : nullptr;
+  if (writeCurrentToCacheCode != 0 && validCurrentWindow &&
+      queryIdx == 0 && (qHead % headsPerKvHead) == 0) {
+    flashWriteCurrentKvWindow<T, KV>(
+        currentKBase, currentVBase, Kbase, Vbase,
+        currentStart, currentSeq, kDim, kDim,
+        currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+        kStride1, kStride3, vStride1, vStride3);
+  }
   const B* biasRow = attnBias != nullptr
       ? attnBias + batchIdx * biasStride0 + qHead * biasStride1 + queryIdx * biasStride2
       : nullptr;
@@ -2103,8 +2158,8 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
 template <typename T, typename KV, typename B, int kG = 0, int kDimCols = 0>
 SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKernel(
     const T* __restrict__ query,
-    const KV* __restrict__ key,
-    const KV* __restrict__ value,
+    KV* __restrict__ key,
+    KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
     const LongType* __restrict__ currentKvPosition,
@@ -2130,6 +2185,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
     const LongType currentKStride0, const LongType currentKStride1, const LongType currentKStride2, const LongType currentKStride3,
     const LongType currentVStride0, const LongType currentVStride1, const LongType currentVStride2, const LongType currentVStride3,
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride3,
+    const int32_t writeCurrentToCacheCode,
     int32_t* __restrict__ status) {
   using AccT = typename FlashAccType<T>::type;
   constexpr int kMaxG = (kG > 0) ? kG : GQA_SPLITK_MAX_GROUP;
@@ -2148,7 +2204,27 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
   const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
       blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
-    recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+    recordKernelStatus(status,
+                       writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
+                       cacheWindow.requestedStart, cacheWindow.startLimit);
+  }
+
+  KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  const T* currentKBase = validCurrentWindow
+      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
+      : nullptr;
+  const T* currentVBase = validCurrentWindow
+      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
+      : nullptr;
+  if (writeCurrentToCacheCode != 0 && validCurrentWindow && splitIdx == 0) {
+    flashWriteCurrentKvWindow<T, KV>(
+        currentKBase, currentVBase, Kbase, Vbase,
+        currentStart, currentSeq, headDim, valueDim,
+        currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+        kStride1, kStride3, vStride1, vStride3);
   }
 
   const FlashSoftmaxLane<AccT> softmax{};
@@ -2179,17 +2255,6 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
   const int warpId = tid / WARP_SIZE;
   const int lane = tid % WARP_SIZE;
   const bool singleTile = (splitEnd - splitStart) <= GQA_SPLITK_TILE_KV;
-
-  const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
-  const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
-  const LongType currentStart = cacheWindow.start;
-  const bool validCurrentWindow = cacheWindow.readsWindow;
-  const T* currentKBase = validCurrentWindow
-      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
-      : nullptr;
-  const T* currentVBase = validCurrentWindow
-      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
-      : nullptr;
 
   const int qCols = (kDimCols > 0) ? kDimCols : static_cast<int>((headDim + WARP_SIZE - 1) / WARP_SIZE);
   const int vCols = (kDimCols > 0) ? kDimCols : static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
@@ -2690,8 +2755,8 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
 template <typename T, typename KV, typename B>
 SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKernel(
     const T* __restrict__ query,
-    const KV* __restrict__ key,
-    const KV* __restrict__ value,
+    KV* __restrict__ key,
+    KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
     const LongType* __restrict__ currentKvPosition,
@@ -2717,6 +2782,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
     const LongType currentKStride0, const LongType currentKStride1, const LongType currentKStride2, const LongType currentKStride3,
     const LongType currentVStride0, const LongType currentVStride1, const LongType currentVStride2, const LongType currentVStride3,
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride3,
+    const int32_t writeCurrentToCacheCode,
     int32_t* __restrict__ status) {
   using AccT = typename FlashAccType<T>::type;
 
@@ -2731,7 +2797,28 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
   const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
       blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
-    recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+    recordKernelStatus(status,
+                       writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
+                       cacheWindow.requestedStart, cacheWindow.startLimit);
+  }
+
+  KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  const T* currentKBase = validCurrentWindow
+      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
+      : nullptr;
+  const T* currentVBase = validCurrentWindow
+      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
+      : nullptr;
+  if (writeCurrentToCacheCode != 0 && validCurrentWindow &&
+      splitIdx == 0 && (qHead % headsPerKvHead) == 0) {
+    flashWriteCurrentKvWindow<T, KV>(
+        currentKBase, currentVBase, Kbase, Vbase,
+        currentStart, currentSeq, headDim, valueDim,
+        currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+        kStride1, kStride3, vStride1, vStride3);
   }
 
   const FlashSoftmaxLane<AccT> softmax{};
@@ -2760,16 +2847,6 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
   const int lane = static_cast<int>(threadIdx.x) % WARP_SIZE;
 
   const T* Q = query + batchIdx * qStride0 + qHead * qStride2;
-  const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
-  const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
-  const LongType currentStart = cacheWindow.start;
-  const bool validCurrentWindow = cacheWindow.readsWindow;
-  const T* currentKBase = validCurrentWindow
-      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
-      : nullptr;
-  const T* currentVBase = validCurrentWindow
-      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
-      : nullptr;
   const B* biasRow = attnBias != nullptr
       ? attnBias + batchIdx * biasStride0 + qHead * biasStride1
       : nullptr;
@@ -4271,7 +4348,7 @@ template <typename T, typename KV, typename B>
 static void fusedGQADecodeImplLauncher(
    const int blocksPerGrid, const int threadsPerBlock,
    const int sharedMem, const cudaStream_t* stream,
-   const void* vQuery, const void* vKey, const void* vValue,
+   const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
    const void* vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
@@ -4288,11 +4365,12 @@ static void fusedGQADecodeImplLauncher(
    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
+   int32_t writeCurrentToCacheCode,
    int32_t* status) {
 
  auto query = reinterpret_cast<const T*>(vQuery);
- auto key = reinterpret_cast<const KV*>(vKey);
- auto value = reinterpret_cast<const KV*>(vValue);
+ auto key = reinterpret_cast<KV*>(vKey);
+ auto value = reinterpret_cast<KV*>(vValue);
  auto currentKeyWindow = vCurrentKeyWindow != nullptr
      ? reinterpret_cast<const T*>(vCurrentKeyWindow) : nullptr;
  auto currentValueWindow = vCurrentValueWindow != nullptr
@@ -4523,7 +4601,8 @@ static void fusedGQADecodeImplLauncher(
                  vStride0, vStride1, vStride2, vStride3,
                  currentKStride0, currentKStride1, currentKStride2, currentKStride3,
                  currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-                 biasStride0, biasStride1, biasStride3, status);
+                 biasStride0, biasStride1, biasStride3,
+                 writeCurrentToCacheCode, status);
            };
            if (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) {
              launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 3, 2>);
@@ -4557,7 +4636,8 @@ static void fusedGQADecodeImplLauncher(
                vStride0, vStride1, vStride2, vStride3,
                currentKStride0, currentKStride1, currentKStride2, currentKStride3,
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-               biasStride0, biasStride1, biasStride3, status);
+               biasStride0, biasStride1, biasStride3,
+               writeCurrentToCacheCode, status);
          }
          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
          const dim3 combineGrid(static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch), 1u);
@@ -4604,7 +4684,8 @@ static void fusedGQADecodeImplLauncher(
            currentKStride0, currentKStride1, currentKStride2, currentKStride3,
            currentVStride0, currentVStride1, currentVStride2, currentVStride3,
            oStride0, oStride1, oStride2, oStride3,
-           biasStride0, biasStride1, biasStride2, biasStride3, status);
+           biasStride0, biasStride1, biasStride2, biasStride3,
+           writeCurrentToCacheCode, status);
      } else {
        fusedGQADecodeWarpRegKernel<T, KV, B, 8><<<warpGrid, GQA_WARPREG_THREADS, 0, *stream>>>(
            query, key, value,
@@ -4617,7 +4698,8 @@ static void fusedGQADecodeImplLauncher(
            currentKStride0, currentKStride1, currentKStride2, currentKStride3,
            currentVStride0, currentVStride1, currentVStride2, currentVStride3,
            oStride0, oStride1, oStride2, oStride3,
-           biasStride0, biasStride1, biasStride2, biasStride3, status);
+           biasStride0, biasStride1, biasStride2, biasStride3,
+           writeCurrentToCacheCode, status);
      }
      if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
        DebugHelper::checkGlobalErrorCode("fusedGQADecodeWarpReg failed");
@@ -4662,7 +4744,7 @@ static void fusedGQADecodeImplLauncher(
      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
      oStride0, oStride1, oStride2, oStride3,
      biasStride0, biasStride1, biasStride2, biasStride3,
-     static_cast<int>(stageRows), status);
+     static_cast<int>(stageRows), writeCurrentToCacheCode, status);
  if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
    DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
  }
@@ -4672,7 +4754,7 @@ template <typename T, typename B>
 static void fusedGQADecodeLauncher(
    const int blocksPerGrid, const int threadsPerBlock,
    const int sharedMem, const cudaStream_t* stream,
-   const void* vQuery, const void* vKey, const void* vValue,
+   const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
    const void* vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
@@ -4689,6 +4771,7 @@ static void fusedGQADecodeLauncher(
    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
+   int32_t writeCurrentToCacheCode,
    int32_t* status) {
   fusedGQADecodeImplLauncher<T, T, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4701,7 +4784,8 @@ static void fusedGQADecodeLauncher(
       currentKStride0, currentKStride1, currentKStride2, currentKStride3,
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
-      biasStride0, biasStride1, biasStride2, biasStride3, status);
+      biasStride0, biasStride1, biasStride2, biasStride3,
+      writeCurrentToCacheCode, status);
 }
 
 #if defined(HAS_FLOAT16)
@@ -4709,7 +4793,7 @@ template <typename B>
 static void fusedGQADecodeF32HalfKvLauncher(
    const int blocksPerGrid, const int threadsPerBlock,
    const int sharedMem, const cudaStream_t* stream,
-   const void* vQuery, const void* vKey, const void* vValue,
+   const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
    const void* vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
@@ -4726,6 +4810,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
+   int32_t writeCurrentToCacheCode,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, float16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4738,7 +4823,8 @@ static void fusedGQADecodeF32HalfKvLauncher(
       currentKStride0, currentKStride1, currentKStride2, currentKStride3,
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
-      biasStride0, biasStride1, biasStride2, biasStride3, status);
+      biasStride0, biasStride1, biasStride2, biasStride3,
+      writeCurrentToCacheCode, status);
 }
 #endif
 
@@ -4747,7 +4833,7 @@ template <typename B>
 static void fusedGQADecodeF32Bf16KvLauncher(
    const int blocksPerGrid, const int threadsPerBlock,
    const int sharedMem, const cudaStream_t* stream,
-   const void* vQuery, const void* vKey, const void* vValue,
+   const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
    const void* vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
@@ -4764,6 +4850,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
+   int32_t writeCurrentToCacheCode,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, bfloat16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4776,7 +4863,8 @@ static void fusedGQADecodeF32Bf16KvLauncher(
       currentKStride0, currentKStride1, currentKStride2, currentKStride3,
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
-      biasStride0, biasStride1, biasStride2, biasStride3, status);
+      biasStride0, biasStride1, biasStride2, biasStride3,
+      writeCurrentToCacheCode, status);
 }
 #endif
 
@@ -4788,7 +4876,8 @@ void fusedGQADecodeCuda(
    NDArray* output, double scale, bool isCausal,
    LaunchContext* context, NDArray* attentionBias,
    NDArray* currentKeyWindow, NDArray* currentValueWindow,
-   const void* currentKvPosition, int windowSize) {
+   const void* currentKvPosition, int windowSize,
+   int32_t writeCurrentToCacheCode) {
 
  auto stream = context->getCudaStream();
 
@@ -4876,7 +4965,14 @@ void fusedGQADecodeCuda(
    biasStride2 = biasStrides[2];
    biasStride3 = biasStrides[3];
  }
- NDArray::prepareSpecialUse({output}, inputs);
+ std::vector<NDArray*> outputs = {output};
+ const int32_t activeWriteCode = (writeCurrentToCacheCode != 0 && useCurrentWindow && seqQ < 32)
+     ? writeCurrentToCacheCode : 0;
+ if (activeWriteCode != 0) {
+   outputs.push_back(key);
+   outputs.push_back(value);
+ }
+ NDArray::prepareSpecialUse(outputs, inputs);
  // Read the device pointer only after prepareSpecialUse has synced a host-only bias.
  if (hasBias) biasPtr = attentionBias->specialBuffer();
 
@@ -4909,7 +5005,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          kernelStatusDeviceWords(context)),
+                          activeWriteCode, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -4935,7 +5031,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          kernelStatusDeviceWords(context)),
+                          activeWriteCode, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -4960,11 +5056,11 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          kernelStatusDeviceWords(context)),
+                          activeWriteCode, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
  }
 
- NDArray::registerSpecialUse({output}, inputs);
+ NDArray::registerSpecialUse(outputs, inputs);
  // A refused window recorded above reaches the host mirror without a host wait (skipped under capture).
  publishKernelStatus(context, static_cast<void*>(stream));
 }

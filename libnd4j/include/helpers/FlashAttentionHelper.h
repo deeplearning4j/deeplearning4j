@@ -171,6 +171,10 @@ class SD_LIB_EXPORT FlashAttentionHelper {
     NDArray* currentKeyWindow = nullptr;       // [batch, currentSeq, kvHeads, headDim]
     NDArray* currentValueWindow = nullptr;     // [batch, currentSeq, kvHeads, headDim]
     const void* currentKvPosition = nullptr;   // Device LongType scalar; capture-stable address
+    // Non-zero KernelStatusCode (KERNEL_STATUS_KV_IN_PLACE_WRITE or KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD):
+    // CUDA direct decode/verify kernels fuse writing currentKeyWindow/currentValueWindow into key/value
+    // at currentKvPosition into block 0 per (batch, kvHead), eliminating the separate kvInPlaceWrite launch.
+    int32_t writeCurrentToCacheCode = 0;
   };
 
   /**
@@ -535,7 +539,8 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 NDArray* currentKeyWindow = nullptr,
                                 NDArray* currentValueWindow = nullptr,
                                 const void* currentKvPosition = nullptr,
-                                int windowSize = 0);
+                                int windowSize = 0,
+                                int32_t writeCurrentToCacheCode = 0);
 
 // V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
 // seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
@@ -612,7 +617,7 @@ static inline void fusedCausalMaskSoftmaxCuda(NDArray*, NDArray*, NDArray*,
 static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        double, bool, LaunchContext*, NDArray* = nullptr,
                                        NDArray* = nullptr, NDArray* = nullptr,
-                                       const void* = nullptr, int = 0) {}
+                                       const void* = nullptr, int = 0, int32_t = 0) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,

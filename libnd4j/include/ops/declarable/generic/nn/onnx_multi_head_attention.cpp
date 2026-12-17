@@ -389,6 +389,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   NDArray* vFinal = nullptr;
   bool ownKVFinal = false;  // Whether we own kFinal/vFinal memory
   bool skipPresentOutput = false;  // True when present output was written in-place
+  bool deferKvWriteToFlash = false;
   LongType totalSeqKV = seqKV;
   
   // Skip past_key concat when the upstream graph already handled it.
@@ -439,8 +440,28 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     // Write into the ORIGINAL persistent KV cache buffers, not cast temporaries.
     // If pastKey was cast to a different dtype, origPastKey points to the real cache.
     // A window without rows (an empty current K/V) writes nothing: kvInPlaceWrite's zero-row case.
-    helpers::kvInPlaceWritePair(origPastKey, kReshaped, origPastValue, vReshaped,
-                                cachePosPtr, block.launchContext());
+    // On CUDA decode/verify (1 <= seqQ < 32) without cache dtype cast, fuse the in-place write
+    // directly into FlashAttentionHelper's decode/verify kernel (block 0 per (batch, kvHead)) to
+    // eliminate 1 standalone kernel launch per layer (30 launches/step on SmolDocling).
+#if defined(SD_CUDA)
+    if (!currentKvEmpty && seqQ >= 1 && seqQ < 32 &&
+        batch > 0 && numHeads > 0 && numKvHeads > 0 && headDim > 0 && valueDim > 0 &&
+        pastKey == origPastKey && pastValue == origPastValue &&
+        kReshaped->dataBuffer() != origPastKey->dataBuffer() &&
+        vReshaped->dataBuffer() != origPastValue->dataBuffer() &&
+        kReshaped->dataType() == query->dataType() &&
+        vReshaped->dataType() == query->dataType() &&
+        (pastKey->dataType() == query->dataType() ||
+         (query->dataType() == DataType::FLOAT32 &&
+          pastKey->dataType() == pastValue->dataType() &&
+          (pastKey->dataType() == DataType::HALF || pastKey->dataType() == DataType::BFLOAT16)))) {
+      deferKvWriteToFlash = true;
+    }
+#endif
+    if (!deferKvWriteToFlash) {
+      helpers::kvInPlaceWritePair(origPastKey, kReshaped, origPastValue, vReshaped,
+                                  cachePosPtr, block.launchContext());
+    }
 
     // Use the (possibly cast) pastKey/pastValue for attention (permute BHSD→BSHD).
     // pastKey/pastValue were auto-cast to query dtype at lines 127-134 if needed.
@@ -626,6 +647,9 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     config.currentKeyWindow = kReshaped;
     config.currentValueWindow = vReshaped;
     config.currentKvPosition = cachePosPtr;
+    if (deferKvWriteToFlash) {
+      config.writeCurrentToCacheCode = KERNEL_STATUS_KV_IN_PLACE_WRITE;
+    }
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
     // On CPU, kvInPlaceWrite already copied kReshaped/vReshaped synchronously into origPastKey/origPastValue
     // (contiguous per-head BHSD). When pastKey/pastValue share that storage and prefill starts at pos == 0,
