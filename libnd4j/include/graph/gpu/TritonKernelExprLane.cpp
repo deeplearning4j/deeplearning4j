@@ -43,6 +43,10 @@
 #include <math/LogarithmCompositions.h>
 #include <graph/gpu/TritonTargetDispatch.h>
 #include <graph/gpu/TritonTargetTraits.h>
+#ifdef SD_CUDA
+#include <graph/gpu/JitGraphBackendCommon.h>
+#include <graph/gpu/PtxLibmModule.h>
+#endif
 #include <graph/kernelspec/DeviceProfile.h>
 #include <graph/kernelspec/ElementTypeMlir.h>
 #include <graph/kernelspec/FmaSumContraction.h>
@@ -78,7 +82,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -9432,6 +9438,1513 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
   return out;
 }
 
+#ifdef SD_CUDA
+
+// Direct PTX emitters for NVIDIA CUDA contiguous cast, elementwise MAP ops,
+// and fused elementwise chains. Preserves exact IEEE-754 non-contracted (.rn)
+// rounding and bit-exact libdevice transcendentals via PtxLibmModule while
+// choosing SM-saturating grid/block geometry and 128-bit/64-bit vectorized
+// loads/stores with runtime 16-byte pointer alignment guards.
+
+std::string ptxHexF32(float v) {
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  char buf[16];
+  std::snprintf(buf, sizeof(buf), "0f%08x", u);
+  return std::string(buf);
+}
+
+std::string ptxHexF64(double v) {
+  uint64_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  char buf[24];
+  std::snprintf(buf, sizeof(buf), "0d%016llx", static_cast<unsigned long long>(u));
+  return std::string(buf);
+}
+
+int cudaDirectElemBytes(DataType dt) {
+  if (dt == DataType::DOUBLE) return 8;
+  if (dt == DataType::FLOAT32) return 4;
+  return 2;
+}
+
+bool isPowerOfTwoPositive(int64_t v, int& shiftOut) {
+  if (v <= 0 || (v & (v - 1)) != 0) return false;
+  int s = 0;
+  while ((int64_t{1} << s) < v) ++s;
+  shiftOut = s;
+  return true;
+}
+
+void chooseCudaElemwiseLaunch(int64_t totalElems, int vecW, int& blockXOut, int64_t& gridXOut) {
+  const int64_t workItems = (totalElems + vecW - 1) / vecW;
+  if (workItems <= 128) {
+    blockXOut = static_cast<int>(((workItems + 31) / 32) * 32);
+    if (blockXOut < 32) blockXOut = 32;
+    gridXOut = 1;
+  } else if (workItems <= 6144) {
+    blockXOut = 32;
+    gridXOut = (workItems + 31) / 32;
+  } else if (workItems <= 16384) {
+    blockXOut = 64;
+    gridXOut = (workItems + 63) / 64;
+  } else {
+    blockXOut = 128;
+    gridXOut = (workItems + 127) / 128;
+  }
+}
+
+void emitPtxElemLoadScalar(std::ostringstream& os, DataType dt, bool isF64,
+                           const char* dstReg, const char* addrReg) {
+  if (isF64) {
+    os << "  ld.global.nc.f64 " << dstReg << ", [" << addrReg << "];\n";
+  } else {
+    emitPtxLoadGlobalToF32(os, dt, dstReg, addrReg, 0);
+  }
+}
+
+void emitPtxElemStoreScalar(std::ostringstream& os, DataType dt, bool isF64,
+                            const char* addrReg, const char* srcReg) {
+  if (isF64) {
+    os << "  st.global.f64 [" << addrReg << "], " << srcReg << ";\n";
+  } else {
+    emitPtxStoreGlobalFromF32(os, dt, addrReg, srcReg);
+  }
+}
+
+void emitPtxElemLoadVec4F32(std::ostringstream& os, DataType dt, const char* addrReg,
+                            const char* f0, const char* f1, const char* f2, const char* f3) {
+  if (dt == DataType::FLOAT32) {
+    os << "  ld.global.nc.v4.f32 {" << f0 << ", " << f1 << ", " << f2 << ", " << f3
+       << "}, [" << addrReg << "];\n";
+  } else {
+    os << "  ld.global.nc.v2.u32 {%vu0, %vu1}, [" << addrReg << "];\n";
+    emitPtxUnpack2ToF32(os, dt, "%vu0", f0, f1);
+    emitPtxUnpack2ToF32(os, dt, "%vu1", f2, f3);
+  }
+}
+
+void emitPtxElemStoreVec4F32(std::ostringstream& os, DataType dt, const char* addrReg,
+                             const char* f0, const char* f1, const char* f2, const char* f3) {
+  if (dt == DataType::FLOAT32) {
+    os << "  st.global.v4.f32 [" << addrReg << "], {" << f0 << ", " << f1 << ", " << f2 << ", " << f3 << "};\n";
+  } else {
+    const char* cvt = (dt == DataType::HALF) ? "cvt.rn.f16.f32" : "cvt.rn.bf16.f32";
+    os << "  " << cvt << " %h_lo, " << f0 << ";\n"
+       << "  " << cvt << " %h_hi, " << f1 << ";\n"
+       << "  mov.b32 %vu0, {%h_lo, %h_hi};\n"
+       << "  " << cvt << " %h_lo, " << f2 << ";\n"
+       << "  " << cvt << " %h_hi, " << f3 << ";\n"
+       << "  mov.b32 %vu1, {%h_lo, %h_hi};\n"
+       << "  st.global.v2.u32 [" << addrReg << "], {%vu0, %vu1};\n";
+  }
+}
+
+void emitPtxStorageRoundVal(std::ostringstream& os, DataType dt, bool isF64, const char* reg) {
+  if (isF64 || dt == DataType::FLOAT32) return;
+  if (dt == DataType::HALF) {
+    os << "  cvt.rn.f16.f32 %h_tmp, " << reg << ";\n"
+       << "  cvt.f32.f16 " << reg << ", %h_tmp;\n";
+  } else if (dt == DataType::BFLOAT16) {
+    os << "  cvt.rn.bf16.f32 %h_tmp, " << reg << ";\n"
+       << "  cvt.u32.u16 %r_bf, %h_tmp;\n"
+       << "  shl.b32 %r_bf, %r_bf, 16;\n"
+       << "  mov.b32 " << reg << ", %r_bf;\n";
+  }
+}
+
+void emitPtxLibmUnaryCall(std::ostringstream& os, sd::kernelspec::ExprOp op, bool isF64,
+                          const char* inReg, const char* outReg) {
+  const PtxLibmFunction& fn = ptxLibmFunctionFor(op, isF64);
+  const char* W = isF64 ? "f64" : "f32";
+  os << "  {\n"
+     << "  .param ." << W << " p0;\n"
+     << "  .param ." << W << " rv;\n"
+     << "  st.param." << W << " [p0], " << inReg << ";\n"
+     << "  call.uni (rv), " << fn.symbol << ", (p0);\n"
+     << "  ld.param." << W << " " << outReg << ", [rv];\n"
+     << "  }\n";
+}
+
+void emitPtxClampNeg88Pos88(std::ostringstream& os, bool isF64, const char* inReg, const char* outReg) {
+  const char* W = isF64 ? "f64" : "f32";
+  const std::string neg88 = isF64 ? ptxHexF64(-88.0) : ptxHexF32(-88.0f);
+  const std::string pos88 = isF64 ? ptxHexF64(88.0) : ptxHexF32(88.0f);
+  os << "  setp.lt." << W << " %p_c, " << inReg << ", " << neg88 << ";\n"
+     << "  selp." << W << " " << outReg << ", " << neg88 << ", " << inReg << ", %p_c;\n"
+     << "  setp.gt." << W << " %p_c, " << outReg << ", " << pos88 << ";\n"
+     << "  selp." << W << " " << outReg << ", " << pos88 << ", " << outReg << ", %p_c;\n";
+}
+
+struct CudaStridedTensorLayout {
+  bool contiguous = true;
+  bool isScalar = false;
+  int nDims = 0;
+  int64_t extents[4] = {1, 1, 1, 1};
+  int64_t strides[4] = {1, 1, 1, 1};
+};
+
+bool extractCudaStridedLayout(const kernelspec::SlotOperand& opnd,
+                              const std::vector<LongType>& space,
+                              bool allowBroadcast,
+                              CudaStridedTensorLayout& out) {
+  out = CudaStridedTensorLayout{};
+  if (opnd.shape.size() != opnd.strides.size() || opnd.shape.size() > space.size()) return false;
+  int64_t opndElems = 1;
+  for (LongType d : opnd.shape) {
+    if (d <= 0) return false;
+    opndElems *= d;
+  }
+  if (allowBroadcast && opndElems == 1) {
+    out.contiguous = false;
+    out.isScalar = true;
+    out.nDims = 0;
+    return true;
+  }
+  const size_t rank = space.size();
+  const size_t pad = rank - opnd.shape.size();
+  std::vector<int64_t> ext;
+  std::vector<int64_t> str;
+  ext.reserve(rank);
+  str.reserve(rank);
+  for (size_t i = 0; i < rank; ++i) {
+    if (space[i] <= 0) return false;
+    if (space[i] == 1) continue;
+    const LongType od = (i < pad) ? 1 : opnd.shape[i - pad];
+    const LongType os = (i < pad) ? 0 : opnd.strides[i - pad];
+    if (od == space[i]) {
+      if (os < 0 || (!allowBroadcast && os == 0)) return false;
+      ext.push_back(space[i]);
+      str.push_back(os);
+    } else if (allowBroadcast && od == 1) {
+      ext.push_back(space[i]);
+      str.push_back(0);
+    } else {
+      return false;
+    }
+  }
+  // Merge adjacent dimensions whose strides form a contiguous inner block (including adjacent broadcasts).
+  std::vector<int64_t> mExt;
+  std::vector<int64_t> mStr;
+  for (size_t i = 0; i < ext.size(); ++i) {
+    if (!mExt.empty() && mStr.back() == ext[i] * str[i]) {
+      mExt.back() *= ext[i];
+      mStr.back() = str[i];
+    } else {
+      mExt.push_back(ext[i]);
+      mStr.push_back(str[i]);
+    }
+  }
+  if (mExt.empty()) {
+    out.contiguous = true;
+    out.isScalar = allowBroadcast;
+    out.nDims = 0;
+    return true;
+  }
+  if (mExt.size() == 1 && mStr[0] == 1) {
+    out.contiguous = true;
+    out.isScalar = false;
+    out.nDims = 1;
+    out.extents[0] = mExt[0];
+    out.strides[0] = 1;
+    return true;
+  }
+  if (mExt.size() > 4) return false;
+  out.contiguous = false;
+  out.isScalar = false;
+  out.nDims = static_cast<int>(mExt.size());
+  for (int i = 0; i < out.nDims; ++i) {
+    out.extents[i] = mExt[static_cast<size_t>(i)];
+    out.strides[i] = mStr[static_cast<size_t>(i)];
+  }
+  return true;
+}
+
+bool cudaLayoutCanVec4(const CudaStridedTensorLayout& layout) {
+  if (layout.isScalar || layout.contiguous) return true;
+  if (layout.nDims <= 0) return true;
+  if (layout.strides[layout.nDims - 1] != 1) return false;
+  if ((layout.extents[layout.nDims - 1] & 3) != 0) return false;
+  for (int i = 0; i < layout.nDims - 1; ++i) {
+    if ((layout.strides[i] & 3) != 0) return false;
+  }
+  return true;
+}
+
+void emitPtxLayoutAddr(std::ostringstream& os, const char* idxReg, const CudaStridedTensorLayout& layout,
+                       const char* basePtrReg, int elemBytes, const char* dstPtrReg) {
+  if (layout.isScalar) {
+    os << "  mov.u64 " << dstPtrReg << ", " << basePtrReg << ";\n";
+    return;
+  }
+  if (layout.contiguous || layout.nDims == 0) {
+    os << "  mad.lo.u64 " << dstPtrReg << ", " << idxReg << ", " << elemBytes << ", " << basePtrReg << ";\n";
+    return;
+  }
+  os << "  mov.u64 %rd_q, " << idxReg << ";\n"
+     << "  mov.u64 %rd_off, 0;\n";
+  for (int d = layout.nDims - 1; d >= 0; --d) {
+    if (d > 0) {
+      int shift = 0;
+      if (isPowerOfTwoPositive(layout.extents[d], shift)) {
+        os << "  and.b64 %rd_dc, %rd_q, " << (layout.extents[d] - 1) << ";\n"
+           << "  shr.u64 %rd_q, %rd_q, " << shift << ";\n";
+      } else {
+        os << "  rem.u64 %rd_dc, %rd_q, " << layout.extents[d] << ";\n"
+           << "  div.u64 %rd_q, %rd_q, " << layout.extents[d] << ";\n";
+      }
+    } else {
+      os << "  mov.u64 %rd_dc, %rd_q;\n";
+    }
+    if (layout.strides[d] != 0) {
+      os << "  mad.lo.u64 %rd_off, %rd_dc, " << layout.strides[d] << ", %rd_off;\n";
+    }
+  }
+  os << "  mad.lo.u64 " << dstPtrReg << ", %rd_off, " << elemBytes << ", " << basePtrReg << ";\n";
+}
+
+void emitPtxElemwiseOp(std::ostringstream& os, CpuDirectElemwiseOp op, bool isF64, DataType outType,
+                       DataType siluRoundType, const char* lhsReg, const char* rhsReg, const char* dstReg) {
+  const char* W = isF64 ? "f64" : "f32";
+  const char* t0 = isF64 ? "%d_t0" : "%f_t0";
+  const char* t1 = isF64 ? "%d_t1" : "%f_t1";
+  const char* t2 = isF64 ? "%d_t2" : "%f_t2";
+  const char* cZero = isF64 ? "0d0000000000000000" : "0f00000000";
+  const char* cOne = isF64 ? "0d3ff0000000000000" : "0f3f800000";
+  switch (op) {
+    case CpuDirectElemwiseOp::ADD:
+      os << "  add.rn." << W << " " << dstReg << ", " << lhsReg << ", " << rhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::SUB:
+      os << "  sub.rn." << W << " " << dstReg << ", " << lhsReg << ", " << rhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::MUL:
+      os << "  mul.rn." << W << " " << dstReg << ", " << lhsReg << ", " << rhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::DIV:
+      os << "  div.rn." << W << " " << dstReg << ", " << lhsReg << ", " << rhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::SQRT:
+      os << "  sqrt.rn." << W << " " << dstReg << ", " << lhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::CAST:
+      if (std::strcmp(dstReg, lhsReg) != 0) {
+        os << "  mov." << W << " " << dstReg << ", " << lhsReg << ";\n";
+      }
+      break;
+    case CpuDirectElemwiseOp::TANH:
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::TANH, isF64, lhsReg, dstReg);
+      break;
+    case CpuDirectElemwiseOp::EXP:
+      emitPtxClampNeg88Pos88(os, isF64, lhsReg, t0);
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, isF64, t0, dstReg);
+      if (!isF64 && outType == DataType::HALF) {
+        os << "  setp.gt.f32 %p_c, " << dstReg << ", 0f477fe000;\n"
+           << "  selp.f32 " << dstReg << ", 0f477fe000, " << dstReg << ", %p_c;\n";
+      }
+      break;
+    case CpuDirectElemwiseOp::SIGMOID:
+      os << "  neg." << W << " " << t0 << ", " << lhsReg << ";\n";
+      emitPtxClampNeg88Pos88(os, isF64, t0, t0);
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, isF64, t0, t1);
+      os << "  add.rn." << W << " " << t1 << ", " << cOne << ", " << t1 << ";\n"
+         << "  div.rn." << W << " " << dstReg << ", " << cOne << ", " << t1 << ";\n";
+      break;
+    case CpuDirectElemwiseOp::SWISH_MUL:
+      os << "  neg." << W << " " << t0 << ", " << lhsReg << ";\n";
+      emitPtxClampNeg88Pos88(os, isF64, t0, t0);
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, isF64, t0, t1);
+      os << "  add.rn." << W << " " << t1 << ", " << cOne << ", " << t1 << ";\n"
+         << "  div.rn." << W << " " << t1 << ", " << cOne << ", " << t1 << ";\n"
+         << "  mul.rn." << W << " " << t1 << ", " << lhsReg << ", " << t1 << ";\n";
+      emitPtxStorageRoundVal(os, siluRoundType, isF64, t1);
+      os << "  mul.rn." << W << " " << dstReg << ", " << t1 << ", " << rhsReg << ";\n";
+      break;
+    case CpuDirectElemwiseOp::SOFTPLUS:
+      os << "  setp.lt." << W << " %p_c, " << lhsReg << ", " << cZero << ";\n"
+         << "  neg." << W << " " << t0 << ", " << lhsReg << ";\n"
+         << "  selp." << W << " " << t0 << ", " << t0 << ", " << lhsReg << ", %p_c;\n"
+         << "  setp.gt." << W << " %p_c, " << lhsReg << ", " << cZero << ";\n"
+         << "  selp." << W << " " << t2 << ", " << lhsReg << ", " << cZero << ", %p_c;\n"
+         << "  neg." << W << " " << t0 << ", " << t0 << ";\n";
+      emitPtxClampNeg88Pos88(os, isF64, t0, t0);
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, isF64, t0, t1);
+      emitPtxStorageRoundVal(os, outType, isF64, t1);
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::LOG1P, isF64, t1, t1);
+      emitPtxStorageRoundVal(os, outType, isF64, t1);
+      os << "  add.rn." << W << " " << dstReg << ", " << t2 << ", " << t1 << ";\n";
+      break;
+  }
+}
+
+struct CudaDirectCastSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  DataType srcType = DataType::UNKNOWN;
+  DataType dstType = DataType::UNKNOWN;
+  CudaStridedTensorLayout srcLayout;
+  CudaStridedTensorLayout dstLayout;
+  int64_t totalElems = 0;
+  int vecW = 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  bool useWideIndex = false;
+};
+
+bool planCudaDirectCastSingle(const kernelspec::RowDispatch& d,
+                              const kernelspec::DispatchKernel& kernel,
+                              const kernelspec::KernelStages& stages,
+                              CudaDirectCastSpec& spec) {
+  spec = CudaDirectCastSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::CAST || d.slot.opName != "cast" ||
+      d.layout.storageAction != kernelspec::LayoutStorageAction::LOGICAL ||
+      d.castPairs.size() != 1 || d.castPairs[0].source != 0 || !d.runtimeState.empty()) {
+    return false;
+  }
+  if (!stages.ok() || stages.stages.size() != 1 || !stages.scratch.empty() ||
+      !stages.stages[0].scratch.empty() || stages.stages[0].lanes != 0 ||
+      !stages.stages[0].rowExtents.empty()) {
+    return false;
+  }
+  if (d.slot.inputs.size() != 1 || d.slot.outputs.size() != 1 ||
+      kernel.inputs.size() != 1 || kernel.outputs.size() != 1 || !kernel.runtimeStateSources.empty()) {
+    return false;
+  }
+  const kernelspec::SlotOperand& srcOp = d.slot.inputs[0];
+  const kernelspec::SlotOperand& dstOp = d.slot.outputs[0];
+  if (kernel.inputs[0].id != srcOp.id || kernel.outputs[0].id != dstOp.id ||
+      kernel.inputs[0].role == kernelspec::OperandRole::RUNTIME_STATE ||
+      kernel.inputs[0].role == kernelspec::OperandRole::STATUS_RECORD) {
+    return false;
+  }
+  if (srcOp.liveType != DataType::UNKNOWN || dstOp.liveType != DataType::UNKNOWN) return false;
+  if (srcOp.shape != dstOp.shape) return false;
+
+  CudaStridedTensorLayout srcLayout;
+  CudaStridedTensorLayout dstLayout;
+  const bool bothF = isContigPackedF_(srcOp.shape, srcOp.strides) && isContigPackedF_(dstOp.shape, dstOp.strides);
+  if (bothF) {
+    srcLayout.contiguous = true;
+    dstLayout.contiguous = true;
+  } else {
+    if (!extractCudaStridedLayout(srcOp, dstOp.shape, false, srcLayout)) return false;
+    if (!extractCudaStridedLayout(dstOp, dstOp.shape, false, dstLayout)) return false;
+  }
+
+  const DataType s = srcOp.type;
+  const DataType t = dstOp.type;
+  if ((s == DataType::BFLOAT16 || t == DataType::BFLOAT16) && smVersion < 80) return false;
+  auto isF32Family = [](DataType dt) {
+    return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16;
+  };
+  const bool okF32Family = isF32Family(s) && isF32Family(t);
+  const bool okF64Pair =
+      (s == DataType::DOUBLE && (t == DataType::FLOAT32 || t == DataType::DOUBLE)) ||
+      (s == DataType::FLOAT32 && t == DataType::DOUBLE);
+  if (!okF32Family && !okF64Pair) return false;
+
+  int64_t total = 1;
+  for (LongType dim : srcOp.shape) {
+    if (dim <= 0) return false;
+    total *= dim;
+  }
+  if (total <= 0) return false;
+
+  const bool isF64Mode = (s == DataType::DOUBLE || t == DataType::DOUBLE);
+  const int vecW = (!isF64Mode && total >= 2048 && cudaLayoutCanVec4(srcLayout) && cudaLayoutCanVec4(dstLayout)) ? 4 : 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  chooseCudaElemwiseLaunch(total, vecW, blockX, gridX);
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.srcType = s;
+  spec.dstType = t;
+  spec.srcLayout = srcLayout;
+  spec.dstLayout = dstLayout;
+  spec.totalElems = total;
+  spec.vecW = vecW;
+  spec.blockX = blockX;
+  spec.gridX = gridX;
+  spec.useWideIndex = total > 2147483647LL;
+  return true;
+}
+
+TritonIRModule emitCudaDirectCastPtx(const CudaDirectCastSpec& spec,
+                                     const kernelspec::DispatchKernel& kernel,
+                                     const kernelspec::KernelStages& stages,
+                                     const std::vector<int>& memberSlots,
+                                     const std::string& kernelPrefix) {
+  const std::string kName = kernelPrefix + "_s0_ptx_cast";
+  const int sB = cudaDirectElemBytes(spec.srcType);
+  const int dB = cudaDirectElemBytes(spec.dstType);
+  const bool isF64Mode = (spec.srcType == DataType::DOUBLE || spec.dstType == DataType::DOUBLE);
+
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << spec.blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_vec, %p_full;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %vu0, %vu1;\n"
+     << "  .reg .u64 %rd_argTable, %rd_src, %rd_dst, %rd_idx, %rd_s, %rd_d, %rd_or, %rd_rem, %rd_q, %rd_dc, %rd_off;\n"
+     << "  .reg .f32 %f0, %f1, %f2, %f3;\n";
+  if (isF64Mode) {
+    os << "  .reg .f64 %d0;\n";
+  }
+  os << "  ld.param.u64 %rd_argTable, [argTable];\n"
+     << "  ld.global.u64 %rd_src, [%rd_argTable + 0];\n"
+     << "  ld.global.u64 %rd_dst, [%rd_argTable + 8];\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << spec.blockX << ", %rd_idx;\n";
+
+  auto emitScalarOne = [&](const char* idxReg) {
+    emitPtxLayoutAddr(os, idxReg, spec.srcLayout, "%rd_src", sB, "%rd_s");
+    emitPtxLayoutAddr(os, idxReg, spec.dstLayout, "%rd_dst", dB, "%rd_d");
+    if (spec.srcType == spec.dstType) {
+      if (sB == 2) {
+        os << "  ld.global.nc.b16 %h_tmp, [%rd_s];\n"
+           << "  st.global.b16 [%rd_d], %h_tmp;\n";
+      } else if (sB == 4) {
+        os << "  ld.global.nc.f32 %f0, [%rd_s];\n"
+           << "  st.global.f32 [%rd_d], %f0;\n";
+      } else {
+        os << "  ld.global.nc.f64 %d0, [%rd_s];\n"
+           << "  st.global.f64 [%rd_d], %d0;\n";
+      }
+    } else if (spec.srcType == DataType::DOUBLE) {
+      os << "  ld.global.nc.f64 %d0, [%rd_s];\n"
+         << "  cvt.rn.f32.f64 %f0, %d0;\n"
+         << "  st.global.f32 [%rd_d], %f0;\n";
+    } else if (spec.dstType == DataType::DOUBLE) {
+      os << "  ld.global.nc.f32 %f0, [%rd_s];\n"
+         << "  cvt.f64.f32 %d0, %f0;\n"
+         << "  st.global.f64 [%rd_d], %d0;\n";
+    } else {
+      emitPtxLoadGlobalToF32(os, spec.srcType, "%f0", "%rd_s", 0);
+      emitPtxStoreGlobalFromF32(os, spec.dstType, "%rd_d", "%f0");
+    }
+  };
+
+  if (spec.vecW == 4) {
+    os << "  shl.b64 %rd_idx, %rd_idx, 2;\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n"
+       << "  add.u64 %rd_rem, %rd_idx, 4;\n"
+       << "  setp.le.u64 %p_full, %rd_rem, " << spec.totalElems << ";\n"
+       << "  or.b64 %rd_or, %rd_src, %rd_dst;\n"
+       << "  and.b64 %rd_or, %rd_or, 15;\n"
+       << "  setp.eq.u64 %p_vec, %rd_or, 0;\n"
+       << "  and.pred %p_vec, %p_vec, %p_full;\n"
+       << "  @!%p_vec bra SCALAR_LOOP;\n";
+    emitPtxLayoutAddr(os, "%rd_idx", spec.srcLayout, "%rd_src", sB, "%rd_s");
+    emitPtxLayoutAddr(os, "%rd_idx", spec.dstLayout, "%rd_dst", dB, "%rd_d");
+    if (spec.srcType == spec.dstType) {
+      if (sB == 2) {
+        os << "  ld.global.nc.v2.u32 {%vu0, %vu1}, [%rd_s];\n"
+           << "  st.global.v2.u32 [%rd_d], {%vu0, %vu1};\n";
+      } else {
+        os << "  ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_s];\n"
+           << "  st.global.v4.f32 [%rd_d], {%f0, %f1, %f2, %f3};\n";
+      }
+    } else {
+      emitPtxElemLoadVec4F32(os, spec.srcType, "%rd_s", "%f0", "%f1", "%f2", "%f3");
+      emitPtxElemStoreVec4F32(os, spec.dstType, "%rd_d", "%f0", "%f1", "%f2", "%f3");
+    }
+    os << "  bra EXIT;\n"
+       << "SCALAR_LOOP:\n"
+       << "  min.u64 %rd_rem, %rd_rem, " << spec.totalElems << ";\n"
+       << "SCALAR_ITER:\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, %rd_rem;\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarOne("%rd_idx");
+    os << "  add.u64 %rd_idx, %rd_idx, 1;\n"
+       << "  bra SCALAR_ITER;\n";
+  } else {
+    os << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarOne("%rd_idx");
+  }
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = spec.blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
+struct CudaDirectElemwiseSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  CpuDirectElemwiseOp op = CpuDirectElemwiseOp::ADD;
+  bool isUnary = false;
+  bool rhsIsConst = false;
+  DataType lhsType = DataType::UNKNOWN;
+  DataType rhsType = DataType::UNKNOWN;
+  DataType outType = DataType::UNKNOWN;
+  DataType computeType = DataType::FLOAT32;
+  CudaStridedTensorLayout lhsLayout;
+  CudaStridedTensorLayout rhsLayout;
+  CudaStridedTensorLayout outLayout;
+  double scalarConst = 0.0;
+  int64_t totalElems = 0;
+  int vecW = 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  bool useWideIndex = false;
+  bool needsExp = false;
+  bool needsLog1p = false;
+  bool needsTanh = false;
+};
+
+bool planCudaDirectElemwiseSingle(const kernelspec::RowDispatch& d,
+                                  const kernelspec::DispatchKernel& kernel,
+                                  const kernelspec::KernelStages& stages,
+                                  CudaDirectElemwiseSpec& spec) {
+  spec = CudaDirectElemwiseSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::MAP || !d.runtimeState.empty() ||
+      d.map.indexRead.present || d.map.outputs.size() != 1 || d.map.outputs[0].summed ||
+      d.map.outputs[0].boolean) {
+    return false;
+  }
+  if (!stages.ok() || stages.stages.size() != 1 || !stages.scratch.empty() ||
+      !stages.stages[0].scratch.empty() || stages.stages[0].lanes != 0 ||
+      !stages.stages[0].rowExtents.empty()) {
+    return false;
+  }
+  if (!kernel.runtimeStateSources.empty() || kernel.outputs.size() != 1 || d.slot.outputs.size() != 1) {
+    return false;
+  }
+
+  const std::string& name = d.slot.opName;
+  CpuDirectElemwiseOp op;
+  bool isUnary = false;
+  bool isTranscendental = false;
+  bool needsExp = false;
+  bool needsLog1p = false;
+  bool needsTanh = false;
+  if (name == "add" || name == "add_scalar") {
+    op = CpuDirectElemwiseOp::ADD;
+  } else if (name == "subtract" || name == "subtract_scalar") {
+    op = CpuDirectElemwiseOp::SUB;
+  } else if (name == "multiply" || name == "mul_scalar" || name == "multiply_scalar") {
+    op = CpuDirectElemwiseOp::MUL;
+  } else if (name == "divide" || name == "divide_scalar") {
+    op = CpuDirectElemwiseOp::DIV;
+  } else if (name == "sqrt") {
+    op = CpuDirectElemwiseOp::SQRT;
+    isUnary = true;
+  } else if (name == "swish_mul" || name == "silu_and_mul") {
+    op = CpuDirectElemwiseOp::SWISH_MUL;
+    isTranscendental = true;
+    needsExp = true;
+  } else if (name == "sigmoid") {
+    op = CpuDirectElemwiseOp::SIGMOID;
+    isUnary = true;
+    isTranscendental = true;
+    needsExp = true;
+  } else if (name == "softplus") {
+    op = CpuDirectElemwiseOp::SOFTPLUS;
+    isUnary = true;
+    isTranscendental = true;
+    needsExp = true;
+    needsLog1p = true;
+  } else if (name == "tanh") {
+    op = CpuDirectElemwiseOp::TANH;
+    isUnary = true;
+    isTranscendental = true;
+    needsTanh = true;
+  } else if (name == "exp") {
+    op = CpuDirectElemwiseOp::EXP;
+    isUnary = true;
+    isTranscendental = true;
+    needsExp = true;
+  } else {
+    return false;
+  }
+
+  const kernelspec::SlotOperand& outOp = d.slot.outputs[0];
+  if (kernel.outputs[0].id != outOp.id || outOp.liveType != DataType::UNKNOWN) return false;
+  if (outOp.shape != d.map.space) return false;
+
+  int64_t total = 1;
+  for (LongType dim : outOp.shape) {
+    if (dim <= 0) return false;
+    total *= dim;
+  }
+  if (total <= 0) return false;
+
+  auto isF32Family = [&](DataType dt) {
+    if (dt == DataType::BFLOAT16 && smVersion < 80) return false;
+    return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16;
+  };
+  const bool f32Compute = (d.compute == DataType::FLOAT32);
+  const bool f64Compute = (d.compute == DataType::DOUBLE);
+  if (!f32Compute && !f64Compute) return false;
+  if (f32Compute && !isF32Family(outOp.type)) return false;
+  if (f64Compute && outOp.type != DataType::DOUBLE) return false;
+
+  auto validOperandType = [&](DataType dt) {
+    return f32Compute ? isF32Family(dt) : (dt == DataType::DOUBLE);
+  };
+  auto checkTensorInput = [&](const kernelspec::SlotOperand& opnd, const kernelspec::SlotOperand& kOpnd) {
+    return kOpnd.id == opnd.id && opnd.liveType == DataType::UNKNOWN &&
+           kOpnd.role != kernelspec::OperandRole::RUNTIME_STATE &&
+           kOpnd.role != kernelspec::OperandRole::STATUS_RECORD &&
+           validOperandType(opnd.type);
+  };
+
+  const bool outF = !isContigPackedC_(outOp.shape, outOp.strides) && isContigPackedF_(outOp.shape, outOp.strides);
+  CudaStridedTensorLayout outLayout;
+  CudaStridedTensorLayout lhsLayout;
+  CudaStridedTensorLayout rhsLayout;
+  DataType lhsType = DataType::UNKNOWN;
+  DataType rhsType = d.compute;
+  bool rhsIsConst = false;
+  double scalarConst = 0.0;
+
+  if (isUnary) {
+    if (d.map.inputs.size() != 1 || d.slot.inputs.size() != 1 || kernel.inputs.size() != 1) return false;
+    const auto& mi0 = d.map.inputs[0];
+    if (mi0.bound || mi0.viaOutput || mi0.gathered || mi0.rawTruthiness || mi0.stream != 0) return false;
+    const kernelspec::SlotOperand& in0 = d.slot.inputs[0];
+    if (!checkTensorInput(in0, kernel.inputs[0]) || in0.shape != outOp.shape) return false;
+    if (outF && isContigPackedF_(in0.shape, in0.strides)) {
+      outLayout.contiguous = true;
+      lhsLayout.contiguous = true;
+    } else {
+      if (!extractCudaStridedLayout(outOp, outOp.shape, false, outLayout)) return false;
+      if (!extractCudaStridedLayout(in0, outOp.shape, true, lhsLayout)) return false;
+    }
+    lhsType = in0.type;
+    rhsType = in0.type;
+  } else {
+    if (d.map.inputs.size() != 2 || d.slot.inputs.empty() || kernel.inputs.empty()) return false;
+    const auto& mi0 = d.map.inputs[0];
+    const auto& mi1 = d.map.inputs[1];
+    if (mi0.bound || mi0.viaOutput || mi0.gathered || mi0.rawTruthiness || mi0.stream != 0) return false;
+    if (mi1.viaOutput || mi1.gathered || mi1.rawTruthiness) return false;
+
+    const kernelspec::SlotOperand& in0 = d.slot.inputs[0];
+    if (!checkTensorInput(in0, kernel.inputs[0])) return false;
+    lhsType = in0.type;
+
+    if (mi1.bound) {
+      if (mi1.boundWord >= 0 || d.slot.inputs.size() != 1 || kernel.inputs.size() != 1) return false;
+      rhsIsConst = true;
+      scalarConst = mi1.constant;
+      if (outF && in0.shape == outOp.shape && isContigPackedF_(in0.shape, in0.strides)) {
+        outLayout.contiguous = true;
+        lhsLayout.contiguous = true;
+      } else {
+        if (!extractCudaStridedLayout(outOp, outOp.shape, false, outLayout)) return false;
+        if (!extractCudaStridedLayout(in0, outOp.shape, true, lhsLayout)) return false;
+      }
+    } else {
+      if (mi1.stream != 1 || d.slot.inputs.size() != 2 || kernel.inputs.size() != 2) return false;
+      const kernelspec::SlotOperand& in1 = d.slot.inputs[1];
+      if (!checkTensorInput(in1, kernel.inputs[1])) return false;
+      rhsType = in1.type;
+      const bool bothSameF = outF && in0.shape == outOp.shape && in1.shape == outOp.shape &&
+                             isContigPackedF_(in0.shape, in0.strides) && isContigPackedF_(in1.shape, in1.strides);
+      if (bothSameF) {
+        outLayout.contiguous = true;
+        lhsLayout.contiguous = true;
+        rhsLayout.contiguous = true;
+      } else {
+        if (!extractCudaStridedLayout(outOp, outOp.shape, false, outLayout)) return false;
+        if (!extractCudaStridedLayout(in0, outOp.shape, true, lhsLayout)) return false;
+        if (!extractCudaStridedLayout(in1, outOp.shape, true, rhsLayout)) return false;
+      }
+    }
+  }
+
+  const bool canVec4 =
+      f32Compute &&
+      cudaLayoutCanVec4(outLayout) &&
+      cudaLayoutCanVec4(lhsLayout) &&
+      (isUnary || rhsIsConst || cudaLayoutCanVec4(rhsLayout)) &&
+      (isTranscendental ? (total >= 16384) : (total >= 2048));
+  const int vecW = canVec4 ? 4 : 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  chooseCudaElemwiseLaunch(total, vecW, blockX, gridX);
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.op = op;
+  spec.isUnary = isUnary;
+  spec.rhsIsConst = rhsIsConst;
+  spec.lhsType = lhsType;
+  spec.rhsType = rhsType;
+  spec.outType = outOp.type;
+  spec.computeType = d.compute;
+  spec.lhsLayout = lhsLayout;
+  spec.rhsLayout = rhsLayout;
+  spec.outLayout = outLayout;
+  spec.scalarConst = scalarConst;
+  spec.totalElems = total;
+  spec.vecW = vecW;
+  spec.blockX = blockX;
+  spec.gridX = gridX;
+  spec.useWideIndex = total > 2147483647LL;
+  spec.needsExp = needsExp;
+  spec.needsLog1p = needsLog1p;
+  spec.needsTanh = needsTanh;
+  return true;
+}
+
+TritonIRModule emitCudaDirectElemwisePtx(const CudaDirectElemwiseSpec& spec,
+                                         const kernelspec::DispatchKernel& kernel,
+                                         const kernelspec::KernelStages& stages,
+                                         const std::vector<int>& memberSlots,
+                                         const std::string& kernelPrefix) {
+  const bool isF64 = (spec.computeType == DataType::DOUBLE);
+  const int lB = cudaDirectElemBytes(spec.lhsType);
+  const int rB = cudaDirectElemBytes(spec.rhsType);
+  const int oB = cudaDirectElemBytes(spec.outType);
+  const bool hasRhsPtr = (!spec.isUnary && !spec.rhsIsConst);
+  const int outArgIdx = hasRhsPtr ? 2 : 1;
+
+  std::vector<const PtxLibmFunction*> libmFns;
+  if (spec.needsExp) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::EXP, isF64));
+  if (spec.needsLog1p) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::LOG1P, isF64));
+  if (spec.needsTanh) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::TANH, isF64));
+  const std::string libmPtx = libmFns.empty() ? std::string() : ptxLibmBundleOrThrow(spec.smVersion, spec.ptxIsa, libmFns);
+
+  const std::string kName = kernelPrefix + "_s0_ptx_ew";
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n";
+  if (!libmPtx.empty()) {
+    os << libmPtx << "\n";
+  }
+  os << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << spec.blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_vec, %p_full, %p_c;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %vu0, %vu1;\n"
+     << "  .reg .u64 %rd_argTable, %rd_lhs, %rd_rhs, %rd_out, %rd_idx, %rd_p0, %rd_p1, %rd_po, %rd_q, %rd_dc, %rd_off, %rd_or, %rd_rem;\n";
+  if (isF64) {
+    os << "  .reg .f64 %d_a, %d_b, %d_o, %d_t0, %d_t1, %d_t2;\n";
+  } else {
+    os << "  .reg .f32 %fa0, %fa1, %fa2, %fa3, %fb0, %fb1, %fb2, %fb3, %fo0, %fo1, %fo2, %fo3, %f_t0, %f_t1, %f_t2;\n";
+  }
+  os << "  ld.param.u64 %rd_argTable, [argTable];\n"
+     << "  ld.global.u64 %rd_lhs, [%rd_argTable + 0];\n";
+  if (hasRhsPtr) {
+    os << "  ld.global.u64 %rd_rhs, [%rd_argTable + 8];\n";
+  }
+  os << "  ld.global.u64 %rd_out, [%rd_argTable + " << (outArgIdx * 8) << "];\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << spec.blockX << ", %rd_idx;\n";
+
+  const char* aReg = isF64 ? "%d_a" : "%fa0";
+  const char* bReg = isF64 ? "%d_b" : "%fb0";
+  const char* oReg = isF64 ? "%d_o" : "%fo0";
+
+  if (spec.lhsLayout.isScalar) {
+    emitPtxElemLoadScalar(os, spec.lhsType, isF64, aReg, "%rd_lhs");
+  }
+  if (spec.rhsIsConst) {
+    if (isF64) {
+      os << "  mov.f64 %d_b, " << ptxHexF64(spec.scalarConst) << ";\n";
+    } else {
+      os << "  mov.f32 %fb0, " << ptxHexF32(static_cast<float>(spec.scalarConst)) << ";\n";
+    }
+  } else if (hasRhsPtr && spec.rhsLayout.isScalar) {
+    emitPtxElemLoadScalar(os, spec.rhsType, isF64, bReg, "%rd_rhs");
+  }
+
+  auto emitScalarElem = [&](const char* idxReg) {
+    if (!spec.lhsLayout.isScalar) {
+      emitPtxLayoutAddr(os, idxReg, spec.lhsLayout, "%rd_lhs", lB, "%rd_p0");
+      emitPtxElemLoadScalar(os, spec.lhsType, isF64, aReg, "%rd_p0");
+    }
+    if (hasRhsPtr && !spec.rhsLayout.isScalar) {
+      emitPtxLayoutAddr(os, idxReg, spec.rhsLayout, "%rd_rhs", rB, "%rd_p1");
+      emitPtxElemLoadScalar(os, spec.rhsType, isF64, bReg, "%rd_p1");
+    }
+    emitPtxElemwiseOp(os, spec.op, isF64, spec.outType, spec.lhsType, aReg, bReg, oReg);
+    emitPtxLayoutAddr(os, idxReg, spec.outLayout, "%rd_out", oB, "%rd_po");
+    emitPtxElemStoreScalar(os, spec.outType, isF64, "%rd_po", oReg);
+  };
+
+  if (spec.vecW == 4) {
+    os << "  shl.b64 %rd_idx, %rd_idx, 2;\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n"
+       << "  add.u64 %rd_rem, %rd_idx, 4;\n"
+       << "  setp.le.u64 %p_full, %rd_rem, " << spec.totalElems << ";\n"
+       << "  mov.u64 %rd_or, %rd_out;\n";
+    if (!spec.lhsLayout.isScalar) {
+      os << "  or.b64 %rd_or, %rd_or, %rd_lhs;\n";
+    }
+    if (hasRhsPtr && !spec.rhsLayout.isScalar) {
+      os << "  or.b64 %rd_or, %rd_or, %rd_rhs;\n";
+    }
+    os << "  and.b64 %rd_or, %rd_or, 15;\n"
+       << "  setp.eq.u64 %p_vec, %rd_or, 0;\n"
+       << "  and.pred %p_vec, %p_vec, %p_full;\n"
+       << "  @!%p_vec bra SCALAR_LOOP;\n";
+    if (!spec.lhsLayout.isScalar) {
+      emitPtxLayoutAddr(os, "%rd_idx", spec.lhsLayout, "%rd_lhs", lB, "%rd_p0");
+      emitPtxElemLoadVec4F32(os, spec.lhsType, "%rd_p0", "%fa0", "%fa1", "%fa2", "%fa3");
+    }
+    if (hasRhsPtr && !spec.rhsLayout.isScalar) {
+      emitPtxLayoutAddr(os, "%rd_idx", spec.rhsLayout, "%rd_rhs", rB, "%rd_p1");
+      emitPtxElemLoadVec4F32(os, spec.rhsType, "%rd_p1", "%fb0", "%fb1", "%fb2", "%fb3");
+    }
+    const char* aRegs[4] = {
+        "%fa0",
+        spec.lhsLayout.isScalar ? "%fa0" : "%fa1",
+        spec.lhsLayout.isScalar ? "%fa0" : "%fa2",
+        spec.lhsLayout.isScalar ? "%fa0" : "%fa3",
+    };
+    const char* bRegs[4] = {
+        "%fb0",
+        (hasRhsPtr && !spec.rhsLayout.isScalar) ? "%fb1" : "%fb0",
+        (hasRhsPtr && !spec.rhsLayout.isScalar) ? "%fb2" : "%fb0",
+        (hasRhsPtr && !spec.rhsLayout.isScalar) ? "%fb3" : "%fb0",
+    };
+    const char* oRegs[4] = {"%fo0", "%fo1", "%fo2", "%fo3"};
+    for (int u = 0; u < 4; ++u) {
+      emitPtxElemwiseOp(os, spec.op, false, spec.outType, spec.lhsType, aRegs[u], bRegs[u], oRegs[u]);
+    }
+    emitPtxLayoutAddr(os, "%rd_idx", spec.outLayout, "%rd_out", oB, "%rd_po");
+    emitPtxElemStoreVec4F32(os, spec.outType, "%rd_po", "%fo0", "%fo1", "%fo2", "%fo3");
+    os << "  bra EXIT;\n"
+       << "SCALAR_LOOP:\n"
+       << "  min.u64 %rd_rem, %rd_rem, " << spec.totalElems << ";\n"
+       << "SCALAR_ITER:\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, %rd_rem;\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarElem("%rd_idx");
+    os << "  add.u64 %rd_idx, %rd_idx, 1;\n"
+       << "  bra SCALAR_ITER;\n";
+  } else {
+    os << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarElem("%rd_idx");
+  }
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = spec.blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
+struct CudaDirectElemwiseChainSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  DataType computeType = DataType::FLOAT32;
+  int64_t totalElems = 0;
+  int vecW = 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  bool useWideIndex = false;
+  bool hasTranscendental = false;
+  bool needsTanh = false;
+  bool needsExp = false;
+  bool needsLog1p = false;
+  std::vector<CudaStridedTensorLayout> inputLayouts;
+  std::vector<CudaStridedTensorLayout> outputLayouts;
+  std::vector<DataType> inputTypes;
+  std::vector<DataType> outputTypes;
+  std::vector<bool> inputUsed;
+  std::vector<CpuDirectChainStep> steps;
+  std::vector<DataType> stepSiluRoundTypes;
+};
+
+bool planCudaDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& members,
+                                 const kernelspec::DispatchRangePlan& rangePlan,
+                                 const kernelspec::KernelStages& stages,
+                                 CudaDirectElemwiseChainSpec& spec) {
+  spec = CudaDirectElemwiseChainSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+
+  if (members.size() < 2 || !rangePlan.ok() || rangePlan.producer != -1) return false;
+  if (rangePlan.inputs.size() != members.size() || rangePlan.outputs.size() != members.size()) return false;
+  if (!stages.ok() || stages.stages.size() != 1 || !stages.scratch.empty() ||
+      !stages.stages[0].scratch.empty() || stages.stages[0].lanes != 0 ||
+      !stages.stages[0].rowExtents.empty()) {
+    return false;
+  }
+  const kernelspec::DispatchKernel& kernel = rangePlan.kernel;
+  if (!kernel.runtimeStateSources.empty() || kernel.outputs.empty()) return false;
+
+  DataType computeType = DataType::UNKNOWN;
+  const std::vector<LongType>* spacePtr = nullptr;
+  for (const kernelspec::RowDispatch& dm : members) {
+    if (dm.kind == kernelspec::RowProgramKind::MAP) {
+      if (computeType == DataType::UNKNOWN && dm.slot.opName != "cast") computeType = dm.compute;
+      if (spacePtr == nullptr && !dm.map.space.empty()) spacePtr = &dm.map.space;
+    }
+  }
+  if (spacePtr == nullptr) {
+    if (kernel.outputs[0].shape.empty()) return false;
+    spacePtr = &kernel.outputs[0].shape;
+  }
+  if (computeType == DataType::UNKNOWN) {
+    bool anyDouble = false;
+    for (const kernelspec::SlotOperand& ki : kernel.inputs) {
+      if (ki.type == DataType::DOUBLE) anyDouble = true;
+    }
+    for (const kernelspec::SlotOperand& ko : kernel.outputs) {
+      if (ko.type == DataType::DOUBLE) anyDouble = true;
+    }
+    computeType = anyDouble ? DataType::DOUBLE : DataType::FLOAT32;
+  }
+  const bool f32Compute = (computeType == DataType::FLOAT32);
+  const bool f64Compute = (computeType == DataType::DOUBLE);
+  if (!f32Compute && !f64Compute) return false;
+  auto validOperandType = [&](DataType dt) {
+    if (dt == DataType::BFLOAT16 && smVersion < 80) return false;
+    if (f32Compute) return dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16;
+    return dt == DataType::DOUBLE;
+  };
+
+  const std::vector<LongType>& space = *spacePtr;
+  int64_t total = 1;
+  for (LongType dim : space) {
+    if (dim <= 0) return false;
+    total *= dim;
+  }
+  if (total <= 0) return false;
+
+  const kernelspec::SlotOperand& out0 = kernel.outputs[0];
+  if (out0.shape != space) return false;
+
+  bool allPackedF = !isContigPackedC_(out0.shape, out0.strides) && isContigPackedF_(out0.shape, out0.strides);
+  if (allPackedF) {
+    for (const kernelspec::SlotOperand& ko : kernel.outputs) {
+      if (ko.shape != space || !isContigPackedF_(ko.shape, ko.strides)) { allPackedF = false; break; }
+    }
+    for (const kernelspec::SlotOperand& ki : kernel.inputs) {
+      int64_t kiElems = 1;
+      for (LongType d : ki.shape) kiElems *= d;
+      if (kiElems != 1 && (ki.shape != space || !isContigPackedF_(ki.shape, ki.strides))) {
+        allPackedF = false;
+        break;
+      }
+    }
+  }
+
+  bool allVec4Safe = true;
+  spec.outputTypes.reserve(kernel.outputs.size());
+  spec.outputLayouts.reserve(kernel.outputs.size());
+  for (const kernelspec::SlotOperand& ko : kernel.outputs) {
+    if (ko.liveType != DataType::UNKNOWN || !validOperandType(ko.type)) return false;
+    if (ko.shape != space) return false;
+    CudaStridedTensorLayout lo;
+    if (allPackedF) {
+      lo.contiguous = true;
+    } else {
+      if (!extractCudaStridedLayout(ko, space, false, lo)) return false;
+    }
+    if (!cudaLayoutCanVec4(lo)) allVec4Safe = false;
+    spec.outputLayouts.push_back(lo);
+    spec.outputTypes.push_back(ko.type);
+  }
+
+  spec.inputLayouts.reserve(kernel.inputs.size());
+  spec.inputTypes.reserve(kernel.inputs.size());
+  for (const kernelspec::SlotOperand& ki : kernel.inputs) {
+    if (ki.liveType != DataType::UNKNOWN || ki.role == kernelspec::OperandRole::RUNTIME_STATE ||
+        ki.role == kernelspec::OperandRole::STATUS_RECORD || !validOperandType(ki.type)) {
+      return false;
+    }
+    CudaStridedTensorLayout li;
+    if (allPackedF) {
+      int64_t kiElems = 1;
+      for (LongType d : ki.shape) {
+        if (d <= 0) return false;
+        kiElems *= d;
+      }
+      if (kiElems == 1) {
+        li.contiguous = false;
+        li.isScalar = true;
+      } else {
+        li.contiguous = true;
+      }
+    } else {
+      if (!extractCudaStridedLayout(ki, space, true, li)) return false;
+    }
+    if (!cudaLayoutCanVec4(li)) allVec4Safe = false;
+    spec.inputLayouts.push_back(li);
+    spec.inputTypes.push_back(ki.type);
+  }
+
+  spec.inputUsed.assign(kernel.inputs.size(), false);
+  spec.steps.reserve(members.size());
+  spec.stepSiluRoundTypes.reserve(members.size());
+  for (size_t m = 0; m < members.size(); ++m) {
+    const kernelspec::RowDispatch& d = members[m];
+    if (!d.hasProgram() || !d.runtimeState.empty() || d.slot.outputs.size() != 1) return false;
+    const kernelspec::SlotOperand& mOut = d.slot.outputs[0];
+    if (mOut.liveType != DataType::UNKNOWN || !validOperandType(mOut.type)) return false;
+    if (rangePlan.outputs[m].size() != 1) return false;
+    const int kOutIdx = rangePlan.outputs[m][0];
+    if (kOutIdx >= 0) {
+      if (static_cast<size_t>(kOutIdx) >= kernel.outputs.size() ||
+          kernel.outputs[static_cast<size_t>(kOutIdx)].type != mOut.type) {
+        return false;
+      }
+    }
+
+    auto resolveRangeSource = [&](const kernelspec::RangeSource& rs, CpuDirectChainOperand& outOpnd) -> bool {
+      if (rs.scratchBound() || rs.outputBound()) return false;
+      if (rs.internal()) {
+        if (rs.member < 0 || static_cast<size_t>(rs.member) >= m || rs.output != 0) return false;
+        outOpnd.kind = CpuDirectChainOperandKind::INTERNAL;
+        outOpnd.index = rs.member;
+        return true;
+      }
+      if (rs.argument < 0 || static_cast<size_t>(rs.argument) >= kernel.inputs.size()) return false;
+      // When a fused intermediate is also a requested segment output, planDispatchRange binds
+      // downstream consumers via a kernel input arg whose operand id aliases the earlier member's
+      // output (guaranteed identity-aligned and layout-identical by RowDispatchRange). Forward
+      // directly from that earlier step's storage-rounded register instead of preloading the
+      // stale pre-kernel buffer value from global memory.
+      const LongType argId = kernel.inputs[static_cast<size_t>(rs.argument)].id;
+      if (argId >= 0) {
+        for (size_t p = 0; p < m; ++p) {
+          if (members[p].slot.outputs[0].id == argId) {
+            outOpnd.kind = CpuDirectChainOperandKind::INTERNAL;
+            outOpnd.index = static_cast<int>(p);
+            return true;
+          }
+        }
+      }
+      spec.inputUsed[static_cast<size_t>(rs.argument)] = true;
+      outOpnd.kind = spec.inputLayouts[static_cast<size_t>(rs.argument)].isScalar
+                         ? CpuDirectChainOperandKind::KERNEL_SCALAR
+                         : CpuDirectChainOperandKind::KERNEL_TENSOR;
+      outOpnd.index = rs.argument;
+      return true;
+    };
+
+    if (d.kind == kernelspec::RowProgramKind::CAST && d.slot.opName == "cast" &&
+        d.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
+        d.castPairs.size() == 1 && d.castPairs[0].source == 0) {
+      if (d.slot.inputs.size() != 1 || rangePlan.inputs[m].size() != 1) return false;
+      const kernelspec::SlotOperand& mIn = d.slot.inputs[0];
+      if (mIn.liveType != DataType::UNKNOWN || !validOperandType(mIn.type) ||
+          mIn.shape != space || mOut.shape != space) {
+        return false;
+      }
+      CpuDirectChainStep step;
+      step.op = CpuDirectElemwiseOp::CAST;
+      step.outType = mOut.type;
+      step.kernelOutIdx = kOutIdx;
+      if (!resolveRangeSource(rangePlan.inputs[m][0], step.arg0)) return false;
+      spec.steps.push_back(step);
+      spec.stepSiluRoundTypes.push_back(mOut.type);
+      continue;
+    }
+
+    if (d.kind != kernelspec::RowProgramKind::MAP || d.map.indexRead.present || d.map.outputs.size() != 1 ||
+        d.map.outputs[0].summed || d.map.outputs[0].boolean || d.map.space != space ||
+        (d.compute != computeType && d.slot.opName != "cast")) {
+      return false;
+    }
+
+    const std::string& name = d.slot.opName;
+    CpuDirectElemwiseOp op;
+    bool isUnary = false;
+    if (name == "add" || name == "add_scalar") {
+      op = CpuDirectElemwiseOp::ADD;
+    } else if (name == "subtract" || name == "subtract_scalar") {
+      op = CpuDirectElemwiseOp::SUB;
+    } else if (name == "multiply" || name == "mul_scalar" || name == "multiply_scalar") {
+      op = CpuDirectElemwiseOp::MUL;
+    } else if (name == "divide" || name == "divide_scalar") {
+      op = CpuDirectElemwiseOp::DIV;
+    } else if (name == "sqrt") {
+      op = CpuDirectElemwiseOp::SQRT;
+      isUnary = true;
+    } else if (name == "cast") {
+      op = CpuDirectElemwiseOp::CAST;
+      isUnary = true;
+    } else if (name == "tanh") {
+      op = CpuDirectElemwiseOp::TANH;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsTanh = true;
+    } else if (name == "exp") {
+      op = CpuDirectElemwiseOp::EXP;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsExp = true;
+    } else if (name == "sigmoid") {
+      op = CpuDirectElemwiseOp::SIGMOID;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsExp = true;
+    } else if (name == "softplus") {
+      op = CpuDirectElemwiseOp::SOFTPLUS;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsExp = true;
+      spec.needsLog1p = true;
+    } else if (name == "swish_mul" || name == "silu_and_mul") {
+      op = CpuDirectElemwiseOp::SWISH_MUL;
+      spec.hasTranscendental = true;
+      spec.needsExp = true;
+    } else {
+      return false;
+    }
+
+    const size_t expectedArity = isUnary ? 1 : 2;
+    if (d.map.inputs.size() != expectedArity) return false;
+
+    auto resolveOperand = [&](const auto& mi, CpuDirectChainOperand& outOpnd) -> bool {
+      if (mi.viaOutput || mi.gathered || mi.rawTruthiness) return false;
+      if (mi.bound) {
+        if (mi.boundWord >= 0) return false;
+        outOpnd.kind = CpuDirectChainOperandKind::CONST;
+        outOpnd.index = -1;
+        outOpnd.constant = mi.constant;
+        return true;
+      }
+      if (mi.stream < 0 || static_cast<size_t>(mi.stream) >= rangePlan.inputs[m].size()) return false;
+      return resolveRangeSource(rangePlan.inputs[m][static_cast<size_t>(mi.stream)], outOpnd);
+    };
+
+    CpuDirectChainStep step;
+    step.op = op;
+    step.outType = mOut.type;
+    step.kernelOutIdx = kOutIdx;
+    if (!resolveOperand(d.map.inputs[0], step.arg0)) return false;
+    if (!isUnary && !resolveOperand(d.map.inputs[1], step.arg1)) return false;
+
+    DataType siluRoundType = mOut.type;
+    if (op == CpuDirectElemwiseOp::SWISH_MUL) {
+      if (step.arg0.kind == CpuDirectChainOperandKind::KERNEL_TENSOR ||
+          step.arg0.kind == CpuDirectChainOperandKind::KERNEL_SCALAR) {
+        siluRoundType = spec.inputTypes[static_cast<size_t>(step.arg0.index)];
+      } else if (step.arg0.kind == CpuDirectChainOperandKind::INTERNAL) {
+        siluRoundType = spec.steps[static_cast<size_t>(step.arg0.index)].outType;
+      } else {
+        siluRoundType = computeType;
+      }
+    }
+
+    spec.steps.push_back(step);
+    spec.stepSiluRoundTypes.push_back(siluRoundType);
+  }
+
+  const bool canVec4 = f32Compute && allVec4Safe &&
+                       (kernel.inputs.size() + kernel.outputs.size() <= 8) &&
+                       spec.steps.size() <= 8 &&
+                       (spec.hasTranscendental ? (total >= 16384) : (total >= 2048));
+  const int vecW = canVec4 ? 4 : 1;
+  int blockX = 32;
+  int64_t gridX = 1;
+  chooseCudaElemwiseLaunch(total, vecW, blockX, gridX);
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.computeType = computeType;
+  spec.totalElems = total;
+  spec.vecW = vecW;
+  spec.blockX = blockX;
+  spec.gridX = gridX;
+  spec.useWideIndex = total > 2147483647LL;
+  return true;
+}
+
+TritonIRModule emitCudaDirectElemwiseChainPtx(const CudaDirectElemwiseChainSpec& spec,
+                                              const kernelspec::DispatchKernel& kernel,
+                                              const kernelspec::KernelStages& stages,
+                                              const std::vector<int>& memberSlots,
+                                              const std::string& kernelPrefix) {
+  const bool isF64 = (spec.computeType == DataType::DOUBLE);
+  const char* W = isF64 ? "f64" : "f32";
+  const char* vPfx = isF64 ? "%d_" : "%f_";
+  const size_t nIn = spec.inputTypes.size();
+  const size_t nOut = spec.outputTypes.size();
+  const size_t nSteps = spec.steps.size();
+
+  std::vector<const PtxLibmFunction*> libmFns;
+  if (spec.needsExp) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::EXP, isF64));
+  if (spec.needsLog1p) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::LOG1P, isF64));
+  if (spec.needsTanh) libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::TANH, isF64));
+  const std::string libmPtx = libmFns.empty() ? std::string() : ptxLibmBundleOrThrow(spec.smVersion, spec.ptxIsa, libmFns);
+
+  const std::string kName = kernelPrefix + "_s0_ptx_ewc";
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n";
+  if (!libmPtx.empty()) {
+    os << libmPtx << "\n";
+  }
+  os << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << spec.blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_vec, %p_full, %p_c;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %vu0, %vu1;\n"
+     << "  .reg .u64 %rd_argTable, %rd_idx, %rd_ptr, %rd_q, %rd_dc, %rd_off, %rd_or, %rd_rem;\n";
+  if (nIn > 0) os << "  .reg .u64 %rd_in<" << nIn << ">;\n";
+  if (nOut > 0) os << "  .reg .u64 %rd_out<" << nOut << ">;\n";
+  os << "  .reg ." << W << " " << vPfx << "t0, " << vPfx << "t1, " << vPfx << "t2, "
+     << vPfx << "lhs, " << vPfx << "rhs, " << vPfx << "res;\n";
+  if (nIn > 0) {
+    if (spec.vecW == 4) {
+      os << "  .reg .f32 %f_iv<" << (nIn * 4) << ">;\n";
+    } else {
+      os << "  .reg ." << W << " " << vPfx << "in<" << nIn << ">;\n";
+    }
+  }
+  if (nSteps > 0) {
+    os << "  .reg ." << W << " " << vPfx << "st<" << nSteps << ">;\n";
+  }
+  if (spec.vecW == 4 && nOut > 0) {
+    os << "  .reg .f32 %f_ov<" << (nOut * 4) << ">;\n";
+  }
+
+  os << "  ld.param.u64 %rd_argTable, [argTable];\n";
+  for (size_t i = 0; i < nIn; ++i) {
+    if (!spec.inputUsed[i]) continue;
+    os << "  ld.global.u64 %rd_in" << i << ", [%rd_argTable + " << (i * 8) << "];\n";
+  }
+  for (size_t o = 0; o < nOut; ++o) {
+    os << "  ld.global.u64 %rd_out" << o << ", [%rd_argTable + " << ((nIn + o) * 8) << "];\n";
+  }
+  os << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << spec.blockX << ", %rd_idx;\n";
+
+  // Preload scalar inputs once before lane work.
+  for (size_t i = 0; i < nIn; ++i) {
+    if (!spec.inputUsed[i]) continue;
+    if (spec.inputLayouts[i].isScalar) {
+      const std::string dst = (spec.vecW == 4) ? ("%f_iv" + std::to_string(i * 4)) : (std::string(vPfx) + "in" + std::to_string(i));
+      const std::string ptr = "%rd_in" + std::to_string(i);
+      emitPtxElemLoadScalar(os, spec.inputTypes[i], isF64, dst.c_str(), ptr.c_str());
+    }
+  }
+
+  auto emitEvalSteps = [&](int laneIdx, bool vecStore) {
+    auto loadOpndReg = [&](const CpuDirectChainOperand& opnd, const char* targetReg) -> std::string {
+      if (opnd.kind == CpuDirectChainOperandKind::CONST) {
+        os << "  mov." << W << " " << targetReg << ", "
+           << (isF64 ? ptxHexF64(opnd.constant) : ptxHexF32(static_cast<float>(opnd.constant))) << ";\n";
+        return std::string(targetReg);
+      }
+      if (opnd.kind == CpuDirectChainOperandKind::INTERNAL) {
+        return std::string(vPfx) + "st" + std::to_string(opnd.index);
+      }
+      if (spec.vecW == 4) {
+        const size_t base = static_cast<size_t>(opnd.index) * 4;
+        const size_t slot = spec.inputLayouts[static_cast<size_t>(opnd.index)].isScalar
+                                ? base
+                                : (base + static_cast<size_t>(laneIdx));
+        return "%f_iv" + std::to_string(slot);
+      }
+      return std::string(vPfx) + "in" + std::to_string(opnd.index);
+    };
+
+    for (size_t s = 0; s < nSteps; ++s) {
+      const CpuDirectChainStep& st = spec.steps[s];
+      const std::string lhsR = loadOpndReg(st.arg0, (std::string(vPfx) + "lhs").c_str());
+      const std::string rhsR = (st.arg1.kind != CpuDirectChainOperandKind::NONE)
+                                   ? loadOpndReg(st.arg1, (std::string(vPfx) + "rhs").c_str())
+                                   : std::string();
+      const std::string resR = std::string(vPfx) + "res";
+      emitPtxElemwiseOp(os, st.op, isF64, st.outType, spec.stepSiluRoundTypes[s],
+                        lhsR.c_str(), rhsR.c_str(), resR.c_str());
+      if (st.kernelOutIdx >= 0) {
+        const size_t oi = static_cast<size_t>(st.kernelOutIdx);
+        if (vecStore) {
+          os << "  mov.f32 %f_ov" << (oi * 4 + static_cast<size_t>(laneIdx)) << ", %f_res;\n";
+        } else {
+          const int oB = cudaDirectElemBytes(spec.outputTypes[oi]);
+          const std::string outBase = "%rd_out" + std::to_string(oi);
+          emitPtxLayoutAddr(os, "%rd_idx", spec.outputLayouts[oi], outBase.c_str(), oB, "%rd_ptr");
+          emitPtxElemStoreScalar(os, spec.outputTypes[oi], isF64, "%rd_ptr", resR.c_str());
+        }
+      }
+      const std::string stR = std::string(vPfx) + "st" + std::to_string(s);
+      os << "  mov." << W << " " << stR << ", " << resR << ";\n";
+      emitPtxStorageRoundVal(os, st.outType, isF64, stR.c_str());
+    }
+  };
+
+  auto emitScalarElem = [&]() {
+    for (size_t i = 0; i < nIn; ++i) {
+      if (!spec.inputUsed[i] || spec.inputLayouts[i].isScalar) continue;
+      const int iB = cudaDirectElemBytes(spec.inputTypes[i]);
+      const std::string dst = (spec.vecW == 4) ? ("%f_iv" + std::to_string(i * 4)) : (std::string(vPfx) + "in" + std::to_string(i));
+      const std::string inBase = "%rd_in" + std::to_string(i);
+      emitPtxLayoutAddr(os, "%rd_idx", spec.inputLayouts[i], inBase.c_str(), iB, "%rd_ptr");
+      emitPtxElemLoadScalar(os, spec.inputTypes[i], isF64, dst.c_str(), "%rd_ptr");
+    }
+    emitEvalSteps(0, false);
+  };
+
+  if (spec.vecW == 4) {
+    os << "  shl.b64 %rd_idx, %rd_idx, 2;\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n"
+       << "  add.u64 %rd_rem, %rd_idx, 4;\n"
+       << "  setp.le.u64 %p_full, %rd_rem, " << spec.totalElems << ";\n"
+       << "  mov.u64 %rd_or, 0;\n";
+    for (size_t i = 0; i < nIn; ++i) {
+      if (spec.inputUsed[i] && !spec.inputLayouts[i].isScalar) {
+        os << "  or.b64 %rd_or, %rd_or, %rd_in" << i << ";\n";
+      }
+    }
+    for (size_t o = 0; o < nOut; ++o) {
+      os << "  or.b64 %rd_or, %rd_or, %rd_out" << o << ";\n";
+    }
+    os << "  and.b64 %rd_or, %rd_or, 15;\n"
+       << "  setp.eq.u64 %p_vec, %rd_or, 0;\n"
+       << "  and.pred %p_vec, %p_vec, %p_full;\n"
+       << "  @!%p_vec bra SCALAR_LOOP;\n";
+    for (size_t i = 0; i < nIn; ++i) {
+      if (!spec.inputUsed[i] || spec.inputLayouts[i].isScalar) continue;
+      const int iB = cudaDirectElemBytes(spec.inputTypes[i]);
+      const std::string inBase = "%rd_in" + std::to_string(i);
+      emitPtxLayoutAddr(os, "%rd_idx", spec.inputLayouts[i], inBase.c_str(), iB, "%rd_ptr");
+      const std::string r0 = "%f_iv" + std::to_string(i * 4 + 0);
+      const std::string r1 = "%f_iv" + std::to_string(i * 4 + 1);
+      const std::string r2 = "%f_iv" + std::to_string(i * 4 + 2);
+      const std::string r3 = "%f_iv" + std::to_string(i * 4 + 3);
+      emitPtxElemLoadVec4F32(os, spec.inputTypes[i], "%rd_ptr", r0.c_str(), r1.c_str(), r2.c_str(), r3.c_str());
+    }
+    for (int lane = 0; lane < 4; ++lane) {
+      emitEvalSteps(lane, true);
+    }
+    for (size_t o = 0; o < nOut; ++o) {
+      const int oB = cudaDirectElemBytes(spec.outputTypes[o]);
+      const std::string outBase = "%rd_out" + std::to_string(o);
+      emitPtxLayoutAddr(os, "%rd_idx", spec.outputLayouts[o], outBase.c_str(), oB, "%rd_ptr");
+      const std::string r0 = "%f_ov" + std::to_string(o * 4 + 0);
+      const std::string r1 = "%f_ov" + std::to_string(o * 4 + 1);
+      const std::string r2 = "%f_ov" + std::to_string(o * 4 + 2);
+      const std::string r3 = "%f_ov" + std::to_string(o * 4 + 3);
+      emitPtxElemStoreVec4F32(os, spec.outputTypes[o], "%rd_ptr", r0.c_str(), r1.c_str(), r2.c_str(), r3.c_str());
+    }
+    os << "  bra EXIT;\n"
+       << "SCALAR_LOOP:\n"
+       << "  min.u64 %rd_rem, %rd_rem, " << spec.totalElems << ";\n"
+       << "SCALAR_ITER:\n"
+       << "  setp.ge.u64 %p_oob, %rd_idx, %rd_rem;\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarElem();
+    os << "  add.u64 %rd_idx, %rd_idx, 1;\n"
+       << "  bra SCALAR_ITER;\n";
+  } else {
+    os << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.totalElems << ";\n"
+       << "  @%p_oob bra EXIT;\n";
+    emitScalarElem();
+  }
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = spec.blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
+#endif  // SD_CUDA
+
 }  // namespace
 
 std::string tritonRangeRejection(const std::vector<kernelspec::RowDispatch>& members,
@@ -9672,6 +11185,29 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
         logDirectGenerated();
         return "";
       }
+#ifdef SD_CUDA
+      CudaDirectCastSpec cudaCastSpec;
+      if (planCudaDirectCastSingle(members.front(), kernel, stages, cudaCastSpec)) {
+        out.stages.push_back(emitCudaDirectCastPtx(cudaCastSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
+        return "";
+      }
+      CudaDirectElemwiseSpec cudaEwSpec;
+      if (planCudaDirectElemwiseSingle(members.front(), kernel, stages, cudaEwSpec)) {
+        out.stages.push_back(emitCudaDirectElemwisePtx(cudaEwSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
+        return "";
+      }
+#endif
+    } else {
+#ifdef SD_CUDA
+      CudaDirectElemwiseChainSpec cudaChainSpec;
+      if (planCudaDirectElemwiseChain(members, rangePlan, stages, cudaChainSpec)) {
+        out.stages.push_back(emitCudaDirectElemwiseChainPtx(cudaChainSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
+        return "";
+      }
+#endif
     }
     CpuSerialMatmulSpec cpuSpec;
     const bool cpuMatched = single ? planCpuSerialMatmulSingle(members.front(), kernel, stages, cpuSpec)
