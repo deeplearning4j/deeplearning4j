@@ -5758,6 +5758,509 @@ TritonIRModule emitCudaFlashAttentionPtx(const CudaFlashAttentionSpec& spec,
   return out;
 }
 
+// Direct PTX emitter for CUDA rms_norm and skip_rms_norm (single-stage, last-axis,
+// FLOAT32 accumulator). Matches the exact rmsNormRowBlock() warp/block reduction tree
+// and uncontracted IEEE-754 arithmetic (mul.rn / add.rn / div.rn / sqrt.rn) of
+// NormContract.cpp and helpers/cuda/rms_norm.cu while eliminating Triton MLIR overhead,
+// keeping the row in registers (1 global read pass), avoiding idle warps when cols <= 128,
+// and using a single CTA barrier (0 barriers when cols <= 32).
+struct CudaRmsNormSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  bool isSkip = false;
+  bool hasGamma = false;
+  bool hasBias = false;
+  bool hasHidden = false;
+  int xArgIdx = -1;
+  int skipArgIdx = -1;
+  int gammaArgIdx = -1;
+  int biasArgIdx = -1;
+  int outArgIdx = -1;
+  int hiddenArgIdx = -1;
+  DataType xType = DataType::UNKNOWN;
+  DataType skipType = DataType::UNKNOWN;
+  DataType gammaType = DataType::UNKNOWN;
+  DataType biasType = DataType::UNKNOWN;
+  DataType outType = DataType::UNKNOWN;
+  DataType hiddenType = DataType::UNKNOWN;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  std::vector<int64_t> outerExtents;
+  bool xContigRows = true;
+  bool skipContigRows = true;
+  bool outContigRows = true;
+  bool hiddenContigRows = true;
+  std::vector<int64_t> xOuterStrides;
+  std::vector<int64_t> skipOuterStrides;
+  std::vector<int64_t> outOuterStrides;
+  std::vector<int64_t> hiddenOuterStrides;
+  int64_t xRowStride = 0;
+  int64_t xElemStride = 1;
+  int64_t skipRowStride = 0;
+  int64_t skipElemStride = 1;
+  int64_t outRowStride = 0;
+  int64_t outElemStride = 1;
+  int64_t hiddenRowStride = 0;
+  int64_t hiddenElemStride = 1;
+  int64_t gammaStride = 1;
+  int64_t biasStride = 1;
+  int blockThreads = 256;
+  float epsilon = 1e-5f;
+  bool useWideIndex = false;
+};
+
+bool extractRmsNormRowLayout(const kernelspec::SlotOperand& op,
+                             const std::vector<LongType>& shape,
+                             const std::vector<int>& outerDims,
+                             bool& contigRows,
+                             int64_t& rowStride,
+                             std::vector<int64_t>& outerStrides,
+                             int64_t& elemStride) {
+  const size_t rank = shape.size();
+  if (rank == 0 || op.strides.size() != rank) return false;
+  elemStride = op.strides[rank - 1];
+  if (elemStride < 0) return false;
+  outerStrides.clear();
+  if (outerDims.empty()) {
+    contigRows = true;
+    rowStride = 0;
+    return true;
+  }
+  outerStrides.reserve(outerDims.size());
+  for (int d : outerDims) {
+    const int64_t st = op.strides[static_cast<size_t>(d)];
+    if (st < 0) return false;
+    outerStrides.push_back(st);
+  }
+  rowStride = outerStrides.back();
+  contigRows = true;
+  int64_t expected = rowStride * shape[static_cast<size_t>(outerDims.back())];
+  for (int i = static_cast<int>(outerDims.size()) - 2; i >= 0; --i) {
+    if (outerStrides[static_cast<size_t>(i)] != expected) {
+      contigRows = false;
+      break;
+    }
+    expected *= shape[static_cast<size_t>(outerDims[static_cast<size_t>(i)])];
+  }
+  return true;
+}
+
+bool planCudaRmsNormSingle(const kernelspec::RowDispatch& d,
+                           const kernelspec::DispatchKernel& kernel,
+                           const kernelspec::KernelStages& stages,
+                           CudaRmsNormSpec& spec) {
+  spec = CudaRmsNormSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  if (smVersion < 70) return false;
+  const char* ptxIsa = cudaSerialMatmulPtxIsa(smVersion);
+  if (ptxIsa == nullptr) return false;
+
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::NORM || !d.runtimeState.empty() ||
+      d.row == nullptr) {
+    return false;
+  }
+  const bool isRms = (d.row->normExpansion == kernelspec::NormExpansion::RMS_NORM);
+  const bool isSkip = (d.row->normExpansion == kernelspec::NormExpansion::SKIP_RMS_NORM);
+  if (!isRms && !isSkip) return false;
+  if (!stages.ok() || stages.stages.size() != 1 || stages.stages[0].part != -1 || !stages.scratch.empty()) {
+    return false;
+  }
+
+  const kernelspec::NormContract& c = d.norm;
+  if (!c.supported() || c.accumulatorType != DataType::FLOAT32 || c.convertsOperand() ||
+      !c.paramOutSlots.empty() || !c.outputShape.empty() || c.inputShape.empty() ||
+      c.scalars.empty()) {
+    return false;
+  }
+  const int rank = static_cast<int>(c.inputShape.size());
+  if (c.axes.size() != 1 || c.axes[0] != rank - 1) return false;
+  const int64_t cols = c.count;
+  if (cols < 1 || cols > 4096) return false;
+  int64_t rows = 1;
+  std::vector<int> outerDims;
+  for (int i = 0; i < rank - 1; ++i) {
+    const int64_t dim = c.inputShape[static_cast<size_t>(i)];
+    if (dim < 1 || rows > 2147483647LL / dim) return false;
+    rows *= dim;
+    if (dim > 1) {
+      outerDims.push_back(i);
+      spec.outerExtents.push_back(dim);
+    }
+  }
+  if (rows < 1 || rows > 2147483647LL || outerDims.size() > 4) return false;
+
+  if (!kernelspec::reduceBlockDefect(d.row->reduceBlock).empty()) return false;
+  const kernelspec::ReduceBlock rb = kernelspec::resolveReduceBlock(d.row->reduceBlock, cols);
+  if (rb.threads < 32 || rb.threads > 256 || (rb.threads & (rb.threads - 1)) != 0 ||
+      rb.group != 32 || rb.blocks != 1) {
+    return false;
+  }
+  // When cols <= resolved block width, lanes >= cols contribute +0.0f to sumSq (v*v >= +0.0f
+  // or NaN), so trimming unused high warps to the smallest power-of-two multiple of 32 >= cols
+  // preserves the exact warp-tree reduction sum bit-for-bit.
+  int blockThreads = rb.threads;
+  if (cols <= 32) blockThreads = 32;
+  else if (cols <= 64 && rb.threads >= 64) blockThreads = 64;
+  else if (cols <= 128 && rb.threads >= 128) blockThreads = 128;
+
+  auto supportedStorage = [&](DataType dt) {
+    if (dt == DataType::HALF || dt == DataType::FLOAT32) return true;
+    if (dt == DataType::BFLOAT16) return smVersion >= 80;
+    return false;
+  };
+  auto findKernelInputArg = [&](int id) -> int {
+    for (size_t i = 0; i < kernel.inputs.size(); ++i) {
+      if (kernel.inputs[i].id == id) return static_cast<int>(i);
+    }
+    return -1;
+  };
+  auto findKernelOutputArg = [&](int id) -> int {
+    for (size_t i = 0; i < kernel.outputs.size(); ++i) {
+      if (kernel.outputs[i].id == id) return static_cast<int>(kernel.inputs.size() + i);
+    }
+    return -1;
+  };
+
+  const int xIn = kernelspec::dispatchInputOf(d, c.dataSrc);
+  const int outOut = kernelspec::dispatchOutputOf(d, c.outSlot);
+  if (xIn < 0 || outOut < 0) return false;
+  const kernelspec::SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(xIn)];
+  const kernelspec::SlotOperand& outOp = d.slot.outputs[static_cast<size_t>(outOut)];
+  if (xOp.liveType != DataType::UNKNOWN || outOp.liveType != DataType::UNKNOWN ||
+      !supportedStorage(xOp.type) || !supportedStorage(outOp.type)) {
+    return false;
+  }
+  const int xArg = findKernelInputArg(xOp.id);
+  const int outArg = findKernelOutputArg(outOp.id);
+  if (xArg < 0 || outArg < 0) return false;
+  if (!extractRmsNormRowLayout(xOp, c.inputShape, outerDims, spec.xContigRows, spec.xRowStride,
+                               spec.xOuterStrides, spec.xElemStride) ||
+      !extractRmsNormRowLayout(outOp, c.inputShape, outerDims, spec.outContigRows, spec.outRowStride,
+                               spec.outOuterStrides, spec.outElemStride)) {
+    return false;
+  }
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.isSkip = isSkip;
+  spec.xArgIdx = xArg;
+  spec.outArgIdx = outArg;
+  spec.xType = xOp.type;
+  spec.outType = outOp.type;
+  spec.rows = rows;
+  spec.cols = cols;
+  spec.blockThreads = blockThreads;
+  spec.epsilon = static_cast<float>(c.scalars[0]);
+  spec.useWideIndex = (rows * cols) > 2147483647LL;
+
+  if (isRms) {
+    if (c.params.size() > 1) return false;
+    if (c.params.size() == 1) {
+      const int gIn = kernelspec::dispatchInputOf(d, c.params[0].src);
+      if (gIn < 0) return false;
+      const kernelspec::SlotOperand& gOp = d.slot.inputs[static_cast<size_t>(gIn)];
+      if (gOp.liveType != DataType::UNKNOWN || !supportedStorage(gOp.type) ||
+          gOp.strides.size() != 1 || gOp.strides[0] < 0) {
+        return false;
+      }
+      const int gArg = findKernelInputArg(gOp.id);
+      if (gArg < 0) return false;
+      spec.hasGamma = true;
+      spec.gammaArgIdx = gArg;
+      spec.gammaType = gOp.type;
+      spec.gammaStride = gOp.strides[0];
+    }
+  } else {
+    if (c.params.size() != 2 && c.params.size() != 3) return false;
+    const int sIn = kernelspec::dispatchInputOf(d, c.params[0].src);
+    const int gIn = kernelspec::dispatchInputOf(d, c.params[1].src);
+    if (sIn < 0 || gIn < 0) return false;
+    const kernelspec::SlotOperand& sOp = d.slot.inputs[static_cast<size_t>(sIn)];
+    const kernelspec::SlotOperand& gOp = d.slot.inputs[static_cast<size_t>(gIn)];
+    if (sOp.liveType != DataType::UNKNOWN || gOp.liveType != DataType::UNKNOWN ||
+        !supportedStorage(sOp.type) || !supportedStorage(gOp.type) ||
+        gOp.strides.size() != 1 || gOp.strides[0] < 0) {
+      return false;
+    }
+    const int sArg = findKernelInputArg(sOp.id);
+    const int gArg = findKernelInputArg(gOp.id);
+    if (sArg < 0 || gArg < 0) return false;
+    if (!extractRmsNormRowLayout(sOp, c.inputShape, outerDims, spec.skipContigRows, spec.skipRowStride,
+                                 spec.skipOuterStrides, spec.skipElemStride)) {
+      return false;
+    }
+    spec.skipArgIdx = sArg;
+    spec.skipType = sOp.type;
+    spec.hasGamma = true;
+    spec.gammaArgIdx = gArg;
+    spec.gammaType = gOp.type;
+    spec.gammaStride = gOp.strides[0];
+
+    if (c.params.size() == 3) {
+      const int bIn = kernelspec::dispatchInputOf(d, c.params[2].src);
+      if (bIn < 0) return false;
+      const kernelspec::SlotOperand& bOp = d.slot.inputs[static_cast<size_t>(bIn)];
+      if (bOp.liveType != DataType::UNKNOWN || !supportedStorage(bOp.type) ||
+          bOp.strides.size() != 1 || bOp.strides[0] < 0) {
+        return false;
+      }
+      const int bArg = findKernelInputArg(bOp.id);
+      if (bArg < 0) return false;
+      spec.hasBias = true;
+      spec.biasArgIdx = bArg;
+      spec.biasType = bOp.type;
+      spec.biasStride = bOp.strides[0];
+    }
+
+    if (c.hiddenSlot >= 0) {
+      const int hOut = kernelspec::dispatchOutputOf(d, c.hiddenSlot);
+      if (hOut < 0) return false;
+      const kernelspec::SlotOperand& hOp = d.slot.outputs[static_cast<size_t>(hOut)];
+      if (hOp.liveType != DataType::UNKNOWN || !supportedStorage(hOp.type)) return false;
+      const int hArg = findKernelOutputArg(hOp.id);
+      if (hArg < 0) return false;
+      if (!extractRmsNormRowLayout(hOp, c.inputShape, outerDims, spec.hiddenContigRows, spec.hiddenRowStride,
+                                   spec.hiddenOuterStrides, spec.hiddenElemStride)) {
+        return false;
+      }
+      spec.hasHidden = true;
+      spec.hiddenArgIdx = hArg;
+      spec.hiddenType = hOp.type;
+    }
+  }
+  return true;
+}
+
+TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
+                                  const kernelspec::DispatchKernel& kernel,
+                                  const kernelspec::KernelStages& stages,
+                                  const std::vector<int>& memberSlots,
+                                  const std::string& kernelPrefix) {
+  const int xB = cudaSerialMatmulElemBytes(spec.xType);
+  const int oB = cudaSerialMatmulElemBytes(spec.outType);
+  const int sB = spec.isSkip ? cudaSerialMatmulElemBytes(spec.skipType) : 4;
+  const int gB = spec.hasGamma ? cudaSerialMatmulElemBytes(spec.gammaType) : 4;
+  const int bB = spec.hasBias ? cudaSerialMatmulElemBytes(spec.biasType) : 4;
+  const int hB = spec.hasHidden ? cudaSerialMatmulElemBytes(spec.hiddenType) : 4;
+  const int numWarps = spec.blockThreads / 32;
+  const int iters = static_cast<int>((spec.cols + spec.blockThreads - 1) / spec.blockThreads);
+  const int fullIters = static_cast<int>(spec.cols / spec.blockThreads);
+  const std::string kName = kernelPrefix + (spec.isSkip ? "_s0_skip_rms_norm" : "_s0_rms_norm");
+  const std::string colsHex = formatPtxF32Hex(static_cast<float>(spec.cols));
+  const std::string epsHex = formatPtxF32Hex(spec.epsilon);
+
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 param_argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " param_nElem,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ") {\n";
+  if (numWarps > 1) {
+    os << "  .shared .align 16 .f32 sWarp[" << numWarps << "];\n";
+  }
+  const bool needOuterDecomp =
+      (!spec.xContigRows || !spec.outContigRows ||
+       (spec.isSkip && !spec.skipContigRows) ||
+       (spec.hasHidden && !spec.hiddenContigRows)) &&
+      spec.outerExtents.size() > 1;
+  const int nOuter = static_cast<int>(spec.outerExtents.size());
+  os << "  .reg .pred %p_in, %p_l0;\n"
+     << "  .reg .b16 %h_tmp, %h_out;\n"
+     << "  .reg .b32 %r_tid, %r_row, %r_warp, %r_lane, %r_col, %r_bf, %r_s;\n";
+  if (needOuterDecomp) {
+    os << "  .reg .b32 %r_rem, %r_oc<" << nOuter << ">;\n";
+  }
+  os << "  .reg .u64 %rd_tbl, %rd_X, %rd_O, %rd_xRow, %rd_oRow, %rd_ptr, %rd_tmp;\n";
+  if (spec.isSkip) os << "  .reg .u64 %rd_S, %rd_sRow;\n";
+  if (spec.hasGamma) os << "  .reg .u64 %rd_G;\n";
+  if (spec.hasBias) os << "  .reg .u64 %rd_B;\n";
+  if (spec.hasHidden) os << "  .reg .u64 %rd_H, %rd_hRow;\n";
+  os << "  .reg .f32 %f_sum, %f_sq, %f_shfl, %f_tot, %f_inv, %f_tmp, %f_add;\n"
+     << "  .reg .f32 %v<" << iters << ">;\n";
+  if (numWarps > 1) {
+    os << "  .reg .f32 %w<" << numWarps << ">;\n";
+  }
+  os << "\n"
+     << "  mov.u32 %r_row, %ctaid.x;\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
+     << "  ld.global.u64 %rd_X, [%rd_tbl + " << (spec.xArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_O, [%rd_tbl + " << (spec.outArgIdx * 8) << "];\n";
+  if (spec.isSkip) os << "  ld.global.u64 %rd_S, [%rd_tbl + " << (spec.skipArgIdx * 8) << "];\n";
+  if (spec.hasGamma) os << "  ld.global.u64 %rd_G, [%rd_tbl + " << (spec.gammaArgIdx * 8) << "];\n";
+  if (spec.hasBias) os << "  ld.global.u64 %rd_B, [%rd_tbl + " << (spec.biasArgIdx * 8) << "];\n";
+  if (spec.hasHidden) os << "  ld.global.u64 %rd_H, [%rd_tbl + " << (spec.hiddenArgIdx * 8) << "];\n";
+
+  if (needOuterDecomp) {
+    os << "  mov.u32 %r_rem, %r_row;\n";
+    for (int i = nOuter - 1; i >= 1; --i) {
+      os << "  rem.u32 %r_oc" << i << ", %r_rem, " << spec.outerExtents[static_cast<size_t>(i)] << ";\n"
+         << "  div.u32 %r_rem, %r_rem, " << spec.outerExtents[static_cast<size_t>(i)] << ";\n";
+    }
+    os << "  mov.u32 %r_oc0, %r_rem;\n";
+  }
+  auto emitRowPtr = [&](const char* dstRow, const char* basePtr, bool contig, int64_t rowStride,
+                        const std::vector<int64_t>& outerStrides, int elemBytes) {
+    if (contig || !needOuterDecomp) {
+      os << "  cvt.u64.u32 %rd_tmp, %r_row;\n"
+         << "  mad.lo.u64 " << dstRow << ", %rd_tmp, " << (rowStride * elemBytes) << ", " << basePtr << ";\n";
+    } else {
+      os << "  mov.u64 " << dstRow << ", " << basePtr << ";\n";
+      for (int i = 0; i < nOuter; ++i) {
+        const int64_t byteStride = outerStrides[static_cast<size_t>(i)] * elemBytes;
+        if (byteStride != 0) {
+          os << "  cvt.u64.u32 %rd_tmp, %r_oc" << i << ";\n"
+             << "  mad.lo.u64 " << dstRow << ", %rd_tmp, " << byteStride << ", " << dstRow << ";\n";
+        }
+      }
+    }
+  };
+  emitRowPtr("%rd_xRow", "%rd_X", spec.xContigRows, spec.xRowStride, spec.xOuterStrides, xB);
+  emitRowPtr("%rd_oRow", "%rd_O", spec.outContigRows, spec.outRowStride, spec.outOuterStrides, oB);
+  if (spec.isSkip) {
+    emitRowPtr("%rd_sRow", "%rd_S", spec.skipContigRows, spec.skipRowStride, spec.skipOuterStrides, sB);
+  }
+  if (spec.hasHidden) {
+    emitRowPtr("%rd_hRow", "%rd_H", spec.hiddenContigRows, spec.hiddenRowStride, spec.hiddenOuterStrides, hB);
+  }
+
+  os << "  mov.f32 %f_sum, 0f00000000;\n";
+  for (int k = 0; k < iters; ++k) {
+    const std::string vReg = "%v" + std::to_string(k);
+    const bool isTail = (k >= fullIters);
+    if (k == 0) {
+      os << "  mov.u32 %r_col, %r_tid;\n";
+    } else {
+      os << "  add.u32 %r_col, %r_tid, " << (k * spec.blockThreads) << ";\n";
+    }
+    if (isTail) {
+      os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+         << "  @!%p_in bra L_LOAD_END_" << k << ";\n";
+    }
+    os << "  cvt.u64.u32 %rd_tmp, %r_col;\n"
+       << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.xElemStride * xB) << ", %rd_xRow;\n";
+    emitPtxLoadGlobalToF32(os, spec.xType, vReg.c_str(), "%rd_ptr", 0);
+    if (spec.isSkip) {
+      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.skipElemStride * sB) << ", %rd_sRow;\n";
+      emitPtxLoadGlobalToF32(os, spec.skipType, "%f_add", "%rd_ptr", 0);
+      os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+    }
+    if (spec.hasBias) {
+      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.biasStride * bB) << ", %rd_B;\n";
+      emitPtxLoadGlobalToF32(os, spec.biasType, "%f_add", "%rd_ptr", 0);
+      os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+    }
+    os << "  mul.rn.f32 %f_sq, " << vReg << ", " << vReg << ";\n"
+       << "  add.rn.f32 %f_sum, %f_sum, %f_sq;\n";
+    if (isTail) {
+      os << "L_LOAD_END_" << k << ":\n";
+    }
+  }
+
+  // Exact warp reduction matching sd::device::warpReduceSum (offsets 16, 8, 4, 2, 1).
+  for (int off = 16; off >= 1; off >>= 1) {
+    os << "  shfl.sync.down.b32 %f_shfl, %f_sum, " << off << ", 31, 0xffffffff;\n"
+       << "  add.rn.f32 %f_sum, %f_sum, %f_shfl;\n";
+  }
+
+  if (numWarps == 1) {
+    os << "  shfl.sync.idx.b32 %f_tot, %f_sum, 0, 31, 0xffffffff;\n";
+  } else {
+    os << "  shr.u32 %r_warp, %r_tid, 5;\n"
+       << "  and.b32 %r_lane, %r_tid, 31;\n"
+       << "  mov.u32 %r_s, sWarp;\n"
+       << "  setp.eq.u32 %p_l0, %r_lane, 0;\n"
+       << "  @!%p_l0 bra L_SKIP_SWARP;\n"
+       << "  mad.lo.u32 %r_col, %r_warp, 4, %r_s;\n"
+       << "  st.shared.f32 [%r_col], %f_sum;\n"
+       << "L_SKIP_SWARP:\n"
+       << "  bar.sync 0;\n";
+    // Every thread broadcasts sWarp[0..numWarps-1] (0 bank conflicts) and folds in the
+    // exact shfl_down(numWarps/2 .. 1) binary tree order, avoiding a second bar.sync.
+    if (numWarps == 2) {
+      os << "  ld.shared.v2.f32 {%w0, %w1}, [%r_s];\n";
+    } else if (numWarps == 4) {
+      os << "  ld.shared.v4.f32 {%w0, %w1, %w2, %w3}, [%r_s];\n";
+    } else if (numWarps == 8) {
+      os << "  ld.shared.v4.f32 {%w0, %w1, %w2, %w3}, [%r_s];\n"
+         << "  ld.shared.v4.f32 {%w4, %w5, %w6, %w7}, [%r_s + 16];\n";
+    } else {
+      for (int w = 0; w < numWarps; ++w) {
+        os << "  ld.shared.f32 %w" << w << ", [%r_s + " << (w * 4) << "];\n";
+      }
+    }
+    for (int off = numWarps / 2; off >= 1; off >>= 1) {
+      for (int w = 0; w < off; ++w) {
+        os << "  add.rn.f32 %w" << w << ", %w" << w << ", %w" << (w + off) << ";\n";
+      }
+    }
+    os << "  mov.f32 %f_tot, %w0;\n";
+  }
+
+  // Exact IEEE-754 inv = 1.0f / sqrt(total / float(cols) + eps).
+  os << "  div.rn.f32 %f_tmp, %f_tot, " << colsHex << ";\n"
+     << "  add.rn.f32 %f_tmp, %f_tmp, " << epsHex << ";\n"
+     << "  sqrt.rn.f32 %f_tmp, %f_tmp;\n"
+     << "  div.rn.f32 %f_inv, 0f3F800000, %f_tmp;\n";
+
+  for (int k = 0; k < iters; ++k) {
+    const std::string vReg = "%v" + std::to_string(k);
+    const bool isTail = (k >= fullIters);
+    if (k == 0) {
+      os << "  mov.u32 %r_col, %r_tid;\n";
+    } else {
+      os << "  add.u32 %r_col, %r_tid, " << (k * spec.blockThreads) << ";\n";
+    }
+    if (isTail) {
+      os << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+         << "  @!%p_in bra L_STORE_END_" << k << ";\n";
+    }
+    os << "  cvt.u64.u32 %rd_tmp, %r_col;\n";
+    if (spec.hasHidden) {
+      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.hiddenElemStride * hB) << ", %rd_hRow;\n";
+      emitPtxStoreGlobalFromF32(os, spec.hiddenType, "%rd_ptr", vReg.c_str());
+    }
+    os << "  mul.rn.f32 %f_tmp, " << vReg << ", %f_inv;\n";
+    if (spec.hasGamma) {
+      os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.gammaStride * gB) << ", %rd_G;\n";
+      emitPtxLoadGlobalToF32(os, spec.gammaType, "%f_add", "%rd_ptr", 0);
+      os << "  mul.rn.f32 %f_tmp, %f_tmp, %f_add;\n";
+    }
+    os << "  mad.lo.u64 %rd_ptr, %rd_tmp, " << (spec.outElemStride * oB) << ", %rd_oRow;\n";
+    emitPtxStoreGlobalFromF32(os, spec.outType, "%rd_ptr", "%f_tmp");
+    if (isTail) {
+      os << "L_STORE_END_" << k << ":\n";
+    }
+  }
+  os << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = numWarps;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.rows);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockThreads);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
 // Direct MLIR AVX2/SIMD emitter for Triton-CPU SERIAL_FMA matmuls (and fused
 // [matmul, cast] ranges). Preserves bit-exact strictly-ascending k = 0..K-1
 // IEEE-754 single-rounding math.fma accumulation (identical to
@@ -9162,6 +9665,12 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
       CudaFlashAttentionSpec attnSpec;
       if (planCudaFlashAttentionSingle(members.front(), kernel, stages, attnSpec)) {
         out.stages.push_back(emitCudaFlashAttentionPtx(attnSpec, kernel, stages, memberSlots, kernelPrefix));
+        logDirectGenerated();
+        return "";
+      }
+      CudaRmsNormSpec rmsSpec;
+      if (planCudaRmsNormSingle(members.front(), kernel, stages, rmsSpec)) {
+        out.stages.push_back(emitCudaRmsNormPtx(rmsSpec, kernel, stages, memberSlots, kernelPrefix));
         logDirectGenerated();
         return "";
       }
