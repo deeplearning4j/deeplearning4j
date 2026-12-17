@@ -20,20 +20,27 @@
 
 package org.eclipse.deeplearning4j.ggml.architecture;
 
+import com.google.gson.Gson;
 import org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.template.FamilyChatOptions;
 import org.eclipse.deeplearning4j.llm.template.FamilyChatTemplates;
 import org.eclipse.deeplearning4j.llm.template.FamilyMessage;
+import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
+import org.eclipse.deeplearning4j.safetensors.SafeTensorsDtype;
+import org.eclipse.deeplearning4j.safetensors.SafeTensorsPipelineLoader;
 import org.eclipse.deeplearning4j.safetensors.architecture.Qwen4SafeTensorsBuilder;
 import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitecture;
 import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitectureRegistry;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.ModelArchitecture;
@@ -52,6 +59,15 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -933,6 +949,284 @@ public class TestQwen4OpsAndArchitecture {
             }
         }
         return w;
+    }
+
+    @Test
+    @DisplayName("SafeTensorsPipelineLoader loads sharded Qwen4Exp (unsloth/Qwen3.8-Flash-Next layout) from any shard and stages to SDZ")
+    public void testQwen4ShardedSafeTensorsPipelineLoaderAndSdzStaging(@TempDir Path tempDir) throws IOException {
+        int hc = 2;
+        int D = 32;
+        int hcD = hc * D;
+        int lo = 16;
+        int H = 2;
+        int Hkv = 1;
+        int headDim = 16;
+        int vocab = 48;
+        int idxH = 2;
+        int idxD = 8;
+        int pleHeads = 4;
+        int pleHeadDim = 8;
+        int pleEmbedDim = pleHeads * pleHeadDim;
+        int numExperts = 4;
+        int moeInter = 16;
+        int sharedInter = 16;
+        int gdnKeyHeads = 2;
+        int gdnValHeads = 4;
+        int gdnHeadDim = 8;
+        int gdnQkDim = gdnKeyHeads * gdnHeadDim;
+        int gdnVDim = gdnValHeads * gdnHeadDim;
+        int gdnQkvDim = 2 * gdnQkDim + gdnVDim;
+
+        // Exact unsloth/Qwen3.8-Flash-Next config.json structure (shrunk dimensions)
+        Map<String, Object> ropeParams = new LinkedHashMap<>();
+        ropeParams.put("mrope_interleaved", true);
+        ropeParams.put("mrope_section", Arrays.asList(1, 1, 1));
+        ropeParams.put("partial_rotary_factor", 0.375);
+        ropeParams.put("rope_theta", 10_000_000.0);
+
+        Map<String, Object> textCfg = new LinkedHashMap<>();
+        textCfg.put("model_type", "qwen4_exp_text");
+        textCfg.put("dtype", "bfloat16");
+        textCfg.put("num_hidden_layers", 2);
+        textCfg.put("hidden_size", D);
+        textCfg.put("num_attention_heads", H);
+        textCfg.put("num_key_value_heads", Hkv);
+        textCfg.put("head_dim", headDim);
+        textCfg.put("vocab_size", vocab);
+        textCfg.put("max_position_embeddings", 256);
+        textCfg.put("rms_norm_eps", 1e-6);
+        textCfg.put("layer_types", Arrays.asList("linear_attention", "full_attention"));
+        textCfg.put("full_attention_interval", 2);
+        textCfg.put("hc_count", hc);
+        textCfg.put("hc_lowrank", lo);
+        textCfg.put("linear_num_key_heads", gdnKeyHeads);
+        textCfg.put("linear_num_value_heads", gdnValHeads);
+        textCfg.put("linear_key_head_dim", gdnHeadDim);
+        textCfg.put("linear_value_head_dim", gdnHeadDim);
+        textCfg.put("linear_conv_kernel_dim", 4);
+        textCfg.put("output_gate_type", "sigmoid");
+        textCfg.put("indexer_n_heads", idxH);
+        textCfg.put("indexer_kv_heads", 1);
+        textCfg.put("indexer_head_dim", idxD);
+        textCfg.put("indexer_budget", 8);
+        textCfg.put("indexer_compress_ratio", 2);
+        textCfg.put("ple_layer_ids", List.of(2)); // 1-indexed -> layer 1
+        textCfg.put("ple_embed_dim", pleEmbedDim);
+        textCfg.put("ple_conv_kernel_size", 4);
+        textCfg.put("ngram_size", 3);
+        textCfg.put("heads_per_ngram", 2);
+        textCfg.put("eos_token_id", 248044);
+        textCfg.put("num_experts", numExperts);
+        textCfg.put("num_experts_per_tok", 2);
+        textCfg.put("moe_intermediate_size", moeInter);
+        textCfg.put("shared_expert_intermediate_size", sharedInter);
+        textCfg.put("mtp_num_hidden_layers", 1);
+        textCfg.put("rope_parameters", ropeParams);
+
+        Map<String, Object> rootCfg = new LinkedHashMap<>();
+        rootCfg.put("architectures", List.of("Qwen4ExpForConditionalGeneration"));
+        rootCfg.put("model_type", "qwen4_exp");
+        rootCfg.put("image_token_id", 248056);
+        rootCfg.put("text_config", textCfg);
+
+        Gson gson = new Gson();
+        Files.writeString(tempDir.resolve("config.json"), gson.toJson(rootCfg), StandardCharsets.UTF_8);
+
+        // Split weights across 3 shards just like unsloth/Qwen3.8-Flash-Next (lm_head alone in last shard)
+        Map<String, INDArray> shard1 = new LinkedHashMap<>();
+        Map<String, INDArray> shard2 = new LinkedHashMap<>();
+        Map<String, INDArray> shard3 = new LinkedHashMap<>();
+
+        String lm = "model.language_model.";
+        // Unused vision tensor in shard 1 (must be skipped by shouldLoadTensor)
+        shard1.put("model.visual.patch_embed.proj.weight", randBf16(16, 3, 2, 4, 4));
+        shard1.put(lm + "embed_tokens.weight", randBf16(vocab, D));
+        shard1.put(lm + "hyper_connection_mixer.hc_norm.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard1.put(lm + "hyper_connection_mixer.input_mix_weight_down.weight", randBf16(lo, hcD));
+        shard1.put(lm + "hyper_connection_mixer.input_mix_weight_up.weight", randBf16(hcD, lo));
+
+        // Layer 0 (linear_attention + MoE + HC) in shard 1
+        String l0 = lm + "layers.0.";
+        putHfHc(shard1, l0, hc, hcD, lo);
+        shard1.put(l0 + "linear_attn.in_proj_qkv.weight", randBf16(gdnQkvDim, D));
+        shard1.put(l0 + "linear_attn.in_proj_z.weight", randBf16(gdnVDim, D));
+        shard1.put(l0 + "linear_attn.in_proj_b.weight", randBf16(gdnValHeads, D));
+        shard1.put(l0 + "linear_attn.in_proj_a.weight", randBf16(gdnValHeads, D));
+        shard1.put(l0 + "linear_attn.out_proj.weight", randBf16(D, gdnVDim));
+        shard1.put(l0 + "linear_attn.conv1d.weight", randBf16(gdnQkvDim, 1, 4));
+        shard1.put(l0 + "linear_attn.A_log", Nd4j.zeros(DataType.BFLOAT16, gdnValHeads));
+        shard1.put(l0 + "linear_attn.dt_bias", Nd4j.zeros(DataType.BFLOAT16, gdnValHeads));
+        shard1.put(l0 + "linear_attn.norm.weight", Nd4j.ones(DataType.BFLOAT16, gdnHeadDim));
+        putHfMoe(shard1, l0, D, numExperts, moeInter, sharedInter);
+
+        // Layer 1 (PLE + full_attention + QSA indexer + MoE + HC) + MTP in shard 2
+        String l1 = lm + "layers.1.";
+        putHfHc(shard2, l1, hc, hcD, lo);
+        shard2.put(l1 + "ple.key_proj.weight", randBf16(hcD, pleEmbedDim));
+        shard2.put(l1 + "ple.value_proj.weight", randBf16(D, pleEmbedDim));
+        shard2.put(l1 + "ple.norm_key.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard2.put(l1 + "ple.norm_query.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard2.put(l1 + "ple.norm_conv.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard2.put(l1 + "ple.conv1d.weight", randBf16(hcD, 1, 4));
+        shard2.put(l1 + "ple.ple_embedding.ngram_embedding.shard_0.weight", randBf16(16, pleHeadDim));
+        shard2.put(l1 + "ple.ple_embedding.ngram_embedding.shard_1.weight", randBf16(16, pleHeadDim));
+        shard2.put(l1 + "ple.ple_embedding.layer_multipliers", Nd4j.createFromArray(new long[]{3L, 5L, 7L}));
+        shard2.put(l1 + "ple.ple_embedding.ngram_heads_offsets", Nd4j.createFromArray(new long[]{0L, 8L, 16L, 24L}));
+        shard2.put(l1 + "ple.ple_embedding.ngram_heads_vocab_sizes", Nd4j.createFromArray(new long[]{8L, 8L, 8L, 8L}));
+        putHfFullQsaAttn(shard2, l1, D, H, Hkv, headDim, idxH, idxD);
+        putHfMoe(shard2, l1, D, numExperts, moeInter, sharedInter);
+
+        // Official HF mtp.* layout in shard 2
+        shard2.put("mtp.pre_fc_norm_embedding.weight", Nd4j.zeros(DataType.BFLOAT16, D));
+        shard2.put("mtp.pre_fc_norm_hidden.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard2.put("mtp.fc_embedding.weight", randBf16(D, D));
+        shard2.put("mtp.fc_hidden.weight", randBf16(D, D));
+        shard2.put("mtp.hyper_connection_mixer.hc_norm.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        shard2.put("mtp.hyper_connection_mixer.input_mix_weight_down.weight", randBf16(lo, hcD));
+        shard2.put("mtp.hyper_connection_mixer.input_mix_weight_up.weight", randBf16(hcD, lo));
+        String mtp0 = "mtp.layers.0.";
+        putHfHc(shard2, mtp0, hc, hcD, lo);
+        putHfFullQsaAttn(shard2, mtp0, D, H, Hkv, headDim, idxH, idxD);
+        putHfMoe(shard2, mtp0, D, numExperts, moeInter, sharedInter);
+
+        // Last shard holds only lm_head.weight (matching model-00131-of-00131.safetensors!)
+        shard3.put("lm_head.weight", randBf16(vocab, D));
+
+        File f1 = tempDir.resolve("model-00001-of-00003.safetensors").toFile();
+        File f2 = tempDir.resolve("model-00002-of-00003.safetensors").toFile();
+        File f3 = tempDir.resolve("model-00003-of-00003.safetensors").toFile();
+        writeSafeTensorsFile(f1, shard1);
+        writeSafeTensorsFile(f2, shard2);
+        writeSafeTensorsFile(f3, shard3);
+
+        Map<String, String> weightMap = new LinkedHashMap<>();
+        for (String k : shard1.keySet()) weightMap.put(k, f1.getName());
+        for (String k : shard2.keySet()) weightMap.put(k, f2.getName());
+        for (String k : shard3.keySet()) weightMap.put(k, f3.getName());
+        Map<String, Object> indexJson = new LinkedHashMap<>();
+        indexJson.put("weight_map", weightMap);
+        Files.writeString(tempDir.resolve("model.safetensors.index.json"), gson.toJson(indexJson), StandardCharsets.UTF_8);
+
+        // Replicate exact StagedConvertMain call passing ONLY the last shard file
+        SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();
+        PipelineLoader.LoadConfig loadConfig = PipelineLoader.LoadConfig.builder()
+                .dataType("bf16")
+                .build();
+        SameDiff graph = loader.loadModel(f3, loadConfig);
+        assertNotNull(graph);
+        assertTrue(graph.ops() != null && graph.ops().length > 0,
+                "SafeTensorsPipelineLoader must build executable Qwen4 graph, got 0 ops");
+        assertTrue(graph.outputs().contains("lm_logits_last"), "Missing lm_logits_last output");
+        assertTrue(graph.outputs().contains("mtp_logits"), "Missing mtp_logits output");
+
+        // Replicate exact StagedConvertMain optimize -> SDZ save -> reload validation
+        SameDiff optimized = GraphOptimizer.optimize(graph, graph.outputs());
+        int optimizedOps = optimized.ops() == null ? 0 : optimized.ops().length;
+        assertTrue(optimizedOps > 0, "Optimized graph must have ops");
+
+        File sdzFile = tempDir.resolve("qwen4-staged.sdz").toFile();
+        SDZSerializer.save(optimized, sdzFile, false, Map.of("source_format", "safetensors"));
+        SameDiff reloaded = SDZSerializer.load(sdzFile, false);
+        int reloadedOps = reloaded == null || reloaded.ops() == null ? 0 : reloaded.ops().length;
+        assertEquals(optimizedOps, reloadedOps, "Reloaded SDZ op count must match optimized graph");
+
+        // Execute reloaded SDZ forward pass (trunk + PLE + QSA + GDN + MoE)
+        int B = 1, S = 4, kvLen = 8;
+        Map<String, INDArray> ph = new HashMap<>();
+        ph.put("input_ids", Nd4j.createFromArray(new long[][]{{1, 5, 9, 12}}));
+        ph.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        ph.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        ph.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) S));
+        ph.put("_causal_mask", Nd4j.zeros(DataType.FLOAT, B, 1, S, kvLen));
+        ph.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, B, gdnValHeads, gdnHeadDim, gdnHeadDim));
+        ph.put("past_conv_state.0", Nd4j.zeros(DataType.BFLOAT16, B, gdnQkvDim, 3));
+        ph.put("past_key_values.1.key", Nd4j.zeros(DataType.BFLOAT16, B, kvLen, Hkv, headDim));
+        ph.put("past_key_values.1.value", Nd4j.zeros(DataType.BFLOAT16, B, kvLen, Hkv, headDim));
+        ph.put("past_qsa_k_cache.1", Nd4j.zeros(DataType.BFLOAT16, B, kvLen, idxD));
+        ph.put("past_ple_conv_state.1", Nd4j.zeros(DataType.BFLOAT16, B, hcD, 9));
+        ph.put("ple_ngram_ids", Nd4j.createFromArray(new long[][][]{{{0, 8, 16, 24}, {1, 9, 17, 25}, {2, 10, 18, 26}, {3, 11, 19, 27}}}));
+
+        Map<String, INDArray> out = reloaded.output(ph, "lm_logits_last", "target_hidden_states");
+        assertAllFinite(out.get("lm_logits_last"), "reloaded sharded Qwen4Exp lm_logits_last");
+        assertAllFinite(out.get("target_hidden_states"), "reloaded sharded Qwen4Exp target_hidden_states");
+    }
+
+    private static INDArray randBf16(long... shape) {
+        return Nd4j.randn(DataType.FLOAT, shape).muli(0.05f).castTo(DataType.BFLOAT16);
+    }
+
+    private static void putHfHc(Map<String, INDArray> m, String prefix, int hc, int hcD, int lo) {
+        m.put(prefix + "attn_hyper_connection.hc_norm.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        m.put(prefix + "attn_hyper_connection.input_mix_weight_down.weight", randBf16(lo, hcD));
+        m.put(prefix + "attn_hyper_connection.input_mix_weight_up.weight", randBf16(hcD, lo));
+        m.put(prefix + "attn_hyper_connection.block_inject_weight.weight", randBf16(hc, hcD));
+        m.put(prefix + "mlp_hyper_connection.hc_norm.weight", Nd4j.zeros(DataType.BFLOAT16, hcD));
+        m.put(prefix + "mlp_hyper_connection.input_mix_weight_down.weight", randBf16(lo, hcD));
+        m.put(prefix + "mlp_hyper_connection.input_mix_weight_up.weight", randBf16(hcD, lo));
+        m.put(prefix + "mlp_hyper_connection.block_inject_weight.weight", randBf16(hc, hcD));
+    }
+
+    private static void putHfFullQsaAttn(Map<String, INDArray> m, String prefix,
+                                         int D, int H, int Hkv, int headDim, int idxH, int idxD) {
+        m.put(prefix + "self_attn.q_proj.weight", randBf16(2 * H * headDim, D));
+        m.put(prefix + "self_attn.k_proj.weight", randBf16(Hkv * headDim, D));
+        m.put(prefix + "self_attn.v_proj.weight", randBf16(Hkv * headDim, D));
+        m.put(prefix + "self_attn.o_proj.weight", randBf16(D, H * headDim));
+        m.put(prefix + "self_attn.q_norm.weight", Nd4j.zeros(DataType.BFLOAT16, headDim));
+        m.put(prefix + "self_attn.k_norm.weight", Nd4j.zeros(DataType.BFLOAT16, headDim));
+        m.put(prefix + "self_attn.indexer.index_qk_proj.weight", randBf16((idxH + 1) * idxD, D));
+        m.put(prefix + "self_attn.indexer.q_layernorm.weight", Nd4j.zeros(DataType.BFLOAT16, idxD));
+        m.put(prefix + "self_attn.indexer.k_layernorm.weight", Nd4j.zeros(DataType.BFLOAT16, idxD));
+    }
+
+    private static void putHfMoe(Map<String, INDArray> m, String prefix,
+                                 int D, int numExperts, int moeInter, int sharedInter) {
+        m.put(prefix + "mlp.gate.weight", randBf16(numExperts, D));
+        m.put(prefix + "mlp.experts.gate_up_proj", randBf16(numExperts, 2 * moeInter, D));
+        m.put(prefix + "mlp.experts.down_proj", randBf16(numExperts, D, moeInter));
+        m.put(prefix + "mlp.shared_expert.gate_proj.weight", randBf16(sharedInter, D));
+        m.put(prefix + "mlp.shared_expert.up_proj.weight", randBf16(sharedInter, D));
+        m.put(prefix + "mlp.shared_expert.down_proj.weight", randBf16(D, sharedInter));
+        m.put(prefix + "mlp.shared_expert_gate.weight", randBf16(1, D));
+    }
+
+    private static void writeSafeTensorsFile(File file, Map<String, INDArray> tensors) throws IOException {
+        StringBuilder headerJson = new StringBuilder("{");
+        long dataOffset = 0;
+        List<Map.Entry<String, INDArray>> entries = new ArrayList<>(tensors.entrySet());
+        for (int i = 0; i < entries.size(); i++) {
+            Map.Entry<String, INDArray> entry = entries.get(i);
+            INDArray arr = entry.getValue();
+            long dataLength = arr.length() * arr.dataType().width();
+            String dtype = SafeTensorsDtype.fromNd4jType(arr.dataType()).name();
+            headerJson.append("\"").append(entry.getKey()).append("\":{")
+                    .append("\"dtype\":\"").append(dtype).append("\",")
+                    .append("\"shape\":[");
+            long[] shape = arr.shape();
+            for (int j = 0; j < shape.length; j++) {
+                headerJson.append(shape[j]);
+                if (j < shape.length - 1) headerJson.append(",");
+            }
+            headerJson.append("],\"data_offsets\":[").append(dataOffset).append(",")
+                    .append(dataOffset + dataLength).append("]}");
+            if (i < entries.size() - 1) headerJson.append(",");
+            dataOffset += dataLength;
+        }
+        headerJson.append("}");
+        byte[] headerBytes = headerJson.toString().getBytes(StandardCharsets.UTF_8);
+        try (RandomAccessFile raf = new RandomAccessFile(file, "rw");
+             FileChannel channel = raf.getChannel()) {
+            ByteBuffer sizeBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            sizeBuf.putLong(headerBytes.length);
+            sizeBuf.flip();
+            channel.write(sizeBuf);
+            channel.write(ByteBuffer.wrap(headerBytes));
+            for (INDArray arr : tensors.values()) {
+                ByteBuffer dataBuf = arr.data().asNio();
+                dataBuf.order(ByteOrder.LITTLE_ENDIAN);
+                channel.write(dataBuf);
+            }
+        }
     }
 
     private static INDArray rand(long... shape) {

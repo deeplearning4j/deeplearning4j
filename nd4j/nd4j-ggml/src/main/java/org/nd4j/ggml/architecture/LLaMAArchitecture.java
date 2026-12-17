@@ -1264,7 +1264,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
             throw new IllegalArgumentException("Layer " + layerIdx + " GDN value-head order "
                     + declaredOrder + " is neither GDN_V_HEADS_GROUPED nor GDN_V_HEADS_TILED");
         }
-        if (declaredOrder == ArchitectureConfig.GDN_V_HEADS_GROUPED && numGdnHeads != numKeyHeads) {
+        if (declaredOrder == ArchitectureConfig.GDN_V_HEADS_GROUPED && numGdnHeads % numKeyHeads != 0) {
             // GROUPED stores value head h at flat position h and the op maps it to q/k head
             // h / group: a value-head count that is not a whole multiple of the key-head
             // count has no grouped placement.

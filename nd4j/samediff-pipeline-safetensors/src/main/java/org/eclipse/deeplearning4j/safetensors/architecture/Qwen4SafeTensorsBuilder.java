@@ -21,7 +21,9 @@
 package org.eclipse.deeplearning4j.safetensors.architecture;
 
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
 import org.nd4j.ggml.architecture.QuantizedLinear;
 import org.nd4j.ggml.architecture.Qwen4Architecture;
@@ -39,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * SafeTensors architecture builder for the Qwen4 model family ({@code qwen4}, {@code qwen4_moe},
@@ -112,8 +115,28 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     }
 
     @Override
+    public boolean shouldLoadTensor(String tensorName, Map<String, Object> config) {
+        if (tensorName == null) {
+            return false;
+        }
+        // Vision encoder weights are not consumed by the text decoder graph; skipping them
+        // avoids unnecessary disk I/O and RAM on multimodal checkpoints (e.g. Qwen3.8-Flash-Next).
+        return !tensorName.startsWith("model.visual.") && !tensorName.startsWith("visual.");
+    }
+
+    @Override
     public SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config) {
-        return buildGraph(weights, config, ConversionOptions.forInference());
+        return buildGraph(weights, config, (PipelineLoader.LoadConfig) null);
+    }
+
+    @Override
+    public SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config,
+                               PipelineLoader.LoadConfig loadConfig) {
+        Map<String, Object> textCfg = extractTextConfig(config);
+        DataType targetDtype = resolveTargetDataType(loadConfig, config, textCfg);
+        ConversionOptions options = ConversionOptions.forInference();
+        options.setTargetDataType(targetDtype);
+        return buildGraph(weights, config, options);
     }
 
     /**
@@ -122,12 +145,69 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     public SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config,
                                ConversionOptions options) {
         Map<String, Object> textCfg = extractTextConfig(config);
-        ArchitectureConfig archConfig = parseArchitectureConfig(textCfg);
+        ArchitectureConfig archConfig = parseArchitectureConfig(config);
         long[] fp8BlockSize = parseFp8BlockSize(config, textCfg);
+        ConversionOptions effectiveOptions = options != null ? options : ConversionOptions.forInference();
+        DataType targetDtype = effectiveOptions.getTargetDataType();
 
-        Map<String, INDArray> canonical = translateWeights(weights, archConfig, fp8BlockSize);
+        Map<String, INDArray> canonical = translateWeights(weights, archConfig, fp8BlockSize, targetDtype);
+        if (archConfig.getNumMtpLayers() > 0) {
+            String ehKey = "blk." + archConfig.getNumLayers() + ".nextn.eh_proj.weight";
+            if (!canonical.containsKey(ehKey)) {
+                log.warn("Qwen4 config declares {} MTP layer(s) but {} was not found in weights; "
+                                + "building trunk-only graph without MTP branch",
+                        archConfig.getNumMtpLayers(), ehKey);
+                archConfig.setNumMtpLayers(0);
+            }
+        }
         Qwen4Architecture arch = new Qwen4Architecture();
-        return arch.buildGraph(archConfig, canonical, options != null ? options : ConversionOptions.forInference());
+        return arch.buildGraph(archConfig, canonical, effectiveOptions);
+    }
+
+    private static DataType resolveTargetDataType(PipelineLoader.LoadConfig loadConfig,
+                                                  Map<String, Object> rootConfig,
+                                                  Map<String, Object> textCfg) {
+        DataType nativeDtype = detectNativeCheckpointDtype(rootConfig, textCfg);
+        if (loadConfig == null) {
+            return nativeDtype;
+        }
+        if (loadConfig.convertToFloat32()) {
+            return DataType.FLOAT;
+        }
+        String requested = loadConfig.getDataType();
+        if (requested == null || requested.isBlank() || "auto".equalsIgnoreCase(requested)) {
+            return nativeDtype;
+        }
+        ND4JInferenceWeightDataType policy = ND4JInferenceWeightDataType.fromString(requested);
+        switch (policy) {
+            case FLOAT32:
+                return DataType.FLOAT;
+            case BFLOAT16:
+                return DataType.BFLOAT16;
+            case FLOAT16:
+                return DataType.HALF;
+            case FLOAT8_E4M3:
+            case FLOAT8_E5M2:
+                return nativeDtype;
+            default:
+                return nativeDtype;
+        }
+    }
+
+    private static DataType detectNativeCheckpointDtype(Map<String, Object> rootConfig,
+                                                        Map<String, Object> textCfg) {
+        String raw = getString(textCfg, "dtype",
+                getString(textCfg, "torch_dtype",
+                        getString(rootConfig, "dtype",
+                                getString(rootConfig, "torch_dtype", "float16"))));
+        String norm = raw.toLowerCase(Locale.ROOT);
+        if (norm.contains("bfloat16") || norm.equals("bf16")) {
+            return DataType.BFLOAT16;
+        }
+        if (norm.contains("float32") || norm.equals("fp32") || norm.equals("f32")) {
+            return DataType.FLOAT;
+        }
+        return DataType.HALF;
     }
 
     /**
@@ -196,8 +276,8 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         int pleConvKernel = getInt(cfg, "ple_conv_kernel_size", 4);
         int pleNgramSize = getInt(cfg, "ngram_size", 3);
         int pleHeadsPerNgram = getInt(cfg, "heads_per_ngram", 8);
-        int pleEosTokenId = getFirstInt(cfg, "eos_token_id", 248044);
-        int pleImageTokenId = getInt(cfg, "image_token_id", 0);
+        int pleEosTokenId = getFirstInt(cfg, "eos_token_id", getFirstInt(rawConfig, "eos_token_id", 248044));
+        int pleImageTokenId = getInt(cfg, "image_token_id", getInt(rawConfig, "image_token_id", 0));
 
         // MoE
         int numExperts = getInt(cfg, "num_experts", 0);
@@ -206,7 +286,9 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         int sharedInter = getInt(cfg, "shared_expert_intermediate_size", 0);
 
         // MTP
-        int numMtpLayers = getInt(cfg, "mtp_num_hidden_layers", 0);
+        Map<String, Object> mtpCfg = asMap(cfg.get("mtp"));
+        int numMtpLayers = getInt(cfg, "mtp_num_hidden_layers",
+                mtpCfg != null ? getInt(mtpCfg, "num_hidden_layers", 0) : 0);
 
         ArchitectureConfig.ArchitectureConfigBuilder builder = ArchitectureConfig.builder()
                 .numLayers(numLayers)
@@ -229,6 +311,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 .layerTypes(layerTypes)
                 .fullAttentionInterval(fullAttnInterval)
                 .ssmGroupCount(gdnKeyHeads)
+                .gdnValueHeadOrder(ArchitectureConfig.GDN_V_HEADS_GROUPED)
                 .gdnOutputGateType(gdnOutputGate)
                 .hyperConnectionCount(hcCount)
                 .hyperConnectionLowRank(hcLowRank)
@@ -265,99 +348,232 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     public static Map<String, INDArray> translateWeights(Map<String, INDArray> hfWeights,
                                                          ArchitectureConfig config,
                                                          long[] fp8BlockSize) {
+        return translateWeights(hfWeights, config, fp8BlockSize, null);
+    }
+
+    /**
+     * Translate HuggingFace SafeTensors weight map to canonical GGUF names accepted by
+     * {@link Qwen4Architecture}, casting dense non-FP8 floating weights to {@code targetDtype}
+     * when non-null.
+     */
+    public static Map<String, INDArray> translateWeights(Map<String, INDArray> hfWeights,
+                                                         ArchitectureConfig config,
+                                                         long[] fp8BlockSize,
+                                                         DataType targetDtype) {
         Map<String, INDArray> out = new LinkedHashMap<>();
         String lmPrefix = detectLanguageModelPrefix(hfWeights);
 
         // Embeddings and head
-        putWeight(out, hfWeights, lmPrefix + "embed_tokens.weight", "token_embd.weight", fp8BlockSize);
-        putWeight(out, hfWeights, "lm_head.weight", "output.weight", fp8BlockSize);
+        putWeightAny(out, hfWeights, "token_embd.weight", fp8BlockSize, targetDtype,
+                lmPrefix + "embed_tokens.weight");
+        putWeightAny(out, hfWeights, "output.weight", fp8BlockSize, targetDtype,
+                "lm_head.weight", lmPrefix + "lm_head.weight");
 
-        // Final Hyper-Connection mixer (or standard norm if hc == 1)
-        putRmsNormPlusOne(out, hfWeights, lmPrefix + "hyper_connection_mixer.norm.weight", "output_hc_norm.weight");
-        putWeight(out, hfWeights, lmPrefix + "hyper_connection_mixer.down.weight", "output_hc_down.weight", fp8BlockSize);
-        putWeight(out, hfWeights, lmPrefix + "hyper_connection_mixer.up.weight", "output_hc_up.weight", fp8BlockSize);
-        putRmsNormPlusOne(out, hfWeights, lmPrefix + "norm.weight", "output_norm.weight");
+        // Final Hyper-Connection mixer (official HF qwen4_exp names + short aliases)
+        putRmsNormPlusOneAny(out, hfWeights, "output_hc_norm.weight",
+                lmPrefix + "hyper_connection_mixer.hc_norm.weight",
+                lmPrefix + "hyper_connection_mixer.norm.weight");
+        putWeightAny(out, hfWeights, "output_hc_down.weight", fp8BlockSize, targetDtype,
+                lmPrefix + "hyper_connection_mixer.input_mix_weight_down.weight",
+                lmPrefix + "hyper_connection_mixer.down.weight");
+        putWeightAny(out, hfWeights, "output_hc_up.weight", fp8BlockSize, targetDtype,
+                lmPrefix + "hyper_connection_mixer.input_mix_weight_up.weight",
+                lmPrefix + "hyper_connection_mixer.up.weight");
+        putRmsNormPlusOneAny(out, hfWeights, "output_norm.weight",
+                lmPrefix + "norm.weight");
 
-        // Shared PLE table (either monolithic or sharded across split_ngram_parts)
-        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config);
+        // Shared PLE table (monolithic, ngram_embedding.shard_*, or ngram_embedding_parts.*)
+        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config, targetDtype);
 
-        int totalLayers = config.getNumLayers() + config.getNumMtpLayers();
-        for (int i = 0; i < totalLayers; i++) {
-            String hfLayer = lmPrefix + "layers." + i + ".";
-            String blk = "blk." + i + ".";
+        // Trunk layers 0 .. numLayers - 1
+        int numLayers = config.getNumLayers();
+        for (int i = 0; i < numLayers; i++) {
+            translateLayerWeights(out, hfWeights, lmPrefix + "layers." + i + ".", "blk." + i + ".",
+                    config, fp8BlockSize, targetDtype);
+        }
 
-            // Attention & MLP Hyper-Connections
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "attn_hyper_connection.norm.weight", blk + "hc_attn_norm.weight");
-            putWeight(out, hfWeights, hfLayer + "attn_hyper_connection.down.weight", blk + "hc_attn_down.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "attn_hyper_connection.up.weight", blk + "hc_attn_up.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "attn_hyper_connection.block_inject_weight.weight", blk + "hc_attn_inject.weight", fp8BlockSize);
+        // MTP predictor layers (official HF mtp.* layout OR lmPrefix + layers.<numLayers + m>)
+        for (int m = 0; m < config.getNumMtpLayers(); m++) {
+            int layerIdx = numLayers + m;
+            String blk = "blk." + layerIdx + ".";
+            String mtpLayerPrefix = "mtp.layers." + m + ".";
+            String altLayerPrefix = lmPrefix + "layers." + layerIdx + ".";
+            boolean usesMtpPrefix = hasAnyKeyWithPrefix(hfWeights, mtpLayerPrefix);
+            translateLayerWeights(out, hfWeights, usesMtpPrefix ? mtpLayerPrefix : altLayerPrefix,
+                    blk, config, fp8BlockSize, targetDtype);
 
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "mlp_hyper_connection.norm.weight", blk + "hc_ffn_norm.weight");
-            putWeight(out, hfWeights, hfLayer + "mlp_hyper_connection.down.weight", blk + "hc_ffn_down.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp_hyper_connection.up.weight", blk + "hc_ffn_up.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp_hyper_connection.block_inject_weight.weight", blk + "hc_ffn_inject.weight", fp8BlockSize);
+            String nextnPrefix = blk + "nextn.";
+            putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "enorm.weight",
+                    "mtp.pre_fc_norm_embedding.weight",
+                    "mtp.layers." + m + ".pre_fc_norm_embedding.weight");
+            putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "hnorm.weight",
+                    "mtp.pre_fc_norm_hidden.weight",
+                    "mtp.layers." + m + ".pre_fc_norm_hidden.weight");
 
-            // Standard norms (when hc == 1)
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "input_layernorm.weight", blk + "attn_norm.weight");
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "post_attention_layernorm.weight", blk + "post_attention_norm.weight");
-
-            // Linear attention (GDN)
-            putWeight(out, hfWeights, hfLayer + "linear_attn.in_proj_qkv.weight", blk + "attn_qkv.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "linear_attn.in_proj_z.weight", blk + "attn_gate.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "linear_attn.in_proj_b.weight", blk + "ssm_beta.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "linear_attn.in_proj_a.weight", blk + "ssm_alpha.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "linear_attn.out_proj.weight", blk + "ssm_out.weight", fp8BlockSize);
-            putConv1dWeight(out, hfWeights, hfLayer + "linear_attn.conv1d.weight", blk + "ssm_conv1d.weight");
-            if (hfWeights.containsKey(hfLayer + "linear_attn.A_log")) {
-                INDArray aLog = hfWeights.get(hfLayer + "linear_attn.A_log").castTo(DataType.FLOAT);
-                out.put(blk + "ssm_a", Transforms.exp(aLog, true).negi());
+            // Official HF Qwen4Exp splits eh_proj into mtp.fc_embedding.weight [D,D] and mtp.fc_hidden.weight [D,D]
+            INDArray fcEmb = hfWeights.get("mtp.fc_embedding.weight");
+            INDArray fcHid = hfWeights.get("mtp.fc_hidden.weight");
+            if (fcEmb != null && fcHid != null) {
+                INDArray fusedEh = Nd4j.concat(1,
+                        convertDenseWeight(fcEmb, targetDtype),
+                        convertDenseWeight(fcHid, targetDtype));
+                out.put(nextnPrefix + "eh_proj.weight", fusedEh);
+            } else {
+                putWeightAny(out, hfWeights, nextnPrefix + "eh_proj.weight", fp8BlockSize, targetDtype,
+                        "mtp.eh_proj.weight", "mtp.fc.weight");
             }
-            if (hfWeights.containsKey(hfLayer + "linear_attn.dt_bias")) {
-                out.put(blk + "ssm_dt.bias", hfWeights.get(hfLayer + "linear_attn.dt_bias"));
-            }
-            // Qwen4ExpTextRMSNormGated initializes weight=ones and uses w directly (NO +1 fold)
-            if (hfWeights.containsKey(hfLayer + "linear_attn.norm.weight")) {
-                out.put(blk + "ssm_norm.weight", hfWeights.get(hfLayer + "linear_attn.norm.weight"));
-            }
 
-            // Full / QSA Attention
-            putWeight(out, hfWeights, hfLayer + "self_attn.q_proj.weight", blk + "attn_q.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "self_attn.k_proj.weight", blk + "attn_k.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "self_attn.v_proj.weight", blk + "attn_v.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "self_attn.o_proj.weight", blk + "attn_output.weight", fp8BlockSize);
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "self_attn.q_norm.weight", blk + "attn_q_norm.weight");
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "self_attn.k_norm.weight", blk + "attn_k_norm.weight");
+            // MTP head Hyper-Connection mixer
+            putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "hc_head_norm.weight",
+                    "mtp.hyper_connection_mixer.hc_norm.weight",
+                    "mtp.hyper_connection_mixer.norm.weight");
+            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_down.weight", fp8BlockSize, targetDtype,
+                    "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
+                    "mtp.hyper_connection_mixer.down.weight");
+            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_up.weight", fp8BlockSize, targetDtype,
+                    "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
+                    "mtp.hyper_connection_mixer.up.weight");
 
-            // QSA Indexer (split fused index_qk_proj or copy separate q/k)
-            translateQsaIndexerWeights(out, hfWeights, hfLayer + "self_attn.indexer.", blk + "indexer.", config, fp8BlockSize);
-
-            // PLE / Engram
-            putWeight(out, hfWeights, hfLayer + "ple.key_proj.weight", blk + "ple_key.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "ple.value_proj.weight", blk + "ple_value.weight", fp8BlockSize);
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "ple.key_norm.weight", blk + "ple_norm_key.weight");
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "ple.query_norm.weight", blk + "ple_norm_query.weight");
-            putRmsNormPlusOne(out, hfWeights, hfLayer + "ple.conv_norm.weight", blk + "ple_norm_conv.weight");
-            putConv1dWeight(out, hfWeights, hfLayer + "ple.conv.weight", blk + "ple_conv1d.weight");
-
-            // FFN (Dense or MoE)
-            putWeight(out, hfWeights, hfLayer + "mlp.gate_proj.weight", blk + "ffn_gate.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.up_proj.weight", blk + "ffn_up.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.down_proj.weight", blk + "ffn_down.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.gate.weight", blk + "ffn_gate_inp.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.experts.gate_up_proj", blk + "ffn_gate_up_exps.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.experts.down_proj", blk + "ffn_down_exps.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.shared_expert.gate_proj.weight", blk + "ffn_gate_shexp.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.shared_expert.up_proj.weight", blk + "ffn_up_shexp.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.shared_expert.down_proj.weight", blk + "ffn_down_shexp.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfLayer + "mlp.shared_expert_gate.weight", blk + "ffn_gate_inp_shexp.weight", fp8BlockSize);
+            // Optional dedicated MTP embedding / head weights
+            putWeightAny(out, hfWeights, nextnPrefix + "embed_tokens.weight", fp8BlockSize, targetDtype,
+                    "mtp.embed_tokens.weight");
+            putWeightAny(out, hfWeights, nextnPrefix + "shared_head_head.weight", fp8BlockSize, targetDtype,
+                    "mtp.shared_head.head.weight", "mtp.lm_head.weight");
+            putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "shared_head_norm.weight",
+                    "mtp.shared_head.norm.weight", "mtp.norm.weight");
         }
 
         return out;
     }
 
+    private static void translateLayerWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                              String hfLayer, String blk,
+                                              ArchitectureConfig config, long[] fp8BlockSize,
+                                              DataType targetDtype) {
+        // Attention & MLP Hyper-Connections (official HF qwen4_exp names + short aliases)
+        putRmsNormPlusOneAny(out, hfWeights, blk + "hc_attn_norm.weight",
+                hfLayer + "attn_hyper_connection.hc_norm.weight",
+                hfLayer + "attn_hyper_connection.norm.weight");
+        putWeightAny(out, hfWeights, blk + "hc_attn_down.weight", fp8BlockSize, targetDtype,
+                hfLayer + "attn_hyper_connection.input_mix_weight_down.weight",
+                hfLayer + "attn_hyper_connection.down.weight");
+        putWeightAny(out, hfWeights, blk + "hc_attn_up.weight", fp8BlockSize, targetDtype,
+                hfLayer + "attn_hyper_connection.input_mix_weight_up.weight",
+                hfLayer + "attn_hyper_connection.up.weight");
+        putWeightAny(out, hfWeights, blk + "hc_attn_inject.weight", fp8BlockSize, targetDtype,
+                hfLayer + "attn_hyper_connection.block_inject_weight.weight");
+
+        putRmsNormPlusOneAny(out, hfWeights, blk + "hc_ffn_norm.weight",
+                hfLayer + "mlp_hyper_connection.hc_norm.weight",
+                hfLayer + "mlp_hyper_connection.norm.weight");
+        putWeightAny(out, hfWeights, blk + "hc_ffn_down.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp_hyper_connection.input_mix_weight_down.weight",
+                hfLayer + "mlp_hyper_connection.down.weight");
+        putWeightAny(out, hfWeights, blk + "hc_ffn_up.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp_hyper_connection.input_mix_weight_up.weight",
+                hfLayer + "mlp_hyper_connection.up.weight");
+        putWeightAny(out, hfWeights, blk + "hc_ffn_inject.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp_hyper_connection.block_inject_weight.weight");
+
+        // Standard norms (when hc == 1)
+        putRmsNormPlusOneAny(out, hfWeights, blk + "attn_norm.weight",
+                hfLayer + "input_layernorm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "post_attention_norm.weight",
+                hfLayer + "post_attention_layernorm.weight");
+
+        // Linear attention (GDN)
+        putWeightAny(out, hfWeights, blk + "attn_qkv.weight", fp8BlockSize, targetDtype,
+                hfLayer + "linear_attn.in_proj_qkv.weight");
+        putWeightAny(out, hfWeights, blk + "attn_gate.weight", fp8BlockSize, targetDtype,
+                hfLayer + "linear_attn.in_proj_z.weight");
+        putWeightAny(out, hfWeights, blk + "ssm_beta.weight", fp8BlockSize, targetDtype,
+                hfLayer + "linear_attn.in_proj_b.weight");
+        putWeightAny(out, hfWeights, blk + "ssm_alpha.weight", fp8BlockSize, targetDtype,
+                hfLayer + "linear_attn.in_proj_a.weight");
+        putWeightAny(out, hfWeights, blk + "ssm_out.weight", fp8BlockSize, targetDtype,
+                hfLayer + "linear_attn.out_proj.weight");
+        putConv1dWeightAny(out, hfWeights, blk + "ssm_conv1d.weight", targetDtype,
+                hfLayer + "linear_attn.conv1d.weight");
+        if (hfWeights.containsKey(hfLayer + "linear_attn.A_log")) {
+            INDArray aLog = hfWeights.get(hfLayer + "linear_attn.A_log").castTo(DataType.FLOAT);
+            out.put(blk + "ssm_a", Transforms.exp(aLog, true).negi());
+        }
+        if (hfWeights.containsKey(hfLayer + "linear_attn.dt_bias")) {
+            out.put(blk + "ssm_dt.bias", hfWeights.get(hfLayer + "linear_attn.dt_bias").castTo(DataType.FLOAT));
+        }
+        // Qwen4ExpTextRMSNormGated initializes weight=ones and uses w directly (NO +1 fold)
+        if (hfWeights.containsKey(hfLayer + "linear_attn.norm.weight")) {
+            out.put(blk + "ssm_norm.weight", hfWeights.get(hfLayer + "linear_attn.norm.weight").castTo(DataType.FLOAT));
+        }
+
+        // Full / QSA Attention
+        putWeightAny(out, hfWeights, blk + "attn_q.weight", fp8BlockSize, targetDtype,
+                hfLayer + "self_attn.q_proj.weight");
+        putWeightAny(out, hfWeights, blk + "attn_k.weight", fp8BlockSize, targetDtype,
+                hfLayer + "self_attn.k_proj.weight");
+        putWeightAny(out, hfWeights, blk + "attn_v.weight", fp8BlockSize, targetDtype,
+                hfLayer + "self_attn.v_proj.weight");
+        putWeightAny(out, hfWeights, blk + "attn_output.weight", fp8BlockSize, targetDtype,
+                hfLayer + "self_attn.o_proj.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "attn_q_norm.weight",
+                hfLayer + "self_attn.q_norm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "attn_k_norm.weight",
+                hfLayer + "self_attn.k_norm.weight");
+
+        // QSA Indexer (split fused index_qk_proj or copy separate q/k)
+        translateQsaIndexerWeights(out, hfWeights, hfLayer + "self_attn.indexer.", blk + "indexer.",
+                config, fp8BlockSize, targetDtype);
+
+        // PLE / Engram (official HF qwen4_exp names + aliases)
+        putWeightAny(out, hfWeights, blk + "ple_key.weight", fp8BlockSize, targetDtype,
+                hfLayer + "ple.key_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ple_value.weight", fp8BlockSize, targetDtype,
+                hfLayer + "ple.value_proj.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "ple_norm_key.weight",
+                hfLayer + "ple.norm_key.weight", hfLayer + "ple.key_norm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "ple_norm_query.weight",
+                hfLayer + "ple.norm_query.weight", hfLayer + "ple.query_norm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blk + "ple_norm_conv.weight",
+                hfLayer + "ple.norm_conv.weight", hfLayer + "ple.conv_norm.weight");
+        putConv1dWeightAny(out, hfWeights, blk + "ple_conv1d.weight", targetDtype,
+                hfLayer + "ple.conv1d.weight", hfLayer + "ple.conv.weight");
+
+        // FFN (Dense or MoE)
+        putWeightAny(out, hfWeights, blk + "ffn_gate.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.gate_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_up.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.up_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_down.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.down_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_gate_inp.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.gate.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_gate_up_exps.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.experts.gate_up_proj");
+        putWeightAny(out, hfWeights, blk + "ffn_down_exps.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.experts.down_proj");
+        putWeightAny(out, hfWeights, blk + "ffn_gate_shexp.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.shared_expert.gate_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_up_shexp.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.shared_expert.up_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_down_shexp.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.shared_expert.down_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_gate_inp_shexp.weight", fp8BlockSize, targetDtype,
+                hfLayer + "mlp.shared_expert_gate.weight");
+    }
+
+    private static boolean hasAnyKeyWithPrefix(Map<String, INDArray> map, String prefix) {
+        for (String key : map.keySet()) {
+            if (key.startsWith(prefix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void translateQsaIndexerWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                                    String hfIdxPrefix, String blkIdxPrefix,
-                                                   ArchitectureConfig config, long[] fp8BlockSize) {
+                                                   ArchitectureConfig config, long[] fp8BlockSize,
+                                                   DataType targetDtype) {
         String fusedKey = hfIdxPrefix + "index_qk_proj.weight";
         if (hfWeights.containsKey(fusedKey)) {
             INDArray qk = hfWeights.get(fusedKey);
@@ -365,8 +581,10 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             int idxHeads = config.getIndexerNumHeads() > 0 ? config.getIndexerNumHeads() : 4;
             int qRows = idxHeads * idxDim;
             int totalRows = (int) qk.size(0);
-            INDArray qPart = qk.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup();
-            INDArray kPart = qk.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup();
+            INDArray qPart = convertDenseWeight(
+                    qk.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup(), targetDtype);
+            INDArray kPart = convertDenseWeight(
+                    qk.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup(), targetDtype);
             out.put(blkIdxPrefix + "q_proj.weight", qPart);
             out.put(blkIdxPrefix + "k_proj.weight", kPart);
 
@@ -388,38 +606,105 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 }
             }
         } else {
-            putWeight(out, hfWeights, hfIdxPrefix + "index_q_proj.weight", blkIdxPrefix + "q_proj.weight", fp8BlockSize);
-            putWeight(out, hfWeights, hfIdxPrefix + "index_k_proj.weight", blkIdxPrefix + "k_proj.weight", fp8BlockSize);
+            putWeightAny(out, hfWeights, blkIdxPrefix + "q_proj.weight", fp8BlockSize, targetDtype,
+                    hfIdxPrefix + "index_q_proj.weight");
+            putWeightAny(out, hfWeights, blkIdxPrefix + "k_proj.weight", fp8BlockSize, targetDtype,
+                    hfIdxPrefix + "index_k_proj.weight");
         }
-        putRmsNormPlusOne(out, hfWeights, hfIdxPrefix + "q_layernorm.weight", blkIdxPrefix + "q_norm.weight");
-        putRmsNormPlusOne(out, hfWeights, hfIdxPrefix + "k_layernorm.weight", blkIdxPrefix + "k_norm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blkIdxPrefix + "q_norm.weight",
+                hfIdxPrefix + "q_layernorm.weight");
+        putRmsNormPlusOneAny(out, hfWeights, blkIdxPrefix + "k_norm.weight",
+                hfIdxPrefix + "k_layernorm.weight");
     }
 
     private static void assemblePleEmbeddingTable(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
-                                                  String lmPrefix, ArchitectureConfig config) {
+                                                  String lmPrefix, ArchitectureConfig config,
+                                                  DataType targetDtype) {
         if (config.getPleLayerIds() == null || config.getPleLayerIds().isEmpty()) {
             return;
         }
         int firstPle = config.getPleLayerIds().get(0);
-        String monoKey = lmPrefix + "layers." + firstPle + ".ple.ple_embedding.ngram_embedding.weight";
+        String pleEmbPrefix = lmPrefix + "layers." + firstPle + ".ple.ple_embedding.";
+
+        // Extract PLE hash metadata tensors if present in the SafeTensors checkpoint
+        extractLongVector(hfWeights.get(pleEmbPrefix + "layer_multipliers"), config::setPleLayerMultipliers);
+        extractLongVector(hfWeights.get(pleEmbPrefix + "ngram_heads_offsets"), config::setPleHeadOffsets);
+        extractLongVector(hfWeights.get(pleEmbPrefix + "ngram_heads_vocab_sizes"), config::setPleHeadVocabSizes);
+
+        String monoKey = pleEmbPrefix + "ngram_embedding.weight";
         if (hfWeights.containsKey(monoKey)) {
-            out.put("per_layer_token_embd.weight", hfWeights.get(monoKey));
+            out.put("per_layer_token_embd.weight", convertDenseWeight(hfWeights.get(monoKey), targetDtype));
             return;
         }
-        // Check sharded ngram_embedding_parts.0..N-1.weight
+
+        // Check both official HF ngram_embedding.shard_<p>.weight and legacy ngram_embedding_parts.<p>.weight
+        List<INDArray> parts = collectIndexedShards(hfWeights, pleEmbPrefix + "ngram_embedding.shard_", ".weight");
+        if (parts.isEmpty()) {
+            parts = collectIndexedShards(hfWeights, pleEmbPrefix + "ngram_embedding_parts.", ".weight");
+        }
+        if (parts.isEmpty()) {
+            return;
+        }
+        if (parts.size() == 1) {
+            out.put("per_layer_token_embd.weight", convertDenseWeight(parts.get(0), targetDtype));
+            return;
+        }
+
+        long totalRows = 0;
+        long cols = parts.get(0).size(1);
+        DataType tableDtype = targetDtype != null ? targetDtype : parts.get(0).dataType();
+        for (INDArray shard : parts) {
+            totalRows += shard.size(0);
+        }
+        INDArray combined = Nd4j.createUninitialized(tableDtype, new long[]{totalRows, cols}, 'c');
+        long rowOffset = 0;
+        for (INDArray shard : parts) {
+            long rows = shard.size(0);
+            INDArray src = shard.dataType() == tableDtype ? shard : shard.castTo(tableDtype);
+            combined.get(NDArrayIndex.interval(rowOffset, rowOffset + rows), NDArrayIndex.all()).assign(src);
+            if (src != shard) {
+                src.close();
+            }
+            rowOffset += rows;
+        }
+        out.put("per_layer_token_embd.weight", combined);
+    }
+
+    private static List<INDArray> collectIndexedShards(Map<String, INDArray> hfWeights, String prefix, String suffix) {
         List<INDArray> parts = new ArrayList<>();
-        String partPrefix = lmPrefix + "layers." + firstPle + ".ple.ple_embedding.ngram_embedding_parts.";
         for (int p = 0; ; p++) {
-            INDArray shard = hfWeights.get(partPrefix + p + ".weight");
+            INDArray shard = hfWeights.get(prefix + p + suffix);
             if (shard == null) {
                 break;
             }
             parts.add(shard);
         }
-        if (!parts.isEmpty()) {
-            INDArray combined = parts.size() == 1 ? parts.get(0) : Nd4j.concat(0, parts.toArray(new INDArray[0]));
-            out.put("per_layer_token_embd.weight", combined);
+        return parts;
+    }
+
+    private static void extractLongVector(INDArray arr, Consumer<List<Long>> setter) {
+        if (arr == null || arr.isEmpty()) {
+            return;
         }
+        long len = arr.length();
+        List<Long> values = new ArrayList<>((int) len);
+        INDArray flat = arr.reshape(len);
+        for (long i = 0; i < len; i++) {
+            values.add(flat.getLong(i));
+        }
+        setter.accept(values);
+    }
+
+    private static INDArray convertDenseWeight(INDArray arr, DataType targetDtype) {
+        if (arr == null || targetDtype == null) {
+            return arr;
+        }
+        DataType src = arr.dataType();
+        if (src == targetDtype || !src.isFPType()
+                || src == DataType.FLOAT8 || src == DataType.FLOAT8_E5M2) {
+            return arr;
+        }
+        return arr.castTo(targetDtype);
     }
 
     private static String detectLanguageModelPrefix(Map<String, INDArray> hfWeights) {
@@ -431,42 +716,48 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         return "model.";
     }
 
-    private static void putWeight(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
-                                  String hfKey, String canonicalKey, long[] fp8BlockSize) {
-        INDArray arr = hfWeights.get(hfKey);
-        if (arr == null) {
-            return;
-        }
-        out.put(canonicalKey, arr);
-        String scaleKey = hfKey.endsWith(".weight")
-                ? hfKey + "_scale_inv"
-                : hfKey + "_scale_inv";
-        INDArray scaleInv = hfWeights.get(scaleKey);
-        if (scaleInv != null) {
-            out.put(canonicalKey + QuantizedLinear.FP8_BLOCK_SCALE, scaleInv);
-            out.put(canonicalKey + QuantizedLinear.FP8_BLOCK_SIZE, Nd4j.createFromArray(fp8BlockSize));
+    private static void putWeightAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                     String canonicalKey, long[] fp8BlockSize, DataType targetDtype,
+                                     String... hfKeys) {
+        for (String hfKey : hfKeys) {
+            INDArray arr = hfWeights.get(hfKey);
+            if (arr != null) {
+                String scaleKey = hfKey + "_scale_inv";
+                INDArray scaleInv = hfWeights.get(scaleKey);
+                if (scaleInv != null) {
+                    out.put(canonicalKey, arr);
+                    out.put(canonicalKey + QuantizedLinear.FP8_BLOCK_SCALE, scaleInv);
+                    out.put(canonicalKey + QuantizedLinear.FP8_BLOCK_SIZE, Nd4j.createFromArray(fp8BlockSize));
+                } else {
+                    out.put(canonicalKey, convertDenseWeight(arr, targetDtype));
+                }
+                return;
+            }
         }
     }
 
-    private static void putRmsNormPlusOne(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
-                                          String hfKey, String canonicalKey) {
-        INDArray arr = hfWeights.get(hfKey);
-        if (arr == null) {
-            return;
+    private static void putRmsNormPlusOneAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                             String canonicalKey, String... hfKeys) {
+        for (String hfKey : hfKeys) {
+            INDArray arr = hfWeights.get(hfKey);
+            if (arr != null) {
+                out.put(canonicalKey, arr.castTo(DataType.FLOAT).addi(1.0f));
+                return;
+            }
         }
-        out.put(canonicalKey, arr.castTo(DataType.FLOAT).addi(1.0f));
     }
 
-    private static void putConv1dWeight(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
-                                        String hfKey, String canonicalKey) {
-        INDArray arr = hfWeights.get(hfKey);
-        if (arr == null) {
-            return;
-        }
-        if (arr.rank() == 3 && arr.size(1) == 1) {
-            out.put(canonicalKey, arr.reshape(arr.size(0), arr.size(2)));
-        } else {
-            out.put(canonicalKey, arr);
+    private static void putConv1dWeightAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                           String canonicalKey, DataType targetDtype, String... hfKeys) {
+        for (String hfKey : hfKeys) {
+            INDArray arr = hfWeights.get(hfKey);
+            if (arr != null) {
+                INDArray shaped = (arr.rank() == 3 && arr.size(1) == 1)
+                        ? arr.reshape(arr.size(0), arr.size(2)).dup()
+                        : arr;
+                out.put(canonicalKey, convertDenseWeight(shaped, targetDtype));
+                return;
+            }
         }
     }
 

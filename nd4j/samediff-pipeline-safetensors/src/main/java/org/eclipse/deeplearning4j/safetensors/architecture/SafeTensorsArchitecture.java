@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.safetensors.architecture;
 
+import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
@@ -65,6 +66,23 @@ public interface SafeTensorsArchitecture {
      * @return the constructed SameDiff graph with weights as constants
      */
     SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config);
+
+    /**
+     * Build a SameDiff compute graph honoring {@link PipelineLoader.LoadConfig} (target weight dtype,
+     * dequantization policy, etc.). Implementations that support dtype conversion override this method.
+     */
+    default SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config,
+                                PipelineLoader.LoadConfig loadConfig) {
+        return buildGraph(weights, config);
+    }
+
+    /**
+     * Predicate allowing an architecture builder to skip unneeded tensors (e.g. vision encoder weights
+     * in a text-only LLM conversion) before reading them from disk.
+     */
+    default boolean shouldLoadTensor(String tensorName, Map<String, Object> config) {
+        return true;
+    }
 
     /**
      * Get the HuggingFace weight name to SameDiff variable name mappings.
