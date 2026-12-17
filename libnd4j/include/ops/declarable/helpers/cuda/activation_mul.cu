@@ -21,10 +21,14 @@
 #include <ops/declarable/helpers/activation_mul.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 #include <math/KernelMathConstants.h>
 #include <ops/ops.h>
+
+#include <algorithm>
+#include <cstdint>
 
 #include "execution/cuda/LaunchDims.h"
 
@@ -307,6 +311,504 @@ void geluTanhAndMul(LaunchContext* context, NDArray* gate, NDArray* up, NDArray*
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({output}, {gate, up});
 }
+
+#if NOT_EXCLUDED(OP_fused_gemm_swiglu)
+namespace {
+
+constexpr unsigned int kFusedSwiGLUWarpSize = 32u;
+constexpr int kFusedSwiGLUStagedLoads = 4;
+
+template <typename W>
+struct FusedSwiGLUVec2Unpack {
+    static SD_DEVICE SD_INLINE float2 unpack(uint32_t raw);
+};
+
+#ifdef HAS_FLOAT16
+template <>
+struct FusedSwiGLUVec2Unpack<float16> {
+    static SD_DEVICE SD_INLINE float2 unpack(uint32_t raw) {
+        const __half2 h2 = *reinterpret_cast<const __half2*>(&raw);
+        return __half22float2(h2);
+    }
+};
+#endif
+
+#ifdef HAS_BFLOAT16
+template <>
+struct FusedSwiGLUVec2Unpack<bfloat16> {
+    static SD_DEVICE SD_INLINE float2 unpack(uint32_t raw) {
+        return make_float2(__uint_as_float((raw & 0xFFFFu) << 16),
+                           __uint_as_float(raw & 0xFFFF0000u));
+    }
+};
+#endif
+
+template <typename X>
+static SD_DEVICE SD_INLINE float fusedSwiGLULoadX(const X* p) {
+    if constexpr (std::is_same<X, float>::value) {
+        return __ldg(p);
+    }
+#ifdef HAS_FLOAT16
+    else if constexpr (std::is_same<X, float16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(p));
+        return __half2float(*reinterpret_cast<const __half*>(&raw));
+    }
+#endif
+#ifdef HAS_BFLOAT16
+    else if constexpr (std::is_same<X, bfloat16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(p));
+        return __uint_as_float(static_cast<unsigned int>(raw) << 16);
+    }
+#endif
+    else {
+        return static_cast<float>(*p);
+    }
+}
+
+static SD_DEVICE SD_INLINE float4 fusedSwiGLULoadSplitPartial4(const float4* p) {
+#if defined(__CUDA_ARCH__)
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0, %1, %2, %3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(p));
+    return v;
+#else
+    return *p;
+#endif
+}
+
+static SD_DEVICE SD_INLINE bool fusedSwiGLUArriveTicketWarp0(unsigned int* __restrict__ tickets,
+                                                             unsigned int tile, int splitK) {
+    __syncwarp(0xffffffffu);
+    int isLast = 0;
+    if (threadIdx.x == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        unsigned int ticket;
+        asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(ticket)
+                     : "l"(tickets + tile)
+                     : "memory");
+        isLast = (ticket == static_cast<unsigned int>(splitK - 1)) ? 1 : 0;
+        if (isLast) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            tickets[tile] = 0u;
+        }
+#else
+        __threadfence();
+        const unsigned int ticket = atomicAdd(tickets + tile, 1u);
+        isLast = (ticket == static_cast<unsigned int>(splitK - 1)) ? 1 : 0;
+        if (isLast) {
+            tickets[tile] = 0u;
+        }
+#endif
+    }
+    __syncwarp(0xffffffffu);
+    return __shfl_sync(0xffffffffu, isLast, 0) != 0;
+}
+
+template <typename Y>
+static SD_DEVICE SD_INLINE void storeFusedSwiGLUPair(Y* __restrict__ y, LongType row0,
+                                                     float g0, float g1, float u0, float u1) {
+    // Match siluAndMulKernel exactly: Swish rounds to Y storage once, then multiplies in float.
+    const Y g0y = static_cast<Y>(g0);
+    const Y g1y = static_cast<Y>(g1);
+    const Y u0y = static_cast<Y>(u0);
+    const Y u1y = static_cast<Y>(u1);
+    const Y s0 = simdOps::Swish<Y>::op(g0y, nullptr);
+    const Y s1 = simdOps::Swish<Y>::op(g1y, nullptr);
+    y[row0]     = static_cast<Y>(static_cast<float>(s0) * static_cast<float>(u0y));
+    y[row0 + 1] = static_cast<Y>(static_cast<float>(s1) * static_cast<float>(u1y));
+}
+
+// Single-kernel decode SwiGLU GEMV: y = silu(x @ wGate) * (x @ wUp) for M == 1,
+// row-major [K, N] HALF/BFLOAT16 weights, deterministic Split-K with release/acquire
+// atomic ticket (reuses the exact split-K geometry of mixedGemvColumnVec2SplitKernel
+// while reading x once for both projections and eliminating the separate swish_mul launch).
+template <typename W, typename X, typename Y>
+static SD_KERNEL void fusedGemvSwiGLUColumnVec2SplitKernel(
+    const W* __restrict__ wGate, const W* __restrict__ wUp, const X* __restrict__ x,
+    float4* __restrict__ splitOut, unsigned int* __restrict__ tickets, Y* __restrict__ y,
+    LongType K, LongType N, int splitK) {
+    extern __shared__ double fusedSwiGLUSplitShared[];
+    float* partials = reinterpret_cast<float*>(fusedSwiGLUSplitShared);
+    const LongType colPair = static_cast<LongType>(blockIdx.x) * kFusedSwiGLUWarpSize + threadIdx.x;
+    const LongType row0 = colPair * 2;
+    const LongType depthStridePairs = N / 2;
+    const int splitIdx = static_cast<int>(blockIdx.y);
+    const LongType perSplit = (K + splitK - 1) / splitK;
+    const LongType kStart = static_cast<LongType>(splitIdx) * perSplit;
+    const LongType kEnd = (kStart + perSplit < K) ? (kStart + perSplit) : K;
+
+    float g0 = 0.0f, g1 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f;
+    if (row0 < N && kStart < kEnd) {
+        const uint32_t* __restrict__ gPairs = reinterpret_cast<const uint32_t*>(wGate);
+        const uint32_t* __restrict__ uPairs = reinterpret_cast<const uint32_t*>(wUp);
+        const LongType step = blockDim.y;
+        const LongType stepPairs = step * depthStridePairs;
+        const LongType unrollSpan = step * (kFusedSwiGLUStagedLoads - 1);
+        LongType first = kStart + threadIdx.y;
+        const uint32_t* gPtr = gPairs + first * depthStridePairs + colPair;
+        const uint32_t* uPtr = uPairs + first * depthStridePairs + colPair;
+        for (; first + unrollSpan < kEnd; first += step * kFusedSwiGLUStagedLoads) {
+            uint32_t rawG[kFusedSwiGLUStagedLoads];
+            uint32_t rawU[kFusedSwiGLUStagedLoads];
+            float xVal[kFusedSwiGLUStagedLoads];
+#pragma unroll
+            for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                rawG[j] = __ldg(gPtr + j * stepPairs);
+                rawU[j] = __ldg(uPtr + j * stepPairs);
+                xVal[j] = fusedSwiGLULoadX(x + first + j * step);
+            }
+            gPtr += kFusedSwiGLUStagedLoads * stepPairs;
+            uPtr += kFusedSwiGLUStagedLoads * stepPairs;
+#pragma unroll
+            for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                const float2 fg = FusedSwiGLUVec2Unpack<W>::unpack(rawG[j]);
+                const float2 fu = FusedSwiGLUVec2Unpack<W>::unpack(rawU[j]);
+                g0 = fmaf(fg.x, xVal[j], g0);
+                g1 = fmaf(fg.y, xVal[j], g1);
+                u0 = fmaf(fu.x, xVal[j], u0);
+                u1 = fmaf(fu.y, xVal[j], u1);
+            }
+        }
+        for (LongType k = first; k < kEnd; k += step) {
+            const float2 fg = FusedSwiGLUVec2Unpack<W>::unpack(__ldg(gPtr));
+            const float2 fu = FusedSwiGLUVec2Unpack<W>::unpack(__ldg(uPtr));
+            gPtr += stepPairs;
+            uPtr += stepPairs;
+            const float xv = fusedSwiGLULoadX(x + k);
+            g0 = fmaf(fg.x, xv, g0);
+            g1 = fmaf(fg.y, xv, g1);
+            u0 = fmaf(fu.x, xv, u0);
+            u1 = fmaf(fu.y, xv, u1);
+        }
+    }
+    if (threadIdx.y > 0) {
+        const unsigned int base = (threadIdx.y - 1u) * (4u * kFusedSwiGLUWarpSize) + threadIdx.x;
+        partials[base]                            = g0;
+        partials[base + kFusedSwiGLUWarpSize]     = g1;
+        partials[base + 2u * kFusedSwiGLUWarpSize] = u0;
+        partials[base + 3u * kFusedSwiGLUWarpSize] = u1;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+
+    if (row0 < N) {
+        float tg0 = g0, tg1 = g1, tu0 = u0, tu1 = u1;
+        for (unsigned int part = 1; part < blockDim.y; ++part) {
+            const unsigned int base = (part - 1u) * (4u * kFusedSwiGLUWarpSize) + threadIdx.x;
+            tg0 += partials[base];
+            tg1 += partials[base + kFusedSwiGLUWarpSize];
+            tu0 += partials[base + 2u * kFusedSwiGLUWarpSize];
+            tu1 += partials[base + 3u * kFusedSwiGLUWarpSize];
+        }
+        splitOut[static_cast<LongType>(splitIdx) * depthStridePairs + colPair] =
+            make_float4(tg0, tg1, tu0, tu1);
+    }
+    if (fusedSwiGLUArriveTicketWarp0(tickets, blockIdx.x, splitK) && row0 < N) {
+        float tg0 = 0.0f, tg1 = 0.0f, tu0 = 0.0f, tu1 = 0.0f;
+        const float4* splitPtr = splitOut + colPair;
+        for (int s = 0; s < splitK; ++s) {
+            const float4 v = fusedSwiGLULoadSplitPartial4(splitPtr);
+            splitPtr += depthStridePairs;
+            tg0 += v.x;
+            tg1 += v.y;
+            tu0 += v.z;
+            tu1 += v.w;
+        }
+        storeFusedSwiGLUPair(y, row0, tg0, tg1, tu0, tu1);
+    }
+}
+
+template <typename W, typename X, typename Y>
+static SD_KERNEL void fusedGemvSwiGLUColumnVec2Kernel(
+    const W* __restrict__ wGate, const W* __restrict__ wUp, const X* __restrict__ x,
+    Y* __restrict__ y, LongType K, LongType N) {
+    extern __shared__ double fusedSwiGLUShared[];
+    float* partials = reinterpret_cast<float*>(fusedSwiGLUShared);
+    const LongType depthStridePairs = N / 2;
+    const LongType tiles = (N + 2 * kFusedSwiGLUWarpSize - 1) / (2 * kFusedSwiGLUWarpSize);
+    const uint32_t* __restrict__ gPairs = reinterpret_cast<const uint32_t*>(wGate);
+    const uint32_t* __restrict__ uPairs = reinterpret_cast<const uint32_t*>(wUp);
+    const LongType step = blockDim.y;
+    const LongType stepPairs = step * depthStridePairs;
+    const LongType unrollSpan = step * (kFusedSwiGLUStagedLoads - 1);
+
+    for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+        const LongType colPair = tile * kFusedSwiGLUWarpSize + threadIdx.x;
+        const LongType row0 = colPair * 2;
+        float g0 = 0.0f, g1 = 0.0f;
+        float u0 = 0.0f, u1 = 0.0f;
+        if (row0 < N) {
+            LongType first = threadIdx.y;
+            const uint32_t* gPtr = gPairs + first * depthStridePairs + colPair;
+            const uint32_t* uPtr = uPairs + first * depthStridePairs + colPair;
+            for (; first + unrollSpan < K; first += step * kFusedSwiGLUStagedLoads) {
+                uint32_t rawG[kFusedSwiGLUStagedLoads];
+                uint32_t rawU[kFusedSwiGLUStagedLoads];
+                float xVal[kFusedSwiGLUStagedLoads];
+#pragma unroll
+                for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                    rawG[j] = __ldg(gPtr + j * stepPairs);
+                    rawU[j] = __ldg(uPtr + j * stepPairs);
+                    xVal[j] = fusedSwiGLULoadX(x + first + j * step);
+                }
+                gPtr += kFusedSwiGLUStagedLoads * stepPairs;
+                uPtr += kFusedSwiGLUStagedLoads * stepPairs;
+#pragma unroll
+                for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                    const float2 fg = FusedSwiGLUVec2Unpack<W>::unpack(rawG[j]);
+                    const float2 fu = FusedSwiGLUVec2Unpack<W>::unpack(rawU[j]);
+                    g0 = fmaf(fg.x, xVal[j], g0);
+                    g1 = fmaf(fg.y, xVal[j], g1);
+                    u0 = fmaf(fu.x, xVal[j], u0);
+                    u1 = fmaf(fu.y, xVal[j], u1);
+                }
+            }
+            for (LongType k = first; k < K; k += step) {
+                const float2 fg = FusedSwiGLUVec2Unpack<W>::unpack(__ldg(gPtr));
+                const float2 fu = FusedSwiGLUVec2Unpack<W>::unpack(__ldg(uPtr));
+                gPtr += stepPairs;
+                uPtr += stepPairs;
+                const float xv = fusedSwiGLULoadX(x + k);
+                g0 = fmaf(fg.x, xv, g0);
+                g1 = fmaf(fg.y, xv, g1);
+                u0 = fmaf(fu.x, xv, u0);
+                u1 = fmaf(fu.y, xv, u1);
+            }
+        }
+        if (threadIdx.y > 0) {
+            const unsigned int base = (threadIdx.y - 1u) * (4u * kFusedSwiGLUWarpSize) + threadIdx.x;
+            partials[base]                             = g0;
+            partials[base + kFusedSwiGLUWarpSize]      = g1;
+            partials[base + 2u * kFusedSwiGLUWarpSize] = u0;
+            partials[base + 3u * kFusedSwiGLUWarpSize] = u1;
+        }
+        __syncthreads();
+        if (threadIdx.y == 0 && row0 < N) {
+            float tg0 = g0, tg1 = g1, tu0 = u0, tu1 = u1;
+            for (unsigned int part = 1; part < blockDim.y; ++part) {
+                const unsigned int base = (part - 1u) * (4u * kFusedSwiGLUWarpSize) + threadIdx.x;
+                tg0 += partials[base];
+                tg1 += partials[base + kFusedSwiGLUWarpSize];
+                tu0 += partials[base + 2u * kFusedSwiGLUWarpSize];
+                tu1 += partials[base + 3u * kFusedSwiGLUWarpSize];
+            }
+            storeFusedSwiGLUPair(y, row0, tg0, tg1, tu0, tu1);
+        }
+        if (tile + gridDim.x < tiles) __syncthreads();
+    }
+}
+
+struct FusedSwiGLUSplitScratchSlot {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    unsigned int* tickets = nullptr;
+    size_t ticketCount = 0;
+};
+
+static int fusedSwiGLUDeviceSmCount(int device) {
+    static int cached[16] = {};
+    if (device < 0 || device >= 16) return 64;
+    int sm = cached[device];
+    if (sm <= 0) {
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sm <= 0) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "fusedSwiGLUDeviceSmCount");
+            sm = 64;
+        }
+        cached[device] = sm;
+    }
+    return sm;
+}
+
+static bool ensureFusedSwiGLUSplitScratch(int device, size_t neededBytes, size_t neededTiles,
+                                          cudaStream_t* stream, void*& outScratch,
+                                          unsigned int*& outTickets) {
+    static thread_local FusedSwiGLUSplitScratchSlot tl_scratch[16] = {};
+    if (device < 0 || device >= 16) return false;
+    auto& slot = tl_scratch[device];
+    const bool dataOk = slot.ptr != nullptr && slot.bytes >= neededBytes;
+    const bool ticketsOk = slot.tickets != nullptr && slot.ticketCount >= neededTiles;
+    if (dataOk && ticketsOk) {
+        outScratch = slot.ptr;
+        outTickets = slot.tickets;
+        return true;
+    }
+    if (DebugHelper::streamIsBeingCaptured(stream)) return false;
+    if (!dataOk) {
+        if (slot.ptr != nullptr) {
+            cudaStreamSynchronize(*stream);
+            cudaFree(slot.ptr);
+            slot.ptr = nullptr;
+            slot.bytes = 0;
+        }
+        const size_t allocBytes = neededBytes > (512 * 1024) ? neededBytes : (512 * 1024);
+        void* p = nullptr;
+        if (cudaMalloc(&p, allocBytes) != cudaSuccess || p == nullptr) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureFusedSwiGLUSplitScratch");
+            return false;
+        }
+        slot.ptr = p;
+        slot.bytes = allocBytes;
+    }
+    if (!ticketsOk) {
+        if (slot.tickets != nullptr) {
+            cudaStreamSynchronize(*stream);
+            cudaFree(slot.tickets);
+            slot.tickets = nullptr;
+            slot.ticketCount = 0;
+        }
+        const size_t allocTickets = neededTiles > 4096 ? neededTiles : 4096;
+        unsigned int* t = nullptr;
+        if (cudaMalloc(&t, allocTickets * sizeof(unsigned int)) != cudaSuccess || t == nullptr) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureFusedSwiGLUSplitScratch(tickets)");
+            return false;
+        }
+        if (cudaMemset(t, 0, allocTickets * sizeof(unsigned int)) != cudaSuccess) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureFusedSwiGLUSplitScratch(memset)");
+            cudaFree(t);
+            return false;
+        }
+        slot.tickets = t;
+        slot.ticketCount = allocTickets;
+    }
+    outScratch = slot.ptr;
+    outTickets = slot.tickets;
+    return true;
+}
+
+template <typename W, typename X, typename Y>
+static bool launchFusedGemvSwiGLUImpl(LaunchContext* context, NDArray* x, NDArray* wGate,
+                                      NDArray* wUp, NDArray* output, LongType K, LongType N) {
+    const dim3 dims = getLaunchDims("mixed_gemv_columns");
+    if (dims.x == 0 || dims.y < kFusedSwiGLUWarpSize) return false;
+    cudaStream_t* stream = context->getCudaStream();
+    int dev = 0;
+    const bool haveDev = (cudaGetDevice(&dev) == cudaSuccess);
+    const int smCount = haveDev ? fusedSwiGLUDeviceSmCount(dev) : 64;
+    const unsigned int warps = dims.y / kFusedSwiGLUWarpSize;
+    const unsigned int splitWarps = warps >= 4u ? 4u : warps;
+    const LongType vec2Tiles = (N + 2 * kFusedSwiGLUWarpSize - 1) / (2 * kFusedSwiGLUWarpSize);
+
+    void* scratch = nullptr;
+    unsigned int* tickets = nullptr;
+    int splitK = 1;
+    if (haveDev && vec2Tiles >= 1 && vec2Tiles < smCount && vec2Tiles <= 65535 && K >= 256) {
+        const int baseMaxByDepth = static_cast<int>(K / 64 < 16 ? K / 64 : 16);
+        const int maxByDepth = (vec2Tiles * baseMaxByDepth < smCount)
+                                   ? static_cast<int>(K / 32 < 16 ? K / 32 : 16)
+                                   : baseMaxByDepth;
+        const int desired = static_cast<int>((smCount * 2) / vec2Tiles);
+        const int candidateSplitK = desired < maxByDepth ? desired : maxByDepth;
+        if (candidateSplitK >= 2) {
+            const size_t scratchBytes =
+                static_cast<size_t>(candidateSplitK) * static_cast<size_t>(N / 2) * sizeof(float4);
+            if (ensureFusedSwiGLUSplitScratch(dev, scratchBytes, static_cast<size_t>(vec2Tiles),
+                                              stream, scratch, tickets)) {
+                splitK = candidateSplitK;
+            }
+        }
+    }
+
+    NDArray::prepareSpecialUse({output}, {x, wGate, wUp});
+    const void* gBuf = wGate->specialBuffer();
+    const void* uBuf = wUp->specialBuffer();
+    if (gBuf == nullptr || uBuf == nullptr ||
+        (reinterpret_cast<uintptr_t>(gBuf) & 3u) != 0u ||
+        (reinterpret_cast<uintptr_t>(uBuf) & 3u) != 0u) {
+        return false;
+    }
+
+    const auto* wGatePtr = static_cast<const W*>(gBuf);
+    const auto* wUpPtr   = static_cast<const W*>(uBuf);
+    const auto* xPtr     = static_cast<const X*>(x->specialBuffer());
+    auto* yPtr           = static_cast<Y*>(output->specialBuffer());
+
+    if (splitK >= 2) {
+        const size_t splitShared =
+            static_cast<size_t>(4u * kFusedSwiGLUWarpSize * splitWarps) * sizeof(float);
+        const dim3 splitGrid(static_cast<unsigned int>(vec2Tiles), static_cast<unsigned int>(splitK), 1u);
+        fusedGemvSwiGLUColumnVec2SplitKernel<W, X, Y>
+            <<<splitGrid, dim3(kFusedSwiGLUWarpSize, splitWarps), splitShared, *stream>>>(
+                wGatePtr, wUpPtr, xPtr, reinterpret_cast<float4*>(scratch), tickets, yPtr, K, N, splitK);
+    } else {
+        const unsigned int vec2Warps = warps >= 8u ? 8u : warps;
+        const auto blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, vec2Tiles));
+        const size_t shared = std::max<size_t>(
+            dims.z, static_cast<size_t>(4u * kFusedSwiGLUWarpSize * vec2Warps) * sizeof(float));
+        fusedGemvSwiGLUColumnVec2Kernel<W, X, Y>
+            <<<blocks, dim3(kFusedSwiGLUWarpSize, vec2Warps), shared, *stream>>>(
+                wGatePtr, wUpPtr, xPtr, yPtr, K, N);
+    }
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+        DebugHelper::checkGlobalErrorCode("fusedGemvSwiGLUColumnVec2 failed");
+    }
+    NDArray::registerSpecialUse({output}, {x, wGate, wUp});
+    return true;
+}
+
+template <typename W>
+static bool dispatchFusedGemvSwiGLUAct(LaunchContext* context, NDArray* x, NDArray* wGate,
+                                       NDArray* wUp, NDArray* output, LongType K, LongType N) {
+    const DataType xDt = x->dataType();
+    const DataType yDt = output->dataType();
+    if (xDt == DataType::FLOAT32 && yDt == DataType::FLOAT32) {
+        return launchFusedGemvSwiGLUImpl<W, float, float>(context, x, wGate, wUp, output, K, N);
+    }
+#ifdef HAS_FLOAT16
+    if (xDt == DataType::HALF && yDt == DataType::HALF) {
+        return launchFusedGemvSwiGLUImpl<W, float16, float16>(context, x, wGate, wUp, output, K, N);
+    }
+#endif
+#ifdef HAS_BFLOAT16
+    if (xDt == DataType::BFLOAT16 && yDt == DataType::BFLOAT16) {
+        return launchFusedGemvSwiGLUImpl<W, bfloat16, bfloat16>(context, x, wGate, wUp, output, K, N);
+    }
+#endif
+    return false;
+}
+
+}  // namespace
+
+bool tryFusedGemvSwiGLU(LaunchContext* context, NDArray* x, NDArray* wGate, NDArray* wUp,
+                        NDArray* output) {
+    if (context == nullptr || x == nullptr || wGate == nullptr || wUp == nullptr || output == nullptr) {
+        return false;
+    }
+    if (x->isEmpty() || wGate->isEmpty() || wUp->isEmpty() || output->isEmpty()) return false;
+    if (wGate->dataType() != wUp->dataType()) return false;
+    if (wGate->rankOf() != 2 || wUp->rankOf() != 2) return false;
+
+    const LongType K = wGate->sizeAt(0);
+    const LongType N = wGate->sizeAt(1);
+    if (K < 64 || N < 64 || (N & 1) != 0) return false;
+    if (wUp->sizeAt(0) != K || wUp->sizeAt(1) != N) return false;
+    if (x->lengthOf() != K || output->lengthOf() != N) return false;
+
+    // Require dense C-order contiguous inputs/outputs and non-aliasing output buffer.
+    if (x->ordering() != 'c' || !shape::strideDescendingCAscendingF(x->shapeInfo())) return false;
+    if (output->ordering() != 'c' || !shape::strideDescendingCAscendingF(output->shapeInfo())) return false;
+    if (wGate->ordering() != 'c' || !shape::strideDescendingCAscendingF(wGate->shapeInfo()) ||
+        wGate->strideAt(1) != 1 || wGate->strideAt(0) != N) return false;
+    if (wUp->ordering() != 'c' || !shape::strideDescendingCAscendingF(wUp->shapeInfo()) ||
+        wUp->strideAt(1) != 1 || wUp->strideAt(0) != N) return false;
+    if (output->dataBuffer() == x->dataBuffer() || output->dataBuffer() == wGate->dataBuffer() ||
+        output->dataBuffer() == wUp->dataBuffer()) return false;
+
+#ifdef HAS_FLOAT16
+    if (wGate->dataType() == DataType::HALF) {
+        return dispatchFusedGemvSwiGLUAct<float16>(context, x, wGate, wUp, output, K, N);
+    }
+#endif
+#ifdef HAS_BFLOAT16
+    if (wGate->dataType() == DataType::BFLOAT16) {
+        return dispatchFusedGemvSwiGLUAct<bfloat16>(context, x, wGate, wUp, output, K, N);
+    }
+#endif
+    return false;
+}
+#endif  // NOT_EXCLUDED(OP_fused_gemm_swiglu)
 
 }  // namespace helpers
 }  // namespace ops

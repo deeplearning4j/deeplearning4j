@@ -894,19 +894,25 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     auto K = x->sizeAt(-1);
     auto N = wGate->sizeAt(1);
 
+    // Compute flattened M without allocating a view yet so M == 1 decode can take
+    // the zero-temporary single-kernel fused GEMV+SwiGLU path directly.
+    sd::LongType M = 1;
+    for (int d = 0; d < x->rankOf() - 1; d++)
+        M *= x->sizeAt(d);
+
+    if (M == 1 && helpers::tryFusedGemvSwiGLU(block.launchContext(), x, wGate, wUp, output)) {
+        return Status::OK;
+    }
+
     // For rank > 2, flatten leading dims into M so we can do rank-2 matmul
     NDArray* xFlat = nullptr;
-    sd::LongType M = 1;
     bool needReshape = x->rankOf() > 2;
     if (needReshape) {
-        for (int d = 0; d < x->rankOf() - 1; d++)
-            M *= x->sizeAt(d);
         std::vector<sd::LongType> flatShape = {M, K};
         auto xReshaped = x->reshape('c', flatShape, false);
         xFlat = xReshaped;
     } else {
         xFlat = x;
-        M = x->sizeAt(0);
     }
 
     // Allocate C-order temporaries matching flat shape [M, N]

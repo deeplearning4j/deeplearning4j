@@ -714,6 +714,12 @@ void geluTanhAndMul(LaunchContext* context, NDArray* gate, NDArray* up, NDArray*
     NDArray::registerPrimaryUse({output}, {gate, up});
 }
 
+#if NOT_EXCLUDED(OP_fused_gemm_swiglu)
+bool tryFusedGemvSwiGLU(LaunchContext*, NDArray*, NDArray*, NDArray*, NDArray*) {
+    return false;
+}
+#endif
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

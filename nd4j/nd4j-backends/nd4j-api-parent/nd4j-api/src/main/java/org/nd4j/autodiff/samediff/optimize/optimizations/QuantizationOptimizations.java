@@ -35,8 +35,12 @@ import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.shape.StridedSlice;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.*;
 
@@ -1053,6 +1057,328 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             List<String> outputs = sd.outputs();
             if (outputs == null) outputs = Collections.emptyList();
             return org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimize(sd, outputs, optimizers);
+        }
+    }
+
+    /**
+     * Fuses mixed-precision SwiGLU MLP projections (FP32 activation x FP16/BF16 weights)
+     * into {@link FusedGemmSwiglu} so M==1 decode executes in a single CUDA kernel
+     * ({@code fusedGemvSwiGLUColumnVec2SplitKernel}), eliminating the separate
+     * {@code swish_mul} kernel launch and the [1, 2N] intermediate round-trip.
+     *
+     * <p>Matches both horizontally-fused {@code swish_mul(slice(matmul(x, W_gate_up)), slice(matmul(x, W_gate_up)))}
+     * and separate {@code swish_mul(matmul(x, W_gate), matmul(x, W_up))}. Only applies when
+     * activations are FLOAT and static weights are HALF or BFLOAT16, leaving homogeneous
+     * FP16/BF16 Triton matmul islands untouched.
+     */
+    public static class FuseMixedPrecisionGatedMLP implements Optimizer {
+
+        private static final int MIN_K = 64;
+        private static final int MIN_N = 64;
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return Collections.<Class<? extends DifferentialFunction>>singleton(SwishMul.class);
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (op == null || !(op.getOp() instanceof SwishMul)) return false;
+            List<String> inputs = op.getInputsToOp();
+            List<String> outputs = op.getOutputsOfOp();
+            if (inputs == null || inputs.size() != 2 || outputs == null || outputs.size() != 1) {
+                return false;
+            }
+            String gateVarName = inputs.get(0);
+            String upVarName = inputs.get(1);
+            String swishOutName = outputs.get(0);
+            if (gateVarName.equals(upVarName)) return false;
+
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && (graphOutputs.contains(gateVarName) || graphOutputs.contains(upVarName))) {
+                return false;
+            }
+            if (!isSoleConsumer(sd, helper, gateVarName, op.getName())
+                    || !isSoleConsumer(sd, helper, upVarName, op.getName())) {
+                return false;
+            }
+
+            SameDiffOp gateProd = producerOp(sd, helper, gateVarName);
+            SameDiffOp upProd = producerOp(sd, helper, upVarName);
+            if (gateProd == null || upProd == null || gateProd.getOp() == null || upProd.getOp() == null) {
+                return false;
+            }
+
+            // Case A: swish_mul(strided_slice(matmul(x, W_gate_up)), strided_slice(matmul(x, W_gate_up)))
+            if (gateProd.getOp() instanceof StridedSlice && upProd.getOp() instanceof StridedSlice) {
+                return tryFuseSlicedGateUp(sd, helper, op, swishOutName, gateVarName, upVarName,
+                        gateProd, upProd, constantArrays, variablesArrays, graphOutputs);
+            }
+
+            // Case B: swish_mul(matmul(x, W_gate), matmul(x, W_up))
+            if (gateProd.getOp() instanceof Mmul && upProd.getOp() instanceof Mmul) {
+                return tryFuseSeparateGateUp(sd, helper, op, swishOutName, gateVarName, upVarName,
+                        gateProd, upProd, constantArrays, variablesArrays, graphOutputs);
+            }
+            return false;
+        }
+
+        private boolean tryFuseSlicedGateUp(SameDiff sd, OptimizationHelper helper, SameDiffOp swishOp,
+                                            String swishOutName, String gateVarName, String upVarName,
+                                            SameDiffOp gateSliceOp, SameDiffOp upSliceOp,
+                                            ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                            List<String> graphOutputs) {
+            List<String> gateSliceIns = gateSliceOp.getInputsToOp();
+            List<String> upSliceIns = upSliceOp.getInputsToOp();
+            if (gateSliceIns == null || gateSliceIns.size() != 1
+                    || upSliceIns == null || upSliceIns.size() != 1) {
+                return false;
+            }
+            String gateUpVarName = gateSliceIns.get(0);
+            if (!gateUpVarName.equals(upSliceIns.get(0))) return false;
+            if (graphOutputs != null && graphOutputs.contains(gateUpVarName)) return false;
+
+            Variable gateUpVar = lookupVariable(sd, helper, gateUpVarName);
+            if (gateUpVar == null || gateUpVar.getInputsForOp() == null || gateUpVar.getInputsForOp().size() != 2) {
+                return false;
+            }
+            List<String> consumers = gateUpVar.getInputsForOp();
+            boolean exactTwo = (consumers.get(0).equals(gateSliceOp.getName()) && consumers.get(1).equals(upSliceOp.getName()))
+                    || (consumers.get(0).equals(upSliceOp.getName()) && consumers.get(1).equals(gateSliceOp.getName()));
+            if (!exactTwo) return false;
+
+            long[] gateRange = extractLastAxisUnitSlice((StridedSlice) gateSliceOp.getOp());
+            long[] upRange = extractLastAxisUnitSlice((StridedSlice) upSliceOp.getOp());
+            if (gateRange == null || upRange == null) return false;
+            long gateBegin = gateRange[0];
+            long gateEnd = gateRange[1];
+            long upBegin = upRange[0];
+            long upEnd = upRange[1];
+            long width = gateEnd - gateBegin;
+            if (width != (upEnd - upBegin) || width < MIN_N || (width & 1L) != 0L) return false;
+
+            SameDiffOp mmulOp = producerOp(sd, helper, gateUpVarName);
+            if (mmulOp == null || !(mmulOp.getOp() instanceof Mmul)) return false;
+            Mmul mmul = (Mmul) mmulOp.getOp();
+            if (!isEligiblePlainMmul(mmul)) return false;
+            List<String> mmulIns = mmulOp.getInputsToOp();
+            if (mmulIns == null || mmulIns.size() != 2) return false;
+
+            String xVarName = mmulIns.get(0);
+            String wVarName = mmulIns.get(1);
+            SDVariable xVar = sd.getVariable(xVarName);
+            if (xVar == null || xVar.dataType() != DataType.FLOAT) return false;
+
+            Variable wVar = lookupVariable(sd, helper, wVarName);
+            INDArray wArr = getStaticMixedWeight(sd, wVar, wVarName, constantArrays, variablesArrays);
+            if (wArr == null) return false;
+
+            boolean transposeB = mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0;
+            long kDim = transposeB ? wArr.size(1) : wArr.size(0);
+            long totalN = transposeB ? wArr.size(0) : wArr.size(1);
+            if (kDim < MIN_K || totalN != 2L * width) return false;
+            if (gateBegin < 0 || gateEnd > totalN || upBegin < 0 || upEnd > totalN) return false;
+
+            INDArray wGateArr = sliceWeightToKN(wArr, gateBegin, gateEnd, transposeB);
+            INDArray wUpArr = sliceWeightToKN(wArr, upBegin, upEnd, transposeB);
+
+            String base = swishOp.getName() + "_swiglu";
+            SDVariable wGateVar = sd.constant(uniqueVarName(sd, base + "_w_gate"), wGateArr);
+            SDVariable wUpVar = sd.constant(uniqueVarName(sd, base + "_w_up"), wUpArr);
+
+            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar).outputVariable();
+            String tempOutName = fusedOut.name();
+
+            OptimizationUtils.replaceOpInputsWith(sd, helper, swishOutName, tempOutName);
+            boolean wasOutput = graphOutputs != null && graphOutputs.remove(swishOutName);
+
+            OptimizationUtils.removeOp(sd, helper, swishOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, swishOutName);
+            OptimizationUtils.removeOp(sd, helper, gateSliceOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, gateVarName);
+            OptimizationUtils.removeOp(sd, helper, upSliceOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, upVarName);
+            OptimizationUtils.removeOp(sd, helper, mmulOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, gateUpVarName);
+
+            pruneUnusedWeight(sd, helper, wVarName, constantArrays, variablesArrays, graphOutputs);
+
+            sd.renameVariable(tempOutName, swishOutName);
+            if (wasOutput) {
+                graphOutputs.add(swishOutName);
+            }
+            log.debug("FuseMixedPrecisionGatedMLP: fused sliced gate_up '{}' [K={}, N={}] -> fused_gemm_swiglu",
+                    swishOutName, kDim, width);
+            return true;
+        }
+
+        private boolean tryFuseSeparateGateUp(SameDiff sd, OptimizationHelper helper, SameDiffOp swishOp,
+                                              String swishOutName, String gateVarName, String upVarName,
+                                              SameDiffOp gateMmulOp, SameDiffOp upMmulOp,
+                                              ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                              List<String> graphOutputs) {
+            Mmul gateMmul = (Mmul) gateMmulOp.getOp();
+            Mmul upMmul = (Mmul) upMmulOp.getOp();
+            if (!isEligiblePlainMmul(gateMmul) || !isEligiblePlainMmul(upMmul)) return false;
+            List<String> gateIns = gateMmulOp.getInputsToOp();
+            List<String> upIns = upMmulOp.getInputsToOp();
+            if (gateIns == null || gateIns.size() != 2 || upIns == null || upIns.size() != 2) return false;
+
+            String xVarName = gateIns.get(0);
+            if (!xVarName.equals(upIns.get(0))) return false;
+            SDVariable xVar = sd.getVariable(xVarName);
+            if (xVar == null || xVar.dataType() != DataType.FLOAT) return false;
+
+            String wGateName = gateIns.get(1);
+            String wUpName = upIns.get(1);
+            if (wGateName.equals(wUpName)) return false;
+
+            INDArray wGateArr = getStaticMixedWeight(sd, lookupVariable(sd, helper, wGateName), wGateName,
+                    constantArrays, variablesArrays);
+            INDArray wUpArr = getStaticMixedWeight(sd, lookupVariable(sd, helper, wUpName), wUpName,
+                    constantArrays, variablesArrays);
+            if (wGateArr == null || wUpArr == null || wGateArr.dataType() != wUpArr.dataType()) return false;
+
+            boolean transGate = gateMmul.numIArguments() > 1 && gateMmul.getIArgument(1) > 0;
+            boolean transUp = upMmul.numIArguments() > 1 && upMmul.getIArgument(1) > 0;
+            long kG = transGate ? wGateArr.size(1) : wGateArr.size(0);
+            long nG = transGate ? wGateArr.size(0) : wGateArr.size(1);
+            long kU = transUp ? wUpArr.size(1) : wUpArr.size(0);
+            long nU = transUp ? wUpArr.size(0) : wUpArr.size(1);
+            if (kG != kU || nG != nU || kG < MIN_K || nG < MIN_N || (nG & 1L) != 0L) return false;
+
+            SDVariable wGateVar = transGate
+                    ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_gate"), wGateArr.transpose().dup('c'))
+                    : sd.getVariable(wGateName);
+            SDVariable wUpVar = transUp
+                    ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_up"), wUpArr.transpose().dup('c'))
+                    : sd.getVariable(wUpName);
+            if (wGateVar == null || wUpVar == null) return false;
+
+            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar).outputVariable();
+            String tempOutName = fusedOut.name();
+
+            OptimizationUtils.replaceOpInputsWith(sd, helper, swishOutName, tempOutName);
+            boolean wasOutput = graphOutputs != null && graphOutputs.remove(swishOutName);
+
+            OptimizationUtils.removeOp(sd, helper, swishOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, swishOutName);
+            OptimizationUtils.removeOp(sd, helper, gateMmulOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, gateVarName);
+            OptimizationUtils.removeOp(sd, helper, upMmulOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, upVarName);
+
+            if (transGate) pruneUnusedWeight(sd, helper, wGateName, constantArrays, variablesArrays, graphOutputs);
+            if (transUp) pruneUnusedWeight(sd, helper, wUpName, constantArrays, variablesArrays, graphOutputs);
+
+            sd.renameVariable(tempOutName, swishOutName);
+            if (wasOutput) {
+                graphOutputs.add(swishOutName);
+            }
+            log.debug("FuseMixedPrecisionGatedMLP: fused separate gate/up '{}' [K={}, N={}] -> fused_gemm_swiglu",
+                    swishOutName, kG, nG);
+            return true;
+        }
+
+        private static boolean isEligiblePlainMmul(Mmul mmul) {
+            if (MatmulArithmeticPolicy.isExplicit(mmul)) return false;
+            if (mmul.numIArguments() > 0 && mmul.getIArgument(0) > 0) return false;  // transposeA
+            if (mmul.numIArguments() > 2 && mmul.getIArgument(2) > 0) return false;  // transposeResult
+            if (mmul.numTArguments() > 0 && mmul.getTArgument(0) != 1.0) return false;  // alpha
+            if (mmul.numTArguments() > 1 && mmul.getTArgument(1) != 0.0) return false;  // beta
+            return true;
+        }
+
+        private static long[] extractLastAxisUnitSlice(StridedSlice slice) {
+            long[] iArgs = slice.iArgs();
+            if (iArgs == null || iArgs.length < 11) return null;
+            int rem = iArgs.length - 5;
+            if (rem % 3 != 0) return null;
+            int rank = rem / 3;
+            if (rank < 2) return null;
+            long beginMask = iArgs[0];
+            long ellipsisMask = iArgs[1];
+            long endMask = iArgs[2];
+            long newAxisMask = iArgs[3];
+            long shrinkAxisMask = iArgs[4];
+            if (ellipsisMask != 0L || newAxisMask != 0L || shrinkAxisMask != 0L) return null;
+            long leadingMask = (1L << (rank - 1)) - 1L;
+            if (beginMask != leadingMask || endMask != leadingMask) return null;
+            for (int d = 0; d < rank; d++) {
+                if (iArgs[5 + 2 * rank + d] != 1L) return null;
+            }
+            long begin = iArgs[5 + rank - 1];
+            long end = iArgs[5 + 2 * rank - 1];
+            if (end <= begin) return null;
+            return new long[]{begin, end};
+        }
+
+        private static INDArray sliceWeightToKN(INDArray wArr, long begin, long end, boolean transposeB) {
+            if (transposeB) {
+                return wArr.get(NDArrayIndex.interval(begin, end), NDArrayIndex.all()).transpose().dup('c');
+            }
+            return wArr.get(NDArrayIndex.all(), NDArrayIndex.interval(begin, end)).dup('c');
+        }
+
+        private static INDArray getStaticMixedWeight(SameDiff sd, Variable v, String name,
+                                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (v == null || v.getVariable() == null) return null;
+            VariableType vt = v.getVariable().getVariableType();
+            if (vt != VariableType.CONSTANT && vt != VariableType.VARIABLE) return null;
+            INDArray arr = null;
+            if (vt == VariableType.CONSTANT && constantArrays != null && constantArrays.hasArray(name)) {
+                arr = constantArrays.getArray(name);
+            } else if (vt == VariableType.VARIABLE && variablesArrays != null && variablesArrays.hasArray(name)) {
+                arr = variablesArrays.getArray(name);
+            }
+            if (arr == null) arr = sd.getArrForVarName(name);
+            if (arr == null || arr.rank() != 2) return null;
+            DataType dt = arr.dataType();
+            if (dt != DataType.HALF && dt != DataType.BFLOAT16) return null;
+            return arr;
+        }
+
+        private static Variable lookupVariable(SameDiff sd, OptimizationHelper helper, String name) {
+            Variable v = helper != null ? helper.getVariable(name) : null;
+            return v != null ? v : sd.getVariables().get(name);
+        }
+
+        private static SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = lookupVariable(sd, helper, varName);
+            if (v == null || v.getOutputOfOp() == null) return null;
+            return sd.getOps().get(v.getOutputOfOp());
+        }
+
+        private static boolean isSoleConsumer(SameDiff sd, OptimizationHelper helper,
+                                              String varName, String expectedConsumerOp) {
+            Variable v = lookupVariable(sd, helper, varName);
+            if (v == null) return false;
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1 && expectedConsumerOp.equals(users.get(0));
+        }
+
+        private static String uniqueVarName(SameDiff sd, String base) {
+            if (!sd.hasVariable(base)) return base;
+            int idx = 1;
+            while (sd.hasVariable(base + "_" + idx)) idx++;
+            return base + "_" + idx;
+        }
+
+        private static void pruneUnusedWeight(SameDiff sd, OptimizationHelper helper, String wName,
+                                              ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                              List<String> graphOutputs) {
+            Variable wVar = lookupVariable(sd, helper, wName);
+            if (wVar == null) return;
+            if (graphOutputs != null && graphOutputs.contains(wName)) return;
+            if (wVar.getInputsForOp() != null && !wVar.getInputsForOp().isEmpty()) return;
+            VariableType vt = wVar.getVariable().getVariableType();
+            OptimizationUtils.removeVariable(sd, helper, wName);
+            if (vt == VariableType.CONSTANT && constantArrays != null) {
+                constantArrays.removeArray(wName);
+            } else if (vt == VariableType.VARIABLE && variablesArrays != null) {
+                variablesArrays.removeArray(wName);
+            }
         }
     }
 
