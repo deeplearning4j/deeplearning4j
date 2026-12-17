@@ -721,6 +721,20 @@ void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
     delete castBuf;
 }
 
+void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
+                        NDArray* pastV, NDArray* newV,
+                        const void* cachePosPtr, LaunchContext* context) {
+    kvInPlaceWrite(pastK, newK, cachePosPtr, context);
+    kvInPlaceWrite(pastV, newV, cachePosPtr, context);
+}
+
+void kvInPlaceWriteBSHDPair(NDArray* cacheK, NDArray* newK,
+                            NDArray* cacheV, NDArray* newV,
+                            const void* cachePosPtr, LaunchContext* context) {
+    kvInPlaceWriteBSHD(cacheK, newK, cachePosPtr, context);
+    kvInPlaceWriteBSHD(cacheV, newV, cachePosPtr, context);
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

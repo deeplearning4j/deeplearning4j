@@ -439,8 +439,8 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     // Write into the ORIGINAL persistent KV cache buffers, not cast temporaries.
     // If pastKey was cast to a different dtype, origPastKey points to the real cache.
     // A window without rows (an empty current K/V) writes nothing: kvInPlaceWrite's zero-row case.
-    helpers::kvInPlaceWrite(origPastKey, kReshaped, cachePosPtr, block.launchContext());
-    helpers::kvInPlaceWrite(origPastValue, vReshaped, cachePosPtr, block.launchContext());
+    helpers::kvInPlaceWritePair(origPastKey, kReshaped, origPastValue, vReshaped,
+                                cachePosPtr, block.launchContext());
 
     // Use the (possibly cast) pastKey/pastValue for attention (permute BHSD→BSHD).
     // pastKey/pastValue were auto-cast to query dtype at lines 127-134 if needed.

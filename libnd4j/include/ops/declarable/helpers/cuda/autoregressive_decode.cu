@@ -2636,24 +2636,23 @@ void autoregressiveDecode(
         REQUIRE_TRUE(key != nullptr && value != nullptr && key->rankOf() == 4 && value->rankOf() == 4,
                      0, "autoregressive_decode: KV-only repair outputs are invalid");
         NDArray::prepareSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]}, {key, value});
-        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[0], key,
-                                         config->mtpCachePosition->specialBuffer(), context);
-        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], value,
-                                         config->mtpCachePosition->specialBuffer(), context);
+        ops::helpers::kvInPlaceWriteBSHDPair(config->mtpKvBuffers[0], key,
+                                             config->mtpKvBuffers[1], value,
+                                             config->mtpCachePosition->specialBuffer(), context);
         NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]}, {key, value});
         // The scatter is queued on the caller stream, while the next predictor
         // replay may use the DSP execution stream. Publish the repaired cache
         // row across that boundary before returning to the decode loop.
-        void* repairScatterEvent = sd::graph::dspCreateEvent();
-        REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
-                     "autoregressive_decode: failed to create CUDA MTP repair scatter event");
-        sd::graph::dspEventRecord(repairScatterEvent, *stream);
         void* nextDspStream = sd::graph::dspGetExecutionStream();
         if (nextDspStream != nullptr
                 && nextDspStream != static_cast<void*>(*stream)) {
+            void* repairScatterEvent = sd::graph::dspCreateEvent();
+            REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
+                         "autoregressive_decode: failed to create CUDA MTP repair scatter event");
+            sd::graph::dspEventRecord(repairScatterEvent, *stream);
             sd::graph::dspStreamWaitEvent(nextDspStream, repairScatterEvent);
+            sd::graph::dspDestroyEvent(repairScatterEvent);
         }
-        sd::graph::dspDestroyEvent(repairScatterEvent);
         p0.predictorRepairForwards++;
     };
 
@@ -2794,23 +2793,22 @@ void autoregressiveDecode(
         NDArray* valuePrefix = (*value)(prefix, true);
         NDArray::prepareSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
                                    {keyPrefix, valuePrefix});
-        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[0], keyPrefix,
-                                         cachePosition->specialBuffer(), context);
-        ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], valuePrefix,
-                                         cachePosition->specialBuffer(), context);
+        ops::helpers::kvInPlaceWriteBSHDPair(config->mtpKvBuffers[0], keyPrefix,
+                                             config->mtpKvBuffers[1], valuePrefix,
+                                             cachePosition->specialBuffer(), context);
         NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
                                     {keyPrefix, valuePrefix});
         delete keyPrefix;
         delete valuePrefix;
-        void* repairScatterEvent = sd::graph::dspCreateEvent();
-        REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
-                     "autoregressive_decode: failed to create CUDA batched repair scatter event");
-        sd::graph::dspEventRecord(repairScatterEvent, *stream);
         void* nextDspStream = sd::graph::dspGetExecutionStream();
         if (nextDspStream != nullptr && nextDspStream != static_cast<void*>(*stream)) {
+            void* repairScatterEvent = sd::graph::dspCreateEvent();
+            REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
+                         "autoregressive_decode: failed to create CUDA batched repair scatter event");
+            sd::graph::dspEventRecord(repairScatterEvent, *stream);
             sd::graph::dspStreamWaitEvent(nextDspStream, repairScatterEvent);
+            sd::graph::dspDestroyEvent(repairScatterEvent);
         }
-        sd::graph::dspDestroyEvent(repairScatterEvent);
         p0.predictorRepairForwards++;
     };
 

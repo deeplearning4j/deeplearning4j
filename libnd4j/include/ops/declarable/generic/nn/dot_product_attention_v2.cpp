@@ -489,9 +489,8 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     } else {
       // Float path (unchanged)
       // Write current K/V at cache_position in the buffers (in-place).
-      // kvInPlaceWriteBSHD handles both rank-4 BSHD and rank-3 BSF layouts.
-      helpers::kvInPlaceWriteBSHD(keyCache, keys, cachePosPtr, block.launchContext());
-      helpers::kvInPlaceWriteBSHD(valueCache, values, cachePosPtr, block.launchContext());
+      // kvInPlaceWriteBSHDPair handles both rank-4 BSHD and rank-3 BSF layouts in one launch.
+      helpers::kvInPlaceWriteBSHDPair(keyCache, keys, valueCache, values, cachePosPtr, block.launchContext());
     }
 
     // Use full cache buffers as K/V for attention (float path only; quantised handled below)

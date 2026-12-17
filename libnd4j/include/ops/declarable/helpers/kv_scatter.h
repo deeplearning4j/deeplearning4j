@@ -190,6 +190,17 @@ SD_LIB_HIDDEN void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
                                    const void* cachePosPtr, LaunchContext* context);
 
 /**
+ * Fused K+V pair variant of kvInPlaceWrite (BHSD pastK/pastV, BSHD newK/newV).
+ * Executes both K and V scatters in a single CUDA kernel launch when their
+ * dtypes and batch/seq/head geometry match, falling back to sequential
+ * kvInPlaceWrite calls otherwise. Preserves whole-window admission and refusal
+ * precedence (K checked before V).
+ */
+SD_LIB_HIDDEN void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
+                                       NDArray* pastV, NDArray* newV,
+                                       const void* cachePosPtr, LaunchContext* context);
+
+/**
  * Write new K/V data at cache_position into a BSHD-layout KV cache in-place.
  *
  * Unlike kvInPlaceWrite (BHSD pastKv, BSHD newKv), both arrays here are BSHD.
@@ -218,6 +229,17 @@ SD_LIB_HIDDEN void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
  */
 SD_LIB_HIDDEN void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
                                        const void* cachePosPtr, LaunchContext* context);
+
+/**
+ * Fused K+V pair variant of kvInPlaceWriteBSHD (BSHD/BSF caches and sources).
+ * Executes both K and V scatters in a single CUDA kernel launch when their
+ * dtypes, rank, and batch/seq geometry match, falling back to sequential
+ * kvInPlaceWriteBSHD calls otherwise. Preserves whole-window admission and
+ * refusal precedence (K checked before V).
+ */
+SD_LIB_HIDDEN void kvInPlaceWriteBSHDPair(NDArray* cacheK, NDArray* newK,
+                                           NDArray* cacheV, NDArray* newV,
+                                           const void* cachePosPtr, LaunchContext* context);
 
 }  // namespace helpers
 }  // namespace ops
