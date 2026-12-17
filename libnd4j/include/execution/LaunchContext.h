@@ -31,7 +31,7 @@
 #include <cuda_runtime.h>
 #include <cuda_runtime_api.h>
 
-#include "config.h"
+#include <config_base.h>
 #endif
 
 // Forward declarations for CUDA graph support
@@ -46,7 +46,7 @@ namespace cuda {
 
 // used for MKLDNN etc
 #if !defined(__STANDALONE_BUILD__)
-#include "config.h"
+#include <config_base.h>
 #endif
 
 #include <execution/ContextBuffers.h>

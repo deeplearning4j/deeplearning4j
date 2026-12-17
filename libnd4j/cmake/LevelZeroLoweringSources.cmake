@@ -37,6 +37,7 @@ set(SD_LOWERING_FILES
     cmake/SelectiveRenderingCore.cmake
     cmake/TypeAvailability.cmake
     include/config.h.in
+    include/config_base.h.in
     include/graph/levelzero/LevelZeroSpirvLowering.cpp
     include/graph/levelzero/LevelZeroSpirvLowering.h
     include/graph/vulkan/VulkanF64Math.cpp
@@ -194,6 +195,7 @@ set(SD_LOWERING_FILES
 set(SD_LOWERING_GENERATED_HEADERS
     levelzero_lowering_abi.h
     config.h
+    config_base.h
     system/selective_rendering.h
     build_stamp.h
 )

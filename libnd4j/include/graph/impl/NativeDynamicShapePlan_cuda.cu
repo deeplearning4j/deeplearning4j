@@ -53,6 +53,7 @@
 #include <windows.h>
 #endif
 
+#include <config.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/GraphBackendResolver.h>
 #include <graph/ModeContract.h>

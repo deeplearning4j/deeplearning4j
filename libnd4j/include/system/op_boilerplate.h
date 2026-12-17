@@ -69,7 +69,7 @@
 #ifndef OP_BOILERPLATE_HH
 #define OP_BOILERPLATE_HH
 
-#include <config.h>  // Required for HAS_* type availability macros
+#include <config_base.h>  // Flavor-invariant engine + HAS_* type availability macros
 #include <map>
 #include <stdlib.h>
 #include <string.h>

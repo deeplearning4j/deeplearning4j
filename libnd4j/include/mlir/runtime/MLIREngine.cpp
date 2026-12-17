@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include "MLIREngine.h"
 #include <graph/FusedKernelAbi.h>
 #include <graph/KernelArtifactLayouts.h>

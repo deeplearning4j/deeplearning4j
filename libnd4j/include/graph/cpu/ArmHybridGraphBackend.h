@@ -19,6 +19,8 @@
 #ifndef LIBND4J_ARM_HYBRID_GRAPH_BACKEND_H
 #define LIBND4J_ARM_HYBRID_GRAPH_BACKEND_H
 
+#include <config.h>
+
 #include <graph/cpu/MlirCpuGraphBackend.h>
 
 #if HAVE_MLIR

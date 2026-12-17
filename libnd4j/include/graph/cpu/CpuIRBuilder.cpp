@@ -18,6 +18,7 @@
 
 #if HAVE_MLIR
 
+#include <config.h>
 #include <array/DataTypeUtils.h>
 #include <graph/cpu/CpuIRBuilder.h>
 #include <graph/cpu/CpuKernelExprLane.h>

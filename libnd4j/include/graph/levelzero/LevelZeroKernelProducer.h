@@ -4,6 +4,7 @@
 #ifndef LIBND4J_LEVELZERO_KERNEL_PRODUCER_H
 #define LIBND4J_LEVELZERO_KERNEL_PRODUCER_H
 
+#include <config.h>
 #include <system/common.h>
 
 #if defined(HAVE_LEVELZERO) && HAVE_LEVELZERO && defined(HAVE_MLIR) && HAVE_MLIR

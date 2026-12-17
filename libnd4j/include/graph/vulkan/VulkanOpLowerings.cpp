@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include <graph/vulkan/VulkanOpLowerings.h>
 #include <graph/vulkan/VulkanLaneMetadata.h>
 #include <graph/vulkan/VulkanRowSchedule.h>

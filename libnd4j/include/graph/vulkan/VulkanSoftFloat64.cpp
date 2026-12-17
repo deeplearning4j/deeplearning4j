@@ -100,6 +100,7 @@
 // still holds 64-bit integers (an INT64 tensor, a position register, the trailing element-offset table of every
 // carrier), and on a device without Int64 they run as 32-bit word pairs through the one routine.
 //
+#include <config.h>
 #include <graph/vulkan/VulkanOpLowerings.h>
 
 // The Level Zero chip (ADR-0160) compiles this translation unit too: its KERNEL-flavor producer runs the same passes in

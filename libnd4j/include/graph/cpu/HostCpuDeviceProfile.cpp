@@ -17,6 +17,7 @@
 
 #if HAVE_MLIR
 
+#include <config.h>
 #include <graph/cpu/HostCpuDeviceProfile.h>
 
 #include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>

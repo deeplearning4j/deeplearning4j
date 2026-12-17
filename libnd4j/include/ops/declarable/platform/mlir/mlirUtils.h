@@ -18,6 +18,7 @@
 #ifndef SD_OPS_DECLARABLE_PLATFORM_MLIR_MLIRUTILS_H
 #define SD_OPS_DECLARABLE_PLATFORM_MLIR_MLIRUTILS_H
 
+#include <config.h>
 #include <array/NDArray.h>
 #include <graph/Context.h>
 #include <graph/dispatch/EagerDispatch.h>

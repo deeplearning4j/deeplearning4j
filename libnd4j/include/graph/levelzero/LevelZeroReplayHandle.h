@@ -19,6 +19,7 @@
 #ifndef LIBND4J_LEVELZERO_REPLAY_HANDLE_H
 #define LIBND4J_LEVELZERO_REPLAY_HANDLE_H
 
+#include <config.h>
 #include <system/common.h>
 
 #ifdef HAVE_LEVELZERO

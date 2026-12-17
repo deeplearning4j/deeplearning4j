@@ -2,6 +2,8 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
+
 #if defined(HAVE_MLIR) && HAVE_MLIR
 
 #include <graph/kernelspec/SpirvPassPipeline.h>

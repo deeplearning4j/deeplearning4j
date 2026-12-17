@@ -21,6 +21,8 @@
 // KernelExprMlirEmitterCheck.cpp uses; on non-MLIR builds this TU is
 // intentionally empty so it adds no unconditioned translation unit to a
 // build that never loaded the SPIR-V dialect.
+#include <config.h>
+
 #if HAVE_MLIR
 
 #include <graph/kernelspec/SpirvTargetProfile.h>

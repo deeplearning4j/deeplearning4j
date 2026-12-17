@@ -26,6 +26,8 @@
 #ifndef LIBND4J_TRITON_LOWERING_H
 #define LIBND4J_TRITON_LOWERING_H
 
+#include <config.h>
+
 #include <graph/gpu/TritonTargetDispatch.h>
 
 #if HAVE_TRITON

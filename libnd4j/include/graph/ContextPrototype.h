@@ -35,7 +35,7 @@
 #include <string>
 #include <vector>
 
-#include <config.h>
+#include <config_base.h>
 
 namespace sd {
 namespace graph {

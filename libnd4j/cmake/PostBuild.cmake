@@ -171,6 +171,61 @@ string(REPLACE "@TYPE_DEFINES@" "${TYPE_DEFINES}" CONFIG_H_CONTENT "${CONFIG_H_C
 # Write config.h only if content changed (preserves mtime for PCH)
 _postbuild_write_if_different("${CONFIG_H_OUT}" "${CONFIG_H_CONTENT}")
 
+# Also generate the flavor-invariant config_base.h alongside config.h so ubiquitous
+# core headers (op_boilerplate.h, Environment.h, LaunchContext.h, ContextPrototype.h)
+# do not pull optional helper/compiler flags (HAVE_CUDNN, HAVE_TRITON, HAVE_MLIR, ...)
+# into every translation unit's preprocessor hash.
+set(CONFIG_BASE_H_IN "${CMAKE_CURRENT_SOURCE_DIR}/include/config_base.h.in")
+set(CONFIG_BASE_H_OUT "${CMAKE_CURRENT_BINARY_DIR}/include/config_base.h")
+file(READ "${CONFIG_BASE_H_IN}" CONFIG_BASE_H_CONTENT)
+
+if(HAVE_OPENBLAS)
+    string(REPLACE "#cmakedefine01 HAVE_OPENBLAS" "#define HAVE_OPENBLAS 1" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REPLACE "#cmakedefine01 HAVE_OPENBLAS" "#define HAVE_OPENBLAS 0" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(HAVE_FLATBUFFERS)
+    string(REPLACE "#cmakedefine01 HAVE_FLATBUFFERS" "#define HAVE_FLATBUFFERS 1" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REPLACE "#cmakedefine01 HAVE_FLATBUFFERS" "#define HAVE_FLATBUFFERS 0" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(HAVE_CUTLASS)
+    string(REPLACE "#cmakedefine01 HAVE_CUTLASS" "#define HAVE_CUTLASS 1" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REPLACE "#cmakedefine01 HAVE_CUTLASS" "#define HAVE_CUTLASS 0" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(SD_SELECTIVE_TYPES OR SD_TYPE_AVAIL_MODE STREQUAL "SELECTIVE")
+    string(REPLACE "#cmakedefine01 SD_SELECTIVE_TYPES" "#define SD_SELECTIVE_TYPES 1" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REPLACE "#cmakedefine01 SD_SELECTIVE_TYPES" "#define SD_SELECTIVE_TYPES 0" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(DEFINED SD_LIBRARY_NAME)
+    string(REPLACE "@SD_LIBRARY_NAME@" "${SD_LIBRARY_NAME}" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REGEX REPLACE "#cmakedefine SD_LIBRARY_NAME[^\n]*\n" "" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(DEFINED OPENBLAS_PATH)
+    string(REPLACE "\\" "/" _sd_openblas_path "${OPENBLAS_PATH}")
+    string(REPLACE "@OPENBLAS_PATH@" "${_sd_openblas_path}" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+    unset(_sd_openblas_path)
+else()
+    string(REPLACE "@OPENBLAS_PATH@" "" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+if(DEFINED DEFAULT_ENGINE)
+    string(REPLACE "@DEFAULT_ENGINE@" "${DEFAULT_ENGINE}" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+else()
+    string(REGEX REPLACE "#cmakedefine DEFAULT_ENGINE[^\n]*\n" "" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+endif()
+
+string(REPLACE "@TYPE_DEFINES@" "${TYPE_DEFINES}" CONFIG_BASE_H_CONTENT "${CONFIG_BASE_H_CONTENT}")
+_postbuild_write_if_different("${CONFIG_BASE_H_OUT}" "${CONFIG_BASE_H_CONTENT}")
+
 include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 

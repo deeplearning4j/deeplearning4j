@@ -19,6 +19,8 @@
 #ifndef LIBND4J_GRAPH_VULKAN_VULKANINDEXRANGEPROVER_H
 #define LIBND4J_GRAPH_VULKAN_VULKANINDEXRANGEPROVER_H
 
+#include <config.h>
+
 // The Level Zero chip compiles VulkanSoftFloat64.cpp, which defines this class, too (its KERNEL-flavor producer runs
 // the same legalization passes).
 #if ((defined(HAVE_VULKAN) && HAVE_VULKAN) || (defined(HAVE_LEVELZERO) && HAVE_LEVELZERO)) && defined(HAVE_MLIR) && \

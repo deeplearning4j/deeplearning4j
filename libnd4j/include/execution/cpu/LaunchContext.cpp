@@ -20,6 +20,7 @@
 // Created by raver119 on 30.11.17.
 //
 
+#include <config.h>
 #include <execution/AffinityManager.h>
 #include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>

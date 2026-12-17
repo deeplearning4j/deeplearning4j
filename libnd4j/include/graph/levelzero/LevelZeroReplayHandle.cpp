@@ -16,6 +16,8 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
+
 #ifdef HAVE_LEVELZERO
 
 #include <graph/levelzero/LevelZeroReplayHandle.h>

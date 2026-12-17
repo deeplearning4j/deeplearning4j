@@ -1937,13 +1937,20 @@ function(sd_triton_host_capability_produce)
     set(MLIR_INCLUDE_DIRS "${_sd_triton_probe_saved_dirs}")
     unset(_sd_triton_probe_saved_dirs)
     if(SD_MLIR_HAS_HOST_TARGETPARSER OR SD_MLIR_HAS_HOST_SUPPORT)
-        add_compile_definitions(
-            $<$<BOOL:${SD_MLIR_HAS_HOST_TARGETPARSER}>:SD_MLIR_HAS_HOST_TARGETPARSER=1>
-            $<$<BOOL:${SD_MLIR_HAS_HOST_SUPPORT}>:SD_MLIR_HAS_HOST_SUPPORT=1>)
+        # Attach host-detection capabilities to triton_interface rather than globally via
+        # add_compile_definitions() so non-Triton op/helper/instantiation .cu/.cpp TUs keep
+        # identical command lines across base, cudnn, and -compile builds for sccache sharing.
+        # MainBuildFlow.cmake propagates triton_interface's INTERFACE_COMPILE_DEFINITIONS to
+        # graph/mlir object-library sources, and final targets link triton_interface directly.
+        if(SD_MLIR_HAS_HOST_TARGETPARSER)
+            target_compile_definitions(triton_interface INTERFACE SD_MLIR_HAS_HOST_TARGETPARSER=1)
+        endif()
+        if(SD_MLIR_HAS_HOST_SUPPORT)
+            target_compile_definitions(triton_interface INTERFACE SD_MLIR_HAS_HOST_SUPPORT=1)
+        endif()
         # The probe variables above are function-scoped; the configure-time
         # verifier (MainBuildFlow.cmake, INC-triton-cpu-mlir-gap L3) runs at
-        # top level, so the fact "the host-detection definitions were applied
-        # to every translation unit" is published as a GLOBAL property.
+        # top level, so publish the capability-ready signal as a GLOBAL property.
         set_property(GLOBAL PROPERTY SD_TRITON_HOST_DETECTION_DEFINED TRUE)
         message(STATUS "✓ LLVM host-detection capability: "
             "TARGETPARSER=${SD_MLIR_HAS_HOST_TARGETPARSER} "

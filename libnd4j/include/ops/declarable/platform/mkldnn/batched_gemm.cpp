@@ -35,6 +35,7 @@
 // operand (so non-finite beta_e * 0 propagates NaN).
 //
 
+#include <config.h>
 #include <graph/kernelspec/ContractRegion.h>
 #include <graph/dispatch/DelegationBackend.h>
 #include <graph/kernelspec/OneDnnElements.h>

@@ -18,6 +18,7 @@
 
 #if HAVE_MLIR
 
+#include <config.h>
 #include <array/DataTypeUtils.h>
 #include <graph/cpu/MlirCpuGraphBackend.h>
 #include <graph/cpu/CpuKernelExprMetadata.h>

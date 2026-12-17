@@ -19,6 +19,8 @@
 #ifndef LIBND4J_CPU_IR_BUILDER_H
 #define LIBND4J_CPU_IR_BUILDER_H
 
+#include <config.h>
+
 #if HAVE_MLIR
 
 #include <array/NDArray.h>

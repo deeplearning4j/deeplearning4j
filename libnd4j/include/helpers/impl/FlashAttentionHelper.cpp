@@ -26,6 +26,7 @@
 // 3. Direct output to user buffers where possible
 //
 
+#include <config.h>
 #include <helpers/FlashAttentionHelper.h>
 #include <helpers/AttentionForwardRoute.h>
 #include <helpers/AttentionWorkspace.h>

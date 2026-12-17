@@ -19,6 +19,8 @@
 #ifndef LIBND4J_NNAPI_GRAPH_BACKEND_H
 #define LIBND4J_NNAPI_GRAPH_BACKEND_H
 
+#include <config.h>
+
 #include <graph/GraphBackend.h>
 #include <graph/GraphBackendCommon.h>
 #include <graph/CompiledSegmentRegistry.h>

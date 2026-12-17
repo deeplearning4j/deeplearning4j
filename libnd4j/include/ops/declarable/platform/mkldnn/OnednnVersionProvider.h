@@ -25,6 +25,7 @@
 #ifndef SD_ONEDNN_VERSION_PROVIDER_H
 #define SD_ONEDNN_VERSION_PROVIDER_H
 
+#include <config.h>
 #include <helpers/HelperVersionRegistry.h>
 
 #if HAVE_ONEDNN

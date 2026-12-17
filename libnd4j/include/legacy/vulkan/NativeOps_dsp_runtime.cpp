@@ -3,6 +3,7 @@
  *
  * Vulkan NativeOps DSP runtime bridge.
  */
+#include <config.h>
 #include <dsp/NativeOpsDsp.h>
 
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN

@@ -24,6 +24,10 @@
 #ifndef SD_ZLUDA_RUNTIME_H
 #define SD_ZLUDA_RUNTIME_H
 
+#ifdef ZLUDA_USE_ONEDNN
+#include <config.h>
+#endif
+
 #include <execution/Engine.h>
 #include <cublas_v2.h>
 #include <cstdlib>

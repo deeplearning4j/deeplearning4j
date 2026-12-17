@@ -4,6 +4,8 @@
 #ifndef LIBND4J_KERNELSPEC_SPIRVPASSPIPELINE_H
 #define LIBND4J_KERNELSPEC_SPIRVPASSPIPELINE_H
 
+#include <config.h>
+
 // ADR-0160 Section 3: the SPIR-V MLIR passes genuinely shared by every
 // SpirvFlavor, extracted out of VulkanPipelineCache.cpp's own
 // mlirToSpirvFromCaps so the Level Zero KERNEL-flavor producer

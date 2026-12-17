@@ -3,6 +3,7 @@
  *
  * Vulkan NativeOps DSP portable/control-plane bridge.
  */
+#include <config.h>
 #include <dsp/NativeOpsDsp.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <graph/DspDiagnostics.h>

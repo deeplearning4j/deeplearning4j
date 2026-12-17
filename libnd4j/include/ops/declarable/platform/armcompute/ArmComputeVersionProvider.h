@@ -25,6 +25,7 @@
 #ifndef SD_ARM_COMPUTE_VERSION_PROVIDER_H
 #define SD_ARM_COMPUTE_VERSION_PROVIDER_H
 
+#include <config.h>
 #include <helpers/HelperVersionRegistry.h>
 #include <sstream>
 

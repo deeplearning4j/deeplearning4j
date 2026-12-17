@@ -44,6 +44,7 @@
 
 #else
 
+#include <config.h>
 #include <graph/levelzero/LevelZeroOpLowerings.h>
 
 #if defined(HAVE_LEVELZERO) && HAVE_LEVELZERO

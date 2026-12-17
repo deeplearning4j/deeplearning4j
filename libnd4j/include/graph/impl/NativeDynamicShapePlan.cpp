@@ -17,6 +17,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/impl/AttentionWriteContract.h>
 // ADR-0145 runtime guards: computeGuardedSlotsForRange below classifies each

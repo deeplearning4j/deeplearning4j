@@ -65,6 +65,7 @@
 //  * Infinities and NaNs follow the device's float behavior (Vulkan only guarantees them with
 //    SignedZeroInfNanPreserve); the expansions produce the C99 values for every special argument.
 //
+#include <config.h>
 #include <graph/vulkan/VulkanOpLowerings.h>
 
 // The Level Zero chip (ADR-0160, ADR-0184) compiles this translation unit too: a tier without hardware binary64 expands

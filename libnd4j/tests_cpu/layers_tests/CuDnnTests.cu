@@ -26,6 +26,7 @@
 // call runs the native body. Admission is read through the one API dispatch itself uses,
 // KernelDispatchHelper::shouldUseHelper; the numeric comparisons keep the tolerances the helper-class cases had.
 //
+#include <config.h>
 #include <array/NDArrayFactory.h>
 #include <execution/Engine.h>
 #include <helpers/KernelSelectionEnvironment.h>

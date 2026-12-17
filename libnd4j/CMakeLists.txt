@@ -765,6 +765,11 @@ if(SD_BUILD_TESTS)
             "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
             "-DTEST_BINARY_DIR=${CMAKE_CURRENT_BINARY_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/GeneratedChunkPruningContractTest.cmake")
+    add_test(
+        NAME config_base_isolation_contract
+        COMMAND ${CMAKE_COMMAND}
+            "-DLIBND4J_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests/ConfigBaseIsolationContractTest.cmake")
     add_subdirectory(tests_cpu)
 endif()
 

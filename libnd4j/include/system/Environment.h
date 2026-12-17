@@ -40,7 +40,7 @@
 #include <system/config/PjrtConfig.h>
 #include <system/config/DeviceProfileConfig.h>
 
-#include <config.h>
+#include <config_base.h>
 
 namespace sd {
 

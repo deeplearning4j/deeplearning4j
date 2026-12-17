@@ -31,6 +31,7 @@
 // SD_FLOAT_TYPES; the arithmetic type is kernelspec::DoubleOrFloat32AccT<X, Z>.
 //
 
+#include <config.h>
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_ggml_qmatmul)
 

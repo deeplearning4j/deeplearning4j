@@ -32,6 +32,8 @@
 #ifndef LIBND4J_GRAPH_CPU_HOSTCPUDEVICEPROFILE_H
 #define LIBND4J_GRAPH_CPU_HOSTCPUDEVICEPROFILE_H
 
+#include <config.h>
+
 #if HAVE_MLIR
 
 #include <graph/kernelspec/DeviceClassFacts.h>

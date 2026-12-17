@@ -76,6 +76,8 @@
 // support is narrowed: only the (F16 <-> F32) pair is rewritten, and only its
 // lossy classes.
 
+#include <config.h>
+
 #if defined(HAVE_MLIR) && HAVE_MLIR
 
 // MLIR-dependent includes live inside the guard: backends that compile no

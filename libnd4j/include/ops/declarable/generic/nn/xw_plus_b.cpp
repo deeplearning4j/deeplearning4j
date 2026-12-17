@@ -24,6 +24,7 @@
 //  and corrected bias addition to always use row vector broadcasting.
 //
 
+#include <config.h>
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_xw_plus_b)
 

@@ -15,6 +15,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include <ops/declarable/platform/mlir/mlirUtils.h>
 
 #if defined(HAVE_MLIR) && HAVE_MLIR

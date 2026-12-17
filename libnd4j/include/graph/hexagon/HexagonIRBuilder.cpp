@@ -18,6 +18,7 @@
 
 #ifdef HAVE_HEXAGON_MLIR
 
+#include <config.h>
 #include <graph/hexagon/HexagonIRBuilder.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>

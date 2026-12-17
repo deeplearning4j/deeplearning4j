@@ -4,6 +4,8 @@
 #ifndef LIBND4J_KERNELSPEC_SPIRVMODULECOMPILER_H
 #define LIBND4J_KERNELSPEC_SPIRVMODULECOMPILER_H
 
+#include <config.h>
+
 #if defined(HAVE_MLIR) && HAVE_MLIR
 
 #include <graph/kernelspec/SpirvTargetProfile.h>

@@ -75,6 +75,8 @@
 // FLOAT32 <-> DOUBLE conversion fact (VulkanDeviceContext.cpp) are exact
 // wherever this pass runs.
 
+#include <config.h>
+
 #if defined(HAVE_MLIR) && HAVE_MLIR
 
 // MLIR-dependent includes live inside the guard: backends that compile no

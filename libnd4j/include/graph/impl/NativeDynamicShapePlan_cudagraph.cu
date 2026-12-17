@@ -28,6 +28,7 @@
 
 #ifdef SD_CUDA
 
+#include <config.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/NativePlanCompiler.h>

@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include <graph/kernelspec/OneDnnElements.h>
 
 #include <graph/kernelspec/ElementTypeTable.h>

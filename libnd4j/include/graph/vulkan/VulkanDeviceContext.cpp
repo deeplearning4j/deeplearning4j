@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <config.h>
 #include <system/common.h>
 
 #if defined(HAVE_VULKAN) && HAVE_VULKAN

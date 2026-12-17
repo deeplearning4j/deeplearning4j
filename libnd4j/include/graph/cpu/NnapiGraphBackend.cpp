@@ -18,6 +18,7 @@
 
 #if HAVE_NNAPI
 
+#include <config.h>
 #include <array/DataTypeUtils.h>
 #include <graph/cpu/NnapiGraphBackend.h>
 #include <graph/cpu/NnapiKernelExprLane.h>

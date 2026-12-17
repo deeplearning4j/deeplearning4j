@@ -19,6 +19,7 @@
 // Level Zero lane admission (ADR-0160): see LevelZeroLaneAdmission.h. Compiled only under HAVE_LEVELZERO, the same
 // gate as LevelZeroReplayHandle.cpp, so only the Level Zero chip carries it.
 
+#include <config.h>
 #include <system/common.h>
 
 #ifdef HAVE_LEVELZERO

@@ -1730,9 +1730,36 @@ function(create_and_link_library)
             message(STATUS "")
             add_dependencies(${OBJECT_LIB_NAME} triton_external)
             if(TARGET triton_interface)
-                # The versioned interface target owns the matching Triton and LLVM
-                # include roots, libraries, and external-project dependency.
-                target_link_libraries(${OBJECT_LIB_NAME} PUBLIC triton_interface)
+                # Scope Triton/LLVM/MLIR include roots and compile definitions to graph/MLIR
+                # translation units rather than attaching triton_interface globally to
+                # ${OBJECT_LIB_NAME}. That keeps ordinary op/helper/instantiation .cu/.cpp
+                # command lines identical across base, cudnn, and -compile variants so
+                # sccache shares them at 100%.
+                get_target_property(_triton_inc_dirs triton_interface INTERFACE_INCLUDE_DIRECTORIES)
+                get_target_property(_triton_compile_defs triton_interface INTERFACE_COMPILE_DEFINITIONS)
+                if(_triton_inc_dirs OR _triton_compile_defs)
+                    get_target_property(_obj_sources_for_triton ${OBJECT_LIB_NAME} SOURCES)
+                    set(_triton_consumer_sources "")
+                    foreach(_src IN LISTS _obj_sources_for_triton)
+                        if(_src MATCHES "(^|/)include/(graph|mlir|ops/declarable/platform/mlir)/")
+                            list(APPEND _triton_consumer_sources "${_src}")
+                        endif()
+                    endforeach()
+                    if(_triton_consumer_sources)
+                        if(_triton_inc_dirs)
+                            set_property(SOURCE ${_triton_consumer_sources}
+                                APPEND PROPERTY INCLUDE_DIRECTORIES ${_triton_inc_dirs})
+                        endif()
+                        if(_triton_compile_defs)
+                            set_property(SOURCE ${_triton_consumer_sources}
+                                APPEND PROPERTY COMPILE_DEFINITIONS ${_triton_compile_defs})
+                        endif()
+                    endif()
+                    unset(_obj_sources_for_triton)
+                    unset(_triton_consumer_sources)
+                endif()
+                unset(_triton_inc_dirs)
+                unset(_triton_compile_defs)
             endif()
         endif()
 
@@ -1825,13 +1852,24 @@ function(create_and_link_library)
             get_target_property(CUDA_INCLUDE_DIRS CUDA::toolkit INTERFACE_INCLUDE_DIRECTORIES)
             target_include_directories(${OBJECT_LIB_NAME} PUBLIC ${CUDA_INCLUDE_DIRS})
 
-            # UPDATED: Add cuDNN include directories if available
+            # Scope cuDNN include directories strictly to cuDNN-consuming sources, and let
+            # HAVE_CUDNN come from generated <config.h> (not a global -D flag on every TU)
+            # so base, cudnn, and -compile builds share sccache keys for all other kernels.
             if(HAVE_CUDNN AND CUDNN_INCLUDE_DIR)
-                target_include_directories(${OBJECT_LIB_NAME} PUBLIC ${CUDNN_INCLUDE_DIR})
-                target_compile_definitions(${OBJECT_LIB_NAME} PUBLIC HAVE_CUDNN=1)
-                message(STATUS "🔧 Added cuDNN includes to object library: ${CUDNN_INCLUDE_DIR}")
-            else()
-                target_compile_definitions(${OBJECT_LIB_NAME} PUBLIC HAVE_CUDNN=0)
+                get_target_property(_obj_sources_for_cudnn ${OBJECT_LIB_NAME} SOURCES)
+                set(_cudnn_consumer_sources "")
+                foreach(_src IN LISTS _obj_sources_for_cudnn)
+                    if(_src MATCHES "(^|/)include/(ops/declarable/platform/cudnn/|helpers/cuda/cublasHelper\\.cu$|graph/kernelspec/impl/CudnnElements\\.cpp$|graph/reference/KernelPrimitiveLaneProbe\\.cpp$)")
+                        list(APPEND _cudnn_consumer_sources "${_src}")
+                    endif()
+                endforeach()
+                if(_cudnn_consumer_sources)
+                    set_property(SOURCE ${_cudnn_consumer_sources}
+                        APPEND PROPERTY INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}")
+                endif()
+                unset(_obj_sources_for_cudnn)
+                unset(_cudnn_consumer_sources)
+                message(STATUS "🔧 Scoped cuDNN includes to cuDNN sources (HAVE_CUDNN via config.h): ${CUDNN_INCLUDE_DIR}")
             endif()
 
             message(STATUS "🚀 CUDA object library configured with enhanced template support")

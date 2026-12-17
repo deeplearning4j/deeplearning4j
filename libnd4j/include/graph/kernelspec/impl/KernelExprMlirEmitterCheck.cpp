@@ -22,6 +22,7 @@
 // uses; on non-MLIR builds this TU is intentionally empty.
 #if HAVE_MLIR
 
+#include <config.h>
 #include <graph/kernelspec/KernelExprMlirEmitter.h>
 
 namespace sd {
