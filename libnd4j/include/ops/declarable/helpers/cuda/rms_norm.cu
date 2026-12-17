@@ -22,7 +22,10 @@
 #if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_skip_rms_norm) || NOT_EXCLUDED(OP_rms_norm_linear) || \
     NOT_EXCLUDED(OP_fused_rms_norm_swiglu) || NOT_EXCLUDED(OP_fused_norm_quantize)
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
+#include <type_traits>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <array/NDArrayFactory.h>
@@ -171,12 +174,97 @@ void skipRmsNorm(LaunchContext* context, NDArray* input, NDArray* skip, NDArray*
 #endif
 
 #if NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
+template <typename W, typename AccT>
+SD_DEVICE SD_INLINE AccT rmsLoadLdgScalar(const W* ptr) {
+    if constexpr (std::is_same<W, float>::value || std::is_same<W, double>::value) {
+        return static_cast<AccT>(__ldg(ptr));
+    } else if constexpr (std::is_same<W, float16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__half2float(*reinterpret_cast<const __half*>(&raw)));
+    } else if constexpr (std::is_same<W, bfloat16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__uint_as_float(static_cast<unsigned int>(raw) << 16));
+    } else {
+        return static_cast<AccT>(*ptr);
+    }
+}
+
+template <typename W, typename AccT>
+SD_DEVICE SD_INLINE void rmsLoad4Ldg(const W* ptr, AccT& w0, AccT& w1, AccT& w2, AccT& w3) {
+    if constexpr (std::is_same<W, float>::value) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(ptr));
+        w0 = static_cast<AccT>(v.x);
+        w1 = static_cast<AccT>(v.y);
+        w2 = static_cast<AccT>(v.z);
+        w3 = static_cast<AccT>(v.w);
+    } else if constexpr (std::is_same<W, float16>::value) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        w0 = static_cast<AccT>(f01.x);
+        w1 = static_cast<AccT>(f01.y);
+        w2 = static_cast<AccT>(f23.x);
+        w3 = static_cast<AccT>(f23.y);
+    } else if constexpr (std::is_same<W, bfloat16>::value) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+        w0 = static_cast<AccT>(__uint_as_float((v.x & 0xFFFFu) << 16));
+        w1 = static_cast<AccT>(__uint_as_float(v.x & 0xFFFF0000u));
+        w2 = static_cast<AccT>(__uint_as_float((v.y & 0xFFFFu) << 16));
+        w3 = static_cast<AccT>(__uint_as_float(v.y & 0xFFFF0000u));
+    } else if constexpr (std::is_same<W, double>::value) {
+        const double2 v01 = __ldg(reinterpret_cast<const double2*>(ptr));
+        const double2 v23 = __ldg(reinterpret_cast<const double2*>(ptr + 2));
+        w0 = static_cast<AccT>(v01.x);
+        w1 = static_cast<AccT>(v01.y);
+        w2 = static_cast<AccT>(v23.x);
+        w3 = static_cast<AccT>(v23.y);
+    } else {
+        w0 = static_cast<AccT>(ptr[0]);
+        w1 = static_cast<AccT>(ptr[1]);
+        w2 = static_cast<AccT>(ptr[2]);
+        w3 = static_cast<AccT>(ptr[3]);
+    }
+}
+
+template <typename W, typename AccT>
+SD_DEVICE SD_INLINE void rmsDot16BLdg(const W* ptr, const AccT* nx, AccT& acc) {
+    if constexpr (std::is_same<W, float16>::value) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr));
+        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&v.z));
+        const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&v.w));
+        acc += nx[0] * static_cast<AccT>(f01.x) + nx[1] * static_cast<AccT>(f01.y) +
+               nx[2] * static_cast<AccT>(f23.x) + nx[3] * static_cast<AccT>(f23.y) +
+               nx[4] * static_cast<AccT>(f45.x) + nx[5] * static_cast<AccT>(f45.y) +
+               nx[6] * static_cast<AccT>(f67.x) + nx[7] * static_cast<AccT>(f67.y);
+    } else if constexpr (std::is_same<W, bfloat16>::value) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr));
+        acc += nx[0] * static_cast<AccT>(__uint_as_float((v.x & 0xFFFFu) << 16)) +
+               nx[1] * static_cast<AccT>(__uint_as_float(v.x & 0xFFFF0000u)) +
+               nx[2] * static_cast<AccT>(__uint_as_float((v.y & 0xFFFFu) << 16)) +
+               nx[3] * static_cast<AccT>(__uint_as_float(v.y & 0xFFFF0000u)) +
+               nx[4] * static_cast<AccT>(__uint_as_float((v.z & 0xFFFFu) << 16)) +
+               nx[5] * static_cast<AccT>(__uint_as_float(v.z & 0xFFFF0000u)) +
+               nx[6] * static_cast<AccT>(__uint_as_float((v.w & 0xFFFFu) << 16)) +
+               nx[7] * static_cast<AccT>(__uint_as_float(v.w & 0xFFFF0000u));
+    } else if constexpr (std::is_same<W, float>::value) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(ptr));
+        acc += nx[0] * static_cast<AccT>(v.x) + nx[1] * static_cast<AccT>(v.y) +
+               nx[2] * static_cast<AccT>(v.z) + nx[3] * static_cast<AccT>(v.w);
+    } else if constexpr (std::is_same<W, double>::value) {
+        const double2 v = __ldg(reinterpret_cast<const double2*>(ptr));
+        acc += nx[0] * static_cast<AccT>(v.x) + nx[1] * static_cast<AccT>(v.y);
+    }
+}
+
 // Decode: normalized activations remain in AccT shared memory. Weights and
 // gamma are read in their native dtypes, with no cast cache or weight copy.
 template <typename T, typename G, typename W>
 SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* weight, T* output,
                                        LongType K, LongType N, LongType xs, LongType gs, LongType zs,
-                                       LongType ws0, LongType ws1, double epsilon) {
+                                       LongType ws0, LongType ws1, double epsilon,
+                                       bool useKSplitVec4) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     extern __shared__ double linearShared[];
     AccT* normX = reinterpret_cast<AccT*>(linearShared);
@@ -196,11 +284,182 @@ SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* wei
         normX[i] = static_cast<AccT>(x[i * xs]) * inv * scale;
     }
     __syncthreads();
+
+    // Fast path 1: K-contiguous weight (ws0 == 1, e.g. transposed [N, K] / F-order [K, N]).
+    // Each warp cooperatively reduces along K with 100% coalesced 16-byte loads, processing
+    // 4 columns per iteration to share normX shared loads and hide HBM/FMA latency.
+    if (ws0 == 1) {
+        const int numWarps = blockDim.x / RMS_WARP_SIZE;
+        const int warpId = threadIdx.x / RMS_WARP_SIZE;
+        const int lane = threadIdx.x & (RMS_WARP_SIZE - 1);
+        const LongType globalWarp = static_cast<LongType>(blockIdx.x) * numWarps + warpId;
+        const LongType totalWarps = static_cast<LongType>(gridDim.x) * numWarps;
+        constexpr int kVec = (sizeof(W) == 2) ? 8 : ((sizeof(W) == 4) ? 4 : 2);
+        const bool aligned16 = (ws1 > 0) &&
+                               ((reinterpret_cast<uintptr_t>(weight) & 15) == 0) &&
+                               (((static_cast<size_t>(ws1) * sizeof(W)) & 15) == 0);
+        if (aligned16 && K >= 32) {
+            const LongType kVecEnd = (K / kVec) * kVec;
+            const LongType kStep = static_cast<LongType>(RMS_WARP_SIZE) * kVec;
+            for (LongType jBase = globalWarp * 4; jBase < N; jBase += totalWarps * 4) {
+                if (jBase + 3 < N) {
+                    const W* w0 = weight + (jBase + 0) * ws1;
+                    const W* w1 = weight + (jBase + 1) * ws1;
+                    const W* w2 = weight + (jBase + 2) * ws1;
+                    const W* w3 = weight + (jBase + 3) * ws1;
+                    AccT acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+                    for (LongType k = static_cast<LongType>(lane) * kVec; k < kVecEnd; k += kStep) {
+                        AccT nx[kVec];
+                        #pragma unroll
+                        for (int u = 0; u < kVec; ++u) nx[u] = normX[k + u];
+                        rmsDot16BLdg<W, AccT>(w0 + k, nx, acc0);
+                        rmsDot16BLdg<W, AccT>(w1 + k, nx, acc1);
+                        rmsDot16BLdg<W, AccT>(w2 + k, nx, acc2);
+                        rmsDot16BLdg<W, AccT>(w3 + k, nx, acc3);
+                    }
+                    for (LongType k = kVecEnd + lane; k < K; k += RMS_WARP_SIZE) {
+                        const AccT nx = normX[k];
+                        acc0 += nx * rmsLoadLdgScalar<W, AccT>(w0 + k);
+                        acc1 += nx * rmsLoadLdgScalar<W, AccT>(w1 + k);
+                        acc2 += nx * rmsLoadLdgScalar<W, AccT>(w2 + k);
+                        acc3 += nx * rmsLoadLdgScalar<W, AccT>(w3 + k);
+                    }
+                    acc0 = sd::device::warpReduceSum<AccT>(acc0);
+                    acc1 = sd::device::warpReduceSum<AccT>(acc1);
+                    acc2 = sd::device::warpReduceSum<AccT>(acc2);
+                    acc3 = sd::device::warpReduceSum<AccT>(acc3);
+                    if (lane == 0) {
+                        output[(jBase + 0) * zs] = static_cast<T>(acc0);
+                        output[(jBase + 1) * zs] = static_cast<T>(acc1);
+                        output[(jBase + 2) * zs] = static_cast<T>(acc2);
+                        output[(jBase + 3) * zs] = static_cast<T>(acc3);
+                    }
+                } else {
+                    for (LongType j = jBase; j < N; ++j) {
+                        const W* wCol = weight + j * ws1;
+                        AccT acc = 0;
+                        for (LongType k = static_cast<LongType>(lane) * kVec; k < kVecEnd; k += kStep) {
+                            AccT nx[kVec];
+                            #pragma unroll
+                            for (int u = 0; u < kVec; ++u) nx[u] = normX[k + u];
+                            rmsDot16BLdg<W, AccT>(wCol + k, nx, acc);
+                        }
+                        for (LongType k = kVecEnd + lane; k < K; k += RMS_WARP_SIZE) {
+                            acc += normX[k] * rmsLoadLdgScalar<W, AccT>(wCol + k);
+                        }
+                        acc = sd::device::warpReduceSum<AccT>(acc);
+                        if (lane == 0) output[j * zs] = static_cast<T>(acc);
+                    }
+                }
+            }
+        } else {
+            for (LongType j = globalWarp; j < N; j += totalWarps) {
+                const W* wCol = weight + j * ws1;
+                AccT acc = 0;
+                for (LongType k = lane; k < K; k += RMS_WARP_SIZE) {
+                    acc += normX[k] * rmsLoadLdgScalar<W, AccT>(wCol + k);
+                }
+                acc = sd::device::warpReduceSum<AccT>(acc);
+                if (lane == 0) output[j * zs] = static_cast<T>(acc);
+            }
+        }
+        return;
+    }
+
+    // Fast path 2: N-contiguous C-order weight (ws1 == 1) with 4-way K-split and 4-column
+    // vectorized loads (uint2 for FP16/BF16, float4 for FP32, double2x2 for FP64).
+    // Preserves blockDim.x output columns per block while issuing full-cache-line loads
+    // and 4 independent accumulators per thread.
+    if (useKSplitVec4) {
+        const unsigned int colThreads = blockDim.x >> 2;
+        const unsigned int kSplit = threadIdx.x / colThreads;
+        const unsigned int colTid = threadIdx.x - kSplit * colThreads;
+        const LongType kChunk = (K + 3) >> 2;
+        const LongType kStart = static_cast<LongType>(kSplit) * kChunk;
+        const LongType kEnd = kStart + kChunk < K ? kStart + kChunk : K;
+        const LongType tileStride = static_cast<LongType>(gridDim.x) * blockDim.x;
+        for (LongType jTile = static_cast<LongType>(blockIdx.x) * blockDim.x; jTile < N; jTile += tileStride) {
+            const LongType j = jTile + static_cast<LongType>(colTid) * 4;
+            AccT acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+            if (j + 3 < N) {
+                const W* wPtr = weight + kStart * ws0 + j;
+                LongType k = kStart;
+                for (; k + 1 < kEnd; k += 2) {
+                    const AccT nx0 = normX[k];
+                    const AccT nx1 = normX[k + 1];
+                    AccT a0, a1, a2, a3, b0, b1, b2, b3;
+                    rmsLoad4Ldg<W, AccT>(wPtr, a0, a1, a2, a3);
+                    rmsLoad4Ldg<W, AccT>(wPtr + ws0, b0, b1, b2, b3);
+                    acc0 += nx0 * a0 + nx1 * b0;
+                    acc1 += nx0 * a1 + nx1 * b1;
+                    acc2 += nx0 * a2 + nx1 * b2;
+                    acc3 += nx0 * a3 + nx1 * b3;
+                    wPtr += ws0 * 2;
+                }
+                if (k < kEnd) {
+                    const AccT nx0 = normX[k];
+                    AccT a0, a1, a2, a3;
+                    rmsLoad4Ldg<W, AccT>(wPtr, a0, a1, a2, a3);
+                    acc0 += nx0 * a0;
+                    acc1 += nx0 * a1;
+                    acc2 += nx0 * a2;
+                    acc3 += nx0 * a3;
+                }
+            } else if (j < N) {
+                const int rem = static_cast<int>(N - j);
+                for (LongType k = kStart; k < kEnd; ++k) {
+                    const AccT nx = normX[k];
+                    const W* wPtr = weight + k * ws0 + j;
+                    acc0 += nx * rmsLoadLdgScalar<W, AccT>(wPtr);
+                    if (rem > 1) acc1 += nx * rmsLoadLdgScalar<W, AccT>(wPtr + 1);
+                    if (rem > 2) acc2 += nx * rmsLoadLdgScalar<W, AccT>(wPtr + 2);
+                }
+            }
+            if (kSplit > 0) {
+                const unsigned int base = (kSplit - 1) * blockDim.x + colTid * 4;
+                scratch[base + 0] = acc0;
+                scratch[base + 1] = acc1;
+                scratch[base + 2] = acc2;
+                scratch[base + 3] = acc3;
+            }
+            __syncthreads();
+            if (kSplit == 0 && j < N) {
+                const unsigned int off = colTid * 4;
+                const AccT s0 = acc0 + scratch[off + 0] + scratch[blockDim.x + off + 0] + scratch[2 * blockDim.x + off + 0];
+                output[j * zs] = static_cast<T>(s0);
+                if (j + 1 < N) {
+                    const AccT s1 = acc1 + scratch[off + 1] + scratch[blockDim.x + off + 1] + scratch[2 * blockDim.x + off + 1];
+                    output[(j + 1) * zs] = static_cast<T>(s1);
+                }
+                if (j + 2 < N) {
+                    const AccT s2 = acc2 + scratch[off + 2] + scratch[blockDim.x + off + 2] + scratch[2 * blockDim.x + off + 2];
+                    output[(j + 2) * zs] = static_cast<T>(s2);
+                }
+                if (j + 3 < N) {
+                    const AccT s3 = acc3 + scratch[off + 3] + scratch[blockDim.x + off + 3] + scratch[2 * blockDim.x + off + 3];
+                    output[(j + 3) * zs] = static_cast<T>(s3);
+                }
+            }
+            if (jTile + tileStride < N) __syncthreads();
+        }
+        return;
+    }
+
+    // Generic fallback for arbitrary weight strides or small shapes.
     for (LongType j = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          j < N; j += static_cast<LongType>(gridDim.x) * blockDim.x) {
-        AccT acc = 0;
-        for (LongType k = 0; k < K; ++k)
-            acc += normX[k] * static_cast<AccT>(weight[k * ws0 + j * ws1]);
+        AccT acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+        const W* wCol = weight + j * ws1;
+        LongType k = 0;
+        for (; k + 3 < K; k += 4) {
+            acc0 += normX[k] * rmsLoadLdgScalar<W, AccT>(wCol + k * ws0);
+            acc1 += normX[k + 1] * rmsLoadLdgScalar<W, AccT>(wCol + (k + 1) * ws0);
+            acc2 += normX[k + 2] * rmsLoadLdgScalar<W, AccT>(wCol + (k + 2) * ws0);
+            acc3 += normX[k + 3] * rmsLoadLdgScalar<W, AccT>(wCol + (k + 3) * ws0);
+        }
+        AccT acc = (acc0 + acc1) + (acc2 + acc3);
+        for (; k < K; ++k)
+            acc += normX[k] * rmsLoadLdgScalar<W, AccT>(wCol + k * ws0);
         output[j * zs] = static_cast<T>(acc);
     }
 }
@@ -211,18 +470,33 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     const LongType M = input->sizeAt(0), K = input->sizeAt(1), N = weight->sizeAt(1);
     dim3 dims = rmsLaunchDims(context, K);
-    const size_t requiredShared = std::max<size_t>(dims.z, (K + dims.y / RMS_WARP_SIZE) * sizeof(AccT));
+    const size_t maxShared = rmsSharedMemoryPerBlock(context);
+    const size_t baseShared = static_cast<size_t>(K + dims.y / RMS_WARP_SIZE) * sizeof(AccT);
     // Admission, not post-launch recovery: larger rows use the existing
     // normalization + BLAS algorithm without exceeding device shared memory.
-    if (M == 1 && K <= 8192 && requiredShared <= rmsSharedMemoryPerBlock(context)) {
+    if (M == 1 && K <= 8192 && baseShared <= maxShared) {
         NDArray::prepareSpecialUse({output}, {input, gamma, weight});
         auto* stream = context->getCudaStream();
-        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, (N - 1) / dims.y + 1));
+        const LongType ws0 = weight->strideAt(0);
+        const LongType ws1 = weight->strideAt(1);
+        const W* weightPtr = static_cast<const W*>(weight->specialBuffer());
+        constexpr size_t vec4Align = (sizeof(W) == 2) ? 8 : 16;
+        const size_t kSplitShared = static_cast<size_t>(K + 3 * dims.y) * sizeof(AccT);
+        const bool useKSplitVec4 = (ws0 != 1) && (ws1 == 1) && (ws0 > 0) &&
+                                   (dims.y >= 64) && ((dims.y & 3) == 0) &&
+                                   (K >= 32) && (N >= 256) &&
+                                   (kSplitShared <= maxShared) &&
+                                   ((reinterpret_cast<uintptr_t>(weightPtr) & (vec4Align - 1)) == 0) &&
+                                   (((static_cast<size_t>(ws0) * sizeof(W)) & (vec4Align - 1)) == 0);
+        const size_t requiredShared = useKSplitVec4 ? kSplitShared : baseShared;
+        const LongType numWarps = dims.y / RMS_WARP_SIZE;
+        const LongType neededBlocks = (ws0 == 1) ? ((N + numWarps - 1) / numWarps) : ((N - 1) / dims.y + 1);
+        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, neededBlocks));
         rmsNormLinearFusedKernel<T, G, W><<<blocks, dims.y, requiredShared, *stream>>>(
             static_cast<const T*>(input->specialBuffer()), gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
-            static_cast<const W*>(weight->specialBuffer()), static_cast<T*>(output->specialBuffer()),
+            weightPtr, static_cast<T*>(output->specialBuffer()),
             K, N, input->strideAt(-1), gamma != nullptr ? gamma->strideAt(0) : 1,
-            output->strideAt(-1), weight->strideAt(0), weight->strideAt(1), epsilon);
+            output->strideAt(-1), ws0, ws1, epsilon, useKSplitVec4);
         if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormLinearFusedKernel failed");
         NDArray::registerSpecialUse({output}, {input, gamma, weight});
         return;
