@@ -5834,15 +5834,25 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   // counts as baking it (conservative). This pass already published and
   // cleared this device's pending write-backs, so none refers to the baseline.
   auto hasLiveCaptureReadingExt = [&](int extIdx) -> bool {
+    auto handleHasCapturedGraph = [](const std::unique_ptr<GraphReplayHandle>& h) -> bool {
+      if (h == nullptr) return false;
+      const ReplayState st = h->getState();
+      return st == ReplayState::CAPTURED || st == ReplayState::READY;
+    };
     for (const auto& seg : segments_) {
-      bool holdsCapture = seg.exec.replayHandle != nullptr || seg.exec.segPhase.isSealed();
+      // A freshly constructed replayHandle created before capture to hold the
+      // capture workspace has state EMPTY (no graph recorded yet) — only a
+      // CAPTURED/READY handle or a SEALED segment actually holds a live graph
+      // that already baked input addresses.
+      bool holdsCapture =
+          handleHasCapturedGraph(seg.exec.replayHandle) || seg.exec.segPhase.isSealed();
       for (const auto& h : seg.exec.compositeReplaySchedule.mergedReplayHandles) {
         if (holdsCapture) break;
-        holdsCapture = h != nullptr;
+        holdsCapture = handleHasCapturedGraph(h);
       }
       for (const auto& h : seg.exec.compositeReplaySchedule.compositeReplayHandles) {
         if (holdsCapture) break;
-        holdsCapture = h != nullptr;
+        holdsCapture = handleHasCapturedGraph(h);
       }
       if (!holdsCapture) continue;
       const int start = seg.def.startSlot;
