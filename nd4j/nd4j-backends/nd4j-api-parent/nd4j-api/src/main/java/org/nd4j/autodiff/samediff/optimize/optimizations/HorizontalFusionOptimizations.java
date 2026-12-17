@@ -30,10 +30,15 @@ import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
 import org.nd4j.autodiff.samediff.optimize.Optimizer;
+import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.CustomOp;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
+import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.*;
@@ -77,6 +82,40 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             return Collections.singleton(Mmul.class);
         }
 
+        /** Matches QuantizedLinear.SERIAL_K_CONTIGUOUS_MAX_OUTPUTS (ADR 0122). */
+        private static final long SERIAL_K_CONTIGUOUS_MAX_OUTPUTS = 1024L;
+
+        private static final class ResolvedWeight {
+            final String weightVarName;
+            final INDArray array;
+            /** True when stored as [N, K] (either via transposeB=true or permute(W, 1, 0)). */
+            final boolean kContiguous;
+            /** Non-null when the matmul consumed a rank-2 permute/transpose view of the weight. */
+            final String permuteVarName;
+            final String permuteOpName;
+
+            ResolvedWeight(String weightVarName, INDArray array, boolean kContiguous,
+                           String permuteVarName, String permuteOpName) {
+                this.weightVarName = weightVarName;
+                this.array = array;
+                this.kContiguous = kContiguous;
+                this.permuteVarName = permuteVarName;
+                this.permuteOpName = permuteOpName;
+            }
+        }
+
+        private static final class SoleCast {
+            final String castOpName;
+            final String castOutputVarName;
+            final DataType targetDtype;
+
+            SoleCast(String castOpName, String castOutputVarName, DataType targetDtype) {
+                this.castOpName = castOpName;
+                this.castOutputVarName = castOutputVarName;
+                this.targetDtype = targetDtype;
+            }
+        }
+
         @Override
         public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
                                      ArrayHolder constantArrays, ArrayHolder variablesArrays) {
@@ -84,74 +123,95 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
 
             List<String> inputs = op.getInputsToOp();
             if (inputs == null || inputs.size() != 2) return false;
+            List<String> outputs = op.getOutputsOfOp();
+            if (outputs == null || outputs.isEmpty()) return false;
 
             String activationVar = inputs.get(0);
-            String weightVar = inputs.get(1);
+            String weightInputVar = inputs.get(1);
 
-            // Weight must be a frozen model parameter (CONSTANT or VARIABLE, not a dynamic activation/placeholder)
-            Variable wv = helper.getVariable(weightVar);
-            if (wv == null) wv = sd.getVariables().get(weightVar);
-            if (!isStaticWeight(wv)) return false;
-
-            // Check for transpose — skip if either input is transposed
             Mmul mmul = (Mmul) op.getOp();
-            if (isTransposed(mmul) || MatmulArithmeticPolicy.isExplicit(mmul)) return false;
+            if (!isFusionEligible(mmul)) return false;
 
-            // Find all sibling Mmul ops sharing the same activation input
+            ResolvedWeight anchorResolved = resolveWeight(sd, helper, constantArrays, variablesArrays,
+                    weightInputVar, isTransposeB(mmul));
+            if (anchorResolved == null) return false;
+
+            INDArray anchorWeight = anchorResolved.array;
+            long innerDim = anchorResolved.kContiguous ? anchorWeight.shape()[1] : anchorWeight.shape()[0];
+            Mmul.Arithmetic anchorArithmetic = mmul.arithmetic();
+            DataType anchorOutputDtype = explicitOutputDtype(mmul);
+            DataType anchorWeightDtype = anchorWeight.dataType();
+            SoleCast anchorCast = soleConsumerCast(sd, helper, outputs.get(0));
+            DataType anchorCastDtype = anchorCast != null ? anchorCast.targetDtype : null;
+
+            // Find all compatible sibling Mmul ops sharing the same activation input, arithmetic policy,
+            // output dtype, and sole-consumer cast dtype (so [matmul, cast] epilogue fusion is preserved
+            // by hoisting the single cast before strided_slice rather than splitting matmul from cast).
             Variable av = helper.getVariable(activationVar);
             if (av == null) av = sd.getVariables().get(activationVar);
             if (av == null || av.getInputsForOp() == null) return false;
 
             List<SameDiffOp> siblings = new ArrayList<>();
-            List<String> siblingWeightVars = new ArrayList<>();
+            List<ResolvedWeight> siblingWeights = new ArrayList<>();
             List<String> siblingOutputVars = new ArrayList<>();
+            List<SoleCast> siblingCasts = new ArrayList<>();
+            List<Long> siblingOutputWidths = new ArrayList<>();
 
             for (String consumerOpName : av.getInputsForOp()) {
                 SameDiffOp consumerOp = sd.getOps().get(consumerOpName);
                 if (consumerOp == null) continue;
                 if (!(consumerOp.getOp() instanceof Mmul)) continue;
                 Mmul sibMmul = (Mmul) consumerOp.getOp();
-                if (isTransposed(sibMmul) || MatmulArithmeticPolicy.isExplicit(sibMmul)) continue;
+                if (!isFusionEligible(sibMmul)) continue;
+                if (sibMmul.arithmetic() != anchorArithmetic) continue;
+                if (!Objects.equals(explicitOutputDtype(sibMmul), anchorOutputDtype)) continue;
 
                 List<String> sibInputs = consumerOp.getInputsToOp();
                 if (sibInputs == null || sibInputs.size() != 2) continue;
                 if (!sibInputs.get(0).equals(activationVar)) continue;
 
-                String sibWeight = sibInputs.get(1);
-                Variable sibWv = helper.getVariable(sibWeight);
-                if (sibWv == null) sibWv = sd.getVariables().get(sibWeight);
-                if (!isStaticWeight(sibWv)) continue;
-
                 List<String> sibOutputs = consumerOp.getOutputsOfOp();
                 if (sibOutputs == null || sibOutputs.isEmpty()) continue;
 
+                SoleCast sibCast = soleConsumerCast(sd, helper, sibOutputs.get(0));
+                DataType sibCastDtype = sibCast != null ? sibCast.targetDtype : null;
+                if (!Objects.equals(sibCastDtype, anchorCastDtype)) continue;
+
+                ResolvedWeight sibResolved = resolveWeight(sd, helper, constantArrays, variablesArrays,
+                        sibInputs.get(1), isTransposeB(sibMmul));
+                if (sibResolved == null) continue;
+
+                INDArray w = sibResolved.array;
+                if (w.dataType() != anchorWeightDtype) continue;
+                long wInner = sibResolved.kContiguous ? w.shape()[1] : w.shape()[0];
+                long wOut = sibResolved.kContiguous ? w.shape()[0] : w.shape()[1];
+                if (wInner != innerDim || wOut <= 0) continue;
+
                 siblings.add(consumerOp);
-                siblingWeightVars.add(sibWeight);
+                siblingWeights.add(sibResolved);
                 siblingOutputVars.add(sibOutputs.get(0));
+                siblingCasts.add(sibCast);
+                siblingOutputWidths.add(wOut);
             }
 
-            // Need at least 2 matmuls to fuse
+            // Need at least 2 matmuls in this compatibility group to fuse
             if (siblings.size() < 2) return false;
 
             // Only fuse if the anchor op is the first in the group (avoid double-processing)
             if (!siblings.get(0).getName().equals(op.getName())) return false;
 
-            // Validate all weights have compatible shapes and floating-point dtype
-            INDArray firstWeight = getWeightArray(sd, constantArrays, variablesArrays, siblingWeightVars.get(0));
-            if (firstWeight == null || firstWeight.rank() != 2 || !firstWeight.dataType().isFPType()) return false;
-            long innerDim = firstWeight.shape()[0];
-
+            long totalOutputWidth = 0;
+            boolean allKContig = true;
+            boolean anyKContig = false;
             long[] outputWidths = new long[siblings.size()];
-            INDArray[] weightArrays = new INDArray[siblings.size()];
-            weightArrays[0] = firstWeight;
-            outputWidths[0] = firstWeight.shape()[1];
-
-            for (int i = 1; i < siblings.size(); i++) {
-                INDArray w = getWeightArray(sd, constantArrays, variablesArrays, siblingWeightVars.get(i));
-                if (w == null || w.rank() != 2 || w.shape()[0] != innerDim
-                        || w.dataType() != firstWeight.dataType()) return false;
-                weightArrays[i] = w;
-                outputWidths[i] = w.shape()[1];
+            for (int i = 0; i < siblings.size(); i++) {
+                outputWidths[i] = siblingOutputWidths.get(i);
+                totalOutputWidth += outputWidths[i];
+                if (siblingWeights.get(i).kContiguous) {
+                    anyKContig = true;
+                } else {
+                    allKContig = false;
+                }
             }
 
             // Determine output rank from sibling matmul outputs — these have known shapes
@@ -170,19 +230,68 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             }
             // Fallback to strictly rank-preserving backward trace if no sibling output has known shape
             if (outRank < 0) {
-                outRank = resolveRankSafe(sd, constantArrays, variablesArrays, activationVar, firstWeight);
+                outRank = resolveRankSafe(sd, constantArrays, variablesArrays, activationVar, anchorWeight);
             }
             if (outRank < 0) {
                 log.debug("Horizontal fusion: skipping group for '{}' — cannot determine activation rank", activationVar);
                 return false;
             }
 
-            // All checks passed — apply the fusion
-            log.debug("Horizontal fusion: fusing {} parallel matmuls on shared input '{}'",
-                    siblings.size(), activationVar);
+            // For SERIAL_FMA, CUDA's coalesced shared-memory K-slab PTX emitter (emitCudaSerialMatmulPtx)
+            // requires B stored K-contiguous ([N, K], stride(K)==1, stride(N)>1) via transposeB=true.
+            // Preserve K-contiguous [sum(N), K] storage whenever any SERIAL_FMA sibling is already
+            // K-contiguous (e.g. GGUF permute(W,1,0) or transposeB=true) so all fused matmuls stay on
+            // the 16-byte coalesced PTX kernel with zero permute ops.
+            boolean fusedTransposeB = (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA && anyKContig)
+                    || (allKContig && totalOutputWidth <= SERIAL_K_CONTIGUOUS_MAX_OUTPUTS);
 
-            // 1. Concatenate weight matrices along axis 1
-            INDArray fusedWeight = Nd4j.concat(1, weightArrays);
+            // All checks passed — apply the fusion
+            log.debug("Horizontal fusion: fusing {} parallel {} matmuls (transposeB={}, outWidth={}) on shared input '{}'",
+                    siblings.size(), anchorArithmetic, fusedTransposeB, totalOutputWidth, activationVar);
+
+            // 1. Concatenate weight matrices in the chosen storage orientation
+            INDArray fusedWeight;
+            List<INDArray> tempTransposed = new ArrayList<>();
+            try {
+                if (fusedTransposeB) {
+                    INDArray[] rows = new INDArray[siblings.size()];
+                    for (int i = 0; i < siblings.size(); i++) {
+                        ResolvedWeight rw = siblingWeights.get(i);
+                        if (rw.kContiguous) {
+                            rows[i] = rw.array;
+                        } else {
+                            INDArray nk = rw.array.transpose().dup('c');
+                            tempTransposed.add(nk);
+                            rows[i] = nk;
+                        }
+                    }
+                    fusedWeight = Nd4j.concat(0, rows);
+                } else {
+                    INDArray[] cols = new INDArray[siblings.size()];
+                    for (int i = 0; i < siblings.size(); i++) {
+                        ResolvedWeight rw = siblingWeights.get(i);
+                        if (rw.kContiguous) {
+                            INDArray kn = rw.array.transpose().dup('c');
+                            tempTransposed.add(kn);
+                            cols[i] = kn;
+                        } else {
+                            cols[i] = rw.array;
+                        }
+                    }
+                    fusedWeight = Nd4j.concat(1, cols);
+                }
+            } finally {
+                for (INDArray tmp : tempTransposed) {
+                    if (!tmp.wasClosed()) {
+                        try {
+                            tmp.setCloseable(true);
+                            tmp.close();
+                        } catch (Exception ignored) {
+                            // best-effort release of temporary transposed copy
+                        }
+                    }
+                }
+            }
             String fusedWeightName = activationVar + "_hfused_weight";
             // Ensure unique name
             int suffix = 0;
@@ -191,37 +300,58 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             }
             sd.constant(fusedWeightName, fusedWeight);
 
-            // 2. Create single fused matmul
+            // 2. Create single fused matmul preserving exact arithmetic policy, transposeB, and output dtype
             String fusedMmulOutName = activationVar + "_hfused_mmul";
             suffix = 0;
             while (sd.hasVariable(fusedMmulOutName)) {
                 fusedMmulOutName = activationVar + "_hfused_mmul_" + (suffix++);
             }
-            sd.mmul(fusedMmulOutName, sd.getVariable(activationVar), sd.getVariable(fusedWeightName));
+            SDVariable actSdVar = sd.getVariable(activationVar);
+            SDVariable weightSdVar = sd.getVariable(fusedWeightName);
+            if (anchorArithmetic == Mmul.Arithmetic.LEGACY && anchorOutputDtype == null && !fusedTransposeB) {
+                sd.mmul(fusedMmulOutName, actSdVar, weightSdVar);
+            } else {
+                MMulTranspose fusedMt = MMulTranspose.builder().transposeB(fusedTransposeB).build();
+                SDVariable fusedOut;
+                if (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA && anchorOutputDtype != null) {
+                    fusedOut = new Mmul(sd, actSdVar, weightSdVar, fusedMt, anchorArithmetic, anchorOutputDtype)
+                            .outputVariable();
+                } else if (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA) {
+                    fusedOut = new Mmul(sd, actSdVar, weightSdVar, fusedMt, anchorArithmetic).outputVariable();
+                } else {
+                    fusedOut = new Mmul(sd, actSdVar, weightSdVar, fusedMt).outputVariable();
+                }
+                fusedOut.rename(fusedMmulOutName);
+            }
+
+            // 2b. If every sibling feeds a sole cast to the same target dtype, hoist one cast before
+            // the slices so [fused_matmul, cast] fuses into a single epilogue kernel (_s0_matmul_cast).
+            SDVariable sliceSourceVar = sd.getVariable(fusedMmulOutName);
+            if (anchorCastDtype != null) {
+                String fusedCastOutName = fusedMmulOutName + "_cast";
+                suffix = 0;
+                while (sd.hasVariable(fusedCastOutName)) {
+                    fusedCastOutName = fusedMmulOutName + "_cast_" + (suffix++);
+                }
+                sliceSourceVar = sd.castTo(fusedCastOutName, sliceSourceVar, anchorCastDtype);
+            }
 
             // 3. Create slice ops with temporary names (properly registered in graph)
             List<String> sliceTempNames = new ArrayList<>();
             long offset = 0;
             for (int i = 0; i < siblings.size(); i++) {
-                String origOutput = siblingOutputVars.get(i);
+                SoleCast sibCast = siblingCasts.get(i);
+                String targetOutputName = sibCast != null ? sibCast.castOutputVarName : siblingOutputVars.get(i);
                 long width = outputWidths[i];
 
-                String tempSliceName = origOutput + "__hfslice";
+                String tempSliceName = targetOutputName + "__hfslice";
                 suffix = 0;
                 while (sd.hasVariable(tempSliceName)) {
-                    tempSliceName = origOutput + "__hfslice_" + (suffix++);
+                    tempSliceName = targetOutputName + "__hfslice_" + (suffix++);
                 }
                 sliceTempNames.add(tempSliceName);
 
-                // Slice along the last dimension of the fused matmul output.
-                // The fused matmul output has the same leading dims as the activation,
-                // with last dim = sum of all weight output dims.
-                // We use begin/end arrays of length 1 to target ONLY the last dimension,
-                // and set beginMask=0, endMask=0 (no mask bits) so the single explicit
-                // dimension maps to the last axis via a negative stridedSlice index trick.
-                //
-                // Actually, the safest approach: resolve rank from activation shape or
-                // weight shape, and create correctly-sized begin/end arrays.
+                // Slice along the last dimension of the fused matmul (or hoisted cast) output.
                 long[] beginArr = new long[outRank];
                 long[] endArr = new long[outRank];
                 long[] strideArr = new long[outRank];
@@ -231,8 +361,7 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 // Mask all leading dims (not the last one) for full passthrough
                 int leadingMask = (1 << (outRank - 1)) - 1;
 
-                SDVariable fusedVar = sd.getVariable(fusedMmulOutName);
-                sd.stridedSlice(tempSliceName, fusedVar, beginArr, endArr, strideArr,
+                sd.stridedSlice(tempSliceName, sliceSourceVar, beginArr, endArr, strideArr,
                         leadingMask, leadingMask, 0, 0, 0);
 
                 offset += width;
@@ -240,44 +369,140 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
 
             // 4. Replace consumers, remove old ops/vars, rename slices to original names
             for (int i = 0; i < siblings.size(); i++) {
-                String origOutput = siblingOutputVars.get(i);
+                String origMmulOutput = siblingOutputVars.get(i);
+                SoleCast sibCast = siblingCasts.get(i);
+                String replacedOutput = sibCast != null ? sibCast.castOutputVarName : origMmulOutput;
                 String tempSliceName = sliceTempNames.get(i);
 
-                // Redirect all consumers of the original matmul output to the slice
-                OptimizationUtils.replaceOpInputsWith(sd, helper, origOutput, tempSliceName);
+                // Redirect all consumers of the replaced output to the slice
+                OptimizationUtils.replaceOpInputsWith(sd, helper, replacedOutput, tempSliceName);
 
                 // Temporarily remove from graph outputs so removeOp/removeVariable succeed
                 List<String> graphOutputs = sd.outputs();
-                boolean wasOutput = graphOutputs != null && graphOutputs.remove(origOutput);
+                boolean wasOutput = graphOutputs != null && graphOutputs.remove(replacedOutput);
+
+                // Remove hoisted per-sibling cast op first if present
+                if (sibCast != null) {
+                    OptimizationUtils.removeOp(sd, helper, sibCast.castOpName);
+                    OptimizationUtils.removeVariable(sd, helper, sibCast.castOutputVarName);
+                }
 
                 // Remove the original matmul op and its output variable
                 OptimizationUtils.removeOp(sd, helper, siblings.get(i).getName());
-                OptimizationUtils.removeVariable(sd, helper, origOutput);
+                OptimizationUtils.removeVariable(sd, helper, origMmulOutput);
 
-                // Only remove weight constant/variable if no other ops consume it
-                String wName = siblingWeightVars.get(i);
+                // Clean up unwrapped permute/transpose view and underlying static weight if no other consumers remain
+                ResolvedWeight rw = siblingWeights.get(i);
+                if (rw.permuteVarName != null) {
+                    Variable permVar = helper.getVariable(rw.permuteVarName);
+                    if (permVar == null) permVar = sd.getVariables().get(rw.permuteVarName);
+                    boolean permIsGraphOutput = graphOutputs != null && graphOutputs.contains(rw.permuteVarName);
+                    if (permVar != null && !permIsGraphOutput
+                            && (permVar.getInputsForOp() == null || permVar.getInputsForOp().isEmpty())) {
+                        OptimizationUtils.removeOp(sd, helper, rw.permuteOpName);
+                        OptimizationUtils.removeVariable(sd, helper, rw.permuteVarName);
+                    }
+                }
+                String wName = rw.weightVarName;
                 Variable wVar = helper.getVariable(wName);
                 if (wVar == null) wVar = sd.getVariables().get(wName);
-                if (wVar != null && (wVar.getInputsForOp() == null || wVar.getInputsForOp().isEmpty())) {
+                boolean wIsGraphOutput = graphOutputs != null && graphOutputs.contains(wName);
+                if (wVar != null && !wIsGraphOutput
+                        && (wVar.getInputsForOp() == null || wVar.getInputsForOp().isEmpty())) {
                     VariableType wType = wVar.getVariable().getVariableType();
+                    INDArray oldWeight = rw.array;
                     OptimizationUtils.removeVariable(sd, helper, wName);
                     if (wType == VariableType.CONSTANT && constantArrays != null) {
                         constantArrays.removeArray(wName);
                     } else if (wType == VariableType.VARIABLE && variablesArrays != null) {
                         variablesArrays.removeArray(wName);
                     }
+                    if (oldWeight != null && !oldWeight.wasClosed()
+                            && !isArrayReferenced(constantArrays, oldWeight)
+                            && !isArrayReferenced(variablesArrays, oldWeight)) {
+                        try {
+                            oldWeight.setCloseable(true);
+                            oldWeight.close();
+                        } catch (Exception ignored) {
+                            // best-effort release of superseded weight copy
+                        }
+                    }
                 }
 
                 // Rename slice to original output name so downstream name-based lookups work
-                sd.renameVariable(tempSliceName, origOutput);
+                sd.renameVariable(tempSliceName, replacedOutput);
 
                 // Restore in graph outputs with the original name
                 if (wasOutput) {
-                    graphOutputs.add(origOutput);
+                    graphOutputs.add(replacedOutput);
                 }
             }
 
             return true;
+        }
+
+        private SoleCast soleConsumerCast(SameDiff sd, OptimizationHelper helper, String varName) {
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(varName)) return null;
+            Variable v = helper.getVariable(varName);
+            if (v == null) v = sd.getVariables().get(varName);
+            if (v == null || v.getInputsForOp() == null || v.getInputsForOp().size() != 1) return null;
+            String consumerName = v.getInputsForOp().get(0);
+            SameDiffOp consumerOp = sd.getOps().get(consumerName);
+            if (consumerOp == null || !(consumerOp.getOp() instanceof Cast)) return null;
+            List<String> castOuts = consumerOp.getOutputsOfOp();
+            if (castOuts == null || castOuts.size() != 1) return null;
+            Cast cast = (Cast) consumerOp.getOp();
+            DataType dst = null;
+            if (cast.numIArguments() > 0) {
+                dst = FlatBuffersMapper.getDataTypeFromByte(cast.getIArgument(0).byteValue());
+            } else {
+                SDVariable outVar = sd.getVariable(castOuts.get(0));
+                if (outVar != null) dst = outVar.dataType();
+            }
+            if (dst == null || dst == DataType.UNKNOWN) return null;
+            return new SoleCast(consumerName, castOuts.get(0), dst);
+        }
+
+        private ResolvedWeight resolveWeight(SameDiff sd, OptimizationHelper helper,
+                                             ArrayHolder constantArrays, ArrayHolder variablesArrays,
+                                             String inputVarName, boolean transposeB) {
+            Variable wv = helper.getVariable(inputVarName);
+            if (wv == null) wv = sd.getVariables().get(inputVarName);
+            if (wv == null) return null;
+            if (isStaticWeight(wv)) {
+                INDArray arr = getWeightArray(sd, constantArrays, variablesArrays, inputVarName);
+                if (arr == null || arr.rank() != 2 || !arr.dataType().isFPType()) return null;
+                return new ResolvedWeight(inputVarName, arr, transposeB, null, null);
+            }
+            // Unwrap rank-2 permute(W, 1, 0) / transpose(W) over a static weight W ([N, K] K-contiguous)
+            if (!transposeB && wv.getOutputOfOp() != null) {
+                SameDiffOp producerOp = sd.getOps().get(wv.getOutputOfOp());
+                if (producerOp != null && swapsRank2Axes(producerOp)) {
+                    String rawWeightName = producerOp.getInputsToOp().get(0);
+                    Variable rawWeightVar = helper.getVariable(rawWeightName);
+                    if (rawWeightVar == null) rawWeightVar = sd.getVariables().get(rawWeightName);
+                    if (isStaticWeight(rawWeightVar)) {
+                        INDArray arr = getWeightArray(sd, constantArrays, variablesArrays, rawWeightName);
+                        if (arr != null && arr.rank() == 2 && arr.dataType().isFPType()) {
+                            return new ResolvedWeight(rawWeightName, arr, true, inputVarName, producerOp.getName());
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static boolean swapsRank2Axes(SameDiffOp op) {
+            DifferentialFunction function = op.getOp();
+            if (!(function instanceof DynamicCustomOp)) return false;
+            String name = function.opName();
+            if (!"permute".equals(name) && !"transpose".equals(name)) return false;
+            List<String> inputs = op.getInputsToOp();
+            if (inputs == null || inputs.size() != 1) return false;
+            long[] dims = ((DynamicCustomOp) function).iArgs();
+            if (dims.length == 0) return "transpose".equals(name);
+            return dims.length == 2 && dims[0] == 1 && dims[1] == 0;
         }
 
         private boolean isStaticWeight(Variable v) {
@@ -286,11 +511,33 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             return vt == VariableType.CONSTANT || vt == VariableType.VARIABLE;
         }
 
-        private boolean isTransposed(Mmul mmul) {
-            // Check transpose flags stored in iArgs: [transposeA, transposeB, transposeResult]
-            if (mmul.numIArguments() > 0 && mmul.getIArgument(0) > 0) return true;  // transposeA
-            if (mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0) return true;  // transposeB
-            if (mmul.numIArguments() > 2 && mmul.getIArgument(2) > 0) return true;  // transposeResult
+        private boolean isFusionEligible(Mmul mmul) {
+            // Disallow transposeA and transposeResult; allow transposeB (handled via layout orientation)
+            if (mmul.numIArguments() > 0 && mmul.getIArgument(0) > 0) return false;  // transposeA
+            if (mmul.numIArguments() > 2 && mmul.getIArgument(2) > 0) return false;  // transposeResult
+            // Disallow non-default alpha/beta scaling
+            if (mmul.numTArguments() > 0 && mmul.getTArgument(0) != 1.0) return false;
+            if (mmul.numTArguments() > 1 && mmul.getTArgument(1) != 0.0) return false;
+            return true;
+        }
+
+        private boolean isTransposeB(Mmul mmul) {
+            return mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0;
+        }
+
+        private DataType explicitOutputDtype(Mmul mmul) {
+            DataType[] dArgs = mmul.dArgs();
+            return (dArgs != null && dArgs.length > 0) ? dArgs[0] : null;
+        }
+
+        private static boolean isArrayReferenced(ArrayHolder holder, INDArray target) {
+            if (holder == null) return false;
+            for (String n : holder.arrayNames()) {
+                INDArray live = holder.getArray(n);
+                if (live == target || (live != null && live.data() != null && live.data() == target.data())) {
+                    return true;
+                }
+            }
             return false;
         }
 

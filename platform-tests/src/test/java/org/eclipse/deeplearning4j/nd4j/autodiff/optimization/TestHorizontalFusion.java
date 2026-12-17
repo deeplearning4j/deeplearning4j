@@ -26,9 +26,11 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.io.File;
@@ -332,6 +334,86 @@ public class TestHorizontalFusion {
         }
         double logitDiff1 = rBase1.get("logits").sub(rOpt1.get("logits")).amaxNumber().doubleValue();
         assertTrue(logitDiff1 < 0.05, "SmolDocling DSP L=1 diff breakdown:\n" + sb1);
+    }
+
+    /**
+     * SERIAL_FMA K-contiguous parallel projections (Qwen3.5/GGUF pattern):
+     * verifies permute(W, 1, 0) unwrapping, transposeB=true K-contiguous layout preservation,
+     * sole-consumer cast(HALF) hoisting (so [matmul, cast] epilogue fusion stays intact),
+     * group partitioning by cast target dtype, and bit-exact DSP L=4 -> L=1 parity.
+     */
+    @Test
+    void testSerialFmaKContiguousAndHoistedCastFusion() {
+        SameDiff sd = SameDiff.create();
+        int hidden = 128;
+        SDVariable x = sd.placeHolder("x", DataType.HALF, -1, -1, hidden);
+
+        // Group 1 (sole-consumer cast to HALF): gate + up via permute(W, 1, 0)
+        SDVariable wGate = sd.var("w_gate", Nd4j.randn(DataType.FLOAT, 256, hidden).castTo(DataType.HALF));
+        SDVariable wUp = sd.var("w_up", Nd4j.randn(DataType.FLOAT, 256, hidden).castTo(DataType.HALF));
+        SDVariable gateAcc = new Mmul(sd, x, wGate.permute(1, 0), MMulTranspose.allFalse(),
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("gate_acc");
+        SDVariable upAcc = new Mmul(sd, x, wUp.permute(1, 0), MMulTranspose.allFalse(),
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("up_acc");
+        SDVariable gate = sd.castTo("gate", gateAcc, DataType.HALF);
+        SDVariable up = sd.castTo("up", upAcc, DataType.HALF);
+        SDVariable ffn = sd.nn().swish(gate).mul("ffn", up);
+
+        // Group 2 (no cast, stays FLOAT): z via permute(W, 1, 0) + beta/alpha via transposeB=true
+        SDVariable wZ = sd.var("w_z", Nd4j.randn(DataType.FLOAT, 128, hidden).castTo(DataType.HALF));
+        SDVariable wBeta = sd.var("w_beta", Nd4j.randn(DataType.FLOAT, 16, hidden).castTo(DataType.HALF));
+        SDVariable wAlpha = sd.var("w_alpha", Nd4j.randn(DataType.FLOAT, 16, hidden).castTo(DataType.HALF));
+        MMulTranspose tb = MMulTranspose.builder().transposeB(true).build();
+        SDVariable z = new Mmul(sd, x, wZ.permute(1, 0), MMulTranspose.allFalse(),
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("z");
+        SDVariable beta = new Mmul(sd, x, wBeta, tb,
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("beta");
+        SDVariable alpha = new Mmul(sd, x, wAlpha, tb,
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("alpha");
+        sd.setOutputs("ffn", "z", "beta", "alpha");
+
+        INDArray in4 = Nd4j.randn(DataType.FLOAT, 1, 4, hidden).castTo(DataType.HALF);
+        INDArray in1 = Nd4j.randn(DataType.FLOAT, 1, 1, hidden).castTo(DataType.HALF);
+        Map<String, INDArray> ref4 = sd.output(Map.of("x", in4), "ffn", "z", "beta", "alpha");
+        Map<String, INDArray> ref1 = sd.output(Map.of("x", in1), "ffn", "z", "beta", "alpha");
+        Map<String, INDArray> ref4Dup = new HashMap<>();
+        Map<String, INDArray> ref1Dup = new HashMap<>();
+        for (String outName : new String[]{"ffn", "z", "beta", "alpha"}) {
+            ref4Dup.put(outName, ref4.get(outName).dup());
+            ref1Dup.put(outName, ref1.get(outName).dup());
+        }
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, "ffn", "z", "beta", "alpha");
+        assertEquals(2, countOpsOfType(optimized, Mmul.class),
+                "5 SERIAL_FMA matmuls must fuse into 2 (casted gate+up, float z+beta+alpha)");
+        assertEquals(1, countOpsOfType(optimized, Cast.class),
+                "2 per-sibling HALF casts must hoist into 1 shared cast for [matmul, cast] epilogue fusion");
+        for (SameDiffOp op : optimized.getOps().values()) {
+            if (op.getOp() instanceof Mmul) {
+                Mmul m = (Mmul) op.getOp();
+                assertEquals(Mmul.Arithmetic.SERIAL_FMA, m.arithmetic(), "Fused matmul must preserve SERIAL_FMA");
+                assertEquals(1L, m.getIArgument(1), "Fused SERIAL_FMA matmul must keep K-contiguous transposeB=true");
+            }
+        }
+
+        optimized.setDspAutoCompileEnabled(true);
+        optimized.setDspNativeAutoCompileEnabled(true);
+        for (int step = 0; step < 6; step++) {
+            Map<String, INDArray> opt4 = optimized.output(Map.of("x", in4), "ffn", "z", "beta", "alpha");
+            for (String outName : new String[]{"ffn", "z", "beta", "alpha"}) {
+                assertArrayEquals(ref4Dup.get(outName).castTo(DataType.FLOAT).toFloatVector(),
+                        opt4.get(outName).castTo(DataType.FLOAT).toFloatVector(),
+                        "DSP L=4 step=" + step + " " + outName + " must be bit-exact");
+            }
+        }
+        for (int step = 0; step < 6; step++) {
+            Map<String, INDArray> opt1 = optimized.output(Map.of("x", in1), "ffn", "z", "beta", "alpha");
+            for (String outName : new String[]{"ffn", "z", "beta", "alpha"}) {
+                assertArrayEquals(ref1Dup.get(outName).castTo(DataType.FLOAT).toFloatVector(),
+                        opt1.get(outName).castTo(DataType.FLOAT).toFloatVector(),
+                        "DSP L=1 step=" + step + " " + outName + " must be bit-exact");
+            }
+        }
     }
 
     private int countOpsOfType(SameDiff sd, Class<?> opType) {
