@@ -1326,12 +1326,14 @@ public class LLaMAArchitecture implements ModelArchitecture {
             }
         }
 
-        // 3. Split QKV into Q [B, L, qkDim], K [B, L, qkDim], V [B, L, vDim]
-        SDVariable qProj = qkv.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qkDim));
+        // 3. Upcast conv output once to FLOAT32 for L2-norm + gated_delta_rule (every element
+        // of Q, K, and V is consumed in FLOAT32), then split Q [B,L,qkDim], K [B,L,qkDim], V [B,L,vDim].
+        SDVariable qkvAccum = GGMLDTypePolicy.castForAccumulation(qkv, "gdn_qkv_accum_" + layerIdx);
+        SDVariable qProj = qkvAccum.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qkDim));
         sd.updateVariableNameAndReference(qProj, "gdn_q_" + layerIdx);
-        SDVariable kProj = qkv.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qkDim, 2 * qkDim));
+        SDVariable kProj = qkvAccum.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qkDim, 2 * qkDim));
         sd.updateVariableNameAndReference(kProj, "gdn_k_" + layerIdx);
-        SDVariable vProj = qkv.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(2 * qkDim, 2 * qkDim + vDim));
+        SDVariable vProj = qkvAccum.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(2 * qkDim, 2 * qkDim + vDim));
         sd.updateVariableNameAndReference(vProj, "gdn_v_" + layerIdx);
 
         // 4. Reshape to [B, L, H, D] - Q/K share D_k, V has D_v
@@ -1345,26 +1347,24 @@ public class LLaMAArchitecture implements ModelArchitecture {
             v = gatherHeadRows(sd, "gdn_v_gather_" + layerIdx, v, valueHeadGather, 2);
         }
 
-        // 5. L2-normalize Q and K (per head vector, matching use_qk_l2norm_in_kernel=True)
-        // Upcast to FLOAT32 for squaring to prevent HALF overflow
-        SDVariable qAccum = GGMLDTypePolicy.castForAccumulation(q, "gdn_q_accum_" + layerIdx);
-        SDVariable qNormSq = qAccum.mul(qAccum).sum("gdn_q_normsq_" + layerIdx, true, -1);
-        SDVariable qNorm = sd.math.sqrt(qNormSq.add(1e-6));
-        q = q.div("gdn_q_l2norm_" + layerIdx,
-                GGMLDTypePolicy.castTo(qNorm, "gdn_q_norm_cast_" + layerIdx, q.dataType()));
-        SDVariable kAccum = GGMLDTypePolicy.castForAccumulation(k, "gdn_k_accum_" + layerIdx);
-        SDVariable kNormSq = kAccum.mul(kAccum).sum("gdn_k_normsq_" + layerIdx, true, -1);
-        SDVariable kNorm = sd.math.sqrt(kNormSq.add(1e-6));
-        k = k.div("gdn_k_l2norm_" + layerIdx,
-                GGMLDTypePolicy.castTo(kNorm, "gdn_k_norm_cast_" + layerIdx, k.dataType()));
-
-        // 5b. The reference recurrent kernel casts Q/K/V to FLOAT32 before applying
-        // attention scaling and updating its state.
-        double qScale = 1.0 / Math.sqrt(headDimQK);
-        q = GGMLDTypePolicy.castForAccumulation(q, "gdn_q_compute_" + layerIdx)
-                .mul("gdn_q_scaled_" + layerIdx, qScale);
-        k = GGMLDTypePolicy.castForAccumulation(k, "gdn_k_compute_" + layerIdx);
-        v = GGMLDTypePolicy.castForAccumulation(v, "gdn_v_compute_" + layerIdx);
+        // 5. L2-normalize Q and K (and fold Q's 1/sqrt(D) scale) via fused rms_norm:
+        //   RMSNorm(x, gamma, eps/D) = x / sqrt(mean(x^2) + eps/D) * gamma
+        //                            = x / sqrt(sum(x^2) + eps) * (sqrt(D) * gamma).
+        // With gamma_K = 1/sqrt(D) and gamma_Q = 1/D, this equals L2Norm(K) and L2Norm(Q)/sqrt(D)
+        // in one kernel per tensor with no HALF round-trip.
+        String qL2GammaName = "shared_gdn_q_l2norm_gamma_" + headDimQK;
+        SDVariable qL2Gamma = sd.hasVariable(qL2GammaName)
+                ? sd.getVariable(qL2GammaName)
+                : sd.constant(qL2GammaName, Nd4j.valueArrayOf(
+                        new long[]{headDimQK}, (float) (1.0 / headDimQK), DataType.FLOAT));
+        String kL2GammaName = "shared_gdn_k_l2norm_gamma_" + headDimQK;
+        SDVariable kL2Gamma = sd.hasVariable(kL2GammaName)
+                ? sd.getVariable(kL2GammaName)
+                : sd.constant(kL2GammaName, Nd4j.valueArrayOf(
+                        new long[]{headDimQK}, (float) (1.0 / Math.sqrt(headDimQK)), DataType.FLOAT));
+        double l2Eps = 1e-6 / headDimQK;
+        q = sd.nn().rmsNorm("gdn_q_scaled_" + layerIdx, q, qL2Gamma, l2Eps);
+        k = sd.nn().rmsNorm("gdn_k_compute_" + layerIdx, k, kL2Gamma, l2Eps);
 
         // 5c. Q/K keep their key-head count: gated_delta_rule reads Q/K head h / group
         // for value head h (grouped heads), so no repeat is materialized. A TILED GGUF's
