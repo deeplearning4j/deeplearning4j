@@ -275,6 +275,13 @@ jobs:
           ls -lh "${ACL_INSTALL_DIR}/lib/armv8a-neon/libarm_compute.so"
           rm -rf "${ACL_SRC}"
 
+      - name: Save Tensor G3 Android ARM Compute dep-cache eagerly
+        if: matrix.variant == 'tensor-g3' && steps.acl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b
+          key: tensor-g3-armcompute-v25.04-a0b2f80b-ndk-${{ env.ANDROID_NDK_REVISION }}-v1
+
       - name: Build and verify Android arm64 SDX AAR (${{ matrix.variant }})
         shell: bash
         env:
@@ -314,6 +321,14 @@ jobs:
           fi
 
           OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
+          BUILD_JOBS="$(nproc)"
+          if [[ "${VARIANT_NAME}" == "tensor-g3" ]]; then
+            # 16 GB GitHub-hosted ubuntu-24.04 runners trip buildnativeoperations.sh's
+            # synthetic 8%/5s OOM velocity guard at 4 parallel jobs on heavy templates
+            # (e.g. FlashAttentionHelper.cpp.o). Cap parallelism to 2 and raise threshold.
+            BUILD_JOBS=2
+            export SDX_NATIVE_OOM_MEMORY_THRESHOLD=95
+          fi
           bash libnd4j/tools/mobile/build-android-accelerator.sh \
             --profile "${PROFILE_NAME}" \
             --online \
@@ -321,7 +336,7 @@ jobs:
             --java-home "${JAVA_HOME}" \
             --maven "$(command -v mvn)" \
             --output-root "${OUT_ROOT}" \
-            --jobs "$(nproc)"
+            --jobs "${BUILD_JOBS}"
 
           if [[ -n "${SCCACHE_BIN}" && "${DL4J_COMPILER_CACHE}" == "${SCCACHE_BIN}" ]]; then
             "${SCCACHE_BIN}" --show-stats || true
