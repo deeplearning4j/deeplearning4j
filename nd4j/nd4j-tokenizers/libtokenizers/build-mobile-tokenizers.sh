@@ -283,7 +283,7 @@ else
     # tokenizers-native:ios-arm64 and sdx-llm-ios.xcframework have the complete ABI.
     WRAPPER_OBJ_DIR="${BUILD_DIR}/wrapper-objs"
     mkdir -p "${WRAPPER_OBJ_DIR}"
-    for src in src/model_manager.cpp src/tokenizers_c.cpp; do
+    for src in src/model_manager.cpp src/tokenizer_wrapper.cpp src/tokenizers_c.cpp; do
         obj="${WRAPPER_OBJ_DIR}/$(basename "${src}" .cpp).o"
         "${IOS_CLANGXX}" \
             -arch arm64 \
@@ -297,6 +297,7 @@ else
     xcrun libtool -static -no_warning_for_no_symbols \
         -o "${OUTPUT_DIR}/lib/libtokenizers_wrapper.a" \
         "${WRAPPER_OBJ_DIR}/model_manager.o" \
+        "${WRAPPER_OBJ_DIR}/tokenizer_wrapper.o" \
         "${WRAPPER_OBJ_DIR}/tokenizers_c.o"
     test -s "${OUTPUT_DIR}/lib/libtokenizers_wrapper.a"
 fi

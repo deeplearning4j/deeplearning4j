@@ -196,6 +196,30 @@ compile_slice_bridges() {
     shopt -u nullglob
     [[ "$compiled" -ge 1 ]] || fail "No JavaCPP bridge sources (.cpp/.mm) found in $BRIDGE_DIR"
     echo "Compiled ${compiled} JavaCPP JNI bridge objects for ${sdk_name}."
+
+    # Ensure prebuilt libtokenizers_wrapper.a (e.g. reused from an earlier slice artifact)
+    # includes TokenizerWrapper symbols from tokenizer_wrapper.cpp before native-image runs.
+    local tok_wrapper_a="$slice_libs_dir/libtokenizers_wrapper.a"
+    local tok_wrapper_src="$DL4J_ROOT/nd4j/nd4j-tokenizers/libtokenizers/src/tokenizer_wrapper.cpp"
+    if [[ -s "$tok_wrapper_a" && -s "$tok_wrapper_src" ]]; then
+        if ! xcrun nm -gUj "$tok_wrapper_a" 2>/dev/null | grep -q 'TokenizerWrapper'; then
+            echo "Patching ${tok_wrapper_a} (${sdk_name}) with tokenizer_wrapper.o ..."
+            local tok_obj="$out_dir/tokenizer_wrapper.o"
+            xcrun --sdk "$sdk_name" clang++ \
+                -arch arm64 \
+                -isysroot "$sdk_path" \
+                "$min_flag" \
+                -std=c++17 -O2 -fPIC -DTOKENIZERS_EXPORTS \
+                -I"$TOKENIZER_INCLUDE_DIR" \
+                -c "$tok_wrapper_src" \
+                -o "$tok_obj"
+            xcrun libtool -static -no_warning_for_no_symbols \
+                -o "${tok_wrapper_a}.patched" \
+                "$tok_wrapper_a" \
+                "$tok_obj"
+            mv -f "${tok_wrapper_a}.patched" "$tok_wrapper_a"
+        fi
+    fi
 }
 
 compile_slice_bridges "iphoneos" "-miphoneos-version-min=${MIN_IOS}" "$IPHONEOS_LIBS_DIR"
