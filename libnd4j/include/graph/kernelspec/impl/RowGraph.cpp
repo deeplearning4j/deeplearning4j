@@ -3895,6 +3895,9 @@ std::string dpaV2ConfigOf(const OperandExtentCall& call, DpaV2GraphConfig& cfg) 
       call.outputTypes->empty()) {
     return "dot_product_attention_v2: missing inputs, output, or dtype metadata";
   }
+  if (call.inputShapes.size() > 11 && !call.inputShapes[11].empty()) {
+    return "dot_product_attention_v2: fused outputGate (input 11) routes to native FlashAttentionHelper";
+  }
   cfg.numInputs = static_cast<int>(call.inputShapes.size());
   cfg.numOutputs = static_cast<int>(call.outputTypes->size());
   cfg.inputRanks.reserve(call.inputShapes.size());

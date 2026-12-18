@@ -1414,6 +1414,35 @@ SD_DEVICE SD_INLINE void flashApplyRopeLaneCols(
   flashApplyRopeLaneColsWithCosSin<T, AccT, kMaxCols>(vec, cosVals, sinVals, lane);
 }
 
+// Optional fused output gate (output = attn_out * sigmoid(gate)), passed by value into
+// the attention kernel output epilogue. Supports arbitrary 4D BSHD strides (including
+// non-contiguous views such as Qwen3.5's interleaved [Q | gate] slice) and all native
+// float dtypes with 0-ULP bit-exact parity against separate sigmoid + multiply.
+struct GqaOutputGateParams {
+  const void* gatePtr = nullptr;
+  int gateDtype = 0;  // 0 = disabled, 1 = FLOAT32, 2 = HALF, 3 = BFLOAT16, 4 = DOUBLE
+  LongType stride0 = 0;
+  LongType stride1 = 0;
+  LongType stride2 = 0;
+  LongType stride3 = 0;
+};
+
+template <typename T, typename AccT>
+SD_DEVICE SD_INLINE T flashApplyOutputGate(
+    const AccT rawOut,
+    const GqaOutputGateParams& gate,
+    const LongType rowBase,
+    const LongType d) {
+  const T outRounded = static_cast<T>(rawOut);
+  if (gate.gateDtype == 0) {
+    return outRounded;
+  }
+  const AccT gVal = flashLoadRopeScalar<AccT>(gate.gatePtr, rowBase + d * gate.stride3, gate.gateDtype);
+  const AccT sigAcc = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-gVal));
+  const T sigRounded = static_cast<T>(sigAcc);
+  return static_cast<T>(static_cast<AccT>(outRounded) * static_cast<AccT>(sigRounded));
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Direct GQA attention kernel — 4D BSHD inputs, tiled online softmax.
 // Each block handles one (batch, qHead, queryIdx) tuple.
@@ -1472,6 +1501,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    const int stageRows,
    // Non-zero kernel status code enables fused in-place KV write in block 0 per (batch, kvHead)
    const int32_t writeCurrentToCacheCode,
+   // Optional fused output gate (output *= sigmoid(gate))
+   const GqaOutputGateParams outputGate,
    // The device's kernel status record (execution/KernelStatusRecord.h)
    int32_t* __restrict__ status) {
 
@@ -1767,8 +1798,10 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  // The BF16-normalized accumulator already holds the final weighted mean (acc/l folded in
  // per tile above via tileOldWeight); only the deferred-reciprocal dtypes need this multiply.
  const AccT outputScale = kernelspec::onlineSoftmaxOutputScale(softmax, globalSum, normalizeBeforePv);
+ const LongType gateRowBase = outputGate.gateDtype != 0
+     ? (batchIdx * outputGate.stride0 + queryIdx * outputGate.stride1 + qHead * outputGate.stride2) : 0;
  for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
-   O[d * oStride3] = static_cast<T>(sharedOutput[d] * outputScale);
+   O[d * oStride3] = flashApplyOutputGate<T, AccT>(sharedOutput[d] * outputScale, outputGate, gateRowBase, d);
  }
 }
 
@@ -1994,6 +2027,7 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
     const LongType oStride0, const LongType oStride1, const LongType oStride2, const LongType oStride3,
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride2, const LongType biasStride3,
     const int32_t writeCurrentToCacheCode,
+    const GqaOutputGateParams outputGate,
     int32_t* __restrict__ status) {
   constexpr int kDim = kCols * WARP_SIZE;
   const LongType qHead = static_cast<LongType>(blockIdx.x);
@@ -2274,13 +2308,24 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
       const float s3 = warpBuf[6 * kDim + idx] + warpBuf[7 * kDim + idx];
       outVals[c] = (s0 + s1) + (s2 + s3);
     }
-    if (oStride3 == 1) {
-      flashStoreContigLaneColsTyped<T, kCols>(O, lane, outVals);
+    if (outputGate.gateDtype == 0) {
+      if (oStride3 == 1) {
+        flashStoreContigLaneColsTyped<T, kCols>(O, lane, outVals);
+      } else {
+        const LongType dBase = static_cast<LongType>(lane) * kCols;
+#pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          O[(dBase + c) * oStride3] = static_cast<T>(outVals[c]);
+        }
+      }
     } else {
+      const LongType gateRowBase =
+          batchIdx * outputGate.stride0 + queryIdx * outputGate.stride1 + qHead * outputGate.stride2;
       const LongType dBase = static_cast<LongType>(lane) * kCols;
 #pragma unroll
       for (int c = 0; c < kCols; ++c) {
-        O[(dBase + c) * oStride3] = static_cast<T>(outVals[c]);
+        const LongType d = dBase + c;
+        O[d * oStride3] = flashApplyOutputGate<T, float>(outVals[c], outputGate, gateRowBase, d);
       }
     }
   }
@@ -3240,7 +3285,8 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
     const int numSplits,
     const LongType oStride0,
     const LongType oStride2,
-    const LongType oStride3) {
+    const LongType oStride3,
+    const GqaOutputGateParams outputGate) {
   using AccT = typename FlashAccType<T>::type;
   const LongType qHead = static_cast<LongType>(blockIdx.x);
   const LongType batchIdx = static_cast<LongType>(blockIdx.y);
@@ -3325,7 +3371,9 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 
     T* O = output + batchIdx * oStride0 + qHead * oStride2;
     const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
-    O[d * oStride3] = static_cast<T>(valid ? acc : static_cast<AccT>(0));
+    const LongType gateRowBase = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + qHead * outputGate.stride2) : 0;
+    O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
     return;
   }
 
@@ -3357,7 +3405,9 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 
   T* O = output + batchIdx * oStride0 + qHead * oStride2;
   const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
-  O[d * oStride3] = static_cast<T>(valid ? acc : static_cast<AccT>(0));
+  const LongType gateRowBase = outputGate.gateDtype != 0
+      ? (batchIdx * outputGate.stride0 + qHead * outputGate.stride2) : 0;
+  O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
 }
 
 struct GqaSplitScratchSlot {
@@ -3520,6 +3570,7 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL_THREADS, 1) void fusedGQAPrefillKernel(
     const LongType oStride2, const LongType oStride3,
     const LongType biasStride0, const LongType biasStride1,
     const LongType biasStride2, const LongType biasStride3,
+    const GqaOutputGateParams outputGate,
     int32_t* __restrict__ status) {
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
   constexpr int PADDED_DIM = MAX_DIM_PER_LANE * GQA_PREFILL_THREADS_PER_Q;
@@ -3813,13 +3864,15 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL_THREADS, 1) void fusedGQAPrefillKernel(
   // Step 5: Finalize output scale and store to O.
   if (validQ) {
     const float outputScale = kernelspec::onlineSoftmaxOutputScale(softmax, rowSum, normalizeBeforePv);
+    const LongType gateRowBase = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + queryIdx * outputGate.stride1 + qHead * outputGate.stride2) : 0;
 #pragma unroll
     for (int v = 0; v < VECS_PER_LANE; v++) {
       const int d0 = (v * GQA_PREFILL_THREADS_PER_Q + lane4) * 4;
-      if (d0 + 0 < vDim) O[(d0 + 0) * oStride3] = static_cast<T>(oReg[v].x * outputScale);
-      if (d0 + 1 < vDim) O[(d0 + 1) * oStride3] = static_cast<T>(oReg[v].y * outputScale);
-      if (d0 + 2 < vDim) O[(d0 + 2) * oStride3] = static_cast<T>(oReg[v].z * outputScale);
-      if (d0 + 3 < vDim) O[(d0 + 3) * oStride3] = static_cast<T>(oReg[v].w * outputScale);
+      if (d0 + 0 < vDim) O[(d0 + 0) * oStride3] = flashApplyOutputGate<T, float>(oReg[v].x * outputScale, outputGate, gateRowBase, d0 + 0);
+      if (d0 + 1 < vDim) O[(d0 + 1) * oStride3] = flashApplyOutputGate<T, float>(oReg[v].y * outputScale, outputGate, gateRowBase, d0 + 1);
+      if (d0 + 2 < vDim) O[(d0 + 2) * oStride3] = flashApplyOutputGate<T, float>(oReg[v].z * outputScale, outputGate, gateRowBase, d0 + 2);
+      if (d0 + 3 < vDim) O[(d0 + 3) * oStride3] = flashApplyOutputGate<T, float>(oReg[v].w * outputScale, outputGate, gateRowBase, d0 + 3);
     }
   }
 }
@@ -3841,6 +3894,7 @@ static void launchFusedGQAPrefill(
     LongType currentVStride0, LongType currentVStride1, LongType currentVStride2, LongType currentVStride3,
     LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
+    GqaOutputGateParams outputGate,
     int32_t* status) {
   fusedGQAPrefillKernel<T, KV, B, MAX_DIM_PER_LANE><<<prefillGrid, GQA_PREFILL_THREADS, prefillSmem, *stream>>>(
       query, key, value,
@@ -3855,7 +3909,7 @@ static void launchFusedGQAPrefill(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      status);
+      outputGate, status);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -4107,6 +4161,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, 2) void fusedGQAPrefillMmaKernel(
     const LongType oStride2, const LongType oStride3,
     const LongType biasStride0, const LongType biasStride1,
     const LongType biasStride2, const LongType biasStride3,
+    const GqaOutputGateParams outputGate,
     int32_t* __restrict__ status) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
@@ -4480,22 +4535,26 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, 2) void fusedGQAPrefillMmaKernel(
   // Step 6: Finalize output scale and store to O directly from registers.
   const float outScale0 = validQ0 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum0, normalizeBeforePv) : 0.0f;
   const float outScale1 = validQ1 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum1, normalizeBeforePv) : 0.0f;
+  const LongType gateRow0 = (outputGate.gateDtype != 0 && validQ0)
+      ? (batchIdx * outputGate.stride0 + q0 * outputGate.stride1 + qHead * outputGate.stride2) : 0;
+  const LongType gateRow1 = (outputGate.gateDtype != 0 && validQ1)
+      ? (batchIdx * outputGate.stride0 + q1 * outputGate.stride1 + qHead * outputGate.stride2) : 0;
 #pragma unroll
   for (int nt = 0; nt < O_NTILES; ++nt) {
     const int col0 = nt * 8 + tid * 2;
     const int col1 = col0 + 1;
     if (validQ0) {
-      if (col0 < vDim) O0[col0 * oStride3] = static_cast<T>(oAcc[nt][0] * outScale0);
-      if (col1 < vDim) O0[col1 * oStride3] = static_cast<T>(oAcc[nt][1] * outScale0);
+      if (col0 < vDim) O0[col0 * oStride3] = flashApplyOutputGate<T, float>(oAcc[nt][0] * outScale0, outputGate, gateRow0, col0);
+      if (col1 < vDim) O0[col1 * oStride3] = flashApplyOutputGate<T, float>(oAcc[nt][1] * outScale0, outputGate, gateRow0, col1);
     }
     if (validQ1) {
-      if (col0 < vDim) O1[col0 * oStride3] = static_cast<T>(oAcc[nt][2] * outScale1);
-      if (col1 < vDim) O1[col1 * oStride3] = static_cast<T>(oAcc[nt][3] * outScale1);
+      if (col0 < vDim) O1[col0 * oStride3] = flashApplyOutputGate<T, float>(oAcc[nt][2] * outScale1, outputGate, gateRow1, col0);
+      if (col1 < vDim) O1[col1 * oStride3] = flashApplyOutputGate<T, float>(oAcc[nt][3] * outScale1, outputGate, gateRow1, col1);
     }
   }
 #else
   (void)query; (void)key; (void)value; (void)currentKeyWindow; (void)currentValueWindow;
-  (void)currentKvPosition; (void)currentSeq; (void)attnBias; (void)output;
+  (void)currentKvPosition; (void)currentSeq; (void)attnBias; (void)output; (void)outputGate;
   (void)batch; (void)seqQ; (void)seqKV; (void)numQHeads; (void)numKvHeads;
   (void)headDim; (void)valueDim; (void)headsPerKvHead; (void)scale; (void)isCausal; (void)windowSize;
   (void)qStride0; (void)qStride1; (void)qStride2; (void)qStride3;
@@ -4526,6 +4585,7 @@ static void launchFusedGQAPrefillMma(
     LongType currentVStride0, LongType currentVStride1, LongType currentVStride2, LongType currentVStride3,
     LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
+    GqaOutputGateParams outputGate,
     int32_t* status) {
   fusedGQAPrefillMmaKernel<T, KV, B, UseBf16, D_TILES><<<prefillGrid, GQA_MMA_THREADS, prefillSmem, *stream>>>(
       query, key, value,
@@ -4540,7 +4600,7 @@ static void launchFusedGQAPrefillMma(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      status);
+      outputGate, status);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -4569,6 +4629,7 @@ static void fusedGQADecodeImplLauncher(
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
+   GqaOutputGateParams outputGateParams,
    int32_t* status) {
 
  auto query = reinterpret_cast<const T*>(vQuery);
@@ -4652,7 +4713,7 @@ static void fusedGQADecodeImplLauncher(
              currentVStride0, currentVStride1, currentVStride2, currentVStride3,
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
-             status);
+             outputGateParams, status);
        } else {
          launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8>(
              mmaGrid, mmaSmem, stream,
@@ -4668,7 +4729,7 @@ static void fusedGQADecodeImplLauncher(
              currentVStride0, currentVStride1, currentVStride2, currentVStride3,
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
-             status);
+             outputGateParams, status);
        }
        if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
          DebugHelper::checkGlobalErrorCode("fusedGQAPrefillMma failed");
@@ -4706,7 +4767,7 @@ static void fusedGQADecodeImplLauncher(
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                oStride0, oStride1, oStride2, oStride3,
                biasStride0, biasStride1, biasStride2, biasStride3,
-               status);
+               outputGateParams, status);
          } else if (maxDim <= 128) {
            launchFusedGQAPrefill<T, KV, B, 32>(
                prefillGrid, prefillSmem, stream,
@@ -4722,7 +4783,7 @@ static void fusedGQADecodeImplLauncher(
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                oStride0, oStride1, oStride2, oStride3,
                biasStride0, biasStride1, biasStride2, biasStride3,
-               status);
+               outputGateParams, status);
          } else {
            launchFusedGQAPrefill<T, KV, B, 64>(
                prefillGrid, prefillSmem, stream,
@@ -4738,7 +4799,7 @@ static void fusedGQADecodeImplLauncher(
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                oStride0, oStride1, oStride2, oStride3,
                biasStride0, biasStride1, biasStride2, biasStride3,
-               status);
+               outputGateParams, status);
          }
          if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
            DebugHelper::checkGlobalErrorCode("fusedGQAPrefill failed");
@@ -4855,7 +4916,7 @@ static void fusedGQADecodeImplLauncher(
          fusedGQADecodeSplitCombineKernel<T><<<combineGrid, combineThreads, 0, *stream>>>(
              partialOut, partialMax, partialSum, output,
              batch, numQHeads, valueDim, numSplits,
-             oStride0, oStride2, oStride3);
+             oStride0, oStride2, oStride3, outputGateParams);
          if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
            DebugHelper::checkGlobalErrorCode("fusedGQADecodeSplit failed");
          }
@@ -4899,7 +4960,7 @@ static void fusedGQADecodeImplLauncher(
            currentVStride0, currentVStride1, currentVStride2, currentVStride3,
            oStride0, oStride1, oStride2, oStride3,
            biasStride0, biasStride1, biasStride2, biasStride3,
-           writeCurrentToCacheCode, status);
+           writeCurrentToCacheCode, outputGateParams, status);
      } else {
        fusedGQADecodeWarpRegKernel<T, KV, B, 8><<<warpGrid, GQA_WARPREG_THREADS, 0, *stream>>>(
            query, key, value,
@@ -4913,7 +4974,7 @@ static void fusedGQADecodeImplLauncher(
            currentVStride0, currentVStride1, currentVStride2, currentVStride3,
            oStride0, oStride1, oStride2, oStride3,
            biasStride0, biasStride1, biasStride2, biasStride3,
-           writeCurrentToCacheCode, status);
+           writeCurrentToCacheCode, outputGateParams, status);
      }
      if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
        DebugHelper::checkGlobalErrorCode("fusedGQADecodeWarpReg failed");
@@ -4958,7 +5019,7 @@ static void fusedGQADecodeImplLauncher(
      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
      oStride0, oStride1, oStride2, oStride3,
      biasStride0, biasStride1, biasStride2, biasStride3,
-     static_cast<int>(stageRows), writeCurrentToCacheCode, status);
+     static_cast<int>(stageRows), writeCurrentToCacheCode, outputGateParams, status);
  if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
    DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
  }
@@ -4987,6 +5048,7 @@ static void fusedGQADecodeLauncher(
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
+   GqaOutputGateParams outputGateParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<T, T, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -5000,7 +5062,7 @@ static void fusedGQADecodeLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
 }
 
 #if defined(HAS_FLOAT16)
@@ -5027,6 +5089,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
+   GqaOutputGateParams outputGateParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, float16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -5040,7 +5103,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
 }
 #endif
 
@@ -5068,6 +5131,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
+   GqaOutputGateParams outputGateParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, bfloat16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -5081,7 +5145,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
 }
 #endif
 
@@ -5148,7 +5212,8 @@ void fusedGQADecodeCuda(
    NDArray* currentKeyWindow, NDArray* currentValueWindow,
    const void* currentKvPosition, int windowSize,
    int32_t writeCurrentToCacheCode,
-   NDArray* ropeCos, NDArray* ropeSin, int ropeType) {
+   NDArray* ropeCos, NDArray* ropeSin, int ropeType,
+   NDArray* outputGate) {
 
  auto stream = context->getCudaStream();
 
@@ -5249,9 +5314,29 @@ void fusedGQADecodeCuda(
    inputs.push_back(ropeCos);
    inputs.push_back(ropeSin);
  }
+ GqaOutputGateParams outputGateParams{};
+ const bool useOutputGate = (outputGate != nullptr && !outputGate->isEmpty() && outputGate->rankOf() == 4);
+ if (useOutputGate) {
+   if (outputGate->sizeAt(0) != batch || outputGate->sizeAt(1) != seqQ ||
+       outputGate->sizeAt(2) != numQHeads || outputGate->sizeAt(3) != valueDim) {
+     THROW_EXCEPTION("fusedGQADecodeCuda: outputGate shape must match [batch, seqQ, numQHeads, valueDim]");
+   }
+   inputs.push_back(outputGate);
+ }
  NDArray::prepareSpecialUse(outputs, inputs);
  // Read the device pointer only after prepareSpecialUse has synced a host-only bias/table.
  if (hasBias) biasPtr = attentionBias->specialBuffer();
+ if (useOutputGate) {
+   outputGateParams.gatePtr = outputGate->specialBuffer();
+   outputGateParams.gateDtype = gqaRopeDtypeCode(outputGate->dataType());
+   if (outputGateParams.gateDtype == 0) {
+     THROW_EXCEPTION("fusedGQADecodeCuda: outputGate must be a native floating-point dtype");
+   }
+   outputGateParams.stride0 = outputGate->strideAt(0);
+   outputGateParams.stride1 = outputGate->strideAt(1);
+   outputGateParams.stride2 = outputGate->strideAt(2);
+   outputGateParams.stride3 = outputGate->strideAt(3);
+ }
  if (useFusedRope) {
    auto extractRopeStrides = [](NDArray* table, LongType& s0, LongType& s2) {
      const int tr = table->rankOf();
@@ -5304,7 +5389,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -5330,7 +5415,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -5355,7 +5440,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
  }
 

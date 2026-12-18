@@ -182,6 +182,12 @@ class SD_LIB_EXPORT FlashAttentionHelper {
     NDArray* ropeCos = nullptr;
     NDArray* ropeSin = nullptr;
     int ropeType = 0;
+
+    // Optional fused output gate (e.g. Qwen3.5 full-attention output = attn_out * sigmoid(gate)).
+    // Accepts 4D [batch, seqQ, numHeads, valueDim] (including non-contiguous strided views) or
+    // 3D [batch, seqQ, numHeads * valueDim]; applied in the CUDA kernel output epilogue with zero
+    // extra kernel launches, copies, or register pressure inside the KV loop.
+    NDArray* outputGate = nullptr;
   };
 
   /**
@@ -191,6 +197,11 @@ class SD_LIB_EXPORT FlashAttentionHelper {
   static bool supportsCudaFusedRopeDecode(NDArray* query4d, NDArray* pastKeyBhsd,
                                           NDArray* pastValueBhsd, NDArray* ropeCos,
                                           NDArray* ropeSin, int ropeType);
+
+  /**
+   * Apply output = output * sigmoid(outputGate) in-place (fallback when not fused into CUDA kernel).
+   */
+  static void applyOutputGate(NDArray* output, NDArray* outputGate, LaunchContext* context);
 
   /**
    * Compute flash attention forward pass
@@ -558,7 +569,8 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 int32_t writeCurrentToCacheCode = 0,
                                 NDArray* ropeCos = nullptr,
                                 NDArray* ropeSin = nullptr,
-                                int ropeType = 0);
+                                int ropeType = 0,
+                                NDArray* outputGate = nullptr);
 
 // V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
 // seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
@@ -636,7 +648,8 @@ static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        double, bool, LaunchContext*, NDArray* = nullptr,
                                        NDArray* = nullptr, NDArray* = nullptr,
                                        const void* = nullptr, int = 0, int32_t = 0,
-                                       NDArray* = nullptr, NDArray* = nullptr, int = 0) {}
+                                       NDArray* = nullptr, NDArray* = nullptr, int = 0,
+                                       NDArray* = nullptr) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,

@@ -128,6 +128,39 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     }
 
     /**
+     * INDArray constructor with optional fused output gate (input 11): {@code output = attn_out * sigmoid(outputGate)}.
+     */
+    public DotProductAttentionV2(INDArray queries, INDArray values, INDArray keys,
+                                 INDArray queryMask, INDArray valueMask,
+                                 INDArray keyCache, INDArray valueCache,
+                                 INDArray cachePosition, INDArray attentionBias,
+                                 INDArray keyScaleCache, INDArray valueScaleCache,
+                                 INDArray outputGate,
+                                 double scaleFactor, double dropoutProbability,
+                                 boolean useCausalMask, boolean training) {
+        super(new INDArray[]{
+                queries,
+                values,
+                keys == null ? values : keys,
+                queryMask == null ? Nd4j.empty(queries.dataType()) : queryMask,
+                valueMask == null ? Nd4j.empty(queries.dataType()) : valueMask,
+                keyCache == null ? Nd4j.empty(queries.dataType()) : keyCache,
+                valueCache == null ? Nd4j.empty(queries.dataType()) : valueCache,
+                cachePosition == null ? Nd4j.empty(DataType.INT64) : cachePosition,
+                attentionBias == null ? Nd4j.empty(queries.dataType()) : attentionBias,
+                keyScaleCache == null ? Nd4j.empty(DataType.FLOAT) : keyScaleCache,
+                valueScaleCache == null ? Nd4j.empty(DataType.FLOAT) : valueScaleCache,
+                outputGate == null ? Nd4j.empty(queries.dataType()) : outputGate
+        }, null);
+        this.scaleFactor = scaleFactor;
+        this.dropout = dropoutProbability;
+        this.useCausalMask = useCausalMask;
+        this.training = training;
+        addTArgument(scaleFactor, dropoutProbability);
+        addBArgument(useCausalMask, training, true);
+    }
+
+    /**
      * Master INDArray constructor used by codegen-generated NDNN methods.
      * Parameter order matches Kotlin DSL allParameters() declaration order:
      * Inputs: queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition, attentionBias

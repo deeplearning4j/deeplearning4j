@@ -58,9 +58,11 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -2113,6 +2115,311 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             log.debug("FuseCausalConv1dOutputCast: folded {} -> FLOAT cast '{}' into '{}'",
                     srcDt, op.getName(), convOp.getName());
             return true;
+        }
+    }
+
+    /**
+     * Fuses gated attention output ({@code attn_out * sigmoid(gate)}) directly into
+     * {@link DotProductAttentionV2}'s optional input 11 ({@code outputGate}):
+     *
+     * <pre>
+     *   attnOut  = dot_product_attention_v2(q, v, k, ..., pastK, pastV, cachePos, bias)   // [B, L, H, D]
+     *   attnFlat = reshape(attnOut, [B, L, H*D])                                           // optional
+     *   gateFlat = reshape(gatePerHead, [B, L, H*D])                                       // optional (non-contiguous copy!)
+     *   gated    = multiply(attnFlat, sigmoid(gateFlat))
+     * =&gt;
+     *   attnOut  = dot_product_attention_v2(q, v, k, ..., pastK, pastV, cachePos, bias, empty, empty, gatePerHead)
+     *   gated    = reshape(attnOut, [B, L, H*D])   // zero-copy view of contiguous attnOut
+     * </pre>
+     *
+     * <p>Eliminates both the standalone {@code sigmoid + multiply} kernel AND (on Qwen3.5's
+     * interleaved {@code [Q | gate]} per-head layout) the non-contiguous {@code reshape} copy of
+     * {@code gatePerHead}, reading the strided 4D gate directly in the CUDA attention output epilogue
+     * with 0-ULP bit-exact parity.</p>
+     */
+    public static class FuseAttentionOutputGate implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS =
+                Collections.<Class<? extends DifferentialFunction>>singleton(MulOp.class);
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp mulOp,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (mulOp == null || !(mulOp.getOp() instanceof MulOp)) return false;
+            List<String> mulIns = mulOp.getInputsToOp();
+            List<String> mulOuts = mulOp.getOutputsOfOp();
+            if (mulIns == null || mulIns.size() != 2 || mulOuts == null || mulOuts.size() != 1) {
+                return false;
+            }
+            String in0 = mulIns.get(0);
+            String in1 = mulIns.get(1);
+            if (in0.equals(in1)) return false;
+
+            // Identify which input is sigmoid(gate) and which is the attention branch.
+            String sigOutName = null;
+            SameDiffOp sigOp = null;
+            String attnBranchName = null;
+
+            SameDiffOp prod0 = producerOp(sd, helper, in0);
+            SameDiffOp prod1 = producerOp(sd, helper, in1);
+            if (prod1 != null && prod1.getOp() instanceof Sigmoid) {
+                sigOutName = in1;
+                sigOp = prod1;
+                attnBranchName = in0;
+            } else if (prod0 != null && prod0.getOp() instanceof Sigmoid) {
+                sigOutName = in0;
+                sigOp = prod0;
+                attnBranchName = in1;
+            } else {
+                return false;
+            }
+
+            List<String> graphOutputs = sd.outputs();
+            if (!isSoleIntermediate(sd, helper, graphOutputs, sigOutName, mulOp.getName())
+                    || !isSoleIntermediate(sd, helper, graphOutputs, attnBranchName, mulOp.getName())) {
+                return false;
+            }
+
+            List<String> sigIns = sigOp.getInputsToOp();
+            if (sigIns == null || sigIns.size() != 1) return false;
+            String gateInputName = sigIns.get(0);
+
+            // Trace attnBranchName to DotProductAttentionV2 (direct or via a sole-consumer Reshape).
+            SameDiffOp attnProd = producerOp(sd, helper, attnBranchName);
+            if (attnProd == null || attnProd.getOp() == null) return false;
+
+            SameDiffOp attnReshapeOp = null;
+            SameDiffOp dpaOp = null;
+            String dpaOut0Name = null;
+            if (attnProd.getOp() instanceof DotProductAttentionV2) {
+                dpaOp = attnProd;
+                dpaOut0Name = attnBranchName;
+            } else if ("reshape".equals(attnProd.getOp().opName())) {
+                attnReshapeOp = attnProd;
+                List<String> rIns = attnReshapeOp.getInputsToOp();
+                if (rIns == null || rIns.isEmpty()) return false;
+                String candidateOut0 = rIns.get(0);
+                if (!isSoleIntermediate(sd, helper, graphOutputs, candidateOut0, attnReshapeOp.getName())) {
+                    return false;
+                }
+                SameDiffOp candidateDpa = producerOp(sd, helper, candidateOut0);
+                if (candidateDpa == null || !(candidateDpa.getOp() instanceof DotProductAttentionV2)) {
+                    return false;
+                }
+                dpaOp = candidateDpa;
+                dpaOut0Name = candidateOut0;
+            } else {
+                return false;
+            }
+
+            // Ensure dpaOut0Name is output 0 of dpaOp and dpaOp is in-place KV cache mode (inputs >= 8)
+            // without an existing outputGate (inputs < 12).
+            List<String> dpaOuts = dpaOp.getOutputsOfOp();
+            List<String> dpaIns = dpaOp.getInputsToOp();
+            if (dpaOuts == null || dpaOuts.isEmpty() || !dpaOut0Name.equals(dpaOuts.get(0))) return false;
+            if (dpaIns == null || dpaIns.size() < 8 || dpaIns.size() >= 12) return false;
+
+            SDVariable qVar = sd.getVariable(dpaIns.get(0));
+            SDVariable gateVar = sd.getVariable(gateInputName);
+            if (qVar == null || gateVar == null) return false;
+            if (!qVar.dataType().isFPType() || !gateVar.dataType().isFPType()) return false;
+
+            // Optional: absorb gateReshapeOp = reshape(gate4d, shapeVar) when attnReshapeOp is present
+            // and gate4d is a 4D tensor (e.g. Qwen3.5's strided_slice [B, L, H, D] of interleaved Q|gate).
+            SameDiffOp gateReshapeOp = null;
+            String gateSourceName = gateInputName;
+            if (attnReshapeOp != null
+                    && isSoleIntermediate(sd, helper, graphOutputs, gateInputName, sigOp.getName())) {
+                SameDiffOp candidateGateReshape = producerOp(sd, helper, gateInputName);
+                if (candidateGateReshape != null && candidateGateReshape.getOp() != null
+                        && "reshape".equals(candidateGateReshape.getOp().opName())) {
+                    List<String> grIns = candidateGateReshape.getInputsToOp();
+                    if (grIns != null && !grIns.isEmpty()) {
+                        String rawGateName = grIns.get(0);
+                        SDVariable rawGateVar = sd.getVariable(rawGateName);
+                        if (rawGateVar != null && rawGateVar.dataType().isFPType()
+                                && isRank4Source(sd, helper, rawGateName, rawGateVar)) {
+                            gateReshapeOp = candidateGateReshape;
+                            gateSourceName = rawGateName;
+                        }
+                    }
+                }
+            }
+
+            // Cycle safety: gateSourceName must not depend on dpaOp.
+            if (dependsOnOp(sd, helper, gateSourceName, dpaOp.getName())) {
+                return false;
+            }
+
+            // Pad inputs up to slot 10 (slot 8 = bias, slots 9..10 = quantised scale caches) with empty
+            // placeholders so outputGate lands at slot 11.
+            List<String> mutableDpaIns = new ArrayList<>(dpaIns);
+            String dpaOpName = dpaOp.getName();
+            if (mutableDpaIns.size() == 8) {
+                SDVariable emptyBias = sd.constant(Nd4j.empty(qVar.dataType()));
+                mutableDpaIns.add(emptyBias.name());
+                registerAddedInput(sd, helper, emptyBias.name(), dpaOpName);
+            }
+            while (mutableDpaIns.size() < 11) {
+                SDVariable emptyScale = sd.constant(Nd4j.empty(DataType.FLOAT));
+                mutableDpaIns.add(emptyScale.name());
+                registerAddedInput(sd, helper, emptyScale.name(), dpaOpName);
+            }
+            mutableDpaIns.add(gateSourceName);
+            dpaOp.setInputsToOp(mutableDpaIns);
+            if (helper != null) {
+                helper.updateOp(dpaOpName, dpaOp);
+            }
+            addConsumer(sd, helper, gateSourceName, dpaOpName);
+
+            // Detach consumers being removed before deleting their ops/variables.
+            String mulOpName = mulOp.getName();
+            String sigOpName = sigOp.getName();
+            String gatedOutName = mulOuts.get(0);
+
+            removeConsumer(sd, helper, attnBranchName, mulOpName);
+            removeConsumer(sd, helper, sigOutName, mulOpName);
+            removeConsumer(sd, helper, gateInputName, sigOpName);
+            if (gateReshapeOp != null && gateReshapeOp.getInputsToOp() != null) {
+                for (String grIn : gateReshapeOp.getInputsToOp()) {
+                    removeConsumer(sd, helper, grIn, gateReshapeOp.getName());
+                }
+            }
+
+            // Redirect downstream consumers of gatedOutName -> attnBranchName, remove dead ops, then
+            // rename attnBranchName -> gatedOutName so original graph output/variable names are preserved.
+            OptimizationUtils.replaceOpInputsWith(sd, helper, gatedOutName, attnBranchName);
+            boolean wasGraphOutput = graphOutputs != null && graphOutputs.remove(gatedOutName);
+
+            OptimizationUtils.removeOp(sd, helper, mulOpName);
+            OptimizationUtils.removeVariable(sd, helper, gatedOutName);
+            OptimizationUtils.removeOp(sd, helper, sigOpName);
+            OptimizationUtils.removeVariable(sd, helper, sigOutName);
+            if (gateReshapeOp != null) {
+                OptimizationUtils.removeOp(sd, helper, gateReshapeOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, gateInputName);
+            }
+
+            sd.renameVariable(attnBranchName, gatedOutName);
+            if (helper != null) {
+                helper.updateVariable(attnBranchName, null);
+                helper.updateVariable(gatedOutName, sd.getVariables().get(gatedOutName));
+            }
+            if (wasGraphOutput) {
+                graphOutputs.add(gatedOutName);
+            }
+
+            log.debug("FuseAttentionOutputGate: fused sigmoid+mul{} into '{}' (gateSource='{}')",
+                    gateReshapeOp != null ? "+reshape" : "", dpaOpName, gateSourceName);
+            return true;
+        }
+
+        private static SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null || v.getOutputOfOp() == null) return null;
+            return sd.getOps().get(v.getOutputOfOp());
+        }
+
+        private static boolean isSoleIntermediate(SameDiff sd, OptimizationHelper helper,
+                                                  List<String> graphOutputs, String varName,
+                                                  String expectedConsumer) {
+            if (varName == null) return false;
+            if (graphOutputs != null && graphOutputs.contains(varName)) return false;
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null || v.getOutputOfOp() == null) return false;
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1 && expectedConsumer.equals(users.get(0));
+        }
+
+        private static boolean isRank4Source(SameDiff sd, OptimizationHelper helper,
+                                             String varName, SDVariable var) {
+            long[] shape = var.getShape();
+            if (shape != null && shape.length == 4) return true;
+            SameDiffOp prod = producerOp(sd, helper, varName);
+            if (prod == null || prod.getOp() == null) return false;
+            String opName = prod.getOp().opName();
+            if ("strided_slice".equals(opName) && prod.getOp() instanceof DynamicCustomOp) {
+                long[] iArgs = ((DynamicCustomOp) prod.getOp()).iArgs();
+                if (iArgs != null && iArgs.length >= 5) {
+                    int rem = iArgs.length - 5;
+                    long shrinkMask = iArgs[4];
+                    long newAxisMask = iArgs[3];
+                    long ellipsisMask = iArgs[1];
+                    if (shrinkMask == 0L && newAxisMask == 0L && ellipsisMask == 0L
+                            && rem % 3 == 0 && (rem / 3) == 4) {
+                        return true;
+                    }
+                }
+            }
+            return inferVariableRank(sd, var) == 4;
+        }
+
+        private static boolean dependsOnOp(SameDiff sd, OptimizationHelper helper,
+                                           String startVar, String targetOpName) {
+            Set<String> visited = new HashSet<>();
+            Deque<String> queue = new ArrayDeque<>();
+            queue.add(startVar);
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                if (cur == null || !visited.add(cur)) continue;
+                Variable v = getVariableWithFallback(helper, sd, cur);
+                if (v == null || v.getOutputOfOp() == null) continue;
+                String prodName = v.getOutputOfOp();
+                if (targetOpName.equals(prodName)) return true;
+                SameDiffOp prodOp = sd.getOps().get(prodName);
+                if (prodOp != null && prodOp.getInputsToOp() != null) {
+                    queue.addAll(prodOp.getInputsToOp());
+                }
+            }
+            return false;
+        }
+
+        private static void registerAddedInput(SameDiff sd, OptimizationHelper helper,
+                                               String varName, String opName) {
+            Variable v = sd.getVariables().get(varName);
+            if (v == null) return;
+            List<String> users = v.getInputsForOp();
+            if (users == null) {
+                users = new ArrayList<>();
+                v.setInputsForOp(users);
+            }
+            if (!users.contains(opName)) {
+                users.add(opName);
+            }
+            if (helper != null) {
+                helper.updateVariable(varName, v);
+            }
+        }
+
+        private static void addConsumer(SameDiff sd, OptimizationHelper helper, String varName, String opName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null) return;
+            List<String> users = v.getInputsForOp();
+            if (users == null) {
+                users = new ArrayList<>();
+                v.setInputsForOp(users);
+            }
+            if (!users.contains(opName)) {
+                users.add(opName);
+            }
+            if (helper != null) {
+                helper.updateVariable(varName, v);
+            }
+        }
+
+        private static void removeConsumer(SameDiff sd, OptimizationHelper helper, String varName, String opName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v != null && v.getInputsForOp() != null) {
+                while (v.getInputsForOp().remove(opName)) { }
+                if (helper != null) {
+                    helper.updateVariable(varName, v);
+                }
+            }
         }
     }
 

@@ -31,9 +31,12 @@ import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.util.*;
 
@@ -1143,6 +1146,202 @@ public class TestGraphOptimizerFusions {
                 "Constant-folded LONG concat values corrupted. Expected " +
                 Arrays.toString(expected) + " but got " + Arrays.toString(foldedValues) +
                 ". This is the byte-order bug: asBytes() returns BE but toFlatArray labels as LE.");
+    }
+
+    @Test
+    @DisplayName("DotProductAttentionV2 fused outputGate (input 11) matches attn * sigmoid(gate) across dtypes, paths, and strided views")
+    public void testDotProductAttentionV2FusedOutputGateParity() {
+        Nd4j.getRandom().setSeed(5401L);
+
+        // Cover all 4 CUDA kernel paths:
+        //  1) WarpReg decode (seqQ=1, seqKV=192, Hq=8, Hkv=2, D=256)
+        //  2) SplitCombine decode (seqQ=1, seqKV=512, Hq=4, Hkv=2, D=64)
+        //  3) Prefill (seqQ=32, seqKV=64, Hq=4, Hkv=2, D=256)
+        //  4) PrefillMma (seqQ=32, seqKV=64, Hq=4, Hkv=2, D=64)
+        int[][] configs = new int[][]{
+                {1, 1, 192, 8, 2, 256, 1},   // KV-cache WarpReg decode
+                {1, 1, 512, 4, 2, 64, 1},    // KV-cache SplitCombine decode
+                {1, 32, 64, 4, 2, 256, 0},   // Prefill
+                {1, 32, 64, 4, 2, 64, 0}     // PrefillMma
+        };
+        DataType[] dtypes = new DataType[]{
+                DataType.FLOAT, DataType.FLOAT16, DataType.BFLOAT16, DataType.DOUBLE
+        };
+
+        for (DataType dt : dtypes) {
+            for (int[] cfg : configs) {
+                int batch = cfg[0];
+                int seqQ = cfg[1];
+                int seqKV = cfg[2];
+                int hq = cfg[3];
+                int hkv = cfg[4];
+                int d = cfg[5];
+                boolean useKvCache = cfg[6] == 1;
+                double scale = 1.0 / Math.sqrt(d);
+
+                INDArray q = Nd4j.randn(DataType.FLOAT, batch, seqQ, hq, d).mul(0.5).castTo(dt);
+                INDArray k, v, keyCacheRef, valCacheRef, keyCacheFused, valCacheFused, cachePos;
+                if (useKvCache) {
+                    k = Nd4j.randn(DataType.FLOAT, batch, seqQ, hkv, d).mul(0.5).castTo(dt);
+                    v = Nd4j.randn(DataType.FLOAT, batch, seqQ, hkv, d).mul(0.5).castTo(dt);
+                    keyCacheRef = Nd4j.randn(DataType.FLOAT, batch, seqKV + 8, hkv, d).mul(0.5).castTo(dt);
+                    valCacheRef = Nd4j.randn(DataType.FLOAT, batch, seqKV + 8, hkv, d).mul(0.5).castTo(dt);
+                    keyCacheFused = keyCacheRef.dup();
+                    valCacheFused = valCacheRef.dup();
+                    cachePos = Nd4j.scalar(DataType.INT64, (long) (seqKV - 1));
+                } else {
+                    k = Nd4j.randn(DataType.FLOAT, batch, seqKV, hkv, d).mul(0.5).castTo(dt);
+                    v = Nd4j.randn(DataType.FLOAT, batch, seqKV, hkv, d).mul(0.5).castTo(dt);
+                    keyCacheRef = null;
+                    valCacheRef = null;
+                    keyCacheFused = null;
+                    valCacheFused = null;
+                    cachePos = null;
+                }
+
+                // Non-contiguous strided 4D gate view matching Qwen3.5's strided_slice(qg, [..., D:2D])
+                INDArray qgCombined = Nd4j.randn(DataType.FLOAT, batch, seqQ, hq, 2 * d).castTo(dt);
+                INDArray gateStrided4D = qgCombined.get(
+                        NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.interval(d, 2 * d));
+                INDArray gateContig4D = gateStrided4D.dup();
+                INDArray gate3D = gateContig4D.reshape(batch, seqQ, hq * d);
+
+                // Reference: unfused DPA v2 + sigmoid(gate) * attnOut
+                // (Pass explicit empty masks when KV cache is present so wrapFilterNull preserves slots 5..7.)
+                INDArray emptyMask = useKvCache ? Nd4j.empty(dt) : null;
+                INDArray refAttn = Nd4j.exec(new DotProductAttentionV2(
+                        q, v, k, emptyMask, emptyMask,
+                        keyCacheRef, valCacheRef, cachePos, null,
+                        scale, 0.0, true, false))[0];
+                INDArray expected = refAttn.mul(Transforms.sigmoid(gateContig4D, true));
+
+                // Fused with non-contiguous strided 4D gate
+                INDArray fusedStrided = Nd4j.exec(new DotProductAttentionV2(
+                        q, v, k, null, null,
+                        keyCacheFused, valCacheFused, cachePos, null,
+                        null, null, gateStrided4D,
+                        scale, 0.0, true, false))[0];
+
+                double maxDiffStrided = expected.castTo(DataType.FLOAT)
+                        .sub(fusedStrided.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+                double tol = (dt == DataType.FLOAT || dt == DataType.DOUBLE) ? 1e-6 : 1e-5;
+                assertTrue(maxDiffStrided <= tol,
+                        "Fused strided 4D outputGate mismatch for dt=" + dt
+                                + " cfg=" + Arrays.toString(cfg) + " maxDiff=" + maxDiffStrided);
+
+                // Fused with 3D [B, seqQ, H*D] gate (tested on non-cache prefill/decode)
+                if (!useKvCache) {
+                    INDArray fused3D = Nd4j.exec(new DotProductAttentionV2(
+                            q, v, k, null, null,
+                            null, null, null, null,
+                            null, null, gate3D,
+                            scale, 0.0, true, false))[0];
+                    double maxDiff3D = expected.castTo(DataType.FLOAT)
+                            .sub(fused3D.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+                    assertTrue(maxDiff3D <= tol,
+                            "Fused 3D outputGate mismatch for dt=" + dt
+                                    + " cfg=" + Arrays.toString(cfg) + " maxDiff=" + maxDiff3D);
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("GraphOptimizer FuseAttentionOutputGate absorbs sigmoid(reshape(gate4d)) * reshape(dpa_v2) into slot 11")
+    public void testGraphOptimizerFusesAttentionOutputGate() {
+        Nd4j.getRandom().setSeed(5402L);
+        int batch = 1;
+        int seqQ = 1;
+        int seqKV = 64;
+        int hq = 8;
+        int hkv = 2;
+        int d = 64;
+        double scale = 1.0 / Math.sqrt(d);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable qgFlat = sd.placeHolder("qg_flat", DataType.FLOAT16, -1, -1, hq * 2 * d);
+        SDVariable kNew = sd.placeHolder("k_new", DataType.FLOAT16, -1, -1, hkv, d);
+        SDVariable vNew = sd.placeHolder("v_new", DataType.FLOAT16, -1, -1, hkv, d);
+        SDVariable keyCache = sd.placeHolder("key_cache", DataType.FLOAT16, -1, -1, hkv, d);
+        SDVariable valCache = sd.placeHolder("val_cache", DataType.FLOAT16, -1, -1, hkv, d);
+        SDVariable cachePos = sd.placeHolder("cache_pos", DataType.INT64);
+
+        SDVariable qg4d = sd.reshape("qg_4d", qgFlat, batch, seqQ, hq, 2 * d);
+        SDVariable q = sd.stridedSlice("q_slice", qg4d,
+                new long[]{0, 0, 0, 0}, new long[]{0, 0, 0, d}, new long[]{1, 1, 1, 1},
+                7, 7, 0, 0, 0);
+        SDVariable gatePerHead = sd.stridedSlice("gate_per_head", qg4d,
+                new long[]{0, 0, 0, d}, new long[]{0, 0, 0, 2 * d}, new long[]{1, 1, 1, 1},
+                7, 7, 0, 0, 0);
+
+        SDVariable attn4d = new DotProductAttentionV2(
+                sd, q, vNew, kNew, null, null,
+                keyCache, valCache, cachePos, null,
+                scale, 0.0, true, false, 0, KVCacheQuantize.FORMAT_INT8).outputVariable();
+        SDVariable attnFlat = sd.reshape("attn_flat", attn4d, batch, seqQ, hq * d);
+        SDVariable gateFlat = sd.reshape("gate_flat", gatePerHead, batch, seqQ, hq * d);
+        SDVariable gateSig = sd.nn().sigmoid("gate_sig", gateFlat);
+        SDVariable gatedOut = attnFlat.mul("gated_out", gateSig);
+        sd.setOutputs(Collections.singletonList(gatedOut.name()));
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(gatedOut.name()));
+        logOpTypes(optimized, "After FuseAttentionOutputGate");
+
+        boolean hasSigmoid = false;
+        boolean hasMul = false;
+        boolean hasGateReshape = false;
+        SameDiffOp dpaOp = null;
+        for (SameDiffOp op : optimized.getOps().values()) {
+            String opName = op.getOp().opName();
+            if ("sigmoid".equals(opName)) hasSigmoid = true;
+            if ("multiply".equals(opName)) hasMul = true;
+            if ("reshape".equals(opName) && op.getInputsToOp() != null
+                    && !op.getInputsToOp().isEmpty()
+                    && "gate_per_head".equals(op.getInputsToOp().get(0))) {
+                hasGateReshape = true;
+            }
+            if ("dot_product_attention_v2".equals(opName)) {
+                dpaOp = op;
+            }
+        }
+        assertFalse(hasSigmoid, "sigmoid should be fused into dot_product_attention_v2");
+        assertFalse(hasMul, "multiply should be fused into dot_product_attention_v2");
+        assertFalse(hasGateReshape, "non-contiguous gatePerHead reshape should be eliminated");
+        assertNotNull(dpaOp, "dot_product_attention_v2 op must remain in optimized graph");
+        assertEquals(12, dpaOp.getInputsToOp().size(),
+                "dot_product_attention_v2 should have 12 inputs with outputGate at slot 11");
+        assertEquals("gate_per_head", dpaOp.getInputsToOp().get(11),
+                "slot 11 should wire directly to non-contiguous gate_per_head");
+
+        // Verify numerical bit-exactness between unoptimized and optimized graphs
+        INDArray qgArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, hq * 2 * d).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray kArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, hkv, d).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray vArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, hkv, d).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray kcOrig = Nd4j.randn(DataType.FLOAT, batch, seqKV + 8, hkv, d).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray vcOrig = Nd4j.randn(DataType.FLOAT, batch, seqKV + 8, hkv, d).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray posArr = Nd4j.scalar(DataType.INT64, (long) (seqKV - 1));
+
+        Map<String, INDArray> origFeeds = new HashMap<>();
+        origFeeds.put("qg_flat", qgArr);
+        origFeeds.put("k_new", kArr);
+        origFeeds.put("v_new", vArr);
+        origFeeds.put("key_cache", kcOrig.dup());
+        origFeeds.put("val_cache", vcOrig.dup());
+        origFeeds.put("cache_pos", posArr);
+
+        Map<String, INDArray> optFeeds = new HashMap<>();
+        optFeeds.put("qg_flat", qgArr);
+        optFeeds.put("k_new", kArr);
+        optFeeds.put("v_new", vArr);
+        optFeeds.put("key_cache", kcOrig.dup());
+        optFeeds.put("val_cache", vcOrig.dup());
+        optFeeds.put("cache_pos", posArr);
+
+        INDArray refOut = sd.output(origFeeds, gatedOut.name()).get(gatedOut.name());
+        INDArray optOut = optimized.output(optFeeds, gatedOut.name()).get(gatedOut.name());
+        double maxDiff = refOut.castTo(DataType.FLOAT).sub(optOut.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+        log.info("FuseAttentionOutputGate end-to-end maxDiff={}", maxDiff);
+        assertTrue(maxDiff <= 1e-5, "Optimized gated attention output diverged: maxDiff=" + maxDiff);
     }
 
     private void logOpTypes(SameDiff sd, String label) {

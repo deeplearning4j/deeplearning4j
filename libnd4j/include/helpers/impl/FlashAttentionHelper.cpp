@@ -4339,6 +4339,36 @@ void KVCache::reset() { clear(); }
 // 4D: [batch, seqLen, numHeads, headDim] - multi-head attention
 //////////////////////////////////////////////////////////////////////////////
 
+void FlashAttentionHelper::applyOutputGate(NDArray* output, NDArray* outputGate, LaunchContext* context) {
+  if (output == nullptr || outputGate == nullptr || outputGate->isEmpty() || outputGate->rankOf() == 0) {
+    return;
+  }
+  std::vector<LongType> outShape(output->rankOf());
+  for (int i = 0; i < output->rankOf(); ++i) outShape[i] = output->sizeAt(i);
+  NDArray* gateView = outputGate;
+  NDArray* reshapedGate = nullptr;
+  if (outputGate->rankOf() != output->rankOf()) {
+    reshapedGate = outputGate->reshape('c', outShape, false);
+    gateView = reshapedGate;
+  }
+  NDArray* sig = NDArrayFactory::create_(output->ordering(), outShape, output->dataType(), context);
+  NDArray* gateCast = nullptr;
+  if (gateView->dataType() != output->dataType()) {
+    gateCast = gateView->cast(output->dataType());
+    gateCast->applyTransform(transform::Sigmoid, sig);
+  } else {
+    gateView->applyTransform(transform::Sigmoid, sig);
+  }
+  *output *= *sig;
+  MmulHelper::deleteTemporary(sig);
+  if (gateCast != nullptr) {
+    MmulHelper::deleteTemporary(gateCast);
+  }
+  if (reshapedGate != nullptr) {
+    MmulHelper::deleteTemporary(reshapedGate);
+  }
+}
+
 void FlashAttentionHelper::forward(
     NDArray* query, NDArray* key, NDArray* value,
     NDArray* output, const Config& config,
@@ -4355,6 +4385,9 @@ void FlashAttentionHelper::forward(
   if (rank == 3) {
     forward3D(query, key, value, output, config, softmaxLse, attentionScores, attentionLogits, context,
               attentionBias);
+    if (config.outputGate != nullptr) {
+      applyOutputGate(output, config.outputGate, context);
+    }
   } else {
     forward4D(query, key, value, output, config, softmaxLse, attentionScores, attentionLogits, context,
               attentionBias);
@@ -4612,7 +4645,9 @@ void FlashAttentionHelper::forwardMaskedImpl(
   NDArray* kernelScores = scores4;
   if (applyDropout) kernelScores = workspace->getBuffer("masked_undropped", auxShape, qType, context);
   if (quantised == nullptr) {
-    forward4D(q4, k4, v4, out4, config4, nullptr, kernelScores, logits4, context, bias);
+    Config innerConfig = config4;
+    innerConfig.outputGate = nullptr;
+    forward4D(q4, k4, v4, out4, innerConfig, nullptr, kernelScores, logits4, context, bias);
   } else {
     // The fused quantised decode: logits = scale * Q dequant(K)^T + bias (a masked key's -inf
     // bias weighs exactly 0, a fully masked row gives zero weights and a zero output), bounded to
@@ -4743,6 +4778,9 @@ void FlashAttentionHelper::forwardMaskedImpl(
                  (long long)qShape4[0], (long long)qShape4[1], (long long)batch, (long long)seqQ);
     NDArray* qmView = workspaceView(qm, qShape4, views);
     out4->applyTrueBroadcast(sd::BroadcastOpsTuple::Multiply(), qmView, out4, false);
+  }
+  if (config.outputGate != nullptr) {
+    applyOutputGate(out4, config.outputGate, context);
   }
 }
 
@@ -5010,6 +5048,19 @@ void FlashAttentionHelper::forward4D(
   auto workspace = AttentionWorkspace::getInstance();
   const DataType qType = query->dataType();
   const bool cudaBuild = sd::graph::dspIsCudaBuild();
+
+  bool outputGateAppliedInKernel = false;
+  struct OutputGateFallbackGuard {
+    NDArray* out;
+    NDArray* gate;
+    LaunchContext* ctx;
+    bool* applied;
+    ~OutputGateFallbackGuard() {
+      if (gate != nullptr && !(*applied)) {
+        FlashAttentionHelper::applyOutputGate(out, gate, ctx);
+      }
+    }
+  } outputGateFallbackGuard{output, config.outputGate, context, &outputGateAppliedInKernel};
   const bool floatQuery = qType == DataType::FLOAT32 || qType == DataType::DOUBLE
                           || qType == DataType::HALF || qType == DataType::BFLOAT16;
   const bool needScores = attentionScores != nullptr && !attentionScores->isEmpty();
@@ -5270,7 +5321,8 @@ void FlashAttentionHelper::forward4D(
         }
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
                            config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode,
-                           config.ropeCos, config.ropeSin, config.ropeType);
+                           config.ropeCos, config.ropeSin, config.ropeType, config.outputGate);
+        outputGateAppliedInKernel = true;
       }
     } else {
       const bool tiledHandled =
@@ -5354,7 +5406,9 @@ void FlashAttentionHelper::forward4D(
         && (isDecode || directGqaRows || (nativeMixedKvDirect && seqLenQ >= 32)) && !needScores && !needLogits) {
       fusedGQADecodeCuda(
           query, key, value, output, scale, config.isCausal,
-          context, directBiasInKernelType(), nullptr, nullptr, nullptr, config.windowSize);
+          context, directBiasInKernelType(), nullptr, nullptr, nullptr, config.windowSize,
+          0, nullptr, nullptr, 0, config.outputGate);
+      outputGateAppliedInKernel = true;
       if (softmaxLse != nullptr) softmaxLse->nullify();
       return;
     }

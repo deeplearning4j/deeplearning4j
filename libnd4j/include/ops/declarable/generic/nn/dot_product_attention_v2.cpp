@@ -630,6 +630,28 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   config.currentValueWindow = currentValueWindow;
   config.currentKvPosition = currentKvPosition;
 
+  // Optional input 11: fused output gate (output = attn_out * sigmoid(outputGate)).
+  NDArray* outputGate = block.width() > 11 ? INPUT_VARIABLE(11) : nullptr;
+  NDArray* outputGateReshaped = nullptr;
+  if (outputGate != nullptr && (outputGate->isEmpty() || outputGate->rankOf() == 0)) {
+    outputGate = nullptr;
+  }
+  if (outputGate != nullptr) {
+    if (isRank4 && outputGate->rankOf() == 3) {
+      std::vector<LongType> gate4dShape = {applyScoresOut->sizeAt(0), applyScoresOut->sizeAt(1),
+                                           applyScoresOut->sizeAt(2), applyScoresOut->sizeAt(3)};
+      outputGateReshaped = outputGate->reshape('c', gate4dShape, false);
+      outputGate = outputGateReshaped;
+    } else if (reshapedQ && outputGate->rankOf() == 2) {
+      std::vector<LongType> gate3dShape = {1, outputGate->sizeAt(0), outputGate->sizeAt(1)};
+      outputGateReshaped = outputGate->reshape('c', gate3dShape, false);
+      outputGate = outputGateReshaped;
+    }
+    REQUIRE_TRUE(outputGate->rankOf() == applyScoresOut->rankOf() && outputGate->lengthOf() == applyScoresOut->lengthOf(),
+                 0, "dot_product_attention_v2: outputGate shape must match attention output");
+    config.outputGate = outputGate;
+  }
+
   // Treat empty or scalar arrays as no mask
   // SameDiff may create empty placeholders or rank-0 scalar arrays for null inputs
   if(qMask != nullptr && (qMask->isEmpty() || qMask->rankOf() == 0)) {
@@ -704,6 +726,9 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
         double one = 1.0;
         dropoutMask->assign(one);
       }
+      if (outputGate != nullptr) {
+        FlashAttentionHelper::applyOutputGate(applyScoresOut, outputGate, block.launchContext());
+      }
     } else {
       // Masks and/or training dropout: the float in-place forwardMasked contract over the INT8
       // caches (key mask -> exclusion bias added to the bias, dropout keep mask + 1 / (1 - p),
@@ -726,6 +751,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     // them asynchronously on the op's stream: they are retired behind that work (a view only loses its object),
     // not freed by a plain delete that nothing orders after it.
     if (promotedV) MmulHelper::deleteTemporary(valuesOrig);
+    if (outputGateReshaped != nullptr) MmulHelper::deleteTemporary(outputGateReshaped);
     if (promotedK) MmulHelper::deleteTemporary(promotedKPtr);
     MmulHelper::deleteTemporary(slicedBiasOwner);
     return sd::Status::OK;
@@ -903,6 +929,9 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // keysPreCast/valuesPreCast still hold the reshape results that must be freed here.
   // Every array freed below is read by the helper's kernels asynchronously on the op's stream, so each is retired
   // behind that work by MmulHelper::deleteTemporary instead of a plain delete (a view only loses its object).
+  if (outputGateReshaped != nullptr) {
+    MmulHelper::deleteTemporary(outputGateReshaped);
+  }
   if(reshapedQ) {
     MmulHelper::deleteTemporary(queries);
     MmulHelper::deleteTemporary(valuesPreCast);
@@ -965,6 +994,7 @@ DECLARE_TYPES(dot_product_attention_v2) {
       ->setAllowedInputTypes(8, {ALL_FLOATS, ALL_INTS, BOOL})  // attention bias with KV cache (optional)
       ->setAllowedInputTypes(9, {DataType::FLOAT32})           // V2: separate key scale cache (optional)
       ->setAllowedInputTypes(10, {DataType::FLOAT32})          // V2: separate value scale cache (optional)
+      ->setAllowedInputTypes(11, {ALL_FLOATS})                 // outputGate (optional): output *= sigmoid(gate)
       ->setAllowedOutputTypes({ALL_FLOATS})
       // KV cache mode (cache_position input 7 wired): key/value caches (5/6) and
       // the V2 scale caches (9/10) are written in place at cache_position.
