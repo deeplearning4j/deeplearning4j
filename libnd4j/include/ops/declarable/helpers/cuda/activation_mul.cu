@@ -1252,8 +1252,9 @@ bool tryFusedGemvSwiGLU(LaunchContext* context, NDArray* x, NDArray* wGate, NDAr
 
 namespace {
 
-// Decode/MTP (M <= 8, Split-Warp: warp 0 = Gate, warp 1 = Up) uses TileK = 128 (7.07 KB/block at M=5, Cols=4 ->
-// 49.5 KB/SM for 7 blocks/SM, keeping 64 KB L1 cache and low 1st-tile startup latency on K=1024).
+// Decode M=1 uses Single-Warp Dual-Acc TileK=256 (0 __syncthreads(), 14 blocks/SM = 14 warps/SM at Cols=2).
+// Decode/MTP M=2..8 uses Split-Warp TileK=128 (2 warps/CTA, dual-row 32-lane cp.async, 14 blocks/SM = 28 warps/SM
+// at Cols=2 with 4.9 KB SMEM -> 69.9 KB/SM under 100 KB carveout, fitting all 14 blocks/SM in 1 wave).
 // Prefill (M > 8, 4-warp 16x8) uses TileK = 256 (32 lanes * 16B cp.async, half as many CTA barriers).
 constexpr int kSerialSwiGluDecodeTileK = 128;
 constexpr int kSerialSwiGluDecodeShStride = kSerialSwiGluDecodeTileK + 8;   // 136 uint16 = 272B (0 bank conflicts)
@@ -1330,6 +1331,28 @@ static SD_DEVICE SD_INLINE void serialSwiGluLoadRow128(
         for (int k = static_cast<int>(lane); k < activeK; k += 32) {
             smemRow[k] = __ldg(gRaw + k);
         }
+    }
+}
+
+// Dual-row cooperative 128-element load: lanes 0..15 load row 0, lanes 16..31 load row 1
+// in one full-warp cp.async instruction (100% lane utilization, 512B/warp).
+template <typename T, bool CacheL1>
+static SD_DEVICE SD_INLINE void serialSwiGluLoad2Rows128(
+    uint16_t* __restrict__ smemRow0, const T* __restrict__ gmemRow0,
+    uint16_t* __restrict__ smemRow1, const T* __restrict__ gmemRow1,
+    LongType kBase, int activeK, bool useCpAsync, unsigned int lane) {
+    if (useCpAsync && activeK == kSerialSwiGluDecodeTileK) {
+        const unsigned int subLane = lane & 15u;
+        uint16_t* dst = (lane < 16u) ? smemRow0 : smemRow1;
+        const T* src = (lane < 16u) ? gmemRow0 : gmemRow1;
+        if constexpr (CacheL1) {
+            serialSwiGluCpAsync16Ca(dst + subLane * 8u, src + kBase + subLane * 8u);
+        } else {
+            serialSwiGluCpAsync16Cg(dst + subLane * 8u, src + kBase + subLane * 8u);
+        }
+    } else {
+        serialSwiGluLoadRow128<T, CacheL1>(smemRow0, gmemRow0, kBase, activeK, false, lane);
+        serialSwiGluLoadRow128<T, CacheL1>(smemRow1, gmemRow1, kBase, activeK, false, lane);
     }
 }
 
@@ -1457,7 +1480,8 @@ static SD_DEVICE SD_INLINE void serialSwiGluFillNormActSlab(
     }
 }
 
-// Single-projection strictly ascending SERIAL_FMA dot-product slab (used by Split-Warp decode/MTP).
+// Single-projection strictly ascending SERIAL_FMA dot-product slab (used by Split-Warp M=2..8).
+// Kept lean on registers (<= 72 regs/thread) so Cols=2 sustains 14 blocks/SM = 28 warps/SM on sm_89.
 template <typename T, int TileK>
 static SD_DEVICE SD_INLINE void serialSwiGluAccumSingleSlab(
     const uint16_t* __restrict__ sARow,
@@ -1509,7 +1533,8 @@ static SD_DEVICE SD_INLINE void serialSwiGluAccumSingleSlab(
     }
 }
 
-// Dual-projection strictly ascending SERIAL_FMA slab (used by 4-warp 16x8 prefill).
+// Dual-projection strictly ascending SERIAL_FMA slab with software-pipelined LDS.128 prefetch
+// (used by both Single-Warp decode/MTP and 4-warp 16x8 prefill).
 template <typename T, int TileK>
 static SD_DEVICE SD_INLINE void serialSwiGluAccumDualSlab(
     const uint16_t* __restrict__ sARow,
@@ -1517,46 +1542,57 @@ static SD_DEVICE SD_INLINE void serialSwiGluAccumDualSlab(
     const uint16_t* __restrict__ sBuRow,
     int activeK, float& accG, float& accU) {
     if (activeK == TileK) {
+        constexpr int kVecCount = TileK >> 3;
         const uint4* aV = reinterpret_cast<const uint4*>(sARow);
         const uint4* gV = reinterpret_cast<const uint4*>(sBgRow);
         const uint4* uV = reinterpret_cast<const uint4*>(sBuRow);
-#pragma unroll 4
-        for (int v = 0; v < (TileK >> 3); ++v) {
-            const uint4 av = aV[v];
-            const uint4 gv = gV[v];
-            const uint4 uv = uV[v];
+        uint4 curA = aV[0];
+        uint4 curG = gV[0];
+        uint4 curU = uV[0];
+#pragma unroll 2
+        for (int v = 0; v < kVecCount; ++v) {
+            uint4 nxtA, nxtG, nxtU;
+            if (v + 1 < kVecCount) {
+                nxtA = aV[v + 1];
+                nxtG = gV[v + 1];
+                nxtU = uV[v + 1];
+            }
 
-            const float2 a01 = FusedSwiGLUVec2Unpack<T>::unpack(av.x);
-            const float2 g01 = FusedSwiGLUVec2Unpack<T>::unpack(gv.x);
-            const float2 u01 = FusedSwiGLUVec2Unpack<T>::unpack(uv.x);
+            const float2 a01 = FusedSwiGLUVec2Unpack<T>::unpack(curA.x);
+            const float2 g01 = FusedSwiGLUVec2Unpack<T>::unpack(curG.x);
+            const float2 u01 = FusedSwiGLUVec2Unpack<T>::unpack(curU.x);
             accG = __fmaf_rn(a01.x, g01.x, accG);
             accU = __fmaf_rn(a01.x, u01.x, accU);
             accG = __fmaf_rn(a01.y, g01.y, accG);
             accU = __fmaf_rn(a01.y, u01.y, accU);
 
-            const float2 a23 = FusedSwiGLUVec2Unpack<T>::unpack(av.y);
-            const float2 g23 = FusedSwiGLUVec2Unpack<T>::unpack(gv.y);
-            const float2 u23 = FusedSwiGLUVec2Unpack<T>::unpack(uv.y);
+            const float2 a23 = FusedSwiGLUVec2Unpack<T>::unpack(curA.y);
+            const float2 g23 = FusedSwiGLUVec2Unpack<T>::unpack(curG.y);
+            const float2 u23 = FusedSwiGLUVec2Unpack<T>::unpack(curU.y);
             accG = __fmaf_rn(a23.x, g23.x, accG);
             accU = __fmaf_rn(a23.x, u23.x, accU);
             accG = __fmaf_rn(a23.y, g23.y, accG);
             accU = __fmaf_rn(a23.y, u23.y, accU);
 
-            const float2 a45 = FusedSwiGLUVec2Unpack<T>::unpack(av.z);
-            const float2 g45 = FusedSwiGLUVec2Unpack<T>::unpack(gv.z);
-            const float2 u45 = FusedSwiGLUVec2Unpack<T>::unpack(uv.z);
+            const float2 a45 = FusedSwiGLUVec2Unpack<T>::unpack(curA.z);
+            const float2 g45 = FusedSwiGLUVec2Unpack<T>::unpack(curG.z);
+            const float2 u45 = FusedSwiGLUVec2Unpack<T>::unpack(curU.z);
             accG = __fmaf_rn(a45.x, g45.x, accG);
             accU = __fmaf_rn(a45.x, u45.x, accU);
             accG = __fmaf_rn(a45.y, g45.y, accG);
             accU = __fmaf_rn(a45.y, u45.y, accU);
 
-            const float2 a67 = FusedSwiGLUVec2Unpack<T>::unpack(av.w);
-            const float2 g67 = FusedSwiGLUVec2Unpack<T>::unpack(gv.w);
-            const float2 u67 = FusedSwiGLUVec2Unpack<T>::unpack(uv.w);
+            const float2 a67 = FusedSwiGLUVec2Unpack<T>::unpack(curA.w);
+            const float2 g67 = FusedSwiGLUVec2Unpack<T>::unpack(curG.w);
+            const float2 u67 = FusedSwiGLUVec2Unpack<T>::unpack(curU.w);
             accG = __fmaf_rn(a67.x, g67.x, accG);
             accU = __fmaf_rn(a67.x, u67.x, accU);
             accG = __fmaf_rn(a67.y, g67.y, accG);
             accU = __fmaf_rn(a67.y, u67.y, accU);
+
+            curA = nxtA;
+            curG = nxtG;
+            curU = nxtU;
         }
     } else {
         int k = 0;
@@ -1583,8 +1619,139 @@ static SD_DEVICE SD_INLINE void serialSwiGluAccumDualSlab(
     }
 }
 
-// Split-Warp decode/MTP kernel (M <= 8): 2 warps/CTA (warp 0 = Gate, warp 1 = Up), TileK = 128.
-// Both sB (cp.async.cg) and sA (cp.async.ca L1-cached) are 2-stage double-buffered in one async pipeline.
+// Single-Warp Dual-Acc decode/MTP kernel (M <= 8): 1 warp/CTA (32 threads), TileK = 256.
+// Eliminates all 17 __syncthreads() CTA barriers and inter-warp SMEM exchange, keeps 32/32 lanes
+// busy on every 512B cp.async.cg/ca load, reuses sA LDS.128 loads across Gate+Up, and interleaves
+// accG/accU FMA chains in strictly ascending k order (bit-exact SERIAL_FMA).
+template <typename T, typename G, bool HasSkipRms, int RowsM, int Cols>
+static SD_KERNEL void fusedGemmSwiGLUSerialFmaSingleWarpKernel(
+    const T* __restrict__ x, const T* __restrict__ wGate, const T* __restrict__ wUp,
+    const T* __restrict__ skip, const G* __restrict__ gamma, T* __restrict__ hiddenOut,
+    T* __restrict__ y, LongType M, LongType K, LongType N, LongType gammaStride,
+    float epsilon, int mActiveMax, bool alignedA, bool cpAsyncB, bool vec8SkipAligned) {
+    extern __shared__ uint4 serialSwiGluSmem[];
+    constexpr int kStageB = Cols * kSerialSwiGluPrefillShStride;
+    uint16_t* sBg0 = reinterpret_cast<uint16_t*>(serialSwiGluSmem);
+    uint16_t* sBg1 = sBg0 + kStageB;
+    uint16_t* sBu0 = sBg1 + kStageB;
+    uint16_t* sBu1 = sBu0 + kStageB;
+    uint16_t* sA0  = sBu1 + kStageB;
+
+    const unsigned int lane = threadIdx.x;
+
+    const LongType nGroup = static_cast<LongType>(blockIdx.x);
+    const LongType mGroup = static_cast<LongType>(blockIdx.y);
+    const LongType nBase = nGroup * Cols;
+    const LongType mBase = mGroup * RowsM;
+    if (nBase >= N || mBase >= M) return;
+
+    const int mCount = static_cast<int>((M - mBase) < RowsM ? (M - mBase) : RowsM);
+    const int cCount = static_cast<int>((N - nBase) < Cols ? (N - nBase) : Cols);
+
+    const int stageAStride = mActiveMax * kSerialSwiGluPrefillShStride;
+    uint16_t* sA1 = HasSkipRms ? sA0 : (sA0 + stageAStride);
+    float* sInvRms = nullptr;
+    if constexpr (HasSkipRms) {
+        sInvRms = reinterpret_cast<float*>(sA0 + stageAStride);
+        const bool writeHidden = (nGroup == 0) && (hiddenOut != nullptr);
+        for (int rm = 0; rm < mCount; ++rm) {
+            const LongType m = mBase + rm;
+            const float inv = serialSwiGluSkipRmsRowWarp<T, G>(
+                x + m * K, skip + m * K, gamma,
+                writeHidden ? (hiddenOut + m * K) : nullptr,
+                K, epsilon, vec8SkipAligned, writeHidden, lane);
+            if (lane == 0) sInvRms[rm] = inv;
+        }
+        __syncwarp();
+    }
+
+    const bool useAsyncA = (!HasSkipRms) && alignedA;
+    const bool useAsyncAny = cpAsyncB || useAsyncA;
+
+    auto issueStage = [&](int stage, LongType kBase) {
+        const int activeK = static_cast<int>(
+            (K - kBase) < kSerialSwiGluPrefillTileK ? (K - kBase) : kSerialSwiGluPrefillTileK);
+        uint16_t* sBg = (stage == 0) ? sBg0 : sBg1;
+        uint16_t* sBu = (stage == 0) ? sBu0 : sBu1;
+        for (int c = 0; c < cCount; ++c) {
+            const LongType nRow = nBase + c;
+            serialSwiGluLoadRow256<T, false>(
+                sBg + c * kSerialSwiGluPrefillShStride, wGate + nRow * K, kBase, activeK, cpAsyncB, lane);
+            serialSwiGluLoadRow256<T, false>(
+                sBu + c * kSerialSwiGluPrefillShStride, wUp + nRow * K, kBase, activeK, cpAsyncB, lane);
+        }
+        if constexpr (!HasSkipRms) {
+            uint16_t* sA = (stage == 0) ? sA0 : sA1;
+            for (int rm = 0; rm < mCount; ++rm) {
+                const LongType m = mBase + rm;
+                serialSwiGluLoadRow256<T, true>(
+                    sA + rm * kSerialSwiGluPrefillShStride, x + m * K, kBase, activeK, alignedA, lane);
+            }
+        }
+        if (useAsyncAny) serialSwiGluCpAsyncCommit();
+    };
+
+    const int myM = static_cast<int>(lane / Cols);
+    const int myC = static_cast<int>(lane % Cols);
+    const bool active = (myM < mCount) && (myC < cCount);
+    float accG = 0.0f;
+    float accU = 0.0f;
+
+    const LongType numTiles = (K + kSerialSwiGluPrefillTileK - 1) / kSerialSwiGluPrefillTileK;
+    issueStage(0, 0);
+
+    for (LongType t = 0; t < numTiles; ++t) {
+        const LongType kBase = t * kSerialSwiGluPrefillTileK;
+        const int activeK = static_cast<int>(
+            (K - kBase) < kSerialSwiGluPrefillTileK ? (K - kBase) : kSerialSwiGluPrefillTileK);
+        const int curStage = static_cast<int>(t & 1);
+        const bool hasNext = (t + 1) < numTiles;
+
+        if (hasNext) {
+            issueStage(curStage ^ 1, kBase + kSerialSwiGluPrefillTileK);
+        }
+
+        if constexpr (HasSkipRms) {
+            for (int rm = 0; rm < mCount; ++rm) {
+                const LongType m = mBase + rm;
+                serialSwiGluFillNormActSlab<T, G, kSerialSwiGluPrefillTileK>(
+                    sA0 + rm * kSerialSwiGluPrefillShStride, x + m * K + kBase, skip + m * K + kBase, gamma,
+                    kBase, gammaStride, activeK, sInvRms[rm], vec8SkipAligned, lane);
+            }
+        }
+
+        if (useAsyncAny) {
+            if (hasNext) {
+                serialSwiGluCpAsyncWait<1>();
+            } else {
+                serialSwiGluCpAsyncWait<0>();
+            }
+        }
+        __syncwarp();
+
+        if (active) {
+            const uint16_t* sBgRow = ((curStage == 0) ? sBg0 : sBg1) + myC * kSerialSwiGluPrefillShStride;
+            const uint16_t* sBuRow = ((curStage == 0) ? sBu0 : sBu1) + myC * kSerialSwiGluPrefillShStride;
+            const uint16_t* sARow = (HasSkipRms ? sA0 : ((curStage == 0) ? sA0 : sA1)) + myM * kSerialSwiGluPrefillShStride;
+            serialSwiGluAccumDualSlab<T, kSerialSwiGluPrefillTileK>(sARow, sBgRow, sBuRow, activeK, accG, accU);
+        }
+
+        if (hasNext) {
+            __syncwarp();
+        }
+    }
+
+    if (active) {
+        const T gT = static_cast<T>(accG);
+        const T uT = static_cast<T>(accU);
+        const T sw = simdOps::Swish<T>::op(gT, nullptr);
+        y[(mBase + myM) * N + (nBase + myC)] = static_cast<T>(static_cast<float>(sw) * static_cast<float>(uT));
+    }
+}
+
+// Split-Warp M=2..8 kernel: 2 warps/CTA (warp 0 = Gate, warp 1 = Up), TileK = 128,
+// dual-row cooperative 32-lane cp.async loads. At Cols=2 on N=3584 (1792 blocks = 14.0/SM),
+// sustains 28 warps/SM (1 full wave, 69.9 KB SMEM <= 100 KB carveout, <= 72 regs/thread).
 template <typename T, typename G, bool HasSkipRms, int RowsM, int Cols>
 static SD_KERNEL void fusedGemmSwiGLUSerialFmaSplitWarpKernel(
     const T* __restrict__ x, const T* __restrict__ wGate, const T* __restrict__ wUp,
@@ -1640,16 +1807,30 @@ static SD_KERNEL void fusedGemmSwiGLUSerialFmaSplitWarpKernel(
         const int activeK = static_cast<int>(
             (K - kBase) < kSerialSwiGluDecodeTileK ? (K - kBase) : kSerialSwiGluDecodeTileK);
         uint16_t* sB = (stage == 0) ? mySB0 : mySB1;
-        for (int c = 0; c < cCount; ++c) {
+        int c = 0;
+        for (; c + 1 < cCount; c += 2) {
+            serialSwiGluLoad2Rows128<T, false>(
+                sB + c * kSerialSwiGluDecodeShStride, myW + (nBase + c) * K,
+                sB + (c + 1) * kSerialSwiGluDecodeShStride, myW + (nBase + c + 1) * K,
+                kBase, activeK, cpAsyncB, lane);
+        }
+        if (c < cCount) {
             serialSwiGluLoadRow128<T, false>(
                 sB + c * kSerialSwiGluDecodeShStride, myW + (nBase + c) * K, kBase, activeK, cpAsyncB, lane);
         }
         if constexpr (!HasSkipRms) {
             uint16_t* sA = (stage == 0) ? sA0 : sA1;
-            for (int rm = static_cast<int>(warpId); rm < mCount; rm += 2) {
-                const LongType m = mBase + rm;
-                serialSwiGluLoadRow128<T, true>(
-                    sA + rm * kSerialSwiGluDecodeShStride, x + m * K, kBase, activeK, alignedA, lane);
+            for (int rm = static_cast<int>(warpId) * 2; rm < mCount; rm += 4) {
+                if (rm + 1 < mCount) {
+                    serialSwiGluLoad2Rows128<T, true>(
+                        sA + rm * kSerialSwiGluDecodeShStride, x + (mBase + rm) * K,
+                        sA + (rm + 1) * kSerialSwiGluDecodeShStride, x + (mBase + rm + 1) * K,
+                        kBase, activeK, alignedA, lane);
+                } else {
+                    serialSwiGluLoadRow128<T, true>(
+                        sA + rm * kSerialSwiGluDecodeShStride, x + (mBase + rm) * K,
+                        kBase, activeK, alignedA, lane);
+                }
             }
         }
         if (useAsyncAny) serialSwiGluCpAsyncCommit();
@@ -1847,6 +2028,39 @@ static SD_KERNEL void fusedGemmSwiGLUSerialFmaPrefillKernel(
 }
 
 template <typename T, typename G, bool HasSkipRms, int RowsM, int Cols>
+static void launchSerialSwiGluSingleWarp(cudaStream_t* stream, const dim3& dims,
+                                         const T* xPtr, const T* wGatePtr, const T* wUpPtr,
+                                         const T* skipPtr, const G* gammaPtr, T* hiddenOutPtr, T* yPtr,
+                                         LongType M, LongType K, LongType N, LongType gammaStride,
+                                         float epsF, bool alignedA, bool cpAsyncB, bool vec8SkipAligned) {
+    static bool configured = false;
+    if (!configured) {
+        // Max-shared carveout (100 KB SMEM / 28 KB L1 on Ada) fits all 7/7 blocks/SM at
+        // 13.7 KB/block (M=5, Cols=4, TileK=256) while keeping 28 KB L1 for 2-10 KB x.
+        cudaFuncSetAttribute(fusedGemmSwiGLUSerialFmaSingleWarpKernel<T, G, HasSkipRms, RowsM, Cols>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        configured = true;
+    }
+    const LongType nGroups = (N + Cols - 1) / Cols;
+    const LongType mGroups = (M + RowsM - 1) / RowsM;
+    const int mActiveMax = static_cast<int>(M < RowsM ? M : RowsM);
+
+    const size_t bTotalBytes = static_cast<size_t>(4 * Cols * kSerialSwiGluPrefillShStride) * sizeof(uint16_t);
+    const size_t aStages = HasSkipRms ? 1u : 2u;
+    size_t aBytes = aStages * static_cast<size_t>(mActiveMax * kSerialSwiGluPrefillShStride) * sizeof(uint16_t);
+    if constexpr (HasSkipRms) {
+        aBytes += static_cast<size_t>(mActiveMax) * sizeof(float);
+    }
+    const size_t shmemBytes = std::max<size_t>(dims.z, (bTotalBytes + aBytes + 15u) & ~size_t(15u));
+    const dim3 grid(static_cast<unsigned int>(nGroups), static_cast<unsigned int>(mGroups), 1u);
+    const dim3 block(kFusedSwiGLUWarpSize, 1u, 1u);
+    fusedGemmSwiGLUSerialFmaSingleWarpKernel<T, G, HasSkipRms, RowsM, Cols><<<grid, block, shmemBytes, *stream>>>(
+        xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
+        M, K, N, gammaStride, epsF, mActiveMax, alignedA, cpAsyncB, vec8SkipAligned);
+}
+
+template <typename T, typename G, bool HasSkipRms, int RowsM, int Cols>
 static void launchSerialSwiGluSplitWarp(cudaStream_t* stream, const dim3& dims,
                                         const T* xPtr, const T* wGatePtr, const T* wUpPtr,
                                         const T* skipPtr, const G* gammaPtr, T* hiddenOutPtr, T* yPtr,
@@ -1854,11 +2068,11 @@ static void launchSerialSwiGluSplitWarp(cudaStream_t* stream, const dim3& dims,
                                         float epsF, bool alignedA, bool cpAsyncB, bool vec8SkipAligned) {
     static bool configured = false;
     if (!configured) {
-        // 50% carveout (64 KB SMEM / 64 KB L1 on Ada) fits all 7/7 blocks/SM at 7.07 KB/block
-        // while keeping 64 KB L1 cache for L1-cached cp.async.ca activation loads.
+        // Max-shared carveout (100 KB SMEM / 28 KB L1 on Ada) fits all 14/14 blocks/SM (28 warps/SM)
+        // at 4.9 KB/block (M=5, Cols=2, TileK=128) while keeping 28 KB L1 for 10 KB x.
         cudaFuncSetAttribute(fusedGemmSwiGLUSerialFmaSplitWarpKernel<T, G, HasSkipRms, RowsM, Cols>,
                              cudaFuncAttributePreferredSharedMemoryCarveout,
-                             50);
+                             cudaSharedmemCarveoutMaxShared);
         configured = true;
     }
     const LongType nGroups = (N + Cols - 1) / Cols;
@@ -1945,11 +2159,19 @@ static bool launchFusedGemmSwiGLUSerialFmaImpl(LaunchContext* context, NDArray* 
         launchSerialSwiGluPrefill<T, G, HasSkipRms, 16, 8, 4>(
             stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
             M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
-    } else if (N > 2048) {
-        launchSerialSwiGluSplitWarp<T, G, HasSkipRms, 8, 4>(
-            stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
-            M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
+    } else if (M == 1) {
+        if (N > 512) {
+            launchSerialSwiGluSingleWarp<T, G, HasSkipRms, 8, 2>(
+                stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
+                M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
+        } else {
+            launchSerialSwiGluSingleWarp<T, G, HasSkipRms, 8, 1>(
+                stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
+                M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
+        }
     } else if (N > 512) {
+        // Cols=2 launches 14.0 blocks/SM (28 warps/SM) at N=3584 with dual-row 32-lane cp.async,
+        // doubling SM memory-level parallelism vs Cols=4 (14 warps/SM) in one full wave.
         launchSerialSwiGluSplitWarp<T, G, HasSkipRms, 8, 2>(
             stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
             M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
