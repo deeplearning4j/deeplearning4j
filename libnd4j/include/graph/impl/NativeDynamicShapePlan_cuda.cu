@@ -1465,6 +1465,49 @@ bool syncSegmentLiveHostControlsOnCuda(const GraphSegment& seg, NativeSlot* slot
       seg.def.startSlot < 0 || seg.def.endSlot >= numSlots) {
     return true;
   }
+  // Cache per-(plan, slots, startSlot, endSlot) whether ANY slot in the segment
+  // can possibly require a live host-control sync (outputShapeDependsOnInputValues
+  // or OP_TRAIT_HOST_READBACK). Avoids allocating a vector and scanning hundreds of
+  // slots (e.g. 324-slot Vision ViT) on every replay when no slot qualifies.
+  struct LiveHostControlKey {
+    const NativeDynamicShapePlan* plan;
+    const NativeSlot* slotsPtr;
+    int startSlot;
+    int endSlot;
+    bool operator==(const LiveHostControlKey& o) const {
+      return plan == o.plan && slotsPtr == o.slotsPtr &&
+             startSlot == o.startSlot && endSlot == o.endSlot;
+    }
+  };
+  struct LiveHostControlHash {
+    size_t operator()(const LiveHostControlKey& k) const {
+      size_t h = reinterpret_cast<uintptr_t>(k.plan);
+      h ^= reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+      h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + (h << 6) + (h >> 2);
+      h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  static thread_local std::unordered_map<LiveHostControlKey, uint8_t, LiveHostControlHash>
+      tl_segHasLiveHostControl;
+  const LiveHostControlKey lhcKey{plan, slots, seg.def.startSlot, seg.def.endSlot};
+  auto lhcIt = tl_segHasLiveHostControl.find(lhcKey);
+  if (lhcIt != tl_segHasLiveHostControl.end()) {
+    if (lhcIt->second == 0) return true;
+  } else {
+    uint8_t anyCandidate = 0;
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+      const NativeSlot& slot = slots[s];
+      if (slot.flags.outputShapeDependsOnInputValues ||
+          slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK)) {
+        anyCandidate = 1;
+        break;
+      }
+    }
+    if (tl_segHasLiveHostControl.size() >= 2048) tl_segHasLiveHostControl.clear();
+    tl_segHasLiveHostControl.emplace(lhcKey, anyCandidate);
+    if (anyCandidate == 0) return true;
+  }
   std::vector<NDArray*> pendingControls;
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
     const NativeSlot& slot = slots[s];
@@ -1777,11 +1820,80 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
 // Platform dispatch: Segment device binding
 // ===============================================================================
 
+bool dspHasSwitchedSegmentDevice() {
+  for (const auto& frame : tl_segmentDeviceFrames) {
+    if (frame.switched) return true;
+  }
+  return false;
+}
+
 bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segment) {
   // Detect a secondary-device segment and capture the primary device BEFORE the switch.
   int targetDevice = -1;
   if (segment.def.startSlot >= 0 && segment.def.startSlot < numSlots_)
     targetDevice = slots_[segment.def.startSlot].targetDeviceId;
+
+  // Steady-state single-GPU fast path: when automatic placement (targetDevice < 0)
+  // runs with no switched segment device frame active and every slot in this segment
+  // already has its launch device and kernel-status flag recorded for activeStagingDevice_,
+  // avoid the redundant per-segment cudaGetDevice() + slot-range write (135x/frame on Vision).
+  if (targetDevice < 0 && planLifecycle_.pointersStable() &&
+      activeStagingDevice_ >= 0 &&
+      static_cast<size_t>(activeStagingDevice_) < kernelStatusDevices_.size() &&
+      kernelStatusDevices_[static_cast<size_t>(activeStagingDevice_)].load(std::memory_order_acquire) != 0 &&
+      !dspHasSwitchedSegmentDevice() &&
+      segment.def.startSlot >= 0 && segment.def.endSlot < numSlots_ &&
+      slotLaunchDevice(segment.def.startSlot) == activeStagingDevice_ &&
+      slotLaunchDevice(segment.def.endSlot) == activeStagingDevice_) {
+    struct BoundSegKey {
+      const NativeDynamicShapePlan* plan;
+      const NativeSlot* slotsPtr;
+      int startSlot;
+      int endSlot;
+      int device;
+      uint64_t placementEpoch;
+      bool operator==(const BoundSegKey& o) const {
+        return plan == o.plan && slotsPtr == o.slotsPtr &&
+               startSlot == o.startSlot && endSlot == o.endSlot &&
+               device == o.device && placementEpoch == o.placementEpoch;
+      }
+    };
+    struct BoundSegHash {
+      size_t operator()(const BoundSegKey& k) const {
+        size_t h = reinterpret_cast<uintptr_t>(k.plan);
+        h ^= reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + (h << 6) + (h >> 2);
+        h ^= static_cast<size_t>(k.placementEpoch) + (static_cast<size_t>(k.device) << 24);
+        return h;
+      }
+    };
+    extern uint64_t dspGetPlacementEpoch();
+    static thread_local std::unordered_set<BoundSegKey, BoundSegHash> tl_verifiedBoundSegments;
+    const BoundSegKey bk{this, slots_, segment.def.startSlot, segment.def.endSlot,
+                         activeStagingDevice_, dspGetPlacementEpoch()};
+    bool allRecorded = (tl_verifiedBoundSegments.find(bk) != tl_verifiedBoundSegments.end());
+    if (!allRecorded) {
+      allRecorded = true;
+      for (int s = segment.def.startSlot; s <= segment.def.endSlot; ++s) {
+        if (slotLaunchDevice(s) != activeStagingDevice_) {
+          allRecorded = false;
+          break;
+        }
+      }
+      if (allRecorded) {
+        if (tl_verifiedBoundSegments.size() >= 2048) tl_verifiedBoundSegments.clear();
+        tl_verifiedBoundSegments.insert(bk);
+      }
+    }
+    if (allRecorded) {
+      SegmentDeviceFrame frame;
+      frame.plan = this;
+      tl_segmentDeviceFrames.push_back(frame);
+      return true;
+    }
+  }
+
   int primaryBefore = -1;
   bool willSwitch = false;
   if (targetDevice >= 0) {

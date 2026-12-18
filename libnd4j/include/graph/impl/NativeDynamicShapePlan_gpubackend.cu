@@ -9145,10 +9145,15 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
     return Status::OK;
   }
 
-  // Derive segIdx for proactive eviction and OOM retry.
+  // Derive segIdx for proactive eviction and OOM retry (O(1) pointer diff when in segments_).
   int segIdx = -1;
-  for (int si = 0; si < static_cast<int>(segments_.size()); si++) {
-    if (&segments_[si] == &seg) { segIdx = si; break; }
+  if (!segments_.empty() && &seg >= segments_.data() &&
+      &seg < segments_.data() + segments_.size()) {
+    segIdx = static_cast<int>(&seg - segments_.data());
+  } else {
+    for (int si = 0; si < static_cast<int>(segments_.size()); si++) {
+      if (&segments_[si] == &seg) { segIdx = si; break; }
+    }
   }
 
   {

@@ -65,6 +65,9 @@
 #include <unordered_set>
 
 namespace sd {
+#ifdef SD_CUDA
+void dspBatchSyncBuffersToPrimary(DataBuffer* const* bufs, size_t count);
+#endif
 namespace graph {
 
 // Re-entrancy guard preventing mutual recursion between executeSlot's
@@ -5895,6 +5898,112 @@ Status NativeDynamicShapePlan::executeSlot(
       DSP_DIAG_SLOT(STREAM_SYNC, stepIdx,
           "VALUE_SHAPE_PRODUCER_SYNC: slot=%d op=%s stream=%p exec=%d",
           stepIdx, slot.ident.opName.c_str(), executionStream, executeCount_);
+#ifdef SD_CUDA
+      // Now that executionStream has drained through all steps < stepIdx, batch-prefetch
+      // small device-resident shape-control buffers produced before stepIdx for this slot
+      // and all subsequent value-dependent slots in a single D2H stream sync. Eliminates
+      // repeated per-slot cudaStreamSynchronize + waitForDspStreamsBeforeHostRead stalls
+      // across cascades like 64 Vision strided_slices reading controls from an earlier graph.
+      if (executeCount_ >= 1 && !hasControlFlow_ && slotLiveness_ != nullptr &&
+          slotLiveness_->producerStep != nullptr &&
+          slotLiveness_->totalOutputSlots == totalOutputSlots_ &&
+          !dspGetReplayActive()) {
+        struct PlanBatchControlCache {
+          const NativeDynamicShapePlan* plan = nullptr;
+          const NativeSlot* slotsPtr = nullptr;
+          int numSlots = 0;
+          int totalOut = 0;
+          // Each entry: (srcOutputSlot, producerStep) for immutable-after-production
+          // internal shape-control slots consumed by value-dependent slots.
+          std::vector<std::pair<int, int>> controls;
+        };
+        static thread_local std::vector<PlanBatchControlCache> tl_batchCtrlCache;
+        const PlanBatchControlCache* cachePtr = nullptr;
+        for (const auto& c : tl_batchCtrlCache) {
+          if (c.plan == this && c.slotsPtr == slots_ &&
+              c.numSlots == numSlots_ && c.totalOut == totalOutputSlots_) {
+            cachePtr = &c;
+            break;
+          }
+        }
+        if (cachePtr == nullptr) {
+          PlanBatchControlCache entry;
+          entry.plan = this;
+          entry.slotsPtr = slots_;
+          entry.numSlots = numSlots_;
+          entry.totalOut = totalOutputSlots_;
+          // Track any output slot written more than once or mutated in place.
+          std::vector<uint8_t> multiOrMutated(static_cast<size_t>(totalOutputSlots_), 0);
+          std::vector<int> seenWriter(static_cast<size_t>(totalOutputSlots_), -1);
+          for (int s = 0; s < numSlots_; ++s) {
+            const NativeSlot& sl = slots_[s];
+            for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+              const int outIdx = sl.wiring.outputSlotIndices[o];
+              if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+              if (seenWriter[static_cast<size_t>(outIdx)] >= 0 &&
+                  seenWriter[static_cast<size_t>(outIdx)] != s) {
+                multiOrMutated[static_cast<size_t>(outIdx)] = 1;
+              }
+              seenWriter[static_cast<size_t>(outIdx)] = s;
+            }
+            const auto* desc = sl.ident.op != nullptr ? sl.ident.op->getOpDescriptor() : nullptr;
+            if (desc != nullptr) {
+              for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+                if (!desc->mayWriteInput(inp, sl.wiring.numInputs, sl.args.iArgs, sl.args.numIArgs)) continue;
+                const int srcIdx = sl.wiring.inputSourceIndices[inp];
+                if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
+                  multiOrMutated[static_cast<size_t>(srcIdx)] = 1;
+                }
+              }
+            }
+          }
+          std::vector<uint8_t> added(static_cast<size_t>(totalOutputSlots_), 0);
+          for (int s = 0; s < numSlots_; ++s) {
+            const NativeSlot& sl = slots_[s];
+            if (!sl.flags.outputShapeDependsOnInputValues || sl.hasDynamicOutputSize()) continue;
+            for (int inp = 0; inp < sl.wiring.numInputs; ++inp) {
+              const int srcIdx = sl.wiring.inputSourceIndices[inp];
+              if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
+              if (added[static_cast<size_t>(srcIdx)] ||
+                  multiOrMutated[static_cast<size_t>(srcIdx)]) {
+                continue;
+              }
+              const int prod = slotLiveness_->producerStep[srcIdx];
+              if (prod < 0 || prod >= s) continue;
+              NDArray* candArr = outputSlots_[srcIdx];
+              if (candArr == nullptr || !isShapeValueControlInput(sl, inp, candArr)) continue;
+              added[static_cast<size_t>(srcIdx)] = 1;
+              entry.controls.emplace_back(srcIdx, prod);
+            }
+          }
+          if (tl_batchCtrlCache.size() >= 64) tl_batchCtrlCache.clear();
+          tl_batchCtrlCache.push_back(std::move(entry));
+          cachePtr = &tl_batchCtrlCache.back();
+        }
+        if (!cachePtr->controls.empty()) {
+          std::vector<DataBuffer*> batchBufs;
+          batchBufs.reserve(cachePtr->controls.size());
+          for (const auto& cp : cachePtr->controls) {
+            if (cp.second >= stepIdx) continue;
+            NDArray* arr = outputSlots_[cp.first];
+            if (arr == nullptr || arr->isEmpty()) continue;
+            DataBuffer* db = arr->dataBuffer();
+            if (db == nullptr || db->isClosed() || db->isConstant ||
+                db->isPrimaryActual() || !db->isSpecialActual()) {
+              continue;
+            }
+            const LongType lenBytes = db->getLenInBytes();
+            if (lenBytes <= 0 || lenBytes > 4096) continue;
+            if (std::find(batchBufs.begin(), batchBufs.end(), db) == batchBufs.end()) {
+              batchBufs.push_back(db);
+            }
+          }
+          if (!batchBufs.empty()) {
+            ::sd::dspBatchSyncBuffersToPrimary(batchBufs.data(), batchBufs.size());
+          }
+        }
+      }
+#endif
     }
   }
 
@@ -6006,6 +6115,75 @@ Status NativeDynamicShapePlan::executeSlot(
       // Cache hit is clean — keep outputShapes as assigned
     } else {
       outputShapes.clear();
+    }
+  }
+
+  // Zero-copy SEALED:VIEW fast exit on shapeKey cache hit (e.g. dynamic-control
+  // strided_slice views in Vision): when the installed output NDArray already
+  // shares input[0]'s exact DataBuffer, cached shapeInfo, and verified relative
+  // view offset for this exact shapeKey, the view is already live in place (0 GPU
+  // work, 0 bytes copied — strided_slice.cpp returns immediately on sharesStorage).
+  // Skip PRE-SYNC / SlotSyncGuard / op->execute().
+  if (cacheHit && !shapeOnlyMode_ && !hasControlFlow_ &&
+      !planLifecycle_.isSlotBySlot() && executeCount_ >= 2 &&
+      slot.isViewCapableOp() && slot.slotPhase.isViewProducer &&
+      !slot.isListOp() && !slot.isIdentityOp() && !slot.hasDynamicOutputSize() &&
+      !slot.frozenConstantSlot() && slot.wiring.numInputs >= 1 &&
+      slot.wiring.numOutputs == 1 && !outputShapes.empty() &&
+      outputShapes[0] != nullptr && !ArrayOptions::needsCopy(outputShapes[0])) {
+    const int outSi = slot.wiring.outputSlotIndices[0];
+    NDArray* in0Arr = inputs[0];
+    NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+    if (in0Arr != nullptr && outArr != nullptr && !in0Arr->isEmpty() && !outArr->isEmpty()) {
+      DataBuffer* in0Db = in0Arr->dataBuffer();
+      DataBuffer* outDb = outArr->dataBuffer();
+      if (in0Db != nullptr && outDb == in0Db && outDb->isValid() && !outDb->isClosed() &&
+          outArr->dataType() == in0Arr->dataType() &&
+          outArr->shapeInfo() == outputShapes[0]) {
+        struct SealedViewOffsetKey {
+          const NativeDynamicShapePlan* plan;
+          const NativeSlot* slotsPtr;
+          int stepIdx;
+          LongType shapeKey;
+          bool operator==(const SealedViewOffsetKey& o) const {
+            return plan == o.plan && slotsPtr == o.slotsPtr &&
+                   stepIdx == o.stepIdx && shapeKey == o.shapeKey;
+          }
+        };
+        struct SealedViewOffsetHash {
+          size_t operator()(const SealedViewOffsetKey& k) const {
+            size_t h = reinterpret_cast<uintptr_t>(k.plan);
+            h ^= reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+            h ^= (static_cast<size_t>(k.stepIdx) * 2654435761ULL) + (h << 6) + (h >> 2);
+            h ^= static_cast<size_t>(k.shapeKey) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+            return h;
+          }
+        };
+        static thread_local std::unordered_map<SealedViewOffsetKey, LongType, SealedViewOffsetHash>
+            tl_sealedViewRelOffsetCache;
+        const SealedViewOffsetKey vk{this, slots_, stepIdx, shapeKey};
+        bool exactOffsetOk = false;
+        auto vit = tl_sealedViewRelOffsetCache.find(vk);
+        if (vit != tl_sealedViewRelOffsetCache.end()) {
+          exactOffsetOk = (outArr->offset() == in0Arr->offset() + vit->second);
+        } else {
+          LongType expectedAbsOffset = 0;
+          if (isExactExistingViewForSlot(slot, in0Arr, outputShapes[0],
+                                         shapeValueInputs, slot.wiring.numInputs,
+                                         outArr, &expectedAbsOffset)) {
+            if (tl_sealedViewRelOffsetCache.size() >= 4096) tl_sealedViewRelOffsetCache.clear();
+            tl_sealedViewRelOffsetCache.emplace(vk, expectedAbsOffset - in0Arr->offset());
+            exactOffsetOk = true;
+          }
+        }
+        if (exactOffsetOk) {
+          if (static_cast<size_t>(outSi) < dirtySlotGenerations_.size()) {
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+          }
+          slot.bumpGeneration();
+          return Status::OK;
+        }
+      }
     }
   }
 

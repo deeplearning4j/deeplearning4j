@@ -2405,6 +2405,84 @@ void DataBuffer::syncToPrimary(const LaunchContext* context, const bool forceSyn
   readPrimary();
 }
 
+void dspBatchSyncBuffersToPrimary(DataBuffer* const* bufs, size_t count) {
+  if (bufs == nullptr || count == 0) return;
+
+  cudaStream_t readCaptureStream = DebugHelper::currentCaptureStream();
+  if (readCaptureStream != nullptr && DebugHelper::streamIsBeingCaptured(&readCaptureStream)) {
+    return;
+  }
+  if (tl_dspReplayActive) {
+    return;
+  }
+
+  // Drain any pending DSP stream writes once for the whole batch.
+  waitForDspStreamsBeforeHostRead();
+
+  const int currentDeviceId = AffinityManager::currentDeviceId();
+  if (currentDeviceId < 0) return;
+  cudaStream_t stream = threadStreamForDevice(currentDeviceId, /*forFree=*/false);
+
+  std::vector<DataBuffer*> copied;
+  copied.reserve(count);
+
+  for (size_t i = 0; i < count; ++i) {
+    DataBuffer* db = bufs[i];
+    if (db == nullptr || db->isClosed() || db->isConstant || db->isPrimaryActual() ||
+        !db->isSpecialActual() || db->primaryPendingRecorded()) {
+      continue;
+    }
+    void* specialPtr = db->special();
+    const LongType lenBytes = db->getLenInBytes();
+    if (specialPtr == nullptr || lenBytes <= 0) continue;
+
+    // Verify exact device residency on currentDeviceId (skip cross-device / managed
+    // buffers so the single-buffer syncToPrimary path handles them cleanly).
+    cudaPointerAttributes ptrAttrs;
+    const cudaError_t attrRes = cudaPointerGetAttributes(&ptrAttrs, specialPtr);
+    if (attrRes != cudaSuccess) {
+      DebugHelper::clearExpectedCudaError(attrRes, "dspBatchSyncBuffersToPrimary: cudaPointerGetAttributes failed");
+      continue;
+    }
+    if (ptrAttrs.type != cudaMemoryTypeDevice || ptrAttrs.device != currentDeviceId) {
+      continue;
+    }
+
+    if (db->primary() == nullptr) {
+      db->allocatePrimary();
+    }
+    void* primaryPtr = db->primary();
+    if (primaryPtr == nullptr) continue;
+
+    if (db->writeEventRecorded()) {
+      db->waitForSpecialWriteEvent(stream);
+    }
+    clearPrimaryReadPending(db);
+
+    const cudaError_t res = memory::CudaMemoryPool::memcpyAsync(
+        primaryPtr, specialPtr, lenBytes, cudaMemcpyDeviceToHost, stream);
+    if (res != cudaSuccess) {
+      DebugHelper::clearExpectedCudaError(res, "dspBatchSyncBuffersToPrimary: cudaMemcpyAsync failed");
+      continue;
+    }
+    copied.push_back(db);
+  }
+
+  if (copied.empty()) return;
+
+  const cudaError_t syncRes = cudaStreamSynchronize(stream);
+  if (syncRes != cudaSuccess) {
+    std::string errorMessage = "dspBatchSyncBuffersToPrimary: stream sync failed: ";
+    errorMessage += cudaGetErrorString(syncRes);
+    THROW_EXCEPTION(errorMessage.c_str());
+  }
+
+  for (DataBuffer* db : copied) {
+    DataBuffer::recordHostRead(db->getLenInBytes(), db->getNumElements());
+    db->readPrimary();
+  }
+}
+
 ////////////////////////////////////////////////////////////////////////
 void DataBuffer::syncToSpecial(const bool forceSync) {
   // Nothing to do for null or zero-length buffers

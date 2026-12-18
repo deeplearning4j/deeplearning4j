@@ -255,12 +255,13 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
                            target == ExecTarget::GRAPH_REPLAY);
   static const char* const injectedFault = std::getenv("ND4J_DSP_STAGING_FAULT");
 
-  // Fast exit for single-segment GRAPH_REPLAY re-entry within the same execute()
-  // (e.g. compositeReplay called right after platformTryFrozenFastPath): staging
-  // and cross-stream ordering are already done on this single device, so skip the
-  // redundant cudaGetDevice() driver call.
+  // Fast exit for single-device GRAPH_REPLAY re-entry within the same execute()
+  // (e.g. compositeReplay/monolithicReplay called after dispatchSegment or across
+  // multiple same-device segments like Vision's 72 GPU-0 segments): staging and
+  // cross-stream ordering are already done on this device, so skip the redundant
+  // cudaGetDevice() driver call. Multi-GPU plans (any slot assigned to a different
+  // device, or an active switched segment device frame) fall through to full check.
   if (target == ExecTarget::GRAPH_REPLAY &&
-      segments_.size() == 1 &&
       execCtx->isStagingBuffersSynced() &&
       activeStagingDevice_ >= 0 &&
       effectiveExternals_ != nullptr &&
@@ -271,7 +272,51 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       !DSP_DIAG_ENABLED(VERIFY) &&
       !DSP_DIAG_ENABLED(EXECUTE) &&
       !DSP_DIAG_ENABLED(STREAM_SYNC)) {
-    return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, effectiveExternals_ != externalArrays};
+    bool singleDeviceSafe = (segments_.size() == 1);
+    if (!singleDeviceSafe) {
+      extern bool dspHasSwitchedSegmentDevice();
+      extern uint64_t dspGetPlacementEpoch();
+      if (!dspHasSwitchedSegmentDevice()) {
+        struct SingleDevicePlanCacheEntry {
+          const NativeDynamicShapePlan* plan = nullptr;
+          const NativeSlot* slotsPtr = nullptr;
+          int numSlots = 0;
+          int stagingDevice = -1;
+          uint64_t placementEpoch = 0;
+          bool allSameDevice = false;
+        };
+        static thread_local SingleDevicePlanCacheEntry tl_singleDevCache[16];
+        static thread_local int tl_singleDevNext = 0;
+        const uint64_t curEpoch = dspGetPlacementEpoch();
+        bool cacheHit = false;
+        for (int ci = 0; ci < 16; ++ci) {
+          const auto& e = tl_singleDevCache[ci];
+          if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
+              e.stagingDevice == activeStagingDevice_ && e.placementEpoch == curEpoch) {
+            singleDeviceSafe = e.allSameDevice;
+            cacheHit = true;
+            break;
+          }
+        }
+        if (!cacheHit) {
+          bool allSame = true;
+          for (int s = 0; s < numSlots_; ++s) {
+            const int td = slots_[s].targetDeviceId;
+            if (td >= 0 && td != activeStagingDevice_) {
+              allSame = false;
+              break;
+            }
+          }
+          tl_singleDevCache[tl_singleDevNext] = {
+              this, slots_, numSlots_, activeStagingDevice_, curEpoch, allSame};
+          tl_singleDevNext = (tl_singleDevNext + 1) & 15;
+          singleDeviceSafe = allSame;
+        }
+      }
+    }
+    if (singleDeviceSafe) {
+      return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, effectiveExternals_ != externalArrays};
+    }
   }
 
   // A single plan can dispatch adjacent graph segments on different CUDA

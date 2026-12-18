@@ -326,6 +326,39 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
       }
       if (allVarLocal) return Status::OK;
     }
+  } else if (!seg.exec.captureRehomePending && planLifecycle_.pointersStable() &&
+             migrationBuffers_.empty() && seg.exec.capturedSlotAddrHash == 0 &&
+             !externalInputIsVariable_.empty() &&
+             static_cast<int>(residentExternalSources_.size()) == std::max(0, numExternalInputs) &&
+             static_cast<int>(residentSources_.size()) == std::max(0, totalOutputSlots_)) {
+    // Non-captured (SBS) steady-state single-device fast path (e.g. 63 Vision strided_slice
+    // segments): verify each of the segment's cached input sources directly against
+    // residentSources_/residentExternalSources_ on targetDevice, avoiding 4 hash-table
+    // allocations + full producer indexing when every input is already local.
+    auto srcIt = segmentInputSources_.find(segmentKey);
+    if (srcIt != segmentInputSources_.end() && !srcIt->second.empty()) {
+      bool allLocal = true;
+      for (int sourceIdx : srcIt->second) {
+        const bool isExt = sourceIdx < 0;
+        const int idx = isExt ? -(sourceIdx + 1) : sourceIdx;
+        NDArray* arr = planSourceArray(sourceIdx, externalInputs, numExternalInputs,
+                                       outputSlots_, totalOutputSlots_);
+        if (arr == nullptr || arr->isEmpty()) continue;
+        auto* db = arr->dataBuffer();
+        if (db == nullptr) continue;
+        if (isExt && !externalInputIsPlaceholder_[idx] && db->deviceId() != targetDevice) {
+          allLocal = false;
+          break;
+        }
+        const ResidentSource& r = isExt ? residentExternalSources_[idx] : residentSources_[idx];
+        if (!(r.array == arr && r.buffer == db && r.devicePointer == db->special() &&
+              r.bufferDevice == db->deviceId() && r.targetDevice == targetDevice)) {
+          allLocal = false;
+          break;
+        }
+      }
+      if (allLocal) return Status::OK;
+    }
   }
 
   // A capture-time rehome must give every output produced by this segment a
