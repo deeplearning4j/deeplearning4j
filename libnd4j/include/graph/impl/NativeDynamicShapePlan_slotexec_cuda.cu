@@ -39,6 +39,7 @@
 #include <helpers/MmulHelper.h>
 #include <system/Environment.h>
 #include <cuda_runtime.h>
+#include <unordered_map>
 
 namespace sd {
 namespace graph {
@@ -245,14 +246,32 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
       size_t compositeUnits = 0;
       std::vector<int> candidateSlots;
     };
-    static thread_local std::vector<CachedPrezeroSlotsEntry> tl_prezeroSlotsCache;
+    struct PrezeroLookupKey {
+      const NativeDynamicShapePlan* plan;
+      int startSlot;
+      int endSlot;
+      bool operator==(const PrezeroLookupKey& o) const {
+        return plan == o.plan && startSlot == o.startSlot && endSlot == o.endSlot;
+      }
+    };
+    struct PrezeroLookupHash {
+      size_t operator()(const PrezeroLookupKey& k) const {
+        size_t h = reinterpret_cast<uintptr_t>(k.plan);
+        h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + (h << 6) + (h >> 2);
+        return h;
+      }
+    };
+    static thread_local std::unordered_map<PrezeroLookupKey, CachedPrezeroSlotsEntry, PrezeroLookupHash>
+        tl_prezeroSlotsCache;
+    const PrezeroLookupKey prezeroKey{this, seg.def.startSlot, seg.def.endSlot};
     const CachedPrezeroSlotsEntry* cached = nullptr;
-    for (const auto& e : tl_prezeroSlotsCache) {
-      if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
-          e.startSlot == seg.def.startSlot && e.endSlot == seg.def.endSlot &&
+    auto prezeroIt = tl_prezeroSlotsCache.find(prezeroKey);
+    if (prezeroIt != tl_prezeroSlotsCache.end()) {
+      const auto& e = prezeroIt->second;
+      if (e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
           e.hasComposite == hasComposite && e.compositeUnits == compositeUnitCount) {
         cached = &e;
-        break;
       }
     }
     if (cached == nullptr) {
@@ -281,9 +300,8 @@ void NativeDynamicShapePlan::platformPrezeroSegmentOutputs(const GraphSegment& s
         if (hasComposite && isGapSlot[s]) continue;
         entry.candidateSlots.push_back(s);
       }
-      if (tl_prezeroSlotsCache.size() >= 64) tl_prezeroSlotsCache.clear();
-      tl_prezeroSlotsCache.push_back(std::move(entry));
-      cached = &tl_prezeroSlotsCache.back();
+      if (tl_prezeroSlotsCache.size() >= 512) tl_prezeroSlotsCache.clear();
+      cached = &(tl_prezeroSlotsCache[prezeroKey] = std::move(entry));
     }
     if (cached->candidateSlots.empty() && !DSP_DIAG_ENABLED(STREAM_SYNC)) {
       return;

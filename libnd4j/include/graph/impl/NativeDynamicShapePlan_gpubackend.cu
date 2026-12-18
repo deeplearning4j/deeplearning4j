@@ -3040,13 +3040,31 @@ Status NativeDynamicShapePlan::compositeReplay(
       int startSlot = 0;
       int endSlot = 0;
     };
-    static thread_local std::vector<VerifiedWiringRange> tl_verifiedWiringRanges;
+    struct VerifiedWiringKey {
+      const NativeDynamicShapePlan* plan;
+      int startSlot;
+      int endSlot;
+      bool operator==(const VerifiedWiringKey& o) const {
+        return plan == o.plan && startSlot == o.startSlot && endSlot == o.endSlot;
+      }
+    };
+    struct VerifiedWiringHash {
+      size_t operator()(const VerifiedWiringKey& k) const {
+        size_t h = reinterpret_cast<uintptr_t>(k.plan);
+        h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + (h << 6) + (h >> 2);
+        return h;
+      }
+    };
+    static thread_local std::unordered_map<VerifiedWiringKey, VerifiedWiringRange, VerifiedWiringHash>
+        tl_verifiedWiringRanges;
+    const VerifiedWiringKey vwKey{this, seg.def.startSlot, seg.def.endSlot};
     bool wiringAlreadyVerified = false;
-    for (const auto& vw : tl_verifiedWiringRanges) {
-      if (vw.plan == this && vw.slotsPtr == slots_ && vw.numSlots == numSlots_ &&
-          vw.startSlot == seg.def.startSlot && vw.endSlot == seg.def.endSlot) {
+    auto vwIt = tl_verifiedWiringRanges.find(vwKey);
+    if (vwIt != tl_verifiedWiringRanges.end()) {
+      const auto& vw = vwIt->second;
+      if (vw.slotsPtr == slots_ && vw.numSlots == numSlots_) {
         wiringAlreadyVerified = true;
-        break;
       }
     }
     if (!wiringAlreadyVerified) {
@@ -3075,8 +3093,8 @@ Status NativeDynamicShapePlan::compositeReplay(
                  seg.def.startSlot, seg.def.endSlot, wiringNullSlots, visitedSlots,
                  seg.exec.executionCount);
       } else {
-        if (tl_verifiedWiringRanges.size() >= 64) tl_verifiedWiringRanges.clear();
-        tl_verifiedWiringRanges.push_back({this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot});
+        if (tl_verifiedWiringRanges.size() >= 512) tl_verifiedWiringRanges.clear();
+        tl_verifiedWiringRanges[vwKey] = {this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot};
       }
     }
   }

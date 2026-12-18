@@ -612,15 +612,33 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     std::vector<size_t> managedSnapIndices;
   };
   extern thread_local bool tl_addrKeyVerifyManagedOnly;
-  static thread_local std::vector<AddrKeySourceCacheEntry> tl_addrKeyCache;
+  struct AddrKeyCacheLookupKey {
+    const NativeDynamicShapePlan* plan;
+    int startSlot;
+    int endSlot;
+    bool operator==(const AddrKeyCacheLookupKey& o) const {
+      return plan == o.plan && startSlot == o.startSlot && endSlot == o.endSlot;
+    }
+  };
+  struct AddrKeyCacheLookupHash {
+    size_t operator()(const AddrKeyCacheLookupKey& k) const {
+      size_t h = reinterpret_cast<uintptr_t>(k.plan);
+      h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+      h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  static thread_local std::unordered_map<AddrKeyCacheLookupKey, AddrKeySourceCacheEntry, AddrKeyCacheLookupHash>
+      tl_addrKeyCache;
   const uint64_t addrPlacementEpoch = dspGetPlacementEpoch();
+  const AddrKeyCacheLookupKey lookupKey{this, seg.def.startSlot, seg.def.endSlot};
   AddrKeySourceCacheEntry* cached = nullptr;
-  for (auto& e : tl_addrKeyCache) {
-    if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
-        e.totalOutputSlots == totalOutputSlots_ && e.startSlot == seg.def.startSlot &&
-        e.endSlot == seg.def.endSlot && e.placementEpoch == addrPlacementEpoch) {
+  auto cacheIt = tl_addrKeyCache.find(lookupKey);
+  if (cacheIt != tl_addrKeyCache.end()) {
+    auto& e = cacheIt->second;
+    if (e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
+        e.totalOutputSlots == totalOutputSlots_ && e.placementEpoch == addrPlacementEpoch) {
       cached = &e;
-      break;
     }
   }
   if (cached == nullptr) {
@@ -657,9 +675,8 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
         }
       }
     }
-    if (tl_addrKeyCache.size() >= 64) tl_addrKeyCache.clear();
-    tl_addrKeyCache.push_back(std::move(entry));
-    cached = &tl_addrKeyCache.back();
+    if (tl_addrKeyCache.size() >= 512) tl_addrKeyCache.clear();
+    cached = &(tl_addrKeyCache[lookupKey] = std::move(entry));
   }
 
   const bool canClassifyExternals = !externalInputIsVariable_.empty();
@@ -4171,20 +4188,41 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     std::vector<VerifiedZeroNodeEntry> step2ZeroNodeCache;
   };
   extern uint64_t dspGetPlacementEpoch();
-  static thread_local std::vector<CachedPostReplayFixupPlan> tl_fixupPlanCache;
+  struct FixupPlanLookupKey {
+    const NativeDynamicShapePlan* plan;
+    const std::vector<::sd::cuda::CaptureAuditEntry>* auditVec;
+    int startSlot;
+    int endSlot;
+    bool operator==(const FixupPlanLookupKey& o) const {
+      return plan == o.plan && auditVec == o.auditVec &&
+             startSlot == o.startSlot && endSlot == o.endSlot;
+    }
+  };
+  struct FixupPlanLookupHash {
+    size_t operator()(const FixupPlanLookupKey& k) const {
+      size_t h = reinterpret_cast<uintptr_t>(k.plan);
+      h ^= reinterpret_cast<uintptr_t>(k.auditVec) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+      h ^= (static_cast<size_t>(k.startSlot) * 2654435761ULL) + (h << 6) + (h >> 2);
+      h ^= (static_cast<size_t>(k.endSlot) * 2246822519ULL) + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  static thread_local std::unordered_map<FixupPlanLookupKey, CachedPostReplayFixupPlan, FixupPlanLookupHash>
+      tl_fixupPlanCache;
   const uint64_t fixupPlacementEpoch = dspGetPlacementEpoch();
   CachedPostReplayFixupPlan* cachedPlan = nullptr;
   if (audit != nullptr) {
     const ::sd::cuda::CaptureAuditEntry* auditData = audit->data();
     const size_t auditSize = audit->size();
-    for (auto& p : tl_fixupPlanCache) {
-      if (p.plan == this && p.slotsPtr == slots_ && p.numSlots == numSlots_ &&
-          p.totalOutputSlots == totalOutputSlots_ && p.auditVec == audit &&
+    const FixupPlanLookupKey fixupKey{this, audit, startSlot, endSlot};
+    auto fixupIt = tl_fixupPlanCache.find(fixupKey);
+    if (fixupIt != tl_fixupPlanCache.end()) {
+      auto& p = fixupIt->second;
+      if (p.slotsPtr == slots_ && p.numSlots == numSlots_ &&
+          p.totalOutputSlots == totalOutputSlots_ &&
           p.auditData == auditData && p.auditSize == auditSize &&
-          p.startSlot == startSlot && p.endSlot == endSlot &&
           p.placementEpoch == fixupPlacementEpoch) {
         cachedPlan = &p;
-        break;
       }
     }
     if (cachedPlan == nullptr) {
@@ -4298,9 +4336,8 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
           planEntry.deviceOnlyOutputSlots.push_back(outIdx);
         }
       }
-      if (tl_fixupPlanCache.size() >= 64) tl_fixupPlanCache.clear();
-      tl_fixupPlanCache.push_back(std::move(planEntry));
-      cachedPlan = &tl_fixupPlanCache.back();
+      if (tl_fixupPlanCache.size() >= 512) tl_fixupPlanCache.clear();
+      cachedPlan = &(tl_fixupPlanCache[fixupKey] = std::move(planEntry));
     }
     if (!cachedPlan->coversRange) {
       audit = nullptr;
@@ -5115,16 +5152,28 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   prezeroSegmentOutputs(seg, stream);
 
   // ── Step 3: cuBLAS workspace zero ──
-  // Zero cuBLAS workspace before replay to match live cuBLAS behavior.
-  int replayDevice = -1;
-  if (cudaGetDevice(&replayDevice) != cudaSuccess)
-    THROW_EXCEPTION("cuBLAS replay workspace device query failed");
-  auto workspace = cublasWorkspaces_.find(replayDevice);
-  if (workspace != cublasWorkspaces_.end() && workspace->second.first != nullptr &&
-      workspace->second.second > 0) {
-    auto error = cudaMemsetAsync(workspace->second.first, 0, workspace->second.second, cudaStr);
-    if (error != cudaSuccess)
-      THROW_EXCEPTION("cuBLAS replay workspace initialization failed");
+  // Zero cuBLAS workspace before replay only when this segment actually executes
+  // an external-workspace (cuBLAS/GEMM/conv) op; skipping non-cuBLAS monolithic
+  // segments avoids redundant 32MB cudaMemsetAsync calls per tiny segment.
+  bool segUsesExternalWorkspace = false;
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    if (s >= 0 && s < numSlots_ && !slots_[s].frozenConstantSlot() &&
+        slots_[s].hasOpTrait(sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE)) {
+      segUsesExternalWorkspace = true;
+      break;
+    }
+  }
+  if (segUsesExternalWorkspace && !cublasWorkspaces_.empty()) {
+    int replayDevice = -1;
+    if (cudaGetDevice(&replayDevice) != cudaSuccess)
+      THROW_EXCEPTION("cuBLAS replay workspace device query failed");
+    auto workspace = cublasWorkspaces_.find(replayDevice);
+    if (workspace != cublasWorkspaces_.end() && workspace->second.first != nullptr &&
+        workspace->second.second > 0) {
+      auto error = cudaMemsetAsync(workspace->second.first, 0, workspace->second.second, cudaStr);
+      if (error != cudaSuccess)
+        THROW_EXCEPTION("cuBLAS replay workspace initialization failed");
+    }
   }
 
   // ── Step 4: Replay ──
@@ -5548,7 +5597,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         }
       }
     }
-    if (tl_requiredOnDeviceCache.size() >= 64) tl_requiredOnDeviceCache.clear();
+    if (tl_requiredOnDeviceCache.size() >= 512) tl_requiredOnDeviceCache.clear();
     tl_requiredOnDeviceCache.push_back(std::move(entry));
     requiredOnDevicePtr = &tl_requiredOnDeviceCache.back().required;
   }

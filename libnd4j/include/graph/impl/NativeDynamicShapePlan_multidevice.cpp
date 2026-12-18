@@ -263,18 +263,35 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
     LongType inputKey = 0;
     int numExt = 0;
   };
-  static thread_local std::vector<SteadyLocalSegmentRecord> tl_steadyLocalSegments;
+  struct SteadyLocalKey {
+    const NativeDynamicShapePlan* plan;
+    uint64_t segKey;
+    bool operator==(const SteadyLocalKey& o) const {
+      return plan == o.plan && segKey == o.segKey;
+    }
+  };
+  struct SteadyLocalKeyHash {
+    size_t operator()(const SteadyLocalKey& k) const {
+      size_t h = reinterpret_cast<uintptr_t>(k.plan);
+      h ^= static_cast<size_t>(k.segKey) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  static thread_local std::unordered_map<SteadyLocalKey, SteadyLocalSegmentRecord, SteadyLocalKeyHash>
+      tl_steadyLocalSegments;
+  const SteadyLocalKey steadyLookupKey{this, segmentKey};
   if (!seg.exec.captureRehomePending && planLifecycle_.pointersStable() &&
       migrationBuffers_.empty() && seg.exec.capturedSlotAddrHash != 0 &&
       seg.exec.capturedInputAddrKey != 0 && !externalInputIsVariable_.empty() &&
       static_cast<int>(residentExternalSources_.size()) == std::max(0, numExternalInputs)) {
     bool matchedSteady = false;
-    for (const auto& rec : tl_steadyLocalSegments) {
-      if (rec.plan == this && rec.slotsPtr == slots_ && rec.segKey == segmentKey &&
-          rec.targetDevice == targetDevice && rec.slotHash == seg.exec.capturedSlotAddrHash &&
+    auto steadyIt = tl_steadyLocalSegments.find(steadyLookupKey);
+    if (steadyIt != tl_steadyLocalSegments.end()) {
+      const auto& rec = steadyIt->second;
+      if (rec.slotsPtr == slots_ && rec.targetDevice == targetDevice &&
+          rec.slotHash == seg.exec.capturedSlotAddrHash &&
           rec.inputKey == seg.exec.capturedInputAddrKey && rec.numExt == numExternalInputs) {
         matchedSteady = true;
-        break;
       }
     }
     if (matchedSteady) {
@@ -1442,21 +1459,10 @@ Status NativeDynamicShapePlan::platformMigrateSegmentInputs(
   } else if (!seg.exec.captureRehomePending && planLifecycle_.pointersStable() &&
              migrationBuffers_.empty() && seg.exec.capturedSlotAddrHash != 0 &&
              seg.exec.capturedInputAddrKey != 0) {
-    bool exists = false;
-    for (const auto& rec : tl_steadyLocalSegments) {
-      if (rec.plan == this && rec.slotsPtr == slots_ && rec.segKey == segmentKey &&
-          rec.targetDevice == targetDevice && rec.slotHash == seg.exec.capturedSlotAddrHash &&
-          rec.inputKey == seg.exec.capturedInputAddrKey && rec.numExt == numExternalInputs) {
-        exists = true;
-        break;
-      }
-    }
-    if (!exists) {
-      if (tl_steadyLocalSegments.size() >= 64) tl_steadyLocalSegments.clear();
-      tl_steadyLocalSegments.push_back(
-          {this, slots_, segmentKey, targetDevice, seg.exec.capturedSlotAddrHash,
-           seg.exec.capturedInputAddrKey, numExternalInputs});
-    }
+    if (tl_steadyLocalSegments.size() >= 512) tl_steadyLocalSegments.clear();
+    tl_steadyLocalSegments[steadyLookupKey] = {
+        this, slots_, segmentKey, targetDevice, seg.exec.capturedSlotAddrHash,
+        seg.exec.capturedInputAddrKey, numExternalInputs};
   }
   return Status::OK;
 }
