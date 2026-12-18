@@ -97,6 +97,7 @@ const char* NvrtcGraphBackend::kernelLaneEngine() const {
 bool NvrtcGraphBackend::isAvailable() const {
   static std::mutex probeMtx;
   static std::unordered_map<int, bool> probedDevices;
+  static std::atomic<uint64_t> s_availableDeviceMask{0};
 
   int device = -1;
   cudaError_t isAvailDeviceErr = cudaGetDevice(&device);
@@ -107,6 +108,11 @@ bool NvrtcGraphBackend::isAvailable() const {
         "NvrtcGraphBackend.cu: isAvailable cudaGetDevice failed");
     DSP_DIAG(BACKEND, "NvrtcGraphBackend: unavailable: no current CUDA device");
     return false;
+  }
+
+  if (device >= 0 && device < 64 &&
+      (s_availableDeviceMask.load(std::memory_order_acquire) & (1ULL << device)) != 0) {
+    return true;
   }
 
   std::lock_guard<std::mutex> lock(probeMtx);
@@ -188,7 +194,12 @@ bool NvrtcGraphBackend::isAvailable() const {
   // A failed property query, compiler allocation or module load is not a
   // permanent device capability verdict. Retry at the next resolution;
   // only a successful production-artifact probe is cached.
-  if (usable) probedDevices[device] = true;
+  if (usable) {
+    probedDevices[device] = true;
+    if (device >= 0 && device < 64) {
+      s_availableDeviceMask.fetch_or(1ULL << device, std::memory_order_release);
+    }
+  }
   if (usable) {
     DSP_DIAG(BACKEND, "NvrtcGraphBackend: device %d available", device);
   } else {

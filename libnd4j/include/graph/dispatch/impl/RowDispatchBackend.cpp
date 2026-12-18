@@ -175,6 +175,7 @@ struct BuildSegmentsPrefixDef {
   bool hasLiveOutputs = false;
   bool explicitSegmentOverride = false;
   int readableTotal = 0;
+  uint32_t structuralId = 0;
   std::string compactPrefix;
 };
 
@@ -292,6 +293,16 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
       return static_cast<uint32_t>(i);
     }
   }
+  uint32_t structuralId = static_cast<uint32_t>(gBuildSegmentsMemo.prefixDefs.size());
+  for (const BuildSegmentsPrefixDef& existing : gBuildSegmentsMemo.prefixDefs) {
+    if (existing.ordinal == device.ordinal &&
+        existing.runtimeCompilationAllowed == runtimeAllowed &&
+        existing.engine == eng &&
+        existing.profileKey == pkey) {
+      structuralId = existing.structuralId;
+      break;
+    }
+  }
   const uint32_t newId = static_cast<uint32_t>(gBuildSegmentsMemo.prefixDefs.size());
   gBuildSegmentsMemo.prefixDefs.emplace_back();
   BuildSegmentsPrefixDef& added = gBuildSegmentsMemo.prefixDefs.back();
@@ -304,8 +315,14 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
   added.hasLiveOutputs = hasLive;
   added.explicitSegmentOverride = explicitOv;
   added.readableTotal = readableTotal;
+  added.structuralId = structuralId;
+  // Content-keyed structural memos (dispatchStructuralEntries, pass1StructuralEntries,
+  // probeStructuralEntries) depend only on (engine, device, runtimeCompilationAllowed)
+  // plus the SlotDescriptor/RowDispatch content key, never on hasLiveOutputs/explicitOv/
+  // executionMode/readableTotal. Sharing structuralId lets place_ms/merge_ms/lpSlot_ms
+  // reuse main_ms's structural dispatch & admission verdicts when liveOutputSlots flips.
   added.compactPrefix.resize(sizeof(uint32_t));
-  std::memcpy(&added.compactPrefix[0], &newId, sizeof(uint32_t));
+  std::memcpy(&added.compactPrefix[0], &structuralId, sizeof(uint32_t));
   if (compactPrefixOut != nullptr) *compactPrefixOut = &added.compactPrefix;
   return newId;
 }
@@ -1642,8 +1659,39 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
                                             NDArray** externalInputs, int numExternalInputs) {
   NDArray** resolvedOutputSlots =
       outputSlots != nullptr ? outputSlots : const_cast<NDArray**>(request.liveOutputSlots);
-  const int resolvedTotalOutputSlots =
+  int resolvedTotalOutputSlots =
       outputSlots != nullptr ? totalOutputSlots : request.numLiveOutputSlots;
+  // describeSlot only inspects resolvedOutputSlots[idx] for this slot's own direct
+  // internal inputs and direct outputs. When every one of those entries is null
+  // (e.g. during post-prepass place_ms where only bounded-control slots are populated),
+  // normalize to nullptr so describedSlots hits main_ms's cached SlotDescriptor.
+  if (resolvedOutputSlots != nullptr && resolvedTotalOutputSlots > 0 && slots != nullptr &&
+      slotIndex >= 0 && slotIndex < totalSlots) {
+    bool slotHasAnyLiveOutputSlot = false;
+    const auto& w = slots[slotIndex].wiring;
+    if (w.inputSourceIndices != nullptr) {
+      for (int i = 0; i < w.numInputs; ++i) {
+        const int src = w.inputSourceIndices[i];
+        if (src >= 0 && src < resolvedTotalOutputSlots && resolvedOutputSlots[src] != nullptr) {
+          slotHasAnyLiveOutputSlot = true;
+          break;
+        }
+      }
+    }
+    if (!slotHasAnyLiveOutputSlot && w.outputSlotIndices != nullptr) {
+      for (int k = 0; k < w.numOutputs; ++k) {
+        const int flat = w.outputSlotIndices[k];
+        if (flat >= 0 && flat < resolvedTotalOutputSlots && resolvedOutputSlots[flat] != nullptr) {
+          slotHasAnyLiveOutputSlot = true;
+          break;
+        }
+      }
+    }
+    if (!slotHasAnyLiveOutputSlot) {
+      resolvedOutputSlots = nullptr;
+      resolvedTotalOutputSlots = 0;
+    }
+  }
   const bool useDescribedMemo =
       gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
       externalInputs == nullptr && numExternalInputs == 0 &&

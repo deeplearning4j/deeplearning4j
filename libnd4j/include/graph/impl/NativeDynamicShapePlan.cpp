@@ -16453,6 +16453,26 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   auto representativeDtypeForSlot = [this](int slotIdx) -> DataType {
     return sd::graph::representativeOutputDtype(slots_[slotIdx], outputSlots_, totalOutputSlots_);
   };
+  // Hoist override/routing-policy absence check once for the whole buildSegments() pass.
+  // When no per-segment override or DSP_GRAPH_LANE routing rule is active (the common case),
+  // candidate lists and backend availability/resolvability are invariant across all slots,
+  // avoiding per-slot std::vector allocations, cudaGetDevice() calls, and policy lookups.
+  const bool noOverridesOrPolicyRules =
+      segmentBackendOverrides_.empty() &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE);
+  GraphBackendRequest capabilityRequest = segmentBackendRequest;
+  capabilityRequest.capabilityOnly = true;
+  std::vector<GraphBackend*> availSlotCandidates;
+  std::vector<GraphBackend*> availCapCandidates;
+  if (noOverridesOrPolicyRules) {
+    availSlotCandidates.reserve(segmentBackendCandidates.size());
+    availCapCandidates.reserve(segmentBackendCandidates.size());
+    for (GraphBackend* backend : segmentBackendCandidates) {
+      if (backend == nullptr || !backend->isAvailable()) continue;
+      if (backend->isResolvable(segmentBackendRequest)) availSlotCandidates.push_back(backend);
+      if (backend->isResolvable(capabilityRequest)) availCapCandidates.push_back(backend);
+    }
+  }
   // A pinned slot (a rule that excludes `native`) is admitted on capability alone, like a segment
   // pinned by setSegmentBackendOverride: there is no competing native execution for a profitability
   // floor to lose to (makeSegmentGraphBackendRequest derives the same flags for the pinned segment).
@@ -16461,6 +16481,24 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   pinnedSlotRequest.explicitSegmentOverride = true;
   auto resolveSlotCandidates = [&](int slotIndex) {
     if (!capabilityPartitioning) return std::vector<GraphBackend*>{};
+    if (noOverridesOrPolicyRules) {
+      std::vector<GraphBackend*> admitted;
+      admitted.reserve(availSlotCandidates.size());
+      for (GraphBackend* backend : availSlotCandidates) {
+        if (backend->canResolveSlot(segmentBackendRequest, slots_, slotIndex)) {
+          admitted.push_back(backend);
+        }
+      }
+      if (admitted.empty() && DSP_DIAG_ENABLED(SEGMENT)) {
+        for (GraphBackend* backend : segmentBackendCandidates) {
+          if (backend == nullptr) continue;
+          const std::string reason = backend->slotRejection(segmentBackendRequest, slots_, slotIndex);
+          DSP_DIAG(SEGMENT, "slot %d op '%s' unadmitted by %s: %s", slotIndex,
+                   slots_[slotIndex].ident.opName.c_str(), backend->name(), reason.c_str());
+        }
+      }
+      return admitted;
+    }
     const DataType slotDtype = representativeDtypeForSlot(slotIndex);
     const bool slotPinned = sd::graph::graphLaneRoutingPin(slots_[slotIndex], slotDtype).pinned;
     // ADR-0167: the slot's rule narrows the admission question to the backends it lists BEFORE any
@@ -16497,6 +16535,22 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // admitting candidate without probing lower-priority backends (e.g. OpenVINO/OneDNN).
   auto hasAnySlotCandidate = [&](int slotIndex) -> bool {
     if (!capabilityPartitioning) return false;
+    if (noOverridesOrPolicyRules) {
+      for (GraphBackend* backend : availSlotCandidates) {
+        if (backend->canResolveSlot(segmentBackendRequest, slots_, slotIndex)) {
+          return true;
+        }
+      }
+      if (DSP_DIAG_ENABLED(SEGMENT)) {
+        for (GraphBackend* backend : segmentBackendCandidates) {
+          if (backend == nullptr) continue;
+          const std::string reason = backend->slotRejection(segmentBackendRequest, slots_, slotIndex);
+          DSP_DIAG(SEGMENT, "slot %d op '%s' unadmitted by %s: %s", slotIndex,
+                   slots_[slotIndex].ident.opName.c_str(), backend->name(), reason.c_str());
+        }
+      }
+      return false;
+    }
     const DataType slotDtype = representativeDtypeForSlot(slotIndex);
     const bool slotPinned = sd::graph::graphLaneRoutingPin(slots_[slotIndex], slotDtype).pinned;
     const std::vector<GraphBackend*> allowed =
@@ -16534,13 +16588,19 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // resolveSlotCandidates: a profitability floor would make a floored lane never
   // lead a one-slot range, so its chains would split at every slot. Placement
   // still applies the floors when the segment is placed and lowered.
-  GraphBackendRequest capabilityRequest = segmentBackendRequest;
-  capabilityRequest.capabilityOnly = true;
   // ADR-0167: routingPolicyBoundary guarantees every slot of [start, end] resolves the same rule, so
   // the first slot's rule narrows the lead question to the backends that rule lists (unchanged
   // candidates when no rule matches). Without it a pinned range could be led -- and therefore
   // chained and merged -- by a backend its rule excludes.
   auto resolveRangeLead = [&](int start, int end) -> GraphBackend* {
+    if (noOverridesOrPolicyRules) {
+      for (GraphBackend* backend : availCapCandidates) {
+        if (backend->canResolveSegment(capabilityRequest, slots_, start, end)) {
+          return backend;
+        }
+      }
+      return nullptr;
+    }
     const std::vector<GraphBackend*> leadCandidates = sd::graph::applyGraphLaneRoutingPolicy(
         slots_[start], representativeDtypeForSlot(start), segmentBackendCandidates);
     for (GraphBackend* backend : leadCandidates) {
@@ -16740,10 +16800,9 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // device capture.
   const bool autoPlacementLanePrograms =
       !useCompilerTopologyEligibility && modeContract.needsJitBackend;
-  const bool noOverridesOrPolicyRules =
-      segmentBackendOverrides_.empty() &&
-      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE);
   std::vector<GraphBackend*> unpinnedRankedCandidates;
+  std::vector<GraphBackend*> unpinnedAvailNoProbe;
+  std::vector<GraphBackend*> unpinnedAvailProbe;
   GraphBackendRequest unpinnedProbeRequest = segmentBackendRequest;
   if (noOverridesOrPolicyRules) {
     GraphSegment dummyProbe;
@@ -16752,6 +16811,14 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     dummyProbe.def.isCapturable = true;
     unpinnedProbeRequest = makeSegmentGraphBackendRequest(dummyProbe);
     unpinnedRankedCandidates = segmentGraphBackendCandidates(dummyProbe);
+    for (GraphBackend* backend : unpinnedRankedCandidates) {
+      if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(unpinnedProbeRequest)) continue;
+      if (backendHasEmissionProbe(backend)) {
+        unpinnedAvailProbe.push_back(backend);
+      } else {
+        unpinnedAvailNoProbe.push_back(backend);
+      }
+    }
   }
   int64_t profLpSlotUs = 0;
   int64_t profLpRangeUs = 0;
@@ -16799,12 +16866,15 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     const auto t0 = profileBuildSegs ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     bool ok = false;
     if (noOverridesOrPolicyRules) {
-      for (int pass = 0; pass < 2 && !ok; ++pass) {
-        const bool wantProbe = (pass == 1);
-        for (GraphBackend* backend : unpinnedRankedCandidates) {
-          if (backend != nullptr && backend->isAvailable() && backend->isResolvable(unpinnedProbeRequest) &&
-              backendHasEmissionProbe(backend) == wantProbe &&
-              backend->canResolveSlot(unpinnedProbeRequest, slots_, slotIndex)) {
+      for (GraphBackend* backend : unpinnedAvailNoProbe) {
+        if (backend->canResolveSlot(unpinnedProbeRequest, slots_, slotIndex)) {
+          ok = true;
+          break;
+        }
+      }
+      if (!ok) {
+        for (GraphBackend* backend : unpinnedAvailProbe) {
+          if (backend->canResolveSlot(unpinnedProbeRequest, slots_, slotIndex)) {
             ok = true;
             break;
           }
@@ -17194,7 +17264,8 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     // Force a split at the edge of any caller-pinned override range so
     // the main loop never merges an overridden range into a neighboring,
     // differently-(un)overridden run of slots.
-    const bool overrideBoundary = overrideKeyForSlot(i) != overrideKeyForSlot(i - 1);
+    const bool overrideBoundary =
+        noOverridesOrPolicyRules ? false : (overrideKeyForSlot(i) != overrideKeyForSlot(i - 1));
     if (overrideBoundary) {
       DSP_DIAG_SEG(SEGMENT, current.def.startSlot,
                    "segmentBackendOverride HARD BOUNDARY before slot %d", i);
@@ -17212,8 +17283,10 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     // still lowers a segment by the rule of its first slot, so a rule must never share a segment with
     // a slot it does not govern.
     const bool routingPolicyBoundary =
-        sd::graph::graphLaneRoutingPolicyKey(slots_[i], representativeDtypeForSlot(i)) !=
-            sd::graph::graphLaneRoutingPolicyKey(slots_[i - 1], representativeDtypeForSlot(i - 1));
+        noOverridesOrPolicyRules
+            ? false
+            : (sd::graph::graphLaneRoutingPolicyKey(slots_[i], representativeDtypeForSlot(i)) !=
+               sd::graph::graphLaneRoutingPolicyKey(slots_[i - 1], representativeDtypeForSlot(i - 1)));
     if (routingPolicyBoundary) {
       DSP_DIAG_SEG(SEGMENT, current.def.startSlot,
                    "routingPolicy HARD BOUNDARY before slot %d", i);
@@ -17602,7 +17675,8 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
       // the unfiltered chain let an unlisted lane's admission select GRAPH_BACKEND for a segment whose
       // listed lanes all decline, which the cascade then failed post-start instead of running the
       // listed native choice. With no matching rule the candidates and request are the plan's own.
-      placeSegmentBackend(seg, makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg));
+      placeSegmentBackend(seg, makeSegmentGraphBackendRequest(seg),
+                          noOverridesOrPolicyRules ? unpinnedRankedCandidates : segmentGraphBackendCandidates(seg));
     }
     // Scan slots for value-dependent ops — these require shape key recomputation
     // even when shapes are frozen, because input VALUES (not just shapes) affect output shape.
