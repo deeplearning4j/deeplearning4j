@@ -199,6 +199,9 @@ struct DispatchShapeMemoGuard {
 }  // namespace
 
 uint64_t buildSegmentsAdmissionMemoEpoch();
+const kernelspec::DeviceProfile* resolveBuildSegmentsDeviceProfile(const NativeSlot* slots, const char* engine,
+                                                                   int slotDeviceId, std::string& errorOut,
+                                                                   const std::string** profileKeyOut);
 bool lookupBuildSegmentsMixedRange(const NativeSlot* slots, const char* engine,
                                    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
                                    int start, int end, bool& resolvedOut, bool& admittedOut, int& nextSlotOut,
@@ -1265,12 +1268,36 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
   }
   // Every member on the device profile of slots[start], as the central range
   // admission requires (laneSegmentAdmission): one segment runs on one device.
-  kernelspec::DeviceProfile profile;
-  std::string why = backend.slotDeviceProfile(request, slots, start, profile);
-  if (!why.empty()) return why;
+  const char* engineName = backend.kernelLaneEngine();
+  std::string why;
+  kernelspec::DeviceProfile localProfile;
+  const kernelspec::DeviceProfile* profilePtr = nullptr;
+  const std::string* startProfileKey = nullptr;
+  if (engineName != nullptr && slots != nullptr && start >= 0 &&
+      (request.totalSlots <= 0 || end < request.totalSlots)) {
+    profilePtr = resolveBuildSegmentsDeviceProfile(slots, engineName, slots[start].targetDeviceId, why,
+                                                   &startProfileKey);
+    if (profilePtr == nullptr && !why.empty()) return why;
+  }
+  if (profilePtr == nullptr) {
+    why = backend.slotDeviceProfile(request, slots, start, localProfile);
+    if (!why.empty()) return why;
+    profilePtr = &localProfile;
+  }
+  const kernelspec::DeviceProfile& profile = *profilePtr;
   const int startDevice = slots[start].targetDeviceId;
   for (int s = start + 1; s <= end; ++s) {
     if (slots[s].targetDeviceId == startDevice) continue;
+    if (startProfileKey != nullptr) {
+      const std::string* memberProfileKey = nullptr;
+      const kernelspec::DeviceProfile* memberPtr =
+          resolveBuildSegmentsDeviceProfile(slots, engineName, slots[s].targetDeviceId, why, &memberProfileKey);
+      if (memberPtr == nullptr) return !why.empty() ? why : "the backend is not a KernelSpec lowering lane";
+      if (memberPtr->ordinal != profile.ordinal || *memberProfileKey != *startProfileKey) {
+        return "the range spans different device profiles";
+      }
+      continue;
+    }
     kernelspec::DeviceProfile member;
     why = backend.slotDeviceProfile(request, slots, s, member);
     if (!why.empty()) return why;
@@ -1283,7 +1310,6 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
   bool memoAdmitted = false;
   int checkFrom = start;
   std::string firstRejection;
-  const char* engineName = backend.kernelLaneEngine();
   if (engineName != nullptr) {
     memoActive = lookupBuildSegmentsMixedRange(slots, engineName, profile, request, start, end, memoResolved,
                                                memoAdmitted, checkFrom, firstRejection);

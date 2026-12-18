@@ -352,6 +352,9 @@ GraphBackendExecutionPolicy TritonGraphBackend::executionPolicy(
 
 const char* TritonGraphBackend::kernelLaneEngine() const { return kernelspec::kEngineTriton; }
 
+const kernelspec::DeviceProfile* resolveBuildSegmentsDeviceProfile(const NativeSlot* slots, const char* engine,
+                                                                   int slotDeviceId, std::string& errorOut,
+                                                                   const std::string** profileKeyOut);
 bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engine,
                                       const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
                                       int slotIndex, bool& isRawOut);
@@ -360,14 +363,25 @@ bool TritonGraphBackend::isRawBufferCopySlot(const GraphBackendRequest& request,
                                              int slotIndex) const {
 #ifdef SD_CUDA
   if (slots == nullptr || slotIndex < 0) return false;
-  kernelspec::DeviceProfile device;
-  if (!slotDeviceProfile(request, slots, slotIndex, device).empty()) return false;
+  const char* engine = kernelLaneEngine();
+  std::string resolveErr;
+  const kernelspec::DeviceProfile* cachedDevice =
+      (request.totalSlots <= 0 || slotIndex < request.totalSlots)
+          ? resolveBuildSegmentsDeviceProfile(slots, engine, slots[slotIndex].targetDeviceId, resolveErr, nullptr)
+          : nullptr;
+  kernelspec::DeviceProfile localDevice;
+  const kernelspec::DeviceProfile* devicePtr = cachedDevice;
+  if (devicePtr == nullptr) {
+    if (!resolveErr.empty()) return false;
+    if (!slotDeviceProfile(request, slots, slotIndex, localDevice).empty()) return false;
+    devicePtr = &localDevice;
+  }
   bool cachedRaw = false;
-  if (lookupBuildSegmentsRawBufferCopy(slots, kernelLaneEngine(), device, request, slotIndex, cachedRaw)) {
+  if (lookupBuildSegmentsRawBufferCopy(slots, engine, *devicePtr, request, slotIndex, cachedRaw)) {
     return cachedRaw;
   }
   const kernelspec::RowDispatch dispatch = dispatchLaneSlot(
-      device, request, slots, slotIndex, request.totalSlots,
+      *devicePtr, request, slots, slotIndex, request.totalSlots,
       const_cast<NDArray**>(request.liveOutputSlots), request.numLiveOutputSlots);
   return dispatch.hasProgram() && dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
          dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
