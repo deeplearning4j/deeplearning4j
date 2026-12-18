@@ -38,7 +38,9 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
+import org.bytedeco.javacpp.Pointer;
 import org.nd4j.nativeblas.NativeOpsHolder;
+import org.nd4j.nativeblas.OpaqueDataBuffer;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -706,6 +708,68 @@ public class DspBufferColoringTest {
         // coloring on drift, so coloring that is still applied after the last
         // iteration passed the alias check for every colored view source.
         decoderPrefillColoring(true);
+    }
+
+    @Test
+    void testFrozenWeightPrimaryEvictedOnCudaReplayAndLazilyRestored() {
+        assumeDspPlanBackend();
+        assumeTrue(Nd4j.getBackend().getClass().getSimpleName().contains("JCublas"),
+                "GPU-resident weight primary eviction applies to CUDA backend");
+
+        final int batch = 4, dim = 512; // [512, 512] FLOAT = 1 MiB >= 256 KiB eviction threshold
+        Random random = new Random(0xC0FFEE);
+        float[] weightData = randomWeights(random, dim, dim);
+        INDArray wArr = Nd4j.create(weightData, new long[]{dim, dim}, DataType.FLOAT);
+        float expectedW00 = weightData[0];
+
+        sd = SameDiff.create();
+        sd.setDspAutoCompileEnabled(true);
+        sd.setDspNativeAutoCompileEnabled(true);
+        SDVariable x = sd.placeHolder("input", DataType.FLOAT, batch, dim);
+        SDVariable w = sd.var("weight", wArr);
+        SDVariable out = sd.mmul("mm", x, w).add("output", 1.0f);
+        assertNotNull(out);
+        sd.compileNativeDynamicShapePlan("output");
+
+        try (INDArray input = Nd4j.create(DataType.FLOAT, batch, dim)) {
+            for (int iter = 0; iter < 8; iter++) {
+                float[] inData = new float[batch * dim];
+                double[] inDataD = new double[batch * dim];
+                for (int i = 0; i < inData.length; i++) {
+                    inData[i] = (float) Math.sin(0.13 * i + iter);
+                    inDataD[i] = inData[i];
+                }
+                try (INDArray fresh = Nd4j.create(inData, new long[]{batch, dim}, DataType.FLOAT)) {
+                    input.assign(fresh);
+                }
+                double[] expected = matmulReference(inDataD, weightData, batch, dim, dim);
+                try (INDArray result = sd.outputSingle(Map.of("input", input), "output");
+                     INDArray snap = result.dup('c')) {
+                    float[] actual = snap.data().asFloat();
+                    assertEquals(expected.length, actual.length);
+                    for (int i = 0; i < actual.length; i++) {
+                        assertEquals(expected[i] + 1.0, actual[i], 2e-2,
+                                "iter=" + iter + " elem=" + i);
+                    }
+                }
+                if (iter == 5) {
+                    OpaqueDataBuffer ob = wArr.data().opaqueBuffer();
+                    assertNotNull(ob, "weight OpaqueDataBuffer must exist");
+                    Pointer special = ob.specialBuffer();
+                    assertNotNull(special, "weight must remain resident in GPU special memory");
+                    assertNotEquals(0L, special.address(), "weight GPU special address must be non-zero");
+                    Pointer primary = ob.primaryBuffer();
+                    boolean primaryEvicted = (primary == null || primary.address() == 0L);
+                    assertTrue(primaryEvicted,
+                            "large GPU-resident weight host primary buffer must be evicted once CUDA plan reaches REPLAYING");
+                }
+            }
+        }
+
+        // Verify lazy host readback still restores primary cleanly from GPU via syncToPrimary().
+        float restoredW00 = wArr.getFloat(0, 0);
+        assertEquals(expectedW00, restoredW00, 1e-6f,
+                "lazy host readback after primary eviction must restore exact weight value from GPU");
     }
 
     /**

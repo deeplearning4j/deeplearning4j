@@ -128,6 +128,9 @@ void endBuildSegmentsConstSourceMemo();
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
+#if defined(SD_CUDA) && defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <exception>
 #include <future>
 #include <memory>
@@ -4400,6 +4403,62 @@ NativeDynamicShapePlan::KernelStatusPublication::~KernelStatusPublication() {
 
 // ─── Execution ──────────────────────────────────────────────────────────────
 
+#ifdef SD_CUDA
+// Evict redundant host primary copies of large (>= 256 KiB) immutable GPU-resident
+// model weights once a CUDA plan reaches steady-state REPLAYING. On unified-memory
+// APUs (e.g. GB10) this avoids holding two copies of a 20+ GB model in the same
+// physical LPDDR5X pool, and on discrete GPUs it reclaims host RSS. Any rare
+// subsequent host read lazily re-allocates primary in DataBuffer::syncToPrimary().
+static void evictFrozenWeightPrimaryBuffers(
+    NDArray** externalInputs, int numExternalInputs,
+    const std::vector<bool>& externalInputIsVariable,
+    const std::vector<bool>& externalInputIsPlaceholder,
+    const std::unordered_set<DataBuffer*>& protectedWeightBuffers) {
+  static const bool keepWeightPrimary = []() {
+    const char* env = std::getenv("ND4J_DSP_KEEP_WEIGHT_PRIMARY");
+    return env != nullptr && env[0] == '1';
+  }();
+  if (keepWeightPrimary || externalInputs == nullptr || numExternalInputs <= 0) return;
+
+  int evictedCount = 0;
+  size_t evictedBytes = 0;
+  for (int i = 0; i < numExternalInputs; ++i) {
+    if (i < static_cast<int>(externalInputIsVariable.size()) && externalInputIsVariable[i]) continue;
+    if (i < static_cast<int>(externalInputIsPlaceholder.size()) && externalInputIsPlaceholder[i]) continue;
+    NDArray* arr = externalInputs[i];
+    if (arr == nullptr || arr->isEmpty() || arr->isView() || arr->isAttached() || arr->offset() != 0) continue;
+    const DataType dt = arr->dataType();
+    const bool isWeightDtype =
+        dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+        dt == DataType::UINT8 || dt == DataType::INT8
+#ifdef HAS_FLOAT8
+        || dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2
+#endif
+        ;
+    if (!isWeightDtype) continue;
+    DataBuffer* db = arr->dataBuffer();
+    if (db == nullptr || !db->isValid() || db->isClosed() || !db->_isOwnerPrimary) continue;
+    if (!protectedWeightBuffers.empty() && protectedWeightBuffers.count(db) == 0) continue;
+    const size_t lenBytes = db->getLenInBytes();
+    if (lenBytes < (256ULL * 1024ULL)) continue;
+    if (db->primary() == nullptr || db->special() == nullptr || !db->isSpecialActual()) continue;
+    const size_t elemSize = DataTypeUtils::sizeOf(db->getDataType());
+    if (elemSize == 0 || (lenBytes % elemSize) != 0) continue;
+    db->setPrimaryBuffer(nullptr, lenBytes / elemSize);
+    db->writeSpecial();
+    ++evictedCount;
+    evictedBytes += lenBytes;
+  }
+  if (evictedCount > 0) {
+#ifdef __GLIBC__
+    malloc_trim(0);
+#endif
+    DSP_DIAG(MEMORY, "FROZEN_WEIGHT_PRIMARY_EVICT: evicted=%d bytes=%zuMB",
+             evictedCount, evictedBytes / (1024ULL * 1024ULL));
+  }
+}
+#endif
+
 Status NativeDynamicShapePlan::execute(
     NDArray** externalInputs, int numExternalInputs,
     NDArray** requestedOutputs, int numRequestedOutputs,
@@ -5245,6 +5304,14 @@ Status NativeDynamicShapePlan::execute(
       if (planLifecycle_.isShapesFrozen()) {
         planLifecycle_.recordPostFreezeExec();
         advancePlanPhase();
+#ifdef SD_CUDA
+        if (planLifecycle_.isReplaying()) {
+          evictFrozenWeightPrimaryBuffers(
+              externalInputs, numExternalInputs,
+              externalInputIsVariable_, externalInputIsPlaceholder_,
+              protectedWeightBuffers_);
+        }
+#endif
       }
     }
     // This early return bypasses
@@ -6061,48 +6128,10 @@ Status NativeDynamicShapePlan::execute(
     snapshotInvalidatedSlots_.clear();
 
 #ifdef SD_CUDA
-    // Evict redundant host primary copies of large (>= 1 MiB) immutable GPU-resident weights once
-    // warmup has uploaded them to device memory. On unified-memory APUs (e.g. GB10) this avoids
-    // holding two copies of a 20+ GB model in the same physical LPDDR5X pool, and on discrete GPUs
-    // it reclaims host RSS. Any rare subsequent host read lazily re-allocates primary in
-    // DataBuffer::syncToPrimary().
-    static const bool keepWeightPrimary = []() {
-      const char* env = std::getenv("ND4J_DSP_KEEP_WEIGHT_PRIMARY");
-      return env != nullptr && env[0] == '1';
-    }();
-    if (!keepWeightPrimary && lifecycleExternalInputPtrs != nullptr && numExternalInputs > 0) {
-      int evictedCount = 0;
-      size_t evictedBytes = 0;
-      for (int i = 0; i < numExternalInputs; ++i) {
-        if (i < static_cast<int>(externalInputIsVariable_.size()) && externalInputIsVariable_[i]) continue;
-        if (i < static_cast<int>(externalInputIsPlaceholder_.size()) && externalInputIsPlaceholder_[i]) continue;
-        NDArray* arr = lifecycleExternalInputPtrs[i];
-        if (arr == nullptr || arr->isEmpty() || arr->isView() || arr->isAttached() || arr->offset() != 0) continue;
-        const DataType dt = arr->dataType();
-        const bool isWeightDtype =
-            dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 || dt == DataType::UINT8
-#ifdef HAS_FLOAT8
-            || dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2
-#endif
-            ;
-        if (!isWeightDtype) continue;
-        DataBuffer* db = arr->dataBuffer();
-        if (db == nullptr || !db->isValid() || db->isClosed() || !db->_isOwnerPrimary) continue;
-        const size_t lenBytes = db->getLenInBytes();
-        if (lenBytes < (1024ULL * 1024ULL)) continue;
-        if (db->primary() == nullptr || db->special() == nullptr || !db->isSpecialActual()) continue;
-        const size_t elemSize = DataTypeUtils::sizeOf(db->getDataType());
-        if (elemSize == 0 || (lenBytes % elemSize) != 0) continue;
-        db->setPrimaryBuffer(nullptr, lenBytes / elemSize);
-        db->writeSpecial();
-        ++evictedCount;
-        evictedBytes += lenBytes;
-      }
-      if (evictedCount > 0) {
-        DSP_DIAG(MEMORY, "FROZEN_WEIGHT_PRIMARY_EVICT: evicted=%d bytes=%zuMB",
-                 evictedCount, evictedBytes / (1024ULL * 1024ULL));
-      }
-    }
+    evictFrozenWeightPrimaryBuffers(
+        lifecycleExternalInputPtrs, numExternalInputs,
+        externalInputIsVariable_, externalInputIsPlaceholder_,
+        protectedWeightBuffers_);
 #endif
 
     frozenSnapshot_.capture(outputSlots_, totalOutputSlots_,
