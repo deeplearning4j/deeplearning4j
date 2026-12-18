@@ -28,7 +28,10 @@
 
 #include <cuda.h>
 #include <cuda_runtime.h>
+#include <array>
+#include <atomic>
 #include <cstring>
+#include <mutex>
 
 namespace sd {
 namespace graph {
@@ -61,15 +64,52 @@ int tritonCudaDeviceGetAttribute(int* value, int attrib, int device) {
 }
 
 int tritonGetDeviceProperties(int device, char* name, int nameLen, int* smMajor, int* smMinor) {
+  static constexpr int kMaxCachedCudaDevices = 64;
+  struct CachedCudaDeviceProps {
+    std::atomic<bool> ready{false};
+    char name[256] = {0};
+    int smMajor = 0;
+    int smMinor = 0;
+  };
+  static std::array<CachedCudaDeviceProps, kMaxCachedCudaDevices> s_cache;
+  static std::mutex s_cacheMutex;
+
+  auto copyOut = [&](const char* cachedName, int maj, int min) {
+    if (name && nameLen > 0) {
+      strncpy(name, cachedName, static_cast<size_t>(nameLen - 1));
+      name[nameLen - 1] = '\0';
+    }
+    if (smMajor) *smMajor = maj;
+    if (smMinor) *smMinor = min;
+  };
+
+  if (device >= 0 && device < kMaxCachedCudaDevices) {
+    auto& entry = s_cache[static_cast<size_t>(device)];
+    if (entry.ready.load(std::memory_order_acquire)) {
+      copyOut(entry.name, entry.smMajor, entry.smMinor);
+      return 0;
+    }
+    std::lock_guard<std::mutex> lock(s_cacheMutex);
+    if (entry.ready.load(std::memory_order_relaxed)) {
+      copyOut(entry.name, entry.smMajor, entry.smMinor);
+      return 0;
+    }
+    cudaDeviceProp props;
+    cudaError_t err = cudaGetDeviceProperties(&props, device);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    strncpy(entry.name, props.name, sizeof(entry.name) - 1);
+    entry.name[sizeof(entry.name) - 1] = '\0';
+    entry.smMajor = props.major;
+    entry.smMinor = props.minor;
+    entry.ready.store(true, std::memory_order_release);
+    copyOut(entry.name, entry.smMajor, entry.smMinor);
+    return 0;
+  }
+
   cudaDeviceProp props;
   cudaError_t err = cudaGetDeviceProperties(&props, device);
   if (err != cudaSuccess) return static_cast<int>(err);
-  if (name && nameLen > 0) {
-    strncpy(name, props.name, static_cast<size_t>(nameLen - 1));
-    name[nameLen - 1] = '\0';
-  }
-  if (smMajor) *smMajor = props.major;
-  if (smMinor) *smMinor = props.minor;
+  copyOut(props.name, props.major, props.minor);
   return 0;
 }
 

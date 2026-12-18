@@ -1511,6 +1511,15 @@ bool syncSegmentLiveHostControlsOnCuda(const GraphSegment& seg, NativeSlot* slot
 }
 }  // namespace
 
+}  // namespace graph
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
+namespace graph {
+void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
+void endBuildSegmentsAdmissionMemo();
+
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
   DSP_REQUIRE_PLAN_PHASE_AT_MOST(PlanPhase::SHAPES_FROZEN, "platformPrecompileSegments");
@@ -1532,6 +1541,17 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     DSP_DIAG(COMPILE, "platformPrecompileSegments: no graph backend available");
     return;
   }
+
+  struct PrecompileAdmissionMemoGuard {
+    PrecompileAdmissionMemoGuard(const NativeSlot* s, int n) {
+      beginBuildSegmentsAdmissionMemo(s);
+      kernelspec::beginBuildSegmentsConstSourceMemo(s, n);
+    }
+    ~PrecompileAdmissionMemoGuard() {
+      kernelspec::endBuildSegmentsConstSourceMemo();
+      endBuildSegmentsAdmissionMemo();
+    }
+  } precompileMemoGuard(slots_, numSlots_);
 
   struct PrecompileTask {
     int segIdx;
@@ -1732,7 +1752,7 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
   // tables + scratch + sync counters) and the evictable module-only bytes the
   // module-residency budget and its LRU apply to.
   {
-    if (tritonBackend != nullptr) {
+    if (tritonBackend != nullptr && DSP_DIAG_ENABLED(MEMORY)) {
       int numDevices = 0;
       cudaGetDeviceCount(&numDevices);
       for (int d = 0; d < std::min(numDevices, TritonGraphBackend::kMaxTritonDevices); d++) {

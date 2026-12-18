@@ -982,8 +982,13 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream) {
 
   int segIdx = 0;
-  for (size_t i = 0; i < segments_.size(); ++i) {
-    if (&segments_[i] == &seg) { segIdx = static_cast<int>(i); break; }
+  if (!segments_.empty() && &seg >= segments_.data() &&
+      &seg < segments_.data() + segments_.size()) {
+    segIdx = static_cast<int>(&seg - segments_.data());
+  } else {
+    for (size_t i = 0; i < segments_.size(); ++i) {
+      if (&segments_[i] == &seg) { segIdx = static_cast<int>(i); break; }
+    }
   }
 
   // ── Segment shape key: detect whether recompilation/recapture is needed ──
@@ -1035,33 +1040,19 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     cudaStream_t cudaStr = (stream != nullptr)
         ? *static_cast<cudaStream_t*>(stream) : nullptr;
     bool replayInputsStable = true;
-    bool usedAddrKey = false;
-    bool usedExtAddrMatch = false;
-    if (seg.exec.capturedInputAddrKey != 0) {
-      LongType currentAddrKey = computeSegmentInputAddrKey(seg, externalArrays, numExt);
-      replayInputsStable = (currentAddrKey == seg.exec.capturedInputAddrKey);
-      usedAddrKey = true;
-      DSP_DIAG(GRAPH_REPLAY,
-               "REPLAY_READINESS: seg[%d-%d] execCount=%d addrKeyCheck: "
-               "captured=0x%llx current=0x%llx stable=%s",
-               seg.def.startSlot, seg.def.endSlot, executeCount_,
-               (long long)seg.exec.capturedInputAddrKey, (long long)currentAddrKey,
-               replayInputsStable ? "YES" : "NO — will invalidate");
-    } else if (!seg.exec.replayHandle->getCapturedExternalAddresses().empty()) {
+    // When capturedInputAddrKey != 0, replayMonolithicGraph validates both
+    // capturedSlotAddrHash and capturedInputAddrKey (with steady-state windowing
+    // and managed-external verification) after performPreReplaySync and returns
+    // Status::MAYBE on drift. Only run the legacy externalAddrsMatch fallback
+    // here when no capturedInputAddrKey was recorded.
+    if (seg.exec.capturedInputAddrKey == 0 &&
+        !seg.exec.replayHandle->getCapturedExternalAddresses().empty()) {
       replayInputsStable = externalAddrsMatch(seg, externalArrays, numExt);
-      usedExtAddrMatch = true;
       DSP_DIAG(GRAPH_REPLAY,
                "REPLAY_READINESS: seg[%d-%d] execCount=%d extAddrMatch: stable=%s",
                seg.def.startSlot, seg.def.endSlot, executeCount_,
                replayInputsStable ? "YES" : "NO — will invalidate");
-    } else {
-      DSP_DIAG(GRAPH_REPLAY,
-               "REPLAY_READINESS: seg[%d-%d] execCount=%d no addr key or ext snapshot — "
-               "assuming stable (capturedInputAddrKey=0, noExtAddrs=%s)",
-               seg.def.startSlot, seg.def.endSlot, executeCount_,
-               seg.exec.replayHandle->getCapturedExternalAddresses().empty() ? "true" : "false");
     }
-    (void)usedAddrKey; (void)usedExtAddrMatch;
 
     if (replayInputsStable) {
       // Unified pre-replay sync: cross-stream + H2D + staging D2D.
@@ -1086,46 +1077,25 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
             cudaGetErrorString(static_cast<cudaError_t>(syncResult.cudaError)),
             seg.def.startSlot, seg.def.endSlot);
       }
-      externalArrays = syncResult.effectiveExternals;
+      NDArray** effectiveExternals = syncResult.effectiveExternals;
 
-      // Slot address drift check: graph bakes slot output device pointers.
-      // If any slot was reallocated, the graph has stale addresses and must rebuild.
-      if (seg.exec.capturedSlotAddrHash != 0) {
-        LongType currentAddrHash = dspObservedSlotAddrHash(
-            slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
-            totalOutputSlots_);
-        if (seg.exec.slotAddrDrifted(currentAddrHash)) {
-          seg.exec.handleTracker.record(ReplayHandleEvent::Kind::ADDRESS_DRIFT,
-                                        seg.exec.executionCount, 0, 0, "slot_addr_drift");
-          DSP_DIAG(MEMORY, "SLOT ADDRESS DRIFT for seg[%d-%d]: "
-                   "captured=0x%llx current=0x%llx — invalidating replay handle",
-                   seg.def.startSlot, seg.def.endSlot,
-                   (long long)seg.exec.capturedSlotAddrHash, (long long)currentAddrHash);
-          return rebuildSegmentAfterPreLaunchReplayDrift(
-              seg, externalArrays, numExt, stream,
-              "cuda_graph_slot_addr_drift");
-        }
+      auto replayStatus = replayMonolithicGraph(seg, effectiveExternals, numExt,
+                                                stream, "cudagraph_replay");
+      if (replayStatus == Status::MAYBE) {
+        return rebuildSegmentAfterPreLaunchReplayDrift(
+            seg, externalArrays, numExt, stream,
+            "monolithic_slot_addr_drift");
       }
-
-      if (replayInputsStable) {
-        auto replayStatus = replayMonolithicGraph(seg, externalArrays, numExt,
-                                                  stream, "cudagraph_replay");
-        if (replayStatus == Status::MAYBE) {
-          return rebuildSegmentAfterPreLaunchReplayDrift(
-              seg, externalArrays, numExt, stream,
-              "monolithic_slot_addr_drift");
-        }
-        if (replayStatus == Status::BAD_PARAMS) {
-          return replayStatus;
-        }
-        if (replayStatus != Status::OK) {
-          clearGraphStreamError(cudaStr);
-          DSP_THROW_SEG(EXECUTE, seg.def.startSlot,
-                        "CUDA graph replay failed for seg[%d-%d]",
-                        seg.def.startSlot, seg.def.endSlot);
-        }
-        return Status::OK;
+      if (replayStatus == Status::BAD_PARAMS) {
+        return replayStatus;
       }
+      if (replayStatus != Status::OK) {
+        clearGraphStreamError(cudaStr);
+        DSP_THROW_SEG(EXECUTE, seg.def.startSlot,
+                      "CUDA graph replay failed for seg[%d-%d]",
+                      seg.def.startSlot, seg.def.endSlot);
+      }
+      return Status::OK;
     } else {
       return rebuildSegmentAfterPreLaunchReplayDrift(
           seg, externalArrays, numExt, stream,
