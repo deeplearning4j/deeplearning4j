@@ -252,6 +252,17 @@ static SD_DEVICE void greedyScanColumns(const T* logits, const LongType baseOffs
                                         const int32_t* maskWords, const LongType maskBase,
                                         const LongType maskWordStride,
                                         AccT& localMax, LongType& localIdx) {
+    if (maskWords == nullptr) {
+        // Fast vectorized 16-byte load path (float4 for FP32, uint4 for FP16/BF16):
+        // argmaxScanRange initializes localMax = -maskSentinelOrMax<T>(), localIdx = vocabSize,
+        // visits ascending indices and updates strictly on (val > localMax), so NaNs and
+        // masked sentinels (<= -maskSentinelOrMax<T>()) are rejected and lowest index wins ties —
+        // identical to the masked scalar loop below.
+        bool unusedNan = false;
+        argmaxScanRange<T, AccT>(logits + baseOffset, begin, end, vocabSize, elemStride, localMax, localIdx, false,
+                                 unusedNan);
+        return;
+    }
     localMax = -sd::DataTypeUtils::maskSentinelOrMax<AccT>();
     localIdx = vocabSize;
     for (LongType v = begin + threadIdx.x; v < end; v += blockDim.x) {
@@ -883,7 +894,11 @@ static void tokenSampleLauncher(NDArray* logits, NDArray* output, NDArray* mask,
                 maskWords, maskLayout.rowStride, maskLayout.wordStride);
             DebugHelper::checkGlobalErrorCode("greedyArgmax failed");
         } else {
-            const LongType chunkLen = (vocabSize + splits - 1) / splits;
+            // Round chunkLen up to a multiple of 8 elements so every split chunk starts on a
+            // 16-byte boundary for both 4-byte (float4) and 2-byte (uint4) vectorized loads.
+            const LongType rawChunkLen = (vocabSize + splits - 1) / splits;
+            const LongType chunkLen = (rawChunkLen + 7) & ~static_cast<LongType>(7);
+            splits = (vocabSize + chunkLen - 1) / chunkLen;
             const LongType numPartials = batch * splits;
             // Values first, then the 8-byte aligned index array; both inside the staging region.
             auto partialVal = reinterpret_cast<AccT*>(staging);

@@ -937,59 +937,66 @@ static constexpr LongType kArgmaxRowValid = 0;
 static constexpr LongType kArgmaxRowNaN = 1;
 static constexpr LongType kArgmaxRowNoCandidate = 2;
 
-template <typename T>
-static SD_DEVICE inline LongType argmaxRowValidity(bool rowHasNaN, T rowMax) {
+template <typename T, typename AccT>
+static SD_DEVICE inline LongType argmaxRowValidityAcc(bool rowHasNaN, AccT rowMax) {
     if (rowHasNaN) return kArgmaxRowNaN;
-    // Same accumulator widening as token_sample.cu (double stays double, every
-    // narrower float dtype compares in float): the sentinel converts exactly.
-    using MaskAccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
-    return tokenSampleIsMasked<T, MaskAccT>(static_cast<MaskAccT>(rowMax))
+    return tokenSampleIsMasked<T, AccT>(rowMax)
         ? kArgmaxRowNoCandidate : kArgmaxRowValid;
 }
 
-/**
- * CUDA kernel: find argmax over a float/half row [vocabSize].
- * Writes the index to output[0] as INT64.
- *
- * Block-level reduction using shared memory. With kWriteValidity the kernel
- * additionally writes output[1] = 1 when ANY value in the FULL row is NaN
- * (device-side reduction via __syncthreads_or; dtype-portable self-inequality
- * check, so the guard covers every float dtype the kernel is instantiated
- * for. The two-slot output is opt-in because the MTP draft
- * argmax writes into a single slot at draftSlot offset. The validity
- * tracking work is likewise opt-in (kTrackValidity), so the plain draft
- * argmax does not pay the NaN scan or the cooperative OR.
- *
- * REDUCTION CONTRACT: see the shared ArgmaxCandidate block above (the
- * valid-candidate rule fixes the vocabSize escape for very-negative finite
- * rows; ties resolve to the LOWEST index for CPU parity).
- */
-template <typename T, bool kWriteValidity = false>
-static SD_KERNEL void argmaxKernel(const void* vLogits, void* vOutput, LongType vocabSize) {
-    extern __shared__ char smem[];
-    auto sMaxVal = reinterpret_cast<T*>(smem);
-    auto sMaxIdx = reinterpret_cast<LongType*>(smem + blockDim.x * sizeof(T));
+template <typename T>
+static SD_DEVICE inline LongType argmaxRowValidity(bool rowHasNaN, T rowMax) {
+    using MaskAccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    return argmaxRowValidityAcc<T, MaskAccT>(rowHasNaN, static_cast<MaskAccT>(rowMax));
+}
 
-    auto logits = reinterpret_cast<const T*>(vLogits);
-    auto output = reinterpret_cast<LongType*>(vOutput);
-
-    // Per-thread scan under the CPU argmax contract (cuda/argmax_row_scan.cuh):
-    // candidates start ABSENT (-inf, vocabSize) so they never win the merge,
-    // NaN is never selected, and NaN detection is fused
-    // into the same traversal.
-    T localMax;
-    LongType localIdx;
-    bool localNan = false;
-    argmaxScanRow<T, T>(logits, vocabSize, 1, localMax, localIdx, kWriteValidity, localNan);
+// Block-wide argmax reduction under argmaxTakeOther (larger value wins; exact ties
+// resolve to the smaller index; absent index >= vocabSize never wins). Uses warp
+// shuffles (1 __syncthreads instead of log2(blockDim.x)) when blockDim.x >= 32.
+// AccT is float or double (natively supported by __shfl_down_sync).
+template <typename AccT>
+static SD_DEVICE inline void argmaxBlockReduce(AccT* sMaxVal, LongType* sMaxIdx,
+                                               AccT localMax, LongType localIdx,
+                                               LongType vocabSize) {
+    if (blockDim.x >= 32) {
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const AccT otherVal = __shfl_down_sync(0xffffffffu, localMax, offset);
+            const LongType otherIdx = __shfl_down_sync(0xffffffffu, localIdx, offset);
+            if (argmaxTakeOther(localMax, localIdx, otherVal, otherIdx, vocabSize)) {
+                localMax = otherVal;
+                localIdx = otherIdx;
+            }
+        }
+        if (lane == 0) {
+            sMaxVal[warpId] = localMax;
+            sMaxIdx[warpId] = localIdx;
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            AccT bestVal = sMaxVal[0];
+            LongType bestIdx = sMaxIdx[0];
+            for (int w = 1; w < numWarps; ++w) {
+                if (argmaxTakeOther(bestVal, bestIdx, sMaxVal[w], sMaxIdx[w], vocabSize)) {
+                    bestVal = sMaxVal[w];
+                    bestIdx = sMaxIdx[w];
+                }
+            }
+            sMaxVal[0] = bestVal;
+            sMaxIdx[0] = bestIdx;
+        }
+        return;
+    }
 
     sMaxVal[threadIdx.x] = localMax;
     sMaxIdx[threadIdx.x] = localIdx;
     __syncthreads();
 
-    // Reduction: shared contract via argmaxTakeOther (one helper for
-    // both argmax kernels so the selectors cannot diverge).
     for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
+        if (static_cast<int>(threadIdx.x) < stride) {
             if (argmaxTakeOther(sMaxVal[threadIdx.x], sMaxIdx[threadIdx.x],
                                 sMaxVal[threadIdx.x + stride], sMaxIdx[threadIdx.x + stride],
                                 vocabSize)) {
@@ -999,15 +1006,200 @@ static SD_KERNEL void argmaxKernel(const void* vLogits, void* vOutput, LongType 
         }
         __syncthreads();
     }
+}
+
+/**
+ * CUDA kernel: find argmax over a float/half row [vocabSize].
+ * Writes the index to output[0] as INT64.
+ *
+ * Single-block fallback for small vocabularies or when cross-block reduction
+ * staging is unavailable. With kWriteValidity the kernel additionally writes
+ * output[1] = validity code (NaN / NoCandidate / Valid).
+ */
+template <typename T, bool kWriteValidity = false>
+static SD_KERNEL void argmaxKernel(const void* vLogits, void* vOutput, LongType vocabSize) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ char smem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(smem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    auto logits = reinterpret_cast<const T*>(vLogits);
+    auto output = reinterpret_cast<LongType*>(vOutput);
+
+    AccT localMax;
+    LongType localIdx;
+    bool localNan = false;
+    argmaxScanRow<T, AccT>(logits, vocabSize, 1, localMax, localIdx, kWriteValidity, localNan);
+
+    argmaxBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
 
     // Full-row validity reduction: uniform cooperative call, no shared memory.
     unsigned blockNan = kWriteValidity
-        ? static_cast<unsigned>(__syncthreads_or(localNan ? 1 : 0)) : 0;
+        ? static_cast<unsigned>(__syncthreads_or(localNan ? 1 : 0)) : 0u;
 
     if (threadIdx.x == 0) {
         output[0] = sMaxIdx[0];
-        if (kWriteValidity) output[1] = argmaxRowValidity<T>(blockNan != 0, sMaxVal[0]);
+        if (kWriteValidity) output[1] = argmaxRowValidityAcc<T, AccT>(blockNan != 0, sMaxVal[0]);
     }
+}
+
+/**
+ * Two-stage split-row argmax (stage 1): block (chunk, row) reduces contiguous
+ * columns [chunk * chunkLen, min(vocabSize, (chunk + 1) * chunkLen)) of row
+ * `row` to one (AccT, LongType[, unsigned nanFlag]) partial in staging memory.
+ *
+ * Lets large vocabularies (50k-260k) with small row counts (1 for MTP draft,
+ * 5 for speculative verify) saturate all SMs instead of streaming 1-5 MB
+ * through 1-5 blocks. Exact bit-for-bit parity with single-block argmaxKernel /
+ * argmaxMultiRowKernel because argmaxTakeOther is a strict total order
+ * (value DESC, index ASC, ABSENT last) and NaN detection is a pure boolean OR.
+ */
+template <typename T, bool kTrackValidity>
+static SD_KERNEL void argmaxSplitKernel(const void* vLogits,
+                                        typename std::conditional<std::is_same<T, double>::value, double, float>::type* partialVal,
+                                        LongType* partialIdx,
+                                        unsigned int* partialNan,
+                                        LongType numRows,
+                                        LongType vocabSize,
+                                        LongType chunkLen) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ char smem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(smem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    const LongType chunk = static_cast<LongType>(blockIdx.x);
+    const LongType row = static_cast<LongType>(blockIdx.y);
+    if (row >= numRows) return;
+
+    const auto* logits = reinterpret_cast<const T*>(vLogits) + row * vocabSize;
+    const LongType begin = chunk * chunkLen;
+    const LongType end = sd::math::sd_min<LongType>(vocabSize, begin + chunkLen);
+
+    AccT localMax;
+    LongType localIdx;
+    bool localNan = false;
+    argmaxScanRange<T, AccT>(logits, begin, end, vocabSize, 1, localMax, localIdx, kTrackValidity, localNan);
+
+    argmaxBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
+
+    const unsigned int chunkNan = kTrackValidity
+        ? static_cast<unsigned int>(__syncthreads_or(localNan ? 1 : 0)) : 0u;
+
+    if (threadIdx.x == 0) {
+        const LongType slot = row * static_cast<LongType>(gridDim.x) + chunk;
+        partialVal[slot] = sMaxVal[0];
+        partialIdx[slot] = sMaxIdx[0];
+        if (kTrackValidity && partialNan != nullptr) {
+            partialNan[slot] = chunkNan;
+        }
+    }
+}
+
+/**
+ * Two-stage split-row argmax (stage 2): block `row` merges the `splits`
+ * partials for row `row` under argmaxTakeOther and writes output[row]
+ * (plus output[1] or validityPtr[row] when kWriteValidity is true).
+ */
+template <typename T, bool kWriteValidity, bool kClampAbsentToZero, bool kValidityAdjacent>
+static SD_KERNEL void argmaxMergeKernel(const typename std::conditional<std::is_same<T, double>::value, double, float>::type* partialVal,
+                                        const LongType* partialIdx,
+                                        const unsigned int* partialNan,
+                                        void* vOutput,
+                                        void* validityPtr,
+                                        LongType numRows,
+                                        LongType splits,
+                                        LongType vocabSize) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ char smem[];
+    auto sMaxVal = reinterpret_cast<AccT*>(smem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
+
+    const LongType row = static_cast<LongType>(blockIdx.x);
+    if (row >= numRows) return;
+
+    AccT localMax = -static_cast<AccT>(DataTypeUtils::maskSentinelOrMax<T>());
+    LongType localIdx = vocabSize;  // ABSENT
+    bool localNan = false;
+    const LongType base = row * splits;
+    for (LongType c = threadIdx.x; c < splits; c += blockDim.x) {
+        const LongType slot = base + c;
+        const AccT val = partialVal[slot];
+        const LongType idx = partialIdx[slot];
+        if (argmaxTakeOther(localMax, localIdx, val, idx, vocabSize)) {
+            localMax = val;
+            localIdx = idx;
+        }
+        if (kWriteValidity && partialNan != nullptr && partialNan[slot] != 0u) {
+            localNan = true;
+        }
+    }
+
+    argmaxBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
+
+    const unsigned int rowNan = kWriteValidity
+        ? static_cast<unsigned int>(__syncthreads_or(localNan ? 1 : 0)) : 0u;
+
+    if (threadIdx.x == 0) {
+        auto* output = reinterpret_cast<LongType*>(vOutput);
+        const LongType winner = sMaxIdx[0];
+        output[row] = (kClampAbsentToZero && winner >= vocabSize) ? 0 : winner;
+        if (kWriteValidity) {
+            const LongType code = argmaxRowValidityAcc<T, AccT>(rowNan != 0u, sMaxVal[0]);
+            if (kValidityAdjacent) {
+                output[1] = code;
+            } else if (validityPtr != nullptr) {
+                reinterpret_cast<LongType*>(validityPtr)[row] = code;
+            }
+        }
+    }
+}
+
+// Cross-block staging budget inside context->getReductionPointer() (matches
+// token_sample.cu's [0, 65536) region below legacy reduce_same ticket slots).
+static constexpr LongType kDecodeArgmaxStagingBytes = 65536;
+static constexpr LongType kDecodeArgmaxMinColsPerThread = 8;
+
+template <typename AccT>
+static inline bool computeDecodeArgmaxSplit(LaunchContext* context, LongType numRows, LongType vocabSize,
+                                            bool trackValidity, dim3& outSplitDims, LongType& outSplits,
+                                            LongType& outChunkLen, AccT*& outPartialVal, LongType*& outPartialIdx,
+                                            unsigned int*& outPartialNan) {
+    void* staging = context != nullptr ? context->getReductionPointer() : nullptr;
+    if (staging == nullptr || numRows <= 0 || numRows > 65535 || vocabSize <= 0) return false;
+    const dim3 splitDims = getLaunchDims("token_sample");
+    const LongType threads = static_cast<LongType>(splitDims.y);
+    const LongType gridCap = static_cast<LongType>(splitDims.x);
+    if (gridCap <= 1 || threads == 0 || (threads & (threads - 1)) != 0) return false;
+
+    const LongType minColsPerBlock = threads * kDecodeArgmaxMinColsPerThread;
+    const LongType byWork = vocabSize / minColsPerBlock;
+    const LongType byGrid = gridCap / numRows;
+    const LongType partialBytes = static_cast<LongType>(sizeof(AccT) + sizeof(LongType) + (trackValidity ? sizeof(unsigned int) : 0)) + 8;
+    const LongType byStaging = kDecodeArgmaxStagingBytes / (partialBytes * numRows);
+    LongType splits = sd::math::sd_min<LongType>(byWork, sd::math::sd_min<LongType>(byGrid, byStaging));
+    if (splits <= 1) return false;
+
+    // Round chunkLen up to a multiple of 8 elements so every split chunk starts on a
+    // 16-byte boundary for both 4-byte (float4) and 2-byte (uint4) vectorized loads.
+    const LongType rawChunkLen = (vocabSize + splits - 1) / splits;
+    const LongType chunkLen = (rawChunkLen + 7) & ~static_cast<LongType>(7);
+    splits = (vocabSize + chunkLen - 1) / chunkLen;
+    if (splits <= 1) return false;
+
+    const LongType numPartials = numRows * splits;
+    const LongType valBytes = ((numPartials * static_cast<LongType>(sizeof(AccT)) + 7) / 8) * 8;
+    const LongType idxBytes = numPartials * static_cast<LongType>(sizeof(LongType));
+    const LongType nanBytes = trackValidity ? numPartials * static_cast<LongType>(sizeof(unsigned int)) : 0;
+    if (valBytes + idxBytes + nanBytes > kDecodeArgmaxStagingBytes) return false;
+
+    auto* base = reinterpret_cast<int8_t*>(staging);
+    outSplitDims = splitDims;
+    outSplits = splits;
+    outChunkLen = chunkLen;
+    outPartialVal = reinterpret_cast<AccT*>(base);
+    outPartialIdx = reinterpret_cast<LongType*>(base + valBytes);
+    outPartialNan = trackValidity ? reinterpret_cast<unsigned int*>(base + valBytes + idxBytes) : nullptr;
+    return true;
 }
 
 /**
@@ -1015,27 +1207,61 @@ static SD_KERNEL void argmaxKernel(const void* vLogits, void* vOutput, LongType 
  */
 template <typename T>
 static void argmaxLauncher(const cudaStream_t* stream, const void* logitsPtr,
-                            void* outputPtr, LongType vocabSize) {
-    // x == 1 and a power-of-two y are enforced at entry (halving reduction, single output slot); shared = derived scratch,
-    // with decode_argmax's SHARED as a floor (default 0 -> exactly threads * (sizeof(T) + sizeof(LongType)) as before).
+                            void* outputPtr, LongType vocabSize, LaunchContext* context) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    dim3 splitDims;
+    LongType splits = 1;
+    LongType chunkLen = vocabSize;
+    AccT* partialVal = nullptr;
+    LongType* partialIdx = nullptr;
+    unsigned int* partialNan = nullptr;
+    if (computeDecodeArgmaxSplit<AccT>(context, 1, vocabSize, false, splitDims, splits, chunkLen,
+                                       partialVal, partialIdx, partialNan)) {
+        const size_t smemSize = std::max<size_t>(
+            static_cast<size_t>(splitDims.y) * (sizeof(AccT) + sizeof(LongType)),
+            static_cast<size_t>(splitDims.z));
+        dim3 splitGrid(static_cast<unsigned int>(splits), 1u, 1u);
+        argmaxSplitKernel<T, false><<<splitGrid, splitDims.y, smemSize, *stream>>>(
+            logitsPtr, partialVal, partialIdx, nullptr, 1, vocabSize, chunkLen);
+        argmaxMergeKernel<T, false, false, false><<<1u, splitDims.y, smemSize, *stream>>>(
+            partialVal, partialIdx, nullptr, outputPtr, nullptr, 1, splits, vocabSize);
+        return;
+    }
     const dim3 dims = getLaunchDims("decode_argmax");
     const size_t smemSize =
-        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(T) + sizeof(LongType)), static_cast<size_t>(dims.z));
+        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(AccT) + sizeof(LongType)), static_cast<size_t>(dims.z));
     argmaxKernel<T><<<dims.x, dims.y, smemSize, *stream>>>(logitsPtr, outputPtr, vocabSize);
 }
 
 /**
  * Launcher for the two-slot validity variant: output[0] = argmax,
- * output[1] = full-row NaN flag. Same single kernel launch and sync as the
- * plain argmax - the NaN detection adds NO extra host wait; the caller drains
- * both slots (and any diagnostics/state samples) in one readback.
+ * output[1] = full-row NaN/NoCandidate validity code.
  */
 template <typename T>
 static void argmaxValidityLauncher(const cudaStream_t* stream, const void* logitsPtr,
-                                   void* outputPtr, LongType vocabSize) {
+                                   void* outputPtr, LongType vocabSize, LaunchContext* context) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    dim3 splitDims;
+    LongType splits = 1;
+    LongType chunkLen = vocabSize;
+    AccT* partialVal = nullptr;
+    LongType* partialIdx = nullptr;
+    unsigned int* partialNan = nullptr;
+    if (computeDecodeArgmaxSplit<AccT>(context, 1, vocabSize, true, splitDims, splits, chunkLen,
+                                       partialVal, partialIdx, partialNan)) {
+        const size_t smemSize = std::max<size_t>(
+            static_cast<size_t>(splitDims.y) * (sizeof(AccT) + sizeof(LongType)),
+            static_cast<size_t>(splitDims.z));
+        dim3 splitGrid(static_cast<unsigned int>(splits), 1u, 1u);
+        argmaxSplitKernel<T, true><<<splitGrid, splitDims.y, smemSize, *stream>>>(
+            logitsPtr, partialVal, partialIdx, partialNan, 1, vocabSize, chunkLen);
+        argmaxMergeKernel<T, true, false, true><<<1u, splitDims.y, smemSize, *stream>>>(
+            partialVal, partialIdx, partialNan, outputPtr, nullptr, 1, splits, vocabSize);
+        return;
+    }
     const dim3 dims = getLaunchDims("decode_argmax");
     const size_t smemSize =
-        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(T) + sizeof(LongType)), static_cast<size_t>(dims.z));
+        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(AccT) + sizeof(LongType)), static_cast<size_t>(dims.z));
     argmaxKernel<T, true><<<dims.x, dims.y, smemSize, *stream>>>(logitsPtr, outputPtr, vocabSize);
 }
 
@@ -1044,28 +1270,16 @@ static void argmaxValidityLauncher(const cudaStream_t* stream, const void* logit
 /**
  * CUDA kernel: find argmax independently for each of numRows rows of a
  * contiguous [numRows, vocabSize] logits buffer.
- *
- * Writes output[row] = argmax of logits[row, :].
- * One block per row; shared memory holds per-thread (maxVal, maxIdx) pairs.
- *
- * This is the SPECULATIVE VERIFIER's selector — the
- * accept rule and bonus token come from these rows. The kernel shares the
- * EXACT argmaxTakeOther contract with argmaxKernel: absent threads carry
- * the invalid (-inf, vocabSize) candidate, larger value wins, exact ties
- * resolve to the smaller index. That tie-breaking rule is load-bearing: it
- * keeps this multi-row selector's choice identical to the single-row/CPU
- * selectors given identical logits. The per-row validity flags are
- * written to a parallel [numRows] INT64 buffer when validityPtr != null
- * (active-row NaN coverage at the verifier boundary,
- * incl. the fully-accepted batch where the rerun guard never runs).
+ * Single-block-per-row fallback when row splitting is not selected.
  */
 template <typename T>
 static SD_KERNEL void argmaxMultiRowKernel(const void* vLogits, void* vOutput,
                                             LongType numRows, LongType vocabSize,
                                             void* validityPtr) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
     extern __shared__ char smem[];
-    auto sMaxVal = reinterpret_cast<T*>(smem);
-    auto sMaxIdx = reinterpret_cast<LongType*>(smem + blockDim.x * sizeof(T));
+    auto sMaxVal = reinterpret_cast<AccT*>(smem);
+    auto sMaxIdx = reinterpret_cast<LongType*>(sMaxVal + blockDim.x);
 
     LongType row = blockIdx.x;
     if (row >= numRows) return;
@@ -1075,64 +1289,64 @@ static SD_KERNEL void argmaxMultiRowKernel(const void* vLogits, void* vOutput,
     auto validity = validityPtr != nullptr
         ? reinterpret_cast<LongType*>(validityPtr) + row : nullptr;
 
-    // Same per-thread scan and contract as argmaxKernel (cuda/argmax_row_scan.cuh).
-    T localMax;
+    AccT localMax;
     LongType localIdx;
     bool localNan = false;
-    argmaxScanRow<T, T>(logits, vocabSize, 1, localMax, localIdx, validity != nullptr, localNan);
+    argmaxScanRow<T, AccT>(logits, vocabSize, 1, localMax, localIdx, validity != nullptr, localNan);
 
-    sMaxVal[threadIdx.x] = localMax;
-    sMaxIdx[threadIdx.x] = localIdx;
-    __syncthreads();
+    argmaxBlockReduce<AccT>(sMaxVal, sMaxIdx, localMax, localIdx, vocabSize);
 
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if ((int)threadIdx.x < stride) {
-            if (argmaxTakeOther(sMaxVal[threadIdx.x], sMaxIdx[threadIdx.x],
-                                sMaxVal[threadIdx.x + stride], sMaxIdx[threadIdx.x + stride],
-                                vocabSize)) {
-                sMaxVal[threadIdx.x] = sMaxVal[threadIdx.x + stride];
-                sMaxIdx[threadIdx.x] = sMaxIdx[threadIdx.x + stride];
-            }
-        }
-        __syncthreads();
-    }
-    // __syncthreads_or is a BLOCK-WIDE collective
-    // - every thread in the block must execute it for the reduction to be
-    // valid (NVIDIA: conditional execution must be uniform across the block).
-    // The previous placement inside `if (threadIdx.x == 0)` meant only thread
-    // zero participated: the result reflected one thread's predicate (the
-    // all-NaN test row could not distinguish this because thread zero's own
-    // elements were NaN) and the call is undefined behavior in divergent code.
-    // validity is UNIFORM across the block (same pointer on every thread), so
-    // the collective is evaluated unconditionally and only the STORE is
-    // restricted to thread zero.
     unsigned rowNan = validity != nullptr
-        ? static_cast<unsigned>(__syncthreads_or(localNan ? 1 : 0)) : 0;
+        ? static_cast<unsigned>(__syncthreads_or(localNan ? 1 : 0)) : 0u;
     if (threadIdx.x == 0) {
         // No value above -inf: index 0, as the CPU argmax.
         output[row] = sMaxIdx[0] < vocabSize ? sMaxIdx[0] : 0;
         if (validity != nullptr) {
-            validity[0] = argmaxRowValidity<T>(rowNan != 0, sMaxVal[0]);
+            validity[0] = argmaxRowValidityAcc<T, AccT>(rowNan != 0u, sMaxVal[0]);
         }
     }
 }
 
 /**
  * Launcher for argmaxMultiRowKernel.
- * numRows blocks, 256 threads per block with smem for (maxVal, maxIdx) pairs.
- * validityPtr: optional [numRows] INT64 buffer receiving per-row NaN flags
- * (nullptr = skip validity work entirely).
+ * Splits each row across SMs via two-stage split+merge when vocabSize is large
+ * enough and staging is available; falls back to one block per row otherwise.
  */
 template <typename T>
 static void argmaxMultiRowLauncher(const cudaStream_t* stream, const void* logitsPtr,
                                    void* outputPtr, LongType numRows, LongType vocabSize,
-                                   void* validityPtr) {
+                                   void* validityPtr, LaunchContext* context) {
     if (numRows <= 0) return;
-    // One block per row is structural (`row = blockIdx.x`, no stride), so decode_argmax's GRID is not consulted here;
-    // block/shared come from the key (power-of-two block enforced at entry).
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    const bool trackValidity = validityPtr != nullptr;
+    dim3 splitDims;
+    LongType splits = 1;
+    LongType chunkLen = vocabSize;
+    AccT* partialVal = nullptr;
+    LongType* partialIdx = nullptr;
+    unsigned int* partialNan = nullptr;
+    if (computeDecodeArgmaxSplit<AccT>(context, numRows, vocabSize, trackValidity, splitDims, splits, chunkLen,
+                                       partialVal, partialIdx, partialNan)) {
+        const size_t smemSize = std::max<size_t>(
+            static_cast<size_t>(splitDims.y) * (sizeof(AccT) + sizeof(LongType)),
+            static_cast<size_t>(splitDims.z));
+        dim3 splitGrid(static_cast<unsigned int>(splits), static_cast<unsigned int>(numRows), 1u);
+        if (trackValidity) {
+            argmaxSplitKernel<T, true><<<splitGrid, splitDims.y, smemSize, *stream>>>(
+                logitsPtr, partialVal, partialIdx, partialNan, numRows, vocabSize, chunkLen);
+            argmaxMergeKernel<T, true, true, false><<<static_cast<unsigned int>(numRows), splitDims.y, smemSize, *stream>>>(
+                partialVal, partialIdx, partialNan, outputPtr, validityPtr, numRows, splits, vocabSize);
+        } else {
+            argmaxSplitKernel<T, false><<<splitGrid, splitDims.y, smemSize, *stream>>>(
+                logitsPtr, partialVal, partialIdx, nullptr, numRows, vocabSize, chunkLen);
+            argmaxMergeKernel<T, false, true, false><<<static_cast<unsigned int>(numRows), splitDims.y, smemSize, *stream>>>(
+                partialVal, partialIdx, nullptr, outputPtr, nullptr, numRows, splits, vocabSize);
+        }
+        return;
+    }
     const dim3 dims = getLaunchDims("decode_argmax");
     const size_t smemSize =
-        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(T) + sizeof(LongType)), static_cast<size_t>(dims.z));
+        std::max<size_t>(static_cast<size_t>(dims.y) * (sizeof(AccT) + sizeof(LongType)), static_cast<size_t>(dims.z));
     argmaxMultiRowKernel<T><<<static_cast<int>(numRows), dims.y, smemSize, *stream>>>(
         logitsPtr, outputPtr, numRows, vocabSize, validityPtr);
 }
@@ -1219,6 +1433,7 @@ void autoregressiveDecode(
     const dim3 windowPositionGridDims =
         validatedLaunchDims(context, "decode_window_position_grid", "autoregressive_decode");
     (void)validatedLaunchDims(context, "logits_row_hash", "autoregressive_decode");
+    (void)validatedLaunchDims(context, "token_sample", "autoregressive_decode");
     (void)getGridStrideLaunchDims("decode_mask_fill", 1);  // range-checks the decode_mask_fill key (grid cap, block, shared)
     REQUIRE_TRUE(embedLookupDims.x == 1, 0,
                  "autoregressive_decode: decode_embed_lookup grid must be 1 (embedLookupKernel has no block index "
@@ -1514,6 +1729,34 @@ void autoregressiveDecode(
         TokenReadyEvent() { cudaEventCreateWithFlags(&event, cudaEventDisableTiming); }
         ~TokenReadyEvent() { if (event != nullptr) cudaEventDestroy(event); }
     } tokenReady;
+    // Reusable cross-stream barrier event for MTP carry writes: lazily created
+    // ONLY when dspGetExecutionStream() actually differs from *stream, avoiding
+    // 15 CUDA event create/record/destroy driver calls per MTP round on the
+    // common single-stream path.
+    struct MtpCarryEventGuard {
+        void* evt = nullptr;
+        ~MtpCarryEventGuard() {
+            if (evt != nullptr) sd::graph::dspDestroyEvent(evt);
+        }
+        void syncIfCrossStream(cudaStream_t srcStream) {
+            void* dspExecStream = sd::graph::dspGetExecutionStream();
+            if (dspExecStream == nullptr || dspExecStream == static_cast<void*>(srcStream)) {
+                return;
+            }
+            if (evt == nullptr) {
+                evt = sd::graph::dspCreateEvent();
+                REQUIRE_TRUE(evt != nullptr, 0,
+                             "autoregressive_decode: failed to create CUDA MTP carry event");
+            }
+            sd::graph::dspEventRecord(evt, srcStream);
+            sd::graph::dspStreamWaitEvent(dspExecStream, evt);
+        }
+    } mtpCarryEvent;
+    // Cached [1, 1, logitsVocab] shapeInfo for zero-alloc row-0 borrowing in
+    // scalar window-substrate decode (avoids per-step new/delete + ShapeDescriptor).
+    LongType* cachedLogitsRow0ShapeInfo = nullptr;
+    DataType cachedLogitsRow0Dtype = DataType::INHERIT;
+    LongType cachedLogitsRow0Vocab = -1;
 
     // Capture-safe requested-output discriminator. Four raw 64-bit samples per
     // output are copied asynchronously immediately after plan execution and read
@@ -2665,19 +2908,9 @@ void autoregressiveDecode(
         NDArray::registerSpecialUse({config->mtpPositionOffset, config->mtpCachePosition}, {});
         // The retained carry/token writes above run on the decode caller stream,
         // while the independent repair plan may replay on the DSP execution
-        // stream. Preserve the same device-side happens-before contract as the
-        // full predictor path; without it, the repair plan can consume stale
-        // staging/carry data only when host timing is fast enough to expose it.
-        void* repairCarryEvent = sd::graph::dspCreateEvent();
-        REQUIRE_TRUE(repairCarryEvent != nullptr, 0,
-                     "autoregressive_decode: failed to create CUDA MTP repair carry event");
-        sd::graph::dspEventRecord(repairCarryEvent, *stream);
-        void* repairDspStream = sd::graph::dspGetExecutionStream();
-        if (repairDspStream != nullptr
-                && repairDspStream != static_cast<void*>(*stream)) {
-            sd::graph::dspStreamWaitEvent(repairDspStream, repairCarryEvent);
-        }
-        sd::graph::dspDestroyEvent(repairCarryEvent);
+        // stream. Preserve the device-side happens-before contract only when the
+        // streams actually differ (reusing one event across the decode loop).
+        mtpCarryEvent.syncIfCrossStream(*stream);
         const auto repairPhaseBefore = config->mtpRepairPlanHandle->getPlanPhase();
         const auto repairSettledBefore = decode::SettledSteps::before(config->mtpRepairPlanHandle);
         config->mtpRepairPlanHandle->bindRandomGenerator(planRandomGenerator);
@@ -3278,7 +3511,7 @@ void autoregressiveDecode(
         } else {
             NDArray::prepareSpecialUse({mtpDraftDevice}, {mtpLogits, mtpDraftDevice});
             BUILD_SINGLE_SELECTOR(mtpLogits->dataType(), argmaxLauncher,
-                                  (stream, mtpLogits->specialBuffer(), draftPtr, mtpVocab),
+                                  (stream, mtpLogits->specialBuffer(), draftPtr, mtpVocab, context),
                                   SD_FLOAT_TYPES);
             NDArray::registerSpecialUse({mtpDraftDevice}, {mtpLogits, mtpDraftDevice});
         }
@@ -3534,21 +3767,9 @@ void autoregressiveDecode(
 
         writeMtpCarry(config->mtpInputIds, config->mtpInputIdsExtIdx,
                       draftPtr, sizeof(LongType));
-        // P01: single device-side barrier for BOTH carry writes (see the
-        // STREAM ORDERING comment above). The predictor graph launch waits
-        // on this event via the DSP execution stream; the host does not wait.
-        {
-            void* carryEvt = sd::graph::dspCreateEvent();
-            REQUIRE_TRUE(carryEvt != nullptr, 0,
-                         "autoregressive_decode: failed to create CUDA MTP carry event");
-            sd::graph::dspEventRecord(carryEvt, *stream);
-            void* dspExecStream = sd::graph::dspGetExecutionStream();
-            if (dspExecStream != nullptr
-                    && dspExecStream != static_cast<void*>(*stream)) {
-                sd::graph::dspStreamWaitEvent(dspExecStream, carryEvt);
-            }
-            sd::graph::dspDestroyEvent(carryEvt);
-        }
+        // P01: single device-side barrier for BOTH carry writes, only when the
+        // DSP execution stream actually differs from *stream (reusing one event).
+        mtpCarryEvent.syncIfCrossStream(*stream);
         DSP_DIAG(KV_CACHE,
                  "MTP_CALL row=%lld targetPos=%lld slot=%d - predictor invoked (chained input token; "
                  "carry = previous call self-hidden, epilogue overrides for next step's slot 0)",
@@ -3664,7 +3885,7 @@ void autoregressiveDecode(
             // Writes ONE slot of [specK + 1]: the other slots are read, so read AND write.
             NDArray::prepareSpecialUse({mtpDraftDevice}, {draftLogits, mtpDraftDevice});
             BUILD_SINGLE_SELECTOR(draftLogits->dataType(), argmaxLauncher,
-                                  (stream, draftLogits->specialBuffer(), draftSlotPtr, draftVocab),
+                                  (stream, draftLogits->specialBuffer(), draftSlotPtr, draftVocab, context),
                                   SD_FLOAT_TYPES);
             NDArray::registerSpecialUse({mtpDraftDevice}, {draftLogits, mtpDraftDevice});
         }
@@ -4702,7 +4923,8 @@ void autoregressiveDecode(
                                    specArgmaxDevice->specialBuffer(),
                                    static_cast<LongType>(numRows),
                                    logitsVocab,
-                                   specValidityDevice->specialBuffer()),
+                                   specValidityDevice->specialBuffer(),
+                                   context),
                                   SD_FLOAT_TYPES);
             NDArray::registerSpecialUse({specArgmaxDevice, specValidityDevice},
                                         {logitsOutput, specArgmaxDevice, specValidityDevice});
@@ -5434,7 +5656,7 @@ void autoregressiveDecode(
                     BUILD_SINGLE_SELECTOR(rerunLogits->dataType(), argmaxValidityLauncher,
                                           (stream, rerunLogits->specialBuffer(),
                                            rerunScratch->specialBuffer(),
-                                           rerunVocab),
+                                           rerunVocab, context),
                                           SD_FLOAT_TYPES);
                     struct { LongType argmax; LongType nanFlag; } rerunReadback = {};
                     sd::memory::CudaMemoryPool::memcpyAsync(&rerunReadback, rerunScratch->specialBuffer(),
@@ -5674,7 +5896,7 @@ void autoregressiveDecode(
                         BUILD_SINGLE_SELECTOR(shortenLogits->dataType(), argmaxValidityLauncher,
                                               (stream, shortenLogits->specialBuffer(),
                                                rerunScratch->specialBuffer(),
-                                               shortenVocab),
+                                               shortenVocab, context),
                                               SD_FLOAT_TYPES);
                         struct { LongType argmax; LongType nanFlag; } shortenReadback = {};
                         sd::memory::CudaMemoryPool::memcpyAsync(&shortenReadback, rerunScratch->specialBuffer(),
@@ -6224,15 +6446,6 @@ void autoregressiveDecode(
             config->activeWindow = 1;
         }
 
-        NDArray* logitsForSample = logitsOutput;
-        NDArray* logitsSliceCuda = nullptr;
-        if (useWindowSubstrate && logitsRank == 3 && logitsSeqLen > 1) {
-            // operator()(idx) flat format: {dim0Start,dim0End, dim1Start,dim1End, dim2Start,dim2End}
-            std::vector<LongType> sliceIdx{0, 1, 0, 1, 0, logitsVocab};
-            logitsSliceCuda = (*logitsOutput)(sliceIdx, true);
-            logitsForSample = logitsSliceCuda;
-        }
-
         const TokenSampleConfig stepSampleConfig = decode::scalarSampleConfig(
             config, resolvedTokenSampleRootSeed, step, temperature, topK, topP, repPenalty, stopTokenIds);
 
@@ -6252,15 +6465,39 @@ void autoregressiveDecode(
             std::vector<LongType> range = {0, static_cast<LongType>(tokensGenerated)};
             history = tokensGenerated > 0 ? (*generatedTokenIds)(range, true) : inputIds;
         }
-        tokenSamplePolicy(logitsForSample, sampledToken, history,
-                          stepSampleConfig, &sampleResult, context,
-                          samplerCompilationPolicy);
-        if (history != inputIds) delete history;
-
-        if (logitsSliceCuda != nullptr) {
-            delete logitsSliceCuda;
-            logitsSliceCuda = nullptr;
+        if (useWindowSubstrate && logitsRank == 3 && logitsSeqLen > 1) {
+            if (logitsOutput->ordering() == 'c'
+                    && shape::strideDescendingCAscendingF(logitsOutput->shapeInfo())
+                    && logitsOutput->strideAt(2) == 1
+                    && logitsOutput->strideAt(1) == logitsVocab) {
+                if (cachedLogitsRow0ShapeInfo == nullptr
+                        || cachedLogitsRow0Dtype != logitsOutput->dataType()
+                        || cachedLogitsRow0Vocab != logitsVocab) {
+                    cachedLogitsRow0ShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
+                        logitsOutput->dataType(), 'c', {1, 1, logitsVocab});
+                    cachedLogitsRow0Dtype = logitsOutput->dataType();
+                    cachedLogitsRow0Vocab = logitsVocab;
+                }
+                NDArray logitsRow0Borrow(logitsOutput->dataBuffer(), cachedLogitsRow0ShapeInfo,
+                                         logitsOutput->getContext(), logitsOutput->offset());
+                tokenSamplePolicy(&logitsRow0Borrow, sampledToken, history,
+                                  stepSampleConfig, &sampleResult, context,
+                                  samplerCompilationPolicy);
+            } else {
+                // operator()(idx) flat format: {dim0Start,dim0End, dim1Start,dim1End, dim2Start,dim2End}
+                std::vector<LongType> sliceIdx{0, 1, 0, 1, 0, logitsVocab};
+                NDArray* logitsSliceCuda = (*logitsOutput)(sliceIdx, true);
+                tokenSamplePolicy(logitsSliceCuda, sampledToken, history,
+                                  stepSampleConfig, &sampleResult, context,
+                                  samplerCompilationPolicy);
+                delete logitsSliceCuda;
+            }
+        } else {
+            tokenSamplePolicy(logitsOutput, sampledToken, history,
+                              stepSampleConfig, &sampleResult, context,
+                              samplerCompilationPolicy);
         }
+        if (history != inputIds) delete history;
 
         NDArray::registerSpecialUse({sampledToken}, {logitsOutput});
         if (DSP_DIAG_ENABLED(VERIFY)) {
@@ -6539,19 +6776,6 @@ void autoregressiveDecode(
             sd::memory::CudaMemoryPool::memcpyAsync(scalarLogitsSample, logitsOutput->specialBuffer(),
                             8 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
         }
-        // commitAfterTokenReadback (declared above, Step 2b) defers the
-        // recurrent-state commit to exactly this point so its copy kernel rides
-        // the SAME stream as the token D2H copy issued above and completes
-        // under the one host wait below, rather than forcing a second, separate
-        // wait earlier in the step. A standalone cudaEventRecord/
-        // cudaEventSynchronize pair around just this commit is NOT capture-safe
-        // (synchronizing a stream/event while it is mid-capture is undefined,
-        // and DebugHelper::syncForHostRead is the one sanctioned capture-
-        // rejecting gate) - so the commit is enqueued here and ridden by that
-        // gate instead of waited on separately.
-        if (commitAfterTokenReadback) {
-            commitRecurrentState();
-        }
         // Host readback: the sampled token drives the host decode loop (callback,
         // stop matcher, n-gram tables, next input). Stream-scoped; capture is
         // rejected at entry. Throws with the CUDA cause on a stream error.
@@ -6562,6 +6786,15 @@ void autoregressiveDecode(
         if (plan->checkKvScatterStatus() != Status::OK) {
             const std::string detail = nestedPlanFailureDetail();
             REQUIRE_TRUE(false, 0, "%s [autoregressive_decode KV scatter step=%d]", detail.c_str(), step);
+        }
+        // commitAfterTokenReadback (declared above, Step 2b) enqueues the
+        // recurrent-state commit AFTER syncForHostRead returns so the host does
+        // not stall waiting for D2D state copies. Stream FIFO ordering guarantees
+        // the copies complete before the next step's graph replay (and the final
+        // syncForHostRead at exit drains them on the terminal token), while their
+        // GPU execution overlaps with host post-sync + next-step frozen_fast_path.
+        if (commitAfterTokenReadback) {
+            commitRecurrentState();
         }
         emitCommittedStateSamples(step);
         // NOTE: mask slices here reflect the already-advanced next-step state (the
