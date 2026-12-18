@@ -19,7 +19,17 @@ MIN_IOS="${MIN_IOS:-16.0}"
 SHORT_VERSION="${SHORT_VERSION:-1.0.0}"
 WORK_DIR="$MODULE_DIR/target/ios-aot-work"
 OUTPUT_DIR="$MODULE_DIR/target/ios-aot"
-NATIVE_IMAGE_MAX_HEAP="${SDX_IOS_NATIVE_IMAGE_MAX_HEAP:-10g}"
+if [[ -n "${SDX_IOS_NATIVE_IMAGE_MAX_HEAP:-}" ]]; then
+    NATIVE_IMAGE_MAX_HEAP="$SDX_IOS_NATIVE_IMAGE_MAX_HEAP"
+else
+    # Cap Native Image heap to ~75% of physical RAM (e.g. 5g on 7 GB macos-15 runners)
+    # to avoid macOS swap thrashing during GraalVM analysis/GC.
+    PHYS_MB=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 8589934592) / 1048576 ))
+    HEAP_MB=$(( PHYS_MB * 3 / 4 ))
+    (( HEAP_MB < 3072 )) && HEAP_MB=3072
+    (( HEAP_MB > 10240 )) && HEAP_MB=10240
+    NATIVE_IMAGE_MAX_HEAP="${HEAP_MB}m"
+fi
 IPHONEOS_LIBS_DIR=""
 IPHONESIM_LIBS_DIR=""
 IPHONEOS_METALLIB=""
@@ -138,16 +148,71 @@ if [[ -n "$IPHONEOS_LIBS_DIR" || -n "$IPHONESIM_LIBS_DIR" ]]; then
     ls -la "$BRIDGE_DIR"
 fi
 
+# 4.5. Fail-fast: compile JavaCPP JNI bridges (.mm/.cpp) for each iOS slice BEFORE
+# running the long GraalVM native-image compile so header/flag issues surface immediately.
+compile_slice_bridges() {
+    local sdk_name="$1"
+    local min_flag="$2"
+    local slice_libs_dir="$3"
+    local out_dir="$WORK_DIR/jni-objs/$sdk_name"
+    rm -rf "$out_dir"
+    mkdir -p "$out_dir"
+    [[ -n "$slice_libs_dir" && -d "$slice_libs_dir" ]] || return 0
+
+    local sdk_path
+    sdk_path="$(xcrun --sdk "$sdk_name" --show-sdk-path)"
+    local jni_inc="$GRAALVM_HOME/include"
+    local jni_darwin_inc="$GRAALVM_HOME/include/darwin"
+    local nd4j_gen_inc="$slice_libs_dir/include"
+    local extra_inc=()
+    [[ -d "$nd4j_gen_inc" ]] && extra_inc+=(-I"$nd4j_gen_inc")
+
+    local compiled=0
+    shopt -s nullglob
+    for src in "$BRIDGE_DIR"/*.cpp "$BRIDGE_DIR"/*.mm; do
+        local src_file src_base obj_out
+        src_file="$(basename "$src")"
+        src_base="${src_file%.*}"
+        obj_out="$out_dir/${src_base}.o"
+        echo "Compiling JavaCPP JNI bridge (${sdk_name}): ${src_file} ..."
+        xcrun --sdk "$sdk_name" clang++ \
+            -arch arm64 \
+            -isysroot "$sdk_path" \
+            "$min_flag" \
+            -std=c++17 -O2 -fPIC -Wno-everything \
+            -DIOS=1 -DSD_IOS_BUILD=1 -DJNI_STATIC=1 \
+            -DJNI_OnLoad="JNI_OnLoad_${src_base}_entry" \
+            -DJNI_OnUnload="JNI_OnUnload_${src_base}_entry" \
+            -I"$jni_inc" -I"$jni_darwin_inc" \
+            -I"$LIBND4J_INCLUDE_DIR" \
+            -I"$LIBND4J_INCLUDE_DIR/ops" \
+            -I"$LIBND4J_INCLUDE_DIR/helpers" \
+            -I"$TOKENIZER_INCLUDE_DIR" \
+            ${extra_inc[@]+"${extra_inc[@]}"} \
+            -c "$src" \
+            -o "$obj_out"
+        compiled=$((compiled + 1))
+    done
+    shopt -u nullglob
+    [[ "$compiled" -ge 1 ]] || fail "No JavaCPP bridge sources (.cpp/.mm) found in $BRIDGE_DIR"
+    echo "Compiled ${compiled} JavaCPP JNI bridge objects for ${sdk_name}."
+}
+
+compile_slice_bridges "iphoneos" "-miphoneos-version-min=${MIN_IOS}" "$IPHONEOS_LIBS_DIR"
+compile_slice_bridges "iphonesimulator" "-mios-simulator-version-min=${MIN_IOS}" "$IPHONESIM_LIBS_DIR"
+
 # 5. Compile stock Oracle GraalVM 21 darwin-aarch64 relocatable object
 GENERATED_DIR="$WORK_DIR/generated"
 IMAGE_TMP="$WORK_DIR/native-image-tmp"
 rm -rf "$GENERATED_DIR" "$IMAGE_TMP"
 mkdir -p "$GENERATED_DIR" "$IMAGE_TMP"
 
+echo "Running GraalVM native-image (max heap: $NATIVE_IMAGE_MAX_HEAP, jobs: $JOBS, -Ob) ..."
 "$GRAALVM_HOME/bin/native-image" \
     -J-Xmx"$NATIVE_IMAGE_MAX_HEAP" \
     -J-XX:+UseParallelGC \
     -J-XX:ActiveProcessorCount="$JOBS" \
+    -Ob \
     --shared --no-fallback \
     -Dorg.bytedeco.javacpp.platform=ios-arm64 \
     -Dorg.nd4j.native.symbolResolution=process \
@@ -334,39 +399,16 @@ build_slice() {
     cp "$SCRIPT_DIR/sdx_ios_exports.txt" "$slice_exports"
 
     if [[ -n "$slice_libs_dir" && -d "$slice_libs_dir" ]]; then
-        # Compile JavaCPP JNI bridges for this iOS slice
-        local jni_inc="$GRAALVM_HOME/include"
-        local jni_darwin_inc="$GRAALVM_HOME/include/darwin"
-        local nd4j_gen_inc="$slice_libs_dir/include"
         shopt -s nullglob
-        for cpp in "$BRIDGE_DIR"/*.cpp; do
-            local cpp_base
-            cpp_base="$(basename "$cpp" .cpp)"
-            local obj_out="$slice_work/jni-objs/${cpp_base}.o"
-            local extra_inc=()
-            [[ -d "$nd4j_gen_inc" ]] && extra_inc+=(-I"$nd4j_gen_inc")
-            xcrun --sdk "$sdk_name" clang++ \
-                -arch arm64 \
-                -isysroot "$sdk_path" \
-                "$min_flag" \
-                -std=c++17 -O2 -fPIC -Wno-everything \
-                -DIOS=1 -DSD_IOS_BUILD=1 -DJNI_STATIC=1 \
-                -DJNI_OnLoad="JNI_OnLoad_${cpp_base}_entry" \
-                -DJNI_OnUnload="JNI_OnUnload_${cpp_base}_entry" \
-                -I"$jni_inc" -I"$jni_darwin_inc" \
-                -I"$LIBND4J_INCLUDE_DIR" \
-                -I"$LIBND4J_INCLUDE_DIR/ops" \
-                -I"$LIBND4J_INCLUDE_DIR/helpers" \
-                -I"$TOKENIZER_INCLUDE_DIR" \
-                "${extra_inc[@]}" \
-                -c "$cpp" \
-                -o "$obj_out"
+        for obj_out in "$WORK_DIR/jni-objs/$sdk_name"/*.o; do
+            [[ -s "$obj_out" ]] || continue
             extra_objs+=("$obj_out")
             # Export JavaCPP/ND4J/Tokenizer JNI bridge symbols so GraalVM static JNI
             # (JNI_OnLoad_jni* + Java_org_*) resolves them in-process with zero external dylibs,
             # while keeping all graal_* / JNI_OnLoad_java / JDK internals hidden.
             xcrun nm -gUj "$obj_out" | grep -E '^_(JNI_OnLoad_jni|JNI_OnUnload_jni|Java_org_nd4j_|Java_org_bytedeco_javacpp_|Java_org_eclipse_deeplearning4j_tokenizers_)' >> "$slice_exports" || true
         done
+        [[ ${#extra_objs[@]} -ge 1 ]] || fail "No precompiled JNI bridge objects found in $WORK_DIR/jni-objs/$sdk_name"
         for static_lib in "$slice_libs_dir"/*.a; do
             [[ -s "$static_lib" ]] || continue
             extra_libs+=("$static_lib")
@@ -374,7 +416,7 @@ build_slice() {
         shopt -u nullglob
         extra_frameworks+=(-framework Accelerate)
         if [[ "$sdk_name" == "iphoneos" ]]; then
-            extra_frameworks+=(-framework Metal -framework MetalPerformanceShaders)
+            extra_frameworks+=(-framework Metal -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph -framework QuartzCore)
         fi
     fi
 
@@ -392,14 +434,14 @@ build_slice() {
         -o "$fw_bin" \
         "$slice_obj" \
         "$compat_obj" \
-        "${extra_objs[@]}" \
+        ${extra_objs[@]+"${extra_objs[@]}"} \
         "${retargeted_archives[@]}" \
-        "${extra_libs[@]}" \
+        ${extra_libs[@]+"${extra_libs[@]}"} \
         -framework Foundation \
         -framework CoreFoundation \
         -framework CFNetwork \
         -framework Security \
-        "${extra_frameworks[@]}" \
+        ${extra_frameworks[@]+"${extra_frameworks[@]}"} \
         -lz -liconv -lm -lc++
 
     xcrun strip -x "$fw_bin"

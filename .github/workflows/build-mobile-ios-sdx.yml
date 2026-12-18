@@ -245,7 +245,7 @@ jobs:
     needs: [build-slice]
     if: ${{ !cancelled() && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 180
     steps:
       - name: Require GitHub-hosted runner
         if: runner.environment != 'github-hosted'
