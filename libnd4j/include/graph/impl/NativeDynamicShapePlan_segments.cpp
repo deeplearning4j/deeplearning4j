@@ -1857,14 +1857,29 @@ GraphBackendRequest NativeDynamicShapePlan::makeSegmentGraphBackendRequest(
       }
     }
     if (needsLive) {
-      bool anyPopulated = false;
-      for (int k = 0; k < totalOutputSlots_; ++k) {
-        if (outputSlots_[k] != nullptr) {
-          anyPopulated = true;
-          break;
+      bool anySegSlotPopulated = false;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot && !anySegSlotPopulated; ++s) {
+        const auto& w = slots_[s].wiring;
+        if (w.inputSourceIndices != nullptr) {
+          for (int i = 0; i < w.numInputs; ++i) {
+            const int src = w.inputSourceIndices[i];
+            if (src >= 0 && src < totalOutputSlots_ && outputSlots_[src] != nullptr) {
+              anySegSlotPopulated = true;
+              break;
+            }
+          }
+        }
+        if (!anySegSlotPopulated && w.outputSlotIndices != nullptr) {
+          for (int o = 0; o < w.numOutputs; ++o) {
+            const int flat = w.outputSlotIndices[o];
+            if (flat >= 0 && flat < totalOutputSlots_ && outputSlots_[flat] != nullptr) {
+              anySegSlotPopulated = true;
+              break;
+            }
+          }
         }
       }
-      if (anyPopulated) {
+      if (anySegSlotPopulated) {
         request.liveOutputSlots = outputSlots_;
         request.numLiveOutputSlots = totalOutputSlots_;
       }

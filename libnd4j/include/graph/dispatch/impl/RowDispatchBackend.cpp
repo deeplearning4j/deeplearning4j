@@ -1188,6 +1188,9 @@ std::string laneRangeAdmissionRejection(const char* engine, const GraphBackendRe
   return why;
 }
 
+bool slotHasAnyLiveOutputSlot_(const NativeSlot* slots, int slotIndex, int totalSlots,
+                               NDArray* const* liveOutputSlots, int numLiveOutputSlots);
+
 // kernelLaneSegmentRejection's body, recording the members it dispatched and
 // the outputs it published into `admission` (rejection included).
 void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
@@ -1294,8 +1297,20 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
         }
       }
     }
+    uint32_t noLivePrefixId = prefixId;
+    if (useMemo && request.liveOutputSlots != nullptr) {
+      GraphBackendRequest noLiveReq = request;
+      noLiveReq.liveOutputSlots = nullptr;
+      noLiveReq.numLiveOutputSlots = 0;
+      noLivePrefixId = internBuildSegmentsPrefixId(engine, device, noLiveReq, readableTotal);
+    }
     auto makeSlotKey = [&](int s) -> uint64_t {
-      return packBuildSegmentsIntKey(prefixId, s);
+      const uint32_t slotPrefix =
+          (request.liveOutputSlots != nullptr &&
+           !slotHasAnyLiveOutputSlot_(slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots))
+              ? noLivePrefixId
+              : prefixId;
+      return packBuildSegmentsIntKey(slotPrefix, s);
     };
     if (twoPassProbe) {
       const size_t rangeCount = static_cast<size_t>(end - start + 1);
@@ -1651,6 +1666,32 @@ std::vector<kernelspec::RowDispatch> memberSpan(const std::vector<kernelspec::Ro
   return std::vector<kernelspec::RowDispatch>(members.begin() + first, members.begin() + last + 1);
 }
 
+bool slotHasAnyLiveOutputSlot_(const NativeSlot* slots, int slotIndex, int totalSlots,
+                               NDArray* const* liveOutputSlots, int numLiveOutputSlots) {
+  if (liveOutputSlots == nullptr || numLiveOutputSlots <= 0 || slots == nullptr ||
+      slotIndex < 0 || slotIndex >= totalSlots) {
+    return false;
+  }
+  const auto& w = slots[slotIndex].wiring;
+  if (w.inputSourceIndices != nullptr) {
+    for (int i = 0; i < w.numInputs; ++i) {
+      const int src = w.inputSourceIndices[i];
+      if (src >= 0 && src < numLiveOutputSlots && liveOutputSlots[src] != nullptr) {
+        return true;
+      }
+    }
+  }
+  if (w.outputSlotIndices != nullptr) {
+    for (int k = 0; k < w.numOutputs; ++k) {
+      const int flat = w.outputSlotIndices[k];
+      if (flat >= 0 && flat < numLiveOutputSlots && liveOutputSlots[flat] != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& device,
@@ -1665,32 +1706,10 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
   // internal inputs and direct outputs. When every one of those entries is null
   // (e.g. during post-prepass place_ms where only bounded-control slots are populated),
   // normalize to nullptr so describedSlots hits main_ms's cached SlotDescriptor.
-  if (resolvedOutputSlots != nullptr && resolvedTotalOutputSlots > 0 && slots != nullptr &&
-      slotIndex >= 0 && slotIndex < totalSlots) {
-    bool slotHasAnyLiveOutputSlot = false;
-    const auto& w = slots[slotIndex].wiring;
-    if (w.inputSourceIndices != nullptr) {
-      for (int i = 0; i < w.numInputs; ++i) {
-        const int src = w.inputSourceIndices[i];
-        if (src >= 0 && src < resolvedTotalOutputSlots && resolvedOutputSlots[src] != nullptr) {
-          slotHasAnyLiveOutputSlot = true;
-          break;
-        }
-      }
-    }
-    if (!slotHasAnyLiveOutputSlot && w.outputSlotIndices != nullptr) {
-      for (int k = 0; k < w.numOutputs; ++k) {
-        const int flat = w.outputSlotIndices[k];
-        if (flat >= 0 && flat < resolvedTotalOutputSlots && resolvedOutputSlots[flat] != nullptr) {
-          slotHasAnyLiveOutputSlot = true;
-          break;
-        }
-      }
-    }
-    if (!slotHasAnyLiveOutputSlot) {
-      resolvedOutputSlots = nullptr;
-      resolvedTotalOutputSlots = 0;
-    }
+  if (resolvedOutputSlots != nullptr &&
+      !slotHasAnyLiveOutputSlot_(slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots)) {
+    resolvedOutputSlots = nullptr;
+    resolvedTotalOutputSlots = 0;
   }
   const bool useDescribedMemo =
       gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
@@ -2183,27 +2202,34 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
     if (gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
         request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty()) {
+      const bool slotHasLive = slotHasAnyLiveOutputSlot_(
+          slots, slotIndex, total, request.liveOutputSlots, request.numLiveOutputSlots);
+      GraphBackendRequest normalizedReq = request;
+      if (!slotHasLive && normalizedReq.liveOutputSlots != nullptr) {
+        normalizedReq.liveOutputSlots = nullptr;
+        normalizedReq.numLiveOutputSlots = 0;
+      }
       BuildSegmentsMissingShapeKey shapeMissKey;
       shapeMissKey.slotIndex = slotIndex;
       shapeMissKey.totalSlots = total;
       shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
-      shapeMissKey.liveOutputSlots = request.liveOutputSlots;
-      shapeMissKey.numLiveOutputSlots = request.numLiveOutputSlots;
-      shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
-      shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+      shapeMissKey.liveOutputSlots = normalizedReq.liveOutputSlots;
+      shapeMissKey.numLiveOutputSlots = normalizedReq.numLiveOutputSlots;
+      shapeMissKey.externalInputShapeInfos = normalizedReq.externalInputShapeInfos;
+      shapeMissKey.numExternalInputShapeInfos = normalizedReq.numExternalInputShapeInfos;
       {
         auto msIt = gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey);
         if (msIt != gBuildSegmentsMemo.missingShapeRejections.end()) return msIt->second;
       }
       const std::string* compactPrefix = nullptr;
-      const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, total, &compactPrefix);
+      const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, total, &compactPrefix);
       const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
       auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
       if (it == gBuildSegmentsMemo.slotEntries.end()) {
         BuildSegmentsSlotMemoEntry entry;
         std::string descKeyBuf;
         descKeyBuf.reserve(512);
-        entry.member = dispatchLaneSlotMemoized(device, request, slots, slotIndex, total,
+        entry.member = dispatchLaneSlotMemoized(device, normalizedReq, slots, slotIndex, total,
                                                 gBuildSegmentsMemo.dispatchStructuralEntries, descKeyBuf,
                                                 compactPrefix);
         kernelspec::RegisteredLaneTables slotTables;
@@ -2324,8 +2350,20 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
                                                  : DataTypeUtils::asString(type) + " (the storage view of a " +
                                                        DataTypeUtils::asString(liveType) + " array)";
           };
+          uint32_t noLivePrefixId = prefixId;
+          if (request.liveOutputSlots != nullptr) {
+            GraphBackendRequest noLiveReq = request;
+            noLiveReq.liveOutputSlots = nullptr;
+            noLiveReq.numLiveOutputSlots = 0;
+            noLivePrefixId = internBuildSegmentsPrefixId(engine, device, noLiveReq, readableTotal);
+          }
           auto makeSlotKey = [&](int s) -> uint64_t {
-            return packBuildSegmentsIntKey(prefixId, s);
+            const uint32_t slotPrefix =
+                (request.liveOutputSlots != nullptr &&
+                 !slotHasAnyLiveOutputSlot_(slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots))
+                    ? noLivePrefixId
+                    : prefixId;
+            return packBuildSegmentsIntKey(slotPrefix, s);
           };
           std::vector<kernelspec::RowDispatch> preDispatched;
           std::vector<int> preDispatchedPos;
@@ -2871,20 +2909,27 @@ bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engin
     return false;
   }
   const int readableTotal = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
+  GraphBackendRequest normalizedReq = request;
+  if (normalizedReq.liveOutputSlots != nullptr &&
+      !slotHasAnyLiveOutputSlot_(slots, slotIndex, readableTotal, normalizedReq.liveOutputSlots,
+                                 normalizedReq.numLiveOutputSlots)) {
+    normalizedReq.liveOutputSlots = nullptr;
+    normalizedReq.numLiveOutputSlots = 0;
+  }
   BuildSegmentsMissingShapeKey shapeMissKey;
   shapeMissKey.slotIndex = slotIndex;
   shapeMissKey.totalSlots = readableTotal;
   shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
-  shapeMissKey.liveOutputSlots = request.liveOutputSlots;
-  shapeMissKey.numLiveOutputSlots = request.numLiveOutputSlots;
-  shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
-  shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+  shapeMissKey.liveOutputSlots = normalizedReq.liveOutputSlots;
+  shapeMissKey.numLiveOutputSlots = normalizedReq.numLiveOutputSlots;
+  shapeMissKey.externalInputShapeInfos = normalizedReq.externalInputShapeInfos;
+  shapeMissKey.numExternalInputShapeInfos = normalizedReq.numExternalInputShapeInfos;
   if (gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey) !=
       gBuildSegmentsMemo.missingShapeRejections.end()) {
     isRawOut = false;
     return true;
   }
-  const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, readableTotal);
+  const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, readableTotal);
   const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
   auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
   if (it == gBuildSegmentsMemo.slotEntries.end()) return false;

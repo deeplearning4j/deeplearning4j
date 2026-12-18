@@ -127,13 +127,15 @@ struct BuildSegmentsShapeMemo {
   // Resolved shape cache keyed on exact shape-source pointers/counts for this buildSegments() call.
   // Caches both positive (ConstantShapeHelper / shapeCache / live array) and negative (nullptr)
   // resolutions so provisional builds with missing external shapes never re-walk O(N^2) ancestors.
-  NDArray** outputs = nullptr;
-  int numOutputs = 0;
+  NDArray** liveOutputs = nullptr;
+  int liveNumOutputs = 0;
   NDArray** externalInputs = nullptr;
   int numExternalInputs = 0;
   const LongType* const* externalShapes = nullptr;
   int numExternalShapes = 0;
-  std::unordered_map<int, const LongType*> resolvedShapes;
+  std::unordered_map<int, const LongType*> resolvedShapesNoLive;
+  std::unordered_map<int, const LongType*> resolvedShapesWithLive;
+  std::unordered_map<int, const LongType*>* activeResolvedShapes = &resolvedShapesNoLive;
 
   void clearAll() {
     slots = nullptr;
@@ -141,13 +143,15 @@ struct BuildSegmentsShapeMemo {
     producerIndexBuilt = false;
     producerByOutSlot.clear();
     producerByOutSlotOverflow.clear();
-    outputs = nullptr;
-    numOutputs = 0;
+    liveOutputs = nullptr;
+    liveNumOutputs = 0;
     externalInputs = nullptr;
     numExternalInputs = 0;
     externalShapes = nullptr;
     numExternalShapes = 0;
-    resolvedShapes.clear();
+    resolvedShapesNoLive.clear();
+    resolvedShapesWithLive.clear();
+    activeResolvedShapes = &resolvedShapesNoLive;
   }
 
   void ensureFor(const graph::NativeSlot* s, int nSlots, NDArray** out, int nOut, NDArray** extIn, int nExtIn,
@@ -182,17 +186,27 @@ struct BuildSegmentsShapeMemo {
         }
       }
       producerIndexBuilt = true;
-      resolvedShapes.clear();
+      resolvedShapesNoLive.clear();
+      resolvedShapesWithLive.clear();
     }
-    if (outputs != out || numOutputs != nOut || externalInputs != extIn || numExternalInputs != nExtIn ||
+    if (externalInputs != extIn || numExternalInputs != nExtIn ||
         externalShapes != extSh || numExternalShapes != nExtSh) {
-      outputs = out;
-      numOutputs = nOut;
       externalInputs = extIn;
       numExternalInputs = nExtIn;
       externalShapes = extSh;
       numExternalShapes = nExtSh;
-      resolvedShapes.clear();
+      resolvedShapesNoLive.clear();
+      resolvedShapesWithLive.clear();
+    }
+    if (out != nullptr && nOut > 0) {
+      if (liveOutputs != out || liveNumOutputs != nOut) {
+        liveOutputs = out;
+        liveNumOutputs = nOut;
+        resolvedShapesWithLive.clear();
+      }
+      activeResolvedShapes = &resolvedShapesWithLive;
+    } else {
+      activeResolvedShapes = &resolvedShapesNoLive;
     }
   }
 
@@ -229,8 +243,9 @@ class PlanShapeDescription {
 
   const LongType* resolve(int source) {
     if (useMemo_) {
-      auto mIt = gBuildSegmentsShapeMemo.resolvedShapes.find(source);
-      if (mIt != gBuildSegmentsShapeMemo.resolvedShapes.end()) return mIt->second;
+      auto& resolvedMap = *gBuildSegmentsShapeMemo.activeResolvedShapes;
+      auto mIt = resolvedMap.find(source);
+      if (mIt != resolvedMap.end()) return mIt->second;
     } else {
       auto known = shapes_.find(source);
       if (known != shapes_.end()) return known->second;
@@ -238,7 +253,7 @@ class PlanShapeDescription {
 
     auto storeResolved = [&](int key, const LongType* val) {
       if (useMemo_) {
-        gBuildSegmentsShapeMemo.resolvedShapes[key] = val;
+        (*gBuildSegmentsShapeMemo.activeResolvedShapes)[key] = val;
       } else {
         shapes_[key] = val;
       }
@@ -391,8 +406,9 @@ class PlanShapeDescription {
     }
     visited_[producer] = 2;
     if (useMemo_) {
-      auto mIt = gBuildSegmentsShapeMemo.resolvedShapes.find(source);
-      return mIt == gBuildSegmentsShapeMemo.resolvedShapes.end() ? nullptr : mIt->second;
+      auto& resolvedMap = *gBuildSegmentsShapeMemo.activeResolvedShapes;
+      auto mIt = resolvedMap.find(source);
+      return mIt == resolvedMap.end() ? nullptr : mIt->second;
     }
     auto known = shapes_.find(source);
     return known == shapes_.end() ? nullptr : known->second;
@@ -917,7 +933,8 @@ void endBuildSegmentsShapeMemo() {
 
 void clearBuildSegmentsShapeMemoResolved() {
   if (gBuildSegmentsShapeMemo.depth > 0) {
-    gBuildSegmentsShapeMemo.resolvedShapes.clear();
+    gBuildSegmentsShapeMemo.resolvedShapesNoLive.clear();
+    gBuildSegmentsShapeMemo.resolvedShapesWithLive.clear();
   }
 }
 
