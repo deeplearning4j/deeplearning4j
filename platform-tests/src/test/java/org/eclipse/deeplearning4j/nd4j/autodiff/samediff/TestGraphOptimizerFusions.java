@@ -28,10 +28,13 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
@@ -1342,6 +1345,131 @@ public class TestGraphOptimizerFusions {
         double maxDiff = refOut.castTo(DataType.FLOAT).sub(optOut.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
         log.info("FuseAttentionOutputGate end-to-end maxDiff={}", maxDiff);
         assertTrue(maxDiff <= 1e-5, "Optimized gated attention output diverged: maxDiff=" + maxDiff);
+    }
+
+    @Test
+    @DisplayName("HorizontalFusion traces rank through concat so MTP gate/up fuse into fused_gemm_swiglu")
+    public void testHorizontalFusionTracesRankThroughConcatAndFusesMtpSwiglu() {
+        Nd4j.getRandom().setSeed(5501L);
+        int hidden = 64;
+        int inter = 128;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable tok = sd.placeHolder("tok_h", DataType.FLOAT16, -1, -1, hidden);
+        SDVariable tgt = sd.placeHolder("tgt_h", DataType.FLOAT16, -1, -1, hidden);
+        SDVariable cat = sd.concat("mtp_concat", -1, tok, tgt);
+
+        INDArray ehW = Nd4j.randn(DataType.FLOAT, hidden, 2 * hidden).mul(0.1).castTo(DataType.FLOAT16);
+        INDArray gateW = Nd4j.randn(DataType.FLOAT, inter, hidden).mul(0.1).castTo(DataType.FLOAT16);
+        INDArray upW = Nd4j.randn(DataType.FLOAT, inter, hidden).mul(0.1).castTo(DataType.FLOAT16);
+        INDArray gammaW = Nd4j.ones(DataType.FLOAT, hidden);
+
+        SDVariable wEh = sd.var("mtp.eh.weight", ehW);
+        SDVariable wGate = sd.var("mtp.gate.weight", gateW);
+        SDVariable wUp = sd.var("mtp.up.weight", upW);
+        SDVariable gamma = sd.var("mtp.norm.weight", gammaW);
+
+        MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
+        SDVariable ehAccum = new Mmul(sd, cat, wEh, transB, Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                .outputVariable().rename("eh_accum");
+        SDVariable eh = ehAccum.castTo("eh", DataType.FLOAT16);
+        SDVariable normed = new RmsNorm(sd, eh, gamma, 1e-6).outputVariable().rename("mtp_normed");
+
+        SDVariable gateAccum = new Mmul(sd, normed, wGate.permute(1, 0),
+                MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                .outputVariable().rename("gate_accum");
+        SDVariable gate = gateAccum.castTo("gate_24", DataType.FLOAT16);
+        SDVariable upAccum = new Mmul(sd, normed, wUp.permute(1, 0),
+                MMulTranspose.allFalse(), Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                .outputVariable().rename("up_accum");
+        SDVariable up = upAccum.castTo("up_24", DataType.FLOAT16);
+
+        SDVariable out = sd.nn().swish(gate).mul("swiglu_24", up);
+        sd.setOutputs(Collections.singletonList(out.name()));
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(out.name()));
+        logOpTypes(optimized, "After MTP concat-rank horizontal + SwiGLU fusion");
+
+        int fusedSwigluCount = 0;
+        int swishMulCount = 0;
+        for (SameDiffOp op : optimized.getOps().values()) {
+            String opName = op.getOp().opName();
+            if ("fused_gemm_swiglu".equals(opName)) fusedSwigluCount++;
+            if ("swish_mul".equals(opName)) swishMulCount++;
+        }
+        assertEquals(1, fusedSwigluCount, "MTP gate_24 + up_24 after concat must fuse into fused_gemm_swiglu");
+        assertEquals(0, swishMulCount, "Standalone swish_mul must be absorbed into fused_gemm_swiglu");
+
+        INDArray tokArr = Nd4j.randn(DataType.FLOAT, 1, 1, hidden).mul(0.5).castTo(DataType.FLOAT16);
+        INDArray tgtArr = Nd4j.randn(DataType.FLOAT, 1, 1, hidden).mul(0.5).castTo(DataType.FLOAT16);
+        Map<String, INDArray> feeds = new HashMap<>();
+        feeds.put("tok_h", tokArr);
+        feeds.put("tgt_h", tgtArr);
+
+        INDArray refOut = sd.output(feeds, out.name()).get(out.name());
+        INDArray optOut = optimized.output(feeds, out.name()).get(out.name());
+        double maxDiff = refOut.castTo(DataType.FLOAT).sub(optOut.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+        log.info("MTP concat-rank fused_gemm_swiglu maxDiff={}", maxDiff);
+        assertTrue(maxDiff <= 1e-5, "Fused MTP SwiGLU diverged from unfused reference: maxDiff=" + maxDiff);
+    }
+
+    @Test
+    @DisplayName("RemoveRedundantCasts eliminates FP32 and HALF->FP32 casts on static 1D GDN parameters (ssm_a, dt.bias)")
+    public void testRemoveRedundantCastsDropsStatic1dGdnParamCasts() {
+        Nd4j.getRandom().setSeed(5502L);
+        int heads = 4;
+        int d = 16;
+
+        for (DataType paramDt : new DataType[]{DataType.FLOAT, DataType.FLOAT16}) {
+            SameDiff sd = SameDiff.create();
+            SDVariable q = sd.placeHolder("gdn_q", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable k = sd.placeHolder("gdn_k", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable v = sd.placeHolder("gdn_v", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable betaRaw = sd.placeHolder("gdn_beta_raw", DataType.FLOAT, -1, -1, heads);
+            SDVariable alphaRaw = sd.placeHolder("gdn_alpha_raw", DataType.FLOAT, -1, -1, heads);
+            SDVariable stateIn = sd.placeHolder("gdn_state_in", DataType.FLOAT, -1, heads, d, d);
+
+            // Static 1D weights wrapped in castTo(FLOAT), matching LLaMAArchitecture GDN layers.
+            SDVariable dtBias = sd.var("model.layers.0.gdn.dt.bias",
+                    Nd4j.randn(DataType.FLOAT, heads).castTo(paramDt));
+            SDVariable ssmA = sd.var("model.layers.0.gdn.a",
+                    Transforms.abs(Nd4j.randn(DataType.FLOAT, heads)).neg().castTo(paramDt));
+            SDVariable dtBiasCast = dtBias.castTo("gdn_dt_bias_0", DataType.FLOAT);
+            SDVariable ssmACast = ssmA.castTo("gdn_decay_coeff_0", DataType.FLOAT);
+
+            SDVariable beta = sd.nn().sigmoid("gdn_beta_0", betaRaw);
+            SDVariable gate = sd.nn().softplus("gdn_sp_0", alphaRaw.add("gdn_a_bias_0", dtBiasCast))
+                    .mul("gdn_gate_0", ssmACast);
+
+            SDVariable[] gdrOut = new GatedDeltaRule(sd, q, k, v, beta, gate, stateIn).outputVariables();
+            sd.setOutputs(Arrays.asList(gdrOut[0].name(), gdrOut[1].name()));
+
+            SameDiff optimized = GraphOptimizer.optimize(sd, Arrays.asList(gdrOut[0].name(), gdrOut[1].name()));
+            logOpTypes(optimized, "After GDN static 1D cast cleanup (" + paramDt + ")");
+
+            int castCount = 0;
+            for (SameDiffOp op : optimized.getOps().values()) {
+                if ("cast".equals(op.getOp().opName())) {
+                    castCount++;
+                }
+            }
+            assertEquals(0, castCount,
+                    "Casts on static 1D " + paramDt + " ssm_a and dt.bias feeding gated_delta_rule must be eliminated");
+
+            // Verify bit-exact execution parity against unfused graph
+            Map<String, INDArray> feeds = new HashMap<>();
+            feeds.put("gdn_q", Nd4j.randn(DataType.FLOAT, 1, 2, heads, d).mul(0.2));
+            feeds.put("gdn_k", Nd4j.randn(DataType.FLOAT, 1, 2, heads, d).mul(0.2));
+            feeds.put("gdn_v", Nd4j.randn(DataType.FLOAT, 1, 2, heads, d).mul(0.2));
+            feeds.put("gdn_beta_raw", Nd4j.randn(DataType.FLOAT, 1, 2, heads).mul(0.2));
+            feeds.put("gdn_alpha_raw", Nd4j.randn(DataType.FLOAT, 1, 2, heads).mul(0.2));
+            feeds.put("gdn_state_in", Nd4j.zeros(DataType.FLOAT, 1, heads, d, d));
+
+            INDArray refY = sd.output(feeds, gdrOut[0].name()).get(gdrOut[0].name());
+            INDArray optY = optimized.output(feeds, gdrOut[0].name()).get(gdrOut[0].name());
+            double maxDiff = refY.sub(optY).amaxNumber().doubleValue();
+            assertTrue(maxDiff <= 1e-6, "GDN static cast fold diverged for " + paramDt + ": maxDiff=" + maxDiff);
+        }
     }
 
     private void logOpTypes(SameDiff sd, String label) {

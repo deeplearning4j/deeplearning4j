@@ -749,17 +749,38 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 // Keep casts feeding gated_delta_rule* ops or MTP hidden carry outputs:
                 // post-build weight quantization can lower upstream runtime tensors to HALF/BF16
                 // while SDVariable metadata still reports FLOAT.
+                // Exception: static CONSTANT/VARIABLE tensors whose backing INDArray already has
+                // outputDtype and cannot be re-quantized by QuantizeConstantsToFP16 (rank < 2 or
+                // length < MIN_ELEMENTS_FOR_LOW_PRECISION, e.g. 1D GDN ssm_a and dt.bias) are true
+                // no-op casts and safe to remove.
                 if (outputVar.contains("_gdn_fp32_cast") || outputVar.contains("_mtp_fp32_cast")) {
                     return false;
                 }
-                Variable outInternal = sd.getVariables().get(outputVar);
-                if (outInternal != null && outInternal.getInputsForOp() != null) {
-                    for (String consumerName : outInternal.getInputsForOp()) {
-                        SameDiffOp consumerOp = sd.getOps().get(consumerName);
-                        String cName = consumerOp != null && consumerOp.getOp() != null
-                                ? consumerOp.getOp().opName() : null;
-                        if ("gated_delta_rule".equals(cName) || "gated_delta_rule_with_prefix".equals(cName)) {
-                            return false;
+                boolean staticUnquantizableMatch = false;
+                if (inputSdVar != null && (inputSdVar.getVariableType() == VariableType.CONSTANT
+                        || inputSdVar.getVariableType() == VariableType.VARIABLE)) {
+                    INDArray backingArr = inputSdVar.getVariableType() == VariableType.CONSTANT
+                            ? (constantArrays != null ? constantArrays.getArray(inputVar) : null)
+                            : (variablesArrays != null ? variablesArrays.getArray(inputVar) : null);
+                    if (backingArr == null) {
+                        backingArr = sd.getArrForVarName(inputVar);
+                    }
+                    if (backingArr != null && backingArr.dataType() == outputDtype
+                            && (backingArr.rank() < 2
+                                || backingArr.length() < QuantizeConstantsToFP16.MIN_ELEMENTS_FOR_LOW_PRECISION)) {
+                        staticUnquantizableMatch = true;
+                    }
+                }
+                if (!staticUnquantizableMatch) {
+                    Variable outInternal = sd.getVariables().get(outputVar);
+                    if (outInternal != null && outInternal.getInputsForOp() != null) {
+                        for (String consumerName : outInternal.getInputsForOp()) {
+                            SameDiffOp consumerOp = sd.getOps().get(consumerName);
+                            String cName = consumerOp != null && consumerOp.getOp() != null
+                                    ? consumerOp.getOp().opName() : null;
+                            if ("gated_delta_rule".equals(cName) || "gated_delta_rule_with_prefix".equals(cName)) {
+                                return false;
+                            }
                         }
                     }
                 }
@@ -811,6 +832,49 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                             log.debug("Fused chained casts: {} absorbed into {}", producerOpName, op.getName());
                             return true;
                         }
+                    }
+                }
+            }
+
+            // Case 3: Fold cast of small static CONSTANT/VARIABLE tensors (e.g. 1D GDN ssm_a and
+            // dt.bias loaded as HALF under DEQUANTIZE_TO_FLOAT16 and cast to FLOAT on every step).
+            // Only fold tensors that QuantizeConstantsToFP16 will never re-quantize (rank < 2 or
+            // length < MIN_ELEMENTS_FOR_LOW_PRECISION) so the folded constant survives later passes.
+            if (inputSdVar != null && outputDtype != null && outputDtype.isNumerical()
+                    && (inputSdVar.getVariableType() == VariableType.CONSTANT
+                        || inputSdVar.getVariableType() == VariableType.VARIABLE)) {
+                List<String> graphOutputs = sd.outputs();
+                if (graphOutputs == null || !graphOutputs.contains(outputVar)) {
+                    INDArray backingArr = inputSdVar.getVariableType() == VariableType.CONSTANT
+                            ? (constantArrays != null ? constantArrays.getArray(inputVar) : null)
+                            : (variablesArrays != null ? variablesArrays.getArray(inputVar) : null);
+                    if (backingArr == null) {
+                        backingArr = sd.getArrForVarName(inputVar);
+                    }
+                    if (backingArr != null && backingArr.dataType() != outputDtype
+                            && backingArr.dataType().isNumerical()
+                            && (backingArr.rank() < 2
+                                || backingArr.length() < QuantizeConstantsToFP16.MIN_ELEMENTS_FOR_LOW_PRECISION)) {
+                        INDArray foldedArr = backingArr.castTo(outputDtype).dup('c');
+                        String tempName = FuseMixedPrecisionGatedMLP.uniqueVarName(sd, outputVar + "_cast_folded");
+                        sd.constant(tempName, foldedArr);
+                        OptimizationUtils.replaceOpInputsWith(sd, helper, outputVar, tempName);
+                        OptimizationUtils.removeOp(sd, helper, op.getName());
+                        OptimizationUtils.removeVariable(sd, helper, outputVar);
+                        sd.renameVariable(tempName, outputVar);
+                        if (constantArrays != null && constantArrays != sd.getConstantArrays()) {
+                            constantArrays.removeArray(tempName);
+                            constantArrays.setArray(outputVar, foldedArr);
+                        }
+                        if (helper != null) {
+                            helper.updateVariable(tempName, null);
+                            helper.updateVariable(outputVar, sd.getVariables().get(outputVar));
+                        }
+                        FuseMixedPrecisionGatedMLP.pruneUnusedWeight(
+                                sd, helper, inputVar, constantArrays, variablesArrays, graphOutputs);
+                        log.debug("Folded static cast {} ({} -> {}) into constant {}",
+                                op.getName(), backingArr.dataType(), outputDtype, outputVar);
+                        return true;
                     }
                 }
             }

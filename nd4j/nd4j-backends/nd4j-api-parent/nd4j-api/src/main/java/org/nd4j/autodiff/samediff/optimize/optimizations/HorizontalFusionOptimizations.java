@@ -651,6 +651,9 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                     case "slice":
                     case "permute":
                     case "transpose":
+                    case "concat":
+                    case "fused_gemm_swiglu":
+                    case "rms_norm_linear":
                         result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
                         return result;
 
@@ -671,7 +674,10 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                     case "matmul": {
                         if (inputs.size() == 2) {
                             INDArray w = getWeightArray(sd, constantArrays, variablesArrays, inputs.get(1));
-                            if (w != null && w.rank() == 2) {
+                            int wRank = (w != null)
+                                    ? w.rank()
+                                    : resolveRank(sd, constantArrays, variablesArrays, inputs.get(1), visiting, memo, depth + 1);
+                            if (wRank == 2) {
                                 result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
                                 return result;
                             }
