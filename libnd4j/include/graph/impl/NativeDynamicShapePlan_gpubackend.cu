@@ -112,6 +112,120 @@ namespace graph {
 void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
 void popOutputAxis1Slices();
 
+namespace dsp_host_arena {
+
+// Plan-owned pinned host capture arena.
+// Replaces per-segment cudaMallocHost(32MB) calls during graph capture: a 135-segment
+// plan (e.g. SmolDocling vision encoder) previously issued 134 separate 32MB cudaMallocHost
+// calls (~18ms OS page-pinning each = ~2.4s + 4.3GB pinned RAM) while bump-allocating
+// <1MB total across all segments. Segments borrow an uncommitted tail slice from the
+// plan's slab and commit only the 256B-aligned bytes actually consumed on capture success.
+// Failed / zero-node captures leave currentOffset untouched (zero waste, zero driver calls).
+// All slabs live until NativeDynamicShapePlan::platformFreeCaptureWorkspace(), after every
+// replay handle on the plan has been retired and destroyed.
+struct PlanCaptureHostArena {
+  std::vector<void*> slabs;
+  void* currentSlab = nullptr;
+  size_t currentSize = 0;
+  size_t currentOffset = 0;
+};
+
+struct PlanCaptureHostArenaRegistry {
+  std::mutex mtx;
+  std::unordered_map<const NativeDynamicShapePlan*, PlanCaptureHostArena> arenas;
+};
+
+static PlanCaptureHostArenaRegistry& getPlanCaptureHostArenaRegistry() {
+  static auto* registry = new PlanCaptureHostArenaRegistry();
+  return *registry;
+}
+
+cudaError_t acquirePlanCaptureHostSlice(const NativeDynamicShapePlan* plan,
+                                        size_t slabBytes,
+                                        void*& outBase,
+                                        size_t& outSize) {
+  outBase = nullptr;
+  outSize = 0;
+  if (plan == nullptr) return cudaErrorInvalidValue;
+
+  const size_t effectiveSlabBytes = std::max<size_t>(slabBytes, 4096ULL);
+  const size_t minRemainingBytes =
+      (effectiveSlabBytes >= 16ULL * 1024ULL * 1024ULL)
+          ? (8ULL * 1024ULL * 1024ULL)
+          : (effectiveSlabBytes / 2);
+
+  auto& reg = getPlanCaptureHostArenaRegistry();
+  {
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.arenas.find(plan);
+    if (it != reg.arenas.end()) {
+      auto& arena = it->second;
+      if (arena.currentSlab != nullptr &&
+          arena.currentSize >= arena.currentOffset &&
+          (arena.currentSize - arena.currentOffset) >= minRemainingBytes) {
+        outBase = static_cast<char*>(arena.currentSlab) + arena.currentOffset;
+        outSize = arena.currentSize - arena.currentOffset;
+        return cudaSuccess;
+      }
+    }
+  }
+
+  void* newSlab = nullptr;
+  cudaError_t err = cudaMallocHost(&newSlab, effectiveSlabBytes);
+  if (err != cudaSuccess) {
+    return err;
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto& arena = reg.arenas[plan];
+    arena.slabs.push_back(newSlab);
+    arena.currentSlab = newSlab;
+    arena.currentSize = effectiveSlabBytes;
+    arena.currentOffset = 0;
+    outBase = newSlab;
+    outSize = effectiveSlabBytes;
+  }
+  return cudaSuccess;
+}
+
+void commitPlanCaptureHostSlice(const NativeDynamicShapePlan* plan,
+                                void* sliceBase,
+                                size_t usedBytes) {
+  if (plan == nullptr || sliceBase == nullptr || usedBytes == 0) return;
+  const size_t alignedUsed = (usedBytes + 255ULL) & ~size_t(255ULL);
+  auto& reg = getPlanCaptureHostArenaRegistry();
+  std::lock_guard<std::mutex> lock(reg.mtx);
+  auto it = reg.arenas.find(plan);
+  if (it == reg.arenas.end()) return;
+  auto& arena = it->second;
+  if (arena.currentSlab == nullptr) return;
+  char* expectedBase = static_cast<char*>(arena.currentSlab) + arena.currentOffset;
+  if (expectedBase != static_cast<char*>(sliceBase)) return;
+  const size_t avail = arena.currentSize - arena.currentOffset;
+  arena.currentOffset += (alignedUsed <= avail) ? alignedUsed : avail;
+}
+
+void freePlanCaptureHostArena(const NativeDynamicShapePlan* plan) {
+  if (plan == nullptr) return;
+  std::vector<void*> slabsToFree;
+  {
+    auto& reg = getPlanCaptureHostArenaRegistry();
+    std::lock_guard<std::mutex> lock(reg.mtx);
+    auto it = reg.arenas.find(plan);
+    if (it == reg.arenas.end()) return;
+    slabsToFree = std::move(it->second.slabs);
+    reg.arenas.erase(it);
+  }
+  for (void* slab : slabsToFree) {
+    if (slab != nullptr) {
+      cudaFreeHost(slab);
+    }
+  }
+}
+
+}  // namespace dsp_host_arena
+
 // Path of a flag-gated Triton graph diagnostic file (DOT export, graph stats)
 // in tritonDiagnosticDir() -- the configured dump dir, else
 // ~/.kompile/cache/triton/triton_dump, never the OS temp dir. The directory is
@@ -5324,11 +5438,14 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
       // but the graph's H2D memcpy node bakes the source address — reading freed memory on
       // launch causes SIGSEGV. The pinned workspace persists for the graph's lifetime.
       void* captureHostWs = nullptr;
+      size_t captureHostWsSize = 0;
       {
-        auto hostWsErr = cudaMallocHost(&captureHostWs, TRITON_CAPTURE_HOST_WORKSPACE_SIZE);
+        auto hostWsErr = dsp_host_arena::acquirePlanCaptureHostSlice(
+            this, TRITON_CAPTURE_HOST_WORKSPACE_SIZE, captureHostWs, captureHostWsSize);
         if (hostWsErr != cudaSuccess) {
           DebugHelper::clearExpectedCudaError(hostWsErr, "composite_capture: cudaMallocHost failed");
           captureHostWs = nullptr;
+          captureHostWsSize = 0;
           // Host workspace allocation failed — H2D copies during capture will use
           // non-pinned _primaryBuffer directly. When temporary arrays (axis/dimension
           // params for gap ops) are freed after the op completes, the graph's H2D
@@ -5351,19 +5468,16 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                         seg.def.startSlot, seg.def.endSlot, deviceId,
                         static_cast<int>(hostWsErr), cudaGetErrorString(hostWsErr));
         } else {
-          DSP_DIAG(MEMORY, "allocated %zuMB pinned host workspace for Triton capture seg[%d-%d]",
-                   TRITON_CAPTURE_HOST_WORKSPACE_SIZE / (1024*1024), seg.def.startSlot, seg.def.endSlot);
+          DSP_DIAG(MEMORY, "acquired %zuKB pinned host workspace slice for Triton capture seg[%d-%d]",
+                   captureHostWsSize / 1024, seg.def.startSlot, seg.def.endSlot);
         }
       }
       tl_captureHostWorkspace = captureHostWs;
-      tl_captureHostWorkspaceSize = (captureHostWs != nullptr) ? TRITON_CAPTURE_HOST_WORKSPACE_SIZE : 0;
+      tl_captureHostWorkspaceSize = (captureHostWs != nullptr) ? captureHostWsSize : 0;
       tl_captureHostWorkspaceOffset = 0;
-      // Track the host workspace as a captured host pointer for lifetime management.
-      // On successful capture, this moves to the replay handle (addCapturedHostPtr).
-      // On failure, it's freed immediately (line below at tl_capturedHostPtrs cleanup).
-      if (captureHostWs != nullptr) {
-        tl_capturedHostPtrs.push_back(captureHostWs);
-      }
+      // Plan-owned arena owns the backing slab (freed in platformFreeCaptureWorkspace()
+      // after all replay handles are retired). Do NOT push onto tl_capturedHostPtrs;
+      // only commit the bump offset on successful capture.
 
       // Set capture stream so captureSafeStreamOrDefault() routes ops to the correct stream.
       // Resolve null ctx.cudaStr to LaunchContext default to match the actual capture stream
@@ -7138,8 +7252,13 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
              tl_capturedModules.pop_back();
            }
            // A live-gap-only schedule never starts CUDA capture, so no replay
-           // handle can own the pinned capture workspace. Free it immediately.
-           // Captured schedules transfer that ownership to their handle.
+           // handle can own the pinned capture workspace. Free any non-arena
+           // host ptrs immediately; commit the plan host arena slice only when
+           // at least one unit was actually captured.
+           if (hasCapturedUnits && tl_captureHostWorkspace != nullptr) {
+             dsp_host_arena::commitPlanCaptureHostSlice(
+                 this, tl_captureHostWorkspace, tl_captureHostWorkspaceOffset);
+           }
            captureScope.commit(!hasCapturedUnits);
            restoreSlotStates(slots_, seg.def.startSlot, seg.def.endSlot, savedSlotPhasesTriton);
 
@@ -7327,27 +7446,25 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         restoreSlotStates(slots_, seg.def.startSlot, seg.def.endSlot, savedSlotPhasesTriton);
       } else {
       // Pinned host workspace for H2D source copies during capture. The capture
-      // preamble already allocated this scope's block, bound it in
-      // tl_captureHostWorkspace and tracked it in tl_capturedHostPtrs. Composite
-      // capture did not start, so no graph reads it yet and this capture adopts
-      // it. A second block allocated here, with the tracking list reset below,
-      // left the preamble's block with no owner: 32 MB of pinned host memory per
-      // monolithic capture that no handle or cleanup could ever free.
-      // A block is allocated here only when the preamble's is gone, and BEFORE
-      // beginCapture — cudaMallocHost is NOT capture-safe and will invalidate
-      // the capture context if called during stream capture.
+      // preamble already acquired an uncommitted slice from the plan's pinned
+      // host arena into tl_captureHostWorkspace. If present, adopt it directly;
+      // otherwise acquire a slice BEFORE beginCapture (cudaMallocHost is NOT
+      // capture-safe). Slabs are owned by the plan's host arena (never pushed
+      // onto tl_capturedHostPtrs) and committed only on capture success.
       void* monolithicCaptureHostWs = nullptr;
-      const bool adoptsPreambleHostWs =
-          tl_captureHostWorkspace != nullptr &&
-          std::find(tl_capturedHostPtrs.begin(), tl_capturedHostPtrs.end(),
-                    static_cast<void*>(tl_captureHostWorkspace)) != tl_capturedHostPtrs.end();
+      size_t monolithicCaptureHostWsSize = 0;
+      const bool adoptsPreambleHostWs = (tl_captureHostWorkspace != nullptr);
       if (adoptsPreambleHostWs) {
         monolithicCaptureHostWs = tl_captureHostWorkspace;
+        monolithicCaptureHostWsSize = tl_captureHostWorkspaceSize;
       } else {
-        auto hostWsErr = cudaMallocHost(&monolithicCaptureHostWs, TRITON_CAPTURE_HOST_WORKSPACE_SIZE);
+        auto hostWsErr = dsp_host_arena::acquirePlanCaptureHostSlice(
+            this, TRITON_CAPTURE_HOST_WORKSPACE_SIZE,
+            monolithicCaptureHostWs, monolithicCaptureHostWsSize);
         if (hostWsErr != cudaSuccess) {
           DebugHelper::clearExpectedCudaError(hostWsErr, "monolithic_capture: cudaMallocHost failed");
           monolithicCaptureHostWs = nullptr;
+          monolithicCaptureHostWsSize = 0;
           DSP_DIAG(MEMORY, "MONOLITHIC: cudaMallocHost for capture host workspace failed (%zuMB) — "
                    "H2D copies during capture will use non-pinned buffers",
                    TRITON_CAPTURE_HOST_WORKSPACE_SIZE / (1024*1024));
@@ -7388,18 +7505,14 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
         // "called during CUDA graph capture but NO capture workspace is set".
         bindCaptureWorkspaceTls(seg.exec.replayHandle.get(), "monolithic_capture");
         if (adoptsPreambleHostWs) {
-          // The adopted block stays tracked for the handle (or the failure
-          // cleanup) to take; only the pointer-table cache is per captured graph.
+          // Only the pointer-table cache is per captured graph.
           clearCaptureReplicateCacheTls("monolithic_capture");
         } else {
           clearCaptureScopedCachesTls("monolithic_capture");
-          if (monolithicCaptureHostWs != nullptr) {
-            tl_capturedHostPtrs.push_back(monolithicCaptureHostWs);
-          }
         }
 
         tl_captureHostWorkspace = monolithicCaptureHostWs;
-        tl_captureHostWorkspaceSize = (monolithicCaptureHostWs != nullptr) ? TRITON_CAPTURE_HOST_WORKSPACE_SIZE : 0;
+        tl_captureHostWorkspaceSize = (monolithicCaptureHostWs != nullptr) ? monolithicCaptureHostWsSize : 0;
         tl_captureHostWorkspaceOffset = 0;
 
         // External inputs are already synced to device (syncToDevice before capture).
@@ -7673,20 +7786,20 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           }
           clearCaptureScopedCachesTls("native_recapture");
 
-          // Allocate fresh pinned host workspace for the re-capture
+          // Re-acquire uncommitted pinned host workspace slice from plan arena for re-capture
           {
             void* recaptureHostWs = nullptr;
-            auto hostWsErr = cudaMallocHost(&recaptureHostWs, TRITON_CAPTURE_HOST_WORKSPACE_SIZE);
+            size_t recaptureHostWsSize = 0;
+            auto hostWsErr = dsp_host_arena::acquirePlanCaptureHostSlice(
+                this, TRITON_CAPTURE_HOST_WORKSPACE_SIZE, recaptureHostWs, recaptureHostWsSize);
             if (hostWsErr != cudaSuccess) {
               DebugHelper::clearExpectedCudaError(hostWsErr, "native_recapture: cudaMallocHost failed");
               recaptureHostWs = nullptr;
+              recaptureHostWsSize = 0;
             }
             tl_captureHostWorkspace = recaptureHostWs;
-            tl_captureHostWorkspaceSize = (recaptureHostWs != nullptr) ? TRITON_CAPTURE_HOST_WORKSPACE_SIZE : 0;
+            tl_captureHostWorkspaceSize = (recaptureHostWs != nullptr) ? recaptureHostWsSize : 0;
             tl_captureHostWorkspaceOffset = 0;
-            if (recaptureHostWs != nullptr) {
-              tl_capturedHostPtrs.push_back(recaptureHostWs);
-            }
           }
 
           int slotsExecuted = 0;
@@ -8467,13 +8580,11 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           return reportCaptureError(this, seg, "execute_during_capture", cudaGetLastError(), deviceId);
         }
       } else {
-        // beginCapture failed — free the host workspace allocated above. An
-        // adopted block is still tracked in tl_capturedHostPtrs; abortCapture
-        // below frees it, and freeing it here as well would free it twice.
-        if (!adoptsPreambleHostWs && monolithicCaptureHostWs != nullptr) {
-          cudaFreeHost(monolithicCaptureHostWs);
-          monolithicCaptureHostWs = nullptr;
-        }
+        // beginCapture failed — monolithicCaptureHostWs is an uncommitted slice of
+        // the plan's pinned host arena, so leaving it uncommitted reclaims it
+        // immediately with zero driver calls.
+        monolithicCaptureHostWs = nullptr;
+        monolithicCaptureHostWsSize = 0;
         int deviceId = 0;
         cudaGetDevice(&deviceId);
 
@@ -8554,8 +8665,12 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
       // Teardown order (TLS cleanup, context pop, cuBLAS restore) is owned by captureScope.commit
       // below, after the pinned host pointers and the captured modules move to the replay handle.
 
-      // Pinned host ptrs: on success move to replay handle, on failure free.
+      // Pinned host ptrs: on success commit arena slice and move non-arena ptrs to replay handle.
       if (usedTritonGraphCapture && seg.exec.replayHandle) {
+        if (tl_captureHostWorkspace != nullptr) {
+          dsp_host_arena::commitPlanCaptureHostSlice(
+              this, tl_captureHostWorkspace, tl_captureHostWorkspaceOffset);
+        }
         // MOVE, not copy: a pointer leaves tl_capturedHostPtrs the moment the handle takes it.
         // The handle's add runs first, so a throwing add leaves the pointer in TLS (its only
         // owner); the pop that follows cannot throw. Exactly one owner at every instant, so an

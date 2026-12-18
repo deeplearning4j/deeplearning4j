@@ -88,6 +88,16 @@ extern thread_local bool tl_dspWaiterLegacyOrdered;
 
 namespace graph {
 
+namespace dsp_host_arena {
+cudaError_t acquirePlanCaptureHostSlice(const NativeDynamicShapePlan* plan,
+                                        size_t slabBytes,
+                                        void*& outBase,
+                                        size_t& outSize);
+void commitPlanCaptureHostSlice(const NativeDynamicShapePlan* plan,
+                                void* sliceBase,
+                                size_t usedBytes);
+}  // namespace dsp_host_arena
+
 static Status cudaGraphFailure(const char* format, ...) {
   char message[512];
   va_list args;
@@ -2371,13 +2381,16 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
     }
   }
 
-  // Allocate pinned host workspace for H2D source copies during capture.
-  // This eliminates cudaMallocHost calls during capture — all host data for
-  // graph H2D memcpy nodes is bump-allocated from this pre-allocated buffer.
+  // Acquire a pinned host workspace slice from the plan-owned arena for H2D
+  // source copies during capture. Eliminates per-segment cudaMallocHost(32MB)
+  // driver calls while keeping committed slices alive until plan teardown.
   void* captureHostWs = nullptr;
-  auto hostWsErr = cudaMallocHost(&captureHostWs, CAPTURE_HOST_WORKSPACE_SIZE);
+  size_t captureHostWsSize = 0;
+  auto hostWsErr = dsp_host_arena::acquirePlanCaptureHostSlice(
+      this, CAPTURE_HOST_WORKSPACE_SIZE, captureHostWs, captureHostWsSize);
   if (hostWsErr != cudaSuccess) {
     captureHostWs = nullptr;
+    captureHostWsSize = 0;
     DSP_THROW_CUDA(MEMORY, hostWsErr,
                    "capture host workspace allocation failed (%zu bytes) for seg[%d-%d]",
                    CAPTURE_HOST_WORKSPACE_SIZE, seg.def.startSlot, seg.def.endSlot);
@@ -2386,17 +2399,13 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   // RAII guard manages all capture TLS. On scope exit:
   // - restores previous tl_graphCaptureStream
   // - clears workspace/host workspace TLS
-  // - frees captured host ptrs if commit() was not called
+  // - frees non-arena captured host ptrs if commit() was not called
   CaptureStateGuard captureGuard(resolvedCaptureStream,
       seg.exec.replayHandle->getWorkspacePtr(),
       seg.exec.replayHandle->getWorkspaceBytes(),
       captureHostWs,
-      (captureHostWs != nullptr) ? CAPTURE_HOST_WORKSPACE_SIZE : 0,
+      (captureHostWs != nullptr) ? captureHostWsSize : 0,
       /*owner=*/this);
-
-  if (captureHostWs != nullptr) {
-    captureGuard.trackHostPtr(captureHostWs);
-  }
 
   // Ensure stable plan-owned staging buffers for variable (placeholder) inputs
   // BEFORE capture begins. The graph will bake in the staging buffer device pointers,
@@ -3337,6 +3346,10 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   // Publish ownership BEFORE the first asynchronous launch. Post-launch
   // fixup or completion bookkeeping can throw/fail; the capture guard must not
   // free TLS resources while an already submitted graph is still using them.
+  if (tl_captureHostWorkspace != nullptr) {
+    dsp_host_arena::commitPlanCaptureHostSlice(
+        this, tl_captureHostWorkspace, tl_captureHostWorkspaceOffset);
+  }
   while (!tl_capturedHostPtrs.empty()) {
     seg.exec.replayHandle->addCapturedHostPtr(tl_capturedHostPtrs.back());
     tl_capturedHostPtrs.pop_back();

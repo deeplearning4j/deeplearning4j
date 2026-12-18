@@ -133,6 +133,10 @@ void dspPublishThreadCompletionEvent(void* streamPtr);
 
 namespace graph {
 
+namespace dsp_host_arena {
+void freePlanCaptureHostArena(const NativeDynamicShapePlan* plan);
+}  // namespace dsp_host_arena
+
 namespace {
 
 // Every graph backend this artifact catalogs evicts the compiled state it keys on these live segment
@@ -3366,6 +3370,10 @@ void NativeDynamicShapePlan::platformFreeCaptureWorkspace() {
   sharedCaptureWorkspace_ = nullptr;
   sharedCaptureWorkspaceBytes_ = 0;
   sharedCaptureWorkspaceDevice_ = -1;
+
+  // Release plan-owned pinned host capture arena slabs only after all replay
+  // handles above have been retired and destroyed.
+  dsp_host_arena::freePlanCaptureHostArena(this);
 
   // Workspace frees are stream ordered. Drain the pool's tracked free streams
   // and release newly unreserved pages at this ownership boundary so sequential
