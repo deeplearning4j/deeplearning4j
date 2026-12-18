@@ -413,11 +413,15 @@ Status NativeDynamicShapePlan::segDispatchWarmup(
   DSP_SEG_EVENT(seg, WARMUP_START, "phase=%s", planLifecycle_.displayName());
   auto warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
 
+  bool skipRedundantCompile = false;
   if (!planLifecycle_.isSlotBySlot() && warmupStatus == Status::OK && seg.exec.executionCount == 1
       && !Environment::getInstance().dspFreezeRecompile()) {
     if (!seg.def.shapeKeyState.neverCompiled()) {
       seg.exec.executionCount = 2;
       seg.exec.cachedShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+      if (seg.resolvedGraphBackend != nullptr && seg.exec.segPhase.needsWarmup()) {
+        skipRedundantCompile = true;
+      }
       DSP_SEG_EVENT(seg, SHAPE_KEY_MATCHED, "Post-freeze warmup: skipping recompile "
                     "(already compiled, bumped executionCount to 2)");
     } else {
@@ -430,12 +434,22 @@ Status NativeDynamicShapePlan::segDispatchWarmup(
     for (int si = 0; si < static_cast<int>(segments_.size()); si++) {
       if (&segments_[si] == &seg) { wuSegIdx = si; break; }
     }
-    DSP_TRACE_LIFECYCLE(trace_,
-                        static_cast<int8_t>(wuSegIdx),
-                        static_cast<uint8_t>(seg.exec.segPhase.toLegacyCode()),
-                        static_cast<uint8_t>(SegmentLifecycleState::NEEDS_COMPILE),
-                        static_cast<uint32_t>(executeCount_));
-    SegmentLifecycle::markWarmupDone(seg.exec);
+    if (skipRedundantCompile) {
+      DSP_TRACE_LIFECYCLE(trace_,
+                          static_cast<int8_t>(wuSegIdx),
+                          static_cast<uint8_t>(seg.exec.segPhase.toLegacyCode()),
+                          static_cast<uint8_t>(SegmentLifecycleState::CAPTURE_PENDING),
+                          static_cast<uint32_t>(executeCount_));
+      SegmentLifecycle::skipToCapturing(seg.exec, seg.resolvedGraphBackend->name(),
+                                        seg.def.startSlot, seg.def.endSlot);
+    } else {
+      DSP_TRACE_LIFECYCLE(trace_,
+                          static_cast<int8_t>(wuSegIdx),
+                          static_cast<uint8_t>(seg.exec.segPhase.toLegacyCode()),
+                          static_cast<uint8_t>(SegmentLifecycleState::NEEDS_COMPILE),
+                          static_cast<uint32_t>(executeCount_));
+      SegmentLifecycle::markWarmupDone(seg.exec);
+    }
   }
   return warmupStatus;
 }

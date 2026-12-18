@@ -2147,6 +2147,98 @@ static bool isCaptureSafeInPlaceDpaV2(const NativeSlot& slot,
   return true;
 }
 
+static bool isCaptureSafeStatelessDpaV2(const NativeSlot& slot,
+                                        NDArray** outputSlots, int totalOutputSlots,
+                                        NDArray** externalArrays, int numExt) {
+  if (slot.ident.opName != "dot_product_attention_v2" ||
+      slot.wiring.numInputs < 3 || slot.wiring.numInputs > 5 ||
+      slot.wiring.numOutputs < 1 ||
+      slot.wiring.inputSourceIndices == nullptr || slot.wiring.outputSlotIndices == nullptr) {
+    return false;
+  }
+  const double dropout = (slot.args.numTArgs > 1 && slot.args.tArgs != nullptr) ? slot.args.tArgs[1] : 0.0;
+  const bool training = (slot.args.numBArgs > 1 && slot.args.bArgs != nullptr) ? slot.args.bArgs[1] : false;
+  if (training && dropout > 0.0) {
+    return false;
+  }
+  if (outputSlots == nullptr || externalArrays == nullptr) {
+    return true;
+  }
+  auto resolveIn = [&](int idx) -> NDArray* {
+    if (idx >= slot.wiring.numInputs) return nullptr;
+    const int src = slot.wiring.inputSourceIndices[idx];
+    if (src >= 0 && src < totalOutputSlots) return outputSlots[src];
+    if (src < 0) {
+      const int extIdx = -(src + 1);
+      if (extIdx >= 0 && extIdx < numExt) return externalArrays[extIdx];
+    }
+    return nullptr;
+  };
+  auto resolveOut = [&](int idx) -> NDArray* {
+    if (idx >= slot.wiring.numOutputs) return nullptr;
+    const int outSi = slot.wiring.outputSlotIndices[idx];
+    return (outSi >= 0 && outSi < totalOutputSlots) ? outputSlots[outSi] : nullptr;
+  };
+
+  NDArray* q = resolveIn(0);
+  NDArray* v = resolveIn(1);
+  NDArray* k = resolveIn(2);
+  NDArray* qMask = resolveIn(3);
+  NDArray* vMask = resolveIn(4);
+  NDArray* out0 = resolveOut(0);
+  NDArray* auxScores = resolveOut(1);
+  NDArray* auxLogits = resolveOut(2);
+  NDArray* dropoutMask = resolveOut(3);
+
+  if (q == nullptr || k == nullptr || v == nullptr || out0 == nullptr ||
+      q->isEmpty() || k->isEmpty() || v->isEmpty() || out0->isEmpty()) {
+    return false;
+  }
+  if (q->rankOf() != 4 || k->rankOf() != 4 || v->rankOf() != 4 || out0->rankOf() != 4) {
+    return false;
+  }
+  if ((qMask != nullptr && !qMask->isEmpty() && qMask->rankOf() > 0) ||
+      (vMask != nullptr && !vMask->isEmpty() && vMask->rankOf() > 0)) {
+    return false;
+  }
+  if ((auxScores != nullptr && !auxScores->isEmpty()) ||
+      (auxLogits != nullptr && !auxLogits->isEmpty()) ||
+      (dropoutMask != nullptr && !dropoutMask->isEmpty())) {
+    return false;
+  }
+
+  const DataType dt = q->dataType();
+  const bool directFloat = (dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16);
+  if (!directFloat || k->dataType() != dt || v->dataType() != dt || out0->dataType() != dt) {
+    return false;
+  }
+
+  const LongType batch = q->sizeAt(0);
+  const LongType seqQ = q->sizeAt(1);
+  const LongType numHeads = q->sizeAt(2);
+  const LongType headDim = q->sizeAt(3);
+  const LongType seqKV = k->sizeAt(1);
+  const LongType numKvHeads = k->sizeAt(2);
+  const LongType valueDim = v->sizeAt(3);
+  if (batch <= 0 || batch > 65535 || seqQ <= 0 || seqKV <= 0 ||
+      numHeads <= 0 || numHeads > 65535 || numKvHeads <= 0 || (numHeads % numKvHeads) != 0 ||
+      headDim <= 0 || headDim > 256 || valueDim <= 0 || valueDim > 256) {
+    return false;
+  }
+  if (k->sizeAt(0) != batch || k->sizeAt(3) != headDim ||
+      v->sizeAt(0) != batch || v->sizeAt(1) != seqKV || v->sizeAt(2) != numKvHeads ||
+      out0->sizeAt(0) != batch || out0->sizeAt(1) != seqQ ||
+      out0->sizeAt(2) != numHeads || out0->sizeAt(3) != valueDim) {
+    return false;
+  }
+
+  // Match FlashAttentionHelper::forward4D direct fusedGQADecodeCuda eligibility exactly
+  // (zero workspace allocations, zero permute copies, single capture-safe CUDA kernel launch).
+  const int headsPerKvHead = static_cast<int>(numHeads / numKvHeads);
+  return (seqQ == 1) || (headsPerKvHead > 1) ||
+         (seqQ >= 32 && (seqKV > 256 || dt == DataType::HALF || dt == DataType::BFLOAT16));
+}
+
 static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot, bool mergeViews,
                                   NDArray** outputSlots, int totalOutputSlots,
                                   NDArray** externalArrays, int numExt) {
@@ -2219,7 +2311,8 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
     bool usesExternalWorkspace = slots[s].hasOpTrait(sd::ops::OP_TRAIT_EXTERNAL_WORKSPACE);
     if (slots[s].hasOpTrait(sd::ops::OP_TRAIT_ATTENTION) &&
         !isCaptureSafeInPlaceOnnxMha(slots[s], outputSlots, totalOutputSlots, externalArrays, numExt) &&
-        !isCaptureSafeInPlaceDpaV2(slots[s], outputSlots, totalOutputSlots, externalArrays, numExt)) {
+        !isCaptureSafeInPlaceDpaV2(slots[s], outputSlots, totalOutputSlots, externalArrays, numExt) &&
+        !isCaptureSafeStatelessDpaV2(slots[s], outputSlots, totalOutputSlots, externalArrays, numExt)) {
       DSP_DIAG(SEGMENT,
                "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' has OP_TRAIT_ATTENTION "
                "(effective=live_gap)",

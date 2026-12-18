@@ -99,6 +99,7 @@
 #include <graph/gpu/TritonGraphBackend.h>
 #endif
 #include <graph/GraphBackendNames.h>
+#include <graph/RoutingPolicySegmentHelpers.h>
 #include <graph/kernelspec/KernelSpec.h>
 
 #include <algorithm>
@@ -1633,9 +1634,21 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
         numExternalInputs, outputSlots_, totalOutputSlots_, task.shapeKey,
         numSlots_, requestedOutputSlotIndices_, numRequestedOutputs_);
     if (lowering.succeeded()) {
-      seg.setResolvedGraphBackend(lowering.backend, backendRequest);
-      seg.def.shapeKeyState.markCompiled(task.shapeKey);
-      precompileOk++;
+      const auto& audit = lowering.attempts.back().audit;
+      const SegmentCompilationCoverage coverage = segmentCompilationCoverage(
+          audit, *lowering.backend, backendRequest, slots_, seg.def.startSlot, seg.def.endSlot);
+      if (coverage.failure.empty()) {
+        seg.setResolvedGraphBackend(lowering.backend, backendRequest);
+        seg.compilationAudit = audit;
+        seg.def.shapeKeyState.markCompiled(task.shapeKey);
+        precompileOk++;
+      } else {
+        DSP_DIAG(COMPILE,
+                 "NativeDSP::precompile: incomplete coverage for seg[%d-%d] backend=%s: %s",
+                 seg.def.startSlot, seg.def.endSlot, lowering.backend->name(),
+                 coverage.failure.c_str());
+        precompileFail++;
+      }
     } else {
       if (lowering.prerequisiteBlocked()) {
         DSP_DIAG(COMPILE,
