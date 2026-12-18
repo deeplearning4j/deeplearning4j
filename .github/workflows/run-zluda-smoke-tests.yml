@@ -80,7 +80,6 @@ jobs:
         with:
           java-version: 11
           distribution: 'temurin'
-          cache: 'maven'
 
       - name: Configure Maven snapshot repository
         shell: bash

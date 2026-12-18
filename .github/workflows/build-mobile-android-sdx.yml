@@ -133,7 +133,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
+
+      - name: Set up Python 3.10 and boto3 for R2 cache
+        id: r2-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Install boto3 for R2 cache
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" -m pip install --disable-pip-version-check --quiet 'boto3==1.40.76'
 
       - name: Set up Rust toolchain with Android arm64 target
         uses: dtolnay/rust-toolchain@stable
@@ -152,6 +163,9 @@ jobs:
         uses: ./.github/actions/setup-sccache-linux
         with:
           start-server: "false"
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          python-executable: ${{ steps.r2-python.outputs.python-path }}
 
       - name: Ensure Android NDK ${{ env.ANDROID_NDK_REVISION }}
         id: ndk
@@ -213,10 +227,17 @@ jobs:
       - name: Restore Tensor G3 Android ARM Compute dep-cache
         if: matrix.variant == 'tensor-g3'
         id: acl-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b
-          key: tensor-g3-armcompute-v25.04-a0b2f80b-ndk-${{ env.ANDROID_NDK_REVISION }}-v1
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py restore \
+            --name tensor-g3-armcompute \
+            --key "tensor-g3-armcompute-v25.04-a0b2f80b-ndk-${{ env.ANDROID_NDK_REVISION }}-v1" \
+            --destination '~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b' \
+            --optional-credentials
 
       - name: Build Tensor G3 Android ARM Compute v25.04 (NDK libc++)
         if: matrix.variant == 'tensor-g3' && steps.acl-cache.outputs.cache-hit != 'true'
@@ -277,10 +298,19 @@ jobs:
 
       - name: Save Tensor G3 Android ARM Compute dep-cache eagerly
         if: matrix.variant == 'tensor-g3' && steps.acl-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b
-          key: tensor-g3-armcompute-v25.04-a0b2f80b-ndk-${{ env.ANDROID_NDK_REVISION }}-v1
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py publish \
+            --name tensor-g3-armcompute \
+            --identity "${{ steps.acl-cache.outputs.cache-identity }}" \
+            --source '~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b' \
+            --cache-hit "${{ steps.acl-cache.outputs.cache-hit }}" \
+            --skip-if-hit true \
+            --optional-credentials
 
       - name: Build and verify Android arm64 SDX AAR (${{ matrix.variant }})
         shell: bash

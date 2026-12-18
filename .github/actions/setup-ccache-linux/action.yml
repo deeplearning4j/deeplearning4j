@@ -72,13 +72,20 @@ runs:
           echo "RESTORE_KEYS_EOF"
         } >> "$GITHUB_OUTPUT"
 
-    - name: Restore ccache
+    - name: Restore ccache from R2
       id: ccache-restore
-      uses: actions/cache/restore@v4
-      with:
-        path: ~/.ccache
-        key: ${{ steps.ccache-keys.outputs.restore-key }}
-        restore-keys: ${{ steps.ccache-restore-keys.outputs.keys }}
+      shell: bash
+      run: |
+        set -Eeuo pipefail
+        if [ -f release/github/r2-cache.py ]; then
+          python3 release/github/r2-cache.py restore \
+            --name ccache-linux \
+            --key "${{ steps.ccache-keys.outputs.restore-key }}" \
+            --destination '~/.ccache' \
+            --optional-credentials
+        else
+          printf 'cache-hit=false\n' >>"${GITHUB_OUTPUT}"
+        fi
 
     - name: Configure ccache
       shell: bash

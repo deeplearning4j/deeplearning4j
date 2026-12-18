@@ -27,6 +27,7 @@ worker = load("r2_prepare_worker", "release/github/prepare-worker.py")
 builder = load("r2_build_platform", "release/aws/build-platform.py")
 transport = load("r2_cloud_io", "release/aws/cloud-io.py")
 dependency = load("r2_dependency_cache", "release/github/dependency-cache.py")
+r2_cache = load("r2_cache_helper", "release/github/r2-cache.py")
 
 
 def cache_config():
@@ -193,6 +194,95 @@ class R2CacheTests(unittest.TestCase):
              self.assertRaisesRegex(ValueError, "unsupported compilerCache.backend 'azure'"):
             builder.configure_compiler_cache({"compilerCache": {"backend": "azure"}}, Path(temporary), {})
 
+    def test_r2_cache_helper_identity_restore_and_publish_contracts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "ws"
+            workspace.mkdir()
+            (workspace / "pom.xml").write_text("<project>v1</project>\n", encoding="utf-8")
+            dest = root / "dest"
+            gh_out = root / "github_output.txt"
+
+            # Identity is deterministic and sensitive to --key-file contents.
+            args1 = r2_cache.build_parser().parse_args([
+                "restore", "--name", "maven-m2", "--key", "maven-m2-v1-Linux-X64",
+                "--key-file", "pom.xml", "--workspace", str(workspace),
+                "--destination", str(dest),
+            ])
+            id1 = r2_cache.compute_identity(args1)
+            (workspace / "pom.xml").write_text("<project>v2</project>\n", encoding="utf-8")
+            id2 = r2_cache.compute_identity(args1)
+            self.assertEqual(64, len(id1))
+            self.assertNotEqual(id1, id2)
+
+            # Fail-closed without credentials unless --optional-credentials is set.
+            with patch.dict(os.environ, {}, clear=True):
+                with self.assertRaises(ValueError):
+                    r2_cache.r2_env({}, optional_credentials=False)
+                self.assertIsNone(r2_cache.r2_env({}, optional_credentials=True))
+
+            # Optional credentials cleanly emit cache-hit=false and exit 0.
+            with patch.dict(os.environ, {}, clear=True):
+                rc = r2_cache.main([
+                    "restore", "--name", "sccache-patched", "--key", "test-k",
+                    "--destination", str(dest), "--github-output", str(gh_out),
+                    "--optional-credentials",
+                ])
+                self.assertEqual(0, rc)
+            out_text = gh_out.read_text(encoding="utf-8")
+            self.assertIn("cache-hit=false\n", out_text)
+            self.assertIn("cache-identity=", out_text)
+
+            # Restore miss (MISS_EXIT_CODE == 3) records cache-hit=false; publish skips empty source.
+            self.assertEqual(dependency.MISS_EXIT_CODE, r2_cache.MISS_EXIT_CODE)
+            fake_env = {"R2_ACCESS_KEY_ID": "ak", "R2_SECRET_ACCESS_KEY": "sk"}
+            with patch.dict(os.environ, fake_env, clear=True), \
+                 patch.object(r2_cache, "ensure_boto3"), \
+                 patch.object(r2_cache.subprocess, "run", return_value=MagicMock(returncode=dependency.MISS_EXIT_CODE)) as mock_run:
+                gh_out.unlink()
+                rc = r2_cache.main([
+                    "restore", "--name", "libnd4j-dep-cache", "--key", "k1",
+                    "--destination", str(dest), "--github-output", str(gh_out),
+                ])
+                self.assertEqual(0, rc)
+                self.assertIn("cache-hit=false\n", gh_out.read_text(encoding="utf-8"))
+                self.assertEqual(1, mock_run.call_count)
+
+                # Empty destination does not publish.
+                rc = r2_cache.main([
+                    "publish", "--name", "libnd4j-dep-cache", "--identity", id1,
+                    "--source", str(dest), "--cache-hit", "false",
+                ])
+                self.assertEqual(0, rc)
+                self.assertEqual(1, mock_run.call_count)
+
+                # Populated destination publishes on miss; unchanged hit skips; changed hit publishes.
+                dest.mkdir()
+                (dest / "item.bin").write_bytes(b"abc")
+                fp_before = r2_cache.directory_fingerprint(dest)
+                self.assertTrue(fp_before)
+
+                rc = r2_cache.main([
+                    "publish", "--name", "libnd4j-dep-cache", "--identity", id1,
+                    "--source", str(dest), "--cache-hit", "true",
+                    "--if-changed-from", fp_before,
+                ])
+                self.assertEqual(0, rc)
+                self.assertEqual(1, mock_run.call_count)
+
+                (dest / "new.bin").write_bytes(b"def")
+                rc = r2_cache.main([
+                    "publish", "--name", "libnd4j-dep-cache", "--identity", id1,
+                    "--source", str(dest), "--cache-hit", "true",
+                    "--if-changed-from", fp_before,
+                ])
+                self.assertEqual(0, rc)
+                self.assertEqual(2, mock_run.call_count)
+                published_cmd = mock_run.call_args.args[0]
+                self.assertIn("publish", published_cmd)
+                self.assertIn(worker.R2_BUCKET, published_cmd)
+                self.assertIn("deeplearning4j/releases/toolchain-cache/v1", published_cmd)
+
 
 @unittest.skipUnless(os.environ.get("DL4J_R2_LIVE_VALIDATION") == "1", "remote authenticated validation only")
 class R2LiveCacheTests(unittest.TestCase):
@@ -246,6 +336,37 @@ class R2LiveCacheTests(unittest.TestCase):
             subprocess.run(common + ["restore"] + options + ["--destination", str(destination)], env=env, check=True)
             self.assertEqual((source / "payload.txt").read_bytes(), (destination / "payload.txt").read_bytes())
         print("R2 authenticated verified archive roundtrip passed")
+
+    def test_r2_cache_helper_roundtrip(self):
+        env = self.live_env()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            (source / "helper.txt").write_text("r2-cache.py contract v1\n", encoding="utf-8")
+            gh_out = root / "github_output.txt"
+            helper = [sys.executable, str(ROOT / "release/github/r2-cache.py")]
+            subprocess.run(
+                helper + [
+                    "publish", "--name", "r2-transport-contract",
+                    "--key", "r2-cache-helper-contract-v1",
+                    "--source", str(source), "--cache-hit", "false",
+                ],
+                env=env, check=True,
+            )
+            destination = root / "restored"
+            subprocess.run(
+                helper + [
+                    "restore", "--name", "r2-transport-contract",
+                    "--key", "r2-cache-helper-contract-v1",
+                    "--destination", str(destination),
+                    "--github-output", str(gh_out),
+                ],
+                env=env, check=True,
+            )
+            self.assertIn("cache-hit=true\n", gh_out.read_text(encoding="utf-8"))
+            self.assertEqual((source / "helper.txt").read_bytes(), (destination / "helper.txt").read_bytes())
+        print("R2 r2-cache.py helper roundtrip passed")
 
 
 if __name__ == "__main__":

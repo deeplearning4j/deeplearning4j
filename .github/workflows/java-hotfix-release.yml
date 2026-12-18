@@ -179,7 +179,6 @@ jobs:
           server-password: MAVEN_PASSWORD
           gpg-private-key: ${{ inputs.deployToReleaseStaging == '1' && inputs.dryRun == 'false' && secrets.GPG_PRIVATE_KEY || '' }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE
-          cache: 'maven'
 
       - name: Regenerate op APIs for build-only qualification
         if: ${{ inputs.regenerateOps == 'true' && inputs.dryRun == 'true' }}

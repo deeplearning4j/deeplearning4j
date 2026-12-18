@@ -1076,31 +1076,38 @@ class WorkflowMatrixTests(unittest.TestCase):
 
         self.assertIn("name: Restore Maven dependency repository", action)
         self.assertIn(
-            "${{ runner.temp }}/dl4j-release-work/"
+            "${RUNNER_TEMP}/dl4j-release-work/"
             "${{ inputs.shard }}/${{ inputs.variant }}/m2",
             action,
         )
-        self.assertIn("dl4j-maven-v2-${{ runner.os }}-", action)
+        self.assertIn("release/github/r2-cache.py restore", action)
+        self.assertIn("--name maven-m2", action)
+        self.assertIn("maven-m2-v1-${{ runner.os }}-${{ runner.arch }}", action)
         self.assertIn("name: Keep only third-party Maven dependencies in cache", action)
         self.assertIn(
             '"${maven_cache}/org/eclipse/deeplearning4j"', action
         )
-        self.assertEqual(
-            2, workflow.count("name: Restore managed dependency downloads")
+        self.assertIn("name: Restore managed dependency downloads", action)
+        self.assertIn("--name libnd4j-dep-cache", action)
+        self.assertIn("libnd4j-dep-v5-${{ runner.os }}-${dep_key}", action)
+        # Managed dependency caches live in Cloudflare R2 (never GitHub Actions
+        # cache) and save under if: always() when the directory changed so a job
+        # cut off at the hosted-runner limit still preserves built LLVM/MLIR/Triton.
+        self.assertIn("name: Save managed dependency downloads", action)
+        self.assertIn(
+            "if: ${{ always() && steps.r2-python.outputs.python-executable != '' "
+            "&& steps.dependency-cache.outputs.cache-identity != '' }}",
+            action,
         )
-        self.assertEqual(4, workflow.count("dl4j-dependency-v4-${{ runner.os }}-"))
-        # actions/cache saves only when the job succeeds. A job cut off at the
-        # hosted-runner limit must still keep the LLVM/MLIR and Triton builds
-        # the dep-cache stored, or the next run rebuilds them and times out again.
-        self.assertNotIn("uses: actions/cache@v6\n        with:\n          path: ~/.libnd4j", workflow)
-        self.assertEqual(2, workflow.count("uses: actions/cache/restore@v6\n        with:\n          path: ~/.libnd4j"))
-        self.assertEqual(2, workflow.count(
-            "      - name: Save managed dependency downloads\n"
-            "        if: ${{ always() && steps.dependency-cache.outputs.cache-hit != 'true' }}\n"
-            "        uses: actions/cache/save@v6\n"
-            "        with:\n"
-            "          path: ~/.libnd4j\n"
-            "          key: ${{ steps.dependency-cache.outputs.cache-primary-key }}\n"))
+        self.assertIn(
+            "--if-changed-from \"${{ steps.dependency-cache.outputs.before-fingerprint }}\"",
+            action,
+        )
+        self.assertEqual(
+            2, workflow.count("dependency-cache-key: ${{ matrix.dependencyCacheKey }}")
+        )
+        self.assertNotIn("actions/cache", workflow)
+        self.assertNotIn("actions/cache", action)
         self.assertNotIn("if: matrix.dependencyCacheKey != ''", workflow)
         self.assertIn("DL4J_DEPENDENCY_CACHE_HELPER: ${{ github.workspace }}/release/github/dependency-cache.py", action)
         self.assertIn("DL4J_CLOUD_IO: ${{ github.workspace }}/release/aws/cloud-io.py", action)
@@ -1230,12 +1237,19 @@ class WorkflowMatrixTests(unittest.TestCase):
         for path, text in contents.items():
             for action in deprecated:
                 self.assertNotIn(action, text, path)
+            # All CI caching is standardized on Cloudflare R2; GitHub Actions
+            # cache (10 GiB cap) is forbidden across every workflow and action.
+            self.assertNotIn("actions/cache", text, path)
+            self.assertNotRegex(
+                text,
+                r"(?m)^\s*cache:\s*['\"]?maven['\"]?\s*$",
+                f"GitHub setup-java Maven cache is forbidden in {path}",
+            )
         combined = "\n".join(contents.values())
         for action in (
             "actions/setup-java@v5",
             "actions/download-artifact@v8",
             "actions/upload-artifact@v7",
-            "actions/cache@v6",
             "actions/github-script@v9",
         ):
             self.assertIn(action, combined)

@@ -71,7 +71,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
 
       - name: Save JAVA17_HOME
         shell: bash
@@ -356,6 +355,7 @@ jobs:
         with:
           name: mobile-ios-sdx-arm64
           path: .mobile-ios-sdx-stage
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 

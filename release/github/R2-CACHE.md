@@ -15,9 +15,13 @@ Bucket: `dl4j-cache`; signing region: `auto`.
 
 * Compiler objects: sccache `disk,s3`, custom HTTPS endpoint, no AWS SSE header.
   Prefix remains `deeplearning4j/releases/compiler-cache/v1`.
-* Toolchain archives and ccache-L0 snapshots: provider-neutral archive helper
-  `release/github/dependency-cache.py`, with `release/aws/cloud-io.py` S3 transport, using multipart streaming
-  transfers. Prefix remains `deeplearning4j/releases/toolchain-cache/v1`.
+* Toolchain archives, ccache-L0 snapshots, Maven third-party `.m2` repositories,
+  managed `~/.libnd4j` dependency caches, patched `sccache` binaries, and mobile
+  ARM Compute dep-caches: provider-neutral archive helper
+  `release/github/dependency-cache.py` (wrapped for GitHub Actions by
+  `release/github/r2-cache.py`), with `release/aws/cloud-io.py` S3 transport,
+  using multipart streaming transfers. Prefix remains
+  `deeplearning4j/releases/toolchain-cache/v1`.
 * Managed LLVM/MLIR dependency snapshots: authenticated R2 manifest/index/archive
   reads under `deeplearning4j/releases/dependency-cache/v2`. Manifests copied from
   the decommissioned Azure account can contain an Azure `publicBaseUrl`; it is
@@ -35,9 +39,12 @@ Bucket: `dl4j-cache`; signing region: `auto`.
   `deeplearning4j/releases/kompile-native-cache/v1`; the live namespace check
   covers the three DL4J namespaces only.
 
-GitHub's Maven dependency/local `.libnd4j` and executable-download caches remain
-local restore accelerators. The Azure release controller and the one-time
-Azure-to-R2 migration workflow have been removed.
+GitHub Actions cache (`actions/cache` and `actions/setup-java` `cache: maven`)
+is forbidden across all workflows and actions in this repository: GitHub's 10 GiB
+repository cap caused per-variant Maven caches to evict multi-hour LLVM/MLIR and
+Triton dependency builds. Cloudflare R2 is the sole cache provider for every
+compiler, toolchain, Maven, and dependency cache. The Azure release controller
+and the one-time Azure-to-R2 migration workflow have been removed.
 
 ## Remote validation only
 

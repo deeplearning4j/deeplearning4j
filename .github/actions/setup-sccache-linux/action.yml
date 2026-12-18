@@ -10,6 +10,18 @@ inputs:
     description: 'Suffix for sccache GHA version key (e.g., cuda-12.6). Used to partition cache namespaces.'
     required: false
     default: ''
+  r2-access-key-id:
+    description: 'Optional Cloudflare R2 access key ID for caching the patched sccache binary.'
+    required: false
+    default: ''
+  r2-secret-access-key:
+    description: 'Optional Cloudflare R2 secret access key for caching the patched sccache binary.'
+    required: false
+    default: ''
+  python-executable:
+    description: 'Optional Python 3.10+ executable for release/github/r2-cache.py.'
+    required: false
+    default: ''
 
 outputs:
   sccache-available:
@@ -49,20 +61,28 @@ runs:
         echo "key=$ABI_KEY" >> "$GITHUB_OUTPUT"
 
     # ---------------------------------------------------------------
-    # 2. Check GHA cache for a previously-built patched binary.
-    #    Key includes platform, arch, sccache version, and patch hash.
+    # 2. Restore patched sccache binary from Cloudflare R2.
+    #    Key includes platform, arch, glibc ABI, sccache version, and patch hash.
     # ---------------------------------------------------------------
-    - name: Cache patched sccache binary
+    - name: Restore patched sccache binary from R2
       id: cache-sccache
-      uses: actions/cache@v6
-      with:
-        path: /tmp/sccache-patched-bin
-        key: sccache-patched-v0.17.0-gha-azure-s3-linux-${{ runner.arch }}-${{ steps.runtime-abi.outputs.key }}-${{ steps.patch-hash.outputs.hash }}
+      shell: bash
+      env:
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
+      run: |
+        set -euo pipefail
+        PYTHON_BIN="${{ inputs.python-executable }}"
+        [ -n "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3 || command -v python)"
+        "$PYTHON_BIN" "${GITHUB_WORKSPACE}/release/github/r2-cache.py" restore \
+          --name sccache-patched \
+          --key "sccache-patched-v0.17.0-gha-azure-s3-linux-${{ runner.arch }}-${{ steps.runtime-abi.outputs.key }}-${{ steps.patch-hash.outputs.hash }}" \
+          --destination /tmp/sccache-patched-bin \
+          --optional-credentials
 
     # ---------------------------------------------------------------
     # 3. On cache miss: clone sccache source, apply RetryLayer patch,
-    #    and build from source with only the GHA feature enabled.
-    #    This adds ~3-5 min on first run; cached thereafter.
+    #    and build from source with gha,azure,s3 features enabled.
     # ---------------------------------------------------------------
     - name: Build patched sccache from source
       if: steps.cache-sccache.outputs.cache-hit != 'true'
@@ -100,12 +120,29 @@ runs:
         export PKG_CONFIG_PATH="/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig:${PKG_CONFIG_PATH:-}"
         cargo build --release --features gha,azure,s3 --no-default-features
 
-        # Stage the binary for GHA cache storage
+        # Stage the binary for R2 cache storage
         mkdir -p /tmp/sccache-patched-bin
         cp target/release/sccache /tmp/sccache-patched-bin/sccache
         chmod +x /tmp/sccache-patched-bin/sccache
         echo "Built patched sccache (with RetryLayer):"
         /tmp/sccache-patched-bin/sccache --version
+
+    - name: Save patched sccache binary to R2
+      if: steps.cache-sccache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        R2_ACCESS_KEY_ID: ${{ inputs.r2-access-key-id }}
+        R2_SECRET_ACCESS_KEY: ${{ inputs.r2-secret-access-key }}
+      run: |
+        set -euo pipefail
+        PYTHON_BIN="${{ inputs.python-executable }}"
+        [ -n "$PYTHON_BIN" ] || PYTHON_BIN="$(command -v python3 || command -v python)"
+        "$PYTHON_BIN" "${GITHUB_WORKSPACE}/release/github/r2-cache.py" publish \
+          --name sccache-patched \
+          --identity "${{ steps.cache-sccache.outputs.cache-identity }}" \
+          --source /tmp/sccache-patched-bin \
+          --cache-hit "${{ steps.cache-sccache.outputs.cache-hit }}" \
+          --optional-credentials
 
     # ---------------------------------------------------------------
     # 4. Install the binary — patched if available, upstream fallback.

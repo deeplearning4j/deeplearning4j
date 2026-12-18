@@ -31,7 +31,6 @@ jobs:
         with:
           java-version: 11
           distribution: temurin
-          cache: maven
 
       - name: Require an AMD Vulkan device
         shell: bash
