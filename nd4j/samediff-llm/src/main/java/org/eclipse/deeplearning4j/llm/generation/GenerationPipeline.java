@@ -940,9 +940,16 @@ public class GenerationPipeline implements AutoCloseable {
 
         // 4. Extract embedding table for direct lookup (from embedTokens or decoder)
         //    Done before hidden size detection so we can reuse the result (avoids scanning all variables twice).
-        //    The decode op reads it in FLOAT, so a reduced-precision model table becomes the pipeline's own copy.
+        //    Only copy a reduced-precision (HALF/BFLOAT16) table to FLOAT when the decoder actually consumes
+        //    external inputs_embeds (split embedTokens + decoder models). Single-model input_ids decoders
+        //    gather embeddings inside the graph itself and never read embeddingTable in autoregressive_decode;
+        //    skipping the unused copy saves 5.1 GB GPU + 5.1 GB host RAM on 248K-vocab models.
+        boolean decoderTakesEmbeddings = embedTokens != null
+                || (ioConfig.getInputEmbeddingsName() != null
+                        && decoder.hasVariable(ioConfig.getInputEmbeddingsName()));
         INDArray modelEmbeddingTable = extractEmbeddingTable(embedSource);
-        INDArray embeddingTable = decodeEmbeddingTable(modelEmbeddingTable);
+        INDArray embeddingTable = decoderTakesEmbeddings
+                ? decodeEmbeddingTable(modelEmbeddingTable) : modelEmbeddingTable;
         boolean ownsEmbeddingTable = embeddingTable != modelEmbeddingTable;
 
         // 5. Auto-detect hidden size (use embedTokens if available, else decoder)

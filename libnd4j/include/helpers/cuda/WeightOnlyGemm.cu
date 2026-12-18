@@ -330,7 +330,7 @@ struct ModelOptNvfp4Weights {
   }
 
   template <typename AccT>
-  SD_DEVICE AccT finish(AccT sum, Constants) const {
+  SD_DEVICE AccT finish(AccT sum, Constants, LongType) const {
     return sum;
   }
 
@@ -552,7 +552,7 @@ struct ModelOptFp8Weights {
   }
 
   template <typename AccT>
-  SD_DEVICE AccT finish(AccT sum, Constants constants) const {
+  SD_DEVICE AccT finish(AccT sum, Constants constants, LongType) const {
     return ops::helpers::reproducible::multiply<AccT>(sum, static_cast<AccT>(constants.outputScale));
   }
 
@@ -634,6 +634,145 @@ struct ModelOptFp8Weights {
   // fetch() of the staged unit's chunk-th chunk, except that a run past K
   // holds whatever its tile bytes hold: the mainloop never dequantizes such
   // runs (its stepActive test).
+  SD_DEVICE Packed staged(const StagedLane& lane, LongType chunk) const {
+    Packed raw;
+    CUTLASS_PRAGMA_UNROLL
+    for (int word = 0; word < kLaneWords; ++word)
+      raw.words[word] = *reinterpret_cast<const uint4*>(
+          lane.codes + (chunk * kChunkDepth + word * kRunStride) * static_cast<LongType>(sizeof(Storage)));
+    return raw;
+  }
+};
+
+// Weight-only FP8 (W8A16): W [N, K] E4M3, FP32 per-tensor ([], [1], [1, 1]) or
+// per-channel ([N], [N, 1]) weight scale. Activations feed the HALF/BFLOAT16
+// tensor-core MMA unchanged, E4M3 codes convert exactly to the activation dtype
+// in registers, products accumulate in FP32, and finish() applies the channel
+// scale once per output element.
+struct ModelOptFp8WeightOnlyWeights {
+  using Format = ops::helpers::ModelOptFp8WeightOnly;
+  using Storage = Format::Storage;
+  using ScaleStorage = Format::ScaleStorage;
+  using Scale = Format::Scale;
+
+  template <typename X>
+  using Element = typename TensorCoreElement<X>::type;
+
+  template <typename X>
+  static constexpr bool admits() {
+    return IsTensorCoreElement<X>::value;
+  }
+
+  static constexpr bool kQuantizesActivations = false;
+  static constexpr bool kStaging = true;
+
+  static constexpr int kLaneWords = kLaneDepth * static_cast<int>(sizeof(Storage)) / static_cast<int>(sizeof(uint4));
+  static_assert(kLaneWords * sizeof(uint4) == kLaneDepth * sizeof(Storage), "a lane's codes are whole 16-byte loads");
+  static constexpr int kRunDepth = kLaneDepth / kLaneWords;
+  static constexpr int kStepsPerRun = kRunDepth / 4;
+  static constexpr int kRunStride = kChunkDepth / kLaneWords;
+
+  SD_HOST_DEVICE static constexpr int laneOffset(int member, int step) {
+    return step / kStepsPerRun * kRunStride + member * kRunDepth + 4 * (step % kStepsPerRun);
+  }
+
+  const Storage* codes;             // [N, K]
+  const ScaleStorage* weightScale;  // scalar/[1]/[1,1] (stride 0) or [N]/[N,1] (stride s0)
+  LongType scaleStride;
+  LongType depth;
+
+  using Constants = int;
+
+  struct Packed {
+    uint4 words[kLaneWords];
+  };
+
+  using LaneWeights = Packed;
+
+  static ModelOptFp8WeightOnlyWeights from(NDArray* w, NDArray* scale, NDArray*, LongType depth) {
+    return {static_cast<const Storage*>(w->specialBuffer()), static_cast<const ScaleStorage*>(scale->specialBuffer()),
+            ops::helpers::modelOptFp8ScaleChannelStride(scale->shapeInfo()), depth};
+  }
+
+  static bool admitsStorage(NDArray* w, NDArray* scale) {
+    return w->dataType() == DataTypeUtils::fromT<Storage>() &&
+           scale->dataType() == DataTypeUtils::fromT<ScaleStorage>();
+  }
+
+  SD_DEVICE Constants prepare() const { return 0; }
+
+  template <typename X>
+  SD_DEVICE uint2 activations(const X* row, Constants) const {
+    static_assert(sizeof(Quad<Element<X>>) == sizeof(uint2), "4 elements fill the A fragment's two words");
+    return *reinterpret_cast<const uint2*>(row);
+  }
+
+  template <typename AccT>
+  SD_DEVICE AccT finish(AccT sum, Constants, LongType column) const {
+    const Scale s = ops::helpers::modelOptScaleChecked(weightScale[column * scaleStride]);
+    return ops::helpers::reproducible::multiply<AccT>(sum, static_cast<AccT>(s));
+  }
+
+  SD_DEVICE Packed fetch(LongType column, LongType chunkK, int member) const {
+    const Storage* row = codes + column * depth;
+    Packed raw;
+    CUTLASS_PRAGMA_UNROLL
+    for (int word = 0; word < kLaneWords; ++word) {
+      const LongType k = chunkK + laneOffset(member, word * kStepsPerRun);
+      raw.words[word] = k < depth ? *reinterpret_cast<const uint4*>(row + k) : make_uint4(0, 0, 0, 0);
+    }
+    return raw;
+  }
+
+  SD_DEVICE LaneWeights unpack(const Packed& raw) const { return raw; }
+
+  template <typename X>
+  SD_DEVICE void dequantize(const LaneWeights& lane, int step, Constants, Element<X> (&weights)[4]) const {
+    static_assert(sizeof(X) == sizeof(Element<X>), "an element holds its activation type's bits");
+    const Storage* stepCodes = reinterpret_cast<const Storage*>(lane.words) + 4 * step;
+    X operands[4];
+    CUTLASS_PRAGMA_UNROLL
+    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Storage, X, 2>(stepCodes + e, operands + e);
+    memcpy(weights, operands, sizeof(operands));
+  }
+
+  static bool stageable(NDArray*) { return true; }
+
+  struct Tile {
+    LongType rowStride;
+    LongType bytes;
+  };
+
+  static Tile tileFor(LongType chunks) {
+    Tile tile;
+    tile.rowStride = chunks * kChunkDepth * static_cast<LongType>(sizeof(Storage));
+    tile.bytes = kColumnsPerBlock * tile.rowStride + 64;
+    return tile;
+  }
+
+#if SD_WEIGHT_ONLY_BULK_DEVICE
+  SD_DEVICE void stage(uint8_t* tile, const Tile& geometry, LongType blockColumn, LongType kb, LongType ke,
+                       uint64_t* ready, uint64_t policy) const {
+    const uint32_t rowBytes = static_cast<uint32_t>((ke - kb) * static_cast<LongType>(sizeof(Storage)));
+    bulkExpectBytes(ready, kColumnsPerBlock * rowBytes);
+    CUTLASS_PRAGMA_UNROLL
+    for (int row = 0; row < kColumnsPerBlock; ++row)
+      bulkCopy(tile + stagedRowOffset(row, geometry.rowStride), codes + (blockColumn + row) * depth + kb, rowBytes,
+               ready, policy);
+  }
+#endif
+
+  struct StagedLane {
+    const uint8_t* codes;
+  };
+
+  SD_DEVICE StagedLane stagedLane(const uint8_t* tile, const Tile& geometry, LongType, LongType, int group,
+                                  int member) const {
+    StagedLane lane;
+    lane.codes = tile + stagedRowOffset(group, geometry.rowStride) + laneOffset(member, 0) * sizeof(Storage);
+    return lane;
+  }
+
   SD_DEVICE Packed staged(const StagedLane& lane, LongType chunk) const {
     Packed raw;
     CUTLASS_PRAGMA_UNROLL
@@ -747,7 +886,7 @@ SD_DEVICE SD_INLINE static void reduceRowTile(
         if (splitBlocks > 1)
           scratch[static_cast<LongType>(splitIndex) * rows * columns + zOffset] = total;
         else
-          z[zOffset] = static_cast<Z>(weights.finish(total, constants));
+          z[zOffset] = static_cast<Z>(weights.finish(total, constants, column));
       }
     }
   }
@@ -787,11 +926,12 @@ SD_DEVICE SD_INLINE static void combineSplits(bool& lastArrival, unsigned int* _
   if (lastArrival) {
     const LongType tileColumns = columns - blockColumn < kColumnsPerBlock ? columns - blockColumn : kColumnsPerBlock;
     for (LongType e = threadIdx.x; e < rows * tileColumns; e += blockDim.x) {
-      const LongType zOffset = (e / tileColumns) * columns + blockColumn + e % tileColumns;
+      const LongType column = blockColumn + e % tileColumns;
+      const LongType zOffset = (e / tileColumns) * columns + column;
       AccT total = __ldcg(scratch + zOffset);
       for (int split = 1; split < splitBlocks; ++split)
         total += __ldcg(scratch + static_cast<LongType>(split) * rows * columns + zOffset);
-      z[zOffset] = static_cast<Z>(weights.finish(total, constants));
+      z[zOffset] = static_cast<Z>(weights.finish(total, constants, column));
     }
   }
   __syncthreads();  // lastArrival is rewritten by the next unit
@@ -1356,6 +1496,12 @@ static void weightOnlyGemmFp8_(LaunchContext* context, NDArray* x, NDArray* w, N
   weightOnlyGemm_<X, Z, ModelOptFp8Weights>(context, x, w, scale, secondScale, z, blocks);
 }
 
+template <typename X, typename Z>
+static void weightOnlyGemmFp8WeightOnly_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                         NDArray* secondScale, NDArray* z, unsigned int blocks) {
+  weightOnlyGemm_<X, Z, ModelOptFp8WeightOnlyWeights>(context, x, w, scale, secondScale, z, blocks);
+}
+
 template <typename Weights>
 struct ActivationAdmission {
   template <typename X>
@@ -1417,6 +1563,8 @@ bool WeightOnlyGemm::isAdmitted(WeightOnlyFormat format, NDArray* x, NDArray* w,
       return formatAdmits<ModelOptNvfp4Weights>(x, w, scale);
     case WeightOnlyFormat::MODELOPT_FP8:
       return formatAdmits<ModelOptFp8Weights>(x, w, scale);
+    case WeightOnlyFormat::MODELOPT_FP8_WEIGHT_ONLY:
+      return formatAdmits<ModelOptFp8WeightOnlyWeights>(x, w, scale);
   }
   return false;
 #else
@@ -1445,6 +1593,11 @@ void WeightOnlyGemm::run(LaunchContext* context, WeightOnlyFormat format, NDArra
     }
     case WeightOnlyFormat::MODELOPT_FP8: {
       BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), weightOnlyGemmFp8_,
+                            (context, x, w, scale, secondScale, z, blocks), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+      break;
+    }
+    case WeightOnlyFormat::MODELOPT_FP8_WEIGHT_ONLY: {
+      BUILD_DOUBLE_SELECTOR(x->dataType(), z->dataType(), weightOnlyGemmFp8WeightOnly_,
                             (context, x, w, scale, secondScale, z, blocks), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
       break;
     }

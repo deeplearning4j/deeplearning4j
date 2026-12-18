@@ -536,6 +536,11 @@ struct NativeSlot {
    */
   std::vector<void*> frozenOutputPtrs;
 
+  /** True when all outputs of this frozen constant slot are dead intermediates
+   *  (consumed exclusively by other sealed frozenConstantSlots and not requested
+   *  plan outputs) whose buffers were released at the end of detectFrozenConstants(). */
+  bool deadFrozenIntermediate = false;
+
   NativeSlot() = default;
 
   // ── Phase queries (delegate to slotPhase) ──────────────────────────
@@ -3747,6 +3752,15 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void resetFrozenConstantDetection() {
     DSP_DIAG(EXECUTE, "resetFrozenConstantDetection: frozenConstantDetectionDone_ %d -> false "
              "(stale classifications cleared)", (int)frozenConstantDetectionDone_);
+    if (slots_ != nullptr) {
+      for (int s = 0; s < numSlots_; s++) {
+        if (slots_[s].deadFrozenIntermediate) {
+          slots_[s].deadFrozenIntermediate = false;
+          slots_[s].slotPhase.unseal();
+          slots_[s].frozenOutputPtrs.clear();
+        }
+      }
+    }
     frozenConstantDetectionDone_ = false;
   }
 

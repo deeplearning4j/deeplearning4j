@@ -29,6 +29,13 @@ enum class WeightOnlyFormat {
   // ModelOptFp8::Activation>, the exact E4M3 x E4M3 products accumulate in
   // FP32, and the product of the two scales multiplies each output's sum once.
   MODELOPT_FP8,
+  // Weight-only FP8 (W8A16): W [N, K] E4M3; scale: FP32 per-tensor ([], [1],
+  // [1, 1]) or per-channel ([N], [N, 1]) weight scale; secondScale unused
+  // (nullptr). Activations feed the HALF/BFLOAT16 tensor-core MMA unchanged,
+  // E4M3 weights convert exactly to the activation dtype in registers, products
+  // accumulate in FP32, and the channel's weight scale multiplies each output's
+  // sum once.
+  MODELOPT_FP8_WEIGHT_ONLY,
 };
 
 class SD_LIB_HIDDEN WeightOnlyGemm {

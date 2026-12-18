@@ -83,8 +83,12 @@ static void modelOptLinear_(Format, NDArray* x, NDArray* w, NDArray* scale, NDAr
   const X* input = x->isEmpty() ? nullptr : x->bufferAsT<X>();
   const auto* weights = w->isEmpty() ? nullptr : w->bufferAsT<typename Format::Storage>();
   const auto* scales = scale->isEmpty() ? nullptr : scale->bufferAsT<typename Format::ScaleStorage>();
-  const typename Format::Scale second = secondScale->bufferAsT<typename Format::Scale>()[0];
+  typename Format::Scale second = static_cast<typename Format::Scale>(1);
+  if constexpr (Format::kHasSecondScale) {
+    second = secondScale->bufferAsT<typename Format::Scale>()[0];
+  }
   const auto weightScale = Format::weightScale(scales, second);
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
   void* output = z->buffer();
   const DataType zType = z->dataType();
   const int rank = x->rankOf();
@@ -107,7 +111,7 @@ static void modelOptLinear_(Format, NDArray* x, NDArray* w, NDArray* scale, NDAr
         AccT sum = static_cast<AccT>(0);
         for (LongType k = 0; k < kLength; ++k) {
           const AccT a = Format::template activation<AccT>(static_cast<AccT>(xRow[k]), second);
-          const AccT b = Format::template weight<X, AccT>(weights, ws, scales, ss, weightScale, n, k);
+          const AccT b = Format::template weight<X, AccT>(weights, ws, scales, ss, weightScale, n, k, scaleStride);
           sum = math::sd_fma<AccT>(a, b, sum);
         }
         if constexpr (std::is_same<Z, ModelOptDynamicOutput>::value) {
@@ -133,7 +137,7 @@ static void modelOptLinear_(Format, NDArray* x, NDArray* w, NDArray* scale, NDAr
       AccT sum = static_cast<AccT>(0);
       for (LongType k = 0; k < kLength; ++k) {
         const AccT a = Format::template activation<AccT>(static_cast<AccT>(input[xo + k * xLastStride]), second);
-        const AccT b = Format::template weight<X, AccT>(weights, ws, scales, ss, weightScale, n, k);
+        const AccT b = Format::template weight<X, AccT>(weights, ws, scales, ss, weightScale, n, k, scaleStride);
         sum = math::sd_fma<AccT>(a, b, sum);
       }
       if constexpr (std::is_same<Z, ModelOptDynamicOutput>::value) {
@@ -175,16 +179,26 @@ static void modelOptLinearFp8Activation_(Format format, NDArray* x, NDArray* w, 
 template <typename Format>
 void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* secondScale,
                     NDArray* z) {
-  NDArray::preparePrimaryUse({}, {scale, secondScale});
-  modelOptCheckSecondScale<Format>(secondScale);
-  modelOptCheckScaleTensor<Format>(scale);
-  NDArray::registerPrimaryUse({}, {scale, secondScale});
+  if constexpr (Format::kHasSecondScale) {
+    NDArray::preparePrimaryUse({}, {scale, secondScale});
+    modelOptCheckSecondScale<Format>(secondScale);
+    modelOptCheckScaleTensor<Format>(scale);
+    NDArray::registerPrimaryUse({}, {scale, secondScale});
+  } else {
+    NDArray::preparePrimaryUse({}, {scale});
+    modelOptCheckScaleTensor<Format>(scale);
+    NDArray::registerPrimaryUse({}, {scale});
+  }
   if (z->isEmpty()) return;
   const DataType xType = x->dataType();
   const DataType zType = z->dataType();
   if (!modelOptActivationTypeAdmitted(xType) || !modelOptActivationTypeAdmitted(zType))
     throw std::invalid_argument("ModelOpt linear: unsupported activation or output dtype");
-  NDArray::preparePrimaryUse({z}, {x, w, scale, secondScale});
+  if constexpr (Format::kHasSecondScale) {
+    NDArray::preparePrimaryUse({z}, {x, w, scale, secondScale});
+  } else {
+    NDArray::preparePrimaryUse({z}, {x, w, scale});
+  }
   if (xType == DataType::FLOAT8) {
     modelOptLinearFp8Activation_<float8_e4m3>(Format{}, x, w, scale, secondScale, z);
   } else if (xType == DataType::FLOAT8_E5M2) {
@@ -196,13 +210,19 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   } else {
     BUILD_SINGLE_SELECTOR(xType, modelOptLinearAnyOut_, (Format{}, x, w, scale, secondScale, z), SD_NUMERIC_TYPES);
   }
-  NDArray::registerPrimaryUse({z}, {x, w, scale, secondScale});
+  if constexpr (Format::kHasSecondScale) {
+    NDArray::registerPrimaryUse({z}, {x, w, scale, secondScale});
+  } else {
+    NDArray::registerPrimaryUse({z}, {x, w, scale});
+  }
 }
 
 template void modelOptLinear<ModelOptNvfp4>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                             NDArray* secondScale, NDArray* z);
 template void modelOptLinear<ModelOptFp8>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                           NDArray* secondScale, NDArray* z);
+template void modelOptLinear<ModelOptFp8WeightOnly>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                                    NDArray* secondScale, NDArray* z);
 
 }  // namespace helpers
 }  // namespace ops

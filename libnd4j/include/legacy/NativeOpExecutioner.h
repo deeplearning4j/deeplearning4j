@@ -69,8 +69,24 @@ struct SD_LIB_EXPORT LegacyTensorArg {
     return originalOffset + relativeElementOffset;
   }
 
-#if !defined(SD_VULKAN)
-  // CPU/CUDA accessors already contain array->offset(). Apply ONLY the explicit delta.
+#if defined(SD_CUDA)
+  // CUDA NativeOpExecutioner kernels read only deviceData() (dX/dY/dZ).
+  // Calling array->buffer() on a device-only CUDA NDArray triggers
+  // allocatePrimary() + synchronous cudaMemcpy(D2H), creating tens of GB of
+  // unused host mirrors and stalling warmup/eager execution. Return the
+  // already-allocated primary pointer (shifted by offset) if present, else nullptr.
+  void* hostData() const {
+    auto* borrowed = const_cast<NDArray*>(array);
+    auto* db = borrowed->dataBuffer();
+    if (db == nullptr || db->primary() == nullptr) return nullptr;
+    const auto baseOff = borrowed->offset();
+    const auto width = static_cast<LongType>(borrowed->sizeOfT());
+    void* basePtr = static_cast<char*>(db->primary()) + static_cast<std::ptrdiff_t>(baseOff * width);
+    return shifted(basePtr);
+  }
+  void* deviceData() const { return shifted(const_cast<NDArray*>(array)->specialBuffer()); }
+#elif !defined(SD_VULKAN)
+  // CPU accessors already contain array->offset(). Apply ONLY the explicit delta.
   void* hostData() const { return shifted(const_cast<NDArray*>(array)->buffer()); }
   void* deviceData() const { return shifted(const_cast<NDArray*>(array)->specialBuffer()); }
 #endif

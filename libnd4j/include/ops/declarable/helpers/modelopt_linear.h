@@ -312,6 +312,7 @@ struct ModelOptNvfp4 {
   using Storage = uint8_t;
   using ScaleStorage = float8_e4m3;
   using Scale = float;
+  static constexpr bool kHasSecondScale = true;
   static constexpr int kWeightsPerStorage = Weight::codesPer<Storage>();
   static constexpr int kBlockLength = 16;
   static_assert(kBlockLength % kWeightsPerStorage == 0, "an NVFP4 block covers whole storage words");
@@ -327,7 +328,8 @@ struct ModelOptNvfp4 {
 
   template <typename X, typename AccT>
   SD_HOST_DEVICE SD_INLINE static AccT weight(const Storage* w, const LongType* ws, const ScaleStorage* scale,
-                                              const LongType* ss, Scale globalScale, LongType n, LongType k) {
+                                              const LongType* ss, Scale globalScale, LongType n, LongType k,
+                                              LongType = 0) {
     const Weight code = Weight::unpack(w[n * ws[0] + (k / kWeightsPerStorage) * ws[1]],
                                        static_cast<int>(k % kWeightsPerStorage));
     const Scale blockScale = modelOptScaleChecked(static_cast<Scale>(scale[n * ss[0] + (k / kBlockLength) * ss[1]]));
@@ -343,6 +345,7 @@ struct ModelOptFp8 {
   using Storage = float8_e4m3;
   using ScaleStorage = float;
   using Scale = float;
+  static constexpr bool kHasSecondScale = true;
   static constexpr const char* kName = "FP8";
   static constexpr const char* kInvalidScale = "ModelOpt FP8 linear: weight scale must be positive and finite";
 
@@ -357,10 +360,56 @@ struct ModelOptFp8 {
 
   template <typename X, typename AccT>
   SD_HOST_DEVICE SD_INLINE static AccT weight(const Storage* w, const LongType* ws, const ScaleStorage*,
-                                              const LongType*, Scale weightScale, LongType n, LongType k) {
+                                              const LongType*, Scale weightScale, LongType n, LongType k,
+                                              LongType = 0) {
     return reproducible::multiply<AccT>(static_cast<AccT>(w[n * ws[0] + k * ws[1]]), static_cast<AccT>(weightScale));
   }
 };
+
+// Weight-only FP8 (W8A16 / W8A32): W [N, K] E4M3; FP32 per-tensor ([], [1],
+// [1, 1]) or per-channel ([N], [N, 1]) weight scale; unquantized activations X.
+struct ModelOptFp8WeightOnly {
+  using Weight = float8_e4m3;
+  using Activation = float8_e4m3;
+  using Storage = float8_e4m3;
+  using ScaleStorage = float;
+  using Scale = float;
+  static constexpr bool kHasSecondScale = false;
+  static constexpr const char* kName = "FP8-WO";
+  static constexpr const char* kInvalidScale = "ModelOpt FP8 linear: weight scale must be positive and finite";
+
+  SD_HOST_DEVICE SD_INLINE static Scale weightScale(const ScaleStorage*, Scale) { return static_cast<Scale>(1); }
+
+  template <typename AccT>
+  SD_HOST_DEVICE SD_INLINE static AccT activation(AccT value, Scale) {
+    return value;
+  }
+
+  template <typename X, typename AccT>
+  SD_HOST_DEVICE SD_INLINE static AccT weight(const Storage* w, const LongType* ws, const ScaleStorage* scale,
+                                              const LongType*, Scale, LongType n, LongType k, LongType scaleStride) {
+    const Scale s = modelOptScaleChecked(static_cast<Scale>(scale[n * scaleStride]));
+    return reproducible::multiply<AccT>(static_cast<AccT>(w[n * ws[0] + k * ws[1]]), static_cast<AccT>(s));
+  }
+};
+
+// Valid weightScale shapes for 3-input weight-only modelopt_fp8_linear:
+// per-tensor ([], [1], [1, 1]) or per-channel ([N], [N, 1]).
+SD_INLINE bool modelOptFp8WeightOnlyScaleShapeValid(const LongType* wsShape, LongType n) {
+  if (shape::isEmptyConst(wsShape)) return false;
+  const int r = shape::rank(wsShape);
+  if (r == 0) return shape::length(wsShape) == 1;
+  if (r == 1) return shape::sizeAt(wsShape, 0) == 1 || shape::sizeAt(wsShape, 0) == n;
+  if (r == 2) return (shape::sizeAt(wsShape, 0) == 1 || shape::sizeAt(wsShape, 0) == n) &&
+                     shape::sizeAt(wsShape, 1) == 1;
+  return false;
+}
+
+// Stride along output-channel dimension N for ModelOptFp8WeightOnly scales:
+// 0 for per-tensor (length == 1), otherwise stride(0) for [N] or [N, 1].
+SD_HOST_DEVICE SD_INLINE LongType modelOptFp8ScaleChannelStride(const LongType* wsShape) {
+  return shape::length(wsShape) == 1 ? 0 : shape::stride(wsShape)[0];
+}
 
 // Host validation of host-current scales, throwing std::invalid_argument: the
 // format's scalar scale, and every element of its scale tensor (any rank or view).

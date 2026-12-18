@@ -36,10 +36,24 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
         addIArgument(floatOutput ? 1 : 0);
     }
 
+    /** Weight-only FP8 (W8A16/W8A32): unquantized X[...,K], FLOAT8 E4M3 W[N,K],
+     *  per-tensor ([], [1], [1,1]) or per-channel ([N], [N,1]) FLOAT weightScale. */
+    public ModelOptFp8Linear(SameDiff sd, SDVariable x, SDVariable w,
+                            SDVariable weightScale, boolean floatOutput) {
+        super(null, sd, new SDVariable[]{x, w, weightScale});
+        addIArgument(floatOutput ? 1 : 0, 1);
+    }
+
     public ModelOptFp8Linear(INDArray x, INDArray w, INDArray scale,
                             INDArray secondScale, boolean floatOutput) {
         super(null, new INDArray[]{x, w, scale, secondScale}, null);
         addIArgument(floatOutput ? 1 : 0);
+    }
+
+    /** Eager weight-only FP8 (W8A16/W8A32). */
+    public ModelOptFp8Linear(INDArray x, INDArray w, INDArray weightScale, boolean floatOutput) {
+        super(null, new INDArray[]{x, w, weightScale}, null);
+        addIArgument(floatOutput ? 1 : 0, 1);
     }
 
     @Override
@@ -54,15 +68,26 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        Preconditions.checkArgument(inputDataTypes != null && inputDataTypes.size() == 4,
-                "ModelOptFp8Linear requires four input dtypes");
+        Preconditions.checkArgument(inputDataTypes != null && (inputDataTypes.size() == 3 || inputDataTypes.size() == 4),
+                "ModelOptFp8Linear requires three (weight-only) or four (W8A8) input dtypes");
+        boolean weightOnly = inputDataTypes.size() == 3;
         DataType x = inputDataTypes.get(0);
         Preconditions.checkArgument(x.isNumerical(), "ModelOptFp8Linear activation must be numeric, got %s", x);
-        Preconditions.checkArgument(inputDataTypes.get(1) == DataType.FLOAT8
-                        && inputDataTypes.get(2) == DataType.FLOAT && inputDataTypes.get(3) == DataType.FLOAT,
-                "ModelOptFp8Linear requires FLOAT8 weights and FLOAT scales");
-        Preconditions.checkArgument(iArguments.size() == 1 && (iArguments.get(0) == 0 || iArguments.get(0) == 1),
-                "ModelOptFp8Linear requires one floatOutput IArg (0 or 1)");
+        if (weightOnly) {
+            Preconditions.checkArgument(inputDataTypes.get(1) == DataType.FLOAT8
+                            && inputDataTypes.get(2) == DataType.FLOAT,
+                    "ModelOptFp8Linear weight-only requires FLOAT8 weights and FLOAT weightScale");
+            Preconditions.checkArgument(iArguments.size() == 2
+                            && (iArguments.get(0) == 0 || iArguments.get(0) == 1)
+                            && iArguments.get(1) == 1,
+                    "ModelOptFp8Linear weight-only requires IArgs {floatOutput(0|1), 1}");
+        } else {
+            Preconditions.checkArgument(inputDataTypes.get(1) == DataType.FLOAT8
+                            && inputDataTypes.get(2) == DataType.FLOAT && inputDataTypes.get(3) == DataType.FLOAT,
+                    "ModelOptFp8Linear requires FLOAT8 weights and FLOAT scales");
+            Preconditions.checkArgument(iArguments.size() == 1 && (iArguments.get(0) == 0 || iArguments.get(0) == 1),
+                    "ModelOptFp8Linear requires one floatOutput IArg (0 or 1)");
+        }
         return Collections.singletonList(iArguments.get(0) == 1 ? DataType.FLOAT : x);
     }
 
@@ -89,10 +114,10 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        boolean weightOnly = args().length == 3;
         SDVariable x = arg(0);
         SDVariable w = arg(1);
         SDVariable weightScale = arg(2);
-        SDVariable inputScale = arg(3);
         SDVariable gradOut = gradients.get(0);
 
         SDVariable nOut = sameDiff.sizeAt(w, 0);
@@ -102,19 +127,31 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
         SDVariable wUnscaled = w.castTo(x.dataType());
         SDVariable weightScaleCast = weightScale.dataType() == x.dataType()
                 ? weightScale : weightScale.castTo(x.dataType());
+        long[] wsShape = weightScale.getShape();
+        boolean perChannel = wsShape != null && ((wsShape.length == 1 && wsShape[0] > 1)
+                || (wsShape.length == 2 && wsShape[0] > 1));
+        SDVariable weightScaleBcast = (perChannel && wsShape.length == 1)
+                ? weightScaleCast.reshape(-1, 1) : weightScaleCast;
         SDVariable gradOutCast = gradOut.dataType() == x.dataType()
                 ? gradOut : gradOut.castTo(x.dataType());
-        SDVariable dequantW = wUnscaled.mul(weightScaleCast);
+        SDVariable dequantW = wUnscaled.mul(weightScaleBcast);
         SDVariable x2d = x.reshape(sameDiff.stack(0, inferred, k));
         SDVariable gradOut2d = gradOutCast.reshape(sameDiff.stack(0, inferred, nOut));
         SDVariable dX2d = gradOut2d.mmul(dequantW);
         SDVariable dX = dX2d.reshape(sameDiff.shape(x));
 
         SDVariable dDequantW = gradOut2d.permute(1, 0).mmul(x2d);
-        SDVariable dWeightScale = dDequantW.mul(wUnscaled).sum().reshape(sameDiff.shape(weightScale));
+        SDVariable dScaleElem = dDequantW.mul(wUnscaled);
+        SDVariable dWeightScale = perChannel
+                ? dScaleElem.sum(true, 1).reshape(sameDiff.shape(weightScale))
+                : dScaleElem.sum().reshape(sameDiff.shape(weightScale));
         if (dWeightScale.dataType() != weightScale.dataType()) {
             dWeightScale = dWeightScale.castTo(weightScale.dataType());
         }
+        if (weightOnly) {
+            return Arrays.asList(dX, sameDiff.zerosLike(w), dWeightScale);
+        }
+        SDVariable inputScale = arg(3);
         return Arrays.asList(dX, sameDiff.zerosLike(w), dWeightScale, sameDiff.zerosLike(inputScale));
     }
 }

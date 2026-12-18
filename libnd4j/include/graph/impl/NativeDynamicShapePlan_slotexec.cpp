@@ -2756,6 +2756,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
         sl.frozenConstantSlot()) {
       sl.slotPhase.unseal();
       sl.frozenOutputPtrs.clear();
+      sl.deadFrozenIntermediate = false;
     }
     if (allOutputsConstant && !sl.flags.isDynamicShape && !dynOutputSizeTainted[s]) {
       // ── Pre-freeze validation ─────────────────────────────────────────
@@ -2986,6 +2987,107 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     if (mustDisable) {
       sl.disableInPlaceFusion();
       disabledInPlace++;
+    }
+  }
+
+  // ── Dead frozen-constant intermediate release ────────────────────────────
+  // Multi-step constant chains (e.g., block-wise FP8 weight dequantization:
+  // cast -> reshape -> mul -> reshape -> cast) seal every intermediate step as
+  // frozenConstantSlot(). Intermediates consumed ONLY by other sealed
+  // frozenConstantSlots are never read again during frozen replay, yet their
+  // GPU/host buffers would otherwise stay pinned for the lifetime of the plan.
+  // Release plan-owned, non-aliased, >= 1 MiB dead constant intermediates now.
+  int deadFrozenReleased = 0;
+  size_t deadFrozenBytesReleased = 0;
+  if (frozenConstCount > 0 && slots_ != nullptr && outputSlots_ != nullptr) {
+    // Identify every output slot consumed by any LIVE (non-frozen) slot.
+    std::vector<bool> consumedByLive(static_cast<size_t>(totalOutputSlots_), false);
+    for (int s = 0; s < numSlots_; s++) {
+      if (slots_[s].frozenConstantSlot()) continue;
+      for (int i = 0; i < slots_[s].wiring.numInputs; i++) {
+        int src = slots_[s].wiring.inputSourceIndices[i];
+        if (src >= 0 && src < totalOutputSlots_) {
+          consumedByLive[static_cast<size_t>(src)] = true;
+        }
+      }
+    }
+
+    // Count how many distinct output slots / externals reference each DataBuffer
+    // so we never delete storage aliased by a view, live slot, or external input.
+    std::unordered_map<DataBuffer*, int> dbRefCount;
+    for (int si = 0; si < totalOutputSlots_; si++) {
+      NDArray* arr = outputSlots_[si];
+      if (arr != nullptr && arr->dataBuffer() != nullptr) {
+        dbRefCount[arr->dataBuffer()]++;
+      }
+    }
+    for (NDArray* ext : lastExternalInputsCopy_) {
+      if (ext != nullptr && ext->dataBuffer() != nullptr) {
+        dbRefCount[ext->dataBuffer()]++;
+      }
+    }
+
+    constexpr size_t kMinReleaseBytes = 1u << 20;  // 1 MiB threshold; keep tiny shape/metadata constants
+    for (int s = 0; s < numSlots_; s++) {
+      auto& sl = slots_[s];
+      if (!sl.frozenConstantSlot() || sl.wiring.numOutputs <= 0) continue;
+
+      bool allOutputsDeadAndReleasable = true;
+      for (int o = 0; o < sl.wiring.numOutputs; o++) {
+        int si = sl.wiring.outputSlotIndices[o];
+        if (si < 0 || si >= totalOutputSlots_) {
+          allOutputsDeadAndReleasable = false;
+          break;
+        }
+        if (consumedByLive[static_cast<size_t>(si)] ||
+            requestedOutputSlotSet.count(si) > 0 ||
+            valueDepInputSlots.count(si) > 0 ||
+            slotConsumerCount[si] <= 0) {
+          allOutputsDeadAndReleasable = false;
+          break;
+        }
+        NDArray* arr = outputSlots_[si];
+        if (arr == nullptr || arr->isView() || arr->isEmpty() ||
+            planOwnedArrays_.count(arr) == 0) {
+          allOutputsDeadAndReleasable = false;
+          break;
+        }
+        DataBuffer* db = arr->dataBuffer();
+        if (db == nullptr || db->isClosed() ||
+            db->getLenInBytes() < kMinReleaseBytes ||
+            protectedWeightBuffers_.count(db) > 0 ||
+            dbRefCount[db] > 1 ||
+            (colorMap_.isApplied() && si < colorMap_.totalSlots() && colorMap_.colorOf(si) >= 0)) {
+          allOutputsDeadAndReleasable = false;
+          break;
+        }
+      }
+      if (!allOutputsDeadAndReleasable) continue;
+
+      for (int o = 0; o < sl.wiring.numOutputs; o++) {
+        int si = sl.wiring.outputSlotIndices[o];
+        NDArray* arr = outputSlots_[si];
+        if (arr != nullptr) {
+          DataBuffer* db = arr->dataBuffer();
+          if (db != nullptr) {
+            deadFrozenBytesReleased += db->getLenInBytes();
+            dbRefCount[db]--;
+          }
+          if (slotOwnership_ != nullptr && si >= 0 && si < totalOutputSlots_) {
+            slotOwnership_[si].reset();
+          }
+          planOwnedArrays_.erase(arr);
+          delete arr;
+          outputSlots_[si] = nullptr;
+        }
+      }
+      sl.frozenOutputPtrs.clear();
+      sl.deadFrozenIntermediate = true;
+      deadFrozenReleased++;
+    }
+    if (deadFrozenReleased > 0) {
+      DSP_DIAG(MEMORY, "DEAD_FROZEN_CONST_RELEASED: %d slots, %.2f MB reclaimed",
+               deadFrozenReleased, deadFrozenBytesReleased / (1024.0 * 1024.0));
     }
   }
 
@@ -4286,6 +4388,11 @@ Status NativeDynamicShapePlan::executeSlot(
   // and all frozen slot outputs are populated from prior executions. The
   // allOutputsPopulated check below provides an additional safety gate.
   if (slot.frozenConstantSlot() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 2) {
+    if (slot.deadFrozenIntermediate) {
+      DSP_DIAG(VERIFY, "SLOT_EXEC step=%d op=%s [SKIPPED:dead-frozen-intermediate]", stepIdx,
+               slot.ident.opName.c_str());
+      return Status::OK;
+    }
     // Verify all outputs are populated before skipping. If outputSlots_[si]
     // is null (first execution), fall through to execute the slot so
     // downstream consumers get a valid array.

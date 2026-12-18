@@ -199,6 +199,11 @@ public final class QuantizedLinear {
                 return sd.updateVariableNameAndReference(result, name);
             }
             if (fp8Block) {
+                SDVariable directWeightOnly = tryWeightOnlyFp8Linear(
+                        sd, name, activation, weightVar, weights, ggufWeightName, outputDtype);
+                if (directWeightOnly != null) {
+                    return directWeightOnly;
+                }
                 SDVariable deqWeight = dequantizeBlockFp8Weight(
                         sd, name + "_fp8_deq", weightVar, weights, ggufWeightName, computeDtype);
                 return linearMmul(sd, name, activation, deqWeight, computeDtype, outputDtype);
@@ -221,6 +226,63 @@ public final class QuantizedLinear {
                     name, activation, weightVar, quantType, n, k, ggmlOutputDtype);
         }
         return linearMmul(sd, name, activation, weightVar, computeDtype, outputDtype);
+    }
+
+    /**
+     * Emits a fused weight-only {@link ModelOptFp8Linear} (3 inputs: X, FLOAT8 W[N,K], FLOAT weightScale)
+     * for 2D per-channel ({@code [N]} / {@code [N,1]}) or per-tensor ({@code []} / {@code [1]} / {@code [1,1]})
+     * FP8 projections so weights stay 1 byte/element in VRAM with zero dequantized weight materialization.
+     * Returns {@code null} for fine-grained 2D/3D block-wise FP8 (e.g., 128x128 blocks), which falls through
+     * to {@link #dequantizeBlockFp8Weight}.
+     */
+    private static SDVariable tryWeightOnlyFp8Linear(SameDiff sd, String name, SDVariable activation,
+                                                     SDVariable weightVar, Map<String, INDArray> weights,
+                                                     String ggufWeightName, DataType outputDtype) {
+        if (weightVar == null || weightVar.dataType() != DataType.FLOAT8) {
+            return null;
+        }
+        INDArray scaleArr = weights.get(ggufWeightName + FP8_BLOCK_SCALE);
+        if (scaleArr == null) {
+            return null;
+        }
+        long[] wShape = weightVar.getShape();
+        if (wShape == null && weights.containsKey(ggufWeightName)) {
+            wShape = weights.get(ggufWeightName).shape();
+        }
+        if (wShape == null || wShape.length != 2) {
+            return null;
+        }
+        long n = wShape[0];
+        long k = wShape[1];
+        long blockN = 128L;
+        long blockK = 128L;
+        INDArray blockSizeArr = weights.get(ggufWeightName + FP8_BLOCK_SIZE);
+        if (blockSizeArr != null && blockSizeArr.length() >= 2) {
+            blockN = blockSizeArr.getLong(0);
+            blockK = blockSizeArr.getLong(1);
+        }
+        if (blockK < k || (blockN != 1L && blockN < n)) {
+            return null;
+        }
+        long[] sShape = scaleArr.shape();
+        boolean validScaleShape = (sShape == null || sShape.length == 0)
+                || (sShape.length == 1 && (sShape[0] == 1L || sShape[0] == n))
+                || (sShape.length == 2 && (sShape[0] == 1L || sShape[0] == n) && sShape[1] == 1L);
+        if (!validScaleShape) {
+            return null;
+        }
+        INDArray floatScale = scaleArr.dataType() == DataType.FLOAT
+                ? scaleArr : scaleArr.castTo(DataType.FLOAT);
+        String scaleName = weightVar.name() + FP8_BLOCK_SCALE;
+        SDVariable scaleVar = sd.hasVariable(scaleName)
+                ? sd.getVariable(scaleName) : sd.constant(scaleName, floatScale);
+        boolean requestFloatOut = outputDtype == DataType.FLOAT;
+        SDVariable result = new ModelOptFp8Linear(sd, activation, weightVar, scaleVar, requestFloatOut)
+                .outputVariable();
+        if (result.dataType() != outputDtype) {
+            return GGMLDTypePolicy.castTo(result, name, outputDtype);
+        }
+        return sd.updateVariableNameAndReference(result, name);
     }
 
     /**

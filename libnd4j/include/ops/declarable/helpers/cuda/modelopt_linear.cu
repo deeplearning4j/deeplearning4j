@@ -36,7 +36,9 @@ template <typename Format>
 SD_KERNEL static void modelOptValidateScalesKernel(const typename Format::ScaleStorage* scale,
                                                    const typename Format::Scale* second,
                                                    const LongType* shapeInfo, LongType count) {
-  if (blockIdx.x == 0 && threadIdx.x == 0) modelOptScaleChecked(second[0]);
+  if constexpr (Format::kHasSecondScale) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) modelOptScaleChecked(second[0]);
+  }
   if (count == 0) return;
   const int rank = shape::rank(shapeInfo);
   const LongType* shapeOf = shape::shapeOf(shapeInfo);
@@ -72,8 +74,12 @@ SD_KERNEL static void modelOptLinearKernel(const X* x, const typename Format::St
   const auto* zd = shape::shapeOf(zShape);
   // Fused on-stream validation of the global/input scale scalar (previously
   // carried by the standalone pre-flight kernel; see modelOptScaleChecked).
-  const typename Format::Scale second = modelOptScaleChecked(secondScale[0]);
+  typename Format::Scale second = static_cast<typename Format::Scale>(1);
+  if constexpr (Format::kHasSecondScale) {
+    second = modelOptScaleChecked(secondScale[0]);
+  }
   const auto weightScale = Format::weightScale(scale, second);
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(sShape);
   for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        linear < length; linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType coords[SD_MAX_RANK];
@@ -86,7 +92,7 @@ SD_KERNEL static void modelOptLinearKernel(const X* x, const typename Format::St
     AccT sum = static_cast<AccT>(0);
     for (LongType k = 0; k < kLength; ++k) {
       const AccT a = Format::template activation<AccT>(static_cast<AccT>(x[xo + k * xs[rank - 1]]), second);
-      const AccT b = Format::template weight<X, AccT>(w, ws, scale, ss, weightScale, n, k);
+      const AccT b = Format::template weight<X, AccT>(w, ws, scale, ss, weightScale, n, k, scaleStride);
       sum = math::sd_fma<AccT>(a, b, sum);
     }
     if constexpr (std::is_same<Z, ModelOptDynamicOutput>::value) {
@@ -144,7 +150,7 @@ static constexpr int kTiledTileWords =
 template <typename X, typename AccT>
 SD_DEVICE SD_INLINE static void tiledWord(ModelOptNvfp4, const ModelOptNvfp4::Storage* w,
                                           const ModelOptNvfp4::ScaleStorage* scale,
-                                          ModelOptNvfp4::Scale globalScale, LongType n, LongType word,
+                                          ModelOptNvfp4::Scale globalScale, LongType, LongType n, LongType word,
                                           LongType kLength, AccT (&weights)[kElementsPerWord]) {
   using Format = ModelOptNvfp4;
   static_assert(kElementsPerWord == Format::Weight::codesPer<uint32_t>(), "a word is one 32-bit load of codes");
@@ -161,8 +167,8 @@ SD_DEVICE SD_INLINE static void tiledWord(ModelOptNvfp4, const ModelOptNvfp4::St
 // FP8: a word is kElementsPerWord E4M3 weights, decoded in pairs.
 template <typename X, typename AccT>
 SD_DEVICE SD_INLINE static void tiledWord(ModelOptFp8, const ModelOptFp8::Storage* w, const ModelOptFp8::ScaleStorage*,
-                                          ModelOptFp8::Scale weightScale, LongType n, LongType word, LongType kLength,
-                                          AccT (&weights)[kElementsPerWord]) {
+                                          ModelOptFp8::Scale weightScale, LongType, LongType n, LongType word,
+                                          LongType kLength, AccT (&weights)[kElementsPerWord]) {
   using Format = ModelOptFp8;
   constexpr int kPair = 2;
   static_assert(kElementsPerWord % kPair == 0, "a word is whole weight pairs");
@@ -175,12 +181,31 @@ SD_DEVICE SD_INLINE static void tiledWord(ModelOptFp8, const ModelOptFp8::Storag
   }
 }
 
+// Weight-only FP8: per-tensor (scaleStride == 0) or per-channel (scaleStride == stride(0)).
+template <typename X, typename AccT>
+SD_DEVICE SD_INLINE static void tiledWord(ModelOptFp8WeightOnly, const ModelOptFp8WeightOnly::Storage* w,
+                                          const ModelOptFp8WeightOnly::ScaleStorage* scale,
+                                          ModelOptFp8WeightOnly::Scale, LongType scaleStride, LongType n,
+                                          LongType word, LongType kLength, AccT (&weights)[kElementsPerWord]) {
+  using Format = ModelOptFp8WeightOnly;
+  constexpr int kPair = 2;
+  static_assert(kElementsPerWord % kPair == 0, "a word is whole weight pairs");
+  const Format::Scale s = modelOptScaleChecked(static_cast<Format::Scale>(scale[n * scaleStride]));
+  const Format::Storage* wordWeights = w + n * kLength + word * kElementsPerWord;
+  for (int e = 0; e < kElementsPerWord; e += kPair) {
+    AccT pair[kPair];
+    math::sd_convert_n<Format::Weight, AccT, kPair>(wordWeights + e, pair);
+    for (int p = 0; p < kPair; ++p)
+      weights[e + p] = reproducible::multiply<AccT>(pair[p], static_cast<AccT>(s));
+  }
+}
+
 template <typename X, typename Z, typename Format>
 SD_KERNEL static void modelOptLinearTiledKernel(
     const X* __restrict__ x, const typename Format::Storage* __restrict__ w,
     const typename Format::ScaleStorage* __restrict__ scale,
     const typename Format::Scale* __restrict__ secondScale, void* __restrict__ z, DataType zType,
-    LongType rows, LongType nColumns, LongType kLength) {
+    LongType rows, LongType nColumns, LongType kLength, LongType scaleStride) {
   using AccT = ModelOptAcc<X>;
   using sd::device::WARP_SIZE;
   constexpr int kTileWords = kTiledTileWords<AccT>;
@@ -191,8 +216,11 @@ SD_KERNEL static void modelOptLinearTiledKernel(
   const int lane = static_cast<int>(threadIdx.x) % WARP_SIZE;
   const int warp = static_cast<int>(threadIdx.x) / WARP_SIZE;
   const LongType columnsPerBlock = static_cast<LongType>(blockDim.x / WARP_SIZE) * kTiledColumnsPerWarp;
-  const typename Format::Scale second = secondScale[0];
-  if (blockIdx.x == 0 && threadIdx.x == 0) modelOptScaleChecked(second);
+  typename Format::Scale second = static_cast<typename Format::Scale>(1);
+  if constexpr (Format::kHasSecondScale) {
+    second = secondScale[0];
+    if (blockIdx.x == 0 && threadIdx.x == 0) modelOptScaleChecked(second);
+  }
   const auto weightScale = Format::weightScale(scale, second);
 
   for (LongType blockColumn = static_cast<LongType>(blockIdx.x) * columnsPerBlock; blockColumn < nColumns;
@@ -229,7 +257,7 @@ SD_KERNEL static void modelOptLinearTiledKernel(
             if (n >= nColumns) break;  // warp-uniform
 
             AccT weights[kElementsPerWord];
-            tiledWord<X, AccT>(Format{}, w, scale, weightScale, n, word, kLength, weights);
+            tiledWord<X, AccT>(Format{}, w, scale, weightScale, scaleStride, n, word, kLength, weights);
 
             for (int r = 0; r < kTiledRowsPerPass; ++r) {
               if (r >= passRows) break;  // warp-uniform
@@ -298,7 +326,9 @@ static constexpr bool kModelOptScaleScansRemembered =
 //    re-scans and re-throws on every call.
 template <typename Format>
 static void validateHostCurrentScales(NDArray* scale, NDArray* secondScale) {
-  if (secondScale->isActualOnHostSide()) modelOptCheckSecondScale<Format>(secondScale);
+  if constexpr (Format::kHasSecondScale) {
+    if (secondScale->isActualOnHostSide()) modelOptCheckSecondScale<Format>(secondScale);
+  }
   if (scale->isEmpty() || !scale->isActualOnHostSide()) return;
   DataBuffer* buffer = scale->dataBuffer();
   if (buffer == nullptr || buffer->primary() == nullptr) return;
@@ -377,9 +407,9 @@ static void modelOptLinear_(Format, LaunchContext* context, NDArray* x, NDArray*
       x->isEmpty() ? nullptr : static_cast<const X*>(x->specialBuffer()),
       w->isEmpty() ? nullptr : static_cast<const typename Format::Storage*>(w->specialBuffer()),
       scale->isEmpty() ? nullptr : static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()),
-      static_cast<const typename Format::Scale*>(secondScale->specialBuffer()), z->specialBuffer(), z->dataType(),
-      x->specialShapeInfo(), w->specialShapeInfo(), scale->specialShapeInfo(), z->specialShapeInfo(),
-      z->lengthOf());
+      secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr,
+      z->specialBuffer(), z->dataType(), x->specialShapeInfo(), w->specialShapeInfo(), scale->specialShapeInfo(),
+      z->specialShapeInfo(), z->lengthOf());
 }
 
 template <typename X, typename Z, typename Format>
@@ -395,11 +425,12 @@ static void modelOptLinearTiled_(Format, LaunchContext* context, NDArray* x, NDA
   const LongType needed = (nColumns + columnsPerBlock - 1) / columnsPerBlock;
   unsigned int blocks = needed < dims.x ? static_cast<unsigned int>(needed) : dims.x;
   if (blocks == 0) blocks = 1;
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
   modelOptLinearTiledKernel<X, Z, Format><<<blocks, dims.y, dims.z, *stream>>>(
       static_cast<const X*>(x->specialBuffer()), static_cast<const typename Format::Storage*>(w->specialBuffer()),
       static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()),
-      static_cast<const typename Format::Scale*>(secondScale->specialBuffer()), z->specialBuffer(), z->dataType(),
-      rows, nColumns, kLength);
+      secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr,
+      z->specialBuffer(), z->dataType(), rows, nColumns, kLength, scaleStride);
 }
 
 template <typename X, typename Format>
@@ -621,6 +652,15 @@ struct ModelOptTensorCores<ModelOptFp8> {
   static constexpr bool kScaledGemm = true;
 };
 
+template <>
+struct ModelOptTensorCores<ModelOptFp8WeightOnly> {
+  static constexpr WeightOnlyFormat kWeightOnly = WeightOnlyFormat::MODELOPT_FP8_WEIGHT_ONLY;
+  // Every row count: E4M3 weights dequantize in registers inside the HALF/BF16 MMA kernel
+  // with zero weight expansion and per-tensor or per-channel FP32 scaling.
+  static constexpr LongType kWeightOnlyRows = std::numeric_limits<LongType>::max();
+  static constexpr bool kScaledGemm = false;
+};
+
 template <typename Format>
 void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* secondScale,
                     NDArray* z) {
@@ -637,14 +677,23 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   if (z->isEmpty()) {
     // At least one thread must validate the scalar even if the scale tensor is
     // empty. This is validation work, not an empty-output compute launch.
-    NDArray::prepareSpecialUse({}, {scale, secondScale});
+    if constexpr (Format::kHasSecondScale) {
+      NDArray::prepareSpecialUse({}, {scale, secondScale});
+    } else {
+      NDArray::prepareSpecialUse({}, {scale});
+    }
     const LongType count = scale->lengthOf();
     const LongType needed = count == 0 ? 1 : (count - 1) / dims.y + 1;
     const unsigned int blocks = needed < dims.x ? static_cast<unsigned int>(needed) : dims.x;
     modelOptValidateScalesKernel<Format><<<blocks, dims.y, 0, *stream>>>(
         scale->isEmpty() ? nullptr : static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()),
-        static_cast<const typename Format::Scale*>(secondScale->specialBuffer()), scale->specialShapeInfo(), count);
-    NDArray::registerSpecialUse({}, {scale, secondScale});
+        secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr,
+        scale->specialShapeInfo(), count);
+    if constexpr (Format::kHasSecondScale) {
+      NDArray::registerSpecialUse({}, {scale, secondScale});
+    } else {
+      NDArray::registerSpecialUse({}, {scale});
+    }
     if (!capturing) DebugHelper::checkGlobalErrorCode("ModelOpt linear launch failed");
     return;
   }
@@ -653,7 +702,11 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   const DataType zType = z->dataType();
   if (!modelOptActivationTypeAdmitted(xType) || !modelOptActivationTypeAdmitted(zType))
     throw std::invalid_argument("ModelOpt linear: unsupported activation or output dtype");
-  NDArray::prepareSpecialUse({z}, {x, w, scale, secondScale});
+  if constexpr (Format::kHasSecondScale) {
+    NDArray::prepareSpecialUse({z}, {x, w, scale, secondScale});
+  } else {
+    NDArray::prepareSpecialUse({z}, {x, w, scale});
+  }
   const LongType depth = x->sizeAt(-1);
   const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
   const bool allowTensorCores = !BlasHelper::delegationOff();
@@ -710,7 +763,11 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
                             SD_NUMERIC_TYPES);
     }
   }
-  NDArray::registerSpecialUse({z}, {x, w, scale, secondScale});
+  if constexpr (Format::kHasSecondScale) {
+    NDArray::registerSpecialUse({z}, {x, w, scale, secondScale});
+  } else {
+    NDArray::registerSpecialUse({z}, {x, w, scale});
+  }
   if (!capturing) DebugHelper::checkGlobalErrorCode("ModelOpt linear launch failed");
 }
 
@@ -718,6 +775,8 @@ template void modelOptLinear<ModelOptNvfp4>(LaunchContext* context, NDArray* x, 
                                             NDArray* secondScale, NDArray* z);
 template void modelOptLinear<ModelOptFp8>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                           NDArray* secondScale, NDArray* z);
+template void modelOptLinear<ModelOptFp8WeightOnly>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                                    NDArray* secondScale, NDArray* z);
 
 }  // namespace helpers
 }  // namespace ops

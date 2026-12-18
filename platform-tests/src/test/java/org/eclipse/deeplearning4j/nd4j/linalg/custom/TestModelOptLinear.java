@@ -22,6 +22,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.executioner.OpExecutioner;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.ggml.architecture.QuantizedLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
@@ -35,6 +36,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import java.io.IOException;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
 import java.util.regex.Matcher;
@@ -2045,5 +2047,113 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
             scale = nv ? layout(raw(DataType.FLOAT8, blocks, 3, 2), order) : scalar(.7f);
             second = scalar(nv ? .1003f : .3f);
         }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWeightOnlyFp8PerChannelAndPerTensor(Nd4jBackend backend) {
+        // Covers general (N=3, K=32, views), tiled, and CUDA WeightOnlyGemm tensor-core (N=64, K=256)
+        // paths across HALF, BFLOAT16, FLOAT, DOUBLE and both per-tensor and per-channel scales.
+        Random rng = new Random(20261218L);
+        int[][] shapes = {{6, 3, 32}, {1, 64, 256}, {20, 64, 256}};
+        for (int[] shape : shapes) {
+            int rows = shape[0], n = shape[1], k = shape[2];
+            byte[] wBytes = new byte[n * k];
+            for (int i = 0; i < wBytes.length; i++) {
+                wBytes[i] = (byte) ((0x28 + rng.nextInt(32)) | (rng.nextBoolean() ? 128 : 0));
+            }
+            float[] chScales = new float[n];
+            for (int i = 0; i < n; i++) chScales[i] = 0.05f + 0.02f * (i % 13);
+            float[] xVals = new float[rows * k];
+            for (int i = 0; i < xVals.length; i++) xVals[i] = ((i * 11) % 29 - 14) / 16.0f;
+
+            for (DataType dt : new DataType[]{DataType.HALF, DataType.BFLOAT16, DataType.FLOAT, DataType.DOUBLE}) {
+                for (boolean perChannel : new boolean[]{false, true}) {
+                    for (int viewKind : (k == 32 ? new int[]{0, 1, 2, 3} : new int[]{0})) {
+                        INDArray x = layout(Nd4j.create(xVals, new long[]{rows, k}, dt), viewKind);
+                        INDArray w = layout(raw(DataType.FLOAT8, wBytes, n, k), viewKind);
+                        INDArray scale = perChannel
+                                ? (viewKind == 0 ? Nd4j.create(chScales, new long[]{n, 1}, DataType.FLOAT)
+                                        : layout(Nd4j.create(chScales, new long[]{n, 1}, DataType.FLOAT), viewKind))
+                                : (rows == 1 ? scalar(0.35f) : Nd4j.create(new float[]{0.35f}, new long[]{1, 1}, DataType.FLOAT));
+                        for (boolean floatOut : new boolean[]{false, true}) {
+                            INDArray z = Nd4j.exec(new ModelOptFp8Linear(x, w, scale, floatOut))[0];
+                            DataType expectedDt = floatOut ? DataType.FLOAT : dt;
+                            assertEquals(expectedDt, z.dataType());
+                            assertArrayEquals(new long[]{rows, n}, z.shape());
+
+                            DataType acc = aggregate(dt);
+                            double tol = (expectedDt == DataType.BFLOAT16) ? 1e-1
+                                    : (expectedDt == DataType.HALF ? 2e-2 : (dt == DataType.FLOAT || dt == DataType.DOUBLE ? 1e-4 : 2e-2));
+                            for (int r = 0; r < rows; r++) {
+                                for (int c = 0; c < n; c++) {
+                                    float sVal = perChannel ? chScales[c] : 0.35f;
+                                    double sum = 0.0;
+                                    for (int kk = 0; kk < k; kk++) {
+                                        sum = fma(acc, x.getDouble(r, kk), fp8Weight(acc, wBytes[c * k + kk] & 255, sVal), sum);
+                                    }
+                                    double ref = round(sum, expectedDt);
+                                    assertEquals(ref, z.getDouble(r, c), tol + Math.abs(ref) * 1e-2,
+                                            "WO-FP8 mismatch rows=" + rows + " n=" + n + " k=" + k
+                                                    + " dt=" + dt + " perCh=" + perChannel + " view=" + viewKind
+                                                    + " floatOut=" + floatOut + " [" + r + "," + c + "]");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWeightOnlyFp8ContractsAndQuantizedLinearRouting(Nd4jBackend backend) throws IOException {
+        int n = 16, k = 32;
+        byte[] wBytes = new byte[n * k];
+        for (int i = 0; i < wBytes.length; i++) wBytes[i] = (byte) ((0x28 + i % 32) | (i % 3 == 0 ? 128 : 0));
+        INDArray x = Nd4j.randn(DataType.BFLOAT16, 2, 4, k);
+        INDArray w = raw(DataType.FLOAT8, wBytes, n, k);
+        float[] chScales = new float[n];
+        for (int i = 0; i < n; i++) chScales[i] = 0.1f + 0.01f * i;
+        INDArray scale = Nd4j.create(chScales, new long[]{n, 1}, DataType.FLOAT);
+
+        // Invalid host scales rejected before launch
+        for (float bad : new float[]{0f, -1f, Float.NaN, Float.POSITIVE_INFINITY}) {
+            INDArray badScale = Nd4j.create(new float[]{bad}, new long[]{1, 1}, DataType.FLOAT);
+            assertThrows(RuntimeException.class, () -> Nd4j.exec(new ModelOptFp8Linear(x, w, badScale, true)));
+        }
+        // Invalid scale length rejected
+        INDArray wrongScale = Nd4j.ones(DataType.FLOAT, n + 1, 1);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(new ModelOptFp8Linear(x, w, wrongScale, true)));
+
+        // Empty batch executes cleanly
+        INDArray emptyX = Nd4j.create(DataType.BFLOAT16, 0, k);
+        INDArray emptyZ = Nd4j.exec(new ModelOptFp8Linear(emptyX, w, scale, false))[0];
+        assertArrayEquals(new long[]{0, n}, emptyZ.shape());
+        assertEquals(DataType.BFLOAT16, emptyZ.dataType());
+
+        // QuantizedLinear routes per-channel FP8 directly to 3-input modelopt_fp8_linear (0 weight-dequant ops)
+        Map<String, INDArray> weights = new HashMap<>();
+        weights.put("blk.0.proj.weight", w);
+        weights.put("blk.0.proj.weight" + QuantizedLinear.FP8_BLOCK_SCALE, scale);
+        weights.put("blk.0.proj.weight" + QuantizedLinear.FP8_BLOCK_SIZE, Nd4j.createFromArray(new long[]{1L, k}));
+
+        SameDiff sd = SameDiff.create();
+        SDVariable xVar = sd.placeHolder("x", DataType.BFLOAT16, -1, -1, k);
+        SDVariable wVar = sd.var("proj.weight", w);
+        QuantizedLinear.matMul(sd, "out", xVar, wVar, weights, "blk.0.proj.weight", DataType.BFLOAT16);
+
+        assertEquals(1, sd.ops().length, "Per-channel FP8 QuantizedLinear must emit exactly 1 fused op (0 dequant ops)");
+        assertEquals("modelopt_fp8_linear", sd.ops()[0].opName());
+
+        INDArray expected = Nd4j.exec(new ModelOptFp8Linear(x, w, scale, false))[0];
+        INDArray actual = sd.outputSingle(Map.of("x", x), "out");
+        assertEquals(expected, actual);
+
+        // SameDiff FlatBuffers round-trip preserves 3-input weight-only ModelOptFp8Linear
+        SameDiff restored = SameDiff.fromFlatBuffers(sd.asFlatBuffers(true));
+        INDArray roundTripped = restored.outputSingle(Map.of("x", x), "out");
+        assertEquals(expected, roundTripped);
     }
 }
