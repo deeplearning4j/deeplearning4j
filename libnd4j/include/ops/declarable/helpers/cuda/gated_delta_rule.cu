@@ -919,10 +919,14 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
     AccT regCol[PartRows];
     const bool loadStateViaShared = wordTile && stateIn != nullptr;
     if (loadStateViaShared) {
-        for (int rowBase = wordRow; rowBase < kDepth; rowBase += kGdrWordBatch * rowStep) {
-            uint4 words[kGdrWordBatch];
+        // Batch at most 2 uint4 loads (8 regs) instead of kGdrWordBatch=8 (32 regs):
+        // keeps regCol[PartRows] register-resident with zero local-stack spills while still
+        // hiding latency when rowStep < kDepth (for Qwen3.5 D_k=128/cols=8, rowStep == kDepth).
+        static constexpr int kGdrRegWordBatch = 2;
+        for (int rowBase = wordRow; rowBase < kDepth; rowBase += kGdrRegWordBatch * rowStep) {
+            uint4 words[kGdrRegWordBatch];
             #pragma unroll
-            for (int i = 0; i < kGdrWordBatch; ++i) {
+            for (int i = 0; i < kGdrRegWordBatch; ++i) {
                 const int row = rowBase + i * rowStep;
                 if (row < kDepth) {
                     words[i] = *reinterpret_cast<const uint4*>(
@@ -930,7 +934,7 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                 }
             }
             #pragma unroll
-            for (int i = 0; i < kGdrWordBatch; ++i) {
+            for (int i = 0; i < kGdrRegWordBatch; ++i) {
                 const int row = rowBase + i * rowStep;
                 if (row < kDepth) {
                     gatedDeltaStoreSharedWord<T>(words[i], sharedRow(row) + wordColumn);
@@ -1459,8 +1463,13 @@ SD_KERNEL void gdnChunkIntraKernel(
     __syncthreads();
 
     // ---- Compute A = KK^T and M = qK^T via staged 32-wide d-tiles ----
-    // Thread tid owns 16 (i,j) pairs with flat index p = tid*16+r
-    // Each pair (i,j): contributes to A if j<i, to M if j<=i
+    // Thread tid owns 16 (i,j) pairs with flat index p = tid*16+r (same row i = tid/4).
+    // Each pair (i,j): contributes to A if j<i, to M if j<=i.
+    // After the d-tile loop, kst+qst (2*64*36 = 4608 AccT >= 64*64 = 4096) are dead, so we
+    // spill accM into kst[p] before forward substitution/Kt/U0 to eliminate local-stack
+    // spills (STACK:48 -> 0) and free 16+ registers across the second half of the kernel.
+    static_assert(2 * GDN_CHUNK * 36 >= GDN_CHUNK * GDN_CHUNK,
+                  "kst+qst shared scratch must hold C*C accM entries");
     AccT accA[16] = {};
     AccT accM[16] = {};
 
@@ -1487,6 +1496,7 @@ SD_KERNEL void gdnChunkIntraKernel(
         }
         __syncthreads();
 
+        #pragma unroll
         for (int r = 0; r < 16; ++r) {
             const int p = tid * 16 + r;
             const int i = p / GDN_CHUNK;
@@ -1508,7 +1518,9 @@ SD_KERNEL void gdnChunkIntraKernel(
         __syncthreads();
     }
 
-    // ---- Write A (strict lower triangular, scaled by beta*decay) into As ----
+    // ---- Write A (strict lower triangular, scaled by beta*decay) into As,
+    //      and park accM in the now-dead kst+qst shared buffer ----
+    #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int p = tid * 16 + r;
         const int i = p / GDN_CHUNK;
@@ -1521,6 +1533,7 @@ SD_KERNEL void gdnChunkIntraKernel(
                         reproducible::subtract<AccT>(lcg_s[i], lcg_s[j])),
                     accA[r]));
         As[i * (GDN_CHUNK + 1) + j] = a;
+        kst[p] = accM[r];
     }
     __syncthreads();
 
@@ -1598,7 +1611,8 @@ SD_KERNEL void gdnChunkIntraKernel(
     }
     __syncthreads();
 
-    // ---- Overwrite As with M (reuse As buffer; X no longer needed) ----
+    // ---- Overwrite As with M (reuse As buffer; X no longer needed; accM was parked in kst) ----
+    #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int p = tid * 16 + r;
         const int i = p / GDN_CHUNK;
@@ -1606,7 +1620,7 @@ SD_KERNEL void gdnChunkIntraKernel(
         AccT m = static_cast<AccT>(0);
         if (j <= i && i < tt)
             m = reproducible::multiply<AccT>(
-                accM[r], reproducible::exp<AccT>(
+                kst[p], reproducible::exp<AccT>(
                     reproducible::subtract<AccT>(lcg_s[i], lcg_s[j])));
         As[i * (GDN_CHUNK + 1) + j] = m;
     }

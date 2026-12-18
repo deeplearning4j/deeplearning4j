@@ -205,6 +205,17 @@ void* getKernelFunc(void* module, const char* kernelName, std::string* failure) 
     DSP_DIAG(COMPILE, "GpuKernelLauncher::getKernelFunc: %s", reason.c_str());
     return nullptr;
   }
+  // Configure SMEM carveout for kernels with large static shared memory (>24 KB/CTA,
+  // e.g. double-buffered cp.async 16x8 prefill PTX matmuls using ~25.3 KB/CTA). On
+  // Ampere/Ada, the default 48 KB carveout caps >24 KB CTAs to 1/SM (4 warps/SM); opting
+  // into MaxShared (100 KB) unlocks 3 CTAs/SM (12 warps/SM) while leaving <=24 KB decode
+  // kernels on the default 80 KB L1-rich carveout (where 18-22 KB CTAs already run 2/SM).
+  int staticSmemBytes = 0;
+  if (cuFuncGetAttribute(&staticSmemBytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func) == CUDA_SUCCESS &&
+      staticSmemBytes > 24576) {
+    (void)cuFuncSetAttribute(func, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+                             CU_SHAREDMEM_CARVEOUT_MAX_SHARED);
+  }
   return static_cast<void*>(func);
 }
 
