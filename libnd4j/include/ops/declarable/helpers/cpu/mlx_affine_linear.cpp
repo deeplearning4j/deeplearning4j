@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 namespace sd {
 namespace ops {
@@ -35,10 +37,35 @@ static inline bool mlxAffineIsDenseC(NDArray* arr) {
 }
 
 #if HAVE_MLX
+static inline void mlxAffineConfigureAppleUnifiedCacheOnce() {
+#if defined(__APPLE__)
+  static std::once_flag once;
+  std::call_once(once, []() {
+    namespace mx = mlx::core;
+    if (!mx::metal::is_available()) return;
+    size_t targetBytes = 0;
+    const char* envMb = std::getenv("SD_MLX_CACHE_LIMIT_MB");
+    if (envMb != nullptr && envMb[0] != '\0') {
+      char* end = nullptr;
+      const long long mb = std::strtoll(envMb, &end, 10);
+      if (end != envMb && mb >= 0) {
+        targetBytes = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+      }
+    } else {
+      constexpr size_t kMaxDefaultCacheBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+      const size_t quarterLimit = mx::get_memory_limit() / 4;
+      targetBytes = quarterLimit > 0 ? std::min(quarterLimit, kMaxDefaultCacheBytes) : kMaxDefaultCacheBytes;
+    }
+    mx::set_cache_limit(targetBytes);
+  });
+#endif
+}
+
 static inline bool mlxAffineTryMetal(NDArray* x, NDArray* w, NDArray* scales, NDArray* biases, NDArray* z,
                                      int groupSize, int bits) {
   namespace mx = mlx::core;
   if (!mx::metal::is_available()) return false;
+  mlxAffineConfigureAppleUnifiedCacheOnce();
   if (!mlxAffineIsDenseC(x) || !mlxAffineIsDenseC(w) || !mlxAffineIsDenseC(scales) || !mlxAffineIsDenseC(biases) ||
       !mlxAffineIsDenseC(z)) {
     return false;

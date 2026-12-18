@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 
@@ -155,7 +156,40 @@ const bool kMlxDeviceProfileRegistered = [] {
 // buildMlxDeviceProfile(primaryStream.device)), so a slot's profile class, its stream's class and the class its tables
 // were built for are one fact. emitMlxKernelExprSlot rejects a slot whose profile and stream disagree rather than
 // emit it.
+static void configureAppleUnifiedMlxCacheOnce() {
+#if defined(__APPLE__)
+  static std::once_flag once;
+  std::call_once(once, []() {
+    if (!mx::metal::is_available()) return;
+    // MLX defaults its Metal buffer cache limit to 1.5x recommendedMaxWorkingSetSize.
+    // On Apple Silicon unified memory (APU), ND4J host weight buffers and MLX Metal
+    // scratch share one physical RAM pool; leaving MLX's cache unbounded lets freed
+    // Metal buffers hoard tens of GB and starve host/JVM allocations.
+    size_t targetBytes = 0;
+    const char* envMb = std::getenv("SD_MLX_CACHE_LIMIT_MB");
+    if (envMb != nullptr && envMb[0] != '\0') {
+      char* end = nullptr;
+      const long long mb = std::strtoll(envMb, &end, 10);
+      if (end != envMb && mb >= 0) {
+        targetBytes = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
+      }
+    }
+    const size_t memLimit = mx::get_memory_limit();
+    if (envMb == nullptr || envMb[0] == '\0') {
+      constexpr size_t kMaxDefaultCacheBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+      const size_t quarterLimit = memLimit / 4;
+      targetBytes = quarterLimit > 0 ? std::min(quarterLimit, kMaxDefaultCacheBytes) : kMaxDefaultCacheBytes;
+    }
+    const size_t prevCacheLimit = mx::set_cache_limit(targetBytes);
+    DSP_DIAG(MEMORY,
+             "MLX_APPLE_APU_CACHE_LIMIT: unified=1 limitMB=%zu prevLimitMB=%zu memLimitMB=%zu",
+             targetBytes / (1024 * 1024), prevCacheLimit / (1024 * 1024), memLimit / (1024 * 1024));
+  });
+#endif
+}
+
 static mx::Stream mlxStreamForDevice(int ordinal) {
+  configureAppleUnifiedMlxCacheOnce();
   // Read the SDK's selected backend kind; never mutate its global defaults.
   // no_gpu CPU, Linux CUDA and Apple Metal are separate actual devices.
   const mx::Device device(mlxregion::processDeviceIsHost() ? mx::Device::cpu : mx::Device::gpu, ordinal);

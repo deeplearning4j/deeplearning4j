@@ -59,6 +59,15 @@
 #ifdef SD_TPU
 #include <graph/tpu/PjrtClientManager.h>
 #endif
+#if defined(__APPLE__) && defined(HAVE_MPS) && HAVE_MPS
+namespace sd {
+namespace memory {
+bool appleMetalIsUnifiedMemory();
+size_t appleMetalTotalMemoryBytes();
+size_t appleMetalFreeMemoryBytes();
+}  // namespace memory
+}  // namespace sd
+#endif
 #include <memory/MemoryCounter.h>
 #include <memory/MultiBackendWorkspace.h>
 #include <stdio.h>
@@ -405,6 +414,8 @@ sd::LongType getDeviceFreeMemory(int deviceId) {
 #ifdef SD_TPU
   auto& manager = sd::graph::PjrtClientManager::getInstance();
   return manager.isExecutionTarget() ? manager.getDeviceFreeMemory(deviceId) : 0L;
+#elif defined(__APPLE__) && defined(HAVE_MPS) && HAVE_MPS
+  return deviceId == 0 ? static_cast<sd::LongType>(sd::memory::appleMetalFreeMemoryBytes()) : 0L;
 #else
   (void)deviceId;
   return 0L;
@@ -415,6 +426,8 @@ sd::LongType getDeviceFreeMemoryDefault() {
 #ifdef SD_TPU
   return getDeviceFreeMemory(
       sd::graph::PjrtClientManager::getInstance().getCurrentDevice());
+#elif defined(__APPLE__) && defined(HAVE_MPS) && HAVE_MPS
+  return getDeviceFreeMemory(0);
 #else
   return 0L;
 #endif
@@ -424,6 +437,8 @@ sd::LongType getDeviceTotalMemory(int deviceId) {
 #ifdef SD_TPU
   auto& manager = sd::graph::PjrtClientManager::getInstance();
   return manager.isExecutionTarget() ? manager.getDeviceTotalMemory(deviceId) : 0L;
+#elif defined(__APPLE__) && defined(HAVE_MPS) && HAVE_MPS
+  return deviceId == 0 ? static_cast<sd::LongType>(sd::memory::appleMetalTotalMemoryBytes()) : 0L;
 #else
   (void)deviceId;
   return 0L;

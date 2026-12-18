@@ -25,8 +25,10 @@
 #include "mpsUtils.h"
 #include <algorithm>
 #include <ConstMessages.h>
+#include <graph/DspDiagnostics.h>
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <graph/kernelspec/VendorTensorLayoutSlot.h>
+#include <memory/MemoryUtils.h>
 #include <system/Environment.h>
 #include <helpers/shape.h>
 
@@ -106,7 +108,7 @@ std::string mpsOperandRejection(const std::vector<NDArray*>& operands,
 // ---------------------------------------------------------------------------
 
 MPSDeviceManager::MPSDeviceManager()
-    : _initialized(false), _available(false)
+    : _initialized(false), _available(false), _unifiedMemory(false)
 #ifdef HAVE_MPS
     , _device(nil), _commandQueue(nil)
 #endif
@@ -153,11 +155,17 @@ bool MPSDeviceManager::initialize() {
             return false;
         }
 
+        _unifiedMemory = ([_device hasUnifiedMemory] == YES);
         _available   = true;
         _initialized = true;
+        DSP_DIAG(MEMORY,
+                 "MPS_DEVICE_INITIALIZED: name=%s unified=%d workingSetMB=%zu",
+                 [[_device name] UTF8String], _unifiedMemory ? 1 : 0,
+                 static_cast<size_t>([_device recommendedMaxWorkingSetSize]) / (1024 * 1024));
         return true;
     }
 #else
+    _unifiedMemory = false;
     _initialized = true;
     _available   = false;
     return false;
@@ -173,6 +181,40 @@ void MPSDeviceManager::shutdown() {
 #endif
     _initialized = false;
     _available   = false;
+    _unifiedMemory = false;
+}
+
+size_t MPSDeviceManager::getMaxMemory() const {
+#ifdef HAVE_MPS
+    if (_device == nil) {
+        return 0;
+    }
+    return static_cast<size_t>([_device recommendedMaxWorkingSetSize]);
+#else
+    return 0;
+#endif
+}
+
+size_t MPSDeviceManager::getFreeMemory() const {
+#ifdef HAVE_MPS
+    if (_device == nil) {
+        return 0;
+    }
+    const size_t maxMem = static_cast<size_t>([_device recommendedMaxWorkingSetSize]);
+    const size_t currentAllocated = static_cast<size_t>([_device currentAllocatedSize]);
+    const size_t metalHeadroom = maxMem > currentAllocated ? (maxMem - currentAllocated) : 0;
+    if (_unifiedMemory) {
+        // Apple Silicon APU: host RAM and Metal share one physical pool, so ND4J host
+        // weight buffers and OS processes consume the same memory as Metal buffers.
+        const size_t sysFree = sd::memory::MemoryUtils::getSystemFreeMemoryBytes();
+        if (sysFree > 0 && sysFree < metalHeadroom) {
+            return sysFree;
+        }
+    }
+    return metalHeadroom;
+#else
+    return 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -196,13 +238,6 @@ std::string MPSDeviceManager::getDeviceName() const {
     return std::string([[_device name] UTF8String]);
 }
 
-size_t MPSDeviceManager::getMaxMemory() const {
-    if (_device == nil) {
-        return 0;
-    }
-    return static_cast<size_t>([_device recommendedMaxWorkingSetSize]);
-}
-
 bool MPSDeviceManager::supportsFamily(MTLGPUFamily family) const {
     if (_device == nil) {
         return false;
@@ -215,4 +250,23 @@ bool MPSDeviceManager::supportsFamily(MTLGPUFamily family) const {
 }  // namespace mpsUtils
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 }  // namespace ops
+
+namespace memory {
+
+bool appleMetalIsUnifiedMemory() {
+    auto& mgr = sd::ops::mpsUtils::MPSDeviceManager::getInstance();
+    return mgr.isAvailable() && mgr.isUnifiedMemory();
+}
+
+size_t appleMetalTotalMemoryBytes() {
+    auto& mgr = sd::ops::mpsUtils::MPSDeviceManager::getInstance();
+    return mgr.isAvailable() ? mgr.getMaxMemory() : 0;
+}
+
+size_t appleMetalFreeMemoryBytes() {
+    auto& mgr = sd::ops::mpsUtils::MPSDeviceManager::getInstance();
+    return mgr.isAvailable() ? mgr.getFreeMemory() : 0;
+}
+
+}  // namespace memory
 }  // namespace sd

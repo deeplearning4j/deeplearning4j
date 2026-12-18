@@ -162,12 +162,28 @@ public:
     /** Returns true only when a Metal device was successfully acquired. */
     bool isAvailable() const { return _initialized && _available; }
 
+    /**
+     * Returns true when the Metal device shares physical memory with the host CPU
+     * (Apple Silicon unified memory / APU, MTLDevice.hasUnifiedMemory).
+     */
+    bool isUnifiedMemory() const { return _initialized && _available && _unifiedMemory; }
+
+    /** Recommended Metal working-set ceiling in bytes (0 when unavailable). */
+    size_t getMaxMemory() const;
+
+    /**
+     * Effective free memory in bytes for Metal operations (0 when unavailable).
+     * On Apple Silicon unified-memory APUs, bounds Metal working-set headroom by
+     * MemoryUtils::getSystemFreeMemoryBytes() because host buffers and Metal
+     * share one physical RAM pool.
+     */
+    size_t getFreeMemory() const;
+
 #ifdef HAVE_MPS
     id<MTLDevice>        getDevice()       const { return _device; }
     id<MTLCommandQueue>  getCommandQueue() const { return _commandQueue; }
     id<MTLCommandBuffer> createCommandBuffer();
     std::string          getDeviceName()   const;
-    size_t               getMaxMemory()    const;
     bool                 supportsFamily(MTLGPUFamily family) const;
 #else
     void* getDevice()       const { return nullptr; }
@@ -182,6 +198,7 @@ private:
 
     bool _initialized = false;
     bool _available   = false;
+    bool _unifiedMemory = false;
 
 #ifdef HAVE_MPS
     id<MTLDevice>       _device       = nil;
