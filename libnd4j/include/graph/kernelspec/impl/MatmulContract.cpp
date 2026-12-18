@@ -868,6 +868,12 @@ MatmulContract describeMatmulContract(const SlotDescriptor& slot, const std::vec
       break;
     }
     case MatmulExpansion::FUSED_GEMM_SWIGLU: {
+      // fused_gemm_swiglu (llm_ops.cpp): iArg[0] != 0 selects transposeB ([N, K] weights)
+      // with bit-exact SERIAL_FMA accumulation, handled by native tryFusedGemmSwiGLUSerialFma.
+      if (!slot.iArgs.empty() && slot.iArgs[0] != 0) {
+        c.reason = row.name + " transposeB serial-FMA mode uses native fused helper";
+        return c;
+      }
       // fused_gemm_swiglu (llm_ops.cpp): gate and up are each MmulHelper's
       // x x W into the output's type, which is the input's.
       if (outputType != a) {

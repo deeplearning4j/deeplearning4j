@@ -719,6 +719,142 @@ bool tryFusedGemvSwiGLU(LaunchContext*, NDArray*, NDArray*, NDArray*, NDArray*,
                         NDArray*, NDArray*, NDArray*, double) {
     return false;
 }
+
+namespace {
+
+template <typename T, typename G>
+void fusedGemmSwiGLUSerialFmaCpuImpl(NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
+                                     NDArray* skip, NDArray* gamma, NDArray* hiddenOut, double epsilon,
+                                     LongType M, LongType K, LongType N) {
+    const bool hasSkipRms = (skip != nullptr && gamma != nullptr);
+    NDArray::preparePrimaryUse({output, hiddenOut}, {x, wGate, wUp, skip, gamma});
+    const auto* xPtr = x->bufferAsT<T>();
+    const auto* gPtr = wGate->bufferAsT<T>();
+    const auto* uPtr = wUp->bufferAsT<T>();
+    auto* outPtr = output->bufferAsT<T>();
+    const auto* skipPtr = hasSkipRms ? skip->bufferAsT<T>() : nullptr;
+    const auto* gammaPtr = hasSkipRms ? gamma->bufferAsT<G>() : nullptr;
+    const LongType gammaStride = hasSkipRms ? gamma->strideAt(0) : 1;
+    auto* hiddenPtr = (hasSkipRms && hiddenOut != nullptr) ? hiddenOut->bufferAsT<T>() : nullptr;
+    const float epsF = static_cast<float>(epsilon);
+
+    std::vector<T> normRows;
+    const T* xEffBase = xPtr;
+    if (hasSkipRms) {
+        normRows.resize(static_cast<size_t>(M) * static_cast<size_t>(K));
+        for (LongType m = 0; m < M; ++m) {
+            const T* xm = xPtr + m * K;
+            const T* sm = skipPtr + m * K;
+            T* hm = hiddenPtr != nullptr ? hiddenPtr + m * K : nullptr;
+            T* nm = normRows.data() + m * K;
+            float sumSq = 0.0f;
+            for (LongType k = 0; k < K; ++k) {
+                const float h = static_cast<float>(xm[k]) + static_cast<float>(sm[k]);
+                sumSq += h * h;
+                if (hm != nullptr) hm[k] = static_cast<T>(h);
+            }
+            const float invRms = 1.0f / std::sqrt(sumSq / static_cast<float>(K) + epsF);
+            for (LongType k = 0; k < K; ++k) {
+                const float h = static_cast<float>(xm[k]) + static_cast<float>(sm[k]);
+                nm[k] = static_cast<T>(h * invRms * static_cast<float>(gammaPtr[k * gammaStride]));
+            }
+        }
+        xEffBase = normRows.data();
+    }
+
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto mn = start; mn < stop; ++mn) {
+            const LongType m = mn / N;
+            const LongType n = mn % N;
+            const T* aRow = xEffBase + m * K;
+            const T* wgRow = gPtr + n * K;
+            const T* wuRow = uPtr + n * K;
+            float accG = 0.0f;
+            float accU = 0.0f;
+            for (LongType k = 0; k < K; ++k) {
+                const float a = static_cast<float>(aRow[k]);
+                accG = std::fmaf(a, static_cast<float>(wgRow[k]), accG);
+                accU = std::fmaf(a, static_cast<float>(wuRow[k]), accU);
+            }
+            const T gT = static_cast<T>(accG);
+            const T uT = static_cast<T>(accU);
+            const T sw = simdOps::Swish<T>::op(gT, nullptr);
+            outPtr[mn] = static_cast<T>(static_cast<float>(sw) * static_cast<float>(uT));
+        }
+    };
+    samediff::Threads::parallel_for(func, 0, M * N);
+    NDArray::registerPrimaryUse({output, hiddenOut}, {x, wGate, wUp, skip, gamma});
+}
+
+template <typename T>
+bool dispatchFusedGemmSwiGLUSerialFmaCpu(NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
+                                         NDArray* skip, NDArray* gamma, NDArray* hiddenOut, double epsilon,
+                                         LongType M, LongType K, LongType N) {
+    if (gamma == nullptr || gamma->dataType() == x->dataType()) {
+        fusedGemmSwiGLUSerialFmaCpuImpl<T, T>(x, wGate, wUp, output, skip, gamma, hiddenOut, epsilon, M, K, N);
+        return true;
+    }
+    if (gamma->dataType() == DataType::FLOAT32) {
+        fusedGemmSwiGLUSerialFmaCpuImpl<T, float>(x, wGate, wUp, output, skip, gamma, hiddenOut, epsilon, M, K, N);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
+
+bool tryFusedGemmSwiGLUSerialFma(LaunchContext*, NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
+                                 NDArray* skip, NDArray* gamma, NDArray* hiddenOut, double epsilon) {
+    if (x == nullptr || wGate == nullptr || wUp == nullptr || output == nullptr) return false;
+    if (x->isEmpty() || wGate->isEmpty() || wUp->isEmpty() || output->isEmpty()) return false;
+    const DataType dt = x->dataType();
+    if (dt != DataType::HALF && dt != DataType::BFLOAT16) return false;
+    if (wGate->dataType() != dt || wUp->dataType() != dt || output->dataType() != dt) return false;
+    if (wGate->rankOf() != 2 || wUp->rankOf() != 2) return false;
+    const LongType N = wGate->sizeAt(0);
+    const LongType K = wGate->sizeAt(1);
+    if (K <= 0 || N <= 0 || wUp->sizeAt(0) != N || wUp->sizeAt(1) != K || x->sizeAt(-1) != K) return false;
+    const LongType M = x->lengthOf() / K;
+    if (M <= 0 || output->lengthOf() != M * N) return false;
+    if (x->ordering() != 'c' || !shape::strideDescendingCAscendingF(x->shapeInfo())) return false;
+    if (output->ordering() != 'c' || !shape::strideDescendingCAscendingF(output->shapeInfo())) return false;
+    if (wGate->ordering() != 'c' || !shape::strideDescendingCAscendingF(wGate->shapeInfo()) ||
+        wGate->strideAt(1) != 1 || wGate->strideAt(0) != K) return false;
+    if (wUp->ordering() != 'c' || !shape::strideDescendingCAscendingF(wUp->shapeInfo()) ||
+        wUp->strideAt(1) != 1 || wUp->strideAt(0) != K) return false;
+    if (output->dataBuffer() == x->dataBuffer() || output->dataBuffer() == wGate->dataBuffer() ||
+        output->dataBuffer() == wUp->dataBuffer()) return false;
+
+    const bool hasSkipRms = (skip != nullptr || gamma != nullptr);
+    if (hasSkipRms) {
+        if (skip == nullptr || gamma == nullptr) return false;
+        if (skip->isEmpty() || gamma->isEmpty()) return false;
+        if (skip->dataType() != dt || skip->lengthOf() != M * K) return false;
+        if (gamma->rankOf() != 1 || gamma->lengthOf() != K) return false;
+        if (skip->ordering() != 'c' || !shape::strideDescendingCAscendingF(skip->shapeInfo())) return false;
+        if (output->dataBuffer() == skip->dataBuffer() || output->dataBuffer() == gamma->dataBuffer()) return false;
+        if (hiddenOut != nullptr) {
+            if (hiddenOut->isEmpty() || hiddenOut->dataType() != dt || hiddenOut->lengthOf() != M * K) return false;
+            if (hiddenOut->ordering() != 'c' || !shape::strideDescendingCAscendingF(hiddenOut->shapeInfo())) return false;
+            if (hiddenOut->dataBuffer() == x->dataBuffer() || hiddenOut->dataBuffer() == skip->dataBuffer() ||
+                hiddenOut->dataBuffer() == gamma->dataBuffer() || hiddenOut->dataBuffer() == output->dataBuffer()) {
+                return false;
+            }
+        }
+    }
+
+#ifdef HAS_FLOAT16
+    if (dt == DataType::HALF) {
+        return dispatchFusedGemmSwiGLUSerialFmaCpu<float16>(x, wGate, wUp, output, skip, gamma, hiddenOut, epsilon, M, K, N);
+    }
+#endif
+#ifdef HAS_BFLOAT16
+    if (dt == DataType::BFLOAT16) {
+        return dispatchFusedGemmSwiGLUSerialFmaCpu<bfloat16>(x, wGate, wUp, output, skip, gamma, hiddenOut, epsilon, M, K, N);
+    }
+#endif
+    return false;
+}
 #endif
 
 }  // namespace helpers

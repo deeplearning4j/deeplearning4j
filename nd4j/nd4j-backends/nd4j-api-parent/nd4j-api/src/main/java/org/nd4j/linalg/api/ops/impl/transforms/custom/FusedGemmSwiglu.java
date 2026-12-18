@@ -55,12 +55,25 @@ public class FusedGemmSwiglu extends DynamicCustomOp {
 
     @Getter private double epsilon = 1e-5;
     @Getter private int numOutputs = 1;
+    @Getter private boolean transposeB = false;
 
     /**
      * SameDiff constructor.
      */
     public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp) {
+        this(sameDiff, input, wGate, wUp, false);
+    }
+
+    /**
+     * SameDiff constructor with optional transposeB (K-contiguous [N, K] weights + bit-exact SERIAL_FMA).
+     */
+    public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp,
+                           boolean transposeB) {
         super(null, sameDiff, new SDVariable[]{input, wGate, wUp}, false);
+        this.transposeB = transposeB;
+        if (transposeB) {
+            addIArgument(1L);
+        }
     }
 
     /**
@@ -68,14 +81,27 @@ public class FusedGemmSwiglu extends DynamicCustomOp {
      */
     public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp,
                            SDVariable skip, SDVariable gamma, double epsilon, int numOutputs) {
+        this(sameDiff, input, wGate, wUp, skip, gamma, epsilon, numOutputs, false);
+    }
+
+    /**
+     * SameDiff constructor with fused SkipRMSNorm prologue, optional hidden output, and optional transposeB.
+     */
+    public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp,
+                           SDVariable skip, SDVariable gamma, double epsilon, int numOutputs,
+                           boolean transposeB) {
         super(null, sameDiff, new SDVariable[]{input, wGate, wUp, skip, gamma}, false);
         if (numOutputs != 1 && numOutputs != 2) {
             throw new IllegalArgumentException("fused_gemm_swiglu produces 1 or 2 outputs, got " + numOutputs);
         }
         this.epsilon = epsilon;
         this.numOutputs = numOutputs;
+        this.transposeB = transposeB;
         addTArgument(epsilon);
         addBArgument(numOutputs == 2);
+        if (transposeB) {
+            addIArgument(1L);
+        }
     }
 
     /**
@@ -101,6 +127,9 @@ public class FusedGemmSwiglu extends DynamicCustomOp {
         }
         if (!bArguments.isEmpty()) {
             this.numOutputs = bArguments.get(0) ? 2 : 1;
+        }
+        if (!iArguments.isEmpty()) {
+            this.transposeB = iArguments.get(0) != 0L;
         }
     }
 

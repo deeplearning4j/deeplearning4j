@@ -922,6 +922,7 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     const bool emitHidden = hasSkipRms && block.numB() > 0 && B_ARG(0);
     NDArray* hiddenOut = (emitHidden && block.outputWidth() >= 2) ? OUTPUT_VARIABLE(1) : nullptr;
     const double epsilon = block.numT() > 0 ? T_ARG(0) : 1e-5;
+    const bool transposeB = block.numI() > 0 && INT_ARG(0) != 0;
 
     REQUIRE_TRUE(x->rankOf() >= 2, 0, "fused_gemm_swiglu: input must be rank >= 2, got %d", x->rankOf());
     REQUIRE_TRUE(wGate->rankOf() == 2, 0, "fused_gemm_swiglu: wGate must be rank 2, got %d", wGate->rankOf());
@@ -937,16 +938,26 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     }
 
     auto K = x->sizeAt(-1);
-    auto N = wGate->sizeAt(1);
+    auto N = transposeB ? wGate->sizeAt(0) : wGate->sizeAt(1);
+    if (transposeB) {
+        REQUIRE_TRUE(wGate->sizeAt(1) == K && wUp->sizeAt(0) == N && wUp->sizeAt(1) == K, 0,
+                     "fused_gemm_swiglu (transposeB): weight shape mismatch for K=%lld, N=%lld",
+                     (long long)K, (long long)N);
+    }
 
-    // Compute flattened M without allocating a view yet so M == 1 decode can take
-    // the zero-temporary single-kernel fused GEMV+SwiGLU path directly.
+    // Compute flattened M without allocating a view yet so decode/MTP/prefill fast paths
+    // can run directly without temporary tensors.
     sd::LongType M = 1;
     for (int d = 0; d < x->rankOf() - 1; d++)
         M *= x->sizeAt(d);
 
-    if (M == 1 && helpers::tryFusedGemvSwiGLU(block.launchContext(), x, wGate, wUp, output,
-                                              skip, gamma, hiddenOut, epsilon)) {
+    if (transposeB) {
+        if (helpers::tryFusedGemmSwiGLUSerialFma(block.launchContext(), x, wGate, wUp, output,
+                                                 skip, gamma, hiddenOut, epsilon)) {
+            return Status::OK;
+        }
+    } else if (M == 1 && helpers::tryFusedGemvSwiGLU(block.launchContext(), x, wGate, wUp, output,
+                                                     skip, gamma, hiddenOut, epsilon)) {
         return Status::OK;
     }
 
@@ -975,9 +986,18 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     auto gate = NDArrayFactory::create_('c', outFlatShape, output->dataType(), block.launchContext());
     auto up   = NDArrayFactory::create_('c', outFlatShape, output->dataType(), block.launchContext());
 
-    // gate = X @ W_gate, up = X @ W_up (write into pre-allocated C-order buffers)
-    MmulHelper::mmul(xFlat, wGate, gate, 1.0, 0.0);
-    MmulHelper::mmul(xFlat, wUp,   up,   1.0, 0.0);
+    // gate = X @ W_gate(^T), up = X @ W_up(^T)
+    if (transposeB) {
+        auto* wGateT = wGate->transpose();
+        auto* wUpT   = wUp->transpose();
+        MmulHelper::mmul(xFlat, wGateT, gate, 1.0, 0.0);
+        MmulHelper::mmul(xFlat, wUpT,   up,   1.0, 0.0);
+        MmulHelper::deleteTemporary(wGateT);
+        MmulHelper::deleteTemporary(wUpT);
+    } else {
+        MmulHelper::mmul(xFlat, wGate, gate, 1.0, 0.0);
+        MmulHelper::mmul(xFlat, wUp,   up,   1.0, 0.0);
+    }
 
     if (needReshape)
         MmulHelper::deleteTemporary(xFlat);
@@ -1002,7 +1022,8 @@ DECLARE_SHAPE_FN(fused_gemm_swiglu) {
     auto xShape = inputShape->at(0);
     auto wGateShape = inputShape->at(1);
     auto xRank = shape::rank(xShape);
-    auto N = shape::shapeOf(wGateShape)[1];
+    const bool transposeB = block.numI() > 0 && INT_ARG(0) != 0;
+    auto N = transposeB ? shape::shapeOf(wGateShape)[0] : shape::shapeOf(wGateShape)[1];
     auto dtype = ArrayOptions::dataType(xShape);
 
     // Output shape: leading dims from x + N from weight

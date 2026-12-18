@@ -41,6 +41,8 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -58,6 +60,28 @@ import java.util.*;
  */
 @Slf4j
 public class QuantizationOptimizations extends BaseOptimizerSet {
+
+    /**
+     * Explicit deterministic pass order:
+     * <ol>
+     *   <li>{@link RemoveRedundantCasts} cleans up casts before fusion.</li>
+     *   <li>{@link FuseMixedPrecisionGatedMLP} runs before {@link FuseSkipRmsNormIntoMixedLinearAndSwiglu}
+     *       so SwiGLU projections form {@code fused_gemm_swiglu} before skip_rms_norm folding.</li>
+     *   <li>{@link QuantizeConstantsToFP16}/{@link QuantizeConstantsToINT8} run after the fusion
+     *       passes so Iteration 1's {@code ActivationFusionOptimizations} can form {@code swish_mul}
+     *       before FP16 weight conversion exposes mixed-precision matmuls to skip_rms_norm folding.</li>
+     * </ol>
+     */
+    @Override
+    public List<Optimizer> getOptimizers() {
+        return Arrays.<Optimizer>asList(
+                new RemoveRedundantCasts(),
+                new FuseMixedPrecisionGatedMLP(),
+                new FuseSkipRmsNormIntoMixedLinearAndSwiglu(),
+                new QuantizeConstantsToFP16(),
+                new QuantizeConstantsToINT8()
+        );
+    }
 
     /**
      * Applies the configured inference weight storage policy to eligible dense FP32
@@ -1113,14 +1137,15 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 return false;
             }
 
-            // Case A: swish_mul(strided_slice(matmul(x, W_gate_up)), strided_slice(matmul(x, W_gate_up)))
+            // Case A: swish_mul(strided_slice([cast(]matmul(x, W_gate_up)[)]), strided_slice(...))
             if (gateProd.getOp() instanceof StridedSlice && upProd.getOp() instanceof StridedSlice) {
                 return tryFuseSlicedGateUp(sd, helper, op, swishOutName, gateVarName, upVarName,
                         gateProd, upProd, constantArrays, variablesArrays, graphOutputs);
             }
 
-            // Case B: swish_mul(matmul(x, W_gate), matmul(x, W_up))
-            if (gateProd.getOp() instanceof Mmul && upProd.getOp() instanceof Mmul) {
+            // Case B: swish_mul([cast(]matmul(x, W_gate)[)], [cast(]matmul(x, W_up)[)])
+            if ((gateProd.getOp() instanceof Mmul && upProd.getOp() instanceof Mmul)
+                    || (gateProd.getOp() instanceof Cast && upProd.getOp() instanceof Cast)) {
                 return tryFuseSeparateGateUp(sd, helper, op, swishOutName, gateVarName, upVarName,
                         gateProd, upProd, constantArrays, variablesArrays, graphOutputs);
             }
@@ -1161,21 +1186,57 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             long width = gateEnd - gateBegin;
             if (width != (upEnd - upBegin) || width < MIN_N || (width & 1L) != 0L) return false;
 
-            SameDiffOp mmulOp = producerOp(sd, helper, gateUpVarName);
-            if (mmulOp == null || !(mmulOp.getOp() instanceof Mmul)) return false;
+            SameDiffOp gateUpProd = producerOp(sd, helper, gateUpVarName);
+            if (gateUpProd == null || gateUpProd.getOp() == null) return false;
+
+            SameDiffOp castOp = null;
+            DataType castTargetDtype = null;
+            String mmulOutVarName = gateUpVarName;
+            SameDiffOp mmulOp = gateUpProd;
+            if (gateUpProd.getOp() instanceof Cast) {
+                castOp = gateUpProd;
+                castTargetDtype = extractCastTargetDtype((Cast) castOp.getOp());
+                List<String> castIns = castOp.getInputsToOp();
+                if (castTargetDtype == null || castIns == null || castIns.size() != 1) return false;
+                mmulOutVarName = castIns.get(0);
+                if (graphOutputs != null && graphOutputs.contains(mmulOutVarName)) return false;
+                if (!isSoleConsumer(sd, helper, mmulOutVarName, castOp.getName())) return false;
+                mmulOp = producerOp(sd, helper, mmulOutVarName);
+                if (mmulOp == null || !(mmulOp.getOp() instanceof Mmul)) return false;
+            } else if (!(gateUpProd.getOp() instanceof Mmul)) {
+                return false;
+            }
+
             Mmul mmul = (Mmul) mmulOp.getOp();
-            if (!isEligiblePlainMmul(mmul)) return false;
             List<String> mmulIns = mmulOp.getInputsToOp();
             if (mmulIns == null || mmulIns.size() != 2) return false;
 
             String xVarName = mmulIns.get(0);
             String wVarName = mmulIns.get(1);
             SDVariable xVar = sd.getVariable(xVarName);
-            if (xVar == null || xVar.dataType() != DataType.FLOAT) return false;
+            if (xVar == null) return false;
 
             Variable wVar = lookupVariable(sd, helper, wVarName);
             INDArray wArr = getStaticMixedWeight(sd, wVar, wVarName, constantArrays, variablesArrays);
             if (wArr == null) return false;
+
+            DataType xDt = xVar.dataType();
+            boolean serialTransposeB = false;
+            if (castOp == null && isEligiblePlainMmul(mmul) && xDt == DataType.FLOAT) {
+                serialTransposeB = false;
+            } else if (isEligibleSerialFmaTransposeBMmul(mmul)
+                    && (xDt == DataType.HALF || xDt == DataType.BFLOAT16)
+                    && wArr.dataType() == xDt) {
+                if (castOp != null) {
+                    if (castTargetDtype != xDt) return false;
+                } else {
+                    SDVariable mmOutVar = sd.getVariable(mmulOutVarName);
+                    if (mmOutVar == null || mmOutVar.dataType() != xDt) return false;
+                }
+                serialTransposeB = true;
+            } else {
+                return false;
+            }
 
             boolean transposeB = mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0;
             long kDim = transposeB ? wArr.size(1) : wArr.size(0);
@@ -1183,14 +1244,18 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (kDim < MIN_K || totalN != 2L * width) return false;
             if (gateBegin < 0 || gateEnd > totalN || upBegin < 0 || upEnd > totalN) return false;
 
-            INDArray wGateArr = sliceWeightToKN(wArr, gateBegin, gateEnd, transposeB);
-            INDArray wUpArr = sliceWeightToKN(wArr, upBegin, upEnd, transposeB);
+            INDArray wGateArr = serialTransposeB
+                    ? wArr.get(NDArrayIndex.interval(gateBegin, gateEnd), NDArrayIndex.all()).dup('c')
+                    : sliceWeightToKN(wArr, gateBegin, gateEnd, transposeB);
+            INDArray wUpArr = serialTransposeB
+                    ? wArr.get(NDArrayIndex.interval(upBegin, upEnd), NDArrayIndex.all()).dup('c')
+                    : sliceWeightToKN(wArr, upBegin, upEnd, transposeB);
 
             String base = swishOp.getName() + "_swiglu";
             SDVariable wGateVar = sd.constant(uniqueVarName(sd, base + "_w_gate"), wGateArr);
             SDVariable wUpVar = sd.constant(uniqueVarName(sd, base + "_w_up"), wUpArr);
 
-            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar).outputVariable();
+            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar, serialTransposeB).outputVariable();
             String tempOutName = fusedOut.name();
 
             OptimizationUtils.replaceOpInputsWith(sd, helper, swishOutName, tempOutName);
@@ -1202,8 +1267,12 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             OptimizationUtils.removeVariable(sd, helper, gateVarName);
             OptimizationUtils.removeOp(sd, helper, upSliceOp.getName());
             OptimizationUtils.removeVariable(sd, helper, upVarName);
+            if (castOp != null) {
+                OptimizationUtils.removeOp(sd, helper, castOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, gateUpVarName);
+            }
             OptimizationUtils.removeOp(sd, helper, mmulOp.getName());
-            OptimizationUtils.removeVariable(sd, helper, gateUpVarName);
+            OptimizationUtils.removeVariable(sd, helper, mmulOutVarName);
 
             pruneUnusedWeight(sd, helper, wVarName, constantArrays, variablesArrays, graphOutputs);
 
@@ -1215,19 +1284,55 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (wasOutput) {
                 graphOutputs.add(swishOutName);
             }
-            log.debug("FuseMixedPrecisionGatedMLP: fused sliced gate_up '{}' [K={}, N={}] -> fused_gemm_swiglu",
-                    swishOutName, kDim, width);
+            log.debug("FuseMixedPrecisionGatedMLP: fused sliced gate_up '{}' [K={}, N={}, serialTransposeB={}] -> fused_gemm_swiglu",
+                    swishOutName, kDim, width, serialTransposeB);
             return true;
         }
 
         private boolean tryFuseSeparateGateUp(SameDiff sd, OptimizationHelper helper, SameDiffOp swishOp,
                                               String swishOutName, String gateVarName, String upVarName,
-                                              SameDiffOp gateMmulOp, SameDiffOp upMmulOp,
+                                              SameDiffOp gateProdOp, SameDiffOp upProdOp,
                                               ArrayHolder constantArrays, ArrayHolder variablesArrays,
                                               List<String> graphOutputs) {
+            SameDiffOp gateCastOp = null;
+            SameDiffOp upCastOp = null;
+            DataType gateCastDtype = null;
+            DataType upCastDtype = null;
+            String gateMmulOutName = gateVarName;
+            String upMmulOutName = upVarName;
+            SameDiffOp gateMmulOp = gateProdOp;
+            SameDiffOp upMmulOp = upProdOp;
+
+            if (gateProdOp.getOp() instanceof Cast) {
+                gateCastOp = gateProdOp;
+                upCastOp = upProdOp;
+                gateCastDtype = extractCastTargetDtype((Cast) gateCastOp.getOp());
+                upCastDtype = extractCastTargetDtype((Cast) upCastOp.getOp());
+                List<String> gcIns = gateCastOp.getInputsToOp();
+                List<String> ucIns = upCastOp.getInputsToOp();
+                if (gateCastDtype == null || gateCastDtype != upCastDtype
+                        || gcIns == null || gcIns.size() != 1 || ucIns == null || ucIns.size() != 1) {
+                    return false;
+                }
+                gateMmulOutName = gcIns.get(0);
+                upMmulOutName = ucIns.get(0);
+                if (graphOutputs != null && (graphOutputs.contains(gateMmulOutName) || graphOutputs.contains(upMmulOutName))) {
+                    return false;
+                }
+                if (!isSoleConsumer(sd, helper, gateMmulOutName, gateCastOp.getName())
+                        || !isSoleConsumer(sd, helper, upMmulOutName, upCastOp.getName())) {
+                    return false;
+                }
+                gateMmulOp = producerOp(sd, helper, gateMmulOutName);
+                upMmulOp = producerOp(sd, helper, upMmulOutName);
+                if (gateMmulOp == null || !(gateMmulOp.getOp() instanceof Mmul)
+                        || upMmulOp == null || !(upMmulOp.getOp() instanceof Mmul)) {
+                    return false;
+                }
+            }
+
             Mmul gateMmul = (Mmul) gateMmulOp.getOp();
             Mmul upMmul = (Mmul) upMmulOp.getOp();
-            if (!isEligiblePlainMmul(gateMmul) || !isEligiblePlainMmul(upMmul)) return false;
             List<String> gateIns = gateMmulOp.getInputsToOp();
             List<String> upIns = upMmulOp.getInputsToOp();
             if (gateIns == null || gateIns.size() != 2 || upIns == null || upIns.size() != 2) return false;
@@ -1235,7 +1340,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             String xVarName = gateIns.get(0);
             if (!xVarName.equals(upIns.get(0))) return false;
             SDVariable xVar = sd.getVariable(xVarName);
-            if (xVar == null || xVar.dataType() != DataType.FLOAT) return false;
+            if (xVar == null) return false;
 
             String wGateName = gateIns.get(1);
             String wUpName = upIns.get(1);
@@ -1247,6 +1352,26 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                     constantArrays, variablesArrays);
             if (wGateArr == null || wUpArr == null || wGateArr.dataType() != wUpArr.dataType()) return false;
 
+            DataType xDt = xVar.dataType();
+            boolean serialTransposeB = false;
+            if (gateCastOp == null && isEligiblePlainMmul(gateMmul) && isEligiblePlainMmul(upMmul)
+                    && xDt == DataType.FLOAT) {
+                serialTransposeB = false;
+            } else if (isEligibleSerialFmaTransposeBMmul(gateMmul) && isEligibleSerialFmaTransposeBMmul(upMmul)
+                    && (xDt == DataType.HALF || xDt == DataType.BFLOAT16)
+                    && wGateArr.dataType() == xDt) {
+                if (gateCastOp != null) {
+                    if (gateCastDtype != xDt) return false;
+                } else {
+                    SDVariable gOut = sd.getVariable(gateMmulOutName);
+                    SDVariable uOut = sd.getVariable(upMmulOutName);
+                    if (gOut == null || uOut == null || gOut.dataType() != xDt || uOut.dataType() != xDt) return false;
+                }
+                serialTransposeB = true;
+            } else {
+                return false;
+            }
+
             boolean transGate = gateMmul.numIArguments() > 1 && gateMmul.getIArgument(1) > 0;
             boolean transUp = upMmul.numIArguments() > 1 && upMmul.getIArgument(1) > 0;
             long kG = transGate ? wGateArr.size(1) : wGateArr.size(0);
@@ -1255,15 +1380,22 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             long nU = transUp ? wUpArr.size(0) : wUpArr.size(1);
             if (kG != kU || nG != nU || kG < MIN_K || nG < MIN_N || (nG & 1L) != 0L) return false;
 
-            SDVariable wGateVar = transGate
-                    ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_gate"), wGateArr.transpose().dup('c'))
-                    : sd.getVariable(wGateName);
-            SDVariable wUpVar = transUp
-                    ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_up"), wUpArr.transpose().dup('c'))
-                    : sd.getVariable(wUpName);
+            SDVariable wGateVar;
+            SDVariable wUpVar;
+            if (serialTransposeB) {
+                wGateVar = sd.getVariable(wGateName);
+                wUpVar = sd.getVariable(wUpName);
+            } else {
+                wGateVar = transGate
+                        ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_gate"), wGateArr.transpose().dup('c'))
+                        : sd.getVariable(wGateName);
+                wUpVar = transUp
+                        ? sd.constant(uniqueVarName(sd, swishOp.getName() + "_w_up"), wUpArr.transpose().dup('c'))
+                        : sd.getVariable(wUpName);
+            }
             if (wGateVar == null || wUpVar == null) return false;
 
-            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar).outputVariable();
+            SDVariable fusedOut = new FusedGemmSwiglu(sd, xVar, wGateVar, wUpVar, serialTransposeB).outputVariable();
             String tempOutName = fusedOut.name();
 
             OptimizationUtils.replaceOpInputsWith(sd, helper, swishOutName, tempOutName);
@@ -1271,13 +1403,21 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
 
             OptimizationUtils.removeOp(sd, helper, swishOp.getName());
             OptimizationUtils.removeVariable(sd, helper, swishOutName);
+            if (gateCastOp != null) {
+                OptimizationUtils.removeOp(sd, helper, gateCastOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, gateVarName);
+                OptimizationUtils.removeOp(sd, helper, upCastOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, upVarName);
+            }
             OptimizationUtils.removeOp(sd, helper, gateMmulOp.getName());
-            OptimizationUtils.removeVariable(sd, helper, gateVarName);
+            OptimizationUtils.removeVariable(sd, helper, gateMmulOutName);
             OptimizationUtils.removeOp(sd, helper, upMmulOp.getName());
-            OptimizationUtils.removeVariable(sd, helper, upVarName);
+            OptimizationUtils.removeVariable(sd, helper, upMmulOutName);
 
-            if (transGate) pruneUnusedWeight(sd, helper, wGateName, constantArrays, variablesArrays, graphOutputs);
-            if (transUp) pruneUnusedWeight(sd, helper, wUpName, constantArrays, variablesArrays, graphOutputs);
+            if (!serialTransposeB) {
+                if (transGate) pruneUnusedWeight(sd, helper, wGateName, constantArrays, variablesArrays, graphOutputs);
+                if (transUp) pruneUnusedWeight(sd, helper, wUpName, constantArrays, variablesArrays, graphOutputs);
+            }
 
             sd.renameVariable(tempOutName, swishOutName);
             if (helper != null) {
@@ -1287,8 +1427,8 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (wasOutput) {
                 graphOutputs.add(swishOutName);
             }
-            log.debug("FuseMixedPrecisionGatedMLP: fused separate gate/up '{}' [K={}, N={}] -> fused_gemm_swiglu",
-                    swishOutName, kG, nG);
+            log.debug("FuseMixedPrecisionGatedMLP: fused separate gate/up '{}' [K={}, N={}, serialTransposeB={}] -> fused_gemm_swiglu",
+                    swishOutName, kG, nG, serialTransposeB);
             return true;
         }
 
@@ -1299,6 +1439,22 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (mmul.numTArguments() > 0 && mmul.getTArgument(0) != 1.0) return false;  // alpha
             if (mmul.numTArguments() > 1 && mmul.getTArgument(1) != 0.0) return false;  // beta
             return true;
+        }
+
+        private static boolean isEligibleSerialFmaTransposeBMmul(Mmul mmul) {
+            if (mmul.numIArguments() < 4 || mmul.getIArgument(3) != 1L) return false;  // SERIAL_FMA
+            if (mmul.getIArgument(0) > 0) return false;  // transposeA
+            if (mmul.getIArgument(1) <= 0) return false; // transposeB required (K-contiguous [N, K])
+            if (mmul.getIArgument(2) > 0) return false;  // transposeResult
+            if (mmul.numTArguments() > 0 && mmul.getTArgument(0) != 1.0) return false;  // alpha
+            if (mmul.numTArguments() > 1 && mmul.getTArgument(1) != 0.0) return false;  // beta
+            return true;
+        }
+
+        private static DataType extractCastTargetDtype(Cast castOp) {
+            long[] iArgs = castOp.iArgs();
+            if (iArgs == null || iArgs.length == 0) return null;
+            return FlatBuffersMapper.getDataTypeFromByte((byte) iArgs[0]);
         }
 
         private static long[] extractLastAxisUnitSlice(StridedSlice slice) {
@@ -1450,13 +1606,23 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (swigluInputs == null || swigluInputs.size() != 3 || swigluOutputs == null || swigluOutputs.size() != 1) {
                 return false; // Already has skip/gamma or unexpected arity.
             }
+            // Only absorb skip_rms_norm for non-transposed FP32-activation GEMV (small N-tile grids
+            // like SmolDocling where replicating RMSNorm across ~24 CTAs is cheaper than a separate launch).
+            // For transposeB SERIAL_FMA (large grids like g=896 on Qwen3.5), separate 5-CTA skip_rms_norm
+            // (3.4 us) beats replicating 2-pass RMSNorm across 896 CTAs (+58 us decode / +412 us prefill).
+            FusedGemmSwiglu swigluFn = (FusedGemmSwiglu) swigluOp.getOp();
+            if (swigluFn.isTransposeB()) {
+                return false;
+            }
             String normOutName = swigluInputs.get(0);
             String wGateName = swigluInputs.get(1);
             String wUpName = swigluInputs.get(2);
             String outName = swigluOutputs.get(0);
 
             SameDiffOp skipOp = findEligibleSkipRmsNorm(sd, helper, normOutName, swigluOp.getName());
-            if (skipOp == null) return false;
+            if (skipOp == null) {
+                return false;
+            }
             SkipRmsNorm skipFn = (SkipRmsNorm) skipOp.getOp();
             List<String> skipInputs = skipOp.getInputsToOp();
             List<String> skipOutputs = skipOp.getOutputsOfOp();
@@ -1479,7 +1645,8 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
 
             int numOutputs = hiddenOutName != null ? 2 : 1;
             SDVariable[] fused = new FusedGemmSwiglu(
-                    sd, xVar, wGateVar, wUpVar, skipVar, gammaVar, skipFn.getEpsilon(), numOutputs).outputVariables();
+                    sd, xVar, wGateVar, wUpVar, skipVar, gammaVar, skipFn.getEpsilon(), numOutputs)
+                    .outputVariables();
 
             rewireAndCleanUp(sd, helper, swigluOp.getName(), outName, skipOp.getName(), normOutName, hiddenOutName, fused);
             log.debug("FuseSkipRmsNormIntoMixedLinearAndSwiglu: fused skip_rms_norm '{}' into fused_gemm_swiglu '{}' (outputs={})",
@@ -1535,7 +1702,8 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                     if (consumer == null) continue;
                     DifferentialFunction cFn = consumer.getOp();
                     if (cFn instanceof RmsNorm || cFn instanceof RmsNormLinear
-                            || cFn instanceof SkipRmsNorm || cFn instanceof SwishMul) {
+                            || cFn instanceof SkipRmsNorm || cFn instanceof SwishMul
+                            || cFn instanceof Swish) {
                         return false;
                     }
                     if (cFn instanceof StridedSlice && consumer.getOutputsOfOp() != null
@@ -1544,7 +1712,9 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                         if (sliceOut != null && sliceOut.getInputsForOp() != null) {
                             for (String sliceUser : sliceOut.getInputsForOp()) {
                                 SameDiffOp sliceUserOp = sd.getOps().get(sliceUser);
-                                if (sliceUserOp != null && sliceUserOp.getOp() instanceof SwishMul) {
+                                if (sliceUserOp != null && (sliceUserOp.getOp() instanceof SwishMul
+                                        || sliceUserOp.getOp() instanceof Swish
+                                        || sliceUserOp.getOp() instanceof Sigmoid)) {
                                     return false;
                                 }
                             }
@@ -1607,6 +1777,15 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                                              String consumerOpName, String oldOut0Name,
                                              String skipOpName, String normOutName,
                                              String oldHiddenOutName, SDVariable[] fusedOutputs) {
+            rewireAndCleanUp(sd, helper, consumerOpName, oldOut0Name, skipOpName, normOutName,
+                    oldHiddenOutName, null, null, fusedOutputs);
+        }
+
+        private static void rewireAndCleanUp(SameDiff sd, OptimizationHelper helper,
+                                             String consumerOpName, String oldOut0Name,
+                                             String skipOpName, String normOutName,
+                                             String oldHiddenOutName, String bridgedCastOpName,
+                                             String bridgedCastOutName, SDVariable[] fusedOutputs) {
             List<String> graphOutputs = sd.outputs();
             String tempOut0 = fusedOutputs[0].name();
             String tempHidden = (oldHiddenOutName != null && fusedOutputs.length >= 2) ? fusedOutputs[1].name() : null;
@@ -1621,6 +1800,10 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
 
             OptimizationUtils.removeOp(sd, helper, consumerOpName);
             OptimizationUtils.removeVariable(sd, helper, oldOut0Name);
+            if (bridgedCastOpName != null) {
+                OptimizationUtils.removeOp(sd, helper, bridgedCastOpName);
+                OptimizationUtils.removeVariable(sd, helper, bridgedCastOutName);
+            }
             OptimizationUtils.removeOp(sd, helper, skipOpName);
             OptimizationUtils.removeVariable(sd, helper, normOutName);
             if (oldHiddenOutName != null) {

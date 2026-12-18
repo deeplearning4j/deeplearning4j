@@ -129,6 +129,20 @@ SD_LIB_HIDDEN bool tryFusedGemvSwiGLU(LaunchContext* context,
                                        NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
                                        NDArray* skip = nullptr, NDArray* gamma = nullptr,
                                        NDArray* hiddenOut = nullptr, double epsilon = 1e-5);
+
+/**
+ * Bit-exact M-independent SERIAL_FMA fused GEMM + SwiGLU fast path for transposeB=true
+ * (K-contiguous [N, K] HALF/BFLOAT16 weights) across ANY M >= 1 (Greedy M=1, MTP verify
+ * M=2..8, and Prefill M>8):
+ *   output = silu(x_eff @ wGate^T) * (x_eff @ wUp^T)
+ * with strictly ascending k = 0..K-1 FP32 FMA accumulation, storage rounding matching
+ * Mmul(SERIAL_FMA, FLOAT) -> Cast(T) -> SwishMul(T), and optional fused SkipRMSNorm
+ * prologue (skip + gamma, optional hiddenOut). Returns true if executed, false to fall back.
+ */
+SD_LIB_HIDDEN bool tryFusedGemmSwiGLUSerialFma(LaunchContext* context,
+                                               NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
+                                               NDArray* skip = nullptr, NDArray* gamma = nullptr,
+                                               NDArray* hiddenOut = nullptr, double epsilon = 1e-5);
 #endif
 
 }  // namespace helpers
