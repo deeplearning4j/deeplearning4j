@@ -4095,6 +4095,607 @@ static void launchFusedGQAPrefill(
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// FlashAttention-2 2-Row-Per-Subwarp FP32 Prefill Kernel for headDim/valueDim <= 64
+//
+// Compared to fusedGQAPrefillKernel (BQ=64, BKV=32, 256 threads, 1 Q row/sub-warp):
+//  - BQ=32 doubles CTA parallelism (e.g. 12 heads * 32 tiles = 384 CTAs = 3.0 CTAs/SM
+//    on 128-SM GPUs instead of 192 CTAs = 1.5 CTAs/SM wave quantization).
+//  - 128 threads (4 warps) = 16 8-thread sub-warps * 2 Q rows/sub-warp: each
+//    LDS.128 load of sKV serves TWO Q rows, doubling shared-memory arithmetic
+//    intensity and halving sKV reads across both Q@K^T and P@V.
+//  - BKV=64 halves the number of KV tiles, __syncthreads() barriers, and online
+//    softmax rescaling passes while keeping SMEM at 24.7 KB (4 CTAs/SM fit).
+//////////////////////////////////////////////////////////////////////////////
+constexpr int GQA_PREFILL64_BQ = 32;
+constexpr int GQA_PREFILL64_BKV = 64;
+constexpr int GQA_PREFILL64_THREADS_PER_Q = 8;
+constexpr int GQA_PREFILL64_ROWS_PER_SW = 2;
+constexpr int GQA_PREFILL64_THREADS = (GQA_PREFILL64_BQ / GQA_PREFILL64_ROWS_PER_SW) * GQA_PREFILL64_THREADS_PER_Q;
+constexpr int GQA_PREFILL64_WARPS = GQA_PREFILL64_THREADS / WARP_SIZE;
+
+template <typename T, typename KV>
+static SD_DEVICE SD_INLINE void stageGqaPrefill64Rows(
+    float* __restrict__ sKV, const int rows, const LongType firstKv, const int dim,
+    const KV* __restrict__ cacheBase, const LongType cacheRowStride, const LongType cacheDimStride,
+    const T* __restrict__ windowBase, const LongType windowRowStride, const LongType windowDimStride,
+    const bool validWindow, const LongType windowStart, const LongType windowSeq) {
+  const int warpId = static_cast<int>(threadIdx.x) >> 5;
+  const int laneId = static_cast<int>(threadIdx.x) & 31;
+  const int halfWarp = laneId >> 4;   // 0 or 1: two rows staged per warp iteration on LDG.128 fast path
+  const int lane16 = laneId & 15;     // 0..15: 16 float4s = 64 floats = 1 full row
+
+  const bool fastCacheFloat4 = std::is_same<KV, float>::value && cacheDimStride == 1 && dim == 64;
+  const bool fastWindowFloat4 = std::is_same<T, float>::value && windowDimStride == 1 && dim == 64;
+
+  if (fastCacheFloat4 && (!validWindow || fastWindowFloat4)) {
+    for (int rBase = warpId * 2; rBase < rows; rBase += GQA_PREFILL64_WARPS * 2) {
+      const int r = rBase + halfWarp;
+      if (r < rows) {
+        const LongType kvIdx = firstKv + r;
+        const LongType windowIndex = kvIdx - windowStart;
+        const bool fromWindow = validWindow && windowIndex >= 0 && windowIndex < windowSeq;
+        float* dst = sKV + r * 64;
+        if (fromWindow) {
+          const float* rowSrc = reinterpret_cast<const float*>(windowBase + windowIndex * windowRowStride);
+          if ((reinterpret_cast<uintptr_t>(rowSrc) & 15u) == 0u) {
+            reinterpret_cast<float4*>(dst)[lane16] = reinterpret_cast<const float4*>(rowSrc)[lane16];
+          } else {
+            const int d0 = lane16 * 4;
+            dst[d0 + 0] = rowSrc[d0 + 0];
+            dst[d0 + 1] = rowSrc[d0 + 1];
+            dst[d0 + 2] = rowSrc[d0 + 2];
+            dst[d0 + 3] = rowSrc[d0 + 3];
+          }
+        } else {
+          const float* rowSrc = reinterpret_cast<const float*>(cacheBase + kvIdx * cacheRowStride);
+          if ((reinterpret_cast<uintptr_t>(rowSrc) & 15u) == 0u) {
+            reinterpret_cast<float4*>(dst)[lane16] = reinterpret_cast<const float4*>(rowSrc)[lane16];
+          } else {
+            const int d0 = lane16 * 4;
+            dst[d0 + 0] = rowSrc[d0 + 0];
+            dst[d0 + 1] = rowSrc[d0 + 1];
+            dst[d0 + 2] = rowSrc[d0 + 2];
+            dst[d0 + 3] = rowSrc[d0 + 3];
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  for (int r = warpId; r < rows; r += GQA_PREFILL64_WARPS) {
+    const LongType kvIdx = firstKv + r;
+    const LongType windowIndex = kvIdx - windowStart;
+    const bool fromWindow = validWindow && windowIndex >= 0 && windowIndex < windowSeq;
+    float* dst = sKV + r * 64;
+    if (fromWindow) {
+      const T* rowSrc = windowBase + windowIndex * windowRowStride;
+      if (windowDimStride == 1) {
+#pragma unroll
+        for (int d = laneId; d < 64; d += WARP_SIZE) {
+          dst[d] = (d < dim) ? static_cast<float>(rowSrc[d]) : 0.0f;
+        }
+      } else {
+#pragma unroll
+        for (int d = laneId; d < 64; d += WARP_SIZE) {
+          dst[d] = (d < dim) ? static_cast<float>(rowSrc[static_cast<LongType>(d) * windowDimStride]) : 0.0f;
+        }
+      }
+    } else {
+      const KV* rowSrc = cacheBase + kvIdx * cacheRowStride;
+      if (cacheDimStride == 1) {
+#pragma unroll
+        for (int d = laneId; d < 64; d += WARP_SIZE) {
+          dst[d] = (d < dim) ? static_cast<float>(rowSrc[d]) : 0.0f;
+        }
+      } else {
+#pragma unroll
+        for (int d = laneId; d < 64; d += WARP_SIZE) {
+          dst[d] = (d < dim) ? static_cast<float>(rowSrc[static_cast<LongType>(d) * cacheDimStride]) : 0.0f;
+        }
+      }
+    }
+  }
+}
+
+template <typename T, typename KV, typename B>
+SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64Kernel(
+    const T* __restrict__ query,
+    const KV* __restrict__ key,
+    const KV* __restrict__ value,
+    const T* __restrict__ currentKeyWindow,
+    const T* __restrict__ currentValueWindow,
+    const LongType* __restrict__ currentKvPosition,
+    const LongType currentSeq,
+    const B* __restrict__ attnBias,
+    T* __restrict__ output,
+    const LongType batch,
+    const LongType seqQ,
+    const LongType seqKV,
+    const LongType numQHeads,
+    const LongType numKvHeads,
+    const LongType headDim,
+    const LongType valueDim,
+    const LongType headsPerKvHead,
+    const double scale,
+    const bool isCausal,
+    const int windowSize,
+    const LongType qStride0, const LongType qStride1,
+    const LongType qStride2, const LongType qStride3,
+    const LongType kStride0, const LongType kStride1,
+    const LongType kStride2, const LongType kStride3,
+    const LongType vStride0, const LongType vStride1,
+    const LongType vStride2, const LongType vStride3,
+    const LongType currentKStride0, const LongType currentKStride1,
+    const LongType currentKStride2, const LongType currentKStride3,
+    const LongType currentVStride0, const LongType currentVStride1,
+    const LongType currentVStride2, const LongType currentVStride3,
+    const LongType oStride0, const LongType oStride1,
+    const LongType oStride2, const LongType oStride3,
+    const LongType biasStride0, const LongType biasStride1,
+    const LongType biasStride2, const LongType biasStride3,
+    const GqaOutputGateParams outputGate,
+    int32_t* __restrict__ status) {
+  constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
+  constexpr int PADDED_DIM = 64;
+  constexpr int VECS_PER_LANE = 2;  // 2 float4s * 8 lanes = 64 dims
+  constexpr int sPPitch = GQA_PREFILL64_BKV + 1;
+
+  const LongType qHead = static_cast<LongType>(blockIdx.x);
+  const LongType batchIdx = static_cast<LongType>(blockIdx.y);
+  const LongType qTileStart = static_cast<LongType>(blockIdx.z) * GQA_PREFILL64_BQ;
+  if (batchIdx >= batch || qHead >= numQHeads || qTileStart >= seqQ) return;
+
+  const LongType kvHead = qHead / headsPerKvHead;
+  if (kvHead >= numKvHeads) return;
+
+  const int sw = static_cast<int>(threadIdx.x) >> 3;           // 0..15 sub-warp
+  const int lane8 = static_cast<int>(threadIdx.x) & 7;         // 0..7 lane within sub-warp
+  const int subwarpBase = (static_cast<int>(threadIdx.x) & (WARP_SIZE - 1)) & ~7;
+  const int qi0 = sw * 2;
+  const int qi1 = sw * 2 + 1;
+  const LongType queryIdx0 = qTileStart + qi0;
+  const LongType queryIdx1 = qTileStart + qi1;
+  const bool validQ0 = queryIdx0 < seqQ;
+  const bool validQ1 = queryIdx1 < seqQ;
+  const int hDim = static_cast<int>(headDim);
+  const int vDim = static_cast<int>(valueDim);
+
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  if (cacheWindow.positionOutOfRange && status != nullptr &&
+      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+    recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
+  }
+
+  const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + queryIdx0 * qStride1 + qHead * qStride2) : nullptr;
+  const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + queryIdx1 * qStride1 + qHead * qStride2) : nullptr;
+  T* O0 = validQ0 ? (output + batchIdx * oStride0 + queryIdx0 * oStride1 + qHead * oStride2) : nullptr;
+  T* O1 = validQ1 ? (output + batchIdx * oStride0 + queryIdx1 * oStride1 + qHead * oStride2) : nullptr;
+  const B* biasRow0 = (validQ0 && attnBias != nullptr)
+      ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + queryIdx0 * biasStride2)
+      : nullptr;
+  const B* biasRow1 = (validQ1 && attnBias != nullptr)
+      ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + queryIdx1 * biasStride2)
+      : nullptr;
+
+  const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  const T* currentKBase = validCurrentWindow
+      ? (currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2)
+      : nullptr;
+  const T* currentVBase = validCurrentWindow
+      ? (currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2)
+      : nullptr;
+
+  const LongType writtenKV = cacheWindow.writtenKV;
+  const LongType queryPosition0 = validQ0 ? cacheWindow.queryPosition(queryIdx0) : 0;
+  const LongType queryPosition1 = validQ1 ? cacheWindow.queryPosition(queryIdx1) : 0;
+  const LongType firstValidQ = qTileStart;
+  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(GQA_PREFILL64_BQ), seqQ) - 1;
+
+  LongType blockMinKV = 0;
+  LongType blockMaxKV = writtenKV;
+  if (isCausal) {
+    const LongType causalEnd = cacheWindow.queryPosition(lastValidQ) + 1;
+    if (causalEnd < blockMaxKV) blockMaxKV = causalEnd;
+  } else if (windowSize > 0) {
+    const LongType bandEnd = cacheWindow.queryPosition(lastValidQ) + windowSize;
+    if (bandEnd < blockMaxKV) blockMaxKV = bandEnd;
+  }
+  if (windowSize > 0) {
+    const LongType bandStart = cacheWindow.queryPosition(firstValidQ) - windowSize + 1;
+    if (bandStart > blockMinKV) blockMinKV = bandStart;
+  }
+  if (blockMaxKV < 0) blockMaxKV = 0;
+
+  extern __shared__ char sharedMem[];
+  float* sKV = reinterpret_cast<float*>(sharedMem);
+  float* sP = sKV + GQA_PREFILL64_BKV * PADDED_DIM;
+
+  float4 qReg0[VECS_PER_LANE];
+  float4 qReg1[VECS_PER_LANE];
+  float4 oReg0[VECS_PER_LANE];
+  float4 oReg1[VECS_PER_LANE];
+#pragma unroll
+  for (int v = 0; v < VECS_PER_LANE; v++) {
+    const int d0 = (v * GQA_PREFILL64_THREADS_PER_Q + lane8) * 4;
+    qReg0[v] = make_float4(
+        (validQ0 && d0 + 0 < hDim) ? static_cast<float>(Q0[(d0 + 0) * qStride3]) : 0.0f,
+        (validQ0 && d0 + 1 < hDim) ? static_cast<float>(Q0[(d0 + 1) * qStride3]) : 0.0f,
+        (validQ0 && d0 + 2 < hDim) ? static_cast<float>(Q0[(d0 + 2) * qStride3]) : 0.0f,
+        (validQ0 && d0 + 3 < hDim) ? static_cast<float>(Q0[(d0 + 3) * qStride3]) : 0.0f);
+    qReg1[v] = make_float4(
+        (validQ1 && d0 + 0 < hDim) ? static_cast<float>(Q1[(d0 + 0) * qStride3]) : 0.0f,
+        (validQ1 && d0 + 1 < hDim) ? static_cast<float>(Q1[(d0 + 1) * qStride3]) : 0.0f,
+        (validQ1 && d0 + 2 < hDim) ? static_cast<float>(Q1[(d0 + 2) * qStride3]) : 0.0f,
+        (validQ1 && d0 + 3 < hDim) ? static_cast<float>(Q1[(d0 + 3) * qStride3]) : 0.0f);
+    oReg0[v] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    oReg1[v] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  }
+
+  const FlashSoftmaxLane<float> softmax{};
+  const float masked = kernelspec::softmaxMaskedScore(softmax);
+  const float scaleF = static_cast<float>(scale);
+  float rowMax0 = masked, rowSum0 = 0.0f;
+  float rowMax1 = masked, rowSum1 = 0.0f;
+
+  const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
+  const bool fullBlockQ = (qTileStart + GQA_PREFILL64_BQ <= seqQ);
+
+  for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += GQA_PREFILL64_BKV) {
+    const int tileSize = static_cast<int>(min(static_cast<LongType>(GQA_PREFILL64_BKV), blockMaxKV - kvStart));
+
+    // Step 1: Cooperatively stage tileSize K rows into shared memory [tileSize, 64].
+    stageGqaPrefill64Rows<T, KV>(sKV, tileSize, kvStart, hDim,
+                                 Kbase, kStride1, kStride3,
+                                 currentKBase, currentKStride1, currentKStride3,
+                                 validCurrentWindow, currentStart, currentSeq);
+    __syncthreads();
+
+    // Step 2: Compute Q @ K^T scores for both Q rows in this sub-warp against this KV tile.
+    const bool blockTileFullyUnmasked =
+        fullBlockQ && (tileSize == GQA_PREFILL64_BKV) && (kvStart + GQA_PREFILL64_BKV <= writtenKV) &&
+        (!isCausal || kvStart + GQA_PREFILL64_BKV - 1 <= firstQPos) &&
+        (windowSize <= 0 || kvStart > firstQPos - windowSize);
+
+    float tileMax0 = masked;
+    float tileMax1 = masked;
+    if (blockTileFullyUnmasked) {
+      for (int r = 0; r < GQA_PREFILL64_BKV; r += 4) {
+        const float4* k0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
+        const float4* k1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
+        const float4* k2 = reinterpret_cast<const float4*>(sKV + (r + 2) * PADDED_DIM);
+        const float4* k3 = reinterpret_cast<const float4*>(sKV + (r + 3) * PADDED_DIM);
+        float d00 = 0.0f, d01 = 0.0f, d02 = 0.0f, d03 = 0.0f;
+        float d10 = 0.0f, d11 = 0.0f, d12 = 0.0f, d13 = 0.0f;
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          const int idx = v * GQA_PREFILL64_THREADS_PER_Q + lane8;
+          const float4 q0 = qReg0[v];
+          const float4 q1 = qReg1[v];
+          const float4 kv0 = k0[idx];
+          const float4 kv1 = k1[idx];
+          const float4 kv2 = k2[idx];
+          const float4 kv3 = k3[idx];
+          d00 += q0.x * kv0.x + q0.y * kv0.y + q0.z * kv0.z + q0.w * kv0.w;
+          d10 += q1.x * kv0.x + q1.y * kv0.y + q1.z * kv0.z + q1.w * kv0.w;
+          d01 += q0.x * kv1.x + q0.y * kv1.y + q0.z * kv1.z + q0.w * kv1.w;
+          d11 += q1.x * kv1.x + q1.y * kv1.y + q1.z * kv1.z + q1.w * kv1.w;
+          d02 += q0.x * kv2.x + q0.y * kv2.y + q0.z * kv2.z + q0.w * kv2.w;
+          d12 += q1.x * kv2.x + q1.y * kv2.y + q1.z * kv2.z + q1.w * kv2.w;
+          d03 += q0.x * kv3.x + q0.y * kv3.y + q0.z * kv3.z + q0.w * kv3.w;
+          d13 += q1.x * kv3.x + q1.y * kv3.y + q1.z * kv3.z + q1.w * kv3.w;
+        }
+        d00 += __shfl_xor_sync(0xffffffffu, d00, 4);
+        d00 += __shfl_xor_sync(0xffffffffu, d00, 2);
+        d00 += __shfl_xor_sync(0xffffffffu, d00, 1);
+        d01 += __shfl_xor_sync(0xffffffffu, d01, 4);
+        d01 += __shfl_xor_sync(0xffffffffu, d01, 2);
+        d01 += __shfl_xor_sync(0xffffffffu, d01, 1);
+        d02 += __shfl_xor_sync(0xffffffffu, d02, 4);
+        d02 += __shfl_xor_sync(0xffffffffu, d02, 2);
+        d02 += __shfl_xor_sync(0xffffffffu, d02, 1);
+        d03 += __shfl_xor_sync(0xffffffffu, d03, 4);
+        d03 += __shfl_xor_sync(0xffffffffu, d03, 2);
+        d03 += __shfl_xor_sync(0xffffffffu, d03, 1);
+
+        d10 += __shfl_xor_sync(0xffffffffu, d10, 4);
+        d10 += __shfl_xor_sync(0xffffffffu, d10, 2);
+        d10 += __shfl_xor_sync(0xffffffffu, d10, 1);
+        d11 += __shfl_xor_sync(0xffffffffu, d11, 4);
+        d11 += __shfl_xor_sync(0xffffffffu, d11, 2);
+        d11 += __shfl_xor_sync(0xffffffffu, d11, 1);
+        d12 += __shfl_xor_sync(0xffffffffu, d12, 4);
+        d12 += __shfl_xor_sync(0xffffffffu, d12, 2);
+        d12 += __shfl_xor_sync(0xffffffffu, d12, 1);
+        d13 += __shfl_xor_sync(0xffffffffu, d13, 4);
+        d13 += __shfl_xor_sync(0xffffffffu, d13, 2);
+        d13 += __shfl_xor_sync(0xffffffffu, d13, 1);
+
+        if (lane8 == 0) {
+          float s00 = d00 * scaleF, s01 = d01 * scaleF, s02 = d02 * scaleF, s03 = d03 * scaleF;
+          float s10 = d10 * scaleF, s11 = d11 * scaleF, s12 = d12 * scaleF, s13 = d13 * scaleF;
+          if (biasRow0 != nullptr) {
+            const LongType kvIdx = kvStart + r;
+            s00 += static_cast<float>(biasRow0[(kvIdx + 0) * biasStride3]);
+            s01 += static_cast<float>(biasRow0[(kvIdx + 1) * biasStride3]);
+            s02 += static_cast<float>(biasRow0[(kvIdx + 2) * biasStride3]);
+            s03 += static_cast<float>(biasRow0[(kvIdx + 3) * biasStride3]);
+          }
+          if (biasRow1 != nullptr) {
+            const LongType kvIdx = kvStart + r;
+            s10 += static_cast<float>(biasRow1[(kvIdx + 0) * biasStride3]);
+            s11 += static_cast<float>(biasRow1[(kvIdx + 1) * biasStride3]);
+            s12 += static_cast<float>(biasRow1[(kvIdx + 2) * biasStride3]);
+            s13 += static_cast<float>(biasRow1[(kvIdx + 3) * biasStride3]);
+          }
+          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s00);
+          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s01);
+          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s02);
+          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s03);
+          float* pDst0 = sP + qi0 * sPPitch + r;
+          pDst0[0] = s00; pDst0[1] = s01; pDst0[2] = s02; pDst0[3] = s03;
+
+          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s10);
+          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s11);
+          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s12);
+          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s13);
+          float* pDst1 = sP + qi1 * sPPitch + r;
+          pDst1[0] = s10; pDst1[1] = s11; pDst1[2] = s12; pDst1[3] = s13;
+        }
+      }
+    } else {
+      for (int r = 0; r < tileSize; r++) {
+        const LongType kvIdx = kvStart + r;
+        const bool activeKey0 =
+            validQ0 && kvIdx < writtenKV && !flashWindowKeyExcluded(queryPosition0, kvIdx, isCausal, windowSize);
+        const bool activeKey1 =
+            validQ1 && kvIdx < writtenKV && !flashWindowKeyExcluded(queryPosition1, kvIdx, isCausal, windowSize);
+        float dot0 = 0.0f;
+        float dot1 = 0.0f;
+        if (activeKey0 || activeKey1) {
+          const float4* kRow = reinterpret_cast<const float4*>(sKV + r * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const float4 kv = kRow[v * GQA_PREFILL64_THREADS_PER_Q + lane8];
+            if (activeKey0) {
+              const float4 q0 = qReg0[v];
+              dot0 += q0.x * kv.x + q0.y * kv.y + q0.z * kv.z + q0.w * kv.w;
+            }
+            if (activeKey1) {
+              const float4 q1 = qReg1[v];
+              dot1 += q1.x * kv.x + q1.y * kv.y + q1.z * kv.z + q1.w * kv.w;
+            }
+          }
+        }
+        dot0 += __shfl_xor_sync(0xffffffffu, dot0, 4);
+        dot0 += __shfl_xor_sync(0xffffffffu, dot0, 2);
+        dot0 += __shfl_xor_sync(0xffffffffu, dot0, 1);
+        dot1 += __shfl_xor_sync(0xffffffffu, dot1, 4);
+        dot1 += __shfl_xor_sync(0xffffffffu, dot1, 2);
+        dot1 += __shfl_xor_sync(0xffffffffu, dot1, 1);
+
+        if (lane8 == 0) {
+          float score0 = masked;
+          if (activeKey0) {
+            score0 = dot0 * scaleF;
+            if (biasRow0 != nullptr) score0 += static_cast<float>(biasRow0[kvIdx * biasStride3]);
+            tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, score0);
+          }
+          sP[qi0 * sPPitch + r] = score0;
+
+          float score1 = masked;
+          if (activeKey1) {
+            score1 = dot1 * scaleF;
+            if (biasRow1 != nullptr) score1 += static_cast<float>(biasRow1[kvIdx * biasStride3]);
+            tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, score1);
+          }
+          sP[qi1 * sPPitch + r] = score1;
+        }
+      }
+    }
+
+    tileMax0 = __shfl_sync(0xffffffffu, tileMax0, subwarpBase);
+    tileMax1 = __shfl_sync(0xffffffffu, tileMax1, subwarpBase);
+    __syncwarp(0xffffffffu);
+
+    // Step 3: Online softmax update for both Q rows.
+    const bool rowHasActiveKey0 = validQ0 && (tileMax0 != masked);
+    const bool rowHasActiveKey1 = validQ1 && (tileMax1 != masked);
+    const kernelspec::OnlineSoftmaxFrame<float> frame0 = rowHasActiveKey0
+        ? kernelspec::onlineSoftmaxFrame(softmax, rowMax0, rowSum0, tileMax0)
+        : kernelspec::OnlineSoftmaxFrame<float>{rowMax0, rowSum0, 1.0f};
+    const kernelspec::OnlineSoftmaxFrame<float> frame1 = rowHasActiveKey1
+        ? kernelspec::onlineSoftmaxFrame(softmax, rowMax1, rowSum1, tileMax1)
+        : kernelspec::OnlineSoftmaxFrame<float>{rowMax1, rowSum1, 1.0f};
+
+    float tileSum0 = 0.0f;
+    float tileSum1 = 0.0f;
+    if (rowHasActiveKey0) {
+      for (int r = lane8; r < tileSize; r += GQA_PREFILL64_THREADS_PER_Q) {
+        const float expScore = kernelspec::softmaxWeight(softmax, sP[qi0 * sPPitch + r], frame0.max);
+        sP[qi0 * sPPitch + r] = expScore;
+        tileSum0 += expScore;
+      }
+    }
+    if (rowHasActiveKey1) {
+      for (int r = lane8; r < tileSize; r += GQA_PREFILL64_THREADS_PER_Q) {
+        const float expScore = kernelspec::softmaxWeight(softmax, sP[qi1 * sPPitch + r], frame1.max);
+        sP[qi1 * sPPitch + r] = expScore;
+        tileSum1 += expScore;
+      }
+    }
+    tileSum0 += __shfl_xor_sync(0xffffffffu, tileSum0, 4);
+    tileSum0 += __shfl_xor_sync(0xffffffffu, tileSum0, 2);
+    tileSum0 += __shfl_xor_sync(0xffffffffu, tileSum0, 1);
+    tileSum1 += __shfl_xor_sync(0xffffffffu, tileSum1, 4);
+    tileSum1 += __shfl_xor_sync(0xffffffffu, tileSum1, 2);
+    tileSum1 += __shfl_xor_sync(0xffffffffu, tileSum1, 1);
+
+    if (rowHasActiveKey0) {
+      const auto blend0 = kernelspec::onlineSoftmaxBlend(softmax, frame0, tileSum0, normalizeBeforePv);
+      rowMax0 = frame0.max;
+      rowSum0 = blend0.mass;
+      if (normalizeBeforePv) {
+        for (int r = lane8; r < tileSize; r += GQA_PREFILL64_THREADS_PER_Q) {
+          sP[qi0 * sPPitch + r] *= blend0.weightScale;
+        }
+      }
+      if (blend0.accumulatorWeight != 1.0f) {
+        const float aw0 = blend0.accumulatorWeight;
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          oReg0[v].x *= aw0; oReg0[v].y *= aw0; oReg0[v].z *= aw0; oReg0[v].w *= aw0;
+        }
+      }
+    }
+    if (rowHasActiveKey1) {
+      const auto blend1 = kernelspec::onlineSoftmaxBlend(softmax, frame1, tileSum1, normalizeBeforePv);
+      rowMax1 = frame1.max;
+      rowSum1 = blend1.mass;
+      if (normalizeBeforePv) {
+        for (int r = lane8; r < tileSize; r += GQA_PREFILL64_THREADS_PER_Q) {
+          sP[qi1 * sPPitch + r] *= blend1.weightScale;
+        }
+      }
+      if (blend1.accumulatorWeight != 1.0f) {
+        const float aw1 = blend1.accumulatorWeight;
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          oReg1[v].x *= aw1; oReg1[v].y *= aw1; oReg1[v].z *= aw1; oReg1[v].w *= aw1;
+        }
+      }
+    }
+    __syncthreads();
+
+    // Step 4: Stage V tile [tileSize, 64] and accumulate P @ V into both oReg0 and oReg1.
+    stageGqaPrefill64Rows<T, KV>(sKV, tileSize, kvStart, vDim,
+                                 Vbase, vStride1, vStride3,
+                                 currentVBase, currentVStride1, currentVStride3,
+                                 validCurrentWindow, currentStart, currentSeq);
+    __syncthreads();
+
+    if (rowHasActiveKey0 || rowHasActiveKey1) {
+      const float* pRow0 = sP + qi0 * sPPitch;
+      const float* pRow1 = sP + qi1 * sPPitch;
+      int r = 0;
+      for (; r + 3 < tileSize; r += 4) {
+        const float p00 = rowHasActiveKey0 ? pRow0[r + 0] : 0.0f;
+        const float p01 = rowHasActiveKey0 ? pRow0[r + 1] : 0.0f;
+        const float p02 = rowHasActiveKey0 ? pRow0[r + 2] : 0.0f;
+        const float p03 = rowHasActiveKey0 ? pRow0[r + 3] : 0.0f;
+        const float p10 = rowHasActiveKey1 ? pRow1[r + 0] : 0.0f;
+        const float p11 = rowHasActiveKey1 ? pRow1[r + 1] : 0.0f;
+        const float p12 = rowHasActiveKey1 ? pRow1[r + 2] : 0.0f;
+        const float p13 = rowHasActiveKey1 ? pRow1[r + 3] : 0.0f;
+        if (p00 != 0.0f || p01 != 0.0f || p02 != 0.0f || p03 != 0.0f ||
+            p10 != 0.0f || p11 != 0.0f || p12 != 0.0f || p13 != 0.0f) {
+          const float4* v0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
+          const float4* v1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
+          const float4* v2 = reinterpret_cast<const float4*>(sKV + (r + 2) * PADDED_DIM);
+          const float4* v3 = reinterpret_cast<const float4*>(sKV + (r + 3) * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const int idx = v * GQA_PREFILL64_THREADS_PER_Q + lane8;
+            const float4 vv0 = v0[idx];
+            const float4 vv1 = v1[idx];
+            const float4 vv2 = v2[idx];
+            const float4 vv3 = v3[idx];
+            oReg0[v].x += p00 * vv0.x + p01 * vv1.x + p02 * vv2.x + p03 * vv3.x;
+            oReg0[v].y += p00 * vv0.y + p01 * vv1.y + p02 * vv2.y + p03 * vv3.y;
+            oReg0[v].z += p00 * vv0.z + p01 * vv1.z + p02 * vv2.z + p03 * vv3.z;
+            oReg0[v].w += p00 * vv0.w + p01 * vv1.w + p02 * vv2.w + p03 * vv3.w;
+            oReg1[v].x += p10 * vv0.x + p11 * vv1.x + p12 * vv2.x + p13 * vv3.x;
+            oReg1[v].y += p10 * vv0.y + p11 * vv1.y + p12 * vv2.y + p13 * vv3.y;
+            oReg1[v].z += p10 * vv0.z + p11 * vv1.z + p12 * vv2.z + p13 * vv3.z;
+            oReg1[v].w += p10 * vv0.w + p11 * vv1.w + p12 * vv2.w + p13 * vv3.w;
+          }
+        }
+      }
+      for (; r < tileSize; r++) {
+        const float p0 = rowHasActiveKey0 ? pRow0[r] : 0.0f;
+        const float p1 = rowHasActiveKey1 ? pRow1[r] : 0.0f;
+        if (p0 != 0.0f || p1 != 0.0f) {
+          const float4* vRow = reinterpret_cast<const float4*>(sKV + r * PADDED_DIM);
+#pragma unroll
+          for (int v = 0; v < VECS_PER_LANE; v++) {
+            const float4 vv = vRow[v * GQA_PREFILL64_THREADS_PER_Q + lane8];
+            oReg0[v].x += p0 * vv.x; oReg0[v].y += p0 * vv.y; oReg0[v].z += p0 * vv.z; oReg0[v].w += p0 * vv.w;
+            oReg1[v].x += p1 * vv.x; oReg1[v].y += p1 * vv.y; oReg1[v].z += p1 * vv.z; oReg1[v].w += p1 * vv.w;
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  // Step 5: Finalize output scale and store to O0 and O1.
+  if (validQ0) {
+    const float outputScale0 = kernelspec::onlineSoftmaxOutputScale(softmax, rowSum0, normalizeBeforePv);
+    const LongType gateRowBase0 = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + queryIdx0 * outputGate.stride1 + qHead * outputGate.stride2) : 0;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_LANE; v++) {
+      const int d0 = (v * GQA_PREFILL64_THREADS_PER_Q + lane8) * 4;
+      if (d0 + 0 < vDim) O0[(d0 + 0) * oStride3] = flashApplyOutputGate<T, float>(oReg0[v].x * outputScale0, outputGate, gateRowBase0, d0 + 0);
+      if (d0 + 1 < vDim) O0[(d0 + 1) * oStride3] = flashApplyOutputGate<T, float>(oReg0[v].y * outputScale0, outputGate, gateRowBase0, d0 + 1);
+      if (d0 + 2 < vDim) O0[(d0 + 2) * oStride3] = flashApplyOutputGate<T, float>(oReg0[v].z * outputScale0, outputGate, gateRowBase0, d0 + 2);
+      if (d0 + 3 < vDim) O0[(d0 + 3) * oStride3] = flashApplyOutputGate<T, float>(oReg0[v].w * outputScale0, outputGate, gateRowBase0, d0 + 3);
+    }
+  }
+  if (validQ1) {
+    const float outputScale1 = kernelspec::onlineSoftmaxOutputScale(softmax, rowSum1, normalizeBeforePv);
+    const LongType gateRowBase1 = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + queryIdx1 * outputGate.stride1 + qHead * outputGate.stride2) : 0;
+#pragma unroll
+    for (int v = 0; v < VECS_PER_LANE; v++) {
+      const int d0 = (v * GQA_PREFILL64_THREADS_PER_Q + lane8) * 4;
+      if (d0 + 0 < vDim) O1[(d0 + 0) * oStride3] = flashApplyOutputGate<T, float>(oReg1[v].x * outputScale1, outputGate, gateRowBase1, d0 + 0);
+      if (d0 + 1 < vDim) O1[(d0 + 1) * oStride3] = flashApplyOutputGate<T, float>(oReg1[v].y * outputScale1, outputGate, gateRowBase1, d0 + 1);
+      if (d0 + 2 < vDim) O1[(d0 + 2) * oStride3] = flashApplyOutputGate<T, float>(oReg1[v].z * outputScale1, outputGate, gateRowBase1, d0 + 2);
+      if (d0 + 3 < vDim) O1[(d0 + 3) * oStride3] = flashApplyOutputGate<T, float>(oReg1[v].w * outputScale1, outputGate, gateRowBase1, d0 + 3);
+    }
+  }
+}
+
+template <typename T, typename KV, typename B>
+static void launchFusedGQAPrefillDim64(
+    const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
+    const T* query, const KV* key, const KV* value,
+    const T* currentKeyWindow, const T* currentValueWindow,
+    const LongType* currentKvPosition, LongType currentSeq,
+    const B* attnBias, T* output,
+    LongType batch, LongType seqQ, LongType seqKV,
+    LongType numQHeads, LongType numKvHeads,
+    LongType headDim, LongType valueDim, LongType headsPerKvHead, double scale, bool isCausal, int windowSize,
+    LongType qStride0, LongType qStride1, LongType qStride2, LongType qStride3,
+    LongType kStride0, LongType kStride1, LongType kStride2, LongType kStride3,
+    LongType vStride0, LongType vStride1, LongType vStride2, LongType vStride3,
+    LongType currentKStride0, LongType currentKStride1, LongType currentKStride2, LongType currentKStride3,
+    LongType currentVStride0, LongType currentVStride1, LongType currentVStride2, LongType currentVStride3,
+    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
+    LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
+    GqaOutputGateParams outputGate,
+    int32_t* status) {
+  fusedGQAPrefillDim64Kernel<T, KV, B><<<prefillGrid, GQA_PREFILL64_THREADS, prefillSmem, *stream>>>(
+      query, key, value,
+      currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+      attnBias, output,
+      batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+      headsPerKvHead, scale, isCausal, windowSize,
+      qStride0, qStride1, qStride2, qStride3,
+      kStride0, kStride1, kStride2, kStride3,
+      vStride0, vStride1, vStride2, vStride3,
+      currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+      oStride0, oStride1, oStride2, oStride3,
+      biasStride0, biasStride1, biasStride2, biasStride3,
+      outputGate, status);
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // FlashAttention-2 Tensor Core (sm_80+ mma.sync.aligned.m16n8k16) Prefill Kernel
 // Uses FP16 or BF16 Tensor Core MMA with FP32 accumulation for both S = Q @ K^T
 // and O += P @ V, keeping Q, S, online softmax, P, and O entirely in registers.
@@ -4919,10 +5520,43 @@ static void fusedGQADecodeImplLauncher(
        return;
      }
 
-     const LongType qTiles = (seqQ + GQA_PREFILL_BQ - 1) / GQA_PREFILL_BQ;
      // Keep short FP32 single-tile attention (seqKV <= 256) on fusedGQADecodeKernel so
      // native CUDA and Triton's AttentionStageHooks single-tile lowering share the exact
      // same 1-lane dot and 256-key single-pass softmax contract (0 ULP parity).
+     if (maxDim <= 64 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
+       const LongType qTiles64 = (seqQ + GQA_PREFILL64_BQ - 1) / GQA_PREFILL64_BQ;
+       const size_t layoutSmem64 = static_cast<size_t>(
+           GQA_PREFILL64_BKV * 64 + GQA_PREFILL64_BQ * (GQA_PREFILL64_BKV + 1)) * sizeof(float);
+       const size_t prefillSmem64 = layoutSmem64 > static_cast<size_t>(sharedMem)
+           ? layoutSmem64
+           : static_cast<size_t>(sharedMem);
+       if (qTiles64 <= 65535 && prefillSmem64 <= 48 * 1024) {
+         const dim3 prefillGrid64(static_cast<unsigned int>(numQHeads),
+                                  static_cast<unsigned int>(batch),
+                                  static_cast<unsigned int>(qTiles64));
+         launchFusedGQAPrefillDim64<T, KV, B>(
+             prefillGrid64, prefillSmem64, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             outputGateParams, status);
+         if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
+           DebugHelper::checkGlobalErrorCode("fusedGQAPrefillDim64 failed");
+         }
+         return;
+       }
+     }
+
+     const LongType qTiles = (seqQ + GQA_PREFILL_BQ - 1) / GQA_PREFILL_BQ;
      if (qTiles <= 65535 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
        const LongType paddedDim = maxDim <= 64 ? 64 : (maxDim <= 128 ? 128 : 256);
        const size_t layoutSmem = static_cast<size_t>(
