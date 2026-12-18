@@ -41,6 +41,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.SoftPlus;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
@@ -1683,10 +1684,13 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
 
             // 3. Rewrite GDR op inputs and iArguments in place so all output names/state wiring stay intact.
             long fuseMode = (dtBiasName != null) ? 1L : 2L;
-            if (existingIArgs == null || existingIArgs.length == 0) {
-                gdrCustomOp.addIArgument(0L, fuseMode);
+            long commitFlagArg = (existingIArgs != null && existingIArgs.length > 0) ? existingIArgs[0] : 0L;
+            long fuseQkNormArg = (existingIArgs != null && existingIArgs.length > 2) ? existingIArgs[2] : 0L;
+            gdrCustomOp.clearIArguments();
+            if (fuseQkNormArg != 0L) {
+                gdrCustomOp.addIArgument(commitFlagArg, fuseMode, fuseQkNormArg);
             } else {
-                gdrCustomOp.addIArgument(fuseMode);
+                gdrCustomOp.addIArgument(commitFlagArg, fuseMode);
             }
 
             List<String> newInputs = new ArrayList<>(gdrInputs);
@@ -1774,6 +1778,222 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                     helper.updateVariable(varName, v);
                 }
             }
+        }
+    }
+
+    /**
+     * Fuses constant-scale Q and K {@link RmsNorm} (L2-normalization) ops directly into
+     * {@link GatedDeltaRule} and {@link GatedDeltaRuleWithPrefix} on CUDA and CPU backends:
+     *
+     * <pre>
+     *   qNorm = rms_norm(rawQ, const(qScale), eps)
+     *   kNorm = rms_norm(rawK, const(kScale), eps)
+     *   out, stateOut[, prefixOut] = gated_delta_rule[_with_prefix](qNorm, kNorm, V, beta, gate, ...)
+     * =&gt;
+     *   out, stateOut[, prefixOut] = gated_delta_rule[_with_prefix](rawQ, rawK, V, beta, gate, ...,
+     *                                    iArgs=[commitFlag, fuseRawGateMode, 1],
+     *                                    tArgs=[eps, qScale, kScale])
+     * </pre>
+     *
+     * Eliminates 36 standalone {@code rms_norm} kernels per decode/verify step on Qwen3.5-0.8B
+     * (18 GDN layers x 2) with zero extra CTA barriers inside the CUDA recurrent kernel.
+     */
+    public static class FuseGatedDeltaRuleQkNorm implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS = new HashSet<>();
+        static {
+            APPLICABLE_OPS.add(GatedDeltaRule.class);
+            APPLICABLE_OPS.add(GatedDeltaRuleWithPrefix.class);
+        }
+
+        private static final boolean SUPPORTED_BACKEND;
+        static {
+            String backend = null;
+            try {
+                backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            } catch (Exception ignored) {
+                // Keep false if backend info is unavailable.
+            }
+            SUPPORTED_BACKEND = "CUDA".equalsIgnoreCase(backend) || "CPU".equalsIgnoreCase(backend);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!SUPPORTED_BACKEND) {
+                return false;
+            }
+            DifferentialFunction fn = op.getOp();
+            if (!(fn instanceof GatedDeltaRule) && !(fn instanceof GatedDeltaRuleWithPrefix)) {
+                return false;
+            }
+            DynamicCustomOp gdrCustomOp = (DynamicCustomOp) fn;
+            long[] existingIArgs = gdrCustomOp.iArgs();
+            if (existingIArgs != null && existingIArgs.length > 2 && existingIArgs[2] != 0L) {
+                return false; // Already fused.
+            }
+            double[] existingTArgs = gdrCustomOp.tArgs();
+            if (existingTArgs != null && existingTArgs.length > 0) {
+                return false; // Unexpected tArgs already present.
+            }
+
+            List<String> gdrInputs = op.getInputsToOp();
+            if (gdrInputs == null || gdrInputs.size() < 5) {
+                return false;
+            }
+            String qName = gdrInputs.get(0);
+            String kName = gdrInputs.get(1);
+            if (qName == null || kName == null || qName.equals(kName)) {
+                return false;
+            }
+            SDVariable qSd = sd.getVariable(qName);
+            SDVariable kSd = sd.getVariable(kName);
+            if (qSd == null || kSd == null || qSd.dataType() == null || !qSd.dataType().isFPType()
+                    || kSd.dataType() != qSd.dataType()) {
+                return false;
+            }
+            DataType qDtype = qSd.dataType();
+
+            String gdrOpName = op.getName();
+            if (!FuseGatedDeltaRuleGates.isSingleConsumerIntermediate(sd, helper, qName, gdrOpName)
+                    || !FuseGatedDeltaRuleGates.isSingleConsumerIntermediate(sd, helper, kName, gdrOpName)) {
+                return false;
+            }
+
+            Variable qVar = getVariableWithFallback(helper, sd, qName);
+            Variable kVar = getVariableWithFallback(helper, sd, kName);
+            String qRmsOpName = qVar.getOutputOfOp();
+            String kRmsOpName = kVar.getOutputOfOp();
+            if (qRmsOpName == null || kRmsOpName == null || qRmsOpName.equals(kRmsOpName)) {
+                return false;
+            }
+            SameDiffOp qRmsOp = helper != null ? helper.getOp(qRmsOpName) : sd.getOps().get(qRmsOpName);
+            SameDiffOp kRmsOp = helper != null ? helper.getOp(kRmsOpName) : sd.getOps().get(kRmsOpName);
+            if (qRmsOp == null || kRmsOp == null
+                    || !(qRmsOp.getOp() instanceof RmsNorm)
+                    || !(kRmsOp.getOp() instanceof RmsNorm)) {
+                return false;
+            }
+
+            RmsNorm qNormFn = (RmsNorm) qRmsOp.getOp();
+            RmsNorm kNormFn = (RmsNorm) kRmsOp.getOp();
+            if (hasNonZeroIArgs(qNormFn) || hasNonZeroIArgs(kNormFn)) {
+                return false; // Skip gated/cast RmsNorm variants.
+            }
+
+            List<String> qRmsInputs = qRmsOp.getInputsToOp();
+            List<String> kRmsInputs = kRmsOp.getInputsToOp();
+            if (qRmsInputs == null || (qRmsInputs.size() != 1 && qRmsInputs.size() != 2)
+                    || kRmsInputs == null || (kRmsInputs.size() != 1 && kRmsInputs.size() != 2)) {
+                return false;
+            }
+
+            double qEps = extractRmsNormEps(qNormFn);
+            double kEps = extractRmsNormEps(kNormFn);
+            if (!Double.isFinite(qEps) || qEps < 0.0 || Double.compare(qEps, kEps) != 0) {
+                return false;
+            }
+
+            Double qScale = qRmsInputs.size() == 1
+                    ? 1.0
+                    : extractUniformConstantScalar(sd, constantArrays, qRmsInputs.get(1));
+            Double kScale = kRmsInputs.size() == 1
+                    ? 1.0
+                    : extractUniformConstantScalar(sd, constantArrays, kRmsInputs.get(1));
+            if (qScale == null || kScale == null) {
+                return false;
+            }
+
+            String rawQName = qRmsInputs.get(0);
+            String rawKName = kRmsInputs.get(0);
+            SDVariable rawQSd = sd.getVariable(rawQName);
+            SDVariable rawKSd = sd.getVariable(rawKName);
+            if (rawQSd == null || rawKSd == null || rawQSd.dataType() != qDtype || rawKSd.dataType() != qDtype) {
+                return false;
+            }
+
+            // Rewrite GDR op inputs, iArgs, and tArgs in place.
+            long commitFlagArg = (existingIArgs != null && existingIArgs.length > 0) ? existingIArgs[0] : 0L;
+            long fuseGateArg = (existingIArgs != null && existingIArgs.length > 1) ? existingIArgs[1] : 0L;
+            gdrCustomOp.clearIArguments();
+            gdrCustomOp.addIArgument(commitFlagArg, fuseGateArg, 1L);
+            gdrCustomOp.addTArgument(qEps, qScale, kScale);
+
+            List<String> newInputs = new ArrayList<>(gdrInputs);
+            newInputs.set(0, rawQName);
+            newInputs.set(1, rawKName);
+            op.setInputsToOp(newInputs);
+            if (helper != null) {
+                helper.updateOp(gdrOpName, op);
+            }
+
+            FuseGatedDeltaRuleGates.removeConsumer(sd, helper, qName, gdrOpName);
+            FuseGatedDeltaRuleGates.removeConsumer(sd, helper, kName, gdrOpName);
+            FuseGatedDeltaRuleGates.addConsumer(sd, helper, rawQName, gdrOpName);
+            FuseGatedDeltaRuleGates.addConsumer(sd, helper, rawKName, gdrOpName);
+
+            OptimizationUtils.removeOp(sd, helper, qRmsOpName);
+            OptimizationUtils.removeVariable(sd, helper, qName);
+            OptimizationUtils.removeOp(sd, helper, kRmsOpName);
+            OptimizationUtils.removeVariable(sd, helper, kName);
+
+            log.debug("FuseGatedDeltaRuleQkNorm: fused Q/K rms_norm ('{}', '{}') into '{}' (eps={}, qScale={}, kScale={})",
+                    qRmsOpName, kRmsOpName, gdrOpName, qEps, qScale, kScale);
+            return true;
+        }
+
+        private static boolean hasNonZeroIArgs(DynamicCustomOp op) {
+            long[] iArgs = op.iArgs();
+            if (iArgs == null) {
+                return false;
+            }
+            for (long v : iArgs) {
+                if (v != 0L) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static double extractRmsNormEps(RmsNorm op) {
+            double[] tArgs = op.tArgs();
+            if (tArgs != null && tArgs.length >= 1) {
+                return tArgs[0];
+            }
+            return op.getEpsilon();
+        }
+
+        private static Double extractUniformConstantScalar(SameDiff sd, ArrayHolder constantArrays, String varName) {
+            if (varName == null) {
+                return null;
+            }
+            SDVariable v = sd.getVariable(varName);
+            if (v == null || v.getVariableType() != VariableType.CONSTANT) {
+                return null;
+            }
+            INDArray arr = constantArrays != null ? constantArrays.getArray(varName) : null;
+            if (arr == null) {
+                arr = v.getArr();
+            }
+            if (arr == null || arr.isEmpty() || arr.rank() != 1 || !arr.dataType().isFPType() || arr.length() > 4096) {
+                return null;
+            }
+            double[] vals = arr.toDoubleVector();
+            if (vals.length == 0 || !Double.isFinite(vals[0])) {
+                return null;
+            }
+            double first = vals[0];
+            for (int i = 1; i < vals.length; i++) {
+                if (Double.compare(vals[i], first) != 0) {
+                    return null;
+                }
+            }
+            return first;
         }
     }
 

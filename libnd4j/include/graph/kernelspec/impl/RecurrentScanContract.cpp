@@ -613,8 +613,8 @@ RecurrentScanContract describeRecurrentScanContractFromShapes(
       if (rankOf(0) != 4 || rankOf(1) != 4 || rankOf(2) != 4 || rankOf(3) != 3 || rankOf(4) != 3)
         return reject("gated_delta_rule operand ranks do not match [Q,K,V,beta,gate]");
 
-      if (numIArgs > 1 && iArgs[1] != 0)
-        return reject("gated_delta_rule: fused raw gate mode uses native helper");
+      if ((numIArgs > 1 && iArgs[1] != 0) || (numIArgs > 2 && iArgs[2] != 0))
+        return reject("gated_delta_rule: fused raw gate / QK-norm mode uses native helper");
 
       const bool hasCommitFlag = numIArgs > 0 && iArgs[0] == 1;
       const int stateInputsEnd = hasCommitFlag ? n - 1 : n;

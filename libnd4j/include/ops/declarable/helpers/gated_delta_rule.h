@@ -36,7 +36,9 @@ SD_LIB_HIDDEN void gatedDeltaRule(LaunchContext* context,
                                    NDArray* beta, NDArray* gate, NDArray* stateIn,
                                    NDArray* actualLen, NDArray* output, NDArray* stateOut,
                                    NDArray* commitFlag = nullptr,
-                                   NDArray* dtBias = nullptr, NDArray* ssmA = nullptr);
+                                   NDArray* dtBias = nullptr, NDArray* ssmA = nullptr,
+                                   double qkNormEps = -1.0, double qNormScale = 1.0,
+                                   double kNormScale = 1.0);
 
 /**
  * Same recurrence as gatedDeltaRule, additionally capturing the state AFTER
@@ -50,13 +52,21 @@ SD_LIB_HIDDEN void gatedDeltaRule(LaunchContext* context,
  *   beta_eff = sigmoid(beta)
  *   gate_eff = ssmA[h] * softplus(gate + (dtBias ? dtBias[h] : 0))
  * inline per timestep without materializing separate activation buffers.
+ *
+ * When qkNormEps >= 0.0 (fused Q/K constant-scale RMSNorm mode), Q and K are
+ * normalized inline per head vector as
+ *   q_eff = q * (qNormScale / sqrt(mean(q^2) + qkNormEps))
+ *   k_eff = k * (kNormScale / sqrt(mean(k^2) + qkNormEps))
+ * without materializing separate Q/K normalization kernels or buffers.
  */
 SD_LIB_HIDDEN void gatedDeltaRuleWithPrefix(LaunchContext* context,
                                             NDArray* Q, NDArray* K, NDArray* V,
                                             NDArray* beta, NDArray* gate, NDArray* stateIn,
                                             NDArray* actualLen, NDArray* output, NDArray* stateOut,
                                             NDArray* prefixOut, NDArray* commitFlag = nullptr,
-                                            NDArray* dtBias = nullptr, NDArray* ssmA = nullptr);
+                                            NDArray* dtBias = nullptr, NDArray* ssmA = nullptr,
+                                            double qkNormEps = -1.0, double qNormScale = 1.0,
+                                            double kNormScale = 1.0);
 
 }  // namespace helpers
 }  // namespace ops

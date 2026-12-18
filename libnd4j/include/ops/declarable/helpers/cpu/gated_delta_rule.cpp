@@ -1841,19 +1841,54 @@ static void gatedDeltaRuleChunked_(LaunchContext* context, NDArray* Q, NDArray* 
     samediff::Threads::parallel_tad(func, 0, B * H);
 }
 
+template <typename T>
+static void normalizeQkTensorCpu_(NDArray* src, NDArray* dst, double eps, double scale) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType B = src->sizeAt(0);
+    const LongType L = src->sizeAt(1);
+    const LongType H = src->sizeAt(2);
+    const LongType D = src->sizeAt(3);
+    const LongType s0 = src->strideAt(0), s1 = src->strideAt(1), s2 = src->strideAt(2), s3 = src->strideAt(3);
+    const T* srcBuf = src->bufferAsT<T>();
+    T* dstBuf = dst->bufferAsT<T>();
+    const LongType totalRows = B * L * H;
+    const AccT epsAcc = static_cast<AccT>(eps);
+    const AccT scaleAcc = static_cast<AccT>(scale);
+    const AccT invD = static_cast<AccT>(1) / static_cast<AccT>(D);
+    for (LongType r = 0; r < totalRows; ++r) {
+        const LongType h = r % H;
+        const LongType t = (r / H) % L;
+        const LongType b = r / (L * H);
+        const LongType base = b * s0 + t * s1 + h * s2;
+        AccT sumSq = static_cast<AccT>(0);
+        for (LongType d = 0; d < D; ++d) {
+            const AccT v = static_cast<AccT>(srcBuf[base + d * s3]);
+            sumSq += v * v;
+        }
+        const AccT inv = scaleAcc / sd::math::sd_sqrt<AccT, AccT>(sumSq * invD + epsAcc);
+        T* outRow = dstBuf + r * D;
+        for (LongType d = 0; d < D; ++d) {
+            outRow[d] = static_cast<T>(static_cast<AccT>(srcBuf[base + d * s3]) * inv);
+        }
+    }
+}
+
 void gatedDeltaRule(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                      NDArray* beta, NDArray* gate, NDArray* stateIn,
                      NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                     NDArray* commitFlag, NDArray* dtBias, NDArray* ssmA) {
+                     NDArray* commitFlag, NDArray* dtBias, NDArray* ssmA,
+                     double qkNormEps, double qNormScale, double kNormScale) {
     gatedDeltaRuleWithPrefix(context, Q, K, V, beta, gate, stateIn, actualLen,
-                             output, stateOut, nullptr, commitFlag, dtBias, ssmA);
+                             output, stateOut, nullptr, commitFlag, dtBias, ssmA,
+                             qkNormEps, qNormScale, kNormScale);
 }
 
 void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                               NDArray* beta, NDArray* gate, NDArray* stateIn,
                               NDArray* actualLen, NDArray* output, NDArray* stateOut,
                               NDArray* prefixOut, NDArray* commitFlag,
-                              NDArray* dtBias, NDArray* ssmA) {
+                              NDArray* dtBias, NDArray* ssmA,
+                              double qkNormEps, double qNormScale, double kNormScale) {
     if (Q->sizeAt(3) > GDR_MAX_HEAD_DIM) {
         THROW_EXCEPTION("gatedDeltaRule: key head dimension exceeds supported maximum");
     }
@@ -1933,16 +1968,32 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
         THROW_EXCEPTION("gatedDeltaRuleWithPrefix: prefix capture requires the sequential path; pass actualLen");
     }
 
+    NDArray* qOwned = nullptr;
+    NDArray* kOwned = nullptr;
+    NDArray* qEff = Q;
+    NDArray* kEff = K;
+    if (qkNormEps >= 0.0) {
+        std::vector<LongType> qkShape = {Q->sizeAt(0), Q->sizeAt(1), Q->sizeAt(2), Q->sizeAt(3)};
+        qOwned = new NDArray('c', qkShape, Q->dataType(), context);
+        kOwned = new NDArray('c', qkShape, K->dataType(), context);
+        BUILD_SINGLE_SELECTOR(Q->dataType(), normalizeQkTensorCpu_, (Q, qOwned, qkNormEps, qNormScale), SD_FLOAT_TYPES);
+        BUILD_SINGLE_SELECTOR(K->dataType(), normalizeQkTensorCpu_, (K, kOwned, qkNormEps, kNormScale), SD_FLOAT_TYPES);
+        qEff = qOwned;
+        kEff = kOwned;
+    }
+
     const bool logTiming = DSP_DIAG_ENABLED(TIMING);
     const auto tK0 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (useChunked) {
         BUILD_SINGLE_SELECTOR(Q->dataType(), gatedDeltaRuleChunked_,
-            (context, Q, K, V, beta, gate, stateIn, output, targetState, dtBias, ssmA), SD_FLOAT_TYPES);
+            (context, qEff, kEff, V, beta, gate, stateIn, output, targetState, dtBias, ssmA), SD_FLOAT_TYPES);
     } else {
         BUILD_SINGLE_SELECTOR(Q->dataType(), gatedDeltaRule_,
-            (context, Q, K, V, beta, gate, stateIn, actualLen, output, targetState, prefixOut, dtBias, ssmA),
+            (context, qEff, kEff, V, beta, gate, stateIn, actualLen, output, targetState, prefixOut, dtBias, ssmA),
             SD_FLOAT_TYPES);
     }
+    delete qOwned;
+    delete kOwned;
     const auto tK1 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
 #if defined(SD_CUDA) || defined(SD_VULKAN)

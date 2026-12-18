@@ -116,8 +116,21 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
                  (long long)V->sizeAt(3),
                  stateIn == nullptr ? "null" : ShapeUtils::shapeAsString(stateIn).c_str());
 
+    const bool fuseQkNorm = block.numI() > 2 && INT_ARG(2) == 1;
+    double qkNormEps = -1.0;
+    double qNormScale = 1.0;
+    double kNormScale = 1.0;
+    if (fuseQkNorm) {
+        REQUIRE_TRUE(block.numT() >= 3 && T_ARG(0) >= 0.0, 0,
+                     "gated_delta_rule: fuseQkNorm requires tArgs [eps>=0, qScale, kScale]");
+        qkNormEps = T_ARG(0);
+        qNormScale = T_ARG(1);
+        kNormScale = T_ARG(2);
+    }
+
     helpers::gatedDeltaRule(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                            output, stateOut, commitFlag, dtBias, ssmA);
+                            output, stateOut, commitFlag, dtBias, ssmA,
+                            qkNormEps, qNormScale, kNormScale);
 
     return sd::Status::OK;
 }
@@ -270,8 +283,21 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
     REQUIRE_TRUE(prefixOut->dataType() == dataType, 0,
                  "gated_delta_rule_with_prefix: prefixOut dtype must match Q dtype");
 
+    const bool fuseQkNorm = block.numI() > 2 && INT_ARG(2) == 1;
+    double qkNormEps = -1.0;
+    double qNormScale = 1.0;
+    double kNormScale = 1.0;
+    if (fuseQkNorm) {
+        REQUIRE_TRUE(block.numT() >= 3 && T_ARG(0) >= 0.0, 0,
+                     "gated_delta_rule_with_prefix: fuseQkNorm requires tArgs [eps>=0, qScale, kScale]");
+        qkNormEps = T_ARG(0);
+        qNormScale = T_ARG(1);
+        kNormScale = T_ARG(2);
+    }
+
     helpers::gatedDeltaRuleWithPrefix(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                                      output, stateOut, prefixOut, commitFlag, dtBias, ssmA);
+                                      output, stateOut, prefixOut, commitFlag, dtBias, ssmA,
+                                      qkNormEps, qNormScale, kNormScale);
 
     return sd::Status::OK;
 }
