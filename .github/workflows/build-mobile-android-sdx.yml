@@ -203,6 +203,71 @@ jobs:
             mvn -B -ntp -N -f "${pom_dir}/pom.xml" install -DskipTests
           done
 
+      - name: Restore Tensor G3 Android ARM Compute dep-cache
+        if: matrix.variant == 'tensor-g3'
+        id: acl-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b
+          key: tensor-g3-armcompute-v25.04-a0b2f80b-ndk-${{ env.ANDROID_NDK_REVISION }}-v1
+
+      - name: Build Tensor G3 Android ARM Compute v25.04 (NDK libc++)
+        if: matrix.variant == 'tensor-g3' && steps.acl-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          ACL_CACHE_DIR="$HOME/.libnd4j/dep-cache/tensor-g3-armcompute/v25.04-a0b2f80b"
+          ACL_INSTALL_DIR="${ACL_CACHE_DIR}/install"
+          ACL_SRC="${RUNNER_TEMP}/ComputeLibrary-v25.04"
+          rm -rf "${ACL_SRC}" "${ACL_CACHE_DIR}"
+          git clone --depth 1 --branch v25.04 https://github.com/ARM-software/ComputeLibrary.git "${ACL_SRC}"
+
+          NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="${NDK_BIN}:${PATH}"
+
+          cd "${ACL_SRC}"
+          scons -j"$(nproc)" \
+            arch=arm64-v8a \
+            os=android \
+            build=cross_compile \
+            toolchain_prefix=llvm- \
+            compiler_prefix=aarch64-linux-android28- \
+            Werror=0 \
+            debug=0 \
+            asserts=0 \
+            neon=1 \
+            opencl=0 \
+            openmp=0 \
+            cppthreads=1 \
+            examples=0 \
+            validation_tests=0 \
+            benchmark_tests=0 \
+            set_soname=0 \
+            extra_link_flags="-Wl,-soname,libarm_compute.so -static-libstdc++" \
+            build_dir="${ACL_SRC}/build-android-arm64" \
+            arm_compute
+
+          ACL_SO="${ACL_SRC}/build-android-arm64/libarm_compute.so"
+          test -s "${ACL_SO}"
+          READELF="${NDK_BIN}/llvm-readelf"
+          "${READELF}" -d "${ACL_SO}"
+          "${READELF}" -d "${ACL_SO}" | grep -Eq 'Library soname: \[libarm_compute\.so\]'
+          if "${READELF}" -d "${ACL_SO}" | grep -Eq 'libc\+\+_shared\.so|libstdc\+\+\.so'; then
+            echo "ERROR: libarm_compute.so must not depend on libc++_shared.so or libstdc++.so" >&2
+            exit 1
+          fi
+
+          mkdir -p "${ACL_INSTALL_DIR}/lib/armv8a-neon"
+          cp -f "${ACL_SO}" "${ACL_INSTALL_DIR}/lib/armv8a-neon/libarm_compute.so"
+          cp -a "${ACL_SRC}/arm_compute" "${ACL_INSTALL_DIR}/arm_compute"
+          cp -a "${ACL_SRC}/support" "${ACL_INSTALL_DIR}/support"
+          cp -a "${ACL_SRC}/utils" "${ACL_INSTALL_DIR}/utils"
+          cp -a "${ACL_SRC}/include" "${ACL_INSTALL_DIR}/include"
+          test -s "${ACL_INSTALL_DIR}/arm_compute/runtime/NEON/NEFunctions.h"
+          touch "${ACL_CACHE_DIR}/.cache_complete"
+          ls -lh "${ACL_INSTALL_DIR}/lib/armv8a-neon/libarm_compute.so"
+          rm -rf "${ACL_SRC}"
+
       - name: Build and verify Android arm64 SDX AAR (${{ matrix.variant }})
         shell: bash
         env:

@@ -21,8 +21,6 @@
 #include <graph/vulkan/VulkanLaneMetadata.h>
 #include <graph/vulkan/VulkanRowSchedule.h>
 #include <array/DataTypeUtils.h>
-#include <graph/kernelspec/AttentionStageHooks.h>
-#include <graph/kernelspec/CarriedStageHooks.h>
 #include <graph/kernelspec/DeviceProfile.h>
 #include <graph/kernelspec/EmissionProbe.h>
 #include <graph/kernelspec/FmaSumContraction.h>
