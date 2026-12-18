@@ -20,6 +20,7 @@
 #include <array/DataTypeUtils.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <graph/kernelspec/ElementTypeTable.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/FmaSumContraction.h>
 #include <graph/kernelspec/KernelExprMath.h>
 #include <graph/kernelspec/MatmulContract.h>
@@ -812,6 +813,9 @@ RecurrentScanContract describeRecurrentScanContract(const SlotDescriptor& slot) 
   // Dispatch-local sources: input i is i, output k is n + k.
   c.outSlot = n;
   c.stateOutSlot = n + 1;
+  if (c.hasPrefix && slotOutputElided(slot, 2)) {
+    c.hasPrefix = false;
+  }
   c.prefixSlot = c.hasPrefix ? n + 2 : -1;
 
   auto translate = [](int idx) { return idx >= 0 ? idx : -1; };

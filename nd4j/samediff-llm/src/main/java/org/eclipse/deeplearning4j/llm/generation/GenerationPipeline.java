@@ -2813,6 +2813,10 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> recurrentStateBuffers = null;
         Map<String, INDArray> prefillRecurrentSnapshot =
                 reuseState != null ? reuseState.residentPrefillRecurrentSnapshot : null;
+        Map<String, INDArray> chunkRecurrentSnapshot =
+                reuseState != null ? reuseState.residentChunkRecurrentSnapshot : null;
+        int[] chunkCheckpointTokenIds =
+                reuseState != null ? reuseState.residentChunkCheckpointTokenIds : null;
         List<INDArray> prefillRecurrentCopyDonors = new ArrayList<>();
         boolean isQuantizedV2 = false;
         int kvQuantFormat = 0;
@@ -2829,6 +2833,10 @@ public class GenerationPipeline implements AutoCloseable {
             int reusePrefixLen = inPlaceReuse.reusePrefixLen;
             if (reuseState != null) {
                 reuseState.residentTokenIds = null;
+                reuseState.residentChunkCheckpointTokenIds = null;
+            }
+            if (chunkCheckpointTokenIds != null && reusePrefixLen < chunkCheckpointTokenIds.length) {
+                chunkCheckpointTokenIds = null;
             }
             staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
                     ? reuseState.staticKvBuffers : new LinkedHashMap<>();
@@ -2877,6 +2885,14 @@ public class GenerationPipeline implements AutoCloseable {
                         if (snap == null || snap.wasClosed()) {
                             throw new IllegalStateException(
                                     "Missing prefill recurrent snapshot for " + pair.inputName);
+                        }
+                        existing.assign(snap);
+                    } else if (inPlaceReuse.restoreChunkRecurrentSnapshot) {
+                        INDArray snap = chunkRecurrentSnapshot != null
+                                ? chunkRecurrentSnapshot.get(pair.inputName) : null;
+                        if (snap == null || snap.wasClosed()) {
+                            throw new IllegalStateException(
+                                    "Missing chunk-boundary recurrent snapshot for " + pair.inputName);
                         }
                         existing.assign(snap);
                     }
@@ -3060,6 +3076,17 @@ public class GenerationPipeline implements AutoCloseable {
                     // Commit async GPU copies before releasing chunk output buffers
                     if (!skipChunkedKvReadback || !recurrentStates.isEmpty()) {
                         Nd4j.getExecutioner().commit();
+                    }
+
+                    // For multi-chunk hybrid GDN/conv prefills, snapshot recurrent state at the
+                    // penultimate chunk boundary (e.g. 4096 tokens for a ~5000-token prompt) so a
+                    // subsequent prompt sharing the system prefix can skip straight to the final chunk.
+                    if (!isLastChunk && !recurrentStates.isEmpty() && !useNativeMtp && !useNativeDraft
+                            && !config.isRotatingKvEnabled() && !isQuantizedV2
+                            && (chunkOffset + actualChunkLen + prefillSeqLen >= actualPrefillLen)) {
+                        chunkRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
+                                recurrentStateBuffers, chunkRecurrentSnapshot);
+                        chunkCheckpointTokenIds = Arrays.copyOf(promptTokenIds, chunkOffset + actualChunkLen);
                     }
 
                     // Close per-layer K/V chunk outputs now that they are committed into staticKvBuffers
@@ -4247,9 +4274,14 @@ public class GenerationPipeline implements AutoCloseable {
                     ? Arrays.copyOf(promptTokenIds, actualPrefillLen)
                     : null;
             state.residentPrefillRecurrentSnapshot = prefillRecurrentSnapshot;
+            state.residentChunkCheckpointTokenIds = (chunkedPrefill && !recurrentStates.isEmpty())
+                    ? chunkCheckpointTokenIds
+                    : null;
+            state.residentChunkRecurrentSnapshot = chunkRecurrentSnapshot;
             updateResidentTokenIds(state);
         } else {
             state.residentPrefillTokenIds = null;
+            state.residentChunkCheckpointTokenIds = null;
             state.residentTokenIds = null;
         }
         // ── Rotating KV cache wiring ──────────────────────────────────────────────────────────────
@@ -7461,13 +7493,20 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     static final class InPlacePrefixReuse {
-        static final InPlacePrefixReuse NONE = new InPlacePrefixReuse(0, false);
+        static final InPlacePrefixReuse NONE = new InPlacePrefixReuse(0, false, false);
         final int reusePrefixLen;
         final boolean restorePrefillRecurrentSnapshot;
+        final boolean restoreChunkRecurrentSnapshot;
 
         InPlacePrefixReuse(int reusePrefixLen, boolean restorePrefillRecurrentSnapshot) {
+            this(reusePrefixLen, restorePrefillRecurrentSnapshot, false);
+        }
+
+        InPlacePrefixReuse(int reusePrefixLen, boolean restorePrefillRecurrentSnapshot,
+                boolean restoreChunkRecurrentSnapshot) {
             this.reusePrefixLen = reusePrefixLen;
             this.restorePrefillRecurrentSnapshot = restorePrefillRecurrentSnapshot;
+            this.restoreChunkRecurrentSnapshot = restoreChunkRecurrentSnapshot;
         }
     }
 
@@ -7504,13 +7543,22 @@ public class GenerationPipeline implements AutoCloseable {
                 && commonPrefixLength(live, promptTokenIds, live.length) == live.length) {
             return new InPlacePrefixReuse(live.length, false);
         }
-        // 2. Post-prefill recurrent snapshot (tiny ~240 KB restore: handles reply re-tokenization/edits)
+        // 2. Post-prefill recurrent snapshot (tiny restore: handles reply re-tokenization/edits)
         int[] pre = reuseState.residentPrefillTokenIds;
         if (pre != null && pre.length > 0 && pre.length <= maxReusable
                 && reuseState.residentPrefillRecurrentSnapshot != null
                 && !reuseState.residentPrefillRecurrentSnapshot.isEmpty()
                 && commonPrefixLength(pre, promptTokenIds, pre.length) == pre.length) {
-            return new InPlacePrefixReuse(pre.length, true);
+            return new InPlacePrefixReuse(pre.length, true, false);
+        }
+        // 3. Penultimate chunk-boundary recurrent snapshot (handles new prompts sharing a long
+        //    system prompt whose divergence falls inside the final chunk)
+        int[] chunk = reuseState.residentChunkCheckpointTokenIds;
+        if (chunk != null && chunk.length > 0 && chunk.length <= maxReusable
+                && reuseState.residentChunkRecurrentSnapshot != null
+                && !reuseState.residentChunkRecurrentSnapshot.isEmpty()
+                && commonPrefixLength(chunk, promptTokenIds, chunk.length) == chunk.length) {
+            return new InPlacePrefixReuse(chunk.length, false, true);
         }
         return InPlacePrefixReuse.NONE;
     }

@@ -2537,35 +2537,39 @@ public class SameDiffSerializer {
                         log.debug("Direct NIO read for '{}' ({} bytes in {} ms).", name, totalRead, endReadTime - startReadTime);
                         // --- End Direct NIO Read Path ---
                     } else {
-                        // --- Fallback: Read via temporary byte[] chunks + Pointer.memcpy ---
-                        log.warn("Using chunked byte[] read fallback for '{}'. Reason: {} large ({} bytes) or direct buffer unavailable.",
-                                name, (lengthBytes > Integer.MAX_VALUE || arrayOffsetBytes > Integer.MAX_VALUE || (arrayOffsetBytes + lengthBytes) > Integer.MAX_VALUE) ? "Array > 2GB / offset issue" : "NIO buffer", lengthBytes);
+                        // --- Direct Chunked Read Path (arrays > 2GB or non-NIO buffers) ---
+                        // Reuse a single direct ByteBuffer + zero-copy BytePointer wrapper so FileChannel.read
+                        // avoids JVM heap bounce buffers and per-chunk BytePointer native alloc/copy/free.
+                        log.info("Using direct chunked read for '{}' ({} bytes).", name, lengthBytes);
 
-                        if (tempChunk == null)
-                            tempChunk = new byte[RAW_IO_CHUNK_SIZE_BYTES]; // Use constant defined elsewhere
                         long bytesReadCount = 0;
-                        long targetBufferWriteOffsetBytes = arrayOffsetBytes; // Start writing at the correct offset in the buffer
+                        long targetBufferWriteOffsetBytes = arrayOffsetBytes;
                         Pointer targetPointer = targetBuffer.pointer();
                         if (targetPointer == null || targetPointer.isNull()) {
-                            log.error("FATAL: Cannot get native pointer for target DataBuffer of variable '{}'. Cannot use fallback copy.", name);
-                            throw new IOException("Cannot get native pointer for fallback copy for variable '" + name + "'.");
+                            log.error("FATAL: Cannot get native pointer for target DataBuffer of variable '{}'. Cannot use chunked copy.", name);
+                            throw new IOException("Cannot get native pointer for chunked copy for variable '" + name + "'.");
                         }
-                        log.debug("Target buffer pointer obtained for fallback write for '{}'.", name);
+
+                        int chunkCap = (int) Math.min(RAW_IO_CHUNK_SIZE_BYTES, lengthBytes);
+                        ByteBuffer directChunk = ByteBuffer.allocateDirect(chunkCap);
+                        BytePointer directChunkPtr = new BytePointer(directChunk);
+                        BytePointer targetWritePtr = new BytePointer(targetPointer);
 
                         long startReadTime = System.currentTimeMillis();
                         while (bytesReadCount < lengthBytes) {
-                            int toRead = (int) Math.min(tempChunk.length, lengthBytes - bytesReadCount);
-                            ByteBuffer tempNioWrapper = ByteBuffer.wrap(tempChunk, 0, toRead); // Wrap the chunk for channel read
+                            int toRead = (int) Math.min(chunkCap, lengthBytes - bytesReadCount);
+                            directChunk.clear();
+                            directChunk.limit(toRead);
                             int actuallyRead = 0;
                             long loopStartTime = System.currentTimeMillis();
-                            while (tempNioWrapper.hasRemaining()) {
-                                int chunkReadBytes = channel.read(tempNioWrapper);
+                            while (directChunk.hasRemaining()) {
+                                int chunkReadBytes = channel.read(directChunk);
                                 if (chunkReadBytes == -1) {
                                     log.error("FATAL: EOFException encountered during chunked read for '{}'. Expected {} bytes, read {} bytes.", name, lengthBytes, bytesReadCount + actuallyRead);
                                     throw new EOFException("EOF encountered during chunked read for variable '" + name + "'.");
                                 }
                                 actuallyRead += chunkReadBytes;
-                                if (chunkReadBytes == 0) { // Avoid busy spin
+                                if (chunkReadBytes == 0) {
                                     try {
                                         Thread.sleep(1);
                                     } catch (InterruptedException ie) {
@@ -2573,40 +2577,33 @@ public class SameDiffSerializer {
                                         throw new IOException("Read interrupted", ie);
                                     }
                                 }
-                                // Optional: Timeout check within inner loop
-                                if (System.currentTimeMillis() - loopStartTime > 120000) { // 2 min timeout per chunk read? Adjust.
+                                if (System.currentTimeMillis() - loopStartTime > 120000) {
                                     log.error("FATAL: Read timeout (>2min) while reading chunk for '{}'. Expected {} bytes in chunk, read {}.", name, toRead, actuallyRead);
                                     throw new IOException("Read timeout during chunk read for variable '" + name + "'.");
                                 }
                             }
                             if (actuallyRead == 0 && bytesReadCount < lengthBytes) {
-                                // Should not happen if EOF is checked, but as safety
                                 log.warn("Chunk read returned 0 bytes unexpectedly for '{}'. Retrying.", name);
                                 continue;
                             }
 
-                            // Copy the read chunk into the target DataBuffer via pointer
-                            try (Pointer sourcePointer = new BytePointer(tempChunk)) {
-                                // Calculate target position carefully
-                                BytePointer targetWritePtr = new BytePointer(targetPointer).position(targetBufferWriteOffsetBytes);
-                                Pointer.memcpy(targetWritePtr, sourcePointer, actuallyRead); // Use memcpy
-                            }
+                            targetWritePtr.position(targetBufferWriteOffsetBytes);
+                            Pointer.memcpy(targetWritePtr, directChunkPtr, actuallyRead);
                             bytesReadCount += actuallyRead;
-                            targetBufferWriteOffsetBytes += actuallyRead; // Advance write position in target buffer
+                            targetBufferWriteOffsetBytes += actuallyRead;
 
-                            // Optional: Timeout check for overall array
-                            if (System.currentTimeMillis() - startReadTime > 600000) { // 10 min overall timeout? Adjust.
-                                log.error("FATAL: Read timeout (>10min) during chunked read fallback for '{}'. Expected {} bytes, read {} bytes.", name, lengthBytes, bytesReadCount);
-                                throw new IOException("Overall read timeout during fallback for variable '" + name + "'.");
+                            if (System.currentTimeMillis() - startReadTime > 600000) {
+                                log.error("FATAL: Read timeout (>10min) during chunked read for '{}'. Expected {} bytes, read {} bytes.", name, lengthBytes, bytesReadCount);
+                                throw new IOException("Overall read timeout during chunked read for variable '" + name + "'.");
                             }
                         }
                         long endReadTime = System.currentTimeMillis();
                         if (bytesReadCount != lengthBytes) {
-                            log.error("FATAL: Chunked read fallback incomplete for '{}'. Expected {}, Read {}.", name, lengthBytes, bytesReadCount);
-                            throw new IOException("Chunked read fallback incomplete for variable '" + name + "'.");
+                            log.error("FATAL: Chunked read incomplete for '{}'. Expected {}, Read {}.", name, lengthBytes, bytesReadCount);
+                            throw new IOException("Chunked read incomplete for variable '" + name + "'.");
                         }
-                        log.debug("Chunked fallback read for '{}' ({} bytes in {} ms).", name, bytesReadCount, endReadTime - startReadTime);
-                        // --- End Fallback ---
+                        log.info("Direct chunked read for '{}' ({} bytes in {} ms).", name, bytesReadCount, endReadTime - startReadTime);
+                        // --- End Direct Chunked Read Path ---
                     }
                 } catch (IOException e) {
                     log.error("FATAL: IOException during raw data read for variable '{}' at offset {}", name, offset, e);

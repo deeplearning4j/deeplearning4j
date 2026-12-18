@@ -534,6 +534,7 @@ struct LtMatmulCacheKey {
   int graphCaptureEnabled;
   int scaledOperands = 0;  // 1 when A/B carry cuBLASLt scalar scale pointers
   int deterministic = 0;   // 1 when selection excluded every split-K reduction scheme
+  int ldc = 0;             // output leading dimension (0 = packed/default N)
 
   bool operator==(const LtMatmulCacheKey& other) const {
     return deviceId == other.deviceId && M == other.M && N == other.N && K == other.K &&
@@ -542,7 +543,8 @@ struct LtMatmulCacheKey {
            epilogue == other.epilogue &&
            workspaceSizeHint == other.workspaceSizeHint &&
            graphCaptureEnabled == other.graphCaptureEnabled &&
-           scaledOperands == other.scaledOperands && deterministic == other.deterministic;
+           scaledOperands == other.scaledOperands && deterministic == other.deterministic &&
+           ldc == other.ldc;
   }
 };
 
@@ -564,6 +566,7 @@ struct LtMatmulCacheKeyHash {
     h ^= std::hash<int>{}(key.graphCaptureEnabled) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.scaledOperands) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.deterministic) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(key.ldc) + 0x9e3779b9 + (h << 6) + (h >> 2);
     return h;
   }
 };
@@ -1108,7 +1111,7 @@ static constexpr LongType kLtDecodeClassRows = 16;
 // — the TN form low-precision cuBLASLt kernels require.
 static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType rows, LongType columns,
                                      LongType depth, cudaDataType operandType, cudaDataType outputType,
-                                     const float* xScale, const float* wScale) {
+                                     const float* xScale, const float* wScale, LongType ldc = 0) {
   // cuBLASLt FP8 tensor-core kernels require CUBLAS_COMPUTE_32F (CUBLAS_COMPUTE_32F_PEDANTIC is
   // rejected with CUBLAS_STATUS_NOT_SUPPORTED for CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 operands).
   // Explicitly disable fast-accum on FP8 so cuBLASLt performs full FP32 promotion between MMA tiles.
@@ -1138,15 +1141,17 @@ static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType 
     status = cublasLtMatrixLayoutCreate(&descriptors.a, operandType, depth, columns, depth);
   if (status == CUBLAS_STATUS_SUCCESS)
     status = cublasLtMatrixLayoutCreate(&descriptors.b, operandType, depth, rows, depth);
+  const LongType outLd = ldc > 0 ? ldc : columns;
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&descriptors.c, outputType, columns, rows, columns);
+    status = cublasLtMatrixLayoutCreate(&descriptors.c, outputType, columns, rows, outLd);
   descriptors.status = status;
   descriptors.valid = status == CUBLAS_STATUS_SUCCESS;
 }
 
 bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const void* w, void* z,
                                 LongType rows, LongType columns, LongType depth, DataType operandType,
-                                DataType outputType, const float* xScale, const float* wScale) {
+                                DataType outputType, const float* xScale, const float* wScale,
+                                LongType ldc) {
   cudaDataType operandCudaType, outputCudaType;
   if (!sdToCudaDataType(operandType, operandCudaType) || !sdToCudaDataType(outputType, outputCudaType))
     return false;
@@ -1154,13 +1159,15 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
 
+  const LongType outLd = ldc > 0 ? ldc : columns;
   LtMatmulDescriptors launch;
-  buildScaledLtDescriptors(launch, rows, columns, depth, operandCudaType, outputCudaType, xScale, wScale);
+  buildScaledLtDescriptors(launch, rows, columns, depth, operandCudaType, outputCudaType, xScale, wScale, outLd);
   if (!launch.valid) {
     DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the scaled descriptors: status=%d rows=%lld columns=%lld "
-             "depth=%lld operand=%d output=%d compute=%d", static_cast<int>(launch.status),
+             "depth=%lld ldc=%lld operand=%d output=%d compute=%d", static_cast<int>(launch.status),
              static_cast<long long>(rows), static_cast<long long>(columns), static_cast<long long>(depth),
-             static_cast<int>(operandCudaType), static_cast<int>(outputCudaType), static_cast<int>(kLtComputeType));
+             static_cast<long long>(outLd), static_cast<int>(operandCudaType), static_cast<int>(outputCudaType),
+             static_cast<int>(kLtComputeType));
     return false;
   }
 
@@ -1183,8 +1190,9 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   key.epilogue = CUBLASLT_EPILOGUE_DEFAULT;
   key.workspaceSizeHint = 0;
   key.graphCaptureEnabled = 0;
-  key.scaledOperands = 1;
+  key.scaledOperands = (xScale != nullptr || wScale != nullptr) ? 1 : 0;
   key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
+  key.ldc = (outLd != columns) ? static_cast<int>(outLd) : 0;
 
   LtMatmulAlgoCacheEntry entry;
   if (selectionRows == rows) {
@@ -1192,7 +1200,7 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   } else {
     LtMatmulDescriptors selection;
     buildScaledLtDescriptors(selection, selectionRows, columns, depth, operandCudaType, outputCudaType, xScale,
-                             wScale);
+                             wScale, outLd);
     if (!selection.valid || !ltSelectAlgorithm(*ltHandle, key, selection, 0, kLtReductionSchemes, entry))
       return false;
     cublasLtMatmulHeuristicResult_t check;

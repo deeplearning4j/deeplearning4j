@@ -2055,7 +2055,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
         // Covers general (N=3, K=32, views), tiled, and CUDA WeightOnlyGemm tensor-core (N=64, K=256)
         // paths across HALF, BFLOAT16, FLOAT, DOUBLE and both per-tensor and per-channel scales.
         Random rng = new Random(20261218L);
-        int[][] shapes = {{6, 3, 32}, {1, 64, 256}, {20, 64, 256}};
+        int[][] shapes = {{6, 3, 32}, {1, 64, 256}, {20, 64, 256}, {64, 64, 256}};
         for (int[] shape : shapes) {
             int rows = shape[0], n = shape[1], k = shape[2];
             byte[] wBytes = new byte[n * k];

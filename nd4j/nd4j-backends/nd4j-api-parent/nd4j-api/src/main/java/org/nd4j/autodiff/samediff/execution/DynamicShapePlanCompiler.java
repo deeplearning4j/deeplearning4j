@@ -1620,6 +1620,36 @@ public class DynamicShapePlanCompiler {
                     optionalMhaOutputs);
         }
 
+        // Demand-aware recurrent prefix outputs: output 2 of gated_delta_rule_with_prefix and
+        // causal_conv1d_with_prefix stores per-position state checkpoints [W, B, ...] needed only
+        // for speculative-decoding verification rollback. When output 2 has no consumer in the
+        // graph and is not a requested plan output (e.g. chunked prefill at L=2048 or non-MTP
+        // single-token decode), eliding it avoids multi-GB dead checkpoint allocations and DRAM writes.
+        int optionalRecurrentPrefixOutputs = 0;
+        for (DynamicShapeSlot slot : slots) {
+            if (slot == null) {
+                continue;
+            }
+            String opName = slot.getOpName();
+            if (!"gated_delta_rule_with_prefix".equals(opName)
+                    && !"causal_conv1d_with_prefix".equals(opName)) {
+                continue;
+            }
+            int[] outputSlotsForOp = slot.getOutputSlotIndices();
+            boolean[] optionalMask = slot.getOptionalOutputMask();
+            if (outputSlotsForOp.length > 2 && optionalMask.length > 2) {
+                int outputSlot = outputSlotsForOp[2];
+                if (outputSlot >= 0 && slotLastConsumerStep[outputSlot] < 0) {
+                    optionalMask[2] = true;
+                    optionalRecurrentPrefixOutputs++;
+                }
+            }
+        }
+        if (optionalRecurrentPrefixOutputs > 0) {
+            log.info("DSP compile: eliding {} dead recurrent prefix checkpoint outputs",
+                    optionalRecurrentPrefixOutputs);
+        }
+
         // Step 6: Build releaseAtStep[][] from liveness analysis
         // For each step, collect which output slots become dead after that step
         Map<Integer, List<Integer>> releaseMap = new HashMap<>();

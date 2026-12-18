@@ -6779,6 +6779,10 @@ Status NativeDynamicShapePlan::executeSlot(
       elisionRow = kernelspec::metaOpRow(slot);
       elisionInputsBuilt = true;
     }
+    if (!overflow) {
+      return kernelspec::planOutputElided(slot.wiring.optionalOutputMask, slot.wiring.numOutputs,
+                                          outputIndex, elisionRow, inputLengths, inputRanks);
+    }
     return kernelspec::attentionAuxOutputsElided(elisionRow, inputLengths, inputRanks);
   };
   auto makeOptionalOutputPlaceholder = [&](int outputIndex) -> NDArray* {

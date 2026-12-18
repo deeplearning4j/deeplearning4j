@@ -37,6 +37,7 @@
 #include <graph/DspPhaseUtils.h>
 #include <graph/DspHashUtils.h>
 #include <graph/DspAnalysisUtils.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/PlanExecutionContext.h>
 #include <exceptions/ErrorContextProbeGuard.h>
 #include <graph/dispatch/ArithmeticSequenceContractSlot.h>
@@ -3667,28 +3668,31 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                 const LongType rawLen = *actualLen->bufferAsT<LongType>();
                 const LongType effLen = rawLen < 0 ? 0 : (rawLen > L ? L : rawLen);
                 // Safe to skip prezeroSegmentOutputs iff every slot of prefixOut is overwritten (effLen >= W).
+                const bool prefixElided = kernelspec::elidedOutputPlaceholder(out2);
                 const bool out0DtOk =
                     (out0->dataType() == x->dataType()) ||
                     (out0->dataType() == DataType::FLOAT32 &&
                      (x->dataType() == DataType::HALF || x->dataType() == DataType::BFLOAT16));
-                if (effLen >= out2->sizeAt(0) &&
+                if ((prefixElided || effLen >= out2->sizeAt(0)) &&
                     out0DtOk && out0->isSameShape(x) &&
                     out1->dataType() == stateDt && out1->rankOf() == 3 &&
-                    out2->dataType() == stateDt && out2->rankOf() == 4 &&
-                    out2->sizeAt(1) == x->sizeAt(0) && out2->sizeAt(2) == x->sizeAt(2) &&
-                    out2->sizeAt(3) == out1->sizeAt(2)) {
+                    (prefixElided ||
+                     (out2->dataType() == stateDt && out2->rankOf() == 4 &&
+                      out2->sizeAt(1) == x->sizeAt(0) && out2->sizeAt(2) == x->sizeAt(2) &&
+                      out2->sizeAt(3) == out1->sizeAt(2)))) {
                   const int activation =
                       (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr && slot.args.iArgs[0] == 1) ? 1 : 0;
                   const int wFormat =
                       (slot.args.numIArgs > 1 && slot.args.iArgs != nullptr && slot.args.iArgs[1] != 0) ? 1 : 0;
                   sd::ops::helpers::causalConv1dWithPrefix(LaunchContext::defaultContext(), x, w, bias, stateIn,
-                                                           actualLen, out0, out1, out2, activation, wFormat);
+                                                           actualLen, out0, out1, prefixElided ? nullptr : out2,
+                                                           activation, wFormat);
                   out0->tickWriteHost();
                   out1->tickWriteHost();
-                  out2->tickWriteHost();
+                  if (!prefixElided) out2->tickWriteHost();
                   dirtySlotGenerations_[outSi0] = currentDirtyGeneration_;
                   dirtySlotGenerations_[outSi1] = currentDirtyGeneration_;
-                  dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
+                  if (!prefixElided) dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
                   slot.bumpGeneration();
                   continue;
                 }
@@ -3728,10 +3732,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                   (!hasCommitFlag || (commitFlag != nullptr && stateIn != nullptr &&
                                       commitFlag->rankOf() == 0 && commitFlag->dataType() == DataType::INT32))) {
                 const DataType dt = Q->dataType();
+                const bool prefixElided = kernelspec::elidedOutputPlaceholder(out2);
                 if (isNativeFloatDt3(dt) && K->dataType() == dt && V->dataType() == dt &&
                     beta->dataType() == dt && gate->dataType() == dt &&
                     (stateIn == nullptr || stateIn->dataType() == dt) &&
-                    out0->dataType() == dt && out1->dataType() == dt && out2->dataType() == dt &&
+                    out0->dataType() == dt && out1->dataType() == dt &&
+                    (prefixElided || out2->dataType() == dt) &&
                     Q->rankOf() == 4 && V->rankOf() == 4 && K->isSameShape(Q) &&
                     V->sizeAt(0) == Q->sizeAt(0) && V->sizeAt(1) == Q->sizeAt(1) &&
                     Q->sizeAt(2) > 0 && V->sizeAt(2) % Q->sizeAt(2) == 0 &&
@@ -3741,16 +3747,18 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                      (stateIn->rankOf() == 4 && stateIn->sizeAt(0) == Q->sizeAt(0) &&
                       stateIn->sizeAt(1) == V->sizeAt(2) && stateIn->sizeAt(2) == Q->sizeAt(3) &&
                       stateIn->sizeAt(3) == V->sizeAt(3))) &&
-                    out2->rankOf() == 5 && out2->sizeAt(1) == Q->sizeAt(0) && out2->sizeAt(2) == V->sizeAt(2) &&
-                    out2->sizeAt(3) == Q->sizeAt(3) && out2->sizeAt(4) == V->sizeAt(3)) {
+                    (prefixElided ||
+                     (out2->rankOf() == 5 && out2->sizeAt(1) == Q->sizeAt(0) && out2->sizeAt(2) == V->sizeAt(2) &&
+                      out2->sizeAt(3) == Q->sizeAt(3) && out2->sizeAt(4) == V->sizeAt(3)))) {
                   sd::ops::helpers::gatedDeltaRuleWithPrefix(LaunchContext::defaultContext(), Q, K, V, beta, gate,
-                                                             stateIn, actualLen, out0, out1, out2, commitFlag);
+                                                             stateIn, actualLen, out0, out1,
+                                                             prefixElided ? nullptr : out2, commitFlag);
                   out0->tickWriteHost();
                   out1->tickWriteHost();
-                  out2->tickWriteHost();
+                  if (!prefixElided) out2->tickWriteHost();
                   dirtySlotGenerations_[outSi0] = currentDirtyGeneration_;
                   dirtySlotGenerations_[outSi1] = currentDirtyGeneration_;
-                  dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
+                  if (!prefixElided) dirtySlotGenerations_[outSi2] = currentDirtyGeneration_;
                   slot.bumpGeneration();
                   continue;
                 }

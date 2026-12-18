@@ -628,6 +628,235 @@ static void modelOptLinearFp8Activation_(Format format, LaunchContext* context, 
   }
 }
 
+// ─── Prefill fast path: column-stripped dequantize → cuBLASLt Tensor Core GEMM ──
+//
+// WeightOnlyGemm uses 16x8 decode tiles, which streams each weight matrix once per
+// 16 rows (128x DRAM re-reads at M=2048). For prefill (rows > 16) with HALF/BFLOAT16
+// activations, dequantizing one column strip of W into a fixed per-(device, stream)
+// 32 MiB scratch slab and invoking cuBLASLt TN GEMM reads each compressed weight
+// once and reuses it across 128x128/256x128 Tensor Core tiles (~8-12x faster prefill)
+// with zero per-layer persistent memory and full CUDA graph capture/replay safety.
+static constexpr size_t kModelOptPrefillScratchBytes = 32ULL * 1024 * 1024;
+static constexpr LongType kModelOptPrefillStripAlign = 16;
+
+struct ModelOptPrefillScratchKey {
+  int deviceId;
+  uintptr_t streamId;
+  bool operator==(const ModelOptPrefillScratchKey& o) const {
+    return deviceId == o.deviceId && streamId == o.streamId;
+  }
+};
+
+struct ModelOptPrefillScratchKeyHash {
+  size_t operator()(const ModelOptPrefillScratchKey& k) const {
+    size_t h = std::hash<int>{}(k.deviceId);
+    h ^= std::hash<uintptr_t>{}(k.streamId) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+static void* acquireModelOptPrefillScratch(cudaStream_t stream, bool capturing) {
+  int deviceId = 0;
+  if (cudaGetDevice(&deviceId) != cudaSuccess) return nullptr;
+  const ModelOptPrefillScratchKey key{deviceId, reinterpret_cast<uintptr_t>(stream)};
+  static std::mutex lock;
+  static std::unordered_map<ModelOptPrefillScratchKey, void*, ModelOptPrefillScratchKeyHash> slabs;
+  std::lock_guard<std::mutex> guard(lock);
+  auto it = slabs.find(key);
+  if (it != slabs.end()) return it->second;
+  if (capturing) return nullptr;
+  void* ptr = nullptr;
+  const cudaError_t err = cudaMalloc(&ptr, kModelOptPrefillScratchBytes);
+  if (err != cudaSuccess || ptr == nullptr) {
+    if (err != cudaSuccess) DebugHelper::clearExpectedCudaErrorNoexcept(err, "acquireModelOptPrefillScratch");
+    return nullptr;
+  }
+  slabs.emplace(key, ptr);
+  return ptr;
+}
+
+template <typename X, typename Format>
+SD_KERNEL static void modelOptDequantStripKernel(const typename Format::Storage* __restrict__ w,
+                                                 const typename Format::ScaleStorage* __restrict__ scale,
+                                                 const typename Format::Scale* __restrict__ secondScale,
+                                                 X* __restrict__ dst, LongType colStart, LongType stripCols,
+                                                 LongType depth, LongType scaleStride) {
+  static_assert(sizeof(X) == 2 && kElementsPerWord == 8, "vectorized 16-byte dequant store requires 8 x 2-byte X");
+  const typename Format::Scale globalScale =
+      Format::kHasSecondScale
+          ? modelOptScaleChecked(secondScale != nullptr ? *secondScale : static_cast<typename Format::Scale>(1.0f))
+          : static_cast<typename Format::Scale>(1.0f);
+  const LongType wordsPerRow = depth / kElementsPerWord;
+  const LongType totalWords = stripCols * wordsPerRow;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalWords; idx += stride) {
+    const LongType localCol = idx / wordsPerRow;
+    const LongType word = idx % wordsPerRow;
+    const LongType n = colStart + localCol;
+    alignas(16) X packed[kElementsPerWord];
+    if constexpr (std::is_same<Format, ModelOptFp8WeightOnly>::value) {
+      // Raw E4M3 codes convert bit-exactly to HALF and BFLOAT16 (3 mantissa bits <= 7/10);
+      // per-tensor / per-channel FP32 scaling is applied in full FP32 after the cuBLASLt GEMM.
+      const typename Format::Storage* wordWeights = w + n * depth + word * kElementsPerWord;
+      for (int e = 0; e < kElementsPerWord; e += 2) {
+        float pair[2];
+        math::sd_convert_n<typename Format::Weight, float, 2>(wordWeights + e, pair);
+        packed[e] = static_cast<X>(pair[0]);
+        packed[e + 1] = static_cast<X>(pair[1]);
+      }
+    } else {
+      float vals[kElementsPerWord];
+      tiledWord<X, float>(Format{}, w, scale, globalScale, scaleStride, n, word, depth, vals);
+      for (int e = 0; e < kElementsPerWord; ++e) {
+        packed[e] = static_cast<X>(vals[e]);
+      }
+    }
+    reinterpret_cast<uint4*>(dst)[idx] = *reinterpret_cast<const uint4*>(packed);
+  }
+}
+
+template <typename Z>
+SD_KERNEL static void modelOptApplyChannelScaleKernel(const float* __restrict__ fp32In, LongType inLd,
+                                                      const float* __restrict__ scale, LongType scaleStride,
+                                                      Z* __restrict__ zOut, LongType outLd, LongType colStart,
+                                                      LongType rows, LongType stripCols) {
+  const LongType total = rows * stripCols;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+    const LongType r = idx / stripCols;
+    const LongType c = idx % stripCols;
+    const float s = modelOptScaleChecked(scale[(colStart + c) * scaleStride]);
+    const float scaled = reproducible::multiply<float>(fp32In[r * inLd + c], s);
+    zOut[r * outLd + colStart + c] = static_cast<Z>(scaled);
+  }
+}
+
+template <typename Format>
+static bool modelOptDequantLtEligible(NDArray* x, NDArray* w, NDArray* scale, NDArray* z) {
+  const DataType xType = x->dataType();
+  if (xType != DataType::HALF && xType != DataType::BFLOAT16) return false;
+  const DataType zType = z->dataType();
+  if (zType != DataType::FLOAT32 && zType != DataType::HALF && zType != DataType::BFLOAT16) return false;
+  const LongType depth = x->sizeAt(-1);
+  const LongType columns = w->sizeAt(0);
+  if (depth <= 0 || columns <= 0 || (depth % kElementsPerWord) != 0) return false;
+  if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
+    if ((depth % ModelOptNvfp4::kBlockLength) != 0) return false;
+  }
+  if ((depth * static_cast<LongType>(x->sizeOfT())) % kModelOptLtAlignment != 0) return false;
+  if ((columns * static_cast<LongType>(z->sizeOfT())) % kModelOptLtAlignment != 0) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(w->shapeInfo()) ||
+      !shape::isDenseRowMajor(z->shapeInfo())) {
+    return false;
+  }
+  if (scale->ordering() != 'c' || scale->ews() != 1) return false;
+  if (reinterpret_cast<uintptr_t>(x->specialBuffer()) % kModelOptLtAlignment != 0 ||
+      reinterpret_cast<uintptr_t>(w->specialBuffer()) % alignof(uint32_t) != 0 ||
+      reinterpret_cast<uintptr_t>(z->specialBuffer()) % kModelOptLtAlignment != 0) {
+    return false;
+  }
+  return true;
+}
+
+template <typename X, typename Format>
+static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                          NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop,
+                                          bool capturing) {
+  const LongType depth = x->sizeAt(-1);
+  const LongType rows = x->lengthOf() / depth;
+  const LongType columns = w->sizeAt(0);
+  constexpr bool kPostScaleFp32 = std::is_same<Format, ModelOptFp8WeightOnly>::value;
+  const bool needTempFp32Out = kPostScaleFp32 && (z->dataType() != DataType::FLOAT32);
+  const size_t weightSlabBytes = needTempFp32Out ? (kModelOptPrefillScratchBytes / 2) : kModelOptPrefillScratchBytes;
+  const size_t fp32SlabBytes = needTempFp32Out ? (kModelOptPrefillScratchBytes - weightSlabBytes) : 0;
+  const LongType rowBytes = depth * static_cast<LongType>(sizeof(X));
+  LongType maxStripCols = static_cast<LongType>(weightSlabBytes / static_cast<size_t>(rowBytes));
+  if (needTempFp32Out) {
+    const LongType maxOutCols = static_cast<LongType>(fp32SlabBytes / (static_cast<size_t>(rows) * sizeof(float)));
+    maxStripCols = std::min(maxStripCols, maxOutCols);
+  }
+  maxStripCols = (maxStripCols / kModelOptPrefillStripAlign) * kModelOptPrefillStripAlign;
+  if (maxStripCols < kModelOptPrefillStripAlign) return false;
+
+  auto* stream = context->getCudaStream();
+  void* scratch = acquireModelOptPrefillScratch(*stream, capturing);
+  if (scratch == nullptr) return false;
+
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
+  const auto* wPtr = static_cast<const typename Format::Storage*>(w->specialBuffer());
+  const auto* scalePtr = static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer());
+  const auto* secondScalePtr =
+      secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr;
+  auto* dstScratch = static_cast<X*>(scratch);
+  float* fp32StripOut = needTempFp32Out
+                            ? reinterpret_cast<float*>(static_cast<char*>(scratch) + weightSlabBytes)
+                            : nullptr;
+  const unsigned int threads = 256;
+  const unsigned int maxBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 8;
+  const LongType wordsPerRow = depth / kElementsPerWord;
+  const size_t zElemSize = static_cast<size_t>(z->sizeOfT());
+  auto* zBase = static_cast<char*>(z->specialBuffer());
+
+  for (LongType colStart = 0; colStart < columns; colStart += maxStripCols) {
+    const LongType stripCols = std::min(maxStripCols, columns - colStart);
+    const LongType totalWords = stripCols * wordsPerRow;
+    const LongType neededBlocks = (totalWords + threads - 1) / threads;
+    const unsigned int blocks =
+        neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
+    modelOptDequantStripKernel<X, Format><<<blocks, threads, 0, *stream>>>(
+        wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth, scaleStride);
+    void* zColPtr = zBase + static_cast<size_t>(colStart) * zElemSize;
+    if constexpr (kPostScaleFp32) {
+      void* gemmOutPtr = needTempFp32Out ? static_cast<void*>(fp32StripOut) : zColPtr;
+      const LongType gemmOutLd = needTempFp32Out ? stripCols : columns;
+      if (!MmulHelper::ltMatmulScaled(context, x->specialBuffer(), scratch, gemmOutPtr, rows, stripCols, depth,
+                                      x->dataType(), DataType::FLOAT32, nullptr, nullptr, gemmOutLd)) {
+        if (colStart == 0) return false;
+        THROW_EXCEPTION("ModelOpt FP8-WO prefill dequant cuBLASLt failed mid-strip");
+      }
+      const LongType totalOut = rows * stripCols;
+      const LongType scaleBlocksNeeded = (totalOut + threads - 1) / threads;
+      const unsigned int scaleBlocks =
+          scaleBlocksNeeded < maxBlocks ? static_cast<unsigned int>(scaleBlocksNeeded) : maxBlocks;
+      const auto* fp32ScalePtr = static_cast<const float*>(scale->specialBuffer());
+      const float* fp32In = static_cast<const float*>(gemmOutPtr);
+      if (z->dataType() == DataType::FLOAT32) {
+        modelOptApplyChannelScaleKernel<float><<<scaleBlocks, threads, 0, *stream>>>(
+            fp32In, gemmOutLd, fp32ScalePtr, scaleStride, static_cast<float*>(z->specialBuffer()), columns, colStart,
+            rows, stripCols);
+      } else if (z->dataType() == DataType::BFLOAT16) {
+        modelOptApplyChannelScaleKernel<bfloat16><<<scaleBlocks, threads, 0, *stream>>>(
+            fp32In, gemmOutLd, fp32ScalePtr, scaleStride, static_cast<bfloat16*>(z->specialBuffer()), columns, colStart,
+            rows, stripCols);
+      } else {
+        modelOptApplyChannelScaleKernel<float16><<<scaleBlocks, threads, 0, *stream>>>(
+            fp32In, gemmOutLd, fp32ScalePtr, scaleStride, static_cast<float16*>(z->specialBuffer()), columns, colStart,
+            rows, stripCols);
+      }
+    } else {
+      if (!MmulHelper::ltMatmulScaled(context, x->specialBuffer(), scratch, zColPtr, rows, stripCols, depth,
+                                      x->dataType(), z->dataType(), nullptr, nullptr, columns)) {
+        if (colStart == 0) return false;
+        THROW_EXCEPTION("ModelOpt prefill dequant cuBLASLt failed mid-strip");
+      }
+    }
+  }
+  return true;
+}
+
+template <typename Format>
+static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                    NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop, bool capturing) {
+  if (!modelOptDequantLtEligible<Format>(x, w, scale, z)) return false;
+  if (x->dataType() == DataType::BFLOAT16) {
+    return modelOptLinearDequantLtTyped_<bfloat16, Format>(context, x, w, scale, secondScale, z, prop, capturing);
+  }
+  if (x->dataType() == DataType::HALF) {
+    return modelOptLinearDequantLtTyped_<float16, Format>(context, x, w, scale, secondScale, z, prop, capturing);
+  }
+  return false;
+}
+
 // The tensor-core routes each format tries ahead of the native kernels.
 template <typename Format>
 struct ModelOptTensorCores;
@@ -635,9 +864,13 @@ struct ModelOptTensorCores;
 template <>
 struct ModelOptTensorCores<ModelOptNvfp4> {
   static constexpr WeightOnlyFormat kWeightOnly = WeightOnlyFormat::MODELOPT_NVFP4;
-  // Every row count: E2M1 weights dequantize inside the MMA kernel.
-  static constexpr LongType kWeightOnlyRows = std::numeric_limits<LongType>::max();
+  // Small row counts (<= 32: decode, MTP verification, short prompts) stream weights
+  // through the weight-only MMA; prefill row counts (> 32) dequantize column strips
+  // into a fixed 32 MiB slab and run cuBLASLt BF16/FP16 Tensor Core GEMM (falling back
+  // to WeightOnlyGemm when ineligible, e.g. FP32 activations or unaligned shapes).
+  static constexpr LongType kWeightOnlyRows = 32;
   static constexpr bool kScaledGemm = false;
+  static constexpr bool kDequantLtPrefill = true;
 };
 
 template <>
@@ -650,15 +883,18 @@ struct ModelOptTensorCores<ModelOptFp8> {
   // tensor cores reuse each weight tile across the rows.
   static constexpr LongType kWeightOnlyRows = 16;
   static constexpr bool kScaledGemm = true;
+  static constexpr bool kDequantLtPrefill = false;
 };
 
 template <>
 struct ModelOptTensorCores<ModelOptFp8WeightOnly> {
   static constexpr WeightOnlyFormat kWeightOnly = WeightOnlyFormat::MODELOPT_FP8_WEIGHT_ONLY;
-  // Every row count: E4M3 weights dequantize in registers inside the HALF/BF16 MMA kernel
-  // with zero weight expansion and per-tensor or per-channel FP32 scaling.
-  static constexpr LongType kWeightOnlyRows = std::numeric_limits<LongType>::max();
+  // Small row counts (<= 32) use weight-only MMA; prefill row counts (> 32) dequantize
+  // unscaled E4M3 strips (bit-exact in HALF/BF16), run cuBLASLt Tensor Core GEMM into
+  // FP32, and apply per-tensor/per-channel FP32 scaling in full precision before output cast.
+  static constexpr LongType kWeightOnlyRows = 32;
   static constexpr bool kScaledGemm = false;
+  static constexpr bool kDequantLtPrefill = true;
 };
 
 template <typename Format>
@@ -710,8 +946,15 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   const LongType depth = x->sizeAt(-1);
   const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
   const bool allowTensorCores = !BlasHelper::delegationOff();
-  const bool weightOnly =
-      allowTensorCores && rows <= Route::kWeightOnlyRows && WeightOnlyGemm::isAdmitted(Route::kWeightOnly, x, w, scale, z);
+  bool dequantLt = false;
+  if constexpr (Route::kDequantLtPrefill) {
+    if (allowTensorCores && rows > Route::kWeightOnlyRows) {
+      dequantLt = modelOptLinearDequantLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
+    }
+  }
+  const bool weightOnly = !dequantLt && allowTensorCores &&
+                          (Route::kDequantLtPrefill || rows <= Route::kWeightOnlyRows) &&
+                          WeightOnlyGemm::isAdmitted(Route::kWeightOnly, x, w, scale, z);
   bool scaledGemm = false;
   if constexpr (Route::kScaledGemm) {
     if (allowTensorCores && !weightOnly) {
@@ -733,9 +976,12 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
     }
   }
   DSP_DIAG(BACKEND, "ModelOpt %s linear path=%s rows=%lld columns=%lld depth=%lld", Format::kName,
-           weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
+           dequantLt ? "dequant-cublaslt"
+                     : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
            static_cast<long long>(rows), static_cast<long long>(w->sizeAt(0)), static_cast<long long>(depth));
-  if (weightOnly) {
+  if (dequantLt) {
+    // Already launched via modelOptLinearDequantLt above.
+  } else if (weightOnly) {
     WeightOnlyGemm::run(context, Route::kWeightOnly, x, w, scale, secondScale, z);
   } else if (!scaledGemm) {
     const bool sameType = zType == xType;

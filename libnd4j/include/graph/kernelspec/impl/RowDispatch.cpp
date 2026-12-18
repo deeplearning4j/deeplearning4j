@@ -27,6 +27,7 @@
 #include <graph/kernelspec/ProgramCallAttributes.h>
 #include <graph/kernelspec/EagerLaneHelperEngines.h>
 #include <graph/kernelspec/ElementTypeTable.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/ElementwiseBinaryRegion.h>
 #include <graph/kernelspec/EpilogueContracts.h>
 #include <graph/kernelspec/ExprGraphLane.h>
@@ -3477,6 +3478,7 @@ std::vector<int> dispatchConvolutionOutputs(const RowDispatch& d) {
     std::vector<int> written;
     for (int output : {0, b.prefixOutput, b.historyOutput}) {
       if (output < 0 || static_cast<size_t>(output) >= d.slot.outputs.size()) continue;
+      if (output == b.prefixOutput && slotOutputElided(d.slot, static_cast<size_t>(output))) continue;
       LongType elements = 1;
       for (LongType extent : d.slot.outputs[static_cast<size_t>(output)].shape) elements *= extent;
       if (elements > 0) written.push_back(output);

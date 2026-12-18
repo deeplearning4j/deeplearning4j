@@ -27,6 +27,7 @@
 
 #include <system/op_boilerplate.h>
 #include <system/common.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
@@ -192,6 +193,9 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
     auto output = OUTPUT_VARIABLE(0);    // [B, L, D]
     auto stateOut = OUTPUT_VARIABLE(1);  // [B, D, K-1]
     auto prefixOut = OUTPUT_VARIABLE(2); // [W, B, D, K-1] time-leading history checkpoints
+    if (kernelspec::elidedOutputPlaceholder(prefixOut)) {
+        prefixOut = nullptr;
+    }
 
     helpers::CausalConv1dInputRoles inputRoles;
     std::string resolutionFailure;
@@ -218,13 +222,15 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
     // op body above), never the raw (possibly integer) input dtype.
     const auto stateType = DataTypeUtils::pickFloatingType(
         stateIn != nullptr ? stateIn->dataType() : x->dataType());
-    REQUIRE_TRUE(prefixOut->dataType() == stateType, 0,
-                 "causal_conv1d_with_prefix: prefixOut dtype must match state dtype");
-    REQUIRE_TRUE(prefixOut->rankOf() == 4 &&
-                     prefixOut->sizeAt(1) == x->sizeAt(0) &&
-                     prefixOut->sizeAt(2) == x->sizeAt(2) &&
-                     prefixOut->sizeAt(3) == stateOut->sizeAt(2), 0,
-                 "causal_conv1d_with_prefix: prefixOut must have shape [W,B,D,K-1]");
+    if (prefixOut != nullptr) {
+        REQUIRE_TRUE(prefixOut->dataType() == stateType, 0,
+                     "causal_conv1d_with_prefix: prefixOut dtype must match state dtype");
+        REQUIRE_TRUE(prefixOut->rankOf() == 4 &&
+                         prefixOut->sizeAt(1) == x->sizeAt(0) &&
+                         prefixOut->sizeAt(2) == x->sizeAt(2) &&
+                         prefixOut->sizeAt(3) == stateOut->sizeAt(2), 0,
+                     "causal_conv1d_with_prefix: prefixOut must have shape [W,B,D,K-1]");
+    }
 
     // SiLU exactly when activation == 1, decided on the full 64-bit argument, as causal_conv1d decides it
     const int activation = block.getIArguments()->size() > 0 && INT_ARG(0) == 1 ? 1 : 0;

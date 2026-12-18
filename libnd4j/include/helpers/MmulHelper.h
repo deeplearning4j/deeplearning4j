@@ -321,7 +321,8 @@ class SD_LIB_EXPORT MmulHelper {
   static bool ltMatmulScaled(LaunchContext* context, const void* x, const void* w, void* z,
                              LongType rows, LongType columns, LongType depth,
                              DataType operandType, DataType outputType,
-                             const float* xScale, const float* wScale);
+                             const float* xScale, const float* wScale,
+                             LongType ldc = 0);
 #endif
 
 #ifndef __JAVACPP_HACK__

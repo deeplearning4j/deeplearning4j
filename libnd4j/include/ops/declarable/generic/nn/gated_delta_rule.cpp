@@ -30,6 +30,7 @@
 
 #include <system/op_boilerplate.h>
 #include <system/common.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <ops/declarable/CustomOperations.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/helpers/gated_delta_rule.h>
@@ -203,6 +204,9 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
     auto output = OUTPUT_VARIABLE(0);     // [B, L, H, D_v]
     auto stateOut = OUTPUT_VARIABLE(1);   // [B, H, D_k, D_v]
     auto prefixOut = OUTPUT_VARIABLE(2);  // [W, B, H, D_k, D_v] time-leading C-order
+    if (kernelspec::elidedOutputPlaceholder(prefixOut)) {
+        prefixOut = nullptr;
+    }
 
     NDArray* stateIn = nullptr;
     NDArray* actualLen = nullptr;
@@ -274,14 +278,16 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
                  (long long)Q->sizeAt(0), (long long)V->sizeAt(2), (long long)Q->sizeAt(3),
                  (long long)V->sizeAt(3),
                  stateIn == nullptr ? "null" : ShapeUtils::shapeAsString(stateIn).c_str());
-    REQUIRE_TRUE(prefixOut->rankOf() == 5 &&
-                     prefixOut->sizeAt(1) == Q->sizeAt(0) &&
-                     prefixOut->sizeAt(2) == V->sizeAt(2) &&
-                     prefixOut->sizeAt(3) == Q->sizeAt(3) &&
-                     prefixOut->sizeAt(4) == V->sizeAt(3), 0,
-                 "gated_delta_rule_with_prefix: prefixOut must have shape [W,B,H,D_k,D_v]");
-    REQUIRE_TRUE(prefixOut->dataType() == dataType, 0,
-                 "gated_delta_rule_with_prefix: prefixOut dtype must match Q dtype");
+    if (prefixOut != nullptr) {
+        REQUIRE_TRUE(prefixOut->rankOf() == 5 &&
+                         prefixOut->sizeAt(1) == Q->sizeAt(0) &&
+                         prefixOut->sizeAt(2) == V->sizeAt(2) &&
+                         prefixOut->sizeAt(3) == Q->sizeAt(3) &&
+                         prefixOut->sizeAt(4) == V->sizeAt(3), 0,
+                     "gated_delta_rule_with_prefix: prefixOut must have shape [W,B,H,D_k,D_v]");
+        REQUIRE_TRUE(prefixOut->dataType() == dataType, 0,
+                     "gated_delta_rule_with_prefix: prefixOut dtype must match Q dtype");
+    }
 
     const bool fuseQkNorm = block.numI() > 2 && INT_ARG(2) == 1;
     double qkNormEps = -1.0;

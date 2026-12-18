@@ -347,6 +347,14 @@ class InGraphKvState implements AutoCloseable {
      * in place even if post-prefill tokens diverged. Closed in {@link #close()}.
      */
     Map<String, INDArray> residentPrefillRecurrentSnapshot;
+    /**
+     * Exact token prefix at the penultimate prefill chunk boundary (e.g. 4096 tokens for a
+     * ~5000-token prompt with chunkSize=2048) paired with {@link #residentChunkRecurrentSnapshot},
+     * enabling in-place system-prompt prefix reuse on hybrid GDN/conv models even when the user
+     * prompt diverges inside the final chunk.
+     */
+    int[] residentChunkCheckpointTokenIds;
+    Map<String, INDArray> residentChunkRecurrentSnapshot;
 
     // ── Rotating KV cache (StreamingLLM-style) ───────────────────────────────────────────────────
     /**
@@ -497,8 +505,11 @@ class InGraphKvState implements AutoCloseable {
         releaseRecurrentCopyDonors();
         closeAll(residentPrefillRecurrentSnapshot);
         residentPrefillRecurrentSnapshot = null;
+        closeAll(residentChunkRecurrentSnapshot);
+        residentChunkRecurrentSnapshot = null;
         residentTokenIds = null;
         residentPrefillTokenIds = null;
+        residentChunkCheckpointTokenIds = null;
         closeAll(mtpKvBuffers);
         closeAll(mtpPrefillInputMap);
         closeAll(recurrentStateBuffers);

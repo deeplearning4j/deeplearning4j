@@ -3485,6 +3485,15 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
     if (slot.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING) && dsp::matmulReadsOutputBuffer(slot)) {
       slot.clearOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING);
     }
+    // causal_conv1d_with_prefix's only partially-written output is output 2 (prefixOut);
+    // outputs 0 (y) and 1 (stateOut) are unconditionally overwritten. When output 2 is
+    // elided by the plan's optional-output mask, the slot is fully writing (skips prezero
+    // and enables warmup buffer coloring for output 0).
+    if (slot.ident.opName == "causal_conv1d_with_prefix" &&
+        slot.wiring.optionalOutputMask != nullptr && slot.wiring.numOutputs > 2 &&
+        slot.wiring.optionalOutputMask[2] != 0) {
+      slot.addOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING);
+    }
     // The traits this call carries at its wired arity (a 3-input ternary-elementwise op is not
     // data-dependent / dynamic-output-size, whatever its lower-arity form declares): the one
     // shared rule, OpTraitArity.h.
