@@ -46,7 +46,7 @@ permissions:
 
 env:
   R2_SCCACHE_BUCKET: dl4j-cache
-  R2_SCCACHE_ENDPOINT: https://8f01f0796d389a6765ba20f0b4d118a3.r2.cloudflarestorage.com
+  R2_SCCACHE_ENDPOINT: https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com
 
 jobs:
   build:
@@ -77,12 +77,11 @@ jobs:
         shell: bash
         run: echo "JAVA17_HOME=${JAVA_HOME}" >> "$GITHUB_ENV"
 
-      - name: Set up Oracle GraalVM 21 (native-image + darwin-aarch64 static archives)
+      - name: Set up Oracle GraalVM 21.0.10 (native-image + darwin-aarch64 static archives)
         uses: graalvm/setup-graalvm@v1
         with:
-          java-version: "21"
-          distribution: oracle
-          components: native-image
+          java-version: "21.0.10"
+          distribution: graalvm
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Save GRAALVM_HOME
@@ -404,10 +403,14 @@ jobs:
           VERSION: ${{ inputs.snapshotVersion }}
         run: |
           set -Eeuo pipefail
-          REPO_DIR="${GITHUB_WORKSPACE}/staged-ios/maven-repository"
-          find "${REPO_DIR}" -type f | sort
+          MERGED="${GITHUB_WORKSPACE}/merged-ios-repo"
+          mkdir -p "${MERGED}"
+          while IFS= read -r repo; do
+            cp -af "${repo}/." "${MERGED}/"
+          done < <(find staged-ios -type d -name maven-repository | sort)
+          find "${MERGED}" -type f | sort
           python3 release/central/repository.py deploy-snapshot \
-            --repository "${REPO_DIR}" \
+            --repository "${MERGED}" \
             --release-version "${VERSION}" \
             --repository-id central-portal-snapshots \
             --url https://central.sonatype.com/repository/maven-snapshots/ \

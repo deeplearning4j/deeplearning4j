@@ -25,6 +25,11 @@ on:
         type: string
         required: false
         default: "vulkan,tensor-g3-nnapi"
+      sourceRunId:
+        description: Optional comma-separated completed run IDs to publish staged mobile-android-sdx-* artifacts without rebuilding
+        type: string
+        required: false
+        default: ""
     secrets:
       R2_ACCESS_KEY_ID:
         required: false
@@ -36,6 +41,7 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -103,6 +109,7 @@ jobs:
   build:
     name: Android SDX AAR (${{ matrix.variant }})
     needs: [plan]
+    if: ${{ inputs.sourceRunId == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
@@ -370,7 +377,7 @@ jobs:
   deploy:
     name: Deploy Android SDX AARs & tokenizers to Central Snapshots
     needs: [plan, build]
-    if: ${{ inputs.dryRun == 'false' }}
+    if: ${{ always() && needs.plan.result == 'success' && (needs.build.result == 'success' || (inputs.sourceRunId != '' && needs.build.result == 'skipped')) && inputs.dryRun == 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -397,11 +404,32 @@ jobs:
           server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
           server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
 
-      - name: Download staged mobile Android SDX artifacts
+      - name: Download staged mobile Android SDX artifacts (same run)
+        if: ${{ inputs.sourceRunId == '' }}
         uses: actions/download-artifact@v8
         with:
           pattern: mobile-android-sdx-*
           path: staged-mobile
+
+      - name: Download staged mobile Android SDX artifacts (from sourceRunId)
+        if: ${{ inputs.sourceRunId != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_IDS: ${{ inputs.sourceRunId }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p staged-mobile
+          IFS=',' read -r -a RUN_IDS <<< "${SOURCE_RUN_IDS}"
+          for run_id in "${RUN_IDS[@]}"; do
+            run_id="${run_id//[[:space:]]/}"
+            [[ -n "${run_id}" ]] || continue
+            echo "Downloading mobile-android-sdx-* artifacts from run ${run_id}..."
+            gh run download "${run_id}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --pattern "mobile-android-sdx-*" \
+              --dir "staged-mobile/run-${run_id}"
+          done
 
       - name: Merge staged Maven repositories and deploy with carry-forward
         shell: bash
@@ -413,10 +441,9 @@ jobs:
           set -Eeuo pipefail
           MERGED="${GITHUB_WORKSPACE}/merged-mobile-repo"
           mkdir -p "${MERGED}"
-          for repo in staged-mobile/*/maven-repository; do
-            test -d "${repo}" || continue
+          while IFS= read -r repo; do
             cp -af "${repo}/." "${MERGED}/"
-          done
+          done < <(find staged-mobile -type d -name maven-repository | sort)
           find "${MERGED}" -type f | sort
 
           python3 release/central/repository.py deploy-snapshot \

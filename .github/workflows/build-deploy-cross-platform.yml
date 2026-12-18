@@ -129,6 +129,7 @@ jobs:
       snapshotVersion: ${{ inputs.snapshotVersion }}
       dryRun: ${{ inputs.dryRun }}
       profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi' }}
+      sourceRunId: ${{ inputs.publishSourceRunId }}
     secrets: inherit
 
   mobile-ios-sdx:
