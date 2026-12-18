@@ -583,8 +583,8 @@ class SnapshotCarryForwardTests(unittest.TestCase):
     def test_only_named_components_that_are_staged_are_read(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            self.stage(root, "nd4j-native", ["linux-arm64"])
-            requested, patches = self.remote("nd4j-native", [("windows-x86_64", "jar", "1.0.0-20261211.082659-757")])
+            self.stage(root, "nd4j-api", ["linux-arm64"])
+            requested, patches = self.remote("nd4j-api", [("windows-x86_64", "jar", "1.0.0-20261211.082659-757")])
             with patches[0], patches[1]:
                 carried = repository.carry_forward_snapshot_attachments(
                     root, self.VERSION, self.URL, repository.SNAPSHOT_CARRY_FORWARD, root / "carried"
@@ -666,7 +666,18 @@ class SnapshotCarryForwardTests(unittest.TestCase):
 
     def test_command_line_default_names_the_tokenizer_components(self):
         self.assertEqual(
-            ("libtokenizers", "tokenizers-native-preset", "tokenizers-native"),
+            (
+                "libtokenizers",
+                "tokenizers-native-preset",
+                "tokenizers-native",
+                "nd4j-native",
+                "nd4j-native-preset",
+                "nd4j-sdx",
+                "nd4j-vulkan",
+                "nd4j-cuda-12.9",
+                "nd4j-cuda-13.1",
+                "sdx-aot",
+            ),
             repository.SNAPSHOT_CARRY_FORWARD,
         )
         with tempfile.TemporaryDirectory() as temporary:

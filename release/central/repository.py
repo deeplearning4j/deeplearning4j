@@ -36,7 +36,18 @@ SNAPSHOT_ARTIFACT_SUFFIXES = (".aar", ".jar", ".war", ".zip")
 # snapshot index from the newest timestamped build only, so each of their deployments re-attaches
 # the classifiers the other lanes published. Every entry costs a download and an upload of those
 # files on each publication.
-SNAPSHOT_CARRY_FORWARD = ("libtokenizers", "tokenizers-native-preset", "tokenizers-native")
+SNAPSHOT_CARRY_FORWARD = (
+    "libtokenizers",
+    "tokenizers-native-preset",
+    "tokenizers-native",
+    "nd4j-native",
+    "nd4j-native-preset",
+    "nd4j-sdx",
+    "nd4j-vulkan",
+    "nd4j-cuda-12.9",
+    "nd4j-cuda-13.1",
+    "sdx-aot",
+)
 
 
 def digest(path: Path, algorithm: str = "sha256") -> str:
