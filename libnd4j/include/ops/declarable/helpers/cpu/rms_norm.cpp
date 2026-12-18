@@ -382,15 +382,25 @@ void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* ou
 #if NOT_EXCLUDED(OP_rms_norm_linear) || NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 template <typename T, typename G, typename W>
 static void rmsNormLinear_(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* weight,
-                           NDArray* output, double epsilon) {
+                           NDArray* output, double epsilon, NDArray* skip, NDArray* hiddenOut) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     const auto calcType = DataTypeUtils::fromT<AccT>();
     const LongType M = input->sizeAt(0), K = input->sizeAt(1), N = weight->sizeAt(1);
     std::vector<LongType> normalizedShape = {M, K};
     NDArray normalized('c', normalizedShape, calcType, context);
-    NDArray::preparePrimaryUse({&normalized}, {input, gamma});
-    rmsNorm_<T, G, AccT>(input, gamma, &normalized, epsilon);
-    NDArray::registerPrimaryUse({&normalized}, {input, gamma});
+    if (skip != nullptr) {
+        if (input->dataType() == calcType) {
+            skipRmsNorm(context, input, skip, gamma, nullptr, &normalized, hiddenOut, epsilon);
+        } else {
+            NDArray normInputDt('c', normalizedShape, input->dataType(), context);
+            skipRmsNorm(context, input, skip, gamma, nullptr, &normInputDt, hiddenOut, epsilon);
+            normalized.assign(&normInputDt);
+        }
+    } else {
+        NDArray::preparePrimaryUse({&normalized}, {input, gamma});
+        rmsNorm_<T, G, AccT>(input, gamma, &normalized, epsilon);
+        NDArray::registerPrimaryUse({&normalized}, {input, gamma});
+    }
     if (weight->dataType() == calcType && output->dataType() == calcType) {
         MmulHelper::mmul(&normalized, weight, output, 1.0, 0.0);
         return;
@@ -431,12 +441,13 @@ static void rmsNormLinear_(LaunchContext* context, NDArray* input, NDArray* gamm
 }
 
 void rmsNormLinear(LaunchContext* context, NDArray* input, NDArray* gamma,
-                   NDArray* weight, NDArray* output, double epsilon) {
+                   NDArray* weight, NDArray* output, double epsilon,
+                   NDArray* skip, NDArray* hiddenOut) {
     if (output->isEmpty()) return;
     if (input->isEmpty()) THROW_EXCEPTION("rmsNormLinear: nonempty output requires nonempty input");
     const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
     BUILD_TRIPLE_SELECTOR(input->dataType(), gammaType, weight->dataType(), rmsNormLinear_,
-                          (context, input, gamma, weight, output, epsilon),
+                          (context, input, gamma, weight, output, epsilon, skip, hiddenOut),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 }
 #endif

@@ -37,6 +37,9 @@ import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.shape.StridedSlice;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.linalg.factory.Nd4j;
@@ -1205,6 +1208,10 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             pruneUnusedWeight(sd, helper, wVarName, constantArrays, variablesArrays, graphOutputs);
 
             sd.renameVariable(tempOutName, swishOutName);
+            if (helper != null) {
+                helper.updateVariable(tempOutName, null);
+                helper.updateVariable(swishOutName, sd.getVariables().get(swishOutName));
+            }
             if (wasOutput) {
                 graphOutputs.add(swishOutName);
             }
@@ -1273,6 +1280,10 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (transUp) pruneUnusedWeight(sd, helper, wUpName, constantArrays, variablesArrays, graphOutputs);
 
             sd.renameVariable(tempOutName, swishOutName);
+            if (helper != null) {
+                helper.updateVariable(tempOutName, null);
+                helper.updateVariable(swishOutName, sd.getVariables().get(swishOutName));
+            }
             if (wasOutput) {
                 graphOutputs.add(swishOutName);
             }
@@ -1378,6 +1389,261 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 constantArrays.removeArray(wName);
             } else if (vt == VariableType.VARIABLE && variablesArrays != null) {
                 variablesArrays.removeArray(wName);
+            }
+        }
+    }
+
+    /**
+     * Fuses a preceding bias-free {@link SkipRmsNorm} into a mixed-precision
+     * {@link FusedGemmSwiglu} or mixed-precision {@link Mmul} (FP32 activation x
+     * FP16/BF16 static weight) on CUDA and CPU backends:
+     * <ul>
+     *   <li>{@code skip_rms_norm(x, skip, gamma) -> fused_gemm_swiglu(norm, wGate, wUp)}
+     *       =&gt; {@code fused_gemm_swiglu(x, wGate, wUp, skip, gamma, eps, numOutputs)}</li>
+     *   <li>{@code skip_rms_norm(x, skip, gamma) -> matmul(norm, W_fp16)}
+     *       =&gt; {@code rms_norm_linear(x, gamma, W_fp16, skip, eps, numOutputs)}</li>
+     * </ul>
+     * Eliminates 2 {@code skip_rms_norm} kernel launches and intermediate buffers per
+     * transformer layer (60 kernels on SmolDocling-256M) while preserving the optional
+     * residual {@code hiddenOut} output name and downstream wiring.
+     */
+    public static class FuseSkipRmsNormIntoMixedLinearAndSwiglu implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS =
+                new HashSet<>(Arrays.asList(FusedGemmSwiglu.class, Mmul.class));
+
+        private static final boolean SUPPORTED_BACKEND;
+        static {
+            String backend = null;
+            try {
+                backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            } catch (Exception ignored) {
+                // Keep false if backend info is unavailable.
+            }
+            SUPPORTED_BACKEND = "CUDA".equalsIgnoreCase(backend) || "CPU".equalsIgnoreCase(backend);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!SUPPORTED_BACKEND || op == null || op.getOp() == null) {
+                return false;
+            }
+            DifferentialFunction fn = op.getOp();
+            if (fn instanceof FusedGemmSwiglu) {
+                return tryFuseIntoSwiglu(sd, helper, op);
+            }
+            if (fn instanceof Mmul) {
+                return tryFuseIntoLinear(sd, helper, op, constantArrays, variablesArrays);
+            }
+            return false;
+        }
+
+        private boolean tryFuseIntoSwiglu(SameDiff sd, OptimizationHelper helper, SameDiffOp swigluOp) {
+            List<String> swigluInputs = swigluOp.getInputsToOp();
+            List<String> swigluOutputs = swigluOp.getOutputsOfOp();
+            if (swigluInputs == null || swigluInputs.size() != 3 || swigluOutputs == null || swigluOutputs.size() != 1) {
+                return false; // Already has skip/gamma or unexpected arity.
+            }
+            String normOutName = swigluInputs.get(0);
+            String wGateName = swigluInputs.get(1);
+            String wUpName = swigluInputs.get(2);
+            String outName = swigluOutputs.get(0);
+
+            SameDiffOp skipOp = findEligibleSkipRmsNorm(sd, helper, normOutName, swigluOp.getName());
+            if (skipOp == null) return false;
+            SkipRmsNorm skipFn = (SkipRmsNorm) skipOp.getOp();
+            List<String> skipInputs = skipOp.getInputsToOp();
+            List<String> skipOutputs = skipOp.getOutputsOfOp();
+            String xName = skipInputs.get(0);
+            String skipName = skipInputs.get(1);
+            String gammaName = skipInputs.get(2);
+            String hiddenOutName = skipOutputs.size() == 2 ? skipOutputs.get(1) : null;
+
+            SDVariable xVar = sd.getVariable(xName);
+            SDVariable skipVar = sd.getVariable(skipName);
+            SDVariable gammaVar = sd.getVariable(gammaName);
+            SDVariable wGateVar = sd.getVariable(wGateName);
+            SDVariable wUpVar = sd.getVariable(wUpName);
+            if (xVar == null || skipVar == null || gammaVar == null || wGateVar == null || wUpVar == null) {
+                return false;
+            }
+            if (xVar.dataType() != DataType.FLOAT || skipVar.dataType() != DataType.FLOAT || gammaVar.dataType() != DataType.FLOAT) {
+                return false;
+            }
+
+            int numOutputs = hiddenOutName != null ? 2 : 1;
+            SDVariable[] fused = new FusedGemmSwiglu(
+                    sd, xVar, wGateVar, wUpVar, skipVar, gammaVar, skipFn.getEpsilon(), numOutputs).outputVariables();
+
+            rewireAndCleanUp(sd, helper, swigluOp.getName(), outName, skipOp.getName(), normOutName, hiddenOutName, fused);
+            log.debug("FuseSkipRmsNormIntoMixedLinearAndSwiglu: fused skip_rms_norm '{}' into fused_gemm_swiglu '{}' (outputs={})",
+                    skipOp.getName(), outName, numOutputs);
+            return true;
+        }
+
+        private boolean tryFuseIntoLinear(SameDiff sd, OptimizationHelper helper, SameDiffOp mmulOp,
+                                          ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            Mmul mmul = (Mmul) mmulOp.getOp();
+            if (!FuseMixedPrecisionGatedMLP.isEligiblePlainMmul(mmul)) {
+                return false;
+            }
+            List<String> mmulInputs = mmulOp.getInputsToOp();
+            List<String> mmulOutputs = mmulOp.getOutputsOfOp();
+            if (mmulInputs == null || mmulInputs.size() != 2 || mmulOutputs == null || mmulOutputs.size() != 1) {
+                return false;
+            }
+            String normOutName = mmulInputs.get(0);
+            String weightName = mmulInputs.get(1);
+            String outName = mmulOutputs.get(0);
+
+            SameDiffOp skipOp = findEligibleSkipRmsNorm(sd, helper, normOutName, mmulOp.getName());
+            if (skipOp == null) return false;
+            SkipRmsNorm skipFn = (SkipRmsNorm) skipOp.getOp();
+            List<String> skipInputs = skipOp.getInputsToOp();
+            List<String> skipOutputs = skipOp.getOutputsOfOp();
+            String xName = skipInputs.get(0);
+            String skipName = skipInputs.get(1);
+            String gammaName = skipInputs.get(2);
+            String hiddenOutName = skipOutputs.size() == 2 ? skipOutputs.get(1) : null;
+
+            SDVariable xVar = sd.getVariable(xName);
+            SDVariable skipVar = sd.getVariable(skipName);
+            SDVariable gammaVar = sd.getVariable(gammaName);
+            if (xVar == null || skipVar == null || gammaVar == null) return false;
+            // Gate on mixed-precision FP32 activation x FP16/BF16 static weight so
+            // HALF x HALF Triton matmul+cast paths (e.g. Qwen3.5 M=5 verify) stay on Triton.
+            if (xVar.dataType() != DataType.FLOAT || skipVar.dataType() != DataType.FLOAT || gammaVar.dataType() != DataType.FLOAT) {
+                return false;
+            }
+            Variable wVarInfo = FuseMixedPrecisionGatedMLP.lookupVariable(sd, helper, weightName);
+            INDArray wArr = FuseMixedPrecisionGatedMLP.getStaticMixedWeight(sd, wVarInfo, weightName, constantArrays, variablesArrays);
+            if (wArr == null) return false;
+
+            // Do not fold if the matmul output feeds directly into another norm op (preserves stacked norm semantics),
+            // or if it feeds a SwishMul (directly or via sliced gate+up) so FuseMixedPrecisionGatedMLP can form
+            // fused_gemm_swiglu first, after which tryFuseIntoSwiglu will absorb this skip_rms_norm.
+            Variable outVarInfo = FuseMixedPrecisionGatedMLP.lookupVariable(sd, helper, outName);
+            if (outVarInfo != null && outVarInfo.getInputsForOp() != null) {
+                for (String consumerName : outVarInfo.getInputsForOp()) {
+                    SameDiffOp consumer = sd.getOps().get(consumerName);
+                    if (consumer == null) continue;
+                    DifferentialFunction cFn = consumer.getOp();
+                    if (cFn instanceof RmsNorm || cFn instanceof RmsNormLinear
+                            || cFn instanceof SkipRmsNorm || cFn instanceof SwishMul) {
+                        return false;
+                    }
+                    if (cFn instanceof StridedSlice && consumer.getOutputsOfOp() != null
+                            && consumer.getOutputsOfOp().size() == 1) {
+                        Variable sliceOut = FuseMixedPrecisionGatedMLP.lookupVariable(sd, helper, consumer.getOutputsOfOp().get(0));
+                        if (sliceOut != null && sliceOut.getInputsForOp() != null) {
+                            for (String sliceUser : sliceOut.getInputsForOp()) {
+                                SameDiffOp sliceUserOp = sd.getOps().get(sliceUser);
+                                if (sliceUserOp != null && sliceUserOp.getOp() instanceof SwishMul) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            boolean transB = mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0;
+            long kDim = transB ? wArr.size(1) : wArr.size(0);
+            long nDim = transB ? wArr.size(0) : wArr.size(1);
+            if (kDim < 256 || kDim > 4096 || nDim < 64 || (nDim & 1L) != 0L) {
+                return false;
+            }
+
+            SDVariable wVar = transB
+                    ? sd.constant(FuseMixedPrecisionGatedMLP.uniqueVarName(sd, mmulOp.getName() + "_w_kn"), wArr.transpose().dup('c'))
+                    : sd.getVariable(weightName);
+            if (wVar == null) return false;
+
+            int numOutputs = hiddenOutName != null ? 2 : 1;
+            SDVariable[] fused = new RmsNormLinear(
+                    sd, xVar, gammaVar, wVar, skipVar, skipFn.getEpsilon(), numOutputs).outputVariables();
+
+            rewireAndCleanUp(sd, helper, mmulOp.getName(), outName, skipOp.getName(), normOutName, hiddenOutName, fused);
+            if (transB) {
+                FuseMixedPrecisionGatedMLP.pruneUnusedWeight(sd, helper, weightName, constantArrays, variablesArrays, sd.outputs());
+            }
+            log.debug("FuseSkipRmsNormIntoMixedLinearAndSwiglu: fused skip_rms_norm '{}' + matmul '{}' [K={}, N={}] -> rms_norm_linear (outputs={})",
+                    skipOp.getName(), outName, kDim, nDim, numOutputs);
+            return true;
+        }
+
+        private static SameDiffOp findEligibleSkipRmsNorm(SameDiff sd, OptimizationHelper helper,
+                                                          String normOutName, String consumerOpName) {
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(normOutName)) {
+                return null;
+            }
+            if (!FuseMixedPrecisionGatedMLP.isSoleConsumer(sd, helper, normOutName, consumerOpName)) {
+                return null;
+            }
+            SameDiffOp prod = FuseMixedPrecisionGatedMLP.producerOp(sd, helper, normOutName);
+            if (prod == null || !(prod.getOp() instanceof SkipRmsNorm)) {
+                return null;
+            }
+            List<String> skipInputs = prod.getInputsToOp();
+            List<String> skipOutputs = prod.getOutputsOfOp();
+            // Require bias-free 3-input SkipRmsNorm(x, skip, gamma) and normOut == output 0.
+            if (skipInputs == null || skipInputs.size() != 3) {
+                return null;
+            }
+            if (skipOutputs == null || skipOutputs.isEmpty() || skipOutputs.size() > 2 || !normOutName.equals(skipOutputs.get(0))) {
+                return null;
+            }
+            return prod;
+        }
+
+        private static void rewireAndCleanUp(SameDiff sd, OptimizationHelper helper,
+                                             String consumerOpName, String oldOut0Name,
+                                             String skipOpName, String normOutName,
+                                             String oldHiddenOutName, SDVariable[] fusedOutputs) {
+            List<String> graphOutputs = sd.outputs();
+            String tempOut0 = fusedOutputs[0].name();
+            String tempHidden = (oldHiddenOutName != null && fusedOutputs.length >= 2) ? fusedOutputs[1].name() : null;
+
+            OptimizationUtils.replaceOpInputsWith(sd, helper, oldOut0Name, tempOut0);
+            if (oldHiddenOutName != null && tempHidden != null) {
+                OptimizationUtils.replaceOpInputsWith(sd, helper, oldHiddenOutName, tempHidden);
+            }
+
+            boolean out0WasGraphOutput = graphOutputs != null && graphOutputs.remove(oldOut0Name);
+            boolean hiddenWasGraphOutput = oldHiddenOutName != null && graphOutputs != null && graphOutputs.remove(oldHiddenOutName);
+
+            OptimizationUtils.removeOp(sd, helper, consumerOpName);
+            OptimizationUtils.removeVariable(sd, helper, oldOut0Name);
+            OptimizationUtils.removeOp(sd, helper, skipOpName);
+            OptimizationUtils.removeVariable(sd, helper, normOutName);
+            if (oldHiddenOutName != null) {
+                OptimizationUtils.removeVariable(sd, helper, oldHiddenOutName);
+            }
+
+            sd.renameVariable(tempOut0, oldOut0Name);
+            if (helper != null) {
+                helper.updateVariable(tempOut0, null);
+                helper.updateVariable(oldOut0Name, sd.getVariables().get(oldOut0Name));
+            }
+            if (out0WasGraphOutput) {
+                graphOutputs.add(oldOut0Name);
+            }
+            if (oldHiddenOutName != null && tempHidden != null) {
+                sd.renameVariable(tempHidden, oldHiddenOutName);
+                if (helper != null) {
+                    helper.updateVariable(tempHidden, null);
+                    helper.updateVariable(oldHiddenOutName, sd.getVariables().get(oldHiddenOutName));
+                }
+                if (hiddenWasGraphOutput) {
+                    graphOutputs.add(oldHiddenOutName);
+                }
             }
         }
     }

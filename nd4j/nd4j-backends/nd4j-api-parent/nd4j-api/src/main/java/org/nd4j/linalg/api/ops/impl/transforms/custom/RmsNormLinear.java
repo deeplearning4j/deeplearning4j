@@ -58,6 +58,7 @@ import java.util.List;
 public class RmsNormLinear extends DynamicCustomOp {
 
     @Getter private double epsilon = 1e-6;
+    @Getter private int numOutputs = 1;
 
     /**
      * Create RmsNormLinear with SameDiff variables.
@@ -66,6 +67,21 @@ public class RmsNormLinear extends DynamicCustomOp {
         super(null, sd, new SDVariable[]{input, gamma, weights}, false);
         this.epsilon = epsilon;
         addTArgument(epsilon);
+    }
+
+    /**
+     * Create RmsNormLinear with fused residual skip add and optional hidden output.
+     */
+    public RmsNormLinear(SameDiff sd, SDVariable input, SDVariable gamma, SDVariable weights,
+                         SDVariable skip, double epsilon, int numOutputs) {
+        super(null, sd, new SDVariable[]{input, gamma, weights, skip}, false);
+        if (numOutputs != 1 && numOutputs != 2) {
+            throw new IllegalArgumentException("rms_norm_linear produces 1 or 2 outputs, got " + numOutputs);
+        }
+        this.epsilon = epsilon;
+        this.numOutputs = numOutputs;
+        addTArgument(epsilon);
+        addBArgument(numOutputs == 2);
     }
 
     /**
@@ -105,6 +121,9 @@ public class RmsNormLinear extends DynamicCustomOp {
         if (!tArguments.isEmpty()) {
             this.epsilon = tArguments.get(0);
         }
+        if (!bArguments.isEmpty()) {
+            this.numOutputs = bArguments.get(0) ? 2 : 1;
+        }
     }
 
     @Override
@@ -121,11 +140,15 @@ public class RmsNormLinear extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        return Collections.singletonList(inputDataTypes.get(0));
+        DataType dt = inputDataTypes.get(0);
+        if (numOutputs > 1) {
+            return Arrays.asList(dt, dt);
+        }
+        return Collections.singletonList(dt);
     }
 
     @Override
     public int getNumOutputs() {
-        return 1;
+        return numOutputs;
     }
 }

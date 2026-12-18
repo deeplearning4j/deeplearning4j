@@ -75,7 +75,13 @@ public class OptimizationHelper {
     public Variable getVariable(String name) {
         if (variablesCache != null) {
             Variable v = variablesCache.get(name);
-            if (v != null) return v;
+            if (v != null) {
+                if (name.equals(v.getName())) {
+                    return v;
+                }
+                // Evict stale entry left behind when a cached Variable was renamed via sd.renameVariable().
+                variablesCache.remove(name);
+            }
         }
         // Fallback to live graph for newly created variables
         if (liveSd != null) {

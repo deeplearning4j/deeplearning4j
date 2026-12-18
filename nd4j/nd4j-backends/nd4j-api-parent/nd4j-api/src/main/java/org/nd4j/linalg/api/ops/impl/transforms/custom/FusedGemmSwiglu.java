@@ -20,6 +20,7 @@
 
 package org.nd4j.linalg.api.ops.impl.transforms.custom;
 
+import lombok.Getter;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -37,28 +38,44 @@ import java.util.List;
  * Computes the gated linear unit with SiLU (Swish) activation in a single
  * fused kernel, commonly used in LLM feed-forward blocks:
  * <pre>
- *   output = (input @ wGate) * silu(input @ wUp)
+ *   output = silu(input @ wGate) * (input @ wUp)
  * </pre>
- * <p>
- * Inputs:
- * <ul>
- *   <li>0: input [..., K] (rank &gt;= 2)</li>
- *   <li>1: wGate [K, N] - gate projection weight</li>
- *   <li>2: wUp [K, N] - up projection weight</li>
- * </ul>
- * <p>
- * Output: [..., N] (leading dims preserved from input)
+ * Optionally fuses a preceding residual add + RMSNorm when {@code skip} and {@code gamma}
+ * are provided as inputs 3 and 4 (with {@code tArg[0] = epsilon} and {@code bArg[0] = emitHiddenOut}):
+ * <pre>
+ *   hidden = input + skip
+ *   normed = rmsNorm(hidden, gamma, epsilon)
+ *   output = silu(normed @ wGate) * (normed @ wUp)
+ * </pre>
  *
  * Adam Gibson
  */
 @NoArgsConstructor
 public class FusedGemmSwiglu extends DynamicCustomOp {
 
+    @Getter private double epsilon = 1e-5;
+    @Getter private int numOutputs = 1;
+
     /**
      * SameDiff constructor.
      */
     public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp) {
         super(null, sameDiff, new SDVariable[]{input, wGate, wUp}, false);
+    }
+
+    /**
+     * SameDiff constructor with fused SkipRMSNorm prologue and optional hidden output.
+     */
+    public FusedGemmSwiglu(SameDiff sameDiff, SDVariable input, SDVariable wGate, SDVariable wUp,
+                           SDVariable skip, SDVariable gamma, double epsilon, int numOutputs) {
+        super(null, sameDiff, new SDVariable[]{input, wGate, wUp, skip, gamma}, false);
+        if (numOutputs != 1 && numOutputs != 2) {
+            throw new IllegalArgumentException("fused_gemm_swiglu produces 1 or 2 outputs, got " + numOutputs);
+        }
+        this.epsilon = epsilon;
+        this.numOutputs = numOutputs;
+        addTArgument(epsilon);
+        addBArgument(numOutputs == 2);
     }
 
     /**
@@ -77,13 +94,28 @@ public class FusedGemmSwiglu extends DynamicCustomOp {
     }
 
     @Override
+    public void configureFromArguments() {
+        super.configureFromArguments();
+        if (!tArguments.isEmpty()) {
+            this.epsilon = tArguments.get(0);
+        }
+        if (!bArguments.isEmpty()) {
+            this.numOutputs = bArguments.get(0) ? 2 : 1;
+        }
+    }
+
+    @Override
     public String opName() {
         return "fused_gemm_swiglu";
     }
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        return Collections.singletonList(inputDataTypes.get(0));
+        DataType dt = inputDataTypes.get(0);
+        if (numOutputs > 1) {
+            return Arrays.asList(dt, dt);
+        }
+        return Collections.singletonList(dt);
     }
 
     @Override
@@ -95,6 +127,6 @@ public class FusedGemmSwiglu extends DynamicCustomOp {
 
     @Override
     public int getNumOutputs() {
-        return 1;
+        return numOutputs;
     }
 }

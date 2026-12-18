@@ -262,7 +262,9 @@ SD_DEVICE SD_INLINE void rmsDot16BLdg(const W* ptr, const AccT* nx, AccT& acc) {
 // gamma are read in their native dtypes, with no cast cache or weight copy.
 template <typename T, typename G, typename W>
 SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* weight, T* output,
+                                       const T* skip, T* hiddenOut,
                                        LongType K, LongType N, LongType xs, LongType gs, LongType zs,
+                                       LongType skipStride, LongType hiddenStride,
                                        LongType ws0, LongType ws1, double epsilon,
                                        int kSplitMode) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
@@ -271,7 +273,14 @@ SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* wei
     AccT* scratch = normX + K;
     AccT sumSq = 0;
     for (LongType i = threadIdx.x; i < K; i += blockDim.x) {
-        const AccT v = static_cast<AccT>(x[i * xs]);
+        AccT v = static_cast<AccT>(x[i * xs]);
+        if (skip != nullptr) {
+            v += static_cast<AccT>(skip[i * skipStride]);
+            if (hiddenOut != nullptr && blockIdx.x == 0) {
+                hiddenOut[i * hiddenStride] = static_cast<T>(v);
+            }
+        }
+        normX[i] = v;
         sumSq += v * v;
     }
     const AccT total = sd::device::blockReduceSum(sumSq, scratch);
@@ -281,7 +290,8 @@ SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* wei
     __syncthreads();
     for (LongType i = threadIdx.x; i < K; i += blockDim.x) {
         const AccT scale = gamma != nullptr ? static_cast<AccT>(gamma[i * gs]) : AccT(1);
-        normX[i] = static_cast<AccT>(x[i * xs]) * inv * scale;
+        const AccT nv = normX[i] * inv * scale;
+        normX[i] = (skip != nullptr) ? static_cast<AccT>(static_cast<T>(nv)) : nv;
     }
     __syncthreads();
 
@@ -569,18 +579,432 @@ SD_KERNEL void rmsNormLinearFusedKernel(const T* x, const G* gamma, const W* wei
     }
 }
 
+static constexpr unsigned int kRmsLinWarpSize = 32u;
+static constexpr int kRmsLinStagedLoads = 4;
+
+template <typename W>
+struct RmsLinVec2Unpack;
+
+#ifdef HAS_FLOAT16
+template <>
+struct RmsLinVec2Unpack<float16> {
+    static SD_DEVICE SD_INLINE float2 unpack(uint32_t raw) {
+        return __half22float2(*reinterpret_cast<const __half2*>(&raw));
+    }
+};
+#endif
+
+#ifdef HAS_BFLOAT16
+template <>
+struct RmsLinVec2Unpack<bfloat16> {
+    static SD_DEVICE SD_INLINE float2 unpack(uint32_t raw) {
+        return make_float2(__uint_as_float((raw & 0xffffu) << 16),
+                           __uint_as_float(raw & 0xffff0000u));
+    }
+};
+#endif
+
+static SD_DEVICE SD_INLINE float rmsLinLoadSplitFloat(const float* addr) {
+#if defined(__CUDA_ARCH__)
+    float v;
+    asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(v) : "l"(addr));
+    return v;
+#else
+    return *addr;
+#endif
+}
+
+static SD_DEVICE SD_INLINE float2 rmsLinLoadSplitPartial2(const float2* addr) {
+#if defined(__CUDA_ARCH__)
+    float a, b;
+    asm volatile("ld.global.cg.v2.f32 {%0, %1}, [%2];" : "=f"(a), "=f"(b) : "l"(addr));
+    return make_float2(a, b);
+#else
+    return *addr;
+#endif
+}
+
+static SD_DEVICE SD_INLINE bool rmsLinArriveTicketWarp0(
+    unsigned int* tickets, unsigned int tileIdx, int splitK) {
+#if defined(__CUDA_ARCH__)
+    __syncwarp();
+    unsigned int done = 0u;
+    if (threadIdx.x == 0) {
+        asm volatile("atom.release.gpu.global.add.u32 %0, [%1], 1;"
+                     : "=r"(done)
+                     : "l"(tickets + tileIdx)
+                     : "memory");
+        if (done + 1u == static_cast<unsigned int>(splitK)) {
+            asm volatile("fence.acq_rel.gpu;" ::: "memory");
+            tickets[tileIdx] = 0u;
+        }
+    }
+    return __shfl_sync(0xffffffffu, done + 1u == static_cast<unsigned int>(splitK), 0);
+#else
+    (void)tickets;
+    (void)tileIdx;
+    (void)splitK;
+    return false;
+#endif
+}
+
+template <typename W, typename T, typename G, bool HasSkip>
+static SD_KERNEL void rmsNormLinearColumnVec2SplitKernel(
+    const T* __restrict__ x, const T* __restrict__ skip, const G* __restrict__ gamma,
+    const W* __restrict__ weight, T* __restrict__ hiddenOut,
+    LongType xs, LongType skipStride, LongType gs, LongType hiddenStride,
+    float epsilon, float2* __restrict__ splitOut, float* __restrict__ splitSumSq,
+    unsigned int* __restrict__ tickets,
+    T* __restrict__ output, LongType zs, LongType K, LongType N, int splitK) {
+    extern __shared__ double rmsLinSplitShared[];
+    float* partials = reinterpret_cast<float*>(rmsLinSplitShared);
+    float* sNormX = partials + 2u * kRmsLinWarpSize * blockDim.y;
+    const int splitIdx = static_cast<int>(blockIdx.y);
+    const LongType perSplit = (K + splitK - 1) / splitK;
+    const LongType kStart = static_cast<LongType>(splitIdx) * perSplit;
+    const LongType kEnd = (kStart + perSplit < K) ? (kStart + perSplit) : K;
+    const LongType sliceLen = kStart < kEnd ? (kEnd - kStart) : 0;
+    float* sRed = sNormX + perSplit;
+
+    // Each split block only processes its own [kStart, kEnd) slice: computes h = x (+ skip),
+    // writes its slice of hiddenOut (for blockIdx.x == 0), stages sNormX[i] = h * gamma[k],
+    // and reduces its partial sumSq. Final invRms scaling is applied once by the winning ticket
+    // block after summing splitSumSq[0..splitK-1], cutting prologue barriers from 3 to 1 and
+    // prologue memory traffic by splitK (e.g. 9x).
+    const unsigned int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const unsigned int nThreads = blockDim.x * blockDim.y;
+    const bool writeHidden = HasSkip && (hiddenOut != nullptr) && (blockIdx.x == 0);
+    float sumSq = 0.0f;
+    for (LongType i = tid; i < sliceLen; i += nThreads) {
+        const LongType k = kStart + i;
+        float h = static_cast<float>(x[k * xs]);
+        if constexpr (HasSkip) {
+            h += static_cast<float>(skip[k * skipStride]);
+            if (writeHidden) {
+                hiddenOut[k * hiddenStride] = static_cast<T>(h);
+            }
+        }
+        sumSq += h * h;
+        const float scale = gamma != nullptr ? static_cast<float>(gamma[k * gs]) : 1.0f;
+        sNormX[i] = h * scale;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sumSq += __shfl_down_sync(0xffffffffu, sumSq, off);
+    }
+    if (threadIdx.x == 0) sRed[threadIdx.y] = sumSq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        for (unsigned int w = 0; w < blockDim.y; ++w) total += sRed[w];
+        splitSumSq[static_cast<LongType>(splitIdx) * gridDim.x + blockIdx.x] = total;
+    }
+
+    const LongType colPair = static_cast<LongType>(blockIdx.x) * kRmsLinWarpSize + threadIdx.x;
+    const LongType row0 = colPair * 2;
+    const LongType depthStridePairs = N / 2;
+
+    float a0 = 0.0f, a1 = 0.0f;
+    if (row0 < N && sliceLen > 0) {
+        const uint32_t* __restrict__ wPairs = reinterpret_cast<const uint32_t*>(weight);
+        const LongType step = blockDim.y;
+        const LongType stepPairs = step * depthStridePairs;
+        const LongType unrollSpan = step * (kRmsLinStagedLoads - 1);
+        LongType localK = threadIdx.y;
+        const uint32_t* wPtr = wPairs + (kStart + localK) * depthStridePairs + colPair;
+        for (; localK + unrollSpan < sliceLen; localK += step * kRmsLinStagedLoads) {
+            uint32_t rawW[kRmsLinStagedLoads];
+            float xVal[kRmsLinStagedLoads];
+#pragma unroll
+            for (int j = 0; j < kRmsLinStagedLoads; ++j) {
+                rawW[j] = __ldg(wPtr + j * stepPairs);
+                xVal[j] = sNormX[localK + j * step];
+            }
+            wPtr += kRmsLinStagedLoads * stepPairs;
+#pragma unroll
+            for (int j = 0; j < kRmsLinStagedLoads; ++j) {
+                const float2 fw = RmsLinVec2Unpack<W>::unpack(rawW[j]);
+                a0 = fmaf(fw.x, xVal[j], a0);
+                a1 = fmaf(fw.y, xVal[j], a1);
+            }
+        }
+        for (; localK < sliceLen; localK += step) {
+            const float2 fw = RmsLinVec2Unpack<W>::unpack(__ldg(wPtr));
+            wPtr += stepPairs;
+            const float xv = sNormX[localK];
+            a0 = fmaf(fw.x, xv, a0);
+            a1 = fmaf(fw.y, xv, a1);
+        }
+    }
+    if (threadIdx.y > 0) {
+        const unsigned int base = (threadIdx.y - 1u) * (2u * kRmsLinWarpSize) + threadIdx.x;
+        partials[base] = a0;
+        partials[base + kRmsLinWarpSize] = a1;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+
+    if (row0 < N) {
+        float t0 = a0, t1 = a1;
+        for (unsigned int part = 1; part < blockDim.y; ++part) {
+            const unsigned int base = (part - 1u) * (2u * kRmsLinWarpSize) + threadIdx.x;
+            t0 += partials[base];
+            t1 += partials[base + kRmsLinWarpSize];
+        }
+        splitOut[static_cast<LongType>(splitIdx) * depthStridePairs + colPair] = make_float2(t0, t1);
+    }
+    if (rmsLinArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
+        float invRms = 1.0f;
+        if (threadIdx.x == 0) {
+            float totalSq = 0.0f;
+            const float* sqPtr = splitSumSq + blockIdx.x;
+            for (int s = 0; s < splitK; ++s) {
+                totalSq += rmsLinLoadSplitFloat(sqPtr);
+                sqPtr += gridDim.x;
+            }
+            invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+        }
+        invRms = __shfl_sync(0xffffffffu, invRms, 0);
+        if (row0 < N) {
+            float t0 = 0.0f, t1 = 0.0f;
+            const float2* splitPtr = splitOut + colPair;
+            for (int s = 0; s < splitK; ++s) {
+                const float2 v = rmsLinLoadSplitPartial2(splitPtr);
+                splitPtr += depthStridePairs;
+                t0 += v.x;
+                t1 += v.y;
+            }
+            t0 *= invRms;
+            t1 *= invRms;
+            if constexpr (std::is_same<T, float>::value) {
+                if (zs == 1 && ((reinterpret_cast<uintptr_t>(output + row0) & 7u) == 0u)) {
+                    *reinterpret_cast<float2*>(output + row0) = make_float2(t0, t1);
+                } else {
+                    output[row0 * zs] = t0;
+                    output[(row0 + 1) * zs] = t1;
+                }
+            } else {
+                output[row0 * zs] = static_cast<T>(t0);
+                output[(row0 + 1) * zs] = static_cast<T>(t1);
+            }
+        }
+    }
+}
+
+struct RmsLinSplitScratchSlot {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    unsigned int* tickets = nullptr;
+    size_t ticketCount = 0;
+};
+
+static int rmsLinDeviceSmCount(int device) {
+    static int cached[16] = {};
+    if (device < 0 || device >= 16) return 64;
+    int sm = cached[device];
+    if (sm <= 0) {
+        if (cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, device) != cudaSuccess || sm <= 0) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "rmsLinDeviceSmCount");
+            sm = 64;
+        }
+        cached[device] = sm;
+    }
+    return sm;
+}
+
+static bool ensureRmsLinSplitScratch(int device, size_t neededBytes, size_t neededTiles,
+                                     cudaStream_t* stream, void*& outScratch,
+                                     unsigned int*& outTickets) {
+    static thread_local RmsLinSplitScratchSlot tl_scratch[16] = {};
+    if (device < 0 || device >= 16) return false;
+    auto& slot = tl_scratch[device];
+    const bool dataOk = slot.ptr != nullptr && slot.bytes >= neededBytes;
+    const bool ticketsOk = slot.tickets != nullptr && slot.ticketCount >= neededTiles;
+    if (dataOk && ticketsOk) {
+        outScratch = slot.ptr;
+        outTickets = slot.tickets;
+        return true;
+    }
+    if (DebugHelper::streamIsBeingCaptured(stream)) return false;
+    if (!dataOk) {
+        if (slot.ptr != nullptr) {
+            cudaStreamSynchronize(*stream);
+            cudaFree(slot.ptr);
+            slot.ptr = nullptr;
+            slot.bytes = 0;
+        }
+        const size_t allocBytes = neededBytes > (256 * 1024) ? neededBytes : (256 * 1024);
+        void* p = nullptr;
+        if (cudaMalloc(&p, allocBytes) != cudaSuccess || p == nullptr) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureRmsLinSplitScratch");
+            return false;
+        }
+        slot.ptr = p;
+        slot.bytes = allocBytes;
+    }
+    if (!ticketsOk) {
+        if (slot.tickets != nullptr) {
+            cudaStreamSynchronize(*stream);
+            cudaFree(slot.tickets);
+            slot.tickets = nullptr;
+            slot.ticketCount = 0;
+        }
+        const size_t allocTickets = neededTiles > 4096 ? neededTiles : 4096;
+        unsigned int* t = nullptr;
+        if (cudaMalloc(&t, allocTickets * sizeof(unsigned int)) != cudaSuccess || t == nullptr) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureRmsLinSplitScratch(tickets)");
+            return false;
+        }
+        if (cudaMemset(t, 0, allocTickets * sizeof(unsigned int)) != cudaSuccess) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "ensureRmsLinSplitScratch(memset)");
+            cudaFree(t);
+            return false;
+        }
+        slot.tickets = t;
+        slot.ticketCount = allocTickets;
+    }
+    outScratch = slot.ptr;
+    outTickets = slot.tickets;
+    return true;
+}
+
+template <typename T, typename G, typename W>
+static bool tryLaunchRmsNormLinearVec2Split(LaunchContext* context, NDArray* input, NDArray* gamma,
+                                            NDArray* weight, NDArray* output, double epsilon,
+                                            NDArray* skip, NDArray* hiddenOut) {
+    constexpr bool kIsVec2W =
+#ifdef HAS_FLOAT16
+        std::is_same<W, float16>::value ||
+#endif
+#ifdef HAS_BFLOAT16
+        std::is_same<W, bfloat16>::value ||
+#endif
+        false;
+    constexpr bool kIsVec2T =
+        std::is_same<T, float>::value
+#ifdef HAS_FLOAT16
+        || std::is_same<T, float16>::value
+#endif
+#ifdef HAS_BFLOAT16
+        || std::is_same<T, bfloat16>::value
+#endif
+        ;
+    constexpr bool kIsVec2G =
+        std::is_same<G, float>::value
+#ifdef HAS_FLOAT16
+        || std::is_same<G, float16>::value
+#endif
+#ifdef HAS_BFLOAT16
+        || std::is_same<G, bfloat16>::value
+#endif
+        ;
+    if constexpr (kIsVec2W && kIsVec2T && kIsVec2G) {
+        const LongType K = input->sizeAt(1);
+        const LongType N = weight->sizeAt(1);
+        if (K < 256 || K > 4096 || N < 64 || (N & 1) != 0) return false;
+        const LongType ws0 = weight->strideAt(0);
+        const LongType ws1 = weight->strideAt(1);
+        if (ws1 != 1 || ws0 != N) return false;
+        const dim3 dims = getLaunchDims("mixed_gemv_columns");
+        if (dims.x == 0 || dims.y < kRmsLinWarpSize) return false;
+        cudaStream_t* stream = context->getCudaStream();
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        const int smCount = rmsLinDeviceSmCount(dev);
+        const LongType vec2Tiles = (N + 2 * kRmsLinWarpSize - 1) / (2 * kRmsLinWarpSize);
+        if (vec2Tiles < 1 || vec2Tiles >= smCount || vec2Tiles > 65535) return false;
+
+        const unsigned int warps = dims.y / kRmsLinWarpSize;
+        const unsigned int splitWarps = warps >= 4u ? 4u : warps;
+        const int baseMaxByDepth = static_cast<int>(K / 64 < 16 ? K / 64 : 16);
+        const int maxByDepth = (vec2Tiles * baseMaxByDepth < smCount)
+                                   ? static_cast<int>(K / 32 < 16 ? K / 32 : 16)
+                                   : baseMaxByDepth;
+        const int desired = static_cast<int>((smCount * 2) / vec2Tiles);
+        const int splitK = desired < maxByDepth ? desired : maxByDepth;
+        if (splitK < 2) return false;
+
+        const LongType perSplit = (K + splitK - 1) / splitK;
+        const size_t splitShared =
+            static_cast<size_t>(2u * kRmsLinWarpSize * splitWarps + perSplit + 32) * sizeof(float);
+        if (splitShared > rmsSharedMemoryPerBlock(context)) return false;
+
+        void* scratch = nullptr;
+        unsigned int* tickets = nullptr;
+        const size_t splitOutBytes =
+            ((static_cast<size_t>(splitK) * static_cast<size_t>(N / 2) * sizeof(float2) + 15u) & ~size_t(15u));
+        const size_t sumSqBytes =
+            static_cast<size_t>(splitK) * static_cast<size_t>(vec2Tiles) * sizeof(float);
+        const size_t scratchBytes = splitOutBytes + sumSqBytes;
+        if (!ensureRmsLinSplitScratch(dev, scratchBytes, static_cast<size_t>(vec2Tiles),
+                                      stream, scratch, tickets)) {
+            return false;
+        }
+        auto* splitSumSq = reinterpret_cast<float*>(reinterpret_cast<char*>(scratch) + splitOutBytes);
+
+        NDArray::prepareSpecialUse({output, hiddenOut}, {input, gamma, weight, skip});
+        const void* wBuf = weight->specialBuffer();
+        if (wBuf == nullptr || (reinterpret_cast<uintptr_t>(wBuf) & 3u) != 0u) return false;
+
+        const auto* xPtr = static_cast<const T*>(input->specialBuffer());
+        const auto* skipPtr = skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr;
+        const auto* gPtr = gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr;
+        const auto* wPtr = static_cast<const W*>(wBuf);
+        auto* hPtr = (skip != nullptr && hiddenOut != nullptr)
+                         ? static_cast<T*>(hiddenOut->specialBuffer())
+                         : nullptr;
+        auto* outPtr = static_cast<T*>(output->specialBuffer());
+        const LongType xs = input->strideAt(-1);
+        const LongType skipS = skip != nullptr ? skip->strideAt(-1) : 1;
+        const LongType gs = gamma != nullptr ? gamma->strideAt(0) : 1;
+        const LongType hs = hiddenOut != nullptr ? hiddenOut->strideAt(-1) : 1;
+        const LongType zs = output->strideAt(-1);
+        const dim3 splitGrid(static_cast<unsigned int>(vec2Tiles), static_cast<unsigned int>(splitK), 1u);
+        if (skip != nullptr) {
+            rmsNormLinearColumnVec2SplitKernel<W, T, G, true>
+                <<<splitGrid, dim3(kRmsLinWarpSize, splitWarps), splitShared, *stream>>>(
+                    xPtr, skipPtr, gPtr, wPtr, hPtr, xs, skipS, gs, hs,
+                    static_cast<float>(epsilon), reinterpret_cast<float2*>(scratch), splitSumSq, tickets,
+                    outPtr, zs, K, N, splitK);
+        } else {
+            rmsNormLinearColumnVec2SplitKernel<W, T, G, false>
+                <<<splitGrid, dim3(kRmsLinWarpSize, splitWarps), splitShared, *stream>>>(
+                    xPtr, nullptr, gPtr, wPtr, nullptr, xs, 1, gs, 1,
+                    static_cast<float>(epsilon), reinterpret_cast<float2*>(scratch), splitSumSq, tickets,
+                    outPtr, zs, K, N, splitK);
+        }
+        if (!DebugHelper::streamIsBeingCaptured(stream)) {
+            DebugHelper::checkGlobalErrorCode("rmsNormLinearColumnVec2SplitKernel failed");
+        }
+        NDArray::registerSpecialUse({output, hiddenOut}, {input, gamma, weight, skip});
+        return true;
+    } else {
+        (void)context; (void)input; (void)gamma; (void)weight; (void)output; (void)epsilon; (void)skip; (void)hiddenOut;
+        return false;
+    }
+}
+
 template <typename T, typename G, typename W>
 static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArray* gamma,
-                                  NDArray* weight, NDArray* output, double epsilon) {
+                                  NDArray* weight, NDArray* output, double epsilon,
+                                  NDArray* skip, NDArray* hiddenOut) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, W>::type>::type;
     const LongType M = input->sizeAt(0), K = input->sizeAt(1), N = weight->sizeAt(1);
+    const bool hiddenSafe = (hiddenOut == nullptr) ||
+                            (hiddenOut->dataBuffer() != input->dataBuffer() &&
+                             (skip == nullptr || hiddenOut->dataBuffer() != skip->dataBuffer()) &&
+                             (gamma == nullptr || hiddenOut->dataBuffer() != gamma->dataBuffer()) &&
+                             hiddenOut->dataBuffer() != output->dataBuffer());
+    if (M == 1 && hiddenSafe &&
+        tryLaunchRmsNormLinearVec2Split<T, G, W>(context, input, gamma, weight, output, epsilon, skip, hiddenOut)) {
+        return;
+    }
     dim3 dims = rmsLaunchDims(context, K);
     const size_t maxShared = rmsSharedMemoryPerBlock(context);
     const size_t baseShared = static_cast<size_t>(K + dims.y / RMS_WARP_SIZE) * sizeof(AccT);
     // Admission, not post-launch recovery: larger rows use the existing
     // normalization + BLAS algorithm without exceeding device shared memory.
-    if (M == 1 && K <= 8192 && baseShared <= maxShared) {
-        NDArray::prepareSpecialUse({output}, {input, gamma, weight});
+    if (M == 1 && K <= 8192 && baseShared <= maxShared && hiddenSafe) {
+        NDArray::prepareSpecialUse({output, hiddenOut}, {input, gamma, weight, skip});
         auto* stream = context->getCudaStream();
         const LongType ws0 = weight->strideAt(0);
         const LongType ws1 = weight->strideAt(1);
@@ -608,12 +1032,18 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
                                           : (kSplitMode == 2 ? ((N + 63) / 64) : ((N - 1) / dims.y + 1));
         const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, neededBlocks));
         rmsNormLinearFusedKernel<T, G, W><<<blocks, dims.y, requiredShared, *stream>>>(
-            static_cast<const T*>(input->specialBuffer()), gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
+            static_cast<const T*>(input->specialBuffer()),
+            gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
             weightPtr, static_cast<T*>(output->specialBuffer()),
+            skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr,
+            (skip != nullptr && hiddenOut != nullptr) ? static_cast<T*>(hiddenOut->specialBuffer()) : nullptr,
             K, N, input->strideAt(-1), gamma != nullptr ? gamma->strideAt(0) : 1,
-            output->strideAt(-1), ws0, ws1, epsilon, kSplitMode);
+            output->strideAt(-1),
+            skip != nullptr ? skip->strideAt(-1) : 1,
+            hiddenOut != nullptr ? hiddenOut->strideAt(-1) : 1,
+            ws0, ws1, epsilon, kSplitMode);
         if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormLinearFusedKernel failed");
-        NDArray::registerSpecialUse({output}, {input, gamma, weight});
+        NDArray::registerSpecialUse({output, hiddenOut}, {input, gamma, weight, skip});
         return;
     }
 
@@ -624,10 +1054,15 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
     const auto calcType = DataTypeUtils::fromT<AccT>();
     std::vector<LongType> normalizedShape = {M, K};
     NDArray normalized('c', normalizedShape, calcType, context);
-    NDArray::prepareSpecialUse({&normalized}, {input, gamma});
-    launchRmsNorm<T, G, AccT>(context, input, gamma, &normalized, nullptr, nullptr, nullptr, epsilon);
-    NDArray::registerSpecialUse({&normalized}, {input, gamma});
-    if (weight->dataType() == calcType && output->dataType() == calcType) {
+    NDArray::prepareSpecialUse({&normalized, hiddenOut}, {input, gamma, skip});
+    launchRmsNorm<T, G, AccT>(context, input, gamma, &normalized, skip, nullptr, hiddenOut, epsilon);
+    NDArray::registerSpecialUse({&normalized, hiddenOut}, {input, gamma, skip});
+    constexpr LongType directMixedMaxBytes = 256LL * 1024 * 1024;
+    const bool directMmulAllowed =
+        (weight->dataType() == calcType && output->dataType() == calcType) ||
+        (output->dataType() == calcType &&
+         weight->lengthOf() * static_cast<LongType>(sizeof(AccT)) <= directMixedMaxBytes);
+    if (directMmulAllowed) {
         MmulHelper::mmul(&normalized, weight, output, 1.0, 0.0);
         return;
     }
@@ -664,12 +1099,12 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
 }
 
 void rmsNormLinear(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* weight,
-                   NDArray* output, double epsilon) {
+                   NDArray* output, double epsilon, NDArray* skip, NDArray* hiddenOut) {
     if (output->isEmpty()) return;
     if (input->isEmpty()) THROW_EXCEPTION("rmsNormLinear: nonempty output requires nonempty input");
     const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
     BUILD_TRIPLE_SELECTOR(input->dataType(), gammaType, weight->dataType(), rmsNormLinearLauncher,
-                          (context, input, gamma, weight, output, epsilon),
+                          (context, input, gamma, weight, output, epsilon, skip, hiddenOut),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 }
 #endif

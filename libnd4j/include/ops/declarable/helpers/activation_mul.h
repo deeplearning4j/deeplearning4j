@@ -118,12 +118,17 @@ SD_LIB_HIDDEN void geluTanhAndMul(LaunchContext* context,
 #if NOT_EXCLUDED(OP_fused_gemm_swiglu)
 /**
  * Single-kernel decode fast path for fused_gemm_swiglu:
- *   output = silu(x @ wGate) * (x @ wUp)
- * when M == 1 and weights are row-major HALF/BFLOAT16. Returns true if executed,
- * false if the caller should fall back to the general two-GEMM + siluAndMul path.
+ *   output = silu(x_eff @ wGate) * (x_eff @ wUp)
+ * when M == 1 and weights are row-major HALF/BFLOAT16. When skip and gamma are
+ * non-null, computes hidden = x + skip (optionally written to hiddenOut) and
+ * x_eff = rmsNorm(hidden, gamma, epsilon) inline in shared memory before the
+ * dual-projection GEMV + SwiGLU. Returns true if executed, false if the caller
+ * should fall back to the general path.
  */
 SD_LIB_HIDDEN bool tryFusedGemvSwiGLU(LaunchContext* context,
-                                       NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output);
+                                       NDArray* x, NDArray* wGate, NDArray* wUp, NDArray* output,
+                                       NDArray* skip = nullptr, NDArray* gamma = nullptr,
+                                       NDArray* hiddenOut = nullptr, double epsilon = 1e-5);
 #endif
 
 }  // namespace helpers

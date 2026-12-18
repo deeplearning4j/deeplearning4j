@@ -74,7 +74,9 @@ SD_LIB_HIDDEN void rmsNormLinear(
     NDArray* gamma,
     NDArray* weight,
     NDArray* output,
-    double epsilon);
+    double epsilon,
+    NDArray* skip = nullptr,
+    NDArray* hiddenOut = nullptr);
 
 /**
  * Fused Skip (Residual Add) + RMS Normalization:

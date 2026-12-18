@@ -887,9 +887,28 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     auto wUp = INPUT_VARIABLE(2);     // [K, N] up weight matrix
     auto output = OUTPUT_VARIABLE(0); // [..., N]
 
+    const bool hasSkipRms = block.width() == 5;
+    REQUIRE_TRUE(block.width() == 3 || hasSkipRms, 0,
+                 "fused_gemm_swiglu: expected 3 inputs (x, wGate, wUp) or 5 inputs (x, wGate, wUp, skip, gamma), got %lu",
+                 (unsigned long)block.width());
+    NDArray* skip = hasSkipRms ? INPUT_VARIABLE(3) : nullptr;
+    NDArray* gamma = hasSkipRms ? INPUT_VARIABLE(4) : nullptr;
+    const bool emitHidden = hasSkipRms && block.numB() > 0 && B_ARG(0);
+    NDArray* hiddenOut = (emitHidden && block.outputWidth() >= 2) ? OUTPUT_VARIABLE(1) : nullptr;
+    const double epsilon = block.numT() > 0 ? T_ARG(0) : 1e-5;
+
     REQUIRE_TRUE(x->rankOf() >= 2, 0, "fused_gemm_swiglu: input must be rank >= 2, got %d", x->rankOf());
     REQUIRE_TRUE(wGate->rankOf() == 2, 0, "fused_gemm_swiglu: wGate must be rank 2, got %d", wGate->rankOf());
     REQUIRE_TRUE(wUp->rankOf() == 2, 0, "fused_gemm_swiglu: wUp must be rank 2, got %d", wUp->rankOf());
+    if (hasSkipRms) {
+        validateRmsShapes(x->shapeInfo(), gamma->shapeInfo(), epsilon);
+        REQUIRE_TRUE(skip->isSameShape(x) && skip->dataType() == x->dataType(), 0,
+                     "fused_gemm_swiglu: skip must match x shape and dtype");
+        if (hiddenOut != nullptr) {
+            REQUIRE_TRUE(hiddenOut->isSameShape(x) && hiddenOut->dataType() == x->dataType(), 0,
+                         "fused_gemm_swiglu: hiddenOut must match x shape and dtype");
+        }
+    }
 
     auto K = x->sizeAt(-1);
     auto N = wGate->sizeAt(1);
@@ -900,19 +919,29 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
     for (int d = 0; d < x->rankOf() - 1; d++)
         M *= x->sizeAt(d);
 
-    if (M == 1 && helpers::tryFusedGemvSwiGLU(block.launchContext(), x, wGate, wUp, output)) {
+    if (M == 1 && helpers::tryFusedGemvSwiGLU(block.launchContext(), x, wGate, wUp, output,
+                                              skip, gamma, hiddenOut, epsilon)) {
         return Status::OK;
+    }
+
+    NDArray* xEffective = x;
+    NDArray* normTmp = nullptr;
+    if (hasSkipRms) {
+        std::vector<sd::LongType> xShapeVec(x->shapeOf(), x->shapeOf() + x->rankOf());
+        normTmp = NDArrayFactory::create_('c', xShapeVec, x->dataType(), block.launchContext());
+        helpers::skipRmsNorm(block.launchContext(), x, skip, gamma, nullptr, normTmp, hiddenOut, epsilon);
+        xEffective = normTmp;
     }
 
     // For rank > 2, flatten leading dims into M so we can do rank-2 matmul
     NDArray* xFlat = nullptr;
-    bool needReshape = x->rankOf() > 2;
+    bool needReshape = xEffective->rankOf() > 2;
     if (needReshape) {
         std::vector<sd::LongType> flatShape = {M, K};
-        auto xReshaped = x->reshape('c', flatShape, false);
+        auto xReshaped = xEffective->reshape('c', flatShape, false);
         xFlat = xReshaped;
     } else {
-        xFlat = x;
+        xFlat = xEffective;
     }
 
     // Allocate C-order temporaries matching flat shape [M, N]
@@ -926,6 +955,8 @@ CUSTOM_OP_IMPL(fused_gemm_swiglu, 3, 1, false, 0, 0) {
 
     if (needReshape)
         MmulHelper::deleteTemporary(xFlat);
+    if (normTmp != nullptr)
+        MmulHelper::deleteTemporary(normTmp);
 
     // silu(gate) * up into gate, through the shared SwiGLU helper swish_mul and
     // fused_rms_norm_swiglu use: Swish rounds to storage once, then the promoted
@@ -954,7 +985,13 @@ DECLARE_SHAPE_FN(fused_gemm_swiglu) {
         outShape.push_back(shape::shapeOf(xShape)[d]);
     outShape.push_back(N);
 
-    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', outShape));
+    auto outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', outShape);
+    if (inputShape->size() == 5 && block.numB() > 0 && B_ARG(0)) {
+        std::vector<sd::LongType> hiddenShape(shape::shapeOf(xShape), shape::shapeOf(xShape) + xRank);
+        auto hiddenShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', hiddenShape);
+        return SHAPELIST(outShapeInfo, hiddenShapeInfo);
+    }
+    return SHAPELIST(outShapeInfo);
 }
 
 DECLARE_TYPES(fused_gemm_swiglu) {
@@ -1087,15 +1124,28 @@ CUSTOM_OP_IMPL(rms_norm_linear, 3, 1, false, 0, 0) {
     auto w = INPUT_VARIABLE(2);       // [K, N] weight matrix
     auto output = OUTPUT_VARIABLE(0); // [..., N]
 
+    const bool hasSkip = block.width() == 4;
+    NDArray* skip = hasSkip ? INPUT_VARIABLE(3) : nullptr;
+    const bool emitHidden = hasSkip && block.numB() > 0 && B_ARG(0);
+    NDArray* hiddenOut = (emitHidden && block.outputWidth() >= 2) ? OUTPUT_VARIABLE(1) : nullptr;
     double epsilon = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-6f;
 
-    REQUIRE_TRUE(block.width() == 3, 0, "rms_norm_linear: expected input, gamma and weight");
+    REQUIRE_TRUE(block.width() == 3 || hasSkip, 0,
+                 "rms_norm_linear: expected 3 inputs (input, gamma, weight) or 4 inputs (input, gamma, weight, skip)");
     validateRmsShapes(x->shapeInfo(), gamma->shapeInfo(), epsilon);
     REQUIRE_TRUE(rmsFloatingType(w->dataType()) && output->dataType() == x->dataType(), 0,
                  "rms_norm_linear: weight must be floating and output dtype must match input");
     REQUIRE_TRUE(x->rankOf() >= 2, 0, "rms_norm_linear: input must be rank >= 2, got %d", x->rankOf());
     REQUIRE_TRUE(gamma->rankOf() == 1, 0, "rms_norm_linear: gamma must be rank 1, got %d", gamma->rankOf());
     REQUIRE_TRUE(w->rankOf() == 2, 0, "rms_norm_linear: weight must be rank 2, got %d", w->rankOf());
+    if (hasSkip) {
+        REQUIRE_TRUE(skip->isSameShape(x) && skip->dataType() == x->dataType(), 0,
+                     "rms_norm_linear: skip must match input shape and dtype");
+        if (hiddenOut != nullptr) {
+            REQUIRE_TRUE(hiddenOut->isSameShape(x) && hiddenOut->dataType() == x->dataType(), 0,
+                         "rms_norm_linear: hiddenOut must match input shape and dtype");
+        }
+    }
 
     const auto K = x->sizeAt(-1);
     REQUIRE_TRUE(K > 0, 0, "rms_norm_linear: normalized feature dimension must be positive");
@@ -1118,15 +1168,17 @@ CUSTOM_OP_IMPL(rms_norm_linear, 3, 1, false, 0, 0) {
 
     // For rank-3+ inputs, flatten leading dims to rank-2 for the helper
     if (x->rankOf() > 2) {
-        auto K = x->sizeAt(-1);
         auto M = x->lengthOf() / K;
         auto N = w->sizeAt(1);
         std::vector<sd::LongType> xShape2d = {M, K};
         std::vector<sd::LongType> outShape2d = {M, N};
         auto x2d = x->reshape('c', xShape2d, false);
         auto out2d = output->reshape('c', outShape2d, false);
+        NDArray* skip2d = skip != nullptr ? skip->reshape('c', xShape2d, false) : nullptr;
+        NDArray* hidden2d = hiddenOut != nullptr ? hiddenOut->reshape('c', xShape2d, false) : nullptr;
         const bool directWrite = out2d->dataBuffer() == output->dataBuffer();
-        helpers::rmsNormLinear(block.launchContext(), x2d, gamma, w, out2d, epsilon);
+        const bool directHiddenWrite = (hidden2d == nullptr) || (hidden2d->dataBuffer() == hiddenOut->dataBuffer());
+        helpers::rmsNormLinear(block.launchContext(), x2d, gamma, w, out2d, epsilon, skip2d, hidden2d);
         if (!directWrite) {
             auto outShape = output->getShapeAsVector();
             auto reshaped = out2d->reshape('c', *outShape, false);
@@ -1134,17 +1186,28 @@ CUSTOM_OP_IMPL(rms_norm_linear, 3, 1, false, 0, 0) {
             MmulHelper::deleteTemporary(reshaped);
             delete outShape;
         }
+        if (hidden2d != nullptr && !directHiddenWrite) {
+            auto hiddenShape = hiddenOut->getShapeAsVector();
+            auto reshaped = hidden2d->reshape('c', *hiddenShape, false);
+            hiddenOut->assign(reshaped);
+            MmulHelper::deleteTemporary(reshaped);
+            delete hiddenShape;
+        }
+        if (hidden2d != nullptr) MmulHelper::deleteTemporary(hidden2d);
+        if (skip2d != nullptr) MmulHelper::deleteTemporary(skip2d);
         MmulHelper::deleteTemporary(x2d);
         MmulHelper::deleteTemporary(out2d);
     } else {
-        helpers::rmsNormLinear(block.launchContext(), x, gamma, w, output, epsilon);
+        helpers::rmsNormLinear(block.launchContext(), x, gamma, w, output, epsilon, skip, hiddenOut);
     }
 
     return Status::OK;
 }
 
 DECLARE_SHAPE_FN(rms_norm_linear) {
-    REQUIRE_TRUE(inputShape->size() == 3, 0, "rms_norm_linear: expected input, gamma and weight");
+    const bool hasSkip = inputShape->size() == 4;
+    REQUIRE_TRUE(inputShape->size() == 3 || hasSkip, 0,
+                 "rms_norm_linear: expected 3 inputs (input, gamma, weight) or 4 inputs (input, gamma, weight, skip)");
     auto xShape = inputShape->at(0);
     auto wShape = inputShape->at(2);
     validateRmsShapes(xShape, inputShape->at(1), block.numT() > 0 ? T_ARG(0) : 1e-6f);
@@ -1169,8 +1232,15 @@ DECLARE_SHAPE_FN(rms_norm_linear) {
     }
     outShape.push_back(N);
 
-    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', xRank, outShape.data(),
-        shape::isEmptyConst(xShape) || shape::isEmptyConst(wShape) ? ARRAY_EMPTY : 0));
+    auto outShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', xRank, outShape.data(),
+        shape::isEmptyConst(xShape) || shape::isEmptyConst(wShape) ? ARRAY_EMPTY : 0);
+    if (hasSkip && block.numB() > 0 && B_ARG(0)) {
+        std::vector<sd::LongType> hiddenShape(shape::shapeOf(xShape), shape::shapeOf(xShape) + xRank);
+        auto hiddenShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
+            dtype, 'c', xRank, hiddenShape.data(), shape::isEmptyConst(xShape) ? ARRAY_EMPTY : 0);
+        return SHAPELIST(outShapeInfo, hiddenShapeInfo);
+    }
+    return SHAPELIST(outShapeInfo);
 }
 
 DECLARE_TYPES(rms_norm_linear) {

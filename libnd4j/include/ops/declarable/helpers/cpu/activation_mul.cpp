@@ -715,7 +715,8 @@ void geluTanhAndMul(LaunchContext* context, NDArray* gate, NDArray* up, NDArray*
 }
 
 #if NOT_EXCLUDED(OP_fused_gemm_swiglu)
-bool tryFusedGemvSwiGLU(LaunchContext*, NDArray*, NDArray*, NDArray*, NDArray*) {
+bool tryFusedGemvSwiGLU(LaunchContext*, NDArray*, NDArray*, NDArray*, NDArray*,
+                        NDArray*, NDArray*, NDArray*, double) {
     return false;
 }
 #endif
