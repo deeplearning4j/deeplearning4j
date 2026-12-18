@@ -138,6 +138,7 @@ jobs:
     with:
       snapshotVersion: ${{ inputs.snapshotVersion }}
       dryRun: ${{ inputs.dryRun }}
+      sourceRunId: ${{ inputs.publishSourceRunId }}
     secrets: inherit
 
   staging-bootstrap:

@@ -11,6 +11,7 @@
 
 package org.nd4j.presets.cpu;
 
+import org.bytedeco.javacpp.ClassProperties;
 import org.bytedeco.javacpp.Loader;
 import org.bytedeco.javacpp.annotation.Platform;
 import org.junit.jupiter.api.Test;
@@ -20,10 +21,22 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Properties;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class Nd4jCpuPresetsTest {
+
+    @Test
+    void skipsSharedCompilerRuntimeManifestOnIosAndAndroid() {
+        Nd4jCpuPresets presets = new Nd4jCpuPresets();
+        for (String platform : List.of("ios-arm64", "android-arm64")) {
+            Properties base = new Properties();
+            base.setProperty("platform", platform);
+            ClassProperties classProperties = new ClassProperties(base);
+            assertDoesNotThrow(() -> presets.init(classProperties), platform);
+        }
+    }
 
     @Test
     void linksGccRuntimeOnlyForLinuxArm64() {

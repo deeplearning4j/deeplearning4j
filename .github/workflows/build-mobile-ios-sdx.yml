@@ -31,6 +31,11 @@ on:
         required: false
         default: "true"
         type: string
+      sourceRunId:
+        description: Optional completed run ID to reuse uploaded ios-native-slice-device/sim artifacts without rebuilding libnd4j
+        required: false
+        default: ""
+        type: string
     secrets:
       CENTRAL_SONATYPE_TOKEN_USERNAME:
         required: false
@@ -42,6 +47,7 @@ on:
         required: false
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -51,6 +57,7 @@ env:
 jobs:
   build-slice:
     name: Build iOS native slice (${{ matrix.sdk }})
+    if: ${{ inputs.sourceRunId == '' }}
     runs-on: macos-15
     timeout-minutes: 300
     strategy:
@@ -236,6 +243,7 @@ jobs:
   build:
     name: Build iOS arm64 SDX XCFramework & natives
     needs: [build-slice]
+    if: ${{ !cancelled() && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -251,16 +259,36 @@ jobs:
           fetch-depth: 1
 
       - name: Download iOS device native slice
+        if: ${{ inputs.sourceRunId == '' }}
         uses: actions/download-artifact@v8
         with:
           name: ios-native-slice-device
           path: ${{ runner.temp }}/ios-libs-device
 
       - name: Download iOS simulator native slice
+        if: ${{ inputs.sourceRunId == '' }}
         uses: actions/download-artifact@v8
         with:
           name: ios-native-slice-sim
           path: ${{ runner.temp }}/ios-libs-sim
+
+      - name: Download prebuilt iOS native slices from sourceRunId
+        if: ${{ inputs.sourceRunId != '' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.sourceRunId }}
+        run: |
+          set -Eeuo pipefail
+          gh run download "${SOURCE_RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -n ios-native-slice-device \
+            --dir "${RUNNER_TEMP}/ios-libs-device"
+          gh run download "${SOURCE_RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -n ios-native-slice-sim \
+            --dir "${RUNNER_TEMP}/ios-libs-sim"
+          ls -lh "${RUNNER_TEMP}/ios-libs-device" "${RUNNER_TEMP}/ios-libs-sim"
 
       - name: Set up JDK 17 (Maven + JavaCPP generator)
         id: jdk17
@@ -315,6 +343,9 @@ jobs:
             JAVA_HOME="${JAVA17_HOME}" PATH="${JAVA17_HOME}/bin:${PATH}" \
               mvn -B -ntp -N -f "${pom_dir}/pom.xml" install -DskipTests
           done
+          # Install local nd4j-native-preset (contains the iOS SharedCompilerRuntime skip fix)
+          JAVA_HOME="${JAVA17_HOME}" PATH="${JAVA17_HOME}/bin:${PATH}" \
+            mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native-preset/pom.xml install -DskipTests
 
       - name: Build and verify dual-slice sdx-llm-ios.xcframework (GraalVM 21 AOT)
         shell: bash

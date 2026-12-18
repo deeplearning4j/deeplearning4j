@@ -203,13 +203,14 @@ public class Nd4jCpuPresets implements LoadEnabled, InfoMapper, BuildEnabled {
         // extract them beside the backend, whose RUNPATH starts with $ORIGIN.
         // Only the load path consumes it: at build time the manifest would take
         // over the JNI link paths and drop the inherited OpenBLAS ones. Android
-        // installs lib/<abi> from the APK and has no manifest under the bindings root.
+        // installs lib/<abi> from the APK and iOS links static libnd4jcpu.a into
+        // SdxLlm.framework; neither ships a shared-runtime manifest under bindings.
         String platform = properties.getProperty("platform");
         if (!Loader.isLoadLibraries()) {
             SharedCompilerRuntime.configureWindowsBuildToolchain(properties);
             return;
         }
-        if (platform == null || platform.startsWith("android")) {
+        if (platform == null || platform.startsWith("android") || platform.startsWith("ios")) {
             return;
         }
         SharedCompilerRuntime.configure(properties, Nd4jCpuPresets.class,
