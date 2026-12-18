@@ -51,11 +51,22 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
 
     NDArray* stateIn = nullptr;
     NDArray* actualLen = nullptr;
-    // iArg0 == 1: the LAST input is the in-place commit flag (INT32 scalar, read on
-    // the device at run time; see helpers/gated_delta_rule.h).
+    // iArg0 == 1: commitFlag (INT32 scalar) precedes any fused raw-gate parameter tensors.
+    // iArg1 == 1: fused raw gates with trailing (dtBias [H], ssmA [H]);
+    // iArg1 == 2: fused raw gates with trailing (ssmA [H]) and zero dtBias.
+    const int fuseRawGateMode = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 0;
+    REQUIRE_TRUE(fuseRawGateMode >= 0 && fuseRawGateMode <= 2, 0,
+                 "gated_delta_rule: invalid fuseRawGateMode iArg1=%d (expected 0, 1, or 2)", fuseRawGateMode);
+    const int gateParamCount = (fuseRawGateMode == 1) ? 2 : (fuseRawGateMode == 2 ? 1 : 0);
+    const int baseWidth = static_cast<int>(block.width()) - gateParamCount;
+    REQUIRE_TRUE(baseWidth >= 5, 0,
+                 "gated_delta_rule: insufficient inputs for fuseRawGateMode=%d", fuseRawGateMode);
+    NDArray* dtBias = (fuseRawGateMode == 1) ? INPUT_VARIABLE(baseWidth) : nullptr;
+    NDArray* ssmA = (fuseRawGateMode == 1) ? INPUT_VARIABLE(baseWidth + 1)
+                                           : (fuseRawGateMode == 2 ? INPUT_VARIABLE(baseWidth) : nullptr);
     const bool hasCommitFlag = block.numI() > 0 && INT_ARG(0) == 1;
-    const int stateInputsEnd = hasCommitFlag ? block.width() - 1 : block.width();
-    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(block.width() - 1) : nullptr;
+    const int stateInputsEnd = hasCommitFlag ? baseWidth - 1 : baseWidth;
+    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(baseWidth - 1) : nullptr;
     for (int i = 5; i < stateInputsEnd; ++i) {
         auto input = INPUT_VARIABLE(i);
         if (input->rankOf() == 0) {
@@ -76,6 +87,12 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
                  0, "gated_delta_rule: Q, K, V, beta, and gate must have the same floating dtype");
     REQUIRE_TRUE(stateIn == nullptr || stateIn->dataType() == dataType, 0,
                  "gated_delta_rule: stateIn dtype must match Q dtype");
+    REQUIRE_TRUE(dtBias == nullptr || (dtBias->rankOf() == 1 && dtBias->sizeAt(0) == V->sizeAt(2) &&
+                                       dtBias->dataType() == dataType), 0,
+                 "gated_delta_rule: dtBias must be 1D [H_v] matching Q dtype");
+    REQUIRE_TRUE(ssmA == nullptr || (ssmA->rankOf() == 1 && ssmA->sizeAt(0) == V->sizeAt(2) &&
+                                     ssmA->dataType() == dataType), 0,
+                 "gated_delta_rule: ssmA must be 1D [H_v] matching Q dtype");
     REQUIRE_TRUE(commitFlag == nullptr || (stateIn != nullptr && commitFlag->rankOf() == 0 &&
                                            commitFlag->dataType() == DataType::INT32), 0,
                  "gated_delta_rule: the in-place commit flag must be an INT32 scalar and requires stateIn");
@@ -100,7 +117,7 @@ CUSTOM_OP_IMPL(gated_delta_rule, 5, 2, false, 0, 0) {
                  stateIn == nullptr ? "null" : ShapeUtils::shapeAsString(stateIn).c_str());
 
     helpers::gatedDeltaRule(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                            output, stateOut, commitFlag);
+                            output, stateOut, commitFlag, dtBias, ssmA);
 
     return sd::Status::OK;
 }
@@ -176,11 +193,23 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
 
     NDArray* stateIn = nullptr;
     NDArray* actualLen = nullptr;
-    // iArg0 == 1: the LAST input is the in-place commit flag (INT32 scalar, read on
-    // the device at run time; see helpers/gated_delta_rule.h).
+    // iArg0 == 1: commitFlag (INT32 scalar) precedes any fused raw-gate parameter tensors.
+    // iArg1 == 1: fused raw gates with trailing (dtBias [H], ssmA [H]);
+    // iArg1 == 2: fused raw gates with trailing (ssmA [H]) and zero dtBias.
+    const int fuseRawGateMode = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 0;
+    REQUIRE_TRUE(fuseRawGateMode >= 0 && fuseRawGateMode <= 2, 0,
+                 "gated_delta_rule_with_prefix: invalid fuseRawGateMode iArg1=%d (expected 0, 1, or 2)",
+                 fuseRawGateMode);
+    const int gateParamCount = (fuseRawGateMode == 1) ? 2 : (fuseRawGateMode == 2 ? 1 : 0);
+    const int baseWidth = static_cast<int>(block.width()) - gateParamCount;
+    REQUIRE_TRUE(baseWidth >= 6, 0,
+                 "gated_delta_rule_with_prefix: insufficient inputs for fuseRawGateMode=%d", fuseRawGateMode);
+    NDArray* dtBias = (fuseRawGateMode == 1) ? INPUT_VARIABLE(baseWidth) : nullptr;
+    NDArray* ssmA = (fuseRawGateMode == 1) ? INPUT_VARIABLE(baseWidth + 1)
+                                           : (fuseRawGateMode == 2 ? INPUT_VARIABLE(baseWidth) : nullptr);
     const bool hasCommitFlag = block.numI() > 0 && INT_ARG(0) == 1;
-    const int stateInputsEnd = hasCommitFlag ? block.width() - 1 : block.width();
-    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(block.width() - 1) : nullptr;
+    const int stateInputsEnd = hasCommitFlag ? baseWidth - 1 : baseWidth;
+    NDArray* commitFlag = hasCommitFlag ? INPUT_VARIABLE(baseWidth - 1) : nullptr;
     for (int i = 5; i < stateInputsEnd; ++i) {
         auto input = INPUT_VARIABLE(i);
         if (input->rankOf() == 0) {
@@ -204,6 +233,12 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
                  0, "gated_delta_rule_with_prefix: Q, K, V, beta, and gate must have the same floating dtype");
     REQUIRE_TRUE(stateIn == nullptr || stateIn->dataType() == dataType, 0,
                  "gated_delta_rule_with_prefix: stateIn dtype must match Q dtype");
+    REQUIRE_TRUE(dtBias == nullptr || (dtBias->rankOf() == 1 && dtBias->sizeAt(0) == V->sizeAt(2) &&
+                                       dtBias->dataType() == dataType), 0,
+                 "gated_delta_rule_with_prefix: dtBias must be 1D [H_v] matching Q dtype");
+    REQUIRE_TRUE(ssmA == nullptr || (ssmA->rankOf() == 1 && ssmA->sizeAt(0) == V->sizeAt(2) &&
+                                     ssmA->dataType() == dataType), 0,
+                 "gated_delta_rule_with_prefix: ssmA must be 1D [H_v] matching Q dtype");
     REQUIRE_TRUE(commitFlag == nullptr || (stateIn != nullptr && commitFlag->rankOf() == 0 &&
                                            commitFlag->dataType() == DataType::INT32), 0,
                  "gated_delta_rule_with_prefix: the in-place commit flag must be an INT32 scalar and requires stateIn");
@@ -236,7 +271,7 @@ CUSTOM_OP_IMPL(gated_delta_rule_with_prefix, 5, 3, false, 0, 0) {
                  "gated_delta_rule_with_prefix: prefixOut dtype must match Q dtype");
 
     helpers::gatedDeltaRuleWithPrefix(block.launchContext(), Q, K, V, beta, gate, stateIn, actualLen,
-                                      output, stateOut, prefixOut, commitFlag);
+                                      output, stateOut, prefixOut, commitFlag, dtBias, ssmA);
 
     return sd::Status::OK;
 }

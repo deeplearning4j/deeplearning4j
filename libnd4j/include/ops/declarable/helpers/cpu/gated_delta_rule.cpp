@@ -50,6 +50,33 @@ namespace helpers {
 
 static constexpr int GDR_MAX_HEAD_DIM = 512;
 
+template <typename T, typename AccT>
+static SD_INLINE AccT gatedDeltaLoadBetaCpu(const T* betaBuf, LongType offset, bool fuseRawGates) {
+    const T raw = betaBuf[offset];
+    if (!fuseRawGates) {
+        return static_cast<AccT>(raw);
+    }
+    return static_cast<AccT>(sd::math::sd_sigmoid<T, T>(raw));
+}
+
+template <typename T, typename AccT>
+static SD_INLINE AccT gatedDeltaLoadGateCpu(const T* gateBuf, LongType offset,
+                                            const T* dtBiasBuf, LongType dtBiasS0,
+                                            const T* ssmABuf, LongType ssmAS0, LongType h) {
+    const T raw = gateBuf[offset];
+    if (ssmABuf == nullptr) {
+        return static_cast<AccT>(raw);
+    }
+    AccT x = static_cast<AccT>(raw);
+    if (dtBiasBuf != nullptr) {
+        x = reproducible::add<AccT>(x, static_cast<AccT>(dtBiasBuf[h * dtBiasS0]));
+        x = static_cast<AccT>(static_cast<T>(x));
+    }
+    const AccT sp = static_cast<AccT>(static_cast<T>(sd::math::sd_softplus<AccT, AccT>(x)));
+    const AccT decay = reproducible::multiply<AccT>(sp, static_cast<AccT>(ssmABuf[h * ssmAS0]));
+    return static_cast<AccT>(static_cast<T>(decay));
+}
+
 // Register-only IEEE-754 non-contracting arithmetic: prevents FMA contraction
 // identically to reproducible::* without spilling every op to a volatile stack slot.
 template <typename AccT>
@@ -246,6 +273,8 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
                                      LongType D_k, LongType D_v, LongType effectiveLen,
                                      const float* qBuf, const float* kBuf, const float* vBuf,
                                      const float* betaBuf, const float* gateBuf,
+                                     const float* dtBiasBuf, LongType dtBiasS0,
+                                     const float* ssmABuf, LongType ssmAS0,
                                      const float* sInBuf, float* outBuf, float* stateOutBuf,
                                      float* prefixBuf, LongType prefixW,
                                      LongType qS0, LongType qS1, LongType qS2, LongType qS3,
@@ -293,8 +322,10 @@ static void gatedDeltaRuleAvx2Range_(LongType start, LongType stop,
 
         for (LongType t = 0; t < L; ++t) {
             if (t < effectiveLen) {
-                expGateArr[t] = reproducible::exp<float>(gateBuf[b * gS0 + t * gS1 + h * gS2]);
-                betaArr[t] = betaBuf[b * bS0 + t * bS1 + h * bS2];
+                expGateArr[t] = reproducible::exp<float>(gatedDeltaLoadGateCpu<float, float>(
+                    gateBuf, b * gS0 + t * gS1 + h * gS2, dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0, h));
+                betaArr[t] = gatedDeltaLoadBetaCpu<float, float>(
+                    betaBuf, b * bS0 + t * bS1 + h * bS2, ssmABuf != nullptr);
                 const LongType kBase = b * kS0 + t * kS1 + hq * kS2;
                 float* kDst = kLocalBase + t * D_k;
                 if (kS3 == 1) {
@@ -1191,6 +1222,8 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
                                      LongType D_k, LongType D_v, LongType effectiveLen,
                                      const float* qBuf, const float* kBuf, const float* vBuf,
                                      const float* betaBuf, const float* gateBuf,
+                                     const float* dtBiasBuf, LongType dtBiasS0,
+                                     const float* ssmABuf, LongType ssmAS0,
                                      const float* sInBuf, float* outBuf, float* stateOutBuf,
                                      float* prefixBuf, LongType prefixW,
                                      LongType qS0, LongType qS1, LongType qS2, LongType qS3,
@@ -1212,6 +1245,10 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
             const float* vBuf;
             const float* betaBuf;
             const float* gateBuf;
+            const float* dtBiasBuf;
+            LongType dtBiasS0;
+            const float* ssmABuf;
+            LongType ssmAS0;
             const float* sInBuf;
             float* outBuf;
             float* stateOutBuf;
@@ -1228,7 +1265,8 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
         const LongType coreCap = (L <= 8) ? 8 : 16;
         const int numTasks = static_cast<int>(std::min<LongType>(std::min<LongType>(coreCap, maxThreads), totalHeads));
         GdrSpinCtx ctx{B, L, H, qkGroup, D_k, D_v, effectiveLen,
-                       qBuf, kBuf, vBuf, betaBuf, gateBuf, sInBuf, outBuf, stateOutBuf,
+                       qBuf, kBuf, vBuf, betaBuf, gateBuf, dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+                       sInBuf, outBuf, stateOutBuf,
                        prefixBuf, prefixW,
                        qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3, vS0, vS1, vS2,
                        bS0, bS1, bS2, gS0, gS1, gS2, oS0, oS1, oS2,
@@ -1242,7 +1280,8 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
             const LongType h1 = h0 + base + (taskId < rem ? 1 : 0);
             if (h0 < h1) {
                 gatedDeltaRuleAvx2Range_(h0, h1, c->B, c->L, c->H, c->qkGroup, c->D_k, c->D_v, c->effectiveLen,
-                                         c->qBuf, c->kBuf, c->vBuf, c->betaBuf, c->gateBuf, c->sInBuf,
+                                         c->qBuf, c->kBuf, c->vBuf, c->betaBuf, c->gateBuf,
+                                         c->dtBiasBuf, c->dtBiasS0, c->ssmABuf, c->ssmAS0, c->sInBuf,
                                          c->outBuf, c->stateOutBuf, c->prefixBuf, c->prefixW,
                                          c->qS0, c->qS1, c->qS2, c->qS3, c->kS0, c->kS1, c->kS2, c->kS3,
                                          c->vS0, c->vS1, c->vS2, c->bS0, c->bS1, c->bS2, c->gS0, c->gS1, c->gS2,
@@ -1260,7 +1299,8 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
     }
     auto func = PRAGMA_THREADS_FOR {
         gatedDeltaRuleAvx2Range_(start, stop, B, L, H, qkGroup, D_k, D_v, effectiveLen,
-                                 qBuf, kBuf, vBuf, betaBuf, gateBuf, sInBuf, outBuf, stateOutBuf,
+                                 qBuf, kBuf, vBuf, betaBuf, gateBuf, dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+                                 sInBuf, outBuf, stateOutBuf,
                                  prefixBuf, prefixW,
                                  qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
                                  vS0, vS1, vS2, bS0, bS1, bS2, gS0, gS1, gS2,
@@ -1295,7 +1335,7 @@ template <typename T>
 static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                              NDArray* beta, NDArray* gate, NDArray* stateIn,
                              NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                             NDArray* prefixOut) {
+                             NDArray* prefixOut, NDArray* dtBias, NDArray* ssmA) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const auto B = Q->sizeAt(0);
@@ -1319,6 +1359,10 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
     const T* vBuf = V->bufferAsT<T>();
     const T* betaBuf = beta->bufferAsT<T>();
     const T* gateBuf = gate->bufferAsT<T>();
+    const T* dtBiasBuf = dtBias != nullptr ? dtBias->bufferAsT<T>() : nullptr;
+    const LongType dtBiasS0 = dtBias != nullptr ? dtBias->strideAt(0) : 0;
+    const T* ssmABuf = ssmA != nullptr ? ssmA->bufferAsT<T>() : nullptr;
+    const LongType ssmAS0 = ssmA != nullptr ? ssmA->strideAt(0) : 0;
     T* outBuf = output->bufferAsT<T>();
     T* stateOutBuf = stateOut->bufferAsT<T>();
 
@@ -1348,7 +1392,9 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
             const LongType pS2 = prefixBuf != nullptr ? prefixOut->strideAt(2) : 0;
             const LongType pS3 = prefixBuf != nullptr ? prefixOut->strideAt(3) : 0;
             gatedDeltaRuleAvx2Tiled_(B, L, H, qkGroup, D_k, D_v, effectiveLen,
-                                     qBuf, kBuf, vBuf, betaBuf, gateBuf, sInBuf, outBuf, stateOutBuf,
+                                     qBuf, kBuf, vBuf, betaBuf, gateBuf,
+                                     dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+                                     sInBuf, outBuf, stateOutBuf,
                                      prefixBuf, prefixW,
                                      qS0, qS1, qS2, qS3, kS0, kS1, kS2, kS3,
                                      vS0, vS1, vS2, bS0, bS1, bS2, gS0, gS1, gS2,
@@ -1400,10 +1446,10 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
                 const bool updateState = t < effectiveLen;
 
                 if (updateState) {
-                    const AccT expGate = reproducible::exp<AccT>(
-                        static_cast<AccT>(gateBuf[b * gS0 + t * gS1 + h * gS2]));
-                    const AccT betaValue = static_cast<AccT>(
-                        betaBuf[b * bS0 + t * bS1 + h * bS2]);
+                    const AccT expGate = reproducible::exp<AccT>(gatedDeltaLoadGateCpu<T, AccT>(
+                        gateBuf, b * gS0 + t * gS1 + h * gS2, dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0, h));
+                    const AccT betaValue = gatedDeltaLoadBetaCpu<T, AccT>(
+                        betaBuf, b * bS0 + t * bS1 + h * bS2, ssmABuf != nullptr);
 
                     // Pre-load k vector in the promoted aggregate type.
                     // D_k is typically 64-128; GDR_MAX_HEAD_DIM covers all known models.
@@ -1503,7 +1549,8 @@ static constexpr int GDN_CHUNK_CPU = 64;
 template <typename T>
 static void gatedDeltaRuleChunked_(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                                     NDArray* beta, NDArray* gate, NDArray* stateIn,
-                                    NDArray* output, NDArray* stateOut) {
+                                    NDArray* output, NDArray* stateOut,
+                                    NDArray* dtBias, NDArray* ssmA) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const auto B   = Q->sizeAt(0);
@@ -1519,6 +1566,10 @@ static void gatedDeltaRuleChunked_(LaunchContext* context, NDArray* Q, NDArray* 
     const T* vBuf    = V->bufferAsT<T>();
     const T* betaBuf = beta->bufferAsT<T>();
     const T* gateBuf = gate->bufferAsT<T>();
+    const T* dtBiasBuf = dtBias != nullptr ? dtBias->bufferAsT<T>() : nullptr;
+    const LongType dtBiasS0 = dtBias != nullptr ? dtBias->strideAt(0) : 0;
+    const T* ssmABuf = ssmA != nullptr ? ssmA->bufferAsT<T>() : nullptr;
+    const LongType ssmAS0 = ssmA != nullptr ? ssmA->strideAt(0) : 0;
     T*       outBuf  = output->bufferAsT<T>();
     T*       soBuf   = stateOut->bufferAsT<T>();
 
@@ -1596,12 +1647,15 @@ static void gatedDeltaRuleChunked_(LaunchContext* context, NDArray* Q, NDArray* 
                     AccT acc = static_cast<AccT>(0);
                     for (LongType i = 0; i < C; ++i) {
                         AccT gi = (i < tt)
-                            ? static_cast<AccT>(gateBuf[b * gS0 + (t0 + i) * gS1 + h * gS2])
+                            ? gatedDeltaLoadGateCpu<T, AccT>(
+                                  gateBuf, b * gS0 + (t0 + i) * gS1 + h * gS2,
+                                  dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0, h)
                             : static_cast<AccT>(0);
                         acc = reproducible::add<AccT>(acc, gi);
                         lcg[i] = acc;
                         bet[i] = (i < tt)
-                            ? static_cast<AccT>(betaBuf[b * bS0 + (t0 + i) * bS1 + h * bS2])
+                            ? gatedDeltaLoadBetaCpu<T, AccT>(
+                                  betaBuf, b * bS0 + (t0 + i) * bS1 + h * bS2, ssmABuf != nullptr)
                             : static_cast<AccT>(0);
                         eg[i]  = reproducible::exp<AccT>(lcg[i]);
                         bg[i]  = reproducible::multiply<AccT>(bet[i], eg[i]);
@@ -1790,15 +1844,16 @@ static void gatedDeltaRuleChunked_(LaunchContext* context, NDArray* Q, NDArray* 
 void gatedDeltaRule(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                      NDArray* beta, NDArray* gate, NDArray* stateIn,
                      NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                     NDArray* commitFlag) {
+                     NDArray* commitFlag, NDArray* dtBias, NDArray* ssmA) {
     gatedDeltaRuleWithPrefix(context, Q, K, V, beta, gate, stateIn, actualLen,
-                             output, stateOut, nullptr, commitFlag);
+                             output, stateOut, nullptr, commitFlag, dtBias, ssmA);
 }
 
 void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                               NDArray* beta, NDArray* gate, NDArray* stateIn,
                               NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                              NDArray* prefixOut, NDArray* commitFlag) {
+                              NDArray* prefixOut, NDArray* commitFlag,
+                              NDArray* dtBias, NDArray* ssmA) {
     if (Q->sizeAt(3) > GDR_MAX_HEAD_DIM) {
         THROW_EXCEPTION("gatedDeltaRule: key head dimension exceeds supported maximum");
     }
@@ -1816,7 +1871,7 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
     NDArray* targetState = didCommit ? stateIn : stateOut;
 
 #if defined(SD_CUDA) || defined(SD_VULKAN)
-    NDArray::preparePrimaryUse({output, targetState}, {Q, K, V, beta, gate, actualLen});
+    NDArray::preparePrimaryUse({output, targetState}, {Q, K, V, beta, gate, actualLen, dtBias, ssmA});
     if (!didCommit && stateIn != nullptr) NDArray::preparePrimaryUse({}, {stateIn});
     if (prefixOut != nullptr) NDArray::preparePrimaryUse({prefixOut}, {});
 #endif
@@ -1882,15 +1937,16 @@ void gatedDeltaRuleWithPrefix(LaunchContext* context, NDArray* Q, NDArray* K, ND
     const auto tK0 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (useChunked) {
         BUILD_SINGLE_SELECTOR(Q->dataType(), gatedDeltaRuleChunked_,
-            (context, Q, K, V, beta, gate, stateIn, output, targetState), SD_FLOAT_TYPES);
+            (context, Q, K, V, beta, gate, stateIn, output, targetState, dtBias, ssmA), SD_FLOAT_TYPES);
     } else {
         BUILD_SINGLE_SELECTOR(Q->dataType(), gatedDeltaRule_,
-            (context, Q, K, V, beta, gate, stateIn, actualLen, output, targetState, prefixOut), SD_FLOAT_TYPES);
+            (context, Q, K, V, beta, gate, stateIn, actualLen, output, targetState, prefixOut, dtBias, ssmA),
+            SD_FLOAT_TYPES);
     }
     const auto tK1 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
 #if defined(SD_CUDA) || defined(SD_VULKAN)
-    NDArray::registerPrimaryUse({output, targetState}, {Q, K, V, beta, gate, actualLen});
+    NDArray::registerPrimaryUse({output, targetState}, {Q, K, V, beta, gate, actualLen, dtBias, ssmA});
     if (!didCommit && stateIn != nullptr) NDArray::registerPrimaryUse({}, {stateIn});
     if (prefixOut != nullptr) NDArray::registerPrimaryUse({prefixOut}, {});
     if (commitFlag != nullptr) NDArray::registerPrimaryUse({}, {commitFlag});

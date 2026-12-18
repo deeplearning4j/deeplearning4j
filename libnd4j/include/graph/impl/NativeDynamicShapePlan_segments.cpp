@@ -3688,7 +3688,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
 #endif
 #if NOT_EXCLUDED(OP_gated_delta_rule_with_prefix)
             if (!slot.needsPrezero() && slot.ident.opName == "gated_delta_rule_with_prefix" &&
-                slot.wiring.numInputs >= 6 && slot.wiring.numInputs <= 8) {
+                slot.wiring.numInputs >= 6 && slot.wiring.numInputs <= 8 &&
+                (slot.args.numIArgs <= 1 || slot.args.iArgs == nullptr || slot.args.iArgs[1] == 0)) {
               NDArray* Q = resolveSlotInput3(0);
               NDArray* K = resolveSlotInput3(1);
               NDArray* V = resolveSlotInput3(2);

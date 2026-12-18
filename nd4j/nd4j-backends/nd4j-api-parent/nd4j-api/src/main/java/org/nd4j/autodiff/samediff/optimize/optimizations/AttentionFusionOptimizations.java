@@ -37,6 +37,10 @@ import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.SoftPlus;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.DivOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
@@ -1490,6 +1494,285 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
         String maskVar;
         boolean useCausalMask = false;
         boolean hasAdditiveMask = false;
+    }
+
+    /**
+     * Fuses Gated Delta Network (Qwen3.5 / GDN) beta and decay-gate pre-activations directly
+     * into {@link GatedDeltaRule} / {@link GatedDeltaRuleWithPrefix} on CUDA and CPU backends:
+     *
+     * <pre>
+     *   beta = sigmoid(rawBeta)
+     *   gate = ssmA * softplus(rawAlpha [+ dtBias])
+     *   gated_delta_rule[_with_prefix](Q, K, V, beta, gate, ...)
+     * =&gt;
+     *   gated_delta_rule[_with_prefix](Q, K, V, rawBeta, rawAlpha, ..., [dtBias,] ssmA)
+     *     with iArg[1] = 1 (with dtBias) or 2 (without dtBias)
+     * </pre>
+     *
+     * Eliminates 2 tiny GPU kernel launches per GDN layer (36 kernels on Qwen3.5-0.8B) while
+     * computing the exact same sigmoid/softplus arithmetic inline during step staging.
+     */
+    public static class FuseGatedDeltaRuleGates implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS =
+                new HashSet<>(Arrays.asList(GatedDeltaRule.class, GatedDeltaRuleWithPrefix.class));
+
+        private static final boolean SUPPORTED_BACKEND;
+        static {
+            String backend = null;
+            try {
+                backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            } catch (Exception ignored) {
+                // Keep false if backend info is unavailable.
+            }
+            SUPPORTED_BACKEND = "CUDA".equalsIgnoreCase(backend) || "CPU".equalsIgnoreCase(backend);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!SUPPORTED_BACKEND || op == null || op.getOp() == null) {
+                return false;
+            }
+            DifferentialFunction fn = op.getOp();
+            if (!(fn instanceof GatedDeltaRule) && !(fn instanceof GatedDeltaRuleWithPrefix)) {
+                return false;
+            }
+            DynamicCustomOp gdrCustomOp = (DynamicCustomOp) fn;
+            long[] existingIArgs = gdrCustomOp.iArgs();
+            if (existingIArgs != null && existingIArgs.length > 1 && existingIArgs[1] != 0L) {
+                return false; // Already fused.
+            }
+
+            List<String> gdrInputs = op.getInputsToOp();
+            if (gdrInputs == null || gdrInputs.size() < 5) {
+                return false;
+            }
+
+            String qName = gdrInputs.get(0);
+            String betaName = gdrInputs.get(3);
+            String gateName = gdrInputs.get(4);
+            if (qName == null || betaName == null || gateName == null || betaName.equals(gateName)) {
+                return false;
+            }
+
+            SDVariable qSd = sd.getVariable(qName);
+            if (qSd == null || qSd.dataType() == null || !qSd.dataType().isFPType()) {
+                return false;
+            }
+            DataType qDtype = qSd.dataType();
+
+            // 1. Match beta = sigmoid(rawBeta) consumed solely by this GDR op.
+            String gdrOpName = op.getName();
+            if (!isSingleConsumerIntermediate(sd, helper, betaName, gdrOpName)) {
+                return false;
+            }
+            Variable betaVar = getVariableWithFallback(helper, sd, betaName);
+            String sigmoidOpName = betaVar.getOutputOfOp();
+            if (sigmoidOpName == null) {
+                return false;
+            }
+            SameDiffOp sigmoidOp = sd.getOps().get(sigmoidOpName);
+            if (sigmoidOp == null || !(sigmoidOp.getOp() instanceof Sigmoid)) {
+                return false;
+            }
+            List<String> sigmoidInputs = sigmoidOp.getInputsToOp();
+            if (sigmoidInputs == null || sigmoidInputs.size() != 1) {
+                return false;
+            }
+            String rawBetaName = sigmoidInputs.get(0);
+            SDVariable rawBetaSd = sd.getVariable(rawBetaName);
+            if (rawBetaSd == null || rawBetaSd.dataType() != qDtype) {
+                return false;
+            }
+
+            // 2. Match gate = mul(softplus(rawAlpha [+ dtBias]), ssmA) consumed solely by this GDR op.
+            if (!isSingleConsumerIntermediate(sd, helper, gateName, gdrOpName)) {
+                return false;
+            }
+            Variable gateVar = getVariableWithFallback(helper, sd, gateName);
+            String mulOpName = gateVar.getOutputOfOp();
+            if (mulOpName == null) {
+                return false;
+            }
+            SameDiffOp mulOp = sd.getOps().get(mulOpName);
+            if (mulOp == null || !(mulOp.getOp() instanceof MulOp)) {
+                return false;
+            }
+            List<String> mulInputs = mulOp.getInputsToOp();
+            if (mulInputs == null || mulInputs.size() != 2) {
+                return false;
+            }
+
+            String spName = null;
+            String ssmAName = null;
+            SameDiffOp softplusOp = null;
+            for (int idx = 0; idx < 2; idx++) {
+                String cand = mulInputs.get(idx);
+                if (isSingleConsumerIntermediate(sd, helper, cand, mulOpName)) {
+                    Variable candVar = getVariableWithFallback(helper, sd, cand);
+                    String prodName = candVar.getOutputOfOp();
+                    SameDiffOp prod = prodName != null ? sd.getOps().get(prodName) : null;
+                    if (prod != null && prod.getOp() instanceof SoftPlus) {
+                        spName = cand;
+                        ssmAName = mulInputs.get(1 - idx);
+                        softplusOp = prod;
+                        break;
+                    }
+                }
+            }
+            if (softplusOp == null || spName == null || ssmAName == null) {
+                return false;
+            }
+            SDVariable ssmASd = sd.getVariable(ssmAName);
+            if (ssmASd == null || ssmASd.dataType() != qDtype || inferVariableRank(sd, ssmASd) != 1) {
+                return false;
+            }
+
+            List<String> spInputs = softplusOp.getInputsToOp();
+            if (spInputs == null || spInputs.size() != 1) {
+                return false;
+            }
+            String spInputName = spInputs.get(0);
+            String rawAlphaName = spInputName;
+            String dtBiasName = null;
+            SameDiffOp addOp = null;
+
+            // Optional add(rawAlpha, dtBias) inside softplus.
+            if (isSingleConsumerIntermediate(sd, helper, spInputName, softplusOp.getName())) {
+                Variable spInVar = getVariableWithFallback(helper, sd, spInputName);
+                String addOpName = spInVar.getOutputOfOp();
+                SameDiffOp maybeAdd = addOpName != null ? sd.getOps().get(addOpName) : null;
+                if (maybeAdd != null && maybeAdd.getOp() instanceof AddOp
+                        && maybeAdd.getInputsToOp() != null && maybeAdd.getInputsToOp().size() == 2) {
+                    String a0 = maybeAdd.getInputsToOp().get(0);
+                    String a1 = maybeAdd.getInputsToOp().get(1);
+                    SDVariable sd0 = sd.getVariable(a0);
+                    SDVariable sd1 = sd.getVariable(a1);
+                    int r0 = inferVariableRank(sd, sd0);
+                    int r1 = inferVariableRank(sd, sd1);
+                    if (r0 == 1 && r1 != 1) {
+                        dtBiasName = a0;
+                        rawAlphaName = a1;
+                        addOp = maybeAdd;
+                    } else if (r1 == 1 && r0 != 1) {
+                        rawAlphaName = a0;
+                        dtBiasName = a1;
+                        addOp = maybeAdd;
+                    }
+                }
+            }
+
+            SDVariable rawAlphaSd = sd.getVariable(rawAlphaName);
+            if (rawAlphaSd == null || rawAlphaSd.dataType() != qDtype) {
+                return false;
+            }
+            if (dtBiasName != null) {
+                SDVariable dtBiasSd = sd.getVariable(dtBiasName);
+                if (dtBiasSd == null || dtBiasSd.dataType() != qDtype || inferVariableRank(sd, dtBiasSd) != 1) {
+                    return false;
+                }
+            }
+
+            // 3. Rewrite GDR op inputs and iArguments in place so all output names/state wiring stay intact.
+            long fuseMode = (dtBiasName != null) ? 1L : 2L;
+            if (existingIArgs == null || existingIArgs.length == 0) {
+                gdrCustomOp.addIArgument(0L, fuseMode);
+            } else {
+                gdrCustomOp.addIArgument(fuseMode);
+            }
+
+            List<String> newInputs = new ArrayList<>(gdrInputs);
+            newInputs.set(3, rawBetaName);
+            newInputs.set(4, rawAlphaName);
+            if (dtBiasName != null) {
+                newInputs.add(dtBiasName);
+            }
+            newInputs.add(ssmAName);
+            op.setInputsToOp(newInputs);
+            if (helper != null) {
+                helper.updateOp(gdrOpName, op);
+            }
+
+            // Detach gdrOp from old beta/gate intermediates and attach to raw inputs + gate params.
+            removeConsumer(sd, helper, betaName, gdrOpName);
+            removeConsumer(sd, helper, gateName, gdrOpName);
+            addConsumer(sd, helper, rawBetaName, gdrOpName);
+            addConsumer(sd, helper, rawAlphaName, gdrOpName);
+            if (dtBiasName != null) {
+                addConsumer(sd, helper, dtBiasName, gdrOpName);
+            }
+            addConsumer(sd, helper, ssmAName, gdrOpName);
+
+            // Remove dead intermediate ops and variables in reverse dependency order.
+            OptimizationUtils.removeOp(sd, helper, sigmoidOpName);
+            OptimizationUtils.removeVariable(sd, helper, betaName);
+
+            OptimizationUtils.removeOp(sd, helper, mulOpName);
+            OptimizationUtils.removeVariable(sd, helper, gateName);
+
+            OptimizationUtils.removeOp(sd, helper, softplusOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, spName);
+
+            if (addOp != null) {
+                OptimizationUtils.removeOp(sd, helper, addOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, spInputName);
+            }
+
+            log.debug("FuseGatedDeltaRuleGates: fused beta sigmoid + gate softplus/mul into '{}' (mode={})",
+                    gdrOpName, fuseMode);
+            return true;
+        }
+
+        private static boolean isSingleConsumerIntermediate(SameDiff sd, OptimizationHelper helper,
+                                                            String varName, String expectedConsumerOp) {
+            if (varName == null) {
+                return false;
+            }
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(varName)) {
+                return false;
+            }
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null || v.getOutputOfOp() == null) {
+                return false;
+            }
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1 && expectedConsumerOp.equals(users.get(0));
+        }
+
+        private static void addConsumer(SameDiff sd, OptimizationHelper helper, String varName, String opName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null) {
+                return;
+            }
+            List<String> users = v.getInputsForOp();
+            if (users == null) {
+                users = new ArrayList<>();
+                v.setInputsForOp(users);
+            }
+            if (!users.contains(opName)) {
+                users.add(opName);
+            }
+            if (helper != null) {
+                helper.updateVariable(varName, v);
+            }
+        }
+
+        private static void removeConsumer(SameDiff sd, OptimizationHelper helper, String varName, String opName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v != null && v.getInputsForOp() != null) {
+                while (v.getInputsForOp().remove(opName)) { }
+                if (helper != null) {
+                    helper.updateVariable(varName, v);
+                }
+            }
+        }
     }
 
     /**

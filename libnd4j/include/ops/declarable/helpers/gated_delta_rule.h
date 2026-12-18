@@ -35,7 +35,8 @@ SD_LIB_HIDDEN void gatedDeltaRule(LaunchContext* context,
                                    NDArray* Q, NDArray* K, NDArray* V,
                                    NDArray* beta, NDArray* gate, NDArray* stateIn,
                                    NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                                   NDArray* commitFlag = nullptr);
+                                   NDArray* commitFlag = nullptr,
+                                   NDArray* dtBias = nullptr, NDArray* ssmA = nullptr);
 
 /**
  * Same recurrence as gatedDeltaRule, additionally capturing the state AFTER
@@ -43,12 +44,19 @@ SD_LIB_HIDDEN void gatedDeltaRule(LaunchContext* context,
  * C-order [W, B, H, D_k, D_v]; slot t must remain exactly the working state
  * snapshot at that boundary (no rounded re-feeding). W = prefixOut->sizeAt(0)
  * and only t < min(actualLen, L) slots are written. May be null.
+ *
+ * When ssmA is non-null (fused raw gates mode), beta carries pre-sigmoid logits
+ * and gate carries pre-softplus alpha logits; the kernel computes
+ *   beta_eff = sigmoid(beta)
+ *   gate_eff = ssmA[h] * softplus(gate + (dtBias ? dtBias[h] : 0))
+ * inline per timestep without materializing separate activation buffers.
  */
 SD_LIB_HIDDEN void gatedDeltaRuleWithPrefix(LaunchContext* context,
                                             NDArray* Q, NDArray* K, NDArray* V,
                                             NDArray* beta, NDArray* gate, NDArray* stateIn,
                                             NDArray* actualLen, NDArray* output, NDArray* stateOut,
-                                            NDArray* prefixOut, NDArray* commitFlag = nullptr);
+                                            NDArray* prefixOut, NDArray* commitFlag = nullptr,
+                                            NDArray* dtBias = nullptr, NDArray* ssmA = nullptr);
 
 }  // namespace helpers
 }  // namespace ops
