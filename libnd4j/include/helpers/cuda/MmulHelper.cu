@@ -2373,9 +2373,12 @@ static void launchMixedGemv(dim3 dims, cudaStream_t* stream, const void* w, cons
                         (reinterpret_cast<uintptr_t>(w) % 8 == 0);
    if (canVec4) {
      const LongType vec4Tiles = (layout.rows + 4 * sd::device::WARP_SIZE - 1) / (4 * sd::device::WARP_SIZE);
-     const int maxVec4SplitByDepth = static_cast<int>(layout.depth / 64 < 16 ? layout.depth / 64 : 16);
+     const int baseMaxVec4ByDepth = static_cast<int>(layout.depth / 64 < 32 ? layout.depth / 64 : 32);
+     const int maxVec4SplitByDepth = (vec4Tiles * baseMaxVec4ByDepth < (smCount * 3) / 4)
+         ? static_cast<int>(layout.depth / 32 < 32 ? layout.depth / 32 : 32)
+         : baseMaxVec4ByDepth;
      if (haveDev && vec4Tiles >= 1 && vec4Tiles < smCount && vec4Tiles <= 65535 &&
-         layout.depth >= 256 && vec4Tiles * maxVec4SplitByDepth >= smCount) {
+         layout.depth >= 256 && vec4Tiles * maxVec4SplitByDepth >= (smCount * 2) / 3) {
        const int desired = static_cast<int>((smCount * 2) / vec4Tiles);
        const int splitK = desired < maxVec4SplitByDepth ? desired : maxVec4SplitByDepth;
        if (splitK >= 2) {

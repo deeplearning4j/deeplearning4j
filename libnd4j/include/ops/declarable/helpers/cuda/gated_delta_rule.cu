@@ -830,13 +830,12 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
 
     extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
     AccT* tileState = reinterpret_cast<AccT*>(gatedDeltaSharedStorage);
-    AccT* kSharedBuf[2] = {
-        tileState + Parts * partStride,
-        tileState + Parts * partStride + 2 * kDepth
+    AccT* const sharedKVBase = tileState + Parts * partStride;
+    auto kSharedSlot = [&](int slot) -> AccT* {
+        return sharedKVBase + static_cast<LongType>(slot) * (2 * kDepth);
     };
-    AccT* qSharedBuf[2] = {
-        kSharedBuf[0] + kDepth,
-        kSharedBuf[1] + kDepth
+    auto qSharedSlot = [&](int slot) -> AccT* {
+        return sharedKVBase + static_cast<LongType>(slot) * (2 * kDepth) + kDepth;
     };
     const LongType headOffset = (b * H + h) * kDepth * D_v;
     __shared__ AccT expGateShared[2];
@@ -872,6 +871,10 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
 
     const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
     const LongType qkHead = h / qkGroup;
+    const T* const qHeadBase = q + b * qS0 + qkHead * qS2;
+    const T* const kHeadBase = k + b * kS0 + qkHead * kS2;
+    const T* const vHeadBase = v + b * vS0 + h * vS2 + dv * vS3;
+    T* const oHeadBase = out + b * oS0 + h * oS2 + dv * oS3;
 
     auto stageStepInputs = [&](LongType step, int slot) {
         const bool stepUpdates = step < effectiveLen;
@@ -885,19 +888,19 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                       betaArr, b * bS0 + step * bS1 + h * bS2, ssmA != nullptr)
                 : static_cast<AccT>(0);
         }
-        const LongType kBase = b * kS0 + step * kS1 + qkHead * kS2;
-        const LongType qBase = b * qS0 + step * qS1 + qkHead * qS2;
-        AccT* kDst = kSharedBuf[slot];
-        AccT* qDst = qSharedBuf[slot];
+        const T* const kStepPtr = kHeadBase + step * kS1;
+        const T* const qStepPtr = qHeadBase + step * qS1;
+        AccT* kDst = kSharedSlot(slot);
+        AccT* qDst = qSharedSlot(slot);
         AccT kSq = static_cast<AccT>(0);
         AccT qSq = static_cast<AccT>(0);
         for (int dk = static_cast<int>(threadIdx.x); dk < kDepth; dk += static_cast<int>(blockDim.x)) {
             if (stepUpdates) {
-                const AccT kv = static_cast<AccT>(k[kBase + dk * kS3]);
+                const AccT kv = static_cast<AccT>(kStepPtr[dk * kS3]);
                 kDst[dk] = kv;
                 if constexpr (FusedQkNorm) kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv, kv));
             }
-            const AccT qv = static_cast<AccT>(q[qBase + dk * qS3]);
+            const AccT qv = static_cast<AccT>(qStepPtr[dk * qS3]);
             qDst[dk] = qv;
             if constexpr (FusedQkNorm) qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv, qv));
         }
@@ -971,8 +974,8 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         const int curSlot = static_cast<int>(t & 1);
         const bool updateState = t < effectiveLen;
         const AccT expGate = expGateShared[curSlot];
-        const AccT* kPart = kSharedBuf[curSlot] + firstRow;
-        const AccT* qPart = qSharedBuf[curSlot] + firstRow;
+        const AccT* kPart = kSharedSlot(curSlot) + firstRow;
+        const AccT* qPart = qSharedSlot(curSlot) + firstRow;
 
         if (updateState) {
             const AccT betaValue = betaShared[curSlot];
@@ -986,7 +989,7 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                 prediction = reproducible::multiply<AccT>(rawPred, kInv);
             }
             const AccT delta = reproducible::subtract<AccT>(
-                static_cast<AccT>(v[b * vS0 + t * vS1 + h * vS2 + dv * vS3]),
+                static_cast<AccT>(vHeadBase[t * vS1]),
                 reproducible::multiply<AccT>(expGate, prediction));
             const AccT betaDelta = reproducible::multiply<AccT>(betaValue, delta);
             const AccT scaledBetaDelta = FusedQkNorm ? reproducible::multiply<AccT>(betaDelta, kInv) : betaDelta;
@@ -1007,7 +1010,7 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
             outputValue = reproducible::multiply<AccT>(rawOut, qInv);
         }
         if (part == 0) {
-            out[b * oS0 + t * oS1 + h * oS2 + dv * oS3] = static_cast<T>(outputValue);
+            oHeadBase[t * oS1] = static_cast<T>(outputValue);
         }
 
         if (updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
