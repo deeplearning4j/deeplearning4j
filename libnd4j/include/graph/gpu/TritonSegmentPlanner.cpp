@@ -198,6 +198,7 @@ struct DispatchShapeMemoGuard {
 };
 }  // namespace
 
+uint64_t buildSegmentsAdmissionMemoEpoch();
 bool lookupBuildSegmentsMixedRange(const NativeSlot* slots, const char* engine,
                                    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
                                    int start, int end, bool& resolvedOut, bool& admittedOut, int& nextSlotOut,
@@ -1295,61 +1296,86 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
   // Provisional fast-path: when neither externalInputShapeInfos nor liveOutputSlots
   // are available, any slot that depends directly or transitively on an external input
   // (and has no cached/static output shapes) is guaranteed to fail describeSlot with
-  // "has no recorded shape". Precompute shape reachability in O(N) (~5 us) to avoid
-  // constructing 1,400+ doomed SlotDescriptors/RowDispatches during provisional buildSegments.
-  std::vector<uint8_t> slotInputsShaped;
-  std::vector<std::pair<int, int>> slotFirstUnshapedInput;
+  // "has no recorded shape". Precompute shape reachability once per (slots, nSlots, epoch)
+  // in O(N) (~5 us) instead of re-allocating and re-scanning all N slots on every range.
+  struct ProvisionalReachabilityCache {
+    const NativeSlot* slots = nullptr;
+    int nSlots = 0;
+    uint64_t epoch = 0;
+    std::vector<uint8_t> slotInputsShaped;
+    std::vector<std::pair<int, int>> slotFirstUnshapedInput;
+  };
+  static thread_local ProvisionalReachabilityCache tl_provReach;
+  const std::vector<uint8_t>* slotInputsShapedPtr = nullptr;
+  const std::vector<std::pair<int, int>>* slotFirstUnshapedInputPtr = nullptr;
+  std::vector<uint8_t> localSlotInputsShaped;
+  std::vector<std::pair<int, int>> localSlotFirstUnshapedInput;
   if (request.externalInputShapeInfos == nullptr && request.liveOutputSlots == nullptr && end > start) {
     const int nSlots = request.totalSlots > 0 ? request.totalSlots : (end + 1);
-    int maxOutSlot = -1;
-    for (int s = 0; s < nSlots; ++s) {
-      const auto& w = slots[s].wiring;
-      if (w.outputSlotIndices == nullptr) continue;
-      for (int o = 0; o < w.numOutputs; ++o) {
-        if (w.outputSlotIndices[o] > maxOutSlot) maxOutSlot = w.outputSlotIndices[o];
-      }
-    }
-    std::vector<uint8_t> outHasShape(static_cast<size_t>(maxOutSlot + 1), 0);
-    slotInputsShaped.assign(static_cast<size_t>(end + 1), 0);
-    slotFirstUnshapedInput.assign(static_cast<size_t>(end + 1), {-1, 0});
-    for (int s = 0; s < nSlots; ++s) {
-      const NativeSlot& sl = slots[s];
-      bool allIn = true;
-      int badIn = -1;
-      int badSrc = 0;
-      for (int i = 0; i < sl.wiring.numInputs; ++i) {
-        const int src = sl.wiring.inputSourceIndices != nullptr ? sl.wiring.inputSourceIndices[i] : 0;
-        if (src < 0 || src > maxOutSlot || !outHasShape[static_cast<size_t>(src)]) {
-          allIn = false;
-          badIn = i;
-          badSrc = src;
-          break;
+    const uint64_t memoEpoch = memoActive ? buildSegmentsAdmissionMemoEpoch() : 0;
+    const bool useTlCache = memoActive && memoEpoch != 0;
+    const bool cacheHit = useTlCache && tl_provReach.slots == slots && tl_provReach.nSlots == nSlots &&
+                          tl_provReach.epoch == memoEpoch &&
+                          tl_provReach.slotInputsShaped.size() == static_cast<size_t>(nSlots);
+    if (!cacheHit) {
+      int maxOutSlot = -1;
+      for (int s = 0; s < nSlots; ++s) {
+        const auto& w = slots[s].wiring;
+        if (w.outputSlotIndices == nullptr) continue;
+        for (int o = 0; o < w.numOutputs; ++o) {
+          if (w.outputSlotIndices[o] > maxOutSlot) maxOutSlot = w.outputSlotIndices[o];
         }
       }
-      if (s <= end) {
-        slotInputsShaped[static_cast<size_t>(s)] = allIn ? 1 : 0;
-        slotFirstUnshapedInput[static_cast<size_t>(s)] = {badIn, badSrc};
-      }
-      if (sl.wiring.outputSlotIndices != nullptr) {
-        const bool hasStaticAll =
-            sl.shapeCache.staticOutputShapeInfos.size() >= static_cast<size_t>(sl.wiring.numOutputs);
-        const bool canInfer = allIn && sl.ident.op != nullptr && !sl.hasValueDependentShape();
-        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
-          const int outId = sl.wiring.outputSlotIndices[o];
-          if (outId < 0 || outId > maxOutSlot) continue;
-          const bool hasCached = static_cast<size_t>(o) < sl.shapeCache.cachedOutputShapes.size() &&
-                                 sl.shapeCache.cachedOutputShapes[static_cast<size_t>(o)] != nullptr;
-          const bool hasStatic = hasStaticAll && !sl.shapeCache.staticOutputShapeInfos[static_cast<size_t>(o)].empty();
-          if (hasCached || hasStatic || canInfer) outHasShape[static_cast<size_t>(outId)] = 1;
+      std::vector<uint8_t> outHasShape(static_cast<size_t>(maxOutSlot + 1), 0);
+      auto& shapedVec = useTlCache ? tl_provReach.slotInputsShaped : localSlotInputsShaped;
+      auto& firstUnshapedVec = useTlCache ? tl_provReach.slotFirstUnshapedInput : localSlotFirstUnshapedInput;
+      shapedVec.assign(static_cast<size_t>(nSlots), 0);
+      firstUnshapedVec.assign(static_cast<size_t>(nSlots), {-1, 0});
+      for (int s = 0; s < nSlots; ++s) {
+        const NativeSlot& sl = slots[s];
+        bool allIn = true;
+        int badIn = -1;
+        int badSrc = 0;
+        for (int i = 0; i < sl.wiring.numInputs; ++i) {
+          const int src = sl.wiring.inputSourceIndices != nullptr ? sl.wiring.inputSourceIndices[i] : 0;
+          if (src < 0 || src > maxOutSlot || !outHasShape[static_cast<size_t>(src)]) {
+            allIn = false;
+            badIn = i;
+            badSrc = src;
+            break;
+          }
+        }
+        shapedVec[static_cast<size_t>(s)] = allIn ? 1 : 0;
+        firstUnshapedVec[static_cast<size_t>(s)] = {badIn, badSrc};
+        if (sl.wiring.outputSlotIndices != nullptr) {
+          const bool hasStaticAll =
+              sl.shapeCache.staticOutputShapeInfos.size() >= static_cast<size_t>(sl.wiring.numOutputs);
+          const bool canInfer = allIn && sl.ident.op != nullptr && !sl.hasValueDependentShape();
+          for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+            const int outId = sl.wiring.outputSlotIndices[o];
+            if (outId < 0 || outId > maxOutSlot) continue;
+            const bool hasCached = static_cast<size_t>(o) < sl.shapeCache.cachedOutputShapes.size() &&
+                                   sl.shapeCache.cachedOutputShapes[static_cast<size_t>(o)] != nullptr;
+            const bool hasStatic = hasStaticAll && !sl.shapeCache.staticOutputShapeInfos[static_cast<size_t>(o)].empty();
+            if (hasCached || hasStatic || canInfer) outHasShape[static_cast<size_t>(outId)] = 1;
+          }
         }
       }
+      if (useTlCache) {
+        tl_provReach.slots = slots;
+        tl_provReach.nSlots = nSlots;
+        tl_provReach.epoch = memoEpoch;
+      }
     }
+    slotInputsShapedPtr = useTlCache ? &tl_provReach.slotInputsShaped : &localSlotInputsShaped;
+    slotFirstUnshapedInputPtr = useTlCache ? &tl_provReach.slotFirstUnshapedInput : &localSlotFirstUnshapedInput;
   }
   DispatchShapeMemoGuard shapeMemoGuard(slots, request.totalSlots);
   for (int s = checkFrom; s <= end; ++s) {
-    if (!slotInputsShaped.empty() && !slotInputsShaped[static_cast<size_t>(s)]) {
+    if (slotInputsShapedPtr != nullptr && static_cast<size_t>(s) < slotInputsShapedPtr->size() &&
+        !(*slotInputsShapedPtr)[static_cast<size_t>(s)]) {
       if (firstRejection.empty()) {
-        const auto bad = slotFirstUnshapedInput[static_cast<size_t>(s)];
+        const auto bad = (*slotFirstUnshapedInputPtr)[static_cast<size_t>(s)];
         firstRejection = "slot " + std::to_string(s) + ": input " + std::to_string(bad.first) + " (source " +
                          std::to_string(bad.second) + ") has no recorded shape";
       }

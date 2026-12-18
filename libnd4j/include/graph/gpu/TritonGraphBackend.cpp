@@ -352,12 +352,20 @@ GraphBackendExecutionPolicy TritonGraphBackend::executionPolicy(
 
 const char* TritonGraphBackend::kernelLaneEngine() const { return kernelspec::kEngineTriton; }
 
+bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engine,
+                                      const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
+                                      int slotIndex, bool& isRawOut);
+
 bool TritonGraphBackend::isRawBufferCopySlot(const GraphBackendRequest& request, NativeSlot* slots,
                                              int slotIndex) const {
 #ifdef SD_CUDA
   if (slots == nullptr || slotIndex < 0) return false;
   kernelspec::DeviceProfile device;
   if (!slotDeviceProfile(request, slots, slotIndex, device).empty()) return false;
+  bool cachedRaw = false;
+  if (lookupBuildSegmentsRawBufferCopy(slots, kernelLaneEngine(), device, request, slotIndex, cachedRaw)) {
+    return cachedRaw;
+  }
   const kernelspec::RowDispatch dispatch = dispatchLaneSlot(
       device, request, slots, slotIndex, request.totalSlots,
       const_cast<NDArray**>(request.liveOutputSlots), request.numLiveOutputSlots);

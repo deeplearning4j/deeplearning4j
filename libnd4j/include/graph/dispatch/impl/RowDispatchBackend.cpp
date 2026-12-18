@@ -87,16 +87,91 @@ struct LaneMemberMemoValue {
   bool nativeRegion = false;
 };
 
+struct BuildSegmentsDescribedSlotKey {
+  int slotIndex = -1;
+  int totalSlots = 0;
+  bool recordsKernelStatus = false;
+  bool runtimeCompilationAllowed = true;
+  const NDArray* const* liveOutputSlots = nullptr;
+  int numLiveOutputSlots = 0;
+  const LongType* const* externalInputShapeInfos = nullptr;
+  int numExternalInputShapeInfos = 0;
+  const LongType* externalInputOffsets = nullptr;
+  const double* const* externalInputValues = nullptr;
+  const LongType* externalInputValueCounts = nullptr;
+
+  bool operator==(const BuildSegmentsDescribedSlotKey& o) const {
+    return slotIndex == o.slotIndex && totalSlots == o.totalSlots &&
+           recordsKernelStatus == o.recordsKernelStatus &&
+           runtimeCompilationAllowed == o.runtimeCompilationAllowed &&
+           liveOutputSlots == o.liveOutputSlots && numLiveOutputSlots == o.numLiveOutputSlots &&
+           externalInputShapeInfos == o.externalInputShapeInfos &&
+           numExternalInputShapeInfos == o.numExternalInputShapeInfos &&
+           externalInputOffsets == o.externalInputOffsets &&
+           externalInputValues == o.externalInputValues &&
+           externalInputValueCounts == o.externalInputValueCounts;
+  }
+};
+
+struct BuildSegmentsDescribedSlotKeyHash {
+  size_t operator()(const BuildSegmentsDescribedSlotKey& k) const {
+    size_t h = static_cast<size_t>(k.slotIndex) * 2654435761ULL;
+    h ^= static_cast<size_t>(k.totalSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= (static_cast<size_t>(k.recordsKernelStatus ? 1 : 0) |
+          (static_cast<size_t>(k.runtimeCompilationAllowed ? 2 : 0))) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.liveOutputSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.externalInputShapeInfos) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.externalInputValues) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct BuildSegmentsMissingShapeKey {
+  int slotIndex = -1;
+  int totalSlots = 0;
+  bool recordsKernelStatus = false;
+  const NDArray* const* liveOutputSlots = nullptr;
+  int numLiveOutputSlots = 0;
+  const LongType* const* externalInputShapeInfos = nullptr;
+  int numExternalInputShapeInfos = 0;
+
+  bool operator==(const BuildSegmentsMissingShapeKey& o) const {
+    return slotIndex == o.slotIndex && totalSlots == o.totalSlots &&
+           recordsKernelStatus == o.recordsKernelStatus &&
+           liveOutputSlots == o.liveOutputSlots && numLiveOutputSlots == o.numLiveOutputSlots &&
+           externalInputShapeInfos == o.externalInputShapeInfos &&
+           numExternalInputShapeInfos == o.numExternalInputShapeInfos;
+  }
+};
+
+struct BuildSegmentsMissingShapeKeyHash {
+  size_t operator()(const BuildSegmentsMissingShapeKey& k) const {
+    size_t h = static_cast<size_t>(k.slotIndex) * 2654435761ULL;
+    h ^= static_cast<size_t>(k.totalSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= static_cast<size_t>(k.recordsKernelStatus ? 1 : 0) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.liveOutputSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    h ^= reinterpret_cast<uintptr_t>(k.externalInputShapeInfos) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
 struct BuildSegmentsAdmissionMemo {
   const NativeSlot* slots = nullptr;
   int depth = 0;
+  uint64_t epoch = 1;
   std::unordered_map<std::string, BuildSegmentsSlotMemoEntry> slotEntries;
   std::unordered_map<std::string, BuildSegmentsPrefixFailEntry> prefixFails;
   std::unordered_map<std::string, BuildSegmentsPrefixState> prefixStates;
   std::unordered_map<std::string, BuildSegmentsMixedRangeEntry> mixedRanges;
-  // Cross-engine cache for device-independent missing-shape rejections during
-  // provisional buildSegments(): key = (recordsKernelStatus << 62) | (total << 31) | slotIndex.
-  std::unordered_map<uint64_t, std::string> missingShapeRejections;
+  // Cross-engine cache for device-independent SlotDescriptor construction during
+  // buildSegments()/precompile: avoids running describeSlot 3x per slot across
+  // Triton/NVRTC/PTX when only device metadata differs.
+  std::unordered_map<BuildSegmentsDescribedSlotKey, kernelspec::SlotDescriptor,
+                     BuildSegmentsDescribedSlotKeyHash> describedSlots;
+  // Cross-engine cache for device-independent missing-shape rejections across
+  // both provisional and pre-warmup buildSegments().
+  std::unordered_map<BuildSegmentsMissingShapeKey, std::string,
+                     BuildSegmentsMissingShapeKeyHash> missingShapeRejections;
   // Scoped structural memos for Pass-1/Pass-2 admission and slot dispatch across
   // identical slots/layers within a single buildSegments / coloring / precompile pass.
   // Keyed by (slotKeyPrefix + content descriptor key).
@@ -1414,6 +1489,30 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
       outputSlots != nullptr ? outputSlots : const_cast<NDArray**>(request.liveOutputSlots);
   const int resolvedTotalOutputSlots =
       outputSlots != nullptr ? totalOutputSlots : request.numLiveOutputSlots;
+  const bool useDescribedMemo =
+      gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
+      externalInputs == nullptr && numExternalInputs == 0 &&
+      request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty();
+  BuildSegmentsDescribedSlotKey descKey;
+  if (useDescribedMemo) {
+    descKey.slotIndex = slotIndex;
+    descKey.totalSlots = totalSlots;
+    descKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
+    descKey.runtimeCompilationAllowed = request.runtimeCompilationAllowed;
+    descKey.liveOutputSlots = resolvedOutputSlots;
+    descKey.numLiveOutputSlots = resolvedTotalOutputSlots;
+    descKey.externalInputShapeInfos = request.externalInputShapeInfos;
+    descKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+    descKey.externalInputOffsets = request.externalInputOffsets;
+    descKey.externalInputValues = request.externalInputValues;
+    descKey.externalInputValueCounts = request.externalInputValueCounts;
+    auto it = gBuildSegmentsMemo.describedSlots.find(descKey);
+    if (it != gBuildSegmentsMemo.describedSlots.end()) {
+      kernelspec::SlotDescriptor cached = it->second;
+      cached.device = device;
+      return cached;
+    }
+  }
   kernelspec::SlotDescriptor described =
       kernelspec::describeSlot(device, slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots,
                                externalInputs, numExternalInputs,
@@ -1428,7 +1527,10 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
       }
     }
   }
-  if (request.externalInputValues == nullptr || request.externalInputValueCounts == nullptr) return described;
+  if (request.externalInputValues == nullptr || request.externalInputValueCounts == nullptr) {
+    if (useDescribedMemo) gBuildSegmentsMemo.describedSlots.emplace(descKey, described);
+    return described;
+  }
   // A keyed external operand takes the plan's record of the call before any array
   // describeSlot read. The record was taken at execute entry, while the caller's host
   // copy was current (for an external shape control it is also what the segment's
@@ -1459,6 +1561,7 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
       }
     }
   }
+  if (useDescribedMemo) gBuildSegmentsMemo.describedSlots.emplace(descKey, described);
   return described;
 }
 
@@ -1877,11 +1980,15 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
     if (gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
         request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty()) {
-      const uint64_t shapeMissKey =
-          (static_cast<uint64_t>(kernelspec::dispatchRecordsKernelStatus(device) ? 1u : 0u) << 62) |
-          (static_cast<uint64_t>(static_cast<uint32_t>(total)) << 31) |
-          static_cast<uint64_t>(static_cast<uint32_t>(slotIndex));
-      if (request.externalInputShapeInfos == nullptr) {
+      BuildSegmentsMissingShapeKey shapeMissKey;
+      shapeMissKey.slotIndex = slotIndex;
+      shapeMissKey.totalSlots = total;
+      shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
+      shapeMissKey.liveOutputSlots = request.liveOutputSlots;
+      shapeMissKey.numLiveOutputSlots = request.numLiveOutputSlots;
+      shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
+      shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+      {
         auto msIt = gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey);
         if (msIt != gBuildSegmentsMemo.missingShapeRejections.end()) return msIt->second;
       }
@@ -1906,7 +2013,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
           entry.rejection =
               admitSlotMemberOnRegisteredLane(engine, entry.member, slots[slotIndex], &entry.nativeRegion).text();
         }
-        if (request.externalInputShapeInfos == nullptr && !entry.member.slot.rejection.empty() &&
+        if (!entry.member.slot.rejection.empty() &&
             entry.member.slot.rejection.find("has no recorded shape") != std::string::npos) {
           gBuildSegmentsMemo.missingShapeRejections.emplace(shapeMissKey, entry.rejection);
         }
@@ -2438,11 +2545,13 @@ void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots) {
     gBuildSegmentsMemo.prefixFails.clear();
     gBuildSegmentsMemo.prefixStates.clear();
     gBuildSegmentsMemo.mixedRanges.clear();
+    gBuildSegmentsMemo.describedSlots.clear();
     gBuildSegmentsMemo.missingShapeRejections.clear();
     gBuildSegmentsMemo.pass1StructuralEntries.clear();
     gBuildSegmentsMemo.probeStructuralEntries.clear();
     gBuildSegmentsMemo.dispatchStructuralEntries.clear();
     gBuildSegmentsMemo.slots = slots;
+    ++gBuildSegmentsMemo.epoch;
   }
   ++gBuildSegmentsMemo.depth;
   kernelspec::beginBuildSegmentsShapeMemo(slots);
@@ -2457,11 +2566,13 @@ void endBuildSegmentsAdmissionMemo() {
       gBuildSegmentsMemo.prefixFails.clear();
       gBuildSegmentsMemo.prefixStates.clear();
       gBuildSegmentsMemo.mixedRanges.clear();
+      gBuildSegmentsMemo.describedSlots.clear();
       gBuildSegmentsMemo.missingShapeRejections.clear();
       gBuildSegmentsMemo.pass1StructuralEntries.clear();
       gBuildSegmentsMemo.probeStructuralEntries.clear();
       gBuildSegmentsMemo.dispatchStructuralEntries.clear();
       gBuildSegmentsMemo.slots = nullptr;
+      ++gBuildSegmentsMemo.epoch;
     }
   }
 }
@@ -2472,11 +2583,46 @@ void resetBuildSegmentsLiveMemoEntries() {
     gBuildSegmentsMemo.prefixFails.clear();
     gBuildSegmentsMemo.prefixStates.clear();
     gBuildSegmentsMemo.mixedRanges.clear();
+    gBuildSegmentsMemo.describedSlots.clear();
     gBuildSegmentsMemo.missingShapeRejections.clear();
+    ++gBuildSegmentsMemo.epoch;
     // Preserve probeStructuralEntries (content-keyed on exact live SlotDescriptor)
     // and producerByOutSlot (immutable slot wiring).
   }
   kernelspec::clearBuildSegmentsShapeMemoResolved();
+}
+
+uint64_t buildSegmentsAdmissionMemoEpoch() { return gBuildSegmentsMemo.epoch; }
+
+bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engine,
+                                      const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
+                                      int slotIndex, bool& isRawOut) {
+  isRawOut = false;
+  if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots ||
+      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+    return false;
+  }
+  const int readableTotal = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
+  BuildSegmentsMissingShapeKey shapeMissKey;
+  shapeMissKey.slotIndex = slotIndex;
+  shapeMissKey.totalSlots = readableTotal;
+  shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
+  shapeMissKey.liveOutputSlots = request.liveOutputSlots;
+  shapeMissKey.numLiveOutputSlots = request.numLiveOutputSlots;
+  shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
+  shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+  if (gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey) !=
+      gBuildSegmentsMemo.missingShapeRejections.end()) {
+    isRawOut = false;
+    return true;
+  }
+  const std::string slotKey = buildSegmentsSlotKey(engine, device, request, readableTotal, slotIndex);
+  auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
+  if (it == gBuildSegmentsMemo.slotEntries.end()) return false;
+  const kernelspec::RowDispatch& dispatch = it->second.member;
+  isRawOut = dispatch.hasProgram() && dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+             dispatch.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
+  return true;
 }
 
 // O(1)-amortized prefix memo for tritonMixedSegmentRejection during buildSegments():

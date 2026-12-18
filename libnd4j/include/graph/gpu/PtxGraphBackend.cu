@@ -98,12 +98,20 @@ bool PtxGraphBackend::isAvailable() const {
     DSP_DIAG(BACKEND, "PtxGraphBackend: unavailable: no current CUDA device");
     return false;
   }
+  static std::atomic<uint64_t> s_availableDeviceMask{0};
+  if (device >= 0 && device < 64 &&
+      (s_availableDeviceMask.load(std::memory_order_acquire) & (1ULL << device)) != 0) {
+    return true;
+  }
   jitRegisterDeviceProfiles(kernelspec::kEnginePtx);
   kernelspec::DeviceProfile profile;
   const std::string reason = kernelspec::findDeviceProfile(kernelspec::kEnginePtx, device, profile);
   if (!reason.empty()) {
     DSP_DIAG(BACKEND, "PtxGraphBackend: device %d unavailable: %s", device, reason.c_str());
     return false;
+  }
+  if (device >= 0 && device < 64) {
+    s_availableDeviceMask.fetch_or(1ULL << device, std::memory_order_release);
   }
   return true;
 }
