@@ -39,6 +39,24 @@ SD_LIB_HIDDEN void rmsNorm(
     double epsilon);
 
 /**
+ * Fused Gated RMS Normalization (+ optional output dtype cast):
+ *   output = cast(rmsNorm(input, gamma, eps) * act(gate), output->dataType())
+ * where act is SiLU/Swish (gateAct == 1) or Sigmoid (gateAct == 2).
+ *
+ * Eliminates intermediate normalized/gated buffers and trailing cast kernels.
+ * input and gate share shape and floating dtype; output may use any floating
+ * dtype (e.g. HALF/BFLOAT16/FLOAT32/DOUBLE).
+ */
+SD_LIB_HIDDEN void rmsNormGated(
+    LaunchContext* context,
+    NDArray* input,
+    NDArray* gamma,
+    NDArray* gate,
+    NDArray* output,
+    double epsilon,
+    int gateAct);
+
+/**
  * Backward of rmsNorm over the last axis. gamma and gradGamma are optional
  * (gradGamma requires gamma). The arithmetic runs in FLOAT32, or DOUBLE when
  * a DOUBLE operand participates; gradIn and gradGamma keep their own dtypes

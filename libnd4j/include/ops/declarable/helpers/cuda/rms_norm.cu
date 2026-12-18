@@ -159,6 +159,231 @@ void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* ou
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
     NDArray::registerSpecialUse({output}, {input, gamma});
 }
+
+template <typename AccT>
+static SD_DEVICE SD_INLINE AccT rmsGatedAct(AccT z, int gateAct) {
+    const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + math::sd_exp<AccT, AccT>(-z));
+    return gateAct == 1 ? (z * sig) : sig;
+}
+
+// 0-barrier 1-warp-per-row vectorized kernel for contiguous FLOAT32 input/gamma/gate
+// with cols <= 512 and cols % 4 == 0 (e.g. Qwen3.5 GDN post-norm cols=128 -> 1 float4/lane,
+// 5 warp shuffles, 0 __syncthreads, 0 shared memory, 0 stack spills, single coalesced store).
+template <typename OutT>
+static SD_KERNEL void rmsNormGatedWarpF32Kernel(
+    const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ gate,
+    OutT* __restrict__ out, LongType rows, LongType cols, float epsilon, int gateAct) {
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int warpInBlock = threadIdx.x >> 5;
+    const unsigned int warpsPerBlock = blockDim.x >> 5;
+    const LongType globalWarp = static_cast<LongType>(blockIdx.x) * warpsPerBlock + warpInBlock;
+    const LongType totalWarps = static_cast<LongType>(gridDim.x) * warpsPerBlock;
+    const LongType vecCols = cols >> 2;
+
+    auto storeVec4 = [](OutT* outRow, LongType v, float r0, float r1, float r2, float r3) {
+        if constexpr (std::is_same<OutT, float>::value) {
+            reinterpret_cast<float4*>(outRow)[v] = make_float4(r0, r1, r2, r3);
+        } else if constexpr (sizeof(OutT) == 2) {
+            OutT packed[4] = {static_cast<OutT>(r0), static_cast<OutT>(r1),
+                              static_cast<OutT>(r2), static_cast<OutT>(r3)};
+            uint2 u;
+            memcpy(&u, packed, sizeof(uint2));
+            reinterpret_cast<uint2*>(outRow)[v] = u;
+        } else {
+            const LongType c = v << 2;
+            outRow[c + 0] = static_cast<OutT>(r0);
+            outRow[c + 1] = static_cast<OutT>(r1);
+            outRow[c + 2] = static_cast<OutT>(r2);
+            outRow[c + 3] = static_cast<OutT>(r3);
+        }
+    };
+
+    if (vecCols == 32) {
+        for (LongType row = globalWarp; row < rows; row += totalWarps) {
+            const float4* xRow = reinterpret_cast<const float4*>(x + row * 128);
+            const float4* gRow = reinterpret_cast<const float4*>(gamma);
+            const float4* zRow = reinterpret_cast<const float4*>(gate + row * 128);
+            OutT* outRow = out + row * 128;
+
+            const float4 xv = __ldg(xRow + lane);
+            const float4 gv = __ldg(gRow + lane);
+            const float4 zv = __ldg(zRow + lane);
+            float sumSq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+            for (int off = 16; off > 0; off >>= 1) {
+                sumSq += __shfl_xor_sync(0xffffffffu, sumSq, off);
+            }
+            const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
+            const float r0 = (xv.x * invRms * gv.x) * rmsGatedAct<float>(zv.x, gateAct);
+            const float r1 = (xv.y * invRms * gv.y) * rmsGatedAct<float>(zv.y, gateAct);
+            const float r2 = (xv.z * invRms * gv.z) * rmsGatedAct<float>(zv.z, gateAct);
+            const float r3 = (xv.w * invRms * gv.w) * rmsGatedAct<float>(zv.w, gateAct);
+            storeVec4(outRow, lane, r0, r1, r2, r3);
+        }
+        return;
+    }
+
+    for (LongType row = globalWarp; row < rows; row += totalWarps) {
+        const float4* xRow = reinterpret_cast<const float4*>(x + row * cols);
+        const float4* gRow = reinterpret_cast<const float4*>(gamma);
+        const float4* zRow = reinterpret_cast<const float4*>(gate + row * cols);
+        OutT* outRow = out + row * cols;
+
+        float sumSq = 0.0f;
+        for (LongType v = lane; v < vecCols; v += 32) {
+            const float4 xv = __ldg(xRow + v);
+            sumSq += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sumSq += __shfl_xor_sync(0xffffffffu, sumSq, off);
+        }
+        const float invRms = 1.0f / sqrtf(sumSq / static_cast<float>(cols) + epsilon);
+
+        for (LongType v = lane; v < vecCols; v += 32) {
+            const float4 xv = __ldg(xRow + v);
+            const float4 gv = __ldg(gRow + v);
+            const float4 zv = __ldg(zRow + v);
+            const float r0 = (xv.x * invRms * gv.x) * rmsGatedAct<float>(zv.x, gateAct);
+            const float r1 = (xv.y * invRms * gv.y) * rmsGatedAct<float>(zv.y, gateAct);
+            const float r2 = (xv.z * invRms * gv.z) * rmsGatedAct<float>(zv.z, gateAct);
+            const float r3 = (xv.w * invRms * gv.w) * rmsGatedAct<float>(zv.w, gateAct);
+            storeVec4(outRow, v, r0, r1, r2, r3);
+        }
+    }
+}
+
+template <typename T, typename G, typename OutT>
+static SD_KERNEL void rmsNormGatedGenericKernel(
+    const T* x, const G* g, const T* gate, OutT* out,
+    const LongType* xInfo, const LongType* gateInfo, const LongType* outInfo,
+    LongType gs, LongType rows, LongType cols, double epsilon, int gateAct,
+    bool xDenseC, bool gateDenseC, bool outDenseC) {
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, OutT>::type>::type;
+    extern __shared__ double rmsGatedShmem[];
+    auto* warpSums = reinterpret_cast<AccT*>(rmsGatedShmem);
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int warp = threadIdx.x >> 5;
+    const unsigned int numWarps = blockDim.x >> 5;
+    const LongType xs = shape::stride(xInfo)[shape::rank(xInfo) - 1];
+    const LongType gates = shape::stride(gateInfo)[shape::rank(gateInfo) - 1];
+    const LongType outs = shape::stride(outInfo)[shape::rank(outInfo) - 1];
+    const int xRank = shape::rank(xInfo);
+    const int gateRank = shape::rank(gateInfo);
+    const int outRank = shape::rank(outInfo);
+
+    for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+        LongType xBase = row * cols;
+        LongType gateBase = row * cols;
+        LongType outBase = row * cols;
+        if (!xDenseC) {
+            LongType coords[SD_MAX_RANK];
+            INDEX2COORDS(row * cols, xRank, shape::shapeOf(xInfo), coords);
+            COORDS2INDEX(xRank, shape::stride(xInfo), coords, xBase);
+        }
+        if (!gateDenseC) {
+            LongType coords[SD_MAX_RANK];
+            INDEX2COORDS(row * cols, gateRank, shape::shapeOf(gateInfo), coords);
+            COORDS2INDEX(gateRank, shape::stride(gateInfo), coords, gateBase);
+        }
+        if (!outDenseC) {
+            LongType coords[SD_MAX_RANK];
+            INDEX2COORDS(row * cols, outRank, shape::shapeOf(outInfo), coords);
+            COORDS2INDEX(outRank, shape::stride(outInfo), coords, outBase);
+        }
+        AccT sumSq = static_cast<AccT>(0);
+        for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
+            const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
+            sumSq += xv * xv;
+        }
+        sumSq = sd::device::warpReduceSum<AccT>(sumSq);
+        if (lane == 0) warpSums[warp] = sumSq;
+        __syncthreads();
+        AccT total = static_cast<AccT>(0);
+        if (warp == 0) {
+            total = (lane < numWarps) ? warpSums[lane] : static_cast<AccT>(0);
+            total = sd::device::warpReduceSum<AccT>(total);
+            if (lane == 0) {
+                warpSums[0] = static_cast<AccT>(1) /
+                              math::sd_sqrt<AccT, AccT>(total / static_cast<AccT>(cols) + static_cast<AccT>(epsilon));
+            }
+        }
+        __syncthreads();
+        const AccT invRms = warpSums[0];
+        for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
+            const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
+            const AccT gv = g != nullptr ? static_cast<AccT>(g[c * gs]) : static_cast<AccT>(1);
+            const AccT zv = static_cast<AccT>(gate[gateBase + c * gates]);
+            const AccT res = (xv * invRms * gv) * rmsGatedAct<AccT>(zv, gateAct);
+            out[outBase + c * outs] = static_cast<OutT>(res);
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+template <typename T, typename G, typename OutT>
+static void launchRmsNormGated(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* gate,
+                               NDArray* output, double epsilon, int gateAct) {
+    const LongType cols = input->sizeAt(-1);
+    const LongType rows = input->lengthOf() / cols;
+    const bool xDenseC = input->ordering() == 'c' && shape::strideDescendingCAscendingF(input->shapeInfo());
+    const bool gateDenseC = gate->ordering() == 'c' && shape::strideDescendingCAscendingF(gate->shapeInfo());
+    const bool outDenseC = output->ordering() == 'c' && shape::strideDescendingCAscendingF(output->shapeInfo());
+    const bool gContig = gamma != nullptr && gamma->strideAt(0) == 1;
+    auto* stream = context->getCudaStream();
+
+    if constexpr (std::is_same<T, float>::value && std::is_same<G, float>::value) {
+        const auto* xPtr = static_cast<const float*>(input->specialBuffer());
+        const auto* gPtr = gamma != nullptr ? static_cast<const float*>(gamma->specialBuffer()) : nullptr;
+        const auto* gatePtr = static_cast<const float*>(gate->specialBuffer());
+        auto* outPtr = static_cast<OutT*>(output->specialBuffer());
+        constexpr size_t outVecAlign = (sizeof(OutT) == 2) ? 8u : (sizeof(OutT) == 4 ? 16u : sizeof(OutT));
+        const bool aligned = (gPtr != nullptr) &&
+                             ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(gatePtr) & 15u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(outPtr) & (outVecAlign - 1u)) == 0u);
+        if (xDenseC && gateDenseC && outDenseC && gContig && aligned &&
+            cols >= 4 && cols <= 512 && (cols & 3) == 0) {
+            const dim3 dims = rmsLaunchDims(context, cols);
+            const unsigned int warpsPerBlock = std::max<unsigned int>(1u, dims.y / 32u);
+            const unsigned int threads = warpsPerBlock * 32u;
+            const unsigned int neededBlocks = static_cast<unsigned int>((rows + warpsPerBlock - 1) / warpsPerBlock);
+            const unsigned int blocks = std::min<unsigned int>(dims.x, std::max<unsigned int>(1u, neededBlocks));
+            rmsNormGatedWarpF32Kernel<OutT><<<blocks, threads, 0, *stream>>>(
+                xPtr, gPtr, gatePtr, outPtr, rows, cols, static_cast<float>(epsilon), gateAct);
+            if (!DebugHelper::streamIsBeingCaptured(stream)) {
+                DebugHelper::checkGlobalErrorCode("rmsNormGatedWarpF32Kernel failed");
+            }
+            return;
+        }
+    }
+
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, OutT>::type>::type;
+    const dim3 dims = rmsLaunchDims(context, cols);
+    const size_t shared = static_cast<size_t>(dims.y / 32u) * sizeof(AccT);
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
+    rmsNormGatedGenericKernel<T, G, OutT><<<blocks, dims.y, shared, *stream>>>(
+        static_cast<const T*>(input->specialBuffer()),
+        gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
+        static_cast<const T*>(gate->specialBuffer()),
+        static_cast<OutT*>(output->specialBuffer()),
+        input->specialShapeInfo(), gate->specialShapeInfo(), output->specialShapeInfo(),
+        gamma != nullptr ? gamma->strideAt(0) : 1,
+        rows, cols, epsilon, gateAct, xDenseC, gateDenseC, outDenseC);
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+        DebugHelper::checkGlobalErrorCode("rmsNormGatedGenericKernel failed");
+    }
+}
+
+void rmsNormGated(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* gate,
+                  NDArray* output, double epsilon, int gateAct) {
+    if (input->isEmpty()) return;
+    NDArray::prepareSpecialUse({output}, {input, gamma, gate});
+    const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
+    BUILD_TRIPLE_SELECTOR(input->dataType(), gammaType, output->dataType(), launchRmsNormGated,
+                          (context, input, gamma, gate, output, epsilon, gateAct),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+    NDArray::registerSpecialUse({output}, {input, gamma, gate});
+}
 #endif
 
 #if NOT_EXCLUDED(OP_skip_rms_norm)

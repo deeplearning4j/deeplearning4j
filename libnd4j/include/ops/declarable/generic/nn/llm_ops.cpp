@@ -84,15 +84,36 @@ static void validateRmsShapes(const LongType* x, const LongType* gamma, double e
 //////////////////////////////////////////////////////////////////////////
 // rms_norm - Root Mean Square Layer Normalization
 #if NOT_EXCLUDED(OP_rms_norm)
+static DataType rmsNormResolveOutputDtype(DataType inputDt, LongType outDtypeCode) {
+    if (outDtypeCode == 1) return DataType::HALF;
+    if (outDtypeCode == 2) return DataType::BFLOAT16;
+    if (outDtypeCode == 3) return DataType::FLOAT32;
+    return inputDt;
+}
+
 CUSTOM_OP_IMPL(rms_norm, 1, 1, false, 0, 0) {
     auto input = INPUT_VARIABLE(0);
     auto output = OUTPUT_VARIABLE(0);
 
     NDArray* gamma = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
+    NDArray* gate = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;
     double eps = block.getTArguments()->size() > 0 ? T_ARG(0) : 1e-5f;
 
-    REQUIRE_TRUE(block.width() <= 2, 0, "rms_norm: expected input and optional gamma");
+    REQUIRE_TRUE(block.width() <= 3, 0, "rms_norm: expected 1..3 inputs (input [, gamma [, gate]])");
     validateRmsShapes(input->shapeInfo(), gamma != nullptr ? gamma->shapeInfo() : nullptr, eps);
+    if (gate != nullptr) {
+        const int gateAct = block.numI() > 0 ? static_cast<int>(INT_ARG(0)) : 1;
+        const LongType outDtypeCode = block.numI() > 1 ? INT_ARG(1) : 0;
+        const DataType expectedOutDt = rmsNormResolveOutputDtype(input->dataType(), outDtypeCode);
+        REQUIRE_TRUE(gateAct == 1 || gateAct == 2, 0,
+                     "rms_norm: gated mode requires gateAct 1 (swish) or 2 (sigmoid), got %d", gateAct);
+        REQUIRE_TRUE(gate->dataType() == input->dataType() && gate->isSameShape(input), 0,
+                     "rms_norm: gate must match input shape and dtype");
+        REQUIRE_TRUE(output->dataType() == expectedOutDt && output->isSameShape(input), 0,
+                     "rms_norm: gated output must match input shape and requested dtype");
+        helpers::rmsNormGated(block.launchContext(), input, gamma, gate, output, eps, gateAct);
+        return Status::OK;
+    }
     REQUIRE_TRUE(output->dataType() == input->dataType() && output->isSameShape(input), 0,
                  "rms_norm: output must match input shape and dtype");
     helpers::rmsNorm(block.launchContext(), input, gamma, output, eps);
@@ -102,11 +123,16 @@ CUSTOM_OP_IMPL(rms_norm, 1, 1, false, 0, 0) {
 
 DECLARE_SHAPE_FN(rms_norm) {
     auto inShape = inputShape->at(0);
-    REQUIRE_TRUE(inputShape->size() <= 2, 0, "rms_norm: expected input and optional gamma");
+    REQUIRE_TRUE(inputShape->size() <= 3, 0, "rms_norm: expected 1..3 inputs (input [, gamma [, gate]])");
     validateRmsShapes(inShape, inputShape->size() > 1 ? inputShape->at(1) : nullptr,
                       block.numT() > 0 ? T_ARG(0) : 1e-5f);
+    DataType outDt = ArrayOptions::dataType(inShape);
+    if (inputShape->size() == 3) {
+        const LongType outDtypeCode = block.numI() > 1 ? INT_ARG(1) : 0;
+        outDt = rmsNormResolveOutputDtype(outDt, outDtypeCode);
+    }
     return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
-        ArrayOptions::dataType(inShape), shape::order(inShape), shape::rank(inShape), shape::shapeOf(inShape),
+        outDt, shape::order(inShape), shape::rank(inShape), shape::shapeOf(inShape),
         shape::isEmptyConst(inShape) ? ARRAY_EMPTY : 0));
 }
 

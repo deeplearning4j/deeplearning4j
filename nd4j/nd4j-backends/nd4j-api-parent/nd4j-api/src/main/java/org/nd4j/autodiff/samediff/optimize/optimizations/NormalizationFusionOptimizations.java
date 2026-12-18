@@ -51,9 +51,13 @@ import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -1452,6 +1456,161 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
                 long[] sh = v.getShape();
                 return sh == null || sh.length >= 2;
             }
+            return true;
+        }
+    }
+
+    /**
+     * Fuses Gated RMSNorm (+ optional trailing output cast) on CUDA and CPU backends:
+     *
+     * <pre>
+     *   norm = rms_norm(x, gamma, eps)
+     *   gated = swish_mul(z, norm)
+     *   [out = cast(gated, HALF|BFLOAT16|FLOAT)]
+     * =&gt;
+     *   out = rms_norm(x, gamma, z, eps, iArgs=[1, outDtypeCode])
+     * </pre>
+     *
+     * Eliminates the intermediate normalized tensor round-trip and trailing swish_mul+cast
+     * kernel (18 kernels + 720 KB/step of global memory traffic on Qwen3.5-0.8B).
+     */
+    public static class FuseRmsNormGated implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS =
+                Collections.singleton(SwishMul.class);
+
+        private static final boolean SUPPORTED_BACKEND;
+        static {
+            String backend = null;
+            try {
+                backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            } catch (Exception ignored) {
+                // Keep false if backend info is unavailable.
+            }
+            SUPPORTED_BACKEND = "CUDA".equalsIgnoreCase(backend) || "CPU".equalsIgnoreCase(backend);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp swishOp,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!SUPPORTED_BACKEND || !(swishOp.getOp() instanceof SwishMul)) {
+                return false;
+            }
+            List<String> swishInputs = swishOp.getInputsToOp();
+            List<String> swishOutputs = swishOp.getOutputsOfOp();
+            if (swishInputs == null || swishInputs.size() != 2 || swishOutputs == null || swishOutputs.size() != 1) {
+                return false;
+            }
+            // swish_mul(z, normOut) computes swish(z) * normOut.
+            String gateName = swishInputs.get(0);
+            String normOutName = swishInputs.get(1);
+            String swishOutName = swishOutputs.get(0);
+
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(normOutName)) {
+                return false;
+            }
+            Variable normOutVar = helper != null ? helper.getVariable(normOutName) : sd.getVariables().get(normOutName);
+            if (normOutVar == null || normOutVar.getOutputOfOp() == null) {
+                return false;
+            }
+            List<String> normUsers = normOutVar.getInputsForOp();
+            if (normUsers == null || normUsers.size() != 1 || !swishOp.getName().equals(normUsers.get(0))) {
+                return false;
+            }
+            SameDiffOp rmsOp = helper != null
+                    ? helper.getOp(normOutVar.getOutputOfOp())
+                    : sd.getOps().get(normOutVar.getOutputOfOp());
+            if (rmsOp == null || !(rmsOp.getOp() instanceof RmsNorm)) {
+                return false;
+            }
+            List<String> rmsInputs = rmsOp.getInputsToOp();
+            List<String> rmsOutputs = rmsOp.getOutputsOfOp();
+            if (rmsInputs == null || rmsInputs.size() != 2 || rmsOutputs == null || rmsOutputs.size() != 1) {
+                return false;
+            }
+            String xName = rmsInputs.get(0);
+            String gammaName = rmsInputs.get(1);
+            SDVariable xVar = sd.getVariable(xName);
+            SDVariable gammaVar = sd.getVariable(gammaName);
+            SDVariable gateVar = sd.getVariable(gateName);
+            if (xVar == null || gammaVar == null || gateVar == null) {
+                return false;
+            }
+            if (!xVar.dataType().isFPType() || !gammaVar.dataType().isFPType()
+                    || gateVar.dataType() != xVar.dataType()) {
+                return false;
+            }
+            long[] xShape = xVar.getShape();
+            long[] zShape = gateVar.getShape();
+            if (xShape != null && zShape != null && !Arrays.equals(xShape, zShape)) {
+                return false;
+            }
+
+            // Optionally fold a sole-consumer trailing Cast(HALF|BFLOAT16|FLOAT) into the fused kernel.
+            SameDiffOp castOp = null;
+            String finalOutName = swishOutName;
+            int outDtypeCode = 0;
+            if (graphOutputs == null || !graphOutputs.contains(swishOutName)) {
+                Variable swishOutVar = helper != null ? helper.getVariable(swishOutName) : sd.getVariables().get(swishOutName);
+                if (swishOutVar != null && swishOutVar.getInputsForOp() != null && swishOutVar.getInputsForOp().size() == 1) {
+                    String nextOpName = swishOutVar.getInputsForOp().get(0);
+                    SameDiffOp nextOp = helper != null ? helper.getOp(nextOpName) : sd.getOps().get(nextOpName);
+                    if (nextOp != null && nextOp.getOp() instanceof Cast
+                            && nextOp.getInputsToOp() != null && nextOp.getInputsToOp().size() == 1
+                            && nextOp.getOutputsOfOp() != null && nextOp.getOutputsOfOp().size() == 1) {
+                        String candOutName = nextOp.getOutputsOfOp().get(0);
+                        SDVariable candOut = sd.getVariable(candOutName);
+                        if (candOut != null) {
+                            DataType targetDt = candOut.dataType();
+                            int code = targetDt == DataType.HALF ? 1
+                                    : (targetDt == DataType.BFLOAT16 ? 2
+                                    : (targetDt == DataType.FLOAT ? 3 : 0));
+                            if (code != 0) {
+                                castOp = nextOp;
+                                finalOutName = candOutName;
+                                outDtypeCode = targetDt == xVar.dataType() ? 0 : code;
+                            }
+                        }
+                    }
+                }
+            }
+
+            RmsNorm rmsFn = (RmsNorm) rmsOp.getOp();
+            double eps = rmsFn.numTArguments() > 0 ? rmsFn.getTArgument(0) : rmsFn.getEpsilon();
+
+            SDVariable fusedOut = new RmsNorm(sd, xVar, gammaVar, gateVar, eps, 1, outDtypeCode).outputVariable();
+            String tempOutName = fusedOut.name();
+
+            OptimizationUtils.replaceOpInputsWith(sd, helper, finalOutName, tempOutName);
+            boolean wasGraphOutput = graphOutputs != null && graphOutputs.remove(finalOutName);
+
+            if (castOp != null) {
+                OptimizationUtils.removeOp(sd, helper, castOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, finalOutName);
+            }
+            OptimizationUtils.removeOp(sd, helper, swishOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, swishOutName);
+            OptimizationUtils.removeOp(sd, helper, rmsOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, normOutName);
+
+            sd.renameVariable(tempOutName, finalOutName);
+            if (helper != null) {
+                helper.updateVariable(tempOutName, null);
+                helper.updateVariable(finalOutName, sd.getVariables().get(finalOutName));
+            }
+            if (wasGraphOutput) {
+                graphOutputs.add(finalOutName);
+            }
+
+            log.debug("FuseRmsNormGated: fused rms_norm '{}' + swish_mul '{}'{} -> rms_norm(gated, outCode={})",
+                    rmsOp.getName(), swishOp.getName(),
+                    castOp != null ? (" + cast '" + castOp.getName() + "'") : "", outDtypeCode);
             return true;
         }
     }

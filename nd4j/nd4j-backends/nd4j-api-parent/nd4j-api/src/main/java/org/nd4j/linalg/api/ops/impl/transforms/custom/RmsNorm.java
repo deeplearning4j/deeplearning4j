@@ -69,6 +69,20 @@ public class RmsNorm extends DynamicCustomOp {
     }
 
     /**
+     * Create fused Gated RmsNorm (+ optional output cast):
+     * {@code output = cast(rmsNorm(input, gamma, eps) * act(gate), outDtype)}
+     * where {@code gateAct} is 1 (SiLU/Swish) or 2 (Sigmoid) and {@code outDtypeCode} is
+     * 0 (match input), 1 (HALF), 2 (BFLOAT16), or 3 (FLOAT32).
+     */
+    public RmsNorm(SameDiff sameDiff, SDVariable input, SDVariable gamma, SDVariable gate,
+                   double epsilon, int gateAct, int outDtypeCode) {
+        super(null, sameDiff, new SDVariable[]{input, gamma, gate}, false);
+        this.epsilon = epsilon;
+        addTArgument(epsilon);
+        addIArgument(gateAct, outDtypeCode);
+    }
+
+    /**
      * Create RmsNorm with input and gamma, default epsilon.
      */
     public RmsNorm(SameDiff sameDiff, SDVariable input, SDVariable gamma) {
@@ -148,7 +162,14 @@ public class RmsNorm extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
-        return Collections.singletonList(inputDataTypes.get(0));
+        DataType outDt = inputDataTypes.get(0);
+        if (inputDataTypes.size() == 3 && numIArguments() > 1) {
+            long code = getIArgument(1);
+            if (code == 1L) outDt = DataType.HALF;
+            else if (code == 2L) outDt = DataType.BFLOAT16;
+            else if (code == 3L) outDt = DataType.FLOAT;
+        }
+        return Collections.singletonList(outDt);
     }
 
     @Override

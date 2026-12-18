@@ -865,6 +865,77 @@ void skipRmsNorm(LaunchContext* context, NDArray* input, NDArray* skip, NDArray*
 }
 #endif
 
+#if NOT_EXCLUDED(OP_rms_norm)
+template <typename T, typename G, typename OutT>
+static void rmsNormGated_(NDArray* input, NDArray* gamma, NDArray* gate, NDArray* output,
+                          double epsilon, int gateAct) {
+    if (input->isEmpty()) return;
+    const LongType rowLen = input->sizeAt(-1);
+    const LongType numRows = input->lengthOf() / rowLen;
+    const LongType xs = input->strideAt(-1);
+    const LongType gates = gate->strideAt(-1);
+    const LongType outs = output->strideAt(-1);
+    const LongType gs = gamma != nullptr ? gamma->strideAt(0) : 1;
+    const T* x = input->bufferAsT<T>();
+    const G* g = gamma != nullptr ? gamma->bufferAsT<G>() : nullptr;
+    const T* z = gate->bufferAsT<T>();
+    OutT* out = output->bufferAsT<OutT>();
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, OutT>::type>::type;
+    const LongType* xShape = input->shapeInfo();
+    const LongType* zShape = gate->shapeInfo();
+    const LongType* oShape = output->shapeInfo();
+    const bool simpleRows = (numRows == 1) ||
+                            (input->ordering() == 'c' && gate->ordering() == 'c' && output->ordering() == 'c' &&
+                             shape::strideDescendingCAscendingF(const_cast<LongType*>(xShape)) &&
+                             shape::strideDescendingCAscendingF(const_cast<LongType*>(zShape)) &&
+                             shape::strideDescendingCAscendingF(const_cast<LongType*>(oShape)));
+    auto func = PRAGMA_THREADS_FOR {
+        for (auto row = start; row < stop; row += increment) {
+            const LongType xo = simpleRows ? (row * rowLen) : rmsRowOffset(row, xShape);
+            const LongType zo = simpleRows ? (row * rowLen) : rmsRowOffset(row, zShape);
+            const LongType oo = simpleRows ? (row * rowLen) : rmsRowOffset(row, oShape);
+            AccT sumSq = static_cast<AccT>(0);
+            for (LongType i = 0; i < rowLen; ++i) {
+                const AccT v = static_cast<AccT>(x[xo + i * xs]);
+                sumSq += v * v;
+            }
+            const AccT invRms = static_cast<AccT>(1) /
+                                math::sd_sqrt<AccT, AccT>(sumSq / static_cast<AccT>(rowLen) +
+                                                          static_cast<AccT>(epsilon));
+            for (LongType i = 0; i < rowLen; ++i) {
+                const AccT xv = static_cast<AccT>(x[xo + i * xs]);
+                const AccT gv = g != nullptr ? static_cast<AccT>(g[i * gs]) : static_cast<AccT>(1);
+                const AccT zv = static_cast<AccT>(z[zo + i * gates]);
+                const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + math::sd_exp<AccT, AccT>(-zv));
+                const AccT act = gateAct == 1 ? (zv * sig) : sig;
+                out[oo + i * outs] = static_cast<OutT>((xv * invRms * gv) * act);
+            }
+        }
+    };
+    if (numRows <= 1 || numRows * rowLen < 2048) {
+        func(0, 0, numRows, 1);
+    } else {
+        samediff::Threads::parallel_tad(func, 0, numRows);
+    }
+}
+
+void rmsNormGated(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* gate,
+                  NDArray* output, double epsilon, int gateAct) {
+    if (input->isEmpty()) return;
+    (void)context;
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+    NDArray::preparePrimaryUse({output}, {input, gamma, gate});
+#endif
+    const auto gammaType = gamma != nullptr ? gamma->dataType() : input->dataType();
+    BUILD_TRIPLE_SELECTOR(input->dataType(), gammaType, output->dataType(), rmsNormGated_,
+                          (input, gamma, gate, output, epsilon, gateAct),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+    NDArray::registerPrimaryUse({output}, {input, gamma, gate});
+#endif
+}
+#endif
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
