@@ -4979,11 +4979,14 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   //       segment with stale baked device addresses (→ err700).
   // markArgsCurrent() is called unconditionally so case (b) is always cleared
   // after the segment is successfully replayed in the normal path.
+#if HAVE_TRITON
+  auto* const tritonBackend =
+      dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
+#endif
+
   const bool argsRefreshedThisCall = seg.exec.needsArgRefresh();
   if (argsRefreshedThisCall) {
 #if HAVE_TRITON
-    auto* tritonBackend =
-        dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
     if (tritonBackend != nullptr) {
       auto refreshStatus = tritonBackend->refreshArgTablesForReplay(
           seg, externalArrays, numExt, outputSlots_, totalOutputSlots_, stream);
@@ -5080,10 +5083,10 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   // so steady-state replays with unchanged addresses hit Triton's O(1)
   // aliasPreflightPassed_ generation cache instead of allocating per-slot vectors
   // and linearly scanning cache_ on every monolithic segment launch.
-  if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
+  if (tritonBackend != nullptr) {
     const bool addressesUnchanged =
         !argsRefreshedThisCall && inputAddressesVerified && slotAddressesVerified;
-    auto aliasStatus = backend->preflightAliasBindings(
+    auto aliasStatus = tritonBackend->preflightAliasBindings(
         seg, externalArrays, numExt, outputSlots_, totalOutputSlots_, addressesUnchanged);
     if (aliasStatus != Status::OK) return aliasStatus;
   }
@@ -5134,28 +5137,100 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   // Without this, replay returns capture-time/clobbered values deterministically
   // (tripleViewChain / static-KV divergence class).
   if (!seg.exec.excludedViewSlotIndices.empty()) {
-    int liveViewCount = 0;
-    SyncOverride liveViewSync(*this, "live_excluded_view_ops");
-    ScopedDspGapStream liveViewGapGuard(
-        stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr);
-    for (int s : seg.exec.excludedViewSlotIndices) {
-      if (s < seg.def.startSlot || s > seg.def.endSlot || s < 0 || s >= numSlots_) continue;
-      auto liveStatus = executeSlot(s, externalArrays, numExt, stream);
-      if (liveStatus != Status::OK) {
-        DSP_DIAG(EXECUTE,
-                 "%s: live excluded-view slot %d (%s) FAILED status=%s (%d)",
-                 diagTag, s, slots_[s].ident.opName.c_str(),
-                 dsp::dspStatusName(liveStatus), static_cast<int>(liveStatus));
-        // This buffer feeds the captured graph. Launching after a failed refresh
-        // would knowingly consume stale state, so fail before graph launch.
-        return liveStatus;
+    // Fast-path: a zero-copy view/identity slot with no dynamic ViewOffsetFn
+    // whose output NDArray STILL points to its live input0's exact DataBuffer,
+    // offset, dtype, length, and frozen cached shapeInfo needs no live
+    // executeSlot() call (0 GPU kernels, 0 bytes copied — its alias metadata is
+    // already live and verified). Materializing views (outDb != in0Db, e.g.
+    // tripleViewChain reshape of non-contiguous permute), ViewOffsetFn slices,
+    // value-dependent shapes, or changed buffers still execute live below.
+    auto canSkipLiveExcludedViewSlot = [&](int s, int& outSiOut) -> bool {
+      outSiOut = -1;
+      if (planLifecycle_.isSlotBySlot()) return false;
+      const NativeSlot& slot = slots_[s];
+      const bool isZeroCopyViewOrIdentity =
+          (slot.isViewCapableOp() && slot.slotPhase.isViewProducer) || slot.isIdentityOp();
+      if (!isZeroCopyViewOrIdentity || slot.hasValueDependentShape()) return false;
+      if (slot.wiring.numOutputs != 1 || slot.wiring.numInputs < 1 ||
+          slot.wiring.outputSlotIndices == nullptr ||
+          slot.wiring.inputSourceIndices == nullptr) {
+        return false;
       }
-      liveViewCount++;
+      const auto* opDesc =
+          (slot.ident.op != nullptr) ? slot.ident.op->getOpDescriptor() : nullptr;
+      if (opDesc == nullptr || opDesc->getViewOffsetFn() != nullptr) return false;
+      const int outSi = slot.wiring.outputSlotIndices[0];
+      if (outSi < 0 || outSi >= totalOutputSlots_) return false;
+      NDArray* outArr = outputSlots_[outSi];
+      if (outArr == nullptr || outArr->isEmpty()) return false;
+      NDArray* in0Arr = resolveViewInput(slot.wiring.inputSourceIndices[0], externalArrays, numExt);
+      if (in0Arr == nullptr || in0Arr->isEmpty()) return false;
+      DataBuffer* outDb = outArr->dataBuffer();
+      if (outDb == nullptr || outDb != in0Arr->dataBuffer() ||
+          !outDb->isValid() || outDb->isClosed()) {
+        return false;
+      }
+      if (outArr->offset() != in0Arr->offset() ||
+          outArr->dataType() != in0Arr->dataType() ||
+          outArr->lengthOf() != in0Arr->lengthOf()) {
+        return false;
+      }
+      if (!slot.shapeCacheValid() || slot.shapeCache.cachedOutputShapes.empty() ||
+          slot.shapeCache.cachedOutputShapes[0] == nullptr ||
+          outArr->shapeInfo() != slot.shapeCache.cachedOutputShapes[0]) {
+        return false;
+      }
+      outSiOut = outSi;
+      return true;
+    };
+
+    int liveViewCount = 0;
+    int skippedViewCount = 0;
+    const size_t totalExcluded = seg.exec.excludedViewSlotIndices.size();
+    size_t firstLiveIdx = totalExcluded;
+    for (size_t idx = 0; idx < totalExcluded; ++idx) {
+      const int s = seg.exec.excludedViewSlotIndices[idx];
+      if (s < seg.def.startSlot || s > seg.def.endSlot || s < 0 || s >= numSlots_) continue;
+      int outSi = -1;
+      if (canSkipLiveExcludedViewSlot(s, outSi)) {
+        dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+        slots_[s].bumpGeneration();
+        skippedViewCount++;
+      } else {
+        firstLiveIdx = idx;
+        break;
+      }
     }
-    DSP_DIAG(EXECUTE, "%s: executed %d/%zu excluded view/identity slots live before graph "
-             "launch seg[%d-%d]",
-             diagTag, liveViewCount, seg.exec.excludedViewSlotIndices.size(),
-             seg.def.startSlot, seg.def.endSlot);
+    if (firstLiveIdx < totalExcluded) {
+      SyncOverride liveViewSync(*this, "live_excluded_view_ops");
+      ScopedDspGapStream liveViewGapGuard(
+          stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr);
+      for (size_t idx = firstLiveIdx; idx < totalExcluded; ++idx) {
+        const int s = seg.exec.excludedViewSlotIndices[idx];
+        if (s < seg.def.startSlot || s > seg.def.endSlot || s < 0 || s >= numSlots_) continue;
+        int outSi = -1;
+        if (idx > firstLiveIdx && canSkipLiveExcludedViewSlot(s, outSi)) {
+          dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+          slots_[s].bumpGeneration();
+          skippedViewCount++;
+          continue;
+        }
+        auto liveStatus = executeSlot(s, externalArrays, numExt, stream);
+        if (liveStatus != Status::OK) {
+          DSP_DIAG(EXECUTE,
+                   "%s: live excluded-view slot %d (%s) FAILED status=%s (%d)",
+                   diagTag, s, slots_[s].ident.opName.c_str(),
+                   dsp::dspStatusName(liveStatus), static_cast<int>(liveStatus));
+          // This buffer feeds the captured graph. Launching after a failed refresh
+          // would knowingly consume stale state, so fail before graph launch.
+          return liveStatus;
+        }
+        liveViewCount++;
+      }
+    }
+    DSP_DIAG(EXECUTE, "%s: excluded view/identity slots seg[%d-%d] live=%d skipped=%d total=%zu",
+             diagTag, seg.def.startSlot, seg.def.endSlot, liveViewCount, skippedViewCount,
+             totalExcluded);
   }
 
   // ── Step 2: Prezero segment outputs ──
@@ -5198,8 +5273,8 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
                                 seg.exec.executionCount, 0, 0, "monolithic");
   const bool replaySucceeded = seg.exec.replayHandle->replay(stream);
 #if HAVE_TRITON
-  if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend))
-    backend->recordArgumentSubmission(seg, stream);
+  if (tritonBackend != nullptr)
+    tritonBackend->recordArgumentSubmission(seg, stream);
 #endif
   if (!replaySucceeded) {
     seg.exec.handleTracker.record(ReplayHandleEvent::Kind::EXEC_ERROR,
