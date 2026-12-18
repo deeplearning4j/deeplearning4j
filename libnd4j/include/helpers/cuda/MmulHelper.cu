@@ -1113,10 +1113,16 @@ static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType 
                                      LongType depth, cudaDataType operandType, cudaDataType outputType,
                                      const float* xScale, const float* wScale, LongType ldc = 0) {
   // cuBLASLt FP8 tensor-core kernels require CUBLAS_COMPUTE_32F (CUBLAS_COMPUTE_32F_PEDANTIC is
-  // rejected with CUBLAS_STATUS_NOT_SUPPORTED for CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 operands).
-  // Explicitly disable fast-accum on FP8 so cuBLASLt performs full FP32 promotion between MMA tiles.
+  // rejected with CUBLAS_STATUS_NOT_SUPPORTED for CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 operands), and
+  // FP16/BF16 quantized-linear prefill GEMMs (ModelOpt NVFP4/FP8-WO dequant-cublaslt) also need
+  // CUBLAS_COMPUTE_32F so cuBLASLt selects full-FP32-accumulating Tensor Core kernels instead of
+  // scalar SIMT FP32 fallback (~10x faster on Blackwell/Ampere while keeping deterministic
+  // CUBLASLT_REDUCTION_SCHEME_NONE). Explicitly disable fast-accum on FP8 so cuBLASLt performs
+  // full FP32 promotion between MMA tiles.
   const bool isFp8Operand = (operandType == CUDA_R_8F_E4M3 || operandType == CUDA_R_8F_E5M2);
-  const cublasComputeType_t computeType = isFp8Operand ? CUBLAS_COMPUTE_32F : kLtComputeType;
+  const bool isLowPrecisionTensorCore =
+      isFp8Operand || operandType == CUDA_R_16F || operandType == CUDA_R_16BF;
+  const cublasComputeType_t computeType = isLowPrecisionTensorCore ? CUBLAS_COMPUTE_32F : kLtComputeType;
   cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, computeType, CUDA_R_32F);
   if (status == CUBLAS_STATUS_SUCCESS && isFp8Operand) {
     const int8_t fastAccum = 0;

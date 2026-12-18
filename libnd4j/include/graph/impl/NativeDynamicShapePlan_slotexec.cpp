@@ -4799,8 +4799,26 @@ Status NativeDynamicShapePlan::executeSlot(
           memberOut = nullptr;
         }
         if (memberOut == nullptr) {
-          // Allocate a separate array for this intermediate slot
-          memberOut = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext(), ctorNullifyFused);
+          const bool firstPassColorMember = executeCount_ == 0 &&
+              (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()) &&
+              !tl_graphExecutionActive && !dspGetReplayActive() &&
+              colorMap_.warmupEligible(chainOutputSlotIdx);
+          const int allocDeviceMember = firstPassColorMember ? dspGetCurrentDevice() : -1;
+          void* allocStreamMember = firstPassColorMember ? dspGetExecutionStream() : nullptr;
+          if (firstPassColorMember && allocStreamMember == nullptr) allocStreamMember = dspStreamPtrToValue(stream);
+          if (firstPassColorMember) {
+            memberOut = colorMap_.reuseWarmup(chainOutputSlotIdx, stepIdx, outputShapeInfo,
+                                              allocDeviceMember, allocStreamMember,
+                                              warmupAncestors(stepIdx), outputSlots_);
+          }
+          if (memberOut == nullptr) {
+            // Allocate a separate array for this intermediate slot
+            memberOut = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext(), ctorNullifyFused);
+            NDArray::prepareSpecialUse({memberOut}, {});
+            if (firstPassColorMember) {
+              colorMap_.recordWarmup(chainOutputSlotIdx, memberOut, allocDeviceMember, allocStreamMember);
+            }
+          }
           writeOutputSlot(chainOutputSlotIdx, memberOut, "fused-chain-member-alloc");
         }
         // Shape-only prepass can install an existing wrapper without device

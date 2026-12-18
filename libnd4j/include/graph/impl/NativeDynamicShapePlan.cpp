@@ -10422,6 +10422,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
   // in-place tail runs through the in-place path without touching reuseWarmup/
   // recordWarmup, so marking lastOutputSlotIdx eligible remains safe either way.
   std::vector<int> fusedChainHeadOfLastStep(numSlots_, -1);
+  std::vector<bool> fusedChainColorableMember(numSlots_, false);
   for (int step = 0; step < numSlots_; ++step) {
     const auto& head = slots_[step];
     if (!head.fusedChain.isFusedChainHead || head.fusedChain.fusedChainLength < 2 ||
@@ -10446,7 +10447,18 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
         break;
       }
     }
-    if (sameDevice) fusedChainHeadOfLastStep[lastStep] = step;
+    if (sameDevice) {
+      fusedChainHeadOfLastStep[lastStep] = step;
+      for (int ci = 0; ci < head.fusedChain.fusedChainLength - 1; ++ci) {
+        const int memberStep = head.fusedChain.fusedChainSlots[ci];
+        const auto& memberSlot = slots_[memberStep];
+        if (memberSlot.wiring.numOutputs == 1 && memberSlot.isFullyWriting() &&
+            !memberSlot.needsPrezero() && !memberSlot.isIdentityOp() &&
+            !memberSlot.hasValueDependentShape() && memberSlot.flags.ltEpilogueType == 0) {
+          fusedChainColorableMember[memberStep] = true;
+        }
+      }
+    }
   }
 
   std::vector<bool> eligible(totalOutputSlots_, false);
@@ -10463,6 +10475,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     const bool viewCapableProducer =
         slot.isViewCapableOp() && !slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE);
     const bool isFusedChainFinalTail = (fusedChainHeadOfLastStep[step] >= 0);
+    const bool isFusedChainMember = fusedChainColorableMember[step];
     // isDynamicShape does not exclude a writer: a colored slot whose shape changes
     // on a later execution takes fresh dedicated storage in the shape-reassign
     // path (executeSlot step 3), and a master still lent to borrowers is kept
@@ -10470,10 +10483,10 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     // outside a native-only graph are colorable too; warmupAncestors keeps them
     // from borrowing.
     if (!slot.isFullyWriting() || slot.needsPrezero() || slot.isIdentityOp() ||
-        (!isFusedChainFinalTail && slot.isInPlaceFused()) ||
+        (!isFusedChainFinalTail && !isFusedChainMember && slot.isInPlaceFused()) ||
         (!viewCapableProducer && slot.hasValueDependentShape()) ||
-        slot.fusedChain.isFusedChainHead ||
-        (!isFusedChainFinalTail && slot.fusedChain.isFusedChainTail) ||
+        (!isFusedChainMember && slot.fusedChain.isFusedChainHead) ||
+        (!isFusedChainFinalTail && !isFusedChainMember && slot.fusedChain.isFusedChainTail) ||
         slot.flags.ltEpilogueType != 0) {
       DSP_DIAG(MEMORY, "WARMUP_COLOR_WRITER_REJECT: step=%d op=%s partialWrite=%d prezero=%d identity=%d "
                "inPlace=%d valueDependentShape=%d fusedHead=%d fusedTail=%d ltEpilogue=%d",
