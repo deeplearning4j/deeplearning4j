@@ -29,6 +29,7 @@
 #include <memory/DeviceFailoverPolicy.h>
 #include <array/DataBuffer.h>
 #include <memory/MemoryCounter.h>
+#include <memory/MemoryUtils.h>
 #include <system/Environment.h>
 #include <system/common.h>
 #include <helpers/DebugHelper.h>
@@ -823,6 +824,9 @@ CudaMemoryPool::CudaMemoryPool() {
     std::memset(pools_, 0, sizeof(pools_));
     std::memset(poolInitialized_, 0, sizeof(poolInitialized_));
     std::memset(peerAccessEnabled_, 0, sizeof(peerAccessEnabled_));
+    for (int i = 0; i < MAX_DEVICES; ++i) {
+      unifiedMemoryDevice_[i].store(-1, std::memory_order_relaxed);
+    }
     supported_ = checkSupport();
 
     if (supported_) {
@@ -869,6 +873,52 @@ CudaMemoryPool::CudaMemoryPool() {
     supported_ = false;
     sd_debug("CudaMemoryPool: Exception during construction - disabling CUDA memory pools\n", "");
   }
+}
+
+bool CudaMemoryPool::isUnifiedMemoryDevice(int deviceId) {
+  if (deviceId < 0 || deviceId >= MAX_DEVICES) {
+    return false;
+  }
+  const int cached = unifiedMemoryDevice_[deviceId].load(std::memory_order_acquire);
+  if (cached >= 0) {
+    return cached == 1;
+  }
+  int integrated = 0;
+  int hostPageTables = 0;
+  cudaError_t errInt = cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, deviceId);
+  if (errInt != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(errInt, "isUnifiedMemoryDevice: cudaDevAttrIntegrated failed");
+  }
+  cudaError_t errPts =
+      cudaDeviceGetAttribute(&hostPageTables, cudaDevAttrPageableMemoryAccessUsesHostPageTables, deviceId);
+  if (errPts != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(
+        errPts, "isUnifiedMemoryDevice: cudaDevAttrPageableMemoryAccessUsesHostPageTables failed");
+  }
+  if (errInt != cudaSuccess && errPts != cudaSuccess) {
+    return false;
+  }
+  const bool unified = (integrated == 1) || (hostPageTables == 1);
+  unifiedMemoryDevice_[deviceId].store(unified ? 1 : 0, std::memory_order_release);
+  if (unified) {
+    DSP_DIAG(MEMORY,
+             "UNIFIED_MEMORY_APU_DETECTED: device=%d integrated=%d hostPageTables=%d",
+             deviceId, integrated, hostPageTables);
+    sd_debug("CudaMemoryPool: Detected unified-memory/APU device %d (integrated=%d, hostPageTables=%d)\n",
+             deviceId, integrated, hostPageTables);
+  }
+  return unified;
+}
+
+cudaError_t CudaMemoryPool::queryDeviceMemory(int deviceId, size_t& freeMem, size_t& totalMem) {
+  cudaError_t err = cudaMemGetInfo(&freeMem, &totalMem);
+  if (err == cudaSuccess && totalMem > 0 && isUnifiedMemoryDevice(deviceId)) {
+    const size_t sysFree = sd::memory::MemoryUtils::getSystemFreeMemoryBytes();
+    if (sysFree > freeMem) {
+      freeMem = std::min(sysFree, totalMem);
+    }
+  }
+  return err;
 }
 
 void CudaMemoryPool::initializePeerAccess() {
@@ -1224,37 +1274,49 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
   int softLimit = softLimitPercent_.load(std::memory_order_relaxed);
 #endif
   if (softLimit > 0) {
-    size_t freeMem = 0, totalMem = 0;
-    // No single expected code; this is a clean-baseline clear before the
-    // soft-limit query, not a reaction to a specific checked call.
-    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
-        "CudaMemoryPool::allocate: pending CUDA error before soft-limit query");
-    cudaError_t memInfoErr = cudaMemGetInfo(&freeMem, &totalMem);
-    if (memInfoErr == cudaSuccess && totalMem > 0) {
-      double usagePercent = 100.0 * (1.0 - static_cast<double>(freeMem) / static_cast<double>(totalMem));
-      if (usagePercent >= static_cast<double>(softLimit)) {
-        if (sd::Environment::getInstance().isVerbose()) {
-          sd_printf("CudaMemoryPool::allocate: Proactive failover — device %d at %.1f%% usage "
-                    "(soft limit %d%%), routing %zu bytes to another device\n",
-                    deviceId, usagePercent, softLimit, size);
-        }
-        // skipSameDeviceRetry=true: the whole point of the soft limit is to route
-        // to another device. If we let Step 1 trim-and-retry on the same device,
-        // it succeeds (pool's own usage is low — the high cudaMemGetInfo reading
-        // is from other processes), keeping all allocations on device 0 while
-        // device 1 sits idle with gigabytes free.
-        auto result = allocateFailover(size, deviceId, actualDeviceId,
-                                       /*skipSameDeviceRetry=*/true, allocStream);
-        if (result != nullptr) {
-          restoreDevice();
-          return result;
-        }
-        // All other devices also full — fall through to attempt local allocation.
-        // This is the correct behavior: better to try and potentially succeed
-        // (the soft limit is conservative) than to fail without trying.
-        if (sd::Environment::getInstance().isVerbose()) {
-          sd_printf("CudaMemoryPool::allocate: Proactive failover found no alternative, "
-                    "attempting local allocation on device %d\n", deviceId);
+    // Proactive soft-limit routing moves allocations to ANOTHER GPU when the current
+    // device is heavily loaded. On a single-GPU host (including APUs like DGX Spark),
+    // there is no other GPU to route to, so skip proactive failover and attempt local
+    // device allocation directly.
+    int softLimitDeviceCount = 0;
+    cudaError_t devCountErr = cudaGetDeviceCount(&softLimitDeviceCount);
+    if (devCountErr != cudaSuccess) {
+      DebugHelper::clearExpectedCudaError(devCountErr, "allocate: soft-limit cudaGetDeviceCount failed");
+      softLimitDeviceCount = 0;
+    }
+    if (softLimitDeviceCount > 1) {
+      size_t freeMem = 0, totalMem = 0;
+      // No single expected code; this is a clean-baseline clear before the
+      // soft-limit query, not a reaction to a specific checked call.
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+          "CudaMemoryPool::allocate: pending CUDA error before soft-limit query");
+      cudaError_t memInfoErr = queryDeviceMemory(deviceId, freeMem, totalMem);
+      if (memInfoErr == cudaSuccess && totalMem > 0) {
+        double usagePercent = 100.0 * (1.0 - static_cast<double>(freeMem) / static_cast<double>(totalMem));
+        if (usagePercent >= static_cast<double>(softLimit)) {
+          if (sd::Environment::getInstance().isVerbose()) {
+            sd_printf("CudaMemoryPool::allocate: Proactive failover — device %d at %.1f%% usage "
+                      "(soft limit %d%%), routing %zu bytes to another device\n",
+                      deviceId, usagePercent, softLimit, size);
+          }
+          // skipSameDeviceRetry=true: route to another GPU without retrying locally.
+          // allowHostFallback=false: if no other GPU has room, return nullptr and fall
+          // through to the local GPU attempt below instead of diverting to pinned host
+          // memory (and throwing on the pinned host limit) before trying local VRAM.
+          auto result = allocateFailover(size, deviceId, actualDeviceId,
+                                         /*skipSameDeviceRetry=*/true, allocStream,
+                                         /*allowHostFallback=*/false);
+          if (result != nullptr) {
+            restoreDevice();
+            return result;
+          }
+          // All other devices also full — fall through to attempt local allocation.
+          // This is the correct behavior: better to try and potentially succeed
+          // (the soft limit is conservative) than to fail without trying.
+          if (sd::Environment::getInstance().isVerbose()) {
+            sd_printf("CudaMemoryPool::allocate: Proactive failover found no alternative, "
+                      "attempting local allocation on device %d\n", deviceId);
+          }
         }
       }
     }
@@ -1537,7 +1599,8 @@ void* CudaMemoryPool::allocate(size_t size, int deviceId, cudaStream_t stream, i
 }
 
 void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* actualDeviceId,
-                                       bool skipSameDeviceRetry, cudaStream_t consumerStream) {
+                                       bool skipSameDeviceRetry, cudaStream_t consumerStream,
+                                       bool allowHostFallback) {
 #if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
   // DSP/ZLUDA must preserve the requested device and consumer stream. Cross-device,
   // managed, pinned-host, or synchronous allocation changes replay semantics.
@@ -1570,7 +1633,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   // to a specific checked call).
   DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
       "CudaMemoryPool::allocateFailover: pending CUDA error before cudaMemGetInfo");
-  auto memInfoErr = cudaMemGetInfo(&currentFreeMem, &currentTotalMem);
+  auto memInfoErr = queryDeviceMemory(currentDeviceId, currentFreeMem, currentTotalMem);
   if (memInfoErr != cudaSuccess) {
     sd_printf("CudaMemoryPool::allocateFailover: cudaMemGetInfo FAILED on device %d: %s (error %d)\n",
               currentDeviceId, cudaGetErrorString(memInfoErr), static_cast<int>(memInfoErr));
@@ -1725,7 +1788,7 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
         // No single expected code (trimPool above owns its own error handling).
         DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
             "CudaMemoryPool::allocateFailover: pending CUDA error before candidate cudaMemGetInfo");
-        cudaError_t infoErr = cudaMemGetInfo(&freeMem, &totalMem);
+        cudaError_t infoErr = queryDeviceMemory(d, freeMem, totalMem);
         if (infoErr != cudaSuccess) {
           DSP_DIAG(MEMORY,
                    "ALLOCATE_FAILOVER_CANDIDATE_SKIP: device=%d reason=cudaMemGetInfo-failed error=%d message=%s",
@@ -1887,6 +1950,24 @@ void* CudaMemoryPool::allocateFailover(size_t size, int currentDeviceId, int* ac
   // actualDeviceId is set to currentDeviceId because CUDA operations from that device
   // can still access pinned host memory. The hostAllocations_ map tracks these pointers
   // and sizes for correct deallocation via cudaFreeHost.
+  if (!allowHostFallback) {
+    sd_debug("CudaMemoryPool::allocateFailover: Skipping pinned host fallback "
+             "(peer-only proactive routing) on device %d for %zu bytes\n",
+             currentDeviceId, size);
+    return nullptr;
+  }
+  if (isUnifiedMemoryDevice(currentDeviceId)) {
+    // On an APU / unified-memory SoC (DGX Spark GB10, Jetson, Grace-Hopper), host and
+    // device share one physical memory pool. Failing over to cudaMallocHost cannot free
+    // physical RAM and only burns page-locked memory against the 8 GB pinned-host cap.
+    DSP_DIAG(MEMORY,
+             "ALLOCATE_FAILOVER_SKIP_HOST_APU: reason=%s currentDevice=%d requestedBytes=%zu",
+             failoverReason, currentDeviceId, size);
+    sd_debug("CudaMemoryPool::allocateFailover: Skipping pinned host fallback on "
+             "unified-memory/APU device %d for %zu bytes (host and device share physical RAM)\n",
+             currentDeviceId, size);
+    return nullptr;
+  }
 
   // Check pinned host memory budget before allocating (include host-resident managed failover bytes)
   size_t limit = pinnedHostBytesLimit_.load();

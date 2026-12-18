@@ -48,6 +48,7 @@
 #include <helpers/DebugHelper.h>
 #include <memory/cuda/CudaCopyRoute.h>
 #include <memory/cuda/CudaMemoryPool.h>
+#include <memory/MemoryUtils.h>
 #include <memory/MultiBackendWorkspace.h>
 #include <array/DataBuffer.h>  // tl_dspExecutionStream (memsetSync stream-ordering)
 
@@ -811,6 +812,19 @@ sd::LongType getDeviceFreeMemory(int device) {
       cudaSetDevice(orig);
     }
     return 0;
+  }
+
+  // On Linux unified-memory / APU devices (DGX Spark GB10, Jetson, Grace-Hopper),
+  // cudaMemGetInfo reports raw MemFree (excluding reclaimable Linux page cache), not
+  // MemAvailable. Lift memFree to at least system MemAvailable (clamped to memTotal)
+  // so page cache from model reads is not mistaken for exhausted VRAM.
+  const int queriedDevice = device >= 0 ? device : orig;
+  if (memTotal > 0 && queriedDevice >= 0 &&
+      sd::memory::CudaMemoryPool::getInstance().isUnifiedMemoryDevice(queriedDevice)) {
+    const size_t sysFree = sd::memory::MemoryUtils::getSystemFreeMemoryBytes();
+    if (sysFree > memFree) {
+      memFree = sysFree < memTotal ? sysFree : memTotal;
+    }
   }
 
   if (orig >= 0 && orig != device) {

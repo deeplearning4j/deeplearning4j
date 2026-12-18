@@ -754,8 +754,12 @@ class SD_LIB_EXPORT VulkanMemoryPool {
 
   // CudaMemoryPool::allocateFailover port (Steps 1-3, see the class notes).
   // Returns nullptr when no step placed the allocation.
+  // When allowHostFallback is false (proactive soft-limit peer routing), Step 3
+  // host fallback is skipped so callers fall through to local device allocation
+  // when no other GPU can take the request.
   void* allocateFailover(int deviceId, VkDeviceSize bytes,
-                         VkDeviceSize alignment, bool skipSameDeviceRetry);
+                         VkDeviceSize alignment, bool skipSameDeviceRetry,
+                         bool allowHostFallback = true);
 
   // Host memory mapped for deviceId, recorded as a device allocation of
   // deviceId with the given failover placement.

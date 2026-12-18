@@ -436,6 +436,26 @@ bool VulkanDeviceManager::doInitialize() {
     info.vkMinor = static_cast<int>(VK_VERSION_MINOR(props.apiVersion));
     info.totalMemoryBytes = entry.largestHeap;
 
+    // Detect APU / unified-memory devices (integrated GPUs such as AMD Strix Halo,
+    // Apple Silicon, Intel iGPU, mobile SoCs, or non-discrete UMA adapters). Never
+    // classify a discrete GPU (even with Resizable BAR) as unified memory.
+    VkPhysicalDeviceMemoryProperties memProps{};
+    vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
+    bool hasDeviceLocal = false;
+    bool allDeviceLocalHostVisible = true;
+    for (uint32_t ti = 0; ti < memProps.memoryTypeCount; ++ti) {
+      const VkMemoryPropertyFlags flags = memProps.memoryTypes[ti].propertyFlags;
+      if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+        hasDeviceLocal = true;
+        if ((flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0) {
+          allDeviceLocalHostVisible = false;
+        }
+      }
+    }
+    info.unifiedMemory = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ||
+                         (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+                          hasDeviceLocal && allDeviceLocalHostVisible);
+
     // Check for VK_EXT_memory_budget device extension.
     std::vector<VkExtensionProperties> devExts;
     VkResult devExtResult = VK_SUCCESS;
@@ -468,12 +488,13 @@ bool VulkanDeviceManager::doInitialize() {
     const size_t deviceIndex = devices_.size();
     DSP_DIAG(BACKEND,
              "VulkanDeviceManager: device[%zu] \"%s\" vendor=0x%04x apiVersion=%d.%d "
-             "totalMem=%lluMB computeQueue=%u budget_ext=%s",
+             "totalMem=%lluMB computeQueue=%u budget_ext=%s unified=%s",
              deviceIndex, info.name.c_str(), static_cast<unsigned>(info.vendorId),
              info.vkMajor, info.vkMinor,
              (unsigned long long)(info.totalMemoryBytes / (1024 * 1024)),
              static_cast<unsigned>(entry.computeQueueFamily),
-             info.memoryBudgetExt ? "yes" : "no");
+             info.memoryBudgetExt ? "yes" : "no",
+             info.unifiedMemory ? "yes" : "no");
     devices_.push_back(std::move(info));
   }
 
@@ -516,6 +537,13 @@ const VulkanDeviceInfo* VulkanDeviceManager::getDeviceInfo(int deviceId) const {
   if (deviceId < 0 || deviceId >= static_cast<int>(devices_.size()))
     return nullptr;
   return &devices_[static_cast<size_t>(deviceId)];
+}
+
+bool VulkanDeviceManager::isUnifiedMemoryDevice(int deviceId) const {
+  std::lock_guard<std::mutex> lk(mutex_);
+  if (deviceId < 0 || deviceId >= static_cast<int>(devices_.size()))
+    return false;
+  return devices_[static_cast<size_t>(deviceId)].unifiedMemory;
 }
 
 // ── Thread-local current device ───────────────────────────────────────────

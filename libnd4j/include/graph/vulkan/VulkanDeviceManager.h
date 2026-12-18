@@ -47,6 +47,7 @@ struct VulkanDeviceInfo {
   int vkMinor = 0;                // VK_VERSION_MINOR(apiVersionRaw)
   uint64_t totalMemoryBytes = 0;  // largest DEVICE_LOCAL heap
   bool memoryBudgetExt = false;   // VK_EXT_memory_budget available
+  bool unifiedMemory = false;     // APU / integrated GPU sharing physical RAM with host
 };
 
 /**
@@ -106,6 +107,12 @@ class SD_LIB_EXPORT VulkanDeviceManager {
 
   /** Cached info struct for deviceId. Only valid when isInitialized(). */
   const VulkanDeviceInfo* getDeviceInfo(int deviceId) const;
+
+  /**
+   * True when deviceId is an APU / unified-memory GPU whose device-local memory
+   * shares physical RAM with the host CPU (integrated GPU or non-discrete UMA).
+   */
+  bool isUnifiedMemoryDevice(int deviceId) const;
 
   // ── Thread-local current device ──────────────────────────────────────
 

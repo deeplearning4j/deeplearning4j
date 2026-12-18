@@ -542,6 +542,23 @@ class SD_LIB_EXPORT CudaMemoryPool {
    */
   bool isDeviceExcludedFromFailover(int deviceId) const;
 
+  /**
+   * Returns true when `deviceId` shares physical memory with the host CPU
+   * (APU / unified-memory SoC such as DGX Spark GB10, Jetson, Grace-Hopper).
+   * On unified-memory devices, host and device share one physical RAM pool,
+   * so `cudaMemGetInfo` excludes reclaimable OS page cache and pinned-host
+   * failover cannot relieve physical memory pressure.
+   */
+  bool isUnifiedMemoryDevice(int deviceId);
+
+  /**
+   * Query effective free and total memory for `deviceId`.
+   * Calls `cudaMemGetInfo`, and on unified-memory / APU devices raises `freeMem`
+   * to at least `MemoryUtils::getSystemFreeMemoryBytes()` (clamped to `totalMem`)
+   * so reclaimable OS page cache is not misreported as exhausted VRAM.
+   */
+  cudaError_t queryDeviceMemory(int deviceId, size_t& freeMem, size_t& totalMem);
+
   ~CudaMemoryPool();
 
  private:
@@ -564,13 +581,16 @@ class SD_LIB_EXPORT CudaMemoryPool {
    *        demand paging on non-peer pairs and produces error 700 (bge warmup OOM cascade).
    */
   void* allocateFailover(size_t size, int currentDeviceId, int* actualDeviceId = nullptr,
-                         bool skipSameDeviceRetry = false, cudaStream_t consumerStream = nullptr);
+                         bool skipSameDeviceRetry = false, cudaStream_t consumerStream = nullptr,
+                         bool allowHostFallback = true);
 
   static constexpr int MAX_DEVICES = 16;
 
   // Memory pools per device (using cudaMemPool_t)
   cudaMemPool_t pools_[MAX_DEVICES];
   bool poolInitialized_[MAX_DEVICES];
+  // Per-device unified-memory / APU cache: -1 = unknown, 0 = discrete, 1 = unified/APU.
+  std::atomic<int> unifiedMemoryDevice_[MAX_DEVICES];
   std::mutex initMutex_;
 
   // Track host pinned allocations with sizes (very rare - only from last-resort failover).

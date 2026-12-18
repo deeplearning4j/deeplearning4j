@@ -1367,7 +1367,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
   // retry (its success would keep filling the pressured device). If failover
   // finds no placement, fall through to the local attempt.
   const int softLimit = softLimitPercent_.load(std::memory_order_relaxed);
-  if (softLimit > 0) {
+  if (softLimit > 0 && VulkanDeviceManager::getInstance().deviceCount() > 1) {
     uint64_t freeBytes = 0;
     uint64_t totalBytes = 0;
     if (mainDeviceHeapMemory(deviceId, freeBytes, totalBytes) && totalBytes > 0) {
@@ -1386,7 +1386,8 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
                       deviceId, usagePercent, softLimit, (unsigned long long)requestBytes);
         tl_lastAllocationError = trigger;
         void* routed = allocateFailover(deviceId, bytes, alignment,
-                                        /*skipSameDeviceRetry=*/true);
+                                        /*skipSameDeviceRetry=*/true,
+                                        /*allowHostFallback=*/false);
         if (routed != nullptr || tl_failoverHardLimitExceeded) return routed;
         appendRouted(tl_lastAllocationError);
         if (sd::Environment::getInstance().isVerbose()) {
@@ -1935,7 +1936,8 @@ void* VulkanMemoryPool::allocateHostResident(int deviceId, VkDeviceSize bytes,
 
 void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
                                          VkDeviceSize alignment,
-                                         bool skipSameDeviceRetry) {
+                                         bool skipSameDeviceRetry,
+                                         bool allowHostFallback) {
   // A host-resident dedicated allocation starts at offset 0 of its own
   // memory object, which satisfies every buffer alignment.
   (void)alignment;
@@ -2090,6 +2092,25 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
 
   // Step 3: last-resort host memory for the requesting device, admitted
   // against MemoryCounter's HOST group and the pinned-host limit.
+  if (!allowHostFallback) {
+    notes.push_back("host-fallback skipped (peer-only proactive routing)");
+    return fail(std::string(kWho) + ": proactive soft-limit failover found no alternative device for " +
+                std::to_string(size) + " bytes on device " + std::to_string(deviceId));
+  }
+  if (mgr.isUnifiedMemoryDevice(deviceId)) {
+    // On an APU / unified-memory GPU (AMD Strix Halo, Apple Silicon, Intel iGPU,
+    // mobile SoCs, UMA), host and device share one physical RAM pool. Failing over
+    // from DEVICE_LOCAL to a separate host-visible tier cannot relieve physical RAM
+    // pressure and only burns the pinned-host failover cap.
+    DSP_DIAG(MEMORY,
+             "ALLOCATE_FAILOVER_SKIP_HOST_APU: reason=%s currentDevice=%d requestedBytes=%zu",
+             failoverReason, deviceId, size);
+    notes.push_back("VulkanMemoryPool::allocateHostResident: no host-resident failover on unified-memory/APU device " +
+                    std::to_string(deviceId));
+    return fail(std::string(kWho) + ": all allocation attempts failed for " +
+                std::to_string(size) + " bytes on device " + std::to_string(deviceId));
+  }
+
   const uint64_t limit = pinnedHostBytesLimit_.load();
   const uint64_t currentUsage = pinnedHostBytesUsed_.load();
   size_t hostGroupUsed = 0;
