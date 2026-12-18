@@ -2398,17 +2398,86 @@ Status NativeDynamicShapePlan::compositeReplay(
 
   auto cudaStr = (stream != nullptr) ? *static_cast<cudaStream_t*>(stream) : nullptr;
 
-  // Reset cast cache indices so gap-executed matmuls can reuse persistent
-  // HALF buffers from the cast cache (populated during capture warmup).
-  // Without this, each matmul allocates+frees a HALF buffer per call
-  // (202 matmuls × 2 = 404 cudaMallocAsync/cudaFreeAsync per step).
-  //
-  // When merged CUDA graphs exist, those graphs bake in device pointers for
-  // cast-cache slots [0, hwmA) / [0, hwmB).  Unmerged gap matmuls must start
-  // from the high-water mark so they don't overwrite those baked buffers with
-  // different data — which would corrupt the merged graph's FP16 matmul inputs.
+#if HAVE_TRITON
+  auto* cachedTritonBackend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
+#else
+  void* cachedTritonBackend = nullptr;
+#endif
+
+  // Classify schedule once per stable ReplaySchedule layout: when all units belong
+  // to merged CUDA graphs (no unmerged REPLAY_UNIT_GAP), we can skip live-gap-only
+  // host setup (cast-cache index reset, cuBLAS stream/workspace binding, gap prezero,
+  // and scanning non-leader units).
+  bool hasUnmergedGapUnits = false;
+  int singleMergedLeaderIndex = -1;
   {
-    auto& sched = seg.exec.compositeReplaySchedule;
+    struct CompositeScheduleFastMeta {
+      const ReplaySchedule* schedPtr = nullptr;
+      const void* unitsData = nullptr;
+      size_t unitsSize = 0;
+      size_t mergedCount = 0;
+      size_t slotRangesSize = 0;
+      const GraphReplayHandle* firstHandle = nullptr;
+      int firstMgId = -2;
+      int lastMgId = -2;
+      bool hasUnmergedGap = true;
+      int singleLeaderIdx = -1;
+    };
+    static thread_local CompositeScheduleFastMeta tl_schedMeta[16];
+    static thread_local size_t tl_schedMetaCursor = 0;
+    const auto* uData = sched.units.data();
+    const size_t uSize = sched.units.size();
+    const size_t mCount = sched.mergedReplayHandles.size();
+    const size_t rSize = sched.mergedGroupSlotRanges.size();
+    const GraphReplayHandle* h0 = mCount > 0 ? sched.mergedReplayHandles[0].get() : nullptr;
+    const int fMg = uSize > 0 ? sched.units.front().mergedGroupId : -2;
+    const int lMg = uSize > 0 ? sched.units.back().mergedGroupId : -2;
+    bool hit = false;
+    for (size_t i = 0; i < 16; ++i) {
+      const auto& e = tl_schedMeta[i];
+      if (e.schedPtr == &sched && e.unitsData == uData && e.unitsSize == uSize &&
+          e.mergedCount == mCount && e.slotRangesSize == rSize && e.firstHandle == h0 &&
+          e.firstMgId == fMg && e.lastMgId == lMg) {
+        hasUnmergedGapUnits = e.hasUnmergedGap;
+        singleMergedLeaderIndex = e.singleLeaderIdx;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) {
+      int activeUnits = 0;
+      int leaderIdx = -1;
+      for (size_t i = 0; i < uSize; ++i) {
+        const auto& u = uData[i];
+        if (u.mergedGroupId >= 0) {
+          if (u.isMergedLeader) {
+            ++activeUnits;
+            leaderIdx = static_cast<int>(i);
+          }
+        } else {
+          ++activeUnits;
+          if (u.kind == REPLAY_UNIT_GAP) hasUnmergedGapUnits = true;
+        }
+      }
+      if (!hasUnmergedGapUnits && activeUnits == 1 && leaderIdx >= 0) {
+        singleMergedLeaderIndex = leaderIdx;
+      }
+      auto& slot = tl_schedMeta[tl_schedMetaCursor++ & 15u];
+      slot.schedPtr = &sched;
+      slot.unitsData = uData;
+      slot.unitsSize = uSize;
+      slot.mergedCount = mCount;
+      slot.slotRangesSize = rSize;
+      slot.firstHandle = h0;
+      slot.firstMgId = fMg;
+      slot.lastMgId = lMg;
+      slot.hasUnmergedGap = hasUnmergedGapUnits;
+      slot.singleLeaderIdx = singleMergedLeaderIndex;
+    }
+  }
+
+  // Reset cast cache indices only when unmerged gap matmuls can run on replay.
+  if (hasUnmergedGapUnits) {
     if (!dsp_disable_cast_hwm() &&
         !sched.mergedReplayHandles.empty() &&
         (sched.mergedCastHwmA > 0 || sched.mergedCastHwmB > 0)) {
@@ -2419,45 +2488,25 @@ Status NativeDynamicShapePlan::compositeReplay(
   }
 
   // ── cuBLAS workspace for replay gap ops ────────────────────────────────
-  // During capture, cuBLAS had the DSP workspace set (via setCublasWorkspaceForCapture).
-  // cuBLAS selects different algorithms based on available workspace size.  Without
-  // setting the same workspace here, unmerged gap matmuls execute with workspace=nullptr
-  // (restored by restoreCublasWorkspaceAfterCapture at end of capture phase), causing
-  // cuBLAS to select a different algorithm → different numerical results.
-  //
-  // By setting the workspace here, we ensure ALL cuBLAS calls — whether baked into a
-  // merged CUDA graph or executing live as unmerged gaps — use identical algorithm
-  // selection, eliminating the accuracy regression.
-  //
-  // RAII guard restores previous workspace state on any exit path.
-  //
-  // CRITICAL: When merged CUDA graph replay handles exist, do NOT set the
-  // workspace for live gap ops.  The merged graph's baked cublasLtMatmul nodes
-  // store plan/descriptor data in cublasWorkspaceBuffer_.  If live gap ops
-  // (batched GEMM or tryLtMatmul via executeSlot) use that same buffer as
-  // scratch, they corrupt the plan data — causing the merged graph to produce
-  // wrong results after enough replay iterations (typically 50-100 steps).
-  //
-  // Without an explicit workspace, live cuBLAS calls use internal allocation
-  // (slightly less optimal algorithm, but correct).  The merged graph's nodes
-  // are unaffected by TLS state — they replay the exact captured kernel args.
-  bool hasMergedHandles = !sched.mergedReplayHandles.empty() && !dsp_disable_workspace_skip();
+  // Only needed when unmerged gap ops can run outside merged CUDA graphs.
+  bool skipWorkspace = !hasUnmergedGapUnits ||
+                       (!sched.mergedReplayHandles.empty() && !dsp_disable_workspace_skip());
   struct CublasWorkspaceReplayGuard {
     void* prevPtr;
     size_t prevSize;
-    CublasWorkspaceReplayGuard(NativeDynamicShapePlan* p, bool skipWorkspace)
+    CublasWorkspaceReplayGuard(NativeDynamicShapePlan* p, bool skipWs)
         : prevPtr(tl_cublasWorkspacePtr), prevSize(tl_cublasWorkspaceSize) {
-      if (!skipWorkspace && sd::Environment::getInstance().cublasCaptureWorkspace()) {
+      if (!skipWs && sd::Environment::getInstance().cublasCaptureWorkspace()) {
         p->setCublasWorkspaceForWarmup();  // Same workspace as capture
       }
-      // When skipWorkspace is true, leave tl_cublasWorkspacePtr at its previous
+      // When skipWs is true, leave tl_cublasWorkspacePtr at its previous
       // value (typically nullptr after restoreCublasWorkspaceAfterCapture).
     }
     ~CublasWorkspaceReplayGuard() {
       tl_cublasWorkspacePtr = prevPtr;
       tl_cublasWorkspaceSize = prevSize;
     }
-  } cublasWsGuard(this, hasMergedHandles);
+  } cublasWsGuard(this, skipWorkspace);
 
   // Per-step deduplication: access the active PlanExecutionContext to avoid
   // repeating plan-level operations (ext input sync, cross-stream ordering,
@@ -2829,10 +2878,10 @@ Status NativeDynamicShapePlan::compositeReplay(
 #if HAVE_TRITON
   // Alias copyback destinations are baked even in unmerged island graphs.
   // Validate the entire schedule before any island, gap or output prezero runs.
-  if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
+  if (cachedTritonBackend != nullptr) {
     const bool addressesUnchanged = !driftDetected && !seg.exec.needsArgRefresh() &&
                                     inputAddressesVerified && slotAddressesVerified;
-    auto aliasStatus = backend->preflightAliasBindings(
+    auto aliasStatus = cachedTritonBackend->preflightAliasBindings(
         seg, effectiveExternals, numExt, outputSlots_, totalOutputSlots_, addressesUnchanged);
     if (aliasStatus != Status::OK) return aliasStatus;
   }
@@ -2870,8 +2919,7 @@ Status NativeDynamicShapePlan::compositeReplay(
                        !Environment::getInstance().tritonVerifyKernels();
 #if HAVE_TRITON
   if (!useFastReplay) {
-   auto* tritonBackend =
-       dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
+   auto* tritonBackend = cachedTritonBackend;
    if (tritonBackend != nullptr) {
      // The re-recorded arg tables address the LIVE externals and the
      // identity baseline is re-baked below: captured-copy writes not yet
@@ -2911,24 +2959,15 @@ Status NativeDynamicShapePlan::compositeReplay(
    }
  }
 #endif
-  // No single expected code (the optional Triton arg-table refresh above owns
-  // its own internal error handling in TritonGraphBackend_binary.cpp /
-  // TritonTargetDispatch.cpp, out of this file's scope); report, then clear.
-  DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
-      "COMPOSITE_REPLAY: pending CUDA error before arg dispatch");
+  // Only check pending CUDA error here when arg refresh ran CUDA work above.
+  if (!useFastReplay) {
+    DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess,
+        "COMPOSITE_REPLAY: pending CUDA error before arg dispatch");
+  }
 
   auto tArgsReady = executionTimingEnabled_ ? Clock::now() : Clock::time_point{};
-  // Composite replay mixes two zero-before-write mechanisms:
-  //   1. Triton island outputs are zeroed by captured nullify/memset nodes inside
-  //      the island graphs themselves.
-  //   2. Live gap slots still need an explicit prezero pass because they execute
-  //      outside those captured graphs on replay.
-  //
-  // The generic segment-wide prezero path zeros all qualifying outputs in the
-  // segment, including Triton island outputs that the captured graphs already
-  // handle. That duplicates zeroing work every step. For composite replay, rebuild
-  // the current gap-slot target list from the schedule and zero only those outputs.
-  {
+  int gapZeroCount = 0;
+  if (hasUnmergedGapUnits) {
     // Cache prezero targets after first compute — gap slot set and slot flags are
     // static once shapes are frozen. Only device pointers need refreshing, and those
     // are stable in replay mode (no reallocation after freeze). The cache lives in
@@ -2981,7 +3020,7 @@ Status NativeDynamicShapePlan::compositeReplay(
       }
     }
 
-    int gapZeroCount = static_cast<int>(targets.size());
+    gapZeroCount = static_cast<int>(targets.size());
     if (gapZeroCount > 0) {
       DSP_DIAG_SEG(MEMORY, seg.def.startSlot,
                    "compositeReplay prezero seg=[%d-%d] stream=%p execCount=%d zeroTargets=%d cached=%d",
@@ -3026,22 +3065,8 @@ Status NativeDynamicShapePlan::compositeReplay(
 
   auto tPrezero = executionTimingEnabled_ ? Clock::now() : Clock::time_point{};
 
-  // NOTE: Single-stream unification was tried here (routing gap ops onto cudaStr
-  // via tl_dspGapStream). Tested twice:
-  //   1. Pre-bgemm (42.6→35.9 tok/s, -16%) — thought to eliminate beneficial overlap
-  //   2. Post-bgemm (51.1→50.5 tok/s, neutral) — confirmed NO overlap exists
-  //      (gap+merged ≈ total), but slight per-dispatch latency increase from
-  //      sharing a single stream's command buffer. Not worth the change.
-
-  // ── Cross-stream sync: ensure prezero memsets on cudaStr are visible ───
-  // Gap-only prezero above issues cudaMemsetAsync / batchMemsetKernel on cudaStr. Gap ops that
-  // follow run on the LaunchContext's default stream. Without sync, gap ops
-  // on a different stream might start before prezero completes, seeing
-  // stale (non-zero) data in output buffers instead of zeros — causing
-  // accumulation errors for ops that read-modify-write their output.
-  // Event-based: gap stream waits for prezero completion without CPU block.
-  // Guard: skipped when gapStream==cudaStr (same stream, no sync needed).
-  {
+  // Cross-stream sync only needed when prezero actually issued memsets on cudaStr.
+  if (gapZeroCount > 0) {
     auto* lcStream = LaunchContext::defaultContext()->getCudaStream();
     cudaStream_t gapStream = lcStream ? *lcStream : nullptr;
     if (gapStream != nullptr && gapStream != cudaStr) {
@@ -3073,10 +3098,15 @@ Status NativeDynamicShapePlan::compositeReplay(
   // Per-op-name EXECUTE slot counters for gap profiling. Include the first
   // cached ultra-fast replay (executionCount == 5); execution 4 uses the cached
   // action layout but still runs the full executor while pointer stability settles.
-  std::unordered_map<std::string, int> execOpCounts;
-  std::unordered_map<std::string, int> shapeAwareExecOpCounts;
-  std::unordered_map<std::string, long long> execOpTimeUs;
+  static thread_local std::unordered_map<std::string, int> execOpCounts;
+  static thread_local std::unordered_map<std::string, int> shapeAwareExecOpCounts;
+  static thread_local std::unordered_map<std::string, long long> execOpTimeUs;
   bool collectExecOpNames = executionTimingEnabled_ && seg.exec.executionCount < 6;
+  if (executionTimingEnabled_) {
+    if (!execOpCounts.empty()) execOpCounts.clear();
+    if (!shapeAwareExecOpCounts.empty()) shapeAwareExecOpCounts.clear();
+    if (!execOpTimeUs.empty()) execOpTimeUs.clear();
+  }
 
   // ── N6: Hoist cuBLAS stream+workspace setup before gap loop ────────────────
   // All 60 bgemm groups use the same CUDA stream (cudaStr).  Per cuBLAS docs,
@@ -3088,7 +3118,7 @@ Status NativeDynamicShapePlan::compositeReplay(
     CublasGapStreamGuard() { tl_cublasGapStreamReady = false; }
     ~CublasGapStreamGuard() { tl_cublasGapStreamReady = false; }
   } cublasGapStreamGuard;
-  if (!batchedGemmGroups_.empty() && !tl_graphExecutionActive) {
+  if (hasUnmergedGapUnits && !batchedGemmGroups_.empty() && !tl_graphExecutionActive) {
     auto* ctx2 = LaunchContext::defaultContext();
     // ADR-0159 B6 item (B): no deviceMutex() lock here. cuBLAS handles are
     // thread-local, so the older shared-handle locking convention this site once
@@ -3128,7 +3158,16 @@ Status NativeDynamicShapePlan::compositeReplay(
     }
   };
   bool gapSlotsExecutedSinceArgCopy = false;
-  for (auto& unit : sched.units) {
+  const size_t unitLoopStart =
+      (!hasUnmergedGapUnits && singleMergedLeaderIndex >= 0)
+          ? static_cast<size_t>(singleMergedLeaderIndex)
+          : 0;
+  const size_t unitLoopEnd =
+      (!hasUnmergedGapUnits && singleMergedLeaderIndex >= 0)
+          ? (unitLoopStart + 1)
+          : sched.units.size();
+  for (size_t unitIdx = unitLoopStart; unitIdx < unitLoopEnd; ++unitIdx) {
+    auto& unit = sched.units[unitIdx];
     // ── Merged group: non-leader units skip entirely ──
     // The leader does dirty-mark + tickWriteDevice for ALL slots in the group
     // using pre-computed mergedGroupSlotRanges, so non-leaders are pure no-ops
@@ -3144,8 +3183,7 @@ Status NativeDynamicShapePlan::compositeReplay(
       if (gapSlotsExecutedSinceArgCopy) {
         auto tAR0 = executionTimingEnabled_ ? Clock::now() : Clock::time_point();
 #if HAVE_TRITON
-        auto* tritonBackend2 =
-            dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend);
+        auto* tritonBackend2 = cachedTritonBackend;
         if (tritonBackend2 != nullptr) {
           Status refreshStatus = tritonBackend2->refreshArgTablesForReplay(
               seg, effectiveExternals, numExt, outputSlots_, totalOutputSlots_, stream);
@@ -3356,7 +3394,7 @@ Status NativeDynamicShapePlan::compositeReplay(
         launchOk = sched.mergedReplayHandles[mgId]->replay(stream);
       }
 #if HAVE_TRITON
-      if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
+      if (auto* backend = cachedTritonBackend) {
         // This merged group's CUDA graph only captured the sub-kernels whose
         // compiled range falls inside [minSlot, maxSlot] (see
         // mergedGroupSlotRanges population below and MERGED_CAPTURE above) —
@@ -8947,10 +8985,10 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
   }
 
   const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(seg);
-  auto admitted = GraphBackendResolver::resolveSegment(
+  GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
       backendRequest, segmentCandidates, slots_, seg.def.startSlot,
       seg.def.endSlot, seg.resolvedGraphBackend);
-  if (admitted.empty() && seg.exec.segPhase.isSealed() &&
+  if (admitted == nullptr && seg.exec.segPhase.isSealed() &&
       seg.resolvedGraphBackend != nullptr &&
       std::find(segmentCandidates.begin(), segmentCandidates.end(), seg.resolvedGraphBackend) !=
           segmentCandidates.end()) {
@@ -8958,10 +8996,10 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
     const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
     const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
     if (drifted) {
-      admitted.assign(1, seg.resolvedGraphBackend);
+      admitted = seg.resolvedGraphBackend;
     }
   }
-  if (admitted.empty()) {
+  if (admitted == nullptr) {
     DSP_DIAG(BACKEND,
              "executeSegmentWithGpuGraph: no resolver candidate admits seg[%d-%d]",
              seg.def.startSlot, seg.def.endSlot);

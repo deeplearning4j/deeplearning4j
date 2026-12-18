@@ -1562,10 +1562,10 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       continue;
     }
     syncSegmentLiveHostControlsOnCuda(seg, slots_, numSlots_, outputSlots_, totalOutputSlots_, nullptr, this);
-    const auto admitted = GraphBackendResolver::resolveSegment(
+    const GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
         makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg), slots_,
         seg.def.startSlot, seg.def.endSlot, seg.resolvedGraphBackend);
-    if (admitted.empty()) {
+    if (admitted == nullptr) {
       // A segment no candidate admits is not precompiled; record each candidate's own reason so a
       // later functional-replay handoff or slot-by-slot dispatch is traceable to its admission.
       DSP_DIAG(BACKEND, "platformPrecompileSegments: seg[%d-%d] admitted by no backend: %s",
@@ -2542,10 +2542,10 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
       // Apply the same backend-neutral admission gate used by CPU,
       // accelerator, and precompile paths. Rejection is not a compilation
       // failure; it requests explicit plan-level execution.
-      auto admitted = GraphBackendResolver::resolveSegment(
+      GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
           backendRequest, backendCandidates, slots_, segment.def.startSlot,
           segment.def.endSlot, segment.resolvedGraphBackend);
-      if (admitted.empty() && segment.exec.segPhase.isSealed() &&
+      if (admitted == nullptr && segment.exec.segPhase.isSealed() &&
           segment.resolvedGraphBackend != nullptr &&
           std::find(backendCandidates.begin(), backendCandidates.end(), segment.resolvedGraphBackend) !=
               backendCandidates.end()) {
@@ -2566,10 +2566,10 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
                  drifted ? "refresh shapes then re-admit on live extents via the committed backend"
                          : "fail closed (shapes unchanged)");
         if (drifted) {
-          admitted.assign(1, segment.resolvedGraphBackend);
+          admitted = segment.resolvedGraphBackend;
         }
       }
-      if (admitted.empty()) {
+      if (admitted == nullptr) {
         // A sealed segment owns a compiled artifact published by a backend
         // that admitted this range at compile time. A re-admission answer
         // that flips afterwards must not demote it: markNotFusible seals
