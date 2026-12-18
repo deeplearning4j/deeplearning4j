@@ -576,6 +576,23 @@ constexpr size_t kLastRejectWitnessCap = 8;
 thread_local LastRejectWitnessEntry gLastRejectWitness[kLastRejectWitnessCap];
 thread_local size_t gLastRejectWitnessCursor = 0;
 
+// Per-range reject witness ring so multi-segment plans (e.g. 100+ segments in a
+// vision encoder) do not clobber each other's single (slots, engine) slot.
+// Every candidate is ALWAYS re-dispatched and re-admitted live against the
+// current request/shapes (never trusted blindly).
+struct LastRangeRejectWitnessEntry {
+  const NativeSlot* slots = nullptr;
+  std::string engine;
+  int start = -1;
+  int end = -1;
+  int slot = -1;
+  bool needsProbe = false;
+  bool rangeChainOnly = false;
+};
+constexpr size_t kLastRangeRejectWitnessCap = 64;
+thread_local LastRangeRejectWitnessEntry gLastRangeRejectWitness[kLastRangeRejectWitnessCap];
+thread_local size_t gLastRangeRejectWitnessCursor = 0;
+
 struct LastRejectOpHintEntry {
   std::string engine;
   LongType opHash = 0;
@@ -585,6 +602,44 @@ struct LastRejectOpHintEntry {
 constexpr size_t kLastRejectOpHintCap = 8;
 thread_local LastRejectOpHintEntry gLastRejectOpHints[kLastRejectOpHintCap];
 thread_local size_t gLastRejectOpHintCursor = 0;
+
+int lookupLastRangeRejectWitness(const NativeSlot* slots, const char* engine, int start, int end,
+                                 bool allowRangeChainOnly, bool& needsProbeOut) {
+  needsProbeOut = false;
+  if (slots == nullptr || engine == nullptr || start < 0 || end < start) return -1;
+  for (size_t i = 0; i < kLastRangeRejectWitnessCap; ++i) {
+    const auto& e = gLastRangeRejectWitness[i];
+    if (e.slots == slots && e.start == start && e.end == end && e.engine == engine) {
+      if (e.rangeChainOnly && !allowRangeChainOnly) return -1;
+      needsProbeOut = e.needsProbe;
+      return e.slot;
+    }
+  }
+  return -1;
+}
+
+void recordLastRangeRejectWitness(const NativeSlot* slots, const char* engine, int start, int end, int slot,
+                                  bool needsProbe, bool rangeChainOnly) {
+  if (slots == nullptr || engine == nullptr || start < 0 || end < start || slot < start || slot > end) return;
+  for (size_t i = 0; i < kLastRangeRejectWitnessCap; ++i) {
+    auto& e = gLastRangeRejectWitness[i];
+    if (e.slots == slots && e.start == start && e.end == end && e.engine == engine) {
+      e.slot = slot;
+      e.needsProbe = needsProbe;
+      e.rangeChainOnly = rangeChainOnly;
+      return;
+    }
+  }
+  auto& e = gLastRangeRejectWitness[gLastRangeRejectWitnessCursor % kLastRangeRejectWitnessCap];
+  ++gLastRangeRejectWitnessCursor;
+  e.slots = slots;
+  e.engine = engine;
+  e.start = start;
+  e.end = end;
+  e.slot = slot;
+  e.needsProbe = needsProbe;
+  e.rangeChainOnly = rangeChainOnly;
+}
 
 int lookupLastRejectWitness(const NativeSlot* slots, const char* engine, bool& needsProbeOut) {
   needsProbeOut = false;
@@ -611,8 +666,12 @@ bool lookupLastRejectOpHint(const char* engine, LongType& opHashOut, std::string
   return false;
 }
 
-void recordLastRejectWitness(const NativeSlot* slots, const char* engine, int slot, bool needsProbe = false) {
+void recordLastRejectWitness(const NativeSlot* slots, const char* engine, int slot, bool needsProbe = false,
+                             int rangeStart = -1, int rangeEnd = -1) {
   if (slots == nullptr || engine == nullptr || slot < 0) return;
+  if (rangeStart >= 0 && rangeEnd >= rangeStart) {
+    recordLastRangeRejectWitness(slots, engine, rangeStart, rangeEnd, slot, needsProbe, false);
+  }
   bool updated = false;
   for (size_t i = 0; i < kLastRejectWitnessCap; ++i) {
     if (gLastRejectWitness[i].slots == slots && gLastRejectWitness[i].engine == engine) {
@@ -651,7 +710,11 @@ void recordLastRejectWitness(const NativeSlot* slots, const char* engine, int sl
 }
 
 int findRejectWitnessCandidate(const NativeSlot* slots, const char* engine, int firstToCheck, int end,
-                               bool& needsProbeOut) {
+                               bool& needsProbeOut, int rangeStart = -1) {
+  if (rangeStart >= 0) {
+    const int ranged = lookupLastRangeRejectWitness(slots, engine, rangeStart, end, false, needsProbeOut);
+    if (ranged >= firstToCheck && ranged <= end) return ranged;
+  }
   const int direct = lookupLastRejectWitness(slots, engine, needsProbeOut);
   if (direct > firstToCheck && direct <= end) return direct;
   LongType hintHash = 0;
@@ -666,6 +729,145 @@ int findRejectWitnessCandidate(const NativeSlot* slots, const char* engine, int 
     }
   }
   return -1;
+}
+
+// Mirror of RowDispatchRange.cpp's structural preconditions for planDispatchRange()
+// so kernel lanes that must lower a multi-slot range into a single DispatchRangePlan
+// (NVRTC, PTX, CPU-MLIR, Vulkan, Hexagon) reject incompatible ranges in O(1) slots
+// instead of dispatching and copying 100-300+ RowDispatch objects before calling
+// laneRangeAdmissionRejection().
+bool isFastChainableCast_(const kernelspec::RowDispatch& d) {
+  return d.kind == kernelspec::RowProgramKind::CAST &&
+         d.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
+         d.castPairs.size() == 1 && d.slot.inputs.size() == 1 && d.slot.outputs.size() == 1 &&
+         d.castPairs[0].source == 0 && d.slot.inputs[0].shape == d.slot.outputs[0].shape &&
+         d.slot.outputs[0].elements() > 0;
+}
+
+bool exprGraphAddressesMemberInputsDirectly_(const kernelspec::ExprGraph& graph) {
+  const auto& nodes = graph.nodes();
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const kernelspec::ExprOp op = nodes[i].op;
+    if (op == kernelspec::ExprOp::INPUT_GATHER || op == kernelspec::ExprOp::INPUT_LAST_AXIS_AT ||
+        op == kernelspec::ExprOp::INPUT_EXTENT) {
+      return true;
+    }
+    if (op == kernelspec::ExprOp::BOUNDED_LOOP &&
+        exprGraphAddressesMemberInputsDirectly_(graph.loopBody(static_cast<int32_t>(i)).body)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string checkPlanDispatchRangeHead_(const kernelspec::RowDispatch& first, std::vector<LongType>& chainSpaceOut) {
+  if (!first.hasProgram()) {
+    return first.nativeReason.empty() ? "a range member has no program" : first.nativeReason;
+  }
+  if (kernelspec::dispatchDrawsRuntimeState(first)) {
+    return "a stateful draw needs its own ordered dispatch";
+  }
+  if (first.kernelStatusCode != 0) {
+    return "a member that claims the kernel status record runs as its own dispatch";
+  }
+  if (first.kind == kernelspec::RowProgramKind::MAP && first.map.invocation.spec != nullptr &&
+      exprGraphAddressesMemberInputsDirectly_(first.map.invocation.spec->body)) {
+    return "a MAP reading member-local inputs via INPUT_GATHER/INPUT_EXTENT runs as its own dispatch";
+  }
+  if (first.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(first.kind)) {
+    if (first.slot.outputs.size() != 1) {
+      return "a staged producer needs one output for a MAP epilogue";
+    }
+    chainSpaceOut = first.slot.outputs.front().shape;
+    return "";
+  }
+  if (isFastChainableCast_(first)) {
+    chainSpaceOut = first.slot.outputs.front().shape;
+    return "";
+  }
+  if (first.kind == kernelspec::RowProgramKind::MAP) {
+    for (const auto& output : first.map.outputs) {
+      if ((output.summed && !output.sumAxes.empty()) || output.shape != first.map.space) {
+        return "a chained MAP must write its whole index space without a fold";
+      }
+    }
+    chainSpaceOut = first.map.space;
+    return "";
+  }
+  return "the range starts with neither a positions MAP nor a REDUCE/CONTRACT producer";
+}
+
+std::string checkPlanDispatchRangeMember_(const kernelspec::RowDispatch& d, int firstDeviceOrdinal,
+                                          const std::vector<LongType>& chainSpace) {
+  if (!d.hasProgram()) {
+    return d.nativeReason.empty() ? "a range member has no program" : d.nativeReason;
+  }
+  if (kernelspec::dispatchDrawsRuntimeState(d)) {
+    return "a stateful draw needs its own ordered dispatch";
+  }
+  if (d.kernelStatusCode != 0) {
+    return "a member that claims the kernel status record runs as its own dispatch";
+  }
+  if (d.kind == kernelspec::RowProgramKind::MAP && d.map.invocation.spec != nullptr &&
+      exprGraphAddressesMemberInputsDirectly_(d.map.invocation.spec->body)) {
+    return "a MAP reading member-local inputs via INPUT_GATHER/INPUT_EXTENT runs as its own dispatch";
+  }
+  if (d.slot.device.ordinal != firstDeviceOrdinal) {
+    return "range members have different device profiles";
+  }
+  if (isFastChainableCast_(d)) {
+    if (d.slot.outputs.front().shape != chainSpace) {
+      return "every chained member must be a MAP over the producer's output space";
+    }
+    return "";
+  }
+  if (d.kind != kernelspec::RowProgramKind::MAP || d.map.space != chainSpace) {
+    return "every chained member must be a MAP over the producer's output space";
+  }
+  for (const auto& output : d.map.outputs) {
+    if ((output.summed && !output.sumAxes.empty()) || output.shape != chainSpace) {
+      return "a chained MAP must write its whole index space without a fold";
+    }
+  }
+  return "";
+}
+
+std::string checkShapeTableRangeRejection_(const kernelspec::RowDispatch& d, size_t memberIdx, const char* engine) {
+  for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+    if (kernelspec::runtimeStateContent(d, state) == kernelspec::RuntimeStateContent::SHAPE_TABLE) {
+      const std::string name = d.slot.opName.empty() ? "op" : d.slot.opName;
+      return "member " + std::to_string(memberIdx) + " (" + name + ") carries a SHAPE_TABLE, which " +
+             std::string(engine) + " binds only per dispatch (LaneTableTraits::bindsRangeShapeTable, ADR-0194 R1)";
+    }
+  }
+  return "";
+}
+
+std::string checkIncrementalWorkingSet_(const kernelspec::RowDispatch& d, const kernelspec::DeviceProfile& device,
+                                        uint64_t& workingSetBytes) {
+  if (device.fusedWorkingSetBytes <= 0) return "";
+  const uint64_t limit = static_cast<uint64_t>(device.fusedWorkingSetBytes);
+  for (const kernelspec::SlotOperand& output : d.slot.outputs) {
+    uint64_t elements = 1;
+    for (LongType dim : output.shape) {
+      if (dim < 0) return "working-set shape has a negative extent";
+      if (dim != 0 && elements > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(dim)) {
+        return "working-set element count overflows";
+      }
+      elements *= static_cast<uint64_t>(dim);
+    }
+    const uint64_t width = DataTypeUtils::sizeOfElement(output.type);
+    if (width == 0 ||
+        (elements != 0 && width > (std::numeric_limits<uint64_t>::max() - workingSetBytes) / elements)) {
+      return "working-set byte count overflows or has an unknown storage width";
+    }
+    workingSetBytes += elements * width;
+  }
+  if (workingSetBytes > limit) {
+    return "the estimated working set of " + std::to_string(workingSetBytes / 1024) + "KB exceeds the " +
+           std::to_string(limit / 1024) + "KB " + device.deviceId + " capacity";
+  }
+  return "";
 }
 
 // Fast O(N) prescreen for provisional whole-range admission: when a slot in
@@ -850,7 +1052,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
       }
       if (hasLaneTables) {
         bool witnessNeedsProbe = false;
-        const int witness = findRejectWitnessCandidate(slots, engine, start, end, witnessNeedsProbe);
+        const int witness = findRejectWitnessCandidate(slots, engine, start, end, witnessNeedsProbe, start);
         if (witness >= start && witness <= end) {
           const kernelspec::RowDispatch witnessMember = dispatchLaneSlot(device, request, slots, witness, readableTotal);
           bool witnessNative = false;
@@ -862,7 +1064,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
             witnessWhy = admitSlotMemberOnLane(laneTables, witnessMember, slots[witness], &witnessNative).text();
           }
           if (!witnessWhy.empty()) {
-            recordLastRejectWitness(slots, engine, witness, witnessNeedsProbe);
+            recordLastRejectWitness(slots, engine, witness, witnessNeedsProbe, start, end);
             why = "slot " + std::to_string(witness) + ": " + witnessWhy;
             if (useMemo) {
               gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{witness, why};
@@ -993,6 +1195,20 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
         laneComputesMember = laneComputesMember || !nativeRegion;
       }
     } else {
+      const bool incrementalRangeCheck = end > start && !request.explicitSegmentOverride &&
+                                         !kernelspec::kernelSpecCensusAbsorbsDefect() && hasLaneTables;
+      bool requiresPlanRange = false;
+      bool checkShapeTable = false;
+      if (incrementalRangeCheck) {
+        const kernelspec::LaneTableTraits rangeTraits = laneTables.traits(laneTables.accessor);
+        requiresPlanRange = rangeTraits.kind != kernelspec::LaneKind::DELEGATION &&
+                            !rangeTraits.rangeCompiledOutsideDispatchKernel;
+        checkShapeTable = !rangeTraits.bindsRangeShapeTable;
+      }
+      std::vector<LongType> chainSpace;
+      int firstDeviceOrdinal = -1;
+      uint64_t workingSetBytes = 0;
+      members.reserve(std::min<size_t>(static_cast<size_t>(end - start + 1), 8));
       for (int s = start; s <= end; ++s) {
         if (useMemo) {
           const std::string& slotKey = makeSlotKey(s);
@@ -1007,6 +1223,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
           }
           members.push_back(it->second.member);
           if (!it->second.rejection.empty()) {
+            recordLastRejectWitness(slots, engine, s, false, start, end);
             why = "slot " + std::to_string(s) + ": " + it->second.rejection;
             gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{s, why};
             return;
@@ -1019,10 +1236,84 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
                     ? admitSlotMemberOnLane(laneTables, members.back(), slots[s], &nativeRegion).text()
                     : admitSlotMemberOnRegisteredLane(engine, members.back(), slots[s], &nativeRegion).text();
           if (!why.empty()) {
+            recordLastRejectWitness(slots, engine, s, false, start, end);
             why = "slot " + std::to_string(s) + ": " + why;
             return;
           }
           laneComputesMember = laneComputesMember || !nativeRegion;
+        }
+        if (incrementalRangeCheck) {
+          const kernelspec::RowDispatch& cur = members.back();
+          if (checkShapeTable) {
+            why = checkShapeTableRangeRejection_(cur, static_cast<size_t>(s - start), engine);
+            if (!why.empty()) {
+              if (s > start) recordLastRangeRejectWitness(slots, engine, start, end, s, false, true);
+              if (useMemo) {
+                gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{std::max(s, start + 1), why};
+              }
+              return;
+            }
+          }
+          if (device.fusedWorkingSetBytes > 0) {
+            why = checkIncrementalWorkingSet_(cur, device, workingSetBytes);
+            if (!why.empty()) {
+              if (useMemo) {
+                gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{std::max(s, start + 1), why};
+              }
+              return;
+            }
+          }
+          if (requiresPlanRange) {
+            if (s == start) {
+              firstDeviceOrdinal = cur.slot.device.ordinal;
+              why = checkPlanDispatchRangeHead_(cur, chainSpace);
+              if (!why.empty()) {
+                if (useMemo) {
+                  gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{start + 1, why};
+                }
+                return;
+              }
+              // Fail fast in O(1) (2 slots total) if a previously witnessed slot in
+              // this range fails member admission or cannot chain with this head.
+              if (!useMemo) {
+                bool chainWitnessProbe = false;
+                const int cw = lookupLastRangeRejectWitness(slots, engine, start, end, true, chainWitnessProbe);
+                if (cw > start && cw <= end) {
+                  const kernelspec::RowDispatch cwMember = dispatchLaneSlot(device, request, slots, cw, readableTotal);
+                  bool cwNative = false;
+                  std::string cwWhy = admitSlotMemberOnLane(laneTables, cwMember, slots[cw], &cwNative).text();
+                  if (!cwWhy.empty()) {
+                    recordLastRejectWitness(slots, engine, cw, false, start, end);
+                    why = "slot " + std::to_string(cw) + ": " + cwWhy;
+                    return;
+                  }
+                  if (checkShapeTable) {
+                    cwWhy = checkShapeTableRangeRejection_(cwMember, static_cast<size_t>(cw - start), engine);
+                    if (!cwWhy.empty()) {
+                      recordLastRangeRejectWitness(slots, engine, start, end, cw, false, true);
+                      why = cwWhy;
+                      return;
+                    }
+                  }
+                  cwWhy = checkPlanDispatchRangeMember_(cwMember, firstDeviceOrdinal, chainSpace);
+                  if (!cwWhy.empty()) {
+                    recordLastRangeRejectWitness(slots, engine, start, end, cw, false, true);
+                    why = cwWhy;
+                    return;
+                  }
+                }
+              }
+            } else {
+              why = checkPlanDispatchRangeMember_(cur, firstDeviceOrdinal, chainSpace);
+              if (!why.empty()) {
+                recordLastRangeRejectWitness(slots, engine, start, end, s, false, true);
+                if (useMemo) {
+                  gBuildSegmentsMemo.prefixFails[prefixKey] = BuildSegmentsPrefixFailEntry{s, why};
+                }
+                return;
+              }
+            }
+          }
         }
       }
     }
