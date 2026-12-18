@@ -63,50 +63,43 @@ class QLinearMatMul : PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val opName = op.name
-        
-        // Get inputs
-        val a = sd.getVariable(op.inputsToOp[0])
-        val aScale = sd.getVariable(op.inputsToOp[1])
-        val aZeroPoint = sd.getVariable(op.inputsToOp[2])
-        val b = sd.getVariable(op.inputsToOp[3])
-        val bScale = sd.getVariable(op.inputsToOp[4])
-        val bZeroPoint = sd.getVariable(op.inputsToOp[5])
-        val yScale = sd.getVariable(op.inputsToOp[6])
-        val yZeroPoint = sd.getVariable(op.inputsToOp[7])
-        
-        // Dequantize A: a_float = (a - a_zero_point) * a_scale
-        val aFloat = a.castTo(DataType.FLOAT)
-        val azpFloat = aZeroPoint.castTo(DataType.FLOAT)
-        val aDequant = sd.math.mul("${opName}_a_dequant", 
-            sd.math.sub("${opName}_a_shift", aFloat, azpFloat), 
-            aScale)
-        
-        // Dequantize B: b_float = (b - b_zero_point) * b_scale
-        val bFloat = b.castTo(DataType.FLOAT)
-        val bzpFloat = bZeroPoint.castTo(DataType.FLOAT)
-        val bDequant = sd.math.mul("${opName}_b_dequant", 
-            sd.math.sub("${opName}_b_shift", bFloat, bzpFloat), 
-            bScale)
-        
-        // Matrix multiplication
-        val matmulResult = sd.mmul("${opName}_matmul", aDequant, bDequant)
-        
-        // Requantize: y = round(result / y_scale) + y_zero_point
-        val scaled = sd.math.div("${opName}_scaled", matmulResult, yScale)
-        val rounded = sd.math.round("${opName}_rounded", scaled)
-        val yzpFloat = yZeroPoint.castTo(DataType.FLOAT)
-        val shifted = sd.math.add("${opName}_shifted", rounded, yzpFloat)
-        
-        // Clamp and cast to output dtype
-        val outputDtype = yZeroPoint.dataType()
-        val (minVal, maxVal) = when (outputDtype) {
-            DataType.INT8 -> Pair(-128.0, 127.0)
-            DataType.UINT8 -> Pair(0.0, 255.0)
-            else -> Pair(0.0, 255.0)
+        val inputs = op.inputsToOp
+
+        val a = sd.getVariable(inputs[0])
+        val aScale = sd.getVariable(inputs[1])
+        val aZeroPoint = QLinearHelpers.optInput(sd, inputs, 2)
+        val b = sd.getVariable(inputs[3])
+        val bScale = sd.getVariable(inputs[4])
+        val bZeroPoint = QLinearHelpers.optInput(sd, inputs, 5)
+        val yScale = sd.getVariable(inputs[6])
+        val yZeroPoint = QLinearHelpers.optInput(sd, inputs, 7)
+
+        val computeType = if (aScale.dataType().isFPType()) aScale.dataType() else DataType.FLOAT
+
+        // Dequantize A: reshape 1D per-row [M] scale/zp to [M, 1] for broadcasting along K
+        var aFloat = a.castTo(computeType)
+        if (aZeroPoint != null) {
+            val azp = reshapeRowParam(sd, "${opName}_azp", aZeroPoint.castTo(computeType))
+            aFloat = sd.math.sub("${opName}_a_shift", aFloat, azp)
         }
-        val clamped = sd.math.clipByValue("${opName}_clamped", shifted, minVal, maxVal)
-        val output = clamped.castTo(outputDtype).rename(outputNames[0])
-        
+        val aScaleAligned = reshapeRowParam(sd, "${opName}_as", aScale.castTo(computeType))
+        val aDequant = sd.math.mul("${opName}_a_dequant", aFloat, aScaleAligned)
+
+        // Dequantize B: 1D per-column [N] broadcasts naturally along K
+        var bFloat = b.castTo(computeType)
+        if (bZeroPoint != null) {
+            bFloat = sd.math.sub("${opName}_b_shift", bFloat, bZeroPoint.castTo(computeType))
+        }
+        val bDequant = sd.math.mul("${opName}_b_dequant", bFloat, bScale.castTo(computeType))
+
+        val matmulResult = sd.mmul("${opName}_matmul", aDequant, bDequant)
+
+        val output = QLinearHelpers.requantize(sd, opName, outputNames[0], matmulResult, yScale, yZeroPoint, a.dataType())
         return mapOf(outputNames[0] to listOf(output))
+    }
+
+    private fun reshapeRowParam(sd: SameDiff, name: String, param: SDVariable): SDVariable {
+        // Works for both scalar []/[1] (becomes [1,1]) and per-row [M] (becomes [M,1])
+        return sd.reshape(name, param, -1, 1)
     }
 }

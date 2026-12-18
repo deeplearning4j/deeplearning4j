@@ -23,6 +23,7 @@ import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -31,18 +32,14 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of Microsoft ONNX FastGelu operation.
- * 
- * FastGelu is an approximation of GELU (Gaussian Error Linear Unit) activation function
- * that provides faster computation compared to the exact GELU implementation.
- * 
- * FastGELU(x) = 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
- * 
- * @author Adam Gibson
+ * Implementation of Microsoft ONNX {@code com.microsoft::FastGelu} operation.
+ *
+ * <p>Inputs: {@code X} and optional {@code bias}.
+ * Formula: {@code x = X + bias; y = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))}.</p>
  */
 @PreHookRule(nodeNames = [], opNames = ["FastGelu"], frameworkName = "onnx")
-class FastGelu: PreImportHook {
-    
+class FastGelu : PreImportHook {
+
     override fun doImport(
         sd: SameDiff,
         attributes: Map<String, Any>,
@@ -52,20 +49,38 @@ class FastGelu: PreImportHook {
         importGraph: ImportGraph<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum>,
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
-        
+        val opName = op.name
         val input = sd.getVariable(op.inputsToOp[0])
-        
-        // FastGELU approximation: 0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))
-        val x = input
-        val x3 = sd.math().pow(x, sd.constant(3.0))
-        val inner = x.add(x3.mul(sd.constant(0.044715)))
-        val sqrt2OverPi = sd.constant(kotlin.math.sqrt(2.0 / kotlin.math.PI))
-        val tanhInput = inner.mul(sqrt2OverPi)
-        val tanhResult = sd.math().tanh(tanhInput)
-        val onePlusTanh = tanhResult.add(sd.constant(1.0))
-        val result = x.mul(onePlusTanh).mul(sd.constant(0.5))
-        
-        result.rename(outputNames[0])
+        val bias = QLinearHelpers.optInput(sd, op.inputsToOp, 1)
+
+        val x = if (bias != null) {
+            sd.math.add("${opName}_biased", input, bias)
+        } else {
+            input
+        }
+
+        val origType = if (x.dataType().isFPType()) x.dataType() else DataType.FLOAT
+        // Compute x^3 + tanh polynomial in at least FLOAT32 to avoid HALF/BFLOAT16 overflow (|x| > 40 -> x^3 = Inf -> NaN)
+        val computeType = if (origType == DataType.FLOAT16 || origType == DataType.BFLOAT16) DataType.FLOAT else origType
+        val xCalc = if (x.dataType() == computeType) x else x.castTo("${opName}_xcalc", computeType)
+
+        val c3 = sd.constant("${opName}_c3", Nd4j.scalar(computeType, 3.0))
+        val cCoeff = sd.constant("${opName}_ccoeff", Nd4j.scalar(computeType, 0.044715))
+        val cSqrt2OverPi = sd.constant("${opName}_csqrt", Nd4j.scalar(computeType, kotlin.math.sqrt(2.0 / kotlin.math.PI)))
+        val cOne = sd.constant("${opName}_c1", Nd4j.scalar(computeType, 1.0))
+        val cHalf = sd.constant("${opName}_chalf", Nd4j.scalar(computeType, 0.5))
+
+        val x3 = sd.math().pow("${opName}_x3", xCalc, c3)
+        val inner = sd.math().add("${opName}_inner", xCalc, sd.math().mul("${opName}_x3c", x3, cCoeff))
+        val tanhResult = sd.math().tanh("${opName}_tanh", sd.math().mul("${opName}_scaled", inner, cSqrt2OverPi))
+        val onePlusTanh = sd.math().add("${opName}_1pt", tanhResult, cOne)
+        val rawResult = sd.math().mul("${opName}_raw", sd.math().mul("${opName}_xmul", xCalc, onePlusTanh), cHalf)
+        val result = if (origType == computeType) {
+            rawResult.rename(outputNames[0])
+        } else {
+            rawResult.castTo(outputNames[0], origType)
+        }
+
         return mapOf(outputNames[0] to listOf(result))
     }
 }

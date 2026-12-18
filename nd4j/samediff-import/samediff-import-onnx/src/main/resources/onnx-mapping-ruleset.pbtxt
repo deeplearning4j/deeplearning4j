@@ -1750,6 +1750,36 @@ mappings {
 mappings {
   frameworkName: "onnx"
   opName: "noop"
+  inputFrameworkOpName: "DynamicQuantizeLSTM"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QLinearAdd"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QLinearMul"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QLinearConcat"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QLinearLeakyRelu"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
+  inputFrameworkOpName: "QLinearSigmoid"
+}
+mappings {
+  frameworkName: "onnx"
+  opName: "noop"
   inputFrameworkOpName: "SequenceEmpty"
 }
 mappings {

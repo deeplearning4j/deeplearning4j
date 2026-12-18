@@ -1199,125 +1199,44 @@ std::vector<LongType> ShapeUtils::evalShapeForMatmul(const LongType* xShapeInfo,
     return std::vector<LongType>({x0Dim});
   }
 
-  // rest cases - usual 2Dx2D or batched mmul
-  // Handle rank mismatch when one input has singleton leading dimensions
-  // This supports ONNX Gemm patterns like [1,1,1,768] x [768,768] -> [1,1,1,768]
-  if (xRank != yRank) {
-    // Check if higher-rank input has all singleton leading dims that can be squeezed
-    const LongType* higherRankInfo = xRank > yRank ? xShapeInfo : yShapeInfo;
-    const LongType* lowerRankInfo = xRank > yRank ? yShapeInfo : xShapeInfo;
-    const auto higherRank = xRank > yRank ? xRank : yRank;
-    const auto lowerRank = xRank > yRank ? yRank : xRank;
-    const auto rankDiff = higherRank - lowerRank;
-
-    // Handle ND x 2D case (ONNX broadcast semantics)
-    // For x[batch..., M, K] @ y[K, N] -> [batch..., M, N]
-    // For x[M, K] @ y[batch..., K, N] -> [batch..., M, N]
-    if (lowerRank == 2) {
-      // General ND x 2D matmul with batch dimensions preserved in output
-
-      LongType outM, outN, xK, yK;
-
-      if (xRank > yRank) {
-        // x is higher rank [1,1,...,M,K], y is 2D [K,N]
-        // Get M and K from x's last 2 dimensions
-        const LongType xSecondLast = higherRankInfo[higherRank - 1];  // M (or K if transposed)
-        const LongType xLast = higherRankInfo[higherRank];            // K (or M if transposed)
-        // Get K and N from y
-        const LongType yFirst = lowerRankInfo[1];   // K (or N if transposed)
-        const LongType ySecond = lowerRankInfo[2];  // N (or K if transposed)
-
-        if (transX) {
-          outM = xLast;
-          xK = xSecondLast;
-        } else {
-          outM = xSecondLast;
-          xK = xLast;
-        }
-
-        if (transY) {
-          yK = ySecond;
-          outN = yFirst;
-        } else {
-          yK = yFirst;
-          outN = ySecond;
-        }
-      } else {
-        // y is higher rank [1,1,...,K,N], x is 2D [M,K]
-        // Get M and K from x
-        const LongType xFirst = lowerRankInfo[1];   // M (or K if transposed)
-        const LongType xSecond = lowerRankInfo[2];  // K (or M if transposed)
-        // Get K and N from y's last 2 dimensions
-        const LongType ySecondLast = higherRankInfo[higherRank - 1];  // K (or N if transposed)
-        const LongType yLast = higherRankInfo[higherRank];            // N (or K if transposed)
-
-        if (transX) {
-          outM = xSecond;
-          xK = xFirst;
-        } else {
-          outM = xFirst;
-          xK = xSecond;
-        }
-
-        if (transY) {
-          yK = yLast;
-          outN = ySecondLast;
-        } else {
-          yK = ySecondLast;
-          outN = yLast;
-        }
-      }
-
-      // Validate K dimensions match
-      if (xK != yK) {
-        std::string errorMessage;
-        errorMessage += "ShapeUtils::evalShapeForMatmul static method: the dimensions of arrays are inconsistent: ";
-        errorMessage += "xShape = " + shapeAsString(xShapeInfo) + ", ";
-        errorMessage += "yShape = " + shapeAsString(yShapeInfo);
-        errorMessage += " (xK=" + std::to_string(xK) + ", yK=" + std::to_string(yK) + ") ! \n";
-        THROW_EXCEPTION(errorMessage.c_str());
-      }
-
-      std::vector<LongType> cShape;
-      // Preserve ALL leading dimensions from the higher-rank input (not just singletons)
-      // This implements ONNX MatMul broadcast semantics
-      for (LongType i = 0; i < higherRank - 2; ++i) {
-        cShape.push_back(higherRankInfo[i + 1]);
-      }
-      // Add the matrix dimensions [M, N]
-      cShape.push_back(outM);
-      cShape.push_back(outN);
-      return cShape;
-    } else {
-      // Rank mismatch with non-2D lower rank - not supported
-      sd_printf(
-          "ShapeUtils::evalShapeForMatmul static method: for rank mismatch, one input must be 2D, but got xRank = %i and "
-          "yRank = %i ! \n",
-          xRank, yRank);
-      THROW_EXCEPTION("");
-    }
+  // rest cases - usual 2Dx2D or batched mmul (NumPy / ONNX right-aligned batch broadcasting)
+  if (xRank < 2 || yRank < 2) {
+    sd_printf(
+        "ShapeUtils::evalShapeForMatmul static method: for rank mismatch with 1D input, the other input must be 1D or "
+        "2D, but got xRank = %i and yRank = %i ! \n",
+        xRank, yRank);
+    THROW_EXCEPTION("");
   }
 
   if (x1Dim != y0Dim) {
     std::string errorMessage;
     errorMessage += "ShapeUtils::evalShapeForMatmul static method: the dimensions of arrays are inconsistent: ";
     errorMessage += "xShape = " + shapeAsString(xShapeInfo) + ", ";
-    errorMessage += "yShape = " + shapeAsString(yShapeInfo) + " ! \n";
+    errorMessage += "yShape = " + shapeAsString(yShapeInfo);
+    errorMessage += " (xK=" + std::to_string(x1Dim) + ", yK=" + std::to_string(y0Dim) + ") ! \n";
     THROW_EXCEPTION(errorMessage.c_str());
   }
 
-  for (LongType i = 0; i < xRank - 2; ++i)
-    if (xShapeInfo[i + 1] != yShapeInfo[i + 1]) {
+  const LongType outRank = xRank > yRank ? xRank : yRank;
+  const LongType batchRank = outRank - 2;
+  const LongType xBatchRank = xRank - 2;
+  const LongType yBatchRank = yRank - 2;
+  const LongType xBatchOffset = batchRank - xBatchRank;
+  const LongType yBatchOffset = batchRank - yBatchRank;
+
+  std::vector<LongType> cShape;
+  cShape.reserve(static_cast<size_t>(outRank));
+  for (LongType i = 0; i < batchRank; ++i) {
+    const LongType dx = (i < xBatchOffset) ? 1 : xShapeInfo[1 + (i - xBatchOffset)];
+    const LongType dy = (i < yBatchOffset) ? 1 : yShapeInfo[1 + (i - yBatchOffset)];
+    if (dx != dy && dx != 1 && dy != 1) {
       std::string errorMessage;
       errorMessage += "ShapeUtils::evalShapeForMatmul static method: the dimensions of arrays are inconsistent: ";
       errorMessage += "xShape = " + shapeAsString(xShapeInfo) + ", ";
       errorMessage += "yShape = " + shapeAsString(yShapeInfo) + " ! \n";
       THROW_EXCEPTION(errorMessage.c_str());
     }
-
-  std::vector<LongType> cShape;
-  for(int i = 0; i < xRank  - 2; i++) {
-    cShape.push_back(shape::sizeAt(xShapeInfo, i));
+    cShape.push_back((dx == 0 || dy == 0) ? 0 : (dx > dy ? dx : dy));
   }
   cShape.push_back(x0Dim);
   cShape.push_back(y1Dim);

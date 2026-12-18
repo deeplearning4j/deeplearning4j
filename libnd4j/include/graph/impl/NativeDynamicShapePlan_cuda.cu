@@ -1533,12 +1533,34 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     LongType shapeKey;
     int targetDevice;
   };
+  auto hasDeadOrUnpopulatedInternalInput = [&](const GraphSegment& candidate) -> bool {
+    if (!hasControlFlow_) return false;
+    for (int s = candidate.def.startSlot; s <= candidate.def.endSlot; ++s) {
+      const NativeSlot& slot = slots_[s];
+      if (slot.wiring.inputSourceIndices == nullptr) continue;
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        const int src = slot.wiring.inputSourceIndices[i];
+        if (src < 0) continue;
+        if ((slotIsDead_ != nullptr && src < slotIsDeadSize_ && slotIsDead_[src]) ||
+            outputSlots_ == nullptr || src >= totalOutputSlots_ || outputSlots_[src] == nullptr) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   std::vector<PrecompileTask> tasks;
   for (int si = 0; si < static_cast<int>(segments_.size()); si++) {
     auto& seg = segments_[si];
     if (seg.exec.compilationFailed) continue;
     bool tryCapture = seg.def.isCapturable || (!planLifecycle_.isSlotBySlot() && executeCount_ > 0);
     if (!tryCapture) continue;
+    if (hasDeadOrUnpopulatedInternalInput(seg)) {
+      DSP_DIAG(COMPILE,
+               "platformPrecompileSegments: seg[%d-%d] has dead/unpopulated control-flow inputs; deferring until live dispatch",
+               seg.def.startSlot, seg.def.endSlot);
+      continue;
+    }
     syncSegmentLiveHostControlsOnCuda(seg, slots_, numSlots_, outputSlots_, totalOutputSlots_, nullptr, this);
     const auto admitted = GraphBackendResolver::resolveSegment(
         makeSegmentGraphBackendRequest(seg), segmentGraphBackendCandidates(seg), slots_,

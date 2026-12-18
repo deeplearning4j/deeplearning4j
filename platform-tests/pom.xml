@@ -2536,8 +2536,10 @@
                         <nd4j.environment.deviceProfileOverride>${nd4j.environment.deviceProfileOverride}</nd4j.environment.deviceProfileOverride>
                         <!-- Native reference receipt (KernelPrimitiveValueTest, ADR 0072); blank = none. -->
                         <kernel.primitive.nativeReceipt>${kernel.primitive.nativeReceipt}</kernel.primitive.nativeReceipt>
-                        <!-- Kokoro ONNX model directory for real-model parity tests; blank = skipped. -->
+                        <!-- Kokoro/Piper ONNX model directories for real-model tests; blank = skipped. -->
                         <kokoro.model.dir>${kokoro.model.dir}</kokoro.model.dir>
+                        <kokoro.variants.dir>${kokoro.variants.dir}</kokoro.variants.dir>
+                        <piper.model.dir>${piper.model.dir}</piper.model.dir>
                     </systemPropertyVariables>
                     <classpathDependencyExcludes>
                         <classpathDependencyExclude>org.junit:junit</classpathDependencyExclude>

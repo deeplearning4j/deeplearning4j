@@ -3771,6 +3771,9 @@ static void copyStringsForAssign(NDArray *source, NDArray *destination) {
 
 // Performs the data copy for assignment
 void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::LongType* otherShapeInfo, bool allowParallelism) {
+  if (thisArray->isEmpty() || other->isEmpty() || thisArray->lengthOf() == 0 || other->lengthOf() == 0) {
+    return;
+  }
   if (thisArray->isS() || other->isS()) {
     copyStringsForAssign(thisArray, other);
     return;

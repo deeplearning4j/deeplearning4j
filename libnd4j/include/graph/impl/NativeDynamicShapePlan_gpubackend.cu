@@ -5473,7 +5473,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
             int source = slots_[s].wiring.inputSourceIndices[i];
             if (source >= 0 && source < totalOutputSlots_ &&
                 producedOutputs.count(source) == 0 && savedInputs.insert(source).second &&
-                outputSlots_[source] != nullptr) {
+                outputSlots_[source] != nullptr && !outputSlots_[source]->isEmpty()) {
               const bool snapshot = mayOverwrite(outputSlots_[source]);
               DSP_DIAG(MEMORY, "CAPTURE_LIVE_INPUT: seg[%d-%d] source=%d bytes=%lld snapshot=%d",
                        seg.def.startSlot, seg.def.endSlot, source,

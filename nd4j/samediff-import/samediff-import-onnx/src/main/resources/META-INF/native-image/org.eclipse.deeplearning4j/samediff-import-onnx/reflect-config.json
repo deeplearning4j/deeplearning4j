@@ -1096,6 +1096,42 @@
     "allDeclaredFields": true
   },
   {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.DynamicQuantizeLSTM",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.QLinearAdd",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.QLinearMul",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.QLinearConcat",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.QLinearLeakyRelu",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.QLinearSigmoid",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "org.nd4j.samediff.frameworkimport.onnx.definitions.implementations.MaxRoiPool",
     "allDeclaredConstructors": true,
     "allPublicMethods": true,

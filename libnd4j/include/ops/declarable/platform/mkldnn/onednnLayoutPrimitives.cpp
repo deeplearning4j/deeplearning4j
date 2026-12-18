@@ -667,9 +667,21 @@ class OneDnnLayoutPrimitive final : public VendorPrimitive {
       if (output->rankOf() >= 7) return "CONCAT output rank must be < 7";
       // concat.cpp's own PLATFORM_CHECK bound on the source count of one dnnl::concat primitive.
       if (inputs.size() > kMaxConcatInputs) return "CONCAT takes at most 3072 inputs";
+      if (!output->isEmpty() && output->rankOf() > 0) {
+        const kernelspec::VendorTensorLayout outLayout = kernelspec::vendorTensorLayoutOf(*output);
+        if (outLayout.hasNegativeStride()) return "CONCAT output has a negative stride";
+        if (outLayout.hasZeroStride()) return "CONCAT output has a zero stride on a size>1 axis";
+      }
       for (NDArray* input : inputs) {
-        if (input != nullptr && !input->isEmpty() && input->dataType() != output->dataType())
-          return "CONCAT requires every non-empty input to share the output's dtype";
+        if (input != nullptr && !input->isEmpty()) {
+          if (input->dataType() != output->dataType())
+            return "CONCAT requires every non-empty input to share the output's dtype";
+          if (input->rankOf() > 0) {
+            const kernelspec::VendorTensorLayout inLayout = kernelspec::vendorTensorLayoutOf(*input);
+            if (inLayout.hasNegativeStride()) return "CONCAT input has a negative stride";
+            if (inLayout.hasZeroStride()) return "CONCAT input has a zero stride on a size>1 axis";
+          }
+        }
       }
       return copyTypeRejection("CONCAT", output->dataType(), {});
     }
@@ -679,6 +691,9 @@ class OneDnnLayoutPrimitive final : public VendorPrimitive {
       if (input->isEmpty()) return "SPLIT input must not be empty";
       // carrierCopy describes every rank, and a rank-0 output (UNSTACK of a vector) as its one element's bytes.
       if (input->rankOf() <= 0) return "SPLIT input must have an axis to split";
+      const kernelspec::VendorTensorLayout inLayout = kernelspec::vendorTensorLayoutOf(*input);
+      if (inLayout.hasNegativeStride()) return "SPLIT input has a negative stride";
+      if (inLayout.hasZeroStride()) return "SPLIT input has a zero stride on a size>1 axis";
       for (NDArray* out : outputs)
         if (out == nullptr) return "SPLIT has an unbound output";
       const std::string types = copyTypeRejection("SPLIT", input->dataType(), outputs);

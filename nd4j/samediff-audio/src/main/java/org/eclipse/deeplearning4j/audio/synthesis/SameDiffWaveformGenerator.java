@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 /**
  * Loaded end-to-end SameDiff text-to-waveform model that materializes one
@@ -48,7 +49,7 @@ import java.util.Objects;
  * class deliberately does not invent a vocoder, normalize model output, or
  * accept arbitrary inference parameters.</p>
  */
-public final class SameDiffWaveformGenerator implements AudioFileGenerator {
+public final class SameDiffWaveformGenerator implements StreamingAudioGenerator {
 
     public enum TokenizerType {
         HUGGING_FACE,
@@ -86,6 +87,74 @@ public final class SameDiffWaveformGenerator implements AudioFileGenerator {
 
     public static Builder builder() {
         return new Builder();
+    }
+
+    @Override
+    public int getSampleRateHz() {
+        return config.sampleRateHz;
+    }
+
+    @Override
+    public void synthesizeStreaming(AudioSynthesisRequest request,
+                                    BooleanSupplier cancelled,
+                                    AudioChunkConsumer consumer) throws Exception {
+        Objects.requireNonNull(consumer, "consumer");
+        validateRequest(request);
+        if (cancelled != null && cancelled.getAsBoolean()) {
+            throw new IllegalStateException("Audio synthesis cancelled before execution");
+        }
+        EncodedInput encoded = encode(request.getText());
+        if (encoded.ids.length == 0) {
+            throw new IllegalArgumentException("tokenizer returned no input tokens");
+        }
+        if (encoded.ids.length > config.maxInputTokens) {
+            throw new IllegalArgumentException("input exceeds the configured token limit");
+        }
+
+        Map<String, INDArray> placeholders = new LinkedHashMap<>();
+        Map<String, INDArray> outputs = null;
+        try {
+            placeholders.put(config.tokenIdsInput,
+                    Nd4j.createFromArray(encoded.ids).reshape(1, encoded.ids.length)
+                            .castTo(config.tokenDataType));
+            if (isPresent(config.attentionMaskInput)) {
+                placeholders.put(config.attentionMaskInput,
+                        Nd4j.createFromArray(encoded.attentionMask)
+                                .reshape(1, encoded.attentionMask.length)
+                                .castTo(config.tokenDataType));
+            }
+            if (isPresent(config.tokenLengthsInput)) {
+                placeholders.put(config.tokenLengthsInput,
+                        Nd4j.createFromArray(encoded.ids.length)
+                                .reshape(1).castTo(config.tokenDataType));
+            }
+            outputs = sameDiff.output(placeholders, config.waveformOutput);
+            INDArray waveform = Objects.requireNonNull(
+                    outputs.get(config.waveformOutput),
+                    "SameDiff graph returned no configured waveform output");
+            float[] samples;
+            if (waveform.dataType() == DataType.FLOAT) {
+                samples = waveform.reshape(waveform.length()).toFloatVector();
+            } else {
+                try (INDArray casted = waveform.castTo(DataType.FLOAT)) {
+                    samples = casted.reshape(casted.length()).toFloatVector();
+                }
+            }
+            consumer.accept(new AudioChunk(samples, config.sampleRateHz, 0, 1, request.getText()));
+        } finally {
+            if (outputs != null) {
+                for (INDArray arr : outputs.values()) {
+                    if (arr != null && !arr.wasClosed()) {
+                        arr.close();
+                    }
+                }
+            }
+            for (INDArray arr : placeholders.values()) {
+                if (arr != null && !arr.wasClosed()) {
+                    arr.close();
+                }
+            }
+        }
     }
 
     @Override

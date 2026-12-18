@@ -143,26 +143,37 @@ public final class KokoroVoicePack implements Closeable {
     }
 
     public boolean hasVoice(String voiceName) {
-        return voiceName != null && voices.containsKey(voiceName);
+        if (voiceName == null || voiceName.isBlank()) {
+            return false;
+        }
+        if (voices.containsKey(voiceName)) {
+            return true;
+        }
+        if (voiceName.indexOf('+') >= 0 || voiceName.indexOf('*') >= 0) {
+            return parseBlendSpec(voiceName, false) != null;
+        }
+        return false;
     }
 
     /**
-     * Return the {@code [1, 256]} FLOAT32 style vector for a given voice and phoneme token count.
+     * Return the {@code [1, 256]} FLOAT32 style vector for a given voice (or weighted voice blend
+     * expression such as {@code "af_heart*0.6+af_bella*0.4"} or {@code "af_heart+af_bella"})
+     * and phoneme token count.
      *
      * <p>Follows the {@code onnx-community/Kokoro-82M-v1.0-ONNX} convention: indexes row
      * {@code clamp(phonemeTokenCount, 0, numRows - 1)}.</p>
      */
     public INDArray styleFor(String voiceName, int phonemeTokenCount) {
         INDArray table = voices.get(voiceName);
-        if (table == null) {
-            throw new IllegalArgumentException(
-                    "Unknown Kokoro voice '" + voiceName + "'. Available voices: " + voices.keySet());
+        if (table != null) {
+            return sliceRow(table, phonemeTokenCount);
         }
-        long numRows = table.size(0);
-        long rowIdx = Math.max(0L, Math.min(numRows - 1L, phonemeTokenCount));
-        return table.get(NDArrayIndex.point(rowIdx), NDArrayIndex.all())
-                .reshape(1, STYLE_DIM)
-                .dup();
+        if (voiceName != null && (voiceName.indexOf('+') >= 0 || voiceName.indexOf('*') >= 0)) {
+            Map<String, Float> weights = parseBlendSpec(voiceName, true);
+            return blendWeightedStyles(weights, phonemeTokenCount);
+        }
+        throw new IllegalArgumentException(
+                "Unknown Kokoro voice '" + voiceName + "'. Available voices: " + voices.keySet());
     }
 
     /**
@@ -174,8 +185,106 @@ public final class KokoroVoicePack implements Closeable {
         }
         try (INDArray a = styleFor(voiceA, phonemeTokenCount);
              INDArray b = styleFor(voiceB, phonemeTokenCount)) {
-            return a.mul(alpha).addi(b.mul(1.0f - alpha));
+            INDArray blended = a.mul(alpha);
+            try {
+                b.muli(1.0f - alpha);
+                blended.addi(b);
+                return blended;
+            } catch (RuntimeException e) {
+                blended.close();
+                throw e;
+            }
         }
+    }
+
+    private INDArray sliceRow(INDArray table, int phonemeTokenCount) {
+        long numRows = table.size(0);
+        long rowIdx = Math.max(0L, Math.min(numRows - 1L, phonemeTokenCount));
+        return table.get(NDArrayIndex.point(rowIdx), NDArrayIndex.all())
+                .reshape(1, STYLE_DIM)
+                .dup();
+    }
+
+    private INDArray blendWeightedStyles(Map<String, Float> weights, int phonemeTokenCount) {
+        float totalWeight = 0.0f;
+        for (float w : weights.values()) {
+            totalWeight += w;
+        }
+        INDArray acc = null;
+        try {
+            for (Map.Entry<String, Float> entry : weights.entrySet()) {
+                float normWeight = entry.getValue() / totalWeight;
+                try (INDArray part = sliceRow(voices.get(entry.getKey()), phonemeTokenCount)) {
+                    part.muli(normWeight);
+                    if (acc == null) {
+                        acc = part.dup();
+                    } else {
+                        acc.addi(part);
+                    }
+                }
+            }
+            return acc;
+        } catch (RuntimeException e) {
+            if (acc != null && !acc.wasClosed()) {
+                acc.close();
+            }
+            throw e;
+        }
+    }
+
+    private Map<String, Float> parseBlendSpec(String spec, boolean throwOnError) {
+        String[] terms = spec.split("\\+", -1);
+        Map<String, Float> weights = new LinkedHashMap<>();
+        for (String rawTerm : terms) {
+            String term = rawTerm.trim();
+            if (term.isEmpty()) {
+                if (throwOnError) {
+                    throw new IllegalArgumentException("Invalid empty term in voice blend spec: '" + spec + "'");
+                }
+                return null;
+            }
+            String name;
+            float weight = 1.0f;
+            int starIdx = term.indexOf('*');
+            if (starIdx >= 0) {
+                if (term.indexOf('*', starIdx + 1) >= 0) {
+                    if (throwOnError) {
+                        throw new IllegalArgumentException("Invalid weight syntax in voice blend spec: '" + spec + "'");
+                    }
+                    return null;
+                }
+                name = term.substring(0, starIdx).trim();
+                String rawWeight = term.substring(starIdx + 1).trim();
+                try {
+                    weight = Float.parseFloat(rawWeight);
+                } catch (NumberFormatException e) {
+                    if (throwOnError) {
+                        throw new IllegalArgumentException(
+                                "Invalid weight '" + rawWeight + "' in voice blend spec: '" + spec + "'", e);
+                    }
+                    return null;
+                }
+                if (!Float.isFinite(weight) || weight <= 0.0f) {
+                    if (throwOnError) {
+                        throw new IllegalArgumentException(
+                                "Voice blend weight must be finite and positive, got " + weight + " in '" + spec + "'");
+                    }
+                    return null;
+                }
+            } else {
+                name = term;
+            }
+            if (!voices.containsKey(name)) {
+                if (throwOnError) {
+                    throw new IllegalArgumentException(
+                            "Unknown Kokoro voice '" + name + "' in blend '" + spec
+                                    + "'. Available voices: " + voices.keySet());
+                }
+                return null;
+            }
+            weights.merge(name, weight, Float::sum);
+        }
+        return weights.isEmpty() ? null : weights;
     }
 
     @Override

@@ -1,0 +1,532 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  * See the NOTICE file distributed with this work for additional
+ *  * information regarding copyright ownership.
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  ******************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.audio.piper;
+
+import onnx.Onnx;
+import org.bytedeco.javacpp.Pointer;
+import org.eclipse.deeplearning4j.audio.io.AudioLoader;
+import org.eclipse.deeplearning4j.audio.kokoro.KokoroPhonemizer;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunk;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioSynthesisRequest;
+import org.eclipse.deeplearning4j.audio.synthesis.GeneratedAudioFile;
+import org.eclipse.deeplearning4j.audio.synthesis.Phonemizer;
+import org.eclipse.deeplearning4j.audio.synthesis.PronunciationReplacer;
+import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.common.tests.tags.TagNames;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.onnx.OnnxTensorUtils;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Unit, synthetic ONNX, and real Piper VITS ONNX import &amp; SameDiff execution tests.
+ *
+ * <p>Covers single-speaker and multi-speaker Piper models across quality tiers (x_low, low,
+ * medium, high), dynamic sequence lengths without recompilation, IPA override phonemization,
+ * WAV export, and multi-chunk native memory hygiene.</p>
+ */
+@Tag(TagNames.ONNX)
+public class PiperTtsTest {
+
+    @TempDir
+    Path tempDir;
+
+    private static PiperVoiceConfig minimalConfig(boolean multiSpeaker) {
+        Map<String, int[]> pidMap = new LinkedHashMap<>();
+        pidMap.put("_", new int[]{0});
+        pidMap.put("^", new int[]{1});
+        pidMap.put("$", new int[]{2});
+        pidMap.put(" ", new int[]{3});
+        pidMap.put(".", new int[]{10});
+        pidMap.put("h", new int[]{20});
+        pidMap.put("ə", new int[]{59});
+        pidMap.put("l", new int[]{24});
+        pidMap.put("o", new int[]{27});
+        pidMap.put("ʊ", new int[]{110});
+        pidMap.put("w", new int[]{35});
+        pidMap.put("d", new int[]{17});
+        pidMap.put("ˈ", new int[]{120});
+        Map<String, Long> sids = multiSpeaker ? Map.of("alice", 0L, "bob", 1L) : Map.of();
+        return new PiperVoiceConfig(
+                22_050, "medium", "en-us", "espeak", multiSpeaker ? 2 : 1,
+                0.667f, 1.0f, 0.8f, Map.of(), pidMap, sids);
+    }
+
+    @Test
+    void testPiperTokenizerInterleavingAndChunking() {
+        PiperVoiceConfig cfg = minimalConfig(false);
+        PiperTokenizer tok = new PiperTokenizer(cfg);
+
+        long[] ids = tok.encodePhonemes("hlo");
+        // [BOS=1, PAD=0, h=20, PAD=0, l=24, PAD=0, o=27, PAD=0, EOS=2]
+        assertArrayEquals(new long[]{1, 0, 20, 0, 24, 0, 27, 0, 2}, ids);
+
+        List<String> chunks = tok.chunkPhonemes("hlo. hlo. hlo.", 6);
+        assertEquals(3, chunks.size());
+    }
+
+    @Test
+    void testIpaOverridePhonemizerMixedProseAndGlossary() throws Exception {
+        KokoroPhonemizer base = (text, lang) -> "BASE(" + text + ")";
+        KokoroPhonemizer wrapped = KokoroPhonemizer.withIpaOverrides(base);
+
+        String result = wrapped.phonemize("Hello [Seoyoon](/sʌ.juːn/) from [[mu.ɾim]] today.", "en-us");
+        assertEquals("BASE(Hello) sʌ.juːn BASE(from) mu.ɾim BASE(today.)", result);
+    }
+
+    @Test
+    void testPiperSyntheticOnnxSingleAndMultiSpeaker() throws Exception {
+        Path singlePath = writeSyntheticPiperOnnx("synthetic_piper_single.onnx", false);
+        Path multiPath = writeSyntheticPiperOnnx("synthetic_piper_multi.onnx", true);
+
+        try (PiperTtsModel single = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .config(minimalConfig(false))
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .build()) {
+            assertFalse(single.supportsMultiSpeaker());
+            GeneratedAudioFile wav = single.generate(
+                    new AudioSynthesisRequest(UUID.randomUUID(), "həloʊ", "", "en-us",
+                            Map.of("isPhonemes", true)),
+                    tempDir);
+            assertTrue(Files.isRegularFile(wav.getCompletedFile()));
+            assertEquals(22_050, AudioLoader.getSampleRate(wav.getCompletedFile().toFile()));
+
+            // Dynamic sequence length on same graph
+            long[] shortIds = single.getTokenizer().encodePhonemes("hl");
+            long[] longIds = single.getTokenizer().encodePhonemes("həloʊ wəld.");
+            try (INDArray w1 = single.inferChunk(shortIds, null);
+                 INDArray w2 = single.inferChunk(longIds, null)) {
+                assertTrue(w2.length() > w1.length());
+                assertFalse(w1.isNaN().any());
+                assertFalse(w2.isNaN().any());
+            }
+
+            // Cooperative cancellation
+            AtomicBoolean cancelled = new AtomicBoolean(true);
+            assertThrows(IOException.class, () -> single.synthesizeWaveform(
+                    "həloʊ", null, "en-us", 1.0f, 0.667f, 0.8f, true, cancelled::get));
+        }
+
+        try (PiperTtsModel multi = PiperTtsModel.builder()
+                .modelPath(multiPath)
+                .config(minimalConfig(true))
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .build()) {
+            assertTrue(multi.supportsMultiSpeaker());
+            long[] ids = multi.getTokenizer().encodePhonemes("həloʊ");
+            // Different speaker IDs should produce distinct waveforms
+            try (INDArray w0 = multi.inferChunk(ids, 0L);
+                 INDArray w1 = multi.inferChunk(ids, 1L)) {
+                assertEquals(w0.length(), w1.length());
+                assertFalse(w0.isNaN().any());
+                assertFalse(w1.isNaN().any());
+                double diff = w0.sub(w1).amaxNumber().doubleValue();
+                assertTrue(diff > 1e-4, "Different speaker IDs should produce distinct waveforms");
+            }
+        }
+    }
+
+    @Test
+    void testPiperPronunciationReplacementsAndPhonemeMapOverrides() throws Exception {
+        // 1. Dictionary matching: spoken-form text, /IPA/ -> [[IPA]], word boundaries, longest-match, preserve existing [[...]]
+        PronunciationReplacer replacer = PronunciationReplacer.of(Map.of(
+                "Kompile", "/həloʊ/",
+                "SQL", "hlo",
+                "API", "lo"));
+        assertEquals("[[həloʊ]] runs rapid hlo, keeping [[hlo]]!",
+                replacer.apply("Kompile runs rapid SQL, keeping [[hlo]]!"));
+
+        // 2. Punctuation spacing with Phonemizer.withIpaOverrides
+        Phonemizer ipaPh = Phonemizer.withIpaOverrides((text, lang) -> text.toLowerCase());
+        assertEquals("hi həloʊ, friend!", ipaPh.phonemize("Hi [[həloʊ]], friend!", "en-us"));
+
+        // 3. PiperVoiceConfig.withPhonemeMapOverrides remaps phoneme symbols at tokenization time
+        PiperVoiceConfig baseCfg = minimalConfig(false);
+        PiperVoiceConfig overriddenCfg = baseCfg.withPhonemeMapOverrides(Map.of("x", List.of("h", "l")));
+        PiperTokenizer tok = new PiperTokenizer(overriddenCfg);
+        assertArrayEquals(tok.encodePhonemes("hl"), tok.encodePhonemes("x"));
+
+        // 4. End-to-end PiperTtsModel with model-level + per-request pronunciation replacements
+        Path singlePath = writeSyntheticPiperOnnx("synthetic_piper_pron.onnx", false);
+        List<String> observedPhonemizerInputs = new ArrayList<>();
+        Phonemizer trackingPhonemizer = (text, lang) -> {
+            observedPhonemizerInputs.add(text);
+            return text;
+        };
+        try (PiperTtsModel model = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .config(baseCfg)
+                .phonemizer(trackingPhonemizer)
+                .pronunciationReplacer(replacer)
+                .phonemeMapOverrides(Map.of("x", List.of("h", "l")))
+                .build()) {
+            // Model-level IPA replacement ("Kompile" -> "[[həloʊ]]") bypasses trackingPhonemizer for that span
+            List<AudioChunk> chunks = new ArrayList<>();
+            model.synthesizeStreaming(
+                    new AudioSynthesisRequest(
+                            UUID.randomUUID(),
+                            "Kompile x",
+                            "default",
+                            "en-us",
+                            Map.of("pronunciationReplacements", Map.of("CUDA", "/hlo/"))),
+                    () -> false,
+                    chunks::add);
+            assertFalse(chunks.isEmpty());
+            assertTrue(observedPhonemizerInputs.contains("x"),
+                    "Non-IPA prose should pass through phonemizer while [[həloʊ]] bypasses it: " + observedPhonemizerInputs);
+            assertFalse(observedPhonemizerInputs.stream().anyMatch(s -> s.contains("Kompile")),
+                    "Replaced term must not reach base phonemizer: " + observedPhonemizerInputs);
+
+            // Option 2: Pre-tokenized int64[] token_ids bypass phonemizer and tokenizer completely
+            observedPhonemizerInputs.clear();
+            long[] preTokenIds = model.getTokenizer().encodePhonemes("hlo");
+            List<AudioChunk> preTokChunks = new ArrayList<>();
+            model.synthesizeStreaming(
+                    new AudioSynthesisRequest(
+                            UUID.randomUUID(),
+                            "",
+                            "default",
+                            "en-us",
+                            Map.of("token_ids", preTokenIds)),
+                    () -> false,
+                    preTokChunks::add);
+            assertEquals(1, preTokChunks.size());
+            assertTrue(preTokChunks.get(0).getSampleCount() > 0);
+            assertTrue(observedPhonemizerInputs.isEmpty(),
+                    "Pre-tokenized token_ids must bypass phonemizer completely");
+        }
+    }
+
+    @Test
+    void testPiperStreamingTextModeGraphCacheAndConcurrency() throws Exception {
+        Path singlePath = writeSyntheticPiperOnnx("synthetic_piper_features.onnx", false);
+        Path cachePath = tempDir.resolve("cache").resolve("synthetic_piper.sd");
+
+        PiperVoiceConfig baseCfg = minimalConfig(false);
+        PiperVoiceConfig textModeCfg = new PiperVoiceConfig(
+                16_000, "low", "en-us", "text", 1,
+                baseCfg.getNoiseScale(), baseCfg.getLengthScale(), baseCfg.getNoiseW(),
+                baseCfg.getPhonemeMap(), baseCfg.getPhonemeIdMap(), baseCfg.getSpeakerIdMap());
+
+        // phoneme_type="text" must bypass external phonemizer automatically
+        Phonemizer mustNotBeCalled = (text, lang) -> {
+            throw new AssertionError("Phonemizer must not be called for phoneme_type=text");
+        };
+
+        try (PiperTtsModel model = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .graphCachePath(cachePath)
+                .config(textModeCfg)
+                .phonemizer(mustNotBeCalled)
+                .maxPhonemesPerChunk(6)
+                .interChunkPauseSeconds(0.01f)
+                .build()) {
+            assertTrue(Files.isRegularFile(cachePath) && Files.size(cachePath) > 0L,
+                    "Expected imported Piper SameDiff graph cache file to be saved");
+
+            String text = "hlo. hlo. hlo.";
+            List<AudioChunk> chunks = new ArrayList<>();
+            model.synthesizeStreaming(text, null, "en-us", 1.0f, 0.667f, 0.8f, false, chunks::add);
+            assertEquals(3, chunks.size());
+
+            long streamedSamples = 0L;
+            for (int i = 0; i < chunks.size(); i++) {
+                AudioChunk chunk = chunks.get(i);
+                assertEquals(i, chunk.getChunkIndex());
+                assertEquals(3, chunk.getTotalChunks());
+                assertEquals(i == 2, chunk.isLastChunk());
+                assertEquals(16_000, chunk.getSampleRateHz());
+                assertEquals(chunk.getSampleCount() * 2, chunk.toPcm16Le().length);
+                AudioChunk up = chunk.resample(24_000);
+                assertEquals(24_000, up.getSampleRateHz());
+                assertTrue(up.getSampleCount() > chunk.getSampleCount());
+                streamedSamples += chunk.getSampleCount();
+            }
+            try (INDArray full = model.synthesizeWaveform(text, null, "en-us", 1.0f, 0.667f, 0.8f, false)) {
+                assertEquals(full.length(), streamedSamples);
+            }
+
+            // Cooperative cancellation in streaming mode
+            AtomicBoolean cancelled = new AtomicBoolean(true);
+            assertThrows(IOException.class, () -> model.synthesizeStreaming(
+                    text, null, "en-us", 1.0f, 0.667f, 0.8f, false, cancelled::get, c -> { }));
+
+            // Thread safety across concurrent inferChunk calls
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            try {
+                long[] ids = model.getTokenizer().encodePhonemes("hlo");
+                List<Future<Long>> futures = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    futures.add(pool.submit(() -> {
+                        try (INDArray w = model.inferChunk(ids, null)) {
+                            assertFalse(w.isNaN().any());
+                            return w.length();
+                        }
+                    }));
+                }
+                for (Future<Long> f : futures) {
+                    assertTrue(f.get() > 0L);
+                }
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+
+        // Warm reload directly from cached .sd graph
+        try (PiperTtsModel reloaded = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .graphCachePath(cachePath)
+                .config(textModeCfg)
+                .phonemizer(Phonemizer.passthrough())
+                .build()) {
+            try (INDArray w = reloaded.synthesizeWaveform("hlo", null, "en-us", 1.0f, 0.667f, 0.8f, false)) {
+                assertTrue(w.length() > 0L);
+                assertFalse(w.isNaN().any());
+            }
+        }
+    }
+
+    static Stream<Arguments> realPiperModels() throws IOException {
+        String dirProp = System.getProperty("piper.model.dir");
+        if (dirProp == null || dirProp.isBlank()) {
+            return Stream.of(Arguments.of("SKIPPED_NO_PIPER_DIR", null));
+        }
+        Path dir = Path.of(dirProp);
+        if (!Files.isDirectory(dir)) {
+            return Stream.of(Arguments.of("SKIPPED_MISSING_DIR", null));
+        }
+        List<Arguments> args = new ArrayList<>();
+        try (Stream<Path> s = Files.list(dir)) {
+            s.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".onnx"))
+                    .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                    .forEach(p -> args.add(Arguments.of(p.getFileName().toString(), p)));
+        }
+        if (args.isEmpty()) {
+            return Stream.of(Arguments.of("SKIPPED_EMPTY_DIR", null));
+        }
+        return args.stream();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("realPiperModels")
+    void testRealPiperModelImportAndRun(String modelName, Path modelPath) throws Exception {
+        Assumptions.assumeTrue(modelPath != null,
+                "Set -Dpiper.model.dir=<dir containing *.onnx + *.onnx.json> to run real Piper VITS tests");
+        Path configPath = Path.of(modelPath.toAbsolutePath() + ".json");
+        assertTrue(Files.isRegularFile(configPath), "Missing companion config for " + modelPath);
+
+        String shortIpa = "həlˈoʊ.";
+        String longerIpa = "həlˈoʊ wˈɜːld, ðɪs ɪz pˈaɪpɚ.";
+
+        long t0 = System.nanoTime();
+        try (PiperTtsModel piper = PiperTtsModel.builder()
+                .modelPath(modelPath)
+                .configPath(configPath)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .build()) {
+            long importMs = (System.nanoTime() - t0) / 1_000_000L;
+            long[] shortIds = piper.getTokenizer().encodePhonemes(shortIpa);
+            long[] longerIds = piper.getTokenizer().encodePhonemes(longerIpa);
+            assertTrue(shortIds.length >= 5, "Short IPA failed to encode for " + modelName);
+            assertTrue(longerIds.length > shortIds.length);
+
+            Long sid = piper.supportsMultiSpeaker() ? 0L : null;
+            long t1 = System.nanoTime();
+            INDArray wShort = piper.inferChunk(shortIds, sid);
+            long inferShortMs = (System.nanoTime() - t1) / 1_000_000L;
+            try {
+                assertTrue(wShort.length() > 1000L,
+                        modelName + ": expected > 1000 samples, got " + wShort.length());
+                assertFalse(wShort.isNaN().any(), modelName + ": NaN in short waveform");
+                double rms = Math.sqrt(wShort.mul(wShort).meanNumber().doubleValue());
+                assertTrue(Double.isFinite(rms) && rms > 1e-4,
+                        modelName + ": expected audible finite audio, rms=" + rms);
+
+                // Dynamic length T on the SAME imported graph without recompiling
+                long t2 = System.nanoTime();
+                try (INDArray wLong = piper.inferChunk(longerIds, sid)) {
+                    long inferLongMs = (System.nanoTime() - t2) / 1_000_000L;
+                    assertTrue(wLong.length() > wShort.length(),
+                            modelName + ": longer input (" + wLong.length()
+                                    + ") should produce more samples than short (" + wShort.length() + ")");
+                    assertFalse(wLong.isNaN().any(), modelName + ": NaN in long waveform");
+                    System.out.printf("PIPER PASS %-32s | sr=%d | multi=%-5s | import=%dms | short=%d (%dms) | long=%d (%dms) | rms=%.4f%n",
+                            modelName, piper.getSampleRateHz(), piper.supportsMultiSpeaker(),
+                            importMs, wShort.length(), inferShortMs, wLong.length(), inferLongMs, rms);
+                }
+
+                // For multi-speaker models, verify a second speaker ID also works
+                if (piper.supportsMultiSpeaker() && piper.getConfig().getNumSpeakers() > 1) {
+                    try (INDArray wSpeaker1 = piper.inferChunk(shortIds, 1L)) {
+                        assertTrue(wSpeaker1.length() > 1000L);
+                        assertFalse(wSpeaker1.isNaN().any());
+                    }
+                }
+
+                // Verify WAV export at model's exact sample rate
+                GeneratedAudioFile wav = piper.generate(
+                        new AudioSynthesisRequest(UUID.randomUUID(), shortIpa,
+                                piper.supportsMultiSpeaker() ? "0" : "",
+                                piper.getConfig().getEspeakVoice(),
+                                Map.of("isPhonemes", true)),
+                        tempDir);
+                assertTrue(Files.isRegularFile(wav.getCompletedFile()));
+                assertEquals(piper.getSampleRateHz(), AudioLoader.getSampleRate(wav.getCompletedFile().toFile()));
+            } finally {
+                wShort.close();
+            }
+        }
+    }
+
+    @Test
+    void testRealPiper50ChunkMemoryHygiene() throws Exception {
+        String dirProp = System.getProperty("piper.model.dir", "");
+        Assumptions.assumeTrue(!dirProp.isBlank(),
+                "Set -Dpiper.model.dir=<dir containing *.onnx + *.onnx.json> to run 50-chunk leak check");
+        Path dir = Path.of(dirProp);
+        Assumptions.assumeTrue(Files.isDirectory(dir));
+        // Pick the smallest Piper model in the directory for fast 50-chunk memory stability verification
+        Path modelPath;
+        try (Stream<Path> s = Files.list(dir)) {
+            modelPath = s.filter(p -> p.getFileName().toString().endsWith(".onnx"))
+                    .min(Comparator.comparingLong(p -> {
+                        try {
+                            return Files.size(p);
+                        } catch (IOException e) {
+                            return Long.MAX_VALUE;
+                        }
+                    }))
+                    .orElse(null);
+        }
+        Assumptions.assumeTrue(modelPath != null);
+        Path configPath = Path.of(modelPath.toAbsolutePath() + ".json");
+        assertTrue(Files.isRegularFile(configPath));
+
+        String[] chunks = {
+                "həlˈoʊ.",
+                "həlˈoʊ wˈɜːld.",
+                "ðɪs ɪz ə tˈɛst.",
+                "sʌ.juːn ænd mu.ɾim."
+        };
+
+        try (PiperTtsModel piper = PiperTtsModel.builder()
+                .modelPath(modelPath)
+                .configPath(configPath)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .build()) {
+            Long sid = piper.supportsMultiSpeaker() ? 0L : null;
+            // Warm up plan cache across all distinct chunk lengths
+            for (String chunk : chunks) {
+                long[] ids = piper.getTokenizer().encodePhonemes(chunk);
+                try (INDArray w = piper.inferChunk(ids, sid)) {
+                    assertTrue(w.length() > 500L);
+                }
+            }
+            System.gc();
+            long baselineBytes = Pointer.physicalBytes();
+
+            for (int i = 0; i < 50; i++) {
+                long[] ids = piper.getTokenizer().encodePhonemes(chunks[i % chunks.length]);
+                try (INDArray w = piper.inferChunk(ids, sid)) {
+                    assertTrue(w.length() > 500L, "Chunk " + i + " returned empty waveform");
+                    assertFalse(w.isNaN().any(), "Chunk " + i + " contained NaN");
+                }
+            }
+            System.gc();
+            long afterBytes = Pointer.physicalBytes();
+            long deltaMb = Math.max(0L, afterBytes - baselineBytes) / (1024L * 1024L);
+            System.out.printf("PIPER 50-CHUNK HYGIENE %s | baseline=%dMB | after=%dMB | delta=%dMB%n",
+                    modelPath.getFileName(), baselineBytes / (1024L * 1024L),
+                    afterBytes / (1024L * 1024L), deltaMb);
+            assertTrue(deltaMb < 64L,
+                    "Expected flat native off-heap memory over 50 consecutive Piper chunks, grew by " + deltaMb + " MB");
+        }
+    }
+
+    private Path writeSyntheticPiperOnnx(String filename, boolean multiSpeaker) throws IOException {
+        Onnx.GraphProto.Builder gb = Onnx.GraphProto.newBuilder().setName("synthetic_piper");
+        gb.addInput(OnnxOpTestHelper.makeValueInfo("input", DataType.INT64, new long[]{1, -1}));
+        gb.addInput(OnnxOpTestHelper.makeValueInfo("input_lengths", DataType.INT64, new long[]{1}));
+        gb.addInput(OnnxOpTestHelper.makeValueInfo("scales", DataType.FLOAT, new long[]{3}));
+        if (multiSpeaker) {
+            gb.addInput(OnnxOpTestHelper.makeValueInfo("sid", DataType.INT64, new long[]{1}));
+        }
+        gb.addOutput(OnnxOpTestHelper.makeValueInfo("output", DataType.FLOAT, new long[]{1, 1, 1, -1}));
+
+        gb.addNode(Onnx.NodeProto.newBuilder().setName("cast_in").setOpType("Cast")
+                .addInput("input").addOutput("in_f")
+                .addAttribute(OnnxOpTestHelper.intAttr("to", Onnx.TensorProto.DataType.FLOAT_VALUE)));
+        gb.addNode(Onnx.NodeProto.newBuilder().setName("scale_mean").setOpType("ReduceMean")
+                .addInput("scales").addOutput("s_m")
+                .addAttribute(OnnxOpTestHelper.intsAttr("axes", 0))
+                .addAttribute(OnnxOpTestHelper.intAttr("keepdims", 0)));
+        gb.addNode(Onnx.NodeProto.newBuilder().setName("mul_s").setOpType("Mul")
+                .addInput("in_f").addInput("s_m").addOutput("scaled"));
+
+        String preAct = "scaled";
+        if (multiSpeaker) {
+            gb.addNode(Onnx.NodeProto.newBuilder().setName("cast_sid").setOpType("Cast")
+                    .addInput("sid").addOutput("sid_f")
+                    .addAttribute(OnnxOpTestHelper.intAttr("to", Onnx.TensorProto.DataType.FLOAT_VALUE)));
+            gb.addNode(Onnx.NodeProto.newBuilder().setName("add_sid").setOpType("Add")
+                    .addInput("scaled").addInput("sid_f").addOutput("with_sid"));
+            preAct = "with_sid";
+        }
+
+        gb.addNode(Onnx.NodeProto.newBuilder().setName("act").setOpType("Tanh")
+                .addInput(preAct).addOutput("act_out"));
+        gb.addInitializer(OnnxTensorUtils.toTensorProto(
+                Nd4j.createFromArray(1L, 1L, 1L, -1L), "out_shape"));
+        gb.addNode(Onnx.NodeProto.newBuilder().setName("reshape_out").setOpType("Reshape")
+                .addInput("act_out").addInput("out_shape").addOutput("output"));
+
+        Onnx.ModelProto model = Onnx.ModelProto.newBuilder()
+                .setIrVersion(8)
+                .addOpsetImport(Onnx.OperatorSetIdProto.newBuilder().setDomain("").setVersion(15))
+                .setGraph(gb.build())
+                .build();
+        Path out = tempDir.resolve(filename);
+        Files.write(out, model.toByteArray());
+        return out;
+    }
+}

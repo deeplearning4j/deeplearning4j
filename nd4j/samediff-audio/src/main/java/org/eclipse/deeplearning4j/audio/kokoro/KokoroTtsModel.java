@@ -15,27 +15,32 @@ package org.eclipse.deeplearning4j.audio.kokoro;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunk;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunkConsumer;
 import org.eclipse.deeplearning4j.audio.synthesis.AudioFileGenerator;
 import org.eclipse.deeplearning4j.audio.synthesis.AudioSynthesisRequest;
 import org.eclipse.deeplearning4j.audio.synthesis.GeneratedAudioFile;
 import org.eclipse.deeplearning4j.audio.synthesis.PcmWavFileWriter;
+import org.eclipse.deeplearning4j.audio.synthesis.Phonemizer;
+import org.eclipse.deeplearning4j.audio.synthesis.PronunciationReplacer;
+import org.eclipse.deeplearning4j.audio.synthesis.SameDiffGraphCache;
+import org.eclipse.deeplearning4j.audio.synthesis.StreamingAudioGenerator;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
-import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BooleanSupplier;
 
 /**
  * End-to-end Kokoro TTS model executing imported Kokoro ONNX (or SameDiff) graphs natively on ND4J.
@@ -51,7 +56,7 @@ import java.util.Objects;
  * </ul>
  */
 @Slf4j
-public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
+public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable {
 
     public static final int DEFAULT_SAMPLE_RATE_HZ = 24_000;
     public static final float MIN_SPEED = 0.5f;
@@ -65,6 +70,8 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
     private final KokoroTokenizer tokenizer;
     @Getter
     private final KokoroPhonemizer phonemizer;
+    @Getter
+    private final PronunciationReplacer pronunciationReplacer;
 
     private final String tokensInputName;
     private final String styleInputName;
@@ -80,6 +87,7 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
     private final String modelId;
     private final String modelVersion;
     private final String configurationVersion;
+    private final ReentrantLock inferenceLock = new ReentrantLock();
 
     private KokoroTtsModel(Builder builder) throws IOException {
         SameDiff loadedGraph = builder.graph;
@@ -88,7 +96,9 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
         boolean ownsVoices = loadedVoices == null;
         try {
             if (loadedGraph == null) {
-                loadedGraph = loadModelGraph(Objects.requireNonNull(builder.modelPath, "modelPath or graph"));
+                loadedGraph = SameDiffGraphCache.loadOrImport(
+                        Objects.requireNonNull(builder.modelPath, "modelPath or graph"),
+                        builder.graphCachePath);
             }
             if (loadedVoices == null) {
                 loadedVoices = KokoroVoicePack.load(Objects.requireNonNull(builder.voicesPath, "voicesPath or voicePack"));
@@ -100,7 +110,11 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
                     : (builder.tokenizerPath != null
                             ? KokoroTokenizer.fromJsonFile(builder.tokenizerPath)
                             : KokoroTokenizer.defaultV1());
-            this.phonemizer = builder.phonemizer != null ? builder.phonemizer : KokoroPhonemizer.passthrough();
+            KokoroPhonemizer basePhonemizer = builder.phonemizer != null ? builder.phonemizer : KokoroPhonemizer.passthrough();
+            Phonemizer ipaAware = Phonemizer.withIpaOverrides(basePhonemizer);
+            this.phonemizer = ipaAware::phonemize;
+            this.pronunciationReplacer = builder.pronunciationReplacer != null
+                    ? builder.pronunciationReplacer : PronunciationReplacer.empty();
 
             this.tokensInputName = resolveInput(loadedGraph, builder.tokensInputName, "input_ids", "tokens");
             this.styleInputName = resolveInput(loadedGraph, builder.styleInputName, "style");
@@ -138,12 +152,54 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
         return new Builder();
     }
 
+    @Override
+    public int getSampleRateHz() {
+        return sampleRateHz;
+    }
+
+    @Override
+    public void synthesizeStreaming(AudioSynthesisRequest request,
+                                    BooleanSupplier cancelled,
+                                    AudioChunkConsumer consumer) throws Exception {
+        Objects.requireNonNull(request, "request");
+        String voice = request.getVoice().isBlank() ? defaultVoice : request.getVoice();
+        String language = request.getLanguage().isBlank() ? defaultLanguage : request.getLanguage();
+        float speed = extractSpeed(request.getConfiguration());
+        int[] preTokenized = extractTokenIds(request.getConfiguration());
+        if (preTokenized != null && preTokenized.length > 0) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new IOException("Kokoro synthesis cancelled before execution");
+            }
+            float[] samples;
+            try (INDArray segment = inferChunk(preTokenized, voice, speed)) {
+                samples = segment.toFloatVector();
+            }
+            consumer.accept(new AudioChunk(samples, sampleRateHz, 0, 1, request.getText()));
+            return;
+        }
+        boolean isPhonemes = extractIsPhonemes(request.getConfiguration());
+        String text = applyRequestPronunciationReplacements(request.getText(), request.getConfiguration(), isPhonemes);
+        synthesizeStreaming(text, voice, language, speed, isPhonemes, cancelled, consumer);
+    }
+
     /**
      * Synthesize a mono 24 kHz float32 waveform from raw text (phonemized via the configured
      * {@link KokoroPhonemizer}) or directly from IPA phonemes when {@code isPhonemes} is true.
      */
     public INDArray synthesizeWaveform(String text, String voice, String language, float speed, boolean isPhonemes)
             throws IOException {
+        return synthesizeWaveform(text, voice, language, speed, isPhonemes, () -> false);
+    }
+
+    /**
+     * Synthesize a mono 24 kHz float32 waveform with cooperative cancellation checked between chunks.
+     */
+    public INDArray synthesizeWaveform(String text,
+                                       String voice,
+                                       String language,
+                                       float speed,
+                                       boolean isPhonemes,
+                                       BooleanSupplier cancelled) throws IOException {
         if (text == null || text.isBlank()) {
             throw new IllegalArgumentException("text must not be blank");
         }
@@ -151,7 +207,8 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
         String resolvedLanguage = (language == null || language.isBlank()) ? defaultLanguage : language;
         float resolvedSpeed = validateSpeed(speed);
 
-        String phonemes = isPhonemes ? text : phonemizer.phonemize(text, resolvedLanguage);
+        String preprocessed = (isPhonemes || pronunciationReplacer.isEmpty()) ? text : pronunciationReplacer.apply(text);
+        String phonemes = isPhonemes ? preprocessed : phonemizer.phonemize(preprocessed, resolvedLanguage);
         List<String> chunks = tokenizer.chunkPhonemes(phonemes, maxPhonemesPerChunk);
         if (chunks.isEmpty()) {
             throw new IllegalArgumentException("Input produced no valid Kokoro phoneme tokens: " + text);
@@ -161,6 +218,9 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
         int pauseSamples = Math.round(interChunkPauseSeconds * sampleRateHz);
         try {
             for (int i = 0; i < chunks.size(); i++) {
+                if (cancelled != null && cancelled.getAsBoolean()) {
+                    throw new IOException("Kokoro synthesis cancelled at chunk " + i + " of " + chunks.size());
+                }
                 int[] phonemeIds = tokenizer.encodePhonemes(chunks.get(i));
                 if (phonemeIds.length == 0) {
                     continue;
@@ -188,30 +248,113 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
     }
 
     /**
+     * Synthesize text chunk-by-chunk, delivering each completed {@link AudioChunk} to {@code consumer}
+     * immediately and releasing all native buffers before moving to the next chunk.
+     */
+    public void synthesizeStreaming(String text,
+                                    String voice,
+                                    String language,
+                                    float speed,
+                                    boolean isPhonemes,
+                                    AudioChunkConsumer consumer) throws IOException {
+        synthesizeStreaming(text, voice, language, speed, isPhonemes, () -> false, consumer);
+    }
+
+    /**
+     * Synthesize text chunk-by-chunk with cooperative cancellation checked between chunks.
+     */
+    public void synthesizeStreaming(String text,
+                                    String voice,
+                                    String language,
+                                    float speed,
+                                    boolean isPhonemes,
+                                    BooleanSupplier cancelled,
+                                    AudioChunkConsumer consumer) throws IOException {
+        Objects.requireNonNull(consumer, "consumer");
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException("text must not be blank");
+        }
+        String resolvedVoice = (voice == null || voice.isBlank()) ? defaultVoice : voice;
+        String resolvedLanguage = (language == null || language.isBlank()) ? defaultLanguage : language;
+        float resolvedSpeed = validateSpeed(speed);
+
+        String preprocessed = (isPhonemes || pronunciationReplacer.isEmpty()) ? text : pronunciationReplacer.apply(text);
+        String phonemes = isPhonemes ? preprocessed : phonemizer.phonemize(preprocessed, resolvedLanguage);
+        List<String> rawChunks = tokenizer.chunkPhonemes(phonemes, maxPhonemesPerChunk);
+        List<String> validChunks = new ArrayList<>(rawChunks.size());
+        List<int[]> encodedChunks = new ArrayList<>(rawChunks.size());
+        for (String chunk : rawChunks) {
+            int[] ids = tokenizer.encodePhonemes(chunk);
+            if (ids.length > 0) {
+                validChunks.add(chunk);
+                encodedChunks.add(ids);
+            }
+        }
+        if (validChunks.isEmpty()) {
+            throw new IllegalArgumentException("Input produced no valid Kokoro phoneme tokens: " + text);
+        }
+
+        int pauseSamples = Math.round(interChunkPauseSeconds * sampleRateHz);
+        int totalChunks = validChunks.size();
+        for (int i = 0; i < totalChunks; i++) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                throw new IOException("Kokoro synthesis cancelled at chunk " + i + " of " + totalChunks);
+            }
+            float[] samples;
+            try (INDArray segment = inferChunk(encodedChunks.get(i), resolvedVoice, resolvedSpeed)) {
+                samples = segment.toFloatVector();
+            }
+            if (i + 1 < totalChunks && pauseSamples > 0) {
+                samples = Arrays.copyOf(samples, samples.length + pauseSamples);
+            }
+            consumer.accept(new AudioChunk(samples, sampleRateHz, i, totalChunks, validChunks.get(i)));
+        }
+    }
+
+    /**
      * Synthesize directly from pre-encoded phoneme token IDs (without leading/trailing pad 0).
+     * Thread-safe across concurrent callers on the same {@link KokoroTtsModel} instance; all
+     * temporary native arrays are closed before returning the caller-owned mono FLOAT32 waveform.
      */
     public INDArray inferChunk(int[] phonemeIds, String voiceName, float speed) {
         long[] wrapped = tokenizer.wrapWithPadTokens(phonemeIds);
         float validatedSpeed = validateSpeed(speed);
 
-        try (INDArray inputIds = Nd4j.createFromArray(wrapped).reshape(1, wrapped.length);
-             INDArray style = voicePack.styleFor(voiceName, phonemeIds.length);
-             INDArray speedArr = Nd4j.createFromArray(new float[]{validatedSpeed})) {
+        inferenceLock.lock();
+        INDArray inputIds = null;
+        INDArray style = null;
+        INDArray speedArr = null;
+        Map<String, INDArray> outputs = null;
+        try {
+            inputIds = Nd4j.createFromArray(wrapped).reshape(1, wrapped.length);
+            style = voicePack.styleFor(voiceName, phonemeIds.length);
+            speedArr = Nd4j.createFromArray(new float[]{validatedSpeed});
 
             Map<String, INDArray> placeholders = new LinkedHashMap<>();
             placeholders.put(tokensInputName, inputIds);
             placeholders.put(styleInputName, style);
             placeholders.put(speedInputName, speedArr);
 
-            Map<String, INDArray> outputs = graph.output(placeholders, waveformOutputName);
+            outputs = graph.output(placeholders, waveformOutputName);
             INDArray rawWaveform = Objects.requireNonNull(
                     outputs.get(waveformOutputName),
                     "Kokoro graph returned no output for '" + waveformOutputName + "'");
-            INDArray mono = rawWaveform.dataType() == DataType.FLOAT
-                    ? rawWaveform.reshape(rawWaveform.length()).dup()
-                    : rawWaveform.castTo(DataType.FLOAT).reshape(rawWaveform.length()).dup();
-            rawWaveform.close();
-            return mono;
+            if (rawWaveform.dataType() == DataType.FLOAT) {
+                return rawWaveform.reshape(rawWaveform.length()).dup();
+            }
+            try (INDArray casted = rawWaveform.castTo(DataType.FLOAT)) {
+                return casted.reshape(casted.length()).dup();
+            }
+        } finally {
+            if (outputs != null) {
+                for (INDArray arr : outputs.values()) {
+                    closeQuietly(arr);
+                }
+            }
+            closeQuietly(speedArr);
+            closeQuietly(style);
+            closeQuietly(inputIds);
+            inferenceLock.unlock();
         }
     }
 
@@ -220,31 +363,22 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
         Objects.requireNonNull(request, "request");
         String voice = request.getVoice().isBlank() ? defaultVoice : request.getVoice();
         String language = request.getLanguage().isBlank() ? defaultLanguage : request.getLanguage();
-        float speed = defaultSpeed;
-        boolean isPhonemes = false;
-
-        Map<String, Object> cfg = request.getConfiguration();
-        if (cfg.containsKey("speed")) {
-            Object rawSpeed = cfg.get("speed");
-            if (rawSpeed instanceof Number) {
-                speed = ((Number) rawSpeed).floatValue();
-            } else if (rawSpeed instanceof String) {
-                speed = Float.parseFloat((String) rawSpeed);
-            } else {
-                throw new IllegalArgumentException("speed configuration must be numeric");
-            }
-        }
-        if (cfg.containsKey("isPhonemes")) {
-            Object rawFlag = cfg.get("isPhonemes");
-            if (rawFlag instanceof Boolean) {
-                isPhonemes = (Boolean) rawFlag;
-            } else if (rawFlag instanceof String) {
-                isPhonemes = Boolean.parseBoolean((String) rawFlag);
-            }
+        float speed = extractSpeed(request.getConfiguration());
+        boolean isPhonemes = extractIsPhonemes(request.getConfiguration());
+        int[] preTokenized = extractTokenIds(request.getConfiguration());
+        INDArray generatedWaveform;
+        if (preTokenized != null && preTokenized.length > 0) {
+            generatedWaveform = inferChunk(preTokenized, voice, speed);
+        } else {
+            String text = applyRequestPronunciationReplacements(request.getText(), request.getConfiguration(), isPhonemes);
+            generatedWaveform = synthesizeWaveform(text, voice, language, speed, isPhonemes);
         }
 
-        try (INDArray waveform = synthesizeWaveform(request.getText(), voice, language, speed, isPhonemes)) {
+        try (INDArray waveform = generatedWaveform) {
             Path completed = wavWriter.write(waveform, outputDirectory, request.getRunId() + ".wav");
+            long sampleCount = waveform.length();
+            double durationSeconds = sampleCount / (double) sampleRateHz;
+
             Map<String, Object> evidence = new LinkedHashMap<>();
             evidence.put("generator", "kokoro_tts");
             evidence.put("tokensInput", tokensInputName);
@@ -257,7 +391,9 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
             evidence.put("voice", voice);
             evidence.put("language", language);
             evidence.put("speed", speed);
-            evidence.put("outputSamples", waveform.length());
+            evidence.put("outputSamples", sampleCount);
+            evidence.put("durationSeconds", durationSeconds);
+            evidence.put("durationMs", Math.round(durationSeconds * 1000.0d));
 
             return new GeneratedAudioFile(
                     completed, PcmWavFileWriter.MEDIA_TYPE, modelId,
@@ -267,37 +403,128 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
 
     @Override
     public void close() {
-        RuntimeException failure = null;
+        inferenceLock.lock();
         try {
-            voicePack.close();
-        } catch (RuntimeException e) {
-            failure = e;
-        }
-        try {
-            graph.close();
-        } catch (RuntimeException e) {
-            if (failure == null) {
+            RuntimeException failure = null;
+            try {
+                voicePack.close();
+            } catch (RuntimeException e) {
                 failure = e;
-            } else {
-                failure.addSuppressed(e);
             }
-        }
-        if (failure != null) {
-            throw failure;
+            try {
+                graph.close();
+            } catch (RuntimeException e) {
+                if (failure == null) {
+                    failure = e;
+                } else {
+                    failure.addSuppressed(e);
+                }
+            }
+            if (failure != null) {
+                throw failure;
+            }
+        } finally {
+            inferenceLock.unlock();
         }
     }
 
-    private static SameDiff loadModelGraph(Path modelPath) throws IOException {
-        if (!Files.isRegularFile(modelPath)) {
-            throw new IOException("Kokoro model file not found: " + modelPath);
+    private static int[] extractTokenIds(Map<String, Object> opts) {
+        if (opts == null) {
+            return null;
         }
-        String lower = modelPath.getFileName().toString().toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".onnx")) {
-            log.info("Importing Kokoro ONNX model from {}", modelPath);
-            OnnxFrameworkImporter importer = new OnnxFrameworkImporter();
-            return importer.runImport(modelPath.toAbsolutePath().toString(), Collections.emptyMap(), false, false);
+        Object raw = opts.get("tokenIds");
+        if (raw == null) raw = opts.get("token_ids");
+        if (raw == null) raw = opts.get("phonemeIds");
+        if (raw == null) raw = opts.get("phoneme_ids");
+        if (raw == null) {
+            return null;
         }
-        return SameDiff.load(modelPath.toFile(), true);
+        int[] ids;
+        if (raw instanceof int[]) {
+            ids = (int[]) raw;
+        } else if (raw instanceof long[]) {
+            long[] src = (long[]) raw;
+            ids = new int[src.length];
+            for (int i = 0; i < src.length; i++) {
+                ids[i] = (int) src[i];
+            }
+        } else if (raw instanceof List<?>) {
+            List<?> list = (List<?>) raw;
+            ids = new int[list.size()];
+            for (int i = 0; i < list.size(); i++) {
+                Object item = list.get(i);
+                if (item instanceof Number) {
+                    ids[i] = ((Number) item).intValue();
+                } else {
+                    ids[i] = Integer.parseInt(String.valueOf(item).trim());
+                }
+            }
+        } else {
+            throw new IllegalArgumentException("token_ids must be a list or array of integers");
+        }
+        // If caller passed already pad-wrapped [0, ...ids, 0], strip outer pad tokens because
+        // inferChunk wraps with [0, ...phonemeIds, 0] and indexes style by phonemeIds.length.
+        if (ids.length >= 3 && ids[0] == 0 && ids[ids.length - 1] == 0) {
+            return Arrays.copyOfRange(ids, 1, ids.length - 1);
+        }
+        return ids;
+    }
+
+    private float extractSpeed(Map<String, Object> cfg) {
+        if (cfg == null || !cfg.containsKey("speed") || cfg.get("speed") == null) {
+            return defaultSpeed;
+        }
+        Object rawSpeed = cfg.get("speed");
+        if (rawSpeed instanceof Number) {
+            return ((Number) rawSpeed).floatValue();
+        }
+        if (rawSpeed instanceof String) {
+            return Float.parseFloat((String) rawSpeed);
+        }
+        throw new IllegalArgumentException("speed configuration must be numeric");
+    }
+
+    private String applyRequestPronunciationReplacements(String text,
+                                                         Map<String, Object> opts,
+                                                         boolean isPhonemes) {
+        if (isPhonemes || text == null || text.isBlank() || opts == null) {
+            return text;
+        }
+        Object raw = opts.containsKey("pronunciationReplacements")
+                ? opts.get("pronunciationReplacements")
+                : opts.get("pronunciation_replacements");
+        Map<String, String> overrides = PronunciationReplacer.extractMap(raw);
+        if (overrides.isEmpty()) {
+            return text;
+        }
+        Object rawCase = opts.get("pronunciationCaseSensitive");
+        boolean caseSensitive = rawCase instanceof Boolean ? (Boolean) rawCase
+                : (rawCase instanceof String ? Boolean.parseBoolean((String) rawCase) : pronunciationReplacer.isCaseSensitive());
+        Object rawMode = opts.get("pronunciationMode");
+        PronunciationReplacer.ReplacementMode mode = rawMode != null
+                ? PronunciationReplacer.parseMode(String.valueOf(rawMode))
+                : pronunciationReplacer.getMode();
+        return PronunciationReplacer.of(overrides, caseSensitive, mode).apply(text);
+    }
+
+    private static boolean extractIsPhonemes(Map<String, Object> cfg) {
+        if (cfg == null || !cfg.containsKey("isPhonemes") || cfg.get("isPhonemes") == null) {
+            return false;
+        }
+        Object rawFlag = cfg.get("isPhonemes");
+        if (rawFlag instanceof Boolean) {
+            return (Boolean) rawFlag;
+        }
+        if (rawFlag instanceof String) {
+            return Boolean.parseBoolean((String) rawFlag);
+        }
+        return false;
+    }
+
+    private static void closeQuietly(INDArray arr) {
+        if (arr != null && !arr.wasClosed()) {
+            arr.close();
+        }
     }
 
     private static String resolveInput(SameDiff sd, String explicit, String... candidates) {
@@ -346,12 +573,14 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
 
     public static final class Builder {
         private Path modelPath;
+        private Path graphCachePath;
         private SameDiff graph;
         private Path voicesPath;
         private KokoroVoicePack voicePack;
         private Path tokenizerPath;
         private KokoroTokenizer tokenizer;
         private KokoroPhonemizer phonemizer;
+        private PronunciationReplacer pronunciationReplacer;
         private String tokensInputName;
         private String styleInputName;
         private String speedInputName;
@@ -373,6 +602,16 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
 
         public Builder modelPath(Path value) {
             this.modelPath = value;
+            return this;
+        }
+
+        /**
+         * Optional FlatBuffers {@code .sd} cache file for caching an imported {@code .onnx} graph
+         * across launches. Ignored when {@link #graph(SameDiff)} is supplied or {@link #modelPath(Path)}
+         * already points to a {@code .sd} file.
+         */
+        public Builder graphCachePath(Path value) {
+            this.graphCachePath = value;
             return this;
         }
 
@@ -401,8 +640,24 @@ public final class KokoroTtsModel implements AudioFileGenerator, Closeable {
             return this;
         }
 
-        public Builder phonemizer(KokoroPhonemizer value) {
-            this.phonemizer = value;
+        public Builder phonemizer(Phonemizer value) {
+            if (value == null) {
+                this.phonemizer = null;
+            } else if (value instanceof KokoroPhonemizer) {
+                this.phonemizer = (KokoroPhonemizer) value;
+            } else {
+                this.phonemizer = value::phonemize;
+            }
+            return this;
+        }
+
+        public Builder pronunciationReplacer(PronunciationReplacer value) {
+            this.pronunciationReplacer = value;
+            return this;
+        }
+
+        public Builder pronunciationReplacements(Map<String, String> replacements) {
+            this.pronunciationReplacer = PronunciationReplacer.of(replacements);
             return this;
         }
 

@@ -16,6 +16,7 @@ package org.eclipse.deeplearning4j.audio.synthesis;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
@@ -114,6 +115,185 @@ public final class PcmWavFileWriter {
                 Files.deleteIfExists(temporary);
             }
         }
+    }
+
+    /**
+     * Encode mono float samples into 16-bit little-endian signed PCM bytes ({@code pcm_s16le})
+     * without writing to disk.
+     */
+    public static byte[] encodePcm16Le(float[] samples, OutOfRangeBehavior outOfRangeBehavior) {
+        Objects.requireNonNull(samples, "samples");
+        Objects.requireNonNull(outOfRangeBehavior, "outOfRangeBehavior");
+        if (samples.length == 0) {
+            return new byte[0];
+        }
+        double scale = computeScale(samples, outOfRangeBehavior);
+        byte[] bytes = new byte[Math.multiplyExact(samples.length, BYTES_PER_SAMPLE)];
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (int index = 0; index < samples.length; index++) {
+            buffer.putShort(quantizeSample(samples[index], index, outOfRangeBehavior, scale));
+        }
+        return bytes;
+    }
+
+    /**
+     * Encode a mono floating-point {@link INDArray} waveform into 16-bit little-endian signed PCM bytes.
+     */
+    public static byte[] encodePcm16Le(INDArray waveform, OutOfRangeBehavior outOfRangeBehavior) {
+        Objects.requireNonNull(waveform, "waveform");
+        Objects.requireNonNull(outOfRangeBehavior, "outOfRangeBehavior");
+        if (!waveform.dataType().isFPType()) {
+            throw new IllegalArgumentException("waveform must use a floating-point data type");
+        }
+        if (waveform.isEmpty() || waveform.length() <= 0) {
+            return new byte[0];
+        }
+        if (!(waveform.rank() == 1 || (waveform.rank() == 2 && (waveform.size(0) == 1 || waveform.size(1) == 1)))) {
+            throw new IllegalArgumentException(
+                    "waveform must be rank 1 or rank 2 with one singleton dimension");
+        }
+        long sampleCount = waveform.length();
+        if (sampleCount > Integer.MAX_VALUE / BYTES_PER_SAMPLE) {
+            throw new IllegalArgumentException("waveform is too large to encode into a single byte array");
+        }
+        double scale = computeScale(waveform, outOfRangeBehavior);
+        byte[] bytes = new byte[(int) (sampleCount * BYTES_PER_SAMPLE)];
+        ByteBuffer buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN);
+        for (long index = 0; index < sampleCount; index++) {
+            buffer.putShort(quantizeSample(waveform.getDouble(index), index, outOfRangeBehavior, scale));
+        }
+        return bytes;
+    }
+
+    /**
+     * Stream a complete 16-bit little-endian PCM WAV (44-byte RIFF/WAVE header + samples)
+     * directly to {@code out} without touching the filesystem.
+     */
+    public static void writeWav(float[] samples,
+                                int sampleRateHz,
+                                OutOfRangeBehavior outOfRangeBehavior,
+                                OutputStream out) throws IOException {
+        Objects.requireNonNull(samples, "samples");
+        Objects.requireNonNull(outOfRangeBehavior, "outOfRangeBehavior");
+        Objects.requireNonNull(out, "out");
+        if (sampleRateHz <= 0) {
+            throw new IllegalArgumentException("sampleRateHz must be positive");
+        }
+        if (samples.length == 0) {
+            throw new IllegalArgumentException("waveform must contain at least one sample");
+        }
+        long dataLength = Math.multiplyExact((long) samples.length, BYTES_PER_SAMPLE);
+        if (dataLength > MAX_UNSIGNED_INT || 36L + dataLength > MAX_UNSIGNED_INT) {
+            throw new IllegalArgumentException("waveform is too large for a RIFF/WAV stream");
+        }
+        out.write(buildWavHeader(sampleRateHz, dataLength));
+        out.write(encodePcm16Le(samples, outOfRangeBehavior));
+    }
+
+    /**
+     * Stream a complete 16-bit little-endian PCM WAV from an {@link INDArray} waveform directly
+     * to {@code out} using this writer's configured sample rate, max sample limit, and out-of-range behavior.
+     */
+    public void writeWav(INDArray waveform, OutputStream out) throws IOException {
+        Objects.requireNonNull(out, "out");
+        validateWaveformShape(waveform);
+        long sampleCount = waveform.length();
+        long dataLength = Math.multiplyExact(sampleCount, BYTES_PER_SAMPLE);
+        if (dataLength > MAX_UNSIGNED_INT || 36L + dataLength > MAX_UNSIGNED_INT) {
+            throw new IllegalArgumentException("waveform is too large for a RIFF/WAV stream");
+        }
+        out.write(buildWavHeader(sampleRateHz, dataLength));
+        double scale = computeScale(waveform, outOfRangeBehavior);
+        byte[] chunk = new byte[STREAM_BUFFER_BYTES];
+        ByteBuffer buffer = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN);
+        for (long index = 0; index < sampleCount; index++) {
+            if (buffer.remaining() < BYTES_PER_SAMPLE) {
+                out.write(chunk, 0, buffer.position());
+                buffer.clear();
+            }
+            buffer.putShort(quantizeSample(waveform.getDouble(index), index, outOfRangeBehavior, scale));
+        }
+        if (buffer.position() > 0) {
+            out.write(chunk, 0, buffer.position());
+        }
+    }
+
+    private static byte[] buildWavHeader(int sampleRateHz, long dataLength) {
+        byte[] headerBytes = new byte[HEADER_BYTES];
+        ByteBuffer header = ByteBuffer.wrap(headerBytes).order(ByteOrder.LITTLE_ENDIAN);
+        putAscii(header, "RIFF");
+        header.putInt((int) (36L + dataLength));
+        putAscii(header, "WAVE");
+        putAscii(header, "fmt ");
+        header.putInt(16);
+        header.putShort((short) 1);
+        header.putShort((short) 1);
+        header.putInt(sampleRateHz);
+        header.putInt(Math.multiplyExact(sampleRateHz, BYTES_PER_SAMPLE));
+        header.putShort((short) BYTES_PER_SAMPLE);
+        header.putShort((short) 16);
+        putAscii(header, "data");
+        header.putInt((int) dataLength);
+        return headerBytes;
+    }
+
+    private static double computeScale(float[] samples, OutOfRangeBehavior outOfRangeBehavior) {
+        if (outOfRangeBehavior != OutOfRangeBehavior.PEAK_NORMALIZE) {
+            return 1.0d;
+        }
+        double peak = 0.0d;
+        for (int index = 0; index < samples.length; index++) {
+            double sample = samples[index];
+            if (!Double.isFinite(sample)) {
+                throw new IllegalArgumentException("waveform sample " + index + " must be finite");
+            }
+            double abs = Math.abs(sample);
+            if (abs > peak) {
+                peak = abs;
+            }
+        }
+        return peak > 1.0d ? 1.0d / peak : 1.0d;
+    }
+
+    private static double computeScale(INDArray waveform, OutOfRangeBehavior outOfRangeBehavior) {
+        if (outOfRangeBehavior != OutOfRangeBehavior.PEAK_NORMALIZE) {
+            return 1.0d;
+        }
+        double peak = 0.0d;
+        for (long index = 0; index < waveform.length(); index++) {
+            double sample = waveform.getDouble(index);
+            if (!Double.isFinite(sample)) {
+                throw new IllegalArgumentException("waveform sample " + index + " must be finite");
+            }
+            double abs = Math.abs(sample);
+            if (abs > peak) {
+                peak = abs;
+            }
+        }
+        return peak > 1.0d ? 1.0d / peak : 1.0d;
+    }
+
+    private static short quantizeSample(double sample,
+                                        long index,
+                                        OutOfRangeBehavior outOfRangeBehavior,
+                                        double scale) {
+        if (!Double.isFinite(sample)) {
+            throw new IllegalArgumentException(
+                    "waveform sample " + index + " must be finite and between -1 and 1");
+        }
+        if (outOfRangeBehavior == OutOfRangeBehavior.REJECT) {
+            if (sample < -1.0d || sample > 1.0d) {
+                throw new IllegalArgumentException(
+                        "waveform sample " + index + " must be finite and between -1 and 1");
+            }
+        } else if (outOfRangeBehavior == OutOfRangeBehavior.CLAMP) {
+            sample = Math.max(-1.0d, Math.min(1.0d, sample));
+        } else {
+            sample = Math.max(-1.0d, Math.min(1.0d, sample * scale));
+        }
+        return sample == -1.0d
+                ? Short.MIN_VALUE
+                : (short) Math.round(sample * Short.MAX_VALUE);
     }
 
     private void validateWaveformShape(INDArray waveform) {

@@ -30,20 +30,15 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of Microsoft ONNX SkipLayerNormalization operation.
- * 
- * SkipLayerNormalization combines residual connection (skip connection) with layer normalization:
- * 1. Add input and skip: sum = input + skip
- * 2. Apply layer normalization: output = LayerNorm(sum)
- * 
- * This is commonly used in transformer architectures where the residual connection
- * is combined with normalization in a single operation for efficiency.
- * 
- * @author Adam Gibson
+ * Implementation of Microsoft ONNX {@code com.microsoft::SkipLayerNormalization} operation.
+ *
+ * <p>Inputs: input, skip, gamma, optional beta, optional bias.
+ * Outputs: output, optional mean, optional inv_std_var, optional input_skip_bias_sum.
+ * Uses {@code fusedLayerNorm} so exact ONNX epsilon values (e.g. {@code 1e-12} in ALBERT/Kokoro) are honored.</p>
  */
 @PreHookRule(nodeNames = [], opNames = ["SkipLayerNormalization"], frameworkName = "onnx")
-class SkipLayerNormalization: PreImportHook {
-    
+class SkipLayerNormalization : PreImportHook {
+
     override fun doImport(
         sd: SameDiff,
         attributes: Map<String, Any>,
@@ -53,51 +48,36 @@ class SkipLayerNormalization: PreImportHook {
         importGraph: ImportGraph<GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, GeneratedMessageV3, ProtocolMessageEnum>,
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
-        
-        val input = sd.getVariable(op.inputsToOp[0])
-        val skip = sd.getVariable(op.inputsToOp[1])
-        val gamma = sd.getVariable(op.inputsToOp[2])
-        
-        // Optional beta (layer norm bias)
-        var beta: SDVariable? = null
-        if (op.inputsToOp.size > 3 && op.inputsToOp[3] != null) {
-            beta = sd.getVariable(op.inputsToOp[3])
-        }
-        
-        // Optional bias (bias added before skip connection)
-        var bias: SDVariable? = null
-        if (op.inputsToOp.size > 4 && op.inputsToOp[4] != null) {
-            bias = sd.getVariable(op.inputsToOp[4])
-        }
-        
-        val epsilon = attributes.getOrDefault("epsilon", 1e-12) as Number
-        
-        // Apply bias to input if present
-        var processedInput = input
-        if (bias != null) {
-            processedInput = input.add(bias)
-        }
+        val opName = op.name
+        val inputs = op.inputsToOp
 
-        // Add skip connection
-        val summed = sd.math.add("${op.name}_summed", processedInput, skip)
+        val input = sd.getVariable(inputs[0])
+        val skip = sd.getVariable(inputs[1])
+        val gamma = sd.getVariable(inputs[2])
+        val beta = QLinearHelpers.optInput(sd, inputs, 3)
+        val bias = QLinearHelpers.optInput(sd, inputs, 4)
 
-        // Use built-in layerNorm op - C++ standardize now correctly implements
-        // (x - mean) / sqrt(variance + epsilon)
-        val result = if (beta != null) {
-            sd.nn().layerNorm(outputNames[0], summed, gamma, beta, false, -1L)
+        val epsilon = (attributes.getOrDefault("epsilon", 1e-12) as Number).toDouble()
+
+        val processedInput = if (bias != null) {
+            sd.math.add("${opName}_bias", input, bias)
         } else {
-            val zeroBeta = sd.zerosLike(gamma)
-            sd.nn().layerNorm(outputNames[0], summed, gamma, zeroBeta, false, -1L)
+            input
         }
 
-        // Some implementations also output the sum before layer norm for downstream use
-        if (outputNames.size > 1) {
-            return mapOf(
-                outputNames[0] to listOf(result),
-                outputNames[1] to listOf(summed.rename(outputNames[1]))
-            )
+        val summed = sd.math.add("${opName}_summed", processedInput, skip)
+        val effectiveBeta = beta ?: sd.zerosLike(gamma)
+        val result = sd.nn().fusedLayerNorm(outputNames[0], summed, gamma, effectiveBeta, epsilon)
+
+        val outputs = mutableMapOf<String, List<SDVariable>>()
+        outputs[outputNames[0]] = listOf(result)
+
+        // com.microsoft::SkipLayerNormalization output 3 is input_skip_bias_sum (outputs 1 & 2 are mean & inv_std_var)
+        val sumOutName = outputNames.getOrNull(3)
+        if (!sumOutName.isNullOrEmpty()) {
+            outputs[sumOutName] = listOf(summed.rename(sumOutName))
         }
 
-        return mapOf(outputNames[0] to listOf(result))
+        return outputs
     }
 }

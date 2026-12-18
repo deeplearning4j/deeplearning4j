@@ -65,6 +65,13 @@
             <artifactId>slf4j-api</artifactId>
         </dependency>
 
+        <!-- SameDiff Pipeline Core (unified MediaGenerator abstractions) -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-pipeline-core</artifactId>
+            <version>${project.version}</version>
+        </dependency>
+
         <!-- SameDiff LLM (tokenizer, decode loop, model downloader) -->
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>

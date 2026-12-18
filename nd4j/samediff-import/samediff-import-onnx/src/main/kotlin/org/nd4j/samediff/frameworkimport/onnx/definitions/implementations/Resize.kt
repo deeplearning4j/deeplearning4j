@@ -67,7 +67,7 @@ class Resize : PreImportHook {
         val nearestModeStr = (attributes.getOrDefault("nearest_mode", "round_prefer_floor") as? String) ?: "round_prefer_floor"
         val cubicCoeff = (attributes.getOrDefault("cubic_coeff_a", -0.75) as Number).toDouble()
 
-        val rank = inferRank(origInput, scales, sizes)
+        val rank = inferRank(sd, origInput, scales, sizes)
         val outputVarName = outputNames[0]
         val outputSize = computeOutputSize(sd, opName, rank, inputShape, scales, sizes)
 
@@ -123,28 +123,56 @@ class Resize : PreImportHook {
         return mapOf(outputVarName to listOf(finalOutput))
     }
 
-    private fun inferRank(input: SDVariable, scales: SDVariable?, sizes: SDVariable?): Int {
-        val scalesArr = scales?.getArr()
-        if (scalesArr != null && scalesArr.length() > 0) {
-            return scalesArr.length().toInt()
-        }
-        val scalesShape = scales?.shape
-        if (scalesShape != null && scalesShape.size == 1 && scalesShape[0] > 0) {
-            return scalesShape[0].toInt()
-        }
-        val sizesArr = sizes?.getArr()
-        if (sizesArr != null && sizesArr.length() > 0) {
-            return sizesArr.length().toInt()
-        }
-        val sizesShape = sizes?.shape
-        if (sizesShape != null && sizesShape.size == 1 && sizesShape[0] > 0) {
-            return sizesShape[0].toInt()
-        }
-        val inShape = input.shape
-        if (inShape != null && inShape.size >= 3) {
-            return inShape.size
-        }
+    private fun inferRank(sd: SameDiff, input: SDVariable, scales: SDVariable?, sizes: SDVariable?): Int {
+        resolveVectorLength(sd, scales)?.let { return it }
+        resolveVectorLength(sd, sizes)?.let { return it }
+        resolveTensorRank(sd, input)?.let { if (it >= 3) return it }
         return 4
+    }
+
+    /** Trace through shape-preserving unary ops (e.g. Cast in FP16/Q8F16 graphs) to resolve 1D scales/sizes length. */
+    private fun resolveVectorLength(sd: SameDiff, variable: SDVariable?): Int? {
+        var cur = variable ?: return null
+        val visited = HashSet<String>()
+        while (visited.add(cur.name())) {
+            val arr = cur.getArr()
+            if (arr != null && arr.length() > 0) {
+                return arr.length().toInt()
+            }
+            val sh = cur.shape
+            if (sh != null && sh.size == 1 && sh[0] > 0) {
+                return sh[0].toInt()
+            }
+            val prod = sd.ops.values.firstOrNull { it.outputsOfOp.contains(cur.name()) } ?: break
+            val opName = prod.op?.opName()?.lowercase() ?: break
+            if ((opName == "cast" || opName == "identity") && prod.inputsToOp.isNotEmpty()) {
+                cur = sd.getVariable(prod.inputsToOp[0]) ?: break
+            } else {
+                break
+            }
+        }
+        return null
+    }
+
+    /** Trace through shape-preserving unary ops to resolve input tensor rank. */
+    private fun resolveTensorRank(sd: SameDiff, variable: SDVariable?): Int? {
+        var cur = variable ?: return null
+        val visited = HashSet<String>()
+        while (visited.add(cur.name())) {
+            val sh = cur.shape
+            if (sh != null && sh.isNotEmpty()) {
+                return sh.size
+            }
+            val prod = sd.ops.values.firstOrNull { it.outputsOfOp.contains(cur.name()) } ?: break
+            val opName = prod.op?.opName()?.lowercase() ?: break
+            if ((opName == "cast" || opName == "identity" || opName == "leakyrelu" || opName == "relu"
+                        || opName == "tanh" || opName == "sigmoid") && prod.inputsToOp.isNotEmpty()) {
+                cur = sd.getVariable(prod.inputsToOp[0]) ?: break
+            } else {
+                break
+            }
+        }
+        return null
     }
 
     private fun computeOutputSize(

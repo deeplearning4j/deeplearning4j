@@ -133,26 +133,10 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
     REQUIRE_TRUE(x->sizeAt(xLastDim) == y->lengthOf(), 0,
                  "MATMUL OP: input arrays have inconsistent shapes for matrix-vector product: x %s, y %s !",
                  ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str());
-  } else if (xRank != yRank) {  // ONNX MatMul broadcast, i.e. [2,3,4] x [4,5] = [2,3,5] or [3,4] x [2,4,5] = [2,3,5]
-    NDArray* batched = xRank > yRank ? x : y;
-    REQUIRE_TRUE((xRank == 2 || yRank == 2) && batched->rankOf() > 2 && zRank == batched->rankOf(), 0,
-                 "MATMUL OP: inputs of different ranks need one 2D input and an output with the other input's rank, "
-                 "but got instead: x rank = %i, y rank = %i, z rank = %i !",
-                 xRank, yRank, zRank);
-    REQUIRE_TRUE(x->sizeAt(xLastDim) == y->sizeAt(yLastButOneDim) && x->sizeAt(xLastButOneDim) == z->sizeAt(-2) &&
-                 y->sizeAt(yLastDim) == z->sizeAt(-1),
-                 0, "MATMUL OP: input/output arrays have inconsistent shapes for matrix product: x %s, y %s, z %s !",
-                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
-                 ShapeUtils::shapeAsString(z).c_str());
-    for (int i = 0; i < zRank - 2; ++i)
-      REQUIRE_TRUE(batched->sizeAt(i) == z->sizeAt(i), 0,
-                   "MATMUL OP: input/output arrays have inconsistent shapes for matrix product: x %s, y %s, z %s !",
-                   ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
-                   ShapeUtils::shapeAsString(z).c_str());
   } else {
-    REQUIRE_TRUE(xRank == zRank, 0,
-                 "MATMUL OP: input and output arrays must have the same rank, but got instead: x rank = %i, y rank = "
-                 "%i, z rank = %i !",
+    const int outRank = xRank > yRank ? xRank : yRank;
+    REQUIRE_TRUE(xRank >= 2 && yRank >= 2 && zRank == outRank, 0,
+                 "MATMUL OP: input/output arrays have incompatible ranks: x rank = %i, y rank = %i, z rank = %i !",
                  xRank, yRank, zRank);
     REQUIRE_TRUE(x->sizeAt(xLastDim) == y->sizeAt(yLastButOneDim) && x->sizeAt(xLastButOneDim) == z->sizeAt(-2) &&
                  y->sizeAt(yLastDim) == z->sizeAt(-1),
@@ -160,12 +144,18 @@ CUSTOM_OP_IMPL(matmul, 2, 1, false, 0, -2) {
                  ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
                  ShapeUtils::shapeAsString(z).c_str());
 
-    if (xRank > 2)  // outer dims must be the same
-      for (int i = 0; i < xRank - 2; ++i)
-    REQUIRE_TRUE(x->sizeAt(i) == y->sizeAt(i) && y->sizeAt(i) == z->sizeAt(i), 0,
-                 "MATMUL OP: input/output arrays have inconsistent shapes for matrix product: x %s, y %s, z %s !",
-                 ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
-                 ShapeUtils::shapeAsString(z).c_str());
+    const int batchRank = outRank - 2;
+    const int xBatchOffset = batchRank - (xRank - 2);
+    const int yBatchOffset = batchRank - (yRank - 2);
+    for (int i = 0; i < batchRank; ++i) {
+      const LongType dx = (i < xBatchOffset) ? 1 : x->sizeAt(i - xBatchOffset);
+      const LongType dy = (i < yBatchOffset) ? 1 : y->sizeAt(i - yBatchOffset);
+      const LongType expectedDz = (dx == 0 || dy == 0) ? 0 : (dx > dy ? dx : dy);
+      REQUIRE_TRUE((dx == dy || dx == 1 || dy == 1) && z->sizeAt(i) == expectedDz, 0,
+                   "MATMUL OP: input/output arrays have inconsistent shapes for matrix product: x %s, y %s, z %s !",
+                   ShapeUtils::shapeAsString(x).c_str(), ShapeUtils::shapeAsString(y).c_str(),
+                   ShapeUtils::shapeAsString(z).c_str());
+    }
   }
   // ******* end of input validation ******* //
 

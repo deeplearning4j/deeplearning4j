@@ -31,22 +31,9 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of ONNX QuantizeLinear operation.
+ * Implementation of ONNX QuantizeLinear operation with per-tensor and per-axis broadcasting.
  *
  * ONNX QuantizeLinear spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#QuantizeLinear
- *
- * Quantizes a float tensor: y = saturate(round(x / scale) + zero_point)
- *
- * Inputs:
- * - x: Input tensor to quantize
- * - y_scale: Scale factor(s)
- * - y_zero_point: Zero point(s) (optional)
- *
- * Attributes:
- * - axis: Axis for per-channel quantization (default: 1)
- * - saturate: Whether to saturate output (default: 1)
- *
- * @author Adam Gibson
  */
 @PreHookRule(nodeNames = [], opNames = ["QuantizeLinear"], frameworkName = "onnx")
 class QuantizeLinear : PreImportHook {
@@ -61,46 +48,69 @@ class QuantizeLinear : PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val opName = op.name
-        
-        // Get inputs
-        val x = sd.getVariable(op.inputsToOp[0])  // Input to quantize
-        val scale = sd.getVariable(op.inputsToOp[1])  // Scale
-        val zeroPoint = if (op.inputsToOp.size > 2) sd.getVariable(op.inputsToOp[2]) else null
-        
-        // Get attributes
+        val inputs = op.inputsToOp
+
+        val x = sd.getVariable(inputs[0])
+        val rawScale = sd.getVariable(inputs[1])
+        val rawZeroPoint = QLinearHelpers.optInput(sd, inputs, 2)
+
         val axis = (attributes.getOrDefault("axis", 1L) as Number).toInt()
         val saturate = (attributes.getOrDefault("saturate", 1L) as Number).toInt()
-        
-        // Determine output dtype from zero_point (default: UINT8)
-        val outputDtype = zeroPoint?.dataType() ?: DataType.UINT8
-        
-        // Quantize: y = round(x / scale) + zero_point
-        val scaled = sd.math.div("${opName}_scaled", x, scale)
+        val outputDtypeAttr = (attributes["output_dtype"] as? Number)?.toInt()
+
+        val outputDtype = rawZeroPoint?.dataType() ?: when (outputDtypeAttr) {
+            2 -> DataType.UINT8
+            3 -> DataType.INT8
+            4 -> DataType.UINT16
+            5 -> DataType.INT16
+            6 -> DataType.INT32
+            else -> DataType.UINT8
+        }
+
+        val computeType = if (x.dataType().isFPType()) x.dataType() else DataType.FLOAT
+        val scale = alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis)
+
+        val scaled = sd.math.div("${opName}_scaled", x.castTo(computeType), scale)
         val rounded = sd.math.round("${opName}_rounded", scaled)
-        
-        var result = if (zeroPoint != null) {
-            val zeroPointFloat = zeroPoint.castTo(rounded.dataType())
-            sd.math.add("${opName}_shifted", rounded, zeroPointFloat)
+
+        var result = if (rawZeroPoint != null) {
+            val zp = alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis)
+            sd.math.add("${opName}_shifted", rounded, zp)
         } else {
             rounded
         }
-        
-        // Saturate to output dtype range
+
         if (saturate == 1) {
-            val (minVal, maxVal) = when (outputDtype) {
-                DataType.INT8 -> Pair(-128.0, 127.0)
-                DataType.UINT8 -> Pair(0.0, 255.0)
-                DataType.INT16 -> Pair(-32768.0, 32767.0)
-                DataType.UINT16 -> Pair(0.0, 65535.0)
-                DataType.INT32 -> Pair(-2147483648.0, 2147483647.0)
-                else -> Pair(0.0, 255.0)  // Default to UINT8 range
-            }
+            val (minVal, maxVal) = QLinearHelpers.rangeFor(outputDtype)
             result = sd.math.clipByValue("${opName}_saturated", result, minVal, maxVal)
         }
-        
-        // Cast to output dtype
+
         val output = result.castTo(outputDtype).rename(outputNames[0])
-        
         return mapOf(outputNames[0] to listOf(output))
+    }
+
+    companion object {
+        internal fun alignPerAxisParam(
+            sd: SameDiff,
+            tag: String,
+            param: SDVariable,
+            target: SDVariable,
+            axis: Int
+        ): SDVariable {
+            val pShape = param.shape
+            if (pShape == null || pShape.size != 1 || pShape[0] <= 1L) {
+                return param
+            }
+            val tShape = target.shape
+            if (tShape != null && tShape.isNotEmpty()) {
+                val rank = tShape.size
+                val normAxis = if (axis < 0) axis + rank else axis
+                if (normAxis in 0 until rank && normAxis != rank - 1) {
+                    val newShape = LongArray(rank) { i -> if (i == normAxis) -1L else 1L }
+                    return sd.reshape("${tag}_align", param, *newShape)
+                }
+            }
+            return param
+        }
     }
 }

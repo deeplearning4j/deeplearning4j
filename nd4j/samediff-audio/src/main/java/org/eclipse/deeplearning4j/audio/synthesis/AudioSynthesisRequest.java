@@ -38,13 +38,32 @@ public final class AudioSynthesisRequest {
     public AudioSynthesisRequest(UUID runId, String text, String voice, String language,
                                  Map<String, Object> configuration) {
         this.runId = Objects.requireNonNull(runId, "runId");
-        if (text == null || text.trim().isEmpty()) {
-            throw new IllegalArgumentException("text must not be blank");
+        Map<String, Object> immutableConfig = immutableMap(configuration);
+        boolean hasPreTokenized = hasTokenIds(immutableConfig);
+        if ((text == null || text.trim().isEmpty()) && !hasPreTokenized) {
+            throw new IllegalArgumentException("text must not be blank (unless token_ids / phoneme_ids are provided)");
         }
-        this.text = text;
+        this.text = text == null ? "" : text;
         this.voice = voice == null ? "" : voice;
         this.language = language == null ? "" : language;
-        this.configuration = immutableMap(configuration);
+        this.configuration = immutableConfig;
+    }
+
+    private static boolean hasTokenIds(Map<String, Object> cfg) {
+        if (cfg == null || cfg.isEmpty()) {
+            return false;
+        }
+        Object raw = cfg.get("tokenIds");
+        if (raw == null) raw = cfg.get("token_ids");
+        if (raw == null) raw = cfg.get("phonemeIds");
+        if (raw == null) raw = cfg.get("phoneme_ids");
+        if (raw instanceof Collection<?>) {
+            return !((Collection<?>) raw).isEmpty();
+        }
+        if (raw != null && raw.getClass().isArray()) {
+            return Array.getLength(raw) > 0;
+        }
+        return false;
     }
 
     public UUID getRunId() {

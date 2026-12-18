@@ -79,6 +79,10 @@ object MicrosoftOnnxExtensions {
         // Quantization Operations
         "QLinearAdd" to "com.microsoft",
         "QLinearMul" to "com.microsoft",
+        "QLinearConcat" to "com.microsoft",
+        "QLinearLeakyRelu" to "com.microsoft",
+        "QLinearSigmoid" to "com.microsoft",
+        "DynamicQuantizeLSTM" to "com.microsoft",
         "DynamicQuantizeMatMul" to "com.microsoft",
         "MatMulInteger16" to "com.microsoft",
 
@@ -169,6 +173,14 @@ object MicrosoftOnnxExtensions {
             "FusedMatMul",
             "FusedGemm",
             "MatMulNBits",
+
+            // Quantization Operations
+            "QLinearAdd",
+            "QLinearMul",
+            "QLinearConcat",
+            "QLinearLeakyRelu",
+            "QLinearSigmoid",
+            "DynamicQuantizeLSTM",
 
             // Image Operations
             "Crop",

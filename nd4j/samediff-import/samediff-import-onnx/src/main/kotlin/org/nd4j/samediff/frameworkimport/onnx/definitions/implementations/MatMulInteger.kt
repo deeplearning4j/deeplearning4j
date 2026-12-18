@@ -64,37 +64,27 @@ class MatMulInteger : PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val opName = op.name
-        
-        // Get inputs
-        val a = sd.getVariable(op.inputsToOp[0])  // First matrix
-        val b = sd.getVariable(op.inputsToOp[1])  // Second matrix
-        val aZeroPoint = if (op.inputsToOp.size > 2) sd.getVariable(op.inputsToOp[2]) else null
-        val bZeroPoint = if (op.inputsToOp.size > 3) sd.getVariable(op.inputsToOp[3]) else null
-        
-        // Convert to INT32 for computation to avoid overflow
-        var aInt = a.castTo(DataType.INT32)
-        var bInt = b.castTo(DataType.INT32)
-        
-        // Subtract zero points if provided
+        val inputs = op.inputsToOp
+
+        val a = sd.getVariable(inputs[0])
+        val b = sd.getVariable(inputs[1])
+        val aZeroPoint = QLinearHelpers.optInput(sd, inputs, 2)
+        val bZeroPoint = QLinearHelpers.optInput(sd, inputs, 3)
+
+        var aFloat = a.castTo(DataType.FLOAT)
         if (aZeroPoint != null) {
-            val azp = aZeroPoint.castTo(DataType.INT32)
-            aInt = sd.math.sub("${opName}_a_shifted", aInt, azp)
+            val azp = sd.reshape("${opName}_azp_row", aZeroPoint.castTo(DataType.FLOAT), -1, 1)
+            aFloat = sd.math.sub("${opName}_a_shifted", aFloat, azp)
         }
-        
+
+        var bFloat = b.castTo(DataType.FLOAT)
         if (bZeroPoint != null) {
-            val bzp = bZeroPoint.castTo(DataType.INT32)
-            bInt = sd.math.sub("${opName}_b_shifted", bInt, bzp)
+            val bzp = bZeroPoint.castTo(DataType.FLOAT)
+            bFloat = sd.math.sub("${opName}_b_shifted", bFloat, bzp)
         }
-        
-        // Perform matrix multiplication
-        // Cast to float for mmul, then back to int32
-        val aFloat = aInt.castTo(DataType.FLOAT)
-        val bFloat = bInt.castTo(DataType.FLOAT)
+
         val result = sd.mmul("${opName}_mmul", aFloat, bFloat)
-        
-        // Convert back to INT32
-        val output = result.castTo(DataType.INT32).rename(outputNames[0])
-        
+        val output = sd.math.round("${opName}_round", result).castTo(DataType.INT32).rename(outputNames[0])
         return mapOf(outputNames[0] to listOf(output))
     }
 }

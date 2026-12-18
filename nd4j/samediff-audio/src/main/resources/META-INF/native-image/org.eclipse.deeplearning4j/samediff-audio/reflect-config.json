@@ -143,6 +143,30 @@
     "allPublicMethods": true
   },
   {
+    "name": "org.eclipse.deeplearning4j.audio.piper.PiperVoiceConfig",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.piper.PiperTokenizer",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.piper.PiperTtsModel",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.piper.PiperTtsModel$Builder",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "org.eclipse.deeplearning4j.audio.synthesis.PcmWavFileWriter",
     "allDeclaredConstructors": true,
     "allPublicMethods": true
@@ -167,6 +191,43 @@
   },
   {
     "name": "org.eclipse.deeplearning4j.audio.synthesis.SameDiffWaveformGenerator$TokenizerType",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.Phonemizer",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.AudioChunk",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.AudioChunkConsumer",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.StreamingAudioGenerator",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.AudioResampler",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.SameDiffGraphCache",
+    "allDeclaredConstructors": true,
+    "allPublicMethods": true
+  },
+  {
+    "name": "org.eclipse.deeplearning4j.audio.synthesis.AudioMediaGenerator",
     "allDeclaredConstructors": true,
     "allPublicMethods": true,
     "allDeclaredFields": true

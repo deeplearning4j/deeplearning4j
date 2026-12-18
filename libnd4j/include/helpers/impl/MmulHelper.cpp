@@ -26,6 +26,7 @@
 
 #include <array/DataBuffer.h>
 #include <array/NDArrayFactory.h>
+#include <array/ShapeDescriptor.h>
 #include <execution/LaunchContext.h>
 #include <execution/Threads.h>
 #include <helpers/BlasHelper.h>
@@ -2537,19 +2538,66 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
       xT = x;
     }
   } else {
-    // Batched matmul - use unified dispatch
+    // Batched matmul - use unified dispatch.
+    // For batch-broadcasted operands (e.g. [1,2,17,96] @ [1,1,96,33] or 4D @ 3D), build a
+    // zero-copy stride-0 broadcast view over the leading batch axes so CPU/CUDA mmulNxN
+    // (COORDS2INDEX) and CUDA dup->cuBLAS handle arbitrary batch broadcasts cleanly.
     const int xRankT = xT->rankOf();
     const int yRankT = yT->rankOf();
     const int zRankT = zT->rankOf();
 
-    if ((xRankT == 3 || xRankT == 4) && xRankT == yRankT && yRankT == zRankT) {
+    auto broadcastBatchView = [](NDArray* src, int targetRank, const LongType* targetShapeAll) -> NDArray* {
+      const int srcRank = src->rankOf();
+      const int batchRank = targetRank - 2;
+      bool needsView = (srcRank != targetRank);
+      if (!needsView) {
+        for (int i = 0; i < batchRank; ++i) {
+          if (src->sizeAt(i) != targetShapeAll[i]) {
+            needsView = true;
+            break;
+          }
+        }
+      }
+      if (!needsView) return src;
+
+      std::vector<LongType> bShape(targetRank);
+      std::vector<LongType> bStrides(targetRank);
+      const int batchOffset = batchRank - (srcRank - 2);
+      for (int i = 0; i < batchRank; ++i) {
+        bShape[i] = targetShapeAll[i];
+        const int srcIdx = i - batchOffset;
+        if (srcIdx < 0 || (src->sizeAt(srcIdx) == 1 && targetShapeAll[i] != 1)) {
+          bStrides[i] = 0;
+        } else {
+          bStrides[i] = src->strideAt(srcIdx);
+        }
+      }
+      bShape[targetRank - 2] = src->sizeAt(srcRank - 2);
+      bShape[targetRank - 1] = src->sizeAt(srcRank - 1);
+      bStrides[targetRank - 2] = src->strideAt(srcRank - 2);
+      bStrides[targetRank - 1] = src->strideAt(srcRank - 1);
+      ShapeDescriptor descriptor(src->dataType(), src->ordering(), bShape, bStrides);
+      return new NDArray(src->dataBuffer(), &descriptor, src->getContext(), src->offset());
+    };
+
+    NDArray* xRun = xT;
+    NDArray* yRun = yT;
+    const bool keep2DBroadcast = (xRankT == 2 || yRankT == 2);
+    if (!keep2DBroadcast && zRankT > 2) {
+      xRun = broadcastBatchView(xT, zRankT, zT->shapeOf());
+      yRun = broadcastBatchView(yT, zRankT, zT->shapeOf());
+    }
+
+    const int xRankR = xRun->rankOf();
+    const int yRankR = yRun->rankOf();
+    if ((xRankR == 3 || xRankR == 4) && xRankR == yRankR && yRankR == zRankT) {
       if (sd::graph::dspHasDeviceMemory()) {
         // A supported transpose was already handled on the original operands above.
         // If it was unsupported, use the materialized operands and retain the generic
         // fallback for non-contiguous layouts and data types.
-        if (!tryBlasStridedBatched(xT, yT, zT, alpha, beta)) {
-          NDArray* xDup = xT->dup();
-          NDArray* yDup = yT->dup();
+        if (!tryBlasStridedBatched(xRun, yRun, zT, alpha, beta)) {
+          NDArray* xDup = xRun->dup();
+          NDArray* yDup = yRun->dup();
           if (!tryBlasStridedBatched(xDup, yDup, zT, alpha, beta)) {
             mmulNxN(xDup, yDup, zT, alpha, beta, z->ordering());
           }
@@ -2557,13 +2605,16 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
           deleteTemporary(yDup);
         }
       } else {
-        // CPU: use mmulBatched for 3D/4D with matching ranks (uses OneDNN/BLAS)
-        mmulBatched(xT, yT, zT, alpha, beta);
+        // CPU: use mmulBatched for 3D/4D with matching ranks (uses OneDNN/BLAS; declines stride-0 views to mmulNxN)
+        mmulBatched(xRun, yRun, zT, alpha, beta);
       }
     } else {
       // Fall back to mmulNxN for other cases
-      mmulNxN(xT, yT, zT, alpha, beta, z->ordering());
+      mmulNxN(xRun, yRun, zT, alpha, beta, z->ordering());
     }
+
+    if (xRun != xT) delete xRun;
+    if (yRun != yT) delete yRun;
   }
 
   // Cleanup. CUDA temporaries are retired behind their last stream consumer;

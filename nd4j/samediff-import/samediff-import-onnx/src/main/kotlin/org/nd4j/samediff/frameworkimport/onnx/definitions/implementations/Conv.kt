@@ -147,12 +147,24 @@ class Conv : PreImportHook  {
 
         var groups = attributes.getOrDefault("group",1) as Number
         groups = groups.toLong()
+        val rawWeightShape = inWeights.shape
+        val depthWise1D = (rank == 3 && groups > 1L && rawWeightShape != null && rawWeightShape.size == 3
+                && rawWeightShape[1] == 1L && rawWeightShape[0] > 0L && rawWeightShape[0] % groups == 0L)
         // depthWise only applies to 2D conv (rank 4) with groups > 1
         var depthWise = (rank == 4 && groups.toInt() != 1)
         // For depthwise, groups should equal input channels - we check this dynamically via graph ops
         var xs = mutableListOf<SDVariable>()
         var weightGroupsList = mutableListOf<SDVariable>()
-        if(depthWise) {
+        if(depthWise1D) {
+            val permuteFormat = ImportUtils.getPermFromFormats(storageComputeFormat.first, storageComputeFormat.second)
+            inputVariable = sd.permute(inputVariable, *permuteFormat) // NWC: [N, W, C_in]
+            val x4d = sd.expandDims(inputVariable, 1) // NHWC: [N, 1, W, C_in]
+            val mC = rawWeightShape!![0] / groups
+            // weights is [kW, 1, C_out] -> [1, kW, groups, mC] (YXIO: [kH, kW, iC, mC])
+            val w4d = sd.reshape(weights, 1L, kernelShape[0].toLong(), groups, mC)
+            xs.add(x4d)
+            weightGroupsList.add(w4d)
+        } else if(depthWise) {
             // Build depthwise filter shape dynamically: [inWeightsShape[0], inWeightsShape[1], -1, inWeightsShape[3]/groups]
             val dim0 = sd.squeeze(sd.gather(inWeightsShape, sd.constant(0), 0), 0)
             val dim1 = sd.squeeze(sd.gather(inWeightsShape, sd.constant(1), 0), 0)
@@ -178,7 +190,23 @@ class Conv : PreImportHook  {
 
         val convolvedList = mutableListOf<SDVariable>()
         var stridesList = mutableListOf<Long>()
-        if(depthWise) {
+        if(depthWise1D) {
+            val dwConfig = Conv2DConfig.builder()
+                .kH(1L)
+                .kW(kernelShape[0].toLong())
+                .sH(1L)
+                .sW(strides[0])
+                .pH(0L)
+                .pW(0L)
+                .dH(1L)
+                .dW(dilations[0])
+                .dataFormat("NHWC")
+                .weightsFormat(WeightsFormat.YXIO)
+                .paddingMode(padModeForName(padMode ?: "NOTSET"))
+                .build()
+            val dwOut = sd.cnn().depthWiseConv2d(xs[0], weightGroupsList[0], dwConfig)
+            convolvedList.add(sd.squeeze(dwOut, 1))
+        } else if(depthWise) {
             if(storageComputeFormat.second == "NHWC") {
                 stridesList.add(1)
                 stridesList.addAll(strides)
@@ -196,9 +224,9 @@ class Conv : PreImportHook  {
                 .sW(strides[1])
                 .dH(dilations[0])
                 .dW(dilations[1])
-                .dataFormat("NWHC")
+                .dataFormat("NHWC")
                 .weightsFormat(WeightsFormat.YXIO)
-                .paddingMode(padModeForName(padMode!!))
+                .paddingMode(padModeForName(padMode ?: "NOTSET"))
                 .build()
 
             for(i in 0 until xs.size) {

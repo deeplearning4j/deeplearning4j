@@ -22,6 +22,7 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.linalg.api.buffer.DataType
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -30,21 +31,9 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of ONNX DequantizeLinear operation.
+ * Implementation of ONNX DequantizeLinear operation with per-tensor and per-axis broadcasting.
  *
  * ONNX DequantizeLinear spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#DequantizeLinear
- *
- * Dequantizes a quantized tensor: y = (x - zero_point) * scale
- *
- * Inputs:
- * - x: Quantized input tensor
- * - x_scale: Scale factor(s)
- * - x_zero_point: Zero point(s) (optional)
- *
- * Attributes:
- * - axis: Axis for per-channel quantization (default: 1)
- *
- * @author Adam Gibson
  */
 @PreHookRule(nodeNames = [], opNames = ["DequantizeLinear"], frameworkName = "onnx")
 class DequantizeLinear : PreImportHook {
@@ -59,27 +48,25 @@ class DequantizeLinear : PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val opName = op.name
-        
-        // Get inputs
-        val x = sd.getVariable(op.inputsToOp[0])  // Quantized input
-        val scale = sd.getVariable(op.inputsToOp[1])  // Scale
-        val zeroPoint = if (op.inputsToOp.size > 2) sd.getVariable(op.inputsToOp[2]) else null
-        
-        // Get axis (default: 1)
+        val inputs = op.inputsToOp
+
+        val x = sd.getVariable(inputs[0])
+        val rawScale = sd.getVariable(inputs[1])
+        val rawZeroPoint = QLinearHelpers.optInput(sd, inputs, 2)
         val axis = (attributes.getOrDefault("axis", 1L) as Number).toInt()
-        
-        // Convert input to float for computation
-        val xFloat = x.castTo(scale.dataType())
-        
-        // Dequantize: y = (x - zero_point) * scale
-        val output = if (zeroPoint != null) {
-            val zeroPointFloat = zeroPoint.castTo(scale.dataType())
-            val shifted = sd.math.sub("${opName}_shift", xFloat, zeroPointFloat)
+
+        val computeType = if (rawScale.dataType().isFPType()) rawScale.dataType() else DataType.FLOAT
+        val xFloat = x.castTo(computeType)
+        val scale = QuantizeLinear.alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis)
+
+        val output = if (rawZeroPoint != null) {
+            val zp = QuantizeLinear.alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis)
+            val shifted = sd.math.sub("${opName}_shift", xFloat, zp)
             sd.math.mul(outputNames[0], shifted, scale)
         } else {
             sd.math.mul(outputNames[0], xFloat, scale)
         }
-        
+
         return mapOf(outputNames[0] to listOf(output))
     }
 }

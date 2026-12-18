@@ -15,14 +15,20 @@ package org.eclipse.deeplearning4j.audio.kokoro;
 
 import onnx.Onnx;
 import org.eclipse.deeplearning4j.audio.io.AudioLoader;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioChunk;
+import org.eclipse.deeplearning4j.audio.synthesis.AudioResampler;
 import org.eclipse.deeplearning4j.audio.synthesis.AudioSynthesisRequest;
 import org.eclipse.deeplearning4j.audio.synthesis.GeneratedAudioFile;
 import org.eclipse.deeplearning4j.audio.synthesis.PcmWavFileWriter;
+import org.eclipse.deeplearning4j.audio.synthesis.Phonemizer;
 import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -41,10 +47,17 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -142,11 +155,83 @@ public class KokoroTtsTest {
         try (KokoroVoicePack npzPack = KokoroVoicePack.load(npzFile)) {
             assertTrue(npzPack.hasVoice("af_alpha"));
             assertTrue(npzPack.hasVoice("am_beta"));
+            assertTrue(npzPack.hasVoice("af_alpha*0.25+am_beta*0.75"));
+            assertTrue(npzPack.hasVoice("af_alpha+am_beta"));
+            assertFalse(npzPack.hasVoice("af_alpha+unknown_voice"));
+            assertFalse(npzPack.hasVoice("af_alpha*0.0+am_beta*1.0"));
+
             try (INDArray blended = npzPack.blendStyles("af_alpha", "am_beta", 0.25f, 0)) {
                 assertArrayEquals(new long[]{1, KokoroVoicePack.STYLE_DIM}, blended.shape());
                 assertEquals(2.5f, blended.getFloat(0, 0), 1e-5f);
             }
+            try (INDArray exprBlended = npzPack.styleFor("af_alpha*0.25+am_beta*0.75", 0);
+                 INDArray equalBlended = npzPack.styleFor("af_alpha+am_beta", 0)) {
+                assertArrayEquals(new long[]{1, KokoroVoicePack.STYLE_DIM}, exprBlended.shape());
+                assertEquals(2.5f, exprBlended.getFloat(0, 0), 1e-5f);
+                assertEquals(2.0f, equalBlended.getFloat(0, 0), 1e-5f);
+            }
+            assertThrows(IllegalArgumentException.class, () -> npzPack.styleFor("af_alpha+missing", 0));
+            assertThrows(IllegalArgumentException.class, () -> npzPack.styleFor("af_alpha*-1.0+am_beta*1.0", 0));
         }
+    }
+
+    @Test
+    void testPcmInMemoryStreamingWavAndAudioResampler() throws Exception {
+        float[] hot = new float[]{-2.0f, -0.5f, 0.0f, 0.5f, 2.0f};
+        byte[] clampedPcm = PcmWavFileWriter.encodePcm16Le(hot, PcmWavFileWriter.OutOfRangeBehavior.CLAMP);
+        assertEquals(hot.length * 2, clampedPcm.length);
+        ByteBuffer clampedBuf = ByteBuffer.wrap(clampedPcm).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(Short.MIN_VALUE, clampedBuf.getShort(0));
+        assertEquals(Short.MAX_VALUE, clampedBuf.getShort(8));
+
+        ByteArrayOutputStream wavStream = new ByteArrayOutputStream();
+        PcmWavFileWriter.writeWav(hot, 24_000, PcmWavFileWriter.OutOfRangeBehavior.PEAK_NORMALIZE, wavStream);
+        byte[] wavBytes = wavStream.toByteArray();
+        assertEquals(44 + hot.length * 2, wavBytes.length);
+        assertEquals("RIFF", new String(wavBytes, 0, 4, StandardCharsets.US_ASCII));
+        assertEquals("WAVE", new String(wavBytes, 8, 4, StandardCharsets.US_ASCII));
+        ByteBuffer wavBuf = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN);
+        assertEquals(24_000, wavBuf.getInt(24));
+        assertEquals((short) Math.round(-0.25d * Short.MAX_VALUE), wavBuf.getShort(46));
+
+        try (INDArray hotArr = Nd4j.createFromArray(hot)) {
+            byte[] fromArr = PcmWavFileWriter.encodePcm16Le(hotArr, PcmWavFileWriter.OutOfRangeBehavior.CLAMP);
+            assertArrayEquals(clampedPcm, fromArr);
+
+            ByteArrayOutputStream arrWavStream = new ByteArrayOutputStream();
+            new PcmWavFileWriter(24_000, 64, PcmWavFileWriter.OutOfRangeBehavior.PEAK_NORMALIZE)
+                    .writeWav(hotArr, arrWavStream);
+            assertArrayEquals(wavBytes, arrWavStream.toByteArray());
+        }
+
+        // Resampler: 440 Hz sine wave across 16 kHz -> 24 kHz, 22.05 kHz -> 24 kHz, and 24 kHz -> 16 kHz
+        int srcRate = 16_000;
+        int dstRate = 24_000;
+        int nSrc = srcRate / 10; // 100 ms
+        float[] sine16k = new float[nSrc];
+        for (int i = 0; i < nSrc; i++) {
+            sine16k[i] = (float) Math.sin(2.0 * Math.PI * 440.0 * i / srcRate);
+        }
+        float[] identity = AudioResampler.resample(sine16k, srcRate, srcRate);
+        assertArrayEquals(sine16k, identity, 0.0f);
+
+        float[] up24k = AudioResampler.resample(sine16k, srcRate, dstRate);
+        assertEquals(dstRate / 10, up24k.length);
+        double maxUpErr = 0.0;
+        for (int i = 64; i < up24k.length - 64; i++) {
+            double expected = Math.sin(2.0 * Math.PI * 440.0 * i / dstRate);
+            maxUpErr = Math.max(maxUpErr, Math.abs(up24k[i] - expected));
+        }
+        assertTrue(maxUpErr < 1e-2, "Upsampled 440Hz sine max interior error too high: " + maxUpErr);
+
+        float[] down16k = AudioResampler.resample(up24k, dstRate, srcRate);
+        assertEquals(nSrc, down16k.length);
+        double maxDownErr = 0.0;
+        for (int i = 64; i < down16k.length - 64; i++) {
+            double expected = Math.sin(2.0 * Math.PI * 440.0 * i / srcRate);
+            maxDownErr = Math.max(maxDownErr, Math.abs(down16k[i] - expected));
+        }
+        assertTrue(maxDownErr < 2e-2, "Downsampled 440Hz sine max interior error too high: " + maxDownErr);
     }
 
     @Test
@@ -214,21 +299,92 @@ public class KokoroTtsTest {
 
         Map<String, INDArray> voices = new LinkedHashMap<>();
         voices.put("af_heart", Nd4j.ones(DataType.FLOAT, 64, 256).mul(0.05f));
+        voices.put("af_bella", Nd4j.ones(DataType.FLOAT, 64, 256).mul(0.15f));
+        Path cachePath = tempDir.resolve("cache").resolve("synthetic_kokoro.sd");
 
         try (KokoroTtsModel model = KokoroTtsModel.builder()
                 .modelPath(onnxPath)
+                .graphCachePath(cachePath)
                 .voicePack(KokoroVoicePack.fromMap(voices))
-                .phonemizer(KokoroPhonemizer.passthrough())
+                .phonemizer(Phonemizer.passthrough())
                 .defaultVoice("af_heart")
+                .maxPhonemesPerChunk(12)
+                .interChunkPauseSeconds(0.01f)
                 .build()) {
+            assertTrue(Files.isRegularFile(cachePath) && Files.size(cachePath) > 0L,
+                    "Expected imported SameDiff graph cache file to be saved");
+
             GeneratedAudioFile out = model.generate(
-                    new AudioSynthesisRequest(UUID.randomUUID(), "h\u0259l\u02c8o\u028a", "af_heart", "en-us",
+                    new AudioSynthesisRequest(UUID.randomUUID(), "h\u0259l\u02c8o\u028a", "af_heart*0.5+af_bella*0.5", "en-us",
                             Map.of("speed", 1.1f, "isPhonemes", true)),
                     tempDir);
             assertTrue(Files.isRegularFile(out.getCompletedFile()));
             assertEquals("audio/wav", out.getMediaType());
             assertEquals(24_000, AudioLoader.getSampleRate(out.getCompletedFile().toFile()));
             assertTrue(Files.size(out.getCompletedFile()) > 44L);
+            assertTrue(out.getConfigurationEvidence().containsKey("durationSeconds"));
+            assertTrue(out.getConfigurationEvidence().containsKey("durationMs"));
+
+            // Multi-chunk streaming should deliver chunks incrementally and match concatenated length
+            String multiChunkIpa = "h\u0259l\u02c8o\u028a. h\u0259l\u02c8o\u028a. h\u0259l\u02c8o\u028a.";
+            List<AudioChunk> streamed = new ArrayList<>();
+            model.synthesizeStreaming(multiChunkIpa, "af_heart", "en-us", 1.0f, true, streamed::add);
+            assertTrue(streamed.size() >= 2, "Expected multiple streamed chunks, got " + streamed.size());
+            long streamedSamples = 0L;
+            for (int i = 0; i < streamed.size(); i++) {
+                AudioChunk chunk = streamed.get(i);
+                assertEquals(i, chunk.getChunkIndex());
+                assertEquals(streamed.size(), chunk.getTotalChunks());
+                assertEquals(i == streamed.size() - 1, chunk.isLastChunk());
+                assertEquals(24_000, chunk.getSampleRateHz());
+                assertEquals(chunk.getSampleCount() * 2, chunk.toPcm16Le().length);
+                streamedSamples += chunk.getSampleCount();
+            }
+            try (INDArray full = model.synthesizeWaveform(multiChunkIpa, "af_heart", "en-us", 1.0f, true)) {
+                assertEquals(full.length(), streamedSamples);
+            }
+
+            // Cooperative cancellation
+            AtomicBoolean cancelled = new AtomicBoolean(true);
+            assertThrows(IOException.class, () -> model.synthesizeWaveform(
+                    multiChunkIpa, "af_heart", "en-us", 1.0f, true, cancelled::get));
+            assertThrows(IOException.class, () -> model.synthesizeStreaming(
+                    multiChunkIpa, "af_heart", "en-us", 1.0f, true, cancelled::get, c -> { }));
+
+            // Thread safety across concurrent inferChunk calls
+            ExecutorService pool = Executors.newFixedThreadPool(4);
+            try {
+                int[] ids = model.getTokenizer().encodePhonemes("h\u0259l\u02c8o\u028a");
+                List<Future<Long>> futures = new ArrayList<>();
+                for (int i = 0; i < 8; i++) {
+                    final float spd = 0.9f + (i % 3) * 0.1f;
+                    futures.add(pool.submit(() -> {
+                        try (INDArray w = model.inferChunk(ids, "af_heart*0.5+af_bella*0.5", spd)) {
+                            assertFalse(w.isNaN().any());
+                            return w.length();
+                        }
+                    }));
+                }
+                for (Future<Long> f : futures) {
+                    assertTrue(f.get() > 0L);
+                }
+            } finally {
+                pool.shutdownNow();
+            }
+        }
+
+        // Reload from cached .sd graph and verify inference works identically
+        try (KokoroTtsModel cachedModel = KokoroTtsModel.builder()
+                .modelPath(onnxPath)
+                .graphCachePath(cachePath)
+                .voicePack(KokoroVoicePack.fromMap(voices))
+                .phonemizer(Phonemizer.passthrough())
+                .defaultVoice("af_heart")
+                .build()) {
+            try (INDArray w = cachedModel.synthesizeWaveform("h\u0259l\u02c8o\u028a", "af_heart", "en-us", 1.0f, true)) {
+                assertTrue(w.length() > 0L);
+                assertFalse(w.isNaN().any());
+            }
         }
     }
 
@@ -324,6 +480,94 @@ public class KokoroTtsTest {
             }
         } finally {
             ortWaveform.close();
+        }
+    }
+
+    static Stream<Arguments> realKokoro82MVariants() throws IOException {
+        String rootProp = System.getProperty("kokoro.variants.dir");
+        if (rootProp == null || rootProp.isBlank()) {
+            return Stream.of(Arguments.of("SKIPPED_NO_KOKORO_DIR", null, null, null));
+        }
+        Path root = Path.of(rootProp);
+        if (!Files.isDirectory(root)) {
+            return Stream.of(Arguments.of("SKIPPED_MISSING_DIR", null, null, null));
+        }
+        List<Arguments> args = new ArrayList<>();
+        Path ocDir = root.resolve("onnx-community");
+        Path ocVoice = ocDir.resolve("voices").resolve("af_heart.bin");
+        Path ocTok = ocDir.resolve("tokenizer.json");
+        if (Files.isDirectory(ocDir) && Files.isRegularFile(ocVoice)) {
+            try (Stream<Path> s = Files.list(ocDir)) {
+                // Skip upstream-broken model_q8f16.onnx (casts 155 INT32 ConvInteger/MatMulInteger outputs directly
+                // to FLOAT16, overflowing 65504 -> NaN/zero-shape crash even in ONNX Runtime).
+                s.filter(p -> Files.isRegularFile(p)
+                                && p.getFileName().toString().endsWith(".onnx")
+                                && !p.getFileName().toString().equals("model_q8f16.onnx"))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .forEach(p -> args.add(Arguments.of("onnx-community/" + p.getFileName(), p, ocVoice, ocTok)));
+            }
+        }
+        Path twDir = root.resolve("thewh1teagle");
+        Path twVoices = twDir.resolve("voices-v1.0.bin");
+        if (Files.isDirectory(twDir) && Files.isRegularFile(twVoices)) {
+            try (Stream<Path> s = Files.list(twDir)) {
+                s.filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".onnx"))
+                        .sorted(Comparator.comparing(p -> p.getFileName().toString()))
+                        .forEach(p -> args.add(Arguments.of("thewh1teagle/" + p.getFileName(), p, twVoices, null)));
+            }
+        }
+        if (args.isEmpty()) {
+            return Stream.of(Arguments.of("SKIPPED_EMPTY_DIR", null, null, null));
+        }
+        return args.stream();
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("realKokoro82MVariants")
+    void testRealKokoro82MVariantImportAndRun(String variantName, Path modelFile, Path voiceFile, Path tokFile)
+            throws Exception {
+        Assumptions.assumeTrue(modelFile != null,
+                "Set -Dkokoro.variants.dir=<root containing onnx-community/ and/or thewh1teagle/> to run all Kokoro variants");
+
+        String shortIpa = "h\u0259l\u02c8o\u028a w\u025c\u02d0ld.";
+        String longIpa = "h\u0259l\u02c8o\u028a, \u00f0\u026as \u026az k\u0259k\u02c8\u0254\u0279o\u028a!";
+
+        KokoroTokenizer tokenizer = (tokFile != null && Files.isRegularFile(tokFile))
+                ? KokoroTokenizer.fromJsonFile(tokFile)
+                : KokoroTokenizer.defaultV1();
+        int[] shortIds = tokenizer.encodePhonemes(shortIpa);
+        int[] longIds = tokenizer.encodePhonemes(longIpa);
+
+        long t0 = System.nanoTime();
+        try (KokoroTtsModel kokoro = KokoroTtsModel.builder()
+                .modelPath(modelFile)
+                .voicesPath(voiceFile)
+                .tokenizer(tokenizer)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .defaultVoice("af_heart")
+                .build()) {
+            long importMs = (System.nanoTime() - t0) / 1_000_000L;
+            long t1 = System.nanoTime();
+            try (INDArray wShort = kokoro.inferChunk(shortIds, "af_heart", 1.0f)) {
+                long inferShortMs = (System.nanoTime() - t1) / 1_000_000L;
+                assertTrue(wShort.length() > 1000L,
+                        variantName + ": expected > 1000 samples, got " + wShort.length());
+                assertFalse(wShort.isNaN().any(), variantName + ": NaN in short waveform");
+                double rms = Math.sqrt(wShort.mul(wShort).meanNumber().doubleValue());
+                assertTrue(Double.isFinite(rms) && rms > 1e-3,
+                        variantName + ": expected audible finite audio, rms=" + rms);
+
+                long t2 = System.nanoTime();
+                try (INDArray wLong = kokoro.inferChunk(longIds, "af_heart", 1.0f)) {
+                    long inferLongMs = (System.nanoTime() - t2) / 1_000_000L;
+                    assertTrue(wLong.length() > wShort.length(),
+                            variantName + ": longer utterance (" + wLong.length()
+                                    + ") should exceed shorter (" + wShort.length() + ")");
+                    assertFalse(wLong.isNaN().any(), variantName + ": NaN in long waveform");
+                    System.out.printf("KOKORO PASS %-32s | import=%dms | short=%d (%dms) | long=%d (%dms) | rms=%.4f%n",
+                            variantName, importMs, wShort.length(), inferShortMs, wLong.length(), inferLongMs, rms);
+                }
+            }
         }
     }
 

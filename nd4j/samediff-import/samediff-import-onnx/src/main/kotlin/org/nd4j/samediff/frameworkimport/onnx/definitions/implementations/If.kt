@@ -267,7 +267,7 @@ class If : PreImportHook  {
                 // empty values instead of resolvable dims.
                 val tensorType = Onnx.TypeProto.Tensor.newBuilder()
                         .setElemType(convertToOnnxDataType(variable.dataType()).number)
-                val parentShape = variable.shape ?: variable.placeholderShape()
+                val parentShape = variable.shape ?: if (variable.isPlaceHolder) variable.placeholderShape() else null
                 if (parentShape != null && parentShape.isNotEmpty()) {
                     val shapeProto = Onnx.TensorShapeProto.newBuilder()
                     for (d in parentShape) {
