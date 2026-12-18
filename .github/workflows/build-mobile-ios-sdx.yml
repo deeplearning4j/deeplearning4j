@@ -91,12 +91,25 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Set up Python 3.10 and boto3 for R2 cache
+        id: r2-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+
+      - name: Install boto3 for R2 cache
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" -m pip install --disable-pip-version-check --quiet 'boto3==1.40.76'
+
       - name: Set up patched sccache (R2)
         uses: ./.github/actions/setup-sccache-macos
         with:
           start-server: 'false'
           r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
           r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          python-executable: ${{ steps.r2-python.outputs.python-path }}
 
       - name: Install Rust iOS target and native build tools
         shell: bash
