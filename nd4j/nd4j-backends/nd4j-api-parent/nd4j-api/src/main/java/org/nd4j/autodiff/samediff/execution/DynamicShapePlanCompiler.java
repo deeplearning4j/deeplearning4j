@@ -729,6 +729,18 @@ public class DynamicShapePlanCompiler {
                     "falling back to the standard path.", outputName, syntheticOutputName);
         }
 
+        // Step 1e: Capturability-aware topological coalescing (non-control-flow DAGs).
+        // Arbitrary serialized/DFS topological orders can interleave independent capturable ops
+        // (e.g. 64 scatter_nd_update / expand_dims) with non-capturable ops (e.g. 64 tensor-input
+        // strided_slice), fragmenting a graph into 135+ tiny segments with 64 separate CUDA graph
+        // captures and 64 host-blocking GPU syncs. Two-wave hysteresis Kahn scheduling drains all
+        // ready capturable ops before switching to non-capturable ops (and vice versa), preserving
+        // every data (RAW), control (dependsOnOperations), and stateful/in-place (WAR/WAW/RAW)
+        // dependency while minimizing capturable<->non-capturable segment boundaries.
+        if (!hasControlFlow && opNodes.size() >= 4) {
+            opNodes = coalesceCapturableSchedule(opNodes);
+        }
+
         // Step 2: Build external input index maps
         // External inputs = constants + variables + placeholders
         // They are referenced by negative indices: -(externalIndex + 1)
@@ -2121,5 +2133,279 @@ public class DynamicShapePlanCompiler {
         }
 
         return plan;
+    }
+
+    /**
+     * Reorder an acyclic non-control-flow op list via two-wave hysteresis Kahn topological
+     * scheduling so independent capturable ops are grouped into contiguous ranges rather than
+     * interleaved with non-capturable ops (e.g. tensor-controlled strided_slice / dynamic-output
+     * ops). Preserves every data (RAW), explicit control (dependsOnOperations), and stateful /
+     * RNG / in-place (WAR/WAW/RAW across view alias classes) dependency.
+     */
+    private static List<ExecutionNode> coalesceCapturableSchedule(List<ExecutionNode> opNodes) {
+        final int n = opNodes.size();
+        boolean[] capturable = new boolean[n];
+        boolean[] isBarrier = new boolean[n];
+        boolean[] isView = new boolean[n];
+
+        for (int i = 0; i < n; i++) {
+            ExecutionNode node = opNodes.get(i);
+            if (node.getNodeType() == ExecutionNode.ExecutionNodeType.CONTROL_FLOW_OP) {
+                return opNodes;
+            }
+            DifferentialFunction op = node.getOperation();
+            if (op == null || op instanceof BaseTensorOp) {
+                return opNodes;
+            }
+            String opName = op.opName();
+            long opTraits = opName != null ? OpTraits.of(opName) : 0L;
+            int numInputs = node.getInputVariables().size();
+            boolean fixedExtentTernary = (opTraits & OpTraits.TERNARY_ELEMENTWISE) != 0 && numInputs == 3;
+            boolean dynamicOutputSize = (opTraits & OpTraits.DYNAMIC_OUTPUT_SIZE) != 0 && !fixedExtentTernary;
+            boolean runtimeSlice = (opTraits & OpTraits.SLICE) != 0
+                    && (opTraits & OpTraits.VALUE_DEPENDENT_SHAPE) != 0
+                    && numInputs > 1;
+            boolean hostLoop = (opTraits & OpTraits.NATIVE_HOST_LOOP) != 0;
+            capturable[i] = !dynamicOutputSize && !runtimeSlice && !hostLoop;
+            isView[i] = (opTraits & OpTraits.VIEW_PRODUCING) != 0;
+            boolean customWritesInput = false;
+            if (op instanceof CustomOp) {
+                CustomOp cop = (CustomOp) op;
+                if (cop.isInplaceCall()) {
+                    customWritesInput = true;
+                } else {
+                    for (int inp = 0; inp < numInputs; inp++) {
+                        if (cop.writesInputInPlace(inp, numInputs)) {
+                            customWritesInput = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            isBarrier[i] = (opTraits & OpTraits.STATEFUL) != 0
+                    || op instanceof BaseRandomOp
+                    || customWritesInput;
+        }
+
+        int origTransitions = 0;
+        for (int i = 1; i < n; i++) {
+            if (capturable[i] != capturable[i - 1]) {
+                origTransitions++;
+            }
+        }
+        if (origTransitions <= 2) {
+            return opNodes;
+        }
+
+        Map<String, Integer> varProducer = new HashMap<>(n * 2);
+        Map<String, Integer> opNameToIdx = new HashMap<>(n * 2);
+        for (int i = 0; i < n; i++) {
+            ExecutionNode node = opNodes.get(i);
+            if (node.getOperationName() != null) {
+                opNameToIdx.putIfAbsent(node.getOperationName(), i);
+            }
+            for (String outVar : node.getOutputVariables()) {
+                if (varProducer.put(outVar, i) != null) {
+                    // Duplicate output variable name — let Step 3 report the exact collision error.
+                    return opNodes;
+                }
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        List<Integer>[] adj = new ArrayList[n];
+        @SuppressWarnings("unchecked")
+        Set<Integer>[] adjSet = new HashSet[n];
+        for (int i = 0; i < n; i++) {
+            adj[i] = new ArrayList<>(4);
+            adjSet[i] = new HashSet<>(8);
+        }
+        int[] inDegree = new int[n];
+
+        // Helper to add a deduplicated forward edge u -> v.
+        for (int v = 0; v < n; v++) {
+            ExecutionNode node = opNodes.get(v);
+            for (String inVar : node.getInputVariables()) {
+                Integer u = varProducer.get(inVar);
+                if (u != null && u != v && adjSet[u].add(v)) {
+                    adj[u].add(v);
+                    inDegree[v]++;
+                }
+            }
+            Set<String> deps = node.getDependsOnOperations();
+            if (deps != null && !deps.isEmpty()) {
+                for (String depName : deps) {
+                    Integer u = opNameToIdx.get(depName);
+                    if (u != null && u != v && adjSet[u].add(v)) {
+                        adj[u].add(v);
+                        inDegree[v]++;
+                    }
+                }
+            }
+        }
+
+        // Preserve strict ordering around stateful / RNG / in-place barriers across alias classes.
+        boolean anyBarrier = false;
+        for (int i = 0; i < n; i++) {
+            if (isBarrier[i]) {
+                anyBarrier = true;
+                break;
+            }
+        }
+        if (anyBarrier) {
+            Map<String, String> aliasParent = new HashMap<>(n * 2);
+            Map<String, List<Integer>> varTouchers = new HashMap<>(n * 2);
+            for (int i = 0; i < n; i++) {
+                ExecutionNode node = opNodes.get(i);
+                List<String> ins = node.getInputVariables();
+                List<String> outs = node.getOutputVariables();
+                for (String v : ins) {
+                    aliasParent.putIfAbsent(v, v);
+                    varTouchers.computeIfAbsent(v, k -> new ArrayList<>()).add(i);
+                }
+                for (String v : outs) {
+                    aliasParent.putIfAbsent(v, v);
+                    varTouchers.computeIfAbsent(v, k -> new ArrayList<>()).add(i);
+                }
+                if (isView[i] && !ins.isEmpty() && !outs.isEmpty()) {
+                    String rIn = findAliasRoot(aliasParent, ins.get(0));
+                    for (String outVar : outs) {
+                        String rOut = findAliasRoot(aliasParent, outVar);
+                        if (!rIn.equals(rOut)) {
+                            aliasParent.put(rOut, rIn);
+                        }
+                    }
+                }
+            }
+            Map<String, List<Integer>> classTouchers = new HashMap<>();
+            for (Map.Entry<String, List<Integer>> e : varTouchers.entrySet()) {
+                String root = findAliasRoot(aliasParent, e.getKey());
+                classTouchers.computeIfAbsent(root, k -> new ArrayList<>()).addAll(e.getValue());
+            }
+
+            int prevBarrier = -1;
+            for (int u = 0; u < n; u++) {
+                if (!isBarrier[u]) {
+                    continue;
+                }
+                if (prevBarrier >= 0 && adjSet[prevBarrier].add(u)) {
+                    adj[prevBarrier].add(u);
+                    inDegree[u]++;
+                }
+                prevBarrier = u;
+
+                ExecutionNode node = opNodes.get(u);
+                Set<String> touchedRoots = new HashSet<>();
+                for (String v : node.getInputVariables()) {
+                    touchedRoots.add(findAliasRoot(aliasParent, v));
+                }
+                for (String v : node.getOutputVariables()) {
+                    touchedRoots.add(findAliasRoot(aliasParent, v));
+                }
+                for (String root : touchedRoots) {
+                    List<Integer> nodesInClass = classTouchers.get(root);
+                    if (nodesInClass == null) {
+                        continue;
+                    }
+                    for (int other : nodesInClass) {
+                        if (other < u) {
+                            if (adjSet[other].add(u)) {
+                                adj[other].add(u);
+                                inDegree[u]++;
+                            }
+                        } else if (other > u) {
+                            if (adjSet[u].add(other)) {
+                                adj[u].add(other);
+                                inDegree[other]++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        PriorityQueue<Integer> readyCap = new PriorityQueue<>();
+        PriorityQueue<Integer> readyNonCap = new PriorityQueue<>();
+        for (int i = 0; i < n; i++) {
+            if (inDegree[i] == 0) {
+                if (capturable[i]) {
+                    readyCap.add(i);
+                } else {
+                    readyNonCap.add(i);
+                }
+            }
+        }
+
+        int[] order = new int[n];
+        int emitted = 0;
+        boolean modeCapturable = !readyCap.isEmpty();
+        while (!readyCap.isEmpty() || !readyNonCap.isEmpty()) {
+            int u;
+            if (modeCapturable) {
+                if (!readyCap.isEmpty()) {
+                    u = readyCap.poll();
+                } else {
+                    modeCapturable = false;
+                    u = readyNonCap.poll();
+                }
+            } else {
+                if (!readyNonCap.isEmpty()) {
+                    u = readyNonCap.poll();
+                } else {
+                    modeCapturable = true;
+                    u = readyCap.poll();
+                }
+            }
+            order[emitted++] = u;
+            for (int v : adj[u]) {
+                if (--inDegree[v] == 0) {
+                    if (capturable[v]) {
+                        readyCap.add(v);
+                    } else {
+                        readyNonCap.add(v);
+                    }
+                }
+            }
+        }
+
+        if (emitted != n) {
+            return opNodes;
+        }
+
+        int newTransitions = 0;
+        for (int i = 1; i < n; i++) {
+            if (capturable[order[i]] != capturable[order[i - 1]]) {
+                newTransitions++;
+            }
+        }
+        if (newTransitions >= origTransitions) {
+            return opNodes;
+        }
+
+        List<ExecutionNode> reordered = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            reordered.add(opNodes.get(order[i]));
+        }
+        log.info("DSP compile: capturability-aware schedule reduced transitions {} -> {} across {} ops",
+                origTransitions, newTransitions, n);
+        return reordered;
+    }
+
+    private static String findAliasRoot(Map<String, String> parent, String key) {
+        String cur = key;
+        while (true) {
+            String p = parent.get(cur);
+            if (p == null || p.equals(cur)) {
+                break;
+            }
+            cur = p;
+        }
+        String walk = key;
+        while (!walk.equals(cur)) {
+            String next = parent.get(walk);
+            parent.put(walk, cur);
+            walk = next;
+        }
+        return cur;
     }
 }

@@ -39,6 +39,7 @@ public final class OpTraits {
     public static final long VALUE_DEPENDENT_SHAPE = 1L << 8;
     public static final long DATA_DEPENDENT = 1L << 9;
     public static final long CONCAT = 1L << 20;
+    public static final long SLICE = 1L << 24;
     /**
      * The result holds the input's bytes in logical element order (bitcast): an output element is made of a whole
      * row of input elements, so the op is a reinterpretation, not a value computation -- no per-element map, and
@@ -48,6 +49,8 @@ public final class OpTraits {
     public static final long DYNAMIC_OUTPUT_SIZE = 1L << 31;
     /** Observes or mutates implicit execution state, such as the random generator: never constant-fold. */
     public static final long STATEFUL = 1L << 32;
+    /** Reads device data on the host mid-op: must run live, never captured in a device graph. */
+    public static final long NATIVE_HOST_LOOP = 1L << 34;
     /**
      * The op updates its outputs instead of producing them: it reads what an output already holds and writes only
      * the elements it has something to record (e.g. {@code kv_scatter_dynamic}'s status record). The output must be
