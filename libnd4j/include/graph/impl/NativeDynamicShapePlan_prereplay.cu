@@ -379,6 +379,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   //
   // SBS_ON_LC_STREAM: ops execute on the LC stream — same as assign(). Same-
   // stream ordering is inherent, no cross-stream sync needed.
+  extern thread_local cudaStream_t tl_steadyStateLcOrderedStream;
+  extern thread_local cudaStream_t tl_steadyStateDspOrderedStream;
   bool step1OrderedLcToDsp = false;
   cudaStream_t step1OrderedLcStream = nullptr;
   if (needsCrossStream && !execCtx->isCrossStreamSynced()) {
@@ -428,6 +430,12 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     }
     execCtx->markCrossStreamSynced();
   } else if (needsCrossStream) {
+    if (tl_steadyStateDspOrderedStream != nullptr && tl_steadyStateDspOrderedStream == cudaStr) {
+      step1OrderedLcToDsp = true;
+      step1OrderedLcStream = tl_steadyStateLcOrderedStream;
+      tl_steadyStateDspOrderedStream = nullptr;
+      tl_steadyStateLcOrderedStream = nullptr;
+    }
     DSP_DIAG(STREAM_SYNC,
              "%s cross-stream sync: already done (syncPhase=%s) — dedup skip",
              diagTag, execCtx->syncPhaseName());

@@ -735,10 +735,133 @@ extern thread_local int tl_verifiedSlotHashStartSlot;
 extern thread_local int tl_verifiedSlotHashEndSlot;
 extern thread_local LongType tl_verifiedSlotHashValue;
 
+// Steady-state host-path helpers (shared with prereplay/cudagraph via namespace sd::graph).
+// Caches whether a non-null CUDA stream was created without cudaStreamNonBlocking
+// (i.e. a default blocking stream, which CUDA implicitly synchronizes with stream 0).
+bool dspIsBlockingCudaStream(cudaStream_t stream) {
+  if (stream == nullptr) return false;
+  struct BlockingStreamEntry {
+    cudaStream_t stream = nullptr;
+    bool blocking = false;
+  };
+  static thread_local BlockingStreamEntry tl_streamFlagsCache[16];
+  static thread_local int tl_streamFlagsNext = 0;
+  for (int i = 0; i < 16; ++i) {
+    if (tl_streamFlagsCache[i].stream == stream) {
+      return tl_streamFlagsCache[i].blocking;
+    }
+  }
+  unsigned int flags = 0;
+  cudaError_t err = cudaStreamGetFlags(stream, &flags);
+  if (err != cudaSuccess) {
+    DebugHelper::clearExpectedCudaError(err, "dspIsBlockingCudaStream: cudaStreamGetFlags failed");
+    return false;
+  }
+  const bool blocking = ((flags & cudaStreamNonBlocking) == 0);
+  tl_streamFlagsCache[tl_streamFlagsNext] = {stream, blocking};
+  tl_streamFlagsNext = (tl_streamFlagsNext + 1) & 15;
+  return blocking;
+}
+
+thread_local cudaStream_t tl_steadyStateLcOrderedStream = nullptr;
+thread_local cudaStream_t tl_steadyStateDspOrderedStream = nullptr;
+
+// Per-nesting-depth state for steady-state deterministic cuBLAS handling:
+//   0 = not applied / not required (e.g. TF32 opt-in or mode does not require it)
+//   1 = platformSetDeterministicCublas(true) was applied and must be restored on teardown
+//   2 = deferred because all segments are pure captured graphs (0 live cuBLAS ops);
+//       if platformTryFrozenFastPath falls back (Status::MAYBE), materialize it first.
+static thread_local std::vector<uint8_t> tl_steadyStateDetCublasStack;
+
+static bool canSkipLiveCublasForPureReplay(
+    const NativeDynamicShapePlan* plan,
+    const std::vector<GraphSegment>& segments,
+    bool isReplaying,
+    bool hasDynamicBoundaries,
+    GraphExecutionMode mode) {
+  if (!isReplaying || hasDynamicBoundaries || segments.empty()) return false;
+  if (!ModeContract::forMode(mode).allowsFrozenFastPath) return false;
+  for (const auto& seg : segments) {
+    if (seg.def.allFrozenConstants) continue;
+    if (!seg.def.isCapturable || isTerminalOutcome(seg.exec.outcome)) return false;
+    if (seg.exec.executionCount == 0 || seg.exec.needsArgRefresh()) return false;
+    if (seg.exec.replayHandle != nullptr && seg.exec.replayHandle->isReady()) {
+      continue;
+    }
+    const auto& sched = seg.exec.compositeReplaySchedule;
+    if (sched.units.empty() || sched.mergedReplayHandles.empty() || seg.exec.hasGapsInGraph()) {
+      return false;
+    }
+    const size_t numHandles = sched.mergedReplayHandles.size();
+    for (const auto& u : sched.units) {
+      if (u.mergedGroupId < 0 ||
+          u.mergedGroupId >= static_cast<int>(numHandles) ||
+          sched.mergedReplayHandles[u.mergedGroupId] == nullptr) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool isSingleDevicePlanNoSwitch(
+    const NativeDynamicShapePlan* plan,
+    const NativeSlot* slots,
+    int numSlots,
+    int execDeviceId) {
+  extern bool dspHasSwitchedSegmentDevice();
+  if (dspHasSwitchedSegmentDevice()) return false;
+  extern uint64_t dspGetPlacementEpoch();
+  struct SingleDevCache {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int execDeviceId = -1;
+    uint64_t epoch = 0;
+    bool singleDevice = false;
+  };
+  static thread_local SingleDevCache tl_cache[16];
+  static thread_local int tl_next = 0;
+  const uint64_t curEpoch = dspGetPlacementEpoch();
+  for (int i = 0; i < 16; ++i) {
+    const auto& e = tl_cache[i];
+    if (e.plan == plan && e.slotsPtr == slots && e.numSlots == numSlots &&
+        e.execDeviceId == execDeviceId && e.epoch == curEpoch) {
+      return e.singleDevice;
+    }
+  }
+  bool singleDev = true;
+  for (int s = 0; s < numSlots; ++s) {
+    const int td = slots[s].targetDeviceId;
+    if (td >= 0 && td != execDeviceId) {
+      singleDev = false;
+      break;
+    }
+  }
+  tl_cache[tl_next] = {plan, slots, numSlots, execDeviceId, curEpoch, singleDev};
+  tl_next = (tl_next + 1) & 15;
+  return singleDev;
+}
+
 Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
     NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
     const std::vector<bool>* deliverOutputs) {
+
+  // If platformSetupSteadyStateCuda deferred deterministic cuBLAS for pure graph
+  // replay, materialize it automatically on ANY soft fallback (Status::MAYBE) so
+  // phaseReplay() sees the exact same deterministic cuBLAS state as always.
+  struct DeferredDetCublasFallbackGuard {
+    NativeDynamicShapePlan* plan;
+    bool succeeded = false;
+    ~DeferredDetCublasFallbackGuard() {
+      if (!succeeded && !tl_steadyStateDetCublasStack.empty() &&
+          tl_steadyStateDetCublasStack.back() == 2) {
+        plan->platformSetDeterministicCublas(true);
+        tl_steadyStateDetCublasStack.back() = 1;
+      }
+    }
+  } detCublasFallbackGuard{this, false};
 
   // Soft preconditions - return MAYBE so the caller falls through to normal execution.
   if (ModeContract::forMode(graphExecutionMode_).isSlotBySlot || planLifecycle_.isSlotBySlot()) {
@@ -1167,6 +1290,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       auto replayStatus = replayMonolithicGraph(seg, externalInputs, numExternalInputs,
                                                 stream, "frozen_fast_path");
       if (replayStatus == Status::MAYBE) {
+        if (!tl_steadyStateDetCublasStack.empty() && tl_steadyStateDetCublasStack.back() == 2) {
+          platformSetDeterministicCublas(true);
+          tl_steadyStateDetCublasStack.back() = 1;
+        }
         DSP_DIAG(EXECUTE,
                  "FROZEN_FAST_PATH: monolithic replay requested pre-launch rebuild "
                  "for seg[%d-%d]",
@@ -1223,6 +1350,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       auto replayStatus = compositeReplay(seg, seg.exec.compositeReplaySchedule,
                                           externalInputs, numExternalInputs, stream);
       if (replayStatus == Status::MAYBE) {
+        if (!tl_steadyStateDetCublasStack.empty() && tl_steadyStateDetCublasStack.back() == 2) {
+          platformSetDeterministicCublas(true);
+          tl_steadyStateDetCublasStack.back() = 1;
+        }
         DSP_DIAG(EXECUTE,
                  "FROZEN_FAST_PATH: composite replay requested pre-launch rebuild "
                  "for seg[%d-%d]",
@@ -1401,6 +1532,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     }
   }
 
+  detCublasFallbackGuard.succeeded = true;
   return Status::OK;
 }
 
@@ -4527,20 +4659,45 @@ void NativeDynamicShapePlan::platformSetupSteadyStateCuda(void* execCtxVoid, voi
       sd::graph::dspEventRecord(evt, execCtx->lcDefaultStream);
       sd::graph::dspStreamWaitEvent(streamVal, evt);
     }
-    sd::graph::dspEventRecord(evt, nullptr);  // CUDA stream 0
-    sd::graph::dspStreamWaitEvent(streamVal, evt);
+    // A default blocking stream (created without cudaStreamNonBlocking) is
+    // implicitly synchronized with CUDA legacy stream 0 by the CUDA runtime;
+    // only non-blocking streams need an explicit stream-0 event fence.
+    const cudaStream_t dspCudaStream = reinterpret_cast<cudaStream_t>(streamVal);
+    if (!dspIsBlockingCudaStream(dspCudaStream)) {
+      sd::graph::dspEventRecord(evt, nullptr);  // CUDA stream 0
+      sd::graph::dspStreamWaitEvent(streamVal, evt);
+    }
+    tl_steadyStateLcOrderedStream = reinterpret_cast<cudaStream_t>(execCtx->lcDefaultStream);
+    tl_steadyStateDspOrderedStream = dspCudaStream;
     // Advance sync phase so platformTryFrozenFastPath and compositeReplay skip the duplicate
     execCtx->markCrossStreamSynced();
   }
 
   // Deterministic cuBLAS for modes that require it (CUDA_GRAPHS, AUTO).
+  // Defer the cuBLAS math-mode / workspace API calls when every segment is a
+  // pure captured CUDA graph (zero live cuBLAS ops on the frozen fast path) or
+  // when TF32 fast-math is explicitly enabled (matching platformBeginExecution).
+  // Any fallback out of platformTryFrozenFastPath materializes it before live ops.
   if (ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas) {
-    platformSetDeterministicCublas(true);
+    if (sd::Environment::getInstance().cublasTf32Enabled()) {
+      tl_steadyStateDetCublasStack.push_back(0);
+    } else if (canSkipLiveCublasForPureReplay(
+                   this, segments_, planLifecycle_.isReplaying(),
+                   hasDynamicSegmentBoundaries_, graphExecutionMode_)) {
+      tl_steadyStateDetCublasStack.push_back(2);
+    } else {
+      platformSetDeterministicCublas(true);
+      tl_steadyStateDetCublasStack.push_back(1);
+    }
+  } else {
+    tl_steadyStateDetCublasStack.push_back(0);
   }
 }
 
 void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, void* stream, void* prevDspStream) {
   auto* execCtx = static_cast<PlanExecutionContext*>(execCtxVoid);
+  tl_steadyStateLcOrderedStream = nullptr;
+  tl_steadyStateDspOrderedStream = nullptr;
   // Set when slot execution left a sticky CUDA error pending. Checked at the
   // end of this function (after the unchanged healthy-path event/cuBLAS
   // logic below has run) so this call reports failure instead of returning
@@ -4555,9 +4712,11 @@ void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, 
 
   // Event-based completion signal (reuses executionCompleteEvent_)
   if (stream != nullptr) {
-    // Ensure correct device before event creation/recording (an op may
-    // have temporarily switched devices during slot execution).
-    sd::graph::dspSetCurrentDevice(execCtx->deviceId);
+    // Ensure correct device before event creation/recording (only needed when
+    // multi-device placement could have switched devices during execution).
+    if (!isSingleDevicePlanNoSwitch(this, slots_, numSlots_, execCtx->deviceId)) {
+      sd::graph::dspSetCurrentDevice(execCtx->deviceId);
+    }
 
     // Deterministic one-shot fault injection for ND4J_DSP_STAGING_FAULT=end_execution_pending
     // (DspExtInputStalenessTest#testEndExecutionPendingFaultFailsClosedAndRecovers). Same
@@ -4586,7 +4745,12 @@ void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, 
                sd::graph::dspCudaErrorString(stickyErr));
     }
 
-    if (cudaContextHealthy) {
+    const bool needStream0Wait =
+        !dspIsBlockingCudaStream(reinterpret_cast<cudaStream_t>(execCtx->dspStream));
+    const bool needLcWait =
+        (execCtx->lcDefaultStream != nullptr && execCtx->lcDefaultStream != execCtx->dspStream);
+
+    if (cudaContextHealthy && (needStream0Wait || needLcWait)) {
       // Re-create executionCompleteEvent_ if it was created on a different device.
       if (executionCompleteEvent_ != nullptr && executionCompleteEventDeviceId_ != execCtx->deviceId) {
         int savedDev = sd::graph::dspGetCurrentDevice();
@@ -4609,22 +4773,31 @@ void NativeDynamicShapePlan::platformTeardownSteadyStateCuda(void* execCtxVoid, 
       }
     }
 
-    if (cudaContextHealthy && executionCompleteEvent_ != nullptr) {
-      void* evtVoid = executionCompleteEvent_;
-      sd::graph::dspEventRecord(evtVoid, execCtx->dspStream);
-      sd::graph::dspPublishThreadCompletionEvent(execCtx->dspStream);
-      sd::graph::dspStreamWaitEvent(nullptr, evtVoid);  // CUDA stream 0
-      if (execCtx->lcDefaultStream != nullptr && execCtx->lcDefaultStream != execCtx->dspStream) {
-        sd::graph::dspStreamWaitEvent(execCtx->lcDefaultStream, evtVoid);
+    if (cudaContextHealthy) {
+      if ((needStream0Wait || needLcWait) && executionCompleteEvent_ != nullptr) {
+        void* evtVoid = executionCompleteEvent_;
+        sd::graph::dspEventRecord(evtVoid, execCtx->dspStream);
+        if (needStream0Wait) {
+          sd::graph::dspStreamWaitEvent(nullptr, evtVoid);  // CUDA stream 0
+        }
+        if (needLcWait) {
+          sd::graph::dspStreamWaitEvent(execCtx->lcDefaultStream, evtVoid);
+        }
       }
+      sd::graph::dspPublishThreadCompletionEvent(execCtx->dspStream);
     }
 
     // Restore DspStreamGuard
     sd::graph::dspSetExecutionStream(prevDspStream);
   }
 
-  // Restore cuBLAS state for modes that enforced deterministic cuBLAS.
-  if (ModeContract::forMode(graphExecutionMode_).requiresDeterministicCublas) {
+  // Restore cuBLAS state only when setup/fallback actually applied deterministic cuBLAS.
+  uint8_t appliedDetCublas = 0;
+  if (!tl_steadyStateDetCublasStack.empty()) {
+    appliedDetCublas = tl_steadyStateDetCublasStack.back();
+    tl_steadyStateDetCublasStack.pop_back();
+  }
+  if (appliedDetCublas == 1) {
     platformSetDeterministicCublas(false);
   }
 

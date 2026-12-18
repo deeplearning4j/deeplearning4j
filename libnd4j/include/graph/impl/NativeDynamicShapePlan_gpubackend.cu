@@ -3739,7 +3739,10 @@ Status NativeDynamicShapePlan::compositeReplay(
         sched.recordUnitPerf(static_cast<size_t>(&unit - sched.units.data()), mergedUnitUs);
       }
       if (mergedFixupStatus != Status::OK) return mergedFixupStatus;
-      checkReplayCudaError("merged-fixup", rangeMin, rangeMax);
+      extern thread_local bool tl_lastPostReplayFixupRanCudaWork;
+      if (tl_lastPostReplayFixupRanCudaWork) {
+        checkReplayCudaError("merged-fixup", rangeMin, rangeMax);
+      }
 #if defined(SD_CUDA) && HAVE_TRITON
       // ── ALIAS_PUB probe: drain post-replay (B) fingerprints ─────────────
       // Same stream as launch + fixup ⇒ ordered after the graph's last node.
@@ -5149,6 +5152,128 @@ GraphBackend::NativeSlotExecutor NativeDynamicShapePlan::buildTritonOrderedRange
     // cross-stream launch ordering ambiguity between Triton sub-kernels and
     // native gap ops when capture is enabled but not yet active.
     ScopedGapStreamOverride gapStreamOverride(tritonStr);
+    if (executionTimingEnabled_ && DSP_DIAG_ENABLED(TIMING) &&
+        DspDiagnostics::getInstance().getLevel() >= DSP_LEVEL_FULL &&
+        !streamIsCapturing && seg.exec.executionCount == 2 &&
+        tritonStr != nullptr && endSlot > startSlot) {
+      struct SlotGpuProfEntry {
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop = nullptr;
+        std::string label;
+      };
+      std::vector<SlotGpuProfEntry> profEntries;
+      profEntries.reserve(static_cast<size_t>(endSlot - startSlot + 1));
+      auto destroyEvents = [&]() {
+        for (auto& e : profEntries) {
+          if (e.start) cudaEventDestroy(e.start);
+          if (e.stop) cudaEventDestroy(e.stop);
+        }
+      };
+      auto formatShape = [](NDArray* arr) -> std::string {
+        if (arr == nullptr) return "?";
+        std::string s = "[";
+        for (int d = 0; d < arr->rankOf(); ++d) {
+          if (d > 0) s += "x";
+          s += std::to_string(arr->sizeAt(d));
+        }
+        s += "]";
+        return s;
+      };
+      auto resolveInputArr = [&](int src) -> NDArray* {
+        if (src >= 0 && src < totalOutputSlots_ && outputSlots_ != nullptr) return outputSlots_[src];
+        if (src < 0 && gapExternals != nullptr) {
+          const int eIdx = -(src + 1);
+          if (eIdx >= 0 && eIdx < numExt) return gapExternals[eIdx];
+        }
+        return nullptr;
+      };
+      Status gapStatus = Status::OK;
+      int cur = startSlot;
+      while (cur <= endSlot) {
+        int spanEnd = cur;
+        if (cur >= 0 && cur < numSlots_ && slots_[cur].fusedChain.isFusedChainHead &&
+            slots_[cur].fusedChain.fusedChainLength > 1) {
+          const int lastSlot =
+              slots_[cur].fusedChain.fusedChainSlots[slots_[cur].fusedChain.fusedChainLength - 1];
+          if (lastSlot > spanEnd) spanEnd = std::min(endSlot, lastSlot);
+        }
+        SlotGpuProfEntry pe;
+        if (cur >= 0 && cur < numSlots_) {
+          const NativeSlot& sl = slots_[cur];
+          pe.label = sl.ident.opName;
+          if (sl.wiring.numInputs > 0 && sl.wiring.inputSourceIndices != nullptr) {
+            NDArray* in0 = resolveInputArr(sl.wiring.inputSourceIndices[0]);
+            pe.label += " " + formatShape(in0);
+            if (sl.wiring.numInputs > 1) {
+              NDArray* in1 = resolveInputArr(sl.wiring.inputSourceIndices[1]);
+              if (in1 != nullptr && in1->rankOf() >= 2) {
+                pe.label += "@" + formatShape(in1);
+              } else if (sl.wiring.numInputs > 2) {
+                NDArray* in2 = resolveInputArr(sl.wiring.inputSourceIndices[2]);
+                if (in2 != nullptr && in2->rankOf() >= 2) {
+                  pe.label += "@" + formatShape(in2);
+                }
+              }
+            }
+          }
+          if (spanEnd > cur) {
+            pe.label += "+chain(" + std::to_string(spanEnd - cur + 1) + ")";
+          }
+        } else {
+          pe.label = "slot" + std::to_string(cur);
+        }
+        if (cudaEventCreate(&pe.start) == cudaSuccess && cudaEventCreate(&pe.stop) == cudaSuccess) {
+          cudaEventRecord(pe.start, tritonStr);
+        }
+        GraphSegment singleSeg;
+        singleSeg.def.startSlot = cur;
+        singleSeg.def.endSlot = spanEnd;
+        singleSeg.exec.executionCount = seg.exec.executionCount;
+        SegmentLifecycle::copyCompilationState(singleSeg.exec, seg.exec);
+        gapStatus = executeSegmentSlotBySlot(singleSeg, gapExternals, numExt, stream);
+        if (pe.stop != nullptr) cudaEventRecord(pe.stop, tritonStr);
+        profEntries.push_back(std::move(pe));
+        if (gapStatus != Status::OK) break;
+        cur = spanEnd + 1;
+      }
+      if (gapStatus == Status::OK && cudaStreamSynchronize(tritonStr) == cudaSuccess) {
+        struct SlotProfAgg {
+          int count = 0;
+          double totalMs = 0.0;
+          double maxMs = 0.0;
+        };
+        std::unordered_map<std::string, SlotProfAgg> byLabel;
+        double sumMs = 0.0;
+        for (const auto& e : profEntries) {
+          if (!e.start || !e.stop) continue;
+          float ms = 0.0f;
+          if (cudaEventElapsedTime(&ms, e.start, e.stop) != cudaSuccess) continue;
+          auto& agg = byLabel[e.label];
+          agg.count++;
+          agg.totalMs += static_cast<double>(ms);
+          if (static_cast<double>(ms) > agg.maxMs) agg.maxMs = static_cast<double>(ms);
+          sumMs += static_cast<double>(ms);
+        }
+        std::vector<std::pair<std::string, SlotProfAgg>> ranked(byLabel.begin(), byLabel.end());
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+          return a.second.totalMs > b.second.totalMs;
+        });
+        DSP_DIAG(TIMING, "CUDA_GPU_SLOT_PROFILE seg[%d-%d] range[%d-%d] exec=%d slots=%zu gpuSum=%.3fms",
+                 seg.def.startSlot, seg.def.endSlot, startSlot, endSlot,
+                 seg.exec.executionCount, profEntries.size(), sumMs);
+        const size_t limit = std::min<size_t>(ranked.size(), 30);
+        for (size_t ri = 0; ri < limit; ++ri) {
+          const auto& lbl = ranked[ri].first;
+          const auto& agg = ranked[ri].second;
+          const double pct = sumMs > 0.0 ? (100.0 * agg.totalMs / sumMs) : 0.0;
+          const double avgUs = agg.count > 0 ? (agg.totalMs * 1000.0 / agg.count) : 0.0;
+          DSP_DIAG(TIMING, "CUDA_GPU_SLOT_PROFILE #%02zu: %6.3fms (%5.1f%%) count=%3d avg=%6.1fus max=%6.1fus | %s",
+                   ri + 1, agg.totalMs, pct, agg.count, avgUs, agg.maxMs * 1000.0, lbl.c_str());
+        }
+      }
+      destroyEvents();
+      return gapStatus;
+    }
     auto gapStatus = executeSegmentSlotBySlot(gapSeg, gapExternals, numExt, stream);
     return gapStatus;  // graphGuard + gapSyncGuard restored on any exit
   };

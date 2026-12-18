@@ -442,6 +442,205 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     }
   }
 
+  // Capturability-aware two-wave hysteresis Kahn scheduler (mirrors Java
+  // DynamicShapePlanCompiler::coalesceCapturableSchedule). Groups independent
+  // non-capturable ops (dynamic-output-size, runtime-tensor strided_slice,
+  // native-host-loop) away from capturable compute ops to avoid segment
+  // fragmentation while strictly preserving all RAW and stateful/RNG/in-place
+  // alias ordering constraints. Fast-exits untouched when there are <= 2
+  // capturable/non-capturable transitions or any control-flow / tensor-array ops.
+  if (opNodes.size() == reachable.size() && opNodes.size() > 3) {
+    const size_t nNodes = opNodes.size();
+    std::vector<uint8_t> nodeCapturable(nNodes, 1);
+    std::vector<uint8_t> nodeBarrier(nNodes, 0);
+    std::vector<uint8_t> nodeView(nNodes, 0);
+    bool canCoalesce = true;
+    for (size_t i = 0; i < nNodes; ++i) {
+      const FlatNode* node = opNodes[i];
+      const auto normName = normalizeOpName(
+          node->opName() ? node->opName()->str()
+                         : (node->name() ? node->name()->str() : ""));
+      if (normName == "switch" || normName == "merge" || normName == "enter" ||
+          normName == "exit" || normName == "next_iteration" || normName == "loop_cond" ||
+          normName.rfind("tensorarray", 0) == 0 || normName.rfind("tensor_array", 0) == 0) {
+        canCoalesce = false;
+        break;
+      }
+      const int numInputs = inputCountFor(node);
+      uint64_t opTraits = 0;
+      bool customWritesInput = false;
+      if (node->opType() == OpType_CUSTOM) {
+        const std::string opNameStr = node->opName() ? node->opName()->str()
+            : (node->name() ? node->name()->str() : "");
+        auto* declOp = !opNameStr.empty()
+            ? sd::ops::OpRegistrator::getInstance().getOperation(opNameStr.c_str())
+            : nullptr;
+        if (!declOp) {
+          declOp = sd::ops::OpRegistrator::getInstance().getOperation(node->opNum());
+        }
+        if (declOp != nullptr && declOp->getOpDescriptor() != nullptr) {
+          const auto* desc = declOp->getOpDescriptor();
+          opTraits = desc->getTraits64();
+          for (int inp = 0; inp < numInputs; ++inp) {
+            if (desc->writesInputInPlace(inp, numInputs)) {
+              customWritesInput = true;
+              break;
+            }
+          }
+        }
+      }
+      const bool fixedExtentTernary =
+          (opTraits & sd::ops::OP_TRAIT_TERNARY_ELEMENTWISE) != 0 && numInputs == 3;
+      const bool dynamicOutputSize =
+          (opTraits & sd::ops::OP_TRAIT_DYNAMIC_OUTPUT_SIZE) != 0 && !fixedExtentTernary;
+      const bool runtimeSlice =
+          (opTraits & sd::ops::OP_TRAIT_SLICE) != 0 &&
+          (opTraits & sd::ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE) != 0 &&
+          numInputs > 1;
+      const bool hostLoop = (opTraits & sd::ops::OP_TRAIT_NATIVE_HOST_LOOP) != 0;
+      nodeCapturable[i] = (!dynamicOutputSize && !runtimeSlice && !hostLoop) ? 1 : 0;
+      nodeView[i] = (opTraits & sd::ops::OP_TRAIT_VIEW_PRODUCING) != 0 ? 1 : 0;
+      nodeBarrier[i] = ((opTraits & sd::ops::OP_TRAIT_STATEFUL) != 0 ||
+                        node->opType() == OpType_RANDOM ||
+                        customWritesInput) ? 1 : 0;
+    }
+
+    size_t origTransitions = 0;
+    if (canCoalesce) {
+      for (size_t i = 1; i < nNodes; ++i) {
+        if (nodeCapturable[i] != nodeCapturable[i - 1]) ++origTransitions;
+      }
+    }
+    if (canCoalesce && origTransitions > 2) {
+      std::unordered_map<const FlatNode*, size_t> posMap;
+      posMap.reserve(nNodes * 2);
+      for (size_t i = 0; i < nNodes; ++i) posMap[opNodes[i]] = i;
+
+      std::vector<std::vector<size_t>> adj(nNodes);
+      std::vector<std::unordered_set<size_t>> adjSet(nNodes);
+      std::vector<int> inDeg(nNodes, 0);
+      auto addEdge = [&](size_t u, size_t v) {
+        if (u != v && adjSet[u].insert(v).second) {
+          adj[u].push_back(v);
+          inDeg[v]++;
+        }
+      };
+
+      bool anyBarrier = false;
+      for (size_t v = 0; v < nNodes; ++v) {
+        if (nodeBarrier[v]) anyBarrier = true;
+        const FlatNode* node = opNodes[v];
+        const int inputCount = inputCountFor(node);
+        for (int inputIndex = 0; inputIndex < inputCount; ++inputIndex) {
+          const auto binding = resolveInput(node, inputIndex);
+          if (binding.producer == nullptr || binding.producer == node) continue;
+          auto pit = posMap.find(binding.producer);
+          if (pit != posMap.end()) addEdge(pit->second, v);
+        }
+      }
+
+      if (anyBarrier) {
+        // Conservatively serialize every barrier node against all prior/subsequent
+        // barriers and all nodes sharing any touched variable or alias root.
+        std::unordered_map<std::string, std::string> aliasParent;
+        std::unordered_map<std::string, std::vector<size_t>> varTouchers;
+        for (size_t i = 0; i < nNodes; ++i) {
+          const FlatNode* node = opNodes[i];
+          const int inputCount = inputCountFor(node);
+          std::string in0Key;
+          for (int inputIndex = 0; inputIndex < inputCount; ++inputIndex) {
+            const auto binding = resolveInput(node, inputIndex);
+            if (!binding.valid) continue;
+            const std::string key = binding.producer != nullptr
+                ? ("n:" + std::to_string(binding.producer->id()) + ":" + std::to_string(binding.outputIndex))
+                : ("e:" + binding.name);
+            if (inputIndex == 0) in0Key = key;
+            varTouchers[key].push_back(i);
+          }
+          const auto& outs = nodeOutputNames.at(node);
+          for (size_t oi = 0; oi < outs.size(); ++oi) {
+            const std::string outKey = "n:" + std::to_string(node->id()) + ":" + std::to_string(oi);
+            varTouchers[outKey].push_back(i);
+            if (nodeView[i] && oi == 0 && !in0Key.empty()) {
+              aliasParent[outKey] = in0Key;
+            }
+          }
+        }
+        auto findRoot = [&](const std::string& k) -> std::string {
+          std::string cur = k;
+          for (int depth = 0; depth < 64; ++depth) {
+            auto it = aliasParent.find(cur);
+            if (it == aliasParent.end()) break;
+            cur = it->second;
+          }
+          return cur;
+        };
+        std::unordered_map<std::string, std::vector<size_t>> classTouchers;
+        for (const auto& kv : varTouchers) {
+          const std::string root = findRoot(kv.first);
+          auto& dst = classTouchers[root];
+          dst.insert(dst.end(), kv.second.begin(), kv.second.end());
+        }
+        for (auto& kv : classTouchers) {
+          auto& touchers = kv.second;
+          std::sort(touchers.begin(), touchers.end());
+          touchers.erase(std::unique(touchers.begin(), touchers.end()), touchers.end());
+          bool hasBar = false;
+          for (size_t idx : touchers) {
+            if (nodeBarrier[idx]) { hasBar = true; break; }
+          }
+          if (!hasBar) continue;
+          for (size_t t = 1; t < touchers.size(); ++t) {
+            addEdge(touchers[t - 1], touchers[t]);
+          }
+        }
+        size_t prevBar = nNodes;
+        for (size_t i = 0; i < nNodes; ++i) {
+          if (nodeBarrier[i]) {
+            if (prevBar < nNodes) addEdge(prevBar, i);
+            prevBar = i;
+          }
+        }
+      }
+
+      std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> readyCap;
+      std::priority_queue<size_t, std::vector<size_t>, std::greater<size_t>> readyNonCap;
+      for (size_t i = 0; i < nNodes; ++i) {
+        if (inDeg[i] == 0) {
+          if (nodeCapturable[i]) readyCap.push(i);
+          else readyNonCap.push(i);
+        }
+      }
+      bool curCap = !readyCap.empty() && (readyNonCap.empty() || readyCap.top() < readyNonCap.top());
+      std::vector<const FlatNode*> coalesced;
+      coalesced.reserve(nNodes);
+      size_t newTransitions = 0;
+      uint8_t prevCap = 2;
+      while (!readyCap.empty() || !readyNonCap.empty()) {
+        if (curCap && readyCap.empty()) curCap = false;
+        else if (!curCap && readyNonCap.empty()) curCap = true;
+        auto& q = curCap ? readyCap : readyNonCap;
+        const size_t u = q.top();
+        q.pop();
+        coalesced.push_back(opNodes[u]);
+        if (prevCap != 2 && nodeCapturable[u] != prevCap) ++newTransitions;
+        prevCap = nodeCapturable[u];
+        for (size_t v : adj[u]) {
+          if (--inDeg[v] == 0) {
+            if (nodeCapturable[v]) readyCap.push(v);
+            else readyNonCap.push(v);
+          }
+        }
+      }
+      if (coalesced.size() == nNodes && newTransitions < origTransitions) {
+        DSP_DIAG(COMPILE,
+                 "NativePlanCompiler: coalesced capturable schedule transitions %zu -> %zu (%zu ops)",
+                 origTransitions, newTransitions, nNodes);
+        opNodes = std::move(coalesced);
+      }
+    }
+  }
+
   const int numSteps = static_cast<int>(opNodes.size());
 
   // ── Step 4: Build external input index map on first reachable use ─────────

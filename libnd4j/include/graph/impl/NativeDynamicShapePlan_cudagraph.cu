@@ -4089,9 +4089,25 @@ Status NativeDynamicShapePlan::postGraphReplayFixup(
                               externalArrays, numExt, stream, diagTag);
 }
 
+thread_local bool tl_lastPostReplayFixupRanCudaWork = false;
+
+// Records which managed external inputs were already verified and ticked via
+// fastPublishesInPlaceWrites + tickWriteDevice during ensureAndSyncStagingBuffers
+// in this exact (plan, executeCount) step, so postReplayFixupRange does not
+// repeat the same 270 input checks and 60 atomic write-tick RMWs 20us later.
+struct TickedManagedExtState {
+  const NativeDynamicShapePlan* plan = nullptr;
+  int execCount = -1;
+  uint64_t token = 0;
+  std::vector<uint64_t> extToken;
+  std::vector<const NDArray*> extArr;
+};
+static thread_local TickedManagedExtState tl_tickedManagedExt;
+
 Status NativeDynamicShapePlan::postReplayFixupRange(
     GraphReplayHandle* replayHandle, int startSlot, int endSlot,
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
+  tl_lastPostReplayFixupRanCudaWork = false;
 
   // Authoritative audit = the replayed handle's own capture audit.
   // The plan-global lastCaptureAudit_ is only populated by captureSegment
@@ -4136,6 +4152,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       int numWritten = 0;
       int writtenInput[4] = {};
       int writtenSource[4] = {};
+      bool allExternalWritten = false;
       bool valid = false;
     };
     const NativeDynamicShapePlan* plan = nullptr;
@@ -4354,9 +4371,31 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       const int eIdx = -(src + 1);
       return (externalArrays != nullptr && eIdx < numExt) ? externalArrays[eIdx] : nullptr;
     };
+    const bool stagingTickedThisExec =
+        (tl_tickedManagedExt.plan == this &&
+         tl_tickedManagedExt.execCount == executeCount_ &&
+         tl_tickedManagedExt.token != 0);
+    const uint64_t stagingTickTok = tl_tickedManagedExt.token;
+    const size_t stagingTickSize = tl_tickedManagedExt.extToken.size();
     for (size_t wi = 0; wi < cachedPlan->writtenInputSlots.size(); ++wi) {
       auto& wCache = cachedPlan->writtenInputSlotCache[wi];
       if (wCache.valid) {
+        if (stagingTickedThisExec && wCache.allExternalWritten && wCache.numWritten > 0 &&
+            externalArrays != nullptr) {
+          bool allAlreadyTicked = true;
+          for (int r = 0; r < wCache.numWritten; ++r) {
+            const int eIdx = -(wCache.writtenSource[r] + 1);
+            if (eIdx < 0 || eIdx >= numExt || static_cast<size_t>(eIdx) >= stagingTickSize ||
+                tl_tickedManagedExt.extToken[static_cast<size_t>(eIdx)] != stagingTickTok ||
+                tl_tickedManagedExt.extArr[static_cast<size_t>(eIdx)] != externalArrays[eIdx]) {
+              allAlreadyTicked = false;
+              break;
+            }
+          }
+          if (allAlreadyTicked) {
+            continue;
+          }
+        }
         bool inputsMatch = true;
         const int nIn = wCache.numInputs;
         for (int k = 0; k < nIn; ++k) {
@@ -4385,11 +4424,13 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
       if (nIn > 0 && nIn <= 10 && wSlot.wiring.inputSourceIndices != nullptr) {
         int numWritten = 0;
         bool cacheable = true;
+        bool allExtWritten = true;
         dsp::forEachOpWrittenInput(wSlot, externalArrays, numExt, outputSlots_, totalOutputSlots_,
             [&](int input, int source, NDArray* array) {
               if (numWritten < 4) {
                 wCache.writtenInput[numWritten] = input;
                 wCache.writtenSource[numWritten] = source;
+                if (source >= 0) allExtWritten = false;
                 ++numWritten;
               } else {
                 cacheable = false;
@@ -4410,6 +4451,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
             wCache.inShapes[k] = a != nullptr ? a->shapeInfo() : nullptr;
           }
           wCache.numWritten = numWritten;
+          wCache.allExternalWritten = allExtWritten;
           wCache.valid = true;
         } else {
           wCache.valid = false;
@@ -4456,6 +4498,7 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
   // first (platformExecuteSlot), as do the next staging pass and the end of
   // the execution.
   if (!pendingReboundWritebacks_.empty()) {
+    tl_lastPostReplayFixupRanCudaWork = true;
     const std::string writebackError = flushReboundWritebacks(
         stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr, startSlot, endSlot);
     if (!writebackError.empty()) {
@@ -4472,8 +4515,8 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
 
   // Step 2: re-execute ops that have no compute kernel in the captured graph.
   if (cachedPlan != nullptr && !cachedPlan->step2AuditIndices.empty()) {
-    ScopedDspGapStream gapStreamFixupGuard(
-        stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr);
+    const cudaStream_t fixupStream =
+        stream != nullptr ? *static_cast<cudaStream_t*>(stream) : nullptr;
     for (size_t s2Pos = 0; s2Pos < cachedPlan->step2AuditIndices.size(); ++s2Pos) {
       const size_t idx = cachedPlan->step2AuditIndices[s2Pos];
       const auto& entry = (*audit)[idx];
@@ -4534,7 +4577,9 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
                "(nodes=%zu kernels=%d memcpys=%d memsets=%d)",
                diagTag, entry.slotIndex, entry.opName.c_str(), reason,
                entry.nodesContributed, entry.kernels, entry.memcpys, entry.memsets);
+      ScopedDspGapStream gapStreamFixupGuard(fixupStream);
       SyncOverride reExecSync(*this, diagTag);
+      tl_lastPostReplayFixupRanCudaWork = true;
       auto slotStatus = executeSlot(entry.slotIndex, externalArrays, numExt, stream);
       if (slotStatus != Status::OK) {
         DSP_DIAG(EXECUTE, "%s: re-exec slot %d FAILED status=%s (%d)",
@@ -5530,6 +5575,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       }
     }
   }
+  extern bool dspIsBlockingCudaStream(cudaStream_t stream);
   struct ScopedDspWaiterHints {
     cudaStream_t prevStream;
     int prevDevice;
@@ -5544,7 +5590,10 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         ::sd::tl_dspWaiterStream = stream;
         ::sd::tl_dspWaiterDevice = dev;
         ::sd::tl_dspWaiterPreOrderedLcStream = orderedLc;
-        ::sd::tl_dspWaiterLegacyOrdered = false;
+        // A blocking stream (created without cudaStreamNonBlocking) is implicitly
+        // ordered after CUDA legacy stream 0 on every operation; avoid issuing a
+        // redundant cudaStreamLegacy event fence in DataBuffer::orderStreamAfterUses.
+        ::sd::tl_dspWaiterLegacyOrdered = dspIsBlockingCudaStream(stream);
       }
     }
     ~ScopedDspWaiterHints() {
@@ -6273,6 +6322,19 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // (e.g. past_key_values.L.key and .value sharing the same attention writer).
     static thread_local uint64_t tl_stagingStepGen = 0;
     const uint64_t curStepGen = ++tl_stagingStepGen;
+    const uint64_t curManagedTickToken = ++tl_tickedManagedExt.token;
+    tl_tickedManagedExt.plan = this;
+    tl_tickedManagedExt.execCount = executeCount_;
+    if (static_cast<int>(tl_tickedManagedExt.extToken.size()) < numExt) {
+      tl_tickedManagedExt.extToken.assign(static_cast<size_t>(numExt), 0);
+      tl_tickedManagedExt.extArr.assign(static_cast<size_t>(numExt), nullptr);
+    }
+    auto stampTickedManagedExt = [&](int extIdx, NDArray* extPtr) {
+      if (extIdx >= 0 && extIdx < numExt) {
+        tl_tickedManagedExt.extToken[static_cast<size_t>(extIdx)] = curManagedTickToken;
+        tl_tickedManagedExt.extArr[static_cast<size_t>(extIdx)] = extPtr;
+      }
+    };
     auto resolveCachedIn = [&](int src) -> NDArray* {
       if (src >= 0) return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
       const int eIdx = -(src + 1);
@@ -6387,6 +6449,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         effectiveExternals_[i] = externalArrays[i];
         if (fastPublishesInPlaceWrites(i, ext)) {
           ext->tickWriteDevice();
+          stampTickedManagedExt(i, ext);
         }
         DSP_DIAG(MEMORY,
                  "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
@@ -6420,6 +6483,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             effectiveExternals_[i] = externalArrays[i];
             if (fastPublishesInPlaceWrites(i, ext)) {
               ext->tickWriteDevice();
+              stampTickedManagedExt(i, ext);
             }
             DSP_DIAG(MEMORY,
                      "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
@@ -6459,6 +6523,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           // read-only managed inputs keep their host copy authoritative.
           if (fastPublishesInPlaceWrites(i, ext)) {
             ext->tickWriteDevice();
+            stampTickedManagedExt(i, ext);
           }
           DSP_DIAG(MEMORY,
                    "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
