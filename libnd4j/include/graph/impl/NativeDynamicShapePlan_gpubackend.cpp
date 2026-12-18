@@ -520,6 +520,13 @@ Status NativeDynamicShapePlan::segDispatchCompile(
     GraphSegment& seg, NDArray** externalArrays, int numExt, void* stream,
     LongType& segShapeKey, bool& invocationSatisfiedByWarmup) {
   invocationSatisfiedByWarmup = false;
+  if (seg.exec.segPhase.isSealed() &&
+      seg.resolvedGraphBackend != nullptr &&
+      segShapeKey != 0 &&
+      seg.def.shapeKeyState.compiledShapeKey == segShapeKey) {
+    seg.def.shapeKeyState.recordComputed(segShapeKey);
+    return Status::OK;
+  }
   const GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
   // GEM_AUTO ranking (ADR-0142) is applied once, centrally, inside
   // segmentGraphBackendCandidates() -- see NativeDynamicShapePlan_segments.cpp.

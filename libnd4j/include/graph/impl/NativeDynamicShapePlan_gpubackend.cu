@@ -7216,6 +7216,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   dspObservedSlotAddrHash(slots_, numSlots_, outputSlots_, seg.def.startSlot,
                              seg.def.endSlot, totalOutputSlots_),
                   ctx.backendName);
+              seg.resolvedDispatchFingerprint =
+                  sd::config::DispatchEpoch::getInstance().fingerprint();
+              seg.resolvedExecutionMode = graphExecutionMode_;
               sealWindow.close();
             } else if (seg.exec.segPhase.isSealed()) {
               // Already sealed — just update the replay keys without lifecycle transition.
@@ -7223,6 +7226,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   dspObservedSlotAddrHash(slots_, numSlots_, outputSlots_, seg.def.startSlot,
                              seg.def.endSlot, totalOutputSlots_),
                   ctx.backendName, false);
+              seg.resolvedDispatchFingerprint =
+                  sd::config::DispatchEpoch::getInstance().fingerprint();
+              seg.resolvedExecutionMode = graphExecutionMode_;
               DSP_DIAG(EXECUTE, "COMPOSITE_CAPTURE: seg[%d-%d] already SEALED — updated replay keys without lifecycle transition",
                        seg.def.startSlot, seg.def.endSlot);
             } else {
@@ -8500,6 +8506,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 dspObservedSlotAddrHash(slots_, numSlots_, outputSlots_, seg.def.startSlot,
                              seg.def.endSlot, totalOutputSlots_),
                 captureBackendName, nativeOnlyCapture);
+            seg.resolvedDispatchFingerprint =
+                sd::config::DispatchEpoch::getInstance().fingerprint();
+            seg.resolvedExecutionMode = graphExecutionMode_;
             sealWindow.close();
           } else if (seg.exec.segPhase.isSealed()) {
             // Already sealed — just update the replay keys without lifecycle transition.
@@ -8507,6 +8516,9 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 dspObservedSlotAddrHash(slots_, numSlots_, outputSlots_, seg.def.startSlot,
                              seg.def.endSlot, totalOutputSlots_),
                 nativeOnlyCapture ? "CUDA" : ctx.backendName, nativeOnlyCapture);
+            seg.resolvedDispatchFingerprint =
+                sd::config::DispatchEpoch::getInstance().fingerprint();
+            seg.resolvedExecutionMode = graphExecutionMode_;
             DSP_DIAG(EXECUTE, "MONOLITHIC_CAPTURE: seg[%d-%d] already SEALED — updated replay keys without lifecycle transition",
                      seg.def.startSlot, seg.def.endSlot);
           } else {
@@ -9166,23 +9178,6 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
   // which would skip H2D sync on the originals (staging buffers are device-
   // authoritative), leaving Java-side input data stranded on the host.
 
-  const auto segmentCandidates = segmentGraphBackendCandidates(seg);
-  auto* backend = seg.resolvedGraphBackend;
-  if (backend == nullptr) {
-    backend = segmentCandidates.empty() ? nullptr : segmentCandidates.front();
-  }
-  if (backend == nullptr) {
-    DSP_DIAG(BACKEND, "executeSegmentWithGpuGraph: no GPU backend selected for seg[%d-%d]",
-             seg.def.startSlot, seg.def.endSlot);
-    return setGpuBackendFailureDetail(seg, "no GPU backend was selected");
-  }
-  const char* backendName = backend->name();
-#if HAVE_TRITON
-  auto* tritonBackend = dynamic_cast<TritonGraphBackend*>(backend);
-#else
-  void* tritonBackend = nullptr;
-#endif
-
   // If compilation previously failed validation, never try again
   if (seg.exec.segPhase.isFailed()) {
     DSP_DIAG(FALLBACK, "EXEC_SEG_FAILED_GATE: seg[%d-%d] phase=%s — returning KERNEL_FAILURE",
@@ -9192,21 +9187,55 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
                  std::string(seg.exec.segPhase.displayName()));
   }
 
-  const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(seg);
-  GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
-      backendRequest, segmentCandidates, slots_, seg.def.startSlot,
-      seg.def.endSlot, seg.resolvedGraphBackend);
-  if (admitted == nullptr && seg.exec.segPhase.isSealed() &&
+  // Steady-state sealed replay fast path (mirrors NativeDynamicShapePlan_segments.cpp):
+  // when this segment is already sealed on a resolved backend and neither DispatchEpoch
+  // nor execution mode changed since seal, skip re-running per-slot KernelSpec admission
+  // and candidate ranking on every replay.
+  const uint64_t currentDispatchFp =
+      sd::config::DispatchEpoch::getInstance().fingerprint();
+  const bool sealedBackendValid =
+      seg.exec.segPhase.isSealed() &&
       seg.resolvedGraphBackend != nullptr &&
-      std::find(segmentCandidates.begin(), segmentCandidates.end(), seg.resolvedGraphBackend) !=
-          segmentCandidates.end()) {
-    const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
-    const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
-    const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
-    if (drifted) {
-      admitted = seg.resolvedGraphBackend;
+      seg.resolvedDispatchFingerprint != 0 &&
+      seg.resolvedDispatchFingerprint == currentDispatchFp &&
+      seg.resolvedExecutionMode == graphExecutionMode_;
+
+  GraphBackend* backend = seg.resolvedGraphBackend;
+  GraphBackend* admitted = nullptr;
+  if (sealedBackendValid) {
+    admitted = backend;
+  } else {
+    const auto segmentCandidates = segmentGraphBackendCandidates(seg);
+    if (backend == nullptr) {
+      backend = segmentCandidates.empty() ? nullptr : segmentCandidates.front();
+    }
+    if (backend == nullptr) {
+      DSP_DIAG(BACKEND, "executeSegmentWithGpuGraph: no GPU backend selected for seg[%d-%d]",
+               seg.def.startSlot, seg.def.endSlot);
+      return setGpuBackendFailureDetail(seg, "no GPU backend was selected");
+    }
+    const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(seg);
+    admitted = GraphBackendResolver::resolveFirstAdmitted(
+        backendRequest, segmentCandidates, slots_, seg.def.startSlot,
+        seg.def.endSlot, seg.resolvedGraphBackend);
+    if (admitted == nullptr && seg.exec.segPhase.isSealed() &&
+        seg.resolvedGraphBackend != nullptr &&
+        std::find(segmentCandidates.begin(), segmentCandidates.end(), seg.resolvedGraphBackend) !=
+            segmentCandidates.end()) {
+      const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+      const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+      const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
+      if (drifted) {
+        admitted = seg.resolvedGraphBackend;
+      }
     }
   }
+  const char* backendName = backend->name();
+#if HAVE_TRITON
+  auto* tritonBackend = dynamic_cast<TritonGraphBackend*>(backend);
+#else
+  void* tritonBackend = nullptr;
+#endif
   if (admitted == nullptr) {
     DSP_DIAG(BACKEND,
              "executeSegmentWithGpuGraph: no resolver candidate admits seg[%d-%d]",

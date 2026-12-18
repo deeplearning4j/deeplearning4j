@@ -964,12 +964,17 @@ static bool ltRowMajorDense(NDArray* x, int rows, int cols) {
   return (cols == 1 || x->strideAt(1) == 1) && (rows == 1 || x->strideAt(0) == cols);
 }
 
+static bool ltColMajorDense(NDArray* x, int rows, int cols) {
+  return (rows == 1 || x->strideAt(0) == 1) && (cols == 1 || x->strideAt(1) == rows);
+}
+
 static int claimCublasLtEpilogue(NDArray* C, NDArray* pA, NDArray* pB, NDArray* pC, int M, int N, int K,
                                  double alpha, double beta, kernelspec::EpilogueClaim& claim,
                                  cublasLtEpilogue_t& ltEpilogue) {
   ltEpilogue = CUBLASLT_EPILOGUE_DEFAULT;
   if (!kernelspec::anyEpilogueOffered() || pC != C) return 0;
-  if (!ltRowMajorDense(pA, M, K) || !ltRowMajorDense(pB, K, N) || !ltRowMajorDense(pC, M, N)) return 0;
+  const bool bDense = ltRowMajorDense(pB, K, N) || ltColMajorDense(pB, K, N);
+  if (!ltRowMajorDense(pA, M, K) || !bDense || !ltRowMajorDense(pC, M, N)) return 0;
   if (!kernelspec::claimEpilogue(kernelspec::EpilogueProducer::MATMUL, C, claim)) return 0;
   NDArray* bias = claim.bias;
   if (!kernelspec::matmulBiasBindable(bias, C->dataType(), N)) return 0;
@@ -983,18 +988,21 @@ static int claimCublasLtEpilogue(NDArray* C, NDArray* pA, NDArray* pB, NDArray* 
   return admission.members;
 }
 
-// Row-major C[M,N] = A[M,K] x B[K,N] expressed column-major as C^T = B^T x A^T:
-// B[K,N] row-major is [N,K] column-major (ld N) and A[1,K] row-major is [K,1]
-// column-major (ld K), so both Lt operands stay non-transposed and B is passed
-// first. Optionally fuses a bias(+activation) epilogue (claimCublasLtEpilogue).
+// Row-major C[M,N] = A[M,K] x B[K,N] expressed column-major as C^T = op(B_cm) x A^T:
+// When B[K,N] is row-major (bColMajor=false), memory is B^T[N,K] column-major (ld N, TRANSA=OP_N).
+// When B[K,N] is column-major (bColMajor=true, e.g. w[N,K].transpose()), memory is B[K,N] column-major (ld K, TRANSA=OP_T).
+// A[M,K] row-major is A^T[K,M] column-major (ld K, TRANSB=OP_N).
+// Optionally fuses a bias(+activation) epilogue (claimCublasLtEpilogue).
 static void buildRowMajorLtDescriptors(LtMatmulDescriptors& descriptors, int M, int N, int K,
                                        cudaDataType aType, cudaDataType bType, cudaDataType cType,
-                                       cublasLtEpilogue_t epilogue, const void* biasPtr) {
+                                       cublasLtEpilogue_t epilogue, const void* biasPtr,
+                                       bool bColMajor = false) {
   cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, kLtComputeType, CUDA_R_32F);
+  const cublasOperation_t transAOp = bColMajor ? CUBLAS_OP_T : CUBLAS_OP_N;
   const cublasOperation_t noTranspose = CUBLAS_OP_N;
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSA, &noTranspose,
-                                            sizeof(noTranspose));
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transAOp,
+                                            sizeof(transAOp));
   if (status == CUBLAS_STATUS_SUCCESS)
     status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
                                             sizeof(noTranspose));
@@ -1005,7 +1013,12 @@ static void buildRowMajorLtDescriptors(LtMatmulDescriptors& descriptors, int M, 
       status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &biasPtr,
                                               sizeof(biasPtr));
   }
-  if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.a, bType, N, K, N);
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    if (bColMajor)
+      status = cublasLtMatrixLayoutCreate(&descriptors.a, bType, K, N, K);
+    else
+      status = cublasLtMatrixLayoutCreate(&descriptors.a, bType, N, K, N);
+  }
   if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.b, aType, K, M, K);
   if (status == CUBLAS_STATUS_SUCCESS) status = cublasLtMatrixLayoutCreate(&descriptors.c, cType, N, M, N);
   descriptors.status = status;
@@ -1020,7 +1033,7 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
                        bool transA, bool transB,
                        cudaDataType aType, cudaDataType bType, cudaDataType cType,
                        cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_DEFAULT, const void* biasPtr = nullptr,
-                       int64_t biasSize = 0) {
+                       int64_t biasSize = 0, bool bColMajor = false) {
   // Deterministic by configuration (kLtReductionSchemes, kLtComputeType,
   // no workspace, a regime-free key), so the same call runs eagerly and in a plan's
   // warmup, capture and replay. The deterministic-cuBLAS window (tl_cublasLtDisabled)
@@ -1029,6 +1042,7 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   // When epilogue fusion is requested, relax the gating — cublasLt handles general matmul.
   // Without epilogue, keep tight gating for the decoder logits projection fast path.
   if (epilogue == CUBLASLT_EPILOGUE_DEFAULT) {
+    if (bColMajor) return false;
     if (M != 1) return false;
     if (cType != CUDA_R_32F) return false;
     if (bType != CUDA_R_16F) return false;
@@ -1063,7 +1077,7 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
 
   LtMatmulDescriptors descriptors;
-  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr);
+  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr, bColMajor);
   if (!descriptors.valid) {
     DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the row-major descriptors: status=%d M=%d N=%d K=%d a=%d b=%d "
              "c=%d epilogue=%d compute=%d", static_cast<int>(descriptors.status), M, N, K, static_cast<int>(aType),
@@ -2762,7 +2776,8 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    // matmul epilogue offer for C (MatmulEpilogueBinding.h) is admitted against
    // cublasLtEpilogueProfile and recorded only after Lt launched it; when Lt does
    // not run, the members execute as their own ops.
-   const auto launchLt = [&](NDArray* ltA, NDArray* ltB, NDArray* ltC, bool ltTransA, bool ltTransB) {
+   const auto launchLt = [&](NDArray* ltA, NDArray* ltB, NDArray* ltC, bool ltTransA, bool ltTransB,
+                             bool ltBColMajor = false) {
      cudaDataType ltAType = CUDA_R_32F, ltBType = CUDA_R_32F, ltCType = CUDA_R_32F;
      sdToCudaDataType(effAType, ltAType);
      sdToCudaDataType(effBType, ltBType);
@@ -2781,21 +2796,24 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
        NDArray::registerSpecialUse({}, biasReads);
      }
      if (!tryLtMatmul(effA, effB, C, alpha, beta, ltA, ltB, ltC, M, N, K, ltTransA, ltTransB, ltAType, ltBType,
-                      ltCType, ltEpilogue, ltBiasPtr, ltBiasBytes))
+                      ltCType, ltEpilogue, ltBiasPtr, ltBiasBytes, ltBColMajor))
        return false;
      if (ltEpilogueMembers > 0) kernelspec::consumeEpilogue(C, ltEpilogueMembers);
      return true;
    };
 
-   // Dense row-major A, B and C are buildRowMajorLtDescriptors' operands as they
-   // are, so Lt writes C itself -- which claimCublasLtEpilogue requires (pC == C).
+   // Dense row-major A and C with either row-major or column-major (transposed) B
+   // are buildRowMajorLtDescriptors' operands as they are, so Lt writes C itself --
+   // which claimCublasLtEpilogue requires (pC == C).
    // The column-major paths below copy a c-order C with M > 1 to f-order, after
    // which no epilogue can be claimed, so for such operands this attempt runs
    // before that copy and is their only Lt attempt.
-   const bool rowMajorLt = ltRowMajorDense(effA, M, K) && ltRowMajorDense(effB, K, N) && ltRowMajorDense(C, M, N);
+   const bool bRowMajorLt = ltRowMajorDense(effB, K, N);
+   const bool bColMajorLt = !bRowMajorLt && ltColMajorDense(effB, K, N);
+   const bool rowMajorLt = ltRowMajorDense(effA, M, K) && (bRowMajorLt || bColMajorLt) && ltRowMajorDense(C, M, N);
    if (rowMajorLt) {
      NDArray::prepareSpecialUse({C}, {effA, effB, beta != 0.0 ? C : nullptr});
-     if (launchLt(effA, effB, C, !aMcont, !bKcont)) {
+     if (launchLt(effA, effB, C, !aMcont, !bKcont, bColMajorLt)) {
        NDArray::registerSpecialUse({C}, {effA, effB});
        deleteTemporary(castA);
        deleteTemporary(castB);

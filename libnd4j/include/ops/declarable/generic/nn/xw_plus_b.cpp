@@ -29,6 +29,9 @@
 #if NOT_EXCLUDED(OP_xw_plus_b)
 
 #include <helpers/MmulHelper.h>
+#if defined(SD_CUDA)
+#include <graph/kernelspec/MatmulEpilogueBinding.h>
+#endif
 #include <ops/declarable/headers/parity_ops.h>
 #include <ops/declarable/headers/blas.h>
 #include <ops/declarable/helpers/matmul.h>
@@ -390,16 +393,40 @@ CUSTOM_OP_IMPL(xw_plus_b, 3, 1, false, 0, 0) {
   fusedDone = xwPlusBTryOneDnnFusedF32_(xEffective, wEffective, b, zEffective);
 #endif
   if (!fusedDone) {
-    // Use ops::matmul to leverage OneDNN platform helper for acceleration.
+    // Use ops::matmul to leverage platform helpers for acceleration.
     // Transposes were ALREADY applied to xEffective/wEffective above (lines 84-103),
     // so matmul must see {0, 0} — passing the original flags would double-transpose.
-    matmul mmulOp;
-    mmulOp.execute({xEffective, wEffective}, {zEffective}, {}, {0, 0}, {});
+    // On CUDA, offer a MATMUL bias-only epilogue to MmulHelper so cuBLASLt fuses
+    // CUBLASLT_EPILOGUE_BIAS directly into the GEMM kernel (skipping the separate
+    // addiRowVector broadcast pass and HBM round-trip) when no outer BIASED_MATMUL
+    // FusionPass offer already holds this output extent.
+    bool cudaBiasFused = false;
+#if defined(SD_CUDA)
+    if (!kernelspec::epilogueOffered(kernelspec::EpilogueProducer::BIASED_MATMUL, zEffective) &&
+        kernelspec::matmulBiasBindable(b, zEffective->dataType(), zEffective->sizeAt(1))) {
+      kernelspec::EpilogueDescriptor biasDesc;
+      biasDesc.bias = true;
+      {
+        kernelspec::EpilogueOffer biasOffer;
+        biasOffer.open(kernelspec::EpilogueProducer::MATMUL, biasDesc, b, zEffective, &biasOffer, 1);
+        matmul mmulOp;
+        mmulOp.execute({xEffective, wEffective}, {zEffective}, {}, {0, 0}, {});
+        cudaBiasFused = (biasOffer.consumed() >= 1);
+      }
+      if (cudaBiasFused) {
+        kernelspec::withdrawEpilogue(zEffective);
+      }
+    } else
+#endif
+    {
+      matmul mmulOp;
+      mmulOp.execute({xEffective, wEffective}, {zEffective}, {}, {0, 0}, {});
+    }
 
     // Add bias - ALWAYS as a row vector since output is [batch, features]
     // The bias vector has shape [features] and should broadcast across the batch dimension
     // This is the standard behavior for ONNX Gemm: Y = X @ W + B where B broadcasts
-    bool fastBiasDone = false;
+    bool fastBiasDone = cudaBiasFused;
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
     fastBiasDone = xwPlusBCpuFastRowBiasF32_(zEffective, b);
 #endif
