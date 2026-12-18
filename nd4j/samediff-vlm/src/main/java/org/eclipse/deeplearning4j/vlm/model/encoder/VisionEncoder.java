@@ -103,32 +103,49 @@ public class VisionEncoder implements AutoCloseable {
         List<String> inputNames = model.inputs();
         String[] outputNames = model.outputs().toArray(new String[0]);
 
-        List<INDArray> frameEmbeddings = new ArrayList<>();
+        List<INDArray> frameEmbeddings = new ArrayList<>(numFrames);
+        Map<Long, INDArray> cachedMasks = new HashMap<>();
+        INDArray singleFrameBuf = null;
+        boolean hasPixelValues = false;
+        boolean hasPixelAttentionMask = false;
+        for (String inputName : inputNames) {
+            if ("pixel_values".equals(inputName)) {
+                hasPixelValues = true;
+            } else if ("pixel_attention_mask".equals(inputName)) {
+                hasPixelAttentionMask = true;
+            }
+        }
         boolean frameLoopSucceeded = false;
         try {
+            if (hasPixelValues && numFrames > 0) {
+                singleFrameBuf = Nd4j.create(tiledImage.dataType(), 1, 3, targetSize, targetSize);
+            }
+            Map<String, INDArray> inputMap = new HashMap<>(4);
             for (int frameIdx = 0; frameIdx < numFrames; frameIdx++) {
-                List<INDArray> frameInputs = new ArrayList<>();
                 Map<String, INDArray> outputs = null;
+                INDArray retainedSelected = null;
                 try {
-                    INDArray frameSlice = tiledImage.get(
-                            NDArrayIndex.point(0), NDArrayIndex.point(frameIdx),
-                            NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
-                    // SmolDocling's vision encoder expects rank-4 NCHW input per frame.
-                    // Passing rank-5 [1, 1, C, H, W] breaks ONNX zero-copy reshape constants.
-                    INDArray singleFrame = frameSlice.reshape(1, 3, targetSize, targetSize).dup();
-                    frameInputs.add(singleFrame);
-
-                    Map<String, INDArray> inputMap = new HashMap<>();
-                    for (String inputName : inputNames) {
-                        if (inputName.equals("pixel_values")) {
-                            inputMap.put(inputName, singleFrame);
-                        } else if (inputName.equals("pixel_attention_mask")) {
-                            ImageTiler.ContentRegion region = splitResult.contentRegions.get(frameIdx);
-                            INDArray attentionMask = ImageTiler.createPixelAttentionMask(
+                    if (hasPixelValues) {
+                        INDArray frameSlice = tiledImage.get(
+                                NDArrayIndex.point(0), NDArrayIndex.point(frameIdx),
+                                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+                        // SmolDocling's vision encoder expects rank-4 NCHW input per frame.
+                        // Passing rank-5 [1, 1, C, H, W] breaks ONNX zero-copy reshape constants.
+                        // Reusing one persistent buffer avoids per-frame GPU alloc/free and
+                        // keeps the placeholder address stable across frames.
+                        singleFrameBuf.assign(frameSlice.reshape(1, 3, targetSize, targetSize));
+                        inputMap.put("pixel_values", singleFrameBuf);
+                    }
+                    if (hasPixelAttentionMask) {
+                        ImageTiler.ContentRegion region = splitResult.contentRegions.get(frameIdx);
+                        long maskKey = (((long) region.width) << 32) | (region.height & 0xFFFFFFFFL);
+                        INDArray attentionMask = cachedMasks.get(maskKey);
+                        if (attentionMask == null) {
+                            attentionMask = ImageTiler.createPixelAttentionMask(
                                     region.width, region.height, targetSize);
-                            inputMap.put(inputName, attentionMask);
-                            frameInputs.add(attentionMask);
+                            cachedMasks.put(maskKey, attentionMask);
                         }
+                        inputMap.put("pixel_attention_mask", attentionMask);
                     }
 
                     outputs = model.output(inputMap, outputNames);
@@ -138,29 +155,38 @@ public class VisionEncoder implements AutoCloseable {
                                 "Vision encoder produced no usable output for frame " + frameIdx);
                     }
 
-                    INDArray out = selected.tensor.dup();
-                    // SameDiff and dup() may enqueue CUDA work asynchronously. The copied
-                    // frame embedding must be complete before output/session buffers are released.
-                    Nd4j.getExecutioner().commit();
-                    frameEmbeddings.add(out);
+                    // model.output() returns fresh caller-owned arrays (closeable=true) after
+                    // committing the stream; take ownership directly when closeable to avoid
+                    // a redundant dup() + second commit() per frame.
+                    if (selected.tensor.closeable()) {
+                        retainedSelected = selected.tensor;
+                        frameEmbeddings.add(retainedSelected);
+                    } else {
+                        INDArray out = selected.tensor.dup();
+                        Nd4j.getExecutioner().commit();
+                        frameEmbeddings.add(out);
+                    }
                 } finally {
                     if (outputs != null) {
                         for (INDArray output : outputs.values()) {
-                            SameDiffMemoryUtils.safeClose(output);
+                            if (output != retainedSelected) {
+                                SameDiffMemoryUtils.safeClose(output);
+                            }
                         }
-                    }
-                    // directExecHelper marks placeholders non-closeable/constant. Clear the
-                    // per-call references before closing this frame, but retain the SameDiff
-                    // session so the DSP plan can freeze, capture, and replay across frames.
-                    model.clearPlaceholders(false);
-                    model.clearOpInputs();
-                    for (INDArray frameInput : frameInputs) {
-                        SameDiffMemoryUtils.safeClose(frameInput);
                     }
                 }
             }
             frameLoopSucceeded = true;
         } finally {
+            // directExecHelper marks placeholders non-closeable/constant. Clear the
+            // per-call references before closing reusable input buffers, while retaining
+            // the SameDiff session so the DSP plan stays frozen across pages.
+            model.clearPlaceholders(false);
+            model.clearOpInputs();
+            SameDiffMemoryUtils.safeClose(singleFrameBuf);
+            for (INDArray cachedMask : cachedMasks.values()) {
+                SameDiffMemoryUtils.safeClose(cachedMask);
+            }
             if (!frameLoopSucceeded) {
                 for (INDArray frameEmbedding : frameEmbeddings) {
                     SameDiffMemoryUtils.safeClose(frameEmbedding);
@@ -171,15 +197,15 @@ public class VisionEncoder implements AutoCloseable {
         // Concatenate frame embeddings along sequence dimension
         INDArray embeddings;
         if (frameEmbeddings.size() == 1) {
-            embeddings = frameEmbeddings.get(0).dup();
+            embeddings = frameEmbeddings.get(0);
+            frameEmbeddings.clear();
         } else {
-            embeddings = Nd4j.concat(1, frameEmbeddings.toArray(new INDArray[0])).dup();
-        }
-        Nd4j.getExecutioner().commit();
-
-        // Clean up individual frame embeddings only after the final copy/concat completes.
-        for (INDArray frameEmbedding : frameEmbeddings) {
-            SameDiffMemoryUtils.safeClose(frameEmbedding);
+            embeddings = Nd4j.concat(1, frameEmbeddings.toArray(new INDArray[0]));
+            Nd4j.getExecutioner().commit();
+            // Clean up individual frame embeddings only after the final concat completes.
+            for (INDArray frameEmbedding : frameEmbeddings) {
+                SameDiffMemoryUtils.safeClose(frameEmbedding);
+            }
         }
 
         long encodingTimeMs = System.currentTimeMillis() - startMs;
