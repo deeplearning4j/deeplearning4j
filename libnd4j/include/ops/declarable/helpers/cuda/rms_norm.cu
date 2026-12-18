@@ -61,12 +61,14 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     const LongType zs = zDenseC ? 1 : shape::stride(zInfo)[shape::rank(zInfo) - 1];
     const LongType ss = skip != nullptr ? (sDenseC ? 1 : shape::stride(sInfo)[shape::rank(sInfo) - 1]) : 0;
     const LongType hs = hidden != nullptr ? (hDenseC ? 1 : shape::stride(hInfo)[shape::rank(hInfo) - 1]) : 0;
-    // Cache x (+ skip + bias) in registers during the sum-of-squares pass so Pass 2 avoids
-    // a second global VRAM read. At rmsNormRowBlock()=256 threads, cap=16 covers all LLM hidden
-    // widths up to 4096 (1.7B/3B/7B/8B models) in a single VRAM read pass.
-    constexpr int kRegCacheCap = 16;
-    const bool useRegCache = cols <= static_cast<LongType>(blockDim.x) * kRegCacheCap;
-    AccT regV[kRegCacheCap];
+    // Cache x (+ skip + bias) in up to 4 explicit scalar registers during Pass 1 so Pass 2
+    // avoids a second global read without local-memory array spills (runtime-indexed regV[16]
+    // previously spilled 64-128B/thread to local memory). At blockDim.x=256 this covers all
+    // hidden widths up to 1024 in pure registers at STACK:0; wider rows reload from L1/L2.
+    const LongType bd = static_cast<LongType>(blockDim.x);
+    const LongType tid = static_cast<LongType>(threadIdx.x);
+    const bool useReg1 = cols <= bd;
+    const bool useReg4 = (!useReg1) && (cols <= bd * 4);
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
         const LongType xo = row == 0 ? 0 : (xDenseC ? row * cols : rmsRowOffset(row, xInfo));
         const LongType zo = row == 0 ? 0 : (zDenseC ? row * cols : rmsRowOffset(row, zInfo));
@@ -74,21 +76,36 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
             (skip != nullptr && row != 0) ? (sDenseC ? row * cols : rmsRowOffset(row, sInfo)) : 0;
         const LongType ho =
             (hidden != nullptr && row != 0) ? (hDenseC ? row * cols : rmsRowOffset(row, hInfo)) : 0;
+        auto loadElem = [&](LongType i) -> AccT {
+            AccT v = static_cast<AccT>(x[xo + i * xs]);
+            if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
+            if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
+            return v;
+        };
+        auto storeElem = [&](LongType i, AccT v, AccT invVal) {
+            const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
+            z[zo + i * zs] = static_cast<Z>(v * invVal * scale);
+            if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
+        };
+        AccT v0 = 0, v1 = 0, v2 = 0, v3 = 0;
         AccT sumSq = 0;
-        if (useRegCache) {
-            int k = 0;
-            for (LongType i = threadIdx.x; i < cols; i += blockDim.x, ++k) {
-                AccT v = static_cast<AccT>(x[xo + i * xs]);
-                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
-                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
-                regV[k] = v;
-                sumSq += v * v;
+        if (useReg1) {
+            if (tid < cols) {
+                v0 = loadElem(tid);
+                sumSq = v0 * v0;
             }
+        } else if (useReg4) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            const LongType i2 = tid + bd * 2;
+            const LongType i3 = tid + bd * 3;
+            if (i0 < cols) { v0 = loadElem(i0); sumSq += v0 * v0; }
+            if (i1 < cols) { v1 = loadElem(i1); sumSq += v1 * v1; }
+            if (i2 < cols) { v2 = loadElem(i2); sumSq += v2 * v2; }
+            if (i3 < cols) { v3 = loadElem(i3); sumSq += v3 * v3; }
         } else {
-            for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
-                AccT v = static_cast<AccT>(x[xo + i * xs]);
-                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
-                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
+            for (LongType i = tid; i < cols; i += bd) {
+                const AccT v = loadElem(i);
                 sumSq += v * v;
             }
         }
@@ -96,22 +113,21 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
         if (threadIdx.x == 0)
             inv = AccT(1) / math::sd_sqrt<AccT, AccT>(total / AccT(cols) + AccT(epsilon));
         __syncthreads();
-        if (useRegCache) {
-            int k = 0;
-            for (LongType i = threadIdx.x; i < cols; i += blockDim.x, ++k) {
-                const AccT v = regV[k];
-                const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
-                z[zo + i * zs] = static_cast<Z>(v * inv * scale);
-                if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
-            }
+        const AccT invVal = inv;
+        if (useReg1) {
+            if (tid < cols) storeElem(tid, v0, invVal);
+        } else if (useReg4) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            const LongType i2 = tid + bd * 2;
+            const LongType i3 = tid + bd * 3;
+            if (i0 < cols) storeElem(i0, v0, invVal);
+            if (i1 < cols) storeElem(i1, v1, invVal);
+            if (i2 < cols) storeElem(i2, v2, invVal);
+            if (i3 < cols) storeElem(i3, v3, invVal);
         } else {
-            for (LongType i = threadIdx.x; i < cols; i += blockDim.x) {
-                AccT v = static_cast<AccT>(x[xo + i * xs]);
-                if (skip != nullptr) v += static_cast<AccT>(skip[so + i * ss]);
-                if (bias != nullptr) v += static_cast<AccT>(bias[i * bs]);
-                const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
-                z[zo + i * zs] = static_cast<Z>(v * inv * scale);
-                if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
+            for (LongType i = tid; i < cols; i += bd) {
+                storeElem(i, loadElem(i), invVal);
             }
         }
         // Shared inv/scratch must not be reused until every lane finishes.
@@ -276,33 +292,23 @@ static SD_KERNEL void rmsNormGatedGenericKernel(
     const LongType xs = shape::stride(xInfo)[shape::rank(xInfo) - 1];
     const LongType gates = shape::stride(gateInfo)[shape::rank(gateInfo) - 1];
     const LongType outs = shape::stride(outInfo)[shape::rank(outInfo) - 1];
-    const int xRank = shape::rank(xInfo);
-    const int gateRank = shape::rank(gateInfo);
-    const int outRank = shape::rank(outInfo);
-
+    const bool singleElem = cols <= static_cast<LongType>(blockDim.x);
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
-        LongType xBase = row * cols;
-        LongType gateBase = row * cols;
-        LongType outBase = row * cols;
-        if (!xDenseC) {
-            LongType coords[SD_MAX_RANK];
-            INDEX2COORDS(row * cols, xRank, shape::shapeOf(xInfo), coords);
-            COORDS2INDEX(xRank, shape::stride(xInfo), coords, xBase);
-        }
-        if (!gateDenseC) {
-            LongType coords[SD_MAX_RANK];
-            INDEX2COORDS(row * cols, gateRank, shape::shapeOf(gateInfo), coords);
-            COORDS2INDEX(gateRank, shape::stride(gateInfo), coords, gateBase);
-        }
-        if (!outDenseC) {
-            LongType coords[SD_MAX_RANK];
-            INDEX2COORDS(row * cols, outRank, shape::shapeOf(outInfo), coords);
-            COORDS2INDEX(outRank, shape::stride(outInfo), coords, outBase);
-        }
+        const LongType xBase = (row == 0) ? 0 : (xDenseC ? row * cols : rmsRowOffset(row, xInfo));
+        const LongType gateBase = (row == 0) ? 0 : (gateDenseC ? row * cols : rmsRowOffset(row, gateInfo));
+        const LongType outBase = (row == 0) ? 0 : (outDenseC ? row * cols : rmsRowOffset(row, outInfo));
+        AccT cachedX = static_cast<AccT>(0);
         AccT sumSq = static_cast<AccT>(0);
-        for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
-            const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
-            sumSq += xv * xv;
+        if (singleElem) {
+            if (threadIdx.x < cols) {
+                cachedX = static_cast<AccT>(x[xBase + static_cast<LongType>(threadIdx.x) * xs]);
+                sumSq = cachedX * cachedX;
+            }
+        } else {
+            for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
+                const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
+                sumSq += xv * xv;
+            }
         }
         sumSq = sd::device::warpReduceSum<AccT>(sumSq);
         if (lane == 0) warpSums[warp] = sumSq;
@@ -318,12 +324,22 @@ static SD_KERNEL void rmsNormGatedGenericKernel(
         }
         __syncthreads();
         const AccT invRms = warpSums[0];
-        for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
-            const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
-            const AccT gv = g != nullptr ? static_cast<AccT>(g[c * gs]) : static_cast<AccT>(1);
-            const AccT zv = static_cast<AccT>(gate[gateBase + c * gates]);
-            const AccT res = (xv * invRms * gv) * rmsGatedAct<AccT>(zv, gateAct);
-            out[outBase + c * outs] = static_cast<OutT>(res);
+        if (singleElem) {
+            if (threadIdx.x < cols) {
+                const LongType c = static_cast<LongType>(threadIdx.x);
+                const AccT gv = g != nullptr ? static_cast<AccT>(g[c * gs]) : static_cast<AccT>(1);
+                const AccT zv = static_cast<AccT>(gate[gateBase + c * gates]);
+                const AccT res = (cachedX * invRms * gv) * rmsGatedAct<AccT>(zv, gateAct);
+                out[outBase + c * outs] = static_cast<OutT>(res);
+            }
+        } else {
+            for (LongType c = threadIdx.x; c < cols; c += blockDim.x) {
+                const AccT xv = static_cast<AccT>(x[xBase + c * xs]);
+                const AccT gv = g != nullptr ? static_cast<AccT>(g[c * gs]) : static_cast<AccT>(1);
+                const AccT zv = static_cast<AccT>(gate[gateBase + c * gates]);
+                const AccT res = (xv * invRms * gv) * rmsGatedAct<AccT>(zv, gateAct);
+                out[outBase + c * outs] = static_cast<OutT>(res);
+            }
         }
         if (row + gridDim.x < rows) __syncthreads();
     }

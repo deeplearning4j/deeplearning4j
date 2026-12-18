@@ -97,13 +97,21 @@ static SD_INLINE dim3 rmsLaunchDims(LaunchContext* context, LongType rowLength) 
 
 // Rows are logical C-order coordinates over the leading rank - 1 dimensions,
 // placed through the array's own strides; buffer pointers already include the
-// view base offset.
+// view base offset. Computed without a coords[SD_MAX_RANK] stack array so
+// callers stay at STACK:0 instead of spilling 256 bytes/thread to local memory.
 SD_DEVICE SD_INLINE LongType rmsRowOffset(LongType row, const LongType* info) {
   const int leadingRank = shape::rank(info) - 1;
-  LongType coords[SD_MAX_RANK];
-  LongType offset;
-  INDEX2COORDS(row, leadingRank, shape::shapeOf(info), coords);
-  COORDS2INDEX(leadingRank, shape::stride(info), coords, offset);
+  const LongType* sh = shape::shapeOf(info);
+  const LongType* st = shape::stride(info);
+  LongType rem = row;
+  LongType offset = 0;
+  for (int d = leadingRank - 1; d >= 0; --d) {
+    const LongType dim = sh[d];
+    const LongType q = rem / dim;
+    const LongType coord = rem - q * dim;
+    rem = q;
+    offset += coord * st[d];
+  }
   return offset;
 }
 

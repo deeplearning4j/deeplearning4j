@@ -68,42 +68,86 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
   const LongType halfRotate = rotaryDims / 2;
   const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  const bool singlePassHead = (headDim <= static_cast<LongType>(blockDim.x));
+
+  auto evalSinCos = [](RopeAccT theta, RopeAccT& cosOut, RopeAccT& sinOut) {
+    if constexpr (std::is_same<RopeAccT, float>::value) {
+      sincosf(theta, &sinOut, &cosOut);
+    } else {
+      cosOut = math::sd_cos<RopeAccT, RopeAccT>(theta);
+      sinOut = math::sd_sin<RopeAccT, RopeAccT>(theta);
+    }
+  };
 
   for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
     const LongType xo = row == 0 ? 0 : (xDenseC ? row * headDim : rmsRowOffset(row, xInfo));
     const LongType zo = row == 0 ? 0 : (zDenseC ? row * headDim : rmsRowOffset(row, zInfo));
+    NormAccT myVal = 0;
     NormAccT sumSq = 0;
-    for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
-      const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
-      if (useSharedX) xSmem[i] = v;
-      sumSq += v * v;
+    if (singlePassHead) {
+      if (tid < headDim) {
+        myVal = static_cast<NormAccT>(x[xo + tid * xs]);
+        // Only rotary elements need SMEM exchange; the unrotated tail stays in register myVal.
+        if (useSharedX && tid < rotaryDims) xSmem[tid] = myVal;
+        sumSq = myVal * myVal;
+      }
+    } else {
+      for (LongType i = tid; i < headDim; i += blockDim.x) {
+        const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
+        if (useSharedX) xSmem[i] = v;
+        sumSq += v * v;
+      }
     }
     const NormAccT total = sd::device::blockReduceSum(sumSq, scratch);
     if (threadIdx.x == 0)
       inv = NormAccT(1) / math::sd_sqrt<NormAccT, NormAccT>(total / NormAccT(headDim) + NormAccT(epsilon));
     __syncthreads();
+    const NormAccT invVal = inv;
 
     const RopeAccT pos = static_cast<RopeAccT>(start + (row / heads) % seqLen);
-    for (LongType p = threadIdx.x; p < halfRotate; p += blockDim.x) {
-      const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
-      const LongType first = ropeType == 1 ? 2 * p : p;
-      const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
-      // rms_norm's output elements x * inv * gamma, stored in T, are fused_rope's inputs.
-      const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
-      const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
-      const T a = static_cast<T>(xFirst * inv * static_cast<NormAccT>(g[first * gs]));
-      const T b = static_cast<T>(xSecond * inv * static_cast<NormAccT>(g[second * gs]));
-      RopeAccT outFirst, outSecond;
-      ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(b),
-                               math::sd_cos<RopeAccT, RopeAccT>(theta), math::sd_sin<RopeAccT, RopeAccT>(theta),
-                               outFirst, outSecond);
-      z[zo + first * zs] = static_cast<T>(outFirst);
-      z[zo + second * zs] = static_cast<T>(outSecond);
-    }
-    // fused_rope copies the unrotated tail of its input: rms_norm's stored values.
-    for (LongType i = rotaryDims + threadIdx.x; i < headDim; i += blockDim.x) {
-      const NormAccT xTail = useSharedX ? xSmem[i] : static_cast<NormAccT>(x[xo + i * xs]);
-      z[zo + i * zs] = static_cast<T>(xTail * inv * static_cast<NormAccT>(g[i * gs]));
+    if (singlePassHead) {
+      // Execute rotated pairs (tid < halfRotate) and unrotated tail (tid >= rotaryDims)
+      // in parallel so tail threads don't wait for warp 0's powf/sincosf.
+      if (tid < halfRotate) {
+        const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(tid), width);
+        const LongType first = ropeType == 1 ? 2 * tid : tid;
+        const LongType second = ropeType == 1 ? 2 * tid + 1 : tid + halfRotate;
+        const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
+        const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
+        const T a = static_cast<T>(xFirst * invVal * static_cast<NormAccT>(g[first * gs]));
+        const T b = static_cast<T>(xSecond * invVal * static_cast<NormAccT>(g[second * gs]));
+        RopeAccT cosVal, sinVal, outFirst, outSecond;
+        evalSinCos(theta, cosVal, sinVal);
+        ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(b), cosVal, sinVal,
+                                 outFirst, outSecond);
+        z[zo + first * zs] = static_cast<T>(outFirst);
+        z[zo + second * zs] = static_cast<T>(outSecond);
+      } else if (tid >= rotaryDims && tid < headDim) {
+        z[zo + tid * zs] = static_cast<T>(myVal * invVal * static_cast<NormAccT>(g[tid * gs]));
+      }
+    } else {
+      for (LongType p = tid; p < halfRotate; p += blockDim.x) {
+        const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
+        const LongType first = ropeType == 1 ? 2 * p : p;
+        const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
+        // rms_norm's output elements x * inv * gamma, stored in T, are fused_rope's inputs.
+        const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
+        const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
+        const T a = static_cast<T>(xFirst * invVal * static_cast<NormAccT>(g[first * gs]));
+        const T b = static_cast<T>(xSecond * invVal * static_cast<NormAccT>(g[second * gs]));
+        RopeAccT cosVal, sinVal, outFirst, outSecond;
+        evalSinCos(theta, cosVal, sinVal);
+        ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(b), cosVal, sinVal,
+                                 outFirst, outSecond);
+        z[zo + first * zs] = static_cast<T>(outFirst);
+        z[zo + second * zs] = static_cast<T>(outSecond);
+      }
+      // fused_rope copies the unrotated tail of its input: rms_norm's stored values.
+      for (LongType i = rotaryDims + tid; i < headDim; i += blockDim.x) {
+        const NormAccT xTail = useSharedX ? xSmem[i] : static_cast<NormAccT>(x[xo + i * xs]);
+        z[zo + i * zs] = static_cast<T>(xTail * invVal * static_cast<NormAccT>(g[i * gs]));
+      }
     }
     // Shared inv/scratch/xSmem must not be reused until every lane finishes.
     if (row + gridDim.x < rows) __syncthreads();
