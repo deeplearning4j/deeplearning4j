@@ -969,7 +969,9 @@ public class GenerationPipeline implements AutoCloseable {
                     "speculativeDrafter=DRAFT requires draftModelPath or draftDecoder");
         }
         if (draftConfigured) {
-            if (configuredDrafter == SpeculativeDrafter.MTP || configuredDrafter == SpeculativeDrafter.NGRAM) {
+            if (configuredDrafter == SpeculativeDrafter.MTP
+                    || configuredDrafter == SpeculativeDrafter.MTP_AUTO
+                    || configuredDrafter == SpeculativeDrafter.NGRAM) {
                 throw new IllegalArgumentException("A draft model is configured but speculativeDrafter="
                         + configuredDrafter + " never uses it; select DRAFT, or AUTO (which prefers a "
                         + "configured draft model)");
@@ -2091,13 +2093,20 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Resolve the ADR 0106 decode policy for the current call. */
     private DecodePolicy activeDecodePolicy() {
-        return resolveDecodePolicy(effectiveSampling(), config);
+        return resolveDecodePolicy(effectiveSampling(), config, hasBundledMtpGraph());
     }
 
-    private static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig) {
+    private static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig,
+                                                    boolean hasBundledMtp) {
         if (sampling == null) sampling = SamplingConfig.defaultConfig();
         SamplingConfig.DecodeStrategy strategy = sampling.getDecodeStrategy();
         if (strategy == null) strategy = SamplingConfig.DecodeStrategy.AUTO;
+        boolean mtpAuto = pipelineConfig != null
+                && pipelineConfig.getSpeculativeDrafter() == SpeculativeDrafter.MTP_AUTO;
+        int effectiveSpecWidth = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
+        if (mtpAuto && !hasBundledMtp) {
+            effectiveSpecWidth = 0;
+        }
 
         switch (strategy) {
             case GREEDY:
@@ -2106,14 +2115,18 @@ public class GenerationPipeline implements AutoCloseable {
                 if (sampling.getTemperature() <= 0.0) {
                     throw new IllegalArgumentException("SamplingConfig.decodeStrategy=SAMPLE requires temperature > 0");
                 }
-                return sampledPolicy(sampling, pipelineConfig);
+                return sampledPolicy(sampling, effectiveSpecWidth);
             case SPECULATIVE: {
-                int width = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
-                if (width <= 0) {
+                if (effectiveSpecWidth <= 0) {
+                    if (mtpAuto && !hasBundledMtp) {
+                        return sampling.isGreedy()
+                                ? new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false)
+                                : sampledPolicy(sampling, 0);
+                    }
                     throw new IllegalArgumentException("SamplingConfig.decodeStrategy=SPECULATIVE requires "
                             + "GenerationPipelineConfig.maxSpeculativeTokens > 0");
                 }
-                return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, width + 1, false);
+                return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, effectiveSpecWidth + 1, false);
             }
             case CONTRASTIVE:
                 if (!sampling.isContrastive()) {
@@ -2139,9 +2152,16 @@ public class GenerationPipeline implements AutoCloseable {
                 return new DecodePolicy(DecodePolicyKind.BEAM, sampling.getNumBeams(), 1, false);
             case AUTO:
             default:
-                return sampling.isGreedy()
-                        ? new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false)
-                        : sampledPolicy(sampling, pipelineConfig);
+                if (sampling.isGreedy()) {
+                    if (mtpAuto && hasBundledMtp && effectiveSpecWidth > 0
+                            && !sampling.hasConstraint()
+                            && sampling.getXtcProbability() <= 0.0
+                            && sampling.getNativeRepetitionLoopMaxPeriod() <= 0) {
+                        return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, effectiveSpecWidth + 1, false);
+                    }
+                    return new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false);
+                }
+                return sampledPolicy(sampling, effectiveSpecWidth);
         }
     }
 
@@ -2161,8 +2181,7 @@ public class GenerationPipeline implements AutoCloseable {
      * verified against) and native repetition-loop termination (checked per committed token). The explicit
      * {@code SPECULATIVE} strategy keeps rejecting these.</p>
      */
-    private static DecodePolicy sampledPolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig) {
-        int width = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
+    private static DecodePolicy sampledPolicy(SamplingConfig sampling, int width) {
         if (width <= 0) {
             return new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
         }
@@ -2673,7 +2692,7 @@ public class GenerationPipeline implements AutoCloseable {
         // selected at runtime after a speculative freeze) runs as activeWindow=1 on
         // the SAME W-wide plan — greedy is the 1x1 special case of the substrate
         // (ADR 0106). Only widening beyond the frozen envelope forces a re-freeze.
-        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config), reuseState);
+        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config, hasBundledMtpGraph()), reuseState);
         if (decodeWidth > 1 && config.isRotatingKvEnabled()) {
             throw new IllegalStateException("Rotating KV decodes one token per native call (its physical "
                     + "write slot wraps per token), so it cannot run the W=" + decodeWidth
@@ -2765,10 +2784,13 @@ public class GenerationPipeline implements AutoCloseable {
         }
         boolean elideCausalMask = canElideMaterializedCausalMask(
                 decoder, causalMaskName, config, useNativeDraft, useNativeMtp, decodeWidth);
-        if (elideCausalMask) {
+        boolean elidePrefillCausalMask = elideCausalMask
+                || (chunkedPrefill && useNativeMtp
+                        && canElideMaterializedCausalMask(decoder, causalMaskName, config, false, false, 1));
+        if (elidePrefillCausalMask) {
             int updated = enableNativeCausalMaskOnDecoder(decoder, causalMaskName);
-            log.info("[GGUF-KV] Native DotProductAttentionV2 causal mask enabled ({} ops) — eliding materialized '{}' placeholder",
-                    updated, causalMaskName);
+            log.info("[GGUF-KV] Native DotProductAttentionV2 causal mask enabled ({} ops) — eliding materialized '{}' placeholder (decodeElided={})",
+                    updated, causalMaskName, elideCausalMask);
         }
 
         final String LAST_POS_LOGITS_NAME = "lm_logits_last";
@@ -2807,6 +2829,10 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> prefillOutputs = null;
         INDArray prefillLogits = null;
         INDArray targetPrefillHidden = null;
+        MtpPreparedState chunkedMtp = null;
+        int chunkedMtpLastChunkOffset = 0;
+        int chunkedMtpLastChunkLen = 0;
+        boolean chunkedMtpClearOnLast = false;
         int logitsSamplePos = 0;
         Map<String, INDArray> staticKvBuffers = null;
         Map<String, INDArray> quantizedKvBuffers = null;
@@ -2827,9 +2853,23 @@ public class GenerationPipeline implements AutoCloseable {
             // pre-allocated staticKvBuffers [1, maxKvLen, kvH, headDim] and recurrentStateBuffers.
             // When reuseState already holds a matching leading prefix in place (KV + exact recurrent
             // state boundary when recurrent ops are present), skip straight to the suffix chunks.
-            InPlacePrefixReuse inPlaceReuse = (!useNativeMtp && !useNativeDraft)
+            InPlacePrefixReuse inPlaceReuse = (!useNativeDraft)
                     ? resolveInPlaceChunkedReuse(reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty())
                     : InPlacePrefixReuse.NONE;
+            if (useNativeMtp && inPlaceReuse.reusePrefixLen > 0) {
+                boolean hasMtpKv = reuseState != null && reuseState.mtpKvBuffers != null
+                        && reuseState.mtpKvBuffers.containsKey(MTP_KEY_CACHE_NAME)
+                        && reuseState.mtpKvBuffers.containsKey(MTP_VALUE_CACHE_NAME);
+                // MTP row (reusePrefixLen - 1) pairs (token[reusePrefixLen], h[reusePrefixLen - 1]),
+                // so the token AT reusePrefixLen must also match the previous prompt for exact MTP KV reuse.
+                int[] prevFull = reuseState != null ? reuseState.residentPrefillTokenIds : null;
+                boolean shiftBoundaryMatches = prevFull != null
+                        && inPlaceReuse.reusePrefixLen < prevFull.length
+                        && prevFull[inPlaceReuse.reusePrefixLen] == promptTokenIds[inPlaceReuse.reusePrefixLen];
+                if (!hasMtpKv || !shiftBoundaryMatches) {
+                    inPlaceReuse = InPlacePrefixReuse.NONE;
+                }
+            }
             int reusePrefixLen = inPlaceReuse.reusePrefixLen;
             if (reuseState != null) {
                 reuseState.residentTokenIds = null;
@@ -2920,7 +2960,7 @@ public class GenerationPipeline implements AutoCloseable {
                     prefillInputMap.put(ACTUAL_SEQUENCE_LENGTH_NAME, Nd4j.scalar(DataType.INT64, 0L));
                 }
                 if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
-                    prefillInputMap.put(causalMaskName, elideCausalMask
+                    prefillInputMap.put(causalMaskName, elidePrefillCausalMask
                             ? Nd4j.empty(maskDtype)
                             : Nd4j.zeros(maskDtype, 1, 1, prefillSeqLen, maxKvLen));
                 }
@@ -2965,9 +3005,19 @@ public class GenerationPipeline implements AutoCloseable {
 
             int remainingPrefillLen = actualPrefillLen - reusePrefixLen;
             int totalChunks = (remainingPrefillLen + prefillSeqLen - 1) / prefillSeqLen;
-            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} reusedPrefix={} suffixLen={} chunkSize={} chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={}",
+            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} reusedPrefix={} suffixLen={} chunkSize={} chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={} mtp={}",
                     actualPrefillLen, reusePrefixLen, remainingPrefillLen, prefillSeqLen, totalChunks, maxKvLen,
-                    elideCausalMask, skipChunkedKvReadback);
+                    elidePrefillCausalMask, skipChunkedKvReadback, useNativeMtp);
+
+            if (useNativeMtp) {
+                chunkedMtp = new MtpPreparedState();
+                chunkedMtp.session = reuseState != null && reuseState.mtpSession != null
+                        ? reuseState.mtpSession : decoder.getInferenceFactory().create(decoder);
+                chunkedMtp.prefillInputMap = reuseState != null && reuseState.mtpPrefillInputMap != null
+                        ? reuseState.mtpPrefillInputMap : new LinkedHashMap<>();
+                chunkedMtp.kvBuffers = reuseState != null && reuseState.mtpKvBuffers != null
+                        ? reuseState.mtpKvBuffers : new LinkedHashMap<>();
+            }
 
             long[] chunkTokenBuf = new long[prefillSeqLen];
             try {
@@ -2994,7 +3044,7 @@ public class GenerationPipeline implements AutoCloseable {
                         prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign((long) actualChunkLen);
                     }
                     INDArray builtMask = null;
-                    if (!elideCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
+                    if (!elidePrefillCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
                         builtMask = buildChunkedPrefillCausalMask(
                                 chunkOffset, actualChunkLen, prefillSeqLen, maxKvLen, maskDtype);
                         prefillInputMap.get(causalMaskName).assign(builtMask);
@@ -3013,7 +3063,7 @@ public class GenerationPipeline implements AutoCloseable {
                     if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
                         prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).syncToDevice();
                     }
-                    if (!elideCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
+                    if (!elidePrefillCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
                         prefillInputMap.get(causalMaskName).syncToDevice();
                     }
 
@@ -3081,7 +3131,7 @@ public class GenerationPipeline implements AutoCloseable {
                     // For multi-chunk hybrid GDN/conv prefills, snapshot recurrent state at the
                     // penultimate chunk boundary (e.g. 4096 tokens for a ~5000-token prompt) so a
                     // subsequent prompt sharing the system prefix can skip straight to the final chunk.
-                    if (!isLastChunk && !recurrentStates.isEmpty() && !useNativeMtp && !useNativeDraft
+                    if (!isLastChunk && !recurrentStates.isEmpty() && !useNativeDraft
                             && !config.isRotatingKvEnabled() && !isQuantizedV2
                             && (chunkOffset + actualChunkLen + prefillSeqLen >= actualPrefillLen)) {
                         chunkRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
@@ -3101,13 +3151,33 @@ public class GenerationPipeline implements AutoCloseable {
                     }
 
                     if (!isLastChunk) {
+                        if (useNativeMtp && chunkedMtp != null) {
+                            INDArray chunkHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                            if (chunkHidden == null) {
+                                throw new IllegalStateException("Bundled MTP graph did not return "
+                                        + TARGET_HIDDEN_STATES_NAME + " during chunked target prefill at offset=" + chunkOffset);
+                            }
+                            runMtpPrefillChunk(
+                                    chunkedMtp, promptTokenIds, -1, chunkHidden,
+                                    chunkOffset, actualChunkLen, prefillSeqLen, maxKvLen,
+                                    reusePrefixLen == 0 && chunkOffset == 0);
+                        }
                         for (INDArray out : chunkOutputs.values()) {
                             if (out != null && !out.wasClosed()) {
                                 out.close();
                             }
                         }
                     } else {
-                        if (!useNativeMtp && includeTargetHidden) {
+                        if (useNativeMtp) {
+                            targetPrefillHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                            if (targetPrefillHidden == null) {
+                                throw new IllegalStateException("Bundled MTP graph did not return "
+                                        + TARGET_HIDDEN_STATES_NAME + " during final chunked target prefill");
+                            }
+                            chunkedMtpLastChunkOffset = chunkOffset;
+                            chunkedMtpLastChunkLen = actualChunkLen;
+                            chunkedMtpClearOnLast = (reusePrefixLen == 0 && chunkOffset == 0);
+                        } else if (includeTargetHidden) {
                             INDArray unusedPrefillHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
                             if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
                                 unusedPrefillHidden.close();
@@ -3128,7 +3198,7 @@ public class GenerationPipeline implements AutoCloseable {
                     chunkIdsScratch.close();
                 }
             }
-            if (!recurrentStates.isEmpty() && !config.isRotatingKvEnabled() && !useNativeMtp && !useNativeDraft) {
+            if (!recurrentStates.isEmpty() && !config.isRotatingKvEnabled() && !useNativeDraft) {
                 prefillRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
                         recurrentStateBuffers, prefillRecurrentSnapshot);
             }
@@ -4103,20 +4173,44 @@ public class GenerationPipeline implements AutoCloseable {
 
         MtpPreparedState preparedMtp = null;
         if (useNativeMtp) {
-            preparedMtp = new MtpPreparedState();
+            preparedMtp = chunkedMtp != null ? chunkedMtp : new MtpPreparedState();
             try {
-                prepareBundledMtp(
-                        preparedMtp,
-                        reuseState,
-                        effectiveTokenIds,
-                        prefillSeqLen,
-                        actualPrefillLen,
-                        maxKvLen,
-                        firstDecodePos,
-                        firstTokenId,
-                        secondTokenId,
-                        targetPrefillHidden,
-                        targetWarmupHidden);
+                if (chunkedMtp != null) {
+                    runMtpPrefillChunk(
+                            preparedMtp,
+                            promptTokenIds,
+                            firstTokenId,
+                            targetPrefillHidden,
+                            chunkedMtpLastChunkOffset,
+                            chunkedMtpLastChunkLen,
+                            prefillSeqLen,
+                            maxKvLen,
+                            chunkedMtpClearOnLast);
+                    prepareBundledMtpDecodeFromPrefilled(
+                            preparedMtp,
+                            reuseState,
+                            prefillSeqLen,
+                            actualPrefillLen,
+                            maxKvLen,
+                            firstTokenId,
+                            secondTokenId,
+                            targetPrefillHidden,
+                            chunkedMtpLastChunkLen - 1,
+                            targetWarmupHidden);
+                } else {
+                    prepareBundledMtp(
+                            preparedMtp,
+                            reuseState,
+                            effectiveTokenIds,
+                            prefillSeqLen,
+                            actualPrefillLen,
+                            maxKvLen,
+                            firstDecodePos,
+                            firstTokenId,
+                            secondTokenId,
+                            targetPrefillHidden,
+                            targetWarmupHidden);
+                }
             } finally {
                 // The retained state owns the repair leases from capture on, so a failure here or
                 // later in this boundary releases them in this method's catch.
@@ -4269,7 +4363,7 @@ public class GenerationPipeline implements AutoCloseable {
         state.promptTokenCount = actualPrefillLen;
         state.maskDtype = maskDtype;
         if (!config.isRotatingKvEnabled() && !isQuantizedV2 && staticKvBuffers != null
-                && !useNativeMtp && !useNativeDraft) {
+                && !useNativeDraft) {
             state.residentPrefillTokenIds = (chunkedPrefill || recurrentStates.isEmpty())
                     ? Arrays.copyOf(promptTokenIds, actualPrefillLen)
                     : null;
@@ -5628,7 +5722,7 @@ public class GenerationPipeline implements AutoCloseable {
         // (generateSimpleWithInGraphKvCache) and session (decodeInSession) arms execute this
         // method, so ONE record here describes the executed handoff for both.
         {
-            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config);
+            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
             int recConfiguredK = config != null ? config.getMaxSpeculativeTokens() : 0;
             int recAdaptive = adaptiveSpecK < 0 ? recConfiguredK : adaptiveSpecK;
             int recResolved = state.forcedSpecDepth != null ? state.forcedSpecDepth : recAdaptive;
@@ -5828,7 +5922,7 @@ public class GenerationPipeline implements AutoCloseable {
                 // from Java, recalculating the physical slot and rotating mask before each step.
                 // CUDA-graph safety: each single-step exec is a replay of the same frozen graph (the
                 // plan shape is fixed: 1 input token, 1 output token). No shape change occurs.
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config);
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE
                         && state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()) {
                     throw new IllegalStateException(
@@ -6016,7 +6110,7 @@ public class GenerationPipeline implements AutoCloseable {
                         state.sampling.getRepetitionPenalty(),
                         state.stopTokenIds);
                 int generatedTokenOffset = state.generatedSoFar != null ? state.generatedSoFar.size() : 0;
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config);
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
                 applyNativePolicy(op, decodePolicy, state.sampling, generatedTokenOffset,
                         (int) state.decodeInputIds.size(1));
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE && config != null
@@ -7669,8 +7763,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (config.getPrefillChunkSize() <= 0
                 || config.getKvCacheStrategy() != KvCacheStrategy.STATIC
                 || config.isRotatingKvEnabled()
-                || useNativeDraft
-                || useNativeMtp) {
+                || useNativeDraft) {
             return false;
         }
         if (kvInputNames.keyNames == null || kvInputNames.keyNames.isEmpty()
@@ -8117,6 +8210,180 @@ public class GenerationPipeline implements AutoCloseable {
                         NDArrayIndex.all(),
                         NDArrayIndex.all()));
 
+        try {
+            prepareBundledMtpDecodeFromPrefilled(
+                    prepared, reuseState, prefillSeqLen, actualPrefillLen, maxKvLen,
+                    firstTokenId, secondTokenId, targetPrefillHidden, actualPrefillLen - 1, targetWarmupHidden);
+        } finally {
+            keyStates.close();
+            valueStates.close();
+        }
+    }
+
+    /**
+     * Run one fixed-chunk MTP prefill slice (computing pre-attention {@code mtp_key_states} /
+     * {@code mtp_value_states} only) and scatter rows {@code [0, actualChunkLen)} into
+     * {@code prepared.kvBuffers} at {@code [chunkOffset, chunkOffset + actualChunkLen)}.
+     *
+     * <p>Because Qwen3.5's bundled NextN predictor has a single layer, its K/V states at row {@code r}
+     * depend solely on {@code (x_(r+1), h_r, RoPE(r))} and never read {@code mtp_causal_mask} or prior
+     * MTP KV rows — enabling exact chunked prefill and prefix-cache reuse with zero 1+ GB causal mask
+     * allocation.</p>
+     */
+    private void runMtpPrefillChunk(
+            MtpPreparedState prepared,
+            int[] promptTokenIds,
+            int tailFirstTokenId,
+            INDArray chunkTargetHidden,
+            int chunkOffset,
+            int actualChunkLen,
+            int chunkSeqLen,
+            long maxKvLen,
+            boolean clearExistingKv) {
+        if (chunkTargetHidden == null || chunkTargetHidden.rank() != 3) {
+            throw new IllegalStateException("MTP chunk target hidden must be rank 3, got "
+                    + (chunkTargetHidden == null ? "null" : Arrays.toString(chunkTargetHidden.shape())));
+        }
+        long hidden = chunkTargetHidden.size(2);
+        DataType mtpDtype = decoder.getVariable(MTP_TARGET_HIDDEN_NAME).dataType();
+
+        long[] shiftedIds = new long[chunkSeqLen];
+        for (int i = 0; i < actualChunkLen; i++) {
+            int nextPos = chunkOffset + i + 1;
+            if (tailFirstTokenId >= 0 && i == actualChunkLen - 1) {
+                shiftedIds[i] = tailFirstTokenId;
+            } else {
+                shiftedIds[i] = nextPos < promptTokenIds.length ? promptTokenIds[nextPos] : 0L;
+            }
+        }
+        INDArray prefillIds = prepared.prefillInputMap.get(MTP_INPUT_IDS_NAME);
+        try (INDArray tmpIds = Nd4j.createFromArray(shiftedIds).reshape(1, chunkSeqLen)) {
+            if (prefillIds == null || !Arrays.equals(prefillIds.shape(), tmpIds.shape())) {
+                if (prefillIds != null && !prefillIds.wasClosed()) prefillIds.close();
+                prefillIds = tmpIds.dup();
+                prepared.prefillInputMap.put(MTP_INPUT_IDS_NAME, prefillIds);
+            } else {
+                prefillIds.assign(tmpIds);
+            }
+        }
+
+        INDArray shiftedHidden = prepared.prefillInputMap.get(MTP_TARGET_HIDDEN_NAME);
+        if (shiftedHidden == null
+                || shiftedHidden.size(1) != chunkSeqLen
+                || shiftedHidden.size(2) != hidden
+                || shiftedHidden.dataType() != mtpDtype) {
+            if (shiftedHidden != null && !shiftedHidden.wasClosed()) shiftedHidden.close();
+            shiftedHidden = Nd4j.zeros(mtpDtype, 1, chunkSeqLen, hidden);
+            prepared.prefillInputMap.put(MTP_TARGET_HIDDEN_NAME, shiftedHidden);
+        }
+        if (chunkTargetHidden.size(1) == chunkSeqLen) {
+            shiftedHidden.assign(chunkTargetHidden);
+        } else {
+            shiftedHidden.assign(chunkTargetHidden.get(
+                    NDArrayIndex.all(), NDArrayIndex.interval(0, chunkSeqLen), NDArrayIndex.all()));
+        }
+
+        INDArray prefillPosition = prepared.prefillInputMap.get(MTP_POSITION_OFFSET_NAME);
+        if (prefillPosition == null) {
+            prefillPosition = Nd4j.scalar(DataType.INT64, (long) chunkOffset);
+            prepared.prefillInputMap.put(MTP_POSITION_OFFSET_NAME, prefillPosition);
+        } else {
+            prefillPosition.assign((long) chunkOffset);
+        }
+        INDArray prefillCachePosition = prepared.prefillInputMap.get(MTP_CACHE_POSITION_NAME);
+        if (prefillCachePosition == null) {
+            prefillCachePosition = Nd4j.scalar(DataType.INT64, (long) chunkOffset);
+            prepared.prefillInputMap.put(MTP_CACHE_POSITION_NAME, prefillCachePosition);
+        } else {
+            prefillCachePosition.assign((long) chunkOffset);
+        }
+        INDArray prefillMask = prepared.prefillInputMap.get(MTP_CAUSAL_MASK_NAME);
+        if (prefillMask == null || !prefillMask.isEmpty()) {
+            if (prefillMask != null && !prefillMask.wasClosed()) prefillMask.close();
+            prepared.prefillInputMap.put(MTP_CAUSAL_MASK_NAME, Nd4j.empty(DataType.FLOAT));
+        }
+        if (!prepared.prefillInputMap.containsKey(MTP_KEY_CACHE_NAME)) {
+            prepared.prefillInputMap.put(MTP_KEY_CACHE_NAME, Nd4j.empty(mtpDtype));
+        }
+        if (!prepared.prefillInputMap.containsKey(MTP_VALUE_CACHE_NAME)) {
+            prepared.prefillInputMap.put(MTP_VALUE_CACHE_NAME, Nd4j.empty(mtpDtype));
+        }
+
+        List<String> prefillOutputsRequested = Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
+        Map<String, INDArray> mtpPrefillOutputs = outputWithSession(
+                prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
+        INDArray keyStates = mtpPrefillOutputs.get(MTP_KEY_STATES_NAME);
+        INDArray valueStates = mtpPrefillOutputs.get(MTP_VALUE_STATES_NAME);
+        if (keyStates == null || valueStates == null || keyStates.rank() != 4 || valueStates.rank() != 4) {
+            throw new IllegalStateException("MTP chunked prefill did not return rank-4 K/V states: "
+                    + mtpPrefillOutputs.keySet());
+        }
+
+        long kvHeads = keyStates.size(2);
+        long headDim = keyStates.size(3);
+        INDArray keyCache = prepared.kvBuffers.get(MTP_KEY_CACHE_NAME);
+        if (keyCache == null) {
+            keyCache = Nd4j.zeros(keyStates.dataType(), 1, maxKvLen, kvHeads, headDim);
+            prepared.kvBuffers.put(MTP_KEY_CACHE_NAME, keyCache);
+        } else if (clearExistingKv) {
+            keyCache.assign(0);
+        }
+        INDArray valueCache = prepared.kvBuffers.get(MTP_VALUE_CACHE_NAME);
+        if (valueCache == null) {
+            valueCache = Nd4j.zeros(valueStates.dataType(), 1, maxKvLen, kvHeads, headDim);
+            prepared.kvBuffers.put(MTP_VALUE_CACHE_NAME, valueCache);
+        } else if (clearExistingKv) {
+            valueCache.assign(0);
+        }
+        keyCache.get(
+                NDArrayIndex.all(),
+                NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                NDArrayIndex.all(),
+                NDArrayIndex.all()).assign(
+                keyStates.get(
+                        NDArrayIndex.all(),
+                        NDArrayIndex.interval(0, actualChunkLen),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all()));
+        valueCache.get(
+                NDArrayIndex.all(),
+                NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                NDArrayIndex.all(),
+                NDArrayIndex.all()).assign(
+                valueStates.get(
+                        NDArrayIndex.all(),
+                        NDArrayIndex.interval(0, actualChunkLen),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all()));
+        Nd4j.getExecutioner().commit();
+        keyStates.close();
+        valueStates.close();
+    }
+
+    private void prepareBundledMtpDecodeFromPrefilled(
+            MtpPreparedState prepared,
+            InGraphKvState reuseState,
+            int prefillSeqLen,
+            int actualPrefillLen,
+            long maxKvLen,
+            int firstTokenId,
+            int secondTokenId,
+            INDArray targetPrefillHidden,
+            int tailHiddenIndex,
+            INDArray targetWarmupHidden) {
+        if (targetPrefillHidden == null || targetPrefillHidden.rank() != 3
+                || targetWarmupHidden == null || targetWarmupHidden.rank() != 3) {
+            throw new IllegalStateException("MTP target hidden outputs must be rank 3");
+        }
+        long hidden = targetPrefillHidden.size(2);
+        DataType mtpDtype = decoder.getVariable(MTP_TARGET_HIDDEN_NAME).dataType();
+        final long predictorTailRow = (long) actualPrefillLen - 1L;
+        final long predictorPendingRow = (long) actualPrefillLen;
+        INDArray keyCache = prepared.kvBuffers.get(MTP_KEY_CACHE_NAME);
+        INDArray valueCache = prepared.kvBuffers.get(MTP_VALUE_CACHE_NAME);
+        long kvHeads = keyCache.size(2);
+        long headDim = keyCache.size(3);
+
         prepared.inputIds = reuseState != null ? reuseState.mtpInputIds : null;
         if (prepared.inputIds == null) prepared.inputIds = Nd4j.zeros(DataType.INT64, 1, 1);
         prepared.inputIds.putScalar(new long[]{0, 0}, firstTokenId);
@@ -8134,7 +8401,7 @@ public class GenerationPipeline implements AutoCloseable {
         prepared.targetHiddenStates.assign(
                 targetPrefillHidden.get(
                         NDArrayIndex.all(),
-                        NDArrayIndex.interval(actualPrefillLen - 1, actualPrefillLen),
+                        NDArrayIndex.interval(tailHiddenIndex, tailHiddenIndex + 1),
                         NDArrayIndex.all()));
 
         // Packet 1, step 5: the warmup's decode mask is built at PREDICTOR slot
@@ -8568,8 +8835,6 @@ public class GenerationPipeline implements AutoCloseable {
                         NDArrayIndex.all()));
         prepared.inputIds.putScalar(new long[]{0, 0}, secondTokenId);
 
-        keyStates.close();
-        valueStates.close();
         targetPrefillHidden.close();
         mtpLogits.close();
         mtpHidden.close();

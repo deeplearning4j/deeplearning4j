@@ -40,6 +40,11 @@ public enum SpeculativeDrafter {
     AUTO,
     /** The bundled MTP predictor (a preparation error if the model has none). */
     MTP,
+    /**
+     * Use the bundled MTP predictor whenever the model carries one, and silently fall back to
+     * non-speculative scalar decode (never n-gram) when the model has no bundled MTP predictor.
+     */
+    MTP_AUTO,
     /** The n-gram proposer over the verified output (no draft model forward passes). */
     NGRAM,
     /**

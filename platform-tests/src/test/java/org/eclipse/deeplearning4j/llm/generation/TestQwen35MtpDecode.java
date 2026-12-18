@@ -302,6 +302,74 @@ public class TestQwen35MtpDecode {
                 "Bundled Qwen3.5 MTP must remain token-identical to greedy decode");
     }
 
+    @Test
+    public void testChunkedPrefillBundledMtpIsLosslessAndReusesPrefix() throws Exception {
+        String promptTurn1 = USE_REAL_MODEL
+                ? "The quick brown fox jumps over the lazy dog. Explain why this sentence is useful for typing practice today."
+                : "The quick brown fox jumps over";
+        String promptTurn2 = USE_REAL_MODEL
+                ? "The quick brown fox jumps over the lazy dog. Explain why this sentence is useful for typing practice tonight."
+                : "The quick brown fox sleeps now";
+        SamplingConfig autoGreedySampling = SamplingConfig.greedy().toBuilder()
+                .decodeStrategy(SamplingConfig.DecodeStrategy.AUTO)
+                .minNewTokens(TOKENS)
+                .build();
+        SamplingConfig explicitGreedySampling = SamplingConfig.greedy().toBuilder()
+                .decodeStrategy(SamplingConfig.DecodeStrategy.GREEDY)
+                .minNewTokens(TOKENS)
+                .build();
+
+        GenerationPipelineConfig baselineCfg = GenerationPipelineConfig.builder()
+                .decoder(model)
+                .tokenizer(tokenizer)
+                .samplingConfig(explicitGreedySampling)
+                .maxNewTokens(TOKENS)
+                .maxPrefillLength(64)
+                .maxKvCacheLength(Math.max(192, TOKENS + 64))
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .build();
+
+        int[] expectedTurn1;
+        int[] expectedTurn2;
+        try (GenerationPipeline baseline = GenerationPipeline.create(baselineCfg)) {
+            expectedTurn1 = baseline.generate(promptTurn1, TOKENS).getTokenIds();
+            expectedTurn2 = baseline.generate(promptTurn2, TOKENS).getTokenIds();
+        }
+
+        GenerationPipelineConfig chunkedMtpCfg = GenerationPipelineConfig.builder()
+                .decoder(model)
+                .tokenizer(tokenizer)
+                .samplingConfig(autoGreedySampling)
+                .maxNewTokens(TOKENS)
+                .maxSpeculativeTokens(SPEC_K)
+                .speculativeDrafter(SpeculativeDrafter.MTP_AUTO)
+                .prefillChunkSize(4)
+                .maxPrefillLength(64)
+                .maxKvCacheLength(Math.max(192, TOKENS + 64))
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .build();
+
+        GenerationResult turn1;
+        GenerationResult turn2;
+        try (GenerationPipeline chunkedPipeline = GenerationPipeline.create(chunkedMtpCfg)) {
+            turn1 = chunkedPipeline.generate(promptTurn1, TOKENS);
+            turn2 = chunkedPipeline.generate(promptTurn2, TOKENS);
+        }
+
+        assertTrue(turn1.getTotalSpeculativeTokens() > 0,
+                "Chunked MTP_AUTO Turn 1 must engage bundled MTP speculation");
+        assertTrue(turn2.getTotalSpeculativeTokens() > 0,
+                "Chunked MTP_AUTO Turn 2 (prefix reuse) must engage bundled MTP speculation");
+        assertArrayEquals(expectedTurn1, turn1.getTokenIds(),
+                "Chunked prefill bundled MTP Turn 1 must remain token-identical to greedy decode");
+        assertArrayEquals(expectedTurn2, turn2.getTokenIds(),
+                "Chunked prefill bundled MTP Turn 2 with prefix reuse must remain token-identical to greedy decode");
+    }
+
     /**
      * P02 adaptive-K hysteresis oracle: switching K preserves output and state
      * across calls; forced low-acceptance workloads stop wasting

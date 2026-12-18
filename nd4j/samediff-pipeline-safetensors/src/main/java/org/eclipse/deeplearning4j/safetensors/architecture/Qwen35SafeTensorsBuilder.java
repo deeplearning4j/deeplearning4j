@@ -21,6 +21,7 @@ package org.eclipse.deeplearning4j.safetensors.architecture;
 
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
+import org.eclipse.deeplearning4j.safetensors.ModelOptNvfp4Quantizer;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
@@ -171,12 +172,75 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
                                 + "building trunk-only graph without MTP branch",
                         archConfig.getNumMtpLayers(), ehKey);
                 archConfig.setNumMtpLayers(0);
+            } else if (shouldQuantizeMtpNvfp4(canonical)) {
+                quantizeMtpProjectionsToNvfp4(
+                        archConfig, canonical, effectiveOptions.isReleaseConsumedWeights());
             }
         }
 
         int linearKeyHeads = getInt(textCfg, "linear_num_key_heads", 0);
         LLaMAArchitecture arch = buildArchitecture(archConfig, linearKeyHeads);
         return arch.buildGraph(archConfig, canonical, effectiveOptions);
+    }
+
+    private static boolean shouldQuantizeMtpNvfp4(Map<String, INDArray> canonical) {
+        String prop = System.getProperty("nd4j.safetensors.quantizeMtpNvfp4");
+        if (prop != null && !prop.isBlank()) {
+            return Boolean.parseBoolean(prop);
+        }
+        // Auto-quantize dense MTP projections to NVFP4 when the trunk uses ModelOpt NVFP4,
+        // matching ModelOptQwenImporter's NVFP4 recipe (~4x less MTP draft memory traffic).
+        for (String key : canonical.keySet()) {
+            if (key.endsWith(QuantizedLinear.MODELOPT_BLOCK_SCALE)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void quantizeMtpProjectionsToNvfp4(ArchitectureConfig archConfig,
+                                                      Map<String, INDArray> canonical,
+                                                      boolean releaseConsumedWeights) {
+        int quantizedCount = 0;
+        long bytesBefore = 0L;
+        long bytesAfter = 0L;
+        for (int m = 0; m < archConfig.getNumMtpLayers(); m++) {
+            String blk = "blk." + (archConfig.getNumLayers() + m) + ".";
+            for (String projection : List.of(
+                    "nextn.eh_proj.weight",
+                    "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+                    "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight")) {
+                String key = blk + projection;
+                INDArray dense = canonical.get(key);
+                if (dense == null || dense.rank() != 2 || !dense.dataType().isFPType()) {
+                    continue;
+                }
+                if (canonical.containsKey(key + QuantizedLinear.MODELOPT_BLOCK_SCALE)
+                        || canonical.containsKey(key + QuantizedLinear.FP8_BLOCK_SCALE)
+                        || canonical.containsKey(key + QuantizedLinear.MODELOPT_FP8_SCALE)) {
+                    continue;
+                }
+                if (dense.size(1) <= 0 || (dense.size(1) % ModelOptNvfp4Quantizer.BLOCK) != 0) {
+                    continue;
+                }
+                bytesBefore += dense.length() * dense.dataType().width();
+                ModelOptNvfp4Quantizer.Quantized q = ModelOptNvfp4Quantizer.quantize(dense);
+                canonical.put(key, q.packed);
+                canonical.put(key + QuantizedLinear.MODELOPT_BLOCK_SCALE, q.blockScales);
+                canonical.put(key + QuantizedLinear.MODELOPT_GLOBAL_SCALE, q.globalScale);
+                bytesAfter += q.packed.length() * q.packed.dataType().width()
+                        + q.blockScales.length() * q.blockScales.dataType().width()
+                        + q.globalScale.length() * q.globalScale.dataType().width();
+                quantizedCount++;
+                if (releaseConsumedWeights && !dense.wasClosed()) {
+                    dense.close();
+                }
+            }
+        }
+        if (quantizedCount > 0) {
+            log.info("Quantized {} dense MTP projection(s) to NVFP4 ({} MB -> {} MB)",
+                    quantizedCount, bytesBefore / (1024L * 1024L), bytesAfter / (1024L * 1024L));
+        }
     }
 
     private static LLaMAArchitecture buildArchitecture(ArchitectureConfig archConfig, int linearKeyHeads) {
