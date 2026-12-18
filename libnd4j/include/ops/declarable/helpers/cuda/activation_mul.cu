@@ -36,6 +36,37 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+// Stack-free equivalent of shape::subArrayIndex(maxIdx, maxShapeInfo, minShapeInfo):
+// avoids allocating two LongType[SD_MAX_RANK] arrays (512B local-memory spill per thread).
+static SD_DEVICE SD_INLINE LongType activationMulBroadcastOffset(
+    const LongType maxIdx, const LongType* maxShapeInfo, const LongType* minShapeInfo) {
+    const int maxRank = shape::rank(maxShapeInfo);
+    const int minRank = shape::rank(minShapeInfo);
+    if (minRank == 0) return 0;
+    const LongType* maxShape = shape::shapeOf(maxShapeInfo);
+    const LongType* minShape = shape::shapeOf(minShapeInfo);
+    const LongType* minStride = shape::stride(minShapeInfo);
+    const int lead = maxRank - minRank;
+    const int stop = lead > 0 ? lead : 0;
+    LongType rem = maxIdx;
+    LongType offset = 0;
+    for (int d = maxRank - 1; d >= stop; --d) {
+        const LongType maxDim = maxShape[d];
+        LongType c = 0;
+        if (maxDim > 1) {
+            c = rem % maxDim;
+            rem /= maxDim;
+        }
+        const int md = d - lead;
+        if (md >= 0 && md < minRank) {
+            const LongType minDim = minShape[md];
+            const LongType mc = (minDim > 0) ? (minDim == 1 ? 0 : (c < minDim ? c : c % minDim)) : c;
+            offset += mc * minStride[md];
+        }
+    }
+    return offset;
+}
+
 // ─── SiLU and Mul (SwiGLU) CUDA kernel ──────────────────────────────────────
 
 
@@ -50,10 +81,18 @@ static SD_KERNEL void siluAndMulKernel(const X* gate, const Y* up, Z* output,
     using AccT = typename simdOps::AggregateType<ComputeT>::type;
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (contiguous) {
+        for (LongType i = first; i < len; i += stride) {
+            const X silu = simdOps::Swish<X>::op(gate[i], nullptr);
+            const AccT u = static_cast<AccT>(up[i]);
+            output[i] = static_cast<Z>(static_cast<AccT>(silu) * u);
+        }
+        return;
+    }
     for (LongType i = first; i < len; i += stride) {
-        const auto gOffset = contiguous ? i : shape::subArrayIndex(i, outShape, gateShape);
-        const auto uOffset = contiguous ? i : shape::subArrayIndex(i, outShape, upShape);
-        const auto zOffset = contiguous ? i : shape::subArrayIndex(i, outShape, outShape);
+        const auto gOffset = activationMulBroadcastOffset(i, outShape, gateShape);
+        const auto uOffset = activationMulBroadcastOffset(i, outShape, upShape);
+        const auto zOffset = activationMulBroadcastOffset(i, outShape, outShape);
         const X silu = simdOps::Swish<X>::op(gate[gOffset], nullptr);
         const AccT u = static_cast<AccT>(up[uOffset]);
         output[zOffset] = static_cast<Z>(static_cast<AccT>(silu) * u);
@@ -105,17 +144,36 @@ static SD_KERNEL void siluAndMulBackwardKernel(const X* gate, const X* up, const
     const int rank = shape::rank(dyShape);
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (contiguous) {
+        for (LongType i = first; i < len; i += stride) {
+            AccT dGate, dUp;
+            siluAndMulBackwardElement<AccT>(static_cast<AccT>(gate[i]), static_cast<AccT>(up[i]),
+                                            static_cast<AccT>(gradOut[i]), dGate, dUp);
+            gradGate[i] = static_cast<X>(dGate);
+            gradUp[i] = static_cast<X>(dUp);
+        }
+        return;
+    }
+    const LongType* dyDim = shape::shapeOf(dyShape);
+    const LongType* gStr = shape::stride(gateShape);
+    const LongType* uStr = shape::stride(upShape);
+    const LongType* dyStr = shape::stride(dyShape);
+    const LongType* dgStr = shape::stride(dGateShape);
+    const LongType* duStr = shape::stride(dUpShape);
     for (LongType i = first; i < len; i += stride) {
-        LongType gOffset = i, uOffset = i, dyOffset = i, dgOffset = i, duOffset = i;
-        if (!contiguous) {
-            // Every operand has gradOut's shape: one coordinate set, each operand's own strides.
-            LongType coords[SD_MAX_RANK];
-            INDEX2COORDS(i, rank, shape::shapeOf(dyShape), coords);
-            COORDS2INDEX(rank, shape::stride(gateShape), coords, gOffset);
-            COORDS2INDEX(rank, shape::stride(upShape), coords, uOffset);
-            COORDS2INDEX(rank, shape::stride(dyShape), coords, dyOffset);
-            COORDS2INDEX(rank, shape::stride(dGateShape), coords, dgOffset);
-            COORDS2INDEX(rank, shape::stride(dUpShape), coords, duOffset);
+        LongType rem = i;
+        LongType gOffset = 0, uOffset = 0, dyOffset = 0, dgOffset = 0, duOffset = 0;
+        for (int d = rank - 1; d >= 0; --d) {
+            const LongType dim = dyDim[d];
+            if (dim > 1) {
+                const LongType c = rem % dim;
+                rem /= dim;
+                gOffset += c * gStr[d];
+                uOffset += c * uStr[d];
+                dyOffset += c * dyStr[d];
+                dgOffset += c * dgStr[d];
+                duOffset += c * duStr[d];
+            }
         }
         AccT dGate, dUp;
         siluAndMulBackwardElement<AccT>(static_cast<AccT>(gate[gOffset]), static_cast<AccT>(up[uOffset]),
@@ -204,10 +262,18 @@ static SD_KERNEL __launch_bounds__(256, 2) void geluAndMulKernel(const X* gate, 
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
 
+    if (contiguous) {
+        for (LongType i = first; i < len; i += stride) {
+            const X gelu = geluGateValue<X>(gate[i]);
+            const AccT u = static_cast<AccT>(up[i]);
+            output[i] = static_cast<Z>(static_cast<AccT>(gelu) * u);
+        }
+        return;
+    }
     for (LongType i = first; i < len; i += stride) {
-        const auto gOffset = contiguous ? i : shape::subArrayIndex(i, outShape, gateShape);
-        const auto uOffset = contiguous ? i : shape::subArrayIndex(i, outShape, upShape);
-        const auto zOffset = contiguous ? i : shape::subArrayIndex(i, outShape, outShape);
+        const auto gOffset = activationMulBroadcastOffset(i, outShape, gateShape);
+        const auto uOffset = activationMulBroadcastOffset(i, outShape, upShape);
+        const auto zOffset = activationMulBroadcastOffset(i, outShape, outShape);
         const X gelu = geluGateValue<X>(gate[gOffset]);
         const AccT u = static_cast<AccT>(up[uOffset]);
         output[zOffset] = static_cast<Z>(static_cast<AccT>(gelu) * u);
@@ -271,10 +337,18 @@ static SD_KERNEL __launch_bounds__(256, 2) void geluTanhAndMulKernel(const X* ga
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
 
+    if (contiguous) {
+        for (LongType i = first; i < len; i += stride) {
+            const X gelu = geluTanhGateValue<X>(gate[i]);
+            const AccT u = static_cast<AccT>(up[i]);
+            output[i] = static_cast<Z>(static_cast<AccT>(gelu) * u);
+        }
+        return;
+    }
     for (LongType i = first; i < len; i += stride) {
-        const auto gOffset = contiguous ? i : shape::subArrayIndex(i, outShape, gateShape);
-        const auto uOffset = contiguous ? i : shape::subArrayIndex(i, outShape, upShape);
-        const auto zOffset = contiguous ? i : shape::subArrayIndex(i, outShape, outShape);
+        const auto gOffset = activationMulBroadcastOffset(i, outShape, gateShape);
+        const auto uOffset = activationMulBroadcastOffset(i, outShape, upShape);
+        const auto zOffset = activationMulBroadcastOffset(i, outShape, outShape);
         const X gelu = geluTanhGateValue<X>(gate[gOffset]);
         const AccT u = static_cast<AccT>(up[uOffset]);
         output[zOffset] = static_cast<Z>(static_cast<AccT>(gelu) * u);

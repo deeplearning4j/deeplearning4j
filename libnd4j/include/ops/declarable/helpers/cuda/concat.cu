@@ -150,7 +150,7 @@ SD_KERNEL static void concatCuda(void* pVx, void* pxShapeInfo, void* vz, const s
   T* z = reinterpret_cast<T*>(vz);
 
   __shared__ LongType zLen, totalThreads;
-  __shared__ LongType zRank;
+  __shared__ LongType zRank, axisInnerStride;
   __shared__ LongType* zShape;
   __shared__ LongType* zStride;
 
@@ -162,38 +162,48 @@ SD_KERNEL static void concatCuda(void* pVx, void* pxShapeInfo, void* vz, const s
     zRank = shape::rank(zShapeInfo);
     zShape = shape::shapeOf(zShapeInfo);
     zStride = shape::stride(zShapeInfo);
+
+    LongType inner = 1;
+    for (int d = axis + 1; d < static_cast<int>(zRank); ++d) {
+      inner *= zShape[d];
+    }
+    axisInnerStride = inner;
   }
   __syncthreads();
 
   const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-
-  LongType coords[SD_MAX_RANK];
+  const LongType zAxisSize = zShape[axis];
 
   for (LongType i = tid; i < zLen; i += totalThreads) {
-    INDEX2COORDS(i, zRank, zShape, coords);
-
-    LongType zOffset;
-    COORDS2INDEX(zRank, zStride, coords, zOffset);
+    LongType axisCoord = (zAxisSize > 1) ? ((i / axisInnerStride) % zAxisSize) : static_cast<LongType>(0);
 
     int inArrIdx = 0;
     LongType* xShapeInfo = reinterpret_cast<sd::LongType**>(pxShapeInfo)[inArrIdx];
-
-    // Cache the input array's shape information for the current iteration
-    LongType xRank = shape::rank(xShapeInfo);
-    LongType* xStride = shape::stride(xShapeInfo);
-
-    while (coords[axis] >= xShapeInfo[axis + 1]) {
-      coords[axis] -= xShapeInfo[axis + 1];
+    while (axisCoord >= xShapeInfo[axis + 1]) {
+      axisCoord -= xShapeInfo[axis + 1];
       xShapeInfo = reinterpret_cast<sd::LongType**>(pxShapeInfo)[++inArrIdx];
-      // Update shape information for new input array
-      xRank = shape::rank(xShapeInfo);
-      xStride = shape::stride(xShapeInfo);
+    }
+
+    const int xRank = static_cast<int>(shape::rank(xShapeInfo));
+    const LongType* xStride = shape::stride(xShapeInfo);
+
+    LongType rem = i;
+    LongType zOffset = 0;
+    LongType xOffset = 0;
+    for (int d = static_cast<int>(zRank) - 1; d >= 0; --d) {
+      const LongType dim = zShape[d];
+      LongType c = 0;
+      if (dim > 1) {
+        c = rem % dim;
+        rem /= dim;
+      }
+      zOffset += c * zStride[d];
+      if (d < xRank) {
+        xOffset += (d == axis ? axisCoord : c) * xStride[d];
+      }
     }
 
     const auto* x = reinterpret_cast<T*>(reinterpret_cast<void**>(pVx)[inArrIdx]);
-    LongType xOffset;
-    COORDS2INDEX(xRank, xStride, coords, xOffset);
-
     z[zOffset] = x[xOffset];
   }
 }

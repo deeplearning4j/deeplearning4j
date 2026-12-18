@@ -65,6 +65,28 @@ struct FusedChainOperands {
 static_assert(std::is_trivially_copyable<FusedChainOperands>::value,
               "FusedChainOperands is passed as a CUDA kernel argument");
 
+static SD_DEVICE SD_INLINE LongType fusedChainBroadcastOffsetLinear(
+    const LongType linearIndex, const int outRank, const LongType* outShape,
+    const LongType* secShape, const LongType* secStrides, const int secRank) {
+  const int lead = outRank - secRank;
+  const int stop = lead > 0 ? lead : 0;
+  LongType rem = linearIndex;
+  LongType offset = 0;
+  for (int d = outRank - 1; d >= stop; --d) {
+    const LongType oDim = outShape[d];
+    LongType c = 0;
+    if (oDim > 1) {
+      c = rem % oDim;
+      rem /= oDim;
+    }
+    const int sdIdx = d - lead;
+    if (sdIdx >= 0 && sdIdx < secRank && secShape[sdIdx] != 1) {
+      offset += c * secStrides[sdIdx];
+    }
+  }
+  return offset;
+}
+
 template <typename T>
 static SD_KERNEL void fusedElementwiseChainCuda(const void* vx, const LongType* xStrides, void* vz,
                                                 const LongType* zShape, const LongType* zStrides, const int rank,
@@ -74,15 +96,23 @@ static SD_KERNEL void fusedElementwiseChainCuda(const void* vx, const LongType* 
   const T* x = reinterpret_cast<const T*>(vx);
   T* z = reinterpret_cast<T*>(vz);
 
-  LongType coords[SD_MAX_RANK];
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
        linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset = linearIndex;
     LongType zOffset = linearIndex;
     if (!linear) {
-      INDEX2COORDS(linearIndex, rank, zShape, coords);
-      COORDS2INDEX(rank, xStrides, coords, xOffset);
-      COORDS2INDEX(rank, zStrides, coords, zOffset);
+      LongType rem = linearIndex;
+      xOffset = 0;
+      zOffset = 0;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = zShape[d];
+        if (dim > 1) {
+          const LongType c = rem % dim;
+          rem /= dim;
+          xOffset += c * xStrides[d];
+          zOffset += c * zStrides[d];
+        }
+      }
     }
 
     T value = x[xOffset];
@@ -93,8 +123,8 @@ static SD_KERNEL void fusedElementwiseChainCuda(const void* vx, const LongType* 
         LongType sOffset = 0;
         if (!operands.secondaryScalar[m]) {
           sOffset = linear ? linearIndex
-                           : fusedChainBroadcastOffset(coords, rank, operands.secondaryShape[m],
-                                                       operands.secondaryStrides[m], operands.secondaryRank[m]);
+                           : fusedChainBroadcastOffsetLinear(linearIndex, rank, zShape, operands.secondaryShape[m],
+                                                             operands.secondaryStrides[m], operands.secondaryRank[m]);
         }
         operand = secondary[sOffset];
       } else if (operands.secondaryIsConstant[m]) {

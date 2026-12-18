@@ -66,10 +66,16 @@ SD_KERNEL static void gatherIndicesToInt64Kernel(const void* vy, const LongType*
 
   for (LongType linearIndex = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linearIndex < length;
        linearIndex += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    LongType yCoords[SD_MAX_RANK];
-    LongType yOffset;
-    INDEX2COORDS(linearIndex, rank, yShape, yCoords);
-    COORDS2INDEX(rank, yStride, yCoords, yOffset);
+    LongType rem = linearIndex;
+    LongType yOffset = 0;
+    for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+      const LongType dim = yShape[d];
+      if (dim > 1) {
+        const LongType coord = rem % dim;
+        rem /= dim;
+        yOffset += coord * yStride[d];
+      }
+    }
     z[linearIndex] = static_cast<LongType>(y[yOffset]);
   }
 }

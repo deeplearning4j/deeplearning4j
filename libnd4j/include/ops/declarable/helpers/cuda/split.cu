@@ -131,22 +131,45 @@ template <typename T>
 SD_KERNEL static void splitCuda(const void* vx, const LongType* xShapeInfo, void* const* outBuffers,
                                 const LongType* const* outShapeInfos, const LongType axis, const LongType zDim) {
   const T* x = reinterpret_cast<const T*>(vx);
-  const int xRank = shape::rank(xShapeInfo);
-  const LongType* xShape = shape::shapeOf(xShapeInfo);
-  const LongType* xStride = shape::stride(xShapeInfo);
-  const LongType xLen = shape::length(xShapeInfo);
+  __shared__ int xRank;
+  __shared__ const LongType* xShape;
+  __shared__ const LongType* xStride;
+  __shared__ LongType xLen, axisInnerStride, xAxisSize;
+
+  if (threadIdx.x == 0) {
+    xRank = shape::rank(xShapeInfo);
+    xShape = shape::shapeOf(xShapeInfo);
+    xStride = shape::stride(xShapeInfo);
+    xLen = shape::length(xShapeInfo);
+    xAxisSize = xShape[axis];
+    LongType inner = 1;
+    for (int d = static_cast<int>(axis) + 1; d < xRank; ++d) {
+      inner *= xShape[d];
+    }
+    axisInnerStride = inner;
+  }
+  __syncthreads();
+
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
-  LongType coords[SD_MAX_RANK];
-
   for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < xLen; i += step) {
-    INDEX2COORDS(i, xRank, xShape, coords);
-    LongType xOffset;
-    COORDS2INDEX(xRank, xStride, coords, xOffset);
+    const LongType axisCoord = (xAxisSize > 1) ? ((i / axisInnerStride) % xAxisSize) : static_cast<LongType>(0);
+    const LongType split = axisCoord / zDim;
+    const LongType zAxisCoord = axisCoord - split * zDim;
+    const LongType* zStride = shape::stride(outShapeInfos[split]);
 
-    const LongType split = coords[axis] / zDim;
-    coords[axis] -= split * zDim;
-    LongType zOffset;
-    COORDS2INDEX(xRank, shape::stride(outShapeInfos[split]), coords, zOffset);
+    LongType rem = i;
+    LongType xOffset = 0;
+    LongType zOffset = 0;
+    for (int d = xRank - 1; d >= 0; --d) {
+      const LongType dim = xShape[d];
+      LongType c = 0;
+      if (dim > 1) {
+        c = rem % dim;
+        rem /= dim;
+      }
+      xOffset += c * xStride[d];
+      zOffset += (d == axis ? zAxisCoord : c) * zStride[d];
+    }
     reinterpret_cast<T*>(outBuffers[split])[zOffset] = x[xOffset];
   }
 }
