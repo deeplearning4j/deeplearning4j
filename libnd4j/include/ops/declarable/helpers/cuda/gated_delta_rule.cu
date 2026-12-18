@@ -1097,6 +1097,28 @@ static void gdrEnsureDynamicSharedMemory(KernelFn kernel, size_t bytes, const ch
     }
 }
 
+template <typename KernelFn>
+static void gdrKernelLaunchLimits(KernelFn kernel, int maxSharedMemory, unsigned int blockCap,
+                                  size_t& maxDynamicShared, unsigned int& effectiveBlockCap) {
+    effectiveBlockCap = blockCap;
+    maxDynamicShared = maxSharedMemory > 0 ? static_cast<size_t>(maxSharedMemory) : 0u;
+    cudaFuncAttributes attr{};
+    if (cudaFuncGetAttributes(&attr, kernel) == cudaSuccess) {
+        if (attr.maxThreadsPerBlock > 0) {
+            const unsigned int alignedLimit =
+                (static_cast<unsigned int>(attr.maxThreadsPerBlock) / sd::device::WARP_SIZE) * sd::device::WARP_SIZE;
+            if (alignedLimit > 0 && alignedLimit < effectiveBlockCap) {
+                effectiveBlockCap = alignedLimit;
+            }
+        }
+        if (attr.sharedSizeBytes > 0 && maxDynamicShared > attr.sharedSizeBytes) {
+            maxDynamicShared -= attr.sharedSizeBytes;
+        } else if (attr.sharedSizeBytes > 0) {
+            maxDynamicShared = 0u;
+        }
+    }
+}
+
 template <typename T, int Parts, int PartRows>
 static bool tryLaunchGatedDeltaRuleSplitReg(
     const T* q, const T* k, const T* v,
@@ -1119,9 +1141,17 @@ static bool tryLaunchGatedDeltaRuleSplitReg(
     constexpr LongType kDepth = static_cast<LongType>(Parts) * PartRows;
     constexpr LongType kColumnsPerWarp = sd::device::WARP_SIZE / Parts;
     constexpr LongType kWordElements = static_cast<LongType>(sizeof(uint4) / sizeof(T));
-    const LongType maxColumns = static_cast<LongType>(blockCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
-    // Account for static shared buffers (expGateShared, betaShared, kWarpSum, qWarpSum).
-    constexpr size_t kStaticSharedBytes = (4 + 4 * 32) * sizeof(AccT);
+    const bool fusedQkNorm = qkNormEps >= 0.0;
+    size_t maxDynamicShared = 0;
+    unsigned int effectiveBlockCap = blockCap;
+    if (fusedQkNorm) {
+        gdrKernelLaunchLimits(gatedDeltaRuleSplitRegKernel<T, Parts, PartRows, true>,
+                              maxSharedMemory, blockCap, maxDynamicShared, effectiveBlockCap);
+    } else {
+        gdrKernelLaunchLimits(gatedDeltaRuleSplitRegKernel<T, Parts, PartRows, false>,
+                              maxSharedMemory, blockCap, maxDynamicShared, effectiveBlockCap);
+    }
+    const LongType maxColumns = static_cast<LongType>(effectiveBlockCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
     auto splitSharedBytes = [&](LongType columns) {
         const LongType partStride = PartRows * columns + kGdrRegPartPad;
         return static_cast<size_t>(Parts * partStride + 4 * kDepth) * sizeof(AccT);
@@ -1135,7 +1165,7 @@ static bool tryLaunchGatedDeltaRuleSplitReg(
     LongType smallestWordAligned = 0;
     LongType smallestValid = 0;
     for (LongType columns = maxColumns; columns >= kColumnsPerWarp; columns -= kColumnsPerWarp) {
-        if (D_v % columns != 0 || splitSharedBytes(columns) + kStaticSharedBytes > static_cast<size_t>(maxSharedMemory)) continue;
+        if (D_v % columns != 0 || splitSharedBytes(columns) > maxDynamicShared) continue;
         const bool wordAligned = (columns % kWordElements == 0);
         const LongType blocks = B * H * (D_v / columns);
         if (wordAligned) {
@@ -1160,7 +1190,7 @@ static bool tryLaunchGatedDeltaRuleSplitReg(
     const AccT epsAcc = static_cast<AccT>(qkNormEps);
     const AccT qScaleAcc = static_cast<AccT>(qNormScale);
     const AccT kScaleAcc = static_cast<AccT>(kNormScale);
-    if (qkNormEps >= 0.0) {
+    if (fusedQkNorm) {
         gdrEnsureDynamicSharedMemory(gatedDeltaRuleSplitRegKernel<T, Parts, PartRows, true>,
                                      splitBytes, "gatedDeltaRuleSplitRegKernel shared-memory opt-in failed");
         gatedDeltaRuleSplitRegKernel<T, Parts, PartRows, true>
@@ -1283,17 +1313,20 @@ static void launchGatedDeltaRule(
     // that divides D_v and fits in shared memory.
     const bool powerOfTwoDepth = D_k >= kGdrParts && (D_k & (D_k - 1)) == 0;
     if (powerOfTwoDepth) {
-        constexpr size_t kSplitStaticSharedBytes = (2 + 2 * 32) * sizeof(AccT);
+        size_t splitMaxDynamicShared = 0;
+        unsigned int effectiveSplitCap = splitBlockCap;
+        gdrKernelLaunchLimits(gatedDeltaRuleSplitSequenceKernel<T>,
+                              maxSharedMemory, splitBlockCap, splitMaxDynamicShared, effectiveSplitCap);
         auto splitSharedBytes = [&](LongType columns) {
             const LongType partStride = (D_k / kGdrParts) * columns + kGdrPartPad;
             return static_cast<size_t>(kGdrParts * partStride + 2 * D_k) * sizeof(AccT);
         };
         constexpr LongType kColumnsPerWarp = sd::device::WARP_SIZE / kGdrParts;
-        const LongType maxColumns = static_cast<LongType>(splitBlockCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
+        const LongType maxColumns = static_cast<LongType>(effectiveSplitCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
         LongType chosenColumns = 0;
         LongType fallbackColumns = 0;
         for (LongType columns = maxColumns; columns >= kColumnsPerWarp; columns -= kColumnsPerWarp) {
-            if (D_v % columns != 0 || splitSharedBytes(columns) + kSplitStaticSharedBytes > static_cast<size_t>(maxSharedMemory)) continue;
+            if (D_v % columns != 0 || splitSharedBytes(columns) > splitMaxDynamicShared) continue;
             if (B * H * (D_v / columns) >= static_cast<LongType>(smCount)) {
                 chosenColumns = columns;
                 break;
@@ -1324,18 +1357,21 @@ static void launchGatedDeltaRule(
     // The block cap is the named y (validated by the public entry; this call re-derives the same dims).
     const dim3 sequenceDims =
         gatedDeltaNamedBlockDims("gated_delta_rule_sequence", B * H * ((D_v + 31) / 32), 32, 1024, 32);
-    const LongType kGdrMaxThreads = static_cast<LongType>(sequenceDims.y);
+    size_t seqMaxDynamicShared = 0;
+    unsigned int effectiveSeqCap = sequenceDims.y;
+    gdrKernelLaunchLimits(gatedDeltaRuleSequenceKernel<T>,
+                          maxSharedMemory, sequenceDims.y, seqMaxDynamicShared, effectiveSeqCap);
+    const LongType kGdrMaxThreads = static_cast<LongType>(effectiveSeqCap);
     LongType columnsPerBlock = std::min<LongType>(((D_v + 31) / 32) * 32, kGdrMaxThreads);
     // Shared memory: the [D_k, columns] state tile plus the staged step key and query.
-    constexpr size_t kSeqStaticSharedBytes = (2 + 2 * 32) * sizeof(AccT);
     auto sharedBytes = [&](LongType columns) {
         return static_cast<size_t>(D_k * columns + 2 * D_k) * sizeof(AccT);
     };
-    while (columnsPerBlock > 32 && sharedBytes(columnsPerBlock) + kSeqStaticSharedBytes > static_cast<size_t>(maxSharedMemory)) {
+    while (columnsPerBlock > 32 && sharedBytes(columnsPerBlock) > seqMaxDynamicShared) {
         columnsPerBlock -= 32;
     }
     const size_t tileBytes = std::max<size_t>(sharedBytes(columnsPerBlock), sequenceDims.z);
-    if (tileBytes + kSeqStaticSharedBytes > static_cast<size_t>(maxSharedMemory)) {
+    if (tileBytes > seqMaxDynamicShared) {
         THROW_EXCEPTION("gatedDeltaRule: key head dimension exceeds the shared-memory state tile");
     }
     const LongType tiles = (D_v + columnsPerBlock - 1) / columnsPerBlock;

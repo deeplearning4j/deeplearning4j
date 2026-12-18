@@ -129,6 +129,14 @@ inline int dspVerifyCopyValuesT(void* devicePtr, LongType length, float* hostOut
 inline int dspVerifyCopyValues(void* devicePtr, DataType dtype, LongType length,
                                float* hostOut, int maxVals) {
   if (devicePtr == nullptr || length <= 0 || dtype == DataType::UNKNOWN) return 0;
+#ifdef HAS_FLOAT8
+  if (dtype == DataType::FLOAT8) {
+    return dspVerifyCopyValuesT<float8_e4m3>(devicePtr, length, hostOut, maxVals);
+  }
+  if (dtype == DataType::FLOAT8_E5M2) {
+    return dspVerifyCopyValuesT<float8_e5m2>(devicePtr, length, hostOut, maxVals);
+  }
+#endif
   BUILD_SINGLE_SELECTOR(dtype, return dspVerifyCopyValuesT,
       (devicePtr, length, hostOut, maxVals), SD_COMMON_TYPES);
   return 0;
@@ -147,6 +155,16 @@ inline void dspBytesToFloatT(const uint8_t* raw, float* out, int count) {
 // Dispatch bytes-to-float by runtime DataType.
 inline void dspBytesToFloat(const uint8_t* raw, DataType dtype, float* out, int count) {
   if (dtype == DataType::UNKNOWN || raw == nullptr || out == nullptr || count <= 0) return;
+#ifdef HAS_FLOAT8
+  if (dtype == DataType::FLOAT8) {
+    dspBytesToFloatT<float8_e4m3>(raw, out, count);
+    return;
+  }
+  if (dtype == DataType::FLOAT8_E5M2) {
+    dspBytesToFloatT<float8_e5m2>(raw, out, count);
+    return;
+  }
+#endif
   BUILD_SINGLE_SELECTOR(dtype, dspBytesToFloatT, (raw, out, count), SD_COMMON_TYPES);
 }
 
@@ -166,6 +184,14 @@ inline float dspMaxDiffT(const uint8_t* bufA, const uint8_t* bufB, int count) {
 // Dispatch max-diff comparison by runtime DataType.
 inline float dspMaxDiff(const uint8_t* bufA, const uint8_t* bufB, DataType dtype, int count) {
   if (bufA == nullptr || bufB == nullptr || count <= 0 || dtype == DataType::UNKNOWN) return 0.0f;
+#ifdef HAS_FLOAT8
+  if (dtype == DataType::FLOAT8) {
+    return dspMaxDiffT<float8_e4m3>(bufA, bufB, count);
+  }
+  if (dtype == DataType::FLOAT8_E5M2) {
+    return dspMaxDiffT<float8_e5m2>(bufA, bufB, count);
+  }
+#endif
   BUILD_SINGLE_SELECTOR(dtype, return dspMaxDiffT, (bufA, bufB, count), SD_COMMON_TYPES);
   return 0.0f;
 }
@@ -555,6 +581,16 @@ inline void dspBytesToFloatT(const uint8_t* raw, float* out, int count) {
 
 inline void dspBytesToFloat(const uint8_t* raw, DataType dtype, float* out, int count) {
   if (dtype == DataType::UNKNOWN || raw == nullptr || out == nullptr || count <= 0) return;
+#ifdef HAS_FLOAT8
+  if (dtype == DataType::FLOAT8) {
+    dspBytesToFloatT<float8_e4m3>(raw, out, count);
+    return;
+  }
+  if (dtype == DataType::FLOAT8_E5M2) {
+    dspBytesToFloatT<float8_e5m2>(raw, out, count);
+    return;
+  }
+#endif
   BUILD_SINGLE_SELECTOR(dtype, dspBytesToFloatT, (raw, out, count), SD_COMMON_TYPES);
 }
 
