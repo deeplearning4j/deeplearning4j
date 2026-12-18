@@ -952,6 +952,28 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   stream = &cudaStr;
   sd::graph::DspStreamGuard dspStreamGuard(cudaStr);
 
+  // Scoped non-capturing stream cache: populated inside ensureAndSyncStagingBuffers
+  // only after a real cudaStreamIsCapturing query returns false on cudaStr, and
+  // unconditionally cleared on exit (and by CudaGraphHandle::beginCapture).
+  // Eliminates 2 redundant cudaStreamIsCapturing driver calls per step inside
+  // CudaGraphHandle::launchTracked and TritonGraphBackend::recordArgumentSubmission.
+  extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
+  extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
+  struct ScopedVerifiedNonCapturingGuard {
+    cudaStream_t prevStream;
+    bool prevActive;
+    ScopedVerifiedNonCapturingGuard()
+        : prevStream(tl_dspVerifiedNonCapturingStream),
+          prevActive(tl_dspVerifiedNonCapturingScopeActive) {
+      tl_dspVerifiedNonCapturingStream = nullptr;
+      tl_dspVerifiedNonCapturingScopeActive = true;
+    }
+    ~ScopedVerifiedNonCapturingGuard() {
+      tl_dspVerifiedNonCapturingStream = prevStream;
+      tl_dspVerifiedNonCapturingScopeActive = prevActive;
+    }
+  } verifiedNonCapturingGuard;
+
   // Unified pre-replay sync for all segments: cross-stream ordering + H2D
   // variable inputs + D2D staging. Idempotent (PlanExecutionContext dedup flags).
   // Set GRAPH_REPLAY target: frozen fast path always replays captured graphs.

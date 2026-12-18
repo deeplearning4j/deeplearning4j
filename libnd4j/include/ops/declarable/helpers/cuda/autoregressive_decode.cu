@@ -6500,6 +6500,34 @@ void autoregressiveDecode(
         if (history != inputIds) delete history;
 
         NDArray::registerSpecialUse({sampledToken}, {logitsOutput});
+
+        // Early D2H + event overlap on clean scalar steps: enqueue the 8-byte
+        // sampledToken D2H copy and record tokenReady.event RIGHT AFTER argmax
+        // so updateAttentionMask / fusedScalarPostSampleUpdate overlap on the GPU
+        // while the host wakes up immediately on tokenReady.event instead of
+        // stalling behind cudaStreamSynchronize.
+        LongType* tokenDst = pinnedTokenId ? pinnedTokenId : &stackTokenId;
+        *tokenDst = 0;
+        const bool useTokenReadyEventOverlap =
+            (tokenReady.event != nullptr) &&
+            !DSP_DIAG_ENABLED(KV_CACHE) &&
+            !DSP_DIAG_ENABLED(VERIFY) &&
+            (pinnedPlanOutputSamples == nullptr) &&
+            (pinnedCommittedStateSamples == nullptr) &&
+            !useWindowSubstrate;
+        if (useTokenReadyEventOverlap) {
+            auto earlyReadErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                tokenDst, sampledToken->specialBuffer(), sizeof(LongType),
+                cudaMemcpyDeviceToHost, *stream);
+            REQUIRE_TRUE(earlyReadErr == cudaSuccess, 0,
+                         "autoregressive_decode: early sampled token readback copy failed at step %d: %s",
+                         step, cudaGetErrorString(earlyReadErr));
+            auto evRecErr = cudaEventRecord(tokenReady.event, *stream);
+            REQUIRE_TRUE(evRecErr == cudaSuccess, 0,
+                         "autoregressive_decode: tokenReady event record failed at step %d: %s",
+                         step, cudaGetErrorString(evRecErr));
+        }
+
         if (DSP_DIAG_ENABLED(VERIFY)) {
             LongType emitted = -1;
             cudaMemcpyAsync(&emitted, sampledToken->specialBuffer(), sizeof(LongType), cudaMemcpyDeviceToHost,
@@ -6759,14 +6787,14 @@ void autoregressiveDecode(
         // All GPU work that doesn't need the token ID (KV scatter, mask updates,
         // position updates) is launched ABOVE this point. The sync below waits for
         // everything on the stream, including those overlapped kernels.
-        LongType* tokenDst = pinnedTokenId ? pinnedTokenId : &stackTokenId;
-        *tokenDst = 0;
         auto tSyncStart = stepTimingEnabled ? std::chrono::high_resolution_clock::now() : stepStart;
-        auto tokenReadErr = sd::memory::CudaMemoryPool::memcpyAsync(tokenDst, sampledToken->specialBuffer(),
-                        sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
-        REQUIRE_TRUE(tokenReadErr == cudaSuccess, 0,
-                     "autoregressive_decode: sampled token readback copy failed at step %d: %s",
-                     step, cudaGetErrorString(tokenReadErr));
+        if (!useTokenReadyEventOverlap) {
+            auto tokenReadErr = sd::memory::CudaMemoryPool::memcpyAsync(tokenDst, sampledToken->specialBuffer(),
+                            sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
+            REQUIRE_TRUE(tokenReadErr == cudaSuccess, 0,
+                         "autoregressive_decode: sampled token readback copy failed at step %d: %s",
+                         step, cudaGetErrorString(tokenReadErr));
+        }
         // Gated diagnostic D2H (rides the sync below - no new sync points):
         // sample the first 8 logits of the live row for cross-pipeline value
         // comparison against the MTP rerun's top-8 probe (the 1536-vs-5218 flip).
@@ -6780,7 +6808,14 @@ void autoregressiveDecode(
         // stop matcher, n-gram tables, next input). Stream-scoped; capture is
         // rejected at entry. Throws with the CUDA cause on a stream error.
         plan->noteHostWait();  // THE one host wait of a steady-state decode step
-        sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: sampled token readback");
+        if (useTokenReadyEventOverlap) {
+            const cudaError_t evSyncErr = cudaEventSynchronize(tokenReady.event);
+            REQUIRE_TRUE(evSyncErr == cudaSuccess, 0,
+                         "autoregressive_decode: tokenReady event sync failed at step %d: %s",
+                         step, cudaGetErrorString(evSyncErr));
+        } else {
+            sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: sampled token readback");
+        }
         // Async scatter status precedes the already-required readback on this
         // stream. Reject even a final-token failure without another host wait.
         if (plan->checkKvScatterStatus() != Status::OK) {

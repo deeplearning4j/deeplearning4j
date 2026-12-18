@@ -33,6 +33,13 @@
 #include <helpers/logger.h>
 
 #include <system/env_functions.h>
+
+namespace sd {
+namespace graph {
+thread_local cudaStream_t tl_dspVerifiedNonCapturingStream = nullptr;
+thread_local bool tl_dspVerifiedNonCapturingScopeActive = false;
+}  // namespace graph
+}  // namespace sd
 #include <graph/DspDiagnostics.h>
 
 #include <chrono>
@@ -168,7 +175,12 @@ cudaError_t CudaGraphHandle::launchTracked(cudaStream_t stream) {
     // graph owns completion; all current native-plan delivery launches are real.
     // TLS also covers between-group preparation: only actual stream capture
     // means this launch records nodes instead of executing them.
-    const bool capturing = DebugHelper::streamIsBeingCaptured(&stream);
+    const bool capturing =
+        (sd::graph::tl_dspVerifiedNonCapturingStream != nullptr &&
+         stream == sd::graph::tl_dspVerifiedNonCapturingStream &&
+         !DebugHelper::inCaptureRegion())
+            ? false
+            : DebugHelper::streamIsBeingCaptured(&stream);
     if (!capturing && _launchCompletion == nullptr) {
         // Allocate on the graph's device even if this first submission comes
         // from a caller whose current device differs from its launch stream.
@@ -304,6 +316,7 @@ void CudaGraphHandle::cleanup() {
 }
 
 bool CudaGraphHandle::beginCapture(cudaStream_t stream, cudaStreamCaptureMode mode) {
+    sd::graph::tl_dspVerifiedNonCapturingStream = nullptr;
     std::lock_guard<std::mutex> lock(_mutex);
 
     if (_state == GraphState::CAPTURING) {

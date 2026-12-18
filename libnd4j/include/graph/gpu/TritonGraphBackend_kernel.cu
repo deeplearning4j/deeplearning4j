@@ -1660,9 +1660,17 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
     // merged groups per step (each submitting its whole sub-kernel set) the
     // per-kernel query was a dominating host cost of the decode loop.
     if (!captureChecked) {
-      if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
-        THROW_EXCEPTION("Triton argument submission capture query failed");
-      captureChecked = true;
+      extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
+      if (tl_dspVerifiedNonCapturingStream != nullptr &&
+          reinterpret_cast<cudaStream_t>(rawStream) == tl_dspVerifiedNonCapturingStream &&
+          !DebugHelper::inCaptureRegion()) {
+        capturing = false;
+        captureChecked = true;
+      } else {
+        if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
+          THROW_EXCEPTION("Triton argument submission capture query failed");
+        captureChecked = true;
+      }
     }
     if (!capturing) {
       // One shared cudaEventRecord per submitted graph/segment on the same

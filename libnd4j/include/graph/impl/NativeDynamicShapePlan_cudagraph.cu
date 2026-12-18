@@ -5528,6 +5528,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         lcAlreadyOrderedHint && lcStream2 == alreadyOrderedLcStream && cudaStr == alreadyOrderedDspStream;
     const bool isCapturing = (cudaStr != nullptr) && DebugHelper::streamIsBeingCaptured(&captureProbe);
     waiterStreamNotCapturing = (cudaStr != nullptr) && !isCapturing;
+    {
+      extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
+      extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
+      if (tl_dspVerifiedNonCapturingScopeActive) {
+        tl_dspVerifiedNonCapturingStream = waiterStreamNotCapturing ? cudaStr : nullptr;
+      }
+    }
     if (skipRedundantLcOrder || (lcStream2 != nullptr && lcStream2 == cudaStr)) {
       orderedLcStreamForWaiter = lcStream2;
     } else if (lcStream2 != nullptr && lcStream2 != cudaStr && !isCapturing) {
@@ -6283,7 +6290,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         NDArray* ext = externalArrays[i];
         bool fastManagedHit = false;
         if (mf.bakedAddrPtr != nullptr && mf.liveAddrPtr != nullptr &&
-            ext != nullptr && ext->dataBuffer() != nullptr &&
+            ext != nullptr && !ext->isEmpty() && ext->dataBuffer() != nullptr &&
             !(isExternalInputVariable(i) && !isExternalInputPlaceholder(i) &&
               ext->dataBuffer()->deviceId() != currentDevice)) {
           void* liveAddr = residentDeviceAddress(ext);
@@ -6355,9 +6362,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           if (!writerInputsVerified && wIn.valid) {
             bool inputsMatch = true;
             const int nIn = wIn.numInputs;
+            const bool frozenSlots = planLifecycle_.pointersStable();
             for (int k = 0; k < nIn; ++k) {
-              NDArray* a = resolveCachedIn(wIn.inSrcIdx[k]);
-              if (a != wIn.inArrs[k] || (a != nullptr && a->shapeInfo() != wIn.inShapes[k])) {
+              const int src = wIn.inSrcIdx[k];
+              NDArray* a = resolveCachedIn(src);
+              if (a != wIn.inArrs[k]) {
+                inputsMatch = false;
+                break;
+              }
+              if (!(frozenSlots && src >= 0) && a != nullptr && a->shapeInfo() != wIn.inShapes[k]) {
                 inputsMatch = false;
                 break;
               }
@@ -6430,23 +6443,12 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 #endif
       const int i = cachedVariableExtIndices_[vi];
       NDArray* ext = externalArrays[i];
-      effectiveExternals_[i] = externalArrays[i];  // default passthrough
-      if (!requiredOnDevice[i]) {
-        // No slot on this device reads the input; its consumer device stages it
-        // when that device's segment is bound.
-        skippedOtherDevice++;
-        continue;
-      }
-      if (ext == nullptr || ext->isEmpty()) {
-        skippedEmpty++;
-        continue;
-      }
-
       // Fast exact identity check for steady-state device-managed externals (e.g.
-      // 60 static KV caches) already matching their baked capture address on this device.
+      // 60 static KV caches) already verified non-empty, required-on-device, and
+      // matching their baked capture address in Loop 1.
       if (tl_varManagedHit[vi] != 0) {
         skippedManaged++;
-        effectiveExternals_[i] = externalArrays[i];
+        effectiveExternals_[i] = ext;
         if (fastPublishesInPlaceWrites(i, ext)) {
           ext->tickWriteDevice();
           stampTickedManagedExt(i, ext);
@@ -6455,6 +6457,17 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
                  "STAGING_D2D[%d]: SKIPPED — plan-managed device buffer "
                  "(devAddr=%p), passing through directly",
                  i, residentDeviceAddress(ext));
+        continue;
+      }
+      effectiveExternals_[i] = ext;  // default passthrough
+      if (!requiredOnDevice[i]) {
+        // No slot on this device reads the input; its consumer device stages it
+        // when that device's segment is bound.
+        skippedOtherDevice++;
+        continue;
+      }
+      if (ext == nullptr || ext->isEmpty()) {
+        skippedEmpty++;
         continue;
       }
       if (deviceBakedMap != nullptr && deviceLiveMap != nullptr &&
