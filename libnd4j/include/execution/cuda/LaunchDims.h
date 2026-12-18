@@ -1133,6 +1133,15 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen);
 #define BLOCK_SIZE_MODELOPT_LINEAR_TILED getEnvVariable("BLOCK_SIZE_MODELOPT_LINEAR_TILED", 256)
 #define SHARED_MEM_SIZE_MODELOPT_LINEAR_TILED getEnvVariable("SHARED_MEM_SIZE_MODELOPT_LINEAR_TILED", 0)
 
+// MLX affine-quantized linear projection: general view-safe path and warp-cooperative
+// contiguous fast path (1 warp per output element; BLOCK must stay a warp multiple).
+#define GRID_SIZE_MLX_AFFINE_LINEAR getEnvVariable("GRID_SIZE_MLX_AFFINE_LINEAR", 256)
+#define BLOCK_SIZE_MLX_AFFINE_LINEAR getEnvVariable("BLOCK_SIZE_MLX_AFFINE_LINEAR", 128)
+#define SHARED_MEM_SIZE_MLX_AFFINE_LINEAR getEnvVariable("SHARED_MEM_SIZE_MLX_AFFINE_LINEAR", 0)
+#define GRID_SIZE_MLX_AFFINE_LINEAR_WARP getEnvVariable("GRID_SIZE_MLX_AFFINE_LINEAR_WARP", 1024)
+#define BLOCK_SIZE_MLX_AFFINE_LINEAR_WARP getEnvVariable("BLOCK_SIZE_MLX_AFFINE_LINEAR_WARP", 256)
+#define SHARED_MEM_SIZE_MLX_AFFINE_LINEAR_WARP getEnvVariable("SHARED_MEM_SIZE_MLX_AFFINE_LINEAR_WARP", 0)
+
 // Weight-only quantized GEMM on tensor cores (helpers/cuda/WeightOnlyGemm.cu):
 // BLOCK is fixed by the algorithm (8 split-K warps = 256 threads) and is
 // validated at launch; GRID caps the number of blocks, which grid-stride over

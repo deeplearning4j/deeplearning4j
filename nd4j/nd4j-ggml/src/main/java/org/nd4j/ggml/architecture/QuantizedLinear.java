@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MlxAffineLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 
@@ -63,6 +64,12 @@ public final class QuantizedLinear {
     public static final String FP8_BLOCK_SCALE = ".__fp8_block_scale__";
     /** Optional LONG[2] = [blockN, blockK] companion for {@link #FP8_BLOCK_SCALE}; defaults to [128, 128]. */
     public static final String FP8_BLOCK_SIZE = ".__fp8_block_size__";
+    /** MLX affine quantization scales: [..., N, K / groupSize] floating-point tensor. */
+    public static final String MLX_AFFINE_SCALES = ".__mlx_scales__";
+    /** MLX affine quantization biases: [..., N, K / groupSize] floating-point tensor. */
+    public static final String MLX_AFFINE_BIASES = ".__mlx_biases__";
+    /** MLX affine metadata LONG[3] = [groupSize, bits, logicalK] companion for UINT32 packed weights. */
+    public static final String MLX_AFFINE_META = ".__mlx_meta__";
 
     private QuantizedLinear() {}
 
@@ -104,9 +111,13 @@ public final class QuantizedLinear {
                         + " must have dense [N,K] shape, got " + Arrays.toString(shape));
             }
             value = shape[denseShapeIndex];
-            if (denseShapeIndex == 1 && weights != null
-                    && weights.containsKey(ggufWeightName + MODELOPT_BLOCK_SCALE)) {
-                value = Math.multiplyExact(value, 2L);
+            if (denseShapeIndex == 1 && weights != null) {
+                INDArray mlxMeta = ggufWeightName != null ? weights.get(ggufWeightName + MLX_AFFINE_META) : null;
+                if (mlxMeta != null && mlxMeta.length() >= 3) {
+                    value = mlxMeta.getLong(2);
+                } else if (weights.containsKey(ggufWeightName + MODELOPT_BLOCK_SCALE)) {
+                    value = Math.multiplyExact(value, 2L);
+                }
             }
         }
         if (value <= 0 || value > Integer.MAX_VALUE) {
@@ -151,10 +162,29 @@ public final class QuantizedLinear {
             boolean nvfp4 = weights.containsKey(ggufWeightName + MODELOPT_BLOCK_SCALE);
             boolean fp8 = weights.containsKey(ggufWeightName + MODELOPT_FP8_SCALE);
             boolean fp8Block = weights.containsKey(ggufWeightName + FP8_BLOCK_SCALE);
+            boolean mlxAffine = weights.containsKey(ggufWeightName + MLX_AFFINE_SCALES)
+                    && weights.containsKey(ggufWeightName + MLX_AFFINE_BIASES)
+                    && weights.containsKey(ggufWeightName + MLX_AFFINE_META);
             boolean ggmlPacked = weights.containsKey(ggufWeightName + ".__q__");
-            int quantModes = (nvfp4 ? 1 : 0) + (fp8 ? 1 : 0) + (fp8Block ? 1 : 0) + (ggmlPacked ? 1 : 0);
+            int quantModes = (nvfp4 ? 1 : 0) + (fp8 ? 1 : 0) + (fp8Block ? 1 : 0)
+                    + (mlxAffine ? 1 : 0) + (ggmlPacked ? 1 : 0);
             if (quantModes > 1) {
                 throw new IllegalArgumentException("Conflicting quantization metadata: " + ggufWeightName);
+            }
+            if (mlxAffine) {
+                INDArray metaArr = weights.get(ggufWeightName + MLX_AFFINE_META);
+                int groupSize = (int) metaArr.getLong(0);
+                int bits = (int) metaArr.getLong(1);
+                SDVariable scales = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName, MLX_AFFINE_SCALES);
+                SDVariable biases = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName, MLX_AFFINE_BIASES);
+                boolean requestFloatOut = outputDtype == DataType.FLOAT;
+                SDVariable result = new MlxAffineLinear(
+                        sd, activation, weightVar, scales, biases, groupSize, bits, requestFloatOut).outputVariable();
+                if (result.dataType() != outputDtype) {
+                    result = GGMLDTypePolicy.castTo(result, name, outputDtype);
+                    return result;
+                }
+                return sd.updateVariableNameAndReference(result, name);
             }
             if (nvfp4 || fp8) {
                 SDVariable scale = modelOptConstant(sd, weightVar.name(), weights, ggufWeightName,

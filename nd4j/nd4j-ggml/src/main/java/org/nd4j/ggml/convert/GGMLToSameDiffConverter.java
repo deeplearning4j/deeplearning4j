@@ -169,12 +169,21 @@ public class GGMLToSameDiffConverter {
             if (format == GGMLFormat.GGUF) {
                 try (GGUFReader reader = new GGUFReader(ggmlFile)) {
                     metadata = reader.getMetadata();
+                    log.info("Importing {}: {} (quantMode={})",
+                            ggmlFile.getName(), metadata.describeGgufType(), options.getQuantizationMode());
+                    if (!metadata.isStandaloneModel() && options.getArchitectureOverride() == null) {
+                        throw new GGMLImportException("Cannot import auxiliary GGUF artifact '" + ggmlFile.getName()
+                                + "' as a standalone model (" + metadata.describeGgufType()
+                                + "). Select the main model GGUF instead (mmproj/adapter/imatrix files are auxiliary).");
+                    }
                     architecture = resolveArchitecture(metadata);
                     weights = loadWeightsFromGGUF(reader, metadata.getTensors(), context);
                 }
             } else {
                 try (GGMLReader reader = new GGMLReader(ggmlFile)) {
                     metadata = reader.getMetadata();
+                    log.info("Importing {}: {} (quantMode={})",
+                            ggmlFile.getName(), metadata.describeGgufType(), options.getQuantizationMode());
                     architecture = resolveArchitecture(metadata);
                     weights = loadWeightsFromGGML(reader, metadata.getTensors(), context);
                 }
@@ -201,9 +210,7 @@ public class GGMLToSameDiffConverter {
             } catch (RuntimeException failure) {
                 throw new GGMLImportException("Could not build " + architecture.getName()
                         + " SameDiff graph after loading " + weights.size() + " entries"
-                        + " (modelArchitecture=" + metadata.getArchitecture()
-                        + ", layers=" + metadata.getNumLayers()
-                        + ", hiddenSize=" + metadata.getHiddenSize()
+                        + " (" + metadata.describeGgufType()
                         + ", attentionHeads=" + metadata.getNumAttentionHeads()
                         + ", kvHeads=" + metadata.getNumKVHeads()
                         + ", quantizationMode=" + options.getQuantizationMode() + ")", failure);

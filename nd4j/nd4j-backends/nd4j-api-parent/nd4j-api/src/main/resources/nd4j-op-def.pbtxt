@@ -20869,6 +20869,50 @@ opList {
   }
 }
 opList {
+  name: "mlx_affine_linear"
+  argDescriptor {
+    name: "groupSize"
+    argType: INT64
+  }
+  argDescriptor {
+    name: "bits"
+    argType: INT64
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "floatOutput"
+    argType: INT64
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "dtype"
+    argType: DATA_TYPE
+  }
+  argDescriptor {
+    name: "input"
+    argType: INPUT_TENSOR
+  }
+  argDescriptor {
+    name: "w"
+    argType: INPUT_TENSOR
+    argIndex: 1
+  }
+  argDescriptor {
+    name: "scales"
+    argType: INPUT_TENSOR
+    argIndex: 2
+  }
+  argDescriptor {
+    name: "biases"
+    argType: INPUT_TENSOR
+    argIndex: 3
+  }
+  argDescriptor {
+    name: "outputs"
+    argType: OUTPUT_TENSOR
+  }
+}
+opList {
   name: "moe_expert_ffn"
   argDescriptor {
     name: "dtype"

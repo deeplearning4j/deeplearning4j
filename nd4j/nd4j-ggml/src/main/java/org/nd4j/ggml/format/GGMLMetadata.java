@@ -26,6 +26,7 @@ import lombok.Data;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -42,6 +43,52 @@ public class GGMLMetadata {
      * Source file format
      */
     private GGMLFormat format;
+
+    /**
+     * GGUF container version (2 or 3 for GGUF; 0 for legacy GGML)
+     */
+    private int ggufVersion;
+
+    /**
+     * GGUF artifact role (e.g. {@code "model"}, {@code "embedding"}, {@code "reranker"},
+     * {@code "mmproj-vision"}, {@code "mmproj-audio"}, {@code "adapter:lora"}, {@code "imatrix"})
+     */
+    private String generalType;
+
+    /**
+     * Optional {@code general.size_label} (e.g. {@code "35B-A3B"}, {@code "8B"})
+     */
+    private String sizeLabel;
+
+    /**
+     * Raw GGUF {@code general.file_type} code, or {@code -1} when absent
+     */
+    @Builder.Default
+    private int fileTypeCode = -1;
+
+    /**
+     * Decoded GGUF {@code general.file_type} enum, or {@code null} when absent/unknown
+     */
+    private GGUFFileType fileType;
+
+    /**
+     * GGUF {@code general.quantization_version}, or {@code 0} when absent
+     */
+    private int quantizationVersion;
+
+    /**
+     * Split shard index (0-based) and total shard count ({@code 1} for non-split files)
+     */
+    private int splitNo;
+
+    @Builder.Default
+    private int splitCount = 1;
+
+    /**
+     * Histogram of tensor {@link GGMLDataType}s present in the file
+     */
+    @Builder.Default
+    private Map<GGMLDataType, Integer> tensorDataTypeCounts = new LinkedHashMap<>();
 
     /**
      * Model architecture (e.g., "llama", "bert", "gpt2")
@@ -197,8 +244,20 @@ public class GGMLMetadata {
      * Create metadata from a GGUF header
      */
     public static GGMLMetadata fromGGUF(GGUFHeader header, List<GGMLTensorInfo> tensors) {
+        List<GGMLTensorInfo> safeTensors = tensors != null ? tensors : new ArrayList<>();
+        Map<GGMLDataType, Integer> dtypeCounts = computeTensorDataTypeCounts(safeTensors);
+        int fileTypeCode = header.getFileTypeCode();
         return GGMLMetadata.builder()
                 .format(GGMLFormat.GGUF)
+                .ggufVersion(header.getVersion())
+                .generalType(header.getGeneralType())
+                .sizeLabel(header.getSizeLabel())
+                .fileTypeCode(fileTypeCode)
+                .fileType(fileTypeCode >= 0 ? GGUFFileType.fromCode(fileTypeCode) : null)
+                .quantizationVersion(header.getQuantizationVersion())
+                .splitNo(header.getSplitNo())
+                .splitCount(header.getSplitCount())
+                .tensorDataTypeCounts(dtypeCounts)
                 .architecture(header.getArchitecture())
                 .modelName(header.getModelName())
                 .numLayers(header.getBlockCount())
@@ -224,10 +283,145 @@ public class GGMLMetadata {
                 .expertFeedForwardLength(header.getExpertFeedForwardLength())
                 .expertSharedFeedForwardLength(header.getExpertSharedFeedForwardLength())
                 .attentionRecurrentLayers(header.getAttentionRecurrentLayers())
-                .tensors(tensors != null ? tensors : new ArrayList<>())
+                .tensors(safeTensors)
                 .rawMetadata(header.getMetadata())
                 .tokenizerInfo(TokenizerInfo.fromGGUFHeader(header))
                 .build();
+    }
+
+    private static Map<GGMLDataType, Integer> computeTensorDataTypeCounts(List<GGMLTensorInfo> tensors) {
+        Map<GGMLDataType, Integer> counts = new LinkedHashMap<>();
+        if (tensors == null) {
+            return counts;
+        }
+        for (GGMLTensorInfo t : tensors) {
+            if (t != null && t.getDataType() != null) {
+                counts.merge(t.getDataType(), 1, Integer::sum);
+            }
+        }
+        return counts;
+    }
+
+    /**
+     * Human-readable quantization/type label: declared {@code general.file_type} short name when
+     * present, otherwise the dominant quantized tensor type (or dominant float type) in the archive.
+     */
+    public String getEffectiveQuantizationName() {
+        if (fileType != null) {
+            return fileType.getShortName();
+        }
+        if (fileTypeCode >= 0) {
+            return GGUFFileType.shortNameForCode(fileTypeCode);
+        }
+        Map<GGMLDataType, Integer> counts = (tensorDataTypeCounts != null && !tensorDataTypeCounts.isEmpty())
+                ? tensorDataTypeCounts
+                : computeTensorDataTypeCounts(tensors);
+        GGMLDataType bestQuant = null;
+        int bestQuantCount = -1;
+        GGMLDataType bestAny = null;
+        int bestAnyCount = -1;
+        for (Map.Entry<GGMLDataType, Integer> entry : counts.entrySet()) {
+            GGMLDataType dt = entry.getKey();
+            int c = entry.getValue();
+            if (c > bestAnyCount) {
+                bestAnyCount = c;
+                bestAny = dt;
+            }
+            if (dt.isQuantized() && c > bestQuantCount) {
+                bestQuantCount = c;
+                bestQuant = dt;
+            }
+        }
+        GGMLDataType chosen = bestQuant != null ? bestQuant : bestAny;
+        return chosen != null ? shortTensorTypeName(chosen) : "unknown";
+    }
+
+    private static String shortTensorTypeName(GGMLDataType dt) {
+        String name = dt.name();
+        return name.startsWith("GGML_TYPE_") ? name.substring("GGML_TYPE_".length()) : name;
+    }
+
+    /**
+     * Returns {@code false} for auxiliary non-standalone GGUF artifacts (LoRA/control-vector adapters,
+     * importance matrices, multimodal mmproj projectors, or MTP sidecars) that cannot be imported as a
+     * standalone text/embedding model.
+     */
+    public boolean isStandaloneModel() {
+        if (generalType == null || generalType.isEmpty()) {
+            return true;
+        }
+        String gt = generalType.toLowerCase(Locale.ROOT);
+        return !gt.startsWith("adapter") && !gt.equals("imatrix") && !gt.startsWith("mmproj") && !gt.startsWith("mtp");
+    }
+
+    /**
+     * Concise one-line description of the detected GGUF/GGML type, architecture, quantization scheme,
+     * dimensions, shard count, and tensor dtype breakdown so users know what is being imported.
+     */
+    public String describeGgufType() {
+        StringBuilder sb = new StringBuilder();
+        if (format == GGMLFormat.GGUF) {
+            sb.append("GGUF");
+            if (ggufVersion > 0) {
+                sb.append(" v").append(ggufVersion);
+            }
+        } else {
+            sb.append(format != null ? format.name() : "GGML");
+        }
+        if (generalType != null && !generalType.isEmpty()) {
+            sb.append(" [").append(generalType).append("]");
+        }
+        if (architecture != null && !architecture.isEmpty()) {
+            sb.append(" arch=").append(architecture);
+        }
+        if (sizeLabel != null && !sizeLabel.isEmpty()) {
+            sb.append(" size=").append(sizeLabel);
+        }
+        String quant = getEffectiveQuantizationName();
+        sb.append(" quant=").append(quant);
+        if (fileTypeCode >= 0) {
+            sb.append(" (file_type=").append(fileTypeCode);
+            if (quantizationVersion > 0) {
+                sb.append(", qver=").append(quantizationVersion);
+            }
+            sb.append(")");
+        }
+        if (numLayers > 0) {
+            sb.append(" layers=").append(numLayers);
+        }
+        if (hiddenSize > 0) {
+            sb.append(" hidden=").append(hiddenSize);
+        }
+        if (expertCount > 0) {
+            sb.append(" experts=").append(expertCount);
+            if (expertUsedCount > 0) {
+                sb.append("(top-").append(expertUsedCount).append(")");
+            }
+        }
+        if (contextLength > 0) {
+            sb.append(" ctx=").append(contextLength);
+        }
+        if (splitCount > 1) {
+            sb.append(" shards=").append(splitCount);
+        }
+        Map<GGMLDataType, Integer> counts = (tensorDataTypeCounts != null && !tensorDataTypeCounts.isEmpty())
+                ? tensorDataTypeCounts
+                : computeTensorDataTypeCounts(tensors);
+        if (!counts.isEmpty()) {
+            sb.append(" tensors=").append(tensors != null ? tensors.size() : 0).append(" {");
+            int shown = 0;
+            for (Map.Entry<GGMLDataType, Integer> entry : counts.entrySet()) {
+                if (shown > 0) sb.append(", ");
+                if (shown >= 6) {
+                    sb.append("...");
+                    break;
+                }
+                sb.append(shortTensorTypeName(entry.getKey())).append(":").append(entry.getValue());
+                shown++;
+            }
+            sb.append("}");
+        }
+        return sb.toString();
     }
 
     /**

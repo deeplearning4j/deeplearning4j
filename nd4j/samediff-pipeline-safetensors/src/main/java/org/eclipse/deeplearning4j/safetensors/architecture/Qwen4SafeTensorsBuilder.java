@@ -120,8 +120,10 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             return false;
         }
         // Vision encoder weights are not consumed by the text decoder graph; skipping them
-        // avoids unnecessary disk I/O and RAM on multimodal checkpoints (e.g. Qwen3.8-Flash-Next).
-        return !tensorName.startsWith("model.visual.") && !tensorName.startsWith("visual.");
+        // avoids unnecessary disk I/O and RAM on multimodal checkpoints (e.g. Qwen3.8-Flash-Next, MLX VLMs).
+        return !tensorName.startsWith("model.visual.")
+                && !tensorName.startsWith("visual.")
+                && !tensorName.startsWith("vision_tower.");
     }
 
     @Override
@@ -147,10 +149,11 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         Map<String, Object> textCfg = extractTextConfig(config);
         ArchitectureConfig archConfig = parseArchitectureConfig(config);
         long[] fp8BlockSize = parseFp8BlockSize(config, textCfg);
+        Map<String, Object> mlxQuantCfg = extractMlxQuantConfig(config, textCfg);
         ConversionOptions effectiveOptions = options != null ? options : ConversionOptions.forInference();
         DataType targetDtype = effectiveOptions.getTargetDataType();
 
-        Map<String, INDArray> canonical = translateWeights(weights, archConfig, fp8BlockSize, targetDtype);
+        Map<String, INDArray> canonical = translateWeights(weights, archConfig, fp8BlockSize, targetDtype, mlxQuantCfg);
         if (archConfig.getNumMtpLayers() > 0) {
             String ehKey = "blk." + archConfig.getNumLayers() + ".nextn.eh_proj.weight";
             if (!canonical.containsKey(ehKey)) {
@@ -360,36 +363,52 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                                                          ArchitectureConfig config,
                                                          long[] fp8BlockSize,
                                                          DataType targetDtype) {
+        return translateWeights(hfWeights, config, fp8BlockSize, targetDtype, Map.of());
+    }
+
+    /**
+     * Translate HuggingFace or MLX-affine SafeTensors weight map to canonical GGUF names accepted by
+     * {@link Qwen4Architecture}, preserving FP8 and MLX-affine packed storage.
+     */
+    public static Map<String, INDArray> translateWeights(Map<String, INDArray> hfWeights,
+                                                         ArchitectureConfig config,
+                                                         long[] fp8BlockSize,
+                                                         DataType targetDtype,
+                                                         Map<String, Object> mlxQuantCfg) {
         Map<String, INDArray> out = new LinkedHashMap<>();
         String lmPrefix = detectLanguageModelPrefix(hfWeights);
+        Map<String, Object> quantCfg = mlxQuantCfg != null ? mlxQuantCfg : Map.of();
 
-        // Embeddings and head
-        putWeightAny(out, hfWeights, "token_embd.weight", fp8BlockSize, targetDtype,
-                lmPrefix + "embed_tokens.weight");
-        putWeightAny(out, hfWeights, "output.weight", fp8BlockSize, targetDtype,
-                "lm_head.weight", lmPrefix + "lm_head.weight");
+        // Embeddings and head (dequantize affine-quantized embed_tokens so sd.gather runs directly)
+        String embKey = lmPrefix + "embed_tokens.weight";
+        if (hfWeights.containsKey(embKey)) {
+            out.put("token_embd.weight",
+                    dequantizeIfMlxAffine(hfWeights, embKey, quantCfg, targetDtype));
+        }
+        putWeightAny(out, hfWeights, "output.weight", fp8BlockSize, targetDtype, quantCfg,
+                "lm_head.weight", "language_model.lm_head.weight", lmPrefix + "lm_head.weight");
 
         // Final Hyper-Connection mixer (official HF qwen4_exp names + short aliases)
         putRmsNormPlusOneAny(out, hfWeights, "output_hc_norm.weight",
                 lmPrefix + "hyper_connection_mixer.hc_norm.weight",
                 lmPrefix + "hyper_connection_mixer.norm.weight");
-        putWeightAny(out, hfWeights, "output_hc_down.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, "output_hc_down.weight", fp8BlockSize, targetDtype, quantCfg,
                 lmPrefix + "hyper_connection_mixer.input_mix_weight_down.weight",
                 lmPrefix + "hyper_connection_mixer.down.weight");
-        putWeightAny(out, hfWeights, "output_hc_up.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, "output_hc_up.weight", fp8BlockSize, targetDtype, quantCfg,
                 lmPrefix + "hyper_connection_mixer.input_mix_weight_up.weight",
                 lmPrefix + "hyper_connection_mixer.up.weight");
         putRmsNormPlusOneAny(out, hfWeights, "output_norm.weight",
                 lmPrefix + "norm.weight");
 
-        // Shared PLE table (monolithic, ngram_embedding.shard_*, or ngram_embedding_parts.*)
-        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config, targetDtype);
+        // Shared PLE table (monolithic, ngram_embedding.shard_*, ngram_embedding.shards.*, or ngram_embedding_parts.*)
+        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config, targetDtype, quantCfg);
 
         // Trunk layers 0 .. numLayers - 1
         int numLayers = config.getNumLayers();
         for (int i = 0; i < numLayers; i++) {
             translateLayerWeights(out, hfWeights, lmPrefix + "layers." + i + ".", "blk." + i + ".",
-                    config, fp8BlockSize, targetDtype);
+                    config, fp8BlockSize, targetDtype, quantCfg);
         }
 
         // MTP predictor layers (official HF mtp.* layout OR lmPrefix + layers.<numLayers + m>)
@@ -400,7 +419,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             String altLayerPrefix = lmPrefix + "layers." + layerIdx + ".";
             boolean usesMtpPrefix = hasAnyKeyWithPrefix(hfWeights, mtpLayerPrefix);
             translateLayerWeights(out, hfWeights, usesMtpPrefix ? mtpLayerPrefix : altLayerPrefix,
-                    blk, config, fp8BlockSize, targetDtype);
+                    blk, config, fp8BlockSize, targetDtype, quantCfg);
 
             String nextnPrefix = blk + "nextn.";
             putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "enorm.weight",
@@ -411,15 +430,13 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                     "mtp.layers." + m + ".pre_fc_norm_hidden.weight");
 
             // Official HF Qwen4Exp splits eh_proj into mtp.fc_embedding.weight [D,D] and mtp.fc_hidden.weight [D,D]
-            INDArray fcEmb = hfWeights.get("mtp.fc_embedding.weight");
-            INDArray fcHid = hfWeights.get("mtp.fc_hidden.weight");
-            if (fcEmb != null && fcHid != null) {
-                INDArray fusedEh = Nd4j.concat(1,
-                        convertDenseWeight(fcEmb, targetDtype),
-                        convertDenseWeight(fcHid, targetDtype));
+            if (hfWeights.containsKey("mtp.fc_embedding.weight") && hfWeights.containsKey("mtp.fc_hidden.weight")) {
+                INDArray fcEmb = dequantizeIfMlxAffine(hfWeights, "mtp.fc_embedding.weight", quantCfg, targetDtype);
+                INDArray fcHid = dequantizeIfMlxAffine(hfWeights, "mtp.fc_hidden.weight", quantCfg, targetDtype);
+                INDArray fusedEh = Nd4j.concat(1, fcEmb, fcHid);
                 out.put(nextnPrefix + "eh_proj.weight", fusedEh);
             } else {
-                putWeightAny(out, hfWeights, nextnPrefix + "eh_proj.weight", fp8BlockSize, targetDtype,
+                putWeightAny(out, hfWeights, nextnPrefix + "eh_proj.weight", fp8BlockSize, targetDtype, quantCfg,
                         "mtp.eh_proj.weight", "mtp.fc.weight");
             }
 
@@ -427,17 +444,19 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "hc_head_norm.weight",
                     "mtp.hyper_connection_mixer.hc_norm.weight",
                     "mtp.hyper_connection_mixer.norm.weight");
-            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_down.weight", fp8BlockSize, targetDtype,
+            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_down.weight", fp8BlockSize, targetDtype, quantCfg,
                     "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
                     "mtp.hyper_connection_mixer.down.weight");
-            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_up.weight", fp8BlockSize, targetDtype,
+            putWeightAny(out, hfWeights, nextnPrefix + "hc_head_up.weight", fp8BlockSize, targetDtype, quantCfg,
                     "mtp.hyper_connection_mixer.input_mix_weight_up.weight",
                     "mtp.hyper_connection_mixer.up.weight");
 
             // Optional dedicated MTP embedding / head weights
-            putWeightAny(out, hfWeights, nextnPrefix + "embed_tokens.weight", fp8BlockSize, targetDtype,
-                    "mtp.embed_tokens.weight");
-            putWeightAny(out, hfWeights, nextnPrefix + "shared_head_head.weight", fp8BlockSize, targetDtype,
+            if (hfWeights.containsKey("mtp.embed_tokens.weight")) {
+                out.put(nextnPrefix + "embed_tokens.weight",
+                        dequantizeIfMlxAffine(hfWeights, "mtp.embed_tokens.weight", quantCfg, targetDtype));
+            }
+            putWeightAny(out, hfWeights, nextnPrefix + "shared_head_head.weight", fp8BlockSize, targetDtype, quantCfg,
                     "mtp.shared_head.head.weight", "mtp.lm_head.weight");
             putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "shared_head_norm.weight",
                     "mtp.shared_head.norm.weight", "mtp.norm.weight");
@@ -449,30 +468,30 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     private static void translateLayerWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                               String hfLayer, String blk,
                                               ArchitectureConfig config, long[] fp8BlockSize,
-                                              DataType targetDtype) {
+                                              DataType targetDtype, Map<String, Object> quantCfg) {
         // Attention & MLP Hyper-Connections (official HF qwen4_exp names + short aliases)
         putRmsNormPlusOneAny(out, hfWeights, blk + "hc_attn_norm.weight",
                 hfLayer + "attn_hyper_connection.hc_norm.weight",
                 hfLayer + "attn_hyper_connection.norm.weight");
-        putWeightAny(out, hfWeights, blk + "hc_attn_down.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_attn_down.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "attn_hyper_connection.input_mix_weight_down.weight",
                 hfLayer + "attn_hyper_connection.down.weight");
-        putWeightAny(out, hfWeights, blk + "hc_attn_up.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_attn_up.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "attn_hyper_connection.input_mix_weight_up.weight",
                 hfLayer + "attn_hyper_connection.up.weight");
-        putWeightAny(out, hfWeights, blk + "hc_attn_inject.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_attn_inject.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "attn_hyper_connection.block_inject_weight.weight");
 
         putRmsNormPlusOneAny(out, hfWeights, blk + "hc_ffn_norm.weight",
                 hfLayer + "mlp_hyper_connection.hc_norm.weight",
                 hfLayer + "mlp_hyper_connection.norm.weight");
-        putWeightAny(out, hfWeights, blk + "hc_ffn_down.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_ffn_down.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp_hyper_connection.input_mix_weight_down.weight",
                 hfLayer + "mlp_hyper_connection.down.weight");
-        putWeightAny(out, hfWeights, blk + "hc_ffn_up.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_ffn_up.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp_hyper_connection.input_mix_weight_up.weight",
                 hfLayer + "mlp_hyper_connection.up.weight");
-        putWeightAny(out, hfWeights, blk + "hc_ffn_inject.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "hc_ffn_inject.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp_hyper_connection.block_inject_weight.weight");
 
         // Standard norms (when hc == 1)
@@ -482,15 +501,15 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 hfLayer + "post_attention_layernorm.weight");
 
         // Linear attention (GDN)
-        putWeightAny(out, hfWeights, blk + "attn_qkv.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_qkv.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "linear_attn.in_proj_qkv.weight");
-        putWeightAny(out, hfWeights, blk + "attn_gate.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_gate.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "linear_attn.in_proj_z.weight");
-        putWeightAny(out, hfWeights, blk + "ssm_beta.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ssm_beta.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "linear_attn.in_proj_b.weight");
-        putWeightAny(out, hfWeights, blk + "ssm_alpha.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ssm_alpha.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "linear_attn.in_proj_a.weight");
-        putWeightAny(out, hfWeights, blk + "ssm_out.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ssm_out.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "linear_attn.out_proj.weight");
         putConv1dWeightAny(out, hfWeights, blk + "ssm_conv1d.weight", targetDtype,
                 hfLayer + "linear_attn.conv1d.weight");
@@ -507,13 +526,13 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         }
 
         // Full / QSA Attention
-        putWeightAny(out, hfWeights, blk + "attn_q.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_q.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "self_attn.q_proj.weight");
-        putWeightAny(out, hfWeights, blk + "attn_k.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_k.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "self_attn.k_proj.weight");
-        putWeightAny(out, hfWeights, blk + "attn_v.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_v.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "self_attn.v_proj.weight");
-        putWeightAny(out, hfWeights, blk + "attn_output.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "attn_output.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "self_attn.o_proj.weight");
         putRmsNormPlusOneAny(out, hfWeights, blk + "attn_q_norm.weight",
                 hfLayer + "self_attn.q_norm.weight");
@@ -522,12 +541,12 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
         // QSA Indexer (split fused index_qk_proj or copy separate q/k)
         translateQsaIndexerWeights(out, hfWeights, hfLayer + "self_attn.indexer.", blk + "indexer.",
-                config, fp8BlockSize, targetDtype);
+                config, fp8BlockSize, targetDtype, quantCfg);
 
         // PLE / Engram (official HF qwen4_exp names + aliases)
-        putWeightAny(out, hfWeights, blk + "ple_key.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ple_key.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "ple.key_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ple_value.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ple_value.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "ple.value_proj.weight");
         putRmsNormPlusOneAny(out, hfWeights, blk + "ple_norm_key.weight",
                 hfLayer + "ple.norm_key.weight", hfLayer + "ple.key_norm.weight");
@@ -538,26 +557,30 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         putConv1dWeightAny(out, hfWeights, blk + "ple_conv1d.weight", targetDtype,
                 hfLayer + "ple.conv1d.weight", hfLayer + "ple.conv.weight");
 
-        // FFN (Dense or MoE)
-        putWeightAny(out, hfWeights, blk + "ffn_gate.weight", fp8BlockSize, targetDtype,
+        // FFN (Dense or MoE, including MLX switch_mlp layout)
+        putWeightAny(out, hfWeights, blk + "ffn_gate.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.gate_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_up.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_up.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.up_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_down.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_down.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.down_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_gate_inp.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_gate_inp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.gate.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_gate_up_exps.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_gate_up_exps.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.experts.gate_up_proj");
-        putWeightAny(out, hfWeights, blk + "ffn_down_exps.weight", fp8BlockSize, targetDtype,
-                hfLayer + "mlp.experts.down_proj");
-        putWeightAny(out, hfWeights, blk + "ffn_gate_shexp.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_gate_exps.weight", fp8BlockSize, targetDtype, quantCfg,
+                hfLayer + "mlp.switch_mlp.gate_proj.weight", hfLayer + "mlp.experts.gate_proj");
+        putWeightAny(out, hfWeights, blk + "ffn_up_exps.weight", fp8BlockSize, targetDtype, quantCfg,
+                hfLayer + "mlp.switch_mlp.up_proj.weight", hfLayer + "mlp.experts.up_proj");
+        putWeightAny(out, hfWeights, blk + "ffn_down_exps.weight", fp8BlockSize, targetDtype, quantCfg,
+                hfLayer + "mlp.experts.down_proj", hfLayer + "mlp.switch_mlp.down_proj.weight");
+        putWeightAny(out, hfWeights, blk + "ffn_gate_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.shared_expert.gate_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_up_shexp.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_up_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.shared_expert.up_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_down_shexp.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_down_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.shared_expert.down_proj.weight");
-        putWeightAny(out, hfWeights, blk + "ffn_gate_inp_shexp.weight", fp8BlockSize, targetDtype,
+        putWeightAny(out, hfWeights, blk + "ffn_gate_inp_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.shared_expert_gate.weight");
     }
 
@@ -573,7 +596,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     private static void translateQsaIndexerWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                                    String hfIdxPrefix, String blkIdxPrefix,
                                                    ArchitectureConfig config, long[] fp8BlockSize,
-                                                   DataType targetDtype) {
+                                                   DataType targetDtype, Map<String, Object> quantCfg) {
         String fusedKey = hfIdxPrefix + "index_qk_proj.weight";
         if (hfWeights.containsKey(fusedKey)) {
             INDArray qk = hfWeights.get(fusedKey);
@@ -581,45 +604,68 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             int idxHeads = config.getIndexerNumHeads() > 0 ? config.getIndexerNumHeads() : 4;
             int qRows = idxHeads * idxDim;
             int totalRows = (int) qk.size(0);
-            INDArray qPart = convertDenseWeight(
-                    qk.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup(), targetDtype);
-            INDArray kPart = convertDenseWeight(
-                    qk.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup(), targetDtype);
-            out.put(blkIdxPrefix + "q_proj.weight", qPart);
-            out.put(blkIdxPrefix + "k_proj.weight", kPart);
 
-            String fusedScaleKey = hfIdxPrefix + "index_qk_proj.weight_scale_inv";
-            if (hfWeights.containsKey(fusedScaleKey)) {
-                INDArray scale = hfWeights.get(fusedScaleKey);
-                long blockN = fp8BlockSize[0];
-                if (qRows % blockN == 0) {
-                    int qBlocks = (int) (qRows / blockN);
-                    int totalBlocks = (int) scale.size(0);
-                    out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.FP8_BLOCK_SCALE,
-                            scale.get(NDArrayIndex.interval(0, qBlocks), NDArrayIndex.all()).dup());
-                    out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.FP8_BLOCK_SIZE,
-                            Nd4j.createFromArray(fp8BlockSize));
-                    out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.FP8_BLOCK_SCALE,
-                            scale.get(NDArrayIndex.interval(qBlocks, totalBlocks), NDArrayIndex.all()).dup());
-                    out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.FP8_BLOCK_SIZE,
-                            Nd4j.createFromArray(fp8BlockSize));
+            String fusedBase = hfIdxPrefix + "index_qk_proj";
+            INDArray mlxScales = hfWeights.get(fusedBase + ".scales");
+            INDArray mlxBiases = hfWeights.get(fusedBase + ".biases");
+            if (qk.dataType() == DataType.UINT32 && mlxScales != null && mlxBiases != null) {
+                INDArray meta = buildMlxAffineMeta(qk, mlxScales, fusedBase, quantCfg);
+                out.put(blkIdxPrefix + "q_proj.weight",
+                        qk.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.MLX_AFFINE_SCALES,
+                        mlxScales.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.MLX_AFFINE_BIASES,
+                        mlxBiases.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.MLX_AFFINE_META, meta);
+
+                out.put(blkIdxPrefix + "k_proj.weight",
+                        qk.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.MLX_AFFINE_SCALES,
+                        mlxScales.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.MLX_AFFINE_BIASES,
+                        mlxBiases.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup());
+                out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.MLX_AFFINE_META, meta);
+            } else {
+                INDArray qPart = convertDenseWeight(
+                        qk.get(NDArrayIndex.interval(0, qRows), NDArrayIndex.all()).dup(), targetDtype);
+                INDArray kPart = convertDenseWeight(
+                        qk.get(NDArrayIndex.interval(qRows, totalRows), NDArrayIndex.all()).dup(), targetDtype);
+                out.put(blkIdxPrefix + "q_proj.weight", qPart);
+                out.put(blkIdxPrefix + "k_proj.weight", kPart);
+
+                String fusedScaleKey = hfIdxPrefix + "index_qk_proj.weight_scale_inv";
+                if (hfWeights.containsKey(fusedScaleKey)) {
+                    INDArray scale = hfWeights.get(fusedScaleKey);
+                    long blockN = fp8BlockSize[0];
+                    if (qRows % blockN == 0) {
+                        int qBlocks = (int) (qRows / blockN);
+                        int totalBlocks = (int) scale.size(0);
+                        out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.FP8_BLOCK_SCALE,
+                                scale.get(NDArrayIndex.interval(0, qBlocks), NDArrayIndex.all()).dup());
+                        out.put(blkIdxPrefix + "q_proj.weight" + QuantizedLinear.FP8_BLOCK_SIZE,
+                                Nd4j.createFromArray(fp8BlockSize));
+                        out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.FP8_BLOCK_SCALE,
+                                scale.get(NDArrayIndex.interval(qBlocks, totalBlocks), NDArrayIndex.all()).dup());
+                        out.put(blkIdxPrefix + "k_proj.weight" + QuantizedLinear.FP8_BLOCK_SIZE,
+                                Nd4j.createFromArray(fp8BlockSize));
+                    }
                 }
             }
         } else {
-            putWeightAny(out, hfWeights, blkIdxPrefix + "q_proj.weight", fp8BlockSize, targetDtype,
+            putWeightAny(out, hfWeights, blkIdxPrefix + "q_proj.weight", fp8BlockSize, targetDtype, quantCfg,
                     hfIdxPrefix + "index_q_proj.weight");
-            putWeightAny(out, hfWeights, blkIdxPrefix + "k_proj.weight", fp8BlockSize, targetDtype,
+            putWeightAny(out, hfWeights, blkIdxPrefix + "k_proj.weight", fp8BlockSize, targetDtype, quantCfg,
                     hfIdxPrefix + "index_k_proj.weight");
         }
         putRmsNormPlusOneAny(out, hfWeights, blkIdxPrefix + "q_norm.weight",
-                hfIdxPrefix + "q_layernorm.weight");
+                hfIdxPrefix + "q_layernorm.weight", hfIdxPrefix + "q_norm.weight");
         putRmsNormPlusOneAny(out, hfWeights, blkIdxPrefix + "k_norm.weight",
-                hfIdxPrefix + "k_layernorm.weight");
+                hfIdxPrefix + "k_layernorm.weight", hfIdxPrefix + "k_norm.weight");
     }
 
     private static void assemblePleEmbeddingTable(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                                   String lmPrefix, ArchitectureConfig config,
-                                                  DataType targetDtype) {
+                                                  DataType targetDtype, Map<String, Object> quantCfg) {
         if (config.getPleLayerIds() == null || config.getPleLayerIds().isEmpty()) {
             return;
         }
@@ -633,36 +679,45 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
         String monoKey = pleEmbPrefix + "ngram_embedding.weight";
         if (hfWeights.containsKey(monoKey)) {
-            out.put("per_layer_token_embd.weight", convertDenseWeight(hfWeights.get(monoKey), targetDtype));
+            out.put("per_layer_token_embd.weight",
+                    dequantizeIfMlxAffine(hfWeights, monoKey, quantCfg, targetDtype));
             return;
         }
 
-        // Check both official HF ngram_embedding.shard_<p>.weight and legacy ngram_embedding_parts.<p>.weight
-        List<INDArray> parts = collectIndexedShards(hfWeights, pleEmbPrefix + "ngram_embedding.shard_", ".weight");
-        if (parts.isEmpty()) {
-            parts = collectIndexedShards(hfWeights, pleEmbPrefix + "ngram_embedding_parts.", ".weight");
+        // Check HF ngram_embedding.shard_<p>.weight, MLX ngram_embedding.shards.<p>.weight, and legacy ngram_embedding_parts.<p>.weight
+        List<String> partKeys = collectIndexedShardKeys(hfWeights, pleEmbPrefix + "ngram_embedding.shard_", ".weight");
+        if (partKeys.isEmpty()) {
+            partKeys = collectIndexedShardKeys(hfWeights, pleEmbPrefix + "ngram_embedding.shards.", ".weight");
         }
-        if (parts.isEmpty()) {
+        if (partKeys.isEmpty()) {
+            partKeys = collectIndexedShardKeys(hfWeights, pleEmbPrefix + "ngram_embedding_parts.", ".weight");
+        }
+        if (partKeys.isEmpty()) {
             return;
         }
-        if (parts.size() == 1) {
-            out.put("per_layer_token_embd.weight", convertDenseWeight(parts.get(0), targetDtype));
+        if (partKeys.size() == 1) {
+            out.put("per_layer_token_embd.weight",
+                    dequantizeIfMlxAffine(hfWeights, partKeys.get(0), quantCfg, targetDtype));
             return;
         }
 
         long totalRows = 0;
-        long cols = parts.get(0).size(1);
-        DataType tableDtype = targetDtype != null ? targetDtype : parts.get(0).dataType();
-        for (INDArray shard : parts) {
-            totalRows += shard.size(0);
+        long cols = resolveLogicalCols(hfWeights, partKeys.get(0), quantCfg);
+        DataType firstRawDtype = hfWeights.get(partKeys.get(0)).dataType();
+        DataType tableDtype = targetDtype != null
+                ? targetDtype
+                : (firstRawDtype.isFPType() ? firstRawDtype : DataType.BFLOAT16);
+        for (String key : partKeys) {
+            totalRows += hfWeights.get(key).size(0);
         }
         INDArray combined = Nd4j.createUninitialized(tableDtype, new long[]{totalRows, cols}, 'c');
         long rowOffset = 0;
-        for (INDArray shard : parts) {
-            long rows = shard.size(0);
-            INDArray src = shard.dataType() == tableDtype ? shard : shard.castTo(tableDtype);
+        for (String key : partKeys) {
+            INDArray raw = hfWeights.get(key);
+            long rows = raw.size(0);
+            INDArray src = dequantizeIfMlxAffine(hfWeights, key, quantCfg, tableDtype);
             combined.get(NDArrayIndex.interval(rowOffset, rowOffset + rows), NDArrayIndex.all()).assign(src);
-            if (src != shard) {
+            if (src != raw) {
                 src.close();
             }
             rowOffset += rows;
@@ -670,16 +725,30 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         out.put("per_layer_token_embd.weight", combined);
     }
 
-    private static List<INDArray> collectIndexedShards(Map<String, INDArray> hfWeights, String prefix, String suffix) {
-        List<INDArray> parts = new ArrayList<>();
+    private static List<String> collectIndexedShardKeys(Map<String, INDArray> hfWeights, String prefix, String suffix) {
+        List<String> keys = new ArrayList<>();
         for (int p = 0; ; p++) {
-            INDArray shard = hfWeights.get(prefix + p + suffix);
-            if (shard == null) {
+            String key = prefix + p + suffix;
+            if (!hfWeights.containsKey(key)) {
                 break;
             }
-            parts.add(shard);
+            keys.add(key);
         }
-        return parts;
+        return keys;
+    }
+
+    private static long resolveLogicalCols(Map<String, INDArray> hfWeights, String weightKey,
+                                           Map<String, Object> quantCfg) {
+        INDArray w = hfWeights.get(weightKey);
+        if (w.dataType() == DataType.UINT32 && weightKey.endsWith(".weight")) {
+            String base = weightKey.substring(0, weightKey.length() - ".weight".length());
+            INDArray scales = hfWeights.get(base + ".scales");
+            if (scales != null) {
+                int groupSize = resolveMlxGroupSize(quantCfg, base);
+                return scales.size(scales.rank() - 1) * groupSize;
+            }
+        }
+        return w.size(1);
     }
 
     private static void extractLongVector(INDArray arr, Consumer<List<Long>> setter) {
@@ -709,6 +778,9 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
     private static String detectLanguageModelPrefix(Map<String, INDArray> hfWeights) {
         for (String key : hfWeights.keySet()) {
+            if (key.startsWith("language_model.model.")) {
+                return "language_model.model.";
+            }
             if (key.startsWith("model.language_model.")) {
                 return "model.language_model.";
             }
@@ -718,10 +790,23 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
     private static void putWeightAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                      String canonicalKey, long[] fp8BlockSize, DataType targetDtype,
-                                     String... hfKeys) {
+                                     Map<String, Object> quantCfg, String... hfKeys) {
         for (String hfKey : hfKeys) {
             INDArray arr = hfWeights.get(hfKey);
             if (arr != null) {
+                if (arr.dataType() == DataType.UINT32 && hfKey.endsWith(".weight")) {
+                    String base = hfKey.substring(0, hfKey.length() - ".weight".length());
+                    INDArray mlxScales = hfWeights.get(base + ".scales");
+                    INDArray mlxBiases = hfWeights.get(base + ".biases");
+                    if (mlxScales != null && mlxBiases != null) {
+                        out.put(canonicalKey, arr);
+                        out.put(canonicalKey + QuantizedLinear.MLX_AFFINE_SCALES, mlxScales);
+                        out.put(canonicalKey + QuantizedLinear.MLX_AFFINE_BIASES, mlxBiases);
+                        out.put(canonicalKey + QuantizedLinear.MLX_AFFINE_META,
+                                buildMlxAffineMeta(arr, mlxScales, base, quantCfg));
+                        return;
+                    }
+                }
                 String scaleKey = hfKey + "_scale_inv";
                 INDArray scaleInv = hfWeights.get(scaleKey);
                 if (scaleInv != null) {
@@ -734,6 +819,152 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 return;
             }
         }
+    }
+
+    private static INDArray buildMlxAffineMeta(INDArray packedW, INDArray scales, String tensorBase,
+                                               Map<String, Object> quantCfg) {
+        int groupSize = resolveMlxGroupSize(quantCfg, tensorBase);
+        long packedK = packedW.size(packedW.rank() - 1);
+        long numGroups = scales.size(scales.rank() - 1);
+        long logicalK = numGroups * groupSize;
+        if (logicalK <= 0 || (packedK * 32L) % logicalK != 0) {
+            throw new IllegalArgumentException("Invalid MLX affine shapes for " + tensorBase
+                    + ": packedK=" + packedK + ", numGroups=" + numGroups + ", groupSize=" + groupSize);
+        }
+        int bits = (int) ((packedK * 32L) / logicalK);
+        return Nd4j.createFromArray(new long[]{groupSize, bits, logicalK});
+    }
+
+    private static INDArray dequantizeIfMlxAffine(Map<String, INDArray> hfWeights, String weightKey,
+                                                  Map<String, Object> quantCfg, DataType targetDtype) {
+        INDArray arr = hfWeights.get(weightKey);
+        if (arr == null) {
+            return null;
+        }
+        if (arr.dataType() == DataType.UINT32 && weightKey.endsWith(".weight")) {
+            String base = weightKey.substring(0, weightKey.length() - ".weight".length());
+            INDArray scales = hfWeights.get(base + ".scales");
+            INDArray biases = hfWeights.get(base + ".biases");
+            if (scales != null && biases != null) {
+                int groupSize = resolveMlxGroupSize(quantCfg, base);
+                DataType outType = targetDtype != null
+                        ? targetDtype
+                        : (scales.dataType().isFPType() ? scales.dataType() : DataType.BFLOAT16);
+                return dequantizeMlxAffine2d(arr, scales, biases, groupSize, outType);
+            }
+        }
+        return convertDenseWeight(arr, targetDtype);
+    }
+
+    /**
+     * Strip-wise CPU dequantization of an MLX affine-quantized 2D table (used for {@code embed_tokens},
+     * PLE n-gram embedding shards, and MTP {@code fc_embedding/fc_hidden}) with bounded temporary heap.
+     */
+    static INDArray dequantizeMlxAffine2d(INDArray packedW, INDArray scales, INDArray biases,
+                                          int groupSize, DataType targetDtype) {
+        if (packedW.rank() != 2 || scales.rank() != 2 || biases.rank() != 2) {
+            throw new IllegalArgumentException("dequantizeMlxAffine2d requires rank-2 tensors");
+        }
+        long rows = packedW.size(0);
+        long packedK = packedW.size(1);
+        long numGroups = scales.size(1);
+        long logicalK = numGroups * groupSize;
+        int bits = (int) ((packedK * 32L) / logicalK);
+        int mask = (1 << bits) - 1;
+        DataType outType = targetDtype != null && targetDtype.isFPType() ? targetDtype : DataType.FLOAT;
+        INDArray result = Nd4j.createUninitialized(outType, new long[]{rows, logicalK}, 'c');
+        int stripRows = (int) Math.max(1L, Math.min(rows, (8L * 1024L * 1024L) / Math.max(1L, logicalK)));
+
+        for (long r0 = 0; r0 < rows; r0 += stripRows) {
+            int count = (int) Math.min(stripRows, rows - r0);
+            INDArray wSlice = packedW.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all()).dup('c');
+            INDArray sSlice = scales.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all())
+                    .castTo(DataType.FLOAT).dup('c');
+            INDArray bSlice = biases.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all())
+                    .castTo(DataType.FLOAT).dup('c');
+            try {
+                int[] wData = wSlice.data().asInt();
+                float[] sData = sSlice.data().asFloat();
+                float[] bData = bSlice.data().asFloat();
+                float[] outBuf = new float[(int) (count * logicalK)];
+                int pK = (int) packedK;
+                int nG = (int) numGroups;
+                int lK = (int) logicalK;
+                for (int r = 0; r < count; r++) {
+                    int wRow = r * pK;
+                    int sbRow = r * nG;
+                    int oRow = r * lK;
+                    for (int g = 0; g < nG; g++) {
+                        float sc = sData[sbRow + g];
+                        float bi = bData[sbRow + g];
+                        int kBase = g * groupSize;
+                        for (int j = 0; j < groupSize; j++) {
+                            int k = kBase + j;
+                            int bitPos = k * bits;
+                            int wordIdx = bitPos >>> 5;
+                            int bitOff = bitPos & 31;
+                            int w0 = wData[wRow + wordIdx];
+                            int q;
+                            if (bitOff + bits <= 32) {
+                                q = (w0 >>> bitOff) & mask;
+                            } else {
+                                int w1 = wData[wRow + wordIdx + 1];
+                                q = ((w0 >>> bitOff) | (w1 << (32 - bitOff))) & mask;
+                            }
+                            outBuf[oRow + k] = q * sc + bi;
+                        }
+                    }
+                }
+                INDArray stripFp32 = Nd4j.create(outBuf, new long[]{count, logicalK}, 'c');
+                INDArray stripTyped = outType == DataType.FLOAT ? stripFp32 : stripFp32.castTo(outType);
+                try {
+                    result.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all()).assign(stripTyped);
+                } finally {
+                    if (stripTyped != stripFp32) {
+                        stripTyped.close();
+                    }
+                    stripFp32.close();
+                }
+            } finally {
+                wSlice.close();
+                sSlice.close();
+                bSlice.close();
+            }
+        }
+        return result;
+    }
+
+    private static Map<String, Object> extractMlxQuantConfig(Map<String, Object> rootCfg, Map<String, Object> textCfg) {
+        Map<String, Object> q = asMap(rootCfg != null ? rootCfg.get("quantization") : null);
+        if (q == null && textCfg != null) {
+            q = asMap(textCfg.get("quantization"));
+        }
+        if (q == null && rootCfg != null) {
+            q = asMap(rootCfg.get("quantization_config"));
+        }
+        return q != null ? q : Map.of();
+    }
+
+    private static int resolveMlxGroupSize(Map<String, Object> quantCfg, String tensorBase) {
+        if (quantCfg != null && !quantCfg.isEmpty()) {
+            String[] lookupKeys = tensorBase.startsWith("language_model.")
+                    ? new String[]{tensorBase, tensorBase.substring("language_model.".length())}
+                    : new String[]{tensorBase};
+            for (String key : lookupKeys) {
+                Map<String, Object> perTensor = asMap(quantCfg.get(key));
+                if (perTensor != null) {
+                    int gs = getInt(perTensor, "group_size", -1);
+                    if (gs > 0) {
+                        return gs;
+                    }
+                }
+            }
+            int def = getInt(quantCfg, "group_size", -1);
+            if (def > 0) {
+                return def;
+            }
+        }
+        return 64;
     }
 
     private static void putRmsNormPlusOneAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,

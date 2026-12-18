@@ -48,6 +48,7 @@ import org.nd4j.linalg.api.ops.impl.shape.tensorops.PickList;
 import org.nd4j.linalg.api.ops.impl.shape.tensorops.UnstackList;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MlxAffineLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySort;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortTad;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.LegacySortByKey;
@@ -1788,6 +1789,7 @@ public class DifferentialFunctionClassHolder {
                 // Quantization ops
                 ModelOptNvfp4Linear.class,
                 ModelOptFp8Linear.class,
+                MlxAffineLinear.class,
                 AwqMatmul.class,
                 Fp8Matmul.class,
                 SmoothQuant.class,

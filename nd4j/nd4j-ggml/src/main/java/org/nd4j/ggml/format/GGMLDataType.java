@@ -74,7 +74,10 @@ public enum GGMLDataType {
 
     // Ternary quantization
     GGML_TYPE_TQ1_0(34, null, 1.6875/8, 256, true),
-    GGML_TYPE_TQ2_0(35, null, 2.0625/8, 256, true);
+    GGML_TYPE_TQ2_0(35, null, 2.0625/8, 256, true),
+
+    // OCP Microscaling FP4 (E2M1 + E8M0 shared block exponent, 17 bytes per 32 elements)
+    GGML_TYPE_MXFP4(39, null, 17.0/32, 32, true);
 
     private final int typeId;
     private final DataType nd4jType;

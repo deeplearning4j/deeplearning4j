@@ -63,13 +63,16 @@ public class GGUFHeader {
     private Map<String, Object> metadata = new HashMap<>();
 
     // Standard metadata key constants
+    public static final String KEY_GENERAL_TYPE = "general.type";
     public static final String KEY_GENERAL_ARCHITECTURE = "general.architecture";
     public static final String KEY_GENERAL_NAME = "general.name";
+    public static final String KEY_GENERAL_SIZE_LABEL = "general.size_label";
     public static final String KEY_GENERAL_AUTHOR = "general.author";
     public static final String KEY_GENERAL_DESCRIPTION = "general.description";
     public static final String KEY_GENERAL_FILE_TYPE = "general.file_type";
     public static final String KEY_GENERAL_QUANTIZATION_VERSION = "general.quantization_version";
     public static final String KEY_GENERAL_ALIGNMENT = "general.alignment";
+    public static final String KEY_ADAPTER_TYPE = "adapter.type";
 
     // Split GGUF keys (llama.cpp multi-shard GGUF spec)
     public static final String KEY_SPLIT_NO = "split.no";
@@ -144,6 +147,93 @@ public class GGUFHeader {
      */
     public String getModelName() {
         return getMetadataString(KEY_GENERAL_NAME);
+    }
+
+    /**
+     * Get the GGUF artifact role:
+     * <ul>
+     *   <li>{@code "adapter:lora"} / {@code "adapter:control_vector"} / {@code "adapter"} for LoRA or steering adapters</li>
+     *   <li>{@code "imatrix"} for quantization importance matrices</li>
+     *   <li>{@code "mmproj-vision"} / {@code "mmproj-audio"} / {@code "mmproj-vision+audio"} / {@code "mmproj"} for multimodal projectors</li>
+     *   <li>{@code "reranker"} / {@code "embedding"} for encoder/pooling models</li>
+     *   <li>{@code "model"} for standard generative models</li>
+     * </ul>
+     */
+    public String getGeneralType() {
+        String declared = getMetadataString(KEY_GENERAL_TYPE);
+        String adapterType = getMetadataString(KEY_ADAPTER_TYPE);
+        if ("adapter".equalsIgnoreCase(declared) || (adapterType != null && !adapterType.isEmpty())) {
+            return (adapterType != null && !adapterType.isEmpty()) ? ("adapter:" + adapterType) : "adapter";
+        }
+        if ("imatrix".equalsIgnoreCase(declared)) {
+            return "imatrix";
+        }
+        String arch = getArchitecture();
+        boolean hasVision = Boolean.TRUE.equals(metadata.get("clip.has_vision_encoder"));
+        boolean hasAudio = Boolean.TRUE.equals(metadata.get("clip.has_audio_encoder"));
+        if ("clip".equalsIgnoreCase(arch) || hasVision || hasAudio) {
+            if (hasVision && hasAudio) return "mmproj-vision+audio";
+            if (hasAudio) return "mmproj-audio";
+            if (hasVision) return "mmproj-vision";
+            return "mmproj";
+        }
+        if (declared != null && !declared.isEmpty() && !"model".equalsIgnoreCase(declared)) {
+            return declared;
+        }
+        if (arch != null) {
+            int poolingType = getMetadataInt(arch + ".pooling_type", 0);
+            if (poolingType == 4) {
+                return "reranker";
+            }
+            if (poolingType > 0 || "bert".equalsIgnoreCase(arch) || "nomic-bert".equalsIgnoreCase(arch)
+                    || "jina-bert-v2".equalsIgnoreCase(arch)) {
+                return "embedding";
+            }
+        }
+        return "model";
+    }
+
+    /**
+     * Get {@code general.size_label} (e.g. {@code "35B-A3B"}, {@code "8B"}), or {@code null} if absent.
+     */
+    public String getSizeLabel() {
+        return getMetadataString(KEY_GENERAL_SIZE_LABEL);
+    }
+
+    /**
+     * Get the raw {@code general.file_type} code, or {@code -1} if absent.
+     */
+    public int getFileTypeCode() {
+        return getMetadataInt(KEY_GENERAL_FILE_TYPE, -1);
+    }
+
+    /**
+     * Resolve the declared {@code general.file_type} enum, or {@code null} if absent/unknown.
+     */
+    public GGUFFileType getFileType() {
+        int code = getFileTypeCode();
+        return code >= 0 ? GGUFFileType.fromCode(code) : null;
+    }
+
+    /**
+     * Get {@code general.quantization_version}, or {@code 0} if absent.
+     */
+    public int getQuantizationVersion() {
+        return getMetadataInt(KEY_GENERAL_QUANTIZATION_VERSION, 0);
+    }
+
+    /**
+     * Get split shard index ({@code split.no}, 0-based), or {@code 0} for single-file GGUFs.
+     */
+    public int getSplitNo() {
+        return getMetadataInt(KEY_SPLIT_NO, 0);
+    }
+
+    /**
+     * Get total split shard count ({@code split.count}), or {@code 1} for single-file GGUFs.
+     */
+    public int getSplitCount() {
+        return Math.max(1, getMetadataInt(KEY_SPLIT_COUNT, 1));
     }
 
     /**

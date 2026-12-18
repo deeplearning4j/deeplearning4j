@@ -429,7 +429,10 @@ function(collect_all_sources out_source_list)
     endif()
     # MLX sources require C++20 (MLX API uses concepts, designated initializers, etc.)
     if(HAVE_MLX)
-        file(GLOB_RECURSE _mlx_cxx20_sources ./include/graph/cpu/Mlx*.cpp)
+        file(GLOB_RECURSE _mlx_cxx20_sources
+            ./include/graph/cpu/Mlx*.cpp
+            ./include/ops/declarable/helpers/cpu/mlx_affine_linear.cpp
+        )
         if(_mlx_cxx20_sources)
             set_source_files_properties(${_mlx_cxx20_sources} PROPERTIES COMPILE_FLAGS "-std=c++20")
             list(LENGTH _mlx_cxx20_sources _mlx_cxx20_count)

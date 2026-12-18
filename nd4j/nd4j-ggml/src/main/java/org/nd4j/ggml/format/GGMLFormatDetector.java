@@ -34,8 +34,9 @@ import java.nio.ByteOrder;
  */
 public class GGMLFormatDetector {
 
-    // GGUF magic: 'GGUF' in little-endian (0x46554747)
+    // GGUF magic: 'GGUF' in little-endian (0x46554747); big-endian GGUF writes 'FUGG' (0x47475546)
     public static final int GGUF_MAGIC = 0x46554747;
+    public static final int GGUF_MAGIC_BIG_ENDIAN = 0x47475546;
 
     // Legacy GGML magic patterns
     public static final int GGML_MAGIC_GGML = 0x67676D6C; // 'ggml'
@@ -105,6 +106,11 @@ public class GGMLFormatDetector {
 
         if (magic == GGUF_MAGIC) {
             return GGMLFormat.GGUF;
+        }
+        if (magic == GGUF_MAGIC_BIG_ENDIAN) {
+            throw new GGMLImportException(
+                    "Big-endian GGUF file (magic 'FUGG') is not supported; convert to standard little-endian GGUF: "
+                            + sourceName);
         }
 
         // Check for legacy GGML formats (big-endian magic)

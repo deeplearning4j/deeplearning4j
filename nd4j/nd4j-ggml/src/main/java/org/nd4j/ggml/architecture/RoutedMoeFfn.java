@@ -362,6 +362,13 @@ public final class RoutedMoeFfn {
         SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
                 numExperts, expertsPerToken);
 
+        String gateStackKey = prefix + ".ffn_gate_exps.weight";
+        String upStackKey = prefix + ".ffn_up_exps.weight";
+        String downStackKey = prefix + ".ffn_down_exps.weight";
+        boolean gateMlx = hasMlxAffineCompanions(weights, gateStackKey);
+        boolean upMlx = hasMlxAffineCompanions(weights, upStackKey);
+        boolean downMlx = hasMlxAffineCompanions(weights, downStackKey);
+
         SDVariable combined = null;
         for (int e = 0; e < numExperts; e++) {
             String suffix = "_" + layerIdx + "_e" + e;
@@ -373,11 +380,28 @@ public final class RoutedMoeFfn {
             SDVariable wUp = sd.var(mlpPrefix + "experts." + e + ".up_proj.weight", slabs.getUp());
             SDVariable wDown = sd.var(mlpPrefix + "experts." + e + ".down_proj.weight", slabs.getDown());
 
-            SDVariable gate = QuantizedLinear.matMul(sd, "moe_gate" + suffix, input, wGate, weights, null, dtype);
-            SDVariable up = QuantizedLinear.matMul(sd, "moe_up" + suffix, input, wUp, weights, null, dtype);
+            Map<String, INDArray> expertWeights = (gateMlx || upMlx || downMlx) ? new HashMap<>(12) : weights;
+            String gateKey = null;
+            String upKey = null;
+            String downKey = null;
+            if (gateMlx) {
+                gateKey = prefix + ".ffn_gate." + e + ".weight";
+                sliceMlxExpertCompanions(weights, gateStackKey, expertWeights, gateKey, e);
+            }
+            if (upMlx) {
+                upKey = prefix + ".ffn_up." + e + ".weight";
+                sliceMlxExpertCompanions(weights, upStackKey, expertWeights, upKey, e);
+            }
+            if (downMlx) {
+                downKey = prefix + ".ffn_down." + e + ".weight";
+                sliceMlxExpertCompanions(weights, downStackKey, expertWeights, downKey, e);
+            }
+
+            SDVariable gate = QuantizedLinear.matMul(sd, "moe_gate" + suffix, input, wGate, expertWeights, gateKey, dtype);
+            SDVariable up = QuantizedLinear.matMul(sd, "moe_up" + suffix, input, wUp, expertWeights, upKey, dtype);
             SDVariable activated = sd.nn().swish(gate).mul("moe_swiglu" + suffix, up);
-            SDVariable expertOut = QuantizedLinear.matMul(sd, "moe_down" + suffix, activated, wDown, weights,
-                    null, dtype);
+            SDVariable expertOut = QuantizedLinear.matMul(sd, "moe_down" + suffix, activated, wDown, expertWeights,
+                    downKey, dtype);
 
             SDVariable expertWeight = routing.get(SDIndex.all(), SDIndex.all(), SDIndex.point(e, true));
             expertWeight = GGMLDTypePolicy.castTo(expertWeight, "moe_weight_cast" + suffix, expertOut.dataType());
@@ -386,6 +410,25 @@ public final class RoutedMoeFfn {
         }
 
         return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
+    }
+
+    private static boolean hasMlxAffineCompanions(Map<String, INDArray> weights, String key) {
+        return weights != null
+                && weights.containsKey(key + QuantizedLinear.MLX_AFFINE_SCALES)
+                && weights.containsKey(key + QuantizedLinear.MLX_AFFINE_BIASES)
+                && weights.containsKey(key + QuantizedLinear.MLX_AFFINE_META);
+    }
+
+    private static void sliceMlxExpertCompanions(Map<String, INDArray> weights, String stackKey,
+                                                 Map<String, INDArray> dst, String expertKey, int expertIdx) {
+        INDArray scales = weights.get(stackKey + QuantizedLinear.MLX_AFFINE_SCALES);
+        INDArray biases = weights.get(stackKey + QuantizedLinear.MLX_AFFINE_BIASES);
+        INDArray meta = weights.get(stackKey + QuantizedLinear.MLX_AFFINE_META);
+        dst.put(expertKey + QuantizedLinear.MLX_AFFINE_SCALES,
+                scales.get(NDArrayIndex.point(expertIdx), NDArrayIndex.all(), NDArrayIndex.all()).dup());
+        dst.put(expertKey + QuantizedLinear.MLX_AFFINE_BIASES,
+                biases.get(NDArrayIndex.point(expertIdx), NDArrayIndex.all(), NDArrayIndex.all()).dup());
+        dst.put(expertKey + QuantizedLinear.MLX_AFFINE_META, meta);
     }
 
     private static LayerStacks validateAndResolveLayerStacks(int layerIdx, ArchitectureConfig config,
@@ -407,8 +450,12 @@ public final class RoutedMoeFfn {
         }
 
         // ggml ne {ff, hidden, experts} is row-major [experts, hidden, ff] for the down stack.
+        // For MLX affine-packed expert stacks, axis 2 is packed UINT32 and logical ff comes from MLX_AFFINE_META[2].
         int numExperts = (int) downExperts.size(0);
-        int ffnWidth = (int) downExperts.size(2);
+        INDArray downMlxMeta = weights.get(downKey + QuantizedLinear.MLX_AFFINE_META);
+        int ffnWidth = (downMlxMeta != null && downMlxMeta.length() >= 3)
+                ? (int) downMlxMeta.getLong(2)
+                : (int) downExperts.size(2);
         int hidden = config.getHiddenSize();
         if (downExperts.size(1) != hidden) {
             throw new IllegalStateException(downKey + " must be [experts, hidden=" + hidden + ", ff], got shape "

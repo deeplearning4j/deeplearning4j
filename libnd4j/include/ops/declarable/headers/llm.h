@@ -77,6 +77,27 @@ REGISTER_H(modelopt_fp8_linear)
 #endif
 
 /**
+ * MLX affine-quantized linear projection: X[...,K] @ dequant(W, scales, biases)^T -> Y[...,N].
+ * W is UINT32[N, K*bits/32] packed little-endian LSB-first; scales and biases are [N, K/groupSize]
+ * float tensors; groupSize in {32, 64, 128}, bits in {2, 3, 4, 5, 6, 8}.
+ * IArgs: [groupSize, bits, floatOutput (0 or 1)]. Optional DArg overrides output float dtype.
+ */
+#if NOT_EXCLUDED(OP_mlx_affine_linear)
+SD_BACKEND_OPS_INLINE_NAMESPACE_BEGIN
+class SD_LIB_EXPORT mlx_affine_linear : public sd::ops::DeclarableCustomOp {
+ protected:
+  void registerTypes();
+  SD_DECLARABLE_OP_EXECUTION_METHODS
+ public:
+  mlx_affine_linear();
+  sd::ShapeList* calculateOutputShape(sd::ShapeList* inputShape, sd::graph::Context& block);
+  samediff::EmptyHandling emptyHandling() override { return samediff::EmptyHandling::EMPTY_EXECUTE; }
+};
+SD_BACKEND_OPS_INLINE_NAMESPACE_END
+REGISTER_H(mlx_affine_linear)
+#endif
+
+/**
  * rms_norm - Root Mean Square Layer Normalization
  *
  * Implements RMS normalization as used in LLaMA and other modern LLMs.

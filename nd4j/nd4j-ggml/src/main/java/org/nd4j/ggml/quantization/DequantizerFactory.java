@@ -67,6 +67,8 @@ public class DequantizerFactory {
         // Ternary quantization types
         register(new TQ1_0Dequantizer());
         register(new TQ2_0Dequantizer());
+        // OCP Microscaling FP4
+        register(new MXFP4Dequantizer());
     }
 
     private DequantizerFactory() {
