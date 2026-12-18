@@ -591,23 +591,112 @@ bool canonicalizeRuntimeExtentsCarrier(
   if (kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
     return false;
   }
+  const bool eligibleConv =
+      dispatch.kind == kernelspec::RowProgramKind::CONVOLUTION &&
+      dispatch.convolution.supported() && dispatch.convolution.bindings.supported() &&
+      !dispatch.convolution.temporalHistory && dispatch.convolution.activation == 0 &&
+      (dispatch.convolution.expansion == kernelspec::ConvolutionExpansion::CONV_IM2COL_GEMM ||
+       dispatch.convolution.expansion == kernelspec::ConvolutionExpansion::DEPTHWISE_IM2COL_GEMM ||
+       dispatch.convolution.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM) &&
+      (dispatch.convolution.rank == kernelspec::ConvSpatialRank::RANK_1D ||
+       dispatch.convolution.rank == kernelspec::ConvSpatialRank::RANK_2D);
   const bool eligibleKind =
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
-      (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents);
+      (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
+      eligibleConv;
   if (!eligibleKind) return false;
 
   kernelspec::SlotDescriptor candidate = carried;
-  for (kernelspec::SlotOperand& input : candidate.inputs) {
-    canonicalizeRuntimeExtentOperand(input);
-    if (dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX) {
-      input.values.clear();
-      input.valuesKeyed = false;
-    } else if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
-      input.values.clear();
+  if (eligibleConv) {
+    const kernelspec::ConvolutionContract& c = dispatch.convolution;
+    const kernelspec::ConvolutionBindings& b = c.bindings;
+    const int spatial = static_cast<int>(c.rank);
+    const size_t rank = static_cast<size_t>(2 + spatial);
+    const bool isDeconv = c.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM;
+    if (b.data < 0 || static_cast<size_t>(b.data) >= candidate.inputs.size() || candidate.outputs.empty()) {
+      return false;
     }
-  }
-  for (kernelspec::SlotOperand& output : candidate.outputs) {
-    canonicalizeRuntimeExtentOperand(output);
+    kernelspec::SlotOperand& xOp = candidate.inputs[static_cast<size_t>(b.data)];
+    kernelspec::SlotOperand& yOp = candidate.outputs[0];
+    if (xOp.shape.size() != rank || yOp.shape.size() != rank) return false;
+
+    auto recomputeStrides = [](kernelspec::SlotOperand& op) {
+      const size_t r = op.shape.size();
+      std::vector<uint8_t> zeroStride(r, 0);
+      if (op.strides.size() == r) {
+        for (size_t d = 0; d < r; ++d) {
+          if (op.strides[d] == 0) zeroStride[d] = 1;
+        }
+      }
+      op.strides.assign(r, 1);
+      if (r > 0) {
+        if (op.order == 'f') {
+          LongType stride = 1;
+          for (size_t d = 0; d < r; ++d) {
+            op.strides[d] = zeroStride[d] ? 0 : stride;
+            stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+          }
+        } else {
+          LongType stride = 1;
+          for (size_t d = r; d-- > 0;) {
+            op.strides[d] = zeroStride[d] ? 0 : stride;
+            stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+          }
+        }
+      }
+    };
+
+    // Canonicalize ONLY batch (axis 0) and spatial axes of data & output from fixed
+    // (kernel, stride, dilation, padBefore, padAfter) so channel counts, weights, and bias
+    // stay exact while all runtime batch/sequence/spatial lengths share one SPIR-V binary.
+    xOp.shape[0] = 2;
+    yOp.shape[0] = 2;
+    for (int dim = 0; dim < spatial; ++dim) {
+      const size_t axis = static_cast<size_t>(c.isNCHW ? (2 + dim) : (1 + dim));
+      const LongType effK = (c.kernel[dim] - 1) * c.dilation[dim] + 1;
+      LongType canonIn = 2;
+      LongType canonOut = 2;
+      if (!isDeconv) {
+        if (c.padMode == kernelspec::ConvPadMode::SAME) {
+          canonIn = 2;
+          canonOut = 2;
+        } else {
+          const LongType totalPad = c.padBefore[dim] + c.padAfter[dim];
+          const LongType neededIn = (2 - 1) * c.stride[dim] + effK - totalPad;
+          canonIn = neededIn > 2 ? neededIn : 2;
+          const LongType num = canonIn + totalPad - effK;
+          if (num < 0) return false;
+          canonOut = num / c.stride[dim] + 1;
+          if (canonOut < 1) return false;
+        }
+      } else {
+        canonIn = 2;
+        const LongType neededOut = (canonIn - 1) * c.stride[dim] + effK - 2 * c.padBefore[dim];
+        canonOut = neededOut > 2 ? neededOut : 2;
+      }
+      xOp.shape[axis] = canonIn;
+      yOp.shape[axis] = canonOut;
+    }
+    recomputeStrides(xOp);
+    recomputeStrides(yOp);
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
+    }
+  } else {
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      canonicalizeRuntimeExtentOperand(input);
+      if (dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX) {
+        input.values.clear();
+        input.valuesKeyed = false;
+      } else if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
+    }
+    for (kernelspec::SlotOperand& output : candidate.outputs) {
+      canonicalizeRuntimeExtentOperand(output);
+    }
   }
 
   // Self-verify that the canonicalized carrier reproduces the exact same
@@ -618,6 +707,24 @@ bool canonicalizeRuntimeExtentsCarrier(
       checkDispatch.compute != dispatch.compute || checkDispatch.storage != dispatch.storage ||
       checkDispatch.runtimeState.size() != dispatch.runtimeState.size()) {
     return false;
+  }
+  if (eligibleConv) {
+    const kernelspec::ConvolutionContract& origC = dispatch.convolution;
+    const kernelspec::ConvolutionContract& checkC = checkDispatch.convolution;
+    if (!checkC.supported() || checkC.expansion != origC.expansion || checkC.rank != origC.rank ||
+        checkC.isNCHW != origC.isNCHW || checkC.wFormat != origC.wFormat || checkC.padMode != origC.padMode) {
+      return false;
+    }
+    for (int dim = 0; dim < static_cast<int>(origC.rank); ++dim) {
+      if (checkC.kernel[dim] != origC.kernel[dim] || checkC.stride[dim] != origC.stride[dim] ||
+          checkC.dilation[dim] != origC.dilation[dim] || checkC.padBefore[dim] != origC.padBefore[dim]) {
+        return false;
+      }
+    }
+    const kernelspec::ConvolutionSchedule checkSched = kernelspec::dispatchConvolutionSchedule(checkDispatch, 0);
+    if (!checkSched.ok() || checkSched.quantized) {
+      return false;
+    }
   }
   for (size_t r = 0; r < dispatch.runtimeState.size(); ++r) {
     if (checkDispatch.runtimeState[r].type != dispatch.runtimeState[r].type ||
@@ -642,6 +749,104 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
   }
   outSlot = std::move(candidate);
+  return true;
+}
+
+// ADR-0194 range carrier canonicalization: when every member of a fused range is a
+// positions MAP reading its extents and strides from the range's NARROW (INT32)
+// SHAPE_TABLE, canonicalizing all member shapes/strides and memref lengths collapses
+// varying runtime extents (e.g. dynamic TTS frame lengths) into one VulkanPipelineCache
+// and SPIR-V disk-cache entry while live SHAPE_TABLE bytes and launch grid stay exact.
+bool canonicalizeRuntimeExtentsRangeCarrier(
+    const std::vector<kernelspec::SlotDescriptor>& carriedMembers,
+    const std::vector<kernelspec::RowDispatch>& carriedDispatches,
+    const std::vector<LongType>& carriedOutputs,
+    const kernelspec::DispatchRangePlan& plan,
+    const kernelspec::KernelStages& stages,
+    size_t stageIndex,
+    const kernelspec::LaneTableTraits& traits,
+    const std::vector<std::string>& types,
+    const std::vector<uint8_t>& canonicalizableArg,
+    bool allBackingNarrow,
+    std::vector<kernelspec::SlotDescriptor>& outMembers,
+    std::vector<std::string>& outTypes) {
+  if (!allBackingNarrow || stageIndex >= stages.stages.size()) return false;
+  const kernelspec::KernelStage& stage = stages.stages[stageIndex];
+  if (stage.rowExtents.empty() || !stage.scratch.empty()) return false;
+  if (plan.kernel.shapeTableInput < 0 ||
+      static_cast<size_t>(plan.kernel.shapeTableInput) >= plan.kernel.inputs.size()) {
+    return false;
+  }
+  if (plan.kernel.inputs[static_cast<size_t>(plan.kernel.shapeTableInput)].type != DataType::INT32) {
+    return false;
+  }
+  if (carriedMembers.size() != carriedDispatches.size() || carriedMembers.size() < 2) return false;
+  for (const kernelspec::RowDispatch& member : carriedDispatches) {
+    if (member.kind != kernelspec::RowProgramKind::MAP || !member.mapReadsShapeTableExtents) {
+      return false;
+    }
+  }
+
+  std::vector<kernelspec::SlotDescriptor> candidateMembers = carriedMembers;
+  for (kernelspec::SlotDescriptor& member : candidateMembers) {
+    for (kernelspec::SlotOperand& input : member.inputs) {
+      canonicalizeRuntimeExtentOperand(input);
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
+    }
+    for (kernelspec::SlotOperand& output : member.outputs) {
+      canonicalizeRuntimeExtentOperand(output);
+    }
+  }
+
+  std::vector<kernelspec::RowDispatch> checkDispatches;
+  checkDispatches.reserve(candidateMembers.size());
+  for (size_t m = 0; m < candidateMembers.size(); ++m) {
+    const kernelspec::RowDispatch check = kernelspec::dispatchSlot(candidateMembers[m]);
+    if (!check.hasProgram() || check.kind != carriedDispatches[m].kind ||
+        check.compute != carriedDispatches[m].compute || check.storage != carriedDispatches[m].storage ||
+        check.mapReadsShapeTableExtents != carriedDispatches[m].mapReadsShapeTableExtents ||
+        check.runtimeState.size() != carriedDispatches[m].runtimeState.size()) {
+      return false;
+    }
+    for (size_t r = 0; r < check.runtimeState.size(); ++r) {
+      if (check.runtimeState[r].type != carriedDispatches[m].runtimeState[r].type ||
+          check.runtimeState[r].shape != carriedDispatches[m].runtimeState[r].shape) {
+        return false;
+      }
+    }
+    checkDispatches.push_back(check);
+  }
+  const kernelspec::DispatchRangePlan checkPlan = kernelspec::planDispatchRange(checkDispatches, carriedOutputs);
+  if (!checkPlan.ok() || checkPlan.kernel.inputs.size() != plan.kernel.inputs.size() ||
+      checkPlan.kernel.outputs.size() != plan.kernel.outputs.size() ||
+      checkPlan.kernel.shapeTableInput != plan.kernel.shapeTableInput) {
+    return false;
+  }
+  if (checkPlan.kernel.shapeTableInput < 0 ||
+      checkPlan.kernel.inputs[static_cast<size_t>(checkPlan.kernel.shapeTableInput)].type != DataType::INT32 ||
+      checkPlan.kernel.inputs[static_cast<size_t>(checkPlan.kernel.shapeTableInput)].shape !=
+          plan.kernel.inputs[static_cast<size_t>(plan.kernel.shapeTableInput)].shape) {
+    return false;
+  }
+  const kernelspec::KernelStages checkStages = kernelspec::dispatchRangeStages(checkDispatches, checkPlan, traits);
+  if (!checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
+  const kernelspec::KernelStage& checkStage = checkStages.stages[stageIndex];
+  if (checkStage.lanes != stage.lanes || !checkStage.scratch.empty() ||
+      !sameRowExtents(checkStage.rowExtents, stage.rowExtents)) {
+    return false;
+  }
+
+  outTypes = types;
+  for (size_t a = 0; a < outTypes.size() && a < canonicalizableArg.size(); ++a) {
+    if (canonicalizableArg[a] == 0) continue;
+    const size_t xPos = outTypes[a].find('x');
+    if (xPos != std::string::npos) {
+      outTypes[a] = "2" + outTypes[a].substr(xPos);
+    }
+  }
+  outMembers = std::move(candidateMembers);
   return true;
 }
 
@@ -2094,10 +2299,13 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   std::vector<OperandBinding*> arguments;
   std::vector<std::string> argumentTypes;
   std::vector<uint8_t> argumentWrites;
+  std::vector<uint8_t> argumentCanonicalizable;
   std::vector<OperandOffsetSource> argumentOffsetSources;
+  bool allBackingNarrow = true;
   arguments.reserve(mappings.size());
   argumentTypes.reserve(mappings.size());
   argumentWrites.reserve(mappings.size());
+  argumentCanonicalizable.reserve(mappings.size());
   argumentOffsetSources.reserve(mappings.size());
   // One RuntimeConsumer per member whose non-SHAPE_TABLE RUNTIME_STATE the
   // range reads (slotIndex < 0: the member reads none), and any unified range
@@ -2149,6 +2357,7 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
         argumentOffsetSources.push_back(OperandOffsetSource{});
         argumentTypes.push_back(mlirContiguousMemrefBody(mappingOperand.shape, element));
         argumentWrites.push_back(0);
+        argumentCanonicalizable.push_back(0);
         continue;
       }
       if (source.member < 0 || static_cast<size_t>(source.member) >= members.size() || source.state < 0 ||
@@ -2189,6 +2398,7 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       argumentOffsetSources.push_back(OperandOffsetSource{});
       argumentTypes.push_back(mlirContiguousMemrefBody(state.shape, element));
       argumentWrites.push_back(0);
+      argumentCanonicalizable.push_back(0);
       continue;
     }
     NDArray* array = nullptr;
@@ -2216,6 +2426,15 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     argumentTypes.push_back(array->lengthOf() == 0 ? placeholderMemrefBody(mappingOperand.type, element)
                                                    : mlirMemrefBody(array, element));
     argumentWrites.push_back(argWritten ? 1 : 0);
+    argumentCanonicalizable.push_back(array->lengthOf() == 0 ? 0 : 1);
+    if (array->lengthOf() != 0) {
+      if (array->dataBuffer() != nullptr && array->sizeOfT() > 0) {
+        const sd::LongType backing = array->dataBuffer()->getLenInBytes() / array->sizeOfT();
+        if (kernelspec::stridedLayoutNeeds64BitIndex({backing}, {1}, 0)) allBackingNarrow = false;
+      } else {
+        allBackingNarrow = false;
+      }
+    }
 
     OperandOffsetSource offsetSource;
     if (mapping.sourceIndex < 0) offsetSource.externalInputIndex = -(mapping.sourceIndex + 1);
@@ -2345,9 +2564,16 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
+  bool recordedAnyStage = false;
   for (size_t entry = 0; entry < launchOrder.size(); ++entry) {
     const size_t s = launchOrder[entry];
     const kernelspec::KernelStage& stage = stages.stages[s];
+    // A stage of no rows writes no element (an empty output of a fused range) and opens no kernel
+    // (SpirvSimtLane::beginKernel), so it records no dispatch — mirror recordOp's skip.
+    if (stage.rows == 0) {
+      stageTiers[s] = "no launch: the stage has 0 rows";
+      continue;
+    }
     std::vector<OperandBinding*> operands = arguments;
     std::vector<std::string> types = argumentTypes;
     std::vector<uint8_t> writes = argumentWrites;
@@ -2365,7 +2591,15 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     operands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
     types.push_back(offsetTableType);
     writes.push_back(0);
-    const std::string module = vulkanRowDispatchRangeCarrier(types, carriedMembers, carriedOutputs, s);
+    std::vector<kernelspec::SlotDescriptor> carrierMembers;
+    std::vector<std::string> carrierTypes;
+    const bool useCanonicalRange = canonicalizeRuntimeExtentsRangeCarrier(
+        carriedMembers, carriedDispatches, carriedOutputs, plan, stages, s,
+        tables.traits(tables.accessor), types, argumentCanonicalizable, allBackingNarrow,
+        carrierMembers, carrierTypes);
+    const std::string module = useCanonicalRange
+        ? vulkanRowDispatchRangeCarrier(carrierTypes, carrierMembers, carriedOutputs, s)
+        : vulkanRowDispatchRangeCarrier(types, carriedMembers, carriedOutputs, s);
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
     const VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
     int64_t dispatchGridX = schedule.gridX;
@@ -2412,6 +2646,7 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       programArtifact.update(part.data(), part.size());
     }
     reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+    recordedAnyStage = true;
   }
   if (!stages.stages.empty()) {
     const std::string artifact = "vulkan-program:" + programArtifact.hexDigest();
@@ -2422,7 +2657,8 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       evidence.artifact = artifact;
       kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
           kernelspec::CentralLaneEvidenceStage::COMPILED, evidence.artifact);
-      if (reusedEveryStage)
+      // A program whose every stage is empty compiled nothing, so it reused nothing.
+      if (reusedEveryStage && recordedAnyStage)
         kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
             kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, evidence.artifact);
       programEvidence_.push_back(std::move(evidence));

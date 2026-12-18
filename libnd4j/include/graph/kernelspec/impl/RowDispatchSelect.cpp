@@ -13757,6 +13757,59 @@ bool mapReadsExtentsFromShapeTable(const RowDispatch& d) {
   return !mapBodyReadsSpaceGeometry(spec->body);
 }
 
+// ADR-0194 dynamic-spatial CONVOLUTION for device lanes that read runtime extents from
+// SHAPE_TABLE (Vulkan): forward conv1d/conv2d/depthwise_conv2d and transposed deconv2d
+// with fixed padding (non-SAME, or forward SAME with stride==1) and FLOAT32/HALF operands.
+bool convolutionReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::CONVOLUTION || !d.convolution.supported() ||
+      !d.convolution.bindings.supported() || d.convolution.temporalHistory ||
+      d.convolution.activation != 0 || d.slot.outputs.size() != 1) {
+    return false;
+  }
+  const ConvolutionContract& c = d.convolution;
+  const bool isForward = c.expansion == ConvolutionExpansion::CONV_IM2COL_GEMM ||
+                         c.expansion == ConvolutionExpansion::DEPTHWISE_IM2COL_GEMM;
+  const bool isDeconv = c.expansion == ConvolutionExpansion::DECONV_GEMM_COL2IM;
+  if (!isForward && !isDeconv) return false;
+  const int spatial = static_cast<int>(c.rank);
+  if (spatial != 1 && spatial != 2) return false;
+  if (c.wFormat < 0 || c.wFormat > 2) return false;
+  if (c.padMode == ConvPadMode::SAME) {
+    if (isDeconv) return false;
+    for (int dim = 0; dim < spatial; ++dim) {
+      if (c.stride[dim] != 1) return false;
+    }
+  } else if (c.padMode == ConvPadMode::CAUSAL) {
+    return false;
+  }
+  const ConvolutionBindings& b = c.bindings;
+  if (b.data < 0 || static_cast<size_t>(b.data) >= d.slot.inputs.size() ||
+      b.weights < 0 || static_cast<size_t>(b.weights) >= d.slot.inputs.size()) {
+    return false;
+  }
+  if (b.bias >= 0 && static_cast<size_t>(b.bias) >= d.slot.inputs.size()) return false;
+  const auto isSupportedFloat = [&](DataType t) {
+    if (t == DataType::FLOAT32) return true;
+    if (t == DataType::HALF) return d.slot.device.fp16 && d.slot.device.storage16;
+    return false;
+  };
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(b.data)];
+  const SlotOperand& wOp = d.slot.inputs[static_cast<size_t>(b.weights)];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.empty() || wOp.empty() || yOp.empty()) return false;
+  if (!isSupportedFloat(xOp.type) || !isSupportedFloat(wOp.type) || !isSupportedFloat(yOp.type)) return false;
+  if (b.bias >= 0) {
+    const SlotOperand& biasOp = d.slot.inputs[static_cast<size_t>(b.bias)];
+    if (biasOp.empty() || !isSupportedFloat(biasOp.type)) return false;
+  }
+  const size_t expectedRank = static_cast<size_t>(2 + spatial);
+  if (xOp.shape.size() != expectedRank || wOp.shape.size() != expectedRank || yOp.shape.size() != expectedRank) {
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // RUNTIME_STATE: the draw's generator words (section 2b) and the draws one
@@ -13820,6 +13873,13 @@ void describeRuntimeState(RowDispatch& d) {
       appendRuntimeShapeTable(d, {kernel_templates::elementsOf(d.map.space)});
     else if (!d.integralScalarSources.empty())
       appendRuntimeShapeTable(d);
+  }
+  // ADR-0194 dynamic-spatial CONVOLUTION: attach a SHAPE_TABLE holding input, weight,
+  // bias, and output extents/strides so batch and spatial lengths stay runtime values
+  // and one compiled SPIR-V pipeline serves all sequence/frame lengths.
+  if (d.kind == RowProgramKind::CONVOLUTION && convolutionReadsExtentsFromShapeTable(d)) {
+    const LongType outElems = d.slot.outputs[0].elements();
+    if (outElems > 0) appendRuntimeShapeTable(d, {outElems});
   }
   // A composite whose row-call parts read SCALAR_INTEGRAL values carries them in its own SHAPE_TABLE
   // (describeRowGraphNodes hoisted them; ruling a6ef380a), staged by every lane as any dispatch's table is.

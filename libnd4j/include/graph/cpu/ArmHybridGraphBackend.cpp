@@ -40,6 +40,7 @@ ArmHybridGraphBackend& ArmHybridGraphBackend::getInstance() {
 
 bool ArmHybridGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
+  if (!request.runtimeCompilationAllowed) return false;
   return request.executionMode == GraphExecutionMode::GEM_ARM_HYBRID ||
          request.executionMode == GraphExecutionMode::GEM_AUTO ||
          request.executionMode == GraphExecutionMode::GEM_PORTABLE_REPLAY;

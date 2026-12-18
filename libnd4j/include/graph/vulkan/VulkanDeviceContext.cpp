@@ -266,6 +266,10 @@ kernelspec::DeviceProfile vulkanDeviceProfile(int deviceId, const VkPhysicalDevi
   // reports something smaller is now honored instead of silently assuming
   // the spec minimum always holds.
   profile.maxGroupCountX = static_cast<LongType>(caps.maxComputeWorkGroupCount[0]);
+  // ADR-0194: SpirvSimtLane reads stageRowCount, argumentExtent and argumentStride from the
+  // SHAPE_TABLE, and VulkanSegmentRecorder canonicalizes runtime extents into one cache entry
+  // across varying dynamic dimensions (e.g. TTS sequence/frame lengths).
+  profile.mapExtentsFromShapeTable = true;
   return profile;
 }
 

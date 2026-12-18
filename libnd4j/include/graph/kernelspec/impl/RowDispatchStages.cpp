@@ -464,12 +464,27 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     // positions (convolutionGradientScheduleOf / deconvolutionScheduleOf).
     const std::vector<int> outputs = dispatchConvolutionOutputs(d);
     if (outputs.empty()) return failedStages("the convolution gradient binds no gradient output");
+    bool hasShapeTable = false;
+    for (size_t st = 0; st < d.runtimeState.size(); ++st) {
+      if (runtimeStateContent(d, st) == RuntimeStateContent::SHAPE_TABLE) {
+        hasShapeTable = true;
+        break;
+      }
+    }
     KernelStages result;
     result.staged = outputs.size() > 1;
     for (int output : outputs) {
       const ConvolutionSchedule schedule = dispatchConvolutionSchedule(d, output);
       if (!schedule.ok()) return failedStages(schedule.rejection);
-      result.stages.push_back(KernelStage{output, -1, schedule.positions, 0, {}});
+      KernelStage stage{output, -1, schedule.positions, 0, {}};
+      if (outputs.size() == 1 && output == 0 && hasShapeTable && traits.stageRowsFromShapeTable &&
+          !d.slot.outputs.empty()) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+        for (size_t axis = 0; axis < d.slot.outputs[0].shape.size(); ++axis) {
+          stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+        }
+      }
+      result.stages.push_back(std::move(stage));
     }
     return result;
   }
@@ -477,6 +492,13 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     const ConvolutionSchedule schedule = dispatchConvolutionSchedule(d);
     if (!schedule.ok()) return failedStages(schedule.rejection);
     const std::vector<LongType>& outShape = d.slot.outputs.at(0).shape;
+    bool hasShapeTable = false;
+    for (size_t st = 0; st < d.runtimeState.size(); ++st) {
+      if (runtimeStateContent(d, st) == RuntimeStateContent::SHAPE_TABLE) {
+        hasShapeTable = true;
+        break;
+      }
+    }
     // Case (c) (ConvolutionGemmTemplates.h's own header doc, ADR-0159 gap 3): the
     // GEMM's own two-part staged program -- never for groups != 1 (the MAC loop is that
     // geometry's schedule regardless) -- admitted exactly when its m*n scratch fits a
@@ -487,7 +509,9 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     // decline above, RowDispatchStages.cpp's own DENSE_RECURRENCE precedent): a whole-tensor
     // lane never reaches TensorOp::POSITIONS/LaneIndexBridge admission anyway
     // (admitConvolutionGemm), so it keeps the plain one-part MAC-loop stage below unconditionally.
-    if (!traits.wholeSpace && schedule.groups == 1 && convolutionGemmNeedsStaging(schedule, outShape)) {
+    // A dynamic-spatial CONVOLUTION carrying SHAPE_TABLE runs as one scratch-free stage whose
+    // row count comes from output 0's runtime extents (ADR-0194).
+    if (!hasShapeTable && !traits.wholeSpace && schedule.groups == 1 && convolutionGemmNeedsStaging(schedule, outShape)) {
       const ConvolutionGemmTiling tiling = convolutionGemmTilingOf(schedule, outShape);
       const auto scratchElementsFit = [](LongType elements, DataType type) {
         if (elements < 0 || type == DataType::UNKNOWN || type == DataType::INHERIT) return false;
@@ -522,9 +546,16 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     }
     KernelStages result;
     result.stages.push_back(KernelStage{0, -1, schedule.positions, 0, {}});
-    // A groups==1 GEMM's positions form its [M,N] product (ADR 0162): a lane whose programs
-    // present tiles presents one of that space per program.
-    result.stages.back().tiledSpace = convolutionGemmTiledSpace(schedule, outShape);
+    if (hasShapeTable && traits.stageRowsFromShapeTable) {
+      const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+      for (size_t axis = 0; axis < outShape.size(); ++axis) {
+        result.stages.back().rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+      }
+    } else {
+      // A groups==1 GEMM's positions form its [M,N] product (ADR 0162): a lane whose programs
+      // present tiles presents one of that space per program.
+      result.stages.back().tiledSpace = convolutionGemmTiledSpace(schedule, outShape);
+    }
     return result;
   }
   if (hasPositionProgram(d.kind)) {
@@ -837,7 +868,20 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     return result;
   }
   if (traits.foldOrder == LaneFoldOrder::DEVICE_BLOCK) {
-    if (d.kind == RowProgramKind::MAP) return kernelExprMapStagesOf(d.map);
+    if (d.kind == RowProgramKind::MAP) {
+      KernelStages stages = kernelExprMapStagesOf(d.map);
+      if (d.mapReadsShapeTableExtents && stages.ok()) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+        for (KernelStage& stage : stages.stages) {
+          if (stage.part < 0) {
+            for (size_t axis = 0; axis < d.map.space.size(); ++axis) {
+              stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+            }
+          }
+        }
+      }
+      return stages;
+    }
     if (d.kind == RowProgramKind::REDUCE) return reduceStagesOf(d.reduceOutputs);
     if (d.kind == RowProgramKind::NORM) return normStagesOf(d.norm);
   }

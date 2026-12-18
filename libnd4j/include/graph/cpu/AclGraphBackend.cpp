@@ -224,6 +224,7 @@ bool AclGraphBackend::isAvailable() const {
 
 bool AclGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
+  if (!request.runtimeCompilationAllowed) return false;
   return request.executionMode == GraphExecutionMode::GEM_ARM_HYBRID ||
          request.executionMode == GraphExecutionMode::GEM_AUTO ||
          request.executionMode == GraphExecutionMode::GEM_PORTABLE_REPLAY;
@@ -939,6 +940,13 @@ bool AclGraphBackend::compileSegment(
     }
   }
 
+  // Release any stale compiled artifact for a previous shapeKey BEFORE building
+  // the new ACL function group so peak RSS does not hold both sets of ACL tensors
+  // and repacked weights simultaneously on memory-constrained ARM devices (e.g. Pi 4).
+  if (seg.compiledGraphBackendArtifactOwner == this && seg.compiledGraphBackendArtifact) {
+    seg.clearCompiledGraphBackendArtifact();
+  }
+
   // A build that throws must not leave the previous segment's audit to be
   // reported as this one's.
   lastCompilationAudit_.clear();
@@ -1055,6 +1063,7 @@ Status AclGraphBackend::executeSegment(
   };
 
   std::unordered_set<int> stagedProducedSlots;
+  std::vector<arm_compute::Tensor*> stagedAllocatedTensors;
   std::unordered_map<arm_compute::Tensor*, size_t> tensorBindings;
   for (const auto& binding : compiled->slotToTensor) ++tensorBindings[binding.second.get()];
   for (const auto& binding : compiled->extToTensor) ++tensorBindings[binding.second.get()];
@@ -1094,8 +1103,11 @@ Status AclGraphBackend::executeSegment(
         return fail("ACL output-slot tensor binding failed: slot=" +
                     std::to_string(slotIdx));
       }
-      if (staged && compiled->producedSlots.count(slotIdx) != 0) {
-        stagedProducedSlots.insert(slotIdx);
+      if (staged) {
+        stagedAllocatedTensors.push_back(tensor.get());
+        if (compiled->producedSlots.count(slotIdx) != 0) {
+          stagedProducedSlots.insert(slotIdx);
+        }
       }
     }
   }
@@ -1108,6 +1120,7 @@ Status AclGraphBackend::executeSegment(
         return fail("ACL external-input tensor binding failed: externalIndex=" +
                     std::to_string(extIdx));
       }
+      if (staged) stagedAllocatedTensors.push_back(tensor.get());
     }
   }
 
@@ -1126,7 +1139,8 @@ Status AclGraphBackend::executeSegment(
       return fail("ACL forwarded-slot tensor binding failed: slot=" + std::to_string(slotIdx));
     }
     // Bound zero-copy, the slot's own array IS the tensor's memory: nothing to copy.
-    if (!staged) stagedProducedSlots.erase(slotIdx);
+    if (staged) stagedAllocatedTensors.push_back(tensor.get());
+    else stagedProducedSlots.erase(slotIdx);
   }
 
   // Import each typed alias over its root's memory, after every primary is bound
@@ -1196,6 +1210,11 @@ Status AclGraphBackend::executeSegment(
         copyAclTensorBytes(*arr, *tensor, true);
       }
       arr->tickWriteHost();
+    }
+  }
+  for (arm_compute::Tensor* stagedTensor : stagedAllocatedTensors) {
+    if (stagedTensor != nullptr && stagedTensor->allocator()->is_allocated()) {
+      stagedTensor->allocator()->free();
     }
   }
 

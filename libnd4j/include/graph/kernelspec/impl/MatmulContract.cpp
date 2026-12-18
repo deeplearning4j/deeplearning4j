@@ -1277,12 +1277,11 @@ MatmulLayout describeMatmulLayout(const MatmulContract& contract, const std::vec
   layout.rightKStride = strideAt(b, bk);
   if (ar > 1) layout.leftMStride = strideAt(a, am);
   if (br > 1) layout.rightNStride = strideAt(b, bn);
-  // Native ordinary GEMM supports equal-rank batches and ND/2D pairs;
+  // Native ordinary GEMM supports equal-rank batches, unequal-rank batches
+  // (right-aligned NumPy/ONNX broadcasting), and size-1 batch broadcasting;
   // rank-one vector forms remove their output matrix axis.
   if ((ar == 1 || br == 1) && (ar > 2 || br > 2))
     return reject("native vector matmul requires the other operand's rank at most two");
-  if (ar > 1 && br > 1 && ar != br && ar != 2 && br != 2)
-    return reject("native unequal-rank matmul requires one rank-two operand");
   const int batchRank = std::max(0, std::max(ar, br) - 2);
   const int matrixRank = (ar > 1 ? 1 : 0) + (br > 1 ? 1 : 0);
   // Native dot also accepts a length-one vector output.
@@ -1300,13 +1299,20 @@ MatmulLayout describeMatmulLayout(const MatmulContract& contract, const std::vec
     if (sizeAt(output, zAxis) != layout.n) return reject("matmul output N extent disagrees");
     layout.outputNStride = strideAt(output, zAxis);
   }
+  const int aBatchRank = std::max(0, ar - 2);
+  const int bBatchRank = std::max(0, br - 2);
+  const int aBatchOffset = batchRank - aBatchRank;
+  const int bBatchOffset = batchRank - bBatchRank;
   for (int d = 0; d < batchRank; ++d) {
     const LongType extent = sizeAt(output, d);
-    if ((ar > 2 && sizeAt(a, d) != extent) || (br > 2 && sizeAt(b, d) != extent))
+    const LongType da = d >= aBatchOffset ? sizeAt(a, d - aBatchOffset) : 1;
+    const LongType db = d >= bBatchOffset ? sizeAt(b, d - bBatchOffset) : 1;
+    const LongType expected = (da == 0 || db == 0) ? 0 : std::max(da, db);
+    if ((da != db && da != 1 && db != 1) || extent != expected)
       return reject("matmul batch extents disagree");
     layout.batchShape.push_back(extent);
-    layout.leftBatchStrides.push_back(ar > 2 ? strideAt(a, d) : 0);
-    layout.rightBatchStrides.push_back(br > 2 ? strideAt(b, d) : 0);
+    layout.leftBatchStrides.push_back((d >= aBatchOffset && da > 1) ? strideAt(a, d - aBatchOffset) : 0);
+    layout.rightBatchStrides.push_back((d >= bBatchOffset && db > 1) ? strideAt(b, d - bBatchOffset) : 0);
     layout.outputBatchStrides.push_back(strideAt(output, d));
   }
   return layout;

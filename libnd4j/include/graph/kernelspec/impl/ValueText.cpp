@@ -143,7 +143,7 @@ void ValueTextWriter::device(const DeviceProfile& device) {
   types(device.computeTypes);
   for (bool capability : {device.fp16, device.bf16, device.fp8, device.fp64, device.int64, device.int8,
                           device.storage16, device.storage8, device.int8Dot, device.subgroups, device.atomics,
-                          device.hostMemory})
+                          device.hostMemory, device.mapExtentsFromShapeTable})
     flag(capability);
   const auto& floating = device.floatEnvironment;
   for (bool property : {floating.arithmeticPreservesSubnormals, floating.comparisonsPreserveSubnormals,
@@ -387,7 +387,7 @@ DeviceProfile ValueTextReader::device() {
   device.computeTypes = types();
   for (bool* capability : {&device.fp16, &device.bf16, &device.fp8, &device.fp64, &device.int64, &device.int8,
                            &device.storage16, &device.storage8, &device.int8Dot, &device.subgroups, &device.atomics,
-                           &device.hostMemory})
+                           &device.hostMemory, &device.mapExtentsFromShapeTable})
     *capability = flag();
   auto& floating = device.floatEnvironment;
   for (bool* property : {&floating.arithmeticPreservesSubnormals, &floating.comparisonsPreserveSubnormals,

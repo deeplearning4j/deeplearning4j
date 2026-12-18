@@ -946,6 +946,8 @@ struct VulkanSoftFloat64Pass
     : public mlir::PassWrapper<VulkanSoftFloat64Pass, mlir::OperationPass<mlir::ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanSoftFloat64Pass)
 
+  explicit VulkanSoftFloat64Pass(bool deferWideInt = false) : deferWideInt_(deferWideInt) {}
+
   llvm::StringRef getArgument() const override { return "vulkan-soft-float64"; }
   llvm::StringRef getDescription() const override {
     return "Compute IEEE-754 binary64 exactly on integer words for a Vulkan target without the Float64 capability";
@@ -1036,7 +1038,7 @@ struct VulkanSoftFloat64Pass
       return;
     }
 
-    if (!hasInt64 && !emulateWideIntegers(module)) signalPassFailure();
+    if (!hasInt64 && !deferWideInt_ && !emulateWideIntegers(module)) signalPassFailure();
   }
 
   // The wide-integer legalization of the i64 words (legalizeWideIntegers above: the exact rewrites of what upstream
@@ -1046,6 +1048,7 @@ struct VulkanSoftFloat64Pass
   static bool emulateWideIntegers(mlir::ModuleOp module) { return legalizeWideIntegers(module); }
 
  private:
+  bool deferWideInt_ = false;
   // Replaces one f64-computing operation by its integer sequence. Every operand that was f64 is already the i64.
   static bool lower(mlir::Operation* op, bool hasInt64) {
     for (mlir::Value operand : op->getOperands()) {
@@ -2596,14 +2599,25 @@ bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
   // zero high word) alike.
   pm.addPass(std::make_unique<SpirvBuiltinUnsignedWideningPass>());
 
-  // The f64 / 64-bit integer group. A cleanup follows only when a pass of the group was added, so a producer whose
-  // target needs none of them keeps its kernels unchanged.
+  // The f64 / 64-bit integer group. When software 64-bit emulation is active (!fp64 or !int64), fold
+  // constants and prune dead branches BEFORE expanding f64/i64 ops (e.g. MatchCondition's 15 mode
+  // branches) and again between soft-f64 and wide-int so Canonicalizer never sees an unpruned 100x
+  // expansion of dead bitwise ops on fp64-less/int64-less devices such as Raspberry Pi 4 v3dv.
   bool integerGroup = false;
+  if ((!profile.fp64 || !profile.int64) && !cleanup("before 64-bit emulation")) return false;
   if (profile.flavor == kernelspec::SpirvFlavor::SHADER || !profile.fp64) {
     pm.addPass(createVulkanF64MathExpansionPass());
     integerGroup = true;
   }
-  if (!profile.fp64) pm.addPass(createVulkanSoftFloat64Pass());
+  if (!profile.fp64) {
+    if (!profile.int64) {
+      pm.addPass(std::make_unique<VulkanSoftFloat64Pass>(/*deferWideInt=*/true));
+      if (!cleanup("between soft-f64 and wide-int")) return false;
+    } else {
+      pm.addPass(createVulkanSoftFloat64Pass());
+    }
+    integerGroup = true;
+  }
   if (!profile.int64) {
     pm.addPass(createVulkanWideIntegerPass());
     integerGroup = true;

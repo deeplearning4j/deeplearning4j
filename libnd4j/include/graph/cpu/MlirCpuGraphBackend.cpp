@@ -545,6 +545,12 @@ bool MlirCpuGraphBackend::compileSegment(const GraphBackendRequest& request, Gra
       lastCompilationAudit_.set(std::move(hitAudit));
       return true;
     }
+  } else if (seg.compiledGraphBackendArtifactOwner == this &&
+             seg.compiledGraphBackendArtifactShapeKey != shapeKey &&
+             seg.compiledGraphBackendArtifact) {
+    // Release stale shape-keyed MLIR JIT variants before compiling a new shapeKey so
+    // dynamic-shape workloads (e.g. TTS) do not double-spike RSS on low-RAM ARM hosts.
+    seg.clearCompiledGraphBackendArtifact();
   }
 
   // ADR-0194 R4 (M2): the record of the program this call compiles, on the binding it is stored under (only the
