@@ -37,6 +37,7 @@
 #include <graph/ModeContract.h>
 #include <graph/PlanExecutionContext.h>
 #include <graph/GraphBackend.h>
+#include <graph/GraphBackendCommon.h>
 #include <graph/GraphBackendResolver.h>
 #include <cstring>
 #include <graph/GraphReplayHandle.h>
@@ -330,6 +331,22 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
   } memoGuard(slots_, numSlots_, segments_.size() > 1);
   const bool allowsReplayFallback =
       ModeContract::forMode(graphExecutionMode_).allowsFallback;
+  auto hasDeadOrUnpopulatedInternalInput = [&](const GraphSegment& candidate) -> bool {
+    if (!hasControlFlow_) return false;
+    for (int s = candidate.def.startSlot; s <= candidate.def.endSlot; ++s) {
+      const NativeSlot& slot = slots_[s];
+      if (slot.wiring.inputSourceIndices == nullptr) continue;
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        const int src = slot.wiring.inputSourceIndices[i];
+        if (src < 0) continue;
+        if ((slotIsDead_ != nullptr && src < slotIsDeadSize_ && slotIsDead_[src]) ||
+            outputSlots_ == nullptr || src >= totalOutputSlots_ || outputSlots_[src] == nullptr) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
   for (auto& seg : segments_) {
     // CPU precompilation is only valid for segments explicitly resolved to
     // GRAPH_BACKEND.
@@ -357,6 +374,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     }
     // Skip segments that haven't been warmed up (no shape info yet)
     if (seg.exec.executionCount == 0) {
+      skipped++;
+      continue;
+    }
+    // Skip segments whose control-flow branch was dead/unpopulated during warmup;
+    // matches compileAndSealSegments and Vulkan platformPrecompileSegments.
+    if (hasDeadOrUnpopulatedInternalInput(seg)) {
+      DSP_DIAG(COMPILE,
+               "platformPrecompileSegments: seg[%d-%d] has dead/unpopulated control-flow inputs; deferring until live dispatch",
+               seg.def.startSlot, seg.def.endSlot);
       skipped++;
       continue;
     }
