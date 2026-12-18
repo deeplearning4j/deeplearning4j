@@ -32,6 +32,7 @@
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <ops/declarable/helpers/kv_window.h>
+#include <ops/declarable/helpers/fused_llm_ops.h>
 #include <array/HostActualScalar.h>
 #include <ops/declarable/headers/nn.h>
 #include <graph/DspDeviceDispatch.h>
@@ -192,6 +193,12 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   NDArray* pastKey = block.width() > 4 ? INPUT_VARIABLE(4) : nullptr;
   NDArray* pastValue = block.width() > 5 ? INPUT_VARIABLE(5) : nullptr;
   NDArray* cachePosInput = block.width() > 6 ? INPUT_VARIABLE(6) : nullptr;
+  NDArray* ropeCos = block.width() > 7 ? INPUT_VARIABLE(7) : nullptr;
+  NDArray* ropeSin = block.width() > 8 ? INPUT_VARIABLE(8) : nullptr;
+  if (ropeCos != nullptr && (ropeCos->isEmpty() || ropeCos->rankOf() == 0)) ropeCos = nullptr;
+  if (ropeSin != nullptr && (ropeSin->isEmpty() || ropeSin->rankOf() == 0)) ropeSin = nullptr;
+  const bool hasFusedRope = (ropeCos != nullptr && ropeSin != nullptr);
+  const int ropeType = (block.numI() > 2) ? static_cast<int>(INT_ARG(2)) : 0;
 
   // An absent optional input is empty (the SameDiff constructor and ONNX import pass Nd4j.empty) or a
   // rank-0 scalar (the INDArray constructor's placeholder). This one rule covers the bias and both pasts
@@ -350,7 +357,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // Zero-alloc CPU in-place KV decode fast path: writes current K/V directly into persistent
   // BHSD pastKey/pastValue and runs 1-barrier 0-ULP GQA decode on the shared decode spin pool
   // without allocating 6 reshape/permute NDArray views or waking samediff::ThreadPool.
-  if (!sd::graph::dspHasDeviceMemory() && useInPlaceKv && haveHostPosition && !currentKvEmpty &&
+  if (!sd::graph::dspHasDeviceMemory() && !hasFusedRope && useInPlaceKv && haveHostPosition && !currentKvEmpty &&
       seqQ == 1 && seqKV == 1 &&
       queryCast == nullptr && keyCast == nullptr && valueCast == nullptr &&
       pastKeyCast == nullptr && pastValueCast == nullptr &&
@@ -382,6 +389,47 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   NDArray* vReshaped = !currentKvEmpty ? value->reshape('c', vShape4d, false)
                        : useInPlaceKv  ? emptyWindow(valueDim)
                                        : nullptr;
+
+  // Optional fused cached RoPE (inputs 7 & 8: rope_cos, rope_sin).
+  // On CUDA direct GQA split decode (seqQ == 1), FlashAttentionHelper rotates Q and currentK
+  // in-register with zero extra launches or temporaries; on prefill, CPU, Vulkan, or non-split
+  // decode, apply helpers::fusedRoPECached here so every path is 0-ULP identical.
+  bool fuseRopeInFlash = false;
+  NDArray* qRopeOwner = nullptr;
+  NDArray* kRopeOwner = nullptr;
+  if (hasFusedRope) {
+#if defined(SD_CUDA)
+    if (useInPlaceKv && !currentKvEmpty && seqQ == 1 &&
+        batch > 0 && numHeads > 0 && numKvHeads > 0 && headDim > 0 && valueDim > 0 &&
+        pastKey == origPastKey && pastValue == origPastValue &&
+        kReshaped->dataBuffer() != origPastKey->dataBuffer() &&
+        vReshaped->dataBuffer() != origPastValue->dataBuffer() &&
+        kReshaped->dataType() == query->dataType() &&
+        vReshaped->dataType() == query->dataType() &&
+        (pastKey->dataType() == query->dataType() ||
+         (query->dataType() == DataType::FLOAT32 &&
+          pastKey->dataType() == pastValue->dataType() &&
+          (pastKey->dataType() == DataType::HALF || pastKey->dataType() == DataType::BFLOAT16))) &&
+        FlashAttentionHelper::supportsCudaFusedRopeDecode(
+            qReshaped, pastKey, pastValue, ropeCos, ropeSin, ropeType)) {
+      fuseRopeInFlash = true;
+    }
+#endif
+    if (!fuseRopeInFlash) {
+      qRopeOwner = new NDArray('c', qShape4d, qReshaped->dataType(), block.launchContext());
+      helpers::fusedRoPECached(qReshaped, ropeCos, ropeSin, qRopeOwner, ropeType, block.launchContext());
+      MmulHelper::deleteTemporary(qReshaped);
+      qReshaped = qRopeOwner;
+      qRopeOwner = nullptr;
+      if (!currentKvEmpty && kReshaped != nullptr) {
+        kRopeOwner = new NDArray('c', kvShape4d, kReshaped->dataType(), block.launchContext());
+        helpers::fusedRoPECached(kReshaped, ropeCos, ropeSin, kRopeOwner, ropeType, block.launchContext());
+        MmulHelper::deleteTemporary(kReshaped);
+        kReshaped = kRopeOwner;
+        kRopeOwner = nullptr;
+      }
+    }
+  }
   
   // Handle past key/value concatenation
   // Use pointers and track ownership
@@ -649,6 +697,11 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     config.currentKvPosition = cachePosPtr;
     if (deferKvWriteToFlash) {
       config.writeCurrentToCacheCode = KERNEL_STATUS_KV_IN_PLACE_WRITE;
+      if (fuseRopeInFlash) {
+        config.ropeCos = ropeCos;
+        config.ropeSin = ropeSin;
+        config.ropeType = ropeType;
+      }
     }
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
     // On CPU, kvInPlaceWrite already copied kReshaped/vReshaped synchronously into origPastKey/origPastValue
@@ -785,6 +838,8 @@ DECLARE_TYPES(onnx_multi_head_attention) {
       ->setAllowedInputTypes(4, {ALL_FLOATS})   // past_key (optional)
       ->setAllowedInputTypes(5, {ALL_FLOATS})   // past_value (optional)
       ->setAllowedInputTypes(6, {ALL_INTS})  // cache_position (optional scalar): any integer dtype, read as INT64 (helpers/kv_position.h)
+      ->setAllowedInputTypes(7, {ALL_FLOATS})  // rope_cos (optional cached RoPE table)
+      ->setAllowedInputTypes(8, {ALL_FLOATS})  // rope_sin (optional cached RoPE table)
       ->setAllowedOutputTypes({ALL_FLOATS})
       // In-place KV mode (cache_position input 6 wired): past_key/past_value are
       // written at cache_position directly in their persistent buffers.

@@ -23,15 +23,21 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
+import org.nd4j.linalg.ops.transforms.Transforms;
 
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -713,5 +719,181 @@ public class OnnxMultiHeadAttentionTest {
                                 + " maxAbsDiff=" + maxAbsDiff + " tol=" + tol);
             }
         }
+    }
+
+    /**
+     * Exact parity check for 9-input fused-RoPE onnx_multi_head_attention against separate
+     * fused_rope(Q, cos, sin) + fused_rope(K, cos, sin) + 7-input onnx_multi_head_attention,
+     * covering both the single-token long-context CUDA in-register RoPE decode path (seqQ=1,
+     * kvCacheLen>=512) and the multi-token prefill path (seqQ>1) across FLOAT, FLOAT16,
+     * BFLOAT16, and DOUBLE.
+     */
+    @Test
+    public void testFusedRopeInPlaceDecodeAndPrefillParity() {
+        Nd4j.getRandom().setSeed(20261218L);
+        DataType[] dtypes = {DataType.FLOAT, DataType.FLOAT16, DataType.BFLOAT16, DataType.DOUBLE};
+        // {seqQ, kvCacheLen, cachePos, numQHeads, numKvHeads, headDim}
+        int[][] cases = {
+            {1, 512, 137, 9, 3, 64},    // SmolDocling G=3 D=64 fused CUDA decode
+            {1, 512, 255, 8, 2, 128},   // G=4 D=128 fused CUDA decode
+            {4, 64, 12, 9, 3, 64},      // Multi-token prefill fallback path
+        };
+
+        for (DataType dt : dtypes) {
+            for (int[] cfg : cases) {
+                int batch = 1;
+                int seqQ = cfg[0];
+                int kvCacheLen = cfg[1];
+                int cachePosVal = cfg[2];
+                int numQHeads = cfg[3];
+                int numKvHeads = cfg[4];
+                int headDim = cfg[5];
+                int qHidden = numQHeads * headDim;
+                int kvHidden = numKvHeads * headDim;
+
+                INDArray q = Nd4j.randn(DataType.FLOAT, batch, seqQ, qHidden).muli(0.25).castTo(dt);
+                INDArray k = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHidden).muli(0.25).castTo(dt);
+                INDArray v = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHidden).muli(0.25).castTo(dt);
+                INDArray pastKRef = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, kvCacheLen, headDim).muli(0.25).castTo(dt);
+                INDArray pastVRef = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, kvCacheLen, headDim).muli(0.25).castTo(dt);
+                INDArray pastKFused = pastKRef.dup('c');
+                INDArray pastVFused = pastVRef.dup('c');
+                INDArray cachePos = Nd4j.createFromArray(new long[]{cachePosVal});
+
+                // RoPE cos/sin tables: [batch, seqQ, headDim/2] in FLOAT (matching SmolDocling's gather output)
+                INDArray angles = Nd4j.randn(DataType.FLOAT, batch, seqQ, headDim / 2);
+                INDArray cos = Transforms.cos(angles, true);
+                INDArray sin = Transforms.sin(angles, true);
+
+                // Reference: explicit fused_rope(Q) + fused_rope(K) + 7-input onnx_multi_head_attention
+                INDArray q4d = q.reshape('c', batch, seqQ, numQHeads, headDim);
+                INDArray k4d = k.reshape('c', batch, seqQ, numKvHeads, headDim);
+                INDArray qRot4d = Nd4j.create(dt, batch, seqQ, numQHeads, headDim);
+                INDArray kRot4d = Nd4j.create(dt, batch, seqQ, numKvHeads, headDim);
+                Nd4j.exec(DynamicCustomOp.builder("fused_rope")
+                        .addInputs(q4d, cos, sin)
+                        .addOutputs(qRot4d)
+                        .addIntegerArguments(0L)
+                        .build());
+                Nd4j.exec(DynamicCustomOp.builder("fused_rope")
+                        .addInputs(k4d, cos, sin)
+                        .addOutputs(kRot4d)
+                        .addIntegerArguments(0L)
+                        .build());
+                INDArray qRot = qRot4d.reshape('c', batch, seqQ, qHidden);
+                INDArray kRot = kRot4d.reshape('c', batch, seqQ, kvHidden);
+
+                INDArray outRef = Nd4j.exec(new OnnxMultiHeadAttention(
+                        qRot, kRot, v, null, pastKRef, pastVRef, cachePos, null, null,
+                        numQHeads, 0.0, true, 0, 1))[0];
+
+                // Fused: single 9-input onnx_multi_head_attention with cos & sin
+                INDArray outFused = Nd4j.exec(new OnnxMultiHeadAttention(
+                        q, k, v, null, pastKFused, pastVFused, cachePos, cos, sin,
+                        numQHeads, 0.0, true, 0, 1))[0];
+
+                double outMaxDiff = Transforms.abs(outRef.castTo(DataType.DOUBLE)
+                        .sub(outFused.castTo(DataType.DOUBLE)), true).maxNumber().doubleValue();
+                double kvMaxDiff = Transforms.abs(pastKRef.castTo(DataType.DOUBLE)
+                        .sub(pastKFused.castTo(DataType.DOUBLE)), true).maxNumber().doubleValue();
+
+                assertEquals(0.0, kvMaxDiff, 1e-6,
+                        "Fused-RoPE KV cache write mismatch for dtype=" + dt + " seqQ=" + seqQ + " D=" + headDim);
+                assertEquals(0.0, outMaxDiff, 1e-6,
+                        "Fused-RoPE MHA output mismatch for dtype=" + dt + " seqQ=" + seqQ + " D=" + headDim);
+            }
+        }
+    }
+
+    /**
+     * Verify GraphOptimizer's FuseRoPEIntoOnnxMultiHeadAttention absorbs separate Q/K FusedRoPE
+     * chains into a 9-input in-place OnnxMultiHeadAttention and preserves exact numerical output.
+     */
+    @Test
+    public void testGraphOptimizerFusesRopeIntoOnnxMultiHeadAttention() {
+        Nd4j.getRandom().setSeed(20261219L);
+        int batch = 1;
+        int seqQ = 1;
+        int kvCacheLen = 512;
+        int numQHeads = 9;
+        int numKvHeads = 3;
+        int headDim = 64;
+        int qHidden = numQHeads * headDim;
+        int kvHidden = numKvHeads * headDim;
+
+        SameDiff sd = SameDiff.create();
+        SDVariable q = sd.placeHolder("q", DataType.FLOAT16, batch, -1, qHidden);
+        SDVariable k = sd.placeHolder("k", DataType.FLOAT16, batch, -1, kvHidden);
+        SDVariable v = sd.placeHolder("v", DataType.FLOAT16, batch, -1, kvHidden);
+        SDVariable pastK = sd.placeHolder("past_key", DataType.FLOAT16, batch, numKvHeads, kvCacheLen, headDim);
+        SDVariable pastV = sd.placeHolder("past_value", DataType.FLOAT16, batch, numKvHeads, kvCacheLen, headDim);
+        SDVariable cachePos = sd.placeHolder("cache_position", DataType.INT64, 1);
+        SDVariable cos = sd.placeHolder("cos", DataType.FLOAT, batch, -1, headDim / 2);
+        SDVariable sin = sd.placeHolder("sin", DataType.FLOAT, batch, -1, headDim / 2);
+
+        SDVariable q4d = sd.reshape("q4d", q, batch, -1, numQHeads, headDim);
+        SDVariable k4d = sd.reshape("k4d", k, batch, -1, numKvHeads, headDim);
+        SDVariable qRot4d = new FusedRoPE(sd, q4d, cos, sin, 0).outputVariable();
+        SDVariable kRot4d = new FusedRoPE(sd, k4d, cos, sin, 0).outputVariable();
+        SDVariable qRot = sd.reshape("q_rot", qRot4d, batch, -1, qHidden);
+        SDVariable kRot = sd.reshape("k_rot", kRot4d, batch, -1, kvHidden);
+        SDVariable attnOut = new OnnxMultiHeadAttention(
+                sd, qRot, kRot, v, null, pastK, pastV, cachePos, numQHeads, 0.0, true, 1)
+                .outputVariable();
+        sd.setOutputs(Collections.singletonList(attnOut.name()));
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(attnOut.name()));
+
+        int ropeOps = 0;
+        int mhaOps = 0;
+        int mhaInputs = 0;
+        for (SameDiffOp op : optimized.getOps().values()) {
+            if (op.getOp() == null) continue;
+            if ("fused_rope".equals(op.getOp().opName())) ropeOps++;
+            if ("onnx_multi_head_attention".equals(op.getOp().opName())) {
+                mhaOps++;
+                List<String> ins = op.getInputsToOp();
+                mhaInputs = ins != null ? ins.size() : 0;
+            }
+        }
+        assertEquals(0, ropeOps, "FuseRoPEIntoOnnxMultiHeadAttention should eliminate both fused_rope ops");
+        assertEquals(1, mhaOps, "Expected exactly 1 onnx_multi_head_attention op");
+        assertEquals(9, mhaInputs, "Fused onnx_multi_head_attention should carry 9 inputs (incl. cos/sin)");
+
+        INDArray qArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, qHidden).muli(0.25).castTo(DataType.FLOAT16);
+        INDArray kArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHidden).muli(0.25).castTo(DataType.FLOAT16);
+        INDArray vArr = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHidden).muli(0.25).castTo(DataType.FLOAT16);
+        INDArray pkBase = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, kvCacheLen, headDim).muli(0.25).castTo(DataType.FLOAT16);
+        INDArray pvBase = Nd4j.randn(DataType.FLOAT, batch, numKvHeads, kvCacheLen, headDim).muli(0.25).castTo(DataType.FLOAT16);
+        INDArray posArr = Nd4j.createFromArray(new long[]{99L});
+        INDArray angles = Nd4j.randn(DataType.FLOAT, batch, seqQ, headDim / 2);
+        INDArray cosArr = Transforms.cos(angles, true);
+        INDArray sinArr = Transforms.sin(angles, true);
+
+        Map<String, INDArray> feedOrig = new HashMap<>();
+        feedOrig.put("q", qArr);
+        feedOrig.put("k", kArr);
+        feedOrig.put("v", vArr);
+        feedOrig.put("past_key", pkBase.dup('c'));
+        feedOrig.put("past_value", pvBase.dup('c'));
+        feedOrig.put("cache_position", posArr);
+        feedOrig.put("cos", cosArr);
+        feedOrig.put("sin", sinArr);
+        INDArray origOut = sd.outputSingle(feedOrig, attnOut.name());
+
+        Map<String, INDArray> feedOpt = new HashMap<>();
+        feedOpt.put("q", qArr);
+        feedOpt.put("k", kArr);
+        feedOpt.put("v", vArr);
+        feedOpt.put("past_key", pkBase.dup('c'));
+        feedOpt.put("past_value", pvBase.dup('c'));
+        feedOpt.put("cache_position", posArr);
+        feedOpt.put("cos", cosArr);
+        feedOpt.put("sin", sinArr);
+        INDArray optOut = optimized.outputSingle(feedOpt, attnOut.name());
+
+        double maxDiff = Transforms.abs(origOut.castTo(DataType.DOUBLE)
+                .sub(optOut.castTo(DataType.DOUBLE)), true).maxNumber().doubleValue();
+        assertEquals(0.0, maxDiff, 1e-6, "Optimized fused-RoPE MHA graph must match unoptimized graph");
     }
 }

@@ -43,6 +43,7 @@
 #include <graph/kernelspec/NativeFloatStorage.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/declarable/helpers/per_token_quant.h>
 #include <string>
 #include <type_traits>
@@ -1283,6 +1284,136 @@ SD_DEVICE SD_INLINE void flashWriteCurrentKvWindow(
   }
 }
 
+struct GqaDecodeRopeParams {
+  const void* cosPtr = nullptr;
+  const void* sinPtr = nullptr;
+  LongType cosStride0 = 0;
+  LongType cosStride2 = 0;
+  LongType sinStride0 = 0;
+  LongType sinStride2 = 0;
+  int cosDtype = 0;  // 0 = disabled, 1 = FLOAT32, 2 = HALF, 3 = BFLOAT16, 4 = DOUBLE
+  int sinDtype = 0;
+};
+
+static inline int gqaRopeDtypeCode(DataType dt) {
+  if (dt == DataType::FLOAT32) return 1;
+#if defined(HAS_FLOAT16)
+  if (dt == DataType::HALF) return 2;
+#endif
+#if defined(HAS_BFLOAT16)
+  if (dt == DataType::BFLOAT16) return 3;
+#endif
+#if defined(HAS_DOUBLE)
+  if (dt == DataType::DOUBLE) return 4;
+#endif
+  return 0;
+}
+
+template <typename AccT>
+SD_DEVICE SD_INLINE AccT flashLoadRopeScalar(const void* ptr, LongType idx, int dtypeCode) {
+  if (dtypeCode == 1) {
+    return static_cast<AccT>(reinterpret_cast<const float*>(ptr)[idx]);
+  }
+#if defined(HAS_FLOAT16)
+  if (dtypeCode == 2) {
+    return static_cast<AccT>(reinterpret_cast<const float16*>(ptr)[idx]);
+  }
+#endif
+#if defined(HAS_BFLOAT16)
+  if (dtypeCode == 3) {
+    return static_cast<AccT>(reinterpret_cast<const bfloat16*>(ptr)[idx]);
+  }
+#endif
+#if defined(HAS_DOUBLE)
+  if (dtypeCode == 4) {
+    return static_cast<AccT>(reinterpret_cast<const double*>(ptr)[idx]);
+  }
+#endif
+  return static_cast<AccT>(0);
+}
+
+template <typename T, typename KV, typename AccT>
+SD_DEVICE SD_INLINE void flashWriteCurrentKvWindowWithRope(
+    const T* __restrict__ currentKBase,
+    const T* __restrict__ currentVBase,
+    KV* __restrict__ Kbase,
+    KV* __restrict__ Vbase,
+    const LongType currentStart,
+    const LongType headDim,
+    const LongType valueDim,
+    const LongType currentKStride3,
+    const LongType currentVStride3,
+    const LongType kStride1, const LongType kStride3,
+    const LongType vStride1, const LongType vStride3,
+    const GqaDecodeRopeParams& rope,
+    const LongType cosBatchBase,
+    const LongType sinBatchBase) {
+  const LongType halfDim = headDim >> 1;
+  KV* __restrict__ dstK = Kbase + currentStart * kStride1;
+  for (LongType pair = static_cast<LongType>(threadIdx.x); pair < halfDim; pair += static_cast<LongType>(blockDim.x)) {
+    const AccT x1 = static_cast<AccT>(currentKBase[pair * currentKStride3]);
+    const AccT x2 = static_cast<AccT>(currentKBase[(pair + halfDim) * currentKStride3]);
+    const AccT cVal = flashLoadRopeScalar<AccT>(rope.cosPtr, cosBatchBase + pair * rope.cosStride2, rope.cosDtype);
+    const AccT sVal = flashLoadRopeScalar<AccT>(rope.sinPtr, sinBatchBase + pair * rope.sinStride2, rope.sinDtype);
+    AccT first, second;
+    sd::ops::helpers::ropeRotatePair<AccT>(x1, x2, cVal, sVal, first, second);
+    dstK[pair * kStride3] = static_cast<KV>(static_cast<T>(first));
+    dstK[(pair + halfDim) * kStride3] = static_cast<KV>(static_cast<T>(second));
+  }
+  KV* __restrict__ dstV = Vbase + currentStart * vStride1;
+  for (LongType d = static_cast<LongType>(threadIdx.x); d < valueDim; d += static_cast<LongType>(blockDim.x)) {
+    dstV[d * vStride3] = static_cast<KV>(currentVBase[d * currentVStride3]);
+  }
+}
+
+template <typename T, typename AccT, int kMaxCols>
+SD_DEVICE SD_INLINE void flashLoadRopeLaneCosSin(
+    AccT* cosOut,
+    AccT* sinOut,
+    const int lane,
+    const GqaDecodeRopeParams& rope,
+    const LongType cosBatchBase,
+    const LongType sinBatchBase) {
+  const LongType pairBase = static_cast<LongType>(lane & 15) * kMaxCols;
+#pragma unroll
+  for (int c = 0; c < kMaxCols; ++c) {
+    const LongType pair = pairBase + c;
+    cosOut[c] = flashLoadRopeScalar<AccT>(rope.cosPtr, cosBatchBase + pair * rope.cosStride2, rope.cosDtype);
+    sinOut[c] = flashLoadRopeScalar<AccT>(rope.sinPtr, sinBatchBase + pair * rope.sinStride2, rope.sinDtype);
+  }
+}
+
+template <typename T, typename AccT, int kMaxCols>
+SD_DEVICE SD_INLINE void flashApplyRopeLaneColsWithCosSin(
+    AccT* vec,
+    const AccT* cosVals,
+    const AccT* sinVals,
+    const int lane) {
+  const bool firstHalf = (lane < 16);
+#pragma unroll
+  for (int c = 0; c < kMaxCols; ++c) {
+    const AccT val = vec[c];
+    const AccT mate = __shfl_xor_sync(0xffffffffu, val, 16);
+    AccT first, second;
+    sd::ops::helpers::ropeRotatePair<AccT>(
+        firstHalf ? val : mate, firstHalf ? mate : val, cosVals[c], sinVals[c], first, second);
+    vec[c] = static_cast<AccT>(static_cast<T>(firstHalf ? first : second));
+  }
+}
+
+template <typename T, typename AccT, int kMaxCols>
+SD_DEVICE SD_INLINE void flashApplyRopeLaneCols(
+    AccT* vec,
+    const int lane,
+    const GqaDecodeRopeParams& rope,
+    const LongType cosBatchBase,
+    const LongType sinBatchBase) {
+  AccT cosVals[kMaxCols];
+  AccT sinVals[kMaxCols];
+  flashLoadRopeLaneCosSin<T, AccT, kMaxCols>(cosVals, sinVals, lane, rope, cosBatchBase, sinBatchBase);
+  flashApplyRopeLaneColsWithCosSin<T, AccT, kMaxCols>(vec, cosVals, sinVals, lane);
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Direct GQA attention kernel — 4D BSHD inputs, tiled online softmax.
 // Each block handles one (batch, qHead, queryIdx) tuple.
@@ -2155,7 +2286,7 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
   }
 }
 
-template <typename T, typename KV, typename B, int kG = 0, int kDimCols = 0>
+template <typename T, typename KV, typename B, int kG = 0, int kDimCols = 0, bool kFusedRope = false>
 SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKernel(
     const T* __restrict__ query,
     KV* __restrict__ key,
@@ -2186,6 +2317,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
     const LongType currentVStride0, const LongType currentVStride1, const LongType currentVStride2, const LongType currentVStride3,
     const LongType biasStride0, const LongType biasStride1, const LongType biasStride3,
     const int32_t writeCurrentToCacheCode,
+    const GqaDecodeRopeParams rope,
     int32_t* __restrict__ status) {
   using AccT = typename FlashAccType<T>::type;
   constexpr int kMaxG = (kG > 0) ? kG : GQA_SPLITK_MAX_GROUP;
@@ -2219,12 +2351,31 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
   const T* currentVBase = validCurrentWindow
       ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
       : nullptr;
+  const LongType cosBatchBase = kFusedRope ? (batchIdx * rope.cosStride0) : 0;
+  const LongType sinBatchBase = kFusedRope ? (batchIdx * rope.sinStride0) : 0;
   if (writeCurrentToCacheCode != 0 && validCurrentWindow && splitIdx == 0) {
-    flashWriteCurrentKvWindow<T, KV>(
-        currentKBase, currentVBase, Kbase, Vbase,
-        currentStart, currentSeq, headDim, valueDim,
-        currentKStride1, currentKStride3, currentVStride1, currentVStride3,
-        kStride1, kStride3, vStride1, vStride3);
+    if constexpr (kFusedRope) {
+      if (currentSeq == 1) {
+        flashWriteCurrentKvWindowWithRope<T, KV, AccT>(
+            currentKBase, currentVBase, Kbase, Vbase,
+            currentStart, headDim, valueDim,
+            currentKStride3, currentVStride3,
+            kStride1, kStride3, vStride1, vStride3,
+            rope, cosBatchBase, sinBatchBase);
+      } else {
+        flashWriteCurrentKvWindow<T, KV>(
+            currentKBase, currentVBase, Kbase, Vbase,
+            currentStart, currentSeq, headDim, valueDim,
+            currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+            kStride1, kStride3, vStride1, vStride3);
+      }
+    } else {
+      flashWriteCurrentKvWindow<T, KV>(
+          currentKBase, currentVBase, Kbase, Vbase,
+          currentStart, currentSeq, headDim, valueDim,
+          currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+          kStride1, kStride3, vStride1, vStride3);
+    }
   }
 
   const FlashSoftmaxLane<AccT> softmax{};
@@ -2288,13 +2439,40 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
         }
       }
     }
+    if constexpr (kFusedRope) {
+      AccT cosVals[kMaxCols];
+      AccT sinVals[kMaxCols];
+      flashLoadRopeLaneCosSin<T, AccT, kMaxCols>(cosVals, sinVals, lane, rope, cosBatchBase, sinBatchBase);
+#pragma unroll
+      for (int g = 0; g < kMaxG; ++g) {
+        flashApplyRopeLaneColsWithCosSin<T, AccT, kMaxCols>(qReg[g], cosVals, sinVals, lane);
+      }
+    }
   } else {
-    const LongType totalQElems = static_cast<LongType>(G) * headDim;
-    for (LongType idx = tid; idx < totalQElems; idx += GQA_SPLITK_THREADS) {
-      const LongType g = idx / headDim;
-      const LongType d = idx - g * headDim;
-      const T* Qg = query + batchIdx * qStride0 + (h0 + g) * qStride2;
-      qSmem[idx] = static_cast<AccT>(Qg[d * qStride3]);
+    if constexpr (kFusedRope) {
+      const LongType halfDim = headDim >> 1;
+      const LongType totalPairs = static_cast<LongType>(G) * halfDim;
+      for (LongType idx = tid; idx < totalPairs; idx += GQA_SPLITK_THREADS) {
+        const LongType g = idx / halfDim;
+        const LongType pair = idx - g * halfDim;
+        const T* Qg = query + batchIdx * qStride0 + (h0 + g) * qStride2;
+        const AccT cVal = flashLoadRopeScalar<AccT>(rope.cosPtr, cosBatchBase + pair * rope.cosStride2, rope.cosDtype);
+        const AccT sVal = flashLoadRopeScalar<AccT>(rope.sinPtr, sinBatchBase + pair * rope.sinStride2, rope.sinDtype);
+        AccT first, second;
+        sd::ops::helpers::ropeRotatePair<AccT>(static_cast<AccT>(Qg[pair * qStride3]),
+                             static_cast<AccT>(Qg[(pair + halfDim) * qStride3]),
+                             cVal, sVal, first, second);
+        qSmem[g * headDim + pair] = static_cast<AccT>(static_cast<T>(first));
+        qSmem[g * headDim + pair + halfDim] = static_cast<AccT>(static_cast<T>(second));
+      }
+    } else {
+      const LongType totalQElems = static_cast<LongType>(G) * headDim;
+      for (LongType idx = tid; idx < totalQElems; idx += GQA_SPLITK_THREADS) {
+        const LongType g = idx / headDim;
+        const LongType d = idx - g * headDim;
+        const T* Qg = query + batchIdx * qStride0 + (h0 + g) * qStride2;
+        qSmem[idx] = static_cast<AccT>(Qg[d * qStride3]);
+      }
     }
   }
   if (!singleTile) {
@@ -2349,6 +2527,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
               kReg[c] = static_cast<AccT>(Krow[(dBase + c) * currentKStride3]);
             }
           }
+          if constexpr (kFusedRope) {
+            flashApplyRopeLaneCols<T, AccT, kMaxCols>(kReg, lane, rope, cosBatchBase, sinBatchBase);
+          }
         } else {
           const KV* Krow = Kbase + kvIdx * kStride1;
           if (kStride3 == 1) {
@@ -2383,7 +2564,28 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
       } else {
         if (fromWindow) {
           const T* Krow = currentKBase + windowIndex * currentKStride1;
-          if (currentKStride3 == 1) {
+          if constexpr (kFusedRope) {
+            const LongType halfDim = headDim >> 1;
+#pragma unroll
+            for (int c = 0; c < kMaxCols; ++c) {
+              if (c < qCols) {
+                const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+                if (kDimCols > 0 || d < headDim) {
+                  const bool firstHalf = (d < halfDim);
+                  const LongType pair = firstHalf ? d : (d - halfDim);
+                  const AccT cVal = flashLoadRopeScalar<AccT>(rope.cosPtr, cosBatchBase + pair * rope.cosStride2, rope.cosDtype);
+                  const AccT sVal = flashLoadRopeScalar<AccT>(rope.sinPtr, sinBatchBase + pair * rope.sinStride2, rope.sinDtype);
+                  AccT first, second;
+                  sd::ops::helpers::ropeRotatePair<AccT>(static_cast<AccT>(Krow[pair * currentKStride3]),
+                                       static_cast<AccT>(Krow[(pair + halfDim) * currentKStride3]),
+                                       cVal, sVal, first, second);
+                  kReg[c] = static_cast<AccT>(static_cast<T>(firstHalf ? first : second));
+                } else {
+                  kReg[c] = static_cast<AccT>(0);
+                }
+              }
+            }
+          } else if (currentKStride3 == 1) {
 #pragma unroll
             for (int c = 0; c < kMaxCols; ++c) {
               if (c < qCols) {
@@ -4366,6 +4568,7 @@ static void fusedGQADecodeImplLauncher(
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
+   GqaDecodeRopeParams ropeParams,
    int32_t* status) {
 
  auto query = reinterpret_cast<const T*>(vQuery);
@@ -4602,22 +4805,30 @@ static void fusedGQADecodeImplLauncher(
                  currentKStride0, currentKStride1, currentKStride2, currentKStride3,
                  currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                  biasStride0, biasStride1, biasStride3,
-                 writeCurrentToCacheCode, status);
+                 writeCurrentToCacheCode, ropeParams, status);
            };
-           if (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 3, 2>);
-           } else if (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 2>);
-           } else if (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 4>);
-           } else if (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4>);
-           } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4>);
-           } else if (headsPerKvHead == 4 && headDim == 256 && valueDim == 256) {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 8>);
+           auto dispatchGqaSplit = [&](auto ropeTag) {
+             constexpr bool kRope = decltype(ropeTag)::value;
+             if (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 3, 2, kRope>);
+             } else if (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 2, kRope>);
+             } else if (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 4, kRope>);
+             } else if (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4, kRope>);
+             } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4, kRope>);
+             } else if (headsPerKvHead == 4 && headDim == 256 && valueDim == 256) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 8, kRope>);
+             } else {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 0, 0, kRope>);
+             }
+           };
+           if (ropeParams.cosDtype != 0) {
+             dispatchGqaSplit(std::true_type{});
            } else {
-             launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 0, 0>);
+             dispatchGqaSplit(std::false_type{});
            }
          } else {
            const size_t splitSmem = static_cast<size_t>(
@@ -4652,6 +4863,9 @@ static void fusedGQADecodeImplLauncher(
        }
      }
    }
+ }
+ if (ropeParams.cosDtype != 0) {
+   THROW_EXCEPTION("fusedGQADecodeImplLauncher: fused RoPE decode requires GQA split-KV path");
  }
 
  // Warp-cooperative register-Q single-pass fast path for low-precision decode and
@@ -4772,6 +4986,7 @@ static void fusedGQADecodeLauncher(
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
+   GqaDecodeRopeParams ropeParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<T, T, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4785,7 +5000,7 @@ static void fusedGQADecodeLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, status);
+      writeCurrentToCacheCode, ropeParams, status);
 }
 
 #if defined(HAS_FLOAT16)
@@ -4811,6 +5026,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
+   GqaDecodeRopeParams ropeParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, float16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4824,7 +5040,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, status);
+      writeCurrentToCacheCode, ropeParams, status);
 }
 #endif
 
@@ -4851,6 +5067,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
    LongType biasStride0, LongType biasStride1,
    LongType biasStride2, LongType biasStride3,
    int32_t writeCurrentToCacheCode,
+   GqaDecodeRopeParams ropeParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, bfloat16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -4864,9 +5081,62 @@ static void fusedGQADecodeF32Bf16KvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, status);
+      writeCurrentToCacheCode, ropeParams, status);
 }
 #endif
+
+bool FlashAttentionHelper::supportsCudaFusedRopeDecode(NDArray* query4d, NDArray* pastKeyBhsd,
+                                                       NDArray* pastValueBhsd, NDArray* ropeCos,
+                                                       NDArray* ropeSin, int ropeType) {
+  if (query4d == nullptr || pastKeyBhsd == nullptr || pastValueBhsd == nullptr ||
+      ropeCos == nullptr || ropeSin == nullptr) {
+    return false;
+  }
+  if (ropeType != 0 && ropeType != 2) return false;
+  if (query4d->rankOf() != 4 || pastKeyBhsd->rankOf() != 4 || pastValueBhsd->rankOf() != 4) return false;
+  const LongType batch = query4d->sizeAt(0);
+  const LongType seqQ = query4d->sizeAt(1);
+  const LongType numQHeads = query4d->sizeAt(2);
+  const LongType headDim = query4d->sizeAt(3);
+  const LongType numKvHeads = pastKeyBhsd->sizeAt(1);
+  const LongType seqKV = pastKeyBhsd->sizeAt(2);
+  const LongType valueDim = pastValueBhsd->sizeAt(3);
+  if (seqQ != 1 || seqKV < 512 || headDim < 32 || headDim > 256 || (headDim & 1) != 0 ||
+      valueDim < 32 || valueDim > 256 || numQHeads <= 0 || numKvHeads <= 0 ||
+      batch <= 0 || batch > 65535 || numQHeads > 65535 || numKvHeads > 65535 ||
+      (numQHeads % numKvHeads) != 0) {
+    return false;
+  }
+  const int cosDtype = gqaRopeDtypeCode(ropeCos->dataType());
+  const int sinDtype = gqaRopeDtypeCode(ropeSin->dataType());
+  if (cosDtype == 0 || sinDtype == 0) return false;
+  const int cosRank = ropeCos->rankOf();
+  const int sinRank = ropeSin->rankOf();
+  if (cosRank < 2 || cosRank > 4 || sinRank < 2 || sinRank > 4) return false;
+  const LongType halfDim = headDim >> 1;
+  if (ropeCos->sizeAt(cosRank - 1) < halfDim || ropeSin->sizeAt(sinRank - 1) < halfDim) return false;
+  const LongType headsPerKvHead = numQHeads / numKvHeads;
+  if (headsPerKvHead < 2 || headsPerKvHead > GQA_SPLITK_MAX_GROUP) return false;
+  const int vColsHost = static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
+  if (static_cast<int>(headsPerKvHead) * vColsHost > GQA_SPLITK_MAX_GROUP_VCOLS) return false;
+  const size_t accBytes = (query4d->dataType() == DataType::DOUBLE) ? sizeof(double) : sizeof(float);
+  const size_t gqaSmem = static_cast<size_t>(
+      headsPerKvHead * headDim +
+      headsPerKvHead * GQA_SPLITK_TILE_KV +
+      2 * headsPerKvHead * GQA_SPLITK_WARPS +
+      headsPerKvHead * GQA_SPLITK_WARPS * valueDim +
+      headsPerKvHead * valueDim) * accBytes;
+  if (gqaSmem == 0 || gqaSmem > 48 * 1024) return false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) return false;
+  const int smCount = gqaDecodeDeviceSmCount(dev);
+  const LongType workUnits = numKvHeads * batch;
+  const int targetBlocks = smCount * 8 > 128 ? smCount * 8 : 128;
+  const int maxBySeq = static_cast<int>(seqKV / 64 < 64 ? seqKV / 64 : 64);
+  const int desired = static_cast<int>(targetBlocks / workUnits);
+  const int numSplits = desired < maxBySeq ? desired : maxBySeq;
+  return numSplits >= 2;
+}
 
 //////////////////////////////////////////////////////////////////////////////
 // Public interface for fused GQA decode attention
@@ -4877,7 +5147,8 @@ void fusedGQADecodeCuda(
    LaunchContext* context, NDArray* attentionBias,
    NDArray* currentKeyWindow, NDArray* currentValueWindow,
    const void* currentKvPosition, int windowSize,
-   int32_t writeCurrentToCacheCode) {
+   int32_t writeCurrentToCacheCode,
+   NDArray* ropeCos, NDArray* ropeSin, int ropeType) {
 
  auto stream = context->getCudaStream();
 
@@ -4972,9 +5243,37 @@ void fusedGQADecodeCuda(
    outputs.push_back(key);
    outputs.push_back(value);
  }
+ GqaDecodeRopeParams ropeParams{};
+ const bool useFusedRope = (ropeCos != nullptr && ropeSin != nullptr && (ropeType == 0 || ropeType == 2));
+ if (useFusedRope) {
+   inputs.push_back(ropeCos);
+   inputs.push_back(ropeSin);
+ }
  NDArray::prepareSpecialUse(outputs, inputs);
- // Read the device pointer only after prepareSpecialUse has synced a host-only bias.
+ // Read the device pointer only after prepareSpecialUse has synced a host-only bias/table.
  if (hasBias) biasPtr = attentionBias->specialBuffer();
+ if (useFusedRope) {
+   auto extractRopeStrides = [](NDArray* table, LongType& s0, LongType& s2) {
+     const int tr = table->rankOf();
+     s0 = 0;
+     s2 = 1;
+     if (tr == 2) {
+       s2 = table->strideAt(1);
+     } else if (tr == 3) {
+       s0 = (table->sizeAt(0) > 1) ? table->strideAt(0) : 0;
+       s2 = table->strideAt(2);
+     } else if (tr == 4) {
+       s0 = (table->sizeAt(0) > 1) ? table->strideAt(0) : 0;
+       s2 = table->strideAt(3);
+     }
+   };
+   ropeParams.cosPtr = ropeCos->specialBuffer();
+   ropeParams.sinPtr = ropeSin->specialBuffer();
+   extractRopeStrides(ropeCos, ropeParams.cosStride0, ropeParams.cosStride2);
+   extractRopeStrides(ropeSin, ropeParams.sinStride0, ropeParams.sinStride2);
+   ropeParams.cosDtype = gqaRopeDtypeCode(ropeCos->dataType());
+   ropeParams.sinDtype = gqaRopeDtypeCode(ropeSin->dataType());
+ }
 
  // Centralized launch dimensions computation
  int dtypeSize = query->sizeOfT();
@@ -5005,7 +5304,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -5031,7 +5330,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -5056,7 +5355,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
  }
 

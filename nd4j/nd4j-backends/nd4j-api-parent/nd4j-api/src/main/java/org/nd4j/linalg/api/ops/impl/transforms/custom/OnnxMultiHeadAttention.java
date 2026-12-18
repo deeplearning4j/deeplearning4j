@@ -53,6 +53,7 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
     private boolean useCausalMask;
     private double scale;
     private int numOutputs = 3;
+    private int ropeType = 0;
 
     /**
      * SameDiff constructor for ONNX MultiHeadAttention.
@@ -115,7 +116,7 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
                                   SDVariable attnBias, SDVariable pastKey, SDVariable pastValue,
                                   SDVariable cachePosition,
                                   int numHeads, double scale, boolean useCausalMask, int numOutputs) {
-        super(null, sd, buildInputs(sd, query, key, value, attnBias, pastKey, pastValue, cachePosition), false);
+        super(null, sd, buildInputs(sd, query, key, value, attnBias, pastKey, pastValue, cachePosition, null, null), false);
         this.numHeads = numHeads;
         this.scale = scale;
         this.useCausalMask = useCausalMask;
@@ -124,6 +125,31 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         this.numOutputs = numOutputs;
         addIArgument(numHeads);
         addIArgument(useCausalMask ? 1 : 0);
+        addTArgument(scale);
+    }
+
+    /**
+     * SameDiff constructor with in-place cache_position and optional fused cached RoPE tables (cos, sin).
+     * When ropeCos and ropeSin are non-null, Q and K are rotated inside the attention op (in-register
+     * on CUDA direct GQA decode, or via cached RoPE fallback otherwise).
+     */
+    public OnnxMultiHeadAttention(SameDiff sd, SDVariable query, SDVariable key, SDVariable value,
+                                  SDVariable attnBias, SDVariable pastKey, SDVariable pastValue,
+                                  SDVariable cachePosition, SDVariable ropeCos, SDVariable ropeSin,
+                                  int numHeads, double scale, boolean useCausalMask, int ropeType, int numOutputs) {
+        super(null, sd, buildInputs(sd, query, key, value, attnBias, pastKey, pastValue, cachePosition, ropeCos, ropeSin), false);
+        this.numHeads = numHeads;
+        this.scale = scale;
+        this.useCausalMask = useCausalMask;
+        this.ropeType = ropeType;
+        Preconditions.checkArgument(numOutputs >= 1 && numOutputs <= 3,
+                "numOutputs must be in [1, 3], got %s", numOutputs);
+        this.numOutputs = numOutputs;
+        addIArgument(numHeads);
+        addIArgument(useCausalMask ? 1 : 0);
+        if (ropeCos != null && ropeSin != null) {
+            addIArgument(ropeType);
+        }
         addTArgument(scale);
     }
 
@@ -161,19 +187,42 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
                                   INDArray attnBias, INDArray pastKey, INDArray pastValue,
                                   INDArray cachePosition,
                                   int numHeads, double scale, boolean useCausalMask) {
-        super(buildInputs(query, key, value, attnBias, pastKey, pastValue, cachePosition), null);
+        this(query, key, value, attnBias, pastKey, pastValue, cachePosition, null, null,
+                numHeads, scale, useCausalMask, 0, 3);
+    }
+
+    /**
+     * INDArray constructor with cachePosition and optional fused cached RoPE tables (cos, sin).
+     */
+    public OnnxMultiHeadAttention(INDArray query, INDArray key, INDArray value,
+                                  INDArray attnBias, INDArray pastKey, INDArray pastValue,
+                                  INDArray cachePosition, INDArray ropeCos, INDArray ropeSin,
+                                  int numHeads, double scale, boolean useCausalMask, int ropeType, int numOutputs) {
+        super(buildInputs(query, key, value, attnBias, pastKey, pastValue, cachePosition, ropeCos, ropeSin), null);
         this.numHeads = numHeads;
         this.scale = scale;
         this.useCausalMask = useCausalMask;
-        this.numOutputs = 3;
+        this.ropeType = ropeType;
+        Preconditions.checkArgument(numOutputs >= 1 && numOutputs <= 3,
+                "numOutputs must be in [1, 3], got %s", numOutputs);
+        this.numOutputs = numOutputs;
         addIArgument(numHeads);
         addIArgument(useCausalMask ? 1 : 0);
+        if (ropeCos != null && ropeSin != null) {
+            addIArgument(ropeType);
+        }
         addTArgument(scale);
     }
 
     private static SDVariable[] buildInputs(SameDiff sd, SDVariable query, SDVariable key, SDVariable value,
                                             SDVariable attnBias, SDVariable pastKey, SDVariable pastValue,
                                             SDVariable cachePosition) {
+        return buildInputs(sd, query, key, value, attnBias, pastKey, pastValue, cachePosition, null, null);
+    }
+
+    private static SDVariable[] buildInputs(SameDiff sd, SDVariable query, SDVariable key, SDVariable value,
+                                            SDVariable attnBias, SDVariable pastKey, SDVariable pastValue,
+                                            SDVariable cachePosition, SDVariable ropeCos, SDVariable ropeSin) {
         List<SDVariable> inputs = new ArrayList<>();
         inputs.add(query);
         inputs.add(key);
@@ -183,18 +232,26 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         inputs.add(pastValue != null ? pastValue : sd.constant(Nd4j.empty(query.dataType())));
         if (cachePosition != null) {
             inputs.add(cachePosition);
+            if (ropeCos != null && ropeSin != null) {
+                inputs.add(ropeCos);
+                inputs.add(ropeSin);
+            }
+        } else if (ropeCos != null && ropeSin != null) {
+            inputs.add(sd.constant(Nd4j.empty(DataType.INT64)));
+            inputs.add(ropeCos);
+            inputs.add(ropeSin);
         }
         return inputs.toArray(new SDVariable[0]);
     }
 
     private static INDArray[] buildInputs(INDArray query, INDArray key, INDArray value,
                                           INDArray attnBias, INDArray pastKey, INDArray pastValue) {
-        return buildInputs(query, key, value, attnBias, pastKey, pastValue, null);
+        return buildInputs(query, key, value, attnBias, pastKey, pastValue, null, null, null);
     }
 
     private static INDArray[] buildInputs(INDArray query, INDArray key, INDArray value,
                                           INDArray attnBias, INDArray pastKey, INDArray pastValue,
-                                          INDArray cachePosition) {
+                                          INDArray cachePosition, INDArray ropeCos, INDArray ropeSin) {
         // Always build at least 6 inputs to maintain positional semantics for C++ op
         // Use scalar placeholder (not empty!) for missing optional inputs to avoid null buffer issues
         // Empty arrays (e.g. [1,3,0,64] for initial KV cache) are treated as absent — the C++ op
@@ -210,6 +267,14 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         inputs.add((pastValue != null && !pastValue.isEmpty()) ? pastValue : placeholder);
         if (cachePosition != null) {
             inputs.add(cachePosition);
+            if (ropeCos != null && ropeSin != null) {
+                inputs.add(ropeCos);
+                inputs.add(ropeSin);
+            }
+        } else if (ropeCos != null && ropeSin != null) {
+            inputs.add(Nd4j.empty(DataType.INT64));
+            inputs.add(ropeCos);
+            inputs.add(ropeSin);
         }
         return inputs.toArray(new INDArray[0]);
     }
@@ -237,6 +302,9 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         if (iArguments.size() > 1) {
             this.useCausalMask = iArguments.get(1).intValue() != 0;
         }
+        if (iArguments.size() > 2) {
+            this.ropeType = iArguments.get(2).intValue();
+        }
         if (tArguments.size() > 0) {
             this.scale = tArguments.get(0);
         }
@@ -251,6 +319,10 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         if (nOut instanceof Number) {
             this.numOutputs = ((Number) nOut).intValue();
         }
+        Object rt = properties.get("ropeType");
+        if (rt instanceof Number) {
+            this.ropeType = ((Number) rt).intValue();
+        }
     }
 
     @Override
@@ -262,6 +334,9 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
         ret.put("useCausalMask", useCausalMask);
         ret.put("scale", scale);
         ret.put("numOutputs", numOutputs);
+        if (ropeType != 0) {
+            ret.put("ropeType", ropeType);
+        }
         return ret;
     }
 

@@ -446,6 +446,11 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
     }
   } else if (binding.packedHeads) {
     if (slot.iArgs.size() < 2 || slot.iArgs[0] <= 0) return reject("head count or causal arg missing");
+    // Optional cached RoPE inputs (slots 7/8: rope_cos, rope_sin) route directly to native
+    // onnx_multi_head_attention -> FlashAttentionHelper (in-register decode RoPE / cached fallback).
+    if (lenOf(7) > 0 && rankOf(7) > 0) {
+      return reject("fused RoPE inputs route to native FlashAttentionHelper");
+    }
     const bool inPlace = lenOf(binding.positionInput) > 0;
     const bool pastK = lenOf(binding.keyCacheInput) > 0 && rankOf(binding.keyCacheInput) > 0;
     const bool pastV = lenOf(binding.valueCacheInput) > 0 && rankOf(binding.valueCacheInput) > 0;

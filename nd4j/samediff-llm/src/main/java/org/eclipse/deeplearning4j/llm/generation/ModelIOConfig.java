@@ -369,7 +369,7 @@ public class ModelIOConfig {
             }
             mhaCount++;
             List<String> inputs = op.getInputsToOp();
-            if (inputs == null || inputs.size() != 7 || !"cache_position".equals(inputs.get(6))
+            if (inputs == null || inputs.size() < 7 || !"cache_position".equals(inputs.get(6))
                     || !inputKv.keyNames.contains(inputs.get(4))
                     || !inputKv.valueNames.contains(inputs.get(5))
                     || !mappedKeys.add(inputs.get(4))

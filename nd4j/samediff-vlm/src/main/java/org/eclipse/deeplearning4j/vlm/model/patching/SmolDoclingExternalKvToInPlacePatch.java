@@ -272,7 +272,7 @@ public final class SmolDoclingExternalKvToInPlacePatch implements SameDiffGraphP
         }
         for (SameDiffOp op : graph.getOps().values()) {
             if (op.getOp() != null && "onnx_multi_head_attention".equals(op.getOp().opName())) {
-                if (op.getInputsToOp() == null || op.getInputsToOp().size() != 7
+                if (op.getInputsToOp() == null || op.getInputsToOp().size() < 7
                         || !CAUSAL_MASK.equals(op.getInputsToOp().get(3))
                         || !CACHE_POSITION.equals(op.getInputsToOp().get(6))) {
                     return false;

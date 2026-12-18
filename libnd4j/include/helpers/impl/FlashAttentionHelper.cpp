@@ -5269,7 +5269,8 @@ void FlashAttentionHelper::forward4D(
                        "FlashAttentionHelper::forward4D: fused KV cache write requires direct CUDA decode/verify path");
         }
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
-                           config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode);
+                           config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode,
+                           config.ropeCos, config.ropeSin, config.ropeType);
       }
     } else {
       const bool tiledHandled =
@@ -6857,6 +6858,14 @@ bool tryCpuOnnxMhaInPlaceDecode(NDArray*, NDArray*, NDArray*, NDArray*, NDArray*
   return false;
 }
 }  // namespace detail
+#endif
+
+#if !defined(SD_CUDA)
+bool FlashAttentionHelper::supportsCudaFusedRopeDecode(NDArray*, NDArray*,
+                                                       NDArray*, NDArray*,
+                                                       NDArray*, int) {
+  return false;
+}
 #endif
 
 }  // namespace sd

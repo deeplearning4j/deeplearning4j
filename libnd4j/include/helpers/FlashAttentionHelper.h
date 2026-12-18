@@ -175,7 +175,22 @@ class SD_LIB_EXPORT FlashAttentionHelper {
     // CUDA direct decode/verify kernels fuse writing currentKeyWindow/currentValueWindow into key/value
     // at currentKvPosition into block 0 per (batch, kvHead), eliminating the separate kvInPlaceWrite launch.
     int32_t writeCurrentToCacheCode = 0;
+
+    // Optional fused cached RoPE applied in-register to query and currentKeyWindow on CUDA direct
+    // GQA split decode (seqQ == 1, half-split ropeType 0/2). Eliminates a separate fused_rope launch
+    // and Q/K global-memory round-trip per attention layer.
+    NDArray* ropeCos = nullptr;
+    NDArray* ropeSin = nullptr;
+    int ropeType = 0;
   };
+
+  /**
+   * Returns true iff CUDA FlashAttentionHelper::forward will apply config.ropeCos/ropeSin
+   * in-register during direct decode (zero extra kernel launches or temporary allocations).
+   */
+  static bool supportsCudaFusedRopeDecode(NDArray* query4d, NDArray* pastKeyBhsd,
+                                          NDArray* pastValueBhsd, NDArray* ropeCos,
+                                          NDArray* ropeSin, int ropeType);
 
   /**
    * Compute flash attention forward pass
@@ -540,7 +555,10 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 NDArray* currentValueWindow = nullptr,
                                 const void* currentKvPosition = nullptr,
                                 int windowSize = 0,
-                                int32_t writeCurrentToCacheCode = 0);
+                                int32_t writeCurrentToCacheCode = 0,
+                                NDArray* ropeCos = nullptr,
+                                NDArray* ropeSin = nullptr,
+                                int ropeType = 0);
 
 // V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
 // seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
@@ -617,7 +635,8 @@ static inline void fusedCausalMaskSoftmaxCuda(NDArray*, NDArray*, NDArray*,
 static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        double, bool, LaunchContext*, NDArray* = nullptr,
                                        NDArray* = nullptr, NDArray* = nullptr,
-                                       const void* = nullptr, int = 0, int32_t = 0) {}
+                                       const void* = nullptr, int = 0, int32_t = 0,
+                                       NDArray* = nullptr, NDArray* = nullptr, int = 0) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,

@@ -3540,8 +3540,13 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
               NDArray* pastKey = resolveSlotInput(4);
               NDArray* pastValue = resolveSlotInput(5);
               NDArray* cachePosInput = resolveSlotInput(6);
+              NDArray* ropeCosInput = slot.wiring.numInputs > 7 ? resolveSlotInput(7) : nullptr;
+              NDArray* ropeSinInput = slot.wiring.numInputs > 8 ? resolveSlotInput(8) : nullptr;
+              const bool hasFusedRope =
+                  (ropeCosInput != nullptr && !ropeCosInput->isEmpty() && ropeCosInput->rankOf() > 0) ||
+                  (ropeSinInput != nullptr && !ropeSinInput->isEmpty() && ropeSinInput->rankOf() > 0);
               if (attnBias != nullptr && (attnBias->isEmpty() || attnBias->rankOf() == 0)) attnBias = nullptr;
-              if (query != nullptr && key != nullptr && value != nullptr &&
+              if (!hasFusedRope && query != nullptr && key != nullptr && value != nullptr &&
                   !query->isEmpty() && !key->isEmpty() && !value->isEmpty() && !outArr->isEmpty() &&
                   sd::ops::helpers::onnxMhaPastPresent(pastKey) &&
                   sd::ops::helpers::onnxMhaPastPresent(pastValue) &&
@@ -5083,8 +5088,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           NDArray* pastKey = resolveSlotInput(4);
           NDArray* pastValue = resolveSlotInput(5);
           NDArray* cachePosInput = resolveSlotInput(6);
+          NDArray* ropeCosInput = slot.wiring.numInputs > 7 ? resolveSlotInput(7) : nullptr;
+          NDArray* ropeSinInput = slot.wiring.numInputs > 8 ? resolveSlotInput(8) : nullptr;
+          const bool hasFusedRope =
+              (ropeCosInput != nullptr && !ropeCosInput->isEmpty() && ropeCosInput->rankOf() > 0) ||
+              (ropeSinInput != nullptr && !ropeSinInput->isEmpty() && ropeSinInput->rankOf() > 0);
           if (attnBias != nullptr && (attnBias->isEmpty() || attnBias->rankOf() == 0)) attnBias = nullptr;
-          if (query != nullptr && key != nullptr && value != nullptr &&
+          if (!hasFusedRope && query != nullptr && key != nullptr && value != nullptr &&
               !query->isEmpty() && !key->isEmpty() && !value->isEmpty() && !outArr->isEmpty() &&
               sd::ops::helpers::onnxMhaPastPresent(pastKey) &&
               sd::ops::helpers::onnxMhaPastPresent(pastValue) &&
