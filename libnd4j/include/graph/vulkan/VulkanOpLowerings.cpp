@@ -36,8 +36,10 @@
 #include <graph/kernelspec/ReduceContract.h>
 #include <graph/kernelspec/KernelTemplates.h>
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/kernelspec/SimtTokens.h>
+#include <graph/kernelspec/SpirvRowDispatchLowering.h>
 #include <graph/kernelspec/TransientElementwiseRow.h>
 #include <graph/kernelspec/ValueText.h>
 #include <math/KernelMathConstants.h>
