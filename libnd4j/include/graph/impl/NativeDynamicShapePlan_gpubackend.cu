@@ -9673,51 +9673,65 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
 
   int tritonGapSlotCount = 0;
   bool nativeOnlyCapture = false;
+  bool gapSlotsComputed = false;
+  auto computeGapSlotsIfNeeded = [&]() {
+    if (gapSlotsComputed) return;
+    gapSlotsComputed = true;
 #if HAVE_TRITON
-  // Composite schedule is built at compiledByBackend-set-time (capture and
-  // direct paths in segDispatchCaptureOrDirect).  All-gap detection is handled
-  // by platformShouldUseGraph() — the single eligibility gate.
-  if (tritonBackend != nullptr) {
-   auto gapSlots = tritonBackend->getGapSlots(seg, slots_, outputSlots_, totalOutputSlots_);
-   tritonGapSlotCount = static_cast<int>(gapSlots.size());
-   int totalSegSlots = seg.def.endSlot - seg.def.startSlot + 1;
-   const bool allSlotsAreGaps = (tritonGapSlotCount == totalSegSlots);
-   // A monolithic graph replays every host decision made while it was
-   // captured: a slot that reads device values on the host (an axis or size
-   // tensor) would replay its capture-time value. Such a segment takes the
-   // ordered composite path, which keeps that slot live and still captures
-   // the capture-safe runs around it.
-   bool hasLiveHostSlot = false;
-   for (int s = seg.def.startSlot; s <= seg.def.endSlot && !hasLiveHostSlot; s++) {
-     hasLiveHostSlot = slots_[s].requiresLiveHostExecution();
-   }
-   // A member of a batched GEMM group that spans segments is computed by the
-   // group's one batched call, which a live dispatch site issues. Baked into this
-   // segment's graph it would run as a lone matmul on every replay, and a trigger
-   // baked that way would keep the whole group from ever dispatching. Such a slot
-   // stays live, on the same ordered path a host-reading slot takes.
-   bool hasCrossSegmentGroupSlot = false;
-   for (int s = seg.def.startSlot;
-        s <= seg.def.endSlot && !hasCrossSegmentGroupSlot &&
-        s < static_cast<int>(slotToBatchedGemmGroup_.size()); s++) {
-     const int groupIdx = slotToBatchedGemmGroup_[s];
-     if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) continue;
-     for (int memberSlot : batchedGemmGroups_[groupIdx].slotIndices) {
-       if (memberSlot < seg.def.startSlot || memberSlot > seg.def.endSlot) {
-         hasCrossSegmentGroupSlot = true;
-         break;
-       }
-     }
-   }
-   const bool keepsSlotLive = hasLiveHostSlot || hasCrossSegmentGroupSlot;
-   if (!gapSlots.empty() && (!allSlotsAreGaps || keepsSlotLive)) {
-     requiresOrderedGapCapture = true;
-   }
-   nativeOnlyCapture = allSlotsAreGaps && !keepsSlotLive;
- }
+    // Composite schedule is built at compiledByBackend-set-time (capture and
+    // direct paths in segDispatchCaptureOrDirect).  All-gap detection is handled
+    // by platformShouldUseGraph() — the single eligibility gate.
+    if (tritonBackend != nullptr) {
+      auto gapSlots = tritonBackend->getGapSlots(seg, slots_, outputSlots_, totalOutputSlots_);
+      tritonGapSlotCount = static_cast<int>(gapSlots.size());
+      int totalSegSlots = seg.def.endSlot - seg.def.startSlot + 1;
+      const bool allSlotsAreGaps = (tritonGapSlotCount == totalSegSlots);
+      // A monolithic graph replays every host decision made while it was
+      // captured: a slot that reads device values on the host (an axis or size
+      // tensor) would replay its capture-time value. Such a segment takes the
+      // ordered composite path, which keeps that slot live and still captures
+      // the capture-safe runs around it.
+      bool hasLiveHostSlot = false;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot && !hasLiveHostSlot; s++) {
+        hasLiveHostSlot = slots_[s].requiresLiveHostExecution();
+      }
+      // A member of a batched GEMM group that spans segments is computed by the
+      // group's one batched call, which a live dispatch site issues. Baked into this
+      // segment's graph it would run as a lone matmul on every replay, and a trigger
+      // baked that way would keep the whole group from ever dispatching. Such a slot
+      // stays live, on the same ordered path a host-reading slot takes.
+      bool hasCrossSegmentGroupSlot = false;
+      for (int s = seg.def.startSlot;
+           s <= seg.def.endSlot && !hasCrossSegmentGroupSlot &&
+           s < static_cast<int>(slotToBatchedGemmGroup_.size()); s++) {
+        const int groupIdx = slotToBatchedGemmGroup_[s];
+        if (groupIdx < 0 || groupIdx >= static_cast<int>(batchedGemmGroups_.size())) continue;
+        for (int memberSlot : batchedGemmGroups_[groupIdx].slotIndices) {
+          if (memberSlot < seg.def.startSlot || memberSlot > seg.def.endSlot) {
+            hasCrossSegmentGroupSlot = true;
+            break;
+          }
+        }
+      }
+      const bool keepsSlotLive = hasLiveHostSlot || hasCrossSegmentGroupSlot;
+      if (!gapSlots.empty() && (!allSlotsAreGaps || keepsSlotLive)) {
+        requiresOrderedGapCapture = true;
+      }
+      nativeOnlyCapture = allSlotsAreGaps && !keepsSlotLive;
+    }
 #else
-  seg.exec.compositeReplaySchedule = ReplaySchedule();
+    seg.exec.compositeReplaySchedule = ReplaySchedule();
 #endif
+  };
+  // For a sealed, already-captured segment on steady-state replay, capture is
+  // unreachable unless segDispatchReplay falls through — skip the mutex-locked
+  // Triton cache lookup + gap set construction until/unless capture runs.
+  if (sealedBackendValid && hasReplayHandle && !forceRecaptureEnabled &&
+      seg.exec.replayStability.valid()) {
+    tritonGapSlotCount = seg.exec.replayStability.gapSlotCount();
+  } else {
+    computeGapSlotsIfNeeded();
+  }
 
   // When ANY gap slots exist, use native-only monolithic capture. This captures
   // ALL ops (Triton islands + cuBLAS gaps) into a single CUDA graph via
@@ -9998,6 +10012,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGpuGraph(
 
   // ── CAPTURE + DIRECT EXECUTION ─────────────────────────────────────────────
   {
+    computeGapSlotsIfNeeded();
     SegCaptureCtx ctx;
     ctx.segIdx = segIdx;
     ctx.segShapeKey = segShapeKey;

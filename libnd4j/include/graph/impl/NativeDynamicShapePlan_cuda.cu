@@ -1465,9 +1465,6 @@ bool syncSegmentLiveHostControlsOnCuda(const GraphSegment& seg, NativeSlot* slot
       seg.def.startSlot < 0 || seg.def.endSlot >= numSlots) {
     return true;
   }
-  void* controlSyncStream = dspGetExecutionStream();
-  if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
-  if (dspStreamIsCapturing(controlSyncStream)) return true;
   std::vector<NDArray*> pendingControls;
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
     const NativeSlot& slot = slots[s];
@@ -1501,6 +1498,9 @@ bool syncSegmentLiveHostControlsOnCuda(const GraphSegment& seg, NativeSlot* slot
     }
   }
   if (!pendingControls.empty()) {
+    void* controlSyncStream = dspGetExecutionStream();
+    if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
+    if (dspStreamIsCapturing(controlSyncStream)) return true;
     if (controlSyncStream != nullptr) {
       if (plan != nullptr) plan->noteHostWait();
       if (!dspSynchronizeStream(controlSyncStream)) return false;
@@ -2541,88 +2541,103 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
                 "] failed to synchronize stream before shape-control host read");
         return Status::KERNEL_FAILURE;
       }
-      const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(segment);
-      const auto backendCandidates = segmentGraphBackendCandidates(segment);
-      if (backendCandidates.empty()) {
-        // A graph backend was requested but none is available at runtime.
-        // This is a configuration error - throw rather than silently degrading.
-        DSP_THROW_SEG(COMPILE, segment.def.startSlot,
-                      "NativeDSP::execute: seg[%d-%d] selectedBackend=GRAPH_BACKEND but "
-                      "the shared resolver returned no candidates.",
-                      segment.def.startSlot, segment.def.endSlot);
-      }
-
-      // compilationFailed is checked by platformShouldUseGraph() - the single
-      // gate for graph eligibility.  If we reach here, it returned true, which
-      // implies compilationFailed == false.
-
-      // Apply the same backend-neutral admission gate used by CPU,
-      // accelerator, and precompile paths. Rejection is not a compilation
-      // failure; it requests explicit plan-level execution.
-      GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
-          backendRequest, backendCandidates, slots_, segment.def.startSlot,
-          segment.def.endSlot, segment.resolvedGraphBackend);
-      if (admitted == nullptr && segment.exec.segPhase.isSealed() &&
+      // Steady-state sealed replay fast path (mirrors NativeDynamicShapePlan_gpubackend.cu):
+      // when this segment is already sealed on a resolved backend and neither DispatchEpoch
+      // nor execution mode changed since seal, skip re-running per-slot KernelSpec admission
+      // and candidate ranking on every replay.
+      const uint64_t currentDispatchFp =
+          sd::config::DispatchEpoch::getInstance().fingerprint();
+      const bool sealedBackendValid =
+          segment.exec.segPhase.isSealed() &&
           segment.resolvedGraphBackend != nullptr &&
-          std::find(backendCandidates.begin(), backendCandidates.end(), segment.resolvedGraphBackend) !=
-              backendCandidates.end()) {
-        // Mirror NativeDynamicShapePlan_segments.cpp's sealed drift refresh: a sealed segment's
-        // re-admission reads each output slot's recorded extent from the previous call. When a
-        // boundary extent or declared shape-value input (e.g. gather axis, top_k k) has drifted,
-        // the recorded output extent is stale by definition; hand the committed backend to
-        // executeSegmentWithGpuGraph -> segDispatchCompile so shape-change warmup refreshes the
-        // extents and re-admits on the live shapes.
-        const LongType liveShapeKey = computeSegmentShapeKey(segment, externalInputs, numExternalInputs);
-        const LongType compiledShapeKey = segment.def.shapeKeyState.compiledShapeKey;
-        const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
-        DSP_DIAG(BACKEND,
-                 "platformExecuteSegmentWithBackends: seg[%d-%d] sealed admission declined on recorded extents; "
-                 "liveShapeKey=%lld compiledShapeKey=%lld drifted=%d -> %s",
-                 segment.def.startSlot, segment.def.endSlot, static_cast<long long>(liveShapeKey),
-                 static_cast<long long>(compiledShapeKey), drifted ? 1 : 0,
-                 drifted ? "refresh shapes then re-admit on live extents via the committed backend"
-                         : "fail closed (shapes unchanged)");
-        if (drifted) {
-          admitted = segment.resolvedGraphBackend;
+          segment.resolvedDispatchFingerprint != 0 &&
+          segment.resolvedDispatchFingerprint == currentDispatchFp &&
+          segment.resolvedExecutionMode == graphExecutionMode_;
+
+      if (!sealedBackendValid) {
+        const GraphBackendRequest backendRequest = makeSegmentGraphBackendRequest(segment);
+        const auto backendCandidates = segmentGraphBackendCandidates(segment);
+        if (backendCandidates.empty()) {
+          // A graph backend was requested but none is available at runtime.
+          // This is a configuration error - throw rather than silently degrading.
+          DSP_THROW_SEG(COMPILE, segment.def.startSlot,
+                        "NativeDSP::execute: seg[%d-%d] selectedBackend=GRAPH_BACKEND but "
+                        "the shared resolver returned no candidates.",
+                        segment.def.startSlot, segment.def.endSlot);
         }
-      }
-      if (admitted == nullptr) {
-        // A sealed segment owns a compiled artifact published by a backend
-        // that admitted this range at compile time. A re-admission answer
-        // that flips afterwards must not demote it: markNotFusible seals
-        // through sealNonCapture(), which requires BUILDING, so on a sealed
-        // segment it aborts an assert build and otherwise discards the valid
-        // artifact for permanent slot-by-slot execution. The CPU cascade
-        // (executeSegmentWithGraphBackend) holds the same contract: fail this
-        // execution, named, without touching the sealed phase.
-        if (segment.exec.segPhase.isSealed()) {
-          const std::string reasons = GraphBackendResolver::segmentRejection(
-              backendRequest, backendCandidates, slots_, segment.def.startSlot,
-              segment.def.endSlot);
+
+        // compilationFailed is checked by platformShouldUseGraph() - the single
+        // gate for graph eligibility.  If we reach here, it returned true, which
+        // implies compilationFailed == false.
+
+        // Apply the same backend-neutral admission gate used by CPU,
+        // accelerator, and precompile paths. Rejection is not a compilation
+        // failure; it requests explicit plan-level execution.
+        GraphBackend* admitted = GraphBackendResolver::resolveFirstAdmitted(
+            backendRequest, backendCandidates, slots_, segment.def.startSlot,
+            segment.def.endSlot, segment.resolvedGraphBackend);
+        if (admitted == nullptr && segment.exec.segPhase.isSealed() &&
+            segment.resolvedGraphBackend != nullptr &&
+            std::find(backendCandidates.begin(), backendCandidates.end(), segment.resolvedGraphBackend) !=
+                backendCandidates.end()) {
+          // Mirror NativeDynamicShapePlan_segments.cpp's sealed drift refresh: a sealed segment's
+          // re-admission reads each output slot's recorded extent from the previous call. When a
+          // boundary extent or declared shape-value input (e.g. gather axis, top_k k) has drifted,
+          // the recorded output extent is stale by definition; hand the committed backend to
+          // executeSegmentWithGpuGraph -> segDispatchCompile so shape-change warmup refreshes the
+          // extents and re-admits on the live shapes.
+          const LongType liveShapeKey = computeSegmentShapeKey(segment, externalInputs, numExternalInputs);
+          const LongType compiledShapeKey = segment.def.shapeKeyState.compiledShapeKey;
+          const bool drifted = compiledShapeKey != 0 && liveShapeKey != 0 && liveShapeKey != compiledShapeKey;
           DSP_DIAG(BACKEND,
-                   "platformExecuteSegmentWithBackends: seg[%d-%d] declined post-seal: admission "
-                   "re-check admitted no backend (reasons=%s); failing this execution without "
-                   "touching the sealed artifact",
-                   segment.def.startSlot, segment.def.endSlot, reasons.c_str());
-          recordPlanFailureIfMissing(
-              Status::KERNEL_FAILURE,
-              "graph backend dispatch: no backend admitted sealed segment [" +
-                  std::to_string(segment.def.startSlot) + "-" +
-                  std::to_string(segment.def.endSlot) + "] for mode=" +
-                  std::to_string(static_cast<int>(graphExecutionMode_)) + ": " + reasons);
-          return Status::KERNEL_FAILURE;
+                   "platformExecuteSegmentWithBackends: seg[%d-%d] sealed admission declined on recorded extents; "
+                   "liveShapeKey=%lld compiledShapeKey=%lld drifted=%d -> %s",
+                   segment.def.startSlot, segment.def.endSlot, static_cast<long long>(liveShapeKey),
+                   static_cast<long long>(compiledShapeKey), drifted ? 1 : 0,
+                   drifted ? "refresh shapes then re-admit on live extents via the committed backend"
+                           : "fail closed (shapes unchanged)");
+          if (drifted) {
+            admitted = segment.resolvedGraphBackend;
+          }
         }
-        // Still building: no compiler lane takes this range, so it seals as
-        // NOT_FUSIBLE and its ops run as native kernels from here on.
-        DSP_DIAG(BACKEND,
-                 "platformExecuteSegmentWithBackends: no backend can resolve seg[%d-%d] "
-                 "(sealing NOT_FUSIBLE; native slot-by-slot)",
-                 segment.def.startSlot, segment.def.endSlot);
-        SegmentLifecycle::markNotFusible(
-            segment.exec, "gpu_compiler_not_fusible",
-            segment.def.startSlot, segment.def.endSlot);
-        return executeSegmentSlotBySlot(
-            segment, externalInputs, numExternalInputs, stream);
+        if (admitted == nullptr) {
+          // A sealed segment owns a compiled artifact published by a backend
+          // that admitted this range at compile time. A re-admission answer
+          // that flips afterwards must not demote it: markNotFusible seals
+          // through sealNonCapture(), which requires BUILDING, so on a sealed
+          // segment it aborts an assert build and otherwise discards the valid
+          // artifact for permanent slot-by-slot execution. The CPU cascade
+          // (executeSegmentWithGraphBackend) holds the same contract: fail this
+          // execution, named, without touching the sealed phase.
+          if (segment.exec.segPhase.isSealed()) {
+            const std::string reasons = GraphBackendResolver::segmentRejection(
+                backendRequest, backendCandidates, slots_, segment.def.startSlot,
+                segment.def.endSlot);
+            DSP_DIAG(BACKEND,
+                     "platformExecuteSegmentWithBackends: seg[%d-%d] declined post-seal: admission "
+                     "re-check admitted no backend (reasons=%s); failing this execution without "
+                     "touching the sealed artifact",
+                     segment.def.startSlot, segment.def.endSlot, reasons.c_str());
+            recordPlanFailureIfMissing(
+                Status::KERNEL_FAILURE,
+                "graph backend dispatch: no backend admitted sealed segment [" +
+                    std::to_string(segment.def.startSlot) + "-" +
+                    std::to_string(segment.def.endSlot) + "] for mode=" +
+                    std::to_string(static_cast<int>(graphExecutionMode_)) + ": " + reasons);
+            return Status::KERNEL_FAILURE;
+          }
+          // Still building: no compiler lane takes this range, so it seals as
+          // NOT_FUSIBLE and its ops run as native kernels from here on.
+          DSP_DIAG(BACKEND,
+                   "platformExecuteSegmentWithBackends: no backend can resolve seg[%d-%d] "
+                   "(sealing NOT_FUSIBLE; native slot-by-slot)",
+                   segment.def.startSlot, segment.def.endSlot);
+          SegmentLifecycle::markNotFusible(
+              segment.exec, "gpu_compiler_not_fusible",
+              segment.def.startSlot, segment.def.endSlot);
+          return executeSegmentSlotBySlot(
+              segment, externalInputs, numExternalInputs, stream);
+        }
       }
 
       auto status = executeSegmentWithGpuGraph(segment, externalInputs, numExternalInputs, stream);

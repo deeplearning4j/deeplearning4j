@@ -9660,19 +9660,46 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
       int lastSlot = -1;
       std::vector<CachedCachePosSlot> items;
     };
-    static thread_local std::vector<CachedCachePosList> tl_cachePosListCache;
+    struct CachePosListKey {
+      const NativeDynamicShapePlan* plan = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int numSlots = 0;
+      int startSlot = 0;
+      int endSlot = 0;
+      size_t count = 0;
+      int firstSlot = -1;
+      int lastSlot = -1;
+      bool operator==(const CachePosListKey& o) const {
+        return plan == o.plan && slotsPtr == o.slotsPtr && numSlots == o.numSlots &&
+               startSlot == o.startSlot && endSlot == o.endSlot && count == o.count &&
+               firstSlot == o.firstSlot && lastSlot == o.lastSlot;
+      }
+    };
+    struct CachePosListKeyHash {
+      size_t operator()(const CachePosListKey& k) const noexcept {
+        size_t h = reinterpret_cast<uintptr_t>(k.plan);
+        h ^= (reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        h ^= (static_cast<size_t>(k.numSlots) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.startSlot)) << 32) |
+              static_cast<size_t>(static_cast<uint32_t>(k.endSlot)));
+        h ^= (k.count + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+        h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.firstSlot)) << 32) |
+              static_cast<size_t>(static_cast<uint32_t>(k.lastSlot)));
+        return h;
+      }
+    };
+    static thread_local std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash>
+        tl_cachePosListCache;
     const size_t nGuardSlots = seg.def.cachePositionGuardSlots.size();
     const int firstGuardSlot = seg.def.cachePositionGuardSlots.front();
     const int lastGuardSlot = seg.def.cachePositionGuardSlots.back();
+    const CachePosListKey cachePosLookupKey{
+        this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
+        nGuardSlots, firstGuardSlot, lastGuardSlot};
     const CachedCachePosList* cachedList = nullptr;
-    for (const auto& entry : tl_cachePosListCache) {
-      if (entry.plan == this && entry.slotsPtr == slots_ && entry.numSlots == numSlots_ &&
-          entry.startSlot == seg.def.startSlot && entry.endSlot == seg.def.endSlot &&
-          entry.count == nGuardSlots && entry.firstSlot == firstGuardSlot &&
-          entry.lastSlot == lastGuardSlot) {
-        cachedList = &entry;
-        break;
-      }
+    auto cpIt = tl_cachePosListCache.find(cachePosLookupKey);
+    if (cpIt != tl_cachePosListCache.end()) {
+      cachedList = &cpIt->second;
     }
     if (cachedList == nullptr) {
       CachedCachePosList fresh;
@@ -9720,9 +9747,9 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         }
         fresh.items.push_back(item);
       }
-      if (tl_cachePosListCache.size() >= 64) tl_cachePosListCache.clear();
-      tl_cachePosListCache.push_back(std::move(fresh));
-      cachedList = &tl_cachePosListCache.back();
+      if (tl_cachePosListCache.size() >= 512) tl_cachePosListCache.clear();
+      auto inserted = tl_cachePosListCache.emplace(cachePosLookupKey, std::move(fresh));
+      cachedList = &inserted.first->second;
     }
 
     struct VerifiedCachePosSig {

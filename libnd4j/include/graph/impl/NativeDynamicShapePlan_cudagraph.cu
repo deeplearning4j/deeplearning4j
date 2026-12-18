@@ -4971,14 +4971,6 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
     if (guardStatus != Status::OK) return guardStatus;
   }
 
-#if HAVE_TRITON
-  if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
-    auto aliasStatus = backend->preflightAliasBindings(
-        seg, externalArrays, numExt, outputSlots_, totalOutputSlots_);
-    if (aliasStatus != Status::OK) return aliasStatus;
-  }
-#endif
-
   // ── Step 1: Triton arg table refresh (generation-counter gated) ──
   // needsArgRefresh() is true when:
   //   (a) Triton arg tables need refreshing for a new input shape/address, OR
@@ -5017,6 +5009,7 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   // whenever any view wrapper was refreshed before entering this function.
   static constexpr int kMonolithicAddrStableSkipThreshold = 3;
   static constexpr int kMonolithicAddrRecheckInterval = 64;
+  bool slotAddressesVerified = false;
   if (seg.exec.capturedSlotAddrHash != 0) {
     const bool skipSlotHash =
         !argsRefreshedThisCall &&
@@ -5024,6 +5017,7 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
         ((seg.exec.executionCount % kMonolithicAddrRecheckInterval) != 0);
     if (skipSlotHash) {
       seg.exec.slotAddrStableCount++;
+      slotAddressesVerified = true;
     } else {
       LongType currentSlotHash = dspObservedSlotAddrHash(
           slots_, numSlots_, outputSlots_, seg.def.startSlot, seg.def.endSlot,
@@ -5040,6 +5034,7 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
         return Status::MAYBE;
       }
       seg.exec.slotAddrStableCount++;
+      slotAddressesVerified = true;
       DSP_DIAG(EXECUTE, "%s: slot addr hash stable seg[%d-%d] hash=0x%llx",
                diagTag, seg.def.startSlot, seg.def.endSlot,
                (long long)currentSlotHash);
@@ -5051,6 +5046,7 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
   // Match compositeReplay's managed-only steady-state verification: validate
   // every device-managed external (KV/state caches) on every step while skipping
   // hundreds of immutable weights except on every 64th execution.
+  bool inputAddressesVerified = false;
   if (seg.exec.capturedInputAddrKey != 0) {
     const bool stableWindow =
         !argsRefreshedThisCall &&
@@ -5059,6 +5055,7 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
     const bool hasManagedExt = hasDeviceManagedExternalInputs(externalArrays, numExt);
     if (stableWindow && !hasManagedExt) {
       seg.exec.addrKeyStableCount++;
+      inputAddressesVerified = true;
     } else {
       struct ScopedMonolithicManagedOnlyAddrKey {
         bool prev;
@@ -5074,8 +5071,23 @@ Status NativeDynamicShapePlan::replayMonolithicGraph(
         return Status::MAYBE;
       }
       seg.exec.addrKeyStableCount++;
+      inputAddressesVerified = true;
     }
   }
+
+#if HAVE_TRITON
+  // Run alias preflight AFTER address verification (matching compositeReplay)
+  // so steady-state replays with unchanged addresses hit Triton's O(1)
+  // aliasPreflightPassed_ generation cache instead of allocating per-slot vectors
+  // and linearly scanning cache_ on every monolithic segment launch.
+  if (auto* backend = dynamic_cast<TritonGraphBackend*>(seg.resolvedGraphBackend)) {
+    const bool addressesUnchanged =
+        !argsRefreshedThisCall && inputAddressesVerified && slotAddressesVerified;
+    auto aliasStatus = backend->preflightAliasBindings(
+        seg, externalArrays, numExt, outputSlots_, totalOutputSlots_, addressesUnchanged);
+    if (aliasStatus != Status::OK) return aliasStatus;
+  }
+#endif
 
   // ── Step 1.5: Live execution of value-shape create ops ──
   // When create ops (range, create, lin_space — CONSTANT_GENERATION +

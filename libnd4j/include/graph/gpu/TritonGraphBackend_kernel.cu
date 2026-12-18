@@ -1593,34 +1593,87 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
   // the whole segment (monolithic single-graph replay) pass the -1/-1 default,
   // which disables filtering below.
   const bool filterByRange = rangeMinSlot >= 0 && rangeMaxSlot >= 0;
+  // O(1) lookup of CompiledSegment* entries for (this, &seg, compiledShapeKey),
+  // invalidated whenever bindingGeneration_ bumps on any cache_ insert/erase/clear.
+  // Eliminates O(|cache_|) scans across 100+ segments on every monolithic replay.
+  struct ArgSubCacheKey {
+    const TritonGraphBackend* backend = nullptr;
+    const GraphSegment* seg = nullptr;
+    bool operator==(const ArgSubCacheKey& o) const {
+      return backend == o.backend && seg == o.seg;
+    }
+  };
+  struct ArgSubCacheKeyHash {
+    size_t operator()(const ArgSubCacheKey& k) const noexcept {
+      size_t h = reinterpret_cast<uintptr_t>(k.backend);
+      h ^= (reinterpret_cast<uintptr_t>(k.seg) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+      return h;
+    }
+  };
+  struct ArgSubCacheEntry {
+    uint64_t generation = 0;
+    LongType shapeKey = 0;
+    std::vector<CompiledSegment*> activeSegments;
+    bool diagHasAnyEntry = false;
+  };
+  static thread_local std::unordered_map<ArgSubCacheKey, ArgSubCacheEntry, ArgSubCacheKeyHash>
+      tl_argSubCache;
+  const uint64_t generation = bindingGeneration_.load(std::memory_order_relaxed);
+  const LongType compiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+  const ArgSubCacheKey lookupKey{this, &seg};
+  auto cacheIt = tl_argSubCache.find(lookupKey);
+  ArgSubCacheEntry* cached = nullptr;
+  if (cacheIt != tl_argSubCache.end() &&
+      cacheIt->second.generation == generation &&
+      cacheIt->second.shapeKey == compiledShapeKey) {
+    cached = &cacheIt->second;
+  } else {
+    if (tl_argSubCache.size() >= 512) tl_argSubCache.clear();
+    ArgSubCacheEntry fresh;
+    fresh.generation = generation;
+    fresh.shapeKey = compiledShapeKey;
+    for (auto& entry : cache_) {
+      if (entry.first.segmentInstance != &seg ||
+          entry.first.shapeKey != compiledShapeKey) continue;
+      fresh.diagHasAnyEntry = true;
+      if (!entry.second.subKernels.empty()) {
+        fresh.activeSegments.push_back(&entry.second);
+      }
+    }
+    auto inserted = tl_argSubCache.insert_or_assign(lookupKey, std::move(fresh));
+    cached = &inserted.first->second;
+  }
+  if (cached->activeSegments.empty()) {
+    if (cached->diagHasAnyEntry && DSP_DIAG_ENABLED(VERIFY)) {
+      DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=0 stream=%p range=[%d,%d]",
+               seg.def.startSlot, seg.def.endSlot, rawStream, rangeMinSlot, rangeMaxSlot);
+    }
+    return;
+  }
   bool captureChecked = false;
   bool capturing = false;
-  for (auto& entry : cache_) {
-    if (entry.first.segmentInstance != &seg ||
-        entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
+  for (CompiledSegment* compiledSeg : cached->activeSegments) {
     // Hoisted capture-status query: capture state cannot change between the
     // sub-kernels of one submission (nothing in this loop begins or ends
     // capture), so one cudaStreamIsCapturing per segment launch replaces
     // O(subKernels) driver round-trips. On plans that replay hundreds of
     // merged groups per step (each submitting its whole sub-kernel set) the
     // per-kernel query was a dominating host cost of the decode loop.
-    if (!entry.second.subKernels.empty()) {
-      if (!captureChecked) {
-        if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
-          THROW_EXCEPTION("Triton argument submission capture query failed");
-        captureChecked = true;
-      }
-      if (!capturing) {
-        // One shared cudaEventRecord per submitted graph/segment on the same
-        // stream provides the exact stream-order guarantee for every sub-kernel
-        // in this submission without issuing O(subKernels) driver event calls
-        // per decode step (~1,150 calls/step on Qwen3.5, ~392 on SmolDocling).
-        (void)filterByRange;
-        recordSegmentArgumentSubmissionAfterCaptureCheck(entry.second, rawStream);
-      }
+    if (!captureChecked) {
+      if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
+        THROW_EXCEPTION("Triton argument submission capture query failed");
+      captureChecked = true;
+    }
+    if (!capturing) {
+      // One shared cudaEventRecord per submitted graph/segment on the same
+      // stream provides the exact stream-order guarantee for every sub-kernel
+      // in this submission without issuing O(subKernels) driver event calls
+      // per decode step (~1,150 calls/step on Qwen3.5, ~392 on SmolDocling).
+      (void)filterByRange;
+      recordSegmentArgumentSubmissionAfterCaptureCheck(*compiledSeg, rawStream);
     }
     DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=%zu stream=%p range=[%d,%d]",
-             seg.def.startSlot, seg.def.endSlot, entry.second.subKernels.size(), rawStream,
+             seg.def.startSlot, seg.def.endSlot, compiledSeg->subKernels.size(), rawStream,
              rangeMinSlot, rangeMaxSlot);
   }
 }

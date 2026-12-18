@@ -1676,14 +1676,34 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     std::vector<FastViewMeta> viewMeta;
     std::vector<VerifiedViewIdentity> verified;
   };
-  static thread_local std::vector<CachedViewSlotsEntry> tl_viewSlotsCache;
-  CachedViewSlotsEntry* viewEntry = nullptr;
-  for (auto& e : tl_viewSlotsCache) {
-    if (e.plan == this && e.slotsPtr == slots_ && e.numSlots == numSlots_ &&
-        e.startSlot == seg.def.startSlot && e.endSlot == seg.def.endSlot) {
-      viewEntry = &e;
-      break;
+  struct ViewSlotsKey {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int startSlot = 0;
+    int endSlot = 0;
+    bool operator==(const ViewSlotsKey& o) const {
+      return plan == o.plan && slotsPtr == o.slotsPtr && numSlots == o.numSlots &&
+             startSlot == o.startSlot && endSlot == o.endSlot;
     }
+  };
+  struct ViewSlotsKeyHash {
+    size_t operator()(const ViewSlotsKey& k) const noexcept {
+      size_t h = reinterpret_cast<uintptr_t>(k.plan);
+      h ^= (reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+      h ^= (static_cast<size_t>(k.numSlots) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+      h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.startSlot)) << 32) |
+            static_cast<size_t>(static_cast<uint32_t>(k.endSlot)));
+      return h;
+    }
+  };
+  static thread_local std::unordered_map<ViewSlotsKey, CachedViewSlotsEntry, ViewSlotsKeyHash>
+      tl_viewSlotsCache;
+  const ViewSlotsKey viewLookupKey{this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot};
+  CachedViewSlotsEntry* viewEntry = nullptr;
+  auto viewIt = tl_viewSlotsCache.find(viewLookupKey);
+  if (viewIt != tl_viewSlotsCache.end()) {
+    viewEntry = &viewIt->second;
   }
   if (viewEntry == nullptr) {
     CachedViewSlotsEntry entry;
@@ -1735,9 +1755,9 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     entry.rootExtSnap.resize(entry.rootExtSrcIndices.size());
     entry.extraSnap.resize(entry.extraSrcIndices.size());
     entry.verified.resize(entry.viewMeta.size());
-    if (tl_viewSlotsCache.size() >= 64) tl_viewSlotsCache.clear();
-    tl_viewSlotsCache.push_back(std::move(entry));
-    viewEntry = &tl_viewSlotsCache.back();
+    if (tl_viewSlotsCache.size() >= 512) tl_viewSlotsCache.clear();
+    auto inserted = tl_viewSlotsCache.emplace(viewLookupKey, std::move(entry));
+    viewEntry = &inserted.first->second;
   }
   const bool hasMigrationBuffers = !migrationBuffers_.empty();
   NDArray** const resolvedExtTable =
