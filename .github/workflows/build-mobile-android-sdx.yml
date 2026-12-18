@@ -322,12 +322,12 @@ jobs:
 
           OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
           BUILD_JOBS="$(nproc)"
+          # Disable buildnativeoperations.sh's synthetic shell OOM monitor on ephemeral CI
+          # runners (it miscounts reclaimable Linux page cache at 92% with 0MB process tree
+          # memory and SIGKILLs healthy builds). Keep parallelism capped on tensor-g3.
+          export OOM_KILLER_ENABLED=OFF
           if [[ "${VARIANT_NAME}" == "tensor-g3" ]]; then
-            # 16 GB GitHub-hosted ubuntu-24.04 runners trip buildnativeoperations.sh's
-            # synthetic 8%/5s OOM velocity guard at 4 parallel jobs on heavy templates
-            # (e.g. FlashAttentionHelper.cpp.o). Cap parallelism to 2 and raise threshold.
             BUILD_JOBS=2
-            export SDX_NATIVE_OOM_MEMORY_THRESHOLD=95
           fi
           bash libnd4j/tools/mobile/build-android-accelerator.sh \
             --profile "${PROFILE_NAME}" \
