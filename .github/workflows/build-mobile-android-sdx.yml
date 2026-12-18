@@ -212,19 +212,33 @@ jobs:
           VARIANT_NAME: ${{ matrix.variant }}
         run: |
           set -Eeuo pipefail
+          chmod +x \
+            libnd4j/buildnativeoperations.sh \
+            libnd4j/tools/mobile/*.sh \
+            nd4j/nd4j-tokenizers/libtokenizers/build-mobile-tokenizers.sh \
+            build-scripts/android-ndk-compiler-cache-wrapper.sh
+
           SCCACHE_BIN="$(command -v sccache || true)"
-          if [[ -n "${SCCACHE_BIN}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
-            export DL4J_COMPILER_CACHE="${SCCACHE_BIN}"
+          R2_KEY="$(printf '%s' "${R2_ACCESS_KEY_ID:-}" | tr -d '\r\n ')"
+          R2_SECRET="$(printf '%s' "${R2_SECRET_ACCESS_KEY:-}" | tr -d '\r\n ')"
+          export DL4J_COMPILER_CACHE="$(command -v ccache)"
+          if [[ -n "${SCCACHE_BIN}" && -n "${R2_KEY}" && -n "${R2_SECRET}" ]]; then
+            unset AWS_SESSION_TOKEN SCCACHE_GHA_ENABLED SCCACHE_AZURE_CONNECTION_STRING || true
             export SCCACHE_BUCKET="${R2_SCCACHE_BUCKET}"
             export SCCACHE_ENDPOINT="${R2_SCCACHE_ENDPOINT}"
             export SCCACHE_REGION="auto"
+            export SCCACHE_S3_USE_SSL="true"
+            export SCCACHE_S3_SERVER_SIDE_ENCRYPTION="false"
             export SCCACHE_S3_KEY_PREFIX="deeplearning4j/releases/compiler-cache/v1/mobile-android-${VARIANT_NAME}"
-            export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
-            export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+            export AWS_ACCESS_KEY_ID="${R2_KEY}"
+            export AWS_SECRET_ACCESS_KEY="${R2_SECRET}"
             export SCCACHE_IDLE_TIMEOUT=0
-            "${SCCACHE_BIN}" --start-server || true
-          else
-            export DL4J_COMPILER_CACHE="$(command -v ccache)"
+            if "${SCCACHE_BIN}" --start-server; then
+              export DL4J_COMPILER_CACHE="${SCCACHE_BIN}"
+            else
+              echo "::warning::sccache R2 server startup failed; falling back to local ccache."
+              unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL SCCACHE_S3_SERVER_SIDE_ENCRYPTION SCCACHE_S3_KEY_PREFIX AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY || true
+            fi
           fi
 
           OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
