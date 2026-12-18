@@ -632,10 +632,15 @@ bool BufferPointerSnapshot::validate(NDArray** outputSlots, int numSlots,
       return false;
     }
 
-    // Host (primary) buffer address check: detect host reallocation
+    // Host (primary) buffer address check: detect host reallocation.
+    // Intentional primary eviction of a GPU-resident frozen weight (currentPrimary == nullptr
+    // while special stays pinned and authoritative) is safe and expected across plans.
     if (extPrimaryAddresses != nullptr && extPrimaryAddresses[i] != nullptr) {
       void* currentPrimary = currentDb != nullptr ? currentDb->primary() : nullptr;
-      if (currentPrimary != extPrimaryAddresses[i]) {
+      const bool evictedDeviceAuthoritative =
+          extGpuAddresses != nullptr && extGpuAddresses[i] != nullptr &&
+          currentPrimary == nullptr && currentDb != nullptr && currentDb->isSpecialActual();
+      if (currentPrimary != extPrimaryAddresses[i] && !evictedDeviceAuthoritative) {
         snprintf(errMsg, errMsgLen,
                  "LIFECYCLE_ERROR: external input %d primary (host) address changed during frozen "
                  "execution (snapshot=%p current=%p) — weight host buffer reallocated",

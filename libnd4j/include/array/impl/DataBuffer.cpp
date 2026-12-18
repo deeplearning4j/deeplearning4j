@@ -1153,7 +1153,11 @@ static void moveOwnedPrimaryCharge(int deviceId, LongType oldCharge, LongType ne
 }
 
 void DataBuffer::setPrimaryBuffer(void* buffer, size_t length) {
-  throwIfFrozen("setPrimaryBuffer");
+  const bool isHostEvictionWhileDeviceAuthoritative =
+      buffer == nullptr && _specialBuffer != nullptr && isSpecialActual();
+  if (!isHostEvictionWhileDeviceAuthoritative) {
+    throwIfFrozen("setPrimaryBuffer");
+  }
   std::lock_guard<std::mutex> lock(_deleteMutex);
   const LongType newLenInBytes = static_cast<LongType>(length) * DataTypeUtils::sizeOf(_dataType);
   // The length is shared with the special. Changing it under an owned special would leave that allocation
@@ -1188,7 +1192,9 @@ void DataBuffer::setPrimaryBuffer(void* buffer, size_t length) {
   } else {
     _primaryAllocBytes = _lenInBytes;
   }
-  renewContentGeneration();
+  if (!isHostEvictionWhileDeviceAuthoritative) {
+    renewContentGeneration();
+  }
 }
 
 void DataBuffer::setSpecialBuffer(void* buffer, size_t length) {

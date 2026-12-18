@@ -6060,6 +6060,51 @@ Status NativeDynamicShapePlan::execute(
     if (frozenSnapshot_.valid) return;
     snapshotInvalidatedSlots_.clear();
 
+#ifdef SD_CUDA
+    // Evict redundant host primary copies of large (>= 1 MiB) immutable GPU-resident weights once
+    // warmup has uploaded them to device memory. On unified-memory APUs (e.g. GB10) this avoids
+    // holding two copies of a 20+ GB model in the same physical LPDDR5X pool, and on discrete GPUs
+    // it reclaims host RSS. Any rare subsequent host read lazily re-allocates primary in
+    // DataBuffer::syncToPrimary().
+    static const bool keepWeightPrimary = []() {
+      const char* env = std::getenv("ND4J_DSP_KEEP_WEIGHT_PRIMARY");
+      return env != nullptr && env[0] == '1';
+    }();
+    if (!keepWeightPrimary && lifecycleExternalInputPtrs != nullptr && numExternalInputs > 0) {
+      int evictedCount = 0;
+      size_t evictedBytes = 0;
+      for (int i = 0; i < numExternalInputs; ++i) {
+        if (i < static_cast<int>(externalInputIsVariable_.size()) && externalInputIsVariable_[i]) continue;
+        if (i < static_cast<int>(externalInputIsPlaceholder_.size()) && externalInputIsPlaceholder_[i]) continue;
+        NDArray* arr = lifecycleExternalInputPtrs[i];
+        if (arr == nullptr || arr->isEmpty() || arr->isView() || arr->isAttached() || arr->offset() != 0) continue;
+        const DataType dt = arr->dataType();
+        const bool isWeightDtype =
+            dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 || dt == DataType::UINT8
+#ifdef HAS_FLOAT8
+            || dt == DataType::FLOAT8 || dt == DataType::FLOAT8_E5M2
+#endif
+            ;
+        if (!isWeightDtype) continue;
+        DataBuffer* db = arr->dataBuffer();
+        if (db == nullptr || !db->isValid() || db->isClosed() || !db->_isOwnerPrimary) continue;
+        const size_t lenBytes = db->getLenInBytes();
+        if (lenBytes < (1024ULL * 1024ULL)) continue;
+        if (db->primary() == nullptr || db->special() == nullptr || !db->isSpecialActual()) continue;
+        const size_t elemSize = DataTypeUtils::sizeOf(db->getDataType());
+        if (elemSize == 0 || (lenBytes % elemSize) != 0) continue;
+        db->setPrimaryBuffer(nullptr, lenBytes / elemSize);
+        db->writeSpecial();
+        ++evictedCount;
+        evictedBytes += lenBytes;
+      }
+      if (evictedCount > 0) {
+        DSP_DIAG(MEMORY, "FROZEN_WEIGHT_PRIMARY_EVICT: evicted=%d bytes=%zuMB",
+                 evictedCount, evictedBytes / (1024ULL * 1024ULL));
+      }
+    }
+#endif
+
     frozenSnapshot_.capture(outputSlots_, totalOutputSlots_,
                              lifecycleExternalInputPtrs, numExternalInputs);
     // Null out snapshot entries for transient VIEW_OF_WEIGHT slots whose
@@ -10602,10 +10647,18 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
     if (fusedTailInPlaceOnly) {
       // A fused-chain tail only aliases its in-place source if the chain is
       // defused at runtime; its read-only secondary inputs stay colorable, and
-      // the final tail's output is written directly by fusedElementwiseChain().
+      // both internal chain members and the final tail output keep full reader
+      // propagation from the reverse pass above.
       const int inPlaceSrc = slot.inPlaceSourceSlot();
-      if (inPlaceSrc >= 0 && inPlaceSrc < totalOutputSlots_) eligible[inPlaceSrc] = false;
-      if (fusedChainHeadOfLastStep[step] < 0) {
+      const bool inPlaceSrcIsChainMember =
+          inPlaceSrc >= 0 && inPlaceSrc < totalOutputSlots_ &&
+          slotLiveness_->producerStep[inPlaceSrc] >= 0 &&
+          slotLiveness_->producerStep[inPlaceSrc] < numSlots_ &&
+          fusedChainColorableMember[slotLiveness_->producerStep[inPlaceSrc]];
+      if (inPlaceSrc >= 0 && inPlaceSrc < totalOutputSlots_ && !inPlaceSrcIsChainMember) {
+        eligible[inPlaceSrc] = false;
+      }
+      if (fusedChainHeadOfLastStep[step] < 0 && !fusedChainColorableMember[step]) {
         for (int o = 0; o < slot.wiring.numOutputs; ++o) {
           int si = slot.wiring.outputSlotIndices[o];
           if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
@@ -10618,7 +10671,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
       int si = slot.wiring.inputSourceIndices[i];
       if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
     }
-    if (!slot.isViewCapableOp() && fusedChainHeadOfLastStep[step] < 0) {
+    if (!slot.isViewCapableOp() && fusedChainHeadOfLastStep[step] < 0 && !fusedChainColorableMember[step]) {
       for (int o = 0; o < slot.wiring.numOutputs; ++o) {
         int si = slot.wiring.outputSlotIndices[o];
         if (si >= 0 && si < totalOutputSlots_) eligible[si] = false;
