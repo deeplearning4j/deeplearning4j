@@ -853,9 +853,12 @@ dim3 getReduceAlongDimDims(sd::LongType numTads, sd::LongType tadLength) {
   // (kernelspec/ReduceBlock.h), keyed on the TAD length alone.
   const int blockWidth =
       sd::kernelspec::resolveReduceBlock(sd::kernelspec::reduceKernelBlock(), tadLength).threads;
-  // The grid only distributes TADs (each TAD is reduced by exactly one block).
-  auto numBlocks = sd::CudaLaunchHelper::getReductionBlocks(numTads, 1);
-  return dim3(numBlocks == 0 ? 1 : numBlocks, blockWidth, 8192);
+  // The grid only distributes independent TADs (each TAD is reduced by exactly one block,
+  // preserving per-TAD reduction order bit-for-bit). Cap at 65535 instead of the legacy 512-block
+  // scalar reductionBuffer cap so large-numTads reductions saturate all SMs.
+  const unsigned int numBlocks =
+      numTads <= 0 ? 1u : static_cast<unsigned int>(sd::math::sd_min<sd::LongType>(numTads, 65535LL));
+  return dim3(numBlocks, blockWidth, 8192);
 }
 
 dim3 getReduceDims(sd::LongType xLength) {

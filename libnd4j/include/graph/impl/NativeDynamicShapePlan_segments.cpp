@@ -1842,15 +1842,31 @@ GraphBackendRequest NativeDynamicShapePlan::makeSegmentGraphBackendRequest(
   // Segments with value-dependent shapes, host-readback inputs, or data-dependent output extents
   // need live output slots during admission/precompile/re-admission (e.g. repeat with computed
   // counts from an upstream segment), matching setSegmentBackendOverride and CPU precompile.
+  // Only attach outputSlots_ once at least one output slot is actually populated: before first
+  // execution outputSlots_ is an all-null array, and setting liveOutputSlots non-null unnecessarily
+  // splits gBuildSegmentsMemo's prefixId between main_ms (liveOutputSlots==nullptr) and place_ms.
   if (outputSlots_ != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
       seg.def.startSlot >= 0 && seg.def.endSlot < numSlots_) {
+    bool needsLive = false;
     for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
       const NativeSlot& slot = slots_[s];
       if (slot.flags.outputShapeDependsOnInputValues || slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK) ||
           slot.hasDynamicOutputSize()) {
+        needsLive = true;
+        break;
+      }
+    }
+    if (needsLive) {
+      bool anyPopulated = false;
+      for (int k = 0; k < totalOutputSlots_; ++k) {
+        if (outputSlots_[k] != nullptr) {
+          anyPopulated = true;
+          break;
+        }
+      }
+      if (anyPopulated) {
         request.liveOutputSlots = outputSlots_;
         request.numLiveOutputSlots = totalOutputSlots_;
-        break;
       }
     }
   }

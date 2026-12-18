@@ -149,6 +149,28 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::aggregatePartials(
   }
 }
 
+// Checks whether C-order linear indexing `i * outStride` reproduces COORDS2INDEX(INDEX2COORDS(i))
+// bit-for-bit without consulting deprecated ews(). Handles rank 0/1, contiguous arrays, and strided views.
+SD_DEVICE SD_INLINE bool reduceLongLinearStride_(sd::LongType rank, const sd::LongType* shape,
+                                                 const sd::LongType* stride, sd::LongType& outStride) {
+  if (rank <= 0) {
+    outStride = 0;
+    return true;
+  }
+  if (rank == 1) {
+    outStride = stride[0];
+    return true;
+  }
+  const sd::LongType base = stride[rank - 1];
+  sd::LongType expected = base;
+  for (sd::LongType d = rank - 2; d >= 0; --d) {
+    expected *= shape[d + 1];
+    if (shape[d] > 1 && stride[d] != expected) return false;
+  }
+  outStride = base;
+  return true;
+}
+
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z>
 template <typename OpType>
@@ -169,6 +191,14 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::transformCuda(
   __shared__ sd::LongType tadLen;
   __shared__ sd::LongType numTads;
   __shared__ bool sameOffsets;
+  __shared__ bool outerLinear;
+  __shared__ bool innerLinear;
+  __shared__ bool zLinear;
+  __shared__ sd::LongType outerLinearStride;
+  __shared__ sd::LongType innerLinearStride;
+  __shared__ sd::LongType zLinearStride;
+  __shared__ sd::LongType sOuterOffset;
+  __shared__ sd::LongType sZOffset;
 
   // Cache shape info for outer/inner and z if needed
   __shared__ sd::LongType outerRank;
@@ -200,38 +230,66 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::transformCuda(
     sameOffsets    = shape::haveSameShapeAndStrides(zShapeInfo, outerXTadShapeInfo);
     tadLen         = shape::length(innerXTadShapeInfo);
     numTads        = shape::length(outerXTadShapeInfo);
+
+    outerLinear    = reduceLongLinearStride_(outerRank, outerShapePtr, outerStridePtr, outerLinearStride);
+    innerLinear    = reduceLongLinearStride_(innerRank, innerShapePtr, innerStridePtr, innerLinearStride);
+    zLinear        = sameOffsets ? outerLinear : reduceLongLinearStride_(zRank, zShapePtr, zStridePtr, zLinearStride);
   }
   __syncthreads();
 
-  sd::LongType coords[SD_MAX_RANK];
-
   for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
-    INDEX2COORDS(r, outerRank, outerShapePtr, coords);
-
     sd::LongType outerOffset;
-    COORDS2INDEX(outerRank, outerStridePtr, coords, outerOffset);
-
     sd::LongType zOffset;
-    if (sameOffsets) {
-      zOffset = outerOffset;
+    if (outerLinear && (sameOffsets || zLinear)) {
+      outerOffset = r * outerLinearStride;
+      zOffset = sameOffsets ? outerOffset : (r * zLinearStride);
     } else {
-      INDEX2COORDS(r, zRank, zShapePtr, coords);
-      COORDS2INDEX(zRank, zStridePtr, coords, zOffset);
+      if (threadIdx.x == 0) {
+        sd::LongType coords[SD_MAX_RANK];
+        if (outerLinear) {
+          sOuterOffset = r * outerLinearStride;
+        } else {
+          INDEX2COORDS(r, outerRank, outerShapePtr, coords);
+          COORDS2INDEX(outerRank, outerStridePtr, coords, sOuterOffset);
+        }
+        if (sameOffsets) {
+          sZOffset = sOuterOffset;
+        } else if (zLinear) {
+          sZOffset = r * zLinearStride;
+        } else {
+          INDEX2COORDS(r, zRank, zShapePtr, coords);
+          COORDS2INDEX(zRank, zStridePtr, coords, sZOffset);
+        }
+      }
+      __syncthreads();
+      outerOffset = sOuterOffset;
+      zOffset = sZOffset;
     }
 
     const X* xTad = x + outerOffset;
-    sPartials[threadIdx.x] = OpType::startingValue(xTad);
+    Z acc = OpType::startingValue(xTad);
 
-    for (sd::LongType i = threadIdx.x; i < tadLen; i += blockDim.x) {
+    if (innerLinear) {
+      const sd::LongType stride = innerLinearStride;
+      for (sd::LongType i = threadIdx.x; i < tadLen; i += blockDim.x) {
+        acc = OpType::update(
+            acc,
+            OpType::op(xTad[i * stride], extraParams),
+            extraParams);
+      }
+    } else {
       sd::LongType iCoords[SD_MAX_RANK];
-      sd::LongType xOffset;
-      INDEX2COORDS(i, innerRank, innerShapePtr, iCoords);
-      COORDS2INDEX(innerRank, innerStridePtr, iCoords, xOffset);
-      sPartials[threadIdx.x] = OpType::update(
-          sPartials[threadIdx.x],
-          OpType::op(xTad[xOffset], extraParams),
-          extraParams);
+      for (sd::LongType i = threadIdx.x; i < tadLen; i += blockDim.x) {
+        sd::LongType xOffset;
+        INDEX2COORDS(i, innerRank, innerShapePtr, iCoords);
+        COORDS2INDEX(innerRank, innerStridePtr, iCoords, xOffset);
+        acc = OpType::update(
+            acc,
+            OpType::op(xTad[xOffset], extraParams),
+            extraParams);
+      }
     }
+    sPartials[threadIdx.x] = acc;
     __syncthreads();
 
     aggregatePartials<OpType>(
@@ -272,6 +330,8 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::execScalarCuda(
   __shared__ sd::LongType xRank;
   __shared__ const sd::LongType* xShapePtr;
   __shared__ const sd::LongType* xStridePtr;
+  __shared__ bool xLinear;
+  __shared__ sd::LongType xLinearStride;
 
   sd::LongType tid = static_cast<sd::LongType>(blockDim.x) * blockIdx.x + threadIdx.x;
   if (threadIdx.x == 0) {
@@ -279,24 +339,35 @@ SD_DEVICE SD_INLINE void ReduceLongFunction<X, Z>::execScalarCuda(
     xRank      = shape::rank(xShapeInfo);
     xShapePtr  = shape::shapeOf(xShapeInfo);
     xStridePtr = shape::stride(xShapeInfo);
+    xLinear    = reduceLongLinearStride_(xRank, xShapePtr, xStridePtr, xLinearStride);
   }
   __syncthreads();
 
-  sPartials[threadIdx.x] = OpType::startingValue(x);
+  Z acc = OpType::startingValue(x);
 
   sd::LongType gridSize = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-  for (sd::LongType i = tid; i < length; i += gridSize) {
+  if (xLinear) {
+    const sd::LongType stride = xLinearStride;
+    for (sd::LongType i = tid; i < length; i += gridSize) {
+      acc = OpType::update(
+          acc,
+          OpType::op(x[i * stride], extraParams),
+          extraParams);
+    }
+  } else {
     sd::LongType xCoords[SD_MAX_RANK];
-    sd::LongType xOffset;
+    for (sd::LongType i = tid; i < length; i += gridSize) {
+      sd::LongType xOffset;
+      INDEX2COORDS(i, xRank, xShapePtr, xCoords);
+      COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
 
-    INDEX2COORDS(i, xRank, xShapePtr, xCoords);
-    COORDS2INDEX(xRank, xStridePtr, xCoords, xOffset);
-
-    sPartials[threadIdx.x] = OpType::update(
-        sPartials[threadIdx.x],
-        OpType::op(x[xOffset], extraParams),
-        extraParams);
+      acc = OpType::update(
+          acc,
+          OpType::op(x[xOffset], extraParams),
+          extraParams);
+    }
   }
+  sPartials[threadIdx.x] = acc;
   __syncthreads();
 
   aggregatePartials<OpType>(
@@ -398,7 +469,7 @@ SD_HOST  SD_INLINE void ReduceLongFunction<X, Z>::intermediate(
                          .createSubArrShapeInfo(hXShapeInfo, dims + zRank, tadRank);
 
     simpleReduce<X, Z, OpType>
-        <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+        <<<launchDims.x, launchDims.y, 0, *stream>>>(
             x,
             outerPack->special(),
             innerPack->special(),
@@ -441,7 +512,7 @@ SD_HOST  SD_INLINE void ReduceLongFunction<X, Z>::intermediateScalar(
     }
   } else {
     simpleScalar<X, Z, OpType>
-        <<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+        <<<launchDims.x, launchDims.y, 0, *stream>>>(
             x,
             xShapeInfo,
             extraParams,
