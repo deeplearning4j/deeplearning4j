@@ -124,6 +124,20 @@ struct SiluDerivativeElement {
   }
 };
 
+static SD_DEVICE SD_INLINE LongType fusedLinearOffset(
+    LongType linear, LongType rank, const LongType* sh, const LongType* st) {
+  LongType rem = linear;
+  LongType offset = 0;
+  for (LongType d = rank - 1; d >= 0; --d) {
+    const LongType dim = sh[d];
+    const LongType q = rem / dim;
+    const LongType coord = rem - q * dim;
+    rem = q;
+    offset += coord * st[d];
+  }
+  return offset;
+}
+
 template <typename T, typename Element>
 static SD_KERNEL void fusedUnaryKernel(
     const T* input,
@@ -158,6 +172,28 @@ static SD_KERNEL void fusedUnaryKernel(
         }
         return;
       }
+    } else if constexpr (sizeof(T) == 2) {
+      if (((reinterpret_cast<uintptr_t>(input) & 15u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(output) & 15u) == 0u)) {
+        const LongType vecN = totalElements >> 3;
+        const uint4* inV = reinterpret_cast<const uint4*>(input);
+        uint4* outV = reinterpret_cast<uint4*>(output);
+        for (LongType v = tid; v < vecN; v += step) {
+          const uint4 raw = inV[v];
+          T elems[8];
+          *reinterpret_cast<uint4*>(elems) = raw;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            elems[e] = static_cast<T>(Element::of(static_cast<AccT>(elems[e])));
+          }
+          outV[v] = *reinterpret_cast<const uint4*>(elems);
+        }
+        const LongType tail = vecN << 3;
+        for (LongType i = tail + tid; i < totalElements; i += step) {
+          output[i] = static_cast<T>(Element::of(static_cast<AccT>(input[i])));
+        }
+        return;
+      }
     }
     for (LongType i = tid; i < totalElements; i += step) {
       output[i] = static_cast<T>(Element::of(static_cast<AccT>(input[i])));
@@ -166,14 +202,8 @@ static SD_KERNEL void fusedUnaryKernel(
   }
 
   for (LongType i = tid; i < totalElements; i += step) {
-    LongType coords[SD_MAX_RANK];
-    LongType xOffset = 0;
-    LongType zOffset = 0;
-    INDEX2COORDS(i, xRank, xShape, coords);
-    COORDS2INDEX(xRank, xStrides, coords, xOffset);
-    INDEX2COORDS(i, zRank, zShape, coords);
-    COORDS2INDEX(zRank, zStrides, coords, zOffset);
-
+    const LongType xOffset = fusedLinearOffset(i, xRank, xShape, xStrides);
+    const LongType zOffset = fusedLinearOffset(i, zRank, zShape, zStrides);
     output[zOffset] = static_cast<T>(Element::of(static_cast<AccT>(input[xOffset])));
   }
 }
@@ -231,16 +261,9 @@ static SD_KERNEL void fusedGELUBackwardKernel(
   }
 
   for (LongType i = tid; i < totalElements; i += step) {
-    LongType coords[SD_MAX_RANK];
-    LongType xOffset = 0;
-    LongType doOffset = 0;
-    LongType diOffset = 0;
-    INDEX2COORDS(i, xRank, xShape, coords);
-    COORDS2INDEX(xRank, xStrides, coords, xOffset);
-    INDEX2COORDS(i, doRank, doShape, coords);
-    COORDS2INDEX(doRank, doStrides, coords, doOffset);
-    INDEX2COORDS(i, diRank, diShape, coords);
-    COORDS2INDEX(diRank, diStrides, coords, diOffset);
+    const LongType xOffset = fusedLinearOffset(i, xRank, xShape, xStrides);
+    const LongType doOffset = fusedLinearOffset(i, doRank, doShape, doStrides);
+    const LongType diOffset = fusedLinearOffset(i, diRank, diShape, diStrides);
 
     // d/dx[x * sigmoid(1.702*x)] = s + y / (2 + e^y + e^-y), y = 1.702 * x: the CPU loop's element function
     // (activation_gradients.h), rounded to T once
@@ -331,8 +354,13 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
       const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
                                                                static_cast<AccT>(col), static_cast<AccT>(rotateDims));
       const AccT theta = static_cast<AccT>(pos) * inverseFrequency;
-      const AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
-      const AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      AccT cosTheta, sinTheta;
+      if constexpr (std::is_same<AccT, float>::value) {
+        sincosf(theta, &sinTheta, &cosTheta);
+      } else {
+        cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
+        sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      }
       const LongType off1 = (ropeType == 1) ? (col * 2) : col;
       const LongType off2 = (ropeType == 1) ? (col * 2 + 1) : (col + halfRotate);
 
@@ -397,8 +425,13 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
       const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
                                                                static_cast<AccT>(col), static_cast<AccT>(rotateDims));
       const AccT theta = static_cast<AccT>(pos) * inverseFrequency;
-      const AccT cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
-      const AccT sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      AccT cosTheta, sinTheta;
+      if constexpr (std::is_same<AccT, float>::value) {
+        sincosf(theta, &sinTheta, &cosTheta);
+      } else {
+        cosTheta = sd::math::sd_cos<AccT, AccT>(theta);
+        sinTheta = sd::math::sd_sin<AccT, AccT>(theta);
+      }
       const LongType off1 = (ropeType == 1) ? (col * 2) : col;
       const LongType off2 = (ropeType == 1) ? (col * 2 + 1) : (col + halfRotate);
 
@@ -518,17 +551,25 @@ static SD_KERNEL void fusedBiasDropoutResidualKernel(
   // draw keyed only on the flat thread index would.
   using AccT = typename simdOps::AggregateType<T>::type;
   const AccT scale = static_cast<AccT>(dropout && keepProb > 0.0 ? 1.0 / keepProb : 1.0);
-  LongType coords[SD_MAX_RANK];
 
   for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
        linear < length;
        linear += static_cast<LongType>(gridDim.x) * blockDim.x) {
     LongType xOffset = linear, rOffset = linear, zOffset = linear;
     if (!dense) {
-      INDEX2COORDS(linear, rank, shapeOf, coords);
-      COORDS2INDEX(rank, inputStrides, coords, xOffset);
-      COORDS2INDEX(rank, residualStrides, coords, rOffset);
-      COORDS2INDEX(rank, outputStrides, coords, zOffset);
+      LongType rem = linear;
+      xOffset = 0;
+      rOffset = 0;
+      zOffset = 0;
+      for (int d = rank - 1; d >= 0; --d) {
+        const LongType dim = shapeOf[d];
+        const LongType q = rem / dim;
+        const LongType coord = rem - q * dim;
+        rem = q;
+        xOffset += coord * inputStrides[d];
+        rOffset += coord * residualStrides[d];
+        zOffset += coord * outputStrides[d];
+      }
     }
     AccT value = static_cast<AccT>(input[xOffset]) + static_cast<AccT>(bias[(linear % features) * biasStride]);
     if (dropout) value = dropoutKeep(rng, linear, keepProb) ? value * scale : static_cast<AccT>(0);

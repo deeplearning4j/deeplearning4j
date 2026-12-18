@@ -73,13 +73,21 @@ static SD_DEVICE SD_INLINE AccT layerNormParam(const void* ptr, int dtype, LongT
 }
 
 // Rows are logical leading coordinates, not row * strideAt(-2). Buffer
-// pointers already include the view base offset.
+// pointers already include the view base offset. Computed without a
+// coords[SD_MAX_RANK] stack array so kernels stay at STACK:0.
 static SD_DEVICE SD_INLINE LongType layerNormRowOffset(LongType row, const LongType* info) {
   const int leadingRank = shape::rank(info) - 1;
-  LongType coords[SD_MAX_RANK];
-  LongType offset;
-  INDEX2COORDS(row, leadingRank, shape::shapeOf(info), coords);
-  COORDS2INDEX(leadingRank, shape::stride(info), coords, offset);
+  const LongType* sh = shape::shapeOf(info);
+  const LongType* st = shape::stride(info);
+  LongType rem = row;
+  LongType offset = 0;
+  for (int d = leadingRank - 1; d >= 0; --d) {
+    const LongType dim = sh[d];
+    const LongType q = rem / dim;
+    const LongType coord = rem - q * dim;
+    rem = q;
+    offset += coord * st[d];
+  }
   return offset;
 }
 
@@ -123,30 +131,37 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
   // roundedMultiplyAdd feeds the unrounded product to the bias add as one fma.
   const LayerNormLane<AccT, Z> storedLane{};
 
-  constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
-  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+  const LongType bd = static_cast<LongType>(blockDim.x);
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  // Up to 4 explicit scalar registers cover rowLen <= 4 * blockDim.x (<= 1024 at 256
+  // threads, including ViT 768 & LLM 576/1024) in a single VRAM read at STACK:0.
+  const bool useReg4 = (rowLen <= bd * 4);
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
     Z* outputRow = output + (zDenseC ? row * rowLen : layerNormRowOffset(row, zInfo));
 
-    if (useRegCache) {
-      AccT vals[kRegCache];
-      int nVals = 0;
+    if (useReg4) {
+      const LongType i0 = tid;
+      const LongType i1 = tid + bd;
+      const LongType i2 = tid + bd * 2;
+      const LongType i3 = tid + bd * 3;
+      AccT v0 = 0, v1 = 0, v2 = 0, v3 = 0;
       AccT threadSum = static_cast<AccT>(0);
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-        const AccT v = static_cast<AccT>(inputRow[i * xs]);
-        vals[nVals++] = v;
-        threadSum += v;
-      }
+      if (i0 < rowLen) { v0 = static_cast<AccT>(inputRow[i0 * xs]); threadSum += v0; }
+      if (i1 < rowLen) { v1 = static_cast<AccT>(inputRow[i1 * xs]); threadSum += v1; }
+      if (i2 < rowLen) { v2 = static_cast<AccT>(inputRow[i2 * xs]); threadSum += v2; }
+      if (i3 < rowLen) { v3 = static_cast<AccT>(inputRow[i3 * xs]); threadSum += v3; }
       const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
       if (threadIdx.x == 0) mean = kernelspec::layerNormMean(lane, totalSum, static_cast<AccT>(rowLen));
       __syncthreads();
+      const AccT meanVal = mean;
 
       AccT threadVar = static_cast<AccT>(0);
-      for (int c = 0; c < nVals; ++c) {
-        threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, vals[c], mean);
-      }
+      if (i0 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v0, meanVal);
+      if (i1 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v1, meanVal);
+      if (i2 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v2, meanVal);
+      if (i3 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v3, meanVal);
       const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
       if (threadIdx.x == 0) {
         if constexpr (STORED) {
@@ -156,11 +171,11 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
         }
       }
       __syncthreads();
+      const AccT scaleVal = scale;
 
-      if constexpr (STORED) {
-        int c = 0;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-          const AccT quotient = kernelspec::layerNormStoredQuotient(storedLane, vals[c], mean, scale);
+      auto writeNorm = [&](LongType i, AccT v) {
+        if constexpr (STORED) {
+          const AccT quotient = kernelspec::layerNormStoredQuotient(storedLane, v, meanVal, scaleVal);
           const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
           const AccT value =
               bias != nullptr
@@ -168,23 +183,21 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
                                                           layerNormParam<AccT>(bias, biasDtype, i * bs))
                   : kernelspec::layerNormStoredScale(storedLane, quotient, g);
           outputRow[i * zs] = static_cast<Z>(value);
-        }
-      } else if (bias != nullptr) {
-        int c = 0;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-          const AccT normalized = kernelspec::layerNormNormalized(lane, vals[c], mean, scale);
+        } else if (bias != nullptr) {
+          const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
           const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
           const AccT b = layerNormParam<AccT>(bias, biasDtype, i * bs);
           outputRow[i * zs] = static_cast<Z>(kernelspec::layerNormScaleShift(lane, normalized, g, b));
-        }
-      } else {
-        int c = 0;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-          const AccT normalized = kernelspec::layerNormNormalized(lane, vals[c], mean, scale);
+        } else {
+          const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
           const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
           outputRow[i * zs] = static_cast<Z>(kernelspec::layerNormScale(lane, normalized, g));
         }
-      }
+      };
+      if (i0 < rowLen) writeNorm(i0, v0);
+      if (i1 < rowLen) writeNorm(i1, v1);
+      if (i2 < rowLen) writeNorm(i2, v2);
+      if (i3 < rowLen) writeNorm(i3, v3);
       __syncthreads();
       continue;
     }
@@ -257,31 +270,36 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormSta
   const LongType xs = xDenseC ? 1 : layerNormLastStride(xInfo);
   const LayerNormLane<AccT> lane{};
 
-  constexpr int kRegCache = std::is_same<AccT, double>::value ? 8 : 16;
-  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+  const LongType bd = static_cast<LongType>(blockDim.x);
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  const bool useReg4 = (rowLen <= bd * 4);
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
-    if (useRegCache) {
-      AccT vals[kRegCache];
-      int nVals = 0;
+    if (useReg4) {
+      const LongType i0 = tid;
+      const LongType i1 = tid + bd;
+      const LongType i2 = tid + bd * 2;
+      const LongType i3 = tid + bd * 3;
+      AccT v0 = 0, v1 = 0, v2 = 0, v3 = 0;
       AccT threadSum = static_cast<AccT>(0);
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-        const AccT v = static_cast<AccT>(inputRow[i * xs]);
-        vals[nVals++] = v;
-        threadSum += v;
-      }
+      if (i0 < rowLen) { v0 = static_cast<AccT>(inputRow[i0 * xs]); threadSum += v0; }
+      if (i1 < rowLen) { v1 = static_cast<AccT>(inputRow[i1 * xs]); threadSum += v1; }
+      if (i2 < rowLen) { v2 = static_cast<AccT>(inputRow[i2 * xs]); threadSum += v2; }
+      if (i3 < rowLen) { v3 = static_cast<AccT>(inputRow[i3 * xs]); threadSum += v3; }
       const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
       if (threadIdx.x == 0) mean = kernelspec::layerNormMean(lane, totalSum, static_cast<AccT>(rowLen));
       __syncthreads();
+      const AccT meanVal = mean;
 
       AccT threadVar = static_cast<AccT>(0);
-      for (int c = 0; c < nVals; ++c) {
-        threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, vals[c], mean);
-      }
+      if (i0 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v0, meanVal);
+      if (i1 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v1, meanVal);
+      if (i2 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v2, meanVal);
+      if (i3 < rowLen) threadVar = kernelspec::layerNormVarianceStep(lane, threadVar, v3, meanVal);
       const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
       if (threadIdx.x == 0) {
-        stats[2 * row] = mean;
+        stats[2 * row] = meanVal;
         stats[2 * row + 1] = kernelspec::layerNormInvStd(lane, totalVar, static_cast<AccT>(rowLen), epsilon);
       }
       __syncthreads();
@@ -403,8 +421,9 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormInp
   const LongType dxs = dxDenseC ? 1 : layerNormLastStride(dxInfo);
   const LayerNormLane<AccT> lane{};
 
-  constexpr int kGradRegCache = std::is_same<AccT, double>::value ? 4 : 8;
-  const bool useRegCache = (rowLen <= static_cast<LongType>(kGradRegCache) * static_cast<LongType>(blockDim.x));
+  const LongType bd = static_cast<LongType>(blockDim.x);
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  const bool useReg4 = (rowLen <= bd * 4);
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const T* inputRow = input + (xDenseC ? row * rowLen : layerNormRowOffset(row, xInfo));
@@ -413,32 +432,39 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormInp
     const AccT mean = stats[2 * row];
     const AccT invStd = stats[2 * row + 1];
 
-    if (useRegCache) {
-      AccT aVals[kGradRegCache];
-      AccT xhatVals[kGradRegCache];
-      int nVals = 0;
+    if (useReg4) {
+      const LongType i0 = tid;
+      const LongType i1 = tid + bd;
+      const LongType i2 = tid + bd * 2;
+      const LongType i3 = tid + bd * 3;
+      AccT a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+      AccT xh0 = 0, xh1 = 0, xh2 = 0, xh3 = 0;
       AccT sumA = static_cast<AccT>(0);
       AccT sumAX = static_cast<AccT>(0);
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-        const AccT a = kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(gradOutRow[i * dys]),
-                                                               layerNormParam<AccT>(gain, gainDtype, i * gs));
-        const AccT xhat = kernelspec::layerNormNormalized(lane, static_cast<AccT>(inputRow[i * xs]), mean, invStd);
-        aVals[nVals] = a;
-        xhatVals[nVals] = xhat;
-        ++nVals;
-        sumA += a;
-        sumAX += kernelspec::layerNormNormalizedGradientMoment(lane, a, xhat);
-      }
+      auto loadPair = [&](LongType i, AccT& aOut, AccT& xhOut) {
+        aOut = kernelspec::layerNormNormalizedGradient(lane, static_cast<AccT>(gradOutRow[i * dys]),
+                                                       layerNormParam<AccT>(gain, gainDtype, i * gs));
+        xhOut = kernelspec::layerNormNormalized(lane, static_cast<AccT>(inputRow[i * xs]), mean, invStd);
+        sumA += aOut;
+        sumAX += kernelspec::layerNormNormalizedGradientMoment(lane, aOut, xhOut);
+      };
+      if (i0 < rowLen) loadPair(i0, a0, xh0);
+      if (i1 < rowLen) loadPair(i1, a1, xh1);
+      if (i2 < rowLen) loadPair(i2, a2, xh2);
+      if (i3 < rowLen) loadPair(i3, a3, xh3);
       const AccT meanA =
           kernelspec::layerNormMean(lane, sd::device::blockAllReduceSum(sumA, scratch), static_cast<AccT>(rowLen));
       const AccT meanAX =
           kernelspec::layerNormMean(lane, sd::device::blockAllReduceSum(sumAX, scratch), static_cast<AccT>(rowLen));
 
-      int c = 0;
-      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-        gradInputRow[i * dxs] =
-            static_cast<T>(kernelspec::layerNormInputGradient(lane, aVals[c], xhatVals[c], meanA, meanAX, invStd));
-      }
+      if (i0 < rowLen)
+        gradInputRow[i0 * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a0, xh0, meanA, meanAX, invStd));
+      if (i1 < rowLen)
+        gradInputRow[i1 * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a1, xh1, meanA, meanAX, invStd));
+      if (i2 < rowLen)
+        gradInputRow[i2 * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a2, xh2, meanA, meanAX, invStd));
+      if (i3 < rowLen)
+        gradInputRow[i3 * dxs] = static_cast<T>(kernelspec::layerNormInputGradient(lane, a3, xh3, meanA, meanAX, invStd));
       continue;
     }
 
