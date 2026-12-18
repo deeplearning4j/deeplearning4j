@@ -106,6 +106,73 @@ static SD_DEVICE SD_INLINE LongType layerNormLastStride(const LongType* info) {
 template <typename AccT, typename Z = AccT>
 using LayerNormLane = kernelspec::ScalarLayerNormLane<AccT, Z>;
 
+// Fast path for contiguous C-order rows with rowLen <= blockDim.x and gain/bias
+// matching input dtype T (e.g. ViT 768, LLM 576/1024): 1 element per thread,
+// zero runtime param-dtype branches, loop-invariant gain/bias in registers, and
+// STACK:0 (eliminating the general kernel's 128B/thread local-memory spill).
+// Preserves exact layerNormRowBlock threads, blockReduceSum tree, and
+// LayerNormLane arithmetic bit-for-bit.
+template <typename T, typename Z, bool STORED, bool HasBias>
+static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormDenseSingleElemKernel(
+    const T* __restrict__ input, const T* __restrict__ gain, const T* __restrict__ bias,
+    Z* __restrict__ output, LongType numRows, LongType rowLen,
+    typename LayerNormAcc<T>::type epsilon) {
+  using AccT = typename LayerNormAcc<T>::type;
+  extern __shared__ double layerNormShared[];
+  AccT* sdata = reinterpret_cast<AccT*>(layerNormShared);
+  __shared__ AccT mean;
+  __shared__ AccT scale;
+  const LayerNormLane<AccT> lane{};
+  const LayerNormLane<AccT, Z> storedLane{};
+
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  const bool active = (tid < rowLen);
+  const AccT g = active ? static_cast<AccT>(gain[tid]) : static_cast<AccT>(0);
+  const AccT b = (HasBias && active) ? static_cast<AccT>(bias[tid]) : static_cast<AccT>(0);
+
+  for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+    const LongType off = row * rowLen + tid;
+    const AccT v = active ? static_cast<AccT>(input[off]) : static_cast<AccT>(0);
+    // static_cast<AccT>(0) + v matches threadSum = 0; threadSum += v0; bit-for-bit even for -0.0.
+    const AccT threadSum = active ? (static_cast<AccT>(0) + v) : static_cast<AccT>(0);
+    const AccT totalSum = sd::device::blockReduceSum(threadSum, sdata);
+    if (threadIdx.x == 0) mean = kernelspec::layerNormMean(lane, totalSum, static_cast<AccT>(rowLen));
+    __syncthreads();
+    const AccT meanVal = mean;
+
+    const AccT threadVar =
+        active ? kernelspec::layerNormVarianceStep(lane, static_cast<AccT>(0), v, meanVal) : static_cast<AccT>(0);
+    const AccT totalVar = sd::device::blockReduceSum(threadVar, sdata);
+    if (threadIdx.x == 0) {
+      if constexpr (STORED) {
+        scale = kernelspec::layerNormStoredStdev(storedLane, totalVar, static_cast<AccT>(rowLen), epsilon);
+      } else {
+        scale = kernelspec::layerNormInvStd(lane, totalVar, static_cast<AccT>(rowLen), epsilon);
+      }
+    }
+    __syncthreads();
+    const AccT scaleVal = scale;
+
+    if (active) {
+      if constexpr (STORED) {
+        const AccT quotient = kernelspec::layerNormStoredQuotient(storedLane, v, meanVal, scaleVal);
+        const AccT value = HasBias ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g, b)
+                                   : kernelspec::layerNormStoredScale(storedLane, quotient, g);
+        output[off] = static_cast<Z>(value);
+      } else if constexpr (HasBias) {
+        const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
+        output[off] = static_cast<Z>(kernelspec::layerNormScaleShift(lane, normalized, g, b));
+      } else {
+        const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
+        output[off] = static_cast<Z>(kernelspec::layerNormScale(lane, normalized, g));
+      }
+    }
+    if (row + gridDim.x < numRows) {
+      __syncthreads();
+    }
+  }
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Forward: one block per row (grid-stride). Pass 1 reduces the mean, pass 2
 // the centered variance, pass 3 normalizes, scales and shifts. The output takes
@@ -571,12 +638,43 @@ static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArra
   auto* stream = context->getCudaStream();
   const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
   const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
+  const LongType gs = gain->strideAt(0);
+  const LongType bs = bias != nullptr ? bias->strideAt(0) : 1;
+  const bool sameParamDtype =
+      (gain->dataType() == input->dataType()) && (bias == nullptr || bias->dataType() == input->dataType());
+  if (xDenseC && zDenseC && gs == 1 && bs == 1 && sameParamDtype && rowLen <= static_cast<LongType>(threads)) {
+    const unsigned int blocks = layerNormRowBlocks(numRows, limits);
+    const auto* xPtr = static_cast<const T*>(input->specialBuffer());
+    const auto* gPtr = static_cast<const T*>(gain->specialBuffer());
+    const auto* bPtr = bias != nullptr ? static_cast<const T*>(bias->specialBuffer()) : nullptr;
+    auto* zPtr = static_cast<Z*>(output->specialBuffer());
+    const auto eps = static_cast<AccT>(epsilon);
+    if (value == LayerNormValue::STORED) {
+      if (bias != nullptr) {
+        layerNormDenseSingleElemKernel<T, Z, true, true>
+            <<<blocks, threads, shared, *stream>>>(xPtr, gPtr, bPtr, zPtr, numRows, rowLen, eps);
+      } else {
+        layerNormDenseSingleElemKernel<T, Z, true, false>
+            <<<blocks, threads, shared, *stream>>>(xPtr, gPtr, nullptr, zPtr, numRows, rowLen, eps);
+      }
+    } else {
+      if (bias != nullptr) {
+        layerNormDenseSingleElemKernel<T, Z, false, true>
+            <<<blocks, threads, shared, *stream>>>(xPtr, gPtr, bPtr, zPtr, numRows, rowLen, eps);
+      } else {
+        layerNormDenseSingleElemKernel<T, Z, false, false>
+            <<<blocks, threads, shared, *stream>>>(xPtr, gPtr, nullptr, zPtr, numRows, rowLen, eps);
+      }
+    }
+    if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormDenseSingleElemKernel failed");
+    return;
+  }
   auto kernel = value == LayerNormValue::STORED ? layerNormKernel<T, Z, true> : layerNormKernel<T, Z, false>;
   kernel<<<layerNormRowBlocks(numRows, limits), threads, shared, *stream>>>(
       static_cast<const T*>(input->specialBuffer()), gain->specialBuffer(),
       bias != nullptr ? bias->specialBuffer() : nullptr, static_cast<Z*>(output->specialBuffer()),
-      input->specialShapeInfo(), output->specialShapeInfo(), gain->strideAt(0),
-      bias != nullptr ? bias->strideAt(0) : 1, static_cast<int>(gain->dataType()),
+      input->specialShapeInfo(), output->specialShapeInfo(), gs,
+      bs, static_cast<int>(gain->dataType()),
       bias != nullptr ? static_cast<int>(bias->dataType()) : static_cast<int>(gain->dataType()),
       numRows, rowLen, static_cast<AccT>(epsilon), xDenseC, zDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormKernel failed");
