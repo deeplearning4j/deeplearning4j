@@ -1,0 +1,349 @@
+name: Build & Deploy Mobile Android SDX AARs
+
+# Builds verified device-only Android arm64 SDX provider AARs (vulkan, tensor-g3)
+# and Android arm64 tokenizers using DL4J's canonical libnd4j/tools/mobile/build-android-accelerator.sh,
+# and publishes:
+#   - org.eclipse.deeplearning4j:tokenizers-native:<ver>:jar:android-arm64
+#   - org.eclipse.deeplearning4j:nd4j-sdx:<ver>:aar:android-arm64-vulkan
+#   - org.eclipse.deeplearning4j:nd4j-sdx:<ver>:aar:android-arm64-tensor-g3
+# to Central Snapshots using release/central/repository.py --carry-forward so existing
+# desktop/CUDA classifiers are preserved atomically.
+
+on:
+  workflow_call:
+    inputs:
+      snapshotVersion:
+        type: string
+        required: false
+        default: 1.0.0-SNAPSHOT
+      dryRun:
+        type: string
+        required: false
+        default: "true"
+      profiles:
+        description: Comma-separated mobile profiles to build (vulkan,tensor-g3-nnapi)
+        type: string
+        required: false
+        default: "vulkan,tensor-g3-nnapi"
+    secrets:
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+      CENTRAL_SONATYPE_TOKEN_USERNAME:
+        required: false
+      CENTRAL_SONATYPE_TOKEN_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_NDK_REVISION: "28.1.13356709"
+  R2_SCCACHE_BUCKET: "dl4j-cache"
+  R2_SCCACHE_ENDPOINT: "https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com"
+
+jobs:
+  plan:
+    name: Plan mobile Android SDX matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix_json: ${{ steps.plan.outputs.matrix_json }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Require GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Mobile SDX jobs run on GitHub-hosted runners only."
+          exit 1
+      - name: Resolve mobile Android profiles
+        id: plan
+        shell: bash
+        env:
+          INPUT_PROFILES: ${{ inputs.profiles || 'vulkan,tensor-g3-nnapi' }}
+          INPUT_VERSION: ${{ inputs.snapshotVersion || '1.0.0-SNAPSHOT' }}
+          DRY_RUN: ${{ inputs.dryRun }}
+          CENTRAL_USER: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_PASS: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          if [[ "${DRY_RUN}" == "false" ]]; then
+            test -n "${CENTRAL_USER}" && test -n "${CENTRAL_PASS}" || {
+              echo "::error::CENTRAL_SONATYPE_TOKEN_USERNAME/PASSWORD required when dryRun=false"
+              exit 2
+            }
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+          mapping = {
+              "vulkan": {"profile": "vulkan", "variant": "vulkan"},
+              "tensor-g3": {"profile": "tensor-g3-nnapi", "variant": "tensor-g3"},
+              "tensor-g3-nnapi": {"profile": "tensor-g3-nnapi", "variant": "tensor-g3"},
+          }
+          rows = []
+          seen = set()
+          for raw in os.environ["INPUT_PROFILES"].split(","):
+              key = raw.strip()
+              if not key:
+                  continue
+              if key not in mapping:
+                  sys.exit(f"Unsupported mobile Android profile: {key}")
+              entry = mapping[key]
+              if entry["variant"] not in seen:
+                  seen.add(entry["variant"])
+                  rows.append(entry)
+          if not rows:
+              rows = [mapping["vulkan"], mapping["tensor-g3-nnapi"]]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix_json={json.dumps(rows)}\n")
+              fh.write(f"version={os.environ['INPUT_VERSION'].strip()}\n")
+          PY
+
+  build:
+    name: Android SDX AAR (${{ matrix.variant }})
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix_json) }}
+    steps:
+      - name: Require GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Mobile SDX jobs run on GitHub-hosted runners only."
+          exit 1
+
+      - name: Checkout deeplearning4j
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Set up Rust toolchain with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config ccache unzip zip scons
+
+      - name: Set up patched sccache
+        uses: ./.github/actions/setup-sccache-linux
+        with:
+          start-server: "false"
+
+      - name: Ensure Android NDK ${{ env.ANDROID_NDK_REVISION }}
+        id: ndk
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          NDK_DIR="${SDK_ROOT}/ndk/${ANDROID_NDK_REVISION}"
+          if [[ ! -f "${NDK_DIR}/source.properties" ]]; then
+            SDKMANAGER=""
+            for candidate in \
+              "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+              "${SDK_ROOT}/cmdline-tools/bin/sdkmanager" \
+              "$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"; do
+              if [[ -n "${candidate}" && -x "${candidate}" ]]; then
+                SDKMANAGER="${candidate}"
+                break
+              fi
+            done
+            test -n "${SDKMANAGER}"
+            yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses >/dev/null || true
+            "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "ndk;${ANDROID_NDK_REVISION}"
+          fi
+          test -f "${NDK_DIR}/source.properties"
+          echo "ndk_dir=${NDK_DIR}" >> "$GITHUB_OUTPUT"
+          echo "ANDROID_NDK=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+
+      - name: Configure Central Snapshots mirror and install reactor parent POMs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<'EOF'
+          <settings>
+            <profiles>
+              <profile>
+                <id>central-snapshots</id>
+                <repositories>
+                  <repository>
+                    <id>central-snapshots</id>
+                    <url>https://central.sonatype.com/repository/maven-snapshots/</url>
+                    <releases><enabled>false</enabled></releases>
+                    <snapshots><enabled>true</enabled></snapshots>
+                  </repository>
+                </repositories>
+              </profile>
+            </profiles>
+            <activeProfiles>
+              <activeProfile>central-snapshots</activeProfile>
+            </activeProfiles>
+          </settings>
+          EOF
+          for pom_dir in . nd4j nd4j/nd4j-backends nd4j/nd4j-backends/nd4j-backend-impls nd4j/nd4j-tokenizers; do
+            mvn -B -ntp -N -f "${pom_dir}/pom.xml" install -DskipTests
+          done
+
+      - name: Build and verify Android arm64 SDX AAR (${{ matrix.variant }})
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          PROFILE_NAME: ${{ matrix.profile }}
+          VARIANT_NAME: ${{ matrix.variant }}
+        run: |
+          set -Eeuo pipefail
+          SCCACHE_BIN="$(command -v sccache || true)"
+          if [[ -n "${SCCACHE_BIN}" && -n "${R2_ACCESS_KEY_ID:-}" && -n "${R2_SECRET_ACCESS_KEY:-}" ]]; then
+            export DL4J_COMPILER_CACHE="${SCCACHE_BIN}"
+            export SCCACHE_BUCKET="${R2_SCCACHE_BUCKET}"
+            export SCCACHE_ENDPOINT="${R2_SCCACHE_ENDPOINT}"
+            export SCCACHE_REGION="auto"
+            export SCCACHE_S3_KEY_PREFIX="deeplearning4j/releases/compiler-cache/v1/mobile-android-${VARIANT_NAME}"
+            export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+            export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+            export SCCACHE_IDLE_TIMEOUT=0
+            "${SCCACHE_BIN}" --start-server || true
+          else
+            export DL4J_COMPILER_CACHE="$(command -v ccache)"
+          fi
+
+          OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
+          bash libnd4j/tools/mobile/build-android-accelerator.sh \
+            --profile "${PROFILE_NAME}" \
+            --online \
+            --android-ndk "${ANDROID_NDK_ROOT}" \
+            --java-home "${JAVA_HOME}" \
+            --maven "$(command -v mvn)" \
+            --output-root "${OUT_ROOT}" \
+            --jobs "$(nproc)"
+
+          if [[ -n "${SCCACHE_BIN}" && "${DL4J_COMPILER_CACHE}" == "${SCCACHE_BIN}" ]]; then
+            "${SCCACHE_BIN}" --show-stats || true
+          fi
+
+      - name: Stage verified AAR and Maven snapshot repository
+        shell: bash
+        env:
+          VARIANT_NAME: ${{ matrix.variant }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
+          AAR_FILE="${OUT_ROOT}/dist/sdx-runtime-android-arm64-${VARIANT_NAME}.aar"
+          test -s "${AAR_FILE}"
+
+          STAGE_DIR="${GITHUB_WORKSPACE}/.mobile-sdx-stage/${VARIANT_NAME}"
+          REPO_DIR="${STAGE_DIR}/maven-repository"
+          DIST_DIR="${STAGE_DIR}/dist"
+          mkdir -p "${DIST_DIR}" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}"
+
+          cp -f "${AAR_FILE}" "${DIST_DIR}/sdx-runtime-android-arm64-${VARIANT_NAME}.aar"
+          (
+            cd "${DIST_DIR}"
+            sha256sum "sdx-runtime-android-arm64-${VARIANT_NAME}.aar" > "sdx-runtime-android-arm64-${VARIANT_NAME}.aar.sha256"
+            sha256sum -c "sdx-runtime-android-arm64-${VARIANT_NAME}.aar.sha256"
+            ls -lh
+          )
+
+          # Stage verified AAR and tokenizer classifier into canonical Maven snapshot layout
+          M2_SDX="$HOME/.m2/repository/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}"
+          M2_TOK="$HOME/.m2/repository/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}"
+          cp -f "${M2_SDX}/nd4j-sdx-${VERSION}.pom" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}.pom"
+          cp -f "${AAR_FILE}" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}-android-arm64-${VARIANT_NAME}.aar"
+          cp -f "${M2_TOK}/tokenizers-native-${VERSION}.pom" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
+          cp -f "${M2_TOK}/tokenizers-native-${VERSION}-android-arm64.jar" \
+            "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}-android-arm64.jar"
+
+      - name: Upload staged mobile Android SDX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-android-sdx-${{ matrix.variant }}
+          path: .mobile-sdx-stage/${{ matrix.variant }}
+          if-no-files-found: error
+          retention-days: 14
+
+  deploy:
+    name: Deploy Android SDX AARs & tokenizers to Central Snapshots
+    needs: [plan, build]
+    if: ${{ inputs.dryRun == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: ossrh-upload-snapshots
+      cancel-in-progress: false
+    steps:
+      - name: Require GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Release deploy jobs run on GitHub-hosted runners only."
+          exit 1
+
+      - name: Checkout deeplearning4j
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Configure Maven Central snapshots
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          server-id: central-portal-snapshots
+          server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
+          server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
+
+      - name: Download staged mobile Android SDX artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: mobile-android-sdx-*
+          path: staged-mobile
+
+      - name: Merge staged Maven repositories and deploy with carry-forward
+        shell: bash
+        env:
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          MERGED="${GITHUB_WORKSPACE}/merged-mobile-repo"
+          mkdir -p "${MERGED}"
+          for repo in staged-mobile/*/maven-repository; do
+            test -d "${repo}" || continue
+            cp -af "${repo}/." "${MERGED}/"
+          done
+          find "${MERGED}" -type f | sort
+
+          python3 release/central/repository.py deploy-snapshot \
+            --repository "${MERGED}" \
+            --release-version "${VERSION}" \
+            --repository-id central-portal-snapshots \
+            --url https://central.sonatype.com/repository/maven-snapshots/ \
+            --carry-forward tokenizers-native \
+            --carry-forward nd4j-sdx \
+            --maven-executable mvn
