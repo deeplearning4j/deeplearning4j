@@ -1593,6 +1593,8 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
   // the whole segment (monolithic single-graph replay) pass the -1/-1 default,
   // which disables filtering below.
   const bool filterByRange = rangeMinSlot >= 0 && rangeMaxSlot >= 0;
+  bool captureChecked = false;
+  bool capturing = false;
   for (auto& entry : cache_) {
     if (entry.first.segmentInstance != &seg ||
         entry.first.shapeKey != seg.def.shapeKeyState.compiledShapeKey) continue;
@@ -1602,16 +1604,20 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
     // O(subKernels) driver round-trips. On plans that replay hundreds of
     // merged groups per step (each submitting its whole sub-kernel set) the
     // per-kernel query was a dominating host cost of the decode loop.
-    bool capturing = false;
-    if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
-      THROW_EXCEPTION("Triton argument submission capture query failed");
-    if (!capturing && !entry.second.subKernels.empty()) {
-      // One shared cudaEventRecord per submitted graph/segment on the same
-      // stream provides the exact stream-order guarantee for every sub-kernel
-      // in this submission without issuing O(subKernels) driver event calls
-      // per decode step (~1,150 calls/step on Qwen3.5, ~392 on SmolDocling).
-      (void)filterByRange;
-      recordSegmentArgumentSubmissionAfterCaptureCheck(entry.second, rawStream);
+    if (!entry.second.subKernels.empty()) {
+      if (!captureChecked) {
+        if (DebugHelper::queryStreamCapture(reinterpret_cast<cudaStream_t>(rawStream), &capturing) != cudaSuccess)
+          THROW_EXCEPTION("Triton argument submission capture query failed");
+        captureChecked = true;
+      }
+      if (!capturing) {
+        // One shared cudaEventRecord per submitted graph/segment on the same
+        // stream provides the exact stream-order guarantee for every sub-kernel
+        // in this submission without issuing O(subKernels) driver event calls
+        // per decode step (~1,150 calls/step on Qwen3.5, ~392 on SmolDocling).
+        (void)filterByRange;
+        recordSegmentArgumentSubmissionAfterCaptureCheck(entry.second, rawStream);
+      }
     }
     DSP_DIAG(VERIFY, "TRITON_CAPTURED_ARG_SUBMISSION: seg[%d-%d] kernels=%zu stream=%p range=[%d,%d]",
              seg.def.startSlot, seg.def.endSlot, entry.second.subKernels.size(), rawStream,

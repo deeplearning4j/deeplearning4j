@@ -469,6 +469,203 @@ static SD_DEVICE SD_INLINE float fusedSwiGLUSkipRmsPrologue(
     return invRms;
 }
 
+// Vectorized 4-column-per-thread (256B/warp coalesced uint2 loads on both wGate and wUp)
+// split-K fused SwiGLU GEMV (+ optional Skip+RMSNorm prologue) for M == 1 HALF/BFLOAT16 weights.
+template <typename W, typename X, typename Y, bool HasSkipRms>
+static SD_KERNEL void fusedGemvSwiGLUColumnVec4SplitKernel(
+    const W* __restrict__ wGate, const W* __restrict__ wUp, const X* __restrict__ x,
+    const X* __restrict__ skip, const X* __restrict__ gamma, X* __restrict__ hiddenOut,
+    LongType gammaStride, float epsilon,
+    float4* __restrict__ splitOut, float* __restrict__ splitSumSq,
+    unsigned int* __restrict__ tickets, Y* __restrict__ y,
+    LongType K, LongType N, int splitK) {
+    extern __shared__ double fusedSwiGLUVec4SplitShared[];
+    float* partials = reinterpret_cast<float*>(fusedSwiGLUVec4SplitShared);
+    float* sNormX = partials + 8u * kFusedSwiGLUWarpSize * blockDim.y;
+    const LongType colQuad = static_cast<LongType>(blockIdx.x) * kFusedSwiGLUWarpSize + threadIdx.x;
+    const LongType row0 = colQuad * 4;
+    const LongType depthStrideQuads = N / 4;
+    const int splitIdx = static_cast<int>(blockIdx.y);
+    const LongType perSplit = (K + splitK - 1) / splitK;
+    const LongType kStart = static_cast<LongType>(splitIdx) * perSplit;
+    const LongType kEnd = (kStart + perSplit < K) ? (kStart + perSplit) : K;
+    const LongType sliceLen = kStart < kEnd ? (kEnd - kStart) : 0;
+
+    if constexpr (HasSkipRms) {
+        float* sRed = sNormX + perSplit;
+        const unsigned int tid = threadIdx.y * blockDim.x + threadIdx.x;
+        const unsigned int nThreads = blockDim.x * blockDim.y;
+        const bool writeHidden = (blockIdx.x == 0) && (hiddenOut != nullptr);
+        float sumSq = 0.0f;
+        for (LongType i = tid; i < sliceLen; i += nThreads) {
+            const LongType k = kStart + i;
+            const float h = static_cast<float>(x[k]) + static_cast<float>(skip[k]);
+            if (writeHidden) {
+                hiddenOut[k] = static_cast<X>(h);
+            }
+            sumSq += h * h;
+            sNormX[i] = h * static_cast<float>(gamma[k * gammaStride]);
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            sumSq += __shfl_down_sync(0xffffffffu, sumSq, off);
+        }
+        if (threadIdx.x == 0) {
+            sRed[threadIdx.y] = sumSq;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float total = 0.0f;
+            for (unsigned int w = 0; w < blockDim.y; ++w) {
+                total += sRed[w];
+            }
+            splitSumSq[static_cast<LongType>(splitIdx) * gridDim.x + blockIdx.x] = total;
+        }
+    }
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    if (row0 < N && sliceLen > 0) {
+        const uint2* __restrict__ gQuads = reinterpret_cast<const uint2*>(wGate);
+        const uint2* __restrict__ uQuads = reinterpret_cast<const uint2*>(wUp);
+        const LongType step = blockDim.y;
+        const LongType stepQuads = step * depthStrideQuads;
+        const LongType unrollSpan = step * (kFusedSwiGLUStagedLoads - 1);
+        LongType localK = threadIdx.y;
+        const uint2* gPtr = gQuads + (kStart + localK) * depthStrideQuads + colQuad;
+        const uint2* uPtr = uQuads + (kStart + localK) * depthStrideQuads + colQuad;
+        for (; localK + unrollSpan < sliceLen; localK += step * kFusedSwiGLUStagedLoads) {
+            uint2 rawG[kFusedSwiGLUStagedLoads];
+            uint2 rawU[kFusedSwiGLUStagedLoads];
+            float xVal[kFusedSwiGLUStagedLoads];
+#pragma unroll
+            for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                rawG[j] = __ldg(gPtr + j * stepQuads);
+                rawU[j] = __ldg(uPtr + j * stepQuads);
+                if constexpr (HasSkipRms) {
+                    xVal[j] = sNormX[localK + j * step];
+                } else {
+                    xVal[j] = fusedSwiGLULoadX(x + kStart + localK + j * step);
+                }
+            }
+            gPtr += kFusedSwiGLUStagedLoads * stepQuads;
+            uPtr += kFusedSwiGLUStagedLoads * stepQuads;
+#pragma unroll
+            for (int j = 0; j < kFusedSwiGLUStagedLoads; ++j) {
+                const float2 fg01 = FusedSwiGLUVec2Unpack<W>::unpack(rawG[j].x);
+                const float2 fg23 = FusedSwiGLUVec2Unpack<W>::unpack(rawG[j].y);
+                const float2 fu01 = FusedSwiGLUVec2Unpack<W>::unpack(rawU[j].x);
+                const float2 fu23 = FusedSwiGLUVec2Unpack<W>::unpack(rawU[j].y);
+                const float xv = xVal[j];
+                g0 = fmaf(fg01.x, xv, g0);
+                g1 = fmaf(fg01.y, xv, g1);
+                g2 = fmaf(fg23.x, xv, g2);
+                g3 = fmaf(fg23.y, xv, g3);
+                u0 = fmaf(fu01.x, xv, u0);
+                u1 = fmaf(fu01.y, xv, u1);
+                u2 = fmaf(fu23.x, xv, u2);
+                u3 = fmaf(fu23.y, xv, u3);
+            }
+        }
+        for (; localK < sliceLen; localK += step) {
+            const uint2 rg = __ldg(gPtr);
+            const uint2 ru = __ldg(uPtr);
+            gPtr += stepQuads;
+            uPtr += stepQuads;
+            const float2 fg01 = FusedSwiGLUVec2Unpack<W>::unpack(rg.x);
+            const float2 fg23 = FusedSwiGLUVec2Unpack<W>::unpack(rg.y);
+            const float2 fu01 = FusedSwiGLUVec2Unpack<W>::unpack(ru.x);
+            const float2 fu23 = FusedSwiGLUVec2Unpack<W>::unpack(ru.y);
+            const float xv = HasSkipRms ? sNormX[localK] : fusedSwiGLULoadX(x + kStart + localK);
+            g0 = fmaf(fg01.x, xv, g0);
+            g1 = fmaf(fg01.y, xv, g1);
+            g2 = fmaf(fg23.x, xv, g2);
+            g3 = fmaf(fg23.y, xv, g3);
+            u0 = fmaf(fu01.x, xv, u0);
+            u1 = fmaf(fu01.y, xv, u1);
+            u2 = fmaf(fu23.x, xv, u2);
+            u3 = fmaf(fu23.y, xv, u3);
+        }
+    }
+    if (threadIdx.y > 0) {
+        const unsigned int base = (threadIdx.y - 1u) * (8u * kFusedSwiGLUWarpSize) + threadIdx.x;
+        partials[base]                            = g0;
+        partials[base + kFusedSwiGLUWarpSize]     = g1;
+        partials[base + 2u * kFusedSwiGLUWarpSize] = g2;
+        partials[base + 3u * kFusedSwiGLUWarpSize] = g3;
+        partials[base + 4u * kFusedSwiGLUWarpSize] = u0;
+        partials[base + 5u * kFusedSwiGLUWarpSize] = u1;
+        partials[base + 6u * kFusedSwiGLUWarpSize] = u2;
+        partials[base + 7u * kFusedSwiGLUWarpSize] = u3;
+    }
+    __syncthreads();
+    if (threadIdx.y != 0) return;
+
+    if (row0 < N) {
+        float tg0 = g0, tg1 = g1, tg2 = g2, tg3 = g3;
+        float tu0 = u0, tu1 = u1, tu2 = u2, tu3 = u3;
+        for (unsigned int part = 1; part < blockDim.y; ++part) {
+            const unsigned int base = (part - 1u) * (8u * kFusedSwiGLUWarpSize) + threadIdx.x;
+            tg0 += partials[base];
+            tg1 += partials[base + kFusedSwiGLUWarpSize];
+            tg2 += partials[base + 2u * kFusedSwiGLUWarpSize];
+            tg3 += partials[base + 3u * kFusedSwiGLUWarpSize];
+            tu0 += partials[base + 4u * kFusedSwiGLUWarpSize];
+            tu1 += partials[base + 5u * kFusedSwiGLUWarpSize];
+            tu2 += partials[base + 6u * kFusedSwiGLUWarpSize];
+            tu3 += partials[base + 7u * kFusedSwiGLUWarpSize];
+        }
+        const LongType slotBase = (static_cast<LongType>(splitIdx) * depthStrideQuads + colQuad) * 2;
+        splitOut[slotBase]     = make_float4(tg0, tg1, tg2, tg3);
+        splitOut[slotBase + 1] = make_float4(tu0, tu1, tu2, tu3);
+    }
+    if (fusedSwiGLUArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
+        float invRms = 1.0f;
+        if constexpr (HasSkipRms) {
+            if (threadIdx.x == 0) {
+                float totalSq = 0.0f;
+                const float* sqPtr = splitSumSq + blockIdx.x;
+                for (int s = 0; s < splitK; ++s) {
+                    totalSq += fusedSwiGLULoadSplitFloat(sqPtr);
+                    sqPtr += gridDim.x;
+                }
+                invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+            }
+            invRms = __shfl_sync(0xffffffffu, invRms, 0);
+        }
+        if (row0 < N) {
+            float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f, tg3 = 0.0f;
+            float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f, tu3 = 0.0f;
+            const float4* splitPtr = splitOut + colQuad * 2;
+            const LongType splitStride = depthStrideQuads * 2;
+            for (int s = 0; s < splitK; ++s) {
+                const float4 vg = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 vu = fusedSwiGLULoadSplitPartial4(splitPtr + 1);
+                splitPtr += splitStride;
+                tg0 += vg.x;
+                tg1 += vg.y;
+                tg2 += vg.z;
+                tg3 += vg.w;
+                tu0 += vu.x;
+                tu1 += vu.y;
+                tu2 += vu.z;
+                tu3 += vu.w;
+            }
+            if constexpr (HasSkipRms) {
+                tg0 *= invRms;
+                tg1 *= invRms;
+                tg2 *= invRms;
+                tg3 *= invRms;
+                tu0 *= invRms;
+                tu1 *= invRms;
+                tu2 *= invRms;
+                tu3 *= invRms;
+            }
+            storeFusedSwiGLUPair(y, row0,     tg0, tg1, tu0, tu1);
+            storeFusedSwiGLUPair(y, row0 + 2, tg2, tg3, tu2, tu3);
+        }
+    }
+}
+
 // atomic ticket (reuses the exact split-K geometry of mixedGemvColumnVec2SplitKernel
 // while reading x once for both projections and eliminating the separate swish_mul launch).
 template <typename W, typename X, typename Y, bool HasSkipRms>
@@ -820,12 +1017,29 @@ static bool launchFusedGemvSwiGLUImpl(LaunchContext* context, NDArray* x, NDArra
     const int smCount = haveDev ? fusedSwiGLUDeviceSmCount(dev) : 64;
     const unsigned int warps = dims.y / kFusedSwiGLUWarpSize;
     const unsigned int splitWarps = warps >= 4u ? 4u : warps;
+    const LongType vec4Tiles = (N + 4 * kFusedSwiGLUWarpSize - 1) / (4 * kFusedSwiGLUWarpSize);
     const LongType vec2Tiles = (N + 2 * kFusedSwiGLUWarpSize - 1) / (2 * kFusedSwiGLUWarpSize);
 
     void* scratch = nullptr;
     unsigned int* tickets = nullptr;
-    size_t splitOutBytes = 0u;
-    int splitK = 1;
+    size_t splitOutBytes4 = 0u;
+    size_t splitOutBytes2 = 0u;
+    int splitK4 = 1;
+    int splitK2 = 1;
+    if (haveDev && (N & 3) == 0 && N >= 128 && vec4Tiles >= 1 && vec4Tiles < smCount &&
+        vec4Tiles <= 65535 && K >= 256) {
+        const int baseMax4 = static_cast<int>(K / 64 < 16 ? K / 64 : 16);
+        const int maxByDepth4 = (vec4Tiles * baseMax4 < (smCount * 3) / 4)
+                                    ? static_cast<int>(K / 32 < 16 ? K / 32 : 16)
+                                    : baseMax4;
+        const int desired4 = static_cast<int>((smCount * 2) / vec4Tiles);
+        const int candidateSplitK4 = desired4 < maxByDepth4 ? desired4 : maxByDepth4;
+        if (candidateSplitK4 >= 2 && vec4Tiles * candidateSplitK4 >= (smCount * 2) / 3) {
+            splitK4 = candidateSplitK4;
+            splitOutBytes4 = ((static_cast<size_t>(splitK4) * static_cast<size_t>(N / 4) * 2u * sizeof(float4) + 15u) &
+                              ~size_t(15u));
+        }
+    }
     if (haveDev && vec2Tiles >= 1 && vec2Tiles < smCount && vec2Tiles <= 65535 && K >= 256) {
         const int baseMaxByDepth = static_cast<int>(K / 64 < 16 ? K / 64 : 16);
         const int maxByDepth = (vec2Tiles * baseMaxByDepth < smCount)
@@ -834,15 +1048,27 @@ static bool launchFusedGemvSwiGLUImpl(LaunchContext* context, NDArray* x, NDArra
         const int desired = static_cast<int>((smCount * 2) / vec2Tiles);
         const int candidateSplitK = desired < maxByDepth ? desired : maxByDepth;
         if (candidateSplitK >= 2) {
-            splitOutBytes = ((static_cast<size_t>(candidateSplitK) * static_cast<size_t>(N / 2) * sizeof(float4) + 15u) &
-                             ~size_t(15u));
-            const size_t sumSqBytes =
-                hasSkipRms ? static_cast<size_t>(candidateSplitK) * static_cast<size_t>(vec2Tiles) * sizeof(float) : 0u;
-            const size_t scratchBytes = splitOutBytes + sumSqBytes;
-            if (ensureFusedSwiGLUSplitScratch(dev, scratchBytes, static_cast<size_t>(vec2Tiles),
-                                              stream, scratch, tickets)) {
-                splitK = candidateSplitK;
-            }
+            splitK2 = candidateSplitK;
+            splitOutBytes2 = ((static_cast<size_t>(splitK2) * static_cast<size_t>(N / 2) * sizeof(float4) + 15u) &
+                              ~size_t(15u));
+        }
+    }
+    if (splitK4 >= 2 || splitK2 >= 2) {
+        const size_t sumSqBytes4 = (splitK4 >= 2 && hasSkipRms)
+                                       ? static_cast<size_t>(splitK4) * static_cast<size_t>(vec4Tiles) * sizeof(float)
+                                       : 0u;
+        const size_t sumSqBytes2 = (splitK2 >= 2 && hasSkipRms)
+                                       ? static_cast<size_t>(splitK2) * static_cast<size_t>(vec2Tiles) * sizeof(float)
+                                       : 0u;
+        const size_t scratchBytes =
+            std::max<size_t>(splitK4 >= 2 ? (splitOutBytes4 + sumSqBytes4) : 0u,
+                             splitK2 >= 2 ? (splitOutBytes2 + sumSqBytes2) : 0u);
+        const size_t neededTiles =
+            std::max<size_t>(splitK4 >= 2 ? static_cast<size_t>(vec4Tiles) : 0u,
+                             splitK2 >= 2 ? static_cast<size_t>(vec2Tiles) : 0u);
+        if (!ensureFusedSwiGLUSplitScratch(dev, scratchBytes, neededTiles, stream, scratch, tickets)) {
+            splitK4 = 1;
+            splitK2 = 1;
         }
     }
 
@@ -865,26 +1091,50 @@ static bool launchFusedGemvSwiGLUImpl(LaunchContext* context, NDArray* x, NDArra
     const float epsF      = static_cast<float>(epsilon);
     auto* yPtr            = static_cast<Y*>(output->specialBuffer());
 
-    if (splitK >= 2) {
-        const LongType perSplit = (K + splitK - 1) / splitK;
+    const bool useVec4Split = (splitK4 >= 2) &&
+                              ((reinterpret_cast<uintptr_t>(gBuf) & 7u) == 0u) &&
+                              ((reinterpret_cast<uintptr_t>(uBuf) & 7u) == 0u);
+    if (useVec4Split) {
+        const LongType perSplit = (K + splitK4 - 1) / splitK4;
+        const size_t splitSkipExtraShared =
+            hasSkipRms ? static_cast<size_t>(perSplit + 32) * sizeof(float) : 0u;
+        const size_t splitShared =
+            static_cast<size_t>(8u * kFusedSwiGLUWarpSize * splitWarps) * sizeof(float) + splitSkipExtraShared;
+        auto* splitSumSq = hasSkipRms
+                               ? reinterpret_cast<float*>(reinterpret_cast<char*>(scratch) + splitOutBytes4)
+                               : nullptr;
+        const dim3 splitGrid(static_cast<unsigned int>(vec4Tiles), static_cast<unsigned int>(splitK4), 1u);
+        if (hasSkipRms) {
+            fusedGemvSwiGLUColumnVec4SplitKernel<W, X, Y, true>
+                <<<splitGrid, dim3(kFusedSwiGLUWarpSize, splitWarps), splitShared, *stream>>>(
+                    wGatePtr, wUpPtr, xPtr, skipPtr, gammaPtr, hiddenOutPtr, gammaStride, epsF,
+                    reinterpret_cast<float4*>(scratch), splitSumSq, tickets, yPtr, K, N, splitK4);
+        } else {
+            fusedGemvSwiGLUColumnVec4SplitKernel<W, X, Y, false>
+                <<<splitGrid, dim3(kFusedSwiGLUWarpSize, splitWarps), splitShared, *stream>>>(
+                    wGatePtr, wUpPtr, xPtr, nullptr, nullptr, nullptr, 1, 0.0f,
+                    reinterpret_cast<float4*>(scratch), nullptr, tickets, yPtr, K, N, splitK4);
+        }
+    } else if (splitK2 >= 2) {
+        const LongType perSplit = (K + splitK2 - 1) / splitK2;
         const size_t splitSkipExtraShared =
             hasSkipRms ? static_cast<size_t>(perSplit + 32) * sizeof(float) : 0u;
         const size_t splitShared =
             static_cast<size_t>(4u * kFusedSwiGLUWarpSize * splitWarps) * sizeof(float) + splitSkipExtraShared;
         auto* splitSumSq = hasSkipRms
-                               ? reinterpret_cast<float*>(reinterpret_cast<char*>(scratch) + splitOutBytes)
+                               ? reinterpret_cast<float*>(reinterpret_cast<char*>(scratch) + splitOutBytes2)
                                : nullptr;
-        const dim3 splitGrid(static_cast<unsigned int>(vec2Tiles), static_cast<unsigned int>(splitK), 1u);
+        const dim3 splitGrid(static_cast<unsigned int>(vec2Tiles), static_cast<unsigned int>(splitK2), 1u);
         if (hasSkipRms) {
             fusedGemvSwiGLUColumnVec2SplitKernel<W, X, Y, true>
                 <<<splitGrid, dim3(kFusedSwiGLUWarpSize, splitWarps), splitShared, *stream>>>(
                     wGatePtr, wUpPtr, xPtr, skipPtr, gammaPtr, hiddenOutPtr, gammaStride, epsF,
-                    reinterpret_cast<float4*>(scratch), splitSumSq, tickets, yPtr, K, N, splitK);
+                    reinterpret_cast<float4*>(scratch), splitSumSq, tickets, yPtr, K, N, splitK2);
         } else {
             fusedGemvSwiGLUColumnVec2SplitKernel<W, X, Y, false>
                 <<<splitGrid, dim3(kFusedSwiGLUWarpSize, splitWarps), splitShared, *stream>>>(
                     wGatePtr, wUpPtr, xPtr, nullptr, nullptr, nullptr, 1, 0.0f,
-                    reinterpret_cast<float4*>(scratch), nullptr, tickets, yPtr, K, N, splitK);
+                    reinterpret_cast<float4*>(scratch), nullptr, tickets, yPtr, K, N, splitK2);
         }
     } else {
         const size_t skipExtraShared = hasSkipRms ? static_cast<size_t>(K + 32) * sizeof(float) : 0u;
