@@ -6428,12 +6428,18 @@ SD_KERNEL void attentionMaskExclusionBiasKernel(T* __restrict__ buffer, const Lo
   const int rank = shape::rank(shapeInfo);
   const LongType* shapeOf = shape::shapeOf(shapeInfo);
   const LongType* strides = shape::stride(shapeInfo);
-  LongType coords[SD_MAX_RANK];
   for (LongType linear = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; linear < length;
        linear += step) {
-    LongType offset;
-    INDEX2COORDS(linear, rank, shapeOf, coords);
-    COORDS2INDEX(rank, strides, coords, offset);
+    LongType rem = linear;
+    LongType offset = 0;
+    for (int d = rank - 1; d >= 0; --d) {
+      const LongType dim = shapeOf[d];
+      if (dim > 1) {
+        const LongType coord = rem % dim;
+        rem /= dim;
+        offset += coord * strides[d];
+      }
+    }
     buffer[offset] = buffer[offset] != static_cast<T>(0) ? static_cast<T>(0) : excluded;
   }
 }

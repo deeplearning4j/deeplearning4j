@@ -98,10 +98,19 @@ namespace helpers {
 // rather than hoisted, matching their existing convention.
 SD_DEVICE SD_INLINE LongType rmsBackwardRowOffset(LongType row, const LongType* info) {
   const int leadingRank = shape::rank(info) - 1;
-  LongType coords[SD_MAX_RANK];
-  LongType offset;
-  INDEX2COORDS(row, leadingRank, shape::shapeOf(info), coords);
-  COORDS2INDEX(leadingRank, shape::stride(info), coords, offset);
+  if (leadingRank <= 0) return 0;
+  const LongType* shp = shape::shapeOf(info);
+  const LongType* str = shape::stride(info);
+  LongType rem = row;
+  LongType offset = 0;
+  for (int d = leadingRank - 1; d >= 0; --d) {
+    const LongType dim = shp[d];
+    if (dim > 1) {
+      const LongType coord = rem % dim;
+      rem /= dim;
+      offset += coord * str[d];
+    }
+  }
   return offset;
 }
 
@@ -134,56 +143,43 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
   const LongType dxs = dxDenseC ? 1 : shape::stride(dxInfo)[shape::rank(dxInfo) - 1];
   const bool unitStrides = (xs == 1 && dys == 1 && dxs == 1 && (g == nullptr || gs == 1));
 
-  constexpr int kRegCache = std::is_same<AccT, double>::value ? 4 : 8;
-  const bool useRegCache = (rowLen <= static_cast<LongType>(kRegCache) * static_cast<LongType>(blockDim.x));
+  const LongType bdim = static_cast<LongType>(blockDim.x);
+  const bool useRegCache4 = (rowLen <= static_cast<LongType>(4) * bdim);
 
   for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
     const LongType xo = xDenseC ? row * rowLen : rmsBackwardRowOffset(row, xInfo);
     const LongType dyo = dyDenseC ? row * rowLen : rmsBackwardRowOffset(row, dyInfo);
     const LongType dxo = dxDenseC ? row * rowLen : rmsBackwardRowOffset(row, dxInfo);
 
-    if (useRegCache) {
-      AccT xVals[kRegCache];
-      AccT aVals[kRegCache];
-      int nVals = 0;
+    if (useRegCache4) {
+      const LongType i0 = static_cast<LongType>(threadIdx.x);
+      const LongType i1 = i0 + bdim;
+      const LongType i2 = i1 + bdim;
+      const LongType i3 = i2 + bdim;
+      AccT x0 = static_cast<AccT>(0), a0 = static_cast<AccT>(0);
+      AccT x1 = static_cast<AccT>(0), a1 = static_cast<AccT>(0);
+      AccT x2 = static_cast<AccT>(0), a2 = static_cast<AccT>(0);
+      AccT x3 = static_cast<AccT>(0), a3 = static_cast<AccT>(0);
       AccT threadSumSq = static_cast<AccT>(0);
       AccT threadDot = static_cast<AccT>(0);
-      if (unitStrides) {
-        const Tx* xRow = x + xo;
-        const Tdy* dyRow = dy + dyo;
-        if (g != nullptr) {
-          for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            const AccT xi = static_cast<AccT>(xRow[i]);
-            const AccT ai = static_cast<AccT>(dyRow[i]) * static_cast<AccT>(g[i]);
-            xVals[nVals] = xi;
-            aVals[nVals] = ai;
-            ++nVals;
-            threadSumSq += xi * xi;
-            threadDot += ai * xi;
-          }
+      auto loadPair = [&](LongType i, AccT& xi, AccT& ai) {
+        if (unitStrides) {
+          xi = static_cast<AccT>(x[xo + i]);
+          ai = g != nullptr ? static_cast<AccT>(dy[dyo + i]) * static_cast<AccT>(g[i])
+                            : static_cast<AccT>(dy[dyo + i]);
         } else {
-          for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-            const AccT xi = static_cast<AccT>(xRow[i]);
-            const AccT ai = static_cast<AccT>(dyRow[i]);
-            xVals[nVals] = xi;
-            aVals[nVals] = ai;
-            ++nVals;
-            threadSumSq += xi * xi;
-            threadDot += ai * xi;
-          }
+          xi = static_cast<AccT>(x[xo + i * xs]);
+          ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
+                            : static_cast<AccT>(dy[dyo + i * dys]);
         }
-      } else {
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
-          const AccT xi = static_cast<AccT>(x[xo + i * xs]);
-          const AccT ai = g != nullptr ? static_cast<AccT>(dy[dyo + i * dys]) * static_cast<AccT>(g[i * gs])
-                                       : static_cast<AccT>(dy[dyo + i * dys]);
-          xVals[nVals] = xi;
-          aVals[nVals] = ai;
-          ++nVals;
-          threadSumSq += xi * xi;
-          threadDot += ai * xi;
-        }
-      }
+        threadSumSq += xi * xi;
+        threadDot += ai * xi;
+      };
+      if (i0 < rowLen) loadPair(i0, x0, a0);
+      if (i1 < rowLen) loadPair(i1, x1, a1);
+      if (i2 < rowLen) loadPair(i2, x2, a2);
+      if (i3 < rowLen) loadPair(i3, x3, a3);
+
       const AccT sumSq = sd::device::blockAllReduceSum<AccT>(threadSumSq, scratch);
       const AccT dot = sd::device::blockAllReduceSum<AccT>(threadDot, scratch);
 
@@ -192,17 +188,18 @@ SD_KERNEL void rmsNormBackwardRowKernel(const Tx* x, const Tdy* dy, const Tg* g,
       const AccT r3 = r * r * r;
       const AccT coefficient = (dot * r3) / AccT(rowLen);
 
-      int c = 0;
-      if (dxs == 1) {
-        AccT* dxRow = dx + dxo;
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-          dxRow[i] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
+      auto storeDx = [&](LongType i, AccT xi, AccT ai) {
+        const AccT val = sd::math::sd_add_materialized(ai * r, -(xi * coefficient));
+        if (dxs == 1) {
+          dx[dxo + i] = val;
+        } else {
+          dx[dxo + i * dxs] = val;
         }
-      } else {
-        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x, ++c) {
-          dx[dxo + i * dxs] = sd::math::sd_add_materialized(aVals[c] * r, -(xVals[c] * coefficient));
-        }
-      }
+      };
+      if (i0 < rowLen) storeDx(i0, x0, a0);
+      if (i1 < rowLen) storeDx(i1, x1, a1);
+      if (i2 < rowLen) storeDx(i2, x2, a2);
+      if (i3 < rowLen) storeDx(i3, x3, a3);
       __syncthreads();
       continue;
     }

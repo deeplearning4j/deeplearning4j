@@ -36,13 +36,20 @@ namespace ops {
 namespace helpers {
 
 // Offset of logical element `element` of a (view-aware) TAD / row shape.
+// Stack-free reverse-dim decomposition avoids a 256B local-memory frame per thread.
 static SD_DEVICE SD_INLINE LongType topKOffset(const LongType element, const LongType rank, const LongType* shape,
                                                const LongType* stride) {
   if (rank == 1) return element * stride[0];
-  LongType coords[SD_MAX_RANK];
-  LongType offset;
-  INDEX2COORDS(element, rank, shape, coords);
-  COORDS2INDEX(rank, stride, coords, offset);
+  LongType rem = element;
+  LongType offset = 0;
+  for (int d = static_cast<int>(rank) - 1; d >= 0; --d) {
+    const LongType dim = shape[d];
+    if (dim > 1) {
+      const LongType coord = rem % dim;
+      rem /= dim;
+      offset += coord * stride[d];
+    }
+  }
   return offset;
 }
 

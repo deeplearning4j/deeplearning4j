@@ -87,13 +87,20 @@ SD_DEVICE SD_INLINE AccT prefixCombine(AccT earlier, AccT later) {
 }
 
 // Offset (relative to the line's base) of logical element `logicalIndex` of a line with the given
-// rank/shape/strides.
+// rank/shape/strides. Stack-free reverse-dim decomposition avoids a 256B local-memory frame.
 SD_DEVICE SD_INLINE LongType prefixLineOffset(const LongType logicalIndex, const int lineRank,
                                               const LongType* lineShape, const LongType* lineStride) {
-  LongType coords[SD_MAX_RANK];
+  if (lineRank == 1) return logicalIndex * lineStride[0];
+  LongType rem = logicalIndex;
   LongType offset = 0;
-  INDEX2COORDS(logicalIndex, lineRank, lineShape, coords);
-  COORDS2INDEX(lineRank, lineStride, coords, offset);
+  for (int d = lineRank - 1; d >= 0; --d) {
+    const LongType dim = lineShape[d];
+    if (dim > 1) {
+      const LongType coord = rem % dim;
+      rem /= dim;
+      offset += coord * lineStride[d];
+    }
+  }
   return offset;
 }
 

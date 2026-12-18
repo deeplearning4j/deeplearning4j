@@ -605,16 +605,27 @@ void SD_KERNEL __launch_bounds__(256, 2) softMaxDerivForVectorCuda(const void *v
   }
   __syncthreads();
 
+  auto vecOffset = [&](LongType elemIdx) -> LongType {
+    LongType rem = elemIdx;
+    LongType offset = 0;
+    for (int d = xzRank - 1; d >= 0; --d) {
+      const LongType dim = xzShape[d];
+      if (dim > 1) {
+        const LongType coord = rem % dim;
+        rem /= dim;
+        offset += coord * xzStride[d];
+      }
+    }
+    return offset;
+  };
+
   T temp = -DataTypeUtils::max<T>();
 
   // ************ evaluate max element in input array x ************ //
   for (int i = 0; i < numOfIters; ++i) {
     const LongType elemIdx = i * blockDim.x + threadIdx.x;
     if (elemIdx < len) {
-      LongType offset;
-      sd::LongType coords[SD_MAX_RANK];
-      INDEX2COORDS(elemIdx, xzRank, xzShape, coords);
-      COORDS2INDEX(xzRank, xzStride, coords, offset);
+      const LongType offset = vecOffset(elemIdx);
       shmem[threadIdx.x] = (threadIdx.x != 0) ? x[offset] : math::sd_max<T>(x[offset], temp);  // take into account max element evaluated on previous iteration and stored in temp
     } else {
       shmem[threadIdx.x] = -DataTypeUtils::max<T>();
@@ -638,10 +649,7 @@ void SD_KERNEL __launch_bounds__(256, 2) softMaxDerivForVectorCuda(const void *v
   for (int i = 0; i < numOfIters; ++i) {
     const LongType elemIdx = i * blockDim.x + threadIdx.x;
     if (elemIdx < len) {
-      LongType offset;
-      sd::LongType coords[SD_MAX_RANK];
-      INDEX2COORDS(elemIdx, xzRank, xzShape, coords);
-      COORDS2INDEX(xzRank, xzStride, coords, offset);
+      const LongType offset = vecOffset(elemIdx);
       z[offset] = math::sd_exp<T, T>(x[offset] - max);
       shmem[threadIdx.x] = (threadIdx.x != 0) ? z[offset] : (z[offset] + temp);  // take into account sum element evaluated on previous iteration and stored in temp
     } else {
@@ -663,10 +671,7 @@ void SD_KERNEL __launch_bounds__(256, 2) softMaxDerivForVectorCuda(const void *v
     const LongType elemIdx = i * blockDim.x + threadIdx.x;
     if (elemIdx >= len) continue;
 
-    LongType offset;
-    sd::LongType coords[SD_MAX_RANK];
-    INDEX2COORDS(elemIdx, xzRank, xzShape, coords);
-    COORDS2INDEX(xzRank, xzStride, coords, offset);
+    const LongType offset = vecOffset(elemIdx);
     z[offset] /= shmem[0];
     z[offset] *= (1.f - z[offset]);  // derivative
   }
