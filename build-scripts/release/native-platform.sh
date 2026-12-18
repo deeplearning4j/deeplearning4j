@@ -223,8 +223,15 @@ case "${DL4J_FAMILY}" in
     ;;
   vulkan|vulkan-mlir|hexagon|tpu)
     backend=${DL4J_FAMILY%%-*}; [ "${DL4J_FAMILY}" != vulkan-mlir ] || backend=vulkan
-    classifier=linux-x86_64
-    [ "${DL4J_FAMILY}" != vulkan-mlir ] || classifier=linux-x86_64-compile
+    platform=${DL4J_PLATFORM:-linux-x86_64}
+    classifier=${platform}
+    [ "${DL4J_FAMILY}" != vulkan-mlir ] || classifier=${platform}-compile
+    profiles=("-P${backend}")
+    extra=()
+    if [ "${platform}" = linux-arm64 ]; then
+      profiles+=(-Posx-aarch64-protoc)
+      extra+=(-Djavacpp.platform.compiler=g++)
+    fi
     modules=":nd4j-${backend},:nd4j-${backend}-preset"
     [ "${backend}" != tpu ] || modules+=,:nd4j-cpu-backend-common
     [ "${backend}" != vulkan ] || modules+=,:nd4j-vulkan-platform
@@ -233,7 +240,7 @@ case "${DL4J_FAMILY}" in
     flags=("-Dlibnd4j.${backend}")
     if [ "${DL4J_FAMILY}" = vulkan ] || [ "${DL4J_FAMILY}" = vulkan-mlir ]; then flags+=(-Dlibnd4j.triton=ON -Dlibnd4j.mlir=ON); fi
     [ "${DL4J_FAMILY}" != vulkan-mlir ] || flags+=(-Djavacpp.platform.extension=-compile "-Dlibnd4j.classifier=${classifier}")
-    command=(mvn ${split_flags[@]+"${split_flags[@]}"} ${repo[@]+"${repo[@]}"} --no-transfer-progress "-P${backend}" "${sdx_profile[@]}" -pl "${modules}" "${flags[@]}" -Dlibnd4j.oom.memory.threshold=95 -Dlibnd4j.oom.velocity.threshold=40 "-Dlibnd4j.buildthreads=${DL4J_BUILD_THREADS}" -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryHandler.count=3 -DskipTestResourceEnforcement=true -Dmaven.javadoc.failOnError=false -Djavacpp.platform=linux-x86_64 "-Dplatform.classifier=${classifier}" ${also_make[@]+"${also_make[@]}"} --batch-mode "${sdx_maven_flags[@]}" "${DL4J_MAVEN_GOAL}" -DskipTests)
+    command=(mvn ${split_flags[@]+"${split_flags[@]}"} ${repo[@]+"${repo[@]}"} --no-transfer-progress "${profiles[@]}" "${sdx_profile[@]}" -pl "${modules}" "${flags[@]}" -Dlibnd4j.oom.memory.threshold=95 -Dlibnd4j.oom.velocity.threshold=40 "-Dlibnd4j.buildthreads=${DL4J_BUILD_THREADS}" -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryHandler.count=3 -DskipTestResourceEnforcement=true -Dmaven.javadoc.failOnError=false "-Djavacpp.platform=${platform}" "-Dplatform.classifier=${classifier}" ${extra[@]+"${extra[@]}"} ${also_make[@]+"${also_make[@]}"} --batch-mode "${sdx_maven_flags[@]}" "${DL4J_MAVEN_GOAL}" -DskipTests)
     ;;
   compat)
     modules=:nd4j-native-preset,:libnd4j,:nd4j-native

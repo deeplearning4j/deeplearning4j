@@ -719,8 +719,9 @@ class WorkflowMatrixTests(unittest.TestCase):
                 rows.extend(row for row in prepare_worker.workflow_rows(
                     self.plan, self.matrix, workflow, group)
                     if "vulkan" in row["shard"] or "zluda" in row["shard"])
-        expected = {"linux-x86_64-vulkan", "windows-x86_64-vulkan",
-                    "linux-x86_64-vulkan-mlir-compile", "android-arm64-vulkan"}
+        expected = {"linux-x86_64-vulkan", "linux-arm64-vulkan", "windows-x86_64-vulkan",
+                    "linux-x86_64-vulkan-mlir-compile", "linux-arm64-vulkan-mlir-compile",
+                    "android-arm64-vulkan"}
         expected.update(
             f"{os_name}-x86_64-cuda-12.9-zluda-rocm-{rocm}{extension}"
             for os_name in ("linux", "windows")

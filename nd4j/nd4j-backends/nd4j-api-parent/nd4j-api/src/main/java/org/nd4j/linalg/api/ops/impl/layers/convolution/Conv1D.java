@@ -28,6 +28,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -83,12 +84,22 @@ public class Conv1D extends DynamicCustomOp {
         if (config == null)
             config = Conv1DConfig.builder().build();
 
-        addIArgument(config.getK(),
-                config.getS(),
-                config.getP(),
-                config.getD(),
-                config.getPaddingMode().ordinal(),
-                ArrayUtil.fromBoolean(!config.isNCW()));
+        if (config.getWeightsFormat() != null && config.getWeightsFormat() != WeightsFormat.YXIO) {
+            addIArgument(config.getK(),
+                    config.getS(),
+                    config.getP(),
+                    config.getD(),
+                    config.getPaddingMode().ordinal(),
+                    ArrayUtil.fromBoolean(!config.isNCW()),
+                    config.getWeightsFormat().ordinal());
+        } else {
+            addIArgument(config.getK(),
+                    config.getS(),
+                    config.getP(),
+                    config.getD(),
+                    config.getPaddingMode().ordinal(),
+                    ArrayUtil.fromBoolean(!config.isNCW()));
+        }
     }
 
     @Override
@@ -102,17 +113,54 @@ public class Conv1D extends DynamicCustomOp {
     @Override
     public Object getValue(Field property) {
         if (config == null && !iArguments.isEmpty()) {
+            WeightsFormat wf = iArguments.size() > 6
+                    ? WeightsFormat.values()[iArguments.get(6).intValue()]
+                    : WeightsFormat.YXIO;
             config = Conv1DConfig.builder()
                     .k(iArguments.get(0))
                     .s(iArguments.get(1))
                     .p(iArguments.get(2))
                     .d(iArguments.get(3))
                     .paddingMode(PaddingMode.values()[iArguments.get(4).intValue()])
-                    .dataFormat(iArguments.get(5) == 1 ? Conv1DConfig.NCW : Conv1DConfig.NWC)
+                    .dataFormat(iArguments.get(5) == 0 ? Conv1DConfig.NCW : Conv1DConfig.NWC)
+                    .weightsFormat(wf)
                     .build();
         }
 
         return config.getValue(property);
+    }
+
+    @Override
+    public void setPropertiesForFunction(Map<String, Object> properties) {
+        if (config == null) {
+            Conv1DConfig.Conv1DConfigBuilder builder = Conv1DConfig.builder();
+            Long k = getLongValueFromProperty("k", properties);
+            if (k != null)
+                builder.k(k);
+            Long s = getLongValueFromProperty("s", properties);
+            if (s != null)
+                builder.s(s);
+            Long p = getLongValueFromProperty("p", properties);
+            if (p != null)
+                builder.p(p);
+            Long d = getLongValueFromProperty("d", properties);
+            if (d != null)
+                builder.d(d);
+            String paddingMode = getStringFromProperty("paddingMode", properties);
+            if (paddingMode != null)
+                builder.paddingMode(PaddingMode.valueOf(paddingMode));
+            if (properties.containsKey("dataFormat"))
+                builder.dataFormat(properties.get("dataFormat").toString());
+            if (properties.containsKey("weightsFormat")) {
+                Object wf = properties.get("weightsFormat");
+                if (wf instanceof WeightsFormat) {
+                    builder.weightsFormat((WeightsFormat) wf);
+                } else if (wf != null) {
+                    builder.weightsFormat(WeightsFormat.valueOf(wf.toString()));
+                }
+            }
+            this.config = builder.build();
+        }
     }
 
     @Override

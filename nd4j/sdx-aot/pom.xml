@@ -239,6 +239,32 @@
                     </execution>
                 </executions>
             </plugin>
+            <!-- Bake the ClassGraph scan the samediff importers query — classpath
+                 scanning cannot run inside a native image and OOMs on large shaded JVM
+                 fat JARs under low-heap profiles (e.g. Pi 4 -Xmx512m). ClassGraphHolder
+                 loads this JSON automatically from the classpath. Written into
+                 target/classes so every sdx-aot jar (JVM or native) ships a fresh scan. -->
+            <plugin>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>exec-maven-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>bake-classgraph-scan</id>
+                        <phase>process-classes</phase>
+                        <goals>
+                            <goal>java</goal>
+                        </goals>
+                        <configuration>
+                            <mainClass>org.eclipse.deeplearning4j.sdx.aot.SdxClassGraphScanBaker</mainClass>
+                            <classpathScope>runtime</classpathScope>
+                            <arguments>
+                                <argument>${project.build.outputDirectory}/sdx-classgraph-scan.json</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
         </plugins>
     </build>
 
@@ -267,32 +293,6 @@
                                     <markersDirectory>${project.build.directory}/dependency-markers/${sdx.aot.variant}</markersDirectory>
                                     <includeTypes>jar</includeTypes>
                                     <includes>**/*.so,**/*.so.*,**/*.dylib,**/*.dll</includes>
-                                </configuration>
-                            </execution>
-                        </executions>
-                    </plugin>
-                    <!-- Bake the ClassGraph scan the samediff importers query — classpath
-                         scanning cannot run inside a native image; ClassGraphHolder loads
-                         this JSON via the org.nd4j...classgraph.scan.json property that
-                         SdxNativeLibs sets in image mode. Written into target/classes so
-                         every image build carries a fresh scan. -->
-                    <plugin>
-                        <groupId>org.codehaus.mojo</groupId>
-                        <artifactId>exec-maven-plugin</artifactId>
-                        <version>3.1.0</version>
-                        <executions>
-                            <execution>
-                                <id>bake-classgraph-scan</id>
-                                <phase>process-classes</phase>
-                                <goals>
-                                    <goal>java</goal>
-                                </goals>
-                                <configuration>
-                                    <mainClass>org.eclipse.deeplearning4j.sdx.aot.SdxClassGraphScanBaker</mainClass>
-                                    <classpathScope>runtime</classpathScope>
-                                    <arguments>
-                                        <argument>${project.build.outputDirectory}/sdx-classgraph-scan.json</argument>
-                                    </arguments>
                                 </configuration>
                             </execution>
                         </executions>

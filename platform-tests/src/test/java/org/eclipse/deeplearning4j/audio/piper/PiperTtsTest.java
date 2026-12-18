@@ -34,6 +34,8 @@ import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.onnx.OnnxTensorUtils;
 
 import java.io.IOException;
@@ -359,6 +361,7 @@ public class PiperTtsTest {
         String longerIpa = "həlˈoʊ wˈɜːld, ðɪs ɪz pˈaɪpɚ.";
 
         long t0 = System.nanoTime();
+        boolean profileTiming = Boolean.getBoolean("piper.profile.timing");
         try (PiperTtsModel piper = PiperTtsModel.builder()
                 .modelPath(modelPath)
                 .configPath(configPath)
@@ -371,9 +374,21 @@ public class PiperTtsTest {
             assertTrue(longerIds.length > shortIds.length);
 
             Long sid = piper.supportsMultiSpeaker() ? 0L : null;
+            NativeOps nativeOps = profileTiming ? NativeOpsHolder.getInstance().getDeviceNativeOps() : null;
+            if (nativeOps != null) {
+                nativeOps.setOpTimingEnabled(1, 1);
+                nativeOps.resetOpTiming();
+            }
             long t1 = System.nanoTime();
             INDArray wShort = piper.inferChunk(shortIds, sid);
             long inferShortMs = (System.nanoTime() - t1) / 1_000_000L;
+            if (nativeOps != null) {
+                nativeOps.flushOpTiming();
+                System.out.println("=== PIPER SHORT OP TIMING TOP 30 (" + shortIds.length + " tokens, "
+                        + wShort.length() + " samples, " + inferShortMs + "ms) ===");
+                nativeOps.printOpTimingStats(30);
+                nativeOps.resetOpTiming();
+            }
             try {
                 assertTrue(wShort.length() > 1000L,
                         modelName + ": expected > 1000 samples, got " + wShort.length());
@@ -386,6 +401,13 @@ public class PiperTtsTest {
                 long t2 = System.nanoTime();
                 try (INDArray wLong = piper.inferChunk(longerIds, sid)) {
                     long inferLongMs = (System.nanoTime() - t2) / 1_000_000L;
+                    if (nativeOps != null) {
+                        nativeOps.flushOpTiming();
+                        System.out.println("=== PIPER LONG OP TIMING TOP 30 (" + longerIds.length + " tokens, "
+                                + wLong.length() + " samples, " + inferLongMs + "ms) ===");
+                        nativeOps.printOpTimingStats(30);
+                        nativeOps.setOpTimingEnabled(0, 0);
+                    }
                     assertTrue(wLong.length() > wShort.length(),
                             modelName + ": longer input (" + wLong.length()
                                     + ") should produce more samples than short (" + wShort.length() + ")");

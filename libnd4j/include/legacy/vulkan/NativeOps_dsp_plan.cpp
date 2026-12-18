@@ -580,6 +580,11 @@ void setPlanShapeOnlyMode(sd::Pointer h, bool v) { if (h) planOf(h)->setShapeOnl
 void setPlanExecutionTimingEnabled(sd::Pointer h, bool v) { if (h) planOf(h)->setExecutionTimingEnabled(v); }
 void setPlanJitMode(sd::Pointer h, int mode) {
   if (!h) return;
+  if (mode == 3) {
+    planOf(h)->setJitMode(JitMode::GRAPH_ONLY);
+    planOf(h)->setRuntimeCompilationAllowed(false);
+    return;
+  }
   auto value = mode == 1 ? JitMode::JIT_ONLY :
                mode == 2 ? JitMode::GRAPH_PLUS_JIT : JitMode::GRAPH_ONLY;
   planOf(h)->setJitMode(value);

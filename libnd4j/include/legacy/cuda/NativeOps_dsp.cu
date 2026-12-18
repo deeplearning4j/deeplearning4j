@@ -948,13 +948,19 @@ void setPlanCudaGraphsEnabled(sd::Pointer planHandle, bool enabled) {
 
 void setPlanJitMode(sd::Pointer planHandle, int mode) {
   if (planHandle != nullptr) {
+    auto* plan = reinterpret_cast<NativeDynamicShapePlan*>(planHandle);
+    if (mode == 3) {
+      plan->setJitMode(sd::graph::JitMode::GRAPH_ONLY);
+      plan->setRuntimeCompilationAllowed(false);
+      return;
+    }
     sd::graph::JitMode jitMode;
     switch (mode) {
       case 1: jitMode = sd::graph::JitMode::JIT_ONLY; break;
       case 2: jitMode = sd::graph::JitMode::GRAPH_PLUS_JIT; break;
       default: jitMode = sd::graph::JitMode::GRAPH_ONLY; break;
     }
-    reinterpret_cast<NativeDynamicShapePlan*>(planHandle)->setJitMode(jitMode);
+    plan->setJitMode(jitMode);
   }
 }
 

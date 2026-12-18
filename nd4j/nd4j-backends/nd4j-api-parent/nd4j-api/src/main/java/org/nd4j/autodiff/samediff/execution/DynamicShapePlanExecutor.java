@@ -3348,16 +3348,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             cachedCudaGraphsEnabled = !cudaGraphsFailed && !"false".equalsIgnoreCase(
                     System.getProperty(ND4JSystemProperties.DSP_CUDA_GRAPHS_ENABLED, "true"));
 
-            String jitModeStr = System.getProperty(ND4JSystemProperties.DSP_JIT_MODE, "graph");
-            if ("graph".equalsIgnoreCase(jitModeStr)) {
-                cachedJitModeInt = -1;  // leave default
-            } else if ("jit".equalsIgnoreCase(jitModeStr)) {
-                cachedJitModeInt = 1;
-            } else if ("graph+jit".equalsIgnoreCase(jitModeStr)) {
-                cachedJitModeInt = 2;
-            } else {
-                cachedJitModeInt = 0;  // GRAPH_ONLY fallback
-            }
+            cachedJitModeInt = restoreJitModeInt();
 
             cachedExecTiming = executionTimingOverride != null
                     ? executionTimingOverride
@@ -3485,6 +3476,10 @@ public class DynamicShapePlanExecutor implements Closeable {
             return 1;
         } else if ("graph+jit".equalsIgnoreCase(jitModeStr)) {
             return 2;
+        } else if ("off".equalsIgnoreCase(jitModeStr)
+                || "none".equalsIgnoreCase(jitModeStr)
+                || "false".equalsIgnoreCase(jitModeStr)) {
+            return 3;  // JIT disabled (no runtime graph-backend compilation)
         }
         return 0;  // GRAPH_ONLY fallback
     }
@@ -4206,13 +4201,14 @@ public class DynamicShapePlanExecutor implements Closeable {
 
         // The artifact policy, while this new plan is still slot-by-slot (the native setters' contract). The
         // default policy is the native default, so it needs no call.
-        if (!runtimeCompilationAllowed || !runtimeArtifactDirectory.isEmpty() || !artifactOutputDirectory.isEmpty()) {
-            nativeOps.setPlanRuntimeCompilationAllowed(handle, runtimeCompilationAllowed);
+        boolean effectiveRuntimeCompilationAllowed = runtimeCompilationAllowed && (cachedJitModeInt != 3);
+        if (!effectiveRuntimeCompilationAllowed || !runtimeArtifactDirectory.isEmpty() || !artifactOutputDirectory.isEmpty()) {
+            nativeOps.setPlanRuntimeCompilationAllowed(handle, effectiveRuntimeCompilationAllowed);
             nativeOps.setPlanRuntimeArtifactDirectory(handle, runtimeArtifactDirectory);
             nativeOps.setPlanArtifactOutputDirectory(handle, artifactOutputDirectory);
             DspDiagnostics.record(DspDiagnostics.COMPILE,
                     "Java: artifact policy on native plan (addr=" + Long.toHexString(addr)
-                            + " runtimeCompilationAllowed=" + runtimeCompilationAllowed
+                            + " runtimeCompilationAllowed=" + effectiveRuntimeCompilationAllowed
                             + " runtimeArtifactDirectory=" + runtimeArtifactDirectory
                             + " artifactOutputDirectory=" + artifactOutputDirectory + ")");
         }

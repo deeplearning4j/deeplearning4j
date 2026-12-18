@@ -61,10 +61,7 @@ class Conv : PreImportHook  {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val inWeights = sd.getVariable(op.inputsToOp[1])
-        val weightsShape = sd.shape(inWeights)
-
         var inputVariable = sd.getVariable(op.inputsToOp[0])
-        val xShape = sd.shape(inputVariable)
 
         // Get kernel_shape from ONNX attributes - this determines the rank
         // If kernel_shape is not provided, infer it from weights tensor shape
@@ -89,29 +86,16 @@ class Conv : PreImportHook  {
         val spatialSize = kernelShape.size
         val rank = spatialSize + 2
 
-        val storageComputeFormat = ImportUtils.getDataFormat(rank)
-        val computeIndex = storageComputeFormat.second.indexOf('C')
-        val spatialFormat = StringUtils.join(storageComputeFormat.second.filter { input -> input == 'C' || input == 'W' })
-
-        val perm = ((2 until rank).toList() + listOf(1,0)).map { input -> input.toLong() }.toLongArray()
-
-        var weights = sd.permute(inWeights,*perm)
-        val inWeightsShape = sd.gather(weightsShape, sd.constant(Nd4j.createFromArray(*perm.map { it.toInt() }.toIntArray())), 0)
         val dilations = if(attributes.containsKey("dilations")) {
             val dilationsList = attributes["dilations"] as List<Int>
-            val dilationsArr = dilationsList
             dilationsList.map { input -> input.toLong() }
         } else {
             List<Long>(spatialSize) { _ -> 1}
         }
 
-        val spatialSizeConst = sd.constant(spatialSize)
-
         val strides = if(attributes.containsKey("strides")) {
             val stridesList = attributes["strides"] as List<Int>
-            val stridesArr = stridesList
-            stridesArr.map { input -> input.toLong() }
-
+            stridesList.map { input -> input.toLong() }
         } else {
             List<Long>(spatialSize) { _ -> 1}
         }
@@ -120,33 +104,78 @@ class Conv : PreImportHook  {
             val padsList = attributes["pads"] as List<Int>
             padsList.map { input -> input.toLong() }
         } else {
-            val newPadsList = mutableListOf<Long>(0,0)
-            for(i in 0 until spatialSize) {
-                newPadsList.add(0)
-            }
-            newPadsList
+            List<Long>(2 * spatialSize) { _ -> 0L }
         }
 
-        val defaultPads2 = defaultPads(spatialSize)
+        val padsAllZero = pads.all { it == 0L }
         var padMode = attributes["auto_pad"] as String?
-        if(!attributes.containsKey("auto_pad") || attributes["auto_pad"] == "NOTSET") {
-            if(pads != defaultPads2) {
+        val isNotSetAutoPad = !attributes.containsKey("auto_pad") || attributes["auto_pad"] == "NOTSET"
+        if (!isNotSetAutoPad) {
+            if (padMode == "SAME_UPPER") {
+                padMode = "SAME"
+            } else if (padMode == "VALID") {
+                padMode = "VALID"
+            } else if (padMode == "SAME_LOWER") {
+                throw IllegalArgumentException("Unable to convert model running SAME_LOWER")
+            }
+        }
+
+        var groups = attributes.getOrDefault("group",1) as Number
+        groups = groups.toLong()
+
+        // Fast path for standard 1D convolution (rank == 3, group == 1):
+        // libnd4j conv1d natively supports NCW data format, OIYX ([oC, iC, kW]) weights,
+        // symmetric padding p, and fused bias — avoiding ~10 redundant shape/permute/pad/split/concat/add ops per layer.
+        if (rank == 3 && groups == 1L) {
+            val directPadW: Long
+            if (isNotSetAutoPad) {
+                padMode = "NOTSET"
+                if (pads.size >= 2 && pads[0] == pads[1]) {
+                    directPadW = pads[0]
+                } else {
+                    if (!padsAllZero) {
+                        inputVariable = paddingOp(sd, inputVariable, pads)
+                    }
+                    directPadW = 0L
+                }
+            } else {
+                directPadW = 0L
+            }
+
+            val oneDConfig = Conv1DConfig.builder()
+                .k(kernelShape[0].toLong())
+                .s(strides[0])
+                .p(directPadW)
+                .d(dilations[0])
+                .dataFormat(Conv1DConfig.NCW)
+                .weightsFormat(WeightsFormat.OIYX)
+                .paddingMode(padModeForName(padMode ?: "NOTSET"))
+                .build()
+
+            val output = if (op.inputsToOp.size > 2) {
+                val bias = sd.getVariable(op.inputsToOp[2])
+                sd.cnn().conv1d(outputNames[0], inputVariable, inWeights, bias, oneDConfig)
+            } else {
+                sd.cnn().conv1d(outputNames[0], inputVariable, inWeights, oneDConfig)
+            }
+            return mapOf(output.name() to listOf(output))
+        }
+
+        val storageComputeFormat = ImportUtils.getDataFormat(rank)
+        val perm = ((2 until rank).toList() + listOf(1,0)).map { input -> input.toLong() }.toLongArray()
+        var weights = sd.permute(inWeights,*perm)
+
+        if (isNotSetAutoPad) {
+            if (!padsAllZero) {
                 inputVariable = paddingOp(sd,inputVariable,pads)
                 //note our padding is not quite the same is onnx
                 //our valid is equivalent to NOTSET and paddings should not be modified
                 padMode = "NOTSET"
+            } else if (padMode == null) {
+                padMode = "NOTSET"
             }
-        } else if(padMode == "SAME_UPPER") {
-            padMode = "SAME"
-        } else if(padMode == "VALID") {
-            padMode = "VALID"
-        } else if(padMode == "SAME_LOWER") {
-            throw IllegalArgumentException("Unable to convert model running SAME_LOWER")
         }
 
-
-        var groups = attributes.getOrDefault("group",1) as Number
-        groups = groups.toLong()
         val rawWeightShape = inWeights.shape
         val depthWise1D = (rank == 3 && groups > 1L && rawWeightShape != null && rawWeightShape.size == 3
                 && rawWeightShape[1] == 1L && rawWeightShape[0] > 0L && rawWeightShape[0] % groups == 0L)
@@ -165,6 +194,8 @@ class Conv : PreImportHook  {
             xs.add(x4d)
             weightGroupsList.add(w4d)
         } else if(depthWise) {
+            val weightsShape = sd.shape(inWeights)
+            val inWeightsShape = sd.gather(weightsShape, sd.constant(Nd4j.createFromArray(*perm.map { it.toInt() }.toIntArray())), 0)
             // Build depthwise filter shape dynamically: [inWeightsShape[0], inWeightsShape[1], -1, inWeightsShape[3]/groups]
             val dim0 = sd.squeeze(sd.gather(inWeightsShape, sd.constant(0), 0), 0)
             val dim1 = sd.squeeze(sd.gather(inWeightsShape, sd.constant(1), 0), 0)
@@ -177,15 +208,15 @@ class Conv : PreImportHook  {
             weightGroupsList.add(weights)
 
         } else {
-            val weightGroups = sd.split(weights,groups.toInt(),-1)
             val permuteFormat = ImportUtils.getPermFromFormats(storageComputeFormat.first,storageComputeFormat.second)
             inputVariable = sd.permute(inputVariable,*permuteFormat)
-            if(groups.toInt() == 1)
+            if(groups.toInt() == 1) {
                 xs.add(inputVariable)
-            else {
+                weightGroupsList.add(weights)
+            } else {
                 xs.addAll(sd.split(inputVariable,groups.toInt(),-1))
+                weightGroupsList.addAll(sd.split(weights,groups.toInt(),-1))
             }
-            weightGroupsList.addAll(weightGroups)
         }
 
         val convolvedList = mutableListOf<SDVariable>()
@@ -327,18 +358,18 @@ class Conv : PreImportHook  {
 
 
         //grouped convolutions need to handle bias differently
-        if(op.inputsToOp.size > 2) {
-            val bias = sd.getVariable(op.inputsToOp[2])
-            var output = sd.concat(-1,*convolvedList.toTypedArray())
-            output = output.add(bias)
-            output = sd.permute(outputNames[0],output,*ImportUtils.getPermFromFormats(storageComputeFormat.second,storageComputeFormat.first))
-            return mapOf(output.name() to listOf(output))
+        var output = if (convolvedList.size == 1) {
+            convolvedList[0]
         } else {
-            var output = sd.concat(-1,*convolvedList.toTypedArray())
-            val newPermute = ImportUtils.getPermFromFormats(storageComputeFormat.second,storageComputeFormat.first)
-            output = sd.permute(outputNames[0],output,*newPermute)
-            return mapOf(output.name() to listOf(output))
+            sd.concat(-1, *convolvedList.toTypedArray())
         }
+        if (op.inputsToOp.size > 2) {
+            val bias = sd.getVariable(op.inputsToOp[2])
+            output = output.add(bias)
+        }
+        val newPermute = ImportUtils.getPermFromFormats(storageComputeFormat.second, storageComputeFormat.first)
+        output = sd.permute(outputNames[0], output, *newPermute)
+        return mapOf(output.name() to listOf(output))
     }
 
 

@@ -272,6 +272,9 @@ bool OneDnnGraphBackend::isAvailable() const {
 
 bool OneDnnGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
+  if (!request.runtimeCompilationAllowed && request.runtimeArtifactDirectory.empty()) {
+    return false;
+  }
   return request.executionMode == GraphExecutionMode::GEM_AUTO ||
          request.executionMode == GraphExecutionMode::GEM_PORTABLE_REPLAY ||
          request.executionMode == GraphExecutionMode::GEM_ONEDNN;

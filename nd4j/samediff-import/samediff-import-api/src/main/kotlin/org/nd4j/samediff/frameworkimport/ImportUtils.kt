@@ -24,14 +24,16 @@ import org.apache.commons.lang3.StringUtils
 object ImportUtils {
 
     fun getDataFormat(inputRank: Int): Pair<String,String>  {
-        val spDimNames = listOf("D","H","W")
-        val spDimNamesReversed = spDimNames.reversed()
-        val spDimsList = mutableListOf<String>()
-        for(i in 0 until inputRank - 2) {
-            spDimsList.add(spDimNamesReversed[i])
+        // Spatial dimensions ordered from innermost to outermost: W, H, D.
+        // Avoid List.reversed() which binds to JDK 21 SequencedCollection.reversed()
+        // when compiled on JDK 21 without matching runtime.
+        val spDimNamesReversed = listOf("W", "H", "D")
+        val spDimBuilder = StringBuilder()
+        for (i in (inputRank - 3) downTo 0) {
+            spDimBuilder.append(spDimNamesReversed[i])
         }
 
-        val spDimString = StringUtils.join(spDimsList.reversed(),' ').replace(" ","")
+        val spDimString = spDimBuilder.toString()
         val storageFormat = "NC$spDimString"
         val computeFormat = "N${spDimString}C"
         return Pair(storageFormat,computeFormat)

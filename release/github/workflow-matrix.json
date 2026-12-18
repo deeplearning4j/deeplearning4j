@@ -19,6 +19,8 @@
     "linux-x86_64-compat": {"group": "linux", "runner": "ubuntu-22.04", "container": "almalinux:8@sha256:768bedc30fe0a536adb0a65d2eddb7caad364e514fbddd0ae9e026975f590342"},
     "linux-x86_64-vulkan": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
     "linux-x86_64-vulkan-mlir": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
+    "linux-arm64-vulkan": {"group": "linux", "runner": "ubuntu-22.04-arm", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
+    "linux-arm64-vulkan-mlir": {"group": "linux", "runner": "ubuntu-22.04-arm", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
     "linux-x86_64-hexagon": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
     "linux-x86_64-tpu": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
     "linux-x86_64-zluda": {"group": "linux", "runner": "ubuntu-22.04", "container": "nvidia/cuda:12.9.1-devel-ubuntu22.04@sha256:bd4e2680a261c212f1e2fea241606f71497dc67a417f73175d794ec8212b5ba8"},
@@ -54,9 +56,13 @@
     "build-deploy-android-x86_64.yml": [{"shard": "android-x86_64"}],
     "build-deploy-linux-vulkan.yml": [
       {"shard": "linux-x86_64-vulkan", "variants": ["base"]},
+      {"shard": "linux-arm64-vulkan", "variants": ["base"]},
       {"shard": "windows-x86_64-vulkan", "variants": ["base"]}
     ],
-    "build-deploy-linux-vulkan-mlir.yml": [{"shard": "linux-x86_64-vulkan-mlir", "variants": ["compile"]}],
+    "build-deploy-linux-vulkan-mlir.yml": [
+      {"shard": "linux-x86_64-vulkan-mlir", "variants": ["compile"]},
+      {"shard": "linux-arm64-vulkan-mlir", "variants": ["compile"]}
+    ],
     "build-deploy-linux-hexagon.yml": [{"shard": "linux-x86_64-hexagon"}],
     "build-deploy-linux-tpu.yml": [{"shard": "linux-x86_64-tpu"}],
     "build-deploy-linux-zluda.yml": [

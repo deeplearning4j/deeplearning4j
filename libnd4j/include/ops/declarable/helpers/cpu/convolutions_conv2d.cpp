@@ -21,11 +21,15 @@
 //
 #include <array/NDArrayFactory.h>
 #include <execution/Threads.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/addBias.h>
 #include <ops/declarable/helpers/convolution_compute_target.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
+
+#include <algorithm>
+#include <cstring>
 
 #if NOT_EXCLUDED(OP_conv2d) || NOT_EXCLUDED(OP_sconv2d) || NOT_EXCLUDED(OP_pointwise_conv2d)
 
@@ -73,6 +77,217 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
     }
   }
   // For VALID mode, use the passed-in pH and pW values
+
+  auto isDenseC = [](NDArray* arr) -> bool {
+    const LongType* si = arr->shapeInfo();
+    if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+    const int r = shape::rank(si);
+    const LongType* shp = shape::shapeOf(si);
+    const LongType* str = shape::stride(si);
+    LongType expected = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      if (shp[d] > 1 && str[d] != expected) return false;
+      expected *= shp[d];
+    }
+    return true;
+  };
+
+  const DataType computeType = helpers::convolutionComputeType(output->dataType(), {input, weights, bias});
+  const bool canWriteDirectNchw = isNCHW != 0 && output->dataType() == computeType && isDenseC(output) &&
+                                  output->dataBuffer() != input->dataBuffer() &&
+                                  output->dataBuffer() != weights->dataBuffer() &&
+                                  (bias == nullptr || output->dataBuffer() != bias->dataBuffer()) &&
+                                  bS > 0 && oC > 0 && iC > 0 && oH > 0 && oW > 0 && kH > 0 && kW > 0;
+  if (canWriteDirectNchw) {
+    const LongType K = iC * kH * kW;
+    const LongType spatial = oH * oW;
+
+    // Prepare weights as [oC, iC*kH*kW] in C-order: zero-copy when wFormat == 1 ([oC, iC, kH, kW], ONNX native).
+    NDArray* weightsOIKW = nullptr;
+    NDArray* wNchw2d = nullptr;
+    std::vector<LongType> wNchwShape = {oC, K};
+    if (wFormat == 1) {
+      if (isDenseC(weights)) {
+        wNchw2d = weights->reshape('c', wNchwShape, false);
+      } else {
+        weightsOIKW = weights->dup('c');
+        wNchw2d = weightsOIKW->reshape('c', wNchwShape, false);
+      }
+    } else if (wFormat == 0) {
+      std::vector<LongType> wPerm = {3, 2, 0, 1};
+      NDArray* wp = weights->permute(wPerm, false, false);
+      weightsOIKW = wp->dup('c');
+      delete wp;
+      wNchw2d = weightsOIKW->reshape('c', wNchwShape, false);
+    } else {
+      std::vector<LongType> wPerm = {0, 3, 1, 2};
+      NDArray* wp = weights->permute(wPerm, false, false);
+      weightsOIKW = wp->dup('c');
+      delete wp;
+      wNchw2d = weightsOIKW->reshape('c', wNchwShape, false);
+    }
+
+    auto* outBatchShapeInfo =
+        ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {oC, spatial});
+
+    // Fast path A: 1x1 unstrided unpadded pointwise conv on dense NCHW input.
+    // Zero im2col, zero col allocation, zero mmulResult copy, direct BLAS GEMM W[oC, iC] * X_b[iC, spatial] -> Y_b.
+    const bool isPointwise1x1 =
+        (kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 && iH == oH && iW == oW && isDenseC(input));
+    if (isPointwise1x1) {
+      auto* inBatchShapeInfo =
+          ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {iC, spatial});
+      const LongType inBatchStride = iC * spatial;
+      const LongType outBatchStride = oC * spatial;
+      for (LongType b = 0; b < bS; ++b) {
+        NDArray inBatch(input->dataBuffer(), inBatchShapeInfo, input->getContext(),
+                        input->offset() + b * inBatchStride, false);
+        NDArray outBatch(output->dataBuffer(), outBatchShapeInfo, output->getContext(),
+                         output->offset() + b * outBatchStride, false);
+        MmulHelper::matmul(wNchw2d, &inBatch, &outBatch, false, false, 1.0, 0.0);
+      }
+      delete wNchw2d;
+      delete weightsOIKW;
+      helpers::addConvolutionBias(block, *output, bias, true);
+      return;
+    }
+
+    // Fast path B: 1D convolution (iH==1, oH==1, kH==1, pH==0, sH==1, dH==1) with large col buffer.
+    // Tile along oW so temporary col stays <= 16 MiB (cache-hot GEMM, avoids 300+ MiB vocoder spikes on ARM/Pi).
+    constexpr size_t kMaxTileColBytes = 16ULL * 1024ULL * 1024ULL;
+    const size_t elemBytesX = sizeof(X);
+    const size_t fullColBytes = static_cast<size_t>(K) * static_cast<size_t>(spatial) * elemBytesX;
+    const bool isTiled1D = (iH == 1 && oH == 1 && kH == 1 && pH == 0 && sH == 1 && dH == 1 && sW > 0 &&
+                            isDenseC(input) && fullColBytes > kMaxTileColBytes);
+    if (isTiled1D) {
+      const LongType maxTileW = std::max<LongType>(
+          1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, static_cast<size_t>(K) * elemBytesX)));
+      const LongType tileW = std::min<LongType>(oW, maxTileW);
+      std::vector<LongType> colTileShape = {K, tileW};
+      std::vector<LongType> outTileShape = {oC, tileW};
+      NDArray colTileBuf('c', colTileShape, input->dataType(), input->getContext());
+      NDArray outTileBuf('c', outTileShape, output->dataType(), output->getContext());
+
+      const X* inBase = static_cast<const X*>(input->buffer());
+      const size_t outElemBytes = DataTypeUtils::sizeOf(output->dataType());
+      char* outBaseBytes = static_cast<char*>(output->buffer());
+      const char* outTileBytes = static_cast<const char*>(outTileBuf.buffer());
+      const X zeroX = static_cast<X>(0);
+
+      for (LongType b = 0; b < bS; ++b) {
+        const X* inBatchPtr = inBase + b * iC * iW;
+        char* outBatchBytes = outBaseBytes + static_cast<size_t>(b * oC * oW) * outElemBytes;
+
+        for (LongType w0 = 0; w0 < oW; w0 += tileW) {
+          const LongType tw = std::min<LongType>(tileW, oW - w0);
+          NDArray colSlice = (tw == tileW)
+                                 ? colTileBuf
+                                 : NDArray(colTileBuf.dataBuffer(),
+                                           ConstantShapeHelper::getInstance().createShapeInfo(
+                                               input->dataType(), 'c', {K, tw}),
+                                           input->getContext(), 0, false);
+          NDArray outSlice = (tw == tileW)
+                                 ? outTileBuf
+                                 : NDArray(outTileBuf.dataBuffer(),
+                                           ConstantShapeHelper::getInstance().createShapeInfo(
+                                               output->dataType(), 'c', {oC, tw}),
+                                           output->getContext(), 0, false);
+
+          X* colPtr = static_cast<X*>(colSlice.buffer());
+          auto fillRows = PRAGMA_THREADS_FOR {
+            for (LongType r = start; r < stop; ++r) {
+              const LongType c = r / kW;
+              const LongType kw = r % kW;
+              const X* inRow = inBatchPtr + c * iW;
+              X* colRow = colPtr + r * tw;
+              const LongType baseW = -pW + w0 * sW + kw * dW;
+              LongType jStart = baseW >= 0 ? 0 : (-baseW + sW - 1) / sW;
+              LongType jEnd = (iW - 1 - baseW) < 0 ? 0 : (iW - 1 - baseW) / sW + 1;
+              if (jStart < 0) jStart = 0;
+              if (jStart > tw) jStart = tw;
+              if (jEnd < jStart) jEnd = jStart;
+              if (jEnd > tw) jEnd = tw;
+              if (jStart > 0) std::fill_n(colRow, jStart, zeroX);
+              const LongType validCount = jEnd - jStart;
+              if (validCount > 0) {
+                if (sW == 1) {
+                  std::memcpy(colRow + jStart, inRow + (baseW + jStart),
+                              static_cast<size_t>(validCount) * sizeof(X));
+                } else {
+                  for (LongType j = jStart; j < jEnd; ++j) colRow[j] = inRow[baseW + j * sW];
+                }
+              }
+              if (jEnd < tw) std::fill_n(colRow + jEnd, tw - jEnd, zeroX);
+            }
+          };
+          if (K * tw > 8192 && K > 1) {
+            samediff::Threads::parallel_tad(fillRows, 0, K, 1);
+          } else {
+            fillRows(0, 0, K, 1);
+          }
+
+          MmulHelper::matmul(wNchw2d, &colSlice, &outSlice, false, false, 1.0, 0.0);
+
+          const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
+          for (LongType oc = 0; oc < oC; ++oc) {
+            std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
+                        outTileBytes + static_cast<size_t>(oc * tw) * outElemBytes, rowCopyBytes);
+          }
+        }
+      }
+
+      delete wNchw2d;
+      delete weightsOIKW;
+      helpers::addConvolutionBias(block, *output, bias, true);
+      return;
+    }
+
+    // Fast path C: General NCHW with contiguous C-order col [1, iC, kH, kW, oH, oW] (hits im2col's
+    // denseRowCopy std::memcpy fast path) and direct GEMM into output (zero mmulResult, zero permute).
+    auto ctx = block.launchContext();
+    NDArray* zeroVal = NDArrayFactory::create(0.f, input->getContext());
+    const LongType outBatchStride = oC * spatial;
+    if (bS == 1 || isDenseC(input)) {
+      std::vector<LongType> col6dShape = {1, iC, kH, kW, oH, oW};
+      std::vector<LongType> col2dShape = {K, spatial};
+      NDArray col('c', col6dShape, input->dataType(), input->getContext());
+      NDArray* col2d = col.reshape('c', col2dShape, false);
+      auto* inBatch4dShapeInfo =
+          ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {1, iC, iH, iW});
+      const LongType inBatchStride = iC * iH * iW;
+      for (LongType b = 0; b < bS; ++b) {
+        if (bS == 1) {
+          helpers::im2col(*ctx, *input, col, kH, kW, sH, sW, pH, pW, dH, dW, *zeroVal);
+        } else {
+          NDArray inBatch(input->dataBuffer(), inBatch4dShapeInfo, input->getContext(),
+                          input->offset() + b * inBatchStride, false);
+          helpers::im2col(*ctx, inBatch, col, kH, kW, sH, sW, pH, pW, dH, dW, *zeroVal);
+        }
+        NDArray outBatch(output->dataBuffer(), outBatchShapeInfo, output->getContext(),
+                         output->offset() + b * outBatchStride, false);
+        MmulHelper::matmul(wNchw2d, col2d, &outBatch, false, false, 1.0, 0.0);
+      }
+      delete col2d;
+    } else {
+      std::vector<LongType> col6dBatchShape = {bS, iC, kH, kW, oH, oW};
+      NDArray col('c', col6dBatchShape, input->dataType(), input->getContext());
+      helpers::im2col(*ctx, *input, col, kH, kW, sH, sW, pH, pW, dH, dW, *zeroVal);
+      auto* col2dShapeInfo =
+          ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {K, spatial});
+      const LongType colBatchStride = K * spatial;
+      for (LongType b = 0; b < bS; ++b) {
+        NDArray colBatch(col.dataBuffer(), col2dShapeInfo, input->getContext(), b * colBatchStride, false);
+        NDArray outBatch(output->dataBuffer(), outBatchShapeInfo, output->getContext(),
+                         output->offset() + b * outBatchStride, false);
+        MmulHelper::matmul(wNchw2d, &colBatch, &outBatch, false, false, 1.0, 0.0);
+      }
+    }
+    delete zeroVal;
+    delete wNchw2d;
+    delete weightsOIKW;
+    helpers::addConvolutionBias(block, *output, bias, true);
+    return;
+  }
 
   std::vector<LongType> wAxes;
   if (0 == wFormat)
@@ -138,19 +353,6 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
   NDArray *weightsKWIO = nullptr;
   NDArray *reshapedW = nullptr;
   std::vector<sd::LongType> wShape = {kH * kW * iC, oC};
-  auto isDenseC = [](NDArray* arr) -> bool {
-    const LongType* si = arr->shapeInfo();
-    if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
-    const int r = shape::rank(si);
-    const LongType* shp = shape::shapeOf(si);
-    const LongType* str = shape::stride(si);
-    LongType expected = 1;
-    for (int d = r - 1; d >= 0; --d) {
-      if (shp[d] > 1 && str[d] != expected) return false;
-      expected *= shp[d];
-    }
-    return true;
-  };
   if (wFormat == 0) {
     // [kH, kW, iC, oC] - already target layout, no permutation needed
     if (isDenseC(weights)) {
@@ -177,7 +379,6 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
   // Matmul: [bS*oH*oW, kH*kW*iC] x [kH*kW*iC, oC] -> [bS*oH*oW, oC]
   std::vector<sd::LongType> mmulResultShape = {bS * oH * oW, oC};
-  const DataType computeType = helpers::convolutionComputeType(output->dataType(), {input, weights, bias});
   const bool canWriteDirectNhwc = !isNCHW && output->dataType() == computeType && isDenseC(output) &&
                                   output->dataBuffer() != input->dataBuffer() &&
                                   output->dataBuffer() != weights->dataBuffer() &&

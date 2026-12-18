@@ -393,6 +393,7 @@
                     <version>${kotlin.version}</version>
                     <configuration>
                         <args>
+                            <arg>-Xjdk-release=${maven.compiler.release}</arg>
                             <arg>-Xjsr305=strict</arg>
                             <arg>-Xextended-compiler-checks</arg>
                             <arg>-Xskip-runtime-version-check</arg>

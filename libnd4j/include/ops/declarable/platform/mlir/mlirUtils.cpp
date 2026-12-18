@@ -512,20 +512,39 @@ class MlirEagerHelper final : public PlatformHelper {
     static bool hasFasterNativeVectorizedCpuKernel(const std::string& opName) {
         return opName == "matmul" || opName == "mmul" || opName == "gemm" || opName == "gemv" || opName == "dot" ||
                opName == "batched_gemm" || opName == "xw_plus_b" ||
+               opName == "conv1d" || opName == "conv2d" || opName == "conv3dnew" ||
+               opName == "deconv2d" || opName == "deconv3d" ||
+               opName == "depthwise_conv2d" || opName == "sconv2d" || opName == "pointwise_conv2d" ||
                opName == "causal_conv1d" || opName == "causal_conv1d_with_prefix" ||
                opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
                opName == "rms_norm" || opName == "skip_rms_norm" || opName == "fused_rope" ||
                opName == "layer_norm" || opName == "fused_layer_norm" ||
+               opName == "softmax" || opName == "log_softmax" ||
                opName == "swish_mul" || opName == "silu_and_mul" ||
                opName == "add" || opName == "multiply" || opName == "subtract" || opName == "divide" ||
+               opName == "realdiv" || opName == "floordiv" || opName == "floormod" ||
                opName == "assign" || opName == "reshape" || opName == "reshape_no_copy" || opName == "cast" ||
-               opName == "sigmoid" || opName == "zeros_as" || opName == "create" || opName == "broadcast_to" ||
+               opName == "sigmoid" || opName == "tanh" || opName == "relu" || opName == "leakyrelu" ||
+               opName == "elu" || opName == "selu" || opName == "softplus" || opName == "erf" ||
+               opName == "exp" || opName == "log" || opName == "sqrt" || opName == "rsqrt" ||
+               opName == "abs" || opName == "neg" || opName == "sin" || opName == "cos" ||
+               opName == "ceil" || opName == "floor" || opName == "round" ||
+               opName == "Pow" || opName == "pow" || opName == "clipbyvalue" ||
+               opName == "less" || opName == "less_equal" || opName == "greater" || opName == "greater_equal" ||
+               opName == "equals" || opName == "not_equals" || opName == "maximum" || opName == "minimum" ||
+               opName == "reduce_mean" || opName == "reduce_sum" || opName == "reduce_max" ||
+               opName == "reduce_min" || opName == "reduce_prod" ||
+               opName == "cumsum" || opName == "cumprod" ||
+               opName == "zeros_as" || opName == "zeroslike" || opName == "ones_as" || opName == "create" ||
+               opName == "range" || opName == "broadcast_to" ||
                opName == "split" || opName == "split_v" || opName == "concat" || opName == "stack" ||
                opName == "unstack" || opName == "slice" || opName == "strided_slice" || opName == "gather" ||
                opName == "gather_nd" || opName == "permute" || opName == "transpose" || opName == "squeeze" ||
                opName == "expand_dims" || opName == "tile" || opName == "pad" || opName == "scatter_nd_update" ||
                opName == "where_np" || opName == "where" || opName == "unique" || opName == "unique_with_counts" ||
                opName == "listdiff" ||
+               opName == "random_normal" || opName == "randomnormal" || opName == "randomuniform" ||
+               opName == "random_bernoulli" || opName == "random_exponential" || opName == "random_gamma" ||
                opName == "ggml_dequantize" || opName == "ggml_qmatmul";
     }
 
@@ -608,7 +627,15 @@ class MlirEagerLegacyHelper final : public PlatformHelperLegacy {
         return opName == "add" || opName == "multiply" || opName == "subtract" || opName == "divide" ||
                opName == "add_scalar" || opName == "multiply_scalar" ||
                opName == "subtract_scalar" || opName == "divide_scalar" ||
-               opName == "sigmoid";
+               opName == "sigmoid" || opName == "tanh" || opName == "exp" || opName == "log" ||
+               opName == "sqrt" || opName == "rsqrt" || opName == "abs" || opName == "neg" ||
+               opName == "sin" || opName == "cos" || opName == "relu" || opName == "leakyrelu" ||
+               opName == "softplus" || opName == "erf" || opName == "ceil" || opName == "floor" ||
+               opName == "round" || opName == "pow" ||
+               opName == "mean" || opName == "sum" || opName == "max" || opName == "min" || opName == "prod" ||
+               opName == "less" || opName == "less_equal" || opName == "greater" || opName == "greater_equal" ||
+               opName == "equals" || opName == "not_equals" || opName == "maximum" || opName == "minimum" ||
+               opName == "floordiv" || opName == "floormod";
     }
 
 public:

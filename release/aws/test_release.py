@@ -312,6 +312,7 @@ class ReleaseValidationTest(unittest.TestCase):
             )
             for shard_id, platform in (
                 ("linux-x86_64-vulkan", "linux-x86_64"),
+                ("linux-arm64-vulkan", "linux-arm64"),
                 ("windows-x86_64-vulkan", "windows-x86_64"),
             ):
                 shard = next(
@@ -4723,7 +4724,9 @@ class ReleaseValidationTest(unittest.TestCase):
             for shard in plan["shards"]:
                 build = shard["build"]
                 if not build.get("zludaVersion") and shard["id"] not in {
-                    "linux-x86_64-vulkan", "linux-x86_64-vulkan-mlir", "windows-x86_64-vulkan"
+                    "linux-x86_64-vulkan", "linux-x86_64-vulkan-mlir",
+                    "linux-arm64-vulkan", "linux-arm64-vulkan-mlir",
+                    "windows-x86_64-vulkan"
                 }:
                     continue
                 with self.subTest(provider=provider, shard=shard["id"]):
@@ -4747,7 +4750,7 @@ class ReleaseValidationTest(unittest.TestCase):
                         command = shlex.split(subprocess.check_output(
                             ["bash", str(script), "--print"], env=env, text=True,
                         ))
-                        if build.get("backend") == "vulkan":
+                        if build.get("backend") == "vulkan" and build_platform.sdx_enabled_for_build(build):
                             # The driver and launcher must address the same native output
                             # consumed by JavaCPP, including compile and Windows lanes.
                             native_classifier = build_platform.variant_libnd4j_classifier(build, variant)
@@ -4760,6 +4763,10 @@ class ReleaseValidationTest(unittest.TestCase):
                             self.assertIn("-Dsdx.native.library=nd4jvulkan", command)
                             self.assertIn("-Pnative", command)
                             self.assertIn("-Psdx-native", command)
+                        elif build.get("backend") == "vulkan":
+                            self.assertEqual("0", env["DL4J_BUILD_SDX"])
+                            self.assertIn(f"-Djavacpp.platform={build['javacppPlatform']}", command)
+                            self.assertIn("-Posx-aarch64-protoc", command)
                         classifier = build_platform.variant_artifact_classifier(build, variant)
                         self.assertNotIn(classifier, classifiers)
                         classifiers.add(classifier)
@@ -4795,8 +4802,10 @@ class ReleaseValidationTest(unittest.TestCase):
                                 self.assertIn("-Drocm.version=" + build["rocmVersion"], command)
                                 self.assertEqual("nd4j-zluda-12.9", shard["artifactRules"]["classifierPrimaryArtifact"])
                             else:
-                                self.assertIn("-Dplatform.classifier=linux-x86_64-compile", command)
-                                self.assertTrue(env["DL4J_SDX_OUTPUT_PATH"].endswith("/vulkan/linux-x86_64-compile"))
+                                expected_classifier = f"{build['javacppPlatform']}-compile"
+                                self.assertIn(f"-Dplatform.classifier={expected_classifier}", command)
+                                if build_platform.sdx_enabled_for_build(build):
+                                    self.assertTrue(env["DL4J_SDX_OUTPUT_PATH"].endswith(f"/vulkan/{expected_classifier}"))
                         elif build.get("zludaVersion"):
                             self.assertNotIn("-Dlibnd4j.triton=ON", command)
                             self.assertNotIn("-Dlibnd4j.mlir=ON", command)

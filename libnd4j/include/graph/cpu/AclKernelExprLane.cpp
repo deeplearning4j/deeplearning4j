@@ -454,22 +454,42 @@ bool aclCastConvert(const AclKernelExprContext& ctx, const AclValue& src, arm_co
   if (src.armType == arm_compute::DataType::U8 || targetArmType == arm_compute::DataType::U8) {
     AclValue predicate = src;
     if (src.armType != arm_compute::DataType::U8) {
+      // Narrow-float storage types (F16 / BFLOAT16) are widened to F32 first:
+      // aclConstantFill only fills compute carriers (F32/S32/U8) and
+      // NEElementwiseComparison has no BFLOAT16 kernel, whereas x != 0.0 is
+      // bit-identical after exact widening to F32.
+      AclValue numeric = src;
+      if (src.armType == arm_compute::DataType::F16 || src.armType == arm_compute::DataType::BFLOAT16) {
+        if (!aclCastConvert(ctx, src, arm_compute::DataType::F32, shape, &numeric)) return false;
+      }
       AclValue zero;
-      if (!aclConstantFill(ctx, src.armType, shape, 0.0, &zero)) return false;
+      if (!aclConstantFill(ctx, numeric.armType, shape, 0.0, &zero)) return false;
       auto mask = aclFreshTensor(arm_compute::DataType::U8, shape);
       auto comparison = std::make_unique<arm_compute::NEElementwiseComparison>();
-      comparison->configure(src.tensor.get(), zero.tensor.get(), mask.get(), arm_compute::ComparisonOperation::NotEqual);
-      if (!appendFunction(ctx, std::move(comparison), {src.tensor, zero.tensor, mask})) return false;
+      comparison->configure(numeric.tensor.get(), zero.tensor.get(), mask.get(),
+                            arm_compute::ComparisonOperation::NotEqual);
+      if (!appendFunction(ctx, std::move(comparison), {numeric.tensor, zero.tensor, mask})) return false;
       predicate = AclValue(mask, arm_compute::DataType::U8, shape);
     }
+    // Same for BOOL -> F16 / BFLOAT16 (e.g. to_float16 / to_bfloat16 at BOOL):
+    // materialize {0.0f, 1.0f} in F32 through NESelect, then narrow F32 -> target
+    // through NECast::validate (exact for 0.0 and 1.0, and throws AclCastTupleLimit
+    // cleanly if ACL rejects a cast tuple such as F32 -> BFLOAT16).
+    const bool narrowFloatTarget =
+        targetArmType == arm_compute::DataType::F16 || targetArmType == arm_compute::DataType::BFLOAT16;
+    const arm_compute::DataType selectType = narrowFloatTarget ? arm_compute::DataType::F32 : targetArmType;
     AclValue one, zero;
-    if (!aclConstantFill(ctx, targetArmType, shape, 1.0, &one) ||
-        !aclConstantFill(ctx, targetArmType, shape, 0.0, &zero)) return false;
-    auto dst = aclFreshTensor(targetArmType, shape);
+    if (!aclConstantFill(ctx, selectType, shape, 1.0, &one) ||
+        !aclConstantFill(ctx, selectType, shape, 0.0, &zero)) return false;
+    auto dst = aclFreshTensor(selectType, shape);
     auto selection = std::make_unique<arm_compute::NESelect>();
     selection->configure(predicate.tensor.get(), one.tensor.get(), zero.tensor.get(), dst.get());
     if (!appendFunction(ctx, std::move(selection), {predicate.tensor, one.tensor, zero.tensor, dst})) return false;
-    *out = AclValue(dst, targetArmType, shape);
+    AclValue selected(dst, selectType, shape);
+    if (narrowFloatTarget) {
+      return aclCastConvert(ctx, selected, targetArmType, shape, out);
+    }
+    *out = selected;
     return true;
   }
   if (targetArmType == src.armType) {
@@ -1563,8 +1583,18 @@ AclExprLane::Value AclExprLane::tensorizedIndexScale(const Value& value, LongTyp
   return AclValue(product, arm_compute::DataType::S32, value.shape);
 }
 AclExprLane::Value AclExprLane::tensorizedEmptyValue(const std::vector<LongType>& shape, DataType type) {
+  const arm_compute::DataType code = dataTypeToArmCode(type);
+  if (code == arm_compute::DataType::UNKNOWN) {
+    failed = true;
+    return {};
+  }
+  LongType count = 1;
+  for (LongType d : shape) count *= d;
+  if (count == 0) {
+    return AclValue(aclFreshTensor(code, shape), code, shape, type);
+  }
   AclValue out;
-  if (!aclConstantFill(ctx, dataTypeToArmCode(type), shape, 0.0, &out)) {
+  if (!aclConstantFill(ctx, code, shape, 0.0, &out)) {
     failed = true;
     return {};
   }

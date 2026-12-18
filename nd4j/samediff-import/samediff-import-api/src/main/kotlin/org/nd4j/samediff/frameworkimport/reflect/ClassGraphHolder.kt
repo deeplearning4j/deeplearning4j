@@ -29,26 +29,37 @@ import java.io.File
 import java.nio.charset.Charset
 
 object ClassGraphHolder {
-    var scannedClasses =   ClassGraph()
-        .disableModuleScanning()
-        .enableMethodInfo()
-        .enableAnnotationInfo()
-        .enableClassInfo()
-        .scan()
+    private const val DEFAULT_BAKED_SCAN_RESOURCE = "sdx-classgraph-scan.json"
 
-    init {
-        scannedClasses =   ClassGraph()
+    var scannedClasses: ScanResult = loadInitialScan()
+
+    private fun loadInitialScan(): ScanResult {
+        val configuredResource = System.getProperty(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES)
+        if (!configuredResource.isNullOrBlank()) {
+            val resource = ClassPathResource(configuredResource)
+            resource.inputStream.use { content ->
+                val contentString = IOUtils.toString(content, Charset.defaultCharset())
+                return ScanResult.fromJSON(contentString)
+            }
+        }
+        val bakedStream = ClassGraphHolder::class.java.classLoader
+            ?.getResourceAsStream(DEFAULT_BAKED_SCAN_RESOURCE)
+        if (bakedStream != null) {
+            bakedStream.use { content ->
+                val contentString = IOUtils.toString(content, Charset.defaultCharset())
+                return ScanResult.fromJSON(contentString)
+            }
+        }
+        return ClassGraph()
             .disableModuleScanning()
             .enableMethodInfo()
             .enableAnnotationInfo()
             .enableClassInfo()
+            .acceptPackages(
+                "org.nd4j.samediff.frameworkimport",
+                "org.eclipse.deeplearning4j"
+            )
             .scan()
-        if(System.getProperties().containsKey(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES)) {
-            val resource = ClassPathResource(System.getProperty(ND4JSystemProperties.CLASS_GRAPH_SCAN_RESOURCES))
-            val content = resource.inputStream
-            val contentString = IOUtils.toString(content, Charset.defaultCharset())
-            scannedClasses = ScanResult.fromJSON(contentString)
-        }
     }
 
 

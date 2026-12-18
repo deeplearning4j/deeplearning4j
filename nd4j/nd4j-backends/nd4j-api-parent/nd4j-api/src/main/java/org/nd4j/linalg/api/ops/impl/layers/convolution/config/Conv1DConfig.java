@@ -27,6 +27,7 @@ import lombok.Data;
 import lombok.NoArgsConstructor;
 import lombok.NonNull;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.util.ConvConfigUtil;
 
 @Data
@@ -47,26 +48,28 @@ public class Conv1DConfig extends BaseConvolutionConfig {
     @Builder.Default
     private String dataFormat = NCW;
     private PaddingMode paddingMode;
+    @Builder.Default
+    private WeightsFormat weightsFormat = WeightsFormat.YXIO;
 
-    public Conv1DConfig(long k, long s, long p, long d, String dataFormat, @NonNull PaddingMode paddingMode) {
+    public Conv1DConfig(long k, long s, long p, long d, String dataFormat, @NonNull PaddingMode paddingMode,
+                        WeightsFormat weightsFormat) {
         this.k = k;
         this.s = s;
         this.p = p;
         this.d = d;
         this.dataFormat = dataFormat;
         this.paddingMode = paddingMode;
+        this.weightsFormat = weightsFormat != null ? weightsFormat : WeightsFormat.YXIO;
 
         validate();
     }
 
-    public Conv1DConfig(long k, long s, long p, String dataFormat, boolean isSameMode) {
-        this.k = k;
-        this.s = s;
-        this.p = p;
-        this.dataFormat = dataFormat;
-        this.paddingMode = isSameMode ? PaddingMode.SAME : PaddingMode.VALID;
+    public Conv1DConfig(long k, long s, long p, long d, String dataFormat, @NonNull PaddingMode paddingMode) {
+        this(k, s, p, d, dataFormat, paddingMode, WeightsFormat.YXIO);
+    }
 
-        validate();
+    public Conv1DConfig(long k, long s, long p, String dataFormat, boolean isSameMode) {
+        this(k, s, p, 1, dataFormat, isSameMode ? PaddingMode.SAME : PaddingMode.VALID, WeightsFormat.YXIO);
     }
 
     public boolean isNCW() {
@@ -98,6 +101,7 @@ public class Conv1DConfig extends BaseConvolutionConfig {
         ret.put("d", d);
         ret.put("paddingMode", paddingMode);
         ret.put("dataFormat", dataFormat);
+        ret.put("weightsFormat", weightsFormat);
         return ret;
     }
 
