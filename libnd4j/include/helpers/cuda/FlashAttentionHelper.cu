@@ -4239,7 +4239,9 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
   constexpr int PADDED_DIM = 64;
   constexpr int VECS_PER_LANE = 2;  // 2 float4s * 8 lanes = 64 dims
-  constexpr int sPPitch = GQA_PREFILL64_BKV + 1;
+  // +4 floats keeps every row 16-byte aligned (for float4 LDS.128 in P@V)
+  // while shifting adjacent rows by 4 banks so 4 sub-warps/warp hit 32 distinct banks.
+  constexpr int sPPitch = GQA_PREFILL64_BKV + 4;
 
   const LongType qHead = static_cast<LongType>(blockIdx.x);
   const LongType batchIdx = static_cast<LongType>(blockIdx.y);
@@ -4363,6 +4365,19 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
     float tileMax0 = masked;
     float tileMax1 = masked;
     if (blockTileFullyUnmasked) {
+      // 8-lane butterfly reduce-scatter: collapses 24 shuffles/4-keys to 7 shuffles
+      // (4 + 2 + 1) while preserving the exact xor4 -> xor2 -> xor1 reduction tree,
+      // and distributes the 8 scores across all 8 lanes (0..3 -> qi0, 4..7 -> qi1)
+      // so scale, optional bias, tileMax, and sP stores run 8-way parallel.
+      const bool hi4 = (lane8 & 4) != 0;
+      const bool hi2 = (lane8 & 2) != 0;
+      const bool hi1 = (lane8 & 1) != 0;
+      const int qiMine = hi4 ? qi1 : qi0;
+      const int rOff = lane8 & 3;
+      const B* biasRowMine = hi4 ? biasRow1 : biasRow0;
+      float* pDstBase = sP + qiMine * sPPitch + rOff;
+      float localTileMax = masked;
+
       for (int r = 0; r < GQA_PREFILL64_BKV; r += 4) {
         const float4* k0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
         const float4* k1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
@@ -4388,64 +4403,29 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
           d03 += q0.x * kv3.x + q0.y * kv3.y + q0.z * kv3.z + q0.w * kv3.w;
           d13 += q1.x * kv3.x + q1.y * kv3.y + q1.z * kv3.z + q1.w * kv3.w;
         }
-        d00 += __shfl_xor_sync(0xffffffffu, d00, 4);
-        d00 += __shfl_xor_sync(0xffffffffu, d00, 2);
-        d00 += __shfl_xor_sync(0xffffffffu, d00, 1);
-        d01 += __shfl_xor_sync(0xffffffffu, d01, 4);
-        d01 += __shfl_xor_sync(0xffffffffu, d01, 2);
-        d01 += __shfl_xor_sync(0xffffffffu, d01, 1);
-        d02 += __shfl_xor_sync(0xffffffffu, d02, 4);
-        d02 += __shfl_xor_sync(0xffffffffu, d02, 2);
-        d02 += __shfl_xor_sync(0xffffffffu, d02, 1);
-        d03 += __shfl_xor_sync(0xffffffffu, d03, 4);
-        d03 += __shfl_xor_sync(0xffffffffu, d03, 2);
-        d03 += __shfl_xor_sync(0xffffffffu, d03, 1);
+        const float a0 = (hi4 ? d10 : d00) + __shfl_xor_sync(0xffffffffu, hi4 ? d00 : d10, 4);
+        const float a1 = (hi4 ? d11 : d01) + __shfl_xor_sync(0xffffffffu, hi4 ? d01 : d11, 4);
+        const float a2 = (hi4 ? d12 : d02) + __shfl_xor_sync(0xffffffffu, hi4 ? d02 : d12, 4);
+        const float a3 = (hi4 ? d13 : d03) + __shfl_xor_sync(0xffffffffu, hi4 ? d03 : d13, 4);
 
-        d10 += __shfl_xor_sync(0xffffffffu, d10, 4);
-        d10 += __shfl_xor_sync(0xffffffffu, d10, 2);
-        d10 += __shfl_xor_sync(0xffffffffu, d10, 1);
-        d11 += __shfl_xor_sync(0xffffffffu, d11, 4);
-        d11 += __shfl_xor_sync(0xffffffffu, d11, 2);
-        d11 += __shfl_xor_sync(0xffffffffu, d11, 1);
-        d12 += __shfl_xor_sync(0xffffffffu, d12, 4);
-        d12 += __shfl_xor_sync(0xffffffffu, d12, 2);
-        d12 += __shfl_xor_sync(0xffffffffu, d12, 1);
-        d13 += __shfl_xor_sync(0xffffffffu, d13, 4);
-        d13 += __shfl_xor_sync(0xffffffffu, d13, 2);
-        d13 += __shfl_xor_sync(0xffffffffu, d13, 1);
+        const float b0 = (hi2 ? a2 : a0) + __shfl_xor_sync(0xffffffffu, hi2 ? a0 : a2, 2);
+        const float b1 = (hi2 ? a3 : a1) + __shfl_xor_sync(0xffffffffu, hi2 ? a1 : a3, 2);
 
-        if (lane8 == 0) {
-          float s00 = d00 * scaleF, s01 = d01 * scaleF, s02 = d02 * scaleF, s03 = d03 * scaleF;
-          float s10 = d10 * scaleF, s11 = d11 * scaleF, s12 = d12 * scaleF, s13 = d13 * scaleF;
-          if (biasRow0 != nullptr) {
-            const LongType kvIdx = kvStart + r;
-            s00 += static_cast<float>(biasRow0[(kvIdx + 0) * biasStride3]);
-            s01 += static_cast<float>(biasRow0[(kvIdx + 1) * biasStride3]);
-            s02 += static_cast<float>(biasRow0[(kvIdx + 2) * biasStride3]);
-            s03 += static_cast<float>(biasRow0[(kvIdx + 3) * biasStride3]);
-          }
-          if (biasRow1 != nullptr) {
-            const LongType kvIdx = kvStart + r;
-            s10 += static_cast<float>(biasRow1[(kvIdx + 0) * biasStride3]);
-            s11 += static_cast<float>(biasRow1[(kvIdx + 1) * biasStride3]);
-            s12 += static_cast<float>(biasRow1[(kvIdx + 2) * biasStride3]);
-            s13 += static_cast<float>(biasRow1[(kvIdx + 3) * biasStride3]);
-          }
-          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s00);
-          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s01);
-          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s02);
-          tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, s03);
-          float* pDst0 = sP + qi0 * sPPitch + r;
-          pDst0[0] = s00; pDst0[1] = s01; pDst0[2] = s02; pDst0[3] = s03;
+        const float dot = (hi1 ? b1 : b0) + __shfl_xor_sync(0xffffffffu, hi1 ? b0 : b1, 1);
 
-          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s10);
-          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s11);
-          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s12);
-          tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, s13);
-          float* pDst1 = sP + qi1 * sPPitch + r;
-          pDst1[0] = s10; pDst1[1] = s11; pDst1[2] = s12; pDst1[3] = s13;
+        float score = dot * scaleF;
+        if (biasRowMine != nullptr) {
+          score += static_cast<float>(biasRowMine[(kvStart + r + rOff) * biasStride3]);
         }
+        localTileMax = kernelspec::softmaxRowMax(softmax, localTileMax, score);
+        pDstBase[r] = score;
       }
+      localTileMax = kernelspec::softmaxRowMax(softmax, localTileMax,
+                                               __shfl_xor_sync(0xffffffffu, localTileMax, 2));
+      localTileMax = kernelspec::softmaxRowMax(softmax, localTileMax,
+                                               __shfl_xor_sync(0xffffffffu, localTileMax, 1));
+      tileMax0 = __shfl_sync(0xffffffffu, localTileMax, subwarpBase);
+      tileMax1 = __shfl_sync(0xffffffffu, localTileMax, subwarpBase + 4);
     } else {
       for (int r = 0; r < tileSize; r++) {
         const LongType kvIdx = kvStart + r;
@@ -4495,10 +4475,9 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
           sP[qi1 * sPPitch + r] = score1;
         }
       }
+      tileMax0 = __shfl_sync(0xffffffffu, tileMax0, subwarpBase);
+      tileMax1 = __shfl_sync(0xffffffffu, tileMax1, subwarpBase);
     }
-
-    tileMax0 = __shfl_sync(0xffffffffu, tileMax0, subwarpBase);
-    tileMax1 = __shfl_sync(0xffffffffu, tileMax1, subwarpBase);
     __syncwarp(0xffffffffu);
 
     // Step 3: Online softmax update for both Q rows.
@@ -4577,7 +4556,34 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
                                  validCurrentWindow, currentStart, currentSeq);
     __syncthreads();
 
-    if (rowHasActiveKey0 || rowHasActiveKey1) {
+    if (blockTileFullyUnmasked && rowHasActiveKey0 && rowHasActiveKey1) {
+      const float* pRow0 = sP + qi0 * sPPitch;
+      const float* pRow1 = sP + qi1 * sPPitch;
+      for (int r = 0; r < GQA_PREFILL64_BKV; r += 4) {
+        const float4 p0 = *reinterpret_cast<const float4*>(pRow0 + r);
+        const float4 p1 = *reinterpret_cast<const float4*>(pRow1 + r);
+        const float4* v0 = reinterpret_cast<const float4*>(sKV + (r + 0) * PADDED_DIM);
+        const float4* v1 = reinterpret_cast<const float4*>(sKV + (r + 1) * PADDED_DIM);
+        const float4* v2 = reinterpret_cast<const float4*>(sKV + (r + 2) * PADDED_DIM);
+        const float4* v3 = reinterpret_cast<const float4*>(sKV + (r + 3) * PADDED_DIM);
+#pragma unroll
+        for (int v = 0; v < VECS_PER_LANE; v++) {
+          const int idx = v * GQA_PREFILL64_THREADS_PER_Q + lane8;
+          const float4 vv0 = v0[idx];
+          const float4 vv1 = v1[idx];
+          const float4 vv2 = v2[idx];
+          const float4 vv3 = v3[idx];
+          oReg0[v].x += p0.x * vv0.x + p0.y * vv1.x + p0.z * vv2.x + p0.w * vv3.x;
+          oReg0[v].y += p0.x * vv0.y + p0.y * vv1.y + p0.z * vv2.y + p0.w * vv3.y;
+          oReg0[v].z += p0.x * vv0.z + p0.y * vv1.z + p0.z * vv2.z + p0.w * vv3.z;
+          oReg0[v].w += p0.x * vv0.w + p0.y * vv1.w + p0.z * vv2.w + p0.w * vv3.w;
+          oReg1[v].x += p1.x * vv0.x + p1.y * vv1.x + p1.z * vv2.x + p1.w * vv3.x;
+          oReg1[v].y += p1.x * vv0.y + p1.y * vv1.y + p1.z * vv2.y + p1.w * vv3.y;
+          oReg1[v].z += p1.x * vv0.z + p1.y * vv1.z + p1.z * vv2.z + p1.w * vv3.z;
+          oReg1[v].w += p1.x * vv0.w + p1.y * vv1.w + p1.z * vv2.w + p1.w * vv3.w;
+        }
+      }
+    } else if (rowHasActiveKey0 || rowHasActiveKey1) {
       const float* pRow0 = sP + qi0 * sPPitch;
       const float* pRow1 = sP + qi1 * sPPitch;
       int r = 0;
@@ -5526,7 +5532,7 @@ static void fusedGQADecodeImplLauncher(
      if (maxDim <= 64 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
        const LongType qTiles64 = (seqQ + GQA_PREFILL64_BQ - 1) / GQA_PREFILL64_BQ;
        const size_t layoutSmem64 = static_cast<size_t>(
-           GQA_PREFILL64_BKV * 64 + GQA_PREFILL64_BQ * (GQA_PREFILL64_BKV + 1)) * sizeof(float);
+           GQA_PREFILL64_BKV * 64 + GQA_PREFILL64_BQ * (GQA_PREFILL64_BKV + 4)) * sizeof(float);
        const size_t prefillSmem64 = layoutSmem64 > static_cast<size_t>(sharedMem)
            ? layoutSmem64
            : static_cast<size_t>(sharedMem);
