@@ -40,9 +40,19 @@ import java.util.regex.Pattern;
  *     CLASSPATH_FILE REFLECT_CONFIG JNI_CONFIG INITIALIZATION_CONFIG OUTPUT_MANIFEST
  */
 public final class JavaCppNativeImageReachability {
-    private static final String EXPECTED_PLATFORM = "android-arm64";
+    private static final String DEFAULT_PLATFORM = "android-arm64";
+    private static final Set<String> SUPPORTED_PLATFORMS = Set.of("android-arm64", "ios-arm64");
     private static final String SCANNER_CLASS =
             "org.nd4j.nativeimage.Nd4jJavaCppClassScanner";
+
+    private static String expectedPlatform() {
+        String configured = System.getProperty("org.bytedeco.javacpp.platform", DEFAULT_PLATFORM).trim();
+        if (!SUPPORTED_PLATFORMS.contains(configured)) {
+            throw new IllegalStateException(
+                    "Unsupported JavaCPP mobile platform " + configured + "; expected one of " + SUPPORTED_PLATFORMS);
+        }
+        return configured;
+    }
 
     private JavaCppNativeImageReachability() {
     }
@@ -50,7 +60,7 @@ public final class JavaCppNativeImageReachability {
     public static void main(String[] args) throws Exception {
         if (args.length != 5) {
             throw new IllegalArgumentException(
-                    "Usage: java -Dorg.bytedeco.javacpp.platform=" + EXPECTED_PLATFORM
+                    "Usage: java -Dorg.bytedeco.javacpp.platform=" + DEFAULT_PLATFORM
                             + " JavaCppNativeImageReachability.java "
                             + "CLASSPATH_FILE REFLECT_CONFIG JNI_CONFIG "
                             + "INITIALIZATION_CONFIG OUTPUT_MANIFEST");
@@ -129,11 +139,12 @@ public final class JavaCppNativeImageReachability {
         Method loadClassProperties =
                 javaCppLoader.getMethod("loadProperties", Class.class, Properties.class, boolean.class);
 
+        String expectedPlatform = expectedPlatform();
         Properties platformProperties = (Properties) loadDefaultProperties.invoke(null);
         String resolvedPlatform = platformProperties.getProperty("platform");
-        if (!EXPECTED_PLATFORM.equals(resolvedPlatform)) {
+        if (!expectedPlatform.equals(resolvedPlatform)) {
             throw new IllegalStateException(
-                    "Expected JavaCPP platform " + EXPECTED_PLATFORM + ", resolved " + resolvedPlatform);
+                    "Expected JavaCPP platform " + expectedPlatform + ", resolved " + resolvedPlatform);
         }
 
         Map<String, Set<String>> targetsByRoot = new LinkedHashMap<>();
@@ -229,7 +240,7 @@ public final class JavaCppNativeImageReachability {
             Set<String> reachableClasses) {
         StringBuilder manifest = new StringBuilder();
         manifest.append("format=2\n");
-        manifest.append("platform=").append(EXPECTED_PLATFORM).append('\n');
+        manifest.append("platform=").append(expectedPlatform()).append('\n');
         for (Map.Entry<String, Set<String>> entry : targetsByRoot.entrySet()) {
             manifest.append("root=").append(entry.getKey()).append('\n');
             for (String target : entry.getValue()) {

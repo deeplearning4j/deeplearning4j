@@ -31,7 +31,7 @@ MAX_BUNDLE_BYTES = 1_000_000_000
 MAVEN_METADATA_NAMESPACE = "http://maven.apache.org/METADATA/1.1.0"
 MAVEN_METADATA_SCHEMA = "https://maven.apache.org/xsd/repository-metadata-1.1.0.xsd"
 XML_SCHEMA_INSTANCE_NAMESPACE = "http://www.w3.org/2001/XMLSchema-instance"
-SNAPSHOT_ARTIFACT_SUFFIXES = (".aar", ".jar", ".war")
+SNAPSHOT_ARTIFACT_SUFFIXES = (".aar", ".jar", ".war", ".zip")
 # Components that several platform lanes publish one classifier at a time. Central rebuilds a
 # snapshot index from the newest timestamped build only, so each of their deployments re-attaches
 # the classifiers the other lanes published. Every entry costs a download and an upload of those

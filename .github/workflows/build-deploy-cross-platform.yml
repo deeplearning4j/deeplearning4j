@@ -131,8 +131,16 @@ jobs:
       profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi' }}
     secrets: inherit
 
+  mobile-ios-sdx:
+    if: inputs.workflow != 'tokenizers-only' && inputs.workflow == 'mobile-ios-sdx'
+    uses: ./.github/workflows/build-mobile-ios-sdx.yml
+    with:
+      snapshotVersion: ${{ inputs.snapshotVersion }}
+      dryRun: ${{ inputs.dryRun }}
+    secrets: inherit
+
   staging-bootstrap:
-    if: ${{ inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && (fromJSON(inputs.staging || '{}').action == 'profiles' || fromJSON(inputs.staging || '{}').action == 'open') }}
+    if: ${{ inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && (fromJSON(inputs.staging || '{}').action == 'profiles' || fromJSON(inputs.staging || '{}').action == 'open') }}
     runs-on: ubuntu-latest
     env:
       STAGING_PROFILE_ID: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
@@ -166,7 +174,7 @@ jobs:
           retention-days: 90
 
   java-only:
-    if: inputs.javaOnly == '1' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.javaOnly == '1' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/java-hotfix-release.yml
     with:
       releaseVersion: ${{ inputs.releaseVersion }}
@@ -184,7 +192,7 @@ jobs:
       CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
 
   release:
-    if: inputs.publishSourceRunId == '' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.publishSourceRunId == '' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/_release-worker.yml
     with:
       workflow: ${{ inputs.workflow }}
@@ -206,7 +214,7 @@ jobs:
     secrets: inherit
 
   publish-staged:
-    if: inputs.publishSourceRunId != '' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
+    if: inputs.publishSourceRunId != '' && inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && inputs.javaOnly != '1' && (fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none')
     uses: ./.github/workflows/publish-release-worker-artifacts.yml
     with:
       sourceRunId: ${{ inputs.publishSourceRunId }}

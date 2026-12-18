@@ -343,13 +343,13 @@ function(setup_android_arm_openblas)
             set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8-a" PARENT_SCOPE)
             set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8-a" PARENT_SCOPE)
         endif()
-    elseif(SD_ARM_BUILD OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64")
+    elseif(NOT APPLE AND NOT IOS AND NOT SD_IOS_BUILD AND (SD_ARM_BUILD OR CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64"))
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=armv8-a -mtune=cortex-a72" PARENT_SCOPE)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=armv8-a -mtune=cortex-a72" PARENT_SCOPE)
     endif()
 
-    # Set additional ARM-specific optimizations
-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    # Set additional ARM-specific optimizations (non-Apple only; Apple clang rejects -mfix-cortex-a53-*)
+    if(NOT APPLE AND NOT IOS AND NOT SD_IOS_BUILD AND (CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|arm64|ARM64" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a"))
         set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -mfix-cortex-a53-835769 -mfix-cortex-a53-843419" PARENT_SCOPE)
         set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -mfix-cortex-a53-835769 -mfix-cortex-a53-843419" PARENT_SCOPE)
     endif()
@@ -364,9 +364,10 @@ function(setup_blas)
     if(SD_CUDA)
         return()
     endif()
-    if(SD_VULKAN OR SD_HEXAGON OR SD_GOOGLE_TENSOR_TPU)
-        # Device-only mobile accelerator builds do not expose the host-native
-        # ND4J control plane. Cloud TPU/PJRT intentionally does: eager ND4J ops
+    if(SD_VULKAN OR SD_HEXAGON OR SD_GOOGLE_TENSOR_TPU OR IOS OR SD_IOS_BUILD)
+        # Device-only mobile accelerator builds (and iOS builds which use Apple
+        # Accelerate + Metal/MLX instead of macOS Homebrew OpenBLAS) do not link
+        # host OpenBLAS. Cloud TPU/PJRT intentionally does: eager ND4J ops
         # and shape preparation use the mature host backend while forced TPU DSP
         # segments remain fail-closed through TpuGraphBackend policy. Force the cache
         # clean as well so a reused build directory cannot retain an ambient
@@ -377,7 +378,7 @@ function(setup_blas)
         # host-native control plane (NativeOps ABI, DataBuffer, eager ops) and
         # needs OpenBLAS linked exactly like the CPU/CUDA chips do.
         set(BLAS FALSE CACHE BOOL
-            "Host BLAS is disabled for device-only accelerator builds" FORCE)
+            "Host BLAS is disabled for device-only accelerator and iOS builds" FORCE)
         unset(OPENBLAS_PATH CACHE)
         unset(BLAS_IMPL CACHE)
         set(HAVE_OPENBLAS FALSE PARENT_SCOPE)
@@ -826,6 +827,15 @@ function(setup_flatbuffers)
             endif()
             if(CMAKE_SYSTEM_VERSION)
                 list(APPEND NATIVE_CMAKE_ARGS -DCMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION})
+            endif()
+            if(CMAKE_OSX_SYSROOT)
+                list(APPEND NATIVE_CMAKE_ARGS -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT})
+            endif()
+            if(CMAKE_OSX_ARCHITECTURES)
+                list(APPEND NATIVE_CMAKE_ARGS -DCMAKE_OSX_ARCHITECTURES=${CMAKE_OSX_ARCHITECTURES})
+            endif()
+            if(CMAKE_OSX_DEPLOYMENT_TARGET)
+                list(APPEND NATIVE_CMAKE_ARGS -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET})
             endif()
             if(CMAKE_ANDROID_ARCH_ABI)
                 list(APPEND NATIVE_CMAKE_ARGS -DCMAKE_ANDROID_ARCH_ABI=${CMAKE_ANDROID_ARCH_ABI})
@@ -4120,13 +4130,32 @@ function(setup_mlx)
     set(MLX_PLATFORM_ARGS "")
     set(MLX_LIB_FILE "")
     if(_mlx_use_metal)
-        # Apple arm64: unchanged behavior — shared libmlx.dylib + Metal framework.
-        list(APPEND MLX_PLATFORM_ARGS
-            -DMLX_BUILD_METAL=ON
-            -DMLX_BUILD_CUDA=OFF
-            -DBUILD_SHARED_LIBS=ON
-        )
-        set(MLX_LIB_FILE "${MLX_INSTALL_DIR}/lib/libmlx.dylib")
+        if(IOS OR SD_IOS_BUILD)
+            # iOS arm64: static libmlx.a for self-contained SdxLlm.framework XCFramework packaging.
+            set(_ios_mlx_metal ON)
+            if(DEFINED CMAKE_OSX_SYSROOT AND CMAKE_OSX_SYSROOT MATCHES "iphonesimulator")
+                set(_ios_mlx_metal OFF)
+            endif()
+            list(APPEND MLX_PLATFORM_ARGS
+                -DMLX_BUILD_METAL=${_ios_mlx_metal}
+                -DMLX_BUILD_CUDA=OFF
+                -DBUILD_SHARED_LIBS=OFF
+                -DCMAKE_SYSTEM_NAME=iOS
+                -DCMAKE_OSX_ARCHITECTURES=arm64
+                -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
+                -DCMAKE_INSTALL_LIBDIR=lib
+            )
+            set(MLX_LIB_FILE "${MLX_INSTALL_DIR}/lib/libmlx.a")
+        else()
+            # macOS arm64: unchanged behavior — shared libmlx.dylib + Metal framework.
+            list(APPEND MLX_PLATFORM_ARGS
+                -DMLX_BUILD_METAL=ON
+                -DMLX_BUILD_CUDA=OFF
+                -DBUILD_SHARED_LIBS=ON
+            )
+            set(MLX_LIB_FILE "${MLX_INSTALL_DIR}/lib/libmlx.dylib")
+        endif()
     else()
         # Linux (cpu or cuda chip): static-embed, matching the OpenVINO /
         # Triton-LLVM / SLEEF precedent in this file ("Static libs for

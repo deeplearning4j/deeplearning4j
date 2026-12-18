@@ -95,7 +95,15 @@ case "${PLATFORM}" in
         ;;
     ios-arm64)
         RUST_TARGET="aarch64-apple-ios"
+        IOS_SDK_NAME="iphoneos"
+        IOS_MIN_FLAG="-miphoneos-version-min=${IOS_MIN}"
         DEFAULT_OUTPUT="${SCRIPT_DIR}/target/mobile/ios-arm64"
+        ;;
+    ios-simulator-arm64)
+        RUST_TARGET="aarch64-apple-ios-sim"
+        IOS_SDK_NAME="iphonesimulator"
+        IOS_MIN_FLAG="-mios-simulator-version-min=${IOS_MIN}"
+        DEFAULT_OUTPUT="${SCRIPT_DIR}/target/mobile/ios-simulator-arm64"
         ;;
     *)
         echo "Unsupported mobile platform: ${PLATFORM}" >&2
@@ -185,11 +193,25 @@ else
         exit 1
     }
     export SDKROOT
-    SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+    SDKROOT="$(xcrun --sdk "${IOS_SDK_NAME}" --show-sdk-path)"
     export IPHONEOS_DEPLOYMENT_TARGET="${IOS_MIN}"
-    IOS_CLANG="$(xcrun --sdk iphoneos --find clang)"
-    export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="${IOS_CLANG}"
-    export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-miphoneos-version-min=${IOS_MIN}"
+    IOS_CLANG="$(xcrun --sdk "${IOS_SDK_NAME}" --find clang)"
+    IOS_CLANGXX="$(xcrun --sdk "${IOS_SDK_NAME}" --find clang++)"
+    if [[ "${PLATFORM}" == "ios-simulator-arm64" ]]; then
+        export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="${IOS_CLANG}"
+        export CARGO_TARGET_AARCH64_APPLE_IOS_SIM_RUSTFLAGS="-C link-arg=${IOS_MIN_FLAG}"
+        export CC_aarch64_apple_ios_sim="${IOS_CLANG}"
+        export CXX_aarch64_apple_ios_sim="${IOS_CLANGXX}"
+        export CFLAGS_aarch64_apple_ios_sim="-isysroot ${SDKROOT} ${IOS_MIN_FLAG}"
+        export CXXFLAGS_aarch64_apple_ios_sim="-isysroot ${SDKROOT} ${IOS_MIN_FLAG}"
+    else
+        export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="${IOS_CLANG}"
+        export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=${IOS_MIN_FLAG}"
+        export CC_aarch64_apple_ios="${IOS_CLANG}"
+        export CXX_aarch64_apple_ios="${IOS_CLANGXX}"
+        export CFLAGS_aarch64_apple_ios="-isysroot ${SDKROOT} ${IOS_MIN_FLAG}"
+        export CXXFLAGS_aarch64_apple_ios="-isysroot ${SDKROOT} ${IOS_MIN_FLAG}"
+    fi
 fi
 
 CARGO_ARGS=(
@@ -256,6 +278,27 @@ if [[ "${PLATFORM}" == "android-arm64" ]]; then
         exit 1
     fi
     cp -L "${WRAPPER_LIB}" "${OUTPUT_DIR}/lib/libtokenizers_wrapper.so"
+else
+    # Build static C++ wrapper archive for iOS (iphoneos or iphonesimulator) so both
+    # tokenizers-native:ios-arm64 and sdx-llm-ios.xcframework have the complete ABI.
+    WRAPPER_OBJ_DIR="${BUILD_DIR}/wrapper-objs"
+    mkdir -p "${WRAPPER_OBJ_DIR}"
+    for src in src/model_manager.cpp src/tokenizers_c.cpp; do
+        obj="${WRAPPER_OBJ_DIR}/$(basename "${src}" .cpp).o"
+        "${IOS_CLANGXX}" \
+            -arch arm64 \
+            -isysroot "${SDKROOT}" \
+            "${IOS_MIN_FLAG}" \
+            -std=c++17 -O2 -fPIC -DTOKENIZERS_EXPORTS \
+            -I"${SCRIPT_DIR}/include" \
+            -c "${SCRIPT_DIR}/${src}" \
+            -o "${obj}"
+    done
+    xcrun libtool -static -no_warning_for_no_symbols \
+        -o "${OUTPUT_DIR}/lib/libtokenizers_wrapper.a" \
+        "${WRAPPER_OBJ_DIR}/model_manager.o" \
+        "${WRAPPER_OBJ_DIR}/tokenizers_c.o"
+    test -s "${OUTPUT_DIR}/lib/libtokenizers_wrapper.a"
 fi
 
 echo "Mobile tokenizer artifacts staged at ${OUTPUT_DIR}"
