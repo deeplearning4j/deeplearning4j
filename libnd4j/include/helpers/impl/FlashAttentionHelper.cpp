@@ -4866,6 +4866,38 @@ void FlashAttentionHelper::forward3D(
     bool needLogits = (attentionLogits != nullptr && !attentionLogits->isEmpty());
 
     if (supportedType && !needScores && !needLogits) {
+      const LongType valueDim = value->sizeAt(2);
+      const DataType qType = query->dataType();
+      // Route long/low-precision rank-3 prefill/encoder attention through the Q-tiled
+      // FlashAttention-2 / Tensor Core prefill kernels via zero-copy [B, S, 1, D] views
+      // instead of fusedAttention3DKernel (single-query 512-thread blocks with uncoalesced K loads).
+      const bool direct3dPrefill =
+          seqLenQ >= 32 && dim > 0 && dim <= 256 && valueDim > 0 && valueDim <= 256 &&
+          batch > 0 && batch <= 65535 && seqLenKV > 0 &&
+          qType != DataType::DOUBLE &&
+          key->dataType() == qType && value->dataType() == qType && output->dataType() == qType &&
+          (seqLenKV > 256 || qType == DataType::HALF || qType == DataType::BFLOAT16) &&
+          (attentionBias == nullptr || attentionBias->isEmpty()) &&
+          shape::strideDescendingCAscendingF(query->shapeInfo()) &&
+          shape::strideDescendingCAscendingF(key->shapeInfo()) &&
+          shape::strideDescendingCAscendingF(value->shapeInfo()) &&
+          shape::strideDescendingCAscendingF(output->shapeInfo());
+      if (direct3dPrefill) {
+        NDArray* q4 = unitAxisView(query, 2);
+        NDArray* k4 = unitAxisView(key, 2);
+        NDArray* v4 = unitAxisView(value, 2);
+        NDArray* out4 = unitAxisView(output, 2);
+        fusedGQADecodeCuda(q4, k4, v4, out4, scale, config.isCausal, context, nullptr,
+                           nullptr, nullptr, nullptr, config.windowSize);
+        delete out4;
+        delete v4;
+        delete k4;
+        delete q4;
+        if (softmaxLse != nullptr) {
+          softmaxLse->nullify();
+        }
+        return;
+      }
       // Use fast fused kernel - handles attention bias internally
       fusedAttentionCuda(query, key, value, output, scale, config.isCausal, context, attentionBias,
                           config.windowSize);
@@ -5398,12 +5430,22 @@ void FlashAttentionHelper::forward4D(
     // both are required here (the bias is cast; a transposed bias was flipped above).
     bool isDecode = (seqLenQ == 1);
     bool directGqaRows = seqLenQ > 1 && headsPerKvHead > 1;
+    // Route multi-row MHA (headsPerKvHead == 1) prefill/vision-encoder attention directly
+    // to fusedGQADecodeCuda (Q-tiled FlashAttention-2 / Tensor Core MMA kernels) in-place on
+    // BSHD tensors, avoiding 4 full 4D permute copies and the single-query fusedAttention3DKernel.
+    bool directMhaPrefill =
+        seqLenQ >= 32 && headsPerKvHead == 1 &&
+        headDim > 0 && headDim <= 256 && valueDim > 0 && valueDim <= 256 &&
+        batch > 0 && batch <= 65535 && numHeads > 0 && numHeads <= 65535 &&
+        qType != DataType::DOUBLE &&
+        (seqLenKV > 256 || qType == DataType::HALF || qType == DataType::BFLOAT16);
     bool nativeMixedKvDirect =
         qType == DataType::FLOAT32 && output->dataType() == DataType::FLOAT32 &&
         key->dataType() == value->dataType() &&
         (key->dataType() == DataType::HALF || key->dataType() == DataType::BFLOAT16);
     if (supportedType && validGqaLayout && (directKernelTypes || nativeMixedKvDirect) && directBiasReadable
-        && (isDecode || directGqaRows || (nativeMixedKvDirect && seqLenQ >= 32)) && !needScores && !needLogits) {
+        && (isDecode || directGqaRows || directMhaPrefill || (nativeMixedKvDirect && seqLenQ >= 32)) &&
+        !needScores && !needLogits) {
       fusedGQADecodeCuda(
           query, key, value, output, scale, config.isCausal,
           context, directBiasInKernelType(), nullptr, nullptr, nullptr, config.windowSize,
