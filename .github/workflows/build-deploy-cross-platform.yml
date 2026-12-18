@@ -139,6 +139,7 @@ jobs:
       snapshotVersion: ${{ inputs.snapshotVersion }}
       dryRun: ${{ inputs.dryRun }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
+      deployStagedOnly: ${{ inputs.publishArtifactPattern == 'mobile-ios-sdx-arm64' }}
     secrets: inherit
 
   staging-bootstrap:

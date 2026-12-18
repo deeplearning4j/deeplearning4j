@@ -32,10 +32,15 @@ on:
         default: "true"
         type: string
       sourceRunId:
-        description: Optional completed run ID to reuse uploaded ios-native-slice-device/sim artifacts without rebuilding libnd4j
+        description: Optional completed run ID to reuse uploaded ios-native-slice-device/sim (or mobile-ios-sdx-arm64 when deployStagedOnly is true) without rebuilding
         required: false
         default: ""
         type: string
+      deployStagedOnly:
+        description: When true with sourceRunId, skip build-slice and build and deploy the already-staged mobile-ios-sdx-arm64 artifact from sourceRunId
+        required: false
+        default: false
+        type: boolean
     secrets:
       CENTRAL_SONATYPE_TOKEN_USERNAME:
         required: false
@@ -243,7 +248,7 @@ jobs:
   build:
     name: Build iOS arm64 SDX XCFramework & natives
     needs: [build-slice]
-    if: ${{ !cancelled() && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
+    if: ${{ !cancelled() && !inputs.deployStagedOnly && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -444,7 +449,7 @@ jobs:
   deploy:
     name: Deploy iOS SDX XCFramework & natives to Central Snapshots
     needs: [build]
-    if: ${{ inputs.dryRun == 'false' }}
+    if: ${{ always() && !cancelled() && inputs.dryRun == 'false' && (needs.build.result == 'success' || (inputs.deployStagedOnly && inputs.sourceRunId != '' && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
@@ -472,10 +477,25 @@ jobs:
           server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
 
       - name: Download staged mobile iOS SDX artifact
+        if: ${{ !inputs.deployStagedOnly }}
         uses: actions/download-artifact@v8
         with:
           name: mobile-ios-sdx-arm64
           path: staged-ios
+
+      - name: Download staged mobile iOS SDX artifact from sourceRunId
+        if: ${{ inputs.deployStagedOnly }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_RUN_ID: ${{ inputs.sourceRunId }}
+        run: |
+          set -Eeuo pipefail
+          gh run download "${SOURCE_RUN_ID}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -n mobile-ios-sdx-arm64 \
+            --dir staged-ios
+          find staged-ios -maxdepth 5 -type f | sort
 
       - name: Deploy iOS SDX artifacts to Central Snapshots with carry-forward
         shell: bash
