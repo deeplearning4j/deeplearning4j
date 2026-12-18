@@ -5368,7 +5368,17 @@ static SD_KERNEL void dspBatchSmallD2dCopyKernel(DspSmallD2dCopyBatch batch) {
   const uint8_t* src = static_cast<const uint8_t*>(batch.src[idx]);
   const size_t n = batch.bytes[idx];
   if (dst == src || n == 0) return;
-  if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 7u) == 0u) {
+  if (n >= 16u && (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 15u) == 0u)) {
+    const size_t n16 = n >> 4;
+    uint4* dst16 = reinterpret_cast<uint4*>(dst);
+    const uint4* src16 = reinterpret_cast<const uint4*>(src);
+    for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+      dst16[i] = src16[i];
+    }
+    for (size_t i = (n16 << 4) + threadIdx.x; i < n; i += blockDim.x) {
+      dst[i] = src[i];
+    }
+  } else if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 7u) == 0u) {
     const size_t n8 = n >> 3;
     uint64_t* dst8 = reinterpret_cast<uint64_t*>(dst);
     const uint64_t* src8 = reinterpret_cast<const uint64_t*>(src);

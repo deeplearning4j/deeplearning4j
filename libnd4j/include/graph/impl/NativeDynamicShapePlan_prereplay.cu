@@ -340,12 +340,21 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       return {nullptr, DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
               static_cast<int>(cudaErrorUnknown), false};
     }
-    cudaError_t deviceErr = cudaGetDevice(&currentDevice);
-    if (deviceErr != cudaSuccess) {
-      DSP_DIAG(STREAM_SYNC, "%s cudaGetDevice failed: %s", diagTag,
-               cudaGetErrorString(deviceErr));
-      return {nullptr, DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
-              static_cast<int>(deviceErr), false};
+    extern bool dspHasSwitchedSegmentDevice();
+    if (target == ExecTarget::GRAPH_REPLAY &&
+        injectedFault == nullptr &&
+        execCtx->deviceId >= 0 &&
+        activeStagingDevice_ == execCtx->deviceId &&
+        !dspHasSwitchedSegmentDevice()) {
+      currentDevice = execCtx->deviceId;
+    } else {
+      cudaError_t deviceErr = cudaGetDevice(&currentDevice);
+      if (deviceErr != cudaSuccess) {
+        DSP_DIAG(STREAM_SYNC, "%s cudaGetDevice failed: %s", diagTag,
+                 cudaGetErrorString(deviceErr));
+        return {nullptr, DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
+                static_cast<int>(deviceErr), false};
+      }
     }
   }
   if (needsStaging &&

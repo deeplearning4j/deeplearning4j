@@ -233,6 +233,30 @@ static bool readKvRowForDiag(NDArray* cache, LongType row, int count, float* out
  * One block, blockDim.x threads - each thread copies hidden/blockDim.x elements.
  */
 template <typename T>
+static SD_DEVICE SD_INLINE void copyEmbedRowBlock(const T* __restrict__ src,
+                                                  T* __restrict__ dst,
+                                                  LongType hidden) {
+    const size_t totalBytes = static_cast<size_t>(hidden) * sizeof(T);
+    if (totalBytes >= 16u &&
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u) {
+        const size_t n16 = totalBytes >> 4;
+        const uint4* __restrict__ src16 = reinterpret_cast<const uint4*>(src);
+        uint4* __restrict__ dst16 = reinterpret_cast<uint4*>(dst);
+        for (size_t i = threadIdx.x; i < n16; i += blockDim.x) {
+            dst16[i] = src16[i];
+        }
+        const LongType copiedElems = static_cast<LongType>((n16 << 4) / sizeof(T));
+        for (LongType i = copiedElems + static_cast<LongType>(threadIdx.x); i < hidden; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    } else {
+        for (LongType i = threadIdx.x; i < hidden; i += blockDim.x) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+template <typename T>
 static SD_KERNEL void embedLookupKernel(const void* vEmbTable,
                                          void* vOutput,
                                          LongType tokenId,
@@ -240,11 +264,21 @@ static SD_KERNEL void embedLookupKernel(const void* vEmbTable,
                                          LongType tableRowStride) {
     auto embTable = reinterpret_cast<const T*>(vEmbTable);
     auto output = reinterpret_cast<T*>(vOutput);
+    copyEmbedRowBlock<T>(embTable + tokenId * tableRowStride, output, hidden);
+}
 
-    LongType baseOffset = tokenId * tableRowStride;
-    for (LongType i = threadIdx.x; i < hidden; i += blockDim.x) {
-        output[i] = embTable[baseOffset + i];
-    }
+template <typename T>
+static SD_KERNEL void embedLookupFromDeviceTokenKernel(const void* vEmbTable,
+                                                       void* vOutput,
+                                                       const LongType* dSampledToken,
+                                                       LongType vocabSize,
+                                                       LongType hidden,
+                                                       LongType tableRowStride) {
+    const LongType tokenId = *dSampledToken;
+    if (tokenId < 0 || tokenId >= vocabSize) return;
+    auto embTable = reinterpret_cast<const T*>(vEmbTable);
+    auto output = reinterpret_cast<T*>(vOutput);
+    copyEmbedRowBlock<T>(embTable + tokenId * tableRowStride, output, hidden);
 }
 
 /**
@@ -257,6 +291,17 @@ static void embedLookupLauncher(const cudaStream_t* stream, const void* embTable
     // Grid is structural (x == 1, enforced at autoregressiveDecode entry); the kernel strides hidden by blockDim.x.
     const dim3 dims = getLaunchDims("decode_embed_lookup");
     embedLookupKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(embTable, output, tokenId, hidden, tableRowStride);
+}
+
+template <typename T>
+static void embedLookupFromDeviceTokenLauncher(const cudaStream_t* stream, const void* embTable,
+                                                void* output, const void* dSampledToken,
+                                                LongType vocabSize, LongType hidden,
+                                                LongType tableRowStride) {
+    const dim3 dims = getLaunchDims("decode_embed_lookup");
+    embedLookupFromDeviceTokenKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
+        embTable, output, reinterpret_cast<const LongType*>(dSampledToken),
+        vocabSize, hidden, tableRowStride);
 }
 
 /**
@@ -531,9 +576,56 @@ static void updateMtpStepInputsLauncher(const cudaStream_t* stream,
  * next-step input_ids + GGUF position_offset/cache_position updates into a single
  * launch before cudaStreamSynchronize.
  */
+static SD_HOST_DEVICE SD_INLINE bool supportsFusedAttnMaskDtype(DataType dtype) {
+    switch (dtype) {
+        case DataType::INT64:
+        case DataType::INT32:
+        case DataType::INT16:
+        case DataType::INT8:
+        case DataType::UINT8:
+        case DataType::BOOL:
+        case DataType::FLOAT32:
+        case DataType::DOUBLE:
+#ifdef HAS_FLOAT16
+        case DataType::HALF:
+#endif
+#ifdef HAS_BFLOAT16
+        case DataType::BFLOAT16:
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+
+static SD_DEVICE SD_INLINE void writeAttnMaskOne(void* vMask, LongType pos, LongType maxLen, DataType dtype) {
+    if (vMask == nullptr || pos < 0 || pos >= maxLen) return;
+    switch (dtype) {
+        case DataType::INT64: reinterpret_cast<LongType*>(vMask)[pos] = static_cast<LongType>(1); break;
+        case DataType::INT32: reinterpret_cast<int32_t*>(vMask)[pos] = static_cast<int32_t>(1); break;
+        case DataType::INT16: reinterpret_cast<int16_t*>(vMask)[pos] = static_cast<int16_t>(1); break;
+        case DataType::INT8: reinterpret_cast<int8_t*>(vMask)[pos] = static_cast<int8_t>(1); break;
+        case DataType::UINT8: reinterpret_cast<uint8_t*>(vMask)[pos] = static_cast<uint8_t>(1); break;
+        case DataType::BOOL: reinterpret_cast<bool*>(vMask)[pos] = true; break;
+        case DataType::FLOAT32: reinterpret_cast<float*>(vMask)[pos] = 1.0f; break;
+        case DataType::DOUBLE: reinterpret_cast<double*>(vMask)[pos] = 1.0; break;
+#ifdef HAS_FLOAT16
+        case DataType::HALF: reinterpret_cast<float16*>(vMask)[pos] = static_cast<float16>(1.0f); break;
+#endif
+#ifdef HAS_BFLOAT16
+        case DataType::BFLOAT16: reinterpret_cast<bfloat16*>(vMask)[pos] = static_cast<bfloat16>(1.0f); break;
+#endif
+        default: break;
+    }
+}
+
 template <typename T>
 static SD_KERNEL void fusedScalarPostSampleUpdateKernel(const LongType* dSampledToken,
                                                         LongType* generatedTokenDst,
+                                                        void* vAttnMask,
+                                                        LongType attnMaskPos,
+                                                        LongType attnMaskLen,
+                                                        DataType attnMaskDtype,
                                                         void* vCausalMask,
                                                         LongType causalPos,
                                                         LongType causalLen,
@@ -549,6 +641,9 @@ static SD_KERNEL void fusedScalarPostSampleUpdateKernel(const LongType* dSampled
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         const LongType tok = *dSampledToken;
         if (generatedTokenDst != nullptr) *generatedTokenDst = tok;
+        if (vAttnMask != nullptr) {
+            writeAttnMaskOne(vAttnMask, attnMaskPos, attnMaskLen, attnMaskDtype);
+        }
         if (vCausalMask != nullptr && causalPos >= 0 && causalPos < causalLen) {
             reinterpret_cast<T*>(vCausalMask)[causalPos] = static_cast<T>(0);
         }
@@ -568,6 +663,10 @@ template <typename T>
 static void fusedScalarPostSampleUpdateLauncher(const cudaStream_t* stream,
                                                 const void* dSampledToken,
                                                 void* generatedTokenDst,
+                                                void* vAttnMask,
+                                                LongType attnMaskPos,
+                                                LongType attnMaskLen,
+                                                DataType attnMaskDtype,
                                                 void* vCausalMask,
                                                 LongType causalPos,
                                                 LongType causalLen,
@@ -584,12 +683,82 @@ static void fusedScalarPostSampleUpdateLauncher(const cudaStream_t* stream,
     fusedScalarPostSampleUpdateKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
         reinterpret_cast<const LongType*>(dSampledToken),
         reinterpret_cast<LongType*>(generatedTokenDst),
+        vAttnMask, attnMaskPos, attnMaskLen, attnMaskDtype,
         vCausalMask, causalPos, causalLen,
         vAttnMaskReformat, attnReformatPos, attnReformatLen,
         reinterpret_cast<LongType*>(positionIdsDst), currentPosition,
         reinterpret_cast<LongType*>(inputIdsDst), logitsVocab,
         reinterpret_cast<LongType*>(posScalar0),
         reinterpret_cast<LongType*>(posScalar1));
+}
+
+template <typename EmbedT>
+static SD_KERNEL void fusedScalarPostSampleEmbedKernel(const LongType* dSampledToken,
+                                                       LongType* generatedTokenDst,
+                                                       void* vAttnMask,
+                                                       LongType attnMaskPos,
+                                                       LongType attnMaskLen,
+                                                       DataType attnMaskDtype,
+                                                       LongType* positionIdsDst,
+                                                       LongType currentPosition,
+                                                       LongType* inputIdsDst,
+                                                       LongType logitsVocab,
+                                                       LongType* posScalar0,
+                                                       LongType* posScalar1,
+                                                       const void* vEmbTable,
+                                                       void* vOutputEmbed,
+                                                       LongType vocabSize,
+                                                       LongType hidden,
+                                                       LongType tableRowStride) {
+    const LongType tok = *dSampledToken;
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (generatedTokenDst != nullptr) *generatedTokenDst = tok;
+        if (vAttnMask != nullptr) {
+            writeAttnMaskOne(vAttnMask, attnMaskPos, attnMaskLen, attnMaskDtype);
+        }
+        if (positionIdsDst != nullptr) positionIdsDst[0] = currentPosition;
+        if (inputIdsDst != nullptr && tok >= 0 && tok < logitsVocab) {
+            inputIdsDst[0] = tok;
+        }
+        if (posScalar0 != nullptr) posScalar0[0] = currentPosition;
+        if (posScalar1 != nullptr) posScalar1[0] = currentPosition;
+    }
+    if (tok >= 0 && tok < vocabSize) {
+        auto embTable = reinterpret_cast<const EmbedT*>(vEmbTable);
+        auto output = reinterpret_cast<EmbedT*>(vOutputEmbed);
+        copyEmbedRowBlock<EmbedT>(embTable + tok * tableRowStride, output, hidden);
+    }
+}
+
+template <typename EmbedT>
+static void fusedScalarPostSampleEmbedLauncher(const cudaStream_t* stream,
+                                               const void* dSampledToken,
+                                               void* generatedTokenDst,
+                                               void* vAttnMask,
+                                               LongType attnMaskPos,
+                                               LongType attnMaskLen,
+                                               DataType attnMaskDtype,
+                                               void* positionIdsDst,
+                                               LongType currentPosition,
+                                               void* inputIdsDst,
+                                               LongType logitsVocab,
+                                               void* posScalar0,
+                                               void* posScalar1,
+                                               const void* vEmbTable,
+                                               void* vOutputEmbed,
+                                               LongType vocabSize,
+                                               LongType hidden,
+                                               LongType tableRowStride) {
+    const dim3 dims = getLaunchDims("decode_embed_lookup");
+    fusedScalarPostSampleEmbedKernel<EmbedT><<<dims.x, dims.y, dims.z, *stream>>>(
+        reinterpret_cast<const LongType*>(dSampledToken),
+        reinterpret_cast<LongType*>(generatedTokenDst),
+        vAttnMask, attnMaskPos, attnMaskLen, attnMaskDtype,
+        reinterpret_cast<LongType*>(positionIdsDst), currentPosition,
+        reinterpret_cast<LongType*>(inputIdsDst), logitsVocab,
+        reinterpret_cast<LongType*>(posScalar0),
+        reinterpret_cast<LongType*>(posScalar1),
+        vEmbTable, vOutputEmbed, vocabSize, hidden, tableRowStride);
 }
 
 /**
@@ -4127,17 +4296,40 @@ void autoregressiveDecode(
     // single token (java/native match steps 0-4 then native repeats the step-4 token).
     // Placeholder also leaves them unprotected (isProtectedExternalInput == !placeholder)
     // so the captured graph can bake a stale Java-warmup address.
-    if (config->embeddingsExtIdx >= 0) plan->markExternalInputVariable(config->embeddingsExtIdx);
-    if (config->maskExtIdx >= 0) plan->markExternalInputVariable(config->maskExtIdx);
-    if (config->posIdsExtIdx >= 0) plan->markExternalInputVariable(config->posIdsExtIdx);
-    if (config->inputIdsExtIdx >= 0) plan->markExternalInputVariable(config->inputIdsExtIdx);
-    if (config->causalMaskExtIdx >= 0) plan->markExternalInputVariable(config->causalMaskExtIdx);
-    if (config->attnMaskReformatExtIdx >= 0) plan->markExternalInputVariable(config->attnMaskReformatExtIdx);
-    if (config->positionOffsetExtIdx >= 0) plan->markExternalInputVariable(config->positionOffsetExtIdx);
-    if (config->cachePositionExtIdx >= 0) plan->markExternalInputVariable(config->cachePositionExtIdx);
-    if (config->actualSequenceLengthExtIdx >= 0) {
-        plan->markExternalInputVariable(config->actualSequenceLengthExtIdx);
-    }
+    auto registerPersistentDecodeExt = [&](int extIdx, NDArray* arr) {
+        if (extIdx < 0) return;
+        plan->markExternalInputVariable(extIdx);
+        if (arr != nullptr) {
+            plan->registerDeviceManagedExternalInput(arr);
+        }
+    };
+    registerPersistentDecodeExt(config->embeddingsExtIdx, decodeEmbedding);
+    registerPersistentDecodeExt(
+        config->maskExtIdx,
+        useWindowSubstrate ? config->windowGridMask
+                           : (internalMask == nullptr ? attentionMask : nullptr));
+    registerPersistentDecodeExt(
+        config->posIdsExtIdx,
+        useWindowSubstrate ? config->windowPositionGrid
+                           : (internalPosIds == nullptr ? positionIds : nullptr));
+    registerPersistentDecodeExt(config->inputIdsExtIdx, inputIds);
+    registerPersistentDecodeExt(config->causalMaskExtIdx, causalMask);
+    registerPersistentDecodeExt(
+        config->attnMaskReformatExtIdx,
+        (config->attnMaskReformatExtIdx >= 0 && config->attnMaskReformatExtIdx < numExtInputs)
+            ? extInputs[config->attnMaskReformatExtIdx] : nullptr);
+    registerPersistentDecodeExt(
+        config->positionOffsetExtIdx,
+        (config->positionOffsetExtIdx >= 0 && config->positionOffsetExtIdx < numExtInputs)
+            ? extInputs[config->positionOffsetExtIdx] : nullptr);
+    registerPersistentDecodeExt(
+        config->cachePositionExtIdx,
+        (config->cachePositionExtIdx >= 0 && config->cachePositionExtIdx < numExtInputs)
+            ? extInputs[config->cachePositionExtIdx] : nullptr);
+    registerPersistentDecodeExt(
+        config->actualSequenceLengthExtIdx,
+        (config->actualSequenceLengthExtIdx >= 0 && config->actualSequenceLengthExtIdx < numExtInputs)
+            ? extInputs[config->actualSequenceLengthExtIdx] : nullptr);
     // GDN/conv state: device-written via D2D copy on DSP stream each step.
     // Mark as variable (participates in dependency tracking) but NOT placeholder
     // (must NOT H2D - device buffer is authoritative, host buffer is stale).
@@ -6675,9 +6867,15 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse(scatterWrites, scatterReads);
         }
 
-        // Update attention mask: unmask the KV position that was JUST written.
-        // Skipped when it aliases the additive causal mask (see attnMaskAliasesCausal).
-        if (!attnMaskAliasesCausal && kvJustWritten >= 0 && kvJustWritten < maxKvLen) {
+        // Fused scalar post-sample state update: combines attentionMask unmask,
+        // generatedTokenIds store, causalMask unmask, attnMaskReformat unmask,
+        // positionIds update, next-step inputIds + GGUF position scalars, and
+        // (when tokenReady.event overlap is active and causal/reformat masks are
+        // absent) next-step embedding lookup into a single launch right after
+        // tokenReady.event so GPU work runs immediately without waiting for host sync.
+        const bool doAttnMask = (!attnMaskAliasesCausal && kvJustWritten >= 0 && kvJustWritten < maxKvLen);
+        const bool fuseAttnMask = doAttnMask && supportsFusedAttnMaskDtype(attentionMask->dataType());
+        if (doAttnMask && !fuseAttnMask) {
             NDArray::prepareSpecialUse({attentionMask}, {attentionMask});
             BUILD_SINGLE_SELECTOR(attentionMask->dataType(), updateAttentionMaskLauncher,
                                   (stream, attentionMask->specialBuffer(), kvJustWritten, maxKvLen),
@@ -6685,17 +6883,18 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse({attentionMask}, {attentionMask});
         }
 
-        // Fused scalar post-sample state update: combines generatedTokenIds store,
-        // causalMask unmask, attnMaskReformat unmask (when dtype matches causalMask),
-        // positionIds update, and (when more tokens remain) next-step inputIds +
-        // GGUF position scalars into a single 1-thread launch before sync.
         const bool preSyncNextStepUpdated = (tokensGenerated < maxNewTokens);
+        bool preSyncEmbedUpdated = false;
         {
             const LongType causalMaskUnmaskPos = position.causal;
             const bool doCausal = (causalMask != nullptr && causalMaskUnmaskPos >= 0 && causalMaskUnmaskPos < causalMaskLen);
             const LongType attnReformatUnmaskPos = kvJustWritten;
             const bool doAttnReformat = (attnMaskReformat != nullptr && attnReformatUnmaskPos >= 0 && attnReformatUnmaskPos < attnMaskReformatLen);
             const bool fuseAttnReformat = doAttnReformat && (!doCausal || attnMaskReformat->dataType() == causalMask->dataType());
+            const bool canPreSyncEmbed = useTokenReadyEventOverlap && preSyncNextStepUpdated &&
+                                         (config->embeddingsExtIdx >= 0) &&
+                                         (embeddingTable != nullptr) && (decodeEmbedding != nullptr);
+            const bool fuseEmbedIntoScalar = canPreSyncEmbed && !doCausal && !doAttnReformat;
 
             NDArray* posScalar0Arr = nullptr;
             NDArray* posScalar1Arr = nullptr;
@@ -6713,6 +6912,10 @@ void autoregressiveDecode(
             fuseWrites.clear();
             fuseReads.push_back(sampledToken);
             fuseWrites.push_back(generatedTokenIds);
+            if (fuseAttnMask) {
+                fuseReads.push_back(attentionMask);
+                fuseWrites.push_back(attentionMask);
+            }
             if (doCausal) {
                 fuseReads.push_back(causalMask);
                 fuseWrites.push_back(causalMask);
@@ -6728,20 +6931,37 @@ void autoregressiveDecode(
                 if (posScalar0Arr != nullptr) fuseWrites.push_back(posScalar0Arr);
                 if (posScalar1Arr != nullptr) fuseWrites.push_back(posScalar1Arr);
             }
+            if (fuseEmbedIntoScalar) {
+                fuseReads.push_back(embeddingTable);
+                fuseWrites.push_back(decodeEmbedding);
+            }
 
             NDArray::prepareSpecialUse(fuseWrites, fuseReads);
             void* genDst = static_cast<char*>(generatedTokenIds->specialBuffer()) +
                            static_cast<size_t>(generatedTokenSlot) * sizeof(LongType);
+            void* attnMaskBuf = fuseAttnMask ? attentionMask->specialBuffer() : nullptr;
+            const DataType attnMaskDtype = fuseAttnMask ? attentionMask->dataType() : DataType::INT64;
             void* causalBuf = doCausal ? causalMask->specialBuffer() : nullptr;
             void* reformatBuf = fuseAttnReformat ? attnMaskReformat->specialBuffer() : nullptr;
             void* inputIdsBuf = preSyncNextStepUpdated ? inputIds->specialBuffer() : nullptr;
             void* posScalar0Buf = posScalar0Arr != nullptr ? posScalar0Arr->specialBuffer() : nullptr;
             void* posScalar1Buf = posScalar1Arr != nullptr ? posScalar1Arr->specialBuffer() : nullptr;
 
-            if (doCausal || fuseAttnReformat) {
+            if (fuseEmbedIntoScalar) {
+                BUILD_SINGLE_SELECTOR(embeddingTable->dataType(), fusedScalarPostSampleEmbedLauncher,
+                                      (stream, sampledToken->specialBuffer(), genDst,
+                                       attnMaskBuf, kvJustWritten, maxKvLen, attnMaskDtype,
+                                       positionIds->specialBuffer(), currentPosition,
+                                       inputIdsBuf, logitsVocab, posScalar0Buf, posScalar1Buf,
+                                       embeddingTable->specialBuffer(), decodeEmbedding->specialBuffer(),
+                                       vocabSize, hidden, embTableRowStride),
+                                      SD_COMMON_TYPES);
+                preSyncEmbedUpdated = true;
+            } else if (doCausal || fuseAttnReformat) {
                 const DataType maskDtype = doCausal ? causalMask->dataType() : attnMaskReformat->dataType();
                 BUILD_SINGLE_SELECTOR(maskDtype, fusedScalarPostSampleUpdateLauncher,
                                       (stream, sampledToken->specialBuffer(), genDst,
+                                       attnMaskBuf, kvJustWritten, maxKvLen, attnMaskDtype,
                                        causalBuf, causalMaskUnmaskPos, causalMaskLen,
                                        reformatBuf, attnReformatUnmaskPos, attnMaskReformatLen,
                                        positionIds->specialBuffer(), currentPosition,
@@ -6750,6 +6970,7 @@ void autoregressiveDecode(
             } else {
                 fusedScalarPostSampleUpdateLauncher<float>(
                     stream, sampledToken->specialBuffer(), genDst,
+                    attnMaskBuf, kvJustWritten, maxKvLen, attnMaskDtype,
                     nullptr, 0, 0, nullptr, 0, 0,
                     positionIds->specialBuffer(), currentPosition,
                     inputIdsBuf, logitsVocab, posScalar0Buf, posScalar1Buf);
@@ -6762,6 +6983,18 @@ void autoregressiveDecode(
                                       (stream, attnMaskReformat->specialBuffer(), attnReformatUnmaskPos, attnMaskReformatLen),
                                       SD_FLOAT_TYPES);
                 NDArray::registerSpecialUse({attnMaskReformat}, {attnMaskReformat});
+            }
+
+            if (canPreSyncEmbed && !preSyncEmbedUpdated) {
+                NDArray::prepareSpecialUse({decodeEmbedding}, {embeddingTable, sampledToken});
+                BUILD_SINGLE_SELECTOR(embeddingTable->dataType(), embedLookupFromDeviceTokenLauncher,
+                                      (stream, embeddingTable->specialBuffer(),
+                                       decodeEmbedding->specialBuffer(),
+                                       sampledToken->specialBuffer(),
+                                       vocabSize, hidden, embTableRowStride),
+                                      SD_COMMON_TYPES);
+                NDArray::registerSpecialUse({decodeEmbedding}, {embeddingTable, sampledToken});
+                preSyncEmbedUpdated = true;
             }
         }
 
@@ -6891,13 +7124,15 @@ void autoregressiveDecode(
                          "autoregressive_decode: nextTokenId=%lld out of range [0,%lld) at step %d. "
                          "Argmax/sampling returned an invalid token ID.",
                          (long long)nextTokenId, (long long)vocabSize, step);
-            NDArray::prepareSpecialUse({decodeEmbedding}, {embeddingTable});
-            BUILD_SINGLE_SELECTOR(embeddingTable->dataType(), embedLookupLauncher,
-                                  (stream, embeddingTable->specialBuffer(),
-                                   decodeEmbedding->specialBuffer(),
-                                   nextTokenId, hidden, embTableRowStride),
-                                  SD_COMMON_TYPES);
-            NDArray::registerSpecialUse({decodeEmbedding}, {embeddingTable});
+            if (!preSyncEmbedUpdated) {
+                NDArray::prepareSpecialUse({decodeEmbedding}, {embeddingTable});
+                BUILD_SINGLE_SELECTOR(embeddingTable->dataType(), embedLookupLauncher,
+                                      (stream, embeddingTable->specialBuffer(),
+                                       decodeEmbedding->specialBuffer(),
+                                       nextTokenId, hidden, embTableRowStride),
+                                      SD_COMMON_TYPES);
+                NDArray::registerSpecialUse({decodeEmbedding}, {embeddingTable});
+            }
         }
         if (!preSyncNextStepUpdated) {
             // Update input_ids: set to next token (needs nextTokenId from D2H)
