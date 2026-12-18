@@ -18,13 +18,24 @@ fail() { printf '[dl4j-compiler-pins] ERROR: %s\n' "$*" >&2; exit 1; }
 
 mode=${1:-}
 os_release=${DL4J_OS_RELEASE:-/etc/os-release}
+arch=${DL4J_COMPILER_PIN_ARCH:-$(uname -m)}
 [ -r "${os_release}" ] || fail "${os_release} is missing"
 distribution=$(. "${os_release}" && printf '%s:%s' "${ID:-}" "${VERSION_ID:-}")
 
 case "${distribution}" in
   ubuntu:22.04)
     installer=apt
-    build=11.4.0-1ubuntu1~22.04.4
+    case "${arch}" in
+      aarch64|arm64)
+        # ports.ubuntu.com has no snapshot.ubuntu.com service, so Jammy arm64 tracks
+        # its current published security/updates gcc-11 build independently of x86_64's
+        # UBUNTU_APT_SNAPSHOT.
+        build=11.4.0-1ubuntu1~22.04.5
+        ;;
+      *)
+        build=11.4.0-1ubuntu1~22.04.4
+        ;;
+    esac
     packages=(gcc-11 g++-11 cpp-11 gfortran-11)
     ;;
   ubuntu:24.04)

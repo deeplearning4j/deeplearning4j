@@ -192,34 +192,36 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertEqual({("ubuntu", "22.04"), ("ubuntu", "24.04"), ("almalinux", "8.10")}, distributions)
         with tempfile.TemporaryDirectory() as tmp:
             for distribution, version in sorted(distributions) + [("debian", "12")]:
-                with self.subTest(distribution=distribution, version=version):
-                    os_release = Path(tmp) / f"{distribution}-{version}"
-                    os_release.write_text(f'ID={distribution}\nVERSION_ID="{version}"\n')
-                    result = subprocess.run(
-                        ["bash", str(pins), "specs"],
-                        env={**os.environ, "DL4J_OS_RELEASE": str(os_release)},
-                        capture_output=True,
-                        text=True,
-                    )
-                    if distribution == "debian":
-                        self.assertNotEqual(0, result.returncode)
-                        self.assertIn("no pinned compiler build", result.stderr)
-                        continue
-                    self.assertEqual(0, result.returncode, result.stderr)
-                    specs = result.stdout.split()
-                    separator = "=" if distribution == "ubuntu" else "-"
-                    self.assertGreaterEqual(len(specs), 4)
-                    builds = set()
-                    for spec in specs:
-                        match = re.fullmatch(
-                            r"(gcc|g\+\+|cpp|gfortran|gcc-c\+\+|gcc-gfortran)(-[0-9]+)?"
-                            + re.escape(separator)
-                            + r"([0-9][^=\s]*)",
-                            spec,
+                arches = ["x86_64", "aarch64"] if (distribution, version) == ("ubuntu", "22.04") else ["x86_64"]
+                for arch in arches:
+                    with self.subTest(distribution=distribution, version=version, arch=arch):
+                        os_release = Path(tmp) / f"{distribution}-{version}-{arch}"
+                        os_release.write_text(f'ID={distribution}\nVERSION_ID="{version}"\n')
+                        result = subprocess.run(
+                            ["bash", str(pins), "specs"],
+                            env={**os.environ, "DL4J_OS_RELEASE": str(os_release), "DL4J_COMPILER_PIN_ARCH": arch},
+                            capture_output=True,
+                            text=True,
                         )
-                        self.assertIsNotNone(match, spec)
-                        builds.add(match.group(3))
-                    self.assertEqual(1, len(builds), specs)
+                        if distribution == "debian":
+                            self.assertNotEqual(0, result.returncode)
+                            self.assertIn("no pinned compiler build", result.stderr)
+                            continue
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        specs = result.stdout.split()
+                        separator = "=" if distribution == "ubuntu" else "-"
+                        self.assertGreaterEqual(len(specs), 4)
+                        builds = set()
+                        for spec in specs:
+                            match = re.fullmatch(
+                                r"(gcc|g\+\+|cpp|gfortran|gcc-c\+\+|gcc-gfortran)(-[0-9]+)?"
+                                + re.escape(separator)
+                                + r"([0-9][^=\s]*)",
+                                spec,
+                            )
+                            self.assertIsNotNone(match, spec)
+                            builds.add(match.group(3))
+                        self.assertEqual(1, len(builds), specs)
         bootstrap = (ROOT / "release/github/bootstrap-worker.sh").read_text()
         install = bootstrap.split("install_linux_packages() {", 1)[1].split("\n}\n", 1)[0]
         apt_branch, dnf_branch = install.split("elif command -v dnf", 1)

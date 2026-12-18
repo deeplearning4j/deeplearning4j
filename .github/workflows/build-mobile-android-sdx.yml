@@ -298,6 +298,7 @@ jobs:
         with:
           name: mobile-android-sdx-${{ matrix.variant }}
           path: .mobile-sdx-stage/${{ matrix.variant }}
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
 
