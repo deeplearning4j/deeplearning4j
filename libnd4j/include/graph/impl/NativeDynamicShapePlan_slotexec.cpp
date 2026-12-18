@@ -1651,12 +1651,28 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     uint8_t needsExtraInputCheck = 0;
     uint8_t allowFastViewIdentity = 0;
   };
+  struct VerifiedRootInput {
+    int srcIdx = 0;
+    NDArray* arr = nullptr;
+    const DataBuffer* db = nullptr;
+    const LongType* shape = nullptr;
+    LongType offset = 0;
+  };
   struct CachedViewSlotsEntry {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
     int numSlots = 0;
     int startSlot = 0;
     int endSlot = 0;
+    bool fastRootEligible = false;
+    bool fastRootValid = false;
+    int lastVerifiedExecCount = -1;
+    int lastVerifiedSegExecCount = -1;
+    LongType lastVerifiedGraphReplays = -1;
+    std::vector<int> rootExtSrcIndices;
+    std::vector<int> extraSrcIndices;
+    std::vector<VerifiedRootInput> rootExtSnap;
+    std::vector<VerifiedExtraInput> extraSnap;
     std::vector<FastViewMeta> viewMeta;
     std::vector<VerifiedViewIdentity> verified;
   };
@@ -1676,6 +1692,9 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     entry.numSlots = numSlots_;
     entry.startSlot = seg.def.startSlot;
     entry.endSlot = seg.def.endSlot;
+    bool allAllowFast = (seg.def.startSlot == 0 && seg.def.endSlot == numSlots_ - 1);
+    std::unordered_set<int> seenRootExt;
+    std::unordered_set<int> seenExtra;
     for (int stepIdx = seg.def.startSlot;
          stepIdx <= seg.def.endSlot && stepIdx < numSlots_; stepIdx++) {
       const NativeSlot& s = slots_[stepIdx];
@@ -1695,15 +1714,26 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
         const bool allowFast = singleOut && hasIn &&
             (!needsExtra || (s.wiring.numInputs <= 1 + kMaxFastViewExtraInputs));
         meta.allowFastViewIdentity = allowFast ? static_cast<uint8_t>(1) : static_cast<uint8_t>(0);
+        if (!allowFast) allAllowFast = false;
+        if (hasIn && meta.in0SrcIdx < 0 && seenRootExt.insert(meta.in0SrcIdx).second) {
+          entry.rootExtSrcIndices.push_back(meta.in0SrcIdx);
+        }
         if (needsExtra && allowFast) {
           meta.numExtra = s.wiring.numInputs - 1;
           for (int ei = 0; ei < meta.numExtra; ++ei) {
-            meta.extraSrcIdx[ei] = s.wiring.inputSourceIndices[ei + 1];
+            const int eSrc = s.wiring.inputSourceIndices[ei + 1];
+            meta.extraSrcIdx[ei] = eSrc;
+            if (seenExtra.insert(eSrc).second) {
+              entry.extraSrcIndices.push_back(eSrc);
+            }
           }
         }
         entry.viewMeta.push_back(meta);
       }
     }
+    entry.fastRootEligible = allAllowFast;
+    entry.rootExtSnap.resize(entry.rootExtSrcIndices.size());
+    entry.extraSnap.resize(entry.extraSrcIndices.size());
     entry.verified.resize(entry.viewMeta.size());
     if (tl_viewSlotsCache.size() >= 64) tl_viewSlotsCache.clear();
     tl_viewSlotsCache.push_back(std::move(entry));
@@ -1720,6 +1750,67 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
     const int extIdx = -(srcIdx + 1);
     return (resolvedExtTable != nullptr && extIdx < numExt) ? resolvedExtTable[extIdx] : nullptr;
   };
+
+  // Steady-state root-input fast check:
+  // Between two consecutive pure CUDA-graph replays of a single-segment plan
+  // (executeCount_, seg.exec.executionCount, and totalGraphReplays_ all advanced
+  // by exactly 1, pointersStable(), !needsArgRefresh(), no migration buffers),
+  // no internal outputSlots_ entry can have been replaced or reallocated.
+  // Verifying only the external root inputs that feed views plus any ViewOffsetFn
+  // extra tensor inputs (with a periodic full audit every 64 replays) proves
+  // zero views are stale without chasing ~900 scattered slot/NDArray/DataBuffer
+  // pointers every decode step.
+  if (viewEntry->fastRootEligible && viewEntry->fastRootValid &&
+      !hasMigrationBuffers && planLifecycle_.isReplaying() &&
+      planLifecycle_.pointersStable() && !seg.exec.needsArgRefresh() &&
+      ((executeCount_ == viewEntry->lastVerifiedExecCount + 1 &&
+        seg.exec.executionCount == viewEntry->lastVerifiedSegExecCount + 1 &&
+        totalGraphReplays_ == viewEntry->lastVerifiedGraphReplays + 1) ||
+       (executeCount_ == viewEntry->lastVerifiedExecCount &&
+        seg.exec.executionCount == viewEntry->lastVerifiedSegExecCount &&
+        totalGraphReplays_ == viewEntry->lastVerifiedGraphReplays)) &&
+      (seg.exec.executionCount % 64) != 0) {
+    bool allRootsMatch = true;
+    for (size_t ri = 0; ri < viewEntry->rootExtSnap.size(); ++ri) {
+      const auto& snap = viewEntry->rootExtSnap[ri];
+      NDArray* cur = resolveFast(snap.srcIdx);
+      if (cur != snap.arr || cur == nullptr) {
+        allRootsMatch = false;
+        break;
+      }
+      const DataBuffer* db = cur->dataBuffer();
+      if (db != snap.db || db == nullptr || !db->isValid() ||
+          cur->shapeInfo() != snap.shape || cur->offset() != snap.offset) {
+        allRootsMatch = false;
+        break;
+      }
+    }
+    if (allRootsMatch) {
+      for (size_t ei = 0; ei < viewEntry->extraSrcIndices.size(); ++ei) {
+        const auto& snap = viewEntry->extraSnap[ei];
+        NDArray* cur = resolveFast(viewEntry->extraSrcIndices[ei]);
+        if (cur != snap.arr || cur == nullptr) {
+          allRootsMatch = false;
+          break;
+        }
+        const DataBuffer* db = cur->dataBuffer();
+        if (db != snap.db || db == nullptr || !db->isValid() ||
+            cur->shapeInfo() != snap.shape || cur->offset() != snap.offset ||
+            db->contentGeneration() != snap.contentGen ||
+            db->lastWriteTick() != snap.lastWriteTick) {
+          allRootsMatch = false;
+          break;
+        }
+      }
+    }
+    if (allRootsMatch) {
+      viewEntry->lastVerifiedExecCount = executeCount_;
+      viewEntry->lastVerifiedSegExecCount = seg.exec.executionCount;
+      viewEntry->lastVerifiedGraphReplays = totalGraphReplays_;
+      return 0;
+    }
+    viewEntry->fastRootValid = false;
+  }
 
   const size_t nViewSlots = viewEntry->viewMeta.size();
   for (size_t viIdx = 0; viIdx < nViewSlots; ++viIdx) {
@@ -2139,6 +2230,45 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
   // ignored it, risking a stale-address graph replay (CUDA error 700).
   if (refreshedCount > 0) {
     seg.exec.markArgsStale();
+    viewEntry->fastRootValid = false;
+  } else if (viewEntry->fastRootEligible && !hasMigrationBuffers &&
+             planLifecycle_.isReplaying() && planLifecycle_.pointersStable() &&
+             !seg.exec.needsArgRefresh()) {
+    bool snapOk = true;
+    for (size_t ri = 0; ri < viewEntry->rootExtSrcIndices.size(); ++ri) {
+      const int srcIdx = viewEntry->rootExtSrcIndices[ri];
+      NDArray* cur = resolveFast(srcIdx);
+      const DataBuffer* db = cur != nullptr ? cur->dataBuffer() : nullptr;
+      if (cur == nullptr || db == nullptr || !db->isValid()) {
+        snapOk = false;
+        break;
+      }
+      viewEntry->rootExtSnap[ri] = {srcIdx, cur, db, cur->shapeInfo(), cur->offset()};
+    }
+    if (snapOk) {
+      for (size_t ei = 0; ei < viewEntry->extraSrcIndices.size(); ++ei) {
+        const int srcIdx = viewEntry->extraSrcIndices[ei];
+        NDArray* cur = resolveFast(srcIdx);
+        const DataBuffer* db = cur != nullptr ? cur->dataBuffer() : nullptr;
+        if (cur == nullptr || db == nullptr || !db->isValid()) {
+          snapOk = false;
+          break;
+        }
+        viewEntry->extraSnap[ei] = {
+            cur, db, cur->shapeInfo(), cur->offset(),
+            db->contentGeneration(), db->lastWriteTick()};
+      }
+    }
+    if (snapOk) {
+      viewEntry->lastVerifiedExecCount = executeCount_;
+      viewEntry->lastVerifiedSegExecCount = seg.exec.executionCount;
+      viewEntry->lastVerifiedGraphReplays = totalGraphReplays_;
+      viewEntry->fastRootValid = true;
+    } else {
+      viewEntry->fastRootValid = false;
+    }
+  } else {
+    viewEntry->fastRootValid = false;
   }
 
   return refreshedCount;

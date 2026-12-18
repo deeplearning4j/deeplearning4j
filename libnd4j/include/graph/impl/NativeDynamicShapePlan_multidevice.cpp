@@ -45,6 +45,9 @@
 #include <memory/MemoryCounter.h>
 #include <system/Environment.h>
 #include <system/common.h>
+#if defined(SD_CUDA)
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1816,6 +1819,122 @@ NDArray* NativeDynamicShapePlan::platformGetOutputForDevice0(NDArray* arr, int s
   if (sourceDevice == deliveryDevice && !isView) {
     return arr;
   }
+
+#if defined(SD_CUDA)
+  // Same-device, same-stream view delivery fast path:
+  // When the requested view lives on deliveryDevice == callerDevice and its
+  // producer graph just executed on primaryProducers.execution (single stream,
+  // no separate gap stream), detach into the reused delivery buffer directly on
+  // primaryProducers.execution instead of bouncing through platformTransferStream
+  // (cudaStreamPerThread) with cross-stream producer/reader events and
+  // cudaPointerGetAttributes queries. Dense contiguous views (at offset 0 OR
+  // offset > 0) copy via one async D2D cudaMemcpyAsync; strided views run
+  // execTransformAny(Assign) directly on primaryProducers.execution.
+  if (sourceDevice == deliveryDevice && callerDevice == deliveryDevice &&
+      !arr->isS() && outputIdx >= 0 && outputIdx < numRequestedOutputs_ &&
+      primaryProducers.device == deliveryDevice &&
+      primaryProducers.execution != nullptr &&
+      (primaryProducers.gap == nullptr || primaryProducers.gap == primaryProducers.execution) &&
+      sourceBuffer->isSpecialActual() && sourceBuffer->special() != nullptr) {
+    auto isDenseFast = [](NDArray* a) -> bool {
+      if (a == nullptr || a->dataBuffer() == nullptr) return false;
+      const LongType* si = a->shapeInfo();
+      if (si == nullptr || shape::isEmptyConst(si)) return false;
+      if (!shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
+      const int rank = shape::rank(si);
+      if (rank > 0) {
+        const LongType* sh = shape::shapeOf(si);
+        const LongType* st = shape::stride(si);
+        const char ord = shape::order(si);
+        LongType expected = 1;
+        if (ord == 'f') {
+          for (int d = 0; d < rank; ++d) {
+            if (sh[d] > 1) {
+              if (st[d] != expected) return false;
+              expected *= sh[d];
+            }
+          }
+        } else {
+          for (int d = rank - 1; d >= 0; --d) {
+            if (sh[d] > 1) {
+              if (st[d] != expected) return false;
+              expected *= sh[d];
+            }
+          }
+        }
+      }
+      const size_t elemSz = DataTypeUtils::sizeOf(a->dataType());
+      const size_t logicalB = static_cast<size_t>(a->lengthOf()) * elemSz;
+      const LongType elemOff = a->offset();
+      if (elemOff < 0) return false;
+      const size_t byteOff = static_cast<size_t>(elemOff) * elemSz;
+      return byteOff <= a->dataBuffer()->getLenInBytes() &&
+             logicalB <= a->dataBuffer()->getLenInBytes() - byteOff;
+    };
+    const bool denseView = isDenseFast(arr);
+    const size_t elemSize = DataTypeUtils::sizeOf(arr->dataType());
+    const size_t srcLen = static_cast<size_t>(arr->lengthOf()) * elemSize;
+    if (outputDeliveryBuffers_.empty()) {
+      outputDeliveryBuffers_.resize(numRequestedOutputs_, nullptr);
+    }
+    NDArray*& copy = outputDeliveryBuffers_[outputIdx];
+    const bool reusable = copy != nullptr && copy->hasValidShapeInfo() &&
+        copy->dataType() == arr->dataType() &&
+        copy->offset() == 0 &&
+        copy->dataBuffer() != nullptr && copy->dataBuffer()->isValid() &&
+        copy->dataBuffer()->deviceId() == deliveryDevice &&
+        copy->dataBuffer()->getLenInBytes() >= srcLen &&
+        (denseView
+             ? (copy->ordering() == arr->ordering() &&
+                shape::haveSameShapeAndStrides(copy->shapeInfo(), arr->shapeInfo()))
+             : (copy->ordering() == 'c' &&
+                shape::shapeEquals(copy->shapeInfo(), arr->shapeInfo()) &&
+                isDenseFast(copy)));
+    if (!reusable) {
+      delete copy;
+      copy = nullptr;
+      if (denseView) {
+        copy = new NDArray(arr->shapeInfo(), arr->dataType(),
+                           /*copyStrides=*/true, LaunchContext::defaultContext(),
+                           /*nullify=*/false);
+      } else {
+        std::vector<LongType> sh(arr->shapeOf(), arr->shapeOf() + arr->rankOf());
+        copy = new NDArray('c', sh, arr->dataType(), LaunchContext::defaultContext());
+      }
+    }
+    DataBuffer* copyDb = copy->dataBuffer();
+    void* dstDev = (copyDb != nullptr && copyDb->special() != nullptr) ? copyDb->special() : copy->specialBuffer();
+    if (dstDev != nullptr) {
+      auto execStream = reinterpret_cast<cudaStream_t>(primaryProducers.execution);
+      if (denseView) {
+        const char* srcPtr = static_cast<const char*>(sourceBuffer->special()) +
+                             static_cast<size_t>(arr->offset()) * elemSize;
+        const cudaError_t copyErr =
+            cudaMemcpyAsync(dstDev, srcPtr, srcLen, cudaMemcpyDeviceToDevice, execStream);
+        if (copyErr != cudaSuccess) {
+          fail("same-stream view output copy", cudaGetErrorString(copyErr));
+        }
+        copyDb->writeSpecial();
+      } else {
+        DspThreadState sameStream(primaryProducers.execution, primaryProducers.execution,
+                                  tl_graphExecutionActive, tl_dspReplayActive);
+        NativeOpExecutioner::execTransformAny(
+            LaunchContext::defaultContext(), transform::Assign,
+            LegacyTensorArg::fromArray(arr), LegacyTensorArg::fromArray(copy), nullptr, false);
+        copyDb->writeSpecial();
+      }
+      void* lcStream = dspGetLcDefaultStream();
+      if (lcStream != nullptr && lcStream != primaryProducers.execution) {
+        DspStreamGuard publishScope(nullptr);
+        copyDb->recordSpecialWriteEvent(primaryProducers.execution);
+        platformOrderTargetReaders(copyDb);
+      }
+      DSP_DIAG(MEMORY, "OUTPUT_DELIVERY: plan=%p output=%d array=%p bytes=%zu reused=%d sameStream=1 dense=%d",
+               this, outputIdx, copy, srcLen, (int)reusable, (int)denseView);
+      return copy;
+    }
+  }
+#endif
 
   NDArray* materializedView = nullptr;
   int boundDevice = callerDevice;

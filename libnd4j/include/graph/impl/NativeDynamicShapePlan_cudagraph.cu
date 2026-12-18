@@ -693,6 +693,13 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
       return true;
     };
     if (tl_addrKeyVerifyManagedOnly && !cached->managedSnapIndices.empty()) {
+      extern thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan;
+      extern thread_local int tl_lastStagingAllManagedVerifiedExecCount;
+      if (seg.def.startSlot == 0 && seg.def.endSlot == numSlots_ - 1 &&
+          tl_lastStagingAllManagedVerifiedPlan == this &&
+          tl_lastStagingAllManagedVerifiedExecCount == executeCount_) {
+        return cached->snapKey;
+      }
       bool managedMatch = true;
       for (size_t idx : cached->managedSnapIndices) {
         if (!snapEntryMatches(cached->snapEntries[idx])) {
@@ -4143,6 +4150,8 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     uint64_t placementEpoch = 0;
     bool coversRange = false;
     std::vector<int> outputSlotsToTick;
+    std::vector<int> alwaysTickOutputSlots;
+    std::vector<int> deviceOnlyOutputSlots;
     std::vector<int> writtenInputSlots;
     std::vector<CachedWrittenInputSlot> writtenInputSlotCache;
     std::vector<size_t> step2AuditIndices;
@@ -4239,6 +4248,43 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
           planEntry.step2ZeroNodeCache.push_back(zne);
         }
       }
+      // Partition outputSlotsToTick into:
+      //  - alwaysTickOutputSlots: requested plan outputs and any extra tensor
+      //    inputs of ViewOffsetFn slots (whose lastWriteTick() is observed by
+      //    refreshStaleViewWrappersInSegment or callers), which always advance
+      //    their write tick on every replay.
+      //  - deviceOnlyOutputSlots: purely internal intermediate buffers that
+      //    never escape the plan; once already exclusively device-actual
+      //    (isSpecialActual() && !isPrimaryActual()), skipping redundant atomic
+      //    fetch_add + noteSpecialUse() saves ~400 atomic RMWs per decode step.
+      std::vector<uint8_t> mustAlwaysTick(static_cast<size_t>(std::max(0, totalOutputSlots_)), 0);
+      if (requestedOutputSlotIndices_ != nullptr) {
+        for (int ri = 0; ri < numRequestedOutputs_; ++ri) {
+          const int reqSlot = requestedOutputSlotIndices_[ri];
+          if (reqSlot >= 0 && reqSlot < totalOutputSlots_) {
+            mustAlwaysTick[static_cast<size_t>(reqSlot)] = 1;
+          }
+        }
+      }
+      for (int s = 0; s < numSlots_; ++s) {
+        const NativeSlot& sl = slots_[s];
+        if (!sl.hasValueDependentShape() || sl.wiring.numInputs <= 1 || sl.wiring.inputSourceIndices == nullptr) continue;
+        const auto* opDesc = sl.ident.op != nullptr ? sl.ident.op->getOpDescriptor() : nullptr;
+        if (opDesc == nullptr || opDesc->getViewOffsetFn() == nullptr) continue;
+        for (int ii = 1; ii < sl.wiring.numInputs; ++ii) {
+          const int src = sl.wiring.inputSourceIndices[ii];
+          if (src >= 0 && src < totalOutputSlots_) {
+            mustAlwaysTick[static_cast<size_t>(src)] = 1;
+          }
+        }
+      }
+      for (int outIdx : planEntry.outputSlotsToTick) {
+        if (outIdx >= 0 && outIdx < totalOutputSlots_ && mustAlwaysTick[static_cast<size_t>(outIdx)]) {
+          planEntry.alwaysTickOutputSlots.push_back(outIdx);
+        } else {
+          planEntry.deviceOnlyOutputSlots.push_back(outIdx);
+        }
+      }
       if (tl_fixupPlanCache.size() >= 64) tl_fixupPlanCache.clear();
       tl_fixupPlanCache.push_back(std::move(planEntry));
       cachedPlan = &tl_fixupPlanCache.back();
@@ -4259,17 +4305,27 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
              diagTag, startSlot, endSlot);
   }
   if (cachedPlan != nullptr) {
-    const auto& outSlotsToTick = cachedPlan->outputSlotsToTick;
-    const size_t nTick = outSlotsToTick.size();
-    for (size_t ti = 0; ti < nTick; ++ti) {
+    const auto& alwaysTick = cachedPlan->alwaysTickOutputSlots;
+    for (int outIdx : alwaysTick) {
+      NDArray* arr = outputSlots_[outIdx];
+      if (arr != nullptr && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
+        arr->tickWriteDevice();
+      }
+    }
+    const auto& devOnlyTick = cachedPlan->deviceOnlyOutputSlots;
+    const size_t nDevOnly = devOnlyTick.size();
+    for (size_t ti = 0; ti < nDevOnly; ++ti) {
 #if defined(__GNUC__) || defined(__clang__)
-      if (ti + 2 < nTick) {
-        NDArray* nextArr = outputSlots_[outSlotsToTick[ti + 2]];
+      if (ti + 2 < nDevOnly) {
+        NDArray* nextArr = outputSlots_[devOnlyTick[ti + 2]];
         if (nextArr != nullptr) __builtin_prefetch(nextArr, 0, 1);
       }
 #endif
-      NDArray* arr = outputSlots_[outSlotsToTick[ti]];
-      if (arr != nullptr && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
+      NDArray* arr = outputSlots_[devOnlyTick[ti]];
+      if (arr == nullptr) continue;
+      DataBuffer* db = arr->dataBuffer();
+      if (db == nullptr || db->isClosed()) continue;
+      if (!db->isSpecialActual() || db->isPrimaryActual()) {
         arr->tickWriteDevice();
       }
     }
@@ -5190,12 +5246,16 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   const cudaStream_t alreadyOrderedLcStream = tl_preReplayOrderedLcStream;
   const cudaStream_t alreadyOrderedDspStream = tl_preReplayOrderedDspStream;
   extern thread_local int tl_preReplayCurrentDevice;
+  extern thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan;
+  extern thread_local int tl_lastStagingAllManagedVerifiedExecCount;
   const int hintedCurrentDevice = tl_preReplayCurrentDevice;
   tl_preReplayLcAlreadyOrdered = false;
   tl_preReplayOrderedLcStream = nullptr;
   tl_preReplayOrderedDspStream = nullptr;
   tl_preReplayCurrentDevice = -1;
   tl_lastStagingIssuedDeviceWrites = true;
+  tl_lastStagingAllManagedVerifiedPlan = nullptr;
+  tl_lastStagingAllManagedVerifiedExecCount = -1;
   if (planLifecycle_.isSlotBySlot() || externalInputIsVariable_.empty() || numExt <= 0) {
     tl_lastStagingIssuedDeviceWrites = false;
     return {externalArrays, DspStagingSyncStatus::NOT_REQUIRED, 0, false};
@@ -6583,6 +6643,10 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
     stagingMaintainedThisExec_ = true;
     tl_lastStagingIssuedDeviceWrites = (copiedCount > 0 || reboundCount > 0);
+    if (reboundCount == 0 && skippedOtherDevice == 0) {
+      tl_lastStagingAllManagedVerifiedPlan = this;
+      tl_lastStagingAllManagedVerifiedExecCount = executeCount_;
+    }
     return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
   }
 

@@ -214,6 +214,8 @@ thread_local cudaStream_t tl_preReplayOrderedLcStream = nullptr;
 thread_local cudaStream_t tl_preReplayOrderedDspStream = nullptr;
 thread_local bool tl_lastStagingIssuedDeviceWrites = true;
 thread_local int tl_preReplayCurrentDevice = -1;
+thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan = nullptr;
+thread_local int tl_lastStagingAllManagedVerifiedExecCount = -1;
 
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
@@ -508,8 +510,48 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
           queueRead(ei, "first-frozen-all");
         }
       } else if (!variableExternalInputIndices_.empty()) {
-        for (int idx : variableExternalInputIndices_) {
-          queueRead(idx, "variable-filter");
+        if (executeCount_ >= 2 && !DSP_DIAG_ENABLED(STREAM_SYNC) && !fpRingEnabled_) {
+          // Steady-state zero-alloc scan: most decode replays have every variable
+          // input already special-actual on currentDevice, so avoid populating
+          // readList or calling isEmpty()/lengthOf() unless an input actually needs H2D.
+          bool anyNeedsH2d = false;
+          for (int idx : variableExternalInputIndices_) {
+            if (idx < 0 || idx >= numExt) continue;
+            NDArray* arr = externalArrays[idx];
+            if (arr == nullptr) continue;
+            if (idx < static_cast<int>(deviceWritePending_.size()) && deviceWritePending_[idx]) {
+              continue;
+            }
+            auto* db = arr->dataBuffer();
+            if (db == nullptr) {
+              if (!arr->isEmpty() && arr->lengthOf() > 0) {
+                anyNeedsH2d = true;
+                break;
+              }
+              continue;
+            }
+            if (!externalInputIsPlaceholder_[idx] && db->deviceId() != execCtx->deviceId) {
+              continue;
+            }
+            if (!db->isSpecialActual() || db->special() == nullptr ||
+                (needsStaging && db->deviceId() != currentDevice)) {
+              if (!arr->isEmpty() && arr->lengthOf() > 0) {
+                anyNeedsH2d = true;
+                break;
+              }
+            }
+          }
+          if (anyNeedsH2d) {
+            for (int idx : variableExternalInputIndices_) {
+              queueRead(idx, "variable-filter");
+            }
+          } else {
+            prepared = static_cast<int>(variableExternalInputIndices_.size());
+          }
+        } else {
+          for (int idx : variableExternalInputIndices_) {
+            queueRead(idx, "variable-filter");
+          }
         }
         skipped = numExt - static_cast<int>(variableExternalInputIndices_.size());
         if (skipped < 0) skipped = 0;
