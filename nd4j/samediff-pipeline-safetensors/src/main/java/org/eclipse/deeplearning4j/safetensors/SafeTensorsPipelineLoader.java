@@ -174,7 +174,53 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         Map<String, INDArray> weights = loadFilteredWeights(shardFiles, arch, modelConfig);
         log.info("Loaded {} tensor(s) for SafeTensors architecture '{}' from {} shard(s)",
                 weights.size(), arch.getName(), shardFiles.size());
-        return arch.buildGraph(weights, modelConfig, config);
+        SameDiff graph = arch.buildGraphOwned(weights, modelConfig, config);
+        releaseUnattachedWeights(weights, graph);
+        return graph;
+    }
+
+    /**
+     * Close any raw SafeTensors {@link INDArray} instances that were superseded (dequantized, cast,
+     * split, or sliced) and are no longer referenced by any variable/constant in {@code graph}.
+     * Critical when {@code org.bytedeco.javacpp.nopointergc=true} is set during large-model conversion.
+     */
+    private static void releaseUnattachedWeights(Map<String, INDArray> weights, SameDiff graph) {
+        if (weights == null || weights.isEmpty()) {
+            return;
+        }
+        java.util.IdentityHashMap<org.nd4j.linalg.api.buffer.DataBuffer, Boolean> attachedBuffers =
+                new java.util.IdentityHashMap<>();
+        if (graph != null) {
+            for (org.nd4j.autodiff.samediff.SDVariable v : graph.variables()) {
+                if (v == null) {
+                    continue;
+                }
+                org.nd4j.autodiff.samediff.VariableType vt = v.getVariableType();
+                if (vt != org.nd4j.autodiff.samediff.VariableType.VARIABLE
+                        && vt != org.nd4j.autodiff.samediff.VariableType.CONSTANT) {
+                    continue;
+                }
+                INDArray arr = v.getArr();
+                if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                    attachedBuffers.put(arr.data(), Boolean.TRUE);
+                }
+            }
+        }
+        int released = 0;
+        for (INDArray arr : weights.values()) {
+            if (arr == null || arr.wasClosed()) {
+                continue;
+            }
+            org.nd4j.linalg.api.buffer.DataBuffer buf = arr.data();
+            if (buf == null || !attachedBuffers.containsKey(buf)) {
+                arr.close();
+                released++;
+            }
+        }
+        weights.clear();
+        if (released > 0) {
+            log.info("Released {} superseded raw SafeTensors tensor(s) after graph build", released);
+        }
     }
 
     private static Map<String, Object> parseConfigJson(File configFile) throws IOException {
@@ -269,7 +315,11 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
                                                              Map<String, Object> modelConfig) throws IOException {
         Map<String, INDArray> weights = new LinkedHashMap<>();
         int skipped = 0;
-        for (File shard : shardFiles) {
+        int shardTotal = shardFiles.size();
+        for (int i = 0; i < shardTotal; i++) {
+            File shard = shardFiles.get(i);
+            long shardStart = System.currentTimeMillis();
+            int loadedInShard = 0;
             try (SafeTensorsReader reader = SafeTensorsReader.open(shard)) {
                 for (String name : reader.getTensorNames()) {
                     if (!arch.shouldLoadTensor(name, modelConfig)) {
@@ -277,7 +327,13 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
                         continue;
                     }
                     weights.put(name, reader.readTensor(name));
+                    loadedInShard++;
                 }
+            }
+            if (shardTotal > 1) {
+                log.info("Loaded SafeTensors shard {}/{}: {} ({} tensors in {}ms)",
+                        i + 1, shardTotal, shard.getName(), loadedInShard,
+                        System.currentTimeMillis() - shardStart);
             }
         }
         if (skipped > 0) {

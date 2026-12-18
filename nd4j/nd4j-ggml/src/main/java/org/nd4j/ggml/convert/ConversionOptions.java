@@ -86,6 +86,16 @@ public class ConversionOptions {
     private boolean enableRuntimeLoraHooks = false;
 
     /**
+     * When {@code true}, architecture builders that copy/slice/dequantize caller-supplied weight
+     * tensors (for example, 3-D MoE expert stacks or MLX-quantized embedding tables) may eagerly
+     * close and remove the superseded raw tensors from the input {@code weights} map as soon as
+     * they are consumed. Intended for pipeline loaders that exclusively own the loaded map so
+     * large-model conversion stays near 1x model RAM even with {@code nopointergc=true}.
+     */
+    @Builder.Default
+    private boolean releaseConsumedWeights = false;
+
+    /**
      * Whether to preserve tokenizer information in metadata
      */
     @Builder.Default

@@ -349,6 +349,11 @@ public final class RoutedMoeFfn {
      */
     static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
             Map<String, INDArray> weights, DataType dtype) {
+        return build(sd, input, layerIdx, config, weights, dtype, false);
+    }
+
+    static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+            Map<String, INDArray> weights, DataType dtype, boolean releaseConsumedWeights) {
 
         String prefix = "blk." + layerIdx;
         String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
@@ -409,7 +414,30 @@ public final class RoutedMoeFfn {
             combined = combined == null ? weighted : combined.add("moe_combine" + suffix, weighted);
         }
 
+        if (releaseConsumedWeights) {
+            releaseStackAndMlxCompanions(weights, prefix + ".ffn_gate_up_exps.weight");
+            releaseStackAndMlxCompanions(weights, gateStackKey);
+            releaseStackAndMlxCompanions(weights, upStackKey);
+            releaseStackAndMlxCompanions(weights, downStackKey);
+        }
+
         return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
+    }
+
+    private static void releaseStackAndMlxCompanions(Map<String, INDArray> weights, String key) {
+        if (weights == null || key == null) {
+            return;
+        }
+        closeIfPresent(weights.remove(key));
+        closeIfPresent(weights.remove(key + QuantizedLinear.MLX_AFFINE_SCALES));
+        closeIfPresent(weights.remove(key + QuantizedLinear.MLX_AFFINE_BIASES));
+        // Note: MLX_AFFINE_META is a tiny 3-long array shared across experts; leave it intact.
+    }
+
+    private static void closeIfPresent(INDArray arr) {
+        if (arr != null && !arr.wasClosed()) {
+            arr.close();
+        }
     }
 
     private static boolean hasMlxAffineCompanions(Map<String, INDArray> weights, String key) {

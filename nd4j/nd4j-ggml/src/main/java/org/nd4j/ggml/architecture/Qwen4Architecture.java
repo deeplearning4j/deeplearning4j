@@ -202,11 +202,13 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         return raw;
     }
 
+    private boolean releaseConsumedWeights = false;
+
     @Override
     protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
                                           ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
         if (config.getNumExperts() > 0) {
-            return RoutedMoeFfn.build(sd, ffnNormed, layerIdx, config, weights, dtype);
+            return RoutedMoeFfn.build(sd, ffnNormed, layerIdx, config, weights, dtype, releaseConsumedWeights);
         }
         return buildSwiGLUFFN(sd, ffnNormed, layerIdx, config, weights, dtype);
     }
@@ -214,6 +216,16 @@ public class Qwen4Architecture extends LLaMAArchitecture {
     @Override
     public SameDiff buildGraph(SameDiff sd, ArchitectureConfig config,
                                Map<String, INDArray> weights, ConversionOptions options) {
+        this.releaseConsumedWeights = options != null && options.isReleaseConsumedWeights();
+        try {
+            return buildGraphInternal(sd, config, weights, options);
+        } finally {
+            this.releaseConsumedWeights = false;
+        }
+    }
+
+    private SameDiff buildGraphInternal(SameDiff sd, ArchitectureConfig config,
+                                        Map<String, INDArray> weights, ConversionOptions options) {
         DataType dtype = options.getTargetDataType();
         int hc = Math.max(1, config.getHyperConnectionCount());
         int hiddenSize = config.getHiddenSize();

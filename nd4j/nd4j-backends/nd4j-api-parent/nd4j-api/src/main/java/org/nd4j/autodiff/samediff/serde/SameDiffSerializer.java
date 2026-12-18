@@ -1385,6 +1385,10 @@ public class SameDiffSerializer {
      * @return The created or populated SameDiff instance.
      * @throws IOException If loading fails.
      */
+    static SameDiff loadSingleSdnbFile(@NonNull File file, boolean loadUpdaterState) throws IOException {
+        return loadInternal(file, loadUpdaterState, null);
+    }
+
     private static SameDiff loadInternal(@NonNull File file, boolean loadUpdaterState, SameDiff existingSD) throws IOException {
         log.info("Loading internal format from file: {}", file.getAbsolutePath());
         Map<String, Pair<Long, Long>> manifest = null;

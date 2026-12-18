@@ -134,10 +134,23 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     @Override
     public SameDiff buildGraph(Map<String, INDArray> weights, Map<String, Object> config,
                                PipelineLoader.LoadConfig loadConfig) {
+        return buildGraphWithOwnership(weights, config, loadConfig, false);
+    }
+
+    @Override
+    public SameDiff buildGraphOwned(Map<String, INDArray> weights, Map<String, Object> config,
+                                    PipelineLoader.LoadConfig loadConfig) {
+        return buildGraphWithOwnership(weights, config, loadConfig, true);
+    }
+
+    private SameDiff buildGraphWithOwnership(Map<String, INDArray> weights, Map<String, Object> config,
+                                             PipelineLoader.LoadConfig loadConfig,
+                                             boolean releaseConsumedWeights) {
         Map<String, Object> textCfg = extractTextConfig(config);
         DataType targetDtype = resolveTargetDataType(loadConfig, config, textCfg);
         ConversionOptions options = ConversionOptions.forInference();
         options.setTargetDataType(targetDtype);
+        options.setReleaseConsumedWeights(releaseConsumedWeights);
         return buildGraph(weights, config, options);
     }
 
@@ -153,7 +166,9 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         ConversionOptions effectiveOptions = options != null ? options : ConversionOptions.forInference();
         DataType targetDtype = effectiveOptions.getTargetDataType();
 
-        Map<String, INDArray> canonical = translateWeights(weights, archConfig, fp8BlockSize, targetDtype, mlxQuantCfg);
+        Map<String, INDArray> canonical = translateWeights(
+                weights, archConfig, fp8BlockSize, targetDtype, mlxQuantCfg,
+                effectiveOptions.isReleaseConsumedWeights());
         if (archConfig.getNumMtpLayers() > 0) {
             String ehKey = "blk." + archConfig.getNumLayers() + ".nextn.eh_proj.weight";
             if (!canonical.containsKey(ehKey)) {
@@ -375,6 +390,15 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                                                          long[] fp8BlockSize,
                                                          DataType targetDtype,
                                                          Map<String, Object> mlxQuantCfg) {
+        return translateWeights(hfWeights, config, fp8BlockSize, targetDtype, mlxQuantCfg, false);
+    }
+
+    public static Map<String, INDArray> translateWeights(Map<String, INDArray> hfWeights,
+                                                         ArchitectureConfig config,
+                                                         long[] fp8BlockSize,
+                                                         DataType targetDtype,
+                                                         Map<String, Object> mlxQuantCfg,
+                                                         boolean releaseConsumedWeights) {
         Map<String, INDArray> out = new LinkedHashMap<>();
         String lmPrefix = detectLanguageModelPrefix(hfWeights);
         Map<String, Object> quantCfg = mlxQuantCfg != null ? mlxQuantCfg : Map.of();
@@ -383,7 +407,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         String embKey = lmPrefix + "embed_tokens.weight";
         if (hfWeights.containsKey(embKey)) {
             out.put("token_embd.weight",
-                    dequantizeIfMlxAffine(hfWeights, embKey, quantCfg, targetDtype));
+                    dequantizeIfMlxAffine(hfWeights, embKey, quantCfg, targetDtype, releaseConsumedWeights));
         }
         putWeightAny(out, hfWeights, "output.weight", fp8BlockSize, targetDtype, quantCfg,
                 "lm_head.weight", "language_model.lm_head.weight", lmPrefix + "lm_head.weight");
@@ -402,7 +426,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 lmPrefix + "norm.weight");
 
         // Shared PLE table (monolithic, ngram_embedding.shard_*, ngram_embedding.shards.*, or ngram_embedding_parts.*)
-        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config, targetDtype, quantCfg);
+        assemblePleEmbeddingTable(out, hfWeights, lmPrefix, config, targetDtype, quantCfg, releaseConsumedWeights);
 
         // Trunk layers 0 .. numLayers - 1
         int numLayers = config.getNumLayers();
@@ -431,9 +455,13 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
             // Official HF Qwen4Exp splits eh_proj into mtp.fc_embedding.weight [D,D] and mtp.fc_hidden.weight [D,D]
             if (hfWeights.containsKey("mtp.fc_embedding.weight") && hfWeights.containsKey("mtp.fc_hidden.weight")) {
-                INDArray fcEmb = dequantizeIfMlxAffine(hfWeights, "mtp.fc_embedding.weight", quantCfg, targetDtype);
-                INDArray fcHid = dequantizeIfMlxAffine(hfWeights, "mtp.fc_hidden.weight", quantCfg, targetDtype);
+                INDArray fcEmb = dequantizeIfMlxAffine(hfWeights, "mtp.fc_embedding.weight", quantCfg, targetDtype, releaseConsumedWeights);
+                INDArray fcHid = dequantizeIfMlxAffine(hfWeights, "mtp.fc_hidden.weight", quantCfg, targetDtype, releaseConsumedWeights);
                 INDArray fusedEh = Nd4j.concat(1, fcEmb, fcHid);
+                if (releaseConsumedWeights) {
+                    if (fcEmb != null && !fcEmb.wasClosed()) fcEmb.close();
+                    if (fcHid != null && !fcHid.wasClosed()) fcHid.close();
+                }
                 out.put(nextnPrefix + "eh_proj.weight", fusedEh);
             } else {
                 putWeightAny(out, hfWeights, nextnPrefix + "eh_proj.weight", fp8BlockSize, targetDtype, quantCfg,
@@ -454,7 +482,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             // Optional dedicated MTP embedding / head weights
             if (hfWeights.containsKey("mtp.embed_tokens.weight")) {
                 out.put(nextnPrefix + "embed_tokens.weight",
-                        dequantizeIfMlxAffine(hfWeights, "mtp.embed_tokens.weight", quantCfg, targetDtype));
+                        dequantizeIfMlxAffine(hfWeights, "mtp.embed_tokens.weight", quantCfg, targetDtype, releaseConsumedWeights));
             }
             putWeightAny(out, hfWeights, nextnPrefix + "shared_head_head.weight", fp8BlockSize, targetDtype, quantCfg,
                     "mtp.shared_head.head.weight", "mtp.lm_head.weight");
@@ -514,7 +542,8 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         putConv1dWeightAny(out, hfWeights, blk + "ssm_conv1d.weight", targetDtype,
                 hfLayer + "linear_attn.conv1d.weight");
         if (hfWeights.containsKey(hfLayer + "linear_attn.A_log")) {
-            INDArray aLog = hfWeights.get(hfLayer + "linear_attn.A_log").castTo(DataType.FLOAT);
+            INDArray rawALog = hfWeights.get(hfLayer + "linear_attn.A_log");
+            INDArray aLog = rawALog.dataType() == DataType.FLOAT ? rawALog.dup() : rawALog.castTo(DataType.FLOAT);
             out.put(blk + "ssm_a", Transforms.exp(aLog, true).negi());
         }
         if (hfWeights.containsKey(hfLayer + "linear_attn.dt_bias")) {
@@ -665,7 +694,8 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
     private static void assemblePleEmbeddingTable(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                                   String lmPrefix, ArchitectureConfig config,
-                                                  DataType targetDtype, Map<String, Object> quantCfg) {
+                                                  DataType targetDtype, Map<String, Object> quantCfg,
+                                                  boolean releaseConsumedWeights) {
         if (config.getPleLayerIds() == null || config.getPleLayerIds().isEmpty()) {
             return;
         }
@@ -680,7 +710,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         String monoKey = pleEmbPrefix + "ngram_embedding.weight";
         if (hfWeights.containsKey(monoKey)) {
             out.put("per_layer_token_embd.weight",
-                    dequantizeIfMlxAffine(hfWeights, monoKey, quantCfg, targetDtype));
+                    dequantizeIfMlxAffine(hfWeights, monoKey, quantCfg, targetDtype, releaseConsumedWeights));
             return;
         }
 
@@ -697,7 +727,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         }
         if (partKeys.size() == 1) {
             out.put("per_layer_token_embd.weight",
-                    dequantizeIfMlxAffine(hfWeights, partKeys.get(0), quantCfg, targetDtype));
+                    dequantizeIfMlxAffine(hfWeights, partKeys.get(0), quantCfg, targetDtype, releaseConsumedWeights));
             return;
         }
 
@@ -715,10 +745,15 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         for (String key : partKeys) {
             INDArray raw = hfWeights.get(key);
             long rows = raw.size(0);
-            INDArray src = dequantizeIfMlxAffine(hfWeights, key, quantCfg, tableDtype);
+            INDArray src = dequantizeIfMlxAffine(hfWeights, key, quantCfg, tableDtype, releaseConsumedWeights);
             combined.get(NDArrayIndex.interval(rowOffset, rowOffset + rows), NDArrayIndex.all()).assign(src);
-            if (src != raw) {
-                src.close();
+            if (src != raw || releaseConsumedWeights) {
+                if (src != null && !src.wasClosed()) {
+                    src.close();
+                }
+                if (releaseConsumedWeights) {
+                    hfWeights.remove(key);
+                }
             }
             rowOffset += rows;
         }
@@ -837,6 +872,12 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
 
     private static INDArray dequantizeIfMlxAffine(Map<String, INDArray> hfWeights, String weightKey,
                                                   Map<String, Object> quantCfg, DataType targetDtype) {
+        return dequantizeIfMlxAffine(hfWeights, weightKey, quantCfg, targetDtype, false);
+    }
+
+    private static INDArray dequantizeIfMlxAffine(Map<String, INDArray> hfWeights, String weightKey,
+                                                  Map<String, Object> quantCfg, DataType targetDtype,
+                                                  boolean releaseConsumedWeights) {
         INDArray arr = hfWeights.get(weightKey);
         if (arr == null) {
             return null;
@@ -850,15 +891,33 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 DataType outType = targetDtype != null
                         ? targetDtype
                         : (scales.dataType().isFPType() ? scales.dataType() : DataType.BFLOAT16);
-                return dequantizeMlxAffine2d(arr, scales, biases, groupSize, outType);
+                INDArray dequantized = dequantizeMlxAffine2d(arr, scales, biases, groupSize, outType);
+                if (releaseConsumedWeights) {
+                    closeRemoved(hfWeights, weightKey);
+                    closeRemoved(hfWeights, base + ".scales");
+                    closeRemoved(hfWeights, base + ".biases");
+                }
+                return dequantized;
             }
         }
-        return convertDenseWeight(arr, targetDtype);
+        INDArray converted = convertDenseWeight(arr, targetDtype);
+        if (releaseConsumedWeights && converted != arr) {
+            closeRemoved(hfWeights, weightKey);
+        }
+        return converted;
+    }
+
+    private static void closeRemoved(Map<String, INDArray> map, String key) {
+        INDArray removed = map.remove(key);
+        if (removed != null && !removed.wasClosed()) {
+            removed.close();
+        }
     }
 
     /**
-     * Strip-wise CPU dequantization of an MLX affine-quantized 2D table (used for {@code embed_tokens},
-     * PLE n-gram embedding shards, and MTP {@code fc_embedding/fc_hidden}) with bounded temporary heap.
+     * Strip-wise parallel CPU dequantization of an MLX affine-quantized 2D table (used for
+     * {@code embed_tokens}, PLE n-gram embedding shards, and MTP {@code fc_embedding/fc_hidden})
+     * with bounded temporary heap and zero leaked intermediate native buffers.
      */
     static INDArray dequantizeMlxAffine2d(INDArray packedW, INDArray scales, INDArray biases,
                                           int groupSize, DataType targetDtype) {
@@ -878,10 +937,12 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         for (long r0 = 0; r0 < rows; r0 += stripRows) {
             int count = (int) Math.min(stripRows, rows - r0);
             INDArray wSlice = packedW.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all()).dup('c');
-            INDArray sSlice = scales.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all())
-                    .castTo(DataType.FLOAT).dup('c');
-            INDArray bSlice = biases.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all())
-                    .castTo(DataType.FLOAT).dup('c');
+            INDArray sView = scales.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all());
+            INDArray sCast = sView.dataType() == DataType.FLOAT ? sView : sView.castTo(DataType.FLOAT);
+            INDArray sSlice = (sCast != sView && sCast.ordering() == 'c') ? sCast : sCast.dup('c');
+            INDArray bView = biases.get(NDArrayIndex.interval(r0, r0 + count), NDArrayIndex.all());
+            INDArray bCast = bView.dataType() == DataType.FLOAT ? bView : bView.castTo(DataType.FLOAT);
+            INDArray bSlice = (bCast != bView && bCast.ordering() == 'c') ? bCast : bCast.dup('c');
             try {
                 int[] wData = wSlice.data().asInt();
                 float[] sData = sSlice.data().asFloat();
@@ -890,7 +951,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 int pK = (int) packedK;
                 int nG = (int) numGroups;
                 int lK = (int) logicalK;
-                for (int r = 0; r < count; r++) {
+                java.util.function.IntConsumer unpackRow = r -> {
                     int wRow = r * pK;
                     int sbRow = r * nG;
                     int oRow = r * lK;
@@ -898,21 +959,44 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                         float sc = sData[sbRow + g];
                         float bi = bData[sbRow + g];
                         int kBase = g * groupSize;
-                        for (int j = 0; j < groupSize; j++) {
-                            int k = kBase + j;
-                            int bitPos = k * bits;
-                            int wordIdx = bitPos >>> 5;
-                            int bitOff = bitPos & 31;
-                            int w0 = wData[wRow + wordIdx];
-                            int q;
-                            if (bitOff + bits <= 32) {
-                                q = (w0 >>> bitOff) & mask;
-                            } else {
-                                int w1 = wData[wRow + wordIdx + 1];
-                                q = ((w0 >>> bitOff) | (w1 << (32 - bitOff))) & mask;
+                        if (bits == 4) {
+                            for (int j = 0; j < groupSize; j += 8) {
+                                int k = kBase + j;
+                                int word = wData[wRow + (k >>> 3)];
+                                int base = oRow + k;
+                                outBuf[base]     = ((word)        & 0xF) * sc + bi;
+                                outBuf[base + 1] = ((word >>> 4)  & 0xF) * sc + bi;
+                                outBuf[base + 2] = ((word >>> 8)  & 0xF) * sc + bi;
+                                outBuf[base + 3] = ((word >>> 12) & 0xF) * sc + bi;
+                                outBuf[base + 4] = ((word >>> 16) & 0xF) * sc + bi;
+                                outBuf[base + 5] = ((word >>> 20) & 0xF) * sc + bi;
+                                outBuf[base + 6] = ((word >>> 24) & 0xF) * sc + bi;
+                                outBuf[base + 7] = ((word >>> 28) & 0xF) * sc + bi;
                             }
-                            outBuf[oRow + k] = q * sc + bi;
+                        } else {
+                            for (int j = 0; j < groupSize; j++) {
+                                int k = kBase + j;
+                                int bitPos = k * bits;
+                                int wordIdx = bitPos >>> 5;
+                                int bitOff = bitPos & 31;
+                                int w0 = wData[wRow + wordIdx];
+                                int q;
+                                if (bitOff + bits <= 32) {
+                                    q = (w0 >>> bitOff) & mask;
+                                } else {
+                                    int w1 = wData[wRow + wordIdx + 1];
+                                    q = ((w0 >>> bitOff) | (w1 << (32 - bitOff))) & mask;
+                                }
+                                outBuf[oRow + k] = q * sc + bi;
+                            }
                         }
+                    }
+                };
+                if ((long) count * lK >= 1_000_000L) {
+                    java.util.stream.IntStream.range(0, count).parallel().forEach(unpackRow);
+                } else {
+                    for (int r = 0; r < count; r++) {
+                        unpackRow.accept(r);
                     }
                 }
                 INDArray stripFp32 = Nd4j.create(outBuf, new long[]{count, logicalK}, 'c');
@@ -927,7 +1011,13 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 }
             } finally {
                 wSlice.close();
+                if (sSlice != sCast && sCast != sView) {
+                    sCast.close();
+                }
                 sSlice.close();
+                if (bSlice != bCast && bCast != bView) {
+                    bCast.close();
+                }
                 bSlice.close();
             }
         }
@@ -972,7 +1062,8 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         for (String hfKey : hfKeys) {
             INDArray arr = hfWeights.get(hfKey);
             if (arr != null) {
-                out.put(canonicalKey, arr.castTo(DataType.FLOAT).addi(1.0f));
+                INDArray f = arr.dataType() == DataType.FLOAT ? arr.dup() : arr.castTo(DataType.FLOAT);
+                out.put(canonicalKey, f.addi(1.0f));
                 return;
             }
         }
@@ -986,7 +1077,11 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 INDArray shaped = (arr.rank() == 3 && arr.size(1) == 1)
                         ? arr.reshape(arr.size(0), arr.size(2)).dup()
                         : arr;
-                out.put(canonicalKey, convertDenseWeight(shaped, targetDtype));
+                INDArray converted = convertDenseWeight(shaped, targetDtype);
+                if (shaped != arr && converted != shaped && !shaped.wasClosed()) {
+                    shaped.close();
+                }
+                out.put(canonicalKey, converted);
                 return;
             }
         }

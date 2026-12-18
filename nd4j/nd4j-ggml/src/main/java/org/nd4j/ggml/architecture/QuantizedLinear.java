@@ -285,7 +285,10 @@ public final class QuantizedLinear {
         SDVariable sF = GGMLDTypePolicy.castTo(scaleVar, name + "_s_f", accumType);
 
         SDVariable deqF;
-        if (n % blockN == 0 && k % blockK == 0) {
+        if (!is3d && (blockN == 1 || blockN == n) && blockK == k) {
+            // Per-channel [N, 1] or per-tensor [1, 1] FP8 scale broadcasts directly over [N, K].
+            deqF = wF.mul(sF);
+        } else if (n % blockN == 0 && k % blockK == 0) {
             if (is3d) {
                 SDVariable w5 = wF.reshape(experts, nb, blockN, kb, blockK);
                 SDVariable s5 = sF.reshape(experts, nb, 1, kb, 1);

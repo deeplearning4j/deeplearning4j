@@ -10,11 +10,15 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.ggml.architecture.Qwen4Architecture;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MlxAffineLinear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.linalg.ops.transforms.Transforms;
@@ -276,7 +280,7 @@ public class TestMlxAffineLinear {
 
     @Test
     @DisplayName("Qwen4SafeTensorsBuilder loads MLX-4bit checkpoint (language_model.model., switch_mlp 4/5-bit, PLE shards) with exact parity")
-    void testQwen4Mlx4BitMoeSafeTensorsEndToEndParity() {
+    void testQwen4Mlx4BitMoeSafeTensorsEndToEndParity() throws Exception {
         Random rng = new Random(2026);
         int D = 64, hc = 2, hcD = hc * D, lo = 32, moeInter = 64, sharedInter = 64, numExperts = 3;
         int groupSize = 32;
@@ -471,5 +475,42 @@ public class TestMlxAffineLinear {
         INDArray denseLogits = sdDense.outputSingle(feed, "lm_logits_last");
         assertArrayEquals(new long[]{1, 1, 64}, mlxLogits.shape());
         assertClose(denseLogits, mlxLogits, 1e-3f, "Qwen4 MLX-4bit MoE end-to-end logits parity");
+
+        // Packed MLX graphs must be guarded by GraphOptimizer (no dup() round-trip) and
+        // validate cleanly via lightweight SDZSerializer.validateArchive().
+        assertEquals(1, new MlxAffineLinear().getNumOutputs());
+        assertEquals(1, new ModelOptFp8Linear().getNumOutputs());
+        assertEquals(1, new ModelOptNvfp4Linear().getNumOutputs());
+        SameDiff optimized = GraphOptimizer.optimize(sdMlx, sdMlx.outputs());
+        assertTrue(optimized == sdMlx,
+                "GraphOptimizer must return mlx_affine_linear graph unoptimized without dup()");
+
+        java.nio.file.Path tmpSdz = java.nio.file.Files.createTempFile("qwen4-mlx-validate-", ".sdz");
+        try {
+            SDZSerializer.save(sdMlx, tmpSdz.toFile(), false, Map.of("source_format", "safetensors"));
+            int validatedOps = SDZSerializer.validateArchive(tmpSdz.toFile());
+            assertEquals(sdMlx.ops().length, validatedOps,
+                    "SDZSerializer.validateArchive must match saved graph op count");
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpSdz);
+        }
+
+        // Owned build with releaseConsumedWeights=true must close superseded 3D MoE stacks & raw
+        // quantized embeddings while preserving exact logits parity.
+        INDArray rawEmbed = mlxHf.get(p + "embed_tokens.weight");
+        INDArray rawExpertGateStack = mlxHf.get(p + "layers.0.mlp.switch_mlp.gate_proj.weight");
+        ConversionOptions ownedOpts = ConversionOptions.forInference();
+        ownedOpts.setTargetDataType(DataType.FLOAT);
+        ownedOpts.setReleaseConsumedWeights(true);
+        SameDiff sdOwned = builder.buildGraph(mlxHf, rootCfg, ownedOpts);
+        try {
+            assertTrue(rawEmbed.wasClosed(), "Raw MLX embed_tokens must be closed when releaseConsumedWeights=true");
+            assertTrue(rawExpertGateStack.wasClosed(),
+                    "Raw 3D MoE gate stack must be closed after per-expert slicing when releaseConsumedWeights=true");
+            INDArray ownedLogits = sdOwned.outputSingle(feed, "lm_logits_last");
+            assertClose(denseLogits, ownedLogits, 1e-3f, "Qwen4 MLX-4bit MoE owned-weights logits parity");
+        } finally {
+            sdOwned.close();
+        }
     }
 }

@@ -48,6 +48,11 @@ public class ModelOptFp8Linear extends DynamicCustomOp {
     }
 
     @Override
+    public int getNumOutputs() {
+        return 1;
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkArgument(inputDataTypes != null && inputDataTypes.size() == 4,
                 "ModelOptFp8Linear requires four input dtypes");

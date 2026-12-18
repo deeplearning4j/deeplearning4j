@@ -77,6 +77,17 @@ public interface SafeTensorsArchitecture {
     }
 
     /**
+     * Build a SameDiff compute graph taking ownership of {@code weights}. Implementations may
+     * eagerly close and remove raw input tensors once they are dequantized, cast, split, or sliced
+     * into the graph, keeping peak native memory near 1x model size on large models even when
+     * {@code nopointergc=true}. Callers that retain {@code weights} must use {@link #buildGraph}.
+     */
+    default SameDiff buildGraphOwned(Map<String, INDArray> weights, Map<String, Object> config,
+                                     PipelineLoader.LoadConfig loadConfig) {
+        return buildGraph(weights, config, loadConfig);
+    }
+
+    /**
      * Predicate allowing an architecture builder to skip unneeded tensors (e.g. vision encoder weights
      * in a text-only LLM conversion) before reading them from disk.
      */

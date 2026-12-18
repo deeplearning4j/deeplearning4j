@@ -46,6 +46,11 @@ public class MlxAffineLinear extends DynamicCustomOp {
     }
 
     @Override
+    public int getNumOutputs() {
+        return 1;
+    }
+
+    @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkArgument(inputDataTypes != null && inputDataTypes.size() == 4,
                 "MlxAffineLinear requires four input dtypes (x, w, scales, biases)");

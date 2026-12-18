@@ -535,6 +535,7 @@ public class SDZSerializer {
                     }
 
                     // Extract using ZipFile.getInputStream (random access, no sequential decompression)
+                    boolean enforceZipBombLimit = entry.getMethod() != ZipEntry.STORED;
                     try (InputStream zis = zipFile.getInputStream(entry);
                          FileOutputStream fos = new FileOutputStream(entryFile);
                          BufferedOutputStream bos = new BufferedOutputStream(fos, 1024 * 1024)) {
@@ -542,7 +543,7 @@ public class SDZSerializer {
                         int len;
                         while ((len = zis.read(extractBuffer)) > 0) {
                             totalWritten += len;
-                            if (totalWritten > maxTotalUncompressedSize) {
+                            if (enforceZipBombLimit && totalWritten > maxTotalUncompressedSize) {
                                 throw new IOException("Uncompressed size exceeds limit: " + maxTotalUncompressedSize);
                             }
                             bos.write(extractBuffer, 0, len);
@@ -640,6 +641,7 @@ public class SDZSerializer {
                         throw new IOException("Zip Slip: " + entry.getName());
                     }
 
+                    boolean enforceZipBombLimit = entry.getMethod() != ZipEntry.STORED;
                     try (InputStream zis = zipFile.getInputStream(entry);
                          FileOutputStream fos = new FileOutputStream(entryFile);
                          BufferedOutputStream bos = new BufferedOutputStream(fos, 1024 * 1024)) {
@@ -647,7 +649,7 @@ public class SDZSerializer {
                         int len;
                         while ((len = zis.read(extractBuffer)) > 0) {
                             totalWritten += len;
-                            if (totalWritten > maxTotalUncompressedSize) {
+                            if (enforceZipBombLimit && totalWritten > maxTotalUncompressedSize) {
                                 throw new IOException("Uncompressed size exceeds limit");
                             }
                             bos.write(extractBuffer, 0, len);
@@ -702,6 +704,163 @@ public class SDZSerializer {
         // Use intelligent loading with automatic context
         try (ModelLoadingContext context = ModelLoadingContext.forModel(modelZipFile)) {
             return load(modelZipFile, loadUpdaterState, context);
+        }
+    }
+
+    /**
+     * Lightweight post-save validation of a {@code .sdz} archive without loading all weight shards
+     * into memory. Verifies ZIP central directory integrity, Zip Slip and entry bounds, every
+     * {@code .sdnb} entry's 32-byte SDNB header/manifest offsets, shard continuity
+     * ({@code shard0..shard(N-1)}), and deserializes ONLY the graph-structure shard (or single
+     * {@code .sdnb} file if unsharded) to return the validated op count.
+     *
+     * @param modelZipFile Path to the {@code .sdz} archive to validate.
+     * @return Number of ops present in the validated graph structure.
+     * @throws IOException If the archive is corrupt, incomplete, or its graph shard fails to load.
+     */
+    public static int validateArchive(@NonNull File modelZipFile) throws IOException {
+        Preconditions.checkNotNull(modelZipFile, "Model ZIP file path cannot be null.");
+        if (!modelZipFile.exists() || !modelZipFile.isFile() || !isZipFile(modelZipFile)) {
+            throw new IOException("File is not a valid ZIP archive: " + modelZipFile.getAbsolutePath());
+        }
+
+        java.util.regex.Pattern shardPattern = java.util.regex.Pattern.compile(
+                "^(.+)\\.shard(\\d+)-of-(\\d+)\\" + INTERNAL_SDNB_EXTENSION + "$");
+        ZipEntry graphEntry = null;
+        int declaredShardTotal = -1;
+        java.util.Set<Integer> foundShards = new java.util.HashSet<>();
+        int validSdnbEntries = 0;
+
+        Path tempDir = createWorkingDirectory(modelZipFile, "sdz-serializer-validate-");
+        File tempDirFile = tempDir.toFile();
+        String canonicalTempPath = tempDirFile.getCanonicalPath();
+        ModelLoadExecutionScope executionScope = suppressDspDuringModelLoad();
+        try (java.util.zip.ZipFile zipFile = new java.util.zip.ZipFile(modelZipFile)) {
+            java.util.Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            int entryCount = 0;
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                entryCount++;
+                if (entryCount > maxZipEntries) {
+                    throw new IOException("Too many ZIP entries: " + entryCount + ", max: " + maxZipEntries);
+                }
+                if (entry.isDirectory()) {
+                    continue;
+                }
+                File target = new File(tempDirFile, entry.getName());
+                if (!target.getCanonicalPath().startsWith(canonicalTempPath + File.separator)) {
+                    throw new IOException("Zip Slip: " + entry.getName());
+                }
+
+                long entrySize = entry.getSize();
+                if (entrySize >= 0 && entrySize < SDNB_HEADER_SIZE) {
+                    continue;
+                }
+
+                byte[] headerBytes = new byte[(int) SDNB_HEADER_SIZE];
+                int readTotal = 0;
+                try (InputStream zis = zipFile.getInputStream(entry)) {
+                    while (readTotal < headerBytes.length) {
+                        int n = zis.read(headerBytes, readTotal, headerBytes.length - readTotal);
+                        if (n < 0) {
+                            break;
+                        }
+                        readTotal += n;
+                    }
+                }
+                if (readTotal < SDNB_HEADER_SIZE) {
+                    continue;
+                }
+                ByteBuffer hdr = ByteBuffer.wrap(headerBytes).order(ByteOrder.BIG_ENDIAN);
+                byte[] magic = new byte[SDNB_MAGIC.length];
+                hdr.get(magic);
+                if (!Arrays.equals(SDNB_MAGIC, magic)) {
+                    continue;
+                }
+                int version = hdr.getInt();
+                long manifestOffset = hdr.getLong();
+                long manifestLength = hdr.getLong();
+                long metadataOffset = hdr.getLong();
+                if (version != 1 || metadataOffset != SDNB_HEADER_SIZE
+                        || manifestOffset < SDNB_HEADER_SIZE || manifestLength < 0
+                        || (entrySize >= 0 && (manifestOffset > entrySize
+                        || manifestLength > entrySize - manifestOffset))) {
+                    throw new IOException("Corrupt SDNB header in ZIP entry '" + entry.getName()
+                            + "' (version=" + version + ", metadataOffset=" + metadataOffset
+                            + ", manifestOffset=" + manifestOffset + ", manifestLength=" + manifestLength
+                            + ", entrySize=" + entrySize + ")");
+                }
+
+                validSdnbEntries++;
+                String fileName = new File(entry.getName()).getName();
+                java.util.regex.Matcher matcher = shardPattern.matcher(fileName);
+                if (matcher.matches()) {
+                    int shardIdx = Integer.parseInt(matcher.group(2));
+                    int shardTotal = Integer.parseInt(matcher.group(3));
+                    if (declaredShardTotal < 0) {
+                        declaredShardTotal = shardTotal;
+                    } else if (declaredShardTotal != shardTotal) {
+                        throw new IOException("Inconsistent SDNB shard count in ZIP: "
+                                + declaredShardTotal + " vs " + shardTotal);
+                    }
+                    foundShards.add(shardIdx);
+                    if (shardIdx == 0) {
+                        graphEntry = entry;
+                    }
+                } else if (graphEntry == null) {
+                    graphEntry = entry;
+                }
+            }
+
+            if (validSdnbEntries == 0 || graphEntry == null) {
+                throw new IOException("No valid SDNB graph entry found in ZIP: " + modelZipFile.getAbsolutePath());
+            }
+            if (declaredShardTotal > 0) {
+                if (foundShards.size() != declaredShardTotal) {
+                    throw new IOException("Incomplete SDNB shard set in ZIP: found "
+                            + foundShards.size() + " of " + declaredShardTotal);
+                }
+                for (int i = 0; i < declaredShardTotal; i++) {
+                    if (!foundShards.contains(i)) {
+                        throw new IOException("Missing SDNB shard " + i + " of " + declaredShardTotal
+                                + " in ZIP: " + modelZipFile.getAbsolutePath());
+                    }
+                }
+            }
+
+            File extractedGraph = new File(tempDirFile, new File(graphEntry.getName()).getName());
+            byte[] copyBuf = new byte[1024 * 1024];
+            boolean enforceZipBombLimit = graphEntry.getMethod() != ZipEntry.STORED;
+            try (InputStream zis = zipFile.getInputStream(graphEntry);
+                 FileOutputStream fos = new FileOutputStream(extractedGraph);
+                 BufferedOutputStream bos = new BufferedOutputStream(fos, 1024 * 1024)) {
+                long totalWritten = 0;
+                int len;
+                while ((len = zis.read(copyBuf)) > 0) {
+                    totalWritten += len;
+                    if (enforceZipBombLimit && totalWritten > maxTotalUncompressedSize) {
+                        throw new IOException("Uncompressed size exceeds limit: " + maxTotalUncompressedSize);
+                    }
+                    bos.write(copyBuf, 0, len);
+                }
+            }
+
+            SameDiff graphOnly = SameDiffSerializer.loadSingleSdnbFile(extractedGraph, false);
+            if (graphOnly == null) {
+                throw new IOException("Graph shard deserialization returned null for: " + modelZipFile.getAbsolutePath());
+            }
+            try {
+                return graphOnly.ops() == null ? 0 : graphOnly.ops().length;
+            } finally {
+                graphOnly.close();
+            }
+        } finally {
+            try {
+                FileUtils.deleteDirectory(tempDirFile);
+            } catch (IOException e) {
+                log.warn("Failed to delete temporary validation directory: {}", tempDirFile, e);
+            }
+            executionScope.close();
         }
     }
 
@@ -910,8 +1069,11 @@ public class SDZSerializer {
                     }
                 }
 
-                // Check if claimed uncompressed size would exceed limit
-                if (uncompressedSize > 0 && (totalBytesExtracted + uncompressedSize) > maxTotalUncompressedSize) {
+                // Check if claimed uncompressed size would exceed limit (skip for STORED entries
+                // where compressed == uncompressed on disk so zip-bomb amplification is impossible).
+                boolean enforceZipBombLimit = entry.getMethod() != ZipEntry.STORED;
+                if (enforceZipBombLimit && uncompressedSize > 0
+                        && (totalBytesExtracted + uncompressedSize) > maxTotalUncompressedSize) {
                     throw new IOException("Potential zip bomb detected: total uncompressed size would exceed limit. " +
                             "Entry '" + entryName + "' claims " + uncompressedSize + " bytes, " +
                             "which would bring total to " + (totalBytesExtracted + uncompressedSize) + " bytes. " +
@@ -940,7 +1102,7 @@ public class SDZSerializer {
                             totalBytesExtracted += len;
 
                             // Check limit during extraction
-                            if (totalBytesExtracted > maxTotalUncompressedSize) {
+                            if (enforceZipBombLimit && totalBytesExtracted > maxTotalUncompressedSize) {
                                 // Clean up partial file
                                 bos.close();
                                 fos.close();
