@@ -937,6 +937,215 @@ static SD_DEVICE SD_INLINE bool rmsLinArriveTicketWarp0(
 #endif
 }
 
+// Dedicated wide-vocab M == 1 fused RMSNorm + Linear kernel for C-order [K, N] HALF/BFLOAT16
+// weights (e.g. SmolDocling N=49280, Qwen3.5 N=248320): 8 columns/thread via 16-byte LDG.128
+// (uint4) loads, 8 threads/tile-row = 64 cols/tile (128B coalesced per quarter-warp, matching
+// 256-block wave balance), 32-way K-split, 2-row K-unroll, and vectorized 16-byte STG.128 stores.
+template <typename W, typename T, typename G>
+static SD_KERNEL void rmsNormLinearWideVocabVec8Kernel(
+    const T* __restrict__ x, const G* __restrict__ gamma, const W* __restrict__ weight,
+    T* __restrict__ output, const T* __restrict__ skip, T* __restrict__ hiddenOut,
+    LongType K, LongType N, LongType xs, LongType gs, LongType zs,
+    LongType skipStride, LongType hiddenStride, LongType ws0, double epsilon) {
+    extern __shared__ double linearWideVec8Shared[];
+    float* normX = reinterpret_cast<float*>(linearWideVec8Shared);
+    float* scratch = normX + K;
+
+    float sumSq = 0.0f;
+    for (LongType i = threadIdx.x; i < K; i += blockDim.x) {
+        float v = static_cast<float>(x[i * xs]);
+        if (skip != nullptr) {
+            v += static_cast<float>(skip[i * skipStride]);
+            if (hiddenOut != nullptr && blockIdx.x == 0) {
+                hiddenOut[i * hiddenStride] = static_cast<T>(v);
+            }
+        }
+        normX[i] = v;
+        sumSq += v * v;
+    }
+    const float total = sd::device::blockReduceSum(sumSq, scratch);
+    __shared__ float inv;
+    if (threadIdx.x == 0) {
+        inv = 1.0f / math::sd_sqrt<float, float>(total / static_cast<float>(K) + static_cast<float>(epsilon));
+    }
+    __syncthreads();
+    for (LongType i = threadIdx.x; i < K; i += blockDim.x) {
+        const float scale = gamma != nullptr ? static_cast<float>(gamma[i * gs]) : 1.0f;
+        const float nv = normX[i] * inv * scale;
+        normX[i] = (skip != nullptr) ? static_cast<float>(static_cast<T>(nv)) : nv;
+    }
+    __syncthreads();
+
+    constexpr unsigned int colThreads = 8u;
+    constexpr LongType tileCols = 64;
+    const unsigned int numSplits = blockDim.x >> 3;
+    const unsigned int kSplit = threadIdx.x >> 3;
+    const unsigned int colTid = threadIdx.x & 7u;
+    const unsigned int warpId = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int numWarps = blockDim.x >> 5;
+    const unsigned int numOtherWarps = numWarps - 1u;
+    const unsigned int planeStride = numOtherWarps * colThreads;
+    const LongType kChunk = (K + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+    const LongType kStart = static_cast<LongType>(kSplit) * kChunk;
+    const LongType kEnd = kStart + kChunk < K ? kStart + kChunk : K;
+    const LongType tileStride = static_cast<LongType>(gridDim.x) * tileCols;
+
+    for (LongType jTile = static_cast<LongType>(blockIdx.x) * tileCols; jTile < N; jTile += tileStride) {
+        const LongType j = jTile + static_cast<LongType>(colTid) * 8;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+        if (j + 7 < N && kStart < kEnd) {
+            const W* wPtr = weight + kStart * ws0 + j;
+            LongType k = kStart;
+            for (; k + 1 < kEnd; k += 2) {
+                const float nx0 = normX[k];
+                const float nx1 = normX[k + 1];
+                const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(wPtr));
+                const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(wPtr + ws0));
+                wPtr += ws0 * 2;
+                {
+                    const float2 f01 = RmsLinVec2Unpack<W>::unpack(v0.x);
+                    const float2 f23 = RmsLinVec2Unpack<W>::unpack(v0.y);
+                    const float2 f45 = RmsLinVec2Unpack<W>::unpack(v0.z);
+                    const float2 f67 = RmsLinVec2Unpack<W>::unpack(v0.w);
+                    acc0 = fmaf(nx0, f01.x, acc0);
+                    acc1 = fmaf(nx0, f01.y, acc1);
+                    acc2 = fmaf(nx0, f23.x, acc2);
+                    acc3 = fmaf(nx0, f23.y, acc3);
+                    acc4 = fmaf(nx0, f45.x, acc4);
+                    acc5 = fmaf(nx0, f45.y, acc5);
+                    acc6 = fmaf(nx0, f67.x, acc6);
+                    acc7 = fmaf(nx0, f67.y, acc7);
+                }
+                {
+                    const float2 f01 = RmsLinVec2Unpack<W>::unpack(v1.x);
+                    const float2 f23 = RmsLinVec2Unpack<W>::unpack(v1.y);
+                    const float2 f45 = RmsLinVec2Unpack<W>::unpack(v1.z);
+                    const float2 f67 = RmsLinVec2Unpack<W>::unpack(v1.w);
+                    acc0 = fmaf(nx1, f01.x, acc0);
+                    acc1 = fmaf(nx1, f01.y, acc1);
+                    acc2 = fmaf(nx1, f23.x, acc2);
+                    acc3 = fmaf(nx1, f23.y, acc3);
+                    acc4 = fmaf(nx1, f45.x, acc4);
+                    acc5 = fmaf(nx1, f45.y, acc5);
+                    acc6 = fmaf(nx1, f67.x, acc6);
+                    acc7 = fmaf(nx1, f67.y, acc7);
+                }
+            }
+            if (k < kEnd) {
+                const float nx0 = normX[k];
+                const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(wPtr));
+                const float2 f01 = RmsLinVec2Unpack<W>::unpack(v0.x);
+                const float2 f23 = RmsLinVec2Unpack<W>::unpack(v0.y);
+                const float2 f45 = RmsLinVec2Unpack<W>::unpack(v0.z);
+                const float2 f67 = RmsLinVec2Unpack<W>::unpack(v0.w);
+                acc0 = fmaf(nx0, f01.x, acc0);
+                acc1 = fmaf(nx0, f01.y, acc1);
+                acc2 = fmaf(nx0, f23.x, acc2);
+                acc3 = fmaf(nx0, f23.y, acc3);
+                acc4 = fmaf(nx0, f45.x, acc4);
+                acc5 = fmaf(nx0, f45.y, acc5);
+                acc6 = fmaf(nx0, f67.x, acc6);
+                acc7 = fmaf(nx0, f67.y, acc7);
+            }
+        }
+        // Fold all 4 quarter-warps into lanes 0..7 in registers.
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, 16);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, 16);
+        acc2 += __shfl_down_sync(0xffffffffu, acc2, 16);
+        acc3 += __shfl_down_sync(0xffffffffu, acc3, 16);
+        acc4 += __shfl_down_sync(0xffffffffu, acc4, 16);
+        acc5 += __shfl_down_sync(0xffffffffu, acc5, 16);
+        acc6 += __shfl_down_sync(0xffffffffu, acc6, 16);
+        acc7 += __shfl_down_sync(0xffffffffu, acc7, 16);
+        acc0 += __shfl_down_sync(0xffffffffu, acc0, 8);
+        acc1 += __shfl_down_sync(0xffffffffu, acc1, 8);
+        acc2 += __shfl_down_sync(0xffffffffu, acc2, 8);
+        acc3 += __shfl_down_sync(0xffffffffu, acc3, 8);
+        acc4 += __shfl_down_sync(0xffffffffu, acc4, 8);
+        acc5 += __shfl_down_sync(0xffffffffu, acc5, 8);
+        acc6 += __shfl_down_sync(0xffffffffu, acc6, 8);
+        acc7 += __shfl_down_sync(0xffffffffu, acc7, 8);
+        if (warpId > 0u && lane < colThreads) {
+            const unsigned int base = (warpId - 1u) * colThreads + lane;
+            scratch[0u * planeStride + base] = acc0;
+            scratch[1u * planeStride + base] = acc1;
+            scratch[2u * planeStride + base] = acc2;
+            scratch[3u * planeStride + base] = acc3;
+            scratch[4u * planeStride + base] = acc4;
+            scratch[5u * planeStride + base] = acc5;
+            scratch[6u * planeStride + base] = acc6;
+            scratch[7u * planeStride + base] = acc7;
+        }
+        __syncthreads();
+        if (warpId == 0u && lane < colThreads && j + 7 < N) {
+            float s0 = acc0, s1 = acc1, s2 = acc2, s3 = acc3;
+            float s4 = acc4, s5 = acc5, s6 = acc6, s7 = acc7;
+            for (unsigned int w = 0u; w < numOtherWarps; ++w) {
+                const unsigned int base = w * colThreads + lane;
+                s0 += scratch[0u * planeStride + base];
+                s1 += scratch[1u * planeStride + base];
+                s2 += scratch[2u * planeStride + base];
+                s3 += scratch[3u * planeStride + base];
+                s4 += scratch[4u * planeStride + base];
+                s5 += scratch[5u * planeStride + base];
+                s6 += scratch[6u * planeStride + base];
+                s7 += scratch[7u * planeStride + base];
+            }
+            if constexpr (std::is_same<T, float>::value) {
+                if (zs == 1 && ((reinterpret_cast<uintptr_t>(output + j) & 15u) == 0u)) {
+                    *reinterpret_cast<float4*>(output + j) = make_float4(s0, s1, s2, s3);
+                    *reinterpret_cast<float4*>(output + j + 4) = make_float4(s4, s5, s6, s7);
+                } else {
+                    output[(j + 0) * zs] = s0;
+                    output[(j + 1) * zs] = s1;
+                    output[(j + 2) * zs] = s2;
+                    output[(j + 3) * zs] = s3;
+                    output[(j + 4) * zs] = s4;
+                    output[(j + 5) * zs] = s5;
+                    output[(j + 6) * zs] = s6;
+                    output[(j + 7) * zs] = s7;
+                }
+#if defined(__CUDA_ARCH__) && defined(HAS_FLOAT16)
+            } else if constexpr (std::is_same<T, float16>::value) {
+                if (zs == 1 && ((reinterpret_cast<uintptr_t>(output + j) & 15u) == 0u)) {
+                    const __half2 h01 = __float22half2_rn(make_float2(s0, s1));
+                    const __half2 h23 = __float22half2_rn(make_float2(s2, s3));
+                    const __half2 h45 = __float22half2_rn(make_float2(s4, s5));
+                    const __half2 h67 = __float22half2_rn(make_float2(s6, s7));
+                    uint4 packed;
+                    packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+                    packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+                    packed.z = *reinterpret_cast<const uint32_t*>(&h45);
+                    packed.w = *reinterpret_cast<const uint32_t*>(&h67);
+                    *reinterpret_cast<uint4*>(output + j) = packed;
+                } else {
+                    output[(j + 0) * zs] = static_cast<T>(s0);
+                    output[(j + 1) * zs] = static_cast<T>(s1);
+                    output[(j + 2) * zs] = static_cast<T>(s2);
+                    output[(j + 3) * zs] = static_cast<T>(s3);
+                    output[(j + 4) * zs] = static_cast<T>(s4);
+                    output[(j + 5) * zs] = static_cast<T>(s5);
+                    output[(j + 6) * zs] = static_cast<T>(s6);
+                    output[(j + 7) * zs] = static_cast<T>(s7);
+                }
+#endif
+            } else {
+                output[(j + 0) * zs] = static_cast<T>(s0);
+                output[(j + 1) * zs] = static_cast<T>(s1);
+                output[(j + 2) * zs] = static_cast<T>(s2);
+                output[(j + 3) * zs] = static_cast<T>(s3);
+                output[(j + 4) * zs] = static_cast<T>(s4);
+                output[(j + 5) * zs] = static_cast<T>(s5);
+                output[(j + 6) * zs] = static_cast<T>(s6);
+                output[(j + 7) * zs] = static_cast<T>(s7);
+            }
+        }
+        if (jTile + tileStride < N) __syncthreads();
+    }
+}
+
 template <typename W, typename T, typename G, bool HasSkip>
 static SD_KERNEL void rmsNormLinearColumnVec4SplitKernel(
     const T* __restrict__ x, const T* __restrict__ skip, const G* __restrict__ gamma,
@@ -1555,6 +1764,40 @@ static void rmsNormLinearLauncher(LaunchContext* context, NDArray* input, NDArra
                                           ? ((N + numWarps - 1) / numWarps)
                                           : (kSplitMode == 2 ? ((N + 63) / 64) : ((N - 1) / dims.y + 1));
         const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, neededBlocks));
+        constexpr bool kWideVec8Types =
+            std::is_same<AccT, float>::value && (
+#ifdef HAS_FLOAT16
+                std::is_same<W, float16>::value ||
+#endif
+#ifdef HAS_BFLOAT16
+                std::is_same<W, bfloat16>::value ||
+#endif
+                false);
+        const bool useWideVec8 =
+            kWideVec8Types && useHalfWarpKSplit && ((N & 7) == 0) &&
+            (requiredShared <= maxShared) &&
+            ((reinterpret_cast<uintptr_t>(weightPtr) & 15u) == 0u) &&
+            (((static_cast<size_t>(ws0) * sizeof(W)) & 15u) == 0u);
+        if constexpr (kWideVec8Types) {
+            if (useWideVec8) {
+                rmsNormLinearWideVocabVec8Kernel<W, T, G><<<blocks, dims.y, requiredShared, *stream>>>(
+                    static_cast<const T*>(input->specialBuffer()),
+                    gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
+                    weightPtr, static_cast<T*>(output->specialBuffer()),
+                    skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr,
+                    (skip != nullptr && hiddenOut != nullptr) ? static_cast<T*>(hiddenOut->specialBuffer()) : nullptr,
+                    K, N, input->strideAt(-1), gamma != nullptr ? gamma->strideAt(0) : 1,
+                    output->strideAt(-1),
+                    skip != nullptr ? skip->strideAt(-1) : 1,
+                    hiddenOut != nullptr ? hiddenOut->strideAt(-1) : 1,
+                    ws0, epsilon);
+                if (!DebugHelper::streamIsBeingCaptured(stream)) {
+                    DebugHelper::checkGlobalErrorCode("rmsNormLinearWideVocabVec8Kernel failed");
+                }
+                NDArray::registerSpecialUse({output, hiddenOut}, {input, gamma, weight, skip});
+                return;
+            }
+        }
         rmsNormLinearFusedKernel<T, G, W><<<blocks, dims.y, requiredShared, *stream>>>(
             static_cast<const T*>(input->specialBuffer()),
             gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
