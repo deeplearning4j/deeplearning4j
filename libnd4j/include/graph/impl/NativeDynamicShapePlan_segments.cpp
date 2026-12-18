@@ -3662,8 +3662,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                 const LongType rawLen = *actualLen->bufferAsT<LongType>();
                 const LongType effLen = rawLen < 0 ? 0 : (rawLen > L ? L : rawLen);
                 // Safe to skip prezeroSegmentOutputs iff every slot of prefixOut is overwritten (effLen >= W).
+                const bool out0DtOk =
+                    (out0->dataType() == x->dataType()) ||
+                    (out0->dataType() == DataType::FLOAT32 &&
+                     (x->dataType() == DataType::HALF || x->dataType() == DataType::BFLOAT16));
                 if (effLen >= out2->sizeAt(0) &&
-                    out0->dataType() == x->dataType() && out0->isSameShape(x) &&
+                    out0DtOk && out0->isSameShape(x) &&
                     out1->dataType() == stateDt && out1->rankOf() == 3 &&
                     out2->dataType() == stateDt && out2->rankOf() == 4 &&
                     out2->sizeAt(1) == x->sizeAt(0) && out2->sizeAt(2) == x->sizeAt(2) &&

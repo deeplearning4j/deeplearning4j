@@ -83,6 +83,12 @@ CUSTOM_OP_IMPL(causal_conv1d, 2, 2, false, 0, 0) {
     NDArray* biasCast = nullptr;
     NDArray* stateInCast = nullptr;
     const DataType xComputeType = DataTypeUtils::pickFloatingType(x->dataType());
+    const bool validOutType = output->dataType() == xComputeType ||
+                              (output->dataType() == DataType::FLOAT32 &&
+                               (xComputeType == DataType::HALF || xComputeType == DataType::BFLOAT16));
+    REQUIRE_TRUE(validOutType, 0,
+                 "causal_conv1d: output dtype %d is incompatible with activation compute dtype %d",
+                 (int)output->dataType(), (int)xComputeType);
     if (x->dataType() != xComputeType) {
       xCast = x->cast(xComputeType);
       x = xCast;
@@ -158,8 +164,11 @@ DECLARE_SHAPE_FN(causal_conv1d) {
         ? ArrayOptions::dataType(inputShape->at(inputRoles.stateIn))
         : ArrayOptions::dataType(xShape));
 
-    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape)), 'c', {B, L, D});
+    const auto xFloatType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape));
+    const bool emitFloat32Output =
+        block.numB() > 0 && B_ARG(0) && (xFloatType == DataType::HALF || xFloatType == DataType::BFLOAT16);
+    const auto outputType = emitFloat32Output ? DataType::FLOAT32 : xFloatType;
+    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(outputType, 'c', {B, L, D});
 
     auto stateShape = ConstantShapeHelper::getInstance().createShapeInfo(
         stateType, 'c', {B, D, stateLen});
@@ -231,6 +240,12 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
     NDArray* biasCast = nullptr;
     NDArray* stateInCast = nullptr;
     const DataType xComputeType = DataTypeUtils::pickFloatingType(x->dataType());
+    const bool validOutType = output->dataType() == xComputeType ||
+                              (output->dataType() == DataType::FLOAT32 &&
+                               (xComputeType == DataType::HALF || xComputeType == DataType::BFLOAT16));
+    REQUIRE_TRUE(validOutType, 0,
+                 "causal_conv1d: output dtype %d is incompatible with activation compute dtype %d",
+                 (int)output->dataType(), (int)xComputeType);
     if (x->dataType() != xComputeType) {
       xCast = x->cast(xComputeType);
       x = xCast;
@@ -305,8 +320,11 @@ DECLARE_SHAPE_FN(causal_conv1d_with_prefix) {
         ? ArrayOptions::dataType(inputShape->at(inputRoles.stateIn))
         : ArrayOptions::dataType(xShape));
 
-    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape)), 'c', {B, L, D});
+    const auto xFloatType = DataTypeUtils::pickFloatingType(ArrayOptions::dataType(xShape));
+    const bool emitFloat32Output =
+        block.numB() > 0 && B_ARG(0) && (xFloatType == DataType::HALF || xFloatType == DataType::BFLOAT16);
+    const auto outputType = emitFloat32Output ? DataType::FLOAT32 : xFloatType;
+    auto outputShape = ConstantShapeHelper::getInstance().createShapeInfo(outputType, 'c', {B, L, D});
 
     auto stateShape = ConstantShapeHelper::getInstance().createShapeInfo(
         stateType, 'c', {B, D, stateLen});

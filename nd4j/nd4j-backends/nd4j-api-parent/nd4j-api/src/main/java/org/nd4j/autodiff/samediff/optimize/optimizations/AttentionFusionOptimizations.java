@@ -36,6 +36,8 @@ import org.nd4j.linalg.api.ops.impl.shape.Concat;
 import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
@@ -1772,6 +1774,125 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                     helper.updateVariable(varName, v);
                 }
             }
+        }
+    }
+
+    /**
+     * Fuses a trailing {@code Cast(..., FLOAT)} directly into {@link CausalConv1d} or
+     * {@link CausalConv1dWithPrefix} via {@code bArg[0] = true} on CUDA and CPU backends:
+     *
+     * <pre>
+     *   convOut[HALF/BF16], stateOut[, prefixOut] = causal_conv1d[_with_prefix](x[HALF/BF16], ...)
+     *   accum[FLOAT] = cast(convOut, FLOAT)
+     * =&gt;
+     *   accum[FLOAT], stateOut[, prefixOut] = causal_conv1d[_with_prefix](x[HALF/BF16], ..., bArg[0]=true)
+     * </pre>
+     *
+     * The native helper writes {@code float(X(sum))}, which is bit-for-bit identical to storing
+     * {@code X(sum)} and casting to {@code FLOAT}, while eliminating the separate cast kernel and
+     * global memory round-trip (18 kernels per decode/verify step on Qwen3.5-0.8B).
+     */
+    public static class FuseCausalConv1dOutputCast implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS =
+                Collections.singleton(Cast.class);
+
+        private static final boolean SUPPORTED_BACKEND;
+        static {
+            String backend = null;
+            try {
+                backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            } catch (Exception ignored) {
+                // Keep false if backend info is unavailable.
+            }
+            SUPPORTED_BACKEND = "CUDA".equalsIgnoreCase(backend) || "CPU".equalsIgnoreCase(backend);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!SUPPORTED_BACKEND || !(op.getOp() instanceof Cast)) {
+                return false;
+            }
+            List<String> castInputs = op.getInputsToOp();
+            List<String> castOutputs = op.getOutputsOfOp();
+            if (castInputs == null || castInputs.size() != 1 || castOutputs == null || castOutputs.size() != 1) {
+                return false;
+            }
+            String convOutName = castInputs.get(0);
+            String castOutName = castOutputs.get(0);
+
+            SDVariable convOutSd = sd.getVariable(convOutName);
+            SDVariable castOutSd = sd.getVariable(castOutName);
+            if (convOutSd == null || castOutSd == null) {
+                return false;
+            }
+            DataType srcDt = convOutSd.dataType();
+            if (castOutSd.dataType() != DataType.FLOAT || (srcDt != DataType.HALF && srcDt != DataType.BFLOAT16)) {
+                return false;
+            }
+
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(convOutName)) {
+                return false;
+            }
+            Variable convOutVar = getVariableWithFallback(helper, sd, convOutName);
+            if (convOutVar == null || convOutVar.getOutputOfOp() == null) {
+                return false;
+            }
+            List<String> users = convOutVar.getInputsForOp();
+            if (users == null || users.size() != 1 || !op.getName().equals(users.get(0))) {
+                return false;
+            }
+
+            SameDiffOp convOp = helper != null
+                    ? helper.getOp(convOutVar.getOutputOfOp())
+                    : sd.getOps().get(convOutVar.getOutputOfOp());
+            if (convOp == null || (!(convOp.getOp() instanceof CausalConv1d)
+                    && !(convOp.getOp() instanceof CausalConv1dWithPrefix))) {
+                return false;
+            }
+            List<String> convOutputs = convOp.getOutputsOfOp();
+            List<String> convInputs = convOp.getInputsToOp();
+            if (convOutputs == null || convOutputs.isEmpty() || !convOutName.equals(convOutputs.get(0))
+                    || convInputs == null || convInputs.isEmpty()) {
+                return false;
+            }
+            SDVariable xVar = sd.getVariable(convInputs.get(0));
+            if (xVar == null || (xVar.dataType() != DataType.HALF && xVar.dataType() != DataType.BFLOAT16)) {
+                return false;
+            }
+            DynamicCustomOp convFn = (DynamicCustomOp) convOp.getOp();
+            if (convFn.numBArguments() > 0) {
+                return false;
+            }
+
+            convFn.addBArgument(true);
+            convOutSd.setDataType(DataType.FLOAT);
+
+            OptimizationUtils.replaceOpInputsWith(sd, helper, castOutName, convOutName);
+            boolean castOutWasGraphOutput = graphOutputs != null && graphOutputs.remove(castOutName);
+
+            OptimizationUtils.removeOp(sd, helper, op.getName());
+            OptimizationUtils.removeVariable(sd, helper, castOutName);
+
+            sd.renameVariable(convOutName, castOutName);
+            if (helper != null) {
+                helper.updateVariable(convOutName, null);
+                helper.updateVariable(castOutName, sd.getVariables().get(castOutName));
+            }
+            if (castOutWasGraphOutput) {
+                graphOutputs.add(castOutName);
+            }
+
+            log.debug("FuseCausalConv1dOutputCast: folded {} -> FLOAT cast '{}' into '{}'",
+                    srcDt, op.getName(), convOp.getName());
+            return true;
         }
     }
 

@@ -171,7 +171,10 @@ public class CausalConv1dWithPrefix extends DynamicCustomOp {
             DataType state = inputDataTypes.get(numInputs - 2);
             stateType = state.isFPType() ? state : Nd4j.defaultFloatingPointType();
         }
-        return Arrays.asList(activationType, stateType, stateType);
+        boolean emitFloat32 = numBArguments() > 0 && Boolean.TRUE.equals(getBArgument(0))
+                && (activationType == DataType.HALF || activationType == DataType.BFLOAT16);
+        DataType out0Type = emitFloat32 ? DataType.FLOAT : activationType;
+        return Arrays.asList(out0Type, stateType, stateType);
     }
 
     @Override

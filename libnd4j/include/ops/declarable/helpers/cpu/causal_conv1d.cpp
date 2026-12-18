@@ -1218,7 +1218,12 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
     const W* wBuf = weight->bufferAsT<W>();
     const X* bBuf = bias != nullptr ? bias->bufferAsT<X>() : nullptr;
     const S* sInBuf = stateIn != nullptr ? stateIn->bufferAsT<S>() : nullptr;
-    X* outBuf = output->bufferAsT<X>();
+    const bool emitFloat32Out = (output->dataType() == DataType::FLOAT32 && x->dataType() != DataType::FLOAT32);
+    if (!emitFloat32Out && output->dataType() != x->dataType()) {
+        THROW_EXCEPTION("causalConv1d: output dtype must match activation dtype (or FLOAT32 for HALF/BFLOAT16)");
+    }
+    X* outBuf = emitFloat32Out ? nullptr : output->bufferAsT<X>();
+    float* outF32Buf = emitFloat32Out ? output->bufferAsT<float>() : nullptr;
     S* sOutBuf = stateOut->bufferAsT<S>();
 
     const auto xS0 = x->strideAt(0), xS1 = x->strideAt(1), xS2 = x->strideAt(2);
@@ -1249,7 +1254,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
     if constexpr (std::is_same<AccT, float>::value) {
         static const bool hasAvx2 = __builtin_cpu_supports("avx2");
-        if (hasAvx2 && dilation == 1 && K >= 1 && K <= CONV_AVX2_MAX_K && L >= 1 && xS2 == 1 && oS2 == 1 &&
+        if (!emitFloat32Out && hasAvx2 && dilation == 1 && K >= 1 && K <= CONV_AVX2_MAX_K && L >= 1 && xS2 == 1 && oS2 == 1 &&
             (bBuf == nullptr || bS0 == 1)) {
             S* prefixBase = prefixOut != nullptr ? prefixOut->bufferAsT<S>() : nullptr;
             const LongType prefixW = prefixOut != nullptr ? prefixOut->sizeAt(0) : 0;
@@ -1323,7 +1328,12 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
                     sum = convMul<AccT>(sum, sigmoid);
                 }
 
-                outBuf[b * oS0 + t * oS1 + d * oS2] = static_cast<X>(sum);
+                const LongType outIdx = b * oS0 + t * oS1 + d * oS2;
+                if (outF32Buf != nullptr) {
+                    outF32Buf[outIdx] = static_cast<float>(static_cast<X>(sum));
+                } else {
+                    outBuf[outIdx] = static_cast<X>(sum);
+                }
             }
 
             // Update conv state from the last (K-1)*dilation real timesteps, not fixed-buffer padding.

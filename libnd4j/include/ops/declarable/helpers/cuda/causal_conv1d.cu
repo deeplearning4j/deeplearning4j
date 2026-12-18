@@ -43,8 +43,19 @@ static dim3 causalConvItemDims(const char* key, LongType work) {
   return dims;
 }
 
+template <typename X, typename AccT>
+SD_DEVICE SD_INLINE void storeCausalConvOut(X* __restrict__ out, float* __restrict__ outF32,
+                                            LongType idx, AccT sum) {
+    if (outF32 != nullptr) {
+        outF32[idx] = static_cast<float>(static_cast<X>(sum));
+    } else {
+        out[idx] = static_cast<X>(sum);
+    }
+}
+
 // One thread per (batch, time, channel) element. Activations/state/output use X;
-// weights may use a lower-precision storage type W.
+// weights may use a lower-precision storage type W. When outF32 != nullptr, output
+// is written as float(X(sum)) (bit-exact fused upcast for HALF/BFLOAT16 -> FLOAT32).
 template <typename X, typename W, typename S>
 SD_KERNEL void causalConv1dKernel(
     const X* __restrict__ x,
@@ -52,6 +63,7 @@ SD_KERNEL void causalConv1dKernel(
     const X* __restrict__ bias,
     const S* __restrict__ stateIn,
     X* __restrict__ out,
+    float* __restrict__ outF32,
     const LongType B, const LongType L, const LongType D, const LongType K,
     const LongType dilation,
     const int activation,
@@ -107,7 +119,7 @@ SD_KERNEL void causalConv1dKernel(
         sum = reproducible::multiply<AccT>(sum, sigmoid);
     }
 
-    out[b * oS0 + t * oS1 + d * oS2] = static_cast<X>(sum);
+    storeCausalConvOut<X, AccT>(out, outF32, b * oS0 + t * oS1 + d * oS2, sum);
 }
 
 // Update conv state: store the last K-1 real timesteps of one (batch, channel) row. One thread walks the row's slots
@@ -211,6 +223,7 @@ SD_KERNEL void causalConv1dDecodeFusedKernel(
     const S* stateIn,
     const LongType* __restrict__ actualLen,
     X* __restrict__ out,
+    float* __restrict__ outF32,
     S* stateOut,
     const LongType B, const LongType D, const LongType K,
     const int activation,
@@ -274,7 +287,7 @@ SD_KERNEL void causalConv1dDecodeFusedKernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        out[b * oS0 + d * oS2] = static_cast<X>(sum);
+        storeCausalConvOut<X, AccT>(out, outF32, b * oS0 + d * oS2, sum);
 
         if (effectiveLen == 0) {
             for (LongType s = 0; s < stateLen; ++s) {
@@ -302,7 +315,7 @@ SD_KERNEL void causalConv1dDecodeFusedKernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        out[b * oS0 + d * oS2] = static_cast<X>(sum);
+        storeCausalConvOut<X, AccT>(out, outF32, b * oS0 + d * oS2, sum);
 
         const LongType stateLen = K - 1;
         if (effectiveLen == 0) {
@@ -329,6 +342,7 @@ SD_KERNEL void causalConv1dPrefillTiledKernel(
     const X* __restrict__ bias,
     const S* __restrict__ stateIn,
     X* __restrict__ out,
+    float* __restrict__ outF32,
     const LongType B, const LongType L, const LongType D, const LongType K,
     const LongType numTimeTiles,
     const int activation,
@@ -402,7 +416,7 @@ SD_KERNEL void causalConv1dPrefillTiledKernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        out[oBD + t * oS1] = static_cast<X>(sum);
+        storeCausalConvOut<X, AccT>(out, outF32, oBD + t * oS1, sum);
 
         for (LongType kk = K - 1; kk > 0; --kk) {
             hist[kk] = hist[kk - 1];
@@ -423,6 +437,7 @@ SD_KERNEL void causalConv1dWindowFusedKernel(
     const S* stateIn,
     const LongType* __restrict__ actualLen,
     X* __restrict__ out,
+    float* __restrict__ outF32,
     S* stateOut,
     S* __restrict__ prefixOut,
     const LongType prefixW,
@@ -495,7 +510,7 @@ SD_KERNEL void causalConv1dWindowFusedKernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        out[oBD + t * oS1] = static_cast<X>(sum);
+        storeCausalConvOut<X, AccT>(out, outF32, oBD + t * oS1, sum);
         for (LongType kk = K - 1; kk > 0; --kk) {
             hist[kk] = hist[kk - 1];
         }
@@ -596,6 +611,7 @@ SD_KERNEL void causalConv1dWindowFusedK4Kernel(
     const S* stateIn,
     const LongType* __restrict__ actualLen,
     X* __restrict__ out,
+    float* __restrict__ outF32,
     S* stateOut,
     S* __restrict__ prefixOut,
     const LongType prefixW,
@@ -675,7 +691,7 @@ SD_KERNEL void causalConv1dWindowFusedK4Kernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        out[oBD + t * oS1] = static_cast<X>(sum);
+        storeCausalConvOut<X, AccT>(out, outF32, oBD + t * oS1, sum);
 
         h3 = h2;
         h2 = h1;
@@ -707,7 +723,7 @@ template <typename X, typename W, typename S>
 static void launchCausalConv1d(
     const X* x, const W* weight, const X* bias, const S* stateIn,
     const LongType* actualLen,
-    X* out, S* stateOut, S* prefixOut, LongType prefixW,
+    X* out, float* outF32, S* stateOut, S* prefixOut, LongType prefixW,
     LongType B, LongType L, LongType D, LongType K, LongType dilation, int activation,
     LongType xS0, LongType xS1, LongType xS2,
     LongType wChanStride, LongType wDimStride,
@@ -727,7 +743,7 @@ static void launchCausalConv1d(
         xOutDisjoint && xStateOutDisjoint && xPrefixDisjoint) {
         const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
         causalConv1dWindowFusedK4Kernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
-            x, weight, bias, stateIn, actualLen, out, stateOut, prefixOut, prefixW,
+            x, weight, bias, stateIn, actualLen, out, outF32, stateOut, prefixOut, prefixW,
             B, L, D, activation,
             xS0, xS1, xS2, wChanStride, wDimStride, biasStride,
             oS0, oS1, oS2, siS0, siS1, siS2, soS0, soS1, soS2,
@@ -740,7 +756,7 @@ static void launchCausalConv1d(
     if (dilation == 1 && L == 1 && prefixOut == nullptr && K > 1 && B * D > 0 && xOutDisjoint && xStateOutDisjoint) {
         const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
         causalConv1dDecodeFusedKernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
-            x, weight, bias, stateIn, actualLen, out, stateOut, B, D, K, activation,
+            x, weight, bias, stateIn, actualLen, out, outF32, stateOut, B, D, K, activation,
             xS0, xS2, wChanStride, wDimStride, biasStride, oS0, oS2,
             siS0, siS1, siS2, soS0, soS1, soS2);
         DebugHelper::checkGlobalErrorCode("causalConv1dDecodeFusedKernel failed");
@@ -752,7 +768,7 @@ static void launchCausalConv1d(
     if (dilation == 1 && L >= 1 && L <= 8 && K >= 2 && K <= 8 && B * D > 0 && xOutDisjoint && xStateOutDisjoint && xPrefixDisjoint) {
         const dim3 dims = causalConvItemDims("causal_conv1d", B * D);
         causalConv1dWindowFusedKernel<X, W, S><<<dims.x, dims.y, dims.z, stream>>>(
-            x, weight, bias, stateIn, actualLen, out, stateOut, prefixOut, prefixW,
+            x, weight, bias, stateIn, actualLen, out, outF32, stateOut, prefixOut, prefixW,
             B, L, D, K, activation,
             xS0, xS1, xS2, wChanStride, wDimStride, biasStride,
             oS0, oS1, oS2, siS0, siS1, siS2, soS0, soS1, soS2,
@@ -767,14 +783,14 @@ static void launchCausalConv1d(
         const LongType numTimeTiles = (L + kTileT - 1) / kTileT;
         const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
         causalConv1dPrefillTiledKernel<X, W, S, static_cast<int>(kTileT)><<<convDims.x, convDims.y, convDims.z, stream>>>(
-            x, weight, bias, stateIn, out, B, L, D, K, numTimeTiles, activation,
+            x, weight, bias, stateIn, out, outF32, B, L, D, K, numTimeTiles, activation,
             xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
         DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledKernel failed");
     } else {
         // The named geometry was validated by the public entry before the bracket opened; the same helper call re-derives it.
         const dim3 convDims = causalConvItemDims("causal_conv1d", B * L * D);
         causalConv1dKernel<X, W, S><<<convDims.x, convDims.y, convDims.z, stream>>>(
-            x, weight, bias, stateIn, out, B, L, D, K, dilation, activation,
+            x, weight, bias, stateIn, out, outF32, B, L, D, K, dilation, activation,
             xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
         DebugHelper::checkGlobalErrorCode("causalConv1dKernel failed");
     }
@@ -837,13 +853,19 @@ static void launchCausalConv1dFromArrays(
     const bool xPrefixDisjoint =
         prefixOut == nullptr || classifyArrayByteOverlap(x, prefixOut) == ArrayByteOverlap::DISJOINT;
 
+    const bool emitFloat32Out = (output->dataType() == DataType::FLOAT32 && x->dataType() != DataType::FLOAT32);
+    if (!emitFloat32Out && output->dataType() != x->dataType()) {
+        THROW_EXCEPTION("causalConv1d: output dtype must match activation dtype (or FLOAT32 for HALF/BFLOAT16)");
+    }
+
     launchCausalConv1d<X, W, S>(
         reinterpret_cast<const X*>(x->specialBuffer()),
         reinterpret_cast<const W*>(weight->specialBuffer()),
         bias ? reinterpret_cast<const X*>(bias->specialBuffer()) : nullptr,
         stateIn ? reinterpret_cast<const S*>(stateIn->specialBuffer()) : nullptr,
         actualLen ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
-        reinterpret_cast<X*>(output->specialBuffer()),
+        emitFloat32Out ? nullptr : reinterpret_cast<X*>(output->specialBuffer()),
+        emitFloat32Out ? reinterpret_cast<float*>(output->specialBuffer()) : nullptr,
         reinterpret_cast<S*>(stateOut->specialBuffer()),
         prefixOut != nullptr ? reinterpret_cast<S*>(prefixOut->specialBuffer()) : nullptr,
         prefixOut != nullptr ? prefixOut->sizeAt(0) : 0,

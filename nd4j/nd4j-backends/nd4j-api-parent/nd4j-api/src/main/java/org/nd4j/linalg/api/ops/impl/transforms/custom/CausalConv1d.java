@@ -143,7 +143,10 @@ public class CausalConv1d extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         DataType x = inputDataTypes.get(0);
         DataType dt = x.isFPType() ? x : Nd4j.defaultFloatingPointType();
-        return Arrays.asList(dt, dt);
+        boolean emitFloat32 = numBArguments() > 0 && Boolean.TRUE.equals(getBArgument(0))
+                && (dt == DataType.HALF || dt == DataType.BFLOAT16);
+        DataType out0Dt = emitFloat32 ? DataType.FLOAT : dt;
+        return Arrays.asList(out0Dt, dt);
     }
 
     @Override
