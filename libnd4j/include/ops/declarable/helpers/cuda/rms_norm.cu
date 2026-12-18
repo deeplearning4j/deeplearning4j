@@ -166,13 +166,17 @@ static SD_DEVICE SD_INLINE AccT rmsGatedAct(AccT z, int gateAct) {
     return gateAct == 1 ? (z * sig) : sig;
 }
 
-// 0-barrier 1-warp-per-row vectorized kernel for contiguous FLOAT32 input/gamma/gate
-// with cols <= 512 and cols % 4 == 0 (e.g. Qwen3.5 GDN post-norm cols=128 -> 1 float4/lane,
+// 0-barrier 1-warp-per-row vectorized kernel for FLOAT32 input/gamma/gate with dense-C
+// input/output and either dense-C gate or a 2-level strided gate view whose inner rows
+// (gateInnerRows x cols) are contiguous with 16B-aligned outer stride gateOuterStride
+// (e.g. Qwen3.5 GDN post-norm [B, L, 16, 128] sliced from [B, L, 2080] -> 1 float4/lane,
 // 5 warp shuffles, 0 __syncthreads, 0 shared memory, 0 stack spills, single coalesced store).
 template <typename OutT>
 static SD_KERNEL void rmsNormGatedWarpF32Kernel(
     const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ gate,
-    OutT* __restrict__ out, LongType rows, LongType cols, float epsilon, int gateAct) {
+    OutT* __restrict__ out, LongType rows, LongType cols,
+    LongType gateInnerRows, LongType gateOuterStride, bool gateDense,
+    float epsilon, int gateAct) {
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int warpInBlock = threadIdx.x >> 5;
     const unsigned int warpsPerBlock = blockDim.x >> 5;
@@ -202,7 +206,10 @@ static SD_KERNEL void rmsNormGatedWarpF32Kernel(
         for (LongType row = globalWarp; row < rows; row += totalWarps) {
             const float4* xRow = reinterpret_cast<const float4*>(x + row * 128);
             const float4* gRow = reinterpret_cast<const float4*>(gamma);
-            const float4* zRow = reinterpret_cast<const float4*>(gate + row * 128);
+            const LongType gateOff = gateDense
+                ? (row * 128)
+                : ((row / gateInnerRows) * gateOuterStride + (row % gateInnerRows) * 128);
+            const float4* zRow = reinterpret_cast<const float4*>(gate + gateOff);
             OutT* outRow = out + row * 128;
 
             const float4 xv = __ldg(xRow + lane);
@@ -225,7 +232,10 @@ static SD_KERNEL void rmsNormGatedWarpF32Kernel(
     for (LongType row = globalWarp; row < rows; row += totalWarps) {
         const float4* xRow = reinterpret_cast<const float4*>(x + row * cols);
         const float4* gRow = reinterpret_cast<const float4*>(gamma);
-        const float4* zRow = reinterpret_cast<const float4*>(gate + row * cols);
+        const LongType gateOff = gateDense
+            ? (row * cols)
+            : ((row / gateInnerRows) * gateOuterStride + (row % gateInnerRows) * cols);
+        const float4* zRow = reinterpret_cast<const float4*>(gate + gateOff);
         OutT* outRow = out + row * cols;
 
         float sumSq = 0.0f;
@@ -341,15 +351,57 @@ static void launchRmsNormGated(LaunchContext* context, NDArray* input, NDArray* 
                              ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(gatePtr) & 15u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(outPtr) & (outVecAlign - 1u)) == 0u);
-        if (xDenseC && gateDenseC && outDenseC && gContig && aligned &&
+        LongType gateInnerRows = rows;
+        LongType gateOuterStride = rows * cols;
+        bool gateDenseEffective = gateDenseC;
+        bool gateFastStrided = gateDenseC;
+        if (!gateFastStrided && gate->rankOf() >= 2 && gate->strideAt(-1) == 1) {
+            const int gr = gate->rankOf();
+            LongType expected = cols;
+            LongType inner = 1;
+            int splitDim = gr - 2;
+            while (splitDim >= 0 && (gate->sizeAt(splitDim) == 1 || gate->strideAt(splitDim) == expected)) {
+                inner *= gate->sizeAt(splitDim);
+                expected *= gate->sizeAt(splitDim);
+                --splitDim;
+            }
+            if (splitDim < 0) {
+                gateDenseEffective = true;
+                gateFastStrided = true;
+            } else {
+                const LongType outerS = gate->strideAt(splitDim);
+                if (outerS > 0 && (outerS & 3) == 0) {
+                    LongType expOuter = outerS * gate->sizeAt(splitDim);
+                    bool ok = true;
+                    for (int d = splitDim - 1; d >= 0; --d) {
+                        if (gate->sizeAt(d) != 1 && gate->strideAt(d) != expOuter) {
+                            ok = false;
+                            break;
+                        }
+                        expOuter *= gate->sizeAt(d);
+                    }
+                    if (ok && inner > 0) {
+                        gateInnerRows = inner;
+                        gateOuterStride = outerS;
+                        gateFastStrided = true;
+                    }
+                }
+            }
+        }
+        if (xDenseC && gateFastStrided && outDenseC && gContig && aligned &&
             cols >= 4 && cols <= 512 && (cols & 3) == 0) {
             const dim3 dims = rmsLaunchDims(context, cols);
-            const unsigned int warpsPerBlock = std::max<unsigned int>(1u, dims.y / 32u);
+            const unsigned int maxWarpsPerBlock = std::max<unsigned int>(1u, dims.y / 32u);
+            // For small row counts (e.g. decode M=1 -> 16 rows, MTP M=5 -> 80 rows),
+            // 1 warp/CTA spreads every head-row across SMs with zero __syncthreads overhead.
+            const unsigned int warpsPerBlock = (rows <= 128) ? 1u : maxWarpsPerBlock;
             const unsigned int threads = warpsPerBlock * 32u;
             const unsigned int neededBlocks = static_cast<unsigned int>((rows + warpsPerBlock - 1) / warpsPerBlock);
             const unsigned int blocks = std::min<unsigned int>(dims.x, std::max<unsigned int>(1u, neededBlocks));
             rmsNormGatedWarpF32Kernel<OutT><<<blocks, threads, 0, *stream>>>(
-                xPtr, gPtr, gatePtr, outPtr, rows, cols, static_cast<float>(epsilon), gateAct);
+                xPtr, gPtr, gatePtr, outPtr, rows, cols,
+                gateInnerRows, gateOuterStride, gateDenseEffective,
+                static_cast<float>(epsilon), gateAct);
             if (!DebugHelper::streamIsBeingCaptured(stream)) {
                 DebugHelper::checkGlobalErrorCode("rmsNormGatedWarpF32Kernel failed");
             }
