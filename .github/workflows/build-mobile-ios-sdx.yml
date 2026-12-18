@@ -79,6 +79,13 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Set up patched sccache (R2)
+        uses: ./.github/actions/setup-sccache-macos
+        with:
+          start-server: 'false'
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
       - name: Install Rust iOS target and native build tools
         shell: bash
         env:
@@ -92,9 +99,6 @@ jobs:
               brew install "${pkg}"
             fi
           done
-          if ! command -v sccache >/dev/null 2>&1; then
-            brew install sccache || true
-          fi
 
       - name: Build Rust + C++ tokenizers (${{ matrix.tokPlatform }})
         shell: bash
@@ -138,14 +142,16 @@ jobs:
             export SCCACHE_S3_USE_SSL="true"
             export SCCACHE_S3_SERVER_SIDE_ENCRYPTION="false"
             export SCCACHE_S3_KEY_PREFIX="deeplearning4j/releases/compiler-cache/v1/mobile-ios-arm64"
+            export SCCACHE_DIRECT="true"
             export AWS_ACCESS_KEY_ID="${R2_KEY}"
             export AWS_SECRET_ACCESS_KEY="${R2_SECRET}"
             export SCCACHE_IDLE_TIMEOUT=0
             if "${SCCACHE_BIN}" --start-server; then
               LAUNCHER="${SCCACHE_BIN}"
+              export SD_USE_SCCACHE=1
             else
               echo "::warning::sccache R2 server startup failed on macOS; falling back to local ccache."
-              unset SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL SCCACHE_S3_SERVER_SIDE_ENCRYPTION SCCACHE_S3_KEY_PREFIX AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY || true
+              unset SD_USE_SCCACHE SCCACHE_BUCKET SCCACHE_ENDPOINT SCCACHE_REGION SCCACHE_S3_USE_SSL SCCACHE_S3_SERVER_SIDE_ENCRYPTION SCCACHE_S3_KEY_PREFIX SCCACHE_DIRECT AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY || true
             fi
           fi
 
@@ -166,6 +172,8 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_IOS}" \
             -DCMAKE_C_COMPILER_LAUNCHER="${LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${LAUNCHER}" \
+            -DCHUNK_TARGET_INSTANTIATIONS=8 \
+            -DMULTI_PASS_CHUNK_SIZE=40 \
             -DSD_CPU=ON \
             -DSD_IOS_BUILD=ON \
             -DSD_ALL_OPS=ON \
@@ -260,7 +268,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-          cache: maven
 
       - name: Save JAVA17_HOME
         shell: bash
