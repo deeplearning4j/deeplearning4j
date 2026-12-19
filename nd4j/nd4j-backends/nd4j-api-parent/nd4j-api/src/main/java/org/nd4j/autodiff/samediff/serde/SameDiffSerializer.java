@@ -188,6 +188,7 @@ public class SameDiffSerializer {
     // while keeping all ND4J/CUDA allocation, association, and GPU sync strictly on the calling thread.
     static volatile long parallelPreadThresholdBytes = 16L * 1024 * 1024; // 16 MiB
     static volatile int parallelPreadChunkBytes = 16 * 1024 * 1024; // 16 MiB
+    static volatile long parallelPreadDirectNioMaxBytes = Integer.MAX_VALUE; // Override in tests to exercise >2 GiB bounce path
     private static final int PARALLEL_PREAD_MAX_THREADS = 8;
     private static final AtomicInteger PREAD_THREAD_SEQ = new AtomicInteger(1);
     private static volatile ThreadPoolExecutor parallelPreadExecutor;
@@ -2655,7 +2656,8 @@ public class SameDiffSerializer {
                 if (lengthBytes > 0 && !mapped && !isString) {
                     long arrayOffsetBytes = resultArr.offset() * targetBuffer.getElementSize();
                     ByteBuffer targetNio = targetBuffer.asNio();
-                    if (targetNio != null && lengthBytes <= Integer.MAX_VALUE
+                    final long directNioCap = Math.min((long) Integer.MAX_VALUE, parallelPreadDirectNioMaxBytes);
+                    if (targetNio != null && lengthBytes <= directNioCap
                             && arrayOffsetBytes <= Integer.MAX_VALUE
                             && (arrayOffsetBytes + lengthBytes) <= Integer.MAX_VALUE) {
                         for (long cOff = 0; cOff < lengthBytes; cOff += preadChunkCap) {
@@ -2676,15 +2678,16 @@ public class SameDiffSerializer {
                         if (targetPointer == null || targetPointer.isNull()) {
                             throw new IOException("Cannot get native pointer for parallel chunked copy for variable '" + name + "'.");
                         }
+                        final int oversizeChunkCap = Math.min(RAW_IO_CHUNK_SIZE_BYTES, preadChunkCap);
                         if (oversizeBouncePool == null) {
                             oversizeBouncePool = new ArrayBlockingQueue<>(preadWorkers);
                             for (int wi = 0; wi < preadWorkers; wi++) {
-                                oversizeBouncePool.add(ByteBuffer.allocateDirect(RAW_IO_CHUNK_SIZE_BYTES));
+                                oversizeBouncePool.add(ByteBuffer.allocateDirect(oversizeChunkCap));
                             }
                         }
                         final ArrayBlockingQueue<ByteBuffer> poolRef = oversizeBouncePool;
-                        for (long cOff = 0; cOff < lengthBytes; cOff += RAW_IO_CHUNK_SIZE_BYTES) {
-                            final int cLen = (int) Math.min(RAW_IO_CHUNK_SIZE_BYTES, lengthBytes - cOff);
+                        for (long cOff = 0; cOff < lengthBytes; cOff += oversizeChunkCap) {
+                            final int cLen = (int) Math.min(oversizeChunkCap, lengthBytes - cOff);
                             final long chunkFilePos = fileOffset + cOff;
                             final long dstOffset = arrayOffsetBytes + cOff;
                             final String label = name;
@@ -2700,6 +2703,9 @@ public class SameDiffSerializer {
                                     bounce.clear();
                                     bounce.limit(cLen);
                                     preadFully(channel, bounce, chunkFilePos, label);
+                                    // Rewind bounce to position=0 before wrapping in BytePointer — otherwise
+                                    // new BytePointer(bounce) starts at bounce.position()==cLen (past the buffer!).
+                                    bounce.flip();
                                     BytePointer srcPtr = new BytePointer(bounce);
                                     BytePointer dstPtr = new BytePointer(targetPointer);
                                     dstPtr.position(dstOffset);
