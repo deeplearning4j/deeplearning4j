@@ -2779,7 +2779,53 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
 
     AccT accWeight[kMaxG];
     AccT wScale[kMaxG];
-    if (tileSize <= 2 * WARP_SIZE) {
+    if (tileSize <= WARP_SIZE) {
+      // Single-row-per-lane warp-parallel softmax fast path: covers tileSize <= 32
+      // (typical 1-wave split-K decode with perSplit <= 32), avoiding the second
+      // row's smem load/store, softmaxWeight exp, and branch completely.
+      static_assert(GQA_SPLITK_WARPS >= 4, "single-warp softmax packs 4 scalars per head into warpMax");
+      const bool has0 = lane < tileSize;
+      for (int g = warpId; g < G; g += GQA_SPLITK_WARPS) {
+        AccT* scoresG = sharedScores + g * GQA_SPLITK_TILE_KV;
+        const AccT scoreVal0 = has0 ? scoresG[lane] : masked;
+        AccT localMax = scoreVal0;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+          localMax = kernelspec::softmaxRowMax(softmax, localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+        }
+        decltype(kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], runMax[0])) frame{};
+        AccT frameMax = masked;
+        if (lane == 0) {
+          localMax = kernelspec::softmaxRowMax(softmax, localMax, masked);
+          const AccT prevMax = flashSelectReg<kMaxG>(runMax, g);
+          const AccT prevSum = flashSelectReg<kMaxG>(runSum, g);
+          frame = kernelspec::onlineSoftmaxFrame(softmax, prevMax, prevSum, localMax);
+          frameMax = frame.max;
+        }
+        frameMax = __shfl_sync(0xffffffff, frameMax, 0);
+        const AccT expScore0 = has0 ? kernelspec::softmaxWeight(softmax, scoreVal0, frameMax) : static_cast<AccT>(0);
+        if (has0) scoresG[lane] = expScore0;
+        AccT localSum = expScore0;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+          localSum += __shfl_down_sync(0xffffffff, localSum, offset);
+        }
+        if (lane == 0) {
+          const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, localSum, /*normalizeBeforePv=*/true);
+          warpMax[g * GQA_SPLITK_WARPS + 0] = blend.accumulatorWeight;
+          warpMax[g * GQA_SPLITK_WARPS + 1] = blend.weightScale;
+          warpMax[g * GQA_SPLITK_WARPS + 2] = frame.max;
+          warpMax[g * GQA_SPLITK_WARPS + 3] = blend.mass;
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int g = 0; g < kMaxG; ++g) {
+        if (g >= G) break;
+        accWeight[g] = warpMax[g * GQA_SPLITK_WARPS + 0];
+        wScale[g] = warpMax[g * GQA_SPLITK_WARPS + 1];
+        runMax[g] = warpMax[g * GQA_SPLITK_WARPS + 2];
+        runSum[g] = warpMax[g * GQA_SPLITK_WARPS + 3];
+      }
+    } else if (tileSize <= 2 * WARP_SIZE) {
       // Warp-parallel single-warp softmax fast path: covers tileSize <= 64 (2 rows/lane).
       // Each warp processes heads g = warpId, warpId + GQA_SPLITK_WARPS, ... in parallel
       // (3x faster for G=3, 4x faster for G=4/8), computing the exact tile max, exp weights,
@@ -3480,6 +3526,7 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 
   if (numSplits <= 64 && blockDim.x >= 32) {
     __shared__ AccT sWeights[64];
+    __shared__ int sSplitIdx[64];
     __shared__ AccT sGlobalSum;
     __shared__ int sActiveSplits;
     if (threadIdx.x < 32) {
@@ -3500,8 +3547,6 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
         l1 = flashLoadScalarLdg(&partialSum[idx1]);
         active1 = !(l1 == static_cast<AccT>(0) && !sd::math::sd_isnan(m1) && !sd::math::sd_isnan(l1));
       }
-      const unsigned mask0 = __ballot_sync(0xffffffffu, active0);
-      const unsigned mask1 = __ballot_sync(0xffffffffu, active1);
       AccT laneMax = active0 ? m0 : masked;
       if (active1) {
         if (sd::math::sd_isnan(m1) || (!sd::math::sd_isnan(laneMax) && m1 > laneMax)) {
@@ -3520,16 +3565,28 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
       for (int off = 16; off > 0; off >>= 1) {
         gSum += __shfl_xor_sync(0xffffffffu, gSum, off);
       }
-      if (lane < numSplits) {
-        sWeights[lane] = (gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      const AccT sw0 = (lane < numSplits && gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      const AccT sw1 = (lane + 32 < numSplits && gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
+      const bool nz0 = (lane < numSplits) && (sw0 != static_cast<AccT>(0));
+      const bool nz1 = (lane + 32 < numSplits) && (sw1 != static_cast<AccT>(0));
+      const unsigned nzMask0 = __ballot_sync(0xffffffffu, nz0);
+      const unsigned nzMask1 = __ballot_sync(0xffffffffu, nz1);
+      const int count0 = __popc(nzMask0);
+      const int count1 = __popc(nzMask1);
+      const unsigned laneLtMask = (1u << static_cast<unsigned>(lane)) - 1u;
+      if (nz0) {
+        const int dst = __popc(nzMask0 & laneLtMask);
+        sWeights[dst] = sw0;
+        sSplitIdx[dst] = lane;
       }
-      if (lane + 32 < numSplits) {
-        sWeights[lane + 32] = (gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
+      if (nz1) {
+        const int dst = count0 + __popc(nzMask1 & laneLtMask);
+        sWeights[dst] = sw1;
+        sSplitIdx[dst] = lane + 32;
       }
       if (lane == 0) {
         sGlobalSum = gSum;
-        sActiveSplits = mask1 ? (64 - __clz(static_cast<int>(mask1)))
-                              : (mask0 ? (32 - __clz(static_cast<int>(mask0))) : 0);
+        sActiveSplits = count0 + count1;
       }
     }
     __syncthreads();
@@ -3539,13 +3596,46 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
     const int activeSplits = sActiveSplits;
     AccT acc = static_cast<AccT>(0);
     if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
-      const AccT* pOutPtr = partialOut + headBase * valueDim + d;
-      for (int s = 0; s < activeSplits; ++s) {
-        const AccT w = sWeights[s];
-        if (w != static_cast<AccT>(0)) {
-          acc += flashLoadScalarLdg(pOutPtr) * w;
-        }
-        pOutPtr += valueDim;
+      const AccT* pOutBase = partialOut + headBase * valueDim + d;
+      int s = 0;
+      for (; s + 7 < activeSplits; s += 8) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+        const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+        const AccT v4 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 4]) * valueDim);
+        const AccT v5 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 5]) * valueDim);
+        const AccT v6 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 6]) * valueDim);
+        const AccT v7 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 7]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        acc += v2 * sWeights[s + 2];
+        acc += v3 * sWeights[s + 3];
+        acc += v4 * sWeights[s + 4];
+        acc += v5 * sWeights[s + 5];
+        acc += v6 * sWeights[s + 6];
+        acc += v7 * sWeights[s + 7];
+      }
+      if (s + 3 < activeSplits) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+        const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        acc += v2 * sWeights[s + 2];
+        acc += v3 * sWeights[s + 3];
+        s += 4;
+      }
+      if (s + 1 < activeSplits) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        s += 2;
+      }
+      if (s < activeSplits) {
+        acc += flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s]) * valueDim) * sWeights[s];
       }
     } else if (sd::math::sd_isnan(gSum)) {
       acc = gSum;
@@ -4009,6 +4099,7 @@ SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
 
   if (numSplits <= 64 && blockDim.x >= 32) {
     __shared__ AccT sWeights[64];
+    __shared__ int sSplitIdx[64];
     __shared__ AccT sGlobalSum;
     __shared__ int sActiveSplits;
     if (threadIdx.x < 32) {
@@ -4029,8 +4120,6 @@ SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
         l1 = flashLoadScalarLdg(&partialSum[idx1]);
         active1 = !(l1 == static_cast<AccT>(0) && !sd::math::sd_isnan(m1) && !sd::math::sd_isnan(l1));
       }
-      const unsigned mask0 = __ballot_sync(0xffffffffu, active0);
-      const unsigned mask1 = __ballot_sync(0xffffffffu, active1);
       AccT laneMax = active0 ? m0 : masked;
       if (active1) {
         if (sd::math::sd_isnan(m1) || (!sd::math::sd_isnan(laneMax) && m1 > laneMax)) {
@@ -4049,16 +4138,28 @@ SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
       for (int off = 16; off > 0; off >>= 1) {
         gSum += __shfl_xor_sync(0xffffffffu, gSum, off);
       }
-      if (lane < numSplits) {
-        sWeights[lane] = (gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      const AccT sw0 = (lane < numSplits && gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      const AccT sw1 = (lane + 32 < numSplits && gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
+      const bool nz0 = (lane < numSplits) && (sw0 != static_cast<AccT>(0));
+      const bool nz1 = (lane + 32 < numSplits) && (sw1 != static_cast<AccT>(0));
+      const unsigned nzMask0 = __ballot_sync(0xffffffffu, nz0);
+      const unsigned nzMask1 = __ballot_sync(0xffffffffu, nz1);
+      const int count0 = __popc(nzMask0);
+      const int count1 = __popc(nzMask1);
+      const unsigned laneLtMask = (1u << static_cast<unsigned>(lane)) - 1u;
+      if (nz0) {
+        const int dst = __popc(nzMask0 & laneLtMask);
+        sWeights[dst] = sw0;
+        sSplitIdx[dst] = lane;
       }
-      if (lane + 32 < numSplits) {
-        sWeights[lane + 32] = (gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
+      if (nz1) {
+        const int dst = count0 + __popc(nzMask1 & laneLtMask);
+        sWeights[dst] = sw1;
+        sSplitIdx[dst] = lane + 32;
       }
       if (lane == 0) {
         sGlobalSum = gSum;
-        sActiveSplits = mask1 ? (64 - __clz(static_cast<int>(mask1)))
-                              : (mask0 ? (32 - __clz(static_cast<int>(mask0))) : 0);
+        sActiveSplits = count0 + count1;
       }
     }
     __syncthreads();
@@ -4068,13 +4169,46 @@ SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
     const int activeSplits = sActiveSplits;
     AccT acc = static_cast<AccT>(0);
     if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
-      const AccT* pOutPtr = partialOut + headBase * valueDim + d;
-      for (int s = 0; s < activeSplits; ++s) {
-        const AccT w = sWeights[s];
-        if (w != static_cast<AccT>(0)) {
-          acc += flashLoadScalarLdg(pOutPtr) * w;
-        }
-        pOutPtr += valueDim;
+      const AccT* pOutBase = partialOut + headBase * valueDim + d;
+      int s = 0;
+      for (; s + 7 < activeSplits; s += 8) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+        const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+        const AccT v4 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 4]) * valueDim);
+        const AccT v5 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 5]) * valueDim);
+        const AccT v6 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 6]) * valueDim);
+        const AccT v7 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 7]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        acc += v2 * sWeights[s + 2];
+        acc += v3 * sWeights[s + 3];
+        acc += v4 * sWeights[s + 4];
+        acc += v5 * sWeights[s + 5];
+        acc += v6 * sWeights[s + 6];
+        acc += v7 * sWeights[s + 7];
+      }
+      if (s + 3 < activeSplits) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+        const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        acc += v2 * sWeights[s + 2];
+        acc += v3 * sWeights[s + 3];
+        s += 4;
+      }
+      if (s + 1 < activeSplits) {
+        const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+        const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+        acc += v0 * sWeights[s + 0];
+        acc += v1 * sWeights[s + 1];
+        s += 2;
+      }
+      if (s < activeSplits) {
+        acc += flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s]) * valueDim) * sWeights[s];
       }
     } else if (sd::math::sd_isnan(gSum)) {
       acc = gSum;
