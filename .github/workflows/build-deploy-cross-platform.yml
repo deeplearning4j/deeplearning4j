@@ -128,7 +128,7 @@ jobs:
     with:
       snapshotVersion: ${{ inputs.snapshotVersion }}
       dryRun: ${{ inputs.dryRun }}
-      profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi' }}
+      profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi,sdx-aot' }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
     secrets: inherit
 
