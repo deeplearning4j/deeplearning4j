@@ -4659,14 +4659,38 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = 8;
       mParallel = true;
     } else if (a.n > 4096) {
-      // Medium-large N (e.g. QKV 6144): split (col, row) across 2 warps (~94% active).
+      // Medium-large N (e.g. QKV 6144, 5120): split (col, row) across 2 warps (~80-94% active).
+      // When N is not divisible by maxCols (e.g. N=5120, rowsM=5 -> maxCols=12 gives g=427 = 3*128+43),
+      // prefer a nearby divisor that lands on an exact 128-SM wave multiple (cols=10 -> g=512 = 4*128).
       warps = 2;
-      cols = std::max(1, std::min<int>(64 / rowsM, static_cast<int>(a.n)));
+      const int maxCols = std::max(1, std::min<int>(64 / rowsM, static_cast<int>(a.n)));
+      cols = maxCols;
+      if ((a.n % cols) != 0) {
+        for (int c = maxCols - 1; c >= std::max(1, maxCols - 4); --c) {
+          if ((a.n % c) == 0 && ((a.n / c) % 128) == 0) {
+            cols = c;
+            break;
+          }
+        }
+      }
       mParallel = true;
     } else if (a.n > 2048) {
-      // Medium N (e.g. 3584): cap cols at 4 so g = 896 = exact 7.0 warps/SM (no tail wave).
+      // Medium N (e.g. 3584, 2080): default cols=4 lands N=3584 on g=896 (exact 7.0 waves).
+      // When cols=4 leaves a partial-wave tail (e.g. N=2080 -> g=520 = 4*128+8), prefer a
+      // larger exact divisor up to 32/rowsM (e.g. cols=5 -> g=416, 25/32 active lanes,
+      // -20% A-row reloads and one fewer wave).
       warps = 1;
-      cols = std::max(1, std::min<int>({4, 32 / rowsM, static_cast<int>(a.n)}));
+      const int maxCols = std::max(1, std::min<int>(32 / rowsM, static_cast<int>(a.n)));
+      cols = std::min(4, maxCols);
+      const int64_t baseGroups = (a.n + cols - 1) / cols;
+      if ((baseGroups % 128) != 0) {
+        for (int c = maxCols; c > cols; --c) {
+          if ((a.n % c) == 0 && (a.n / c) >= 256) {
+            cols = c;
+            break;
+          }
+        }
+      }
       mParallel = true;
     } else if (a.n > 512) {
       // With sm_80+ cp.async double-buffering hiding HBM weight latency inside
