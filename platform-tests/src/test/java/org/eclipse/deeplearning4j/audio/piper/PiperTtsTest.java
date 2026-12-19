@@ -107,6 +107,57 @@ public class PiperTtsTest {
     }
 
     @Test
+    void testPiperTokenizerGreedyLongestMatchDiphthongsAndMultiCharKeys() {
+        Map<String, int[]> pidMap = new LinkedHashMap<>();
+        pidMap.put("_", new int[]{0});
+        pidMap.put("^", new int[]{1});
+        pidMap.put("$", new int[]{2});
+        pidMap.put(" ", new int[]{3});
+        pidMap.put("a", new int[]{14});
+        pidMap.put("e", new int[]{18});
+        pidMap.put("o", new int[]{27});
+        pidMap.put("t", new int[]{32});
+        pidMap.put("ɪ", new int[]{74});
+        pidMap.put("ʊ", new int[]{110});
+        pidMap.put("ɔ", new int[]{54});
+        pidMap.put("ʃ", new int[]{96});
+        // Multi-char diphthongs (e.g. en_GB-cori-medium) & affricate
+        pidMap.put("aɪ", new int[]{135});
+        pidMap.put("aʊ", new int[]{136});
+        pidMap.put("ɔɪ", new int[]{137});
+        pidMap.put("eɪ", new int[]{138});
+        pidMap.put("oʊ", new int[]{139});
+        pidMap.put("tʃ", new int[]{140});
+
+        Map<String, List<String>> pMap = Map.of("dʒ", List.of("tʃ"));
+        PiperVoiceConfig cfg = new PiperVoiceConfig(
+                22_050, "medium", "en-gb", "espeak", 1,
+                0.667f, 1.0f, 0.8f, pMap, pidMap, Map.of());
+        PiperTokenizer tok = new PiperTokenizer(cfg);
+
+        // Greedy longest-match must pick multi-char diphthong keys over single-char keys
+        long[] ids = tok.encodePhonemes("aɪ aʊ ɔɪ eɪ oʊ tʃ dʒ at");
+        assertArrayEquals(
+                new long[]{
+                        1, 0,
+                        135, 0, 3, 0,
+                        136, 0, 3, 0,
+                        137, 0, 3, 0,
+                        138, 0, 3, 0,
+                        139, 0, 3, 0,
+                        140, 0, 3, 0,
+                        140, 0, 3, 0,
+                        14, 0, 32, 0,
+                        2
+                },
+                ids);
+
+        // chunkPhonemes counts each diphthong as 1 phoneme and never splits a multi-char symbol
+        List<String> chunks = tok.chunkPhonemes("aɪaʊɔɪ", 2);
+        assertEquals(List.of("aɪaʊ", "ɔɪ"), chunks);
+    }
+
+    @Test
     void testIpaOverridePhonemizerMixedProseAndGlossary() throws Exception {
         KokoroPhonemizer base = (text, lang) -> "BASE(" + text + ")";
         KokoroPhonemizer wrapped = KokoroPhonemizer.withIpaOverrides(base);

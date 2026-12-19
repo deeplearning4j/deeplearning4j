@@ -16,6 +16,7 @@ package org.eclipse.deeplearning4j.audio.piper;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,14 +40,44 @@ public final class PiperTokenizer {
 
     private final Map<String, List<String>> phonemeMap;
     private final Map<String, int[]> phonemeIdMap;
+    private final int maxKeyLength;
     private final int[] padIds;
     private final int[] bosIds;
     private final int[] eosIds;
 
     public PiperTokenizer(PiperVoiceConfig config) {
         Objects.requireNonNull(config, "config");
-        this.phonemeMap = config.getPhonemeMap();
-        this.phonemeIdMap = config.getPhonemeIdMap();
+        Map<String, List<String>> pm = new LinkedHashMap<>(config.getPhonemeMap());
+        for (Map.Entry<String, List<String>> entry : config.getPhonemeMap().entrySet()) {
+            String key = entry.getKey();
+            if (key != null && !key.isEmpty()) {
+                pm.putIfAbsent(Normalizer.normalize(key, Normalizer.Form.NFD), entry.getValue());
+            }
+        }
+        this.phonemeMap = Collections.unmodifiableMap(pm);
+
+        Map<String, int[]> pid = new LinkedHashMap<>(config.getPhonemeIdMap());
+        for (Map.Entry<String, int[]> entry : config.getPhonemeIdMap().entrySet()) {
+            String key = entry.getKey();
+            if (key != null && !key.isEmpty()) {
+                pid.putIfAbsent(Normalizer.normalize(key, Normalizer.Form.NFD), entry.getValue());
+            }
+        }
+        this.phonemeIdMap = Collections.unmodifiableMap(pid);
+
+        int maxLen = 1;
+        for (String key : this.phonemeMap.keySet()) {
+            if (key != null && key.length() > maxLen) {
+                maxLen = key.length();
+            }
+        }
+        for (String key : this.phonemeIdMap.keySet()) {
+            if (key != null && key.length() > maxLen) {
+                maxLen = key.length();
+            }
+        }
+        this.maxKeyLength = maxLen;
+
         this.padIds = phonemeIdMap.getOrDefault(PAD_SYMBOL, new int[]{0});
         this.bosIds = phonemeIdMap.getOrDefault(BOS_SYMBOL, new int[]{1});
         this.eosIds = phonemeIdMap.getOrDefault(EOS_SYMBOL, new int[]{2});
@@ -62,6 +93,11 @@ public final class PiperTokenizer {
     /**
      * Encode an IPA phoneme string into Piper VITS {@code int64} token IDs:
      * {@code [BOS, PAD, p_0, PAD, p_1, PAD, ..., p_{k-1}, PAD, EOS]}.
+     *
+     * <p>Uses greedy longest-match over {@code phoneme_map} and {@code phoneme_id_map} so multi-character
+     * IPA symbols (such as diphthongs {@code aɪ}, {@code aʊ}, {@code ɔɪ}, {@code eɪ}, {@code oʊ} and
+     * affricates {@code tʃ}, {@code dʒ}) map to their dedicated token IDs rather than splitting into
+     * individual codepoints.</p>
      */
     public long[] encodePhonemes(String phonemes) {
         if (phonemes == null || phonemes.isEmpty()) {
@@ -73,28 +109,44 @@ public final class PiperTokenizer {
         appendIds(ids, padIds);
 
         int phonemeCount = 0;
-        for (int i = 0; i < nfd.length(); ) {
-            int cp = nfd.codePointAt(i);
-            String sym = new String(Character.toChars(cp));
-            i += Character.charCount(cp);
-
-            List<String> mapped = phonemeMap.get(sym);
-            if (mapped != null) {
-                for (String sub : mapped) {
-                    int[] subIds = phonemeIdMap.get(sub);
-                    if (subIds != null) {
-                        appendIds(ids, subIds);
-                        appendIds(ids, padIds);
-                        phonemeCount++;
-                    }
+        int nfdLen = nfd.length();
+        for (int i = 0; i < nfdLen; ) {
+            int maxEnd = Math.min(nfdLen, i + maxKeyLength);
+            boolean matched = false;
+            for (int end = maxEnd; end > i; end--) {
+                if (end < nfdLen && Character.isLowSurrogate(nfd.charAt(end))) {
+                    continue;
                 }
-            } else {
+                String sym = nfd.substring(i, end);
+                List<String> mapped = phonemeMap.get(sym);
+                if (mapped != null) {
+                    for (String sub : mapped) {
+                        int[] subIds = phonemeIdMap.get(sub);
+                        if (subIds == null && sub != null) {
+                            subIds = phonemeIdMap.get(Normalizer.normalize(sub, Normalizer.Form.NFD));
+                        }
+                        if (subIds != null) {
+                            appendIds(ids, subIds);
+                            appendIds(ids, padIds);
+                            phonemeCount++;
+                        }
+                    }
+                    i = end;
+                    matched = true;
+                    break;
+                }
                 int[] symIds = phonemeIdMap.get(sym);
                 if (symIds != null) {
                     appendIds(ids, symIds);
                     appendIds(ids, padIds);
                     phonemeCount++;
+                    i = end;
+                    matched = true;
+                    break;
                 }
+            }
+            if (!matched) {
+                i += Character.charCount(nfd.codePointAt(i));
             }
         }
 
@@ -138,26 +190,32 @@ public final class PiperTokenizer {
             int lastSpace = -1;
             int pos = start;
             while (pos < len) {
-                int cp = normalized.codePointAt(pos);
-                int charCount = Character.charCount(cp);
-                String sym = new String(Character.toChars(cp));
-                int nextCount = (phonemeIdMap.containsKey(sym) || phonemeMap.containsKey(sym)) ? count + 1 : count;
+                int matchLen = matchLongestKeyLength(normalized, pos);
+                int step;
+                int nextCount;
+                if (matchLen > 0) {
+                    step = matchLen;
+                    nextCount = count + 1;
+                } else {
+                    step = Character.charCount(normalized.codePointAt(pos));
+                    nextCount = count;
+                }
                 if (nextCount > maxPhonemesPerChunk) {
                     break;
                 }
                 count = nextCount;
-                pos += charCount;
-                limitEnd = pos;
-                if (charCount == 1) {
-                    char ch = sym.charAt(0);
+                if (step == 1) {
+                    char ch = normalized.charAt(pos);
                     if (SENTENCE_STOPS.indexOf(ch) >= 0) {
-                        lastSentence = pos;
+                        lastSentence = pos + 1;
                     } else if (CLAUSE_STOPS.indexOf(ch) >= 0) {
-                        lastClause = pos;
+                        lastClause = pos + 1;
                     } else if (ch == ' ') {
-                        lastSpace = pos;
+                        lastSpace = pos + 1;
                     }
                 }
+                pos += step;
+                limitEnd = pos;
             }
             int splitAt;
             if (limitEnd >= len) {
@@ -178,6 +236,26 @@ public final class PiperTokenizer {
             start = splitAt;
         }
         return chunks;
+    }
+
+    private int matchLongestKeyLength(String text, int start) {
+        int textLen = text.length();
+        int maxEnd = Math.min(textLen, start + maxKeyLength);
+        for (int end = maxEnd; end > start; end--) {
+            if (end < textLen && Character.isLowSurrogate(text.charAt(end))) {
+                continue;
+            }
+            String candidate = text.substring(start, end);
+            if (phonemeMap.containsKey(candidate) || phonemeIdMap.containsKey(candidate)) {
+                return end - start;
+            }
+            String nfdCandidate = Normalizer.normalize(candidate, Normalizer.Form.NFD);
+            if (!nfdCandidate.equals(candidate)
+                    && (phonemeMap.containsKey(nfdCandidate) || phonemeIdMap.containsKey(nfdCandidate))) {
+                return end - start;
+            }
+        }
+        return 0;
     }
 
     private static void appendIds(List<Long> dst, int[] src) {
