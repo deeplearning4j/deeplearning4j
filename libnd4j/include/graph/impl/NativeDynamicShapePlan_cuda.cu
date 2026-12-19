@@ -91,6 +91,7 @@
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <system/Environment.h>
 #include <system/common.h>
+#include <system/config/DispatchEpoch.h>
 #include <optional>
 #ifndef _WIN32
 #include <pthread.h>

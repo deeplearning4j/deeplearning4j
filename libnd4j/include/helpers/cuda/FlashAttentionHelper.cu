@@ -3606,13 +3606,63 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 // reduction, zero per-query SMEM output buffers). Each query row enforces its
 // own causal bound kv <= cachePos + qRow and optional additive bias.
 //////////////////////////////////////////////////////////////////////////////
-constexpr int GQA_MULTIQ_THREADS = 256;
+constexpr int GQA_MULTIQ_THREADS = 512;
 constexpr int GQA_MULTIQ_WARPS = GQA_MULTIQ_THREADS / WARP_SIZE;
 constexpr int GQA_MULTIQ_TILE_KV = 16;
 constexpr int GQA_MULTIQ_MAX_TOTAL_Q = 32;  // max headsPerKvHead * seqQ
 
+template <typename KV, typename AccT>
+static SD_DEVICE inline void flashLoadKvTileContiguous(
+    const KV* __restrict__ tileBase,
+    AccT* __restrict__ kvTile,
+    const int tileSize,
+    const LongType dim,
+    const LongType rowStride,
+    const int tid) {
+  const LongType totalElems = static_cast<LongType>(tileSize) * dim;
+  if (sizeof(KV) == 2 && (dim & 7) == 0 &&
+      ((reinterpret_cast<uintptr_t>(tileBase) & 15u) == 0u) &&
+      (((rowStride * static_cast<LongType>(sizeof(KV))) & 15) == 0)) {
+    const LongType vecsPerRow = dim >> 3;
+    const LongType totalVecs = static_cast<LongType>(tileSize) * vecsPerRow;
+    for (LongType v = tid; v < totalVecs; v += GQA_MULTIQ_THREADS) {
+      const LongType r = v / vecsPerRow;
+      const LongType c8 = (v - r * vecsPerRow) << 3;
+      const uint4 packed = *reinterpret_cast<const uint4*>(tileBase + r * rowStride + c8);
+      const KV* vals = reinterpret_cast<const KV*>(&packed);
+      AccT* dst = kvTile + r * dim + c8;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        dst[j] = static_cast<AccT>(vals[j]);
+      }
+    }
+  } else if (sizeof(KV) == 4 && (dim & 3) == 0 &&
+             ((reinterpret_cast<uintptr_t>(tileBase) & 15u) == 0u) &&
+             (((rowStride * static_cast<LongType>(sizeof(KV))) & 15) == 0)) {
+    const LongType vecsPerRow = dim >> 2;
+    const LongType totalVecs = static_cast<LongType>(tileSize) * vecsPerRow;
+    for (LongType v = tid; v < totalVecs; v += GQA_MULTIQ_THREADS) {
+      const LongType r = v / vecsPerRow;
+      const LongType c4 = (v - r * vecsPerRow) << 2;
+      const uint4 packed = *reinterpret_cast<const uint4*>(tileBase + r * rowStride + c4);
+      const KV* vals = reinterpret_cast<const KV*>(&packed);
+      AccT* dst = kvTile + r * dim + c4;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        dst[j] = static_cast<AccT>(vals[j]);
+      }
+    }
+  } else {
+    for (LongType idx = tid; idx < totalElems; idx += GQA_MULTIQ_THREADS) {
+      const LongType r = idx / dim;
+      const LongType d = idx - r * dim;
+      kvTile[idx] = static_cast<AccT>(tileBase[r * rowStride + d]);
+    }
+  }
+}
+
 template <typename T, typename KV, typename B, int kDimCols, int kMaxSlots>
-SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSplitKernel(
+SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSplitKernel(
     const T* __restrict__ query,
     KV* __restrict__ key,
     KV* __restrict__ value,
@@ -3719,6 +3769,8 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
   const LongType kvDim = headDim >= valueDim ? headDim : valueDim;
   AccT* kvTile = reinterpret_cast<AccT*>(multiQSharedMem);
   AccT* pSmem = kvTile + static_cast<LongType>(GQA_MULTIQ_TILE_KV) * kvDim;
+  AccT* biasTile = pSmem + static_cast<LongType>(totalQ) * GQA_MULTIQ_TILE_KV;
+  const bool sharedHeadBias = (attnBias != nullptr && biasStride1 == 0);
 
   // Load each warp's assigned query vectors into registers once (strided by WARP_SIZE so
   // lane accesses into kvTile[r * dim + c * 32 + lane] are bank-conflict free).
@@ -3768,16 +3820,11 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
                                (kvStart + tileSize <= currentStart) ||
                                (kvStart >= currentStart + currentSeq);
 
-    // Phase 1: Cooperatively load K tile ONCE into SMEM across all 256 threads.
-    const LongType totalKElems = static_cast<LongType>(tileSize) * headDim;
+    // Phase 1: Cooperatively load K tile ONCE into SMEM across all 512 threads (1x uint4/thread for BF16/FP16).
     if (tilePureCache && kStride3 == 1) {
-      const KV* tileKBase = Kbase + kvStart * kStride1;
-      for (LongType idx = tid; idx < totalKElems; idx += GQA_MULTIQ_THREADS) {
-        const LongType r = idx / headDim;
-        const LongType d = idx - r * headDim;
-        kvTile[idx] = static_cast<AccT>(tileKBase[r * kStride1 + d]);
-      }
+      flashLoadKvTileContiguous(Kbase + kvStart * kStride1, kvTile, tileSize, headDim, kStride1, tid);
     } else {
+      const LongType totalKElems = static_cast<LongType>(tileSize) * headDim;
       for (LongType idx = tid; idx < totalKElems; idx += GQA_MULTIQ_THREADS) {
         const LongType r = idx / headDim;
         const LongType d = idx - r * headDim;
@@ -3790,10 +3837,20 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
         }
       }
     }
+    if (sharedHeadBias) {
+      const int totalBias = Q * tileSize;
+      const B* biasBatchBase = attnBias + batchIdx * biasStride0;
+      for (int idx = tid; idx < totalBias; idx += GQA_MULTIQ_THREADS) {
+        const int qr = idx / tileSize;
+        const int r = idx - qr * tileSize;
+        biasTile[qr * GQA_MULTIQ_TILE_KV + r] =
+            static_cast<AccT>(biasBatchBase[static_cast<LongType>(qr) * biasStride2 + (kvStart + r) * biasStride3]);
+      }
+    }
     __syncthreads();
 
-    // Phase 2: Each warp scores its assigned query vectors against the shared K tile and
-    // performs exact online softmax update in registers; stores normalized weights in pSmem.
+    // Phase 2: Each warp scores its assigned query vectors against the shared K tile using
+    // warp-private pSmem (zero local-memory arrays) and parallel 16-lane online softmax.
 #pragma unroll
     for (int slot = 0; slot < kMaxSlots; ++slot) {
       const int qRow = slotQRow[slot];
@@ -3801,17 +3858,18 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
       const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
       const int g = slotG[slot];
       const LongType qPos = slotQPos[slot];
-      const B* biasRow = (attnBias != nullptr)
+      AccT* pRow = pSmem + qIdx * GQA_MULTIQ_TILE_KV;
+      const AccT* sharedBiasRow = sharedHeadBias ? (biasTile + qRow * GQA_MULTIQ_TILE_KV) : nullptr;
+      const B* perHeadBiasRow = (!sharedHeadBias && attnBias != nullptr)
           ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g)) * biasStride1 +
              static_cast<LongType>(qRow) * biasStride2)
           : nullptr;
 
-      AccT scores[GQA_MULTIQ_TILE_KV];
       AccT tileMax = masked;
       for (int r = 0; r < tileSize; ++r) {
         const LongType kvIdx = kvStart + r;
         if (flashWindowKeyExcluded(qPos, kvIdx, isCausal, windowSize)) {
-          scores[r] = masked;
+          if (lane == 0) pRow[r] = masked;
           continue;
         }
         const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
@@ -3824,20 +3882,27 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
         for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
           dot += __shfl_xor_sync(0xffffffffu, dot, offset);
         }
-        AccT score = dot * scaleAcc;
-        if (biasRow != nullptr) {
-          score += static_cast<AccT>(biasRow[kvIdx * biasStride3]);
+        if (lane == 0) {
+          AccT score = dot * scaleAcc;
+          if (sharedBiasRow != nullptr) {
+            score += sharedBiasRow[r];
+          } else if (perHeadBiasRow != nullptr) {
+            score += static_cast<AccT>(perHeadBiasRow[kvIdx * biasStride3]);
+          }
+          pRow[r] = score;
+          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
         }
-        scores[r] = score;
-        tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
       }
+      tileMax = __shfl_sync(0xffffffffu, tileMax, 0);
+      __syncwarp();
 
       const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[slot], runSum[slot], tileMax);
-      AccT tileSum = static_cast<AccT>(0);
-      for (int r = 0; r < tileSize; ++r) {
-        const AccT w = kernelspec::softmaxWeight(softmax, scores[r], frame.max);
-        scores[r] = w;
-        tileSum += w;
+      const AccT wLane = (lane < tileSize)
+          ? kernelspec::softmaxWeight(softmax, pRow[lane], frame.max)
+          : static_cast<AccT>(0);
+      AccT tileSum = wLane;
+      for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+        tileSum += __shfl_xor_sync(0xffffffffu, tileSum, offset);
       }
       const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, /*normalizeBeforePv=*/true);
       const AccT aW = blend.accumulatorWeight;
@@ -3849,21 +3914,16 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSpli
       runMax[slot] = frame.max;
       runSum[slot] = blend.mass;
       if (lane < tileSize) {
-        pSmem[qIdx * GQA_MULTIQ_TILE_KV + lane] = scores[lane] * wS;
+        pRow[lane] = wLane * wS;
       }
     }
     __syncthreads();
 
-    // Phase 3: Cooperatively load V tile ONCE into the same kvTile SMEM buffer.
-    const LongType totalVElems = static_cast<LongType>(tileSize) * valueDim;
+    // Phase 3: Cooperatively load V tile ONCE into the same kvTile SMEM buffer (1x uint4/thread for BF16/FP16).
     if (tilePureCache && vStride3 == 1) {
-      const KV* tileVBase = Vbase + kvStart * vStride1;
-      for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
-        const LongType r = idx / valueDim;
-        const LongType d = idx - r * valueDim;
-        kvTile[idx] = static_cast<AccT>(tileVBase[r * vStride1 + d]);
-      }
+      flashLoadKvTileContiguous(Vbase + kvStart * vStride1, kvTile, tileSize, valueDim, vStride1, tid);
     } else {
+      const LongType totalVElems = static_cast<LongType>(tileSize) * valueDim;
       for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
         const LongType r = idx / valueDim;
         const LongType d = idx - r * valueDim;
@@ -6210,7 +6270,10 @@ static void fusedGQADecodeImplLauncher(
        const size_t scratchBytes = (outElems + 2 * totalPartials) * sizeof(AccT);
        const size_t multiQSmem =
            (static_cast<size_t>(GQA_MULTIQ_TILE_KV) * static_cast<size_t>(headDim) +
-            static_cast<size_t>(totalQ) * static_cast<size_t>(GQA_MULTIQ_TILE_KV)) * sizeof(AccT);
+            static_cast<size_t>(totalQ) * static_cast<size_t>(GQA_MULTIQ_TILE_KV) +
+            ((attnBias != nullptr && biasStride1 == 0)
+                 ? static_cast<size_t>(seqQ) * static_cast<size_t>(GQA_MULTIQ_TILE_KV)
+                 : static_cast<size_t>(0))) * sizeof(AccT);
        void* scratch = multiQSmem <= 48 * 1024
            ? ensureGqaSplitScratch(dev, scratchBytes, const_cast<cudaStream_t*>(stream))
            : nullptr;
@@ -6237,26 +6300,22 @@ static void fusedGQADecodeImplLauncher(
                writeCurrentToCacheCode, status);
          };
          if (headDim == 64) {
-           if (totalQ <= 16) {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 2>);
+           if (totalQ <= GQA_MULTIQ_WARPS) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 1>);
            } else {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 4>);
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 2>);
            }
          } else if (headDim == 128) {
-           if (totalQ <= 16) {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 2>);
-           } else if (totalQ <= 24) {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 3>);
+           if (totalQ <= GQA_MULTIQ_WARPS) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 1>);
            } else {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 4>);
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 2>);
            }
          } else {
-           if (totalQ <= 16) {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 2>);
-           } else if (totalQ <= 24) {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 3>);
+           if (totalQ <= GQA_MULTIQ_WARPS) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 1>);
            } else {
-             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 4>);
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 2>);
            }
          }
          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
