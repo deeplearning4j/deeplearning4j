@@ -1336,4 +1336,110 @@ public class TestFusedGQADecodeKernel {
         assertFalse(row1.isInfinite().any(), "inactive row 1 must not produce Infinity; got "
                 + row1.dup().castTo(DataType.FLOAT));
     }
+
+    @Test
+    @DisplayName("GQA multi-Q split-KV - totalQ 36..64 (kMaxSlots 3 and 4) matches chained scalar evaluation")
+    public void testGqaMultiQSplitHighTotalQMatchesChainedScalar() {
+        // Exercises fusedGQADecodeMultiQSplitKernel for totalQ = headsPerKvHead * seqQ in (32, 64]:
+        // - Qwen3.8-27B geometry (24 Q / 4 KV, headDim=256, G=6) at seqQ=6,7,8 => totalQ=36,42,48 (kMaxSlots=3)
+        // - G=8 geometry (32 Q / 4 KV, headDim=128 and 256) at seqQ=7,8 => totalQ=56,64 (kMaxSlots=4)
+        // Both pure causal (no bias) and shared-head additive bias paths are verified.
+        int[][] cases = new int[][]{
+                // {numQHeads, numKvHeads, headDim, window, maxKvLength, basePosition, withBias}
+                {24, 4, 256, 6, 640, 512, 0},  // totalQ=36 (partial kMaxSlots=3), pure causal
+                {24, 4, 256, 7, 640, 512, 1},  // totalQ=42 (partial kMaxSlots=3), shared-head bias
+                {24, 4, 256, 8, 640, 512, 0},  // totalQ=48 (full kMaxSlots=3), pure causal
+                {32, 4, 128, 7, 640, 512, 1},  // totalQ=56 (partial kMaxSlots=4), headDim=128, bias
+                {32, 4, 256, 8, 640, 512, 0},  // totalQ=64 (full kMaxSlots=4), headDim=256, pure causal
+        };
+        DataType[] dtypes = new DataType[]{DataType.FLOAT, DataType.BFLOAT16};
+        INDArray emptyQueryMask = Nd4j.empty(DataType.FLOAT);
+        INDArray emptyValueMask = Nd4j.empty(DataType.FLOAT);
+
+        for (DataType dt : dtypes) {
+            double tol = dt == DataType.FLOAT ? 1e-4 : 2e-2;
+            for (int cIdx = 0; cIdx < cases.length; cIdx++) {
+                int numQHeads = cases[cIdx][0];
+                int numKvHeads = cases[cIdx][1];
+                int headDim = cases[cIdx][2];
+                int window = cases[cIdx][3];
+                int maxKvLength = cases[cIdx][4];
+                int basePosition = cases[cIdx][5];
+                boolean withBias = cases[cIdx][6] != 0;
+
+                Nd4j.getRandom().setSeed(20261220L + cIdx * 31L + (dt == DataType.BFLOAT16 ? 7L : 0L));
+                INDArray queryWindow = Nd4j.randn(DataType.FLOAT, 1, window, numQHeads, headDim)
+                        .muli(0.15).castTo(dt);
+                INDArray keyWindow = Nd4j.randn(DataType.FLOAT, 1, window, numKvHeads, headDim)
+                        .muli(0.15).castTo(dt);
+                INDArray valueWindow = Nd4j.randn(DataType.FLOAT, 1, window, numKvHeads, headDim)
+                        .muli(0.15).castTo(dt);
+                INDArray initialKeyCache = Nd4j.randn(DataType.FLOAT, 1, maxKvLength, numKvHeads, headDim)
+                        .muli(0.15).castTo(dt);
+                INDArray initialValueCache = Nd4j.randn(DataType.FLOAT, 1, maxKvLength, numKvHeads, headDim)
+                        .muli(0.15).castTo(dt);
+
+                INDArray windowKeyCache = initialKeyCache.dup();
+                INDArray windowValueCache = initialValueCache.dup();
+                INDArray scalarKeyCache = initialKeyCache.dup();
+                INDArray scalarValueCache = initialValueCache.dup();
+
+                INDArray windowBias = null;
+                if (withBias) {
+                    float[] biasData = new float[window * maxKvLength];
+                    for (int q = 0; q < window; q++) {
+                        for (int k = 0; k < maxKvLength; k++) {
+                            biasData[q * maxKvLength + k] = k <= basePosition + q ? 0.0f : -1.0e9f;
+                        }
+                    }
+                    windowBias = Nd4j.create(biasData, new long[]{1, 1, window, maxKvLength});
+                }
+
+                INDArray windowOutput = Nd4j.exec(new DotProductAttentionV2(
+                        queryWindow, valueWindow, keyWindow,
+                        emptyQueryMask, emptyValueMask, windowKeyCache, windowValueCache,
+                        Nd4j.scalar(DataType.INT64, basePosition),
+                        windowBias, 0.0, 0.0, !withBias, false))[0];
+
+                assertFalse(windowOutput.isNaN().any(), "NaN in multi-Q output for case " + cIdx + " dt=" + dt);
+                assertFalse(windowOutput.isInfinite().any(), "Inf in multi-Q output for case " + cIdx + " dt=" + dt);
+
+                for (int q = 0; q < window; q++) {
+                    INDArray queryScalar = queryWindow.get(
+                            NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup();
+                    INDArray keyScalar = keyWindow.get(
+                            NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup();
+                    INDArray valueScalar = valueWindow.get(
+                            NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup();
+                    INDArray scalarBias = null;
+                    if (withBias) {
+                        float[] scalarBiasData = new float[maxKvLength];
+                        for (int k = 0; k < maxKvLength; k++) {
+                            scalarBiasData[k] = k <= basePosition + q ? 0.0f : -1.0e9f;
+                        }
+                        scalarBias = Nd4j.create(scalarBiasData, new long[]{1, 1, 1, maxKvLength});
+                    }
+                    INDArray scalarOutput = Nd4j.exec(new DotProductAttentionV2(
+                            queryScalar, valueScalar, keyScalar,
+                            emptyQueryMask, emptyValueMask, scalarKeyCache, scalarValueCache,
+                            Nd4j.scalar(DataType.INT64, basePosition + q),
+                            scalarBias, 0.0, 0.0, !withBias, false))[0];
+                    INDArray windowRow = windowOutput.get(
+                            NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                            NDArrayIndex.all(), NDArrayIndex.all()).dup();
+
+                    double maxDiff = scalarOutput.castTo(DataType.FLOAT)
+                            .sub(windowRow.castTo(DataType.FLOAT))
+                            .amaxNumber().doubleValue();
+                    assertTrue(maxDiff <= tol,
+                            "Case " + cIdx + " (" + dt + ", Q=" + numQHeads + ", KV=" + numKvHeads
+                                    + ", D=" + headDim + ", W=" + window + ", bias=" + withBias
+                                    + ") row " + q + " maxDiff=" + maxDiff + " > " + tol);
+                }
+            }
+        }
+    }
 }

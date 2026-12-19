@@ -3711,17 +3711,17 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 // fusedGQADecodeWarpRegKernel launches (numQHeads * seqQ) independent blocks
 // and reads the entire KV cache (headsPerKvHead * seqQ) times (20x on Qwen3.8).
 //
-// This kernel maps one block to (splitIdx, kvHead, batchIdx) with 8 warps
-// (256 threads). All threads cooperatively load each 16-row K/V tile ONCE into
+// This kernel maps one block to (splitIdx, kvHead, batchIdx) with 16 warps
+// (512 threads). All threads cooperatively load each 16-row K/V tile ONCE into
 // shared memory (16 KB for headDim=256), while each warp owns up to kMaxSlots
-// of the (headsPerKvHead * seqQ) query vectors in registers (zero cross-warp
-// reduction, zero per-query SMEM output buffers). Each query row enforces its
-// own causal bound kv <= cachePos + qRow and optional additive bias.
+// (1..4) of the (headsPerKvHead * seqQ) query vectors in registers (zero
+// cross-warp reduction, zero per-query SMEM output buffers). Each query row
+// enforces its own causal bound kv <= cachePos + qRow and optional additive bias.
 //////////////////////////////////////////////////////////////////////////////
 constexpr int GQA_MULTIQ_THREADS = 512;
 constexpr int GQA_MULTIQ_WARPS = GQA_MULTIQ_THREADS / WARP_SIZE;
 constexpr int GQA_MULTIQ_TILE_KV = 16;
-constexpr int GQA_MULTIQ_MAX_TOTAL_Q = 32;  // max headsPerKvHead * seqQ
+constexpr int GQA_MULTIQ_MAX_TOTAL_Q = GQA_MULTIQ_WARPS * 4;  // max headsPerKvHead * seqQ (64)
 
 template <typename KV, typename AccT>
 static SD_DEVICE inline void flashLoadKvTileContiguous(
@@ -3892,7 +3892,10 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
   AccT runSum[kMaxSlots];
   int slotQRow[kMaxSlots];
   int slotG[kMaxSlots];
-  LongType slotQPos[kMaxSlots];
+  int activeSlots = 0;
+  const LongType queryOffset = cacheWindow.queryOffset;
+  AccT* const pSmemWarp = pSmem + static_cast<LongType>(warpId) * GQA_MULTIQ_TILE_KV;
+  constexpr LongType kPSmemSlotStride = static_cast<LongType>(GQA_MULTIQ_WARPS) * GQA_MULTIQ_TILE_KV;
 
 #pragma unroll
   for (int slot = 0; slot < kMaxSlots; ++slot) {
@@ -3904,7 +3907,7 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
       const int g = qIdx - qRow * G;
       slotQRow[slot] = qRow;
       slotG[slot] = g;
-      slotQPos[slot] = cacheWindow.queryPosition(static_cast<LongType>(qRow));
+      activeSlots = slot + 1;
       const T* Qg = query + batchIdx * qStride0 + static_cast<LongType>(qRow) * qStride1 +
                     (h0 + static_cast<LongType>(g)) * qStride2;
 #pragma unroll
@@ -3916,7 +3919,6 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
     } else {
       slotQRow[slot] = -1;
       slotG[slot] = 0;
-      slotQPos[slot] = 0;
 #pragma unroll
       for (int c = 0; c < kDimCols; ++c) {
         qReg[slot][c] = static_cast<AccT>(0);
@@ -3961,96 +3963,101 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
     }
     __syncthreads();
 
-    // Phase 2: Each warp scores its assigned query vectors against the shared K tile using
-    // warp-private pSmem (zero local-memory arrays) and parallel 16-lane online softmax.
-    // When a warp owns two active slots (critical path for totalQ > GQA_MULTIQ_WARPS),
-    // read each K row once and compute both dots together to halve SMEM traffic and double ILP.
-    if constexpr (kMaxSlots == 2) {
-      if (slotQRow[0] >= 0 && slotQRow[1] >= 0) {
-        const int qRow0 = slotQRow[0], qRow1 = slotQRow[1];
-        const int qIdx0 = warpId, qIdx1 = warpId + GQA_MULTIQ_WARPS;
-        const int g0 = slotG[0], g1 = slotG[1];
-        const LongType qPos0 = slotQPos[0], qPos1 = slotQPos[1];
-        AccT* pRow0 = pSmem + qIdx0 * GQA_MULTIQ_TILE_KV;
-        AccT* pRow1 = pSmem + qIdx1 * GQA_MULTIQ_TILE_KV;
-        const AccT* sharedBiasRow0 = sharedHeadBias ? (biasTile + qRow0 * GQA_MULTIQ_TILE_KV) : nullptr;
-        const AccT* sharedBiasRow1 = sharedHeadBias ? (biasTile + qRow1 * GQA_MULTIQ_TILE_KV) : nullptr;
-        const B* perHeadBiasRow0 = (!sharedHeadBias && attnBias != nullptr)
-            ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g0)) * biasStride1 +
-               static_cast<LongType>(qRow0) * biasStride2)
-            : nullptr;
-        const B* perHeadBiasRow1 = (!sharedHeadBias && attnBias != nullptr)
-            ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g1)) * biasStride1 +
-               static_cast<LongType>(qRow1) * biasStride2)
-            : nullptr;
-
-        AccT tileMax0 = masked;
-        AccT tileMax1 = masked;
-        for (int r = 0; r < tileSize; ++r) {
-          const LongType kvIdx = kvStart + r;
-          const bool ex0 = flashWindowKeyExcluded(qPos0, kvIdx, isCausal, windowSize);
-          const bool ex1 = flashWindowKeyExcluded(qPos1, kvIdx, isCausal, windowSize);
-          if (ex0 && ex1) {
-            if (lane == 0) {
-              pRow0[r] = masked;
-              pRow1[r] = masked;
-            }
-            continue;
-          }
-          const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
-          AccT dot0 = static_cast<AccT>(0);
-          AccT dot1 = static_cast<AccT>(0);
+    // Phase 2: Each warp scores all of its assigned query slots against the shared K tile in a
+    // single pass over kRow (1 SMEM read per K element across all kMaxSlots) using warp-private
+    // pSmem and parallel 16-lane online softmax. activeSlots is warp-uniform (depends only on
+    // warpId and totalQ), so all warp shuffles execute with a full 0xffffffff mask.
+    if (activeSlots > 0) {
+      AccT tileMax[kMaxSlots];
 #pragma unroll
-          for (int c = 0; c < kDimCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            if (d < headDim) {
-              const AccT kv = kRow[d];
-              dot0 += qReg[0][c] * kv;
-              dot1 += qReg[1][c] * kv;
-            }
-          }
-          for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-            dot0 += __shfl_xor_sync(0xffffffffu, dot0, offset);
-            dot1 += __shfl_xor_sync(0xffffffffu, dot1, offset);
-          }
+      for (int slot = 0; slot < kMaxSlots; ++slot) {
+        tileMax[slot] = masked;
+      }
+      for (int r = 0; r < tileSize; ++r) {
+        const LongType kvIdx = kvStart + r;
+        bool ex[kMaxSlots];
+        bool anyUnmasked = false;
+#pragma unroll
+        for (int slot = 0; slot < kMaxSlots; ++slot) {
+          const bool slotExcluded =
+              (slot >= activeSlots) ||
+              flashWindowKeyExcluded(queryOffset + static_cast<LongType>(slotQRow[slot]), kvIdx, isCausal, windowSize);
+          ex[slot] = slotExcluded;
+          if (!slotExcluded) anyUnmasked = true;
+        }
+        if (!anyUnmasked) {
           if (lane == 0) {
-            if (ex0) {
-              pRow0[r] = masked;
-            } else {
-              AccT score0 = dot0 * scaleAcc;
-              if (sharedBiasRow0 != nullptr) {
-                score0 += sharedBiasRow0[r];
-              } else if (perHeadBiasRow0 != nullptr) {
-                score0 += static_cast<AccT>(perHeadBiasRow0[kvIdx * biasStride3]);
+#pragma unroll
+            for (int slot = 0; slot < kMaxSlots; ++slot) {
+              if (slot < activeSlots) {
+                pSmemWarp[slot * kPSmemSlotStride + r] = masked;
               }
-              pRow0[r] = score0;
-              tileMax0 = kernelspec::softmaxRowMax(softmax, tileMax0, score0);
             }
-            if (ex1) {
-              pRow1[r] = masked;
-            } else {
-              AccT score1 = dot1 * scaleAcc;
-              if (sharedBiasRow1 != nullptr) {
-                score1 += sharedBiasRow1[r];
-              } else if (perHeadBiasRow1 != nullptr) {
-                score1 += static_cast<AccT>(perHeadBiasRow1[kvIdx * biasStride3]);
-              }
-              pRow1[r] = score1;
-              tileMax1 = kernelspec::softmaxRowMax(softmax, tileMax1, score1);
+          }
+          continue;
+        }
+        const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
+        AccT dot[kMaxSlots];
+#pragma unroll
+        for (int slot = 0; slot < kMaxSlots; ++slot) {
+          dot[slot] = static_cast<AccT>(0);
+        }
+#pragma unroll
+        for (int c = 0; c < kDimCols; ++c) {
+          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+          if (d < headDim) {
+            const AccT kv = kRow[d];
+#pragma unroll
+            for (int slot = 0; slot < kMaxSlots; ++slot) {
+              dot[slot] += qReg[slot][c] * kv;
             }
           }
         }
-        tileMax0 = __shfl_sync(0xffffffffu, tileMax0, 0);
-        tileMax1 = __shfl_sync(0xffffffffu, tileMax1, 0);
-        __syncwarp();
-
-        const AccT tileMaxPair[2] = {tileMax0, tileMax1};
-        AccT* const pRowPair[2] = {pRow0, pRow1};
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
 #pragma unroll
-        for (int slot = 0; slot < 2; ++slot) {
-          const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[slot], runSum[slot], tileMaxPair[slot]);
+          for (int slot = 0; slot < kMaxSlots; ++slot) {
+            dot[slot] += __shfl_xor_sync(0xffffffffu, dot[slot], offset);
+          }
+        }
+        if (lane == 0) {
+#pragma unroll
+          for (int slot = 0; slot < kMaxSlots; ++slot) {
+            if (slot < activeSlots) {
+              AccT* const pRow = pSmemWarp + slot * kPSmemSlotStride;
+              if (ex[slot]) {
+                pRow[r] = masked;
+              } else {
+                AccT score = dot[slot] * scaleAcc;
+                if (sharedHeadBias) {
+                  score += biasTile[slotQRow[slot] * GQA_MULTIQ_TILE_KV + r];
+                } else if (attnBias != nullptr) {
+                  score += static_cast<AccT>(attnBias[
+                      batchIdx * biasStride0 +
+                      (h0 + static_cast<LongType>(slotG[slot])) * biasStride1 +
+                      static_cast<LongType>(slotQRow[slot]) * biasStride2 +
+                      kvIdx * biasStride3]);
+                }
+                pRow[r] = score;
+                tileMax[slot] = kernelspec::softmaxRowMax(softmax, tileMax[slot], score);
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int slot = 0; slot < kMaxSlots; ++slot) {
+        if (slot < activeSlots) {
+          tileMax[slot] = __shfl_sync(0xffffffffu, tileMax[slot], 0);
+        }
+      }
+      __syncwarp();
+#pragma unroll
+      for (int slot = 0; slot < kMaxSlots; ++slot) {
+        if (slot < activeSlots) {
+          AccT* const pRow = pSmemWarp + slot * kPSmemSlotStride;
+          const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[slot], runSum[slot], tileMax[slot]);
           const AccT wLane = (lane < tileSize)
-              ? kernelspec::softmaxWeight(softmax, pRowPair[slot][lane], frame.max)
+              ? kernelspec::softmaxWeight(softmax, pRow[lane], frame.max)
               : static_cast<AccT>(0);
           AccT tileSum = wLane;
           for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
@@ -4066,140 +4073,10 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
           runMax[slot] = frame.max;
           runSum[slot] = blend.mass;
           if (lane < tileSize) {
-            pRowPair[slot][lane] = wLane * wS;
+            pRow[lane] = wLane * wS;
           }
-        }
-      } else if (slotQRow[0] >= 0) {
-        const int qRow = slotQRow[0];
-        const int qIdx = warpId;
-        const int g = slotG[0];
-        const LongType qPos = slotQPos[0];
-        AccT* pRow = pSmem + qIdx * GQA_MULTIQ_TILE_KV;
-        const AccT* sharedBiasRow = sharedHeadBias ? (biasTile + qRow * GQA_MULTIQ_TILE_KV) : nullptr;
-        const B* perHeadBiasRow = (!sharedHeadBias && attnBias != nullptr)
-            ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g)) * biasStride1 +
-               static_cast<LongType>(qRow) * biasStride2)
-            : nullptr;
-
-        AccT tileMax = masked;
-        for (int r = 0; r < tileSize; ++r) {
-          const LongType kvIdx = kvStart + r;
-          if (flashWindowKeyExcluded(qPos, kvIdx, isCausal, windowSize)) {
-            if (lane == 0) pRow[r] = masked;
-            continue;
-          }
-          const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
-          AccT dot = static_cast<AccT>(0);
-#pragma unroll
-          for (int c = 0; c < kDimCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            if (d < headDim) dot += qReg[0][c] * kRow[d];
-          }
-          for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-            dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-          }
-          if (lane == 0) {
-            AccT score = dot * scaleAcc;
-            if (sharedBiasRow != nullptr) {
-              score += sharedBiasRow[r];
-            } else if (perHeadBiasRow != nullptr) {
-              score += static_cast<AccT>(perHeadBiasRow[kvIdx * biasStride3]);
-            }
-            pRow[r] = score;
-            tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
-          }
-        }
-        tileMax = __shfl_sync(0xffffffffu, tileMax, 0);
-        __syncwarp();
-
-        const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], tileMax);
-        const AccT wLane = (lane < tileSize)
-            ? kernelspec::softmaxWeight(softmax, pRow[lane], frame.max)
-            : static_cast<AccT>(0);
-        AccT tileSum = wLane;
-        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-          tileSum += __shfl_xor_sync(0xffffffffu, tileSum, offset);
-        }
-        const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, /*normalizeBeforePv=*/true);
-        const AccT aW = blend.accumulatorWeight;
-        const AccT wS = blend.weightScale;
-#pragma unroll
-        for (int c = 0; c < kDimCols; ++c) {
-          oReg[0][c] *= aW;
-        }
-        runMax[0] = frame.max;
-        runSum[0] = blend.mass;
-        if (lane < tileSize) {
-          pRow[lane] = wLane * wS;
         }
       }
-    } else {
-#pragma unroll
-    for (int slot = 0; slot < kMaxSlots; ++slot) {
-      const int qRow = slotQRow[slot];
-      if (qRow < 0) break;
-      const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
-      const int g = slotG[slot];
-      const LongType qPos = slotQPos[slot];
-      AccT* pRow = pSmem + qIdx * GQA_MULTIQ_TILE_KV;
-      const AccT* sharedBiasRow = sharedHeadBias ? (biasTile + qRow * GQA_MULTIQ_TILE_KV) : nullptr;
-      const B* perHeadBiasRow = (!sharedHeadBias && attnBias != nullptr)
-          ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g)) * biasStride1 +
-             static_cast<LongType>(qRow) * biasStride2)
-          : nullptr;
-
-      AccT tileMax = masked;
-      for (int r = 0; r < tileSize; ++r) {
-        const LongType kvIdx = kvStart + r;
-        if (flashWindowKeyExcluded(qPos, kvIdx, isCausal, windowSize)) {
-          if (lane == 0) pRow[r] = masked;
-          continue;
-        }
-        const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
-        AccT dot = static_cast<AccT>(0);
-#pragma unroll
-        for (int c = 0; c < kDimCols; ++c) {
-          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-          if (d < headDim) dot += qReg[slot][c] * kRow[d];
-        }
-        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-          dot += __shfl_xor_sync(0xffffffffu, dot, offset);
-        }
-        if (lane == 0) {
-          AccT score = dot * scaleAcc;
-          if (sharedBiasRow != nullptr) {
-            score += sharedBiasRow[r];
-          } else if (perHeadBiasRow != nullptr) {
-            score += static_cast<AccT>(perHeadBiasRow[kvIdx * biasStride3]);
-          }
-          pRow[r] = score;
-          tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
-        }
-      }
-      tileMax = __shfl_sync(0xffffffffu, tileMax, 0);
-      __syncwarp();
-
-      const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[slot], runSum[slot], tileMax);
-      const AccT wLane = (lane < tileSize)
-          ? kernelspec::softmaxWeight(softmax, pRow[lane], frame.max)
-          : static_cast<AccT>(0);
-      AccT tileSum = wLane;
-      for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-        tileSum += __shfl_xor_sync(0xffffffffu, tileSum, offset);
-      }
-      const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, /*normalizeBeforePv=*/true);
-      const AccT aW = blend.accumulatorWeight;
-      const AccT wS = blend.weightScale;
-#pragma unroll
-      for (int c = 0; c < kDimCols; ++c) {
-        oReg[slot][c] *= aW;
-      }
-      runMax[slot] = frame.max;
-      runSum[slot] = blend.mass;
-      if (lane < tileSize) {
-        pRow[lane] = wLane * wS;
-      }
-    }
     }
     __syncthreads();
 
@@ -4222,56 +4099,32 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
     }
     __syncthreads();
 
-    // Phase 4: Accumulate O += P @ V directly in registers from shared V tile.
-    if constexpr (kMaxSlots == 2) {
-      if (slotQRow[0] >= 0 && slotQRow[1] >= 0) {
-        const AccT* pRow0 = pSmem + warpId * GQA_MULTIQ_TILE_KV;
-        const AccT* pRow1 = pSmem + (warpId + GQA_MULTIQ_WARPS) * GQA_MULTIQ_TILE_KV;
-        for (int r = 0; r < tileSize; ++r) {
-          const AccT w0 = pRow0[r];
-          const AccT w1 = pRow1[r];
-          if (w0 == static_cast<AccT>(0) && w1 == static_cast<AccT>(0)) continue;
-          const AccT* vRow = kvTile + static_cast<LongType>(r) * valueDim;
-#pragma unroll
-          for (int c = 0; c < kDimCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            if (d < valueDim) {
-              const AccT vv = vRow[d];
-              oReg[0][c] += w0 * vv;
-              oReg[1][c] += w1 * vv;
-            }
-          }
-        }
-      } else if (slotQRow[0] >= 0) {
-        const AccT* pRow = pSmem + warpId * GQA_MULTIQ_TILE_KV;
-        for (int r = 0; r < tileSize; ++r) {
-          const AccT w = pRow[r];
-          if (w == static_cast<AccT>(0)) continue;
-          const AccT* vRow = kvTile + static_cast<LongType>(r) * valueDim;
-#pragma unroll
-          for (int c = 0; c < kDimCols; ++c) {
-            const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-            if (d < valueDim) oReg[0][c] += w * vRow[d];
-          }
-        }
-      }
-    } else {
-#pragma unroll
-    for (int slot = 0; slot < kMaxSlots; ++slot) {
-      if (slotQRow[slot] < 0) break;
-      const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
-      const AccT* pRow = pSmem + qIdx * GQA_MULTIQ_TILE_KV;
+    // Phase 4: Accumulate O += P @ V directly in registers from shared V tile (1 SMEM read per V
+    // element across all kMaxSlots).
+    if (activeSlots > 0) {
       for (int r = 0; r < tileSize; ++r) {
-        const AccT w = pRow[r];
-        if (w == static_cast<AccT>(0)) continue;
+        AccT w[kMaxSlots];
+        bool anyNonZero = false;
+#pragma unroll
+        for (int slot = 0; slot < kMaxSlots; ++slot) {
+          const AccT ws = (slot < activeSlots) ? pSmemWarp[slot * kPSmemSlotStride + r] : static_cast<AccT>(0);
+          w[slot] = ws;
+          if (ws != static_cast<AccT>(0)) anyNonZero = true;
+        }
+        if (!anyNonZero) continue;
         const AccT* vRow = kvTile + static_cast<LongType>(r) * valueDim;
 #pragma unroll
         for (int c = 0; c < kDimCols; ++c) {
           const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
-          if (d < valueDim) oReg[slot][c] += w * vRow[d];
+          if (d < valueDim) {
+            const AccT vv = vRow[d];
+#pragma unroll
+            for (int slot = 0; slot < kMaxSlots; ++slot) {
+              oReg[slot][c] += w[slot] * vv;
+            }
+          }
         }
       }
-    }
     }
     if (kvStart + GQA_MULTIQ_TILE_KV < splitEnd) __syncthreads();
   }
@@ -6645,12 +6498,17 @@ static void fusedGQADecodeImplLauncher(
  }
 
  // Multi-row GQA-grouped Split-KV fast path for speculative verify (seqQ in [2, 8],
- // headsPerKvHead * seqQ <= 32, headDim == valueDim in {64, 128, 256}, seqKV >= 256).
- // Loads each K/V row ONCE per (split, kvHead) and shares it across all (headsPerKvHead * seqQ)
- // queries instead of reading the full KV cache (headsPerKvHead * seqQ) times.
+ // headsPerKvHead * seqQ <= 64 [<= 32 for FP64 headDim=256], headDim == valueDim in
+ // {64, 128, 256}, seqKV >= 256). Loads each K/V row ONCE per (split, kvHead) and shares
+ // it across all (headsPerKvHead * seqQ) queries instead of reading the full KV cache
+ // (headsPerKvHead * seqQ) times.
+ const LongType maxMultiQTotalQ =
+     (sizeof(AccT) > sizeof(float) && headDim == 256)
+         ? static_cast<LongType>(GQA_MULTIQ_WARPS * 2)
+         : static_cast<LongType>(GQA_MULTIQ_MAX_TOTAL_Q);
  if (seqQ >= 2 && seqQ <= 8 && seqKV >= 256 &&
      headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
-     headsPerKvHead >= 1 && (headsPerKvHead * seqQ) <= GQA_MULTIQ_MAX_TOTAL_Q &&
+     headsPerKvHead >= 1 && (headsPerKvHead * seqQ) <= maxMultiQTotalQ &&
      (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
      numQHeads <= 65535 && numKvHeads <= 65535 && batch <= 65535) {
    int dev = 0;
@@ -6705,20 +6563,34 @@ static void fusedGQADecodeImplLauncher(
          if (headDim == 64) {
            if (totalQ <= GQA_MULTIQ_WARPS) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 1>);
-           } else {
+           } else if (totalQ <= GQA_MULTIQ_WARPS * 2) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 2>);
+           } else if (totalQ <= GQA_MULTIQ_WARPS * 3) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 3>);
+           } else {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 4>);
            }
          } else if (headDim == 128) {
            if (totalQ <= GQA_MULTIQ_WARPS) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 1>);
-           } else {
+           } else if (totalQ <= GQA_MULTIQ_WARPS * 2) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 2>);
+           } else if (totalQ <= GQA_MULTIQ_WARPS * 3) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 3>);
+           } else {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 4>);
            }
          } else {
            if (totalQ <= GQA_MULTIQ_WARPS) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 1>);
-           } else {
+           } else if (totalQ <= GQA_MULTIQ_WARPS * 2) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 2>);
+           } else if constexpr (sizeof(AccT) == sizeof(float)) {
+             if (totalQ <= GQA_MULTIQ_WARPS * 3) {
+               launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 3>);
+             } else {
+               launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 4>);
+             }
            }
          }
          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
