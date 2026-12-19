@@ -1270,7 +1270,52 @@ public class SameDiffSerializer {
         }
     }
 
-    private static long deriveMetadataLength(@NonNull File file, long metadataOffset, long manifestOffset,
+    /** Package-private slice descriptor for zero-extraction direct loading of STORED SDNB entries inside an .sdz archive. */
+    static final class SdnbSlice {
+        final String name;
+        final long baseOffset;
+        final long size;
+
+        SdnbSlice(String name, long baseOffset, long size) {
+            this.name = name;
+            this.baseOffset = baseOffset;
+            this.size = size;
+        }
+    }
+
+    static SameDiff loadShardedFromChannel(@NonNull FileChannel channel,
+                                           @NonNull List<SdnbSlice> orderedShards,
+                                           @NonNull String archiveLabel,
+                                           boolean loadUpdaterState) throws IOException {
+        Preconditions.checkArgument(!orderedShards.isEmpty(), "orderedShards cannot be empty");
+        SdnbSlice shard0 = orderedShards.get(0);
+        if (shard0.size <= HEADER_SIZE) {
+            throw new IOException("Graph shard slice is empty or too small: " + archiveLabel + "!" + shard0.name);
+        }
+        SameDiff result = loadInternalFromChannel(channel, shard0.baseOffset, shard0.size,
+                archiveLabel + "!" + shard0.name, false, null);
+        if (result == null) {
+            throw new IOException("Loading graph shard 0 returned a null SameDiff instance.");
+        }
+        for (int i = 1; i < orderedShards.size(); i++) {
+            SdnbSlice shard = orderedShards.get(i);
+            if (shard.size <= HEADER_SIZE) {
+                log.warn("Variable shard slice {} is empty or too small. Skipping.", shard.name);
+                continue;
+            }
+            loadInternalFromChannel(channel, shard.baseOffset, shard.size,
+                    archiveLabel + "!" + shard.name, loadUpdaterState, result);
+        }
+        for (String varName : result.variableNames()) {
+            if (result.getVariable(varName).getVariableType() == VariableType.VARIABLE
+                    && result.getVariable(varName).getArr() == null) {
+                log.warn("Variable '{}' still has null array after loading all shards.", varName);
+            }
+        }
+        return result;
+    }
+
+    private static long deriveMetadataLength(@NonNull String sourceLabel, long metadataOffset, long manifestOffset,
                                              @NonNull Map<String, Pair<Long, Long>> manifest,
                                              long fileSize) throws IOException {
         long metadataEndOffset = manifestOffset;
@@ -1279,25 +1324,25 @@ public class SameDiffSerializer {
             String name = entry.getKey();
             Pair<Long, Long> location = entry.getValue();
             if (location == null || location.getFirst() == null || location.getSecond() == null) {
-                throw new IOException("Invalid null manifest location for variable '" + name + "' in file " + file.getAbsolutePath());
+                throw new IOException("Invalid null manifest location for variable '" + name + "' in file " + sourceLabel);
             }
 
             long offset = location.getFirst();
             long length = location.getSecond();
             if (offset < metadataOffset || offset > manifestOffset) {
                 throw new IOException(String.format("Invalid manifest offset for variable '%s' in file %s. Offset=%d, MetadataOffset=%d, ManifestOffset=%d",
-                        name, file.getAbsolutePath(), offset, metadataOffset, manifestOffset));
+                        name, sourceLabel, offset, metadataOffset, manifestOffset));
             }
             if (length < 0) {
-                throw new IOException("Invalid negative manifest length for variable '" + name + "' in file " + file.getAbsolutePath() + ": " + length);
+                throw new IOException("Invalid negative manifest length for variable '" + name + "' in file " + sourceLabel + ": " + length);
             }
             if (offset > Long.MAX_VALUE - length) {
-                throw new IOException("Manifest range overflows long for variable '" + name + "' in file " + file.getAbsolutePath());
+                throw new IOException("Manifest range overflows long for variable '" + name + "' in file " + sourceLabel);
             }
             long endOffset = offset + length;
             if (endOffset > manifestOffset || endOffset > fileSize) {
                 throw new IOException(String.format("Invalid manifest range for variable '%s' in file %s. Offset=%d, Length=%d, End=%d, ManifestOffset=%d, FileSize=%d",
-                        name, file.getAbsolutePath(), offset, length, endOffset, manifestOffset, fileSize));
+                        name, sourceLabel, offset, length, endOffset, manifestOffset, fileSize));
             }
 
             metadataEndOffset = Math.min(metadataEndOffset, offset);
@@ -1306,7 +1351,7 @@ public class SameDiffSerializer {
         long metadataLength = metadataEndOffset - metadataOffset;
         if (metadataLength < 0) {
             throw new IOException(String.format("Invalid metadata length in file %s. MetadataOffset=%d, MetadataEndOffset=%d, ManifestOffset=%d",
-                    file.getAbsolutePath(), metadataOffset, metadataEndOffset, manifestOffset));
+                    sourceLabel, metadataOffset, metadataEndOffset, manifestOffset));
         }
         return metadataLength;
     }
@@ -1390,26 +1435,34 @@ public class SameDiffSerializer {
     }
 
     private static SameDiff loadInternal(@NonNull File file, boolean loadUpdaterState, SameDiff existingSD) throws IOException {
-        log.info("Loading internal format from file: {}", file.getAbsolutePath());
+        try (RandomAccessFile input = new RandomAccessFile(file,
+                Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get()) ? "rw" : "r");
+             FileChannel channel = input.getChannel()) {
+            return loadInternalFromChannel(channel, 0L, channel.size(), file.getAbsolutePath(), loadUpdaterState, existingSD);
+        }
+    }
+
+    static SameDiff loadInternalFromChannel(@NonNull FileChannel channel, long baseOffset, long sliceSize,
+                                            @NonNull String sourceLabel, boolean loadUpdaterState,
+                                            SameDiff existingSD) throws IOException {
+        log.info("Loading internal format from: {}", sourceLabel);
         Map<String, Pair<Long, Long>> manifest = null;
         ByteBuffer metadataBuffer = null;
         long manifestOffset = -1, manifestLength = -1, metadataOffset = -1, metadataLength = -1;
 
-        try (RandomAccessFile input = new RandomAccessFile(file,
-                Boolean.TRUE.equals(FILE_BACKED_CPU_LOAD.get()) ? "rw" : "r");
-             FileChannel channel = input.getChannel()) {
-            long fileSize = channel.size();
-            if (fileSize < HEADER_SIZE)
-                throw new IOException("File too small to be a valid SDNB file: " + file.getAbsolutePath() + " (size: " + fileSize + " bytes)");
+        try {
+            long fileSize = sliceSize;
+            if (baseOffset < 0 || fileSize < HEADER_SIZE || baseOffset > channel.size() - fileSize)
+                throw new IOException("File too small to be a valid SDNB file: " + sourceLabel + " (size: " + fileSize + " bytes)");
 
             // --- Read Header ---
             ByteBuffer headerBuffer = ByteBuffer.allocate((int) HEADER_SIZE).order(ByteOrder.BIG_ENDIAN); // Header is Big Endian
-            readFully(channel, headerBuffer, 0, "SDNB header");
+            readFully(channel, headerBuffer, baseOffset, "SDNB header");
             headerBuffer.flip();
             byte[] magicRead = new byte[FILE_MAGIC.length];
             headerBuffer.get(magicRead);
             if (!Arrays.equals(FILE_MAGIC, magicRead))
-                throw new IOException("Invalid magic number in file: " + file.getAbsolutePath());
+                throw new IOException("Invalid magic number in file: " + sourceLabel);
 
             int version = headerBuffer.getInt();
             manifestOffset = headerBuffer.getLong();
@@ -1419,27 +1472,27 @@ public class SameDiffSerializer {
             if (metadataOffset != HEADER_SIZE || manifestOffset < metadataOffset || manifestLength < 0 || manifestOffset > fileSize || manifestLength > fileSize - manifestOffset)
                 throw new IOException(String.format("Invalid header offsets/lengths in file %s. " +
                                 "MetaOffset=%d (expected %d), ManifestOffset=%d, ManifestLength=%d, FileSize=%d",
-                        file.getAbsolutePath(), metadataOffset, HEADER_SIZE, manifestOffset, manifestLength, fileSize));
+                        sourceLabel, metadataOffset, HEADER_SIZE, manifestOffset, manifestLength, fileSize));
 
             // --- Read Manifest ---
             if (manifestLength > 0) {
                 if (manifestLength > Integer.MAX_VALUE)
                     throw new IOException("Manifest length > 2GB not supported for direct ByteBuffer allocation.");
                 ByteBuffer manifestNio = ByteBuffer.allocate((int) manifestLength);
-                readFully(channel, manifestNio, manifestOffset, "SDNB manifest");
+                readFully(channel, manifestNio, baseOffset + manifestOffset, "SDNB manifest");
                 manifestNio.flip();
                 try (ByteArrayInputStream bais = new ByteArrayInputStream(manifestNio.array(), manifestNio.position(), manifestNio.remaining());
                      ObjectInputStream ois = new ObjectInputStream(bais)) {
                     manifest = (Map<String, Pair<Long, Long>>) ois.readObject();
                 } catch (Exception e) {
-                    throw new IOException("Failed to deserialize manifest from file: " + file.getAbsolutePath(), e);
+                    throw new IOException("Failed to deserialize manifest from file: " + sourceLabel, e);
                 }
             } else {
                 manifest = Collections.emptyMap(); // Handle case of no appended data
-                log.info("Manifest length is zero in file {}. No appended data expected.", file.getName());
+                log.info("Manifest length is zero in {}. No appended data expected.", sourceLabel);
             }
 
-            metadataLength = deriveMetadataLength(file, metadataOffset, manifestOffset, manifest, fileSize);
+            metadataLength = deriveMetadataLength(sourceLabel, metadataOffset, manifestOffset, manifest, fileSize);
             log.info("METADATA_READ: Derived metadataLength = {} (metadataOffset={}, manifestOffset={}, manifestEntries={})",
                     metadataLength, metadataOffset, manifestOffset, manifest.size());
             if (metadataLength > Integer.MAX_VALUE)
@@ -1450,23 +1503,19 @@ public class SameDiffSerializer {
             FlatGraph fg = null; // Parsed FlatGraph metadata
             if (metadataLength > 0) {
                 metadataBuffer = ByteBuffer.allocateDirect((int) metadataLength).order(ByteOrder.LITTLE_ENDIAN); // FlatBuffers standard
-                readFully(channel, metadataBuffer, metadataOffset, "SDNB metadata FlatBuffer");
+                readFully(channel, metadataBuffer, baseOffset + metadataOffset, "SDNB metadata FlatBuffer");
                 metadataBuffer.flip(); // Prepare for reading
-                // Parse FlatGraph once, used by multiple steps below
-                // Parse FlatGraph once, used by multiple steps below
                 try {
                     fg = FlatGraph.getRootAsFlatGraph(metadataBuffer.duplicate()); // Use duplicate to preserve original buffer position
                     if (fg == null)
                         throw new IOException("Failed to get FlatGraph root from metadata ByteBuffer.");
                 } catch (Exception e) {
-                    throw new IOException("Error parsing FlatBuffer metadata from file: " + file.getAbsolutePath(), e);
+                    throw new IOException("Error parsing FlatBuffer metadata from file: " + sourceLabel, e);
                 }
             } else {
-                log.warn("Metadata length is zero in file {}. Cannot deserialize graph structure or load inline arrays.", file.getName());
-                // If existingSD is null, we can't proceed without metadata.
-                // If existingSD is not null, we might still be able to load appended data if manifest is present.
+                log.warn("Metadata length is zero in {}. Cannot deserialize graph structure or load inline arrays.", sourceLabel);
                 if (existingSD == null) {
-                    throw new IOException("Cannot create new SameDiff instance: metadata is empty in file " + file.getAbsolutePath());
+                    throw new IOException("Cannot create new SameDiff instance: metadata is empty in file " + sourceLabel);
                 }
             }
 
@@ -1476,14 +1525,14 @@ public class SameDiffSerializer {
             if (existingSD == null) {
                 // --- Case 1: Create NEW SameDiff instance (Shard 0 or single file) ---
                 if (metadataBuffer == null || metadataLength == 0) {
-                    throw new IOException("Cannot create new SameDiff instance: metadata is empty in file " + file.getAbsolutePath());
+                    throw new IOException("Cannot create new SameDiff instance: metadata is empty in file " + sourceLabel);
                 }
-                log.info("Deserializing graph structure into NEW SameDiff instance from file {}", file.getName());
+                log.info("Deserializing graph structure into NEW SameDiff instance from {}", sourceLabel);
                 targetSD = deserializeFromFlatBuffers(metadataBuffer.duplicate(), loadUpdaterState, manifest); // Pass manifest to identify non-inline
-                log.info("Initial SameDiff structure deserialized for file {}. Vars: {}, Ops: {}", file.getName(), targetSD.variables().size(), targetSD.getOps().size());
+                log.info("Initial SameDiff structure deserialized for {}. Vars: {}, Ops: {}", sourceLabel, targetSD.variables().size(), targetSD.getOps().size());
             } else {
                 // --- Case 2: Populate EXISTING SameDiff instance (Variable Shard) ---
-                log.info("Populating EXISTING SameDiff instance from variable shard file {}", file.getName());
+                log.info("Populating EXISTING SameDiff instance from variable shard {}", sourceLabel);
                 targetSD = existingSD; // Use the passed-in instance as the target
 
                 // Load small inline arrays defined in *this shard's* metadata
@@ -1494,34 +1543,30 @@ public class SameDiffSerializer {
                         loadAndUpdateUpdaterState(targetSD, fg);
                     }
                 } else {
-                    log.warn("Cannot load small inline arrays or updater state for existing SameDiff: metadata was empty or failed to parse in file {}", file.getName());
+                    log.warn("Cannot load small inline arrays or updater state for existing SameDiff: metadata was empty or failed to parse in {}", sourceLabel);
                 }
             }
 
             // --- Load Appended Array Data (Common to both cases) ---
-            // Pass the correct targetSD instance (either newly created or existing)
-            // Also pass the metadataBuffer for lookups within loadAppendedArrayData
             if (manifest != null && !manifest.isEmpty()) {
-                log.info("Loading appended array data for {} variables from file {} into {} SameDiff instance...",
-                        manifest.size(), file.getName(), (existingSD == null ? "NEW" : "EXISTING"));
+                log.info("Loading appended array data for {} variables from {} into {} SameDiff instance...",
+                        manifest.size(), sourceLabel, (existingSD == null ? "NEW" : "EXISTING"));
                 if (metadataBuffer == null) {
-                    throw new IOException("Cannot load appended array data: metadata buffer is required for lookups but is missing or empty in file " + file.getAbsolutePath());
+                    throw new IOException("Cannot load appended array data: metadata buffer is required for lookups but is missing or empty in " + sourceLabel);
                 }
-                loadAppendedArrayData(targetSD, manifest, channel, metadataBuffer.duplicate()); // Pass duplicate buffer
+                loadAppendedArrayData(targetSD, manifest, channel, baseOffset, fileSize, metadataBuffer.duplicate());
             } else {
-                log.info("No appended array data found in manifest for file {}.", file.getName());
+                log.info("No appended array data found in manifest for {}.", sourceLabel);
             }
 
             return targetSD; // Return the newly created or populated instance
 
         } catch (IOException e) {
-            // Add file context to exceptions
-            log.error("IOException during loadInternal for file: {}", file.getAbsolutePath(), e);
-            throw e; // Re-throw
+            log.error("IOException during loadInternal for: {}", sourceLabel, e);
+            throw e;
         } catch (Exception e) {
-            // Catch other potential runtime exceptions
-            log.error("Unexpected exception during loadInternal for file: {}", file.getAbsolutePath(), e);
-            throw new IOException("Unexpected error loading file " + file.getAbsolutePath(), e);
+            log.error("Unexpected exception during loadInternal for: {}", sourceLabel, e);
+            throw new IOException("Unexpected error loading " + sourceLabel, e);
         }
     }
 
@@ -2304,6 +2349,8 @@ public class SameDiffSerializer {
             @NonNull SameDiff targetSD,
             @NonNull Map<String, Pair<Long, Long>> manifest,
             @NonNull FileChannel channel,
+            long baseOffset,
+            long sliceSize,
             @NonNull ByteBuffer metadataBuffer // Used to look up metadata like order
     ) throws IOException {
 
@@ -2451,10 +2498,11 @@ public class SameDiffSerializer {
                     && spilloverState.shouldSpillToMmap(lengthBytes);
             boolean mapped = !isString && nativeOrderMatch && (
                     spillToMmap || (fileBackedMode && lengthBytes >= 4L * 1024 * 1024 && lengthBytes <= Integer.MAX_VALUE));
-            if (offset < 0 || lengthBytes < 0 || offset > channel.size()
-                    || lengthBytes > channel.size() - offset) {
+            if (offset < 0 || lengthBytes < 0 || offset > sliceSize
+                    || lengthBytes > sliceSize - offset) {
                 throw new IOException("Appended tensor range outside shard: " + name);
             }
+            final long fileOffset = baseOffset + offset;
             // --- Create Target Array ---
             INDArray resultArr = null;
             DataBuffer targetBuffer = null;
@@ -2468,11 +2516,11 @@ public class SameDiffSerializer {
                     FileChannel.MapMode mapMode = fileBackedMode
                             ? FileChannel.MapMode.PRIVATE
                             : FileChannel.MapMode.READ_ONLY;
-                    resultArr = MmapWeightLoader.mapTensor(channel, offset, shape, dtype, order, mapMode);
+                    resultArr = MmapWeightLoader.mapTensor(channel, fileOffset, shape, dtype, order, mapMode);
                 } else if (isString) {
                     // Read the whole storage and rebuild the string buffer from it.
                     ByteBuffer storage = ByteBuffer.allocate(Math.toIntExact(lengthBytes));
-                    readFully(channel, storage, offset, "string storage for " + name);
+                    readFully(channel, storage, fileOffset, "string storage for " + name);
                     resultArr = stringArrayFromStorage(storage.array(), expectedElements, shape, dtype,
                             payloadByteOrder);
                 } else if (lengthBytes > 0) {
@@ -2498,7 +2546,7 @@ public class SameDiffSerializer {
                 long arrayOffsetBytes = resultArr.offset() * targetBuffer.getElementSize(); // Offset within the DataBuffer
 
                 try {
-                    channel.position(offset); // Position channel to where blob starts
+                    channel.position(fileOffset); // Position channel to where blob starts
 
                     ByteBuffer targetNio = targetBuffer.asNio();
                     if (targetNio != null && lengthBytes <= Integer.MAX_VALUE && arrayOffsetBytes <= Integer.MAX_VALUE && (arrayOffsetBytes + lengthBytes) <= Integer.MAX_VALUE) {

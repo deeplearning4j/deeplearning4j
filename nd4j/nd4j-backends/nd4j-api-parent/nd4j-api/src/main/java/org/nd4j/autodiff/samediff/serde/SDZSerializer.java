@@ -38,14 +38,19 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import org.nd4j.linalg.factory.Nd4j;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.CRC32;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
@@ -504,14 +509,25 @@ public class SDZSerializer {
         ModelLoadExecutionScope executionScope = suppressDspDuringModelLoad();
 
         long loadStart = System.currentTimeMillis();
-        SameDiff loadedSameDiff;
+        SameDiff loadedSameDiff = null;
 
-        // Use ZipFile for random access to entries. With STORED compression, getInputStream()
-        // reads directly from the underlying file without decompression — much faster than
-        // ZipInputStream which must decompress sequentially.
+        // Fast path: when all archive entries are STORED (uncompressed — the default written by
+        // SDZSerializer.save()), read each .sdnb shard directly from the .sdz FileChannel at its
+        // exact byte offset. Eliminates multi-GB temp directory extraction/writes and orphan dirs.
         Path tempDir = null;
         try {
-            // Extract SDNB entries to temp files using ZipFile (random access, large buffer)
+            if (!fileBackedCpu) {
+                loadedSameDiff = tryLoadStoredArchiveDirectly(modelZipFile, loadUpdaterState);
+                if (loadedSameDiff != null) {
+                    long loadMs = System.currentTimeMillis() - loadStart;
+                    log.info("Loaded SameDiff model directly from STORED SDZ (zero temp extraction) in {}ms: {}",
+                            loadMs, modelZipFile.getName());
+                    return loadedSameDiff;
+                }
+            }
+
+            // Fallback path (DEFLATED legacy archives, fileBackedCpu, or non-standard layouts):
+            // Extract SDNB entries to temp files using ZipFile (random access, large buffer).
             tempDir = createWorkingDirectory(modelZipFile, "sdz-serializer-load-");
             File tempDirFile = tempDir.toFile();
 
@@ -577,6 +593,273 @@ public class SDZSerializer {
         long loadMs = System.currentTimeMillis() - loadStart;
         log.info("Loaded SameDiff model from SDZ in {}ms: {}", loadMs, modelZipFile.getName());
         return loadedSameDiff;
+    }
+
+    private static final int ZIP_LOC_SIG = 0x04034b50;
+    private static final int ZIP_CD_SIG = 0x02014b50;
+    private static final int ZIP_EOCD_SIG = 0x06054b50;
+    private static final int ZIP64_EOCD_LOC_SIG = 0x07064b50;
+    private static final int ZIP64_EOCD_SIG = 0x06064b50;
+    private static final int ZIP64_EXTRA_ID = 0x0001;
+    private static final Pattern SHARD_SLICE_PATTERN =
+            Pattern.compile("^" + INTERNAL_BASE_NAME + "\\.shard(\\d+)-of-(\\d+)(?:\\" + INTERNAL_SDNB_EXTENSION + ")?$");
+
+    private static void readChannelFully(FileChannel channel, ByteBuffer buf, long pos) throws IOException {
+        long cur = pos;
+        while (buf.hasRemaining()) {
+            int n = channel.read(buf, cur);
+            if (n < 0) {
+                throw new EOFException("Unexpected EOF reading SDZ at offset " + cur);
+            }
+            cur += n;
+        }
+    }
+
+    /**
+     * Parses a STORED (uncompressed, ZIP or ZIP64) .sdz archive's Central Directory and Local File
+     * Headers to obtain exact byte slices for every .sdnb entry, then loads directly from the open
+     * {@link FileChannel} without extracting to a temporary directory.
+     *
+     * <p>Returns {@code null} if any entry is compressed/encrypted or uses a non-standard layout so
+     * callers fall back cleanly to the extraction path.
+     */
+    static SameDiff tryLoadStoredArchiveDirectly(File modelZipFile, boolean loadUpdaterState) throws IOException {
+        try (RandomAccessFile raf = new RandomAccessFile(modelZipFile, "r");
+             FileChannel channel = raf.getChannel()) {
+            long fileSize = channel.size();
+            if (fileSize < 22L) {
+                return null;
+            }
+
+            // 1. Locate End of Central Directory (EOCD) within the last 64 KiB + 22 bytes.
+            int tailLen = (int) Math.min(fileSize, 65535L + 22L);
+            long tailStart = fileSize - tailLen;
+            ByteBuffer tail = ByteBuffer.allocate(tailLen).order(ByteOrder.LITTLE_ENDIAN);
+            readChannelFully(channel, tail, tailStart);
+
+            int eocdRel = -1;
+            for (int i = tailLen - 22; i >= 0; i--) {
+                if (tail.getInt(i) == ZIP_EOCD_SIG) {
+                    int commentLen = Short.toUnsignedInt(tail.getShort(i + 20));
+                    if (i + 22 + commentLen == tailLen) {
+                        eocdRel = i;
+                        break;
+                    }
+                }
+            }
+            if (eocdRel < 0) {
+                return null;
+            }
+            long eocdOffset = tailStart + eocdRel;
+            int diskNum = Short.toUnsignedInt(tail.getShort(eocdRel + 4));
+            int cdDisk = Short.toUnsignedInt(tail.getShort(eocdRel + 6));
+            if (diskNum != 0 && diskNum != 0xFFFF) {
+                return null;
+            }
+            if (cdDisk != 0 && cdDisk != 0xFFFF) {
+                return null;
+            }
+
+            long entryCount = Short.toUnsignedInt(tail.getShort(eocdRel + 10));
+            long cdSize = Integer.toUnsignedLong(tail.getInt(eocdRel + 12));
+            long cdOffset = Integer.toUnsignedLong(tail.getInt(eocdRel + 16));
+
+            // 2. Check for ZIP64 EOCD Locator immediately before EOCD (required for >4 GiB .sdz archives).
+            if (eocdOffset >= 20L) {
+                ByteBuffer loc = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN);
+                readChannelFully(channel, loc, eocdOffset - 20L);
+                if (loc.getInt(0) == ZIP64_EOCD_LOC_SIG) {
+                    long zip64EocdOffset = loc.getLong(8);
+                    if (zip64EocdOffset < 0 || zip64EocdOffset > fileSize - 56L) {
+                        return null;
+                    }
+                    ByteBuffer z64 = ByteBuffer.allocate(56).order(ByteOrder.LITTLE_ENDIAN);
+                    readChannelFully(channel, z64, zip64EocdOffset);
+                    if (z64.getInt(0) != ZIP64_EOCD_SIG) {
+                        return null;
+                    }
+                    if (z64.getInt(16) != 0 || z64.getInt(20) != 0) {
+                        return null; // multi-disk ZIP64 unsupported on direct path
+                    }
+                    entryCount = z64.getLong(32);
+                    cdSize = z64.getLong(40);
+                    cdOffset = z64.getLong(48);
+                } else if (entryCount == 0xFFFFL || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) {
+                    return null;
+                }
+            } else if (entryCount == 0xFFFFL || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) {
+                return null;
+            }
+
+            if (entryCount <= 0 || cdSize <= 0 || cdSize > 64L * 1024L * 1024L
+                    || cdOffset < 0 || cdOffset > fileSize - cdSize) {
+                return null;
+            }
+            if (entryCount > maxZipEntries) {
+                throw new IOException("Too many ZIP entries: " + entryCount + ", max: " + maxZipEntries);
+            }
+
+            // 3. Read Central Directory and index all STORED SDNB entries.
+            ByteBuffer cd = ByteBuffer.allocate((int) cdSize).order(ByteOrder.LITTLE_ENDIAN);
+            readChannelFully(channel, cd, cdOffset);
+
+            List<SameDiffSerializer.SdnbSlice> validSlices = new ArrayList<>();
+            ByteBuffer locHdr = ByteBuffer.allocate(30).order(ByteOrder.LITTLE_ENDIAN);
+            ByteBuffer magicBuf = ByteBuffer.allocate(SDNB_MAGIC.length);
+            int pos = 0;
+            for (long idx = 0; idx < entryCount; idx++) {
+                if (pos + 46 > cdSize || cd.getInt(pos) != ZIP_CD_SIG) {
+                    return null;
+                }
+                int gpFlag = Short.toUnsignedInt(cd.getShort(pos + 8));
+                int method = Short.toUnsignedInt(cd.getShort(pos + 10));
+                long compSize = Integer.toUnsignedLong(cd.getInt(pos + 20));
+                long uncompSize = Integer.toUnsignedLong(cd.getInt(pos + 24));
+                int nameLen = Short.toUnsignedInt(cd.getShort(pos + 28));
+                int extraLen = Short.toUnsignedInt(cd.getShort(pos + 30));
+                int commentLen = Short.toUnsignedInt(cd.getShort(pos + 32));
+                long localHeaderOffset = Integer.toUnsignedLong(cd.getInt(pos + 42));
+
+                int recordEnd = pos + 46 + nameLen + extraLen + commentLen;
+                if (recordEnd > cdSize) {
+                    return null;
+                }
+
+                String entryName = new String(cd.array(), pos + 46, nameLen, StandardCharsets.UTF_8);
+                if (entryName.startsWith("/") || entryName.startsWith("\\")
+                        || entryName.equals("..") || entryName.startsWith("../")
+                        || entryName.contains("/../") || entryName.endsWith("/..")
+                        || entryName.contains("\\")) {
+                    throw new IOException("Zip Slip: " + entryName);
+                }
+
+                if ((gpFlag & 1) != 0) {
+                    return null; // encrypted
+                }
+
+                // Parse ZIP64 extra field (0x0001) when any 32-bit field is saturated.
+                if (uncompSize == 0xFFFFFFFFL || compSize == 0xFFFFFFFFL || localHeaderOffset == 0xFFFFFFFFL) {
+                    int ep = pos + 46 + nameLen;
+                    int epEnd = ep + extraLen;
+                    boolean foundZip64 = false;
+                    while (ep + 4 <= epEnd) {
+                        int hdrId = Short.toUnsignedInt(cd.getShort(ep));
+                        int fldLen = Short.toUnsignedInt(cd.getShort(ep + 2));
+                        ep += 4;
+                        if (ep + fldLen > epEnd) {
+                            return null;
+                        }
+                        if (hdrId == ZIP64_EXTRA_ID) {
+                            int fp = ep;
+                            int fpEnd = ep + fldLen;
+                            if (uncompSize == 0xFFFFFFFFL) {
+                                if (fp + 8 > fpEnd) return null;
+                                uncompSize = cd.getLong(fp);
+                                fp += 8;
+                            }
+                            if (compSize == 0xFFFFFFFFL) {
+                                if (fp + 8 > fpEnd) return null;
+                                compSize = cd.getLong(fp);
+                                fp += 8;
+                            }
+                            if (localHeaderOffset == 0xFFFFFFFFL) {
+                                if (fp + 8 > fpEnd) return null;
+                                localHeaderOffset = cd.getLong(fp);
+                                fp += 8;
+                            }
+                            foundZip64 = true;
+                            break;
+                        }
+                        ep += fldLen;
+                    }
+                    if (!foundZip64) {
+                        return null;
+                    }
+                }
+
+                pos = recordEnd;
+                if (entryName.endsWith("/")) {
+                    continue;
+                }
+                if (method != ZipEntry.STORED || compSize != uncompSize || uncompSize < 0) {
+                    return null; // compressed entry -> fall back to ZipFile extraction
+                }
+                if (localHeaderOffset < 0 || localHeaderOffset > fileSize - 30L) {
+                    return null;
+                }
+
+                locHdr.clear();
+                readChannelFully(channel, locHdr, localHeaderOffset);
+                if (locHdr.getInt(0) != ZIP_LOC_SIG
+                        || Short.toUnsignedInt(locHdr.getShort(8)) != ZipEntry.STORED) {
+                    return null;
+                }
+                int locNameLen = Short.toUnsignedInt(locHdr.getShort(26));
+                int locExtraLen = Short.toUnsignedInt(locHdr.getShort(28));
+                long dataOffset = localHeaderOffset + 30L + locNameLen + locExtraLen;
+                if (dataOffset < 0 || dataOffset > fileSize - uncompSize) {
+                    return null;
+                }
+
+                if (uncompSize >= SDNB_HEADER_SIZE) {
+                    magicBuf.clear();
+                    readChannelFully(channel, magicBuf, dataOffset);
+                    if (Arrays.equals(SDNB_MAGIC, magicBuf.array())) {
+                        validSlices.add(new SameDiffSerializer.SdnbSlice(entryName, dataOffset, uncompSize));
+                    }
+                }
+            }
+
+            if (validSlices.isEmpty()) {
+                return null;
+            }
+
+            // 4. Mirror determineLoadPath() selection over the indexed SDNB slices.
+            if (validSlices.size() == 1) {
+                SameDiffSerializer.SdnbSlice s = validSlices.get(0);
+                return SameDiffSerializer.loadInternalFromChannel(channel, s.baseOffset, s.size,
+                        modelZipFile.getAbsolutePath() + "!" + s.name, loadUpdaterState, null);
+            }
+
+            for (String preferred : new String[]{INTERNAL_BASE_NAME + INTERNAL_SDNB_EXTENSION, INTERNAL_BASE_NAME}) {
+                for (SameDiffSerializer.SdnbSlice s : validSlices) {
+                    if (preferred.equals(s.name)) {
+                        return SameDiffSerializer.loadInternalFromChannel(channel, s.baseOffset, s.size,
+                                modelZipFile.getAbsolutePath() + "!" + s.name, loadUpdaterState, null);
+                    }
+                }
+            }
+
+            // Sharded archive: model.shard0-of-N.sdnb .. model.shard(N-1)-of-N.sdnb
+            Map<Integer, SameDiffSerializer.SdnbSlice> shardsByIdx = new HashMap<>();
+            int expectedTotal = -1;
+            for (SameDiffSerializer.SdnbSlice s : validSlices) {
+                Matcher m = SHARD_SLICE_PATTERN.matcher(s.name);
+                if (m.matches()) {
+                    int shardIdx = Integer.parseInt(m.group(1));
+                    int shardTotal = Integer.parseInt(m.group(2));
+                    if (expectedTotal < 0) {
+                        expectedTotal = shardTotal;
+                    } else if (expectedTotal != shardTotal) {
+                        return null;
+                    }
+                    shardsByIdx.put(shardIdx, s);
+                }
+            }
+            if (expectedTotal > 0 && shardsByIdx.containsKey(0)) {
+                List<SameDiffSerializer.SdnbSlice> ordered = new ArrayList<>(shardsByIdx.size());
+                for (int i = 0; i < expectedTotal; i++) {
+                    SameDiffSerializer.SdnbSlice s = shardsByIdx.get(i);
+                    if (s != null) {
+                        ordered.add(s);
+                    }
+                }
+                return SameDiffSerializer.loadShardedFromChannel(channel, ordered,
+                        modelZipFile.getAbsolutePath(), loadUpdaterState);
+            }
+
+            return null; // unusual layout -> fall back to extraction path
+        }
     }
 
     /**
