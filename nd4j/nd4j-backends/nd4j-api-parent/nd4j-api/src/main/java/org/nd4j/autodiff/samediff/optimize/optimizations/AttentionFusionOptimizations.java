@@ -33,6 +33,8 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
 import org.nd4j.linalg.api.ops.impl.shape.Concat;
+import org.nd4j.linalg.api.ops.impl.shape.ExpandDims;
+import org.nd4j.linalg.api.ops.impl.shape.Squeeze;
 import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
@@ -297,8 +299,24 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 String downstreamPermuteOpName = null;
                 String downstreamPermuteOutputVar = null;
 
-                if (qRank == 4 || kRank == 4 || vRank == 4) {
-                    // Absorb upstream permute([0,2,1,3]) on Q
+                // Validate additive mask rank BEFORE mutating the graph with any Permute/constant ops
+                SDVariable attentionBias = null;
+                if (components.hasAdditiveMask && components.maskVar != null && !components.useCausalMask) {
+                    SDVariable maskVarCandidate = sd.getVariable(components.maskVar);
+                    if (maskVarCandidate != null) {
+                        int maskRank = inferVariableRank(sd, maskVarCandidate);
+                        if (maskRank >= 0 && (maskRank < 2 || maskRank > 4)) {
+                            log.debug("[ATTN-DIAG] Skipping fusion: additive mask rank {} not in [2,4]", maskRank);
+                            return false;
+                        }
+                        attentionBias = maskVarCandidate;
+                        log.debug("[ATTN-DEBUG] Using detected additive attentionBias: " + components.maskVar);
+                    }
+                }
+
+                final boolean isRank4 = (qRank == 4 || kRank == 4 || vRank == 4);
+                if (isRank4) {
+                    // Absorb upstream permute([0,2,1,3]) on Q; otherwise convert BHSD -> BSHD explicitly
                     String[] qAbsorbed = absorbUpstreamPermute0213(sd, helper, components.queryVar);
                     if (qAbsorbed != null) {
                         log.debug("[ATTN-R4] Absorbing Q permute: {} -> {}", components.queryVar, qAbsorbed[0]);
@@ -306,14 +324,15 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(components.queryVar);
                         components.queryVar = qAbsorbed[0];
                         qSDVar = sd.getVariable(components.queryVar);
+                    } else {
+                        qSDVar = new Permute(sd, qSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     // Absorb upstream permute on K.
                     // Two patterns are handled:
                     //   permute(0,2,1,3): BSHD→BHSD (standard multi-head layout swap)
                     //   permute(0,2,3,1): BSHD→BHDS (K transposed for Q@K^T matmul)
-                    // In both cases absorbing recovers the original BSHD variable, which is
-                    // what dot_product_attention_v2 expects (it handles K transposition internally).
+                    // If neither can be absorbed (e.g. Mul/RoPE after permute), convert BHSD/BHDS -> BSHD explicitly.
                     String[] kAbsorbed = absorbUpstreamPermute0213(sd, helper, components.keyVar);
                     if (kAbsorbed == null) {
                         // Try the K-transposed pattern: permute(BSHD, 0,2,3,1) → BHDS
@@ -328,9 +347,13 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(components.keyVar);
                         components.keyVar = kAbsorbed[0];
                         kSDVar = sd.getVariable(components.keyVar);
+                    } else if (components.kIsBHSD) {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 2L, 1L, 3L).outputVariable();
+                    } else {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 3L, 1L, 2L).outputVariable();
                     }
 
-                    // Absorb upstream permute([0,2,1,3]) on V
+                    // Absorb upstream permute([0,2,1,3]) on V; otherwise convert BHSD -> BSHD explicitly
                     String[] vAbsorbed = absorbUpstreamPermute0213(sd, helper, vVar);
                     if (vAbsorbed != null) {
                         log.debug("[ATTN-R4] Absorbing V permute: {} -> {}", vVar, vAbsorbed[0]);
@@ -338,6 +361,8 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(vVar);
                         vVar = vAbsorbed[0];
                         vSDVar = sd.getVariable(vVar);
+                    } else {
+                        vSDVar = new Permute(sd, vSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     // Detect downstream permute([0,2,1,3]) on attention output (BHSD→BSHD).
@@ -365,45 +390,28 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 // Create dot_product_attention_v2 op
                 // Note: We use keys=K (not K^T) because the op handles transposition internally
                 SDVariable emptyQueryMask = sd.constant("attn_empty_qmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
-
-                // Use the detected mask if available, otherwise use empty mask.
-                // When useCausalMask is true, use empty valueMask — FlashAttention
-                // handles causal masking internally via config.isCausal, which is much
-                // faster than passing an explicit mask (which would disable FlashAttention).
-                SDVariable valueMask;
-                if (components.hasAdditiveMask && components.maskVar != null && !components.useCausalMask) {
-                    // Non-causal additive mask: rank 4 not supported by AttentionHelper fallback
-                    if (qRank == 4 || kRank == 4 || vRank == 4) {
-                        log.debug("[ATTN-DIAG] Skipping rank-4 fusion: non-causal additive mask not supported in flash path");
-                        return false;
-                    }
-                    valueMask = sd.getVariable(components.maskVar);
-                    if (valueMask == null) {
-                        valueMask = sd.constant("attn_empty_vmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
-                    }
-                    log.debug("[ATTN-DEBUG] Using detected mask variable: " + components.maskVar);
-                } else {
-                    // No mask, or causal mask (FlashAttention handles causal via isCausal flag)
-                    valueMask = sd.constant("attn_empty_vmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
-                }
+                SDVariable emptyValueMask = sd.constant("attn_empty_vmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
 
                 SDVariable fusedOutput = new DotProductAttentionV2(sd,
-                        qSDVar,           // queries
-                        vSDVar,           // values
-                        kSDVar,           // keys
+                        qSDVar,           // queries (BSHD for rank 4)
+                        vSDVar,           // values (BSHD for rank 4)
+                        kSDVar,           // keys (BSHD for rank 4)
                         emptyQueryMask,   // queryMask (empty)
-                        valueMask,        // valueMask - use detected mask if available
-                        null, null, null, null,  // no KV cache, no attention bias
+                        emptyValueMask,   // valueMask (empty)
+                        null, null, null, attentionBias,  // no KV cache; optional additive attention bias
                         components.scaleFactor,  // scale factor
                         0.0,              // no dropout for inference
                         components.useCausalMask,  // use causal mask if detected
                         false             // not training
                 ).outputVariable();
 
-                // For rank 4 with downstream permute absorption: replace the permute output's users
-                // (the fused op already outputs BSHD, which is what comes after the permute)
+                // For rank 4: fusedOutput is BSHD. Absorb downstream BHSD->BSHD permute if present;
+                // otherwise permute BSHD->BHSD to match original attentionOutputVar layout.
                 if (downstreamPermuteOutputVar != null) {
                     OptimizationUtils.replaceOpInputsWith(sd, helper, downstreamPermuteOutputVar, fusedOutput.name());
+                } else if (isRank4) {
+                    SDVariable bhsdOut = new Permute(sd, fusedOutput, 0L, 2L, 1L, 3L).outputVariable();
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, bhsdOut.name());
                 } else {
                     // Replace all uses of the attention output with the fused output
                     OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, fusedOutput.name());
@@ -1093,21 +1101,15 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
 
             log.debug("[ATTN-EXTRACT] Initial Q=" + qVar + ", K=" + kVar);
 
-            // Check if K is transposed (either via Mmul transpose flag or explicit Transpose op)
-            boolean kTransposed = false;
-
-            if (matmulOp.getOp() instanceof Mmul) {
-                Mmul mmul = (Mmul) matmulOp.getOp();
-                // Check transpose flags via iArguments (index 1 is transposeB)
-                if (mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0) {
-                    kTransposed = true;
-                    log.debug("[ATTN-EXTRACT] K transposed via Mmul iArgs");
-                }
+            // Check if K is transposed (either via Mmul transpose flag or explicit Transpose/Permute(0,1,3,2) op)
+            boolean kTransposed = isMmulTransposeB(matmulOp);
+            if (kTransposed) {
+                log.debug("[ATTN-EXTRACT] K transposed via Mmul iArgs");
             }
 
-            // Check for explicit transpose on K
+            // Check for explicit transpose on K when matmul itself does not transpose B
             Variable kVariable = getVariableWithFallback(helper, sd, kVar);
-            if (kVariable != null) {
+            if (!kTransposed && kVariable != null) {
                 String kProducerName = kVariable.getOutputOfOp();
                 log.debug("[ATTN-EXTRACT] K produced by: " + kProducerName);
                 if (kProducerName != null) {
@@ -1116,13 +1118,13 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         String kProducerType = kProducerOp.getOp().getClass().getSimpleName();
                         log.debug("[ATTN-EXTRACT] K producer op type: " + kProducerType);
 
-                        if (kProducerOp.getOp() instanceof Transpose) {
+                        if (isPureKeyTransposeOp(kProducerOp)) {
                             // K comes from a transpose - get the original K
                             List<String> transposeInputs = kProducerOp.getInputsToOp();
                             if (transposeInputs != null && !transposeInputs.isEmpty()) {
                                 kVar = transposeInputs.get(0);
                                 kTransposed = true;
-                                log.debug("[ATTN-EXTRACT] K traced through Transpose to: " + kVar);
+                                log.debug("[ATTN-EXTRACT] K traced through Transpose/Permute(0,1,3,2) to: " + kVar);
                             }
                         }
                     }
@@ -1138,6 +1140,7 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             AttentionComponents components = new AttentionComponents();
             components.queryVar = qVar;
             components.keyVar = kVar;
+            components.kIsBHSD = kTransposed;
             components.qkMatmulOpName = matmulOp.getName();
             components.qkMatmulOutputVar = matmulOutputVar;
             components.scaleOpName = scaleOpName;
@@ -1338,6 +1341,20 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             return -1;
         }
 
+        // ExpandDims adds 1 axis to its data input (input 0; input 1 if present is the axis scalar)
+        if (opFunc instanceof ExpandDims) {
+            if (opInputs != null && !opInputs.isEmpty()) {
+                int inRank = inferVariableRankImpl(sd, sd.getVariable(opInputs.get(0)), depth + 1);
+                return inRank >= 0 ? inRank + 1 : -1;
+            }
+            return -1;
+        }
+
+        // Squeeze removes axes dynamically; do not assume rank is preserved
+        if (opFunc instanceof Squeeze) {
+            return -1;
+        }
+
         // Mmul/TensorMmul: batched matmul preserves rank from first input
         if (opFunc instanceof Mmul || opFunc instanceof TensorMmul) {
             if (opInputs != null && !opInputs.isEmpty()) {
@@ -1346,13 +1363,25 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             }
         }
 
-        // Generic fallback: recurse on first input for other ops
-        // Covers element-wise ops (Add, Mul, Div, Cast, etc.) which preserve rank
+        // Generic fallback: for element-wise / broadcasting ops (Add, Mul, Div, Where, Cast, etc.),
+        // output rank is the maximum rank across all inputs (never assume input 0 alone, which may
+        // be a scalar constant in Mul(scale, X) or Where(cond, 0.0, -inf)).
         if (opInputs != null && !opInputs.isEmpty()) {
-            SDVariable firstInput = sd.getVariable(opInputs.get(0));
-            if (firstInput != null) {
-                return inferVariableRankImpl(sd, firstInput, depth + 1);
+            int maxRank = -1;
+            boolean anyUnknown = false;
+            for (String inpName : opInputs) {
+                SDVariable inp = sd.getVariable(inpName);
+                int r = inp != null ? inferVariableRankImpl(sd, inp, depth + 1) : -1;
+                if (r < 0) {
+                    anyUnknown = true;
+                } else if (r > maxRank) {
+                    maxRank = r;
+                }
             }
+            if (anyUnknown && maxRank < 2) {
+                return -1;
+            }
+            return maxRank;
         }
 
         log.debug("[ATTN-RANK-DBG] " + indent + var.name() + " -> FAIL (no inputs)");
@@ -1479,6 +1508,72 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
         return null;
     }
 
+    private static boolean isLastTwoAxesPermutation(long[] dims) {
+        if (dims == null || dims.length < 2) {
+            return false;
+        }
+        int r = dims.length;
+        for (int i = 0; i < r - 2; i++) {
+            if (dims[i] != i) {
+                return false;
+            }
+        }
+        return dims[r - 2] == r - 1 && dims[r - 1] == r - 2;
+    }
+
+    static boolean checkLastTwoAxesPermute(SameDiffOp op) {
+        if (op == null || !(op.getOp() instanceof Permute)) {
+            return false;
+        }
+        DynamicCustomOp permOp = (DynamicCustomOp) op.getOp();
+        long[] iArgs = permOp.iArgs();
+        if (iArgs != null && iArgs.length >= 2) {
+            return isLastTwoAxesPermutation(iArgs);
+        }
+        List<String> inputs = op.getInputsToOp();
+        if (inputs != null && inputs.size() >= 2) {
+            SameDiff sd2 = permOp.getSameDiff();
+            if (sd2 != null) {
+                SDVariable permVar = sd2.getVariable(inputs.get(1));
+                if (permVar != null && permVar.getVariableType() == VariableType.CONSTANT) {
+                    INDArray permArr = sd2.getConstantArrays().getArray(permVar.name());
+                    if (permArr != null && permArr.length() >= 2) {
+                        long[] dims = new long[(int) permArr.length()];
+                        for (int i = 0; i < dims.length; i++) {
+                            dims[i] = permArr.getLong(i);
+                        }
+                        return isLastTwoAxesPermutation(dims);
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true iff {@code op} transposes only K's last two axes for Q@K^T:
+     * either a pure {@link Transpose} (NOT a {@link Permute} subclass such as permute(0,2,3,1)
+     * which converts BSHD -> BHDS in one step), or an explicit last-two-axes {@link Permute}
+     * (e.g., [1,0], [0,2,1], [0,1,3,2]).
+     */
+    static boolean isPureKeyTransposeOp(SameDiffOp op) {
+        if (op == null || op.getOp() == null) {
+            return false;
+        }
+        if (op.getOp() instanceof Permute) {
+            return checkLastTwoAxesPermute(op);
+        }
+        return op.getOp() instanceof Transpose;
+    }
+
+    static boolean isMmulTransposeB(SameDiffOp matmulOp) {
+        if (matmulOp != null && matmulOp.getOp() instanceof Mmul) {
+            Mmul mmul = (Mmul) matmulOp.getOp();
+            return mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0;
+        }
+        return false;
+    }
+
     /**
      * Helper class to hold attention pattern components.
      */
@@ -1490,6 +1585,9 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
         String scaleOpName;
         String scaleOutputVar;
         double scaleFactor = 1.0;
+        // True when keyVar is already in [B, H, S, D] (BHSD) because the Q@K^T matmul transposed B
+        // or a trailing Transpose/Permute(0,1,3,2) was stripped; false when keyVar is still [B, H, D, S] (BHDS).
+        boolean kIsBHSD = false;
         // Reshape between matmul and scale (if exists)
         String reshapeBeforeScaleOpName;
         String reshapeBeforeScaleOutputVar;
@@ -2589,21 +2687,24 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 String downstreamPermuteOutputVar = null;
 
                 log.debug("[ATTN-CAUSAL] Rank check: Q={}, K={}, V={}", qRank, kRank, vRank);
-                if (qRank == 4 || kRank == 4 || vRank == 4) {
-                    // Absorb upstream permute([0,2,1,3]) on Q
+                final boolean isRank4 = (qRank == 4 || kRank == 4 || vRank == 4);
+                if (isRank4) {
+                    // Absorb upstream permute([0,2,1,3]) on Q; otherwise convert BHSD -> BSHD explicitly
                     String[] qAbsorbed = absorbPermute0213(sd, helper, components.queryVar);
                     if (qAbsorbed != null) {
                         permuteOpsToRemove.add(qAbsorbed[1]);
                         permuteVarsToRemove.add(components.queryVar);
                         components.queryVar = qAbsorbed[0];
                         qSDVar = sd.getVariable(components.queryVar);
+                    } else {
+                        qSDVar = new Permute(sd, qSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     // Absorb upstream permute on K.
                     // Two patterns are handled:
                     //   permute(0,2,1,3): BSHD→BHSD (standard multi-head layout swap)
                     //   permute(0,2,3,1): BSHD→BHDS (K transposed for Q@K^T matmul)
-                    // In both cases absorbing recovers the original BSHD variable.
+                    // If neither can be absorbed, convert BHSD/BHDS -> BSHD explicitly.
                     String[] kAbsorbed = absorbPermute0213(sd, helper, components.keyVar);
                     if (kAbsorbed == null) {
                         kAbsorbed = absorbPermute0231(sd, helper, components.keyVar);
@@ -2616,15 +2717,21 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(components.keyVar);
                         components.keyVar = kAbsorbed[0];
                         kSDVar = sd.getVariable(components.keyVar);
+                    } else if (components.kIsBHSD) {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 2L, 1L, 3L).outputVariable();
+                    } else {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 3L, 1L, 2L).outputVariable();
                     }
 
-                    // Absorb upstream permute([0,2,1,3]) on V
+                    // Absorb upstream permute([0,2,1,3]) on V; otherwise convert BHSD -> BSHD explicitly
                     String[] vAbsorbed = absorbPermute0213(sd, helper, vVar);
                     if (vAbsorbed != null) {
                         permuteOpsToRemove.add(vAbsorbed[1]);
                         permuteVarsToRemove.add(vVar);
                         vVar = vAbsorbed[0];
                         vSDVar = sd.getVariable(vVar);
+                    } else {
+                        vSDVar = new Permute(sd, vSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     // Detect downstream permute([0,2,1,3]) on attention output (BHSD→BSHD).
@@ -2665,9 +2772,13 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         false             // not training
                 ).outputVariable();
 
-                // For rank 4 with downstream permute absorption: replace the permute output's users
+                // For rank 4: fusedOutput is BSHD. Absorb downstream BHSD->BSHD permute if present;
+                // otherwise permute BSHD->BHSD to preserve original layout.
                 if (downstreamPermuteOutputVar != null) {
                     OptimizationUtils.replaceOpInputsWith(sd, helper, downstreamPermuteOutputVar, fusedOutput.name());
+                } else if (isRank4) {
+                    SDVariable bhsdOut = new Permute(sd, fusedOutput, 0L, 2L, 1L, 3L).outputVariable();
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, bhsdOut.name());
                 } else {
                     OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, fusedOutput.name());
                 }
@@ -2808,17 +2919,19 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             String qVar = mmInputs.get(0);
             String kVar = mmInputs.get(1);
 
-            // Check for explicit transpose on K
+            // Check for transpose on K (via Mmul transposeB or explicit Transpose / Permute(0,1,3,2))
+            boolean kTransposed = isMmulTransposeB(matmulOp);
             Variable kVariable = helper.getVariable(kVar);
-            if (kVariable != null) {
+            if (!kTransposed && kVariable != null) {
                 String kProducerName = kVariable.getOutputOfOp();
                 if (kProducerName != null) {
                     SameDiffOp kProducerOp = sd.getOps().get(kProducerName);
                     if (kProducerOp != null &&
-                        kProducerOp.getOp() instanceof Transpose) {
+                        isPureKeyTransposeOp(kProducerOp)) {
                         List<String> transposeInputs = kProducerOp.getInputsToOp();
                         if (transposeInputs != null && !transposeInputs.isEmpty()) {
                             kVar = transposeInputs.get(0);
+                            kTransposed = true;
                         }
                     }
                 }
@@ -2827,6 +2940,7 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             AttentionComponents components = new AttentionComponents();
             components.queryVar = qVar;
             components.keyVar = kVar;
+            components.kIsBHSD = kTransposed;
             components.qkMatmulOpName = matmulOp.getName();
             components.qkMatmulOutputVar = matmulOutputVar;
             components.scaleOpName = scaleOpName;
@@ -2946,14 +3060,11 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 return false;
             }
 
-            // Detect BERT/encoder additive attention bias: (1 - attention_mask) * -large_negative_value
-            // This pattern produces a float tensor with values {0.0, -3.4e38} (or similar large negative)
-            // that is ADDED to QK^T scores before softmax to mask out padding positions.
-            // DotProductAttentionV2 expects a boolean mask (non-zero=keep), NOT an additive bias,
-            // so fusing this pattern would completely corrupt attention for all 12 BERT layers.
-            // Return false here so the original Add→Softmax→@V graph is kept intact.
-            if (isAdditiveBiasAttnMask(sd, helper, maskVar, constantArrays)) {
-                log.debug("[ATTN-MASK] Skipping FuseAttentionWithMask: mask is BERT-style additive bias (large-negative Mul), not a boolean mask");
+            // DotProductAttentionV2's attentionBias input (input 5 when no KV cache) supports rank 2..4
+            // broadcastable additive biases; skip scalar / rank-1 adds.
+            int maskRank = inferVariableRank(sd, maskSDVar);
+            if (maskRank >= 0 && (maskRank < 2 || maskRank > 4)) {
+                log.debug("[ATTN-MASK] Skipping FuseAttentionWithMask: additive mask rank {} not in [2,4]", maskRank);
                 return false;
             }
 
@@ -3046,19 +3157,24 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 String downstreamPermuteOpName = null;
                 String downstreamPermuteOutputVar = null;
 
-                if (qRank == 4 || kRank == 4 || vRank == 4) {
+                final boolean isRank4 = (qRank == 4 || kRank == 4 || vRank == 4);
+                if (isRank4) {
                     String[] qAbsorbed = absorbPermute0213(sd, helper, components.queryVar);
                     if (qAbsorbed != null) {
                         permuteOpsToRemove.add(qAbsorbed[1]);
                         permuteVarsToRemove.add(components.queryVar);
                         components.queryVar = qAbsorbed[0];
                         qSDVar = sd.getVariable(components.queryVar);
+                    } else {
+                        qSDVar = new Permute(sd, qSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     // Absorb upstream permute on K.
                     // Two patterns are handled:
                     //   permute(0,2,1,3): BSHD→BHSD (standard multi-head layout swap)
                     //   permute(0,2,3,1): BSHD→BHDS (K transposed for Q@K^T matmul)
+                    // If neither can be absorbed (e.g. PyTorch SDPA Mul(scale_sqrt) after permute),
+                    // convert BHSD or BHDS -> BSHD explicitly so Q, K, and V always share BSHD layout.
                     String[] kAbsorbed = absorbPermute0213(sd, helper, components.keyVar);
                     if (kAbsorbed == null) {
                         kAbsorbed = absorbPermute0231(sd, helper, components.keyVar);
@@ -3071,6 +3187,10 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(components.keyVar);
                         components.keyVar = kAbsorbed[0];
                         kSDVar = sd.getVariable(components.keyVar);
+                    } else if (components.kIsBHSD) {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 2L, 1L, 3L).outputVariable();
+                    } else {
+                        kSDVar = new Permute(sd, kSDVar, 0L, 3L, 1L, 2L).outputVariable();
                     }
 
                     String[] vAbsorbed = absorbPermute0213(sd, helper, vVar);
@@ -3079,6 +3199,8 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         permuteVarsToRemove.add(vVar);
                         vVar = vAbsorbed[0];
                         vSDVar = sd.getVariable(vVar);
+                    } else {
+                        vSDVar = new Permute(sd, vSDVar, 0L, 2L, 1L, 3L).outputVariable();
                     }
 
                     Variable attOutVarInfo = getVariableWithFallback(helper, sd, attentionOutputVar);
@@ -3097,16 +3219,18 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                     }
                 }
 
-                // Create dot_product_attention_v2 with value mask
+                // Create dot_product_attention_v2 with additive attentionBias (NOT valueMask:
+                // valueMask is a boolean keep-mask, whereas Add(scores, mask) is an additive bias).
                 SDVariable emptyQueryMask = sd.constant("attn_masked_empty_qmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
+                SDVariable emptyValueMask = sd.constant("attn_masked_empty_vmask_" + op.getName(), Nd4j.empty(DataType.FLOAT));
 
                 SDVariable fusedOutput = new DotProductAttentionV2(sd,
-                        qSDVar,           // queries
-                        vSDVar,           // values
-                        kSDVar,           // keys
+                        qSDVar,           // queries (BSHD for rank 4)
+                        vSDVar,           // values (BSHD for rank 4)
+                        kSDVar,           // keys (BSHD for rank 4)
                         emptyQueryMask,   // queryMask (empty)
-                        maskSDVar,        // valueMask - the additive mask
-                        null, null, null, null,  // no KV cache, no attention bias
+                        emptyValueMask,   // valueMask (empty)
+                        null, null, null, maskSDVar,  // no KV cache; additive attentionBias at input 5
                         components.scaleFactor,
                         0.0,              // no dropout for inference
                         false,            // not causal mask
@@ -3116,6 +3240,9 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 // Wire fused output to downstream consumers
                 if (downstreamPermuteOutputVar != null) {
                     OptimizationUtils.replaceOpInputsWith(sd, helper, downstreamPermuteOutputVar, fusedOutput.name());
+                } else if (isRank4) {
+                    SDVariable bhsdOut = new Permute(sd, fusedOutput, 0L, 2L, 1L, 3L).outputVariable();
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, bhsdOut.name());
                 } else {
                     OptimizationUtils.replaceOpInputsWith(sd, helper, attentionOutputVar, fusedOutput.name());
                 }
@@ -3245,16 +3372,18 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             String qVar = mmInputs.get(0);
             String kVar = mmInputs.get(1);
 
+            boolean kTransposed = isMmulTransposeB(matmulOp);
             Variable kVariable = helper.getVariable(kVar);
-            if (kVariable != null) {
+            if (!kTransposed && kVariable != null) {
                 String kProducerName = kVariable.getOutputOfOp();
                 if (kProducerName != null) {
                     SameDiffOp kProducerOp = sd.getOps().get(kProducerName);
                     if (kProducerOp != null &&
-                        kProducerOp.getOp() instanceof Transpose) {
+                        isPureKeyTransposeOp(kProducerOp)) {
                         List<String> transposeInputs = kProducerOp.getInputsToOp();
                         if (transposeInputs != null && !transposeInputs.isEmpty()) {
                             kVar = transposeInputs.get(0);
+                            kTransposed = true;
                         }
                     }
                 }
@@ -3263,6 +3392,7 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             AttentionComponents components = new AttentionComponents();
             components.queryVar = qVar;
             components.keyVar = kVar;
+            components.kIsBHSD = kTransposed;
             components.qkMatmulOpName = matmulOp.getName();
             components.qkMatmulOutputVar = matmulOutputVar;
             components.scaleOpName = scaleOpName;
@@ -3513,13 +3643,16 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             String vVarName = vVar;
 
             int qRank = inferVariableRank(sd, qSDVar);
-            if (qRank == 4 || inferVariableRank(sd, kSDVar) == 4 || inferVariableRank(sd, vSDVar) == 4) {
+            final boolean isRank4 = (qRank == 4 || inferVariableRank(sd, kSDVar) == 4 || inferVariableRank(sd, vSDVar) == 4);
+            if (isRank4) {
                 String[] qAbsorbed = absorbPermute0213(sd, helper, qVarName);
                 if (qAbsorbed != null) {
                     permuteOpsToRemove.add(qAbsorbed[1]);
                     permuteVarsToRemove.add(qVarName);
                     qVarName = qAbsorbed[0];
                     qSDVar = sd.getVariable(qVarName);
+                } else {
+                    qSDVar = new Permute(sd, qSDVar, 0L, 2L, 1L, 3L).outputVariable();
                 }
 
                 String[] kAbsorbed = absorbPermute0213(sd, helper, kVarName);
@@ -3531,6 +3664,10 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                     permuteVarsToRemove.add(kVarName);
                     kVarName = kAbsorbed[0];
                     kSDVar = sd.getVariable(kVarName);
+                } else if (components.kIsBHSD) {
+                    kSDVar = new Permute(sd, kSDVar, 0L, 2L, 1L, 3L).outputVariable();
+                } else {
+                    kSDVar = new Permute(sd, kSDVar, 0L, 3L, 1L, 2L).outputVariable();
                 }
 
                 String[] vAbsorbed = absorbPermute0213(sd, helper, vVarName);
@@ -3539,6 +3676,8 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                     permuteVarsToRemove.add(vVarName);
                     vVarName = vAbsorbed[0];
                     vSDVar = sd.getVariable(vVarName);
+                } else {
+                    vSDVar = new Permute(sd, vSDVar, 0L, 2L, 1L, 3L).outputVariable();
                 }
             }
 
@@ -3591,10 +3730,15 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
 
                 // The fused op outputs BSHD. Replace the appropriate downstream variable:
                 // - If there was a downstream permute (BHSD→BSHD), replace its output
-                // - Otherwise, replace the attention output
-                String replaceVar = (downstreamPermuteOutputVar != null) ?
-                        downstreamPermuteOutputVar : attOutVar;
-                OptimizationUtils.replaceOpInputsWith(sd, helper, replaceVar, fusedOutput.name());
+                // - Otherwise, for rank 4 permute BSHD→BHSD so downstream layout matches attOutVar
+                if (downstreamPermuteOutputVar != null) {
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, downstreamPermuteOutputVar, fusedOutput.name());
+                } else if (isRank4) {
+                    SDVariable bhsdOut = new Permute(sd, fusedOutput, 0L, 2L, 1L, 3L).outputVariable();
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, attOutVar, bhsdOut.name());
+                } else {
+                    OptimizationUtils.replaceOpInputsWith(sd, helper, attOutVar, fusedOutput.name());
+                }
 
                 // Remove attention computation ops (but NOT projection matmuls or o_proj)
                 OptimizationUtils.removeOp(sd, helper, attnMatmulOp.getName());
@@ -3866,16 +4010,18 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             String kVar = mmInputs.get(1);
 
             // Check if K goes through transpose (K^T)
+            boolean kTransposed = isMmulTransposeB(matmulOp);
             Variable kVariable = helper.getVariable(kVar);
-            if (kVariable != null) {
+            if (!kTransposed && kVariable != null) {
                 String kProducerName = kVariable.getOutputOfOp();
                 if (kProducerName != null) {
                     SameDiffOp kProducerOp = sd.getOps().get(kProducerName);
                     if (kProducerOp != null &&
-                        kProducerOp.getOp() instanceof Transpose) {
+                        isPureKeyTransposeOp(kProducerOp)) {
                         List<String> transposeInputs = kProducerOp.getInputsToOp();
                         if (transposeInputs != null && !transposeInputs.isEmpty()) {
                             kVar = transposeInputs.get(0);
+                            kTransposed = true;
                         }
                     }
                 }
@@ -3884,6 +4030,7 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             AttentionComponents components = new AttentionComponents();
             components.queryVar = qVar;
             components.keyVar = kVar;
+            components.kIsBHSD = kTransposed;
             components.qkMatmulOpName = matmulOp.getName();
             components.qkMatmulOutputVar = matmulOutputVar;
             components.scaleOpName = scaleOpName;

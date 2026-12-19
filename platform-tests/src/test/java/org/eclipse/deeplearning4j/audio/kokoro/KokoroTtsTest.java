@@ -21,6 +21,7 @@ import org.eclipse.deeplearning4j.audio.synthesis.AudioSynthesisRequest;
 import org.eclipse.deeplearning4j.audio.synthesis.GeneratedAudioFile;
 import org.eclipse.deeplearning4j.audio.synthesis.PcmWavFileWriter;
 import org.eclipse.deeplearning4j.audio.synthesis.Phonemizer;
+import org.eclipse.deeplearning4j.audio.synthesis.SameDiffGraphCache;
 import org.eclipse.deeplearning4j.frameworkimport.frameworkimport.onnx.OnnxOpTestHelper;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Tag;
@@ -29,9 +30,16 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
+import org.nd4j.autodiff.samediff.optimize.optimizations.AttentionFusionOptimizations;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.onnxruntime.runner.OnnxRuntimeRunner;
 
@@ -48,6 +56,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -568,6 +577,147 @@ public class KokoroTtsTest {
                             variantName, importMs, wShort.length(), inferShortMs, wLong.length(), inferLongMs, rms);
                 }
             }
+        }
+    }
+
+    @Test
+    void testRealKokoro82MInt8GraphOptimizerAttentionFusion() throws Exception {
+        String rootProp = System.getProperty("kokoro.variants.dir");
+        Assumptions.assumeTrue(rootProp != null && !rootProp.isBlank(),
+                "Set -Dkokoro.variants.dir=<root containing thewh1teagle/kokoro-v1.0.int8.onnx>");
+        Path twDir = Path.of(rootProp).resolve("thewh1teagle");
+        Path modelFile = twDir.resolve("kokoro-v1.0.int8.onnx");
+        Path voiceFile = twDir.resolve("voices-v1.0.bin");
+        Assumptions.assumeTrue(Files.isRegularFile(modelFile) && Files.isRegularFile(voiceFile),
+                "Missing kokoro-v1.0.int8.onnx or voices-v1.0.bin in " + twDir);
+
+        KokoroTokenizer tokenizer = KokoroTokenizer.defaultV1();
+        int[] shortIds = tokenizer.encodePhonemes("h\u0259l\u02c8o\u028a w\u025c\u02d0ld.");
+        int[] longIds = tokenizer.encodePhonemes(
+                "h\u0259l\u02c8o\u028a, \u00f0\u026as \u026az k\u0259k\u02c8\u0254\u0279o\u028a \u0279\u028cn\u026a\u014b \u0254n s\u026a\u026am d\u026af!");
+
+        SameDiff unoptimized = SameDiffGraphCache.loadOrImport(modelFile, null);
+        List<String> outputs = new ArrayList<>(unoptimized.outputs());
+        List<OptimizerSet> attnOnly = List.of(new AttentionFusionOptimizations());
+        SameDiff attnFused = GraphOptimizer.optimize(unoptimized, outputs, attnOnly);
+        SameDiff fullOptimized = GraphOptimizer.optimize(unoptimized, outputs);
+
+        long attnOnlyCount = attnFused.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DotProductAttentionV2)
+                .count();
+        long fullFusedCount = fullOptimized.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DotProductAttentionV2)
+                .count();
+        assertTrue(attnOnlyCount >= 12L,
+                "Expected AttentionFusionOptimizations to fuse all 12 Kokoro ALBERT attention layers, got " + attnOnlyCount);
+        assertTrue(fullFusedCount >= 12L,
+                "Expected default GraphOptimizer.optimize() to fuse all 12 Kokoro ALBERT attention layers, got " + fullFusedCount);
+
+        // Compare exact ALBERT encoder intermediate tensors between unoptimized and attnFused
+        // (eliminates vocoder SineGen noise and duration round() boundary discretization)
+        String layer0Var = "/encoder/bert/encoder/albert_layer_groups.0/albert_layers.0/attention/Add_1_output_0";
+        String bertOutVar = "/encoder/bert_encoder/Add_output_0";
+        long[] wrappedLong = tokenizer.wrapWithPadTokens(longIds);
+        try (KokoroVoicePack vp = KokoroVoicePack.load(voiceFile);
+             INDArray inputIds = Nd4j.createFromArray(wrappedLong).reshape(1, wrappedLong.length);
+             INDArray style = vp.styleFor("af_heart", longIds.length);
+             INDArray speed = Nd4j.createFromArray(new float[]{1.0f})) {
+            String tokensInputName = unoptimized.hasVariable("tokens") ? "tokens" : "input_ids";
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put(tokensInputName, inputIds);
+            feed.put("style", style);
+            feed.put("speed", speed);
+            Map<String, INDArray> baseEnc = unoptimized.output(feed, layer0Var, bertOutVar);
+            Map<String, INDArray> fusedEnc = attnFused.output(feed, layer0Var, bertOutVar);
+            try {
+                for (String probe : List.of(layer0Var, bertOutVar)) {
+                    INDArray a = baseEnc.get(probe);
+                    INDArray b = fusedEnc.get(probe);
+                    assertArrayEquals(a.shape(), b.shape(), "Shape mismatch on " + probe);
+                    double[] va = a.castTo(DataType.DOUBLE).toDoubleVector();
+                    double[] vb = b.castTo(DataType.DOUBLE).toDoubleVector();
+                    double maxAbs = 0.0;
+                    double maeSum = 0.0;
+                    for (int i = 0; i < va.length; i++) {
+                        double d = Math.abs(va[i] - vb[i]);
+                        maeSum += d;
+                        if (d > maxAbs) maxAbs = d;
+                    }
+                    double mae = maeSum / va.length;
+                    double encCorr = pearsonCorrelation(va, vb);
+                    System.out.printf("KOKORO ALBERT PROBE %s | shape=%s | maxAbs=%.6e | mae=%.6e | corr=%.6f%n",
+                            probe, Arrays.toString(a.shape()), maxAbs, mae, encCorr);
+                    // Layer 0 directly validates fused DotProductAttentionV2 parity (mae ~5e-5, corr > 0.99999);
+                    // across 12 recurrent INT8 DynamicQuantizeLinear ALBERT layers, single-LSB rounding flips
+                    // compound modestly while preserving strong end-to-end correlation (> 0.98).
+                    if (probe.equals(layer0Var)) {
+                        assertTrue(mae < 1e-3 && encCorr > 0.99999,
+                                "ALBERT layer 0 mismatch: maxAbs=" + maxAbs + ", mae=" + mae + ", corr=" + encCorr);
+                    } else {
+                        assertTrue(encCorr > 0.98,
+                                "ALBERT 12-layer encoder mismatch on " + probe + ": maxAbs=" + maxAbs + ", mae=" + mae + ", corr=" + encCorr);
+                    }
+                }
+            } finally {
+                baseEnc.values().forEach(INDArray::close);
+                fusedEnc.values().forEach(INDArray::close);
+            }
+        }
+
+        // Also inspect the first fused DotProductAttentionV2 op for diagnostic visibility
+        attnFused.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DotProductAttentionV2)
+                .findFirst()
+                .ifPresent(op -> {
+                    DynamicCustomOp dco = (DynamicCustomOp) op.getOp();
+                    System.out.printf("KOKORO FUSED OP %s | inputs=%s | tArgs=%s%n",
+                            op.getName(), op.getInputsToOp(), Arrays.toString(dco.tArgs()));
+                });
+
+        try (KokoroTtsModel baseline = KokoroTtsModel.builder()
+                .graph(unoptimized)
+                .voicesPath(voiceFile)
+                .tokenizer(tokenizer)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .defaultVoice("af_heart")
+                .build();
+             KokoroTtsModel attnModel = KokoroTtsModel.builder()
+                     .graph(attnFused)
+                     .voicesPath(voiceFile)
+                     .tokenizer(tokenizer)
+                     .phonemizer(KokoroPhonemizer.passthrough())
+                     .defaultVoice("af_heart")
+                     .build();
+             KokoroTtsModel fullModel = KokoroTtsModel.builder()
+                     .graph(fullOptimized)
+                     .voicesPath(voiceFile)
+                     .tokenizer(tokenizer)
+                     .phonemizer(KokoroPhonemizer.passthrough())
+                     .defaultVoice("af_heart")
+                     .build();
+             INDArray baseWave = baseline.inferChunk(longIds, "af_heart", 1.0f);
+             INDArray attnWave = attnModel.inferChunk(longIds, "af_heart", 1.0f);
+             INDArray fullWave = fullModel.inferChunk(longIds, "af_heart", 1.0f);
+             INDArray fullShort = fullModel.inferChunk(shortIds, "af_heart", 1.0f)) {
+
+            assertFalse(attnWave.isNaN().any(), "Attention-fused Kokoro waveform contains NaN");
+            double attnLengthRatio = (double) attnWave.length() / (double) baseWave.length();
+            assertTrue(attnLengthRatio >= 0.95 && attnLengthRatio <= 1.05,
+                    "Attention-fused Kokoro waveform length drifted too far: base=" + baseWave.length()
+                            + ", attn=" + attnWave.length());
+
+            // Full default GraphOptimizer.optimize() (.sdz path, including FP16 weight quantization)
+            assertFalse(fullWave.isNaN().any(), "Full-optimized Kokoro long waveform contains NaN");
+            assertFalse(fullShort.isNaN().any(), "Full-optimized Kokoro short waveform contains NaN");
+            double lengthRatio = (double) fullWave.length() / (double) baseWave.length();
+            assertTrue(lengthRatio >= 0.95 && lengthRatio <= 1.05,
+                    "Full-optimized Kokoro waveform length drifted too far: base=" + baseWave.length()
+                            + ", full=" + fullWave.length());
+            double rms = Math.sqrt(fullWave.mul(fullWave).meanNumber().doubleValue());
+            assertTrue(Double.isFinite(rms) && rms > 1e-3,
+                    "Expected audible finite optimized audio, rms=" + rms);
+            System.out.printf("KOKORO OPTIMIZED PASS | attnOnly=%d full=%d | baseLen=%d attnLen=%d | fullLen=%d (rms=%.4f)%n",
+                    attnOnlyCount, fullFusedCount, baseWave.length(), attnWave.length(), fullWave.length(), rms);
         }
     }
 

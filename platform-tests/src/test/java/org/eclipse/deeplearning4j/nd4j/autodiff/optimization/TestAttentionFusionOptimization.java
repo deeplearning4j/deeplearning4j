@@ -27,6 +27,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.optimize.optimizations.AttentionFusionOptimizations;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.BaseNd4jTestWithBackends;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -696,6 +697,98 @@ public class TestAttentionFusionOptimization extends BaseNd4jTestWithBackends {
         INDArray actualOutput = optimized.outputSingle(inputs, "output");
         double maxDiff = expectedOutput.sub(actualOutput).amaxNumber().doubleValue();
         assertTrue("MLP output should match, was: " + maxDiff, maxDiff < 0.1);
+    }
+
+    /**
+     * Reproduces Kokoro-82M ALBERT attention export: PyTorch SDPA scales Q and K AFTER
+     * permute([0,2,1,3]) / permute([0,2,3,1]) while V has only permute([0,2,1,3]), and applies
+     * an additive Where(mask, 0.0, -1e9) bias before SoftMax.
+     *
+     * Verifies both K-layout variants (BHDS after permute(0,2,3,1)->Mul and BHSD after
+     * permute(0,2,1,3)->Mul->permute(0,1,3,2)) fuse into DotProductAttentionV2 with BSHD Q/K/V
+     * and additive attentionBias, matching unoptimized outputs with zero shape mismatch.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testAlbertPreScaledQKWithAdditiveWhereMaskFusion(Nd4jBackend nd4jBackend) {
+        final int batch = 1;
+        final int seqLen = 58;
+        final int numHeads = 12;
+        final int headDim = 64;
+        final int hidden = numHeads * headDim;
+        final float scaleSqrt = (float) Math.pow(headDim, -0.25);
+
+        Nd4j.getRandom().setSeed(12582L);
+        INDArray xArr = Nd4j.rand(DataType.FLOAT, batch, seqLen, hidden).sub(0.5f);
+        INDArray wqArr = Nd4j.rand(DataType.FLOAT, hidden, hidden).sub(0.5f).muli(0.1f);
+        INDArray wkArr = Nd4j.rand(DataType.FLOAT, hidden, hidden).sub(0.5f).muli(0.1f);
+        INDArray wvArr = Nd4j.rand(DataType.FLOAT, hidden, hidden).sub(0.5f).muli(0.1f);
+        // Additive padding mask: first 45 tokens valid (0.0), last 13 padded (-1e9)
+        INDArray maskCondArr = Nd4j.create(DataType.BOOL, batch, 1, 1, seqLen);
+        for (int t = 0; t < seqLen; t++) {
+            maskCondArr.putScalar(new int[]{0, 0, 0, t}, t < 45 ? 1 : 0);
+        }
+
+        for (boolean kUses0231 : new boolean[]{true, false}) {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, -1, hidden);
+            SDVariable maskCond = sd.placeHolder("maskCond", DataType.BOOL, batch, 1, 1, -1);
+            SDVariable wq = sd.var("wq", wqArr.dup());
+            SDVariable wk = sd.var("wk", wkArr.dup());
+            SDVariable wv = sd.var("wv", wvArr.dup());
+
+            SDVariable qBshd = x.mmul(wq).reshape(batch, seqLen, numHeads, headDim);
+            SDVariable kBshd = x.mmul(wk).reshape(batch, seqLen, numHeads, headDim);
+            SDVariable vBshd = x.mmul(wv).reshape(batch, seqLen, numHeads, headDim);
+
+            SDVariable qScaled = qBshd.permute(0, 2, 1, 3).mul(sd.constant("q_scale", Nd4j.scalar(scaleSqrt)));
+            SDVariable kForMatmul;
+            if (kUses0231) {
+                // BHDS after permute(0,2,3,1) -> Mul(scaleSqrt) -> direct MatMul(Q, K)
+                kForMatmul = kBshd.permute(0, 2, 3, 1).mul(sd.constant("k_scale", Nd4j.scalar(scaleSqrt)));
+            } else {
+                // BHSD after permute(0,2,1,3) -> Mul(scaleSqrt) -> permute(0,1,3,2) -> MatMul(Q, K)
+                kForMatmul = kBshd.permute(0, 2, 1, 3).mul(sd.constant("k_scale", Nd4j.scalar(scaleSqrt))).permute(0, 1, 3, 2);
+            }
+            SDVariable vBhsd = vBshd.permute(0, 2, 1, 3);
+
+            SDVariable zero = sd.constant("mask_zero", Nd4j.scalar(0.0f));
+            SDVariable negInf = sd.constant("mask_neginf", Nd4j.scalar(-1e9f));
+            SDVariable addBias = sd.where(zero, negInf, maskCond);
+
+            SDVariable scores = qScaled.mmul(kForMatmul);
+            SDVariable maskedScores = scores.add("masked_scores", addBias);
+            SDVariable probs = sd.nn.softmax(maskedScores, -1);
+            SDVariable ctxBhsd = probs.mmul(vBhsd);
+            SDVariable out = ctxBhsd.permute(0, 2, 1, 3).reshape(batch, seqLen, hidden);
+
+            Map<String, INDArray> ph = new HashMap<>();
+            ph.put("x", xArr);
+            ph.put("maskCond", maskCondArr);
+
+            INDArray expected = sd.outputSingle(ph, out.name());
+            SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(out.name()),
+                    Collections.singletonList(new AttentionFusionOptimizations()));
+
+            long dpaCount = optimized.getOps().values().stream()
+                    .filter(op -> op.getOp() instanceof DotProductAttentionV2)
+                    .count();
+            assertEquals("Expected ALBERT SDPA pattern (kUses0231=" + kUses0231 + ") to fuse into DotProductAttentionV2",
+                    1L, dpaCount);
+
+            INDArray actual = optimized.outputSingle(ph, out.name());
+            assertArrayEquals("Output shape mismatch (kUses0231=" + kUses0231 + ")", expected.shape(), actual.shape());
+            double maxDiff = expected.sub(actual).amaxNumber().doubleValue();
+            assertTrue("ALBERT SDPA fusion mismatch (kUses0231=" + kUses0231 + "): maxDiff=" + maxDiff,
+                    maxDiff < 1e-4);
+            // Sanity check output is non-zero (verifies additive bias was not inverted as boolean valueMask)
+            assertTrue("Fused output must be non-zero", actual.amaxNumber().doubleValue() > 1e-3);
+
+            expected.close();
+            actual.close();
+            optimized.close();
+            sd.close();
+        }
     }
 
     /**
