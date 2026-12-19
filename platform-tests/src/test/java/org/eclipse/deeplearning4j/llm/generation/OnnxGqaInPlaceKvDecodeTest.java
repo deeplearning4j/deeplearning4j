@@ -382,7 +382,8 @@ public class OnnxGqaInPlaceKvDecodeTest {
         for (SameDiffOp op : attention) {
             List<String> inputs = op.getInputsToOp();
             String where = op.getName() + " " + inputs;
-            assertEquals(7, inputs.size(), "in-place attention inputs of " + where);
+            assertTrue(inputs.size() == 7 || inputs.size() == 9,
+                    "in-place attention inputs (7 unfused or 9 with fused RoPE cos/sin) of " + where);
             assertEquals(OnnxGqaPresentKvToInPlacePatch.CAUSAL_MASK, inputs.get(3), "attention mask of " + where);
             assertTrue(inputs.get(4).matches("past_key_values\\.\\d+\\.key"), "key cache of " + where);
             assertEquals(inputs.get(4).replace(".key", ".value"), inputs.get(5), "value cache of " + where);

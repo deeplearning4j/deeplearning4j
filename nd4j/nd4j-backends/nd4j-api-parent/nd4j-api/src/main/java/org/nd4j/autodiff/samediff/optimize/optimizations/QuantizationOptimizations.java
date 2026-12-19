@@ -454,7 +454,111 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                         }
                     }
                 }
+                // After forcing GDN -> rms_norm -> swish_mul -> gdn_proj to targetDtype (FP32),
+                // ensure any downstream skip_rms_norm whose residual input was lowered to HALF/BF16
+                // (e.g. gather(embed_tokens[HALF])) is promoted to targetDtype so skip_rms_norm's
+                // strict input[0].dtype == input[1].dtype contract holds.
+                ensureDownstreamSkipRmsNormMatchesDtype(sd, gdnOutName, targetDtype);
             }
+        }
+
+        private static void ensureDownstreamSkipRmsNormMatchesDtype(SameDiff sd, String startVarName,
+                                                                    DataType targetDtype) {
+            Deque<String> queue = new ArrayDeque<>();
+            Set<String> visited = new HashSet<>();
+            queue.add(startVarName);
+            visited.add(startVarName);
+            int steps = 0;
+            while (!queue.isEmpty() && steps < 32) {
+                steps++;
+                String curVar = queue.poll();
+                Variable vMeta = sd.getVariables().get(curVar);
+                if (vMeta == null || vMeta.getInputsForOp() == null) {
+                    continue;
+                }
+                for (String consumerName : new ArrayList<>(vMeta.getInputsForOp())) {
+                    SameDiffOp consumer = sd.getOps().get(consumerName);
+                    if (consumer == null || consumer.getOp() == null) {
+                        continue;
+                    }
+                    if (consumer.getOp() instanceof SkipRmsNorm) {
+                        List<String> sInputs = consumer.getInputsToOp();
+                        if (sInputs == null || sInputs.size() < 2) {
+                            continue;
+                        }
+                        int matchedIdx = -1;
+                        if (curVar.equals(sInputs.get(0))) {
+                            matchedIdx = 0;
+                        } else if (curVar.equals(sInputs.get(1))) {
+                            matchedIdx = 1;
+                        }
+                        if (matchedIdx < 0) {
+                            continue;
+                        }
+                        int otherIdx = 1 - matchedIdx;
+                        DataType otherDtype = resolveLiveArrayDtype(sd, sInputs.get(otherIdx), new HashSet<>(), 0);
+                        if (otherDtype != null && otherDtype != targetDtype) {
+                            List<String> newSkipInputs = new ArrayList<>(sInputs);
+                            if (wrapInputInCastIfNeeded(sd, consumer, newSkipInputs, otherIdx, targetDtype, "_gdn_res_fp32_cast")) {
+                                consumer.setInputsToOp(newSkipInputs);
+                            }
+                        }
+                        continue;
+                    }
+                    String opName = consumer.getOp().opName();
+                    if ("rms_norm".equals(opName) || "swish_mul".equals(opName) || "multiply".equals(opName)
+                            || "reshape".equals(opName) || "reshape_no_copy".equals(opName)
+                            || "permute".equals(opName) || "matmul".equals(opName) || "mmul".equals(opName)) {
+                        List<String> outs = consumer.getOutputsOfOp();
+                        if (outs != null && !outs.isEmpty()) {
+                            String nextVar = outs.get(0);
+                            if (nextVar != null && visited.add(nextVar)) {
+                                queue.add(nextVar);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        private static DataType resolveLiveArrayDtype(SameDiff sd, String varName, Set<String> visiting, int depth) {
+            if (varName == null || depth > 24 || !visiting.add(varName)) {
+                return null;
+            }
+            INDArray cArr = sd.getConstantArrays() != null ? sd.getConstantArrays().getArray(varName) : null;
+            if (cArr != null) {
+                return cArr.dataType();
+            }
+            INDArray vArr = sd.getVariablesArrays() != null ? sd.getVariablesArrays().getArray(varName) : null;
+            if (vArr != null) {
+                return vArr.dataType();
+            }
+            Variable vMeta = sd.getVariables().get(varName);
+            if (vMeta == null || vMeta.getOutputOfOp() == null) {
+                SDVariable sdVar = sd.getVariable(varName);
+                return sdVar != null ? sdVar.dataType() : null;
+            }
+            SameDiffOp prod = sd.getOps().get(vMeta.getOutputOfOp());
+            if (prod == null || prod.getOp() == null) {
+                SDVariable sdVar = sd.getVariable(varName);
+                return sdVar != null ? sdVar.dataType() : null;
+            }
+            if (prod.getOp() instanceof Cast) {
+                long[] iArgs = ((Cast) prod.getOp()).iArgs();
+                if (iArgs != null && iArgs.length > 0) {
+                    return FlatBuffersMapper.getDataTypeFromByte((byte) iArgs[0]);
+                }
+            }
+            String opName = prod.getOp().opName();
+            if ("gated_delta_rule".equals(opName) || "gated_delta_rule_with_prefix".equals(opName)) {
+                return DataType.FLOAT;
+            }
+            List<String> ins = prod.getInputsToOp();
+            if (ins != null && !ins.isEmpty()) {
+                return resolveLiveArrayDtype(sd, ins.get(0), visiting, depth + 1);
+            }
+            SDVariable sdVar = sd.getVariable(varName);
+            return sdVar != null ? sdVar.dataType() : null;
         }
 
         private static boolean wrapInputInCastIfNeeded(SameDiff sd, SameDiffOp op, List<String> updatedInputs,
@@ -764,10 +868,11 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             }
             DataType outputDtype = FlatBuffersMapper.getDataTypeFromByte((byte) iArgs[0]);
 
-            // Determine input dtype — try multiple sources
-            DataType inputDtype = null;
+            // Determine input dtype — prefer live array dtype so post-quantization HALF/BF16
+            // producers (e.g. gather(embed_tokens[HALF])) are not mistaken for stale FLOAT metadata.
+            DataType inputDtype = QuantizeConstantsToFP16.resolveLiveArrayDtype(sd, inputVar, new HashSet<>(), 0);
             SDVariable inputSdVar = sd.getVariable(inputVar);
-            if (inputSdVar != null) {
+            if (inputDtype == null && inputSdVar != null) {
                 inputDtype = inputSdVar.dataType();
             }
             // For ARRAY types, dataType() often returns null — try to infer from producer op
@@ -817,6 +922,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 // no-op casts and safe to remove.
                 if (outputVar.contains("_gdn_fp32_cast")
                         || outputVar.contains("_gdn_gate_fp32_cast")
+                        || outputVar.contains("_gdn_res_fp32_cast")
                         || outputVar.contains("_mtp_fp32_cast")) {
                     return false;
                 }

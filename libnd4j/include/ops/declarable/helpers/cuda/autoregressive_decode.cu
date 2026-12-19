@@ -1884,8 +1884,9 @@ void autoregressiveDecode(
 
     // Tier 1c: Pinned memory for D2H token readback - enables true async DMA
     // instead of driver-managed staging through a bounce buffer.
+    // Allocate 2 slots so steady-state scalar decode can pipeline step t+1 behind step t.
     LongType* pinnedTokenId = nullptr;
-    cudaError_t pinErr = cudaMallocHost(&pinnedTokenId, sizeof(LongType));
+    cudaError_t pinErr = cudaMallocHost(&pinnedTokenId, 2 * sizeof(LongType));
     if (pinErr != cudaSuccess) {
         // Fallback: use stack variable (unpinned, staging copy)
         pinnedTokenId = nullptr;
@@ -1893,10 +1894,19 @@ void autoregressiveDecode(
     LongType stackTokenId = 0;  // fallback if pinned alloc fails
     // Marks the scalar step's token readback so the host can resume while the
     // recurrent state commit queued behind it (device-to-device only) still runs.
+    // Two alternating events pair with the two pinnedTokenId slots for 1-step pipelining.
     struct TokenReadyEvent {
         cudaEvent_t event = nullptr;
-        TokenReadyEvent() { cudaEventCreateWithFlags(&event, cudaEventDisableTiming); }
-        ~TokenReadyEvent() { if (event != nullptr) cudaEventDestroy(event); }
+        cudaEvent_t event2 = nullptr;
+        TokenReadyEvent() {
+            cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+            cudaEventCreateWithFlags(&event2, cudaEventDisableTiming);
+        }
+        ~TokenReadyEvent() {
+            if (event != nullptr) cudaEventDestroy(event);
+            if (event2 != nullptr) cudaEventDestroy(event2);
+        }
+        cudaEvent_t slotEvent(int slot) const { return (slot == 0) ? event : event2; }
     } tokenReady;
     // Reusable cross-stream barrier event for MTP carry writes: lazily created
     // ONLY when dspGetExecutionStream() actually differs from *stream, avoiding
@@ -4421,6 +4431,43 @@ void autoregressiveDecode(
     // End of the previous speculative step, for the inter-step host gap in SPEC_STEP_PHASES.
     auto prevSpecStepEnd = std::chrono::high_resolution_clock::time_point{};
 
+    // 1-step async scalar decode pipelining: when steady-state scalar decode updates
+    // all next-step inputs (input_ids, position_ids, cache_position, attentionMask,
+    // and optional embedding lookup) on-device before host readback, launch step t+1
+    // asynchronously behind step t before synchronizing step t's tokenReady event.
+    // Eliminates the ~50-65 us host-GPU bubble between consecutive graph replays.
+    const bool scalarNoEarlyStop =
+        stopTokenIds.empty() &&
+        stopTokenSequences.empty() &&
+        (config->nativeRepetitionLoopMaxPeriod <= 0 || config->nativeRepetitionLoopMaxRepeats <= 0);
+    const bool scalarNoRecurrentState =
+        (config->numGdnStatePairs == 0) && (config->numConvStatePairs == 0);
+    const bool allowScalarPipelineStatic =
+        (pinnedTokenId != nullptr) &&
+        (tokenReady.event != nullptr) &&
+        (tokenReady.event2 != nullptr) &&
+        !useSpeculative &&
+        !useDraft &&
+        !useNgram &&
+        !useMtp &&
+        (config->mtpPlanHandle == nullptr) &&
+        (config->cancelCallback == nullptr) &&
+        (config->tokenCallback == nullptr) &&
+        (scalarNoEarlyStop || scalarNoRecurrentState) &&
+        !DSP_DIAG_ENABLED(KV_CACHE) &&
+        !DSP_DIAG_ENABLED(VERIFY) &&
+        (pinnedPlanOutputSamples == nullptr) &&
+        (pinnedCommittedStateSamples == nullptr) &&
+        !useWindowSubstrate;
+    struct PendingAsyncScalarStep {
+        bool active = false;
+        int slot = 0;
+        decode::Step loopStep{};
+        int tokensGeneratedAfter = 0;
+        LongType positionAfter = 0;
+        LongType logitsVocab = 0;
+    } pendingScalar;
+
     // Cancellation and the maxNewTokens capacity boundary are observed only at
     // a committed step boundary (keeps KV/recurrent state coherent for a later
     // continuation) — decode::runDecodeLoop already polls both before every
@@ -6698,10 +6745,12 @@ void autoregressiveDecode(
         // so updateAttentionMask / fusedScalarPostSampleUpdate overlap on the GPU
         // while the host wakes up immediately on tokenReady.event instead of
         // stalling behind cudaStreamSynchronize.
-        LongType* tokenDst = pinnedTokenId ? pinnedTokenId : &stackTokenId;
+        const int curPipeSlot = pendingScalar.active ? (pendingScalar.slot ^ 1) : 0;
+        LongType* tokenDst = pinnedTokenId ? (pinnedTokenId + curPipeSlot) : &stackTokenId;
+        cudaEvent_t curTokenReadyEvent = tokenReady.slotEvent(curPipeSlot);
         *tokenDst = 0;
         const bool useTokenReadyEventOverlap =
-            (tokenReady.event != nullptr) &&
+            (curTokenReadyEvent != nullptr) &&
             !DSP_DIAG_ENABLED(KV_CACHE) &&
             !DSP_DIAG_ENABLED(VERIFY) &&
             (pinnedPlanOutputSamples == nullptr) &&
@@ -6714,7 +6763,7 @@ void autoregressiveDecode(
             REQUIRE_TRUE(earlyReadErr == cudaSuccess, 0,
                          "autoregressive_decode: early sampled token readback copy failed at step %d: %s",
                          step, cudaGetErrorString(earlyReadErr));
-            auto evRecErr = cudaEventRecord(tokenReady.event, *stream);
+            auto evRecErr = cudaEventRecord(curTokenReadyEvent, *stream);
             REQUIRE_TRUE(evRecErr == cudaSuccess, 0,
                          "autoregressive_decode: tokenReady event record failed at step %d: %s",
                          step, cudaGetErrorString(evRecErr));
@@ -6885,11 +6934,13 @@ void autoregressiveDecode(
 
         const bool preSyncNextStepUpdated = (tokensGenerated < maxNewTokens);
         bool preSyncEmbedUpdated = false;
+        bool didCausalOrReformat = false;
         {
             const LongType causalMaskUnmaskPos = position.causal;
             const bool doCausal = (causalMask != nullptr && causalMaskUnmaskPos >= 0 && causalMaskUnmaskPos < causalMaskLen);
             const LongType attnReformatUnmaskPos = kvJustWritten;
             const bool doAttnReformat = (attnMaskReformat != nullptr && attnReformatUnmaskPos >= 0 && attnReformatUnmaskPos < attnMaskReformatLen);
+            didCausalOrReformat = doCausal || doAttnReformat;
             const bool fuseAttnReformat = doAttnReformat && (!doCausal || attnMaskReformat->dataType() == causalMask->dataType());
             const bool canPreSyncEmbed = useTokenReadyEventOverlap && preSyncNextStepUpdated &&
                                          (config->embeddingsExtIdx >= 0) &&
@@ -7037,12 +7088,111 @@ void autoregressiveDecode(
             sd::memory::CudaMemoryPool::memcpyAsync(scalarLogitsSample, logitsOutput->specialBuffer(),
                             8 * sizeof(float), cudaMemcpyDeviceToHost, *stream);
         }
+        const bool curStepSettled =
+            (targetPhaseBefore == graph::PlanPhase::REPLAYING) &&
+            (targetPhaseAfter == graph::PlanPhase::REPLAYING) &&
+            (plan->getMidExecutionCompileCount() == targetSettledBefore.compiles) &&
+            (plan->getLastExecSegmentsWarmup() == 0) &&
+            (plan->getLastExecSegmentsCaptured() == 0) &&
+            (plan->getLastExecSegmentsFailed() == 0);
+        const bool canPipelineCurrentStep =
+            allowScalarPipelineStatic &&
+            useTokenReadyEventOverlap &&
+            curStepSettled &&
+            preSyncNextStepUpdated &&
+            (config->embeddingsExtIdx < 0 || preSyncEmbedUpdated) &&
+            (!commitAfterTokenReadback || scalarNoRecurrentState) &&
+            !tokenSamplePolicyReadsHistory(stepSampleConfig) &&
+            (scalarNoEarlyStop || !didCausalOrReformat) &&
+            (tokensGenerated < maxNewTokens) &&
+            (step + 1 < maxNewTokens);
+
+        decode::Step curCommitStep = loopStep;
+        if (pendingScalar.active) {
+            // Drain step t-1 AFTER step t has been enqueued on the GPU stream so step t
+            // launches with ~0 host-GPU bubble while the host wakes up on step t-1.
+            plan->noteHostWait();
+            const cudaError_t prevSyncErr = cudaEventSynchronize(tokenReady.slotEvent(pendingScalar.slot));
+            REQUIRE_TRUE(prevSyncErr == cudaSuccess, 0,
+                         "autoregressive_decode: pipelined tokenReady event sync failed at step %d: %s",
+                         pendingScalar.loopStep.index, cudaGetErrorString(prevSyncErr));
+            if (plan->checkKvScatterStatus() != Status::OK) {
+                const std::string detail = nestedPlanFailureDetail();
+                REQUIRE_TRUE(false, 0, "%s [autoregressive_decode KV scatter step=%d]",
+                             detail.c_str(), pendingScalar.loopStep.index);
+            }
+            const LongType prevTokenId = pinnedTokenId[pendingScalar.slot];
+            int prevTokensGen = pendingScalar.tokensGeneratedAfter;
+            decode::Clock::time_point prevCommitEnded = decode::Clock::now();
+            const bool prevMore = decode::commitScalarStep(
+                config, pendingScalar.loopStep, prevTokenId, pendingScalar.logitsVocab,
+                prevTokensGen, stopMatcher, repetitionMatcher, stepTimesMs, stepTokenCounts,
+                [] {}, [] {}, [&](decode::Clock::time_point ended) { prevCommitEnded = ended; });
+            if (!prevMore) {
+                // Early stop/repetition fired at step t-1 while step t was already queued on GPU:
+                // drain step t and roll back counters/scalars/mask to step t-1's exact boundary.
+                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: pipeline stop rollback drain");
+                tokensGenerated = pendingScalar.tokensGeneratedAfter;
+                currentPosition = pendingScalar.positionAfter;
+                if (doAttnMask && attentionMask != nullptr &&
+                    attentionMask->ordering() == 'c' && attentionMask->strideAt(-1) == 1 &&
+                    kvJustWritten >= 0 && kvJustWritten < maxKvLen) {
+                    NDArray::prepareSpecialUse({attentionMask}, {attentionMask});
+                    cudaMemsetAsync(
+                        static_cast<char*>(attentionMask->specialBuffer()) +
+                            static_cast<size_t>(kvJustWritten) * attentionMask->sizeOfT(),
+                        0, attentionMask->sizeOfT(), *stream);
+                    NDArray::registerSpecialUse({attentionMask}, {attentionMask});
+                }
+                if (inputIds != nullptr) {
+                    NDArray::prepareSpecialUse({inputIds}, {inputIds});
+                    updateInputIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                        inputIds->specialBuffer(), prevTokenId);
+                    NDArray::registerSpecialUse({inputIds}, {inputIds});
+                }
+                if (positionIds != nullptr) {
+                    NDArray::prepareSpecialUse({positionIds}, {});
+                    updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                        positionIds->specialBuffer(), currentPosition);
+                    NDArray::registerSpecialUse({positionIds}, {});
+                }
+                decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+                    [&](NDArray* scalar, LongType value) {
+                        NDArray::prepareSpecialUse({scalar}, {});
+                        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                            scalar->specialBuffer(), value);
+                        NDArray::registerSpecialUse({scalar}, {});
+                    });
+                pendingScalar.active = false;
+                return false;
+            }
+            curCommitStep.started = prevCommitEnded;
+            if (canPipelineCurrentStep) {
+                pendingScalar.active = true;
+                pendingScalar.slot = curPipeSlot;
+                pendingScalar.loopStep = curCommitStep;
+                pendingScalar.tokensGeneratedAfter = tokensGenerated;
+                pendingScalar.positionAfter = currentPosition;
+                pendingScalar.logitsVocab = logitsVocab;
+                return true;
+            }
+            pendingScalar.active = false;
+        } else if (canPipelineCurrentStep) {
+            pendingScalar.active = true;
+            pendingScalar.slot = curPipeSlot;
+            pendingScalar.loopStep = loopStep;
+            pendingScalar.tokensGeneratedAfter = tokensGenerated;
+            pendingScalar.positionAfter = currentPosition;
+            pendingScalar.logitsVocab = logitsVocab;
+            return true;
+        }
+
         // Host readback: the sampled token drives the host decode loop (callback,
         // stop matcher, n-gram tables, next input). Stream-scoped; capture is
         // rejected at entry. Throws with the CUDA cause on a stream error.
         plan->noteHostWait();  // THE one host wait of a steady-state decode step
         if (useTokenReadyEventOverlap) {
-            const cudaError_t evSyncErr = cudaEventSynchronize(tokenReady.event);
+            const cudaError_t evSyncErr = cudaEventSynchronize(curTokenReadyEvent);
             REQUIRE_TRUE(evSyncErr == cudaSuccess, 0,
                          "autoregressive_decode: tokenReady event sync failed at step %d: %s",
                          step, cudaGetErrorString(evSyncErr));
@@ -7082,7 +7232,7 @@ void autoregressiveDecode(
         // writes already issued for this step (generatedTokenIds slot, MTP
         // pending input) are never consumed: the op fails here.
         return decode::commitScalarStep(
-            config, loopStep, nextTokenId, logitsVocab, tokensGenerated,
+            config, curCommitStep, nextTokenId, logitsVocab, tokensGenerated,
             stopMatcher, repetitionMatcher, stepTimesMs, stepTokenCounts,
             [] {},  // CUDA output/count already committed on-stream before readback.
             [&] {
@@ -7174,6 +7324,27 @@ void autoregressiveDecode(
         }
             });
     }, [&] { settledSteps.close(stepTimesMs.size()); });
+
+    if (pendingScalar.active) {
+        plan->noteHostWait();
+        const cudaError_t evSyncErr = cudaEventSynchronize(tokenReady.slotEvent(pendingScalar.slot));
+        REQUIRE_TRUE(evSyncErr == cudaSuccess, 0,
+                     "autoregressive_decode: pending scalar pipeline drain failed at step %d: %s",
+                     pendingScalar.loopStep.index, cudaGetErrorString(evSyncErr));
+        if (plan->checkKvScatterStatus() != Status::OK) {
+            const std::string detail = nestedPlanFailureDetail();
+            REQUIRE_TRUE(false, 0, "%s [autoregressive_decode KV scatter step=%d]",
+                         detail.c_str(), pendingScalar.loopStep.index);
+        }
+        int pendingTokensGen = pendingScalar.tokensGeneratedAfter;
+        decode::commitScalarStep(
+            config, pendingScalar.loopStep, pinnedTokenId[pendingScalar.slot],
+            pendingScalar.logitsVocab, pendingTokensGen,
+            stopMatcher, repetitionMatcher, stepTimesMs, stepTokenCounts,
+            [] {}, [] {}, [&](decode::Clock::time_point) {});
+        settledSteps.close(stepTimesMs.size());
+        pendingScalar.active = false;
+    }
 
     // Draft model: rows of committed tokens the last window never forwarded. A continuation call prefills nothing for
     // the draft, so [0, currentPosition) must be valid when this call returns (enqueued; the final sync below drains it).

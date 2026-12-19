@@ -6465,9 +6465,18 @@ static void fusedGQADecodeImplLauncher(
    if (cudaGetDevice(&dev) == cudaSuccess) {
      const int smCount = gqaDecodeDeviceSmCount(dev);
      const int vColsHost = static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
+     // Specialized fusedGQADecodeGqaSplitKernel instantiations keep Q in registers (kRegQ == true)
+     // and offset sharedScores at 0 (never touching qSmem).
+     const bool gqaSplitUsesRegQ =
+         (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) ||
+         (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) ||
+         (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) ||
+         (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) ||
+         (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) ||
+         (headsPerKvHead == 4 && headDim == 256 && valueDim == 256);
      const size_t gqaSmem = (headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP)
          ? static_cast<size_t>(
-               headsPerKvHead * headDim +
+               (gqaSplitUsesRegQ ? static_cast<LongType>(0) : headsPerKvHead * headDim) +
                headsPerKvHead * GQA_SPLITK_TILE_KV +
                2 * headsPerKvHead * GQA_SPLITK_WARPS +
                headsPerKvHead * GQA_SPLITK_WARPS * valueDim +
@@ -6520,11 +6529,20 @@ static void fusedGQADecodeImplLauncher(
          AccT* partialMax = partialOut + outElems;
          AccT* partialSum = partialMax + totalPartials;
          if (useGqaGroupedSplit) {
+           // writtenKV <= seqKV always, so when ceil(seqKV / numSplits) <= GQA_SPLITK_TILE_KV
+           // (and kMinRowsPerSplit = 16 <= GQA_SPLITK_TILE_KV), every split executes the
+           // singleTile fast path and never accesses runOutSmem.
+           const bool guaranteedSingleTile =
+               ((seqKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits)) <=
+               static_cast<LongType>(GQA_SPLITK_TILE_KV);
+           const size_t launchGqaSmem = guaranteedSingleTile
+               ? (gqaSmem - static_cast<size_t>(headsPerKvHead * valueDim) * sizeof(AccT))
+               : gqaSmem;
            const dim3 gqaSplitGrid(static_cast<unsigned int>(numSplits),
                                    static_cast<unsigned int>(numKvHeads),
                                    static_cast<unsigned int>(batch));
            auto launchGqaSplit = [&](auto kernelFn) {
-             kernelFn<<<gqaSplitGrid, GQA_SPLITK_THREADS, gqaSmem, *stream>>>(
+             kernelFn<<<gqaSplitGrid, GQA_SPLITK_THREADS, launchGqaSmem, *stream>>>(
                  query, key, value,
                  currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
                  attnBias, partialOut, partialMax, partialSum,
@@ -6948,8 +6966,15 @@ bool FlashAttentionHelper::supportsCudaFusedRopeDecode(NDArray* query4d, NDArray
   const int vColsHost = static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
   if (static_cast<int>(headsPerKvHead) * vColsHost > GQA_SPLITK_MAX_GROUP_VCOLS) return false;
   const size_t accBytes = (query4d->dataType() == DataType::DOUBLE) ? sizeof(double) : sizeof(float);
+  const bool gqaSplitUsesRegQ =
+      (headsPerKvHead == 3 && headDim == 64 && valueDim == 64) ||
+      (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) ||
+      (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) ||
+      (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) ||
+      (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) ||
+      (headsPerKvHead == 4 && headDim == 256 && valueDim == 256);
   const size_t gqaSmem = static_cast<size_t>(
-      headsPerKvHead * headDim +
+      (gqaSplitUsesRegQ ? static_cast<LongType>(0) : headsPerKvHead * headDim) +
       headsPerKvHead * GQA_SPLITK_TILE_KV +
       2 * headsPerKvHead * GQA_SPLITK_WARPS +
       headsPerKvHead * GQA_SPLITK_WARPS * valueDim +
