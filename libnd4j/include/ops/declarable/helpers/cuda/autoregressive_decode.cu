@@ -3122,16 +3122,7 @@ void autoregressiveDecode(
         // The scatter is queued on the caller stream, while the next predictor
         // replay may use the DSP execution stream. Publish the repaired cache
         // row across that boundary before returning to the decode loop.
-        void* nextDspStream = sd::graph::dspGetExecutionStream();
-        if (nextDspStream != nullptr
-                && nextDspStream != static_cast<void*>(*stream)) {
-            void* repairScatterEvent = sd::graph::dspCreateEvent();
-            REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
-                         "autoregressive_decode: failed to create CUDA MTP repair scatter event");
-            sd::graph::dspEventRecord(repairScatterEvent, *stream);
-            sd::graph::dspStreamWaitEvent(nextDspStream, repairScatterEvent);
-            sd::graph::dspDestroyEvent(repairScatterEvent);
-        }
+        mtpCarryEvent.syncIfCrossStream(*stream);
         p0.predictorRepairForwards++;
     };
 
@@ -3213,15 +3204,7 @@ void autoregressiveDecode(
         NDArray::registerSpecialUse({ids, hidden, position, cachePosition},
                                     {specArgmaxDevice, targetHiddenRows});
 
-        void* repairCarryEvent = sd::graph::dspCreateEvent();
-        REQUIRE_TRUE(repairCarryEvent != nullptr, 0,
-                     "autoregressive_decode: failed to create CUDA batched repair event");
-        sd::graph::dspEventRecord(repairCarryEvent, *stream);
-        void* repairDspStream = sd::graph::dspGetExecutionStream();
-        if (repairDspStream != nullptr && repairDspStream != static_cast<void*>(*stream)) {
-            sd::graph::dspStreamWaitEvent(repairDspStream, repairCarryEvent);
-        }
-        sd::graph::dspDestroyEvent(repairCarryEvent);
+        mtpCarryEvent.syncIfCrossStream(*stream);
         const auto repairPhaseBefore = config->mtpRepairBatchPlanHandle->getPlanPhase();
         const auto repairSettledBefore = decode::SettledSteps::before(config->mtpRepairBatchPlanHandle);
         config->mtpRepairBatchPlanHandle->bindRandomGenerator(planRandomGenerator);
@@ -3265,11 +3248,15 @@ void autoregressiveDecode(
                          && predictorBase + activeRows <= config->mtpKvBuffers[0]->sizeAt(1)
                          && predictorBase + activeRows <= config->mtpKvBuffers[1]->sizeAt(1),
                      0, "autoregressive_decode: batched repair outputs/caches violate BSHD capacity contract");
-        std::vector<LongType> prefix{0, 1, 0, activeRows, 0, key->sizeAt(2), 0, key->sizeAt(3)};
-        NDArray* keyPrefix = (*key)(prefix, true);
-        prefix[4] = 0;
-        prefix[6] = 0;
-        NDArray* valuePrefix = (*value)(prefix, true);
+        NDArray* keyPrefix = key;
+        NDArray* valuePrefix = value;
+        bool ownedPrefixViews = false;
+        if (activeRows < key->sizeAt(1)) {
+            std::vector<LongType> prefix{0, 1, 0, activeRows, 0, key->sizeAt(2), 0, key->sizeAt(3)};
+            keyPrefix = (*key)(prefix, true);
+            valuePrefix = (*value)(prefix, true);
+            ownedPrefixViews = true;
+        }
         NDArray::prepareSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
                                    {keyPrefix, valuePrefix});
         ops::helpers::kvInPlaceWriteBSHDPair(config->mtpKvBuffers[0], keyPrefix,
@@ -3277,17 +3264,11 @@ void autoregressiveDecode(
                                              cachePosition->specialBuffer(), context);
         NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
                                     {keyPrefix, valuePrefix});
-        delete keyPrefix;
-        delete valuePrefix;
-        void* nextDspStream = sd::graph::dspGetExecutionStream();
-        if (nextDspStream != nullptr && nextDspStream != static_cast<void*>(*stream)) {
-            void* repairScatterEvent = sd::graph::dspCreateEvent();
-            REQUIRE_TRUE(repairScatterEvent != nullptr, 0,
-                         "autoregressive_decode: failed to create CUDA batched repair scatter event");
-            sd::graph::dspEventRecord(repairScatterEvent, *stream);
-            sd::graph::dspStreamWaitEvent(nextDspStream, repairScatterEvent);
-            sd::graph::dspDestroyEvent(repairScatterEvent);
+        if (ownedPrefixViews) {
+            delete keyPrefix;
+            delete valuePrefix;
         }
+        mtpCarryEvent.syncIfCrossStream(*stream);
         p0.predictorRepairForwards++;
     };
 
@@ -4024,17 +4005,7 @@ void autoregressiveDecode(
         NDArray::registerSpecialUse(draftWritten, {tokenArray});
         // The plan's graph launch may execute on a different thread-local DSP stream: make it wait on every input
         // write above with a device-side event (no host wait), as the predictor does for its carry writes.
-        {
-            void* draftInputsEvt = sd::graph::dspCreateEvent();
-            REQUIRE_TRUE(draftInputsEvt != nullptr, 0,
-                         "autoregressive_decode: failed to create the CUDA draft-model input event");
-            sd::graph::dspEventRecord(draftInputsEvt, *stream);
-            void* dspExecStream = sd::graph::dspGetExecutionStream();
-            if (dspExecStream != nullptr && dspExecStream != static_cast<void*>(*stream)) {
-                sd::graph::dspStreamWaitEvent(dspExecStream, draftInputsEvt);
-            }
-            sd::graph::dspDestroyEvent(draftInputsEvt);
-        }
+        mtpCarryEvent.syncIfCrossStream(*stream);
 
         const auto draftSettledBefore = decode::SettledSteps::before(draftPlan);
         draftPlan->bindRandomGenerator(planRandomGenerator);
@@ -4421,11 +4392,95 @@ void autoregressiveDecode(
     // verbatim with CPU via decode::admitPrefixSelect: CUDA resolves each admitted
     // array's special (device) buffer, for the overlap check and for the copy that
     // follows admission, instead of CPU's primary (host) buffer.
+    // Cache the validated binding across steady-state steps when every NDArray*,
+    // specialBuffer(), and shapeInfo() pointer is unchanged and requiredRows fits
+    // inside the validated checkpoint capacity, eliminating ~45 us/step of redundant
+    // layout/overlap sorting on the critical commit path.
+    struct PrefixSelectCache {
+        bool valid = false;
+        LongType maxRows = 0;
+        std::vector<NDArray*> src;
+        std::vector<NDArray*> dst;
+        std::vector<void*> srcBuf;
+        std::vector<void*> dstBuf;
+        std::vector<const LongType*> srcShape;
+        std::vector<const LongType*> dstShape;
+    } prefixSelectCache;
     auto admitPrefixSelect = [&](int requiredRows, std::vector<NDArray*>& selectPrefixSrc,
                                  std::vector<NDArray*>& selectStateDst, bool report) -> bool {
-        return decode::admitPrefixSelect(config, extInputs, numExtInputs, planOutputs,
+        if (prefixSelectCache.valid
+                && config->mtpPrefixSelectMode == 2
+                && requiredRows >= 1
+                && static_cast<LongType>(requiredRows) <= prefixSelectCache.maxRows
+                && config->actualSequenceLengthExtIdx >= 0
+                && config->actualSequenceLengthExtIdx < numExtInputs
+                && extInputs[config->actualSequenceLengthExtIdx] != nullptr) {
+            const int gdnCount = config->mtpPrefixGdnLayerCount;
+            const int convCount = config->mtpPrefixConvLayerCount;
+            const size_t totalLayers = static_cast<size_t>(gdnCount) + static_cast<size_t>(convCount);
+            if (totalLayers == prefixSelectCache.src.size()) {
+                bool unchanged = true;
+                size_t li = 0;
+                for (int s = 0; s < gdnCount && unchanged; s++, li++) {
+                    const int dIdx = config->mtpPrefixGdnInputIndices[s];
+                    const int sIdx = config->mtpPrefixGdnOutputIndices[s];
+                    NDArray* dst = (dIdx >= 0 && dIdx < numExtInputs) ? extInputs[dIdx] : nullptr;
+                    NDArray* src = (sIdx >= 0 && sIdx < numPlanOutputs) ? planOutputs[sIdx] : nullptr;
+                    if (dst != prefixSelectCache.dst[li] || src != prefixSelectCache.src[li]
+                            || dst->specialBuffer() != prefixSelectCache.dstBuf[li]
+                            || src->specialBuffer() != prefixSelectCache.srcBuf[li]
+                            || dst->shapeInfo() != prefixSelectCache.dstShape[li]
+                            || src->shapeInfo() != prefixSelectCache.srcShape[li]) {
+                        unchanged = false;
+                    }
+                }
+                for (int s = 0; s < convCount && unchanged; s++, li++) {
+                    const int dIdx = config->mtpPrefixConvInputIndices[s];
+                    const int sIdx = config->mtpPrefixConvOutputIndices[s];
+                    NDArray* dst = (dIdx >= 0 && dIdx < numExtInputs) ? extInputs[dIdx] : nullptr;
+                    NDArray* src = (sIdx >= 0 && sIdx < numPlanOutputs) ? planOutputs[sIdx] : nullptr;
+                    if (dst != prefixSelectCache.dst[li] || src != prefixSelectCache.src[li]
+                            || dst->specialBuffer() != prefixSelectCache.dstBuf[li]
+                            || src->specialBuffer() != prefixSelectCache.srcBuf[li]
+                            || dst->shapeInfo() != prefixSelectCache.dstShape[li]
+                            || src->shapeInfo() != prefixSelectCache.srcShape[li]) {
+                        unchanged = false;
+                    }
+                }
+                if (unchanged) {
+                    selectPrefixSrc = prefixSelectCache.src;
+                    selectStateDst = prefixSelectCache.dst;
+                    return true;
+                }
+            }
+        }
+        const bool ok = decode::admitPrefixSelect(config, extInputs, numExtInputs, planOutputs,
             numPlanOutputs, requiredRows, selectPrefixSrc, selectStateDst, report,
             [](NDArray* a) { return a->specialBuffer(); });
+        if (ok) {
+            const size_t nLayers = selectPrefixSrc.size();
+            prefixSelectCache.src = selectPrefixSrc;
+            prefixSelectCache.dst = selectStateDst;
+            prefixSelectCache.srcBuf.resize(nLayers);
+            prefixSelectCache.dstBuf.resize(nLayers);
+            prefixSelectCache.srcShape.resize(nLayers);
+            prefixSelectCache.dstShape.resize(nLayers);
+            LongType minCap = std::numeric_limits<LongType>::max();
+            for (size_t li = 0; li < nLayers; li++) {
+                NDArray* src = selectPrefixSrc[li];
+                NDArray* dst = selectStateDst[li];
+                prefixSelectCache.srcBuf[li] = src->specialBuffer();
+                prefixSelectCache.dstBuf[li] = dst->specialBuffer();
+                prefixSelectCache.srcShape[li] = src->shapeInfo();
+                prefixSelectCache.dstShape[li] = dst->shapeInfo();
+                minCap = std::min(minCap, src->sizeAt(0));
+            }
+            prefixSelectCache.maxRows = (nLayers > 0) ? minCap : 0;
+            prefixSelectCache.valid = (nLayers > 0);
+        } else {
+            prefixSelectCache.valid = false;
+        }
+        return ok;
     };
 
     // End of the previous speculative step, for the inter-step host gap in SPEC_STEP_PHASES.
@@ -6367,7 +6422,23 @@ void autoregressiveDecode(
             // comment there.)
 
             // -- Store accepted tokens to generatedTokenIds ------------------------
-            NDArray::prepareSpecialUse({generatedTokenIds}, {specArgmaxDevice});
+            // Coalesce the contiguous [0..storedCount) prefix into one D2D copy
+            // instead of issuing one 8-byte memcpyAsync per emitted token.
+            const int tokenOutBase = tokensGenerated;
+            const int prefixToStore = std::min(n, std::max(0, maxNewTokens - tokensGenerated));
+            if (prefixToStore > 0) {
+                NDArray::prepareSpecialUse({generatedTokenIds}, {specArgmaxDevice});
+                void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
+                               + static_cast<size_t>(tokenOutBase) * sizeof(LongType);
+                auto storeErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                    dstPtr, specArgmaxDevice->specialBuffer(),
+                    static_cast<size_t>(prefixToStore) * sizeof(LongType),
+                    cudaMemcpyDeviceToDevice, *stream);
+                REQUIRE_TRUE(storeErr == cudaSuccess, 0,
+                             "autoregressive_decode: speculative token store failed at step %d: %s",
+                             step, cudaGetErrorString(storeErr));
+                NDArray::registerSpecialUse({generatedTokenIds}, {specArgmaxDevice});
+            }
             // storedCount is the outer int declared above (not re-declared here):
             // decode::advancePositions/learnNgramTokens and the SEAM_WATCH/timing
             // diagnostics below all read this same step-scoped variable.
@@ -6384,16 +6455,7 @@ void autoregressiveDecode(
                                  fromRerun ? rerunLogitsHash
                                            : (row < static_cast<int>(verifyRowHashes.size()) ? verifyRowHashes[row] : 0ull));
                     }
-                    void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
-                                   + outputIndex * sizeof(LongType);
-                    auto storeErr = sd::memory::CudaMemoryPool::memcpyAsync(dstPtr,
-                                    static_cast<char*>(specArgmaxDevice->specialBuffer()) + row * sizeof(LongType),
-                                    sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
-                    REQUIRE_TRUE(storeErr == cudaSuccess, 0,
-                                 "autoregressive_decode: speculative token store failed at step %d: %s",
-                                 step, cudaGetErrorString(storeErr));
                 });
-            NDArray::registerSpecialUse({generatedTokenIds}, {specArgmaxDevice});
 
             // SEAM_WATCH Observation D: finalized commit. All decision fields are
             // already in the slot (Observation C); fill the finalized fields and

@@ -490,11 +490,13 @@ public class TestSpeculativeWindowDecode {
                 .build();
         try (GenerationPipeline pipe = GenerationPipeline.create(specCfg);
              GenerationSession session = pipe.startSession(REPETITIVE_PROMPT, CAPACITY)) {
-            // The first call returns the two Java-sampled tokens (prefill, warmup) plus the native
-            // ones; CAPACITY - 1 tokens leave the next write position at prompt + CAPACITY - 2.
-            GenerationResult lead = session.generate(CAPACITY - 1);
-            assertEquals(CAPACITY - 1, lead.getTokenIds().length,
-                    "Precondition: the lead-in must reach cache position maxSeq-2 without stopping (finish="
+            // The session's total new-token budget is CAPACITY (enforced by sessionMaxNewTokens).
+            // Generating CAPACITY - 2 tokens leaves exactly 2 tokens of budget and places the
+            // continuation's 5-row verification window straddling the logical capacity end into
+            // the K-row KV headroom.
+            GenerationResult lead = session.generate(CAPACITY - 2);
+            assertEquals(CAPACITY - 2, lead.getTokenIds().length,
+                    "Precondition: the lead-in must reach CAPACITY-2 tokens without stopping (finish="
                             + lead.getFinishReason() + ")");
 
             // Two logical rows remain: the continuation is clamped to 2 tokens and runs a 5-row
