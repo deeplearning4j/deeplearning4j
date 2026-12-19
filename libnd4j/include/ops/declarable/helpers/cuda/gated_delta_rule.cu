@@ -17,6 +17,8 @@
  ******************************************************************************/
 
 #include <array/ArrayByteOverlap.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <helpers/DebugHelper.h>
@@ -431,6 +433,32 @@ template <typename T>
 static SD_DEVICE SD_INLINE void gatedDeltaStoreSharedWord(
     const uint4 word, typename simdOps::AggregateType<T>::type* __restrict__ shared) {
     using AccT = typename simdOps::AggregateType<T>::type;
+#if defined(__CUDA_ARCH__)
+    if constexpr (std::is_same<T, bfloat16>::value && std::is_same<AccT, float>::value) {
+        float4 f0 = make_float4(
+            __uint_as_float((word.x & 0xFFFFu) << 16), __uint_as_float(word.x & 0xFFFF0000u),
+            __uint_as_float((word.y & 0xFFFFu) << 16), __uint_as_float(word.y & 0xFFFF0000u));
+        float4 f1 = make_float4(
+            __uint_as_float((word.z & 0xFFFFu) << 16), __uint_as_float(word.z & 0xFFFF0000u),
+            __uint_as_float((word.w & 0xFFFFu) << 16), __uint_as_float(word.w & 0xFFFF0000u));
+        reinterpret_cast<float4*>(shared)[0] = f0;
+        reinterpret_cast<float4*>(shared)[1] = f1;
+        return;
+    } else if constexpr (std::is_same<T, float16>::value && std::is_same<AccT, float>::value) {
+        __half2 h0, h1, h2, h3;
+        *reinterpret_cast<uint32_t*>(&h0) = word.x;
+        *reinterpret_cast<uint32_t*>(&h1) = word.y;
+        *reinterpret_cast<uint32_t*>(&h2) = word.z;
+        *reinterpret_cast<uint32_t*>(&h3) = word.w;
+        const float2 a0 = __half22float2(h0);
+        const float2 a1 = __half22float2(h1);
+        const float2 a2 = __half22float2(h2);
+        const float2 a3 = __half22float2(h3);
+        reinterpret_cast<float4*>(shared)[0] = make_float4(a0.x, a0.y, a1.x, a1.y);
+        reinterpret_cast<float4*>(shared)[1] = make_float4(a2.x, a2.y, a3.x, a3.y);
+        return;
+    }
+#endif
     constexpr int kElements = static_cast<int>(sizeof(uint4) / sizeof(T));
     constexpr int kSharedWords = static_cast<int>(kElements * sizeof(AccT) / sizeof(uint4));
     const T* elements = reinterpret_cast<const T*>(&word);
@@ -444,6 +472,38 @@ template <typename T>
 static SD_DEVICE SD_INLINE uint4 gatedDeltaLoadSharedWord(
     const typename simdOps::AggregateType<T>::type* __restrict__ shared) {
     using AccT = typename simdOps::AggregateType<T>::type;
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 800
+    if constexpr (std::is_same<T, bfloat16>::value && std::is_same<AccT, float>::value) {
+        const float4 f0 = reinterpret_cast<const float4*>(shared)[0];
+        const float4 f1 = reinterpret_cast<const float4*>(shared)[1];
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x, f0.y);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z, f0.w);
+        const __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x, f1.y);
+        const __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z, f1.w);
+        uint4 word;
+        word.x = *reinterpret_cast<const uint32_t*>(&b0);
+        word.y = *reinterpret_cast<const uint32_t*>(&b1);
+        word.z = *reinterpret_cast<const uint32_t*>(&b2);
+        word.w = *reinterpret_cast<const uint32_t*>(&b3);
+        return word;
+    }
+#endif
+    if constexpr (std::is_same<T, float16>::value && std::is_same<AccT, float>::value) {
+        const float4 f0 = reinterpret_cast<const float4*>(shared)[0];
+        const float4 f1 = reinterpret_cast<const float4*>(shared)[1];
+        const __half2 h0 = __floats2half2_rn(f0.x, f0.y);
+        const __half2 h1 = __floats2half2_rn(f0.z, f0.w);
+        const __half2 h2 = __floats2half2_rn(f1.x, f1.y);
+        const __half2 h3 = __floats2half2_rn(f1.z, f1.w);
+        uint4 word;
+        word.x = *reinterpret_cast<const uint32_t*>(&h0);
+        word.y = *reinterpret_cast<const uint32_t*>(&h1);
+        word.z = *reinterpret_cast<const uint32_t*>(&h2);
+        word.w = *reinterpret_cast<const uint32_t*>(&h3);
+        return word;
+    }
+#endif
     constexpr int kElements = static_cast<int>(sizeof(uint4) / sizeof(T));
     constexpr int kSharedWords = static_cast<int>(kElements * sizeof(AccT) / sizeof(uint4));
     alignas(sizeof(uint4)) AccT widened[kElements];
@@ -830,7 +890,8 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
 
     extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
     AccT* tileState = reinterpret_cast<AccT*>(gatedDeltaSharedStorage);
-    AccT* const sharedKVBase = tileState + Parts * partStride;
+    const LongType tilePlaneElems = static_cast<LongType>(Parts) * partStride;
+    AccT* const sharedKVBase = tileState + 2 * tilePlaneElems;
     auto kSharedSlot = [&](int slot) -> AccT* {
         return sharedKVBase + static_cast<LongType>(slot) * (2 * kDepth);
     };
@@ -851,7 +912,12 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
     const LongType c = threadIdx.x / Parts;
     const LongType dv = dvBegin + c;
     const int firstRow = part * PartRows;
-    AccT* column = tileState + part * partStride + c;
+    auto tilePlane = [&](int slot) -> AccT* {
+        return tileState + static_cast<LongType>(slot) * tilePlaneElems;
+    };
+    auto columnSlot = [&](int slot) -> AccT* {
+        return tilePlane(slot) + part * partStride + c;
+    };
 
     constexpr int kWordElements = static_cast<int>(sizeof(uint4) / sizeof(T));
     const bool wordTile = columnsPerBlock % kWordElements == 0 &&
@@ -865,8 +931,8 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
     const int wordColumn = wordTile ? (static_cast<int>(threadIdx.x) % rowWords) * kWordElements : 0;
     const int wordRow = wordTile ? static_cast<int>(threadIdx.x) / rowWords : 0;
     const int rowStep = wordTile ? static_cast<int>(blockDim.x) / rowWords : 0;
-    auto sharedRow = [&](int row) -> AccT* {
-        return tileState + row * tileColumns + (row / PartRows) * kGdrRegPartPad;
+    auto sharedRowSlot = [&](int slot, int row) -> AccT* {
+        return tilePlane(slot) + row * tileColumns + (row / PartRows) * kGdrRegPartPad;
     };
 
     const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
@@ -940,7 +1006,7 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
             for (int i = 0; i < kGdrRegWordBatch; ++i) {
                 const int row = rowBase + i * rowStep;
                 if (row < kDepth) {
-                    gatedDeltaStoreSharedWord<T>(words[i], sharedRow(row) + wordColumn);
+                    gatedDeltaStoreSharedWord<T>(words[i], sharedRowSlot(0, row) + wordColumn);
                 }
             }
         }
@@ -963,13 +1029,13 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
     if (loadStateViaShared || L > 0) {
         __syncthreads();
     }
-    bool tileStateDirtyRead = false;
+    int tileSlot = 0;
     if (loadStateViaShared) {
+        AccT* const initCol = columnSlot(0);
         #pragma unroll
         for (int r = 0; r < PartRows; ++r) {
-            regCol[r] = column[r * tileColumns];
+            regCol[r] = initCol[r * tileColumns];
         }
-        tileStateDirtyRead = true;
     }
 
     for (LongType t = 0; t < L; ++t) {
@@ -1019,13 +1085,11 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         if (updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
             const LongType prefixHeadOffset = ((t * B + b) * H + h) * kDepth * D_v;
             if (prefixWordAligned) {
-                if (tileStateDirtyRead) {
-                    __syncthreads();
-                    tileStateDirtyRead = false;
-                }
+                tileSlot ^= 1;
+                AccT* const dstCol = columnSlot(tileSlot);
                 #pragma unroll
                 for (int r = 0; r < PartRows; ++r) {
-                    column[r * tileColumns] = regCol[r];
+                    dstCol[r * tileColumns] = regCol[r];
                 }
                 if (t + 1 < L) {
                     stageStepInputs(t + 1, curSlot ^ 1);
@@ -1035,9 +1099,8 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                 for (int row = wordRow; row < kDepth; row += rowStep) {
                     gatedDeltaStreamStoreWord(
                         prefixOut + prefixHeadOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn,
-                        gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn));
+                        gatedDeltaLoadSharedWord<T>(sharedRowSlot(tileSlot, row) + wordColumn));
                 }
-                tileStateDirtyRead = true;
             } else {
                 T* prefixColumn = prefixOut + prefixHeadOffset + static_cast<LongType>(firstRow) * D_v + dv;
                 #pragma unroll
@@ -1050,24 +1113,22 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
         if (t + 1 < L && !stagedNext) {
             stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
-            tileStateDirtyRead = false;
         }
     }
 
     T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
     if (wordTile) {
-        if (tileStateDirtyRead) {
-            __syncthreads();
-        }
+        tileSlot ^= 1;
+        AccT* const dstCol = columnSlot(tileSlot);
         #pragma unroll
         for (int r = 0; r < PartRows; ++r) {
-            column[r * tileColumns] = regCol[r];
+            dstCol[r * tileColumns] = regCol[r];
         }
         __syncthreads();
         for (int row = wordRow; row < kDepth; row += rowStep) {
             *reinterpret_cast<uint4*>(
                 stateTarget + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn) =
-                gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn);
+                gatedDeltaLoadSharedWord<T>(sharedRowSlot(tileSlot, row) + wordColumn);
         }
         return;
     }
@@ -1170,7 +1231,7 @@ static bool tryLaunchGatedDeltaRuleSplitReg(
     const LongType maxColumns = static_cast<LongType>(effectiveBlockCap / sd::device::WARP_SIZE) * kColumnsPerWarp;
     auto splitSharedBytes = [&](LongType columns) {
         const LongType partStride = PartRows * columns + kGdrRegPartPad;
-        return static_cast<size_t>(Parts * partStride + 4 * kDepth) * sizeof(AccT);
+        return static_cast<size_t>(2 * Parts * partStride + 4 * kDepth) * sizeof(AccT);
     };
 
     // Choose the widest word-aligned column tile that launches >= 2*smCount blocks
