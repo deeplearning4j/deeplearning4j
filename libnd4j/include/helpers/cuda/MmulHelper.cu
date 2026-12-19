@@ -2078,9 +2078,51 @@ static SD_KERNEL void mixedGemvColumnVec4SplitKernel(
     float total2 = 0.0f;
     float total3 = 0.0f;
     const float* splitPtr = splitOut + row0;
-    for (int s = 0; s < splitK; ++s) {
+    const LongType stride = layout.rows;
+    int s = 0;
+    for (; s + 7 < splitK; s += 8) {
+      const float4 v0 = mixedGemvLoadSplitPartial4(splitPtr);
+      const float4 v1 = mixedGemvLoadSplitPartial4(splitPtr + stride);
+      const float4 v2 = mixedGemvLoadSplitPartial4(splitPtr + 2 * stride);
+      const float4 v3 = mixedGemvLoadSplitPartial4(splitPtr + 3 * stride);
+      const float4 v4 = mixedGemvLoadSplitPartial4(splitPtr + 4 * stride);
+      const float4 v5 = mixedGemvLoadSplitPartial4(splitPtr + 5 * stride);
+      const float4 v6 = mixedGemvLoadSplitPartial4(splitPtr + 6 * stride);
+      const float4 v7 = mixedGemvLoadSplitPartial4(splitPtr + 7 * stride);
+      splitPtr += 8 * stride;
+      total0 += v0.x; total0 += v1.x; total0 += v2.x; total0 += v3.x;
+      total0 += v4.x; total0 += v5.x; total0 += v6.x; total0 += v7.x;
+      total1 += v0.y; total1 += v1.y; total1 += v2.y; total1 += v3.y;
+      total1 += v4.y; total1 += v5.y; total1 += v6.y; total1 += v7.y;
+      total2 += v0.z; total2 += v1.z; total2 += v2.z; total2 += v3.z;
+      total2 += v4.z; total2 += v5.z; total2 += v6.z; total2 += v7.z;
+      total3 += v0.w; total3 += v1.w; total3 += v2.w; total3 += v3.w;
+      total3 += v4.w; total3 += v5.w; total3 += v6.w; total3 += v7.w;
+    }
+    if (s + 3 < splitK) {
+      const float4 v0 = mixedGemvLoadSplitPartial4(splitPtr);
+      const float4 v1 = mixedGemvLoadSplitPartial4(splitPtr + stride);
+      const float4 v2 = mixedGemvLoadSplitPartial4(splitPtr + 2 * stride);
+      const float4 v3 = mixedGemvLoadSplitPartial4(splitPtr + 3 * stride);
+      splitPtr += 4 * stride;
+      s += 4;
+      total0 += v0.x; total0 += v1.x; total0 += v2.x; total0 += v3.x;
+      total1 += v0.y; total1 += v1.y; total1 += v2.y; total1 += v3.y;
+      total2 += v0.z; total2 += v1.z; total2 += v2.z; total2 += v3.z;
+      total3 += v0.w; total3 += v1.w; total3 += v2.w; total3 += v3.w;
+    }
+    if (s + 1 < splitK) {
+      const float4 v0 = mixedGemvLoadSplitPartial4(splitPtr);
+      const float4 v1 = mixedGemvLoadSplitPartial4(splitPtr + stride);
+      splitPtr += 2 * stride;
+      s += 2;
+      total0 += v0.x; total0 += v1.x;
+      total1 += v0.y; total1 += v1.y;
+      total2 += v0.z; total2 += v1.z;
+      total3 += v0.w; total3 += v1.w;
+    }
+    if (s < splitK) {
       const float4 v = mixedGemvLoadSplitPartial4(splitPtr);
-      splitPtr += layout.rows;
       total0 += v.x;
       total1 += v.y;
       total2 += v.z;
@@ -2232,9 +2274,43 @@ static SD_KERNEL void mixedGemvColumnVec2SplitKernel(
     float total0 = 0.0f;
     float total1 = 0.0f;
     const float* splitPtr = splitOut + row0;
-    for (int s = 0; s < splitK; ++s) {
+    const LongType stride = layout.rows;
+    int s = 0;
+    for (; s + 7 < splitK; s += 8) {
+      const float2 v0 = mixedGemvLoadSplitPartial2(splitPtr);
+      const float2 v1 = mixedGemvLoadSplitPartial2(splitPtr + stride);
+      const float2 v2 = mixedGemvLoadSplitPartial2(splitPtr + 2 * stride);
+      const float2 v3 = mixedGemvLoadSplitPartial2(splitPtr + 3 * stride);
+      const float2 v4 = mixedGemvLoadSplitPartial2(splitPtr + 4 * stride);
+      const float2 v5 = mixedGemvLoadSplitPartial2(splitPtr + 5 * stride);
+      const float2 v6 = mixedGemvLoadSplitPartial2(splitPtr + 6 * stride);
+      const float2 v7 = mixedGemvLoadSplitPartial2(splitPtr + 7 * stride);
+      splitPtr += 8 * stride;
+      total0 += v0.x; total0 += v1.x; total0 += v2.x; total0 += v3.x;
+      total0 += v4.x; total0 += v5.x; total0 += v6.x; total0 += v7.x;
+      total1 += v0.y; total1 += v1.y; total1 += v2.y; total1 += v3.y;
+      total1 += v4.y; total1 += v5.y; total1 += v6.y; total1 += v7.y;
+    }
+    if (s + 3 < splitK) {
+      const float2 v0 = mixedGemvLoadSplitPartial2(splitPtr);
+      const float2 v1 = mixedGemvLoadSplitPartial2(splitPtr + stride);
+      const float2 v2 = mixedGemvLoadSplitPartial2(splitPtr + 2 * stride);
+      const float2 v3 = mixedGemvLoadSplitPartial2(splitPtr + 3 * stride);
+      splitPtr += 4 * stride;
+      s += 4;
+      total0 += v0.x; total0 += v1.x; total0 += v2.x; total0 += v3.x;
+      total1 += v0.y; total1 += v1.y; total1 += v2.y; total1 += v3.y;
+    }
+    if (s + 1 < splitK) {
+      const float2 v0 = mixedGemvLoadSplitPartial2(splitPtr);
+      const float2 v1 = mixedGemvLoadSplitPartial2(splitPtr + stride);
+      splitPtr += 2 * stride;
+      s += 2;
+      total0 += v0.x; total0 += v1.x;
+      total1 += v0.y; total1 += v1.y;
+    }
+    if (s < splitK) {
       const float2 v = mixedGemvLoadSplitPartial2(splitPtr);
-      splitPtr += layout.rows;
       total0 += v.x;
       total1 += v.y;
     }

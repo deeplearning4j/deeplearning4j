@@ -693,28 +693,57 @@ static SD_KERNEL void fusedGemvSwiGLUColumnVec4SplitKernel(
         splitOut[slotBase + 1] = make_float4(tu0, tu1, tu2, tu3);
     }
     if (fusedSwiGLUArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
-        float invRms = 1.0f;
+        float laneSq0 = 0.0f;
         if constexpr (HasSkipRms) {
-            if (threadIdx.x == 0) {
-                float totalSq = 0.0f;
-                const float* sqPtr = splitSumSq + blockIdx.x;
-                for (int s = 0; s < splitK; ++s) {
-                    totalSq += fusedSwiGLULoadSplitFloat(sqPtr);
-                    sqPtr += gridDim.x;
-                }
-                invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+            if (static_cast<int>(threadIdx.x) < splitK) {
+                laneSq0 = fusedSwiGLULoadSplitFloat(
+                    splitSumSq + static_cast<LongType>(threadIdx.x) * gridDim.x + blockIdx.x);
             }
-            invRms = __shfl_sync(0xffffffffu, invRms, 0);
         }
+        float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f, tg3 = 0.0f;
+        float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f, tu3 = 0.0f;
         if (row0 < N) {
-            float tg0 = 0.0f, tg1 = 0.0f, tg2 = 0.0f, tg3 = 0.0f;
-            float tu0 = 0.0f, tu1 = 0.0f, tu2 = 0.0f, tu3 = 0.0f;
             const float4* splitPtr = splitOut + colQuad * 2;
             const LongType splitStride = depthStrideQuads * 2;
-            for (int s = 0; s < splitK; ++s) {
+            int s = 0;
+            for (; s + 3 < splitK; s += 4) {
+                const float4 vg0 = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 vu0 = fusedSwiGLULoadSplitPartial4(splitPtr + 1);
+                const float4 vg1 = fusedSwiGLULoadSplitPartial4(splitPtr + splitStride);
+                const float4 vu1 = fusedSwiGLULoadSplitPartial4(splitPtr + splitStride + 1);
+                const float4 vg2 = fusedSwiGLULoadSplitPartial4(splitPtr + 2 * splitStride);
+                const float4 vu2 = fusedSwiGLULoadSplitPartial4(splitPtr + 2 * splitStride + 1);
+                const float4 vg3 = fusedSwiGLULoadSplitPartial4(splitPtr + 3 * splitStride);
+                const float4 vu3 = fusedSwiGLULoadSplitPartial4(splitPtr + 3 * splitStride + 1);
+                splitPtr += 4 * splitStride;
+                tg0 += vg0.x; tg0 += vg1.x; tg0 += vg2.x; tg0 += vg3.x;
+                tg1 += vg0.y; tg1 += vg1.y; tg1 += vg2.y; tg1 += vg3.y;
+                tg2 += vg0.z; tg2 += vg1.z; tg2 += vg2.z; tg2 += vg3.z;
+                tg3 += vg0.w; tg3 += vg1.w; tg3 += vg2.w; tg3 += vg3.w;
+                tu0 += vu0.x; tu0 += vu1.x; tu0 += vu2.x; tu0 += vu3.x;
+                tu1 += vu0.y; tu1 += vu1.y; tu1 += vu2.y; tu1 += vu3.y;
+                tu2 += vu0.z; tu2 += vu1.z; tu2 += vu2.z; tu2 += vu3.z;
+                tu3 += vu0.w; tu3 += vu1.w; tu3 += vu2.w; tu3 += vu3.w;
+            }
+            if (s + 1 < splitK) {
+                const float4 vg0 = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 vu0 = fusedSwiGLULoadSplitPartial4(splitPtr + 1);
+                const float4 vg1 = fusedSwiGLULoadSplitPartial4(splitPtr + splitStride);
+                const float4 vu1 = fusedSwiGLULoadSplitPartial4(splitPtr + splitStride + 1);
+                splitPtr += 2 * splitStride;
+                s += 2;
+                tg0 += vg0.x; tg0 += vg1.x;
+                tg1 += vg0.y; tg1 += vg1.y;
+                tg2 += vg0.z; tg2 += vg1.z;
+                tg3 += vg0.w; tg3 += vg1.w;
+                tu0 += vu0.x; tu0 += vu1.x;
+                tu1 += vu0.y; tu1 += vu1.y;
+                tu2 += vu0.z; tu2 += vu1.z;
+                tu3 += vu0.w; tu3 += vu1.w;
+            }
+            if (s < splitK) {
                 const float4 vg = fusedSwiGLULoadSplitPartial4(splitPtr);
                 const float4 vu = fusedSwiGLULoadSplitPartial4(splitPtr + 1);
-                splitPtr += splitStride;
                 tg0 += vg.x;
                 tg1 += vg.y;
                 tg2 += vg.z;
@@ -724,6 +753,27 @@ static SD_KERNEL void fusedGemvSwiGLUColumnVec4SplitKernel(
                 tu2 += vu.z;
                 tu3 += vu.w;
             }
+        }
+        float invRms = 1.0f;
+        if constexpr (HasSkipRms) {
+            float totalSq = 0.0f;
+            const int firstChunk = splitK < kFusedSwiGLUWarpSize ? splitK : kFusedSwiGLUWarpSize;
+            for (int s = 0; s < firstChunk; ++s) {
+                totalSq += __shfl_sync(0xffffffffu, laneSq0, s);
+            }
+            for (int sBase = kFusedSwiGLUWarpSize; sBase < splitK; sBase += kFusedSwiGLUWarpSize) {
+                const int sIdx = sBase + static_cast<int>(threadIdx.x);
+                const float laneSq = (sIdx < splitK)
+                    ? fusedSwiGLULoadSplitFloat(splitSumSq + static_cast<LongType>(sIdx) * gridDim.x + blockIdx.x)
+                    : 0.0f;
+                const int chunk = (splitK - sBase) < kFusedSwiGLUWarpSize ? (splitK - sBase) : kFusedSwiGLUWarpSize;
+                for (int s = 0; s < chunk; ++s) {
+                    totalSq += __shfl_sync(0xffffffffu, laneSq, s);
+                }
+            }
+            invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+        }
+        if (row0 < N) {
             if constexpr (HasSkipRms) {
                 tg0 *= invRms;
                 tg1 *= invRms;
@@ -865,30 +915,86 @@ static SD_KERNEL void fusedGemvSwiGLUColumnVec2SplitKernel(
             make_float4(tg0, tg1, tu0, tu1);
     }
     if (fusedSwiGLUArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
-        float invRms = 1.0f;
+        float laneSq0 = 0.0f;
         if constexpr (HasSkipRms) {
-            if (threadIdx.x == 0) {
-                float totalSq = 0.0f;
-                const float* sqPtr = splitSumSq + blockIdx.x;
-                for (int s = 0; s < splitK; ++s) {
-                    totalSq += fusedSwiGLULoadSplitFloat(sqPtr);
-                    sqPtr += gridDim.x;
-                }
-                invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+            if (static_cast<int>(threadIdx.x) < splitK) {
+                laneSq0 = fusedSwiGLULoadSplitFloat(
+                    splitSumSq + static_cast<LongType>(threadIdx.x) * gridDim.x + blockIdx.x);
             }
-            invRms = __shfl_sync(0xffffffffu, invRms, 0);
         }
+        float tg0 = 0.0f, tg1 = 0.0f, tu0 = 0.0f, tu1 = 0.0f;
         if (row0 < N) {
-            float tg0 = 0.0f, tg1 = 0.0f, tu0 = 0.0f, tu1 = 0.0f;
             const float4* splitPtr = splitOut + colPair;
-            for (int s = 0; s < splitK; ++s) {
+            int s = 0;
+            for (; s + 7 < splitK; s += 8) {
+                const float4 v0 = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 v1 = fusedSwiGLULoadSplitPartial4(splitPtr + depthStridePairs);
+                const float4 v2 = fusedSwiGLULoadSplitPartial4(splitPtr + 2 * depthStridePairs);
+                const float4 v3 = fusedSwiGLULoadSplitPartial4(splitPtr + 3 * depthStridePairs);
+                const float4 v4 = fusedSwiGLULoadSplitPartial4(splitPtr + 4 * depthStridePairs);
+                const float4 v5 = fusedSwiGLULoadSplitPartial4(splitPtr + 5 * depthStridePairs);
+                const float4 v6 = fusedSwiGLULoadSplitPartial4(splitPtr + 6 * depthStridePairs);
+                const float4 v7 = fusedSwiGLULoadSplitPartial4(splitPtr + 7 * depthStridePairs);
+                splitPtr += 8 * depthStridePairs;
+                tg0 += v0.x; tg0 += v1.x; tg0 += v2.x; tg0 += v3.x;
+                tg0 += v4.x; tg0 += v5.x; tg0 += v6.x; tg0 += v7.x;
+                tg1 += v0.y; tg1 += v1.y; tg1 += v2.y; tg1 += v3.y;
+                tg1 += v4.y; tg1 += v5.y; tg1 += v6.y; tg1 += v7.y;
+                tu0 += v0.z; tu0 += v1.z; tu0 += v2.z; tu0 += v3.z;
+                tu0 += v4.z; tu0 += v5.z; tu0 += v6.z; tu0 += v7.z;
+                tu1 += v0.w; tu1 += v1.w; tu1 += v2.w; tu1 += v3.w;
+                tu1 += v4.w; tu1 += v5.w; tu1 += v6.w; tu1 += v7.w;
+            }
+            if (s + 3 < splitK) {
+                const float4 v0 = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 v1 = fusedSwiGLULoadSplitPartial4(splitPtr + depthStridePairs);
+                const float4 v2 = fusedSwiGLULoadSplitPartial4(splitPtr + 2 * depthStridePairs);
+                const float4 v3 = fusedSwiGLULoadSplitPartial4(splitPtr + 3 * depthStridePairs);
+                splitPtr += 4 * depthStridePairs;
+                s += 4;
+                tg0 += v0.x; tg0 += v1.x; tg0 += v2.x; tg0 += v3.x;
+                tg1 += v0.y; tg1 += v1.y; tg1 += v2.y; tg1 += v3.y;
+                tu0 += v0.z; tu0 += v1.z; tu0 += v2.z; tu0 += v3.z;
+                tu1 += v0.w; tu1 += v1.w; tu1 += v2.w; tu1 += v3.w;
+            }
+            if (s + 1 < splitK) {
+                const float4 v0 = fusedSwiGLULoadSplitPartial4(splitPtr);
+                const float4 v1 = fusedSwiGLULoadSplitPartial4(splitPtr + depthStridePairs);
+                splitPtr += 2 * depthStridePairs;
+                s += 2;
+                tg0 += v0.x; tg0 += v1.x;
+                tg1 += v0.y; tg1 += v1.y;
+                tu0 += v0.z; tu0 += v1.z;
+                tu1 += v0.w; tu1 += v1.w;
+            }
+            if (s < splitK) {
                 const float4 v = fusedSwiGLULoadSplitPartial4(splitPtr);
-                splitPtr += depthStridePairs;
                 tg0 += v.x;
                 tg1 += v.y;
                 tu0 += v.z;
                 tu1 += v.w;
             }
+        }
+        float invRms = 1.0f;
+        if constexpr (HasSkipRms) {
+            float totalSq = 0.0f;
+            const int firstChunk = splitK < kFusedSwiGLUWarpSize ? splitK : kFusedSwiGLUWarpSize;
+            for (int s = 0; s < firstChunk; ++s) {
+                totalSq += __shfl_sync(0xffffffffu, laneSq0, s);
+            }
+            for (int sBase = kFusedSwiGLUWarpSize; sBase < splitK; sBase += kFusedSwiGLUWarpSize) {
+                const int sIdx = sBase + static_cast<int>(threadIdx.x);
+                const float laneSq = (sIdx < splitK)
+                    ? fusedSwiGLULoadSplitFloat(splitSumSq + static_cast<LongType>(sIdx) * gridDim.x + blockIdx.x)
+                    : 0.0f;
+                const int chunk = (splitK - sBase) < kFusedSwiGLUWarpSize ? (splitK - sBase) : kFusedSwiGLUWarpSize;
+                for (int s = 0; s < chunk; ++s) {
+                    totalSq += __shfl_sync(0xffffffffu, laneSq, s);
+                }
+            }
+            invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+        }
+        if (row0 < N) {
             if constexpr (HasSkipRms) {
                 tg0 *= invRms;
                 tg1 *= invRms;

@@ -1316,28 +1316,79 @@ static SD_KERNEL void rmsNormLinearColumnVec4SplitKernel(
         splitOut[static_cast<LongType>(splitIdx) * depthStrideQuads + colQuad] = make_float4(t0, t1, t2, t3);
     }
     if (rmsLinArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
-        float invRms = 1.0f;
-        if (threadIdx.x == 0) {
-            float totalSq = 0.0f;
-            const float* sqPtr = splitSumSq + blockIdx.x;
-            for (int s = 0; s < splitK; ++s) {
-                totalSq += rmsLinLoadSplitFloat(sqPtr);
-                sqPtr += gridDim.x;
-            }
-            invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
-        }
-        invRms = __shfl_sync(0xffffffffu, invRms, 0);
+        const float laneSq0 = (static_cast<int>(threadIdx.x) < splitK)
+            ? rmsLinLoadSplitFloat(splitSumSq + static_cast<LongType>(threadIdx.x) * gridDim.x + blockIdx.x)
+            : 0.0f;
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
         if (row0 < N) {
-            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
             const float4* splitPtr = splitOut + colQuad;
-            for (int s = 0; s < splitK; ++s) {
+            int s = 0;
+            for (; s + 7 < splitK; s += 8) {
+                const float4 v0 = rmsLinLoadSplitPartial4(splitPtr);
+                const float4 v1 = rmsLinLoadSplitPartial4(splitPtr + depthStrideQuads);
+                const float4 v2 = rmsLinLoadSplitPartial4(splitPtr + 2 * depthStrideQuads);
+                const float4 v3 = rmsLinLoadSplitPartial4(splitPtr + 3 * depthStrideQuads);
+                const float4 v4 = rmsLinLoadSplitPartial4(splitPtr + 4 * depthStrideQuads);
+                const float4 v5 = rmsLinLoadSplitPartial4(splitPtr + 5 * depthStrideQuads);
+                const float4 v6 = rmsLinLoadSplitPartial4(splitPtr + 6 * depthStrideQuads);
+                const float4 v7 = rmsLinLoadSplitPartial4(splitPtr + 7 * depthStrideQuads);
+                splitPtr += 8 * depthStrideQuads;
+                t0 += v0.x; t0 += v1.x; t0 += v2.x; t0 += v3.x;
+                t0 += v4.x; t0 += v5.x; t0 += v6.x; t0 += v7.x;
+                t1 += v0.y; t1 += v1.y; t1 += v2.y; t1 += v3.y;
+                t1 += v4.y; t1 += v5.y; t1 += v6.y; t1 += v7.y;
+                t2 += v0.z; t2 += v1.z; t2 += v2.z; t2 += v3.z;
+                t2 += v4.z; t2 += v5.z; t2 += v6.z; t2 += v7.z;
+                t3 += v0.w; t3 += v1.w; t3 += v2.w; t3 += v3.w;
+                t3 += v4.w; t3 += v5.w; t3 += v6.w; t3 += v7.w;
+            }
+            if (s + 3 < splitK) {
+                const float4 v0 = rmsLinLoadSplitPartial4(splitPtr);
+                const float4 v1 = rmsLinLoadSplitPartial4(splitPtr + depthStrideQuads);
+                const float4 v2 = rmsLinLoadSplitPartial4(splitPtr + 2 * depthStrideQuads);
+                const float4 v3 = rmsLinLoadSplitPartial4(splitPtr + 3 * depthStrideQuads);
+                splitPtr += 4 * depthStrideQuads;
+                s += 4;
+                t0 += v0.x; t0 += v1.x; t0 += v2.x; t0 += v3.x;
+                t1 += v0.y; t1 += v1.y; t1 += v2.y; t1 += v3.y;
+                t2 += v0.z; t2 += v1.z; t2 += v2.z; t2 += v3.z;
+                t3 += v0.w; t3 += v1.w; t3 += v2.w; t3 += v3.w;
+            }
+            if (s + 1 < splitK) {
+                const float4 v0 = rmsLinLoadSplitPartial4(splitPtr);
+                const float4 v1 = rmsLinLoadSplitPartial4(splitPtr + depthStrideQuads);
+                splitPtr += 2 * depthStrideQuads;
+                s += 2;
+                t0 += v0.x; t0 += v1.x;
+                t1 += v0.y; t1 += v1.y;
+                t2 += v0.z; t2 += v1.z;
+                t3 += v0.w; t3 += v1.w;
+            }
+            if (s < splitK) {
                 const float4 v = rmsLinLoadSplitPartial4(splitPtr);
-                splitPtr += depthStrideQuads;
                 t0 += v.x;
                 t1 += v.y;
                 t2 += v.z;
                 t3 += v.w;
             }
+        }
+        float totalSq = 0.0f;
+        const int firstChunk = splitK < kRmsLinWarpSize ? splitK : kRmsLinWarpSize;
+        for (int s = 0; s < firstChunk; ++s) {
+            totalSq += __shfl_sync(0xffffffffu, laneSq0, s);
+        }
+        for (int sBase = kRmsLinWarpSize; sBase < splitK; sBase += kRmsLinWarpSize) {
+            const int sIdx = sBase + static_cast<int>(threadIdx.x);
+            const float laneSq = (sIdx < splitK)
+                ? rmsLinLoadSplitFloat(splitSumSq + static_cast<LongType>(sIdx) * gridDim.x + blockIdx.x)
+                : 0.0f;
+            const int chunk = (splitK - sBase) < kRmsLinWarpSize ? (splitK - sBase) : kRmsLinWarpSize;
+            for (int s = 0; s < chunk; ++s) {
+                totalSq += __shfl_sync(0xffffffffu, laneSq, s);
+            }
+        }
+        const float invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+        if (row0 < N) {
             t0 *= invRms;
             t1 *= invRms;
             t2 *= invRms;
@@ -1482,26 +1533,69 @@ static SD_KERNEL void rmsNormLinearColumnVec2SplitKernel(
         splitOut[static_cast<LongType>(splitIdx) * depthStridePairs + colPair] = make_float2(t0, t1);
     }
     if (rmsLinArriveTicketWarp0(tickets, blockIdx.x, splitK)) {
-        float invRms = 1.0f;
-        if (threadIdx.x == 0) {
-            float totalSq = 0.0f;
-            const float* sqPtr = splitSumSq + blockIdx.x;
-            for (int s = 0; s < splitK; ++s) {
-                totalSq += rmsLinLoadSplitFloat(sqPtr);
-                sqPtr += gridDim.x;
-            }
-            invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
-        }
-        invRms = __shfl_sync(0xffffffffu, invRms, 0);
+        const float laneSq0 = (static_cast<int>(threadIdx.x) < splitK)
+            ? rmsLinLoadSplitFloat(splitSumSq + static_cast<LongType>(threadIdx.x) * gridDim.x + blockIdx.x)
+            : 0.0f;
+        float t0 = 0.0f, t1 = 0.0f;
         if (row0 < N) {
-            float t0 = 0.0f, t1 = 0.0f;
             const float2* splitPtr = splitOut + colPair;
-            for (int s = 0; s < splitK; ++s) {
+            int s = 0;
+            for (; s + 7 < splitK; s += 8) {
+                const float2 v0 = rmsLinLoadSplitPartial2(splitPtr);
+                const float2 v1 = rmsLinLoadSplitPartial2(splitPtr + depthStridePairs);
+                const float2 v2 = rmsLinLoadSplitPartial2(splitPtr + 2 * depthStridePairs);
+                const float2 v3 = rmsLinLoadSplitPartial2(splitPtr + 3 * depthStridePairs);
+                const float2 v4 = rmsLinLoadSplitPartial2(splitPtr + 4 * depthStridePairs);
+                const float2 v5 = rmsLinLoadSplitPartial2(splitPtr + 5 * depthStridePairs);
+                const float2 v6 = rmsLinLoadSplitPartial2(splitPtr + 6 * depthStridePairs);
+                const float2 v7 = rmsLinLoadSplitPartial2(splitPtr + 7 * depthStridePairs);
+                splitPtr += 8 * depthStridePairs;
+                t0 += v0.x; t0 += v1.x; t0 += v2.x; t0 += v3.x;
+                t0 += v4.x; t0 += v5.x; t0 += v6.x; t0 += v7.x;
+                t1 += v0.y; t1 += v1.y; t1 += v2.y; t1 += v3.y;
+                t1 += v4.y; t1 += v5.y; t1 += v6.y; t1 += v7.y;
+            }
+            if (s + 3 < splitK) {
+                const float2 v0 = rmsLinLoadSplitPartial2(splitPtr);
+                const float2 v1 = rmsLinLoadSplitPartial2(splitPtr + depthStridePairs);
+                const float2 v2 = rmsLinLoadSplitPartial2(splitPtr + 2 * depthStridePairs);
+                const float2 v3 = rmsLinLoadSplitPartial2(splitPtr + 3 * depthStridePairs);
+                splitPtr += 4 * depthStridePairs;
+                s += 4;
+                t0 += v0.x; t0 += v1.x; t0 += v2.x; t0 += v3.x;
+                t1 += v0.y; t1 += v1.y; t1 += v2.y; t1 += v3.y;
+            }
+            if (s + 1 < splitK) {
+                const float2 v0 = rmsLinLoadSplitPartial2(splitPtr);
+                const float2 v1 = rmsLinLoadSplitPartial2(splitPtr + depthStridePairs);
+                splitPtr += 2 * depthStridePairs;
+                s += 2;
+                t0 += v0.x; t0 += v1.x;
+                t1 += v0.y; t1 += v1.y;
+            }
+            if (s < splitK) {
                 const float2 v = rmsLinLoadSplitPartial2(splitPtr);
-                splitPtr += depthStridePairs;
                 t0 += v.x;
                 t1 += v.y;
             }
+        }
+        float totalSq = 0.0f;
+        const int firstChunk = splitK < kRmsLinWarpSize ? splitK : kRmsLinWarpSize;
+        for (int s = 0; s < firstChunk; ++s) {
+            totalSq += __shfl_sync(0xffffffffu, laneSq0, s);
+        }
+        for (int sBase = kRmsLinWarpSize; sBase < splitK; sBase += kRmsLinWarpSize) {
+            const int sIdx = sBase + static_cast<int>(threadIdx.x);
+            const float laneSq = (sIdx < splitK)
+                ? rmsLinLoadSplitFloat(splitSumSq + static_cast<LongType>(sIdx) * gridDim.x + blockIdx.x)
+                : 0.0f;
+            const int chunk = (splitK - sBase) < kRmsLinWarpSize ? (splitK - sBase) : kRmsLinWarpSize;
+            for (int s = 0; s < chunk; ++s) {
+                totalSq += __shfl_sync(0xffffffffu, laneSq, s);
+            }
+        }
+        const float invRms = rsqrtf(totalSq / static_cast<float>(K) + epsilon);
+        if (row0 < N) {
             t0 *= invRms;
             t1 *= invRms;
             if constexpr (std::is_same<T, float>::value) {
