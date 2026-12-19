@@ -52,6 +52,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
@@ -653,16 +654,24 @@ public class GenerationPipeline implements AutoCloseable {
         // A null decoder only occurs for the admission-only instance built by forTesting().
         if (decoder == null) {
             log.debug("GenerationPipeline built without a decoder (admission-only instance)");
-        } else if (config.isDspEnabled()) {
-            declareNativeDecodeInputsMutable(decoder, ioConfig);
-            enableDspIfConfigured(decoder, "decoder");
-            if (embedTokens != null) {
-                enableDspIfConfigured(embedTokens, "embedTokens");
-            }
         } else {
-            disableDsp(decoder, "decoder");
-            if (embedTokens != null) {
-                disableDsp(embedTokens, "embedTokens");
+            if (ioConfig != null
+                    && canElideMaterializedOnnxMhaCausalMask(decoder, ioConfig.getCausalMaskName(), config)) {
+                int updated = enableNativeCausalMaskOnDecoder(decoder, ioConfig.getCausalMaskName());
+                log.info("[ONNX-KV] Native OnnxMultiHeadAttention causal mask enabled ({} ops) before DSP compilation",
+                        updated);
+            }
+            if (config.isDspEnabled()) {
+                declareNativeDecodeInputsMutable(decoder, ioConfig);
+                enableDspIfConfigured(decoder, "decoder");
+                if (embedTokens != null) {
+                    enableDspIfConfigured(embedTokens, "embedTokens");
+                }
+            } else {
+                disableDsp(decoder, "decoder");
+                if (embedTokens != null) {
+                    disableDsp(embedTokens, "embedTokens");
+                }
             }
         }
 
@@ -4528,10 +4537,52 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
-     * Enable native built-in causal masking on every {@link DotProductAttentionV2} op consuming
-     * {@code causalMaskName}. Idempotent; paired with binding {@code causalMaskName} to an empty
-     * {@link INDArray} so {@code dot_product_attention_v2} skips bias loads and activates the
-     * unmasked FlashAttention MMA tile fast path.
+     * Check whether the decoder's materialized {@code causal_mask} placeholder can be elided in favor
+     * of {@link OnnxMultiHeadAttention}'s built-in causal bounds ({@code useCausalMask=true} with
+     * in-place {@code cache_position} wired) using a 0-byte empty placeholder input.
+     *
+     * <p>Admits pure causal decoding ({@code !rotatingKvEnabled}) where every consumer of
+     * {@code causalMaskName} in {@code decoder} is an {@link OnnxMultiHeadAttention} op with
+     * {@code cache_position} wired ({@code inputs.size() >= 7}) reading it solely as {@code attnBias}
+     * (input index 3).</p>
+     */
+    static boolean canElideMaterializedOnnxMhaCausalMask(
+            SameDiff decoder,
+            String causalMaskName,
+            GenerationPipelineConfig config) {
+        if (decoder == null || causalMaskName == null || !decoder.hasVariable(causalMaskName)) {
+            return false;
+        }
+        if (config == null || config.isRotatingKvEnabled()) {
+            return false;
+        }
+        int mhaConsumers = 0;
+        for (SameDiffOp samediffOp : decoder.getOps().values()) {
+            List<String> inputs = samediffOp.getInputsToOp();
+            if (inputs == null || !inputs.contains(causalMaskName)) {
+                continue;
+            }
+            if (!(samediffOp.getOp() instanceof OnnxMultiHeadAttention) || inputs.size() < 7) {
+                return false;
+            }
+            for (int idx = 0; idx < inputs.size(); idx++) {
+                if (!causalMaskName.equals(inputs.get(idx))) {
+                    continue;
+                }
+                if (idx != 3) {
+                    return false;
+                }
+            }
+            mhaConsumers++;
+        }
+        return mhaConsumers > 0;
+    }
+
+    /**
+     * Enable native built-in causal masking on every {@link DotProductAttentionV2} or
+     * {@link OnnxMultiHeadAttention} op consuming {@code causalMaskName}. Idempotent; paired with
+     * binding {@code causalMaskName} to an empty {@link INDArray} so FlashAttention skips bias loads
+     * and activates the unmasked fast path.
      */
     static int enableNativeCausalMaskOnDecoder(SameDiff decoder, String causalMaskName) {
         if (decoder == null || causalMaskName == null) {
@@ -4539,15 +4590,17 @@ public class GenerationPipeline implements AutoCloseable {
         }
         int updated = 0;
         for (SameDiffOp samediffOp : decoder.getOps().values()) {
-            if (!(samediffOp.getOp() instanceof DotProductAttentionV2)) {
-                continue;
-            }
             List<String> inputs = samediffOp.getInputsToOp();
             if (inputs == null || !inputs.contains(causalMaskName)) {
                 continue;
             }
-            ((DotProductAttentionV2) samediffOp.getOp()).setUseCausalMask(true);
-            updated++;
+            if (samediffOp.getOp() instanceof DotProductAttentionV2) {
+                ((DotProductAttentionV2) samediffOp.getOp()).setUseCausalMask(true);
+                updated++;
+            } else if (samediffOp.getOp() instanceof OnnxMultiHeadAttention) {
+                ((OnnxMultiHeadAttention) samediffOp.getOp()).setUseCausalMask(true);
+                updated++;
+            }
         }
         return updated;
     }
@@ -9986,9 +10039,16 @@ public class GenerationPipeline implements AutoCloseable {
                 reusableInputs, dspActive,
                 encoderOutputs, encoderAttentionMask,
                 actualPrefillLen, planOwnedOnnxKv);
+        boolean elideOnnxMhaCausalMask = planOwnedOnnxKv
+                && canElideMaterializedOnnxMhaCausalMask(decoder, ioConfig.getCausalMaskName(), config);
+        if (elideOnnxMhaCausalMask) {
+            int updated = enableNativeCausalMaskOnDecoder(decoder, ioConfig.getCausalMaskName());
+            log.info("[ONNX-KV] Native OnnxMultiHeadAttention causal mask enabled ({} ops) — eliding materialized '{}' placeholder",
+                    updated, ioConfig.getCausalMaskName());
+        }
         if (planOwnedOnnxKv) {
             replaceWithOnnxMhaFixedPrefillMasks(
-                    freshPrefillInputMap, prefillSeqLen, actualPrefillLen, maxKvLen);
+                    freshPrefillInputMap, prefillSeqLen, actualPrefillLen, maxKvLen, elideOnnxMhaCausalMask);
             if (reusingFrozenPlan && cachedEmbeddingPrefillInputMap != null) {
                 // The frozen executor may replace mutable externals with staging arrays.
                 // Keep prefill and decode bound to the exact same authoritative KV addresses.
@@ -10298,12 +10358,20 @@ public class GenerationPipeline implements AutoCloseable {
                         .reshape(1, 1).castTo(DataType.INT64);
             }
 
-            // Causal mask: rewrite values into existing array
+            // Causal mask: reuse empty placeholder when elided, or rewrite values into existing array
             decodeCausalMask = (causalExtIdx >= 0 && causalExtIdx < frozenExtInputSnapshot.length)
                     ? frozenExtInputSnapshot[causalExtIdx] : null;
             if (decodeCausalMask == null && cachedEmbeddingDecodeState != null)
                 decodeCausalMask = cachedEmbeddingDecodeState.decodeInput(2);
-            if (decodeCausalMask != null) {
+            if (elideOnnxMhaCausalMask) {
+                if (decodeCausalMask == null || !decodeCausalMask.isEmpty()) {
+                    DataType maskDtype = (ioConfig.getCausalMaskName() != null
+                            && decoder.hasVariable(ioConfig.getCausalMaskName()))
+                            ? decoder.getVariable(ioConfig.getCausalMaskName()).dataType()
+                            : DataType.FLOAT;
+                    decodeCausalMask = Nd4j.empty(maskDtype);
+                }
+            } else if (decodeCausalMask != null) {
                 float maskFill = ModelIOConfig.MASK_FILL;
                 for (int i = 0; i < (int) totalSeqLen; i++) {
                     decodeCausalMask.putScalar(new long[]{0, 0, 0, i},
@@ -10368,13 +10436,21 @@ public class GenerationPipeline implements AutoCloseable {
             decodeInputIds = Nd4j.createFromArray(new int[]{firstTokenId})
                     .reshape(1, 1).castTo(DataType.INT64);
 
-            // Causal mask: [1, 1, 1, totalSeqLen] FLOAT — MASK_FILL for unfilled positions, 0.0 for filled.
-            float[] causalData = new float[(int) totalSeqLen];
-            float maskFill = ModelIOConfig.MASK_FILL;
-            for (int i = 0; i < (int) totalSeqLen; i++) {
-                causalData[i] = (i <= actualPrefillLen) ? 0.0f : maskFill;
+            // Causal mask: empty placeholder when native causal masking is active, or [1, 1, 1, totalSeqLen] FLOAT.
+            if (elideOnnxMhaCausalMask) {
+                DataType maskDtype = (ioConfig.getCausalMaskName() != null
+                        && decoder.hasVariable(ioConfig.getCausalMaskName()))
+                        ? decoder.getVariable(ioConfig.getCausalMaskName()).dataType()
+                        : DataType.FLOAT;
+                decodeCausalMask = Nd4j.empty(maskDtype);
+            } else {
+                float[] causalData = new float[(int) totalSeqLen];
+                float maskFill = ModelIOConfig.MASK_FILL;
+                for (int i = 0; i < (int) totalSeqLen; i++) {
+                    causalData[i] = (i <= actualPrefillLen) ? 0.0f : maskFill;
+                }
+                decodeCausalMask = Nd4j.createFromArray(causalData).reshape(1, 1, 1, totalSeqLen);
             }
-            decodeCausalMask = Nd4j.createFromArray(causalData).reshape(1, 1, 1, totalSeqLen);
 
             // Attention mask: [1, totalSeqLen] LONG (0/1 values, updated per step by C++ kernel).
             long[] maskData = new long[(int) totalSeqLen];
@@ -10460,7 +10536,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (reusingFrozenPlan) {
             decodeEmbeddings.syncToDevice();
             decodeInputIds.syncToDevice();
-            decodeCausalMask.syncToDevice();
+            if (!decodeCausalMask.isEmpty()) decodeCausalMask.syncToDevice();
             decodeAttentionMask.syncToDevice();
             decodePosIds.syncToDevice();
             if (decodeCachePosition != null) decodeCachePosition.syncToDevice();
@@ -10627,7 +10703,7 @@ public class GenerationPipeline implements AutoCloseable {
         int embeddingsExtIdx = decoder.hasVariable(ioConfig.getInputEmbeddingsName())
                 ? resolveExtInputIdx(executor, ioConfig.getInputEmbeddingsName()) : -1;
         int maskExtIdx = resolveExtInputIdx(executor, ioConfig.getAttentionMaskName());
-        int causalMaskExtIdx = ioConfig.getCausalMaskName() != null
+        int causalMaskExtIdx = (!elideOnnxMhaCausalMask && ioConfig.getCausalMaskName() != null)
                 ? resolveExtInputIdx(executor, ioConfig.getCausalMaskName()) : -1;
         int posIdsExtIdx = resolveExtInputIdx(executor, ioConfig.getPositionIdsName());
         int inputIdsExtIdx = resolveExtInputIdx(executor, ioConfig.getInputIdsName());
@@ -10677,7 +10753,9 @@ public class GenerationPipeline implements AutoCloseable {
             decodeCachePosition.assign(actualPrefillLen + 1L);
         }
         // Causal mask: unmask position written by the warmup step.
-        decodeCausalMask.putScalar(new long[]{0, 0, 0, actualPrefillLen}, 0.0f);
+        if (!decodeCausalMask.isEmpty()) {
+            decodeCausalMask.putScalar(new long[]{0, 0, 0, actualPrefillLen}, 0.0f);
+        }
         // attn_mask_reformat: same
         if (decodeAttnMaskReformat != null) {
             decodeAttnMaskReformat.putScalar(new long[]{0, 0, 0, actualPrefillLen}, 0.0f);
@@ -10698,7 +10776,7 @@ public class GenerationPipeline implements AutoCloseable {
         decodeAttentionMask.syncToDevice();
         decodePosIds.syncToDevice();
         if (decodeCachePosition != null) decodeCachePosition.syncToDevice();
-        decodeCausalMask.syncToDevice();
+        if (!decodeCausalMask.isEmpty()) decodeCausalMask.syncToDevice();
         if (decodeAttnMaskReformat != null) {
             decodeAttnMaskReformat.syncToDevice();
         }
@@ -10770,7 +10848,9 @@ public class GenerationPipeline implements AutoCloseable {
                     decodeInputIds.putScalar(new long[]{0, 0}, currentToken);
                     decodeAttentionMask.putScalar(new long[]{0, currentCachePos - 1}, 1);
                     decodePosIds.putScalar(new long[]{0, 0}, currentCachePos);
-                    decodeCausalMask.putScalar(new long[]{0, 0, 0, currentCachePos - 1}, 0.0f);
+                    if (!decodeCausalMask.isEmpty()) {
+                        decodeCausalMask.putScalar(new long[]{0, 0, 0, currentCachePos - 1}, 0.0f);
+                    }
                     if (decodeAttnMaskReformat != null) {
                         decodeAttnMaskReformat.putScalar(new long[]{0, 0, 0, currentCachePos - 1}, 0.0f);
                     }
@@ -11066,14 +11146,17 @@ public class GenerationPipeline implements AutoCloseable {
     private void replaceWithOnnxMhaFixedPrefillMasks(Map<String, INDArray> inputs,
                                                       int prefillSeqLen,
                                                       int actualPrefillLen,
-                                                      long maxKvLen) {
+                                                      long maxKvLen,
+                                                      boolean elideCausalMask) {
         DataType biasType = DataType.FLOAT;
         String causalName = ioConfig.getCausalMaskName();
         if (causalName != null && decoder.hasVariable(causalName)) {
             biasType = decoder.getVariable(causalName).dataType();
             replaceOwnedInput(inputs, causalName,
-                    buildPaddedPrefillCausalMask(
-                            actualPrefillLen, prefillSeqLen, maxKvLen, biasType));
+                    elideCausalMask
+                            ? Nd4j.empty(biasType)
+                            : buildPaddedPrefillCausalMask(
+                                    actualPrefillLen, prefillSeqLen, maxKvLen, biasType));
         }
 
     }

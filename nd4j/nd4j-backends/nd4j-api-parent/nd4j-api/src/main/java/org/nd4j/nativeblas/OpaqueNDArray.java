@@ -618,7 +618,8 @@ public class OpaqueNDArray extends Pointer {
             boolean javaEmpty = array.isEmpty();
             if (shapeInfoEmpty) {
                 // Native shape info has EMPTY bit set — safe to pass null buffer to C++.
-                return fromINDArrayUncached(array);
+                // Use the cached wrapper so frozen OpaqueContexts hold the array's current NDArray*.
+                return array.getOrCreateOpaqueNDArray();
             }
             if (javaEmpty) {
                 // Java says empty but native shape info does NOT have EMPTY bit.
@@ -629,7 +630,7 @@ public class OpaqueNDArray extends Pointer {
                 long nativeLength = Shape.length(shapeInfo.asLong());
                 if (rank == 0 || nativeLength == 0) {
                     // Rank-0 or zero-length: C++ javaStyleEmpty path handles this safely.
-                    return fromINDArrayUncached(array);
+                    return array.getOrCreateOpaqueNDArray();
                 }
                 // Java EMPTY bit is set but native shape has rank>0 and non-zero length.
                 // This is a mismatch — treat as non-empty and create zero-filled replacement.

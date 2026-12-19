@@ -398,4 +398,28 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
     public int getNumOutputs() {
         return numOutputs;
     }
+
+    /**
+     * Enable or disable native built-in causal masking on this attention op (INT_ARG(1)).
+     * Used by {@code GenerationPipeline} when a decoder's {@code causal_mask} placeholder is
+     * consumed solely as {@code attnBias} by in-place KV {@code onnx_multi_head_attention} ops
+     * so the op applies exact causal bounds via {@code cache_position + q} without materializing
+     * a dense {@code [1, 1, seqQ, maxKvLen]} mask tensor.
+     *
+     * @param useCausalMask whether built-in causal masking should be active
+     * @return this op
+     */
+    public OnnxMultiHeadAttention setUseCausalMask(boolean useCausalMask) {
+        this.useCausalMask = useCausalMask;
+        // I_ARG order: numHeads, useCausalMask, [ropeType]
+        if (iArguments.size() > 1) {
+            iArguments.set(1, useCausalMask ? 1L : 0L);
+        } else {
+            if (iArguments.isEmpty()) {
+                iArguments.add((long) this.numHeads);
+            }
+            iArguments.add(useCausalMask ? 1L : 0L);
+        }
+        return this;
+    }
 }

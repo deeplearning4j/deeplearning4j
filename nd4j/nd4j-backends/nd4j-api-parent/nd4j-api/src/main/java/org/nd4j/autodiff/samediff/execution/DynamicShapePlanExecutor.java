@@ -2319,6 +2319,8 @@ public class DynamicShapePlanExecutor implements Closeable {
         for (INDArray candidate : candidates) {
             try {
                 if (candidate == null || candidate.wasClosed()) return false;
+                // Empty sentinel inputs (e.g. elided optional causal_mask) have no backing DataBuffer.
+                if (candidate.isEmpty()) continue;
                 DataBuffer buffer = candidate.data();
                 if (buffer == null || buffer.wasClosed()) return false;
             } catch (RuntimeException e) {
