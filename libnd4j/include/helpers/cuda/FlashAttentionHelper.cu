@@ -3519,6 +3519,9 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
   const LongType qHead = static_cast<LongType>(blockIdx.x);
   const LongType batchIdx = static_cast<LongType>(blockIdx.y);
   const LongType d = static_cast<LongType>(threadIdx.x);
+  const int slice = static_cast<int>(threadIdx.y);
+  const int slices = static_cast<int>(blockDim.y);
+  const int dimThreads = static_cast<int>(blockDim.x);
   if (qHead >= numQHeads || batchIdx >= batch) return;
 
   const FlashSoftmaxLane<AccT> softmax{};
@@ -3527,9 +3530,10 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
   if (numSplits <= 128 && blockDim.x >= 32) {
     __shared__ AccT sWeights[128];
     __shared__ int sSplitIdx[128];
+    __shared__ AccT sSliceOut[192];
     __shared__ AccT sGlobalSum;
     __shared__ int sActiveSplits;
-    if (threadIdx.x < 32) {
+    if (slice == 0 && threadIdx.x < 32) {
       const int lane = static_cast<int>(threadIdx.x);
       const AccT masked = kernelspec::softmaxMaskedScore(softmax);
       bool active[4];
@@ -3591,15 +3595,17 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
       }
     }
     __syncthreads();
-    if (d >= valueDim) return;
 
     const AccT gSum = sGlobalSum;
     const int activeSplits = sActiveSplits;
     AccT acc = static_cast<AccT>(0);
-    if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
+    if (d < valueDim && gSum > static_cast<AccT>(0) && activeSplits > 0) {
       const AccT* pOutBase = partialOut + headBase * valueDim + d;
-      int s = 0;
-      for (; s + 7 < activeSplits; s += 8) {
+      const int perSlice = slices > 1 ? ((activeSplits + slices - 1) / slices) : activeSplits;
+      const int sStart = slices > 1 ? (slice * perSlice) : 0;
+      const int sEnd = (slices > 1 && sStart + perSlice < activeSplits) ? (sStart + perSlice) : activeSplits;
+      int s = sStart;
+      for (; s + 7 < sEnd; s += 8) {
         const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
         const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
         const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
@@ -3617,7 +3623,7 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
         acc += v6 * sWeights[s + 6];
         acc += v7 * sWeights[s + 7];
       }
-      if (s + 3 < activeSplits) {
+      if (s + 3 < sEnd) {
         const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
         const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
         const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
@@ -3628,17 +3634,32 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
         acc += v3 * sWeights[s + 3];
         s += 4;
       }
-      if (s + 1 < activeSplits) {
+      if (s + 1 < sEnd) {
         const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
         const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
         acc += v0 * sWeights[s + 0];
         acc += v1 * sWeights[s + 1];
         s += 2;
       }
-      if (s < activeSplits) {
+      if (s < sEnd) {
         acc += flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s]) * valueDim) * sWeights[s];
       }
-    } else if (sd::math::sd_isnan(gSum)) {
+    }
+    if (slices > 1) {
+      if (slice > 0 && d < valueDim) {
+        sSliceOut[(slice - 1) * dimThreads + static_cast<int>(d)] = acc;
+      }
+      __syncthreads();
+      if (slice != 0 || d >= valueDim) return;
+      if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
+        for (int sl = 1; sl < slices; ++sl) {
+          acc += sSliceOut[(sl - 1) * dimThreads + static_cast<int>(d)];
+        }
+      }
+    } else if (d >= valueDim) {
+      return;
+    }
+    if (!(gSum > static_cast<AccT>(0) && activeSplits > 0) && sd::math::sd_isnan(gSum)) {
       acc = gSum;
     }
 
@@ -3650,7 +3671,7 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
     return;
   }
 
-  if (d >= valueDim) return;
+  if (slice != 0 || d >= valueDim) return;
 
   AccT gMax = kernelspec::softmaxMaskedScore(softmax);
   AccT gSum = static_cast<AccT>(0);
@@ -6600,8 +6621,12 @@ static void fusedGQADecodeImplLauncher(
                writeCurrentToCacheCode, status);
          }
          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
+         const unsigned int combineSlices = (numSplits >= 16 && numSplits <= 128)
+             ? (combineThreads == 64u ? 4u : (combineThreads == 128u ? 2u : 1u))
+             : 1u;
          const dim3 combineGrid(static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch), 1u);
-         fusedGQADecodeSplitCombineKernel<T><<<combineGrid, combineThreads, 0, *stream>>>(
+         const dim3 combineBlock(combineThreads, combineSlices, 1u);
+         fusedGQADecodeSplitCombineKernel<T><<<combineGrid, combineBlock, 0, *stream>>>(
              partialOut, partialMax, partialSum, output,
              batch, numQHeads, valueDim, numSplits,
              oStride0, oStride2, oStride3, outputGateParams);
