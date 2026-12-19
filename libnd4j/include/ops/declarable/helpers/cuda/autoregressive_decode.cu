@@ -1334,7 +1334,7 @@ static SD_KERNEL void argmaxMergeKernel(const typename std::conditional<std::is_
 // Cross-block staging budget inside context->getReductionPointer() (matches
 // token_sample.cu's [0, 65536) region below legacy reduce_same ticket slots).
 static constexpr LongType kDecodeArgmaxStagingBytes = 65536;
-static constexpr LongType kDecodeArgmaxMinColsPerThread = 8;
+static constexpr LongType kDecodeArgmaxMinColsPerThread = 2;
 
 template <typename AccT>
 static inline bool computeDecodeArgmaxSplit(LaunchContext* context, LongType numRows, LongType vocabSize,

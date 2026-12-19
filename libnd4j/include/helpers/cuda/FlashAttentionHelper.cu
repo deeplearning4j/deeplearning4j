@@ -3530,7 +3530,7 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
   if (numSplits <= 128 && blockDim.x >= 32) {
     __shared__ AccT sWeights[128];
     __shared__ int sSplitIdx[128];
-    __shared__ AccT sSliceOut[192];
+    __shared__ AccT sSliceOut[448];
     __shared__ AccT sGlobalSum;
     __shared__ int sActiveSplits;
     if (slice == 0 && threadIdx.x < 32) {
@@ -6621,9 +6621,11 @@ static void fusedGQADecodeImplLauncher(
                writeCurrentToCacheCode, status);
          }
          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
-         const unsigned int combineSlices = (numSplits >= 16 && numSplits <= 128)
-             ? (combineThreads == 64u ? 4u : (combineThreads == 128u ? 2u : 1u))
-             : 1u;
+         const unsigned int combineSlices = (numSplits >= 32 && numSplits <= 128)
+             ? (combineThreads == 64u ? 8u : (combineThreads == 128u ? 4u : 1u))
+             : ((numSplits >= 16 && numSplits <= 128)
+                    ? (combineThreads == 64u ? 4u : (combineThreads == 128u ? 2u : 1u))
+                    : 1u);
          const dim3 combineGrid(static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch), 1u);
          const dim3 combineBlock(combineThreads, combineSlices, 1u);
          fusedGQADecodeSplitCombineKernel<T><<<combineGrid, combineBlock, 0, *stream>>>(
