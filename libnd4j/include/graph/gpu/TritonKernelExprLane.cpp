@@ -11048,9 +11048,15 @@ bool planCudaDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& mem
     spec.stepSiluRoundTypes.push_back(siluRoundType);
   }
 
+  size_t vecTensorCount = kernel.outputs.size();
+  for (size_t i = 0; i < kernel.inputs.size(); ++i) {
+    if (spec.inputUsed[i] && !spec.inputLayouts[i].isScalar) {
+      ++vecTensorCount;
+    }
+  }
   const bool canVec4 = f32Compute && allVec4Safe &&
-                       (kernel.inputs.size() + kernel.outputs.size() <= 8) &&
-                       spec.steps.size() <= 8 &&
+                       (vecTensorCount <= 8) &&
+                       spec.steps.size() <= 16 &&
                        (spec.hasTranscendental ? (total >= 16384) : (total >= 2048));
   const int vecW = canVec4 ? 4 : 1;
   int blockX = 32;
