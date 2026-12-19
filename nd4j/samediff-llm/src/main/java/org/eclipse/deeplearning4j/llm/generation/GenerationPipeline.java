@@ -4589,18 +4589,35 @@ public class GenerationPipeline implements AutoCloseable {
             return 0;
         }
         int updated = 0;
+        int mutated = 0;
         for (SameDiffOp samediffOp : decoder.getOps().values()) {
             List<String> inputs = samediffOp.getInputsToOp();
             if (inputs == null || !inputs.contains(causalMaskName)) {
                 continue;
             }
             if (samediffOp.getOp() instanceof DotProductAttentionV2) {
-                ((DotProductAttentionV2) samediffOp.getOp()).setUseCausalMask(true);
+                DotProductAttentionV2 attn = (DotProductAttentionV2) samediffOp.getOp();
+                if (!attn.isUseCausalMask()) {
+                    attn.setUseCausalMask(true);
+                    mutated++;
+                }
                 updated++;
             } else if (samediffOp.getOp() instanceof OnnxMultiHeadAttention) {
-                ((OnnxMultiHeadAttention) samediffOp.getOp()).setUseCausalMask(true);
+                OnnxMultiHeadAttention attn = (OnnxMultiHeadAttention) samediffOp.getOp();
+                long[] iArgs = attn.iArgs();
+                if (iArgs == null || iArgs.length <= 1 || iArgs[1] == 0L) {
+                    attn.setUseCausalMask(true);
+                    mutated++;
+                }
                 updated++;
             }
+        }
+        if (mutated > 0) {
+            // Op bArgs/iArgs changed on a graph that may already hold compiled in-memory
+            // DynamicShapePlans (with useCausalMask=false). Invalidate so the next execution
+            // compiles/loads the causal-masked plan instead of replaying an unmasked plan with
+            // an elided causal mask placeholder.
+            decoder.invalidateAllPlanCaches();
         }
         return updated;
     }

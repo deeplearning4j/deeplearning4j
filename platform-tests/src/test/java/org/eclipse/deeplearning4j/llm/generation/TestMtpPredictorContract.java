@@ -197,12 +197,12 @@ public class TestMtpPredictorContract {
 
         SameDiffOp normOp = opProducing(graph, normOutputName);
         assertNotNull(normOp, normOutputName + " variable must exist in the graph");
-        // buildRMSNorm composes mul/mean/sqrt/div and names the final scale
-        // multiply with the output name, so the RMSNorm output is produced by
-        // a 'multiply' op whose operands are the normalized activations and
-        // the norm gamma.
-        assertTrue(normOp.getOp() != null && "multiply".equals(normOp.getOp().opName()),
-                normOutputName + " must be produced by the RMSNorm scale multiply, found '"
+        // buildRMSNorm emits a fused 'rms_norm' op (historically decomposed with
+        // a trailing scale 'multiply') named with the norm output name.
+        assertTrue(normOp.getOp() != null
+                        && ("rms_norm".equals(normOp.getOp().opName())
+                        || "multiply".equals(normOp.getOp().opName())),
+                normOutputName + " must be produced by RMSNorm ('rms_norm' or 'multiply'), found '"
                         + (normOp.getOp() == null ? "null" : normOp.getOp().opName()) + "'");
 
         assertTrue(normOutputName.equals(identityInput),

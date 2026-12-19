@@ -2349,8 +2349,16 @@ public class TestQwen35MtpDecode {
             int targetLayerCount = USE_REAL_MODEL ? 24 : 2;
             for (int layer = 0; layer < targetLayerCount; layer++) {
                 String layerOutput = "layer_out_" + layer;
-                assertTrue(model.hasVariable(layerOutput), "Missing target layer boundary " + layerOutput);
-                comparableNames.add(layerOutput);
+                if (model.hasVariable(layerOutput)) {
+                    comparableNames.add(layerOutput);
+                } else if (layer == targetLayerCount - 1 && model.hasVariable("model.norm")) {
+                    // FuseAddRmsNorm may fold the final residual add directly into a 1-output
+                    // skip_rms_norm producing model.norm; model.norm + target_hidden_states
+                    // cover the final layer boundary.
+                    comparableNames.add("model.norm");
+                } else {
+                    assertTrue(false, "Missing target layer boundary " + layerOutput);
+                }
             }
             assertTrue(model.hasVariable("target_hidden_states"), "Missing target hidden-state boundary");
             assertTrue(model.hasVariable(io.getLogitsOutputName()), "Missing target logits boundary");

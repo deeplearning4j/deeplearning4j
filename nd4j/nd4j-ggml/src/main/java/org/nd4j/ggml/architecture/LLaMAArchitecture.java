@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRuleWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedAttentionForward;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.PagedKvAppend;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -421,14 +422,14 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable attnOut = buildPagedSeparateQKVAttention(sd, normed, layer, config, weights, dtype,
                     ropeCos, ropeSin, pageTables, preContextLens, contextLens, keyPool, valPool, blockSize,
                     options.isEnableRuntimeLoraHooks());
-            SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
-
             String postAttnNormKey = weights.containsKey(prefix + ".post_attention_norm.weight")
                     ? prefix + ".post_attention_norm"
                     : prefix + ".ffn_norm";
-            SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
+            SDVariable[] skipNormOut = buildSkipRMSNorm(sd, attnOut, hidden,
                     "model.layers." + layer + ".post_attention_layernorm",
-                    postAttnNormKey, weights, config, dtype);
+                    "post_attn_" + layer, postAttnNormKey, weights, config, dtype);
+            SDVariable ffnNormed = skipNormOut[0];
+            SDVariable postAttn = skipNormOut[1];
             SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layer, config, weights, dtype,
                     options.isEnableRuntimeLoraHooks());
             hidden = postAttn.add("layer_out_" + layer, ffnOut);
@@ -654,16 +655,15 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 positionOffset, cachePosition, actualSequenceLength, causalMask, keyCache, valueCache,
                 gdnStateIn, convStateIn);
 
-        // Residual connection
-        SDVariable postAttn = input.add("post_attn_" + layerIdx, attnOut);
-
-        // Pre-FFN RMS normalization - try post_attention_norm first, fallback to ffn_norm
+        // Residual connection + Pre-FFN RMS normalization fused via skip_rms_norm
         String postAttnNormKey = weights.containsKey(prefix + ".post_attention_norm.weight")
                 ? prefix + ".post_attention_norm"
                 : prefix + ".ffn_norm";
-        SDVariable ffnNormed = buildRMSNorm(sd, postAttn,
+        SDVariable[] skipNormOut = buildSkipRMSNorm(sd, attnOut, input,
                 "model.layers." + layerIdx + ".post_attention_layernorm",
-                postAttnNormKey, weights, config, dtype);
+                "post_attn_" + layerIdx, postAttnNormKey, weights, config, dtype);
+        SDVariable ffnNormed = skipNormOut[0];
+        SDVariable postAttn = skipNormOut[1];
 
         // Feed-forward network
         SDVariable ffnOut = buildFeedForward(sd, ffnNormed, layerIdx, config, weights, dtype);
@@ -779,6 +779,27 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return buildRMSNorm(sd, input, outputName, "output_norm", weights, config, dtype);
     }
 
+    protected SDVariable[] buildSkipRMSNorm(SameDiff sd, SDVariable input, SDVariable skip,
+            String normOutputName, String hiddenOutputName,
+            String weightKey, Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
+        INDArray normWeight = weights.get(weightKey + ".weight");
+        // Emit skip_rms_norm directly for native low-precision (BF16/FP16) graphs (including
+        // packed NVFP4/FP8/GGUF models that bypass GraphOptimizer). FP32 graphs stay Add+RmsNorm
+        // here so GraphOptimizer's QuantizeConstantsToFP16 + FuseAddRmsNorm can preserve FP32
+        // GDN projections without introducing mixed HALF/FLOAT skip_rms_norm operands.
+        if (normWeight != null && dtype != DataType.FLOAT && input.dataType() == skip.dataType()) {
+            SDVariable gamma = sd.var(normOutputName + ".weight", normWeight);
+            SDVariable[] skipOut = new SkipRmsNorm(sd, input, skip, gamma, null,
+                    config.getLayerNormEpsilon(), 2).outputVariables();
+            SDVariable normed = sd.updateVariableNameAndReference(skipOut[0], normOutputName);
+            SDVariable hidden = sd.updateVariableNameAndReference(skipOut[1], hiddenOutputName);
+            return new SDVariable[]{normed, hidden};
+        }
+        SDVariable hidden = skip.add(hiddenOutputName, input);
+        SDVariable normed = buildRMSNorm(sd, hidden, normOutputName, weightKey, weights, config, dtype);
+        return new SDVariable[]{normed, hidden};
+    }
+
     protected SDVariable buildRMSNorm(SameDiff sd, SDVariable input, String outputName,
             String weightKey, Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
 
@@ -789,57 +810,22 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
 
         SDVariable gamma = sd.var(outputName + ".weight", normWeight);
-
-        // RMS normalization: x * rsqrt(mean(x^2) + eps) * gamma
-        // Upcast to FLOAT32 for squaring to prevent HALF overflow (values > 256 overflow when squared).
-        // Skip the upcast/downcast when the input is already FP32 - this avoids creating
-        // redundant cast ops that add per-step overhead on CPU.
-        DataType storageType = input.dataType();
-        SDVariable computeInput = GGMLDTypePolicy.castForAccumulation(
-                input, outputName + "_accum");
-        SDVariable squared = computeInput.mul(computeInput);
-        SDVariable meanSquared = squared.mean(true, -1);
-        SDVariable rms = sd.math.sqrt(meanSquared.add(config.getLayerNormEpsilon()));
-        SDVariable normalized = computeInput.div(rms);
-        if (multiplyNormInFloat() || gamma.dataType() != storageType) {
-            SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
-            SDVariable scaled = normalized.mul(outputName + "_scaled", gammaAccum);
-            SDVariable result = GGMLDTypePolicy.castTo(scaled, outputName, storageType);
-            return sd.updateVariableNameAndReference(result, outputName);
-        }
-        SDVariable storageResult = GGMLDTypePolicy.castTo(
-                normalized, outputName + "_storage", storageType);
-
-        return storageResult.mul(outputName, gamma);
+        // Emit native fused rms_norm directly: libnd4j rms_norm accumulates in FP32, scales by
+        // gamma in FP32, and stores in input.dataType() across CUDA/ZLUDA/Vulkan/CPU/MLX/ACL.
+        // Direct emission ensures runtime-quantized models (which bypass GraphOptimizer) avoid
+        // 8-op decomposed RMSNorm chains.
+        return sd.nn().rmsNorm(outputName, input, gamma, config.getLayerNormEpsilon());
     }
 
     /**
-     * Apply per-head RMS normalization. Used for QK norms in gated attention.
+     * Apply per-head RMS normalization. Used for QK norms in gated attention and GDN post-norm.
      * Input shape: [batch, seq, numHeads, headDim]
      * normWeight shape: [headDim]
      */
     protected SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
             INDArray normWeight, float eps) {
         SDVariable gamma = sd.var(outputName + ".weight", normWeight);
-        // Normalize along the last (headDim) dimension
-        // Upcast to FLOAT32 for squaring to prevent HALF overflow (values > 256 overflow when squared).
-        // Skip cast when input is already FP32.
-        DataType storageType = input.dataType();
-        SDVariable computeInput = GGMLDTypePolicy.castForAccumulation(
-                input, outputName + "_accum");
-        SDVariable squared = computeInput.mul(computeInput);
-        SDVariable meanSquared = squared.mean(true, -1);
-        SDVariable rms = sd.math.sqrt(meanSquared.add(eps));
-        SDVariable normalized = computeInput.div(rms);
-        if (multiplyNormInFloat() || gamma.dataType() != storageType) {
-            SDVariable gammaAccum = GGMLDTypePolicy.castForAccumulation(gamma, outputName + "_gamma_accum");
-            SDVariable scaled = normalized.mul(outputName + "_scaled", gammaAccum);
-            SDVariable result = GGMLDTypePolicy.castTo(scaled, outputName, storageType);
-            return sd.updateVariableNameAndReference(result, outputName);
-        }
-        SDVariable storageResult = GGMLDTypePolicy.castTo(
-                normalized, outputName + "_storage", storageType);
-        return storageResult.mul(outputName, gamma);
+        return sd.nn().rmsNorm(outputName, input, gamma, eps);
     }
 
     /**
@@ -1566,10 +1552,15 @@ public class LLaMAArchitecture implements ModelArchitecture {
             }
             SDVariable zAccum = GGMLDTypePolicy.castForAccumulation(
                     zReshaped, "gdn_gate_input_" + layerIdx);
-            SDVariable gateAct = "sigmoid".equalsIgnoreCase(config.getGdnOutputGateType())
-                    ? sd.nn.sigmoid("gdn_gate_act_" + layerIdx, zAccum)
-                    : sd.nn.swish("gdn_gate_act_" + layerIdx, zAccum);
-            gdnOut = gdnOut.mul("gdn_gated_" + layerIdx, gateAct);
+            if ("sigmoid".equalsIgnoreCase(config.getGdnOutputGateType())) {
+                SDVariable gateAct = sd.nn.sigmoid("gdn_gate_act_" + layerIdx, zAccum);
+                gdnOut = gdnOut.mul("gdn_gated_" + layerIdx, gateAct);
+            } else if (dtype != DataType.FLOAT && zAccum.dataType() == gdnOut.dataType()) {
+                gdnOut = sd.nn().swishMul("gdn_gated_" + layerIdx, zAccum, gdnOut);
+            } else {
+                SDVariable gateAct = sd.nn.swish("gdn_gate_act_" + layerIdx, zAccum);
+                gdnOut = gdnOut.mul("gdn_gated_" + layerIdx, gateAct);
+            }
         }
         gdnOut = GGMLDTypePolicy.castTo(
                 gdnOut, "gdn_output_cast_" + layerIdx, dtype);
@@ -1763,8 +1754,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
             up = applyInGraphRuntimeLora(sd, input, up, "lora_up", layerIdx, config.getHiddenSize(), upOutDim, dtype);
         }
 
-        SDVariable silu = sd.nn.swish(gate);
-        SDVariable hidden = silu.mul("swiglu_" + layerIdx, up);
+        SDVariable hidden = gate.dataType() == up.dataType()
+                ? sd.nn().swishMul("swiglu_" + layerIdx, gate, up)
+                : sd.nn.swish(gate).mul("swiglu_" + layerIdx, up);
 
         SDVariable down = QuantizedLinear.matMul(sd, "down_" + layerIdx, hidden, wDown, weights, prefix + ".ffn_down.weight", dtype);
         if (enableRuntimeLoraHooks) {
@@ -1870,8 +1862,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable g = QuantizedLinear.matMul(sd, "gate" + nameSuffix, input, wGate, weights, prefix + ".ffn_gate" + weightSuffix + ".weight", dtype);
         SDVariable u = QuantizedLinear.matMul(sd, "up" + nameSuffix, input, wUp, weights, prefix + ".ffn_up" + weightSuffix + ".weight", dtype);
 
-        SDVariable silu = sd.nn.swish(g);
-        SDVariable h = silu.mul("swiglu" + nameSuffix, u);
+        SDVariable h = g.dataType() == u.dataType()
+                ? sd.nn().swishMul("swiglu" + nameSuffix, g, u)
+                : sd.nn.swish(g).mul("swiglu" + nameSuffix, u);
 
         return QuantizedLinear.matMul(sd, "down" + nameSuffix, h, wDown, weights, prefix + ".ffn_down" + weightSuffix + ".weight", dtype);
     }

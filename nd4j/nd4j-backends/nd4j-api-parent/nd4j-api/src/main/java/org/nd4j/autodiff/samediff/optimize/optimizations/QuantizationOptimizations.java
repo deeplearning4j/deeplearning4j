@@ -395,47 +395,106 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 List<String> updatedInputs = new ArrayList<>(inputs);
                 boolean changed = false;
                 for (int i = 0; i < 5; i++) {
-                    String origName = updatedInputs.get(i);
-                    SDVariable origVar = sd.getVariable(origName);
-                    if (origVar == null) {
-                        continue;
+                    if (wrapInputInCastIfNeeded(sd, op, updatedInputs, i, targetDtype, "_gdn_fp32_cast_" + i)) {
+                        changed = true;
                     }
-                    Variable origInternal = sd.getVariables().get(origName);
-                    if (origInternal != null && origInternal.getOutputOfOp() != null) {
-                        SameDiffOp producer = sd.getOps().get(origInternal.getOutputOfOp());
-                        if (producer != null && producer.getOp() instanceof Cast) {
-                            long[] pIArgs = ((Cast) producer.getOp()).iArgs();
-                            if (pIArgs != null && pIArgs.length > 0
-                                    && FlatBuffersMapper.getDataTypeFromByte((byte) pIArgs[0]) == targetDtype) {
-                                continue;
-                            }
-                        }
-                    }
-                    String castName = origName + "_gdn_fp32_cast_" + i;
-                    int suffix = 0;
-                    while (sd.hasVariable(castName)) {
-                        castName = origName + "_gdn_fp32_cast_" + i + "_" + (++suffix);
-                    }
-                    SDVariable castVar = origVar.castTo(castName, targetDtype);
-                    updatedInputs.set(i, castVar.name());
-                    if (origInternal != null && origInternal.getInputsForOp() != null) {
-                        origInternal.getInputsForOp().remove(op.getName());
-                    }
-                    Variable castInternal = sd.getVariables().get(castVar.name());
-                    if (castInternal != null) {
-                        if (castInternal.getInputsForOp() == null) {
-                            castInternal.setInputsForOp(new ArrayList<>());
-                        }
-                        if (!castInternal.getInputsForOp().contains(op.getName())) {
-                            castInternal.getInputsForOp().add(op.getName());
-                        }
-                    }
-                    changed = true;
                 }
                 if (changed) {
                     op.setInputsToOp(updatedInputs);
                 }
+
+                // Downstream of gated_delta_rule (whose output stays targetDtype=FP32),
+                // FuseRmsNormGated may have fused ssm_norm + swish_mul into 3-input
+                // rms_norm(gdnOut[FP32], gamma, gate). Ensure gate matches gdnOut's FP32
+                // dtype while preserving the FP32 gdn_proj activation precision.
+                List<String> gdnOutputs = op.getOutputsOfOp();
+                if (gdnOutputs == null || gdnOutputs.isEmpty()) {
+                    continue;
+                }
+                String gdnOutName = gdnOutputs.get(0);
+                Variable gdnOutVar = sd.getVariables().get(gdnOutName);
+                if (gdnOutVar == null || gdnOutVar.getInputsForOp() == null) {
+                    continue;
+                }
+                for (String consumerName : new ArrayList<>(gdnOutVar.getInputsForOp())) {
+                    SameDiffOp consumerOp = sd.getOps().get(consumerName);
+                    if (consumerOp == null || !(consumerOp.getOp() instanceof RmsNorm)) {
+                        continue;
+                    }
+                    List<String> rmsInputs = consumerOp.getInputsToOp();
+                    if (rmsInputs == null || rmsInputs.isEmpty() || !gdnOutName.equals(rmsInputs.get(0))) {
+                        continue;
+                    }
+                    if (rmsInputs.size() == 3) {
+                        List<String> newRmsInputs = new ArrayList<>(rmsInputs);
+                        if (wrapInputInCastIfNeeded(sd, consumerOp, newRmsInputs, 2, targetDtype, "_gdn_gate_fp32_cast")) {
+                            consumerOp.setInputsToOp(newRmsInputs);
+                        }
+                    } else if (rmsInputs.size() == 2) {
+                        List<String> rmsOutputs = consumerOp.getOutputsOfOp();
+                        if (rmsOutputs == null || rmsOutputs.isEmpty()) {
+                            continue;
+                        }
+                        Variable normOutVar = sd.getVariables().get(rmsOutputs.get(0));
+                        if (normOutVar == null || normOutVar.getInputsForOp() == null) {
+                            continue;
+                        }
+                        for (String gateConsumerName : new ArrayList<>(normOutVar.getInputsForOp())) {
+                            SameDiffOp gateConsumer = sd.getOps().get(gateConsumerName);
+                            if (gateConsumer == null || !(gateConsumer.getOp() instanceof SwishMul)) {
+                                continue;
+                            }
+                            List<String> smInputs = gateConsumer.getInputsToOp();
+                            if (smInputs != null && smInputs.size() == 2 && rmsOutputs.get(0).equals(smInputs.get(1))) {
+                                List<String> newSmInputs = new ArrayList<>(smInputs);
+                                if (wrapInputInCastIfNeeded(sd, gateConsumer, newSmInputs, 0, targetDtype, "_gdn_gate_fp32_cast")) {
+                                    gateConsumer.setInputsToOp(newSmInputs);
+                                }
+                            }
+                        }
+                    }
+                }
             }
+        }
+
+        private static boolean wrapInputInCastIfNeeded(SameDiff sd, SameDiffOp op, List<String> updatedInputs,
+                                                       int inputIdx, DataType targetDtype, String suffixBase) {
+            String origName = updatedInputs.get(inputIdx);
+            SDVariable origVar = sd.getVariable(origName);
+            if (origVar == null) {
+                return false;
+            }
+            Variable origInternal = sd.getVariables().get(origName);
+            if (origInternal != null && origInternal.getOutputOfOp() != null) {
+                SameDiffOp producer = sd.getOps().get(origInternal.getOutputOfOp());
+                if (producer != null && producer.getOp() instanceof Cast) {
+                    long[] pIArgs = ((Cast) producer.getOp()).iArgs();
+                    if (pIArgs != null && pIArgs.length > 0
+                            && FlatBuffersMapper.getDataTypeFromByte((byte) pIArgs[0]) == targetDtype) {
+                        return false;
+                    }
+                }
+            }
+            String castName = origName + suffixBase;
+            int suffix = 0;
+            while (sd.hasVariable(castName)) {
+                castName = origName + suffixBase + "_" + (++suffix);
+            }
+            SDVariable castVar = origVar.castTo(castName, targetDtype);
+            updatedInputs.set(inputIdx, castVar.name());
+            if (origInternal != null && origInternal.getInputsForOp() != null) {
+                origInternal.getInputsForOp().remove(op.getName());
+            }
+            Variable castInternal = sd.getVariables().get(castVar.name());
+            if (castInternal != null) {
+                if (castInternal.getInputsForOp() == null) {
+                    castInternal.setInputsForOp(new ArrayList<>());
+                }
+                if (!castInternal.getInputsForOp().contains(op.getName())) {
+                    castInternal.getInputsForOp().add(op.getName());
+                }
+            }
+            return true;
         }
 
         private static void releaseReplacedArrays(SameDiff sd, List<INDArray> replaced) {
@@ -756,7 +815,9 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 // outputDtype and cannot be re-quantized by QuantizeConstantsToFP16 (rank < 2 or
                 // length < MIN_ELEMENTS_FOR_LOW_PRECISION, e.g. 1D GDN ssm_a and dt.bias) are true
                 // no-op casts and safe to remove.
-                if (outputVar.contains("_gdn_fp32_cast") || outputVar.contains("_mtp_fp32_cast")) {
+                if (outputVar.contains("_gdn_fp32_cast")
+                        || outputVar.contains("_gdn_gate_fp32_cast")
+                        || outputVar.contains("_mtp_fp32_cast")) {
                     return false;
                 }
                 boolean staticUnquantizableMatch = false;
