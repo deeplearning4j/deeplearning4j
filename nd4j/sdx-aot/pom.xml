@@ -119,6 +119,16 @@
             <version>${project.version}</version>
             <classifier>${javacpp.platform}${javacpp.platform.extension}</classifier>
         </dependency>
+        <!-- Explicit single-platform Bytedeco OpenBLAS native classifier: backend POMs
+             intentionally mark ${javacpp.platform} native classifiers optional for
+             Maven 3.10+/4/Gradle compatibility, while sdx-aot packages the target
+             platform's native runtime closure directly (desktop -Pnative and Android). -->
+        <dependency>
+            <groupId>org.bytedeco</groupId>
+            <artifactId>openblas</artifactId>
+            <version>${openblas.version}-${javacpp-presets.version}</version>
+            <classifier>${javacpp.platform}</classifier>
+        </dependency>
         <!-- Rust HF tokenizers native bindings (JavaCPP): API jar + platform natives. -->
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>
