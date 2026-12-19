@@ -124,6 +124,7 @@ class AclResamplePrimitive final : public VendorPrimitive {
       copyOutput = true;
     }
 
+    syncAclPrimitiveThreads();
     scale.run();
 
     if (copyOutput) copyFromTensor(outTensor, *output);

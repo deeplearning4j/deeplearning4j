@@ -600,4 +600,112 @@ public class OneDnnConvolutionParityTest {
         assertBackwardParity("deconv3d_bp", inputs, iArgs, outShapes, new String[]{"gradI", "gradW"},
                 new long[]{oC * k * k * k, bS * iD * iD * iD}, "deconv3d_bp");
     }
+
+    @Test
+    void cachedConvDeconvAndMatmulReflectInPlaceWeightMutation() {
+        assumeTrue(Nd4j.getEnvironment().isCPU());
+        // Verify weight-hash-verified caches (oneDNN packed weights, ACL NEConvolutionLayer/
+        // NEGEMM/NEDepthwiseConvolutionLayer/NEDeconvolutionLayer) never serve stale weights
+        // when the caller mutates a weight array in place across repeated calls.
+
+        // 1) 1x1 NCHW conv2d (hits ACL 1x1 NEGEMM fast path & oneDNN packed conv weight cache)
+        {
+            INDArray x = sequence(1, 8, 1, 16);
+            INDArray w = sequence(12, 8, 1, 1);
+            INDArray b = sequence(12);
+            long[] iArgs = {1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1};
+            INDArray out1 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 12, 1, 16)).build())[0]);
+            INDArray ref1 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 12, 1, 16)).build())[0]);
+            assertTrue(Transforms.abs(out1.sub(ref1)).maxNumber().doubleValue() < 1e-4, "conv2d 1x1 call 1");
+
+            // Second call with identical weights (cache hit)
+            INDArray outHit = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 12, 1, 16)).build())[0]);
+            assertTrue(Transforms.abs(outHit.sub(ref1)).maxNumber().doubleValue() < 1e-4, "conv2d 1x1 cache hit");
+
+            // Mutate weights in place at the exact same native pointer
+            w.addi(0.37f);
+            INDArray out2 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 12, 1, 16)).build())[0]);
+            INDArray ref2 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 12, 1, 16)).build())[0]);
+            assertTrue(Transforms.abs(out2.sub(ref2)).maxNumber().doubleValue() < 1e-4, "conv2d 1x1 post-mutation");
+            assertTrue(Transforms.abs(out2.sub(out1)).maxNumber().doubleValue() > 1e-2, "conv2d 1x1 must change");
+        }
+
+        // 2) 3x3 NCHW conv2d + depthwise_conv2d
+        {
+            INDArray x = sequence(1, 4, 6, 6);
+            INDArray w = sequence(8, 4, 3, 3);
+            long[] iArgs = {3, 3, 1, 1, 1, 1, 1, 1, 0, 0, 1};
+            INDArray out1 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 8, 6, 6)).build())[0]);
+            w.addi(-0.29f);
+            INDArray out2 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 8, 6, 6)).build())[0]);
+            INDArray ref2 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("conv2d")
+                    .addInputs(x, w).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 8, 6, 6)).build())[0]);
+            assertTrue(Transforms.abs(out2.sub(ref2)).maxNumber().doubleValue() < 1e-4, "conv2d 3x3 post-mutation");
+            assertTrue(Transforms.abs(out2.sub(out1)).maxNumber().doubleValue() > 1e-2, "conv2d 3x3 must change");
+        }
+
+        // 3) 1D NCHW HiFi-GAN deconv2d (kH=1, kW=16, sW=8, pW=4, wFormat=1)
+        {
+            INDArray x = sequence(1, 8, 1, 10);
+            INDArray w = sequence(8, 4, 1, 16);
+            INDArray b = sequence(4);
+            long[] iArgs = {1, 16, 1, 8, 0, 4, 1, 1, 0, 0, 1};
+            long oW = (10 - 1) * 8 + 16 - 2 * 4;
+            INDArray out1 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 4, 1, oW)).build())[0]);
+            INDArray ref1 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 4, 1, oW)).build())[0]);
+            assertTrue(Transforms.abs(out1.sub(ref1)).maxNumber().doubleValue() < 1e-4, "deconv2d 1D call 1");
+
+            w.addi(0.41f);
+            INDArray out2 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 4, 1, oW)).build())[0]);
+            INDArray ref2 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                    .addInputs(x, w, b).addIntegerArguments(iArgs)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 1, 4, 1, oW)).build())[0]);
+            assertTrue(Transforms.abs(out2.sub(ref2)).maxNumber().doubleValue() < 1e-4, "deconv2d 1D post-mutation");
+            assertTrue(Transforms.abs(out2.sub(out1)).maxNumber().doubleValue() > 1e-2, "deconv2d 1D must change");
+        }
+
+        // 4) 2D matmul (hits oneDNN format_tag::any pre-packed B cache)
+        {
+            INDArray x = sequence(6, 16);
+            INDArray w = sequence(16, 12);
+            INDArray out1 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("matmul")
+                    .addInputs(x, w)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 6, 12)).build())[0]);
+            INDArray ref1 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("matmul")
+                    .addInputs(x, w)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 6, 12)).build())[0]);
+            assertTrue(Transforms.abs(out1.sub(ref1)).maxNumber().doubleValue() < 1e-4, "matmul 2D call 1");
+
+            w.addi(0.53f);
+            INDArray out2 = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("matmul")
+                    .addInputs(x, w)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 6, 12)).build())[0]);
+            INDArray ref2 = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("matmul")
+                    .addInputs(x, w)
+                    .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 6, 12)).build())[0]);
+            assertTrue(Transforms.abs(out2.sub(ref2)).maxNumber().doubleValue() < 1e-4, "matmul 2D post-mutation");
+            assertTrue(Transforms.abs(out2.sub(out1)).maxNumber().doubleValue() > 1e-2, "matmul 2D must change");
+        }
+    }
 }

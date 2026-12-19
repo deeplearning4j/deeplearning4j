@@ -32,6 +32,7 @@
 #include <arm_compute/core/Validate.h>
 #include <arm_compute/core/Window.h>
 #include <arm_compute/runtime/NEON/NEFunctions.h>
+#include <arm_compute/runtime/Scheduler.h>
 #include <arm_compute/runtime/Tensor.h>
 #include <graph/kernelspec/VendorLayoutMap.h>
 #include <arm_compute/runtime/TensorAllocator.h>
@@ -47,6 +48,7 @@
 #include <graph/kernelspec/WindowInvocation.h>
 #include <legacy/NativeOps.h>
 #include <ops/declarable/PlatformHelper.h>
+#include <system/Environment.h>
 #include <system/platform_boilerplate.h>
 #include "ArmComputeVersionProvider.h"
 static sd::ops::platforms::VersionProviderRegistrar legacyArmVersion(
@@ -250,6 +252,20 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 
 // utils
 Arm_DataType getArmType(const sd::DataType& dType);
+
+// Sync ACL's global CPPScheduler thread budget with nd4j's maxMasterThreads before
+// dispatching any ACL primitive. Shared across aclPrimitives.cpp, aclLayoutPrimitives.cpp,
+// and aclResamplePrimitives.cpp so eager/slot-by-slot calls scale cleanly across
+// -Dnd4j.environment.maxMasterThreads=N and never oversubscribe against libnd4j's pool.
+inline void syncAclPrimitiveThreads() {
+  const int budget = sd::Environment::getInstance().maxMasterThreads();
+  if (budget > 0) {
+    auto& scheduler = arm_compute::Scheduler::get();
+    if (static_cast<int>(scheduler.num_threads()) != budget) {
+      scheduler.set_num_threads(static_cast<unsigned int>(budget));
+    }
+  }
+}
 
 // ADR-0159 B6 item 5: THE one ACL data-layout tag (rank-independent --
 // pooling/arithmetic/convolution/norm callers each carry spatial rank

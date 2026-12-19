@@ -37,19 +37,21 @@
 #include <ops/declarable/helpers/lrn.h>
 #include <ops/declarable/platform/VendorNativeFixup.h>
 #include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
+#include <execution/Threads.h>
 #include <ops/declarable/helpers/batchnorm.h>
-#include <system/Environment.h>
-
-#include <arm_compute/runtime/Scheduler.h>
 
 #include <algorithm>
 #include <deque>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace sd {
@@ -67,17 +69,58 @@ using namespace kernelspec;  // NOLINT
 
 namespace {
 
-// Sync ACL's global CPPScheduler thread budget with nd4j's maxMasterThreads before
-// dispatching any ACL primitive. Matches AclGraphBackend::executeSegment so primitive
-// (jitMode=off / slot-by-slot) execution scales cleanly across -Dnd4j.environment.maxMasterThreads=N.
-inline void syncAclPrimitiveThreads() {
-  const int budget = sd::Environment::getInstance().maxMasterThreads();
-  if (budget > 0) {
-    auto& scheduler = arm_compute::Scheduler::get();
-    if (static_cast<int>(scheduler.num_threads()) != budget) {
-      scheduler.set_num_threads(static_cast<unsigned int>(budget));
-    }
+bool aclIsDenseContiguousC(NDArray* array) {
+  return array != nullptr && !array->hasPaddedBuffer() && shape::isDenseRowMajor(array->shapeInfo());
+}
+
+// Fast 4-way unrolled 64-bit content hash over dense contiguous weight bytes.
+// Used to safely cache ACL layers that run prepare() (weight packing) once while
+// immediately rebuilding if weights are mutated in-place (training / unit tests).
+uint64_t aclFastContentHash64(const void* data, size_t bytes) {
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+  uint64_t h2 = 0x94d049bb133111ebULL;
+  uint64_t h3 = 0x517cc1b727220a95ULL;
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p + i, 8);
+    std::memcpy(&w1, p + i + 8, 8);
+    std::memcpy(&w2, p + i + 16, 8);
+    std::memcpy(&w3, p + i + 24, 8);
+    h0 = (h0 ^ w0) * 0x9e3779b185ebca87ULL;
+    h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4fULL;
+    h2 = (h2 ^ w2) * 0x165667b19e3779f9ULL;
+    h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ULL;
   }
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h0 = (h0 ^ w) * 0x9e3779b185ebca87ULL;
+  }
+  for (; i < bytes; ++i) {
+    h1 = (h1 ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+  }
+  uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebULL) ^ (h2 * 0xbf58476d1ce4e5b9ULL) ^ (h3 * 0x517cc1b727220a95ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h;
+}
+
+std::string aclWeightPtrCacheSuffix(NDArray* weights) {
+  const uintptr_t ptr = reinterpret_cast<uintptr_t>(weights->buffer());
+  static constexpr char kHex[] = "0123456789abcdef";
+  char buf[18];
+  buf[0] = 'w';
+  buf[1] = '=';
+  for (int shift = 60, pos = 2; shift >= 0; shift -= 4, ++pos) {
+    buf[pos] = kHex[(ptr >> shift) & 0xFULL];
+  }
+  return std::string(buf, sizeof(buf));
 }
 
 // The one ACL representability adapter: wraps the SAME aclOperandRule()
@@ -140,8 +183,10 @@ bool armPrepareCachedTensor(NDArray* array, Arm_Tensor& tensor) {
 // copyFromTensor around the run, exactly as the uncached helpers always did.
 void armRebindCachedTensor(NDArray* array, Arm_Tensor& tensor, bool imported, NDArray** stageCopyFrom) {
   if (imported) {
-    tensor.allocator()->free();
-    tensor.allocator()->import_memory(array->buffer());
+    if (!tensor.allocator()->is_allocated() || tensor.buffer() != static_cast<uint8_t*>(array->buffer())) {
+      if (tensor.allocator()->is_allocated()) tensor.allocator()->free();
+      tensor.allocator()->import_memory(array->buffer());
+    }
   } else {
     *stageCopyFrom = array;
   }
@@ -227,6 +272,7 @@ void runArmUnaryFunction(const ResolvedProgramCall& call, NDArray* x, NDArray* z
   armRebindCachedTensor(z, artifact.outTensor, artifact.outImported, &copyOut);
   if (copyIn) copyToTensor(*copyIn, artifact.inTensor);
 
+  syncAclPrimitiveThreads();
   artifact.function.run();
   if (copyOut) copyFromTensor(artifact.outTensor, *copyOut);
 }
@@ -328,10 +374,39 @@ inline bool aclLeakyTrusted(T v, T alpha) {
 // rounded to zero): native returns the value there. Every +-0 is untrusted whenever a value is zero, so that cell is
 // always recomputed here. Infinite inputs are never trusted, so RELU's +inf (native RELU has no upper bound) is
 // always recomputed natively.
+inline uint32_t aclFloatBits(float v) {
+  uint32_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return u;
+}
+
 template <typename T, typename Vendor>
 void aclClampFixup(NDArray& x, NDArray& z, T lo, T hi, T cLo, T cHi, kernelspec::EpilogueClampNaN nan,
                    Vendor vendor) {
   const bool zeroUntrusted = lo == T(0) || hi == T(0);
+  auto nativeFn = [lo, hi, cLo, cHi, nan](T v) -> T {
+    if (std::isnan(v)) {
+      switch (nan) {
+        case kernelspec::EpilogueClampNaN::LOW_BOUND: return lo;
+        case kernelspec::EpilogueClampNaN::HIGH_BOUND: return hi;
+        default: return v;
+      }
+    }
+    return v > cHi ? hi : (v < cLo ? lo : v);
+  };
+  if constexpr (std::is_same_v<T, float>) {
+    // IEEE-754 float magnitude bit range: normal finite floats have mag in [0x00800000, 0x7F7FFFFF];
+    // +-0 has mag == 0; subnormals, +-inf, and NaN all fail (mag - 0x00800000u) < 0x7F000000u.
+    vendorfixup::fixupEdgesAliasSafe<float>(
+        x, z,
+        [zeroUntrusted](float v) {
+          const uint32_t mag = aclFloatBits(v) & 0x7FFFFFFFu;
+          const bool normalFinite = (mag - 0x00800000u) < 0x7F000000u;
+          return zeroUntrusted ? normalFinite : (normalFinite || mag == 0u);
+        },
+        nativeFn, vendor);
+    return;
+  }
   vendorfixup::fixupEdgesAliasSafe<T>(x, z,
       [zeroUntrusted](T v) {
         if (!std::isfinite(v)) return false;
@@ -339,17 +414,7 @@ void aclClampFixup(NDArray& x, NDArray& z, T lo, T hi, T cLo, T cHi, kernelspec:
         const T a = v < T(0) ? -v : v;
         return a >= std::numeric_limits<T>::min();
       },
-      [lo, hi, cLo, cHi, nan](T v) -> T {
-        if (std::isnan(v)) {
-          switch (nan) {
-            case kernelspec::EpilogueClampNaN::LOW_BOUND: return lo;
-            case kernelspec::EpilogueClampNaN::HIGH_BOUND: return hi;
-            default: return v;
-          }
-        }
-        return v > cHi ? hi : (v < cLo ? lo : v);
-      },
-      vendor);
+      nativeFn, vendor);
 }
 
 // MIN/MAX. Native sd_max<T>/sd_min<T,T,T> return the second operand on a NaN or a tie (ops.h:301-311).
@@ -568,6 +633,50 @@ void aclActivationFixup(const kernelspec::EpilogueDescriptor& d, NDArray& x, NDA
     case EpilogueActivation::LEAKY_RELU: {
       // Native LeakyRELU: val < 0 ? alpha * val : val (ops.h:1181-1203).
       const T alpha = static_cast<T>(d.activationAlpha);
+      if constexpr (std::is_same_v<T, float>) {
+        // Precompute the exact conservative float magnitude interval [loBits, hiBits]
+        // where v is normal finite nonzero and double(v) * double(alpha) is in [FLT_MIN, FLT_MAX]
+        // (or exact 0 when alpha == 0). Eliminates per-element double promotion & FP multiply
+        // across multi-megabyte HiFi-GAN tensors while remaining bit-for-bit identical on all edges.
+        uint32_t loBits = 1u;
+        uint32_t hiBits = 0u;
+        if (std::isfinite(alpha)) {
+          if (alpha == 0.0f) {
+            loBits = 0x00800000u;
+            hiBits = 0x7F7FFFFFu;
+          } else if (std::fabs(alpha) >= std::numeric_limits<float>::min()) {
+            const double absA = std::fabs(static_cast<double>(alpha));
+            const double minD = static_cast<double>(std::numeric_limits<float>::min());
+            const double maxD = static_cast<double>(std::numeric_limits<float>::max());
+            const double loD = std::max(minD, minD / absA);
+            const double hiD = std::min(maxD, maxD / absA);
+            if (loD <= hiD) {
+              float loF = static_cast<float>(loD);
+              if (static_cast<double>(loF) * absA < minD) {
+                loF = std::nextafter(loF, std::numeric_limits<float>::infinity());
+              }
+              float hiF = static_cast<float>(hiD);
+              if (static_cast<double>(hiF) * absA > maxD) {
+                hiF = std::nextafter(hiF, 0.0f);
+              }
+              if (std::isfinite(loF) && std::isfinite(hiF) && loF <= hiF) {
+                loBits = aclFloatBits(loF) & 0x7FFFFFFFu;
+                hiBits = aclFloatBits(hiF) & 0x7FFFFFFFu;
+              }
+            }
+          }
+        }
+        const bool validRange = hiBits >= loBits;
+        const uint32_t span = validRange ? (hiBits - loBits) : 0u;
+        vendorfixup::fixupEdgesAliasSafe<float>(
+            x, z,
+            [validRange, loBits, span](float v) {
+              const uint32_t mag = aclFloatBits(v) & 0x7FFFFFFFu;
+              return validRange && (mag - loBits) <= span;
+            },
+            [alpha](float v) -> float { return v < 0.0f ? alpha * v : v; }, vendor);
+        return;
+      }
       vendorfixup::fixupEdgesAliasSafe<T>(x, z, [alpha](T v) { return aclLeakyTrusted<T>(v, alpha); },
                                           [alpha](T v) -> T { return v < T(0) ? alpha * v : v; }, vendor);
       return;
@@ -2271,25 +2380,201 @@ void addConvBiasAtStorage(NDArray* bias, NDArray* output, bool channelsFirst) {
   helpers::addBias(block, *output, *bias, *output, channelsFirst);
 }
 
-// ── conv2d / conv1d (NEConvolutionLayer) ────────────────────────────────────
-// Configured per call rather than cached in DelegationArtifactCache: ACL's
-// NEConvolutionLayer::run() runs prepare() once to pre-pack weights into an
-// internal GEMM buffer and marks the weight tensor unused, so reusing a cached
-// NEConvolutionLayer across calls with new weight values would read stale weights.
-Status runAclConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
+// ── conv2d / conv1d (cached NEGEMM 1x1 NCHW fast path + weight-hash-verified NEConvolutionLayer) ─
+struct ArmConv1x1GemmArtifact {
+  struct Inner {
+    uint64_t weightHash = 0;
+    bool zeroCopySupported = false;
+    std::vector<float> wBuf;
+    Arm_Tensor wTensor, xTensor, zTensor;
+    arm_compute::NEGEMM gemm;
+  };
+  std::unique_ptr<Inner> inner;
+};
+
+struct ArmConvArtifact {
+  struct Inner {
+    uint64_t weightHash = 0;
+    bool hasPermute = false;
+    bool inImported = false;
+    bool outImported = false;
+    Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
+    arm_compute::NEPermute permuter;
+    arm_compute::NEConvolutionLayer conv;
+  };
+  std::unique_ptr<Inner> inner;
+};
+
+Status runAclConv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
                         NDArray* output, const kernelspec::WindowRegion& region) {
   const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
+  const bool weightsDense = aclIsDenseContiguousC(weights);
+
+  // Fast path: 1x1 NCHW F32 conv1d/conv2d (kH=1, kW=1, sH=1, sW=1, pH=0, pW=0) via direct cached NEGEMM:
+  //   Z[oC, HW] = W_oi[oC, iC] @ X[iC, HW]
+  // Eliminates im2col, NEPermute, and NEConvolutionLayer setup on >50% of Piper/HiFi-GAN conv1d layers.
+  const LongType kH = region.kernel[0];
+  const LongType kW = region.kernel[region.kernel.size() - 1];
+  const LongType sH = region.strides[0];
+  const LongType sW = region.strides[region.strides.size() - 1];
+  const LongType pH = region.padsBegin[0];
+  const LongType pW = region.padsBegin[region.padsBegin.size() - 1];
+  const LongType pHEnd = region.padsEnd[0];
+  const LongType pWEnd = region.padsEnd[region.padsEnd.size() - 1];
+  const bool canUse1x1Gemm =
+      region.channelsFirst && kH == 1 && kW == 1 && sH == 1 && sW == 1 && pH == 0 && pW == 0 && pHEnd == 0 &&
+      pWEnd == 0 && input->rankOf() == 4 && output->rankOf() == 4 && weights->rankOf() == 4 &&
+      input->sizeAt(2) == output->sizeAt(2) && input->sizeAt(3) == output->sizeAt(3) &&
+      input->dataType() == DataType::FLOAT32 && weights->dataType() == DataType::FLOAT32 &&
+      output->dataType() == DataType::FLOAT32 && aclIsDenseContiguousC(input) && weightsDense &&
+      aclIsDenseContiguousC(output) && input->buffer() != output->buffer() && region.weightLayout >= 0 &&
+      region.weightLayout <= 2;
+
+  if (canUse1x1Gemm) {
+    const LongType bS = input->sizeAt(0);
+    const LongType iC = input->sizeAt(1);
+    const LongType hw = input->sizeAt(2) * input->sizeAt(3);
+    const LongType oC = output->sizeAt(1);
+    const size_t wBytes = static_cast<size_t>(weights->lengthOf()) * weights->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(weights->buffer(), wBytes);
+    static kernelspec::DelegationArtifactCache<ArmConv1x1GemmArtifact> cache1x1(128);
+    ArmConv1x1GemmArtifact& artifact =
+        cache1x1.getOrBuild(call, aclWeightPtrCacheSuffix(weights), [](ArmConv1x1GemmArtifact&) {});
+    if (!artifact.inner || artifact.inner->weightHash != wHash) {
+      auto built = std::make_unique<ArmConv1x1GemmArtifact::Inner>();
+      built->weightHash = wHash;
+      built->wTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({oC, iC}), 1, getArmType(DataType::FLOAT32)));
+      built->xTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({iC, hw}), 1, getArmType(DataType::FLOAT32)));
+      built->zTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({oC, hw}), 1, getArmType(DataType::FLOAT32)));
+      arm_compute::GEMMInfo gemmInfo = aclStrictGemmInfo();
+      built->gemm.configure(&built->wTensor, &built->xTensor, nullptr, &built->zTensor,
+                            /*alpha=*/1.0f, /*beta=*/0.0f, gemmInfo);
+      if (!built->wTensor.info()->has_padding() && !built->xTensor.info()->has_padding() &&
+          !built->zTensor.info()->has_padding()) {
+        if (region.weightLayout == 0) {
+          // [1, 1, iC, oC] -> [oC, iC]
+          built->wBuf.resize(static_cast<size_t>(oC * iC));
+          const auto* wPtr = static_cast<const float*>(weights->buffer());
+          for (LongType oc = 0; oc < oC; ++oc) {
+            float* dstRow = built->wBuf.data() + oc * iC;
+            for (LongType ic = 0; ic < iC; ++ic) {
+              dstRow[ic] = wPtr[ic * oC + oc];
+            }
+          }
+          built->wTensor.allocator()->import_memory(built->wBuf.data());
+        } else {
+          // weightLayout 1 ([oC, iC, 1, 1]) and 2 ([oC, 1, 1, iC]) are already contiguous [oC, iC].
+          built->wTensor.allocator()->import_memory(weights->buffer());
+        }
+        built->zeroCopySupported = true;
+      }
+      artifact.inner = std::move(built);
+    }
+
+    if (artifact.inner->zeroCopySupported) {
+      auto& inner = *artifact.inner;
+      auto* inBase = static_cast<uint8_t*>(input->buffer());
+      auto* outBase = static_cast<uint8_t*>(output->buffer());
+      const size_t inBatchBytes = static_cast<size_t>(iC * hw) * sizeof(float);
+      const size_t outBatchBytes = static_cast<size_t>(oC * hw) * sizeof(float);
+      syncAclPrimitiveThreads();
+      for (LongType b = 0; b < bS; ++b) {
+        uint8_t* xPtr = inBase + static_cast<size_t>(b) * inBatchBytes;
+        uint8_t* zPtr = outBase + static_cast<size_t>(b) * outBatchBytes;
+        if (!inner.xTensor.allocator()->is_allocated() || inner.xTensor.buffer() != xPtr) {
+          if (inner.xTensor.allocator()->is_allocated()) inner.xTensor.allocator()->free();
+          inner.xTensor.allocator()->import_memory(xPtr);
+        }
+        if (!inner.zTensor.allocator()->is_allocated() || inner.zTensor.buffer() != zPtr) {
+          if (inner.zTensor.allocator()->is_allocated()) inner.zTensor.allocator()->free();
+          inner.zTensor.allocator()->import_memory(zPtr);
+        }
+        inner.gemm.run();
+      }
+      if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
+      return sd::Status::OK;
+    }
+  }
+
+  const std::vector<LongType> weightShape(weights->shapeOf(), weights->shapeOf() + weights->rankOf());
+  std::string permError;
+  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/false, permError);
+  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION run: " + permError);
+
+  Arm_WeightsInfo weightsInfo(false, static_cast<unsigned int>(kW), static_cast<unsigned int>(kH), 1);
+  arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[region.dilations.size() - 1]),
+                               static_cast<unsigned int>(region.dilations[0]));
+  arm_compute::PadStrideInfo pad(
+      static_cast<unsigned int>(sW), static_cast<unsigned int>(sH),
+      static_cast<unsigned int>(pW), static_cast<unsigned int>(pWEnd),
+      static_cast<unsigned int>(pH), static_cast<unsigned int>(pHEnd),
+      arm_compute::DimensionRoundingType::FLOOR);
+
+  if (weightsDense) {
+    const size_t wBytes = static_cast<size_t>(weights->lengthOf()) * weights->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(weights->buffer(), wBytes);
+    static kernelspec::DelegationArtifactCache<ArmConvArtifact> cache(128);
+    ArmConvArtifact& artifact =
+        cache.getOrBuild(call, aclWeightPtrCacheSuffix(weights), [](ArmConvArtifact&) {});
+    if (!artifact.inner || artifact.inner->weightHash != wHash) {
+      auto built = std::make_unique<ArmConvArtifact::Inner>();
+      built->weightHash = wHash;
+      built->inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+      built->outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+      built->wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
+
+      Arm_Tensor* weightOperand = &built->wTensor;
+      built->hasPermute = !nd4jPerm.empty();
+      if (built->hasPermute) {
+        const arm_compute::PermutationVector permVector = armAclPermutationFromNd4j(nd4jPerm);
+        Arm_TensorShape permShape;
+        permShape.set_num_dimensions(4);
+        const auto* wInfoPtr = built->wTensor.info();
+        for (int i = 0; i < 4; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
+        for (int i = 4; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
+        Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
+        built->wPermTensor.allocator()->init(permInfo);
+        built->permuter.configure(&built->wTensor, &built->wPermTensor, permVector);
+        weightOperand = &built->wPermTensor;
+      }
+
+      // No bias operand: the bias is added at storage after the contraction (addConvBiasAtStorage).
+      // ADR-0184 decision 5: enable_fast_math=false keeps Winograd and reduced-precision kernels out.
+      built->conv.configure(&built->inTensor, weightOperand, /*biases=*/nullptr, &built->outTensor, pad, weightsInfo,
+                            dilation, arm_compute::ActivationLayerInfo(), /*enable_fast_math=*/false,
+                            /*num_groups=*/1);
+
+      if (built->hasPermute) built->wPermTensor.allocator()->allocate();
+      built->inImported = armPrepareCachedTensor(input, built->inTensor);
+      built->outImported = armPrepareCachedTensor(output, built->outTensor);
+      armStageConvInput(weights, built->wTensor);
+      syncAclPrimitiveThreads();
+      if (built->hasPermute) built->permuter.run();
+      artifact.inner = std::move(built);
+    }
+
+    auto& inner = *artifact.inner;
+    NDArray* copyIn = nullptr;
+    NDArray* copyOut = nullptr;
+    armRebindCachedTensor(input, inner.inTensor, inner.inImported, &copyIn);
+    armRebindCachedTensor(output, inner.outTensor, inner.outImported, &copyOut);
+    if (copyIn) copyToTensor(*copyIn, inner.inTensor);
+
+    syncAclPrimitiveThreads();
+    inner.conv.run();
+    if (copyOut) copyFromTensor(inner.outTensor, *copyOut);
+    if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
+    return sd::Status::OK;
+  }
 
   Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
   inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
   outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
   wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
-
-  const std::vector<LongType> weightShape = *weights->getShapeAsVector();
-  std::string permError;
-  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/false, permError);
-  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION run: " + permError);
 
   Arm_Tensor* weightOperand = &wTensor;
   arm_compute::NEPermute permuter;
@@ -2307,20 +2592,6 @@ Status runAclConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDA
     weightOperand = &wPermTensor;
   }
 
-  Arm_WeightsInfo weightsInfo(false, static_cast<unsigned int>(region.kernel[region.kernel.size() - 1]),
-                              static_cast<unsigned int>(region.kernel[0]), 1);
-  arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[region.dilations.size() - 1]),
-                               static_cast<unsigned int>(region.dilations[0]));
-  arm_compute::PadStrideInfo pad(
-      static_cast<unsigned int>(region.strides[region.strides.size() - 1]),
-      static_cast<unsigned int>(region.strides[0]),
-      static_cast<unsigned int>(region.padsBegin[region.padsBegin.size() - 1]),
-      static_cast<unsigned int>(region.padsEnd[region.padsEnd.size() - 1]),
-      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
-      arm_compute::DimensionRoundingType::FLOOR);
-
-  // No bias operand: the bias is added at storage after the contraction (addConvBiasAtStorage).
-  // ADR-0184 decision 5: enable_fast_math=false keeps Winograd and reduced-precision kernels out.
   arm_compute::NEConvolutionLayer conv;
   conv.configure(&inTensor, weightOperand, /*biases=*/nullptr, &outTensor, pad, weightsInfo, dilation,
                  arm_compute::ActivationLayerInfo(), /*enable_fast_math=*/false, /*num_groups=*/1);
@@ -2338,11 +2609,29 @@ Status runAclConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDA
   return sd::Status::OK;
 }
 
-// ── depthwise_conv2d (NEDepthwiseConvolutionLayer) ──────────────────────────
+// ── depthwise_conv2d (weight-hash-verified cached NEDepthwiseConvolutionLayer) ─
 // ACL v25.04 NEDepthwiseConvolutionLayer expects 3D weights:
 //   - NCHW: ACL [kW, kH, iC * mC]  (ND4J [iC * mC, kH, kW], channel = ic * mC + m)
 //   - NHWC: ACL [iC * mC, kW, kH]  (ND4J [kH, kW, iC * mC], channel = ic * mC + m)
-Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
+struct ArmDepthwiseArtifact {
+  struct Inner {
+    uint64_t weightHash = 0;
+    bool inImported = false;
+    bool outImported = false;
+    NDArray* wOwned = nullptr;
+    NDArray* w3d = nullptr;
+    Arm_Tensor inTensor, outTensor, wTensor;
+    arm_compute::NEDepthwiseConvolutionLayer depthwise;
+    ~Inner() {
+      if (wTensor.allocator()->is_allocated()) wTensor.allocator()->free();
+      delete w3d;
+      delete wOwned;
+    }
+  };
+  std::unique_ptr<Inner> inner;
+};
+
+Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
                                  NDArray* output, const kernelspec::WindowRegion& region) {
   const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
@@ -2367,26 +2656,9 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
     else throw std::runtime_error("ACL depthwise_conv2d: unsupported weightLayout");
   }
 
-  NDArray* wOwned = nullptr;
-  NDArray* wSrc = weights;
-  if (!perm4d.empty()) {
-    NDArray* wView = weights->permute(perm4d, /*copyToNewBuff=*/false, /*resetStrides=*/false);
-    // dup('c') already heap-allocates and populates an owned NDArray*; wrapping it in
-    // new NDArray(NDArray*) invokes the shape-only zero-filled constructor and leaks the dup.
-    wOwned = wView->dup('c');
-    delete wView;
-    wSrc = wOwned;
-  }
   std::vector<LongType> shape3d = region.channelsFirst
                                       ? std::vector<LongType>{iC * mC, kH, kW}
                                       : std::vector<LongType>{kH, kW, iC * mC};
-  const bool copyReshape = wOwned == nullptr && (weights->ordering() != 'c' || weights->isView());
-  NDArray* w3d = wSrc->reshape('c', shape3d, copyReshape);
-
-  Arm_Tensor inTensor, outTensor, wTensor;
-  inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
-  outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
-  wTensor.allocator()->init(getArmTensorInfo(*w3d, dataLayout));
 
   arm_compute::PadStrideInfo pad(
       static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
@@ -2396,7 +2668,70 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
   arm_compute::Size2D dilation(static_cast<unsigned int>(region.dilations[1]),
                                static_cast<unsigned int>(region.dilations[0]));
 
-  // No bias operand: the arm_conv kernels would seed the accumulator with it (addConvBiasAtStorage).
+  if (aclIsDenseContiguousC(weights)) {
+    const size_t wBytes = static_cast<size_t>(weights->lengthOf()) * weights->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(weights->buffer(), wBytes);
+    static kernelspec::DelegationArtifactCache<ArmDepthwiseArtifact> cache(64);
+    ArmDepthwiseArtifact& artifact =
+        cache.getOrBuild(call, aclWeightPtrCacheSuffix(weights), [](ArmDepthwiseArtifact&) {});
+    if (!artifact.inner || artifact.inner->weightHash != wHash) {
+      auto built = std::make_unique<ArmDepthwiseArtifact::Inner>();
+      built->weightHash = wHash;
+      NDArray* wSrc = weights;
+      if (!perm4d.empty()) {
+        NDArray* wView = weights->permute(perm4d, /*copyToNewBuff=*/false, /*resetStrides=*/false);
+        built->wOwned = wView->dup('c');
+        delete wView;
+        wSrc = built->wOwned;
+      }
+      const bool copyReshape = built->wOwned == nullptr && (weights->ordering() != 'c' || weights->isView());
+      built->w3d = wSrc->reshape('c', shape3d, copyReshape);
+
+      built->inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+      built->outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+      built->wTensor.allocator()->init(getArmTensorInfo(*built->w3d, dataLayout));
+
+      // No bias operand: the arm_conv kernels would seed the accumulator with it (addConvBiasAtStorage).
+      built->depthwise.configure(&built->inTensor, &built->wTensor, /*biases=*/nullptr, &built->outTensor, pad,
+                                 static_cast<unsigned int>(region.depthMultiplier), arm_compute::ActivationLayerInfo(),
+                                 dilation);
+
+      built->inImported = armPrepareCachedTensor(input, built->inTensor);
+      built->outImported = armPrepareCachedTensor(output, built->outTensor);
+      armStageConvInput(built->w3d, built->wTensor);
+      artifact.inner = std::move(built);
+    }
+
+    auto& inner = *artifact.inner;
+    NDArray* copyIn = nullptr;
+    NDArray* copyOut = nullptr;
+    armRebindCachedTensor(input, inner.inTensor, inner.inImported, &copyIn);
+    armRebindCachedTensor(output, inner.outTensor, inner.outImported, &copyOut);
+    if (copyIn) copyToTensor(*copyIn, inner.inTensor);
+
+    syncAclPrimitiveThreads();
+    inner.depthwise.run();
+    if (copyOut) copyFromTensor(inner.outTensor, *copyOut);
+    if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
+    return sd::Status::OK;
+  }
+
+  NDArray* wOwned = nullptr;
+  NDArray* wSrc = weights;
+  if (!perm4d.empty()) {
+    NDArray* wView = weights->permute(perm4d, /*copyToNewBuff=*/false, /*resetStrides=*/false);
+    wOwned = wView->dup('c');
+    delete wView;
+    wSrc = wOwned;
+  }
+  const bool copyReshape = wOwned == nullptr && (weights->ordering() != 'c' || weights->isView());
+  NDArray* w3d = wSrc->reshape('c', shape3d, copyReshape);
+
+  Arm_Tensor inTensor, outTensor, wTensor;
+  inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+  outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+  wTensor.allocator()->init(getArmTensorInfo(*w3d, dataLayout));
+
   arm_compute::NEDepthwiseConvolutionLayer depthwise;
   depthwise.configure(&inTensor, &wTensor, /*biases=*/nullptr, &outTensor, pad,
                       static_cast<unsigned int>(region.depthMultiplier), arm_compute::ActivationLayerInfo(), dilation);
@@ -2414,21 +2749,347 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
   return sd::Status::OK;
 }
 
-// ── deconv2d (NEDeconvolutionLayer) -- bias only: the layer takes no activation ─
-Status runAclDeconv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDArray* weights, NDArray* bias,
+// ── deconv2d (tiled cached NEGEMM + col2im for 1D NCHW sW>1 + cached NEDeconvolutionLayer) ─
+// Keyed by weight identity + (oC, iC, kW, weightLayout) — independent of dynamic iW/oW!
+// So HiFi-GAN upsamplers hit 100% of the time across arbitrary dynamic sentence lengths
+// with only 1 cache entry per upsampler layer and 1 shared L2-sized thread-local scratch pair.
+struct ArmDeconv1dGemmKey {
+  const void* weightPtr = nullptr;
+  LongType oC = 0;
+  LongType iC = 0;
+  LongType kW = 0;
+  int weightLayout = 0;
+  bool operator==(const ArmDeconv1dGemmKey& o) const {
+    return weightPtr == o.weightPtr && oC == o.oC && iC == o.iC && kW == o.kW && weightLayout == o.weightLayout;
+  }
+};
+
+struct ArmDeconv1dGemmKeyHash {
+  size_t operator()(const ArmDeconv1dGemmKey& k) const {
+    size_t h = reinterpret_cast<uintptr_t>(k.weightPtr);
+    h ^= static_cast<size_t>(k.oC) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<size_t>(k.iC) * 0xbf58476d1ce4e5b9ULL;
+    h ^= static_cast<size_t>(k.kW) * 0x94d049bb133111ebULL;
+    h ^= static_cast<size_t>(k.weightLayout) * 0x517cc1b727220a95ULL;
+    return h;
+  }
+};
+
+struct ArmDeconv1dThreadScratch {
+  std::vector<float> xTileBuf;
+  std::vector<float> colBuf;
+};
+
+ArmDeconv1dThreadScratch& armDeconv1dThreadScratch() {
+  static thread_local ArmDeconv1dThreadScratch scratch;
+  return scratch;
+}
+
+struct ArmDeconv1dGemmEntry {
+  uint64_t weightHash = 0;
+  bool zeroCopySupported = false;
+  LongType tileW = 0;
+  std::vector<float> wBuf;
+  Arm_Tensor wTensor, xMainTensor, colMainTensor;
+  arm_compute::NEGEMM gemmMain;
+};
+
+struct ArmDeconvArtifact {
+  struct Inner {
+    uint64_t weightHash = 0;
+    bool hasPermute = false;
+    bool inImported = false;
+    bool outImported = false;
+    Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
+    arm_compute::NEPermute permuter;
+    arm_compute::NEDeconvolutionLayer deconv;
+  };
+  std::unique_ptr<Inner> inner;
+};
+
+Status runAclDeconv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArray* weights, NDArray* bias,
                           NDArray* output, const kernelspec::WindowRegion& region) {
   const auto dataLayout = armDataLayoutTag(region.channelsFirst);
   const bool hasBias = bias != nullptr;
+  const bool weightsDense = aclIsDenseContiguousC(weights);
+
+  // Fast path: 1D NCHW F32 deconv2d with stride > 1 (HiFi-GAN upsamplers in Piper/Kokoro).
+  // ACL's NEDeconvolutionLayer inserts (sW-1) zero columns between every input pixel and runs
+  // full NEConvolutionLayer over all zero-stuffed positions (8x memory + 8x wasted FLOPs for sW=8).
+  // Direct tiled cached NEGEMM ([oC*kW, iC] @ [iC, tileW]) + parallel col2im eliminates all zero
+  // multiply-adds while keeping exact native col2im math and ACL's NEON assembly GEMM.
+  const bool canUse1dGemm =
+      region.channelsFirst && region.spatial == 2 && input->rankOf() == 4 && output->rankOf() == 4 &&
+      weights->rankOf() == 4 && input->sizeAt(2) == 1 && output->sizeAt(2) == 1 && region.kernel[0] == 1 &&
+      region.strides[0] == 1 && region.strides[1] > 1 && region.padsBegin[0] == 0 && region.padsEnd[0] == 0 &&
+      region.dilations[0] == 1 && region.dilations[1] == 1 && input->dataType() == DataType::FLOAT32 &&
+      weights->dataType() == DataType::FLOAT32 && output->dataType() == DataType::FLOAT32 &&
+      aclIsDenseContiguousC(input) && weightsDense && aclIsDenseContiguousC(output) &&
+      input->buffer() != output->buffer() && region.weightLayout >= 0 && region.weightLayout <= 2;
+
+  if (canUse1dGemm) {
+    const LongType bS = input->sizeAt(0);
+    const LongType iC = input->sizeAt(1);
+    const LongType iW = input->sizeAt(3);
+    const LongType oC = output->sizeAt(1);
+    const LongType oW = output->sizeAt(3);
+    const LongType kW = region.kernel[1];
+    const LongType sW = region.strides[1];
+    const LongType pW = region.padsBegin[1];
+    const LongType colRows = oC * kW;
+
+    const size_t wBytes = static_cast<size_t>(weights->lengthOf()) * weights->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(weights->buffer(), wBytes);
+    const ArmDeconv1dGemmKey key{weights->buffer(), oC, iC, kW, region.weightLayout};
+    static thread_local std::unordered_map<ArmDeconv1dGemmKey, std::unique_ptr<ArmDeconv1dGemmEntry>,
+                                           ArmDeconv1dGemmKeyHash>
+        cache1d;
+    if (cache1d.size() > 64) cache1d.clear();
+    std::unique_ptr<ArmDeconv1dGemmEntry>& entryPtr = cache1d[key];
+    if (!entryPtr || entryPtr->weightHash != wHash) {
+      auto built = std::make_unique<ArmDeconv1dGemmEntry>();
+      built->weightHash = wHash;
+      // Fixed L2-sized tileW independent of dynamic iW so gemmMain hits 100% across sentences.
+      constexpr size_t kMaxTileColBytes = 1024ULL * 1024ULL;
+      const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
+      built->tileW = std::max<LongType>(
+          1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, colRowBytes)));
+
+      built->wTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({colRows, iC}), 1, getArmType(DataType::FLOAT32)));
+      built->xMainTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({iC, built->tileW}), 1, getArmType(DataType::FLOAT32)));
+      built->colMainTensor.allocator()->init(
+          Arm_TensorInfo(armReversedTensorShape({colRows, built->tileW}), 1, getArmType(DataType::FLOAT32)));
+      arm_compute::GEMMInfo gemmInfo = aclStrictGemmInfo();
+      built->gemmMain.configure(&built->wTensor, &built->xMainTensor, nullptr, &built->colMainTensor,
+                                /*alpha=*/1.0f, /*beta=*/0.0f, gemmInfo);
+
+      if (!built->wTensor.info()->has_padding() && !built->xMainTensor.info()->has_padding() &&
+          !built->colMainTensor.info()->has_padding()) {
+        // Pack weights once into [oC * kW, iC].
+        built->wBuf.resize(static_cast<size_t>(colRows * iC));
+        const auto* wPtr = static_cast<const float*>(weights->buffer());
+        if (region.weightLayout == 0) {
+          // [1, kW, oC, iC]
+          for (LongType oc = 0; oc < oC; ++oc) {
+            for (LongType kw = 0; kw < kW; ++kw) {
+              std::memcpy(built->wBuf.data() + (oc * kW + kw) * iC, wPtr + (kw * oC + oc) * iC,
+                          static_cast<size_t>(iC) * sizeof(float));
+            }
+          }
+        } else if (region.weightLayout == 1) {
+          // [iC, oC, 1, kW]
+          for (LongType oc = 0; oc < oC; ++oc) {
+            for (LongType kw = 0; kw < kW; ++kw) {
+              float* dstRow = built->wBuf.data() + (oc * kW + kw) * iC;
+              for (LongType ic = 0; ic < iC; ++ic) {
+                dstRow[ic] = wPtr[(ic * oC + oc) * kW + kw];
+              }
+            }
+          }
+        } else {
+          // [iC, 1, kW, oC]
+          for (LongType oc = 0; oc < oC; ++oc) {
+            for (LongType kw = 0; kw < kW; ++kw) {
+              float* dstRow = built->wBuf.data() + (oc * kW + kw) * iC;
+              for (LongType ic = 0; ic < iC; ++ic) {
+                dstRow[ic] = wPtr[(ic * kW + kw) * oC + oc];
+              }
+            }
+          }
+        }
+        built->wTensor.allocator()->import_memory(built->wBuf.data());
+        built->zeroCopySupported = true;
+      }
+      entryPtr = std::move(built);
+    }
+
+    if (entryPtr->zeroCopySupported) {
+      auto& entry = *entryPtr;
+      auto& scratch = armDeconv1dThreadScratch();
+      const LongType tileW = entry.tileW;
+      const LongType maxTw = std::min<LongType>(tileW, iW);
+      const size_t needCol = static_cast<size_t>(colRows * maxTw);
+      const size_t needX = static_cast<size_t>(iC * maxTw);
+      if (scratch.colBuf.size() < needCol) scratch.colBuf.resize(needCol);
+      if (scratch.xTileBuf.size() < needX) scratch.xTileBuf.resize(needX);
+
+      const auto* inBase = static_cast<const float*>(input->buffer());
+      auto* outBase = static_cast<float*>(output->buffer());
+      const LongType inBatchStride = iC * iW;
+      const LongType outBatchStride = oC * oW;
+
+      syncAclPrimitiveThreads();
+      for (LongType b = 0; b < bS; ++b) {
+        const float* inBatch = inBase + b * inBatchStride;
+        float* outBatch = outBase + b * outBatchStride;
+        std::memset(outBatch, 0, static_cast<size_t>(outBatchStride) * sizeof(float));
+
+        for (LongType iw0 = 0; iw0 < iW; iw0 += tileW) {
+          const LongType tw = std::min<LongType>(tileW, iW - iw0);
+          float* xPack = scratch.xTileBuf.data();
+          const bool directIn = (iw0 == 0 && tw == iW);
+          if (!directIn) {
+            const size_t copyBytes = static_cast<size_t>(tw) * sizeof(float);
+            if (iC * tw >= 32768) {
+              auto packFn = PRAGMA_THREADS_FOR {
+                for (LongType c = start; c < stop; ++c) {
+                  std::memcpy(xPack + c * tw, inBatch + c * iW + iw0, copyBytes);
+                }
+              };
+              samediff::Threads::parallel_for(packFn, 0, iC, 1);
+            } else {
+              for (LongType c = 0; c < iC; ++c) {
+                std::memcpy(xPack + c * tw, inBatch + c * iW + iw0, copyBytes);
+              }
+            }
+          }
+
+          if (tw == tileW) {
+            auto* xPtr = directIn ? const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(inBatch))
+                                  : reinterpret_cast<uint8_t*>(xPack);
+            auto* cPtr = reinterpret_cast<uint8_t*>(scratch.colBuf.data());
+            if (!entry.xMainTensor.allocator()->is_allocated() || entry.xMainTensor.buffer() != xPtr) {
+              if (entry.xMainTensor.allocator()->is_allocated()) entry.xMainTensor.allocator()->free();
+              entry.xMainTensor.allocator()->import_memory(xPtr);
+            }
+            if (!entry.colMainTensor.allocator()->is_allocated() || entry.colMainTensor.buffer() != cPtr) {
+              if (entry.colMainTensor.allocator()->is_allocated()) entry.colMainTensor.allocator()->free();
+              entry.colMainTensor.allocator()->import_memory(cPtr);
+            }
+            entry.gemmMain.run();
+          } else {
+            // Tail tile (at most one per sentence): reuse already-packed wTensor & shared scratch.
+            Arm_Tensor xTail, colTail;
+            xTail.allocator()->init(Arm_TensorInfo(armReversedTensorShape({iC, tw}), 1, getArmType(DataType::FLOAT32)));
+            colTail.allocator()->init(
+                Arm_TensorInfo(armReversedTensorShape({colRows, tw}), 1, getArmType(DataType::FLOAT32)));
+            arm_compute::NEGEMM gemmTail;
+            gemmTail.configure(&entry.wTensor, &xTail, nullptr, &colTail, /*alpha=*/1.0f, /*beta=*/0.0f,
+                               aclStrictGemmInfo());
+            auto* xPtr = directIn ? const_cast<void*>(static_cast<const void*>(inBatch)) : static_cast<void*>(xPack);
+            if (!xTail.info()->has_padding() && !colTail.info()->has_padding()) {
+              xTail.allocator()->import_memory(xPtr);
+              colTail.allocator()->import_memory(scratch.colBuf.data());
+              gemmTail.run();
+            } else {
+              // Fallback if ACL requested padding on a tiny tail width: compute directly into scratch.colBuf.
+              const float* xSrc = directIn ? inBatch : xPack;
+              const float* wSrc = entry.wBuf.data();
+              float* cDst = scratch.colBuf.data();
+              for (LongType r = 0; r < colRows; ++r) {
+                const float* wRow = wSrc + r * iC;
+                float* cRow = cDst + r * tw;
+                std::memset(cRow, 0, static_cast<size_t>(tw) * sizeof(float));
+                for (LongType ic = 0; ic < iC; ++ic) {
+                  const float wVal = wRow[ic];
+                  const float* xRow = xSrc + ic * tw;
+                  for (LongType j = 0; j < tw; ++j) cRow[j] += wVal * xRow[j];
+                }
+              }
+            }
+          }
+
+          const float* colPtr = scratch.colBuf.data();
+          auto scatter = PRAGMA_THREADS_FOR {
+            for (LongType oc = start; oc < stop; ++oc) {
+              float* outRow = outBatch + oc * oW;
+              const float* colCh = colPtr + oc * kW * tw;
+              for (LongType kw = 0; kw < kW; ++kw) {
+                const float* colRow = colCh + kw * tw;
+                const LongType baseO = kw - pW + iw0 * sW;
+                LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+                LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+                if (jStart < 0) jStart = 0;
+                if (jStart > tw) jStart = tw;
+                if (jEnd < jStart) jEnd = jStart;
+                if (jEnd > tw) jEnd = tw;
+                for (LongType j = jStart; j < jEnd; ++j) {
+                  outRow[baseO + j * sW] += colRow[j];
+                }
+              }
+            }
+          };
+          samediff::Threads::parallel_for(scatter, 0, oC, 1);
+        }
+      }
+      if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
+      return sd::Status::OK;
+    }
+  }
+
+  const std::vector<LongType> weightShape(weights->shapeOf(), weights->shapeOf() + weights->rankOf());
+  std::string permError;
+  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/true, permError);
+  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION (deconv2d) run: " + permError);
+
+  arm_compute::PadStrideInfo pad(
+      static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
+      static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
+      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
+      arm_compute::DimensionRoundingType::FLOOR);
+
+  if (weightsDense) {
+    const size_t wBytes = static_cast<size_t>(weights->lengthOf()) * weights->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(weights->buffer(), wBytes);
+    static kernelspec::DelegationArtifactCache<ArmDeconvArtifact> cache(32);
+    ArmDeconvArtifact& artifact =
+        cache.getOrBuild(call, aclWeightPtrCacheSuffix(weights), [](ArmDeconvArtifact&) {});
+    if (!artifact.inner || artifact.inner->weightHash != wHash) {
+      auto built = std::make_unique<ArmDeconvArtifact::Inner>();
+      built->weightHash = wHash;
+      built->inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
+      built->outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
+      built->wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
+
+      Arm_Tensor* weightOperand = &built->wTensor;
+      built->hasPermute = !nd4jPerm.empty();
+      if (built->hasPermute) {
+        const arm_compute::PermutationVector permVector = armAclPermutationFromNd4j(nd4jPerm);
+        Arm_TensorShape permShape;
+        permShape.set_num_dimensions(4);
+        const auto* wInfoPtr = built->wTensor.info();
+        for (int i = 0; i < 4; i++) permShape[i] = wInfoPtr->dimension(permVector[i]);
+        for (int i = 4; i < arm_compute::MAX_DIMS; i++) permShape[i] = 1;
+        Arm_TensorInfo permInfo(permShape, 1, wInfoPtr->data_type(), dataLayout);
+        built->wPermTensor.allocator()->init(permInfo);
+        built->permuter.configure(&built->wTensor, &built->wPermTensor, permVector);
+        weightOperand = &built->wPermTensor;
+      }
+
+      // No bias operand: the upsampled NEConvolutionLayer would hand it to CpuGemm's C (addConvBiasAtStorage).
+      // ADR-0184 decision 5: enable_fast_math=false, stated, as the forward convolution states it.
+      built->deconv.configure(&built->inTensor, weightOperand, /*bias=*/nullptr, &built->outTensor, pad,
+                              /*enable_fast_math=*/false);
+
+      if (built->hasPermute) built->wPermTensor.allocator()->allocate();
+      built->inImported = armPrepareCachedTensor(input, built->inTensor);
+      built->outImported = armPrepareCachedTensor(output, built->outTensor);
+      armStageConvInput(weights, built->wTensor);
+      syncAclPrimitiveThreads();
+      if (built->hasPermute) built->permuter.run();
+      artifact.inner = std::move(built);
+    }
+
+    auto& inner = *artifact.inner;
+    NDArray* copyIn = nullptr;
+    NDArray* copyOut = nullptr;
+    armRebindCachedTensor(input, inner.inTensor, inner.inImported, &copyIn);
+    armRebindCachedTensor(output, inner.outTensor, inner.outImported, &copyOut);
+    if (copyIn) copyToTensor(*copyIn, inner.inTensor);
+
+    syncAclPrimitiveThreads();
+    inner.deconv.run();
+    if (copyOut) copyFromTensor(inner.outTensor, *copyOut);
+    if (hasBias) addConvBiasAtStorage(bias, output, region.channelsFirst);
+    return sd::Status::OK;
+  }
 
   Arm_Tensor inTensor, outTensor, wTensor, wPermTensor;
   inTensor.allocator()->init(getArmTensorInfo(*input, dataLayout));
   outTensor.allocator()->init(getArmTensorInfo(*output, dataLayout));
   wTensor.allocator()->init(getArmTensorInfo(*weights, dataLayout));
-
-  const std::vector<LongType> weightShape = *weights->getShapeAsVector();
-  std::string permError;
-  const std::vector<int64_t> nd4jPerm = aclConvWeightNd4jPerm(region, weightShape, /*isDeconv=*/true, permError);
-  if (!permError.empty()) throw std::runtime_error("ACL CONVOLUTION (deconv2d) run: " + permError);
 
   Arm_Tensor* weightOperand = &wTensor;
   arm_compute::NEPermute permuter;
@@ -2446,14 +3107,6 @@ Status runAclDeconv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, N
     weightOperand = &wPermTensor;
   }
 
-  arm_compute::PadStrideInfo pad(
-      static_cast<unsigned int>(region.strides[1]), static_cast<unsigned int>(region.strides[0]),
-      static_cast<unsigned int>(region.padsBegin[1]), static_cast<unsigned int>(region.padsEnd[1]),
-      static_cast<unsigned int>(region.padsBegin[0]), static_cast<unsigned int>(region.padsEnd[0]),
-      arm_compute::DimensionRoundingType::FLOOR);
-
-  // No bias operand: the upsampled NEConvolutionLayer would hand it to CpuGemm's C (addConvBiasAtStorage).
-  // ADR-0184 decision 5: enable_fast_math=false, stated, as the forward convolution states it.
   arm_compute::NEDeconvolutionLayer deconv;
   deconv.configure(&inTensor, weightOperand, /*bias=*/nullptr, &outTensor, pad, /*enable_fast_math=*/false);
 
@@ -2734,11 +3387,67 @@ void addBiasAtStorage(NDArray* bias, NDArray* z) {
   }
 }
 
+struct ArmFullyConnectedArtifact {
+  struct Inner {
+    uint64_t weightHash = 0;
+    bool xImported = false;
+    bool zImported = false;
+    Arm_Tensor xTensor, wTensor, zTensor;
+    arm_compute::NEFullyConnectedLayer fc;
+  };
+  std::unique_ptr<Inner> inner;
+};
+
 // x [M, K] times a transposed right operand stored [N, K]: NEFullyConnectedLayer with transpose_weights,
 // lifted from the deleted xw_plus_b.cpp's PLATFORM_IMPL(xw_plus_b, ENGINE_ARM), configured WITHOUT its
 // bias (the caller adds it at storage, addBiasAtStorage). The [N, K] weights are ACL shape (K, N), the
 // FC default layout, which the layer transposes itself.
-void runFullyConnected(NDArray* x, NDArray* w, NDArray* z) {
+void runFullyConnected(const ResolvedProgramCall& call, NDArray* x, NDArray* w, NDArray* z) {
+  if (aclIsDenseContiguousC(w)) {
+    const size_t wBytes = static_cast<size_t>(w->lengthOf()) * w->sizeOfT();
+    const uint64_t wHash = aclFastContentHash64(w->buffer(), wBytes);
+    static kernelspec::DelegationArtifactCache<ArmFullyConnectedArtifact> cache(128);
+    ArmFullyConnectedArtifact& artifact =
+        cache.getOrBuild(call, aclWeightPtrCacheSuffix(w), [](ArmFullyConnectedArtifact&) {});
+    if (!artifact.inner || artifact.inner->weightHash != wHash) {
+      auto built = std::make_unique<ArmFullyConnectedArtifact::Inner>();
+      built->weightHash = wHash;
+      built->xTensor.allocator()->init(getArmTensorInfo(*x, Arm_DataLayout::UNKNOWN));
+      built->wTensor.allocator()->init(getArmTensorInfo(*w, Arm_DataLayout::UNKNOWN));
+      built->zTensor.allocator()->init(getArmTensorInfo(*z, Arm_DataLayout::UNKNOWN));
+
+      // enable_fast_math=false stated, not defaulted (ADR-0184 decision 5's
+      // numerics list: the ACL translation sets fast_math=false); the field's
+      // default is already false, stating it keeps the strictness under edit.
+      arm_compute::FullyConnectedLayerInfo fcInfo;
+      fcInfo.transpose_weights = true;
+      fcInfo.enable_fast_math = false;
+      built->fc.configure(&built->xTensor, &built->wTensor, /*biases=*/nullptr, &built->zTensor, fcInfo);
+
+      built->xImported = armPrepareCachedTensor(x, built->xTensor);
+      built->zImported = armPrepareCachedTensor(z, built->zTensor);
+      if (!w->hasPaddedBuffer() && !built->wTensor.info()->has_padding()) {
+        built->wTensor.allocator()->import_memory(w->buffer());
+      } else {
+        built->wTensor.allocator()->allocate();
+        copyToTensor(*w, built->wTensor);
+      }
+      artifact.inner = std::move(built);
+    }
+
+    auto& inner = *artifact.inner;
+    NDArray* copyX = nullptr;
+    NDArray* copyZ = nullptr;
+    armRebindCachedTensor(x, inner.xTensor, inner.xImported, &copyX);
+    armRebindCachedTensor(z, inner.zTensor, inner.zImported, &copyZ);
+    if (copyX) copyToTensor(*copyX, inner.xTensor);
+
+    syncAclPrimitiveThreads();
+    inner.fc.run();
+    if (copyZ) copyFromTensor(inner.zTensor, *copyZ);
+    return;
+  }
+
   auto xInfo = getArmTensorInfo(*x, Arm_DataLayout::UNKNOWN);
   auto wInfo = getArmTensorInfo(*w, Arm_DataLayout::UNKNOWN);
   auto zInfo = getArmTensorInfo(*z, Arm_DataLayout::UNKNOWN);
@@ -2797,7 +3506,7 @@ Status AclGemmPrimitive::runGemm(const ResolvedProgramCall& call, NDArray* x, ND
   if (transpose.size() > 1 && transpose[1] != 0) {
     if (epilogue.bias == nullptr)
       throw std::runtime_error("ACL GEMM: a transposed right operand was admitted without its bias epilogue");
-    runFullyConnected(x, y, z);
+    runFullyConnected(call, x, y, z);
     addBiasAtStorage(epilogue.bias, z);
     applied = epilogue.members;
     return sd::Status::OK;

@@ -1046,12 +1046,17 @@ Status AclGraphBackend::executeSegment(
       array->dataBuffer()->allocatePrimary();
     }
     if (array->buffer() == nullptr) return false;
-    if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
     if (!array->hasPaddedBuffer() && !tensor->info()->has_padding() &&
         kernelspec::vendorTensorLayoutOf(*array).isDenseC()) {
+      if (tensor->allocator()->is_allocated() &&
+          tensor->buffer() == static_cast<uint8_t*>(array->buffer())) {
+        return true;
+      }
+      if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
       return static_cast<bool>(
           tensor->allocator()->import_memory(array->buffer()));
     }
+    if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
     tensor->allocator()->allocate();
     // Existing payload may be an aliased input. A newly materialized output
     // has no value to stage; ACL writes it before downstream functions read it.
@@ -1153,6 +1158,9 @@ Status AclGraphBackend::executeSegment(
     const std::string value = std::string(alias.external ? "external input " : "slot ") + std::to_string(alias.index);
     if (alias.root->buffer() == nullptr || !alias.root->allocator()->is_allocated()) {
       return fail("ACL typed alias has no buffer to share: its root tensor for " + value + " is unbound");
+    }
+    if (alias.tensor->allocator()->is_allocated() && alias.tensor->buffer() == alias.root->buffer()) {
+      continue;
     }
     if (alias.tensor->allocator()->is_allocated()) alias.tensor->allocator()->free();
     if (!static_cast<bool>(alias.tensor->allocator()->import_memory(alias.root->buffer()))) {

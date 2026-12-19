@@ -2375,13 +2375,180 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     return kernelspec::vendorOperandRejection(rule, {x, y, z});
   }
 
-  // The built primitive for one (call, attached epilogue):
-  // descriptors and the dnnl::matmul, never a buffer address.
+  static bool matmulIsDenseC(NDArray* array) {
+    return array != nullptr && !array->hasPaddedBuffer() && shape::isDenseRowMajor(array->shapeInfo());
+  }
+
+  static uint64_t matmulFastHash64(const void* data, size_t bytes) {
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0x517cc1b727220a95ULL;
+    const auto* p = static_cast<const uint8_t*>(data);
+    size_t i = 0;
+    for (; i + 32 <= bytes; i += 32) {
+      uint64_t w0, w1, w2, w3;
+      std::memcpy(&w0, p + i, 8);
+      std::memcpy(&w1, p + i + 8, 8);
+      std::memcpy(&w2, p + i + 16, 8);
+      std::memcpy(&w3, p + i + 24, 8);
+      h0 = (h0 ^ w0) * 0x9e3779b185ebca87ULL;
+      h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4fULL;
+      h2 = (h2 ^ w2) * 0x165667b19e3779f9ULL;
+      h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ULL;
+    }
+    for (; i + 8 <= bytes; i += 8) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      h0 = (h0 ^ w) * 0x9e3779b185ebca87ULL;
+    }
+    for (; i < bytes; ++i) {
+      h1 = (h1 ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+    }
+    uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebULL) ^ (h2 * 0xbf58476d1ce4e5b9ULL) ^ (h3 * 0x517cc1b727220a95ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+  }
+
+  struct MatmulScratchBuffer {
+    static constexpr size_t kMaxRetainedBytes = 16ULL * 1024ULL * 1024ULL;
+    std::vector<uint8_t> retained;
+
+    void* acquire(size_t bytes, std::vector<uint8_t>& transient) {
+      const size_t need = bytes + 64u;
+      std::vector<uint8_t>* target = &retained;
+      if (bytes > kMaxRetainedBytes) {
+        transient.resize(need);
+        target = &transient;
+      } else if (retained.size() < need) {
+        retained.resize(need);
+      }
+      const uintptr_t addr = reinterpret_cast<uintptr_t>(target->data());
+      return reinterpret_cast<void*>((addr + 63u) & ~uintptr_t(63u));
+    }
+  };
+
+  struct MatmulThreadScratch {
+    MatmulScratchBuffer src;
+    MatmulScratchBuffer dst;
+    MatmulScratchBuffer nonDenseWeights;
+  };
+
+  static MatmulThreadScratch& matmulThreadScratch() {
+    static thread_local MatmulThreadScratch scratch;
+    return scratch;
+  }
+
+  class MatmulPackedWeightCache {
+   public:
+    static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxEntries = 512;
+
+    struct Entry {
+      const void* weightPtr = nullptr;
+      dnnl::memory::desc wDesc;
+      size_t userBytes = 0;
+      uint64_t userHash = 0;
+      size_t packedBytes = 0;
+      dnnl::memory packedMem;
+    };
+
+    dnnl::memory& getOrPack(const void* weightPtr, const dnnl::memory::desc& wDesc, size_t userBytes,
+                            uint64_t userHash, const dnnl::engine& engine, const dnnl::stream& stream,
+                            dnnl::memory& yUserMem, const dnnl::reorder& wReorder) {
+      auto mapIt = _byPtr.find(weightPtr);
+      if (mapIt != _byPtr.end()) {
+        for (auto it : mapIt->second) {
+          if (it->wDesc == wDesc) {
+            if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+            if (it->userBytes != userBytes || it->userHash != userHash) {
+              const dnnl_exec_arg_t wArgs[2] = {
+                  {DNNL_ARG_FROM, yUserMem.get()},
+                  {DNNL_ARG_TO, it->packedMem.get()},
+              };
+              const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
+              if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul weights");
+              it->userBytes = userBytes;
+              it->userHash = userHash;
+            }
+            return it->packedMem;
+          }
+        }
+      }
+      const size_t packedBytes = wDesc.get_size();
+      dnnl::memory packedMem(wDesc, engine);
+      const dnnl_exec_arg_t wArgs[2] = {
+          {DNNL_ARG_FROM, yUserMem.get()},
+          {DNNL_ARG_TO, packedMem.get()},
+      };
+      const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
+      if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul weights");
+
+      while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+        evictBack();
+      }
+      _lru.push_front(Entry{weightPtr, wDesc, userBytes, userHash, packedBytes, std::move(packedMem)});
+      _byPtr[weightPtr].push_back(_lru.begin());
+      _totalBytes += packedBytes;
+      return _lru.front().packedMem;
+    }
+
+   private:
+    void evictBack() {
+      auto lastIt = std::prev(_lru.end());
+      _totalBytes -= lastIt->packedBytes;
+      auto mapIt = _byPtr.find(lastIt->weightPtr);
+      if (mapIt != _byPtr.end()) {
+        auto& vec = mapIt->second;
+        for (size_t i = 0; i < vec.size(); ++i) {
+          if (vec[i] == lastIt) {
+            vec[i] = vec.back();
+            vec.pop_back();
+            break;
+          }
+        }
+        if (vec.empty()) _byPtr.erase(mapIt);
+      }
+      _lru.erase(lastIt);
+    }
+
+    std::list<Entry> _lru;
+    std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
+    size_t _totalBytes = 0;
+  };
+
+  static MatmulPackedWeightCache& matmulPackedWeightCache() {
+    static thread_local MatmulPackedWeightCache cache;
+    return cache;
+  }
+
+  // The built primitive for one (call, attached epilogue): lightweight descriptors,
+  // pre-built reorders, and descriptor-only handles. Activation scratch comes from
+  // matmulThreadScratch() and packed weights come from matmulPackedWeightCache().
   struct MatmulArtifact {
     dnnl::memory::desc xUser, yUser, zUser;
+    dnnl::memory::desc srcDesc, wDesc, dstDesc;
     dnnl::matmul::primitive_desc pd;
     dnnl::matmul primitive;
     bool hasBias = false;
+
+    dnnl::memory xUserMem, yUserMem, zUserMem, biasMem;
+    bool needSrcReorder = false;
+    size_t srcScratchBytes = 0;
+    dnnl::memory srcScratchMem;
+    dnnl::reorder srcReorder;
+    bool needWeightsReorder = false;
+    size_t wScratchBytes = 0;
+    dnnl::memory wScratchMem;
+    dnnl::reorder wReorder;
+    bool needDstReorder = false;
+    size_t dstScratchBytes = 0;
+    dnnl::memory dstScratchMem;
+    dnnl::reorder dstReorder;
   };
 
   Status runMatmul(const ResolvedProgramCall& call, NDArray* x, NDArray* y, NDArray* z,
@@ -2404,20 +2571,27 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       }
     }
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+    const bool yDense = matmulIsDenseC(y);
+    const bool yDense2D = yDense && y->rankOf() == 2;
     // The epilogue members attached as post-ops are not in the call fingerprint.
     MatmulArtifact& artifact = _cache.getOrBuild(call, kernelspec::epilogueCacheKey(epilogue), [&]() {
       MatmulArtifact built;
-      const dnnl::memory::dims xShape = *x->getShapeAsFlatVector();
-      const dnnl::memory::dims yShape = *y->getShapeAsFlatVector();
-      const dnnl::memory::dims zShape = *z->getShapeAsFlatVector();
+      const dnnl::memory::dims xShape(x->shapeOf(), x->shapeOf() + x->rankOf());
+      const dnnl::memory::dims yShape(y->shapeOf(), y->shapeOf() + y->rankOf());
+      const dnnl::memory::dims zShape(z->shapeOf(), z->shapeOf() + z->rankOf());
+      const auto yType = onednnUtils::storageType(y->dataType());
       const auto zType = onednnUtils::storageType(z->dataType());
 
       dnnl::memory::desc xMkl(xShape, onednnUtils::storageType(x->dataType()), onednnUtils::getFormat(*x));
       built.xUser = xMkl;
       onednnUtils::setBlockStrides(*x, built.xUser);
-      dnnl::memory::desc yMkl(yShape, onednnUtils::storageType(y->dataType()), onednnUtils::getFormat(*y));
-      built.yUser = yMkl;
+      dnnl::memory::desc yUserDesc(yShape, yType, onednnUtils::getFormat(*y));
+      built.yUser = yUserDesc;
       onednnUtils::setBlockStrides(*y, built.yUser);
+      // For 2D dense C-order weights (linear layers), let oneDNN pick its optimal pre-packed
+      // weights layout (format_tag::any) so constant weights are packed once and cached.
+      dnnl::memory::desc yMkl =
+          yDense2D ? dnnl::memory::desc(yShape, yType, dnnl::memory::format_tag::any) : yUserDesc;
       dnnl::memory::desc zMkl(zShape, zType, onednnUtils::getFormat(*z));
       built.zUser = zMkl;
       onednnUtils::setBlockStrides(*z, built.zUser);
@@ -2434,32 +2608,119 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       built.pd = built.hasBias ? dnnl::matmul::primitive_desc(engine, xMkl, yMkl, biasMkl, zMkl, attr)
                                : dnnl::matmul::primitive_desc(engine, xMkl, yMkl, zMkl, attr);
       built.primitive = dnnl::matmul(built.pd);
+
+      built.srcDesc = built.pd.src_desc();
+      built.wDesc = built.pd.weights_desc();
+      built.dstDesc = built.pd.dst_desc();
+      built.xUserMem = dnnl::memory(built.xUser, engine, DNNL_MEMORY_NONE);
+      built.yUserMem = dnnl::memory(built.yUser, engine, DNNL_MEMORY_NONE);
+      built.zUserMem = dnnl::memory(built.zUser, engine, DNNL_MEMORY_NONE);
+      if (built.hasBias) built.biasMem = dnnl::memory(built.pd.bias_desc(), engine, DNNL_MEMORY_NONE);
+
+      built.needSrcReorder = (built.srcDesc != built.xUser);
+      if (built.needSrcReorder) {
+        built.srcScratchBytes = built.srcDesc.get_size();
+        built.srcScratchMem = dnnl::memory(built.srcDesc, engine, DNNL_MEMORY_NONE);
+        built.srcReorder = dnnl::reorder(
+            dnnl::reorder::primitive_desc(engine, built.xUser, engine, built.srcDesc, kernelspec::oneDnnStrictAttr()));
+      }
+      built.needWeightsReorder = (built.wDesc != built.yUser);
+      if (built.needWeightsReorder) {
+        built.wScratchBytes = built.wDesc.get_size();
+        built.wScratchMem = dnnl::memory(built.wDesc, engine, DNNL_MEMORY_NONE);
+        built.wReorder = dnnl::reorder(
+            dnnl::reorder::primitive_desc(engine, built.yUser, engine, built.wDesc, kernelspec::oneDnnStrictAttr()));
+      }
+      built.needDstReorder = (built.dstDesc != built.zUser);
+      if (built.needDstReorder) {
+        built.dstScratchBytes = built.dstDesc.get_size();
+        built.dstScratchMem = dnnl::memory(built.dstDesc, engine, DNNL_MEMORY_NONE);
+        built.dstReorder = dnnl::reorder(
+            dnnl::reorder::primitive_desc(engine, built.dstDesc, engine, built.zUser, kernelspec::oneDnnStrictAttr()));
+      }
       return built;
     });
 
-    std::unordered_map<int, dnnl::memory> args;
     dnnl::stream& stream = onednnUtils::threadStream();
-    onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser, artifact.pd.src_desc(), args[DNNL_ARG_SRC]);
-    onednnUtils::loadDataToMklStream(*y, engine, stream, artifact.yUser, artifact.pd.weights_desc(),
-                                     args[DNNL_ARG_WEIGHTS]);
+    auto& scratch = matmulThreadScratch();
+    std::vector<uint8_t> transientSrc, transientDst, transientW;
+
+    artifact.xUserMem.set_data_handle(x->buffer());
+    artifact.zUserMem.set_data_handle(z->buffer());
+    if (artifact.needSrcReorder) {
+      artifact.srcScratchMem.set_data_handle(scratch.src.acquire(artifact.srcScratchBytes, transientSrc));
+      const dnnl_exec_arg_t srcArgs[2] = {
+          {DNNL_ARG_FROM, artifact.xUserMem.get()},
+          {DNNL_ARG_TO, artifact.srcScratchMem.get()},
+      };
+      const dnnl_status_t st = dnnl_primitive_execute(artifact.srcReorder.get(), stream.get(), 2, srcArgs);
+      if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul src");
+    }
+
+    dnnl_memory_t weightsHandle = nullptr;
+    if (artifact.needWeightsReorder) {
+      artifact.yUserMem.set_data_handle(y->buffer());
+      if (yDense) {
+        const size_t yBytes = static_cast<size_t>(y->lengthOf()) * y->sizeOfT();
+        const uint64_t yHash = matmulFastHash64(y->buffer(), yBytes);
+        dnnl::memory& packed = matmulPackedWeightCache().getOrPack(
+            y->buffer(), artifact.wDesc, yBytes, yHash, engine, stream, artifact.yUserMem, artifact.wReorder);
+        weightsHandle = packed.get();
+      } else {
+        artifact.wScratchMem.set_data_handle(scratch.nonDenseWeights.acquire(artifact.wScratchBytes, transientW));
+        const dnnl_exec_arg_t wArgs[2] = {
+            {DNNL_ARG_FROM, artifact.yUserMem.get()},
+            {DNNL_ARG_TO, artifact.wScratchMem.get()},
+        };
+        const dnnl_status_t st = dnnl_primitive_execute(artifact.wReorder.get(), stream.get(), 2, wArgs);
+        if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul weights");
+        weightsHandle = artifact.wScratchMem.get();
+      }
+    } else {
+      artifact.yUserMem.set_data_handle(y->buffer());
+      weightsHandle = artifact.yUserMem.get();
+    }
+
     const bool inPlaceAlias =
         (z->dataBuffer() == x->dataBuffer() || z->dataBuffer() == y->dataBuffer());
-    dnnl::memory zMem;
-    if (inPlaceAlias) {
+    dnnl::memory aliasScratch;
+    dnnl_memory_t dstHandle = nullptr;
+    if (artifact.needDstReorder) {
+      artifact.dstScratchMem.set_data_handle(scratch.dst.acquire(artifact.dstScratchBytes, transientDst));
+      dstHandle = artifact.dstScratchMem.get();
+    } else if (inPlaceAlias) {
       // dnnl::matmul does not support in-place execution when DST aliases SRC or WEIGHTS;
       // write into a scratch dst memory and copy back to z after the matmul completes.
-      zMem = dnnl::memory(artifact.zUser, engine, z->buffer());
-      args[DNNL_ARG_DST] = dnnl::memory(artifact.pd.dst_desc(), engine);
+      aliasScratch = dnnl::memory(artifact.dstDesc, engine);
+      dstHandle = aliasScratch.get();
     } else {
-      zMem = onednnUtils::loadDataToMklStream(*z, engine, stream, artifact.zUser, artifact.pd.dst_desc(),
-                                              args[DNNL_ARG_DST]);
+      dstHandle = artifact.zUserMem.get();
     }
-    if (artifact.hasBias) args[DNNL_ARG_BIAS] = dnnl::memory(artifact.pd.bias_desc(), engine, epilogue.bias->buffer());
 
-    artifact.primitive.execute(stream, args);
-    if (inPlaceAlias || artifact.pd.dst_desc() != zMem.get_desc())
-      dnnl::reorder(args[DNNL_ARG_DST], zMem, kernelspec::oneDnnStrictAttr())
-          .execute(stream, args[DNNL_ARG_DST], zMem);
+    dnnl_exec_arg_t execArgs[4];
+    int nArgs = 0;
+    execArgs[nArgs++] = {DNNL_ARG_SRC, (artifact.needSrcReorder ? artifact.srcScratchMem : artifact.xUserMem).get()};
+    execArgs[nArgs++] = {DNNL_ARG_WEIGHTS, weightsHandle};
+    execArgs[nArgs++] = {DNNL_ARG_DST, dstHandle};
+    if (artifact.hasBias) {
+      artifact.biasMem.set_data_handle(epilogue.bias->buffer());
+      execArgs[nArgs++] = {DNNL_ARG_BIAS, artifact.biasMem.get()};
+    }
+
+    const dnnl_status_t mmSt = dnnl_primitive_execute(artifact.primitive.get(), stream.get(), nArgs, execArgs);
+    if (mmSt != dnnl_success) throw dnnl::error(mmSt, "could not execute matmul primitive");
+
+    if (artifact.needDstReorder) {
+      const dnnl_exec_arg_t dstArgs[2] = {
+          {DNNL_ARG_FROM, artifact.dstScratchMem.get()},
+          {DNNL_ARG_TO, artifact.zUserMem.get()},
+      };
+      const dnnl_status_t dstSt = dnnl_primitive_execute(artifact.dstReorder.get(), stream.get(), 2, dstArgs);
+      if (dstSt != dnnl_success) throw dnnl::error(dstSt, "could not reorder matmul dst");
+    } else if (inPlaceAlias) {
+      dnnl::reorder(aliasScratch, artifact.zUserMem, kernelspec::oneDnnStrictAttr())
+          .execute(stream, aliasScratch, artifact.zUserMem);
+    }
     stream.wait();
 
     if (epilogue.members > 0 && epilogue.applied.activation != EpilogueActivation::NONE)
@@ -2507,7 +2768,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     z->assign(&dense);
   }
 
-  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache;
+  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache{256};
   kernelspec::DelegationArtifactCache<EltwiseForwardArtifact> _activation;
 };
 

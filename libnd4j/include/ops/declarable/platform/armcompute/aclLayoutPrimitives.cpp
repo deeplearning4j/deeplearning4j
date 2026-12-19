@@ -782,6 +782,7 @@ class AclLayoutPrimitive final : public VendorPrimitive {
 
   Status run(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
             const std::vector<NDArray*>& outputs) override {
+    syncAclPrimitiveThreads();
     const LayoutExpansion expansion = layoutExpansionOf(call);
     if (expansion == LayoutExpansion::CONCAT) {
       const int axis = static_cast<int>(callInts(call, "axis").at(0));
@@ -853,6 +854,7 @@ class AclCastPrimitive final : public VendorPrimitive {
 
   Status run(const ResolvedProgramCall& call, const std::vector<NDArray*>& inputs,
             const std::vector<NDArray*>& outputs) override {
+    syncAclPrimitiveThreads();
     return copyRun(*inputs.at(0), *outputs.at(0));
   }
 };

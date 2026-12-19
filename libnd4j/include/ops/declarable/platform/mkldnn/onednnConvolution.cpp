@@ -96,7 +96,10 @@
 #include <graph/kernelspec/RowDispatch.h>
 #include <helpers/MKLDNNStream.h>
 
+#include <cstdint>
+#include <cstring>
 #include <limits>
+#include <list>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -282,17 +285,197 @@ dnnl::memory::desc convWeightUserDesc(NDArray& weights, const ConvGeometry& g, d
 }
 
 //////////////////////////////////////////////////////////////////////////
+// Fast 4-way unrolled 64-bit content hash for dense contiguous weight tensors.
+// Allows caching oneDNN's blocked weights_desc() memory across calls without
+// ever serving stale packed weights if the caller mutates weights in-place.
+bool oneDnnConvIsDenseC(NDArray* array) {
+  return array != nullptr && !array->hasPaddedBuffer() && shape::isDenseRowMajor(array->shapeInfo());
+}
+
+uint64_t oneDnnConvFastHash64(const void* data, size_t bytes) {
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+  uint64_t h2 = 0x94d049bb133111ebULL;
+  uint64_t h3 = 0x517cc1b727220a95ULL;
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p + i, 8);
+    std::memcpy(&w1, p + i + 8, 8);
+    std::memcpy(&w2, p + i + 16, 8);
+    std::memcpy(&w3, p + i + 24, 8);
+    h0 = (h0 ^ w0) * 0x9e3779b185ebca87ULL;
+    h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4fULL;
+    h2 = (h2 ^ w2) * 0x165667b19e3779f9ULL;
+    h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ULL;
+  }
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h0 = (h0 ^ w) * 0x9e3779b185ebca87ULL;
+  }
+  for (; i < bytes; ++i) {
+    h1 = (h1 ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+  }
+  uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebULL) ^ (h2 * 0xbf58476d1ce4e5b9ULL) ^ (h3 * 0x517cc1b727220a95ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h;
+}
+
+// Thread-local 64-byte-aligned reusable scratch buffers for src/dst reorders.
+// Shared across all cached ForwardArtifact entries so dynamic sequence lengths
+// (e.g. Piper VITS / HiFi-GAN vocoder) never retain per-shape activation buffers.
+struct OneDnnConvScratchBuffer {
+  static constexpr size_t kMaxRetainedBytes = 32ULL * 1024ULL * 1024ULL;
+  std::vector<uint8_t> retained;
+
+  void* acquire(size_t bytes, std::vector<uint8_t>& transient) {
+    const size_t need = bytes + 64u;
+    std::vector<uint8_t>* target = &retained;
+    if (bytes > kMaxRetainedBytes) {
+      transient.resize(need);
+      target = &transient;
+    } else if (retained.size() < need) {
+      retained.resize(need);
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(target->data());
+    return reinterpret_cast<void*>((addr + 63u) & ~uintptr_t(63u));
+  }
+};
+
+struct OneDnnConvThreadScratch {
+  OneDnnConvScratchBuffer src;
+  OneDnnConvScratchBuffer dst;
+  OneDnnConvScratchBuffer nonDenseWeights;
+};
+
+OneDnnConvThreadScratch& oneDnnConvThreadScratch() {
+  static thread_local OneDnnConvThreadScratch scratch;
+  return scratch;
+}
+
+// Thread-local byte-bounded LRU cache of packed weights keyed by (weightPtr, wDesc).
+// Shared across all dynamic input/output spatial lengths (e.g. HiFi-GAN vocoder frames)
+// so constant model weights are packed ONCE per layer regardless of dynamic length T,
+// while strictly capping total retained weight bytes and re-packing on in-place mutation.
+class OneDnnPackedWeightCache {
+ public:
+  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxEntries = 512;
+
+  struct Entry {
+    const void* weightPtr = nullptr;
+    dnnl::memory::desc wDesc;
+    size_t userBytes = 0;
+    uint64_t userHash = 0;
+    size_t packedBytes = 0;
+    dnnl::memory packedMem;
+  };
+
+  dnnl::memory& getOrPack(const void* weightPtr, const dnnl::memory::desc& wDesc, size_t userBytes, uint64_t userHash,
+                          const dnnl::engine& engine, const dnnl::stream& stream, dnnl::memory& wUserMem,
+                          const dnnl::reorder& wReorder) {
+    auto mapIt = _byPtr.find(weightPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->wDesc == wDesc) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (it->userBytes != userBytes || it->userHash != userHash) {
+            const dnnl_exec_arg_t wArgs[2] = {
+                {DNNL_ARG_FROM, wUserMem.get()},
+                {DNNL_ARG_TO, it->packedMem.get()},
+            };
+            const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
+            if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+            it->userBytes = userBytes;
+            it->userHash = userHash;
+          }
+          return it->packedMem;
+        }
+      }
+    }
+    const size_t packedBytes = wDesc.get_size();
+    dnnl::memory packedMem(wDesc, engine);
+    const dnnl_exec_arg_t wArgs[2] = {
+        {DNNL_ARG_FROM, wUserMem.get()},
+        {DNNL_ARG_TO, packedMem.get()},
+    };
+    const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
+    if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+
+    while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{weightPtr, wDesc, userBytes, userHash, packedBytes, std::move(packedMem)});
+    _byPtr[weightPtr].push_back(_lru.begin());
+    _totalBytes += packedBytes;
+    return _lru.front().packedMem;
+  }
+
+ private:
+  void evictBack() {
+    auto lastIt = std::prev(_lru.end());
+    _totalBytes -= lastIt->packedBytes;
+    auto mapIt = _byPtr.find(lastIt->weightPtr);
+    if (mapIt != _byPtr.end()) {
+      auto& vec = mapIt->second;
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == lastIt) {
+          vec[i] = vec.back();
+          vec.pop_back();
+          break;
+        }
+      }
+      if (vec.empty()) _byPtr.erase(mapIt);
+    }
+    _lru.erase(lastIt);
+  }
+
+  std::list<Entry> _lru;
+  std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
+  size_t _totalBytes = 0;
+};
+
+OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
+  static thread_local OneDnnPackedWeightCache cache;
+  return cache;
+}
+
+//////////////////////////////////////////////////////////////////////////
 // Forward (CONV_IM2COL_GEMM / DEPTHWISE_IM2COL_GEMM / DECONV_GEMM_COL2IM):
 // dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
 // conv2dMKLDNN / depthwiseConv2dMKLDNN / deconv2dMKLDNN's forward halves.
 struct ForwardArtifact {
   dnnl::memory::desc xUser, wUser, zUser;
+  dnnl::memory::desc srcDesc, wDesc, dstDesc;
   bool deconv = false;
   dnnl::convolution_forward::primitive_desc convPd;
   dnnl::convolution_forward convPrimitive;
   dnnl::deconvolution_forward::primitive_desc deconvPd;
   dnnl::deconvolution_forward deconvPrimitive;
   bool hasBias = false;
+
+  // Lightweight descriptor-only memory handles (no owned activation buffers) and
+  // pre-built reorders. Activation scratch comes from oneDnnConvThreadScratch() and
+  // packed weights come from oneDnnConvPackedWeightCache().
+  dnnl::memory xUserMem, wUserMem, zUserMem, biasMem;
+  bool needSrcReorder = false;
+  size_t srcScratchBytes = 0;
+  dnnl::memory srcScratchMem;
+  dnnl::reorder srcReorder;
+  bool needWeightsReorder = false;
+  size_t wScratchBytes = 0;
+  dnnl::memory wScratchMem;
+  dnnl::reorder wReorder;
+  bool needDstReorder = false;
+  size_t dstScratchBytes = 0;
+  dnnl::memory dstScratchMem;
+  dnnl::reorder dstReorder;
 };
 
 ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowRegion& region, ConvKind kind,
@@ -331,6 +514,38 @@ ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowReg
                                                              zAny, g.strides, g.dilation, g.padding, g.paddingR,
                                                              kernelspec::oneDnnStrictAttr());
     built.convPrimitive = dnnl::convolution_forward(built.convPd);
+  }
+
+  built.srcDesc = built.deconv ? built.deconvPd.src_desc() : built.convPd.src_desc();
+  built.wDesc = built.deconv ? built.deconvPd.weights_desc() : built.convPd.weights_desc();
+  built.dstDesc = built.deconv ? built.deconvPd.dst_desc() : built.convPd.dst_desc();
+  built.xUserMem = dnnl::memory(built.xUser, engine, DNNL_MEMORY_NONE);
+  built.wUserMem = dnnl::memory(built.wUser, engine, DNNL_MEMORY_NONE);
+  built.zUserMem = dnnl::memory(built.zUser, engine, DNNL_MEMORY_NONE);
+  if (built.hasBias) {
+    const dnnl::memory::desc bDesc = built.deconv ? built.deconvPd.bias_desc() : built.convPd.bias_desc();
+    built.biasMem = dnnl::memory(bDesc, engine, DNNL_MEMORY_NONE);
+  }
+  built.needSrcReorder = (built.srcDesc != built.xUser);
+  if (built.needSrcReorder) {
+    built.srcScratchBytes = built.srcDesc.get_size();
+    built.srcScratchMem = dnnl::memory(built.srcDesc, engine, DNNL_MEMORY_NONE);
+    built.srcReorder = dnnl::reorder(
+        dnnl::reorder::primitive_desc(engine, built.xUser, engine, built.srcDesc, kernelspec::oneDnnStrictAttr()));
+  }
+  built.needWeightsReorder = (built.wDesc != built.wUser);
+  if (built.needWeightsReorder) {
+    built.wScratchBytes = built.wDesc.get_size();
+    built.wScratchMem = dnnl::memory(built.wDesc, engine, DNNL_MEMORY_NONE);
+    built.wReorder = dnnl::reorder(
+        dnnl::reorder::primitive_desc(engine, built.wUser, engine, built.wDesc, kernelspec::oneDnnStrictAttr()));
+  }
+  built.needDstReorder = (built.dstDesc != built.zUser);
+  if (built.needDstReorder) {
+    built.dstScratchBytes = built.dstDesc.get_size();
+    built.dstScratchMem = dnnl::memory(built.dstDesc, engine, DNNL_MEMORY_NONE);
+    built.dstReorder = dnnl::reorder(
+        dnnl::reorder::primitive_desc(engine, built.dstDesc, engine, built.zUser, kernelspec::oneDnnStrictAttr()));
   }
   return built;
 }
@@ -539,32 +754,76 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
 
   Status runForward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
                     NDArray* w, NDArray* bias, NDArray* z) {
-    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     ForwardArtifact& artifact =
         _forward.getOrBuild(call, [&]() { return buildForward(x, w, z, region, kind, bias); });
 
+    auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     dnnl::stream& stream = onednnUtils::threadStream();
-    std::unordered_map<int, dnnl::memory> args;
-    onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser,
-                                     artifact.deconv ? artifact.deconvPd.src_desc() : artifact.convPd.src_desc(),
-                                     args[DNNL_ARG_SRC]);
-    onednnUtils::loadDataToMklStream(
-        *w, engine, stream, artifact.wUser,
-        artifact.deconv ? artifact.deconvPd.weights_desc() : artifact.convPd.weights_desc(), args[DNNL_ARG_WEIGHTS]);
-    if (artifact.hasBias && bias != nullptr)
-      args[DNNL_ARG_BIAS] = dnnl::memory(artifact.deconv ? artifact.deconvPd.bias_desc() : artifact.convPd.bias_desc(),
-                                         engine, const_cast<void*>(bias->buffer()));
-    auto zMem = onednnUtils::loadDataToMklStream(
-        *z, engine, stream, artifact.zUser, artifact.deconv ? artifact.deconvPd.dst_desc() : artifact.convPd.dst_desc(),
-        args[DNNL_ARG_DST]);
+    auto& scratch = oneDnnConvThreadScratch();
+    std::vector<uint8_t> transientSrc, transientDst, transientW;
 
-    if (artifact.deconv)
-      artifact.deconvPrimitive.execute(stream, args);
-    else
-      artifact.convPrimitive.execute(stream, args);
-    const dnnl::memory::desc dstDesc = artifact.deconv ? artifact.deconvPd.dst_desc() : artifact.convPd.dst_desc();
-    if (dstDesc != zMem.get_desc())
-      dnnl::reorder(args[DNNL_ARG_DST], zMem, kernelspec::oneDnnStrictAttr()).execute(stream, args[DNNL_ARG_DST], zMem);
+    artifact.xUserMem.set_data_handle(x->buffer());
+    artifact.zUserMem.set_data_handle(z->buffer());
+    if (artifact.needSrcReorder) {
+      artifact.srcScratchMem.set_data_handle(scratch.src.acquire(artifact.srcScratchBytes, transientSrc));
+      const dnnl_exec_arg_t srcArgs[2] = {
+          {DNNL_ARG_FROM, artifact.xUserMem.get()},
+          {DNNL_ARG_TO, artifact.srcScratchMem.get()},
+      };
+      const dnnl_status_t st = dnnl_primitive_execute(artifact.srcReorder.get(), stream.get(), 2, srcArgs);
+      if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution src");
+    }
+
+    dnnl_memory_t weightsHandle = nullptr;
+    if (artifact.needWeightsReorder) {
+      artifact.wUserMem.set_data_handle(w->buffer());
+      if (oneDnnConvIsDenseC(w)) {
+        const size_t wBytes = static_cast<size_t>(w->lengthOf()) * w->sizeOfT();
+        const uint64_t wHash = oneDnnConvFastHash64(w->buffer(), wBytes);
+        dnnl::memory& packed = oneDnnConvPackedWeightCache().getOrPack(
+            w->buffer(), artifact.wDesc, wBytes, wHash, engine, stream, artifact.wUserMem, artifact.wReorder);
+        weightsHandle = packed.get();
+      } else {
+        artifact.wScratchMem.set_data_handle(scratch.nonDenseWeights.acquire(artifact.wScratchBytes, transientW));
+        const dnnl_exec_arg_t wArgs[2] = {
+            {DNNL_ARG_FROM, artifact.wUserMem.get()},
+            {DNNL_ARG_TO, artifact.wScratchMem.get()},
+        };
+        const dnnl_status_t st = dnnl_primitive_execute(artifact.wReorder.get(), stream.get(), 2, wArgs);
+        if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+        weightsHandle = artifact.wScratchMem.get();
+      }
+    } else {
+      artifact.wUserMem.set_data_handle(w->buffer());
+      weightsHandle = artifact.wUserMem.get();
+    }
+
+    if (artifact.needDstReorder) {
+      artifact.dstScratchMem.set_data_handle(scratch.dst.acquire(artifact.dstScratchBytes, transientDst));
+    }
+
+    dnnl_exec_arg_t execArgs[4];
+    int nArgs = 0;
+    execArgs[nArgs++] = {DNNL_ARG_SRC, (artifact.needSrcReorder ? artifact.srcScratchMem : artifact.xUserMem).get()};
+    execArgs[nArgs++] = {DNNL_ARG_WEIGHTS, weightsHandle};
+    execArgs[nArgs++] = {DNNL_ARG_DST, (artifact.needDstReorder ? artifact.dstScratchMem : artifact.zUserMem).get()};
+    if (artifact.hasBias && bias != nullptr) {
+      artifact.biasMem.set_data_handle(const_cast<void*>(bias->buffer()));
+      execArgs[nArgs++] = {DNNL_ARG_BIAS, artifact.biasMem.get()};
+    }
+
+    const dnnl_primitive_t prim = artifact.deconv ? artifact.deconvPrimitive.get() : artifact.convPrimitive.get();
+    const dnnl_status_t convSt = dnnl_primitive_execute(prim, stream.get(), nArgs, execArgs);
+    if (convSt != dnnl_success) throw dnnl::error(convSt, "could not execute convolution primitive");
+
+    if (artifact.needDstReorder) {
+      const dnnl_exec_arg_t dstArgs[2] = {
+          {DNNL_ARG_FROM, artifact.dstScratchMem.get()},
+          {DNNL_ARG_TO, artifact.zUserMem.get()},
+      };
+      const dnnl_status_t dstSt = dnnl_primitive_execute(artifact.dstReorder.get(), stream.get(), 2, dstArgs);
+      if (dstSt != dnnl_success) throw dnnl::error(dstSt, "could not reorder convolution dst");
+    }
     stream.wait();
     return Status::OK;
   }
@@ -658,7 +917,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
     return Status::OK;
   }
 
-  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward;
+  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward{256};
   kernelspec::DelegationArtifactCache<BackwardArtifact> _backward;
 };
 
