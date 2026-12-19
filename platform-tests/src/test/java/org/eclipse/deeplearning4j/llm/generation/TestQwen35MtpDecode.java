@@ -41,6 +41,7 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.ggml.GGMLModelImport;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.INDArrayIndex;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -368,6 +369,119 @@ public class TestQwen35MtpDecode {
                 "Chunked prefill bundled MTP Turn 1 must remain token-identical to greedy decode");
         assertArrayEquals(expectedTurn2, turn2.getTokenIds(),
                 "Chunked prefill bundled MTP Turn 2 with prefix reuse must remain token-identical to greedy decode");
+    }
+
+    @Test
+    public void testFixedBufferSessionEnforcesRequestedCapacity() throws Exception {
+        final int requestedBudget = 24;
+        SamplingConfig sampling = SamplingConfig.greedy().toBuilder()
+                .decodeStrategy(SamplingConfig.DecodeStrategy.AUTO)
+                .minNewTokens(requestedBudget)
+                .build();
+        GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
+                .decoder(model)
+                .tokenizer(tokenizer)
+                .samplingConfig(sampling)
+                .maxNewTokens(requestedBudget)
+                .maxSpeculativeTokens(SPEC_K)
+                .speculativeDrafter(SpeculativeDrafter.MTP_AUTO)
+                .prefillChunkSize(4)
+                .maxPrefillLength(64)
+                .maxKvCacheLength(512)
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .build();
+
+        try (GenerationPipeline pipeline = GenerationPipeline.create(cfg);
+             GenerationSession session = pipeline.startSession(PROMPT, requestedBudget)) {
+            assertEquals(requestedBudget, session.getRemainingCapacity(),
+                    "Initial session remaining capacity must reflect requestedBudget on fixed-buffer maxKvCacheLength=512");
+            int firstBudget = Math.min(16, session.getRemainingCapacity());
+            GenerationResult res = session.generate(firstBudget);
+            while (res.isTruncated() && !session.isEosReached() && session.getRemainingCapacity() > 0) {
+                int nextBudget = Math.min(16, session.getRemainingCapacity());
+                res = session.continueGeneration(nextBudget);
+            }
+            assertEquals(requestedBudget, session.getAllTokens().length,
+                    "Fixed-buffer session must stop cleanly at requestedBudget instead of running to maxKvCacheLength");
+            assertEquals(0, session.getRemainingCapacity(),
+                    "Remaining capacity must be 0 once requestedBudget tokens are generated");
+        }
+    }
+
+    @Test
+    public void testMultiRowGqaSplitKvAttentionParity() {
+        final int batch = 1;
+        final int seqQ = 5;
+        final int numQHeads = 16;
+        final int numKvHeads = 4;
+        final int headDim = 256;
+        final int maxKvLen = 512;
+        final int cachePos = 300;
+        final int headsPerKv = numQHeads / numKvHeads;
+        final double scale = 1.0 / Math.sqrt(headDim);
+
+        Nd4j.getRandom().setSeed(42);
+        try (INDArray q = Nd4j.randn(DataType.FLOAT, batch, seqQ, numQHeads, headDim).muli(0.25f);
+             INDArray curK = Nd4j.randn(DataType.FLOAT, batch, seqQ, numKvHeads, headDim).muli(0.25f);
+             INDArray curV = Nd4j.randn(DataType.FLOAT, batch, seqQ, numKvHeads, headDim).muli(0.25f);
+             INDArray keyCache = Nd4j.randn(DataType.FLOAT, batch, maxKvLen, numKvHeads, headDim).muli(0.25f).castTo(DataType.BFLOAT16);
+             INDArray valCache = Nd4j.randn(DataType.FLOAT, batch, maxKvLen, numKvHeads, headDim).muli(0.25f).castTo(DataType.BFLOAT16);
+             INDArray cachePosArr = Nd4j.scalar(DataType.INT64, cachePos);
+             INDArray emptyMask = Nd4j.empty(DataType.FLOAT);
+             INDArray out = Nd4j.create(DataType.FLOAT, batch, seqQ, numQHeads, headDim)) {
+
+            DynamicCustomOp op = DynamicCustomOp.builder("dot_product_attention_v2")
+                    .addInputs(q, curK, curV, emptyMask, emptyMask, keyCache, valCache, cachePosArr, emptyMask)
+                    .addOutputs(out)
+                    .addFloatingPointArguments(scale, 0.0)
+                    .addBooleanArguments(true, false, true)
+                    .build();
+            Nd4j.exec(op);
+
+            float[] qData = q.data().asFloat();
+            float[] kData = keyCache.castTo(DataType.FLOAT).data().asFloat();
+            float[] vData = valCache.castTo(DataType.FLOAT).data().asFloat();
+            float[] outData = out.data().asFloat();
+
+            double maxDiff = 0.0;
+            for (int r = 0; r < seqQ; r++) {
+                int maxKv = cachePos + r + 1;
+                for (int h = 0; h < numQHeads; h++) {
+                    int kvH = h / headsPerKv;
+                    double[] scores = new double[maxKv];
+                    double maxScore = Double.NEGATIVE_INFINITY;
+                    int qBase = (r * numQHeads + h) * headDim;
+                    for (int t = 0; t < maxKv; t++) {
+                        int kBase = (t * numKvHeads + kvH) * headDim;
+                        double dot = 0.0;
+                        for (int d = 0; d < headDim; d++) {
+                            dot += (double) qData[qBase + d] * (double) kData[kBase + d];
+                        }
+                        scores[t] = dot * scale;
+                        if (scores[t] > maxScore) maxScore = scores[t];
+                    }
+                    double sumExp = 0.0;
+                    for (int t = 0; t < maxKv; t++) {
+                        scores[t] = Math.exp(scores[t] - maxScore);
+                        sumExp += scores[t];
+                    }
+                    for (int d = 0; d < headDim; d++) {
+                        double ref = 0.0;
+                        for (int t = 0; t < maxKv; t++) {
+                            int vBase = (t * numKvHeads + kvH) * headDim;
+                            ref += (scores[t] / sumExp) * (double) vData[vBase + d];
+                        }
+                        double diff = Math.abs(outData[qBase + d] - ref);
+                        if (diff > maxDiff) maxDiff = diff;
+                    }
+                }
+            }
+            log.info("[MULTIQ-SPLITKV-PARITY] seqQ={} numQHeads={} numKvHeads={} headDim={} cachePos={} maxAbsDiff={}",
+                    seqQ, numQHeads, numKvHeads, headDim, cachePos, maxDiff);
+            assertTrue(maxDiff < 5e-3, "Multi-row GQA Split-KV output diverged from reference: maxAbsDiff=" + maxDiff);
+        }
     }
 
     /**

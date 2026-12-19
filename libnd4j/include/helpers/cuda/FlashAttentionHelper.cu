@@ -3593,6 +3593,475 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
   O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Multi-row GQA-grouped Split-KV Decode / Speculative Verify Kernel.
+//
+// For speculative verification (seqQ in [2, 8], e.g. MTP K=4 => seqQ=5),
+// fusedGQADecodeWarpRegKernel launches (numQHeads * seqQ) independent blocks
+// and reads the entire KV cache (headsPerKvHead * seqQ) times (20x on Qwen3.8).
+//
+// This kernel maps one block to (splitIdx, kvHead, batchIdx) with 8 warps
+// (256 threads). All threads cooperatively load each 16-row K/V tile ONCE into
+// shared memory (16 KB for headDim=256), while each warp owns up to kMaxSlots
+// of the (headsPerKvHead * seqQ) query vectors in registers (zero cross-warp
+// reduction, zero per-query SMEM output buffers). Each query row enforces its
+// own causal bound kv <= cachePos + qRow and optional additive bias.
+//////////////////////////////////////////////////////////////////////////////
+constexpr int GQA_MULTIQ_THREADS = 256;
+constexpr int GQA_MULTIQ_WARPS = GQA_MULTIQ_THREADS / WARP_SIZE;
+constexpr int GQA_MULTIQ_TILE_KV = 16;
+constexpr int GQA_MULTIQ_MAX_TOTAL_Q = 32;  // max headsPerKvHead * seqQ
+
+template <typename T, typename KV, typename B, int kDimCols, int kMaxSlots>
+SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 2) void fusedGQADecodeMultiQSplitKernel(
+    const T* __restrict__ query,
+    KV* __restrict__ key,
+    KV* __restrict__ value,
+    const T* __restrict__ currentKeyWindow,
+    const T* __restrict__ currentValueWindow,
+    const LongType* __restrict__ currentKvPosition,
+    const LongType currentSeq,
+    const B* __restrict__ attnBias,
+    typename FlashAccType<T>::type* __restrict__ partialOut,
+    typename FlashAccType<T>::type* __restrict__ partialMax,
+    typename FlashAccType<T>::type* __restrict__ partialSum,
+    const LongType batch,
+    const LongType seqQ,
+    const LongType seqKV,
+    const LongType numQHeads,
+    const LongType numKvHeads,
+    const LongType headDim,
+    const LongType valueDim,
+    const LongType headsPerKvHead,
+    const int numSplits,
+    const double scale,
+    const bool isCausal,
+    const int windowSize,
+    const LongType qStride0, const LongType qStride1, const LongType qStride2, const LongType qStride3,
+    const LongType kStride0, const LongType kStride1, const LongType kStride2, const LongType kStride3,
+    const LongType vStride0, const LongType vStride1, const LongType vStride2, const LongType vStride3,
+    const LongType currentKStride0, const LongType currentKStride1, const LongType currentKStride2, const LongType currentKStride3,
+    const LongType currentVStride0, const LongType currentVStride1, const LongType currentVStride2, const LongType currentVStride3,
+    const LongType biasStride0, const LongType biasStride1, const LongType biasStride2, const LongType biasStride3,
+    const int32_t writeCurrentToCacheCode,
+    int32_t* __restrict__ status) {
+  using AccT = typename FlashAccType<T>::type;
+
+  const int splitIdx = static_cast<int>(blockIdx.x);
+  const LongType kvHead = static_cast<LongType>(blockIdx.y);
+  const LongType batchIdx = static_cast<LongType>(blockIdx.z);
+  if (splitIdx >= numSplits || kvHead >= numKvHeads || batchIdx >= batch) return;
+
+  const int G = static_cast<int>(headsPerKvHead);
+  const int Q = static_cast<int>(seqQ);
+  const int totalQ = G * Q;
+  const LongType h0 = kvHead * static_cast<LongType>(G);
+
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  if (cacheWindow.positionOutOfRange && status != nullptr &&
+      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+    recordKernelStatus(status,
+                       writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
+                       cacheWindow.requestedStart, cacheWindow.startLimit);
+  }
+
+  KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
+  KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
+  const LongType currentStart = cacheWindow.start;
+  const bool validCurrentWindow = cacheWindow.readsWindow;
+  const T* currentKBase = validCurrentWindow
+      ? currentKeyWindow + batchIdx * currentKStride0 + kvHead * currentKStride2
+      : nullptr;
+  const T* currentVBase = validCurrentWindow
+      ? currentValueWindow + batchIdx * currentVStride0 + kvHead * currentVStride2
+      : nullptr;
+
+  if (writeCurrentToCacheCode != 0 && validCurrentWindow && splitIdx == 0) {
+    flashWriteCurrentKvWindow<T, KV>(
+        currentKBase, currentVBase, Kbase, Vbase,
+        currentStart, currentSeq, headDim, valueDim,
+        currentKStride1, currentKStride3, currentVStride1, currentVStride3,
+        kStride1, kStride3, vStride1, vStride3);
+  }
+
+  const FlashSoftmaxLane<AccT> softmax{};
+  const AccT masked = kernelspec::softmaxMaskedScore(softmax);
+
+  const LongType lastQueryPos = cacheWindow.queryPosition(seqQ - 1);
+  const LongType writtenKV = cacheWindow.writtenKV;
+  const LongType rawMaxKV = isCausal ? (lastQueryPos + 1 < writtenKV ? lastQueryPos + 1 : writtenKV) : writtenKV;
+  const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  constexpr LongType kMinRowsPerSplit = 16;
+  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
+  const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  if (splitStart >= splitEnd) {
+    if (tid < totalQ) {
+      const int qRow = tid / G;
+      const int g = tid - qRow * G;
+      const LongType outIdx =
+          ((batchIdx * seqQ + static_cast<LongType>(qRow)) * numQHeads + (h0 + static_cast<LongType>(g))) *
+              static_cast<LongType>(numSplits) +
+          static_cast<LongType>(splitIdx);
+      partialMax[outIdx] = masked;
+      partialSum[outIdx] = static_cast<AccT>(0);
+    }
+    return;
+  }
+
+  const int warpId = tid / WARP_SIZE;
+  const int lane = tid % WARP_SIZE;
+  const AccT scaleAcc = static_cast<AccT>(scale);
+
+  extern __shared__ char multiQSharedMem[];
+  const LongType kvDim = headDim >= valueDim ? headDim : valueDim;
+  AccT* kvTile = reinterpret_cast<AccT*>(multiQSharedMem);
+  AccT* pSmem = kvTile + static_cast<LongType>(GQA_MULTIQ_TILE_KV) * kvDim;
+
+  // Load each warp's assigned query vectors into registers once (strided by WARP_SIZE so
+  // lane accesses into kvTile[r * dim + c * 32 + lane] are bank-conflict free).
+  AccT qReg[kMaxSlots][kDimCols];
+  AccT oReg[kMaxSlots][kDimCols];
+  AccT runMax[kMaxSlots];
+  AccT runSum[kMaxSlots];
+  int slotQRow[kMaxSlots];
+  int slotG[kMaxSlots];
+  LongType slotQPos[kMaxSlots];
+
+#pragma unroll
+  for (int slot = 0; slot < kMaxSlots; ++slot) {
+    const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
+    runMax[slot] = masked;
+    runSum[slot] = static_cast<AccT>(0);
+    if (qIdx < totalQ) {
+      const int qRow = qIdx / G;
+      const int g = qIdx - qRow * G;
+      slotQRow[slot] = qRow;
+      slotG[slot] = g;
+      slotQPos[slot] = cacheWindow.queryPosition(static_cast<LongType>(qRow));
+      const T* Qg = query + batchIdx * qStride0 + static_cast<LongType>(qRow) * qStride1 +
+                    (h0 + static_cast<LongType>(g)) * qStride2;
+#pragma unroll
+      for (int c = 0; c < kDimCols; ++c) {
+        const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+        qReg[slot][c] = (d < headDim) ? static_cast<AccT>(Qg[d * qStride3]) : static_cast<AccT>(0);
+        oReg[slot][c] = static_cast<AccT>(0);
+      }
+    } else {
+      slotQRow[slot] = -1;
+      slotG[slot] = 0;
+      slotQPos[slot] = 0;
+#pragma unroll
+      for (int c = 0; c < kDimCols; ++c) {
+        qReg[slot][c] = static_cast<AccT>(0);
+        oReg[slot][c] = static_cast<AccT>(0);
+      }
+    }
+  }
+
+  for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += GQA_MULTIQ_TILE_KV) {
+    const LongType remaining = splitEnd - kvStart;
+    const int tileSize = remaining < GQA_MULTIQ_TILE_KV ? static_cast<int>(remaining) : GQA_MULTIQ_TILE_KV;
+    const bool tilePureCache = !validCurrentWindow ||
+                               (kvStart + tileSize <= currentStart) ||
+                               (kvStart >= currentStart + currentSeq);
+
+    // Phase 1: Cooperatively load K tile ONCE into SMEM across all 256 threads.
+    const LongType totalKElems = static_cast<LongType>(tileSize) * headDim;
+    if (tilePureCache && kStride3 == 1) {
+      const KV* tileKBase = Kbase + kvStart * kStride1;
+      for (LongType idx = tid; idx < totalKElems; idx += GQA_MULTIQ_THREADS) {
+        const LongType r = idx / headDim;
+        const LongType d = idx - r * headDim;
+        kvTile[idx] = static_cast<AccT>(tileKBase[r * kStride1 + d]);
+      }
+    } else {
+      for (LongType idx = tid; idx < totalKElems; idx += GQA_MULTIQ_THREADS) {
+        const LongType r = idx / headDim;
+        const LongType d = idx - r * headDim;
+        const LongType kvIdx = kvStart + r;
+        const LongType windowIndex = kvIdx - currentStart;
+        if (validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq) {
+          kvTile[idx] = static_cast<AccT>(currentKBase[windowIndex * currentKStride1 + d * currentKStride3]);
+        } else {
+          kvTile[idx] = static_cast<AccT>(Kbase[kvIdx * kStride1 + d * kStride3]);
+        }
+      }
+    }
+    __syncthreads();
+
+    // Phase 2: Each warp scores its assigned query vectors against the shared K tile and
+    // performs exact online softmax update in registers; stores normalized weights in pSmem.
+#pragma unroll
+    for (int slot = 0; slot < kMaxSlots; ++slot) {
+      const int qRow = slotQRow[slot];
+      if (qRow < 0) break;
+      const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
+      const int g = slotG[slot];
+      const LongType qPos = slotQPos[slot];
+      const B* biasRow = (attnBias != nullptr)
+          ? (attnBias + batchIdx * biasStride0 + (h0 + static_cast<LongType>(g)) * biasStride1 +
+             static_cast<LongType>(qRow) * biasStride2)
+          : nullptr;
+
+      AccT scores[GQA_MULTIQ_TILE_KV];
+      AccT tileMax = masked;
+      for (int r = 0; r < tileSize; ++r) {
+        const LongType kvIdx = kvStart + r;
+        if (flashWindowKeyExcluded(qPos, kvIdx, isCausal, windowSize)) {
+          scores[r] = masked;
+          continue;
+        }
+        const AccT* kRow = kvTile + static_cast<LongType>(r) * headDim;
+        AccT dot = static_cast<AccT>(0);
+#pragma unroll
+        for (int c = 0; c < kDimCols; ++c) {
+          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+          if (d < headDim) dot += qReg[slot][c] * kRow[d];
+        }
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+          dot += __shfl_xor_sync(0xffffffffu, dot, offset);
+        }
+        AccT score = dot * scaleAcc;
+        if (biasRow != nullptr) {
+          score += static_cast<AccT>(biasRow[kvIdx * biasStride3]);
+        }
+        scores[r] = score;
+        tileMax = kernelspec::softmaxRowMax(softmax, tileMax, score);
+      }
+
+      const auto frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[slot], runSum[slot], tileMax);
+      AccT tileSum = static_cast<AccT>(0);
+      for (int r = 0; r < tileSize; ++r) {
+        const AccT w = kernelspec::softmaxWeight(softmax, scores[r], frame.max);
+        scores[r] = w;
+        tileSum += w;
+      }
+      const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, /*normalizeBeforePv=*/true);
+      const AccT aW = blend.accumulatorWeight;
+      const AccT wS = blend.weightScale;
+#pragma unroll
+      for (int c = 0; c < kDimCols; ++c) {
+        oReg[slot][c] *= aW;
+      }
+      runMax[slot] = frame.max;
+      runSum[slot] = blend.mass;
+      if (lane < tileSize) {
+        pSmem[qIdx * GQA_MULTIQ_TILE_KV + lane] = scores[lane] * wS;
+      }
+    }
+    __syncthreads();
+
+    // Phase 3: Cooperatively load V tile ONCE into the same kvTile SMEM buffer.
+    const LongType totalVElems = static_cast<LongType>(tileSize) * valueDim;
+    if (tilePureCache && vStride3 == 1) {
+      const KV* tileVBase = Vbase + kvStart * vStride1;
+      for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
+        const LongType r = idx / valueDim;
+        const LongType d = idx - r * valueDim;
+        kvTile[idx] = static_cast<AccT>(tileVBase[r * vStride1 + d]);
+      }
+    } else {
+      for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
+        const LongType r = idx / valueDim;
+        const LongType d = idx - r * valueDim;
+        const LongType kvIdx = kvStart + r;
+        const LongType windowIndex = kvIdx - currentStart;
+        if (validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq) {
+          kvTile[idx] = static_cast<AccT>(currentVBase[windowIndex * currentVStride1 + d * currentVStride3]);
+        } else {
+          kvTile[idx] = static_cast<AccT>(Vbase[kvIdx * vStride1 + d * vStride3]);
+        }
+      }
+    }
+    __syncthreads();
+
+    // Phase 4: Accumulate O += P @ V directly in registers from shared V tile.
+#pragma unroll
+    for (int slot = 0; slot < kMaxSlots; ++slot) {
+      if (slotQRow[slot] < 0) break;
+      const int qIdx = warpId + slot * GQA_MULTIQ_WARPS;
+      const AccT* pRow = pSmem + qIdx * GQA_MULTIQ_TILE_KV;
+      for (int r = 0; r < tileSize; ++r) {
+        const AccT w = pRow[r];
+        if (w == static_cast<AccT>(0)) continue;
+        const AccT* vRow = kvTile + static_cast<LongType>(r) * valueDim;
+#pragma unroll
+        for (int c = 0; c < kDimCols; ++c) {
+          const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+          if (d < valueDim) oReg[slot][c] += w * vRow[d];
+        }
+      }
+    }
+    if (kvStart + GQA_MULTIQ_TILE_KV < splitEnd) __syncthreads();
+  }
+
+  // Write per-split partial outputs, max, and sum directly from registers.
+#pragma unroll
+  for (int slot = 0; slot < kMaxSlots; ++slot) {
+    const int qRow = slotQRow[slot];
+    if (qRow < 0) break;
+    const int g = slotG[slot];
+    const LongType outIdx =
+        ((batchIdx * seqQ + static_cast<LongType>(qRow)) * numQHeads + (h0 + static_cast<LongType>(g))) *
+            static_cast<LongType>(numSplits) +
+        static_cast<LongType>(splitIdx);
+    AccT* dstOut = partialOut + outIdx * valueDim;
+#pragma unroll
+    for (int c = 0; c < kDimCols; ++c) {
+      const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
+      if (d < valueDim) dstOut[d] = oReg[slot][c];
+    }
+    if (lane == 0) {
+      partialMax[outIdx] = runMax[slot];
+      partialSum[outIdx] = runSum[slot];
+    }
+  }
+}
+
+template <typename T>
+SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
+    const typename FlashAccType<T>::type* __restrict__ partialOut,
+    const typename FlashAccType<T>::type* __restrict__ partialMax,
+    const typename FlashAccType<T>::type* __restrict__ partialSum,
+    T* __restrict__ output,
+    const LongType batch,
+    const LongType seqQ,
+    const LongType numQHeads,
+    const LongType valueDim,
+    const int numSplits,
+    const LongType oStride0,
+    const LongType oStride1,
+    const LongType oStride2,
+    const LongType oStride3,
+    const GqaOutputGateParams outputGate) {
+  using AccT = typename FlashAccType<T>::type;
+  const LongType qHead = static_cast<LongType>(blockIdx.x);
+  const LongType qRow = static_cast<LongType>(blockIdx.y);
+  const LongType batchIdx = static_cast<LongType>(blockIdx.z);
+  const LongType d = static_cast<LongType>(threadIdx.x);
+  if (qHead >= numQHeads || qRow >= seqQ || batchIdx >= batch) return;
+
+  const FlashSoftmaxLane<AccT> softmax{};
+  const LongType headBase = ((batchIdx * seqQ + qRow) * numQHeads + qHead) * static_cast<LongType>(numSplits);
+
+  if (numSplits <= 64 && blockDim.x >= 32) {
+    __shared__ AccT sWeights[64];
+    __shared__ AccT sGlobalSum;
+    __shared__ int sActiveSplits;
+    if (threadIdx.x < 32) {
+      const int lane = static_cast<int>(threadIdx.x);
+      const AccT masked = kernelspec::softmaxMaskedScore(softmax);
+      bool active0 = false, active1 = false;
+      AccT m0 = masked, l0 = static_cast<AccT>(0);
+      AccT m1 = masked, l1 = static_cast<AccT>(0);
+      if (lane < numSplits) {
+        const LongType idx0 = headBase + static_cast<LongType>(lane);
+        m0 = flashLoadScalarLdg(&partialMax[idx0]);
+        l0 = flashLoadScalarLdg(&partialSum[idx0]);
+        active0 = !(l0 == static_cast<AccT>(0) && !sd::math::sd_isnan(m0) && !sd::math::sd_isnan(l0));
+      }
+      if (lane + 32 < numSplits) {
+        const LongType idx1 = headBase + static_cast<LongType>(lane + 32);
+        m1 = flashLoadScalarLdg(&partialMax[idx1]);
+        l1 = flashLoadScalarLdg(&partialSum[idx1]);
+        active1 = !(l1 == static_cast<AccT>(0) && !sd::math::sd_isnan(m1) && !sd::math::sd_isnan(l1));
+      }
+      const unsigned mask0 = __ballot_sync(0xffffffffu, active0);
+      const unsigned mask1 = __ballot_sync(0xffffffffu, active1);
+      AccT laneMax = active0 ? m0 : masked;
+      if (active1) {
+        if (sd::math::sd_isnan(m1) || (!sd::math::sd_isnan(laneMax) && m1 > laneMax)) {
+          laneMax = m1;
+        }
+      }
+      for (int off = 16; off > 0; off >>= 1) {
+        const AccT other = __shfl_xor_sync(0xffffffffu, laneMax, off);
+        if (sd::math::sd_isnan(other) || (!sd::math::sd_isnan(laneMax) && other > laneMax)) {
+          laneMax = other;
+        }
+      }
+      const AccT w0 = active0 ? (l0 * kernelspec::softmaxWeight(softmax, m0, laneMax)) : static_cast<AccT>(0);
+      const AccT w1 = active1 ? (l1 * kernelspec::softmaxWeight(softmax, m1, laneMax)) : static_cast<AccT>(0);
+      AccT gSum = w0 + w1;
+      for (int off = 16; off > 0; off >>= 1) {
+        gSum += __shfl_xor_sync(0xffffffffu, gSum, off);
+      }
+      if (lane < numSplits) {
+        sWeights[lane] = (gSum > static_cast<AccT>(0)) ? (w0 / gSum) : static_cast<AccT>(0);
+      }
+      if (lane + 32 < numSplits) {
+        sWeights[lane + 32] = (gSum > static_cast<AccT>(0)) ? (w1 / gSum) : static_cast<AccT>(0);
+      }
+      if (lane == 0) {
+        sGlobalSum = gSum;
+        sActiveSplits = mask1 ? (64 - __clz(static_cast<int>(mask1)))
+                              : (mask0 ? (32 - __clz(static_cast<int>(mask0))) : 0);
+      }
+    }
+    __syncthreads();
+    if (d >= valueDim) return;
+
+    const AccT gSum = sGlobalSum;
+    const int activeSplits = sActiveSplits;
+    AccT acc = static_cast<AccT>(0);
+    if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
+      const AccT* pOutPtr = partialOut + headBase * valueDim + d;
+      for (int s = 0; s < activeSplits; ++s) {
+        const AccT w = sWeights[s];
+        if (w != static_cast<AccT>(0)) {
+          acc += flashLoadScalarLdg(pOutPtr) * w;
+        }
+        pOutPtr += valueDim;
+      }
+    } else if (sd::math::sd_isnan(gSum)) {
+      acc = gSum;
+    }
+
+    T* O = output + batchIdx * oStride0 + qRow * oStride1 + qHead * oStride2;
+    const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
+    const LongType gateRowBase = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + qRow * outputGate.stride1 + qHead * outputGate.stride2) : 0;
+    O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
+    return;
+  }
+
+  if (d >= valueDim) return;
+
+  AccT gMax = kernelspec::softmaxMaskedScore(softmax);
+  AccT gSum = static_cast<AccT>(0);
+  AccT acc = static_cast<AccT>(0);
+
+  for (int s = 0; s < numSplits; ++s) {
+    const LongType idx = headBase + static_cast<LongType>(s);
+    const AccT m_s = partialMax[idx];
+    const AccT l_s = partialSum[idx];
+    if (l_s == static_cast<AccT>(0) && !sd::math::sd_isnan(m_s) && !sd::math::sd_isnan(l_s)) continue;
+    const auto frame = kernelspec::onlineSoftmaxFrame(softmax, gMax, gSum, m_s);
+    const AccT beta = kernelspec::softmaxWeight(softmax, m_s, frame.max);
+    const AccT scaledNew = l_s * beta;
+    const AccT newSum = frame.mass + scaledNew;
+    if (newSum > static_cast<AccT>(0)) {
+      const AccT wOld = frame.mass / newSum;
+      const AccT wNew = scaledNew / newSum;
+      acc = acc * wOld + partialOut[idx * valueDim + d] * wNew;
+    } else if (sd::math::sd_isnan(newSum)) {
+      acc = newSum;
+    }
+    gMax = frame.max;
+    gSum = newSum;
+  }
+
+  T* O = output + batchIdx * oStride0 + qRow * oStride1 + qHead * oStride2;
+  const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
+  const LongType gateRowBase = outputGate.gateDtype != 0
+      ? (batchIdx * outputGate.stride0 + qRow * outputGate.stride1 + qHead * outputGate.stride2) : 0;
+  O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
+}
+
 struct GqaSplitScratchSlot {
   void* ptr = nullptr;
   size_t bytes = 0;
@@ -5711,6 +6180,101 @@ static void fusedGQADecodeImplLauncher(
  }
  if (ropeParams.cosDtype != 0) {
    THROW_EXCEPTION("fusedGQADecodeImplLauncher: fused RoPE decode requires GQA split-KV path");
+ }
+
+ // Multi-row GQA-grouped Split-KV fast path for speculative verify (seqQ in [2, 8],
+ // headsPerKvHead * seqQ <= 32, headDim == valueDim in {64, 128, 256}, seqKV >= 256).
+ // Loads each K/V row ONCE per (split, kvHead) and shares it across all (headsPerKvHead * seqQ)
+ // queries instead of reading the full KV cache (headsPerKvHead * seqQ) times.
+ if (seqQ >= 2 && seqQ <= 8 && seqKV >= 256 &&
+     headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
+     headsPerKvHead >= 1 && (headsPerKvHead * seqQ) <= GQA_MULTIQ_MAX_TOTAL_Q &&
+     (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
+     numQHeads <= 65535 && numKvHeads <= 65535 && batch <= 65535) {
+   int dev = 0;
+   if (cudaGetDevice(&dev) == cudaSuccess) {
+     const int smCount = gqaDecodeDeviceSmCount(dev);
+     const LongType workUnits = numKvHeads * batch;
+     const int targetBlocks = smCount * 4 > 64 ? smCount * 4 : 64;
+     const int baseMaxBySeq = static_cast<int>(seqKV / 64 < 64 ? seqKV / 64 : 64);
+     const int maxBySeq = (workUnits * baseMaxBySeq < smCount)
+         ? static_cast<int>(seqKV / 32 < 64 ? seqKV / 32 : 64)
+         : baseMaxBySeq;
+     const int desired = static_cast<int>(targetBlocks / workUnits);
+     int numSplits = desired < maxBySeq ? desired : maxBySeq;
+     if (numSplits >= 2) {
+       const int totalQ = static_cast<int>(headsPerKvHead * seqQ);
+       const size_t totalPartials =
+           static_cast<size_t>(batch) * static_cast<size_t>(seqQ) *
+           static_cast<size_t>(numQHeads) * static_cast<size_t>(numSplits);
+       const size_t outElems = totalPartials * static_cast<size_t>(valueDim);
+       const size_t scratchBytes = (outElems + 2 * totalPartials) * sizeof(AccT);
+       const size_t multiQSmem =
+           (static_cast<size_t>(GQA_MULTIQ_TILE_KV) * static_cast<size_t>(headDim) +
+            static_cast<size_t>(totalQ) * static_cast<size_t>(GQA_MULTIQ_TILE_KV)) * sizeof(AccT);
+       void* scratch = multiQSmem <= 48 * 1024
+           ? ensureGqaSplitScratch(dev, scratchBytes, const_cast<cudaStream_t*>(stream))
+           : nullptr;
+       if (scratch != nullptr) {
+         AccT* partialOut = reinterpret_cast<AccT*>(scratch);
+         AccT* partialMax = partialOut + outElems;
+         AccT* partialSum = partialMax + totalPartials;
+         const dim3 multiQGrid(static_cast<unsigned int>(numSplits),
+                               static_cast<unsigned int>(numKvHeads),
+                               static_cast<unsigned int>(batch));
+         auto launchMultiQ = [&](auto kernelFn) {
+           kernelFn<<<multiQGrid, GQA_MULTIQ_THREADS, multiQSmem, *stream>>>(
+               query, key, value,
+               currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+               attnBias, partialOut, partialMax, partialSum,
+               batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+               headsPerKvHead, numSplits, scale, isCausal, windowSize,
+               qStride0, qStride1, qStride2, qStride3,
+               kStride0, kStride1, kStride2, kStride3,
+               vStride0, vStride1, vStride2, vStride3,
+               currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+               biasStride0, biasStride1, biasStride2, biasStride3,
+               writeCurrentToCacheCode, status);
+         };
+         if (headDim == 64) {
+           if (totalQ <= 16) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 2>);
+           } else {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 2, 4>);
+           }
+         } else if (headDim == 128) {
+           if (totalQ <= 16) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 2>);
+           } else if (totalQ <= 24) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 3>);
+           } else {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 4>);
+           }
+         } else {
+           if (totalQ <= 16) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 2>);
+           } else if (totalQ <= 24) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 3>);
+           } else {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 4>);
+           }
+         }
+         const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
+         const dim3 combineGrid(static_cast<unsigned int>(numQHeads),
+                                static_cast<unsigned int>(seqQ),
+                                static_cast<unsigned int>(batch));
+         fusedGQADecodeMultiQSplitCombineKernel<T><<<combineGrid, combineThreads, 0, *stream>>>(
+             partialOut, partialMax, partialSum, output,
+             batch, seqQ, numQHeads, valueDim, numSplits,
+             oStride0, oStride1, oStride2, oStride3, outputGateParams);
+         if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
+           DebugHelper::checkGlobalErrorCode("fusedGQADecodeMultiQSplit failed");
+         }
+         return;
+       }
+     }
+   }
  }
 
  // Warp-cooperative register-Q single-pass fast path for low-precision decode and

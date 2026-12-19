@@ -128,7 +128,7 @@ void endBuildSegmentsConstSourceMemo();
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
-#if defined(SD_CUDA) && defined(__GLIBC__)
+#if (defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)) && defined(__GLIBC__)
 #include <malloc.h>
 #endif
 #include <exception>
@@ -4403,12 +4403,12 @@ NativeDynamicShapePlan::KernelStatusPublication::~KernelStatusPublication() {
 
 // ─── Execution ──────────────────────────────────────────────────────────────
 
-#ifdef SD_CUDA
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
 // Evict redundant host primary copies of large (>= 256 KiB) immutable GPU-resident
-// model weights once a CUDA plan reaches steady-state REPLAYING. On unified-memory
-// APUs (e.g. GB10) this avoids holding two copies of a 20+ GB model in the same
-// physical LPDDR5X pool, and on discrete GPUs it reclaims host RSS. Any rare
-// subsequent host read lazily re-allocates primary in DataBuffer::syncToPrimary().
+// model weights once a CUDA/ZLUDA/Vulkan plan reaches steady-state REPLAYING. On unified-memory
+// APUs (e.g. GB10 Spark, AMD Strix Halo / Ryzen AI Max) this avoids holding two copies of a
+// 20+ GB model in the same physical LPDDR5X pool, and on discrete GPUs it reclaims host RSS.
+// Any rare subsequent host read lazily re-allocates primary in DataBuffer::syncToPrimary().
 static void evictFrozenWeightPrimaryBuffers(
     NDArray** externalInputs, int numExternalInputs,
     const std::vector<bool>& externalInputIsVariable,
@@ -4438,6 +4438,9 @@ static void evictFrozenWeightPrimaryBuffers(
     if (!isWeightDtype) continue;
     DataBuffer* db = arr->dataBuffer();
     if (db == nullptr || !db->isValid() || db->isClosed() || !db->_isOwnerPrimary) continue;
+#if defined(SD_VULKAN) && !defined(SD_CUDA)
+    if (db->isConstant) continue;
+#endif
     if (!protectedWeightBuffers.empty() && protectedWeightBuffers.count(db) == 0) continue;
     const size_t lenBytes = db->getLenInBytes();
     if (lenBytes < (256ULL * 1024ULL)) continue;
@@ -5304,7 +5307,7 @@ Status NativeDynamicShapePlan::execute(
       if (planLifecycle_.isShapesFrozen()) {
         planLifecycle_.recordPostFreezeExec();
         advancePlanPhase();
-#ifdef SD_CUDA
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
         if (planLifecycle_.isReplaying()) {
           evictFrozenWeightPrimaryBuffers(
               externalInputs, numExternalInputs,
@@ -6127,7 +6130,7 @@ Status NativeDynamicShapePlan::execute(
     if (frozenSnapshot_.valid) return;
     snapshotInvalidatedSlots_.clear();
 
-#ifdef SD_CUDA
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
     evictFrozenWeightPrimaryBuffers(
         lifecycleExternalInputPtrs, numExternalInputs,
         externalInputIsVariable_, externalInputIsPlaceholder_,

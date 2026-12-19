@@ -406,10 +406,23 @@ class InGraphKvState implements AutoCloseable {
      * {@code cachePosition} therefore need {@code cachePosition + n - 1 + W <= maxKvLen}; the capacity
      * reserves {@code max(1, W - 1)} rows (the original one-row reserve for W = 1).</p>
      */
+    /** Optional per-session new-token ceiling (<= 0 means bounded only by KV headroom). */
+    int sessionMaxNewTokens = -1;
+
     int remainingCapacity() {
-        if (rotatingSlotMap != null) return Integer.MAX_VALUE;
-        long windowRows = decodeInputIds != null ? Math.max(1L, decodeInputIds.size(1)) : 1L;
-        return (int) (maxKvLen - cachePosition - Math.max(1L, windowRows - 1L));
+        int kvHeadroom;
+        if (rotatingSlotMap != null) {
+            kvHeadroom = Integer.MAX_VALUE;
+        } else {
+            long windowRows = decodeInputIds != null ? Math.max(1L, decodeInputIds.size(1)) : 1L;
+            kvHeadroom = (int) (maxKvLen - cachePosition - Math.max(1L, windowRows - 1L));
+        }
+        if (sessionMaxNewTokens > 0) {
+            int generatedCount = generatedSoFar != null ? generatedSoFar.size() : 0;
+            int budgetRemaining = Math.max(0, sessionMaxNewTokens - generatedCount);
+            return Math.min(kvHeadroom, budgetRemaining);
+        }
+        return kvHeadroom;
     }
 
     /** Whether rotating KV cache is active for this session. */

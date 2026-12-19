@@ -3934,6 +3934,7 @@ public class GenerationPipeline implements AutoCloseable {
                 kvBufCount, isQuantizedV2, recurrentStateBuffers.size(), decodeInputMap.size());
 
         InGraphKvState ownedState = reuseState != null ? reuseState : new InGraphKvState();
+        ownedState.sessionMaxNewTokens = -1;
         try {
         // The window-substrate forward (activeWindow=1 on the frozen [1,1,W,...]
         // geometry the native decode loop itself uses) is the single warmup pass
@@ -6683,6 +6684,7 @@ public class GenerationPipeline implements AutoCloseable {
             }
             state.sessionId = SESSION_ID_COUNTER.incrementAndGet();
             state.ownerThreadId = Thread.currentThread().getId();
+            state.sessionMaxNewTokens = resolvedCapacity;
 
             GenerationSession session = new GenerationSession(this, state, startTime);
             if (!activeSession.compareAndSet(null, session)) {
@@ -6996,8 +6998,16 @@ public class GenerationPipeline implements AutoCloseable {
         public boolean isEosReached() { requireOpen(); return state.eosReached; }
         /** Absolute position of the next-fed token in the KV buffer. */
         public int getCachePosition() { requireOpen(); return state.cachePosition; }
-        /** New-token capacity remaining before the KV buffer is full. */
-        public int getRemainingCapacity() { requireOpen(); return Math.max(0, state.remainingCapacity()); }
+        /** New-token capacity remaining before the KV buffer or session token budget is full. */
+        public int getRemainingCapacity() {
+            requireOpen();
+            int remaining = Math.max(0, state.remainingCapacity());
+            if (!firstGenerateDone && state.sessionMaxNewTokens > 0) {
+                int undelivered = state.generatedSoFar != null ? state.generatedSoFar.size() : 0;
+                return Math.min(state.sessionMaxNewTokens, remaining + undelivered);
+            }
+            return remaining;
+        }
         /** All tokens generated so far across every call in this session (prompt excluded). */
         public int[] getAllTokens() {
             requireOpen();
