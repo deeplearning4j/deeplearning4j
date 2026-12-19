@@ -493,6 +493,14 @@ static SD_KERNEL void updatePositionIdsKernel(void* vPositionIds,
     }
 }
 
+static SD_KERNEL void updateTwoPositionIdsKernel(void* vPos0, void* vPos1,
+                                                   LongType newPosition) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (vPos0 != nullptr) reinterpret_cast<LongType*>(vPos0)[0] = newPosition;
+        if (vPos1 != nullptr) reinterpret_cast<LongType*>(vPos1)[0] = newPosition;
+    }
+}
+
 /**
  * CUDA kernel: update input_ids for the next decode step.
  *
@@ -1937,6 +1945,52 @@ void autoregressiveDecode(
     DataType cachedLogitsRow0Dtype = DataType::INHERIT;
     LongType cachedLogitsRow0Vocab = -1;
 
+    // Cached [1, activeRows, H, D] shapeInfo for zero-alloc prefix borrowing in
+    // executeMtpRepairBatchCuda (eliminates 2 heap NDArray views + ShapeDescriptors/step).
+    struct RepairPrefixShapeCache {
+        enum { kMaxCachedRows = 16 };
+        LongType* keyShapes[kMaxCachedRows] = {};
+        LongType* valShapes[kMaxCachedRows] = {};
+        DataType keyDtype = DataType::INHERIT;
+        DataType valDtype = DataType::INHERIT;
+        LongType heads = -1;
+        LongType dim = -1;
+        LongType* getKey(LongType activeRows, DataType dt, LongType h, LongType d) {
+            if (activeRows <= 0 || activeRows >= kMaxCachedRows) return nullptr;
+            if (keyDtype != dt || heads != h || dim != d) {
+                std::fill(std::begin(keyShapes), std::end(keyShapes), nullptr);
+                std::fill(std::begin(valShapes), std::end(valShapes), nullptr);
+                keyDtype = dt;
+                valDtype = DataType::INHERIT;
+                heads = h;
+                dim = d;
+            }
+            if (keyShapes[activeRows] == nullptr) {
+                keyShapes[activeRows] = ConstantShapeHelper::getInstance().createShapeInfo(
+                    dt, 'c', {1, activeRows, h, d});
+            }
+            return keyShapes[activeRows];
+        }
+        LongType* getVal(LongType activeRows, DataType dt, LongType h, LongType d) {
+            if (activeRows <= 0 || activeRows >= kMaxCachedRows) return nullptr;
+            if (valDtype != dt || heads != h || dim != d) {
+                std::fill(std::begin(valShapes), std::end(valShapes), nullptr);
+                valDtype = dt;
+                if (heads != h || dim != d) {
+                    std::fill(std::begin(keyShapes), std::end(keyShapes), nullptr);
+                    keyDtype = DataType::INHERIT;
+                    heads = h;
+                    dim = d;
+                }
+            }
+            if (valShapes[activeRows] == nullptr) {
+                valShapes[activeRows] = ConstantShapeHelper::getInstance().createShapeInfo(
+                    dt, 'c', {1, activeRows, h, d});
+            }
+            return valShapes[activeRows];
+        }
+    } repairPrefixShapeCache;
+
     // Capture-safe requested-output discriminator. Four raw 64-bit samples per
     // output are copied asynchronously immediately after plan execution and read
     // only after the token path's existing synchronization. No extra sync, tick,
@@ -3191,8 +3245,8 @@ void autoregressiveDecode(
         REQUIRE_TRUE(repairHiddenErr == cudaSuccess, 0,
                      "autoregressive_decode: batched repair input copy failed: %s",
                      cudaGetErrorString(repairHiddenErr));
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(position->specialBuffer(), predictorBase);
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(cachePosition->specialBuffer(), predictorBase);
+        updateTwoPositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+            position->specialBuffer(), cachePosition->specialBuffer(), predictorBase);
         if (config->mtpRepairBatchCausalMaskExtIdx >= 0) {
             NDArray::prepareSpecialUse({mask}, {});
             BUILD_SINGLE_SELECTOR(mask->dataType(), refillRepairMaskLauncher,
@@ -3248,25 +3302,52 @@ void autoregressiveDecode(
                          && predictorBase + activeRows <= config->mtpKvBuffers[0]->sizeAt(1)
                          && predictorBase + activeRows <= config->mtpKvBuffers[1]->sizeAt(1),
                      0, "autoregressive_decode: batched repair outputs/caches violate BSHD capacity contract");
-        NDArray* keyPrefix = key;
-        NDArray* valuePrefix = value;
-        bool ownedPrefixViews = false;
-        if (activeRows < key->sizeAt(1)) {
-            std::vector<LongType> prefix{0, 1, 0, activeRows, 0, key->sizeAt(2), 0, key->sizeAt(3)};
-            keyPrefix = (*key)(prefix, true);
-            valuePrefix = (*value)(prefix, true);
-            ownedPrefixViews = true;
-        }
-        NDArray::prepareSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
-                                   {keyPrefix, valuePrefix});
-        ops::helpers::kvInPlaceWriteBSHDPair(config->mtpKvBuffers[0], keyPrefix,
-                                             config->mtpKvBuffers[1], valuePrefix,
-                                             cachePosition->specialBuffer(), context);
-        NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
-                                    {keyPrefix, valuePrefix});
-        if (ownedPrefixViews) {
-            delete keyPrefix;
-            delete valuePrefix;
+        auto scatterRepairKv = [&](NDArray* kArr, NDArray* vArr) {
+            NDArray::prepareSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
+                                       {kArr, vArr});
+            ops::helpers::kvInPlaceWriteBSHDPair(config->mtpKvBuffers[0], kArr,
+                                                 config->mtpKvBuffers[1], vArr,
+                                                 cachePosition->specialBuffer(), context);
+            NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]},
+                                        {kArr, vArr});
+        };
+        if (activeRows == key->sizeAt(1)) {
+            scatterRepairKv(key, value);
+        } else {
+            const LongType kHeads = key->sizeAt(2);
+            const LongType kDim = key->sizeAt(3);
+            const LongType vHeads = value->sizeAt(2);
+            const LongType vDim = value->sizeAt(3);
+            const bool denseC =
+                key->ordering() == 'c'
+                && shape::strideDescendingCAscendingF(key->shapeInfo())
+                && key->strideAt(3) == 1
+                && key->strideAt(2) == kDim
+                && key->strideAt(1) == kHeads * kDim
+                && value->ordering() == 'c'
+                && shape::strideDescendingCAscendingF(value->shapeInfo())
+                && value->strideAt(3) == 1
+                && value->strideAt(2) == vDim
+                && value->strideAt(1) == vHeads * vDim
+                && kHeads == vHeads && kDim == vDim;
+            LongType* kShape = denseC
+                ? repairPrefixShapeCache.getKey(activeRows, key->dataType(), kHeads, kDim)
+                : nullptr;
+            LongType* vShape = (kShape != nullptr)
+                ? repairPrefixShapeCache.getVal(activeRows, value->dataType(), vHeads, vDim)
+                : nullptr;
+            if (kShape != nullptr && vShape != nullptr) {
+                NDArray keyBorrow(key->dataBuffer(), kShape, key->getContext(), key->offset());
+                NDArray valBorrow(value->dataBuffer(), vShape, value->getContext(), value->offset());
+                scatterRepairKv(&keyBorrow, &valBorrow);
+            } else {
+                std::vector<LongType> prefix{0, 1, 0, activeRows, 0, kHeads, 0, kDim};
+                NDArray* keyPrefix = (*key)(prefix, true);
+                NDArray* valuePrefix = (*value)(prefix, true);
+                scatterRepairKv(keyPrefix, valuePrefix);
+                delete keyPrefix;
+                delete valuePrefix;
+            }
         }
         mtpCarryEvent.syncIfCrossStream(*stream);
         p0.predictorRepairForwards++;
@@ -4232,10 +4313,8 @@ void autoregressiveDecode(
         NDArray::prepareSpecialUse(
             {config->mtpPositionOffset, config->mtpCachePosition},
             {tokenSource});
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpPositionOffset->specialBuffer(), nextPredictorRow);
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpCachePosition->specialBuffer(), nextPredictorRow);
+        updateTwoPositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+            config->mtpPositionOffset->specialBuffer(), config->mtpCachePosition->specialBuffer(), nextPredictorRow);
         NDArray::registerSpecialUse(
             {config->mtpPositionOffset, config->mtpCachePosition},
             {tokenSource});
@@ -4405,9 +4484,10 @@ void autoregressiveDecode(
         std::vector<void*> dstBuf;
         std::vector<const LongType*> srcShape;
         std::vector<const LongType*> dstShape;
+        std::vector<size_t> rowBytes;
+        std::uint64_t expectedBytes = 0;
     } prefixSelectCache;
-    auto admitPrefixSelect = [&](int requiredRows, std::vector<NDArray*>& selectPrefixSrc,
-                                 std::vector<NDArray*>& selectStateDst, bool report) -> bool {
+    auto admitPrefixSelect = [&](int requiredRows, bool report) -> bool {
         if (prefixSelectCache.valid
                 && config->mtpPrefixSelectMode == 2
                 && requiredRows >= 1
@@ -4448,33 +4528,43 @@ void autoregressiveDecode(
                     }
                 }
                 if (unchanged) {
-                    selectPrefixSrc = prefixSelectCache.src;
-                    selectStateDst = prefixSelectCache.dst;
                     return true;
                 }
             }
         }
         const bool ok = decode::admitPrefixSelect(config, extInputs, numExtInputs, planOutputs,
-            numPlanOutputs, requiredRows, selectPrefixSrc, selectStateDst, report,
+            numPlanOutputs, requiredRows, selectScratchSrc, selectScratchDst, report,
             [](NDArray* a) { return a->specialBuffer(); });
         if (ok) {
-            const size_t nLayers = selectPrefixSrc.size();
-            prefixSelectCache.src = selectPrefixSrc;
-            prefixSelectCache.dst = selectStateDst;
+            const size_t nLayers = selectScratchSrc.size();
+            prefixSelectCache.src = selectScratchSrc;
+            prefixSelectCache.dst = selectScratchDst;
             prefixSelectCache.srcBuf.resize(nLayers);
             prefixSelectCache.dstBuf.resize(nLayers);
             prefixSelectCache.srcShape.resize(nLayers);
             prefixSelectCache.dstShape.resize(nLayers);
+            prefixSelectCache.rowBytes.resize(nLayers);
             LongType minCap = std::numeric_limits<LongType>::max();
+            std::uint64_t totalBytes = 0;
             for (size_t li = 0; li < nLayers; li++) {
-                NDArray* src = selectPrefixSrc[li];
-                NDArray* dst = selectStateDst[li];
+                NDArray* src = prefixSelectCache.src[li];
+                NDArray* dst = prefixSelectCache.dst[li];
                 prefixSelectCache.srcBuf[li] = src->specialBuffer();
                 prefixSelectCache.dstBuf[li] = dst->specialBuffer();
                 prefixSelectCache.srcShape[li] = src->shapeInfo();
                 prefixSelectCache.dstShape[li] = dst->shapeInfo();
                 minCap = std::min(minCap, src->sizeAt(0));
+                const std::uint64_t bytes =
+                    static_cast<std::uint64_t>(dst->lengthOf())
+                    * static_cast<std::uint64_t>(dst->sizeOfT());
+                if (bytes != 0 && totalBytes > (std::uint64_t)-1 - bytes) {
+                    REQUIRE_TRUE(false, 0,
+                        "autoregressive_decode: SELECT state byte total overflows");
+                }
+                prefixSelectCache.rowBytes[li] = static_cast<size_t>(bytes);
+                totalBytes += bytes;
             }
+            prefixSelectCache.expectedBytes = totalBytes;
             prefixSelectCache.maxRows = (nLayers > 0) ? minCap : 0;
             prefixSelectCache.valid = (nLayers > 0);
         } else {
@@ -4817,7 +4907,7 @@ void autoregressiveDecode(
             // With SELECT admitted for every row of this window, the commit selects
             // a checkpoint and never reruns, so the rerun-only snapshots are skipped.
             selectAdmittedPreVerify = config->mtpPrefixSelectMode == 2
-                && admitPrefixSelect(1 + proposedCount, selectScratchSrc, selectScratchDst, false);
+                && admitPrefixSelect(1 + proposedCount, false);
             if (!selectAdmittedPreVerify) {
                 capturePreVerificationState();
                 // Snapshot the complete verification write range. The W-wide verify
@@ -5646,23 +5736,12 @@ void autoregressiveDecode(
                 // restore/rerun fallback BEFORE any selected-state copy and is
                 // counted in checkpointSelectFallbacks.
                 const auto tSelectStart = std::chrono::high_resolution_clock::now();
-                bool selectEligible = admitPrefixSelect(consumedCount, selectScratchSrc, selectScratchDst, true);
-                std::vector<NDArray*>& selectPrefixSrc = selectScratchSrc;
-                std::vector<NDArray*>& selectStateDst = selectScratchDst;
+                bool selectEligible = admitPrefixSelect(consumedCount, true);
                 if (selectEligible) {
-                    // Expected selected-state byte total from the admitted
-                    // destinations, with checked accumulation.
-                    std::uint64_t expectedSelectBytes = 0;
-                    for (NDArray* dst : selectStateDst) {
-                        const std::uint64_t bytes =
-                            static_cast<std::uint64_t>(dst->lengthOf())
-                            * static_cast<std::uint64_t>(dst->sizeOfT());
-                        if (bytes != 0 && expectedSelectBytes > (std::uint64_t)-1 - bytes) {
-                            REQUIRE_TRUE(false, 0,
-                                "autoregressive_decode: SELECT state byte total overflows");
-                        }
-                        expectedSelectBytes += bytes;
-                    }
+                    const std::vector<NDArray*>& selectPrefixSrc = prefixSelectCache.src;
+                    const std::vector<NDArray*>& selectStateDst = prefixSelectCache.dst;
+                    const std::vector<size_t>& selectRowBytes = prefixSelectCache.rowBytes;
+                    const std::uint64_t expectedSelectBytes = prefixSelectCache.expectedBytes;
                     REQUIRE_TRUE(expectedSelectBytes > 0, 0,
                         "autoregressive_decode: SELECT state byte total is zero");
                     const LongType selectedRow = static_cast<LongType>(consumedCount) - 1;
@@ -5682,12 +5761,7 @@ void autoregressiveDecode(
                             const size_t li = begin + static_cast<size_t>(i);
                             NDArray* src = selectPrefixSrc[li];
                             NDArray* dst = selectStateDst[li];
-                            // Per-layer slot size: GDN and conv states differ, so the row
-                            // stride is this layer's own element count (validated above:
-                            // the checkpoint's trailing dims equal the state shape exactly,
-                            // and both are dense C-order, so row stride == state length).
-                            const size_t slotElems = static_cast<size_t>(dst->lengthOf());
-                            const size_t rowBytes = slotElems * static_cast<size_t>(dst->sizeOfT());
+                            const size_t rowBytes = selectRowBytes[li];
                             // The copy addresses are acquired AFTER preparation: the
                             // pre-computed source base is not assumed to remain valid.
                             const void* srcBase = static_cast<const char*>(src->specialBuffer())
