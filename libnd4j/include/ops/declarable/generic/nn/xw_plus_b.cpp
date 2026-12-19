@@ -301,11 +301,29 @@ CUSTOM_OP_IMPL(xw_plus_b, 3, 1, false, 0, 0) {
   NDArray* bCast = nullptr;
   auto computeType =
       DataTypeUtils::pickFloatingType(DataTypeUtils::pickPairwiseResultType(x->dataType(), w->dataType()));
-  if (x->dataType() != computeType) {
+  // On CUDA, MmulHelper::mmulMxM natively handles mixed FLOAT32/HALF (and DOUBLE/FLOAT32/HALF)
+  // inputs via its persistent cast cache (castWithPersistentCache), avoiding per-call temporary
+  // allocation, cudaMemsetAsync, and repeated weight casts for constant FP16 weights during
+  // CUDA graph capture/replay (e.g. Vision encoder xw_plus_b layers).
+  bool cudaMmulHandlesMixed = false;
+#if defined(SD_CUDA)
+  if (z->dataType() == computeType) {
+    const auto xDt = x->dataType();
+    const auto wDt = w->dataType();
+    cudaMmulHandlesMixed =
+        (computeType == DataType::FLOAT32 &&
+         ((xDt == DataType::FLOAT32 && wDt == DataType::HALF) ||
+          (xDt == DataType::HALF && wDt == DataType::FLOAT32))) ||
+        (computeType == DataType::DOUBLE &&
+         (xDt == DataType::DOUBLE || xDt == DataType::FLOAT32 || xDt == DataType::HALF) &&
+         (wDt == DataType::DOUBLE || wDt == DataType::FLOAT32 || wDt == DataType::HALF));
+  }
+#endif
+  if (!cudaMmulHandlesMixed && x->dataType() != computeType) {
     xCast = x->cast(computeType);
     x = xCast;
   }
-  if (w->dataType() != computeType) {
+  if (!cudaMmulHandlesMixed && w->dataType() != computeType) {
     wCast = w->cast(computeType);
     w = wCast;
   }
