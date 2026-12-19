@@ -633,11 +633,20 @@ static void modelOptLinearFp8Activation_(Format format, LaunchContext* context, 
 // WeightOnlyGemm uses 16x8 decode tiles, which streams each weight matrix once per
 // 16 rows (128x DRAM re-reads at M=2048). For prefill (rows > 16) with HALF/BFLOAT16
 // activations, dequantizing one column strip of W into a fixed per-(device, stream)
-// 32 MiB scratch slab and invoking cuBLASLt TN GEMM reads each compressed weight
-// once and reuses it across 128x128/256x128 Tensor Core tiles (~8-12x faster prefill)
-// with zero per-layer persistent memory and full CUDA graph capture/replay safety.
-static constexpr size_t kModelOptPrefillScratchBytes = 32ULL * 1024 * 1024;
+// VRAM-sized scratch slab (32 MiB on <24 GiB GPUs, 64 MiB on >=24 GiB, 192 MiB on >=48 GiB
+// GPUs/APUs so 27B MLP/QKV projections run in a single strip instead of 6 strips) and
+// invoking cuBLASLt TN GEMM reads each compressed weight once and reuses it across
+// 128x128/256x128 Tensor Core tiles (~8-12x faster prefill) with zero per-layer
+// persistent memory and full CUDA graph capture/replay safety.
+static constexpr size_t kModelOptPrefillScratchMinBytes = 32ULL * 1024 * 1024;
+static constexpr size_t kModelOptPrefillScratchMidBytes = 64ULL * 1024 * 1024;
+static constexpr size_t kModelOptPrefillScratchLargeBytes = 192ULL * 1024 * 1024;
 static constexpr LongType kModelOptPrefillStripAlign = 16;
+
+struct ModelOptPrefillScratch {
+  void* ptr;
+  size_t bytes;
+};
 
 struct ModelOptPrefillScratchKey {
   int deviceId;
@@ -655,24 +664,41 @@ struct ModelOptPrefillScratchKeyHash {
   }
 };
 
-static void* acquireModelOptPrefillScratch(cudaStream_t stream, bool capturing) {
+static size_t targetModelOptPrefillScratchBytes(const cudaDeviceProp& prop) {
+  if (prop.totalGlobalMem >= (48ULL << 30)) return kModelOptPrefillScratchLargeBytes;
+  if (prop.totalGlobalMem >= (24ULL << 30)) return kModelOptPrefillScratchMidBytes;
+  return kModelOptPrefillScratchMinBytes;
+}
+
+static ModelOptPrefillScratch acquireModelOptPrefillScratch(cudaStream_t stream, const cudaDeviceProp& prop,
+                                                            bool capturing) {
   int deviceId = 0;
-  if (cudaGetDevice(&deviceId) != cudaSuccess) return nullptr;
+  if (cudaGetDevice(&deviceId) != cudaSuccess) return {nullptr, 0};
   const ModelOptPrefillScratchKey key{deviceId, reinterpret_cast<uintptr_t>(stream)};
   static std::mutex lock;
-  static std::unordered_map<ModelOptPrefillScratchKey, void*, ModelOptPrefillScratchKeyHash> slabs;
+  static std::unordered_map<ModelOptPrefillScratchKey, ModelOptPrefillScratch, ModelOptPrefillScratchKeyHash> slabs;
   std::lock_guard<std::mutex> guard(lock);
   auto it = slabs.find(key);
   if (it != slabs.end()) return it->second;
-  if (capturing) return nullptr;
+  if (capturing) return {nullptr, 0};
+
+  const size_t targetBytes = targetModelOptPrefillScratchBytes(prop);
   void* ptr = nullptr;
-  const cudaError_t err = cudaMalloc(&ptr, kModelOptPrefillScratchBytes);
+  size_t allocBytes = targetBytes;
+  cudaError_t err = cudaMalloc(&ptr, allocBytes);
+  if ((err != cudaSuccess || ptr == nullptr) && allocBytes > kModelOptPrefillScratchMinBytes) {
+    if (err != cudaSuccess) DebugHelper::clearExpectedCudaErrorNoexcept(err, "acquireModelOptPrefillScratch");
+    ptr = nullptr;
+    allocBytes = kModelOptPrefillScratchMinBytes;
+    err = cudaMalloc(&ptr, allocBytes);
+  }
   if (err != cudaSuccess || ptr == nullptr) {
     if (err != cudaSuccess) DebugHelper::clearExpectedCudaErrorNoexcept(err, "acquireModelOptPrefillScratch");
-    return nullptr;
+    return {nullptr, 0};
   }
-  slabs.emplace(key, ptr);
-  return ptr;
+  const ModelOptPrefillScratch slab{ptr, allocBytes};
+  slabs.emplace(key, slab);
+  return slab;
 }
 
 template <typename X, typename Format>
@@ -767,20 +793,21 @@ static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, ND
   const LongType columns = w->sizeAt(0);
   constexpr bool kPostScaleFp32 = std::is_same<Format, ModelOptFp8WeightOnly>::value;
   const bool needTempFp32Out = kPostScaleFp32 && (z->dataType() != DataType::FLOAT32);
-  const size_t weightSlabBytes = needTempFp32Out ? (kModelOptPrefillScratchBytes / 2) : kModelOptPrefillScratchBytes;
-  const size_t fp32SlabBytes = needTempFp32Out ? (kModelOptPrefillScratchBytes - weightSlabBytes) : 0;
+  auto* stream = context->getCudaStream();
+  const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
+  if (slab.ptr == nullptr || slab.bytes <= 256) return false;
+  void* scratch = slab.ptr;
+
   const LongType rowBytes = depth * static_cast<LongType>(sizeof(X));
-  LongType maxStripCols = static_cast<LongType>(weightSlabBytes / static_cast<size_t>(rowBytes));
-  if (needTempFp32Out) {
-    const LongType maxOutCols = static_cast<LongType>(fp32SlabBytes / (static_cast<size_t>(rows) * sizeof(float)));
-    maxStripCols = std::min(maxStripCols, maxOutCols);
-  }
+  const size_t perColBytes = static_cast<size_t>(rowBytes) +
+                             (needTempFp32Out ? static_cast<size_t>(rows) * sizeof(float) : 0ULL);
+  if (perColBytes == 0) return false;
+  LongType maxStripCols = static_cast<LongType>((slab.bytes - 256ULL) / perColBytes);
   maxStripCols = (maxStripCols / kModelOptPrefillStripAlign) * kModelOptPrefillStripAlign;
   if (maxStripCols < kModelOptPrefillStripAlign) return false;
-
-  auto* stream = context->getCudaStream();
-  void* scratch = acquireModelOptPrefillScratch(*stream, capturing);
-  if (scratch == nullptr) return false;
+  const LongType effectiveMaxStripCols = std::min(maxStripCols, columns);
+  const size_t weightRegionBytes =
+      ((static_cast<size_t>(effectiveMaxStripCols) * static_cast<size_t>(rowBytes) + 255ULL) / 256ULL) * 256ULL;
 
   const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
   const auto* wPtr = static_cast<const typename Format::Storage*>(w->specialBuffer());
@@ -789,7 +816,7 @@ static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, ND
       secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr;
   auto* dstScratch = static_cast<X*>(scratch);
   float* fp32StripOut = needTempFp32Out
-                            ? reinterpret_cast<float*>(static_cast<char*>(scratch) + weightSlabBytes)
+                            ? reinterpret_cast<float*>(static_cast<char*>(scratch) + weightRegionBytes)
                             : nullptr;
   const unsigned int threads = 256;
   const unsigned int maxBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 8;
