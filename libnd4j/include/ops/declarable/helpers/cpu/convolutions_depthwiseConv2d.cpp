@@ -28,9 +28,206 @@
 #include <ops/declarable/helpers/convolution_compute_target.h>
 #include <ops/declarable/helpers/im2col.h>
 #include <system/Environment.h>
+
+#include <algorithm>
+#include <type_traits>
 #if NOT_EXCLUDED(OP_depthwise_conv2d) || NOT_EXCLUDED(OP_sconv2d)
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
+
+namespace {
+
+inline bool depthwiseIsDenseC_(NDArray* arr) {
+  return arr != nullptr && arr->ordering() == 'c' && shape::isDenseRowMajor(arr->shapeInfo());
+}
+
+template <typename Fn>
+void depthwiseRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& fn) {
+  if (totalTasks <= 0) return;
+  if (totalTasks <= 1 || totalWork <= 8192) {
+    fn(0, totalTasks);
+    return;
+  }
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalTasks;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalTasks / c->numTasks;
+    const LongType rem = c->totalTasks % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalTasks, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalTasks, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalTasks, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalTasks, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto ompFunc = PRAGMA_THREADS_FOR {
+    fn(start, stop);
+  };
+  samediff::Threads::parallel_for(ompFunc, 0, totalTasks, 1);
+}
+
+template <typename T>
+bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bias, NDArray* output,
+                                   LongType bS, LongType iC, LongType iH, LongType iW,
+                                   LongType mC, LongType oC, LongType oH, LongType oW,
+                                   LongType kH, LongType kW, LongType sH, LongType sW,
+                                   LongType pH, LongType pW, LongType dH, LongType dW,
+                                   int wFormat) {
+  if (wFormat < 0 || wFormat > 2) return false;
+  if (!depthwiseIsDenseC_(input) || !depthwiseIsDenseC_(weights) || !depthwiseIsDenseC_(output)) return false;
+  if (bias != nullptr && (!depthwiseIsDenseC_(bias) || bias->lengthOf() != oC)) return false;
+
+  const T* inPtr = input->bufferAsT<T>();
+  const T* wPtr = weights->bufferAsT<T>();
+  const T* bPtr = bias != nullptr ? bias->bufferAsT<T>() : nullptr;
+  T* outPtr = output->bufferAsT<T>();
+
+  const LongType inSpatial = iH * iW;
+  const LongType outSpatial = oH * oW;
+  const LongType totalOutCh = bS * oC;
+  const LongType totalWork = totalOutCh * outSpatial * kH * kW;
+
+  if (kH == 1 && iH == 1 && oH == 1 && pH == 0 && sH == 1) {
+    // 1D NCHW depthwise conv (e.g. TTS/audio conv1d groups==channels): zero-alloc cache-hot inner loop.
+    const LongType wTapStride = (wFormat == 0) ? (iC * mC) : (wFormat == 1 ? 1 : iC);
+    depthwiseRunSpinOrParallel_(totalOutCh, totalWork, [&](LongType chStart, LongType chEnd) {
+      for (LongType bo = chStart; bo < chEnd; ++bo) {
+        const LongType b = bo / oC;
+        const LongType oc = bo - b * oC;
+        const LongType ic = oc / mC;
+        const LongType m = oc - ic * mC;
+        const T* inRow = inPtr + (b * iC + ic) * iW;
+        T* outRow = outPtr + bo * oW;
+        const T biasVal = bPtr != nullptr ? bPtr[oc] : static_cast<T>(0);
+        const LongType wBase = (wFormat == 0)
+            ? (ic * mC + m)
+            : (wFormat == 1 ? ((m * iC + ic) * kW) : (m * kW * iC + ic));
+        const T* wCh = wPtr + wBase;
+
+        // Compute interior [owStart, owEnd) where all kW taps are guaranteed in-bounds.
+        const LongType maxSpan = (kW - 1) * dW;
+        LongType owInteriorStart = (pW > 0) ? ((pW + sW - 1) / sW) : 0;
+        if (owInteriorStart > oW) owInteriorStart = oW;
+        LongType owInteriorEnd = 0;
+        if (iW > maxSpan) {
+          const LongType maxIw0 = iW - 1 - maxSpan;
+          owInteriorEnd = (maxIw0 + pW >= 0) ? ((maxIw0 + pW) / sW + 1) : 0;
+          if (owInteriorEnd > oW) owInteriorEnd = oW;
+        }
+        if (owInteriorEnd < owInteriorStart) owInteriorEnd = owInteriorStart;
+
+        auto evalBoundary = [&](LongType ow) {
+          T acc = biasVal;
+          const LongType iw0 = ow * sW - pW;
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const LongType iw = iw0 + kw * dW;
+            if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+              acc += inRow[iw] * wCh[kw * wTapStride];
+            }
+          }
+          outRow[ow] = acc;
+        };
+
+        for (LongType ow = 0; ow < owInteriorStart; ++ow) evalBoundary(ow);
+        if (owInteriorStart < owInteriorEnd) {
+          // Initialize interior output with bias then accumulate per tap so inner loop over ow vectorizes cleanly.
+          for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
+          if (sW == 1) {
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const T wv = wCh[kw * wTapStride];
+              const T* src = inRow + (owInteriorStart - pW + kw * dW);
+              T* dst = outRow + owInteriorStart;
+              const LongType len = owInteriorEnd - owInteriorStart;
+              for (LongType j = 0; j < len; ++j) {
+                dst[j] += src[j] * wv;
+              }
+            }
+          } else {
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const T wv = wCh[kw * wTapStride];
+              const LongType offset = kw * dW - pW;
+              for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) {
+                outRow[ow] += inRow[ow * sW + offset] * wv;
+              }
+            }
+          }
+        }
+        for (LongType ow = owInteriorEnd; ow < oW; ++ow) evalBoundary(ow);
+      }
+    });
+    return true;
+  }
+
+  // General 2D NCHW direct depthwise conv: zero-alloc parallel over (b, oc).
+  depthwiseRunSpinOrParallel_(totalOutCh, totalWork, [&](LongType chStart, LongType chEnd) {
+    for (LongType bo = chStart; bo < chEnd; ++bo) {
+      const LongType b = bo / oC;
+      const LongType oc = bo - b * oC;
+      const LongType ic = oc / mC;
+      const LongType m = oc - ic * mC;
+      const T* inPlane = inPtr + (b * iC + ic) * inSpatial;
+      T* outPlane = outPtr + bo * outSpatial;
+      const T biasVal = bPtr != nullptr ? bPtr[oc] : static_cast<T>(0);
+
+      for (LongType oh = 0; oh < oH; ++oh) {
+        T* outRow = outPlane + oh * oW;
+        for (LongType ow = 0; ow < oW; ++ow) outRow[ow] = biasVal;
+        const LongType ih0 = oh * sH - pH;
+        for (LongType kh = 0; kh < kH; ++kh) {
+          const LongType ih = ih0 + kh * dH;
+          if (static_cast<uint64_t>(ih) >= static_cast<uint64_t>(iH)) continue;
+          const T* inRow = inPlane + ih * iW;
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const LongType wIdx = (wFormat == 0)
+                ? (((kh * kW + kw) * iC + ic) * mC + m)
+                : (wFormat == 1 ? (((m * iC + ic) * kH + kh) * kW + kw)
+                                : (((m * kH + kh) * kW + kw) * iC + ic));
+            const T wv = wPtr[wIdx];
+            const LongType offset = kw * dW - pW;
+            if (sW == 1) {
+              const LongType owStart = std::max<LongType>(0, -offset);
+              const LongType owEnd = std::min<LongType>(oW, iW - offset);
+              for (LongType ow = owStart; ow < owEnd; ++ow) {
+                outRow[ow] += inRow[ow + offset] * wv;
+              }
+            } else {
+              for (LongType ow = 0; ow < oW; ++ow) {
+                const LongType iw = ow * sW + offset;
+                if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+                  outRow[ow] += inRow[iw] * wv;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  });
+  return true;
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
@@ -103,6 +300,24 @@ static void depthwiseConv2d_(sd::graph::Context& block, NDArray* input, NDArray*
       // CAUSAL: explicit left-only padding = (kernel-1) * dilation
       pH = (kH - 1) * dH;
       pW = (kW - 1) * dW;
+    }
+  }
+
+  // Direct zero-alloc NCHW CPU fast path for dense C-order float/double (eliminates 6D im2col + tensorDot).
+  if (isNCHW && !sd::Environment::getInstance().isDebug() &&
+      input->dataType() == weights->dataType() && input->dataType() == output->dataType() &&
+      (bias == nullptr || bias->dataType() == output->dataType())) {
+    if (input->dataType() == DataType::FLOAT32 &&
+        depthwiseConv2dCpuDirectNchw_<float>(input, weights, bias, output,
+                                             bS, iC, iH, iW, mC, oC, oH, oW,
+                                             kH, kW, sH, sW, pH, pW, dH, dW, wFormat)) {
+      return;
+    }
+    if (input->dataType() == DataType::DOUBLE &&
+        depthwiseConv2dCpuDirectNchw_<double>(input, weights, bias, output,
+                                              bS, iC, iH, iW, mC, oC, oH, oW,
+                                              kH, kW, sH, sW, pH, pW, dH, dW, wFormat)) {
+      return;
     }
   }
 

@@ -6778,6 +6778,34 @@ kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescrip
   // Placement is not capability (DeviceProfile::profileKey): two identical
   // devices share one compiled stage.
   carried.device.ordinal = -1;
+  // Scrub plan-local slot indices and freeze/CUDA-only metadata that dispatchSlot()
+  // and VulkanOpLowerings never read. ValueTextWriter serializes all of SlotFlags
+  // and FusedChain into the MLIR carrier string, so leaving plan-local indices
+  // (fusedChainSlots, fusedChainSecondaryInputSources, inPlaceFusedInputIdx,
+  // ltEpilogue*SourceIdx, *PendingSlot) or pre/post-freeze flags (isDynamicShape,
+  // inPlaceFused, needsIntLongSync) unnormalized fractured VulkanPipelineCache and
+  // VulkanSpirvDiskCache across identical layers and forced eager vs precompile to
+  // compile duplicate bit-identical SPIR-V binaries.
+  {
+    graph::SlotFlags cleanFlags{};
+    cleanFlags.outputShapeDependsOnInputValues = carried.flags.outputShapeDependsOnInputValues;
+    cleanFlags.isCustomOp = carried.flags.isCustomOp;
+    cleanFlags.priorOutputInputs = carried.flags.priorOutputInputs;
+    cleanFlags.structuralIArgCount = carried.flags.structuralIArgCount;
+    carried.flags = cleanFlags;
+
+    graph::FusedChain cleanChain{};
+    if (carried.opName == "fused_elementwise_chain" && !carried.iArgs.empty()) {
+      const size_t n = std::min(carried.iArgs.size(), static_cast<size_t>(graph::MAX_FUSED_CHAIN));
+      for (size_t m = 0; m < n; ++m) {
+        cleanChain.fusedChainSecondaryPolicy[m] = carried.fusedChain.fusedChainSecondaryPolicy[m];
+        if (cleanChain.fusedChainSecondaryPolicy[m] == graph::FUSED_SECONDARY_CONSTANT) {
+          cleanChain.fusedChainSecondaryConstant[m] = carried.fusedChain.fusedChainSecondaryConstant[m];
+        }
+      }
+    }
+    carried.fusedChain = cleanChain;
+  }
   return carried;
 }
 

@@ -38,6 +38,9 @@
 #include <ops/declarable/platform/VendorNativeFixup.h>
 #include <ops/declarable/helpers/cpu/SoftmaxNumerics.h>
 #include <ops/declarable/helpers/batchnorm.h>
+#include <system/Environment.h>
+
+#include <arm_compute/runtime/Scheduler.h>
 
 #include <algorithm>
 #include <deque>
@@ -63,6 +66,19 @@ SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
 using namespace kernelspec;  // NOLINT
 
 namespace {
+
+// Sync ACL's global CPPScheduler thread budget with nd4j's maxMasterThreads before
+// dispatching any ACL primitive. Matches AclGraphBackend::executeSegment so primitive
+// (jitMode=off / slot-by-slot) execution scales cleanly across -Dnd4j.environment.maxMasterThreads=N.
+inline void syncAclPrimitiveThreads() {
+  const int budget = sd::Environment::getInstance().maxMasterThreads();
+  if (budget > 0) {
+    auto& scheduler = arm_compute::Scheduler::get();
+    if (static_cast<int>(scheduler.num_threads()) != budget) {
+      scheduler.set_num_threads(static_cast<unsigned int>(budget));
+    }
+  }
+}
 
 // The one ACL representability adapter: wraps the SAME aclOperandRule()
 // admission armOperandRejection itself wraps, so a row built from this
@@ -177,6 +193,7 @@ void runArmBinaryFunction(const ResolvedProgramCall& call, NDArray* a, NDArray* 
   if (copyA) copyToTensor(*copyA, artifact.aTensor);
   if (copyB) copyToTensor(*copyB, artifact.bTensor);
 
+  syncAclPrimitiveThreads();
   artifact.function.run();
   if (copyOut) copyFromTensor(artifact.outTensor, *copyOut);
 }
@@ -2313,6 +2330,7 @@ Status runAclConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, NDA
   armStageConvInput(weights, wTensor);
   const bool copyOut = armStageConvOutput(output, outTensor);
 
+  syncAclPrimitiveThreads();
   if (hasPermute) permuter.run();
   conv.run();
   if (copyOut) copyFromTensor(outTensor, *output);
@@ -2387,6 +2405,7 @@ Status runAclDepthwiseConv2DCore(const ResolvedProgramCall& /*call*/, NDArray* i
   armStageConvInput(w3d, wTensor);
   const bool copyOut = armStageConvOutput(output, outTensor);
 
+  syncAclPrimitiveThreads();
   depthwise.run();
   if (copyOut) copyFromTensor(outTensor, *output);
   delete w3d;
@@ -2443,6 +2462,7 @@ Status runAclDeconv2DCore(const ResolvedProgramCall& /*call*/, NDArray* input, N
   armStageConvInput(weights, wTensor);
   const bool copyOut = armStageConvOutput(output, outTensor);
 
+  syncAclPrimitiveThreads();
   if (hasPermute) permuter.run();
   deconv.run();
   if (copyOut) copyFromTensor(outTensor, *output);
@@ -2756,6 +2776,7 @@ void runFullyConnected(NDArray* x, NDArray* w, NDArray* z) {
     copyOutput = true;
   }
 
+  syncAclPrimitiveThreads();
   fc.run();
   if (copyOutput) copyFromTensor(zTensor, *z);
 }
@@ -2814,6 +2835,7 @@ Status AclGemmPrimitive::runGemm(const ResolvedProgramCall& call, NDArray* x, ND
   if (copyX) copyToTensor(*copyX, artifact.xTensor);
   if (copyY) copyToTensor(*copyY, artifact.yTensor);
 
+  syncAclPrimitiveThreads();
   artifact.gemm.run();
   if (copyZ) copyFromTensor(artifact.zTensor, *copyZ);
 

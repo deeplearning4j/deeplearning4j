@@ -152,9 +152,9 @@ void resetBuildSegmentsLiveMemoEntries();
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
 namespace {
 struct CpuSbsReusePool {
-  static constexpr size_t kMinBytes = 64ULL * 1024ULL;
+  static constexpr size_t kMinBytes = 16ULL * 1024ULL;
   static constexpr size_t kMaxArrays = 64;
-  static constexpr size_t kMaxBytes = 256ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
   std::vector<NDArray*> arrays;
   size_t totalBytes = 0;
   size_t hits = 0;
@@ -203,22 +203,38 @@ struct CpuSbsReusePool {
       ++misses;
       return nullptr;
     }
-    // Pass 1 (LIFO): exact shapeInfo match (zero metadata mutation, hottest L2/L3 cache lines first).
+    // Pass 1 (LIFO): exact shapeInfo match first (hottest cache lines, zero metadata mutation),
+    // else exact byte-size match, else best-fit within 2x capacity so variable-length audio/TTS
+    // stages reuse pooled storage without mmap/munmap page-fault churn.
     size_t matchIdx = arrays.size();
     bool exactShape = false;
+    bool exactBytes = false;
+    size_t bestFitIdx = arrays.size();
+    size_t bestFitBytes = 0;
+    const size_t maxFitBytes = wantBytes <= (SIZE_MAX / 2) ? (wantBytes * 2) : SIZE_MAX;
     for (size_t idx = arrays.size(); idx > 0; --idx) {
       NDArray* cand = arrays[idx - 1];
       if (cand == nullptr || cand->dataType() != dt) continue;
       auto* db = cand->dataBuffer();
-      if (db == nullptr || !db->isValid() || db->getLenInBytes() < wantBytes) continue;
+      if (db == nullptr || !db->isValid()) continue;
+      const size_t candBytes = db->getLenInBytes();
+      if (candBytes < wantBytes) continue;
       if (shape::equalsStrict(cand->shapeInfo(), wantShape)) {
         matchIdx = idx - 1;
         exactShape = true;
         break;
       }
-      if (matchIdx == arrays.size() && db->getLenInBytes() == wantBytes) {
+      if (!exactBytes && candBytes == wantBytes) {
         matchIdx = idx - 1;
+        exactBytes = true;
+      } else if (!exactBytes && candBytes <= maxFitBytes &&
+                 (bestFitIdx == arrays.size() || candBytes < bestFitBytes)) {
+        bestFitIdx = idx - 1;
+        bestFitBytes = candBytes;
       }
+    }
+    if (matchIdx == arrays.size() && bestFitIdx < arrays.size()) {
+      matchIdx = bestFitIdx;
     }
     if (matchIdx < arrays.size()) {
       NDArray* cand = arrays[matchIdx];
@@ -248,32 +264,272 @@ struct CpuSbsReusePool {
 };
 
 thread_local CpuSbsReusePool* tlCpuSbsReusePool = nullptr;
+thread_local CpuSbsReusePool tlCpuPlanReusePool;
+thread_local int tlCpuPlanPoolDepth = 0;
+
+struct CpuReclaimPlanCache {
+  const NativeDynamicShapePlan* planPtr = nullptr;
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  const int* reqPtr = nullptr;
+  int numReq = 0;
+  const GraphSegment* segmentsPtr = nullptr;
+  size_t numSegments = 0;
+  uint64_t segmentsSig = 0;
+  int execMode = -1;
+  bool isFirstExec = false;
+  bool colorMapApplied = false;
+  size_t maxAllocCount = 0;
+  int frozenConstCount = 0;
+  std::vector<int> cpuLastUse;
+  std::vector<int> slotProducer;
+  std::vector<int> expiringHead;
+  std::vector<int> expiringNext;
+  std::vector<int> slotCtxUserOffsets;
+  std::vector<int> slotCtxUsers;
+};
+
+struct CpuExecReclaimState {
+  const NativeDynamicShapePlan* planPtr = nullptr;
+  int execCount = -1;
+  bool initialized = false;
+  std::unordered_set<DataBuffer*> pinnedBuffers;
+  std::vector<int> liveDynamicSlots;
+  std::vector<int> expiredDynamicSlots;
+  std::vector<int> pendingPostSegmentExpire;
+  std::vector<uint8_t> slotDynState;  // 0=untracked, 1=live, 2=expired, 3=post_seg_expire
+  size_t lastDeferredCount = 0;
+  int lastReclaimSyncedStep = -1;
+
+  void reset() {
+    planPtr = nullptr;
+    execCount = -1;
+    initialized = false;
+    pinnedBuffers.clear();
+    liveDynamicSlots.clear();
+    expiredDynamicSlots.clear();
+    pendingPostSegmentExpire.clear();
+    slotDynState.clear();
+    lastDeferredCount = 0;
+    lastReclaimSyncedStep = -1;
+  }
+};
+
+thread_local CpuReclaimPlanCache tlCpuReclaimPlanCache;
+thread_local CpuExecReclaimState tlCpuExecReclaimState;
 
 struct CpuSbsReusePoolGuard {
-  CpuSbsReusePool pool;
+  CpuSbsReusePool localPool;
   CpuSbsReusePool* prev = nullptr;
   bool active = false;
+  bool ownsLocalPool = false;
 
   explicit CpuSbsReusePoolGuard(bool enable) : active(enable) {
     if (active) {
-      prev = tlCpuSbsReusePool;
-      tlCpuSbsReusePool = &pool;
+      if (tlCpuSbsReusePool == nullptr) {
+        prev = tlCpuSbsReusePool;
+        tlCpuSbsReusePool = &localPool;
+        ownsLocalPool = true;
+      }
     }
   }
+  CpuSbsReusePool* pool() { return tlCpuSbsReusePool != nullptr ? tlCpuSbsReusePool : &localPool; }
   ~CpuSbsReusePoolGuard() {
-    if (active) {
-      if (DSP_DIAG_ENABLED(TIMING) && (pool.puts > 0 || pool.hits > 0 || pool.misses > 0)) {
+    if (active && ownsLocalPool) {
+      if (DSP_DIAG_ENABLED(TIMING) && (localPool.puts > 0 || localPool.hits > 0 || localPool.misses > 0)) {
         DSP_DIAG(TIMING,
                  "cpu_sbs_pool_stats hits=%zu misses=%zu puts=%zu evictions=%zu maxCount=%zu maxMB=%.1f",
-                 pool.hits, pool.misses, pool.puts, pool.evictions, pool.maxCount,
-                 static_cast<double>(pool.maxBytes) / (1024.0 * 1024.0));
+                 localPool.hits, localPool.misses, localPool.puts, localPool.evictions, localPool.maxCount,
+                 static_cast<double>(localPool.maxBytes) / (1024.0 * 1024.0));
       }
       tlCpuSbsReusePool = prev;
-      pool.clear();
+      localPool.clear();
     }
   }
 };
+
+void retireCpuExpiredSlotsImpl(
+    int cappedStep,
+    const std::vector<int>& cpuLastUse,
+    const std::vector<int>& slotCtxUserOffsets,
+    const std::vector<int>& slotCtxUsers,
+    const std::unordered_set<DataBuffer*>& protectedWeightBuffers,
+    const std::vector<NDArray*>& deferredSlotDeletes,
+    NDArray** outputSlots,
+    SlotBufferInfo* slotOwnership,
+    Context** contextPool,
+    std::unordered_set<NDArray*>& planOwnedArrays,
+    CpuExecReclaimState& execState,
+    CpuSbsReusePool* reusePool,
+    const char* diagTag) {
+  if (deferredSlotDeletes.size() != execState.lastDeferredCount) {
+    for (size_t di = execState.lastDeferredCount; di < deferredSlotDeletes.size(); ++di) {
+      NDArray* arr = deferredSlotDeletes[di];
+      if (arr != nullptr && arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
+    }
+    execState.lastDeferredCount = deferredSlotDeletes.size();
+  }
+  if (execState.expiredDynamicSlots.empty()) return;
+
+  thread_local std::vector<DataBuffer*> liveDynamicBuffers;
+  thread_local std::vector<int> retireSlots;
+  thread_local std::vector<NDArray*> retiringVec;
+  thread_local std::vector<NDArray*> borrowers;
+  thread_local std::vector<NDArray*> owners;
+  liveDynamicBuffers.clear();
+  retireSlots.clear();
+  retiringVec.clear();
+  borrowers.clear();
+  owners.clear();
+
+  // Compact liveDynamicSlots (typically ~10-40 live activation tensors)
+  for (size_t idx = 0; idx < execState.liveDynamicSlots.size();) {
+    const int si = execState.liveDynamicSlots[idx];
+    NDArray* arr = outputSlots[si];
+    if (arr == nullptr || execState.slotDynState[si] != 1) {
+      if (arr == nullptr && execState.slotDynState[si] == 1) {
+        execState.slotDynState[si] = 0;
+      }
+      execState.liveDynamicSlots[idx] = execState.liveDynamicSlots.back();
+      execState.liveDynamicSlots.pop_back();
+      continue;
+    }
+    if (arr->dataBuffer() != nullptr) {
+      liveDynamicBuffers.push_back(arr->dataBuffer());
+    }
+    ++idx;
+  }
+  // Pending post-segment slots remain live until commitPointerSnapshot finishes.
+  for (int psi : execState.pendingPostSegmentExpire) {
+    NDArray* arr = outputSlots[psi];
+    if (arr != nullptr && arr->dataBuffer() != nullptr) {
+      liveDynamicBuffers.push_back(arr->dataBuffer());
+    }
+  }
+  const bool sortLive = liveDynamicBuffers.size() > 16;
+  if (sortLive) std::sort(liveDynamicBuffers.begin(), liveDynamicBuffers.end());
+  auto isLiveDynBuf = [&](DataBuffer* db) -> bool {
+    if (sortLive) {
+      return std::binary_search(liveDynamicBuffers.begin(), liveDynamicBuffers.end(), db);
+    }
+    for (DataBuffer* ldb : liveDynamicBuffers) {
+      if (ldb == db) return true;
+    }
+    return false;
+  };
+
+  for (size_t idx = 0; idx < execState.expiredDynamicSlots.size();) {
+    const int si = execState.expiredDynamicSlots[idx];
+    NDArray* arr = outputSlots[si];
+    if (arr == nullptr) {
+      execState.slotDynState[si] = 0;
+      execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
+      execState.expiredDynamicSlots.pop_back();
+      continue;
+    }
+    DataBuffer* db = arr->dataBuffer();
+    if (db == nullptr || protectedWeightBuffers.count(db) != 0 || execState.pinnedBuffers.count(db) != 0) {
+      execState.slotDynState[si] = 0;
+      execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
+      execState.expiredDynamicSlots.pop_back();
+      continue;
+    }
+    if (isLiveDynBuf(db)) {
+      ++idx;
+      continue;
+    }
+    retireSlots.push_back(si);
+    execState.slotDynState[si] = 0;
+    execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
+    execState.expiredDynamicSlots.pop_back();
+  }
+
+  if (retireSlots.empty()) return;
+
+  for (int si : retireSlots) {
+    NDArray* arr = outputSlots[si];
+    if (arr != nullptr && planOwnedArrays.count(arr) != 0) {
+      bool dup = false;
+      for (NDArray* seen : retiringVec) {
+        if (seen == arr) { dup = true; break; }
+      }
+      if (!dup) {
+        const bool owner = arr->ownsDataBuffer() && !ArrayOptions::isView(arr->shapeInfo());
+        if (!owner || arr->dataBuffer()->isValid()) {
+          retiringVec.push_back(arr);
+          (owner ? owners : borrowers).push_back(arr);
+        }
+      }
+    }
+  }
+  if (retiringVec.empty()) return;
+
+  auto retiringContains = [&](NDArray* p) -> bool {
+    if (p == nullptr) return false;
+    for (NDArray* r : retiringVec) {
+      if (r == p) return true;
+    }
+    return false;
+  };
+  for (int si : retireSlots) {
+    if (retiringContains(outputSlots[si])) {
+      outputSlots[si] = nullptr;
+      if (slotOwnership != nullptr) slotOwnership[si].reset();
+      if (contextPool != nullptr) {
+        const int beg = slotCtxUserOffsets[static_cast<size_t>(si)];
+        const int end = slotCtxUserOffsets[static_cast<size_t>(si) + 1];
+        for (int u = beg; u < end; ++u) {
+          const int s = slotCtxUsers[static_cast<size_t>(u)];
+          if (contextPool[s] == nullptr) continue;
+          for (auto*& arr : contextPool[s]->fastpath_in())
+            if (retiringContains(arr)) arr = nullptr;
+          for (auto*& arr : contextPool[s]->fastpath_out())
+            if (retiringContains(arr)) arr = nullptr;
+        }
+      }
+    }
+  }
+  for (NDArray* arr : retiringVec) planOwnedArrays.erase(arr);
+  for (NDArray* arr : borrowers) delete arr;
+  for (NDArray* arr : owners) {
+    if (reusePool != nullptr) reusePool->put(arr);
+    else delete arr;
+  }
+  DSP_DIAG(MEMORY, "%s: step=%d wrappers=%zu", diagTag, cappedStep, retiringVec.size());
+}
 }  // namespace
+
+void beginCpuPlanExecutionReusePool() {
+  if (tlCpuPlanPoolDepth++ == 0) {
+    tlCpuPlanReusePool.clear();
+    tlCpuPlanReusePool.hits = 0;
+    tlCpuPlanReusePool.misses = 0;
+    tlCpuPlanReusePool.puts = 0;
+    tlCpuPlanReusePool.evictions = 0;
+    tlCpuPlanReusePool.maxCount = 0;
+    tlCpuPlanReusePool.maxBytes = 0;
+    tlCpuSbsReusePool = &tlCpuPlanReusePool;
+    tlCpuExecReclaimState.reset();
+  }
+}
+
+void endCpuPlanExecutionReusePool() {
+  if (tlCpuPlanPoolDepth <= 0) return;
+  if (--tlCpuPlanPoolDepth == 0) {
+    if (DSP_DIAG_ENABLED(TIMING) &&
+        (tlCpuPlanReusePool.puts > 0 || tlCpuPlanReusePool.hits > 0 || tlCpuPlanReusePool.misses > 0)) {
+      DSP_DIAG(TIMING,
+               "cpu_sbs_pool_stats hits=%zu misses=%zu puts=%zu evictions=%zu maxCount=%zu maxMB=%.1f",
+               tlCpuPlanReusePool.hits, tlCpuPlanReusePool.misses, tlCpuPlanReusePool.puts,
+               tlCpuPlanReusePool.evictions, tlCpuPlanReusePool.maxCount,
+               static_cast<double>(tlCpuPlanReusePool.maxBytes) / (1024.0 * 1024.0));
+    }
+    tlCpuSbsReusePool = nullptr;
+    tlCpuPlanReusePool.clear();
+    tlCpuExecReclaimState.reset();
+  }
+}
 
 bool isCpuSbsReusePoolActive() { return tlCpuSbsReusePool != nullptr; }
 
@@ -4337,83 +4593,224 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // segment entry can clobber buffers still visible through earlier views.
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
-  bool reclaimCpuIntermediates =
-      graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT &&
-      planLifecycle_.isSlotBySlot() && !hasControlFlow_;
+  const bool cpuAllowsDynamicReclaim =
+      numLoopRegions_ == 0 &&
+      ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
+       !runtimeCompilationAllowed_ ||
+       (executeCount_ == 0 && getGraphBackendCandidates().empty()) ||
+       (executeCount_ >= 1 &&
+        (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+         seg.exec.compilationFailed || !seg.def.isCapturable)));
+  bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
   CpuSbsReusePoolGuard cpuSbsReusePoolGuard(reclaimCpuIntermediates);
-  std::vector<int> cpuLastUse;
-  std::vector<int> expiringHead;
-  std::vector<int> expiringNext;
-  std::vector<int> slotCtxUserOffsets;
-  std::vector<int> slotCtxUsers;
-  std::vector<int> activeOutputSlots;
-  std::vector<uint8_t> slotActiveFlag;
-  int lastReclaimSyncedStep = seg.def.startSlot - 1;
-  bool hadDeferredReclaim = false;
+  CpuReclaimPlanCache* planCachePtr = nullptr;
+  CpuExecReclaimState* execStatePtr = nullptr;
   if (reclaimCpuIntermediates) {
-    cpuLastUse.assign(totalOutputSlots_, -1);
-    slotCtxUserOffsets.assign(static_cast<size_t>(totalOutputSlots_) + 1, 0);
-    for (int s = 0; s < numSlots_; ++s) {
-      const auto& candidate = slots_[s];
-      // Fused execution may use several logical slots together. Keep its
-      // operands/results live rather than disabling reclamation of the graph.
-      const int lastUse = (candidate.fusedChain.isFusedChainHead ||
-                           candidate.fusedChain.isFusedChainTail) ? numSlots_ : s;
-      for (int o = 0; o < candidate.wiring.numOutputs; ++o) {
-        int si = candidate.wiring.outputSlotIndices[o];
-        if (si >= 0 && si < totalOutputSlots_) {
-          cpuLastUse[si] = std::max(cpuLastUse[si], lastUse);
-          slotCtxUserOffsets[static_cast<size_t>(si) + 1]++;
+    uint64_t segSig = 1469598103934665603ULL;
+    for (const auto& sObj : segments_) {
+      segSig ^= static_cast<uint64_t>(sObj.def.startSlot);
+      segSig *= 1099511628211ULL;
+      segSig ^= static_cast<uint64_t>(sObj.def.endSlot);
+      segSig *= 1099511628211ULL;
+      segSig ^= static_cast<uint64_t>(sObj.def.selectedBackend);
+      segSig *= 1099511628211ULL;
+    }
+    const int planPhaseVal = static_cast<int>(planLifecycle_.phase);
+    const bool isFirstExec = (executeCount_ == 0);
+    auto& cache = tlCpuReclaimPlanCache;
+    const GraphSegment* segDataPtr = segments_.empty() ? nullptr : segments_.data();
+    const bool cacheHit =
+        cache.planPtr == this &&
+        cache.slotsPtr == slots_ &&
+        cache.numSlots == numSlots_ &&
+        cache.totalOutputSlots == totalOutputSlots_ &&
+        cache.reqPtr == requestedOutputSlotIndices_ &&
+        cache.numReq == numRequestedOutputs_ &&
+        cache.segmentsPtr == segDataPtr &&
+        cache.numSegments == segments_.size() &&
+        cache.segmentsSig == segSig &&
+        cache.execMode == static_cast<int>(graphExecutionMode_) &&
+        cache.isFirstExec == isFirstExec &&
+        cache.colorMapApplied == colorMap_.isApplied() &&
+        cache.maxAllocCount == maxAllocatedSlots_.size() &&
+        cache.frozenConstCount == planPhaseVal;
+    if (!cacheHit) {
+      cache.planPtr = this;
+      cache.slotsPtr = slots_;
+      cache.numSlots = numSlots_;
+      cache.totalOutputSlots = totalOutputSlots_;
+      cache.reqPtr = requestedOutputSlotIndices_;
+      cache.numReq = numRequestedOutputs_;
+      cache.segmentsPtr = segDataPtr;
+      cache.numSegments = segments_.size();
+      cache.segmentsSig = segSig;
+      cache.execMode = static_cast<int>(graphExecutionMode_);
+      cache.isFirstExec = isFirstExec;
+      cache.colorMapApplied = colorMap_.isApplied();
+      cache.maxAllocCount = maxAllocatedSlots_.size();
+      cache.frozenConstCount = planPhaseVal;
+      cache.cpuLastUse.assign(totalOutputSlots_, -1);
+      cache.slotProducer.assign(totalOutputSlots_, -1);
+      cache.slotCtxUserOffsets.assign(static_cast<size_t>(totalOutputSlots_) + 1, 0);
+      for (int s = 0; s < numSlots_; ++s) {
+        const auto& candidate = slots_[s];
+        const int lastUse = (candidate.fusedChain.isFusedChainHead ||
+                             candidate.fusedChain.isFusedChainTail ||
+                             candidate.frozenConstantSlot()) ? numSlots_ : s;
+        for (int o = 0; o < candidate.wiring.numOutputs; ++o) {
+          int si = candidate.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_) {
+            if (cache.slotProducer[si] < 0) cache.slotProducer[si] = s;
+            cache.cpuLastUse[si] = std::max(cache.cpuLastUse[si], lastUse);
+            cache.slotCtxUserOffsets[static_cast<size_t>(si) + 1]++;
+          }
+        }
+        for (int i = 0; i < candidate.wiring.numInputs; ++i) {
+          int si = candidate.wiring.inputSourceIndices[i];
+          if (si >= 0 && si < totalOutputSlots_) {
+            cache.cpuLastUse[si] = std::max(cache.cpuLastUse[si], lastUse);
+            cache.slotCtxUserOffsets[static_cast<size_t>(si) + 1]++;
+          }
         }
       }
-      for (int i = 0; i < candidate.wiring.numInputs; ++i) {
-        int si = candidate.wiring.inputSourceIndices[i];
-        if (si >= 0 && si < totalOutputSlots_) {
-          cpuLastUse[si] = std::max(cpuLastUse[si], lastUse);
-          slotCtxUserOffsets[static_cast<size_t>(si) + 1]++;
+      // Preserve inputs and outputs of compiled GRAPH_BACKEND segments (OpenVINO/oneDNN).
+      // EMULATED_REPLAY cross-segment inputs are held live only until that consuming
+      // segment finishes commitPointerSnapshot, then reclaimed into the plan-wide pool.
+      for (const auto& otherSeg : segments_) {
+        if (otherSeg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) continue;
+        for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+          const auto& c = slots_[s];
+          for (int o = 0; o < c.wiring.numOutputs; ++o) {
+            const int si = c.wiring.outputSlotIndices[o];
+            if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+          }
+          for (int i = 0; i < c.wiring.numInputs; ++i) {
+            const int si = c.wiring.inputSourceIndices[i];
+            if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+          }
+        }
+      }
+      // On Call 1 under GEM_AUTO (before detectFrozenConstants runs), preserve constant-derived
+      // slots so phaseFreeze can detect and freeze every constant op cleanly.
+      if (isFirstExec && graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT) {
+        std::vector<uint8_t> depVar(static_cast<size_t>(totalOutputSlots_), 0);
+        for (int s = 0; s < numSlots_; ++s) {
+          const auto& c = slots_[s];
+          bool isVar = c.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) ||
+                       c.ident.opName == "randomnormal" || c.ident.opName == "random_normal" ||
+                       c.ident.opName == "randomuniform" || c.ident.opName == "random_uniform" ||
+                       c.ident.opName == "random_standard_normal";
+          for (int i = 0; !isVar && i < c.wiring.numInputs; ++i) {
+            const int src = c.wiring.inputSourceIndices[i];
+            if (src < 0) {
+              const int extIdx = -(src + 1);
+              if (externalInputIsVariable_.empty() ||
+                  (extIdx < static_cast<int>(externalInputIsVariable_.size()) &&
+                   externalInputIsVariable_[static_cast<size_t>(extIdx)])) {
+                isVar = true;
+              }
+            } else if (src < totalOutputSlots_ && depVar[static_cast<size_t>(src)]) {
+              isVar = true;
+            }
+          }
+          if (isVar) {
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_) depVar[static_cast<size_t>(si)] = 1;
+            }
+          } else {
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
+          }
+        }
+      }
+      for (int si : maxAllocatedSlots_) {
+        if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+      }
+      if (colorMap_.isApplied()) {
+        const int limit = std::min(totalOutputSlots_, colorMap_.totalSlots());
+        for (int si = 0; si < limit; ++si) {
+          if (colorMap_.colorOf(si) >= 0) cache.cpuLastUse[si] = numSlots_;
+        }
+      }
+      for (int i = 0; i < numRequestedOutputs_; ++i) {
+        int si = requestedOutputSlotIndices_[i];
+        if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+      }
+      for (int si = 0; si < totalOutputSlots_; ++si) {
+        cache.slotCtxUserOffsets[static_cast<size_t>(si) + 1] += cache.slotCtxUserOffsets[static_cast<size_t>(si)];
+      }
+      cache.slotCtxUsers.resize(static_cast<size_t>(cache.slotCtxUserOffsets[static_cast<size_t>(totalOutputSlots_)]));
+      std::vector<int> userCursor(cache.slotCtxUserOffsets.begin(), cache.slotCtxUserOffsets.begin() + totalOutputSlots_);
+      for (int s = 0; s < numSlots_; ++s) {
+        const auto& candidate = slots_[s];
+        for (int o = 0; o < candidate.wiring.numOutputs; ++o) {
+          int si = candidate.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_) cache.slotCtxUsers[userCursor[si]++] = s;
+        }
+        for (int i = 0; i < candidate.wiring.numInputs; ++i) {
+          int si = candidate.wiring.inputSourceIndices[i];
+          if (si >= 0 && si < totalOutputSlots_) cache.slotCtxUsers[userCursor[si]++] = s;
+        }
+      }
+      cache.expiringHead.assign(numSlots_, -1);
+      cache.expiringNext.assign(totalOutputSlots_, -1);
+      for (int si = 0; si < totalOutputSlots_; ++si) {
+        const int lu = cache.cpuLastUse[si];
+        if (lu >= 0 && lu < numSlots_) {
+          cache.expiringNext[si] = cache.expiringHead[lu];
+          cache.expiringHead[lu] = si;
         }
       }
     }
-    for (int i = 0; i < numRequestedOutputs_; ++i) {
-      int si = requestedOutputSlotIndices_[i];
-      if (si >= 0 && si < totalOutputSlots_) cpuLastUse[si] = numSlots_;
-    }
-    // Build CSR of contextPool_ steps referencing each output slot (eliminates O(numSlots_) scan on retire).
-    for (int si = 0; si < totalOutputSlots_; ++si) {
-      slotCtxUserOffsets[static_cast<size_t>(si) + 1] += slotCtxUserOffsets[static_cast<size_t>(si)];
-    }
-    slotCtxUsers.resize(static_cast<size_t>(slotCtxUserOffsets[static_cast<size_t>(totalOutputSlots_)]));
-    std::vector<int> userCursor(slotCtxUserOffsets.begin(), slotCtxUserOffsets.begin() + totalOutputSlots_);
-    for (int s = 0; s < numSlots_; ++s) {
-      const auto& candidate = slots_[s];
-      for (int o = 0; o < candidate.wiring.numOutputs; ++o) {
-        int si = candidate.wiring.outputSlotIndices[o];
-        if (si >= 0 && si < totalOutputSlots_) slotCtxUsers[userCursor[si]++] = s;
+    planCachePtr = &cache;
+
+    auto& execState = tlCpuExecReclaimState;
+    if (!execState.initialized || execState.planPtr != this || execState.execCount != executeCount_ ||
+        static_cast<int>(execState.slotDynState.size()) != totalOutputSlots_) {
+      execState.reset();
+      execState.planPtr = this;
+      execState.execCount = executeCount_;
+      execState.initialized = true;
+      execState.pinnedBuffers.reserve(static_cast<size_t>(std::max(0, numExt)) + deferredSlotDeletes_.size() + 256);
+      if (externalArrays != nullptr) {
+        for (int i = 0; i < numExt; ++i) {
+          if (externalArrays[i] != nullptr && externalArrays[i]->dataBuffer() != nullptr) {
+            execState.pinnedBuffers.insert(externalArrays[i]->dataBuffer());
+          }
+        }
       }
-      for (int i = 0; i < candidate.wiring.numInputs; ++i) {
-        int si = candidate.wiring.inputSourceIndices[i];
-        if (si >= 0 && si < totalOutputSlots_) slotCtxUsers[userCursor[si]++] = s;
+      for (NDArray* arr : deferredSlotDeletes_) {
+        if (arr != nullptr && arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
       }
+      execState.lastDeferredCount = deferredSlotDeletes_.size();
+      for (int i = 0; i < untrackedOutputCacheSize_; ++i) {
+        NDArray* arr = untrackedOutputCache_ == nullptr ? nullptr : untrackedOutputCache_[i];
+        if (arr != nullptr && arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
+      }
+      execState.slotDynState.assign(totalOutputSlots_, 0);
+      execState.liveDynamicSlots.reserve(64);
+      execState.expiredDynamicSlots.reserve(32);
+      execState.pendingPostSegmentExpire.reserve(32);
+      for (int si = 0; si < totalOutputSlots_; ++si) {
+        NDArray* arr = outputSlots_[si];
+        if (arr == nullptr) continue;
+        const int lu = cache.cpuLastUse[si];
+        if (lu >= 0 && lu < numSlots_) {
+          execState.slotDynState[si] = 1;
+          execState.liveDynamicSlots.push_back(si);
+        } else if (arr->dataBuffer() != nullptr) {
+          execState.pinnedBuffers.insert(arr->dataBuffer());
+        }
+      }
+      execState.lastReclaimSyncedStep = seg.def.startSlot - 1;
+    } else if (seg.def.startSlot - 1 > execState.lastReclaimSyncedStep) {
+      // Advance over skipped segments (e.g. allFrozenConstants or GRAPH_BACKEND) without losing tracking.
+      execState.lastReclaimSyncedStep = seg.def.startSlot - 1;
     }
-    // Build intrusive per-step expiration list and active non-null output slot tracker.
-    expiringHead.assign(numSlots_, -1);
-    expiringNext.assign(totalOutputSlots_, -1);
-    slotActiveFlag.assign(totalOutputSlots_, 0);
-    activeOutputSlots.reserve(std::min(totalOutputSlots_, 256));
-    for (int si = 0; si < totalOutputSlots_; ++si) {
-      const int lu = cpuLastUse[si];
-      if (lu >= seg.def.startSlot && lu <= seg.def.endSlot && lu < numSlots_) {
-        expiringNext[si] = expiringHead[lu];
-        expiringHead[lu] = si;
-      }
-      if (outputSlots_[si] != nullptr) {
-        slotActiveFlag[si] = 1;
-        activeOutputSlots.push_back(si);
-      }
-    }
-    // Deferred wrappers are protected by DataBuffer identity in the per-step
-    // live set below. Their presence must not disable retirement of unrelated
-    // dead buffers for this entire segment.
+    execStatePtr = &execState;
   }
   DSP_DIAG(MEMORY, "CPU_LAST_USE_POLICY: segment=%d-%d enabled=%d mode=%d phase=%s controlFlow=%d deferred=%zu",
            seg.def.startSlot, seg.def.endSlot, reclaimCpuIntermediates ? 1 : 0,
@@ -5216,6 +5613,80 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         type, slots_[slotIndex].ident.op, slotIndex, argument);
   };
 
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  // O(1)-amortized dynamic slot retirement shared by both the live slot-by-slot loop
+  // and FunctionalReplay fast path. For EMULATED_REPLAY segments, strictly internal slots
+  // (producer >= startSlot) reclaim immediately mid-segment while cross-segment inputs
+  // expiring inside this segment defer to pendingPostSegmentExpire until after
+  // publishPointerSnapshot/commitPointerSnapshot completes.
+  const bool deferCrossSegToPostCommit =
+      (seg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY);
+  auto reclaimCpuIntermediatesAfterStep = [&](int completedStepIdx) {
+    if (!reclaimCpuIntermediates || planCachePtr == nullptr || execStatePtr == nullptr) return;
+    const auto& cache = *planCachePtr;
+    auto& execState = *execStatePtr;
+    const int cappedStep = std::min(completedStepIdx, seg.def.endSlot);
+    auto enqueueExpiring = [&](int si) {
+      if (si < 0 || si >= totalOutputSlots_ || outputSlots_[si] == nullptr) return;
+      if (deferCrossSegToPostCommit && cache.slotProducer[si] >= 0 &&
+          cache.slotProducer[si] < seg.def.startSlot) {
+        if (execState.slotDynState[si] != 3) {
+          execState.slotDynState[si] = 3;
+          execState.pendingPostSegmentExpire.push_back(si);
+        }
+      } else if (execState.slotDynState[si] != 2 && execState.slotDynState[si] != 3) {
+        execState.slotDynState[si] = 2;
+        execState.expiredDynamicSlots.push_back(si);
+      }
+    };
+    for (int ps = execState.lastReclaimSyncedStep + 1; ps <= cappedStep; ++ps) {
+      auto trackOutputSlot = [&](int si) {
+        if (si < 0 || si >= totalOutputSlots_) return;
+        NDArray* arr = outputSlots_[si];
+        if (arr == nullptr) return;
+        const int lu = cache.cpuLastUse[si];
+        if (lu < 0 || lu >= numSlots_) {
+          if (arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
+          return;
+        }
+        if (lu <= cappedStep) {
+          enqueueExpiring(si);
+        } else if (execState.slotDynState[si] == 0) {
+          execState.slotDynState[si] = 1;
+          execState.liveDynamicSlots.push_back(si);
+        }
+      };
+      const auto& psSlot = slots_[ps];
+      for (int o = 0; o < psSlot.wiring.numOutputs; ++o) {
+        trackOutputSlot(psSlot.wiring.outputSlotIndices[o]);
+      }
+      if (psSlot.fusedChain.isFusedChainHead && psSlot.fusedChain.fusedChainLength > 0) {
+        const int chainLen = std::min(psSlot.fusedChain.fusedChainLength, MAX_FUSED_CHAIN);
+        for (int ci = 0; ci < chainLen; ++ci) {
+          const int memberStep = psSlot.fusedChain.fusedChainSlots[ci];
+          if (memberStep < 0 || memberStep >= numSlots_) continue;
+          const auto& memberSlot = slots_[memberStep];
+          for (int o = 0; o < memberSlot.wiring.numOutputs; ++o) {
+            trackOutputSlot(memberSlot.wiring.outputSlotIndices[o]);
+          }
+        }
+      }
+      for (int si = cache.expiringHead[ps]; si != -1; si = cache.expiringNext[si]) {
+        enqueueExpiring(si);
+      }
+    }
+    if (cappedStep > execState.lastReclaimSyncedStep) {
+      execState.lastReclaimSyncedStep = cappedStep;
+    }
+
+    retireCpuExpiredSlotsImpl(
+        cappedStep, cache.cpuLastUse, cache.slotCtxUserOffsets, cache.slotCtxUsers,
+        protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
+        contextPool_, planOwnedArrays_, execState, cpuSbsReusePoolGuard.pool(),
+        "CPU_LAST_USE_RELEASE");
+  };
+#endif
+
   // ── Functional Replay Fast Path ────────────────────────────────────────
   // A finalized program records semantic commands, not just slot numbers.
   // Replay validates the borrowed op identity and resolves current invocation
@@ -5223,6 +5694,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 2 && !hasControlFlow_ &&
       functionalHandle != nullptr && functionalHandle->hasReplayProgram()) {
     using FastSlotFn = decltype(executeCpuSlotWithFastPaths);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+    using ReclaimStepFn = decltype(reclaimCpuIntermediatesAfterStep);
+#endif
     struct FunctionalReplayInvocation {
       NativeDynamicShapePlan* plan;
       GraphSegment* segment;
@@ -5232,9 +5706,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       void* streamValue;
       bool captureActive;
       FastSlotFn* runFastSlot;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+      ReclaimStepFn* reclaimAfterStep;
+#endif
     } invocation{
         this, &seg, externalArrays, numExt, stream, segmentStream,
-        streamIsCapturing, &executeCpuSlotWithFastPaths};
+        streamIsCapturing, &executeCpuSlotWithFastPaths
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+        , reclaimCpuIntermediates ? &reclaimCpuIntermediatesAfterStep : nullptr
+#endif
+    };
 
     FunctionalReplayExecutionContext replayContext;
     replayContext.userData = &invocation;
@@ -5285,6 +5766,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         return status;
       };
 
+      Status cmdStatus = Status::BAD_GRAPH;
       switch (command.type) {
         case FunctionalReplayCommandType::EXECUTE_SLOT: {
           // Group membership is read again on every replay: a group forms after the
@@ -5298,13 +5780,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             if (plan->batchedGemmGroups_[slotGroup].triggerSlot == command.slotIndex) {
               if (plan->batchedGemmGroupDispatchable(
                       slotGroup, *call->segment, call->captureActive)) {
-                return runGroup(slotGroup);
+                cmdStatus = runGroup(slotGroup);
+                break;
               }
             } else if (plan->batchedGemmMemberCovered(command.slotIndex)) {
-              return Status::OK;
+              cmdStatus = Status::OK;
+              break;
             }
           }
-          return runSlot();
+          cmdStatus = runSlot();
+          break;
         }
 
         case FunctionalReplayCommandType::FORWARD_IDENTITY: {
@@ -5351,7 +5836,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                 plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
                 call->captureActive);
           }
-          return Status::OK;
+          cmdStatus = Status::OK;
+          break;
         }
 
         case FunctionalReplayCommandType::EXECUTE_BATCHED_GEMM: {
@@ -5369,12 +5855,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
           if (!plan->batchedGemmGroupDispatchable(
                   groupIndex, *call->segment, call->captureActive)) {
-            return runSlot();
+            cmdStatus = runSlot();
+            break;
           }
-          return runGroup(groupIndex);
+          cmdStatus = runGroup(groupIndex);
+          break;
         }
       }
-      return Status::BAD_GRAPH;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+      if (cmdStatus == Status::OK && call->reclaimAfterStep != nullptr) {
+        (*call->reclaimAfterStep)(command.slotIndex);
+      }
+#endif
+      return cmdStatus;
     };
 
     int commandCount = functionalHandle->getProgram().size();
@@ -5398,6 +5891,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               "] without command-level failure detail");
       return replayStatus;
     }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+    if (reclaimCpuIntermediates) {
+      reclaimCpuIntermediatesAfterStep(seg.def.endSlot);
+    }
+#endif
     functionalReplayCompleted = true;
   }
 
@@ -6212,163 +6710,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
     if (reclaimCpuIntermediates) {
-      // Track newly produced output slots since the previous retirement check,
-      // and detect whether any slot expired or was overwritten in this span.
-      bool needRetireCheck = (stepIdx == seg.def.startSlot) || hadDeferredReclaim;
-      for (int ps = lastReclaimSyncedStep + 1; ps <= stepIdx; ++ps) {
-        if (expiringHead[ps] != -1) needRetireCheck = true;
-        auto trackOutputSlot = [&](int si) {
-          if (si >= 0 && si < totalOutputSlots_ && outputSlots_[si] != nullptr) {
-            if (slotActiveFlag[si]) {
-              needRetireCheck = true;
-            } else {
-              slotActiveFlag[si] = 1;
-              activeOutputSlots.push_back(si);
-            }
-          }
-        };
-        const auto& psSlot = slots_[ps];
-        for (int o = 0; o < psSlot.wiring.numOutputs; ++o) {
-          trackOutputSlot(psSlot.wiring.outputSlotIndices[o]);
-        }
-        // A fused chain head writes its member tail slots' outputs during the
-        // head's step; track them immediately so CPU_LAST_USE_RELEASE does not
-        // misclassify the tail output buffer as unreferenced before the tail
-        // step (FUSED_TAIL_SKIP) is reached.
-        if (psSlot.fusedChain.isFusedChainHead && psSlot.fusedChain.fusedChainLength > 0) {
-          const int chainLen = std::min(psSlot.fusedChain.fusedChainLength, MAX_FUSED_CHAIN);
-          for (int ci = 0; ci < chainLen; ++ci) {
-            const int memberStep = psSlot.fusedChain.fusedChainSlots[ci];
-            if (memberStep < 0 || memberStep >= numSlots_) continue;
-            const auto& memberSlot = slots_[memberStep];
-            for (int o = 0; o < memberSlot.wiring.numOutputs; ++o) {
-              trackOutputSlot(memberSlot.wiring.outputSlotIndices[o]);
-            }
-          }
-        }
-      }
-      lastReclaimSyncedStep = stepIdx;
-
-      if (needRetireCheck) {
-        // Buffer identity, not wrapper identity, determines liveness: a view may
-        // outlive the producer. Never retire a group while any published alias
-        // remains a future input or a requested result.
-        // Reuses thread-local scratch vectors and tracks active output slots +
-        // per-slot context users so steady-state retirement is O(live) rather than O(N^2).
-        thread_local std::vector<DataBuffer*> liveBuffers;
-        thread_local std::vector<NDArray*> retiringVec;
-        thread_local std::vector<NDArray*> borrowers;
-        thread_local std::vector<NDArray*> owners;
-        thread_local std::vector<int> clearedSlots;
-        liveBuffers.clear();
-        retiringVec.clear();
-        borrowers.clear();
-        owners.clear();
-        clearedSlots.clear();
-
-        for (NDArray* arr : deferredSlotDeletes_)
-          if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.push_back(arr->dataBuffer());
-        for (int i = 0; i < untrackedOutputCacheSize_; ++i) {
-          NDArray* arr = untrackedOutputCache_ == nullptr ? nullptr : untrackedOutputCache_[i];
-          if (arr != nullptr && arr->dataBuffer() != nullptr) liveBuffers.push_back(arr->dataBuffer());
-        }
-        for (size_t idx = 0; idx < activeOutputSlots.size();) {
-          const int si = activeOutputSlots[idx];
-          NDArray* arr = outputSlots_[si];
-          if (arr == nullptr) {
-            slotActiveFlag[si] = 0;
-            activeOutputSlots[idx] = activeOutputSlots.back();
-            activeOutputSlots.pop_back();
-            continue;
-          }
-          if (cpuLastUse[si] > stepIdx && arr->dataBuffer() != nullptr) {
-            liveBuffers.push_back(arr->dataBuffer());
-          }
-          ++idx;
-        }
-        std::sort(liveBuffers.begin(), liveBuffers.end());
-        for (NDArray* arr : planOwnedArrays_) {
-          if (arr == nullptr || arr->dataBuffer() == nullptr ||
-              protectedWeightBuffers_.count(arr->dataBuffer()) != 0 ||
-              std::binary_search(liveBuffers.begin(), liveBuffers.end(), arr->dataBuffer())) continue;
-          const bool owner = arr->ownsDataBuffer() && !ArrayOptions::isView(arr->shapeInfo());
-          if (owner && !arr->dataBuffer()->isValid()) continue;
-          retiringVec.push_back(arr);
-          (owner ? owners : borrowers).push_back(arr);
-        }
-        hadDeferredReclaim = (!deferredSlotDeletes_.empty() || untrackedOutputCacheSize_ > 0);
-        if (!retiringVec.empty()) {
-          std::sort(retiringVec.begin(), retiringVec.end());
-          auto retiringIndexOf = [&](NDArray* p) -> int {
-            if (p == nullptr) return -1;
-            const size_t n = retiringVec.size();
-            if (n <= 8) {
-              for (size_t k = 0; k < n; ++k) {
-                if (retiringVec[k] == p) return static_cast<int>(k);
-              }
-              return -1;
-            }
-            auto it = std::lower_bound(retiringVec.begin(), retiringVec.end(), p);
-            if (it != retiringVec.end() && *it == p) {
-              return static_cast<int>(it - retiringVec.begin());
-            }
-            return -1;
-          };
-          thread_local std::vector<uint8_t> retiringMatched;
-          retiringMatched.assign(retiringVec.size(), 0);
-          size_t matchedCount = 0;
-          for (size_t idx = 0; idx < activeOutputSlots.size();) {
-            const int si = activeOutputSlots[idx];
-            const int rIdx = retiringIndexOf(outputSlots_[si]);
-            if (rIdx >= 0) {
-              if (!retiringMatched[static_cast<size_t>(rIdx)]) {
-                retiringMatched[static_cast<size_t>(rIdx)] = 1;
-                ++matchedCount;
-              }
-              outputSlots_[si] = nullptr;
-              if (slotOwnership_ != nullptr) slotOwnership_[si].reset();
-              clearedSlots.push_back(si);
-              slotActiveFlag[si] = 0;
-              activeOutputSlots[idx] = activeOutputSlots.back();
-              activeOutputSlots.pop_back();
-              continue;
-            }
-            ++idx;
-          }
-          // Contexts borrow wrappers; remove those pointers before freeing them.
-          // When every retiring array was found in outputSlots_, only steps that
-          // reference those cleared slots can hold them in contextPool_.
-          if (contextPool_ != nullptr) {
-            if (matchedCount == retiringVec.size()) {
-              for (int si : clearedSlots) {
-                const int beg = slotCtxUserOffsets[static_cast<size_t>(si)];
-                const int end = slotCtxUserOffsets[static_cast<size_t>(si) + 1];
-                for (int u = beg; u < end; ++u) {
-                  const int s = slotCtxUsers[static_cast<size_t>(u)];
-                  if (contextPool_[s] == nullptr) continue;
-                  for (auto*& arr : contextPool_[s]->fastpath_in())
-                    if (retiringIndexOf(arr) >= 0) arr = nullptr;
-                  for (auto*& arr : contextPool_[s]->fastpath_out())
-                    if (retiringIndexOf(arr) >= 0) arr = nullptr;
-                }
-              }
-            } else {
-              for (int s = 0; s < numSlots_; ++s) {
-                if (contextPool_[s] == nullptr) continue;
-                for (auto*& arr : contextPool_[s]->fastpath_in())
-                  if (retiringIndexOf(arr) >= 0) arr = nullptr;
-                for (auto*& arr : contextPool_[s]->fastpath_out())
-                  if (retiringIndexOf(arr) >= 0) arr = nullptr;
-              }
-            }
-          }
-          for (NDArray* arr : retiringVec) planOwnedArrays_.erase(arr);
-          // CPU execution has completed synchronously; views must die before owners.
-          for (NDArray* arr : borrowers) delete arr;
-          for (NDArray* arr : owners) cpuSbsReusePoolGuard.pool.put(arr);
-          DSP_DIAG(MEMORY, "CPU_LAST_USE_RELEASE: step=%d wrappers=%zu", stepIdx, retiringVec.size());
-        }
-      }
+      reclaimCpuIntermediatesAfterStep(stepIdx);
     }
 #endif
 
@@ -6542,7 +6884,9 @@ Status buildFunctionalReplayPointerSnapshot(
     NDArray** externalArrays, int numExt,
     NDArray** outputSlots, int totalOutputSlots,
     std::vector<FunctionalReplayPointerBinding>* bindings,
-    SegmentTopologyCacheEntry* topoCache = nullptr) {
+    SegmentTopologyCacheEntry* topoCache = nullptr,
+    const int* requestedOutputs = nullptr,
+    int numRequestedOutputs = 0) {
   if (bindings == nullptr || slots == nullptr || numSlots < 0 ||
       numExt < 0 || totalOutputSlots < 0) {
     return Status::BAD_INPUT;
@@ -6580,7 +6924,7 @@ Status buildFunctionalReplayPointerSnapshot(
 
   std::vector<int> externalIndices;
   std::vector<int> externalTypes(static_cast<size_t>(numExt), -1);
-  std::vector<int> producedOutputIndices;
+  std::vector<int> allProducedOutputIndices;
   std::vector<int> crossSegmentIndices;
 
   for (int slotIndex = seg.def.startSlot;
@@ -6593,14 +6937,14 @@ Status buildFunctionalReplayPointerSnapshot(
       if (outputIndex < 0 || outputIndex >= totalOutputSlots) {
         return Status::BAD_GRAPH;
       }
-      producedOutputIndices.push_back(outputIndex);
+      allProducedOutputIndices.push_back(outputIndex);
     }
   }
 
-  std::sort(producedOutputIndices.begin(), producedOutputIndices.end());
-  producedOutputIndices.erase(
-      std::unique(producedOutputIndices.begin(), producedOutputIndices.end()),
-      producedOutputIndices.end());
+  std::sort(allProducedOutputIndices.begin(), allProducedOutputIndices.end());
+  allProducedOutputIndices.erase(
+      std::unique(allProducedOutputIndices.begin(), allProducedOutputIndices.end()),
+      allProducedOutputIndices.end());
 
   for (int slotIndex = seg.def.startSlot;
        slotIndex <= seg.def.endSlot; slotIndex++) {
@@ -6628,11 +6972,43 @@ Status buildFunctionalReplayPointerSnapshot(
       }
 
       if (sourceIndex >= totalOutputSlots) return Status::BAD_GRAPH;
-      if (!std::binary_search(producedOutputIndices.begin(),
-                              producedOutputIndices.end(), sourceIndex)) {
+      if (!std::binary_search(allProducedOutputIndices.begin(),
+                              allProducedOutputIndices.end(), sourceIndex)) {
         crossSegmentIndices.push_back(sourceIndex);
       }
     }
+  }
+
+  // Only true boundary outputs (requested graph outputs or outputs consumed outside
+  // [startSlot..endSlot]) are SEGMENT_OUTPUT bindings. Strictly segment-internal
+  // intermediates may be reclaimed/pooled mid-segment on CPU.
+  std::vector<int> producedOutputIndices;
+  if (requestedOutputs != nullptr || numRequestedOutputs > 0) {
+    std::vector<uint8_t> leavesSegment(static_cast<size_t>(totalOutputSlots), 0);
+    if (requestedOutputs != nullptr) {
+      for (int r = 0; r < numRequestedOutputs; ++r) {
+        const int si = requestedOutputs[r];
+        if (si >= 0 && si < totalOutputSlots) leavesSegment[static_cast<size_t>(si)] = 1;
+      }
+    }
+    for (int s = 0; s < numSlots; ++s) {
+      if (s >= seg.def.startSlot && s <= seg.def.endSlot) continue;
+      const NativeSlot& outside = slots[s];
+      for (int i = 0; i < outside.wiring.numInputs; ++i) {
+        const int src = outside.wiring.inputSourceIndices[i];
+        if (src >= 0 && src < totalOutputSlots) {
+          leavesSegment[static_cast<size_t>(src)] = 1;
+        }
+      }
+    }
+    producedOutputIndices.reserve(allProducedOutputIndices.size());
+    for (int outputIndex : allProducedOutputIndices) {
+      if (leavesSegment[static_cast<size_t>(outputIndex)] != 0) {
+        producedOutputIndices.push_back(outputIndex);
+      }
+    }
+  } else {
+    producedOutputIndices = allProducedOutputIndices;
   }
 
   std::sort(externalIndices.begin(), externalIndices.end());
@@ -7293,7 +7669,8 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   if (functionalReplayExpected) {
     Status pointerStatus = buildFunctionalReplayPointerSnapshot(
         seg, slots_, numSlots_, externalArrays, numExt,
-        outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo);
+        outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
     if (pointerStatus == Status::OK) {
       pointerStatus =
           functionalHandle->validatePointerSnapshotForReplay(
@@ -7442,7 +7819,8 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     functionalPointerSnapshot.clear();
     Status pointerStatus = buildFunctionalReplayPointerSnapshot(
         seg, slots_, numSlots_, externalArrays, numExt,
-        outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo);
+        outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
     if (pointerStatus == Status::OK) {
       pointerStatus = functionalCaptureStarted
                           ? functionalHandle->publishPointerSnapshot(
@@ -7492,6 +7870,32 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     seg.exec.lastReplayExecCount = executeCount_;
     totalGraphReplays_ += functionalReplayDelta;
   }
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  // Now that publishPointerSnapshot/commitPointerSnapshot has validated all
+  // CROSS_SEGMENT_INPUT and SEGMENT_OUTPUT bindings for this EMULATED_REPLAY segment,
+  // retire any cross-segment inputs whose global last use fell within this segment
+  // straight into the plan-wide CpuSbsReusePool for immediate reuse by the next segment.
+  if (tlCpuExecReclaimState.initialized &&
+      tlCpuExecReclaimState.planPtr == this &&
+      tlCpuExecReclaimState.execCount == executeCount_ &&
+      tlCpuReclaimPlanCache.planPtr == this &&
+      !tlCpuExecReclaimState.pendingPostSegmentExpire.empty()) {
+    for (int psi : tlCpuExecReclaimState.pendingPostSegmentExpire) {
+      if (psi >= 0 && psi < totalOutputSlots_ && tlCpuExecReclaimState.slotDynState[psi] == 3) {
+        tlCpuExecReclaimState.slotDynState[psi] = 2;
+        tlCpuExecReclaimState.expiredDynamicSlots.push_back(psi);
+      }
+    }
+    tlCpuExecReclaimState.pendingPostSegmentExpire.clear();
+    retireCpuExpiredSlotsImpl(
+        seg.def.endSlot, tlCpuReclaimPlanCache.cpuLastUse,
+        tlCpuReclaimPlanCache.slotCtxUserOffsets, tlCpuReclaimPlanCache.slotCtxUsers,
+        protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
+        contextPool_, planOwnedArrays_, tlCpuExecReclaimState, tlCpuSbsReusePool,
+        "CPU_POST_SEG_RELEASE");
+  }
+#endif
 
   // ── EMULATED_REPLAY segPhase lifecycle transitions ─────────────────────
   // The first pass warms the segment. The second pass records and publishes an

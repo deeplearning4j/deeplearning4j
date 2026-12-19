@@ -771,7 +771,11 @@ void NativeDynamicShapePlan::platformMaybeSplitIfEnabled() {
 
 // ── Additional platform dispatch stubs (extracted from NativeDynamicShapePlan.cpp) ──
 
+void beginCpuPlanExecutionReusePool();
+void endCpuPlanExecutionReusePool();
+
 void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, int execCount) {
+  beginCpuPlanExecutionReusePool();
   // Reuse cached context in steady state to avoid heap alloc/free per step.
   // Same optimization as GPU's steadyStateExecCtx_ in executeSteadyState().
   PlanExecutionContext* ctx;
@@ -798,6 +802,7 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
 }
 
 void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* stream, bool frozen, int execCount) {
+  endCpuPlanExecutionReusePool();
   // Don't delete if it's the reused steady-state context
   if (executionState != steadyStateExecCtx_) {
     delete static_cast<PlanExecutionContext*>(executionState);

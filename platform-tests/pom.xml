@@ -2540,6 +2540,10 @@
                         <kokoro.model.dir>${kokoro.model.dir}</kokoro.model.dir>
                         <kokoro.variants.dir>${kokoro.variants.dir}</kokoro.variants.dir>
                         <piper.model.dir>${piper.model.dir}</piper.model.dir>
+                        <piper.profile.timing>${piper.profile.timing}</piper.profile.timing>
+                        <nd4j.dsp.jitMode>${nd4j.dsp.jitMode}</nd4j.dsp.jitMode>
+                        <nd4j.environment.maxMasterThreads>${nd4j.environment.maxMasterThreads}</nd4j.environment.maxMasterThreads>
+                        <nd4j.environment.vulkanSpirvCacheDir>${nd4j.environment.vulkanSpirvCacheDir}</nd4j.environment.vulkanSpirvCacheDir>
                     </systemPropertyVariables>
                     <classpathDependencyExcludes>
                         <classpathDependencyExclude>org.junit:junit</classpathDependencyExclude>

@@ -35,6 +35,7 @@ import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceDescriptor;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.device.DeviceType;
 import org.nd4j.linalg.api.device.MultiGpuTracer;
 import org.nd4j.linalg.api.shape.options.ArrayOptionsHelper;
 import org.nd4j.linalg.api.buffer.BaseDataBuffer;
@@ -736,6 +737,16 @@ public class DynamicShapePlanExecutor implements Closeable {
         DeviceDescriptor descriptor = DeviceMemoryManager.getInstance()
                 .getRegisteredDevice(affinity.getDeviceType(device), device);
         long total = descriptor != null ? descriptor.getTotalMemory() : 0;
+        // On CPU host backends, CpuDeviceDescriptor.getTotalMemory() reports JVM heap (-Xmx),
+        // not off-heap native RAM. When no explicit per-device cap is configured, size the
+        // native DSP lease budget against the JavaCPP off-heap physical limit so -Xmx512m does
+        // not falsely cap native plan storage at ~40-50 MB and thrash plan eviction.
+        if (descriptor != null && descriptor.getDeviceType() == DeviceType.CPU) {
+            long nativeHostLimit = Math.max(Pointer.maxPhysicalBytes(), Pointer.maxBytes());
+            if (nativeHostLimit > total) {
+                total = nativeHostLimit;
+            }
+        }
         long envLimit = Nd4j.getEnvironment().getDeviceLimit(device);
         long mgrCap = descriptor != null ? DeviceMemoryManager.getInstance().getMemoryCap(descriptor) : 0;
         long effectiveTotal = total;
@@ -3647,7 +3658,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         long budget = planLeaseBudgetBytes();
         // A post-switch check already includes the incoming lease in total.
         long incomingCost = pinnedLeaseEstimatedBytes.containsKey(pendingIdentity)
-                ? 0L : DEFAULT_LEASE_COST_ESTIMATE_BYTES;
+                ? 0L : defaultLeaseCostEstimateBytes();
         // Costs recorded at lease time cover only external inputs; executed plans hold far
         // larger slot intermediates. Refresh from measured owned bytes BEFORE the budget
         // decision, or the projection stays near zero and eviction never fires.
@@ -3724,7 +3735,20 @@ public class DynamicShapePlanExecutor implements Closeable {
                 if (arr != null) inputs += (long) arr.length() * arr.dataType().width();
             }
         }
-        return DEFAULT_LEASE_COST_ESTIMATE_BYTES + inputs;
+        return defaultLeaseCostEstimateBytes() + inputs;
+    }
+
+    private boolean isCpuExecutionDevice() {
+        AffinityManager affinity = Nd4j.getAffinityManager();
+        int device = nativeExecutionDevice >= 0
+                ? nativeExecutionDevice : affinity.getDeviceForCurrentThread();
+        return affinity.getDeviceType(device) == DeviceType.CPU;
+    }
+
+    private long defaultLeaseCostEstimateBytes() {
+        return isCpuExecutionDevice()
+                ? DEFAULT_CPU_LEASE_COST_ESTIMATE_BYTES
+                : DEFAULT_LEASE_COST_ESTIMATE_BYTES;
     }
 
     /**
@@ -3748,22 +3772,33 @@ public class DynamicShapePlanExecutor implements Closeable {
         return Math.max(0L, NativeOpsHolder.getInstance().getDeviceNativeOps().getPlanOwnedArrayBytes(handle));
     }
 
-    /** Fallback per-lease cost when nothing better is known (0.5 GiB). */
+    /** Fallback per-lease cost on discrete GPUs when nothing better is known (0.5 GiB). */
     private static final long DEFAULT_LEASE_COST_ESTIMATE_BYTES = 512L * 1024 * 1024;
+    /** Fallback per-lease cost on CPU host backends (no capture/cuBLAS workspaces; 64 MiB). */
+    private static final long DEFAULT_CPU_LEASE_COST_ESTIMATE_BYTES = 64L * 1024 * 1024;
+    /** Floor for measured CPU lease cost after execution (16 MiB). */
+    private static final long MIN_MEASURED_CPU_LEASE_BYTES = 16L * 1024 * 1024;
 
     /**
      * Refresh every pinned lease's recorded cost from its measured owned array bytes.
      * Costs recorded at lease time cover only the external input buffers; the
      * slot intermediates an executed plan holds (KV caches, fused activations)
      * are the dominant device footprint and only exist after that plan has run.
-     * Monotone — a lease's recorded cost never shrinks, so an unknown footprint
-     * cannot hide behind a refresh.
+     * On discrete GPUs this is monotone above the workspace floor; on CPU host
+     * backends (which have no GPU capture/cuBLAS workspaces), once owned bytes
+     * are measured we record the real measured footprint so pooled plans are not
+     * falsely evicted against a 512 MiB GPU floor.
      */
     private void refreshPinnedLeaseCosts() {
+        boolean cpuDevice = isCpuExecutionDevice();
         for (PlanLeaseKey identity : pinnedPlanHandlesByIdentity.keySet().toArray(new PlanLeaseKey[0])) {
             long measured = measurePlanOwnedBytes(identity);
             if (measured <= 0) continue;
-            pinnedLeaseEstimatedBytes.merge(identity, measured, Math::max);
+            if (cpuDevice) {
+                pinnedLeaseEstimatedBytes.put(identity, Math.max(measured, MIN_MEASURED_CPU_LEASE_BYTES));
+            } else {
+                pinnedLeaseEstimatedBytes.merge(identity, measured, Math::max);
+            }
         }
     }
 

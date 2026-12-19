@@ -297,6 +297,7 @@ bool MlxGraphBackend::isAvailable() const {
 
 bool MlxGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
+  if (!request.runtimeCompilationAllowed) return false;
   // GEM_METAL is the explicit "Apple GPU" pin: MLX is the only KernelSpec
   // lane that actually produces Metal programs (kEngineMlx), so it resolves
   // GEM_METAL exactly like GEM_MLX (ModeContract.h case 12). There is no

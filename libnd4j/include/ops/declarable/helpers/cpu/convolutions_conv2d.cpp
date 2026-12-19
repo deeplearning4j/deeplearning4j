@@ -27,14 +27,105 @@
 #include <ops/declarable/helpers/convolution_compute_target.h>
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/im2col.h>
+#include <system/Environment.h>
 
 #include <algorithm>
 #include <cstring>
+#include <type_traits>
 
 #if NOT_EXCLUDED(OP_conv2d) || NOT_EXCLUDED(OP_sconv2d) || NOT_EXCLUDED(OP_pointwise_conv2d)
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
+
+namespace {
+
+// Bounded thread-local scratch storage for CPU conv2d im2col/tile buffers.
+// Eliminates repeated mmap/munmap + zero-page-fault storms across 100+ conv1d/conv2d
+// calls per TTS/vision forward pass while bounding retained RSS to <= 16 MiB per slot.
+struct Conv2dThreadScratchPool_ {
+  static constexpr size_t kMaxRetainedBytes = 16ULL * 1024ULL * 1024ULL;
+  struct Slot {
+    NDArray* storage = nullptr;
+    size_t capBytes = 0;
+    DataType dtype = DataType::FLOAT32;
+    ~Slot() { delete storage; }
+    DataBuffer* acquire(size_t needBytes, DataType dt, LaunchContext* ctx) {
+      if (storage != nullptr && dtype == dt && capBytes >= needBytes) {
+        return storage->dataBuffer();
+      }
+      const size_t elemBytes = std::max<size_t>(1, DataTypeUtils::sizeOf(dt));
+      const size_t targetBytes = std::min(kMaxRetainedBytes, std::max(needBytes, capBytes));
+      const LongType allocElems = static_cast<LongType>((targetBytes + elemBytes - 1) / elemBytes);
+      delete storage;
+      std::vector<LongType> allocShape = {allocElems};
+      storage = new NDArray('c', allocShape, dt, ctx);
+      capBytes = static_cast<size_t>(allocElems) * elemBytes;
+      dtype = dt;
+      return storage->dataBuffer();
+    }
+  };
+  Slot col;
+  Slot out;
+  NDArray* zeroFloat = nullptr;
+  ~Conv2dThreadScratchPool_() { delete zeroFloat; }
+  NDArray* zeroScalar(LaunchContext* ctx) {
+    if (zeroFloat == nullptr) {
+      zeroFloat = NDArrayFactory::create(0.f, ctx);
+    }
+    return zeroFloat;
+  }
+};
+
+Conv2dThreadScratchPool_& conv2dThreadScratch_() {
+  thread_local Conv2dThreadScratchPool_ pool;
+  return pool;
+}
+
+template <typename Fn>
+void conv2dRunSpinOrParallel_(LongType totalRows, LongType totalElems, Fn&& fn) {
+  if (totalRows <= 1 || totalElems <= 8192) {
+    if (totalRows > 0) fn(0, totalRows);
+    return;
+  }
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalRows;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalRows / c->numTasks;
+    const LongType rem = c->totalRows % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalElems <= 65536) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalRows, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalRows, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+
+}  // namespace
 
 //////////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
@@ -163,15 +254,32 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
       const LongType maxTileW = std::max<LongType>(
           1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, static_cast<size_t>(K) * elemBytesX)));
       const LongType tileW = std::min<LongType>(oW, maxTileW);
-      std::vector<LongType> colTileShape = {K, tileW};
-      std::vector<LongType> outTileShape = {oC, tileW};
-      NDArray colTileBuf('c', colTileShape, input->dataType(), input->getContext());
-      NDArray outTileBuf('c', outTileShape, output->dataType(), output->getContext());
+      const size_t colTileBytes = static_cast<size_t>(K) * static_cast<size_t>(tileW) * elemBytesX;
+      const size_t outElemBytes = DataTypeUtils::sizeOf(output->dataType());
+      const size_t outTileBytesTotal = static_cast<size_t>(oC) * static_cast<size_t>(tileW) * outElemBytes;
+
+      auto& scratch = conv2dThreadScratch_();
+      NDArray* ownedColTile = nullptr;
+      DataBuffer* colTileDataBuf = nullptr;
+      if (colTileBytes <= Conv2dThreadScratchPool_::kMaxRetainedBytes) {
+        colTileDataBuf = scratch.col.acquire(colTileBytes, input->dataType(), input->getContext());
+      } else {
+        std::vector<LongType> colTileShape = {K, tileW};
+        ownedColTile = new NDArray('c', colTileShape, input->dataType(), input->getContext());
+        colTileDataBuf = ownedColTile->dataBuffer();
+      }
+      NDArray* ownedOutTile = nullptr;
+      DataBuffer* outTileDataBuf = nullptr;
+      if (outTileBytesTotal <= Conv2dThreadScratchPool_::kMaxRetainedBytes) {
+        outTileDataBuf = scratch.out.acquire(outTileBytesTotal, output->dataType(), input->getContext());
+      } else {
+        std::vector<LongType> outTileShape = {oC, tileW};
+        ownedOutTile = new NDArray('c', outTileShape, output->dataType(), input->getContext());
+        outTileDataBuf = ownedOutTile->dataBuffer();
+      }
 
       const X* inBase = static_cast<const X*>(input->buffer());
-      const size_t outElemBytes = DataTypeUtils::sizeOf(output->dataType());
       char* outBaseBytes = static_cast<char*>(output->buffer());
-      const char* outTileBytes = static_cast<const char*>(outTileBuf.buffer());
       const X zeroX = static_cast<X>(0);
 
       for (LongType b = 0; b < bS; ++b) {
@@ -180,21 +288,15 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
         for (LongType w0 = 0; w0 < oW; w0 += tileW) {
           const LongType tw = std::min<LongType>(tileW, oW - w0);
-          NDArray colSlice = (tw == tileW)
-                                 ? colTileBuf
-                                 : NDArray(colTileBuf.dataBuffer(),
-                                           ConstantShapeHelper::getInstance().createShapeInfo(
-                                               input->dataType(), 'c', {K, tw}),
-                                           input->getContext(), 0, false);
-          NDArray outSlice = (tw == tileW)
-                                 ? outTileBuf
-                                 : NDArray(outTileBuf.dataBuffer(),
-                                           ConstantShapeHelper::getInstance().createShapeInfo(
-                                               output->dataType(), 'c', {oC, tw}),
-                                           output->getContext(), 0, false);
+          NDArray colSlice(colTileDataBuf,
+                           ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {K, tw}),
+                           input->getContext(), 0, false);
+          NDArray outSlice(outTileDataBuf,
+                           ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {oC, tw}),
+                           input->getContext(), 0, false);
 
           X* colPtr = static_cast<X*>(colSlice.buffer());
-          auto fillRows = PRAGMA_THREADS_FOR {
+          conv2dRunSpinOrParallel_(K, K * tw, [&](LongType start, LongType stop) {
             for (LongType r = start; r < stop; ++r) {
               const LongType c = r / kW;
               const LongType kw = r % kW;
@@ -219,15 +321,11 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
               }
               if (jEnd < tw) std::fill_n(colRow + jEnd, tw - jEnd, zeroX);
             }
-          };
-          if (K * tw > 8192 && K > 1) {
-            samediff::Threads::parallel_tad(fillRows, 0, K, 1);
-          } else {
-            fillRows(0, 0, K, 1);
-          }
+          });
 
           MmulHelper::matmul(wNchw2d, &colSlice, &outSlice, false, false, 1.0, 0.0);
 
+          const char* outTileBytes = static_cast<const char*>(outSlice.buffer());
           const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
           for (LongType oc = 0; oc < oC; ++oc) {
             std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
@@ -236,6 +334,8 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
         }
       }
 
+      delete ownedOutTile;
+      delete ownedColTile;
       delete wNchw2d;
       delete weightsOIKW;
       helpers::addConvolutionBias(block, *output, bias, true);
@@ -244,14 +344,27 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
     // Fast path C: General NCHW with contiguous C-order col [1, iC, kH, kW, oH, oW] (hits im2col's
     // denseRowCopy std::memcpy fast path) and direct GEMM into output (zero mmulResult, zero permute).
+    // Reuse bounded thread-local scratch up to 16 MiB so repeated conv1d/conv2d calls avoid mmap churn.
     auto ctx = block.launchContext();
-    NDArray* zeroVal = NDArrayFactory::create(0.f, input->getContext());
+    auto& scratch = conv2dThreadScratch_();
+    NDArray* zeroVal = scratch.zeroScalar(input->getContext());
     const LongType outBatchStride = oC * spatial;
     if (bS == 1 || isDenseC(input)) {
-      std::vector<LongType> col6dShape = {1, iC, kH, kW, oH, oW};
-      std::vector<LongType> col2dShape = {K, spatial};
-      NDArray col('c', col6dShape, input->dataType(), input->getContext());
-      NDArray* col2d = col.reshape('c', col2dShape, false);
+      auto* col6dShapeInfo =
+          ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {1, iC, kH, kW, oH, oW});
+      auto* col2dShapeInfo =
+          ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {K, spatial});
+      NDArray* ownedCol = nullptr;
+      DataBuffer* colDataBuf = nullptr;
+      if (fullColBytes <= Conv2dThreadScratchPool_::kMaxRetainedBytes) {
+        colDataBuf = scratch.col.acquire(fullColBytes, input->dataType(), input->getContext());
+      } else {
+        std::vector<LongType> col6dShape = {1, iC, kH, kW, oH, oW};
+        ownedCol = new NDArray('c', col6dShape, input->dataType(), input->getContext());
+        colDataBuf = ownedCol->dataBuffer();
+      }
+      NDArray col(colDataBuf, col6dShapeInfo, input->getContext(), 0, false);
+      NDArray col2d(colDataBuf, col2dShapeInfo, input->getContext(), 0, false);
       auto* inBatch4dShapeInfo =
           ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {1, iC, iH, iW});
       const LongType inBatchStride = iC * iH * iW;
@@ -265,9 +378,9 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
         }
         NDArray outBatch(output->dataBuffer(), outBatchShapeInfo, output->getContext(),
                          output->offset() + b * outBatchStride, false);
-        MmulHelper::matmul(wNchw2d, col2d, &outBatch, false, false, 1.0, 0.0);
+        MmulHelper::matmul(wNchw2d, &col2d, &outBatch, false, false, 1.0, 0.0);
       }
-      delete col2d;
+      delete ownedCol;
     } else {
       std::vector<LongType> col6dBatchShape = {bS, iC, kH, kW, oH, oW};
       NDArray col('c', col6dBatchShape, input->dataType(), input->getContext());
@@ -282,7 +395,6 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
         MmulHelper::matmul(wNchw2d, &colBatch, &outBatch, false, false, 1.0, 0.0);
       }
     }
-    delete zeroVal;
     delete wNchw2d;
     delete weightsOIKW;
     helpers::addConvolutionBias(block, *output, bias, true);

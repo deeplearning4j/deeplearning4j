@@ -53,9 +53,11 @@
 #include <thread>
 #include <vector>
 
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__CUDACC__)
+#if defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#endif
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -1076,8 +1078,16 @@ bool MmulHelper::resolveTranspose(sd::NDArray& a, sd::NDArray& b, bool& transA, 
 // HIGH-LEVEL MATMUL WITH TRANSPOSE SUPPORT
 // ============================================================================
 
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__aarch64__)) && !defined(__CUDACC__)
 namespace {
+
+static inline void mmulSpinPause_() {
+#if defined(__x86_64__)
+  _mm_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield" ::: "memory");
+#endif
+}
 
 struct MmulDecodeTopology_ {
   static constexpr int kMaxCpuMap = 256;
@@ -1232,6 +1242,7 @@ static const MmulDecodeTopology_& mmulImplDetectDecodeTopology_() {
   return topo;
 }
 
+#if defined(__x86_64__)
 template <int NVECS, bool Accumulate>
 static __attribute__((target("avx2,fma"))) void mmulImplF32RowMajorM1Tile_(
     const float* aRow, const float* bBase, float* cRow,
@@ -1407,6 +1418,7 @@ static __attribute__((target("avx2,fma"))) void mmulImplF32KContigM1Avx2_(
     cRow[n] = sum;
   }
 }
+#endif  // defined(__x86_64__)
 
 // Self-parking short-spin cross-CCD worker pool dedicated to M=1 FP32 decode GEMV & decode attention.
 // Eliminates per-op mutex/futex roundtrips (~40us x 241 ops/token) during active decode while parking
@@ -1460,6 +1472,7 @@ class MmulM1SpinPool_ {
       }
       return;
     }
+#if defined(__x86_64__)
     // Dynamic 768-column (8x96 exact NVECS=12 tiles) work-stealing for wide row-major vocab/LM-head
     // projections, 96-column (exact NVECS=12 tile) work-stealing for medium/large row-major
     // projections (N >= 576), and 48-column (exact NVECS=6 / 192B cache-line-aligned tile)
@@ -1491,6 +1504,7 @@ class MmulM1SpinPool_ {
     } else {
       mmulImplF32KContigM1Avx2_(job_.aRow, job_.bBase, job_.cRow, job_.K, c0, c1, job_.stride);
     }
+#endif
   }
 
   void workerLoop_(int wIdx, int pinCpu) {
@@ -1515,7 +1529,7 @@ class MmulM1SpinPool_ {
         while (true) {
           curGen = ctrl.gen.load(std::memory_order_acquire);
           if (curGen != myGen || stop_.load(std::memory_order_acquire)) break;
-          for (int p = 0; p < 4; ++p) _mm_pause();
+          for (int p = 0; p < 4; ++p) mmulSpinPause_();
           if ((++iter & 255) == 0 && std::chrono::steady_clock::now() >= deadline) break;
         }
       }
@@ -1700,7 +1714,7 @@ class MmulM1SpinPool_ {
         if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
           std::this_thread::yield();
         } else {
-          _mm_pause();
+          mmulSpinPause_();
         }
       } else {
         // Every active worker is pinned to a distinct physical core from the caller;
@@ -1709,7 +1723,7 @@ class MmulM1SpinPool_ {
         if (++waitIters >= 524288u && (waitIters & 4095u) == 0u) {
           std::this_thread::yield();
         } else {
-          _mm_pause();
+          mmulSpinPause_();
         }
       }
     }
@@ -1771,13 +1785,13 @@ class MmulM1SpinPool_ {
         if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
           std::this_thread::yield();
         } else {
-          _mm_pause();
+          mmulSpinPause_();
         }
       } else {
         if (++waitIters >= 524288u && (waitIters & 4095u) == 0u) {
           std::this_thread::yield();
         } else {
-          _mm_pause();
+          mmulSpinPause_();
         }
       }
     }
@@ -1832,6 +1846,7 @@ class MmulM1SpinPool_ {
   }
 };
 
+#if defined(__x86_64__)
 static bool tryCpuM1SpinGemvF32_(NDArray* x, NDArray* y, NDArray* z,
                                  bool transY, sd::LongType K, sd::LongType N,
                                  sd::LongType aKStride, sd::LongType cNStride,
@@ -2133,6 +2148,7 @@ static bool tryCpuM1SpinGemvF16_(NDArray* x, NDArray* y, NDArray* z,
   };
   return MmulM1SpinPool_::instance().tryDispatchCustom(numThreads, taskFn, &ctx, numThreads);
 }
+#endif  // defined(__x86_64__)
 
 }  // namespace
 

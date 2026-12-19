@@ -721,6 +721,67 @@ public class KokoroTtsTest {
         }
     }
 
+    @Test
+    void testRealKokoro82MOnnxCommunityQuantizedGraphOptimizerAttentionFusion() throws Exception {
+        String rootProp = System.getProperty("kokoro.variants.dir");
+        Assumptions.assumeTrue(rootProp != null && !rootProp.isBlank(),
+                "Set -Dkokoro.variants.dir=<root containing onnx-community/model_quantized.onnx>");
+        Path ocDir = Path.of(rootProp).resolve("onnx-community");
+        Path modelFile = ocDir.resolve("model_quantized.onnx");
+        Path voiceFile = ocDir.resolve("voices").resolve("af_heart.bin");
+        Path tokFile = ocDir.resolve("tokenizer.json");
+        Assumptions.assumeTrue(Files.isRegularFile(modelFile) && Files.isRegularFile(voiceFile),
+                "Missing onnx-community/model_quantized.onnx or voices/af_heart.bin in " + ocDir);
+
+        KokoroTokenizer tokenizer = Files.isRegularFile(tokFile)
+                ? KokoroTokenizer.fromJsonFile(tokFile)
+                : KokoroTokenizer.defaultV1();
+        int[] shortIds = tokenizer.encodePhonemes("h\u0259l\u02c8o\u028a w\u025c\u02d0ld.");
+        int[] longIds = tokenizer.encodePhonemes(
+                "h\u0259l\u02c8o\u028a, \u00f0\u026as \u026az k\u0259k\u02c8\u0254\u0279o\u028a \u0279\u028cn\u026a\u014b \u0254n s\u026a\u026am d\u026af!");
+
+        SameDiff unoptimized = SameDiffGraphCache.loadOrImport(modelFile, null);
+        SameDiff fullOptimized = GraphOptimizer.optimize(unoptimized, new ArrayList<>(unoptimized.outputs()));
+        unoptimized.close();
+        long fullFusedCount = fullOptimized.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DotProductAttentionV2)
+                .count();
+        assertTrue(fullFusedCount > 0, "Expected fused DotProductAttentionV2 ops in onnx-community/model_quantized.onnx");
+
+        try (KokoroTtsModel model = KokoroTtsModel.builder()
+                .graph(fullOptimized)
+                .voicesPath(voiceFile)
+                .tokenizer(tokenizer)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .defaultVoice("af_heart")
+                .build();
+             INDArray wShort = model.inferChunk(shortIds, "af_heart", 1.0f);
+             INDArray wLong = model.inferChunk(longIds, "af_heart", 1.0f)) {
+            assertFalse(wShort.isNaN().any(), "onnx-community/model_quantized optimized short waveform contains NaN");
+            assertFalse(wLong.isNaN().any(), "onnx-community/model_quantized optimized long waveform contains NaN");
+            assertTrue(wLong.length() > wShort.length(),
+                    "Expected longer input (" + wLong.length() + ") > shorter (" + wShort.length() + ")");
+            double rms = Math.sqrt(wLong.mul(wLong).meanNumber().doubleValue());
+            assertTrue(Double.isFinite(rms) && rms > 1e-3,
+                    "Expected audible finite optimized audio, rms=" + rms);
+            String vmHwm = readProcVmHwm();
+            System.out.printf("KOKORO ONNX-COMMUNITY QUANTIZED OPTIMIZED PASS | fused=%d | shortLen=%d | longLen=%d | rms=%.4f | %s%n",
+                    fullFusedCount, wShort.length(), wLong.length(), rms, vmHwm);
+        }
+    }
+
+    private static String readProcVmHwm() {
+        try {
+            for (String line : Files.readAllLines(Path.of("/proc/self/status"))) {
+                if (line.startsWith("VmHWM:") || line.startsWith("VmRSS:")) {
+                    return line.trim();
+                }
+            }
+        } catch (IOException ignored) {
+        }
+        return "VmHWM=unknown";
+    }
+
     private static double pearsonCorrelation(double[] x, double[] y) {
         double mx = 0.0;
         double my = 0.0;

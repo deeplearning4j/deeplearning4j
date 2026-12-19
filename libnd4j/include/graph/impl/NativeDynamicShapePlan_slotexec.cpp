@@ -92,6 +92,9 @@ bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
          opName == "relu" || opName == "cast" || opName == "concat" || opName == "gather" ||
          opName == "permute" || opName == "transpose" || opName == "stack" || opName == "slice" ||
          opName == "strided_slice" || opName == "tile" || opName == "broadcast_to" || opName == "conv2d" ||
+         opName == "conv1d" || opName == "deconv2d" || opName == "depthwise_conv2d" ||
+         opName == "leakyrelu" || opName == "exp" || opName == "pow" || opName == "pad" ||
+         opName == "reduce_mean" || opName == "reduce_max" || opName == "erf" || opName == "neg" ||
          opName == "dot_product_attention_v2" || opName == "causal_conv1d" ||
          opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
          opName == "reshape" || opName == "reduce_sum" || opName == "add_scalar" ||
@@ -1163,18 +1166,68 @@ static void traceSmallControlSlotTensors(const char* stage,
 // CUDA impl in _slotexec_cuda.cu, CPU stub in _cuda_stubs.cpp.
 // Call sites now use platformReconcileOutputActuality() directly.
 
+struct ProducerStepLookupCache {
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  std::vector<int> producerStep;
+  std::vector<int> producerOutIdx;
+
+  void ensure(const NativeSlot* slots, int nSlots, int totOut) {
+    if (slotsPtr == slots && numSlots == nSlots && totalOutputSlots == totOut &&
+        static_cast<int>(producerStep.size()) == totOut) {
+      return;
+    }
+    slotsPtr = slots;
+    numSlots = nSlots;
+    totalOutputSlots = totOut;
+    producerStep.assign(static_cast<size_t>(std::max(0, totOut)), -1);
+    producerOutIdx.assign(static_cast<size_t>(std::max(0, totOut)), -1);
+    if (slots == nullptr || nSlots <= 0 || totOut <= 0) return;
+    for (int s = 0; s < nSlots; ++s) {
+      const auto& w = slots[s].wiring;
+      for (int o = 0; o < w.numOutputs; ++o) {
+        const int si = w.outputSlotIndices[o];
+        if (si >= 0 && si < totOut && producerStep[static_cast<size_t>(si)] < 0) {
+          producerStep[static_cast<size_t>(si)] = s;
+          producerOutIdx[static_cast<size_t>(si)] = o;
+        }
+      }
+    }
+  }
+};
+
 static bool slotHasOnlyPlanInternalControlInputs(const NativeSlot& slot,
+                                                 const NativeSlot* slots,
+                                                 const ProducerStepLookupCache& prodCache,
                                                  NDArray** outputSlots,
                                                  int totalOutputSlots,
                                                  NDArray** externalArrays,
                                                  int numExt) {
   bool sawControlInput = false;
   for (int i = 0; i < slot.wiring.numInputs; i++) {
-    NDArray* arr = resolveInputSourceArray(slot.wiring.inputSourceIndices[i], outputSlots,
+    const int srcIdx = slot.wiring.inputSourceIndices[i];
+    NDArray* arr = resolveInputSourceArray(srcIdx, outputSlots,
                                            totalOutputSlots, externalArrays, numExt);
-    if (!isSmallIntegralControlArray(arr)) continue;
+    bool isControl = isSmallIntegralControlArray(arr);
+    if (!isControl && arr == nullptr && srcIdx >= 0 && srcIdx < totalOutputSlots &&
+        slots != nullptr && srcIdx < static_cast<int>(prodCache.producerStep.size())) {
+      // On CPU with dynamic intermediate pooling, an earlier plan-internal control tensor
+      // may already have been reclaimed to nullptr; consult its producer's cached shape.
+      const int pStep = prodCache.producerStep[static_cast<size_t>(srcIdx)];
+      const int pOut = prodCache.producerOutIdx[static_cast<size_t>(srcIdx)];
+      if (pStep >= 0 && pOut >= 0 &&
+          pOut < static_cast<int>(slots[pStep].shapeCache.cachedOutputShapes.size())) {
+        const LongType* cachedShape = slots[pStep].shapeCache.cachedOutputShapes[static_cast<size_t>(pOut)];
+        if (cachedShape != nullptr && !shape::isEmpty(const_cast<LongType*>(cachedShape))) {
+          isControl = sd::ops::OpDescriptor::isSmallIntegralControl(
+              ArrayOptions::dataType(cachedShape), shape::length(cachedShape));
+        }
+      }
+    }
+    if (!isControl) continue;
     sawControlInput = true;
-    if (slot.wiring.inputSourceIndices[i] < 0) {
+    if (srcIdx < 0) {
       return false;
     }
   }
@@ -1184,27 +1237,29 @@ static bool slotHasOnlyPlanInternalControlInputs(const NativeSlot& slot,
 static bool hasPlanInternalValueShapeAncestor(int stepIdx,
                                               const NativeSlot* slots,
                                               int numSlots,
+                                              const ProducerStepLookupCache& prodCache,
                                               NDArray** outputSlots,
                                               int totalOutputSlots,
                                               NDArray** externalArrays,
                                               int numExt,
-                                              std::unordered_set<int>& visitedSteps) {
+                                              std::vector<uint8_t>& visitedSteps) {
   if (slots == nullptr || stepIdx < 0 || stepIdx >= numSlots) return false;
-  if (!visitedSteps.insert(stepIdx).second) return false;
+  if (visitedSteps[static_cast<size_t>(stepIdx)] != 0) return false;
+  visitedSteps[static_cast<size_t>(stepIdx)] = 1;
 
   const auto& slot = slots[stepIdx];
   if (slot.flags.outputShapeDependsOnInputValues &&
-      slotHasOnlyPlanInternalControlInputs(slot, outputSlots, totalOutputSlots,
+      slotHasOnlyPlanInternalControlInputs(slot, slots, prodCache, outputSlots, totalOutputSlots,
                                            externalArrays, numExt)) {
     return true;
   }
 
   for (int i = 0; i < slot.wiring.numInputs; i++) {
     const int srcIdx = slot.wiring.inputSourceIndices[i];
-    if (srcIdx < 0) continue;
-    const int producerStep = findProducingStepForOutputSlot(slots, numSlots, srcIdx);
+    if (srcIdx < 0 || srcIdx >= totalOutputSlots) continue;
+    const int producerStep = prodCache.producerStep[static_cast<size_t>(srcIdx)];
     if (producerStep >= 0 &&
-        hasPlanInternalValueShapeAncestor(producerStep, slots, numSlots,
+        hasPlanInternalValueShapeAncestor(producerStep, slots, numSlots, prodCache,
                                           outputSlots, totalOutputSlots,
                                           externalArrays, numExt, visitedSteps)) {
       return true;
@@ -1225,21 +1280,25 @@ static bool allowFrozenShapeRestabilization(int stepIdx,
                                             int numExt) {
   if (planPhase >= PlanPhase::REPLAYING) return false;
 
+  thread_local ProducerStepLookupCache tlProdCache;
+  tlProdCache.ensure(slots, numSlots, totalOutputSlots);
+
   if (slot.flags.outputShapeDependsOnInputValues &&
-      slotHasOnlyPlanInternalControlInputs(slot, outputSlots, totalOutputSlots,
+      slotHasOnlyPlanInternalControlInputs(slot, slots, tlProdCache, outputSlots, totalOutputSlots,
                                            externalArrays, numExt)) {
     return true;
   }
 
-  std::unordered_set<int> visitedSteps;
+  thread_local std::vector<uint8_t> tlVisitedSteps;
+  tlVisitedSteps.assign(static_cast<size_t>(std::max(0, numSlots)), 0);
   for (int i = 0; i < slot.wiring.numInputs; i++) {
     const int srcIdx = slot.wiring.inputSourceIndices[i];
-    if (srcIdx < 0) continue;
-    const int producerStep = findProducingStepForOutputSlot(slots, numSlots, srcIdx);
+    if (srcIdx < 0 || srcIdx >= totalOutputSlots) continue;
+    const int producerStep = tlProdCache.producerStep[static_cast<size_t>(srcIdx)];
     if (producerStep >= 0 &&
-        hasPlanInternalValueShapeAncestor(producerStep, slots, numSlots,
+        hasPlanInternalValueShapeAncestor(producerStep, slots, numSlots, tlProdCache,
                                           outputSlots, totalOutputSlots,
-                                          externalArrays, numExt, visitedSteps)) {
+                                          externalArrays, numExt, tlVisitedSteps)) {
       return true;
     }
   }
@@ -3834,6 +3893,23 @@ Status NativeDynamicShapePlan::executeSlot(
     {
       auto& ffCtx = *contextPool_[stepIdx];
 
+      // If any output slot was reclaimed into the CPU intermediate reuse pool between
+      // invocations, fall through to normalExecution so exact output shapes are computed
+      // (handling data-dependent shapes cleanly) and satisfied from CpuSbsReusePool.
+      bool ffMissingOutput = false;
+      {
+        auto& ffOutsCheck = ffCtx.fastpath_out();
+        for (int i = 0; i < slot.wiring.numOutputs; i++) {
+          int outSi = slot.wiring.outputSlotIndices[i];
+          if (outSi < 0 || outSi >= totalOutputSlots_ || outputSlots_[outSi] == nullptr ||
+              i >= static_cast<int>(ffOutsCheck.size()) || ffOutsCheck[i] == nullptr) {
+            ffMissingOutput = true;
+            break;
+          }
+        }
+      }
+      if (ffMissingOutput) break;
+
       // ── Lifecycle assertion: validate context pool outputs ──
       // Only during early executions (< 4): by that point context pool outputs
       // have been validated repeatedly and are stable. This eliminates ~1000
@@ -5202,6 +5278,23 @@ Status NativeDynamicShapePlan::executeSlot(
     }
 
     auto& ctx = *contextPool_[stepIdx];
+
+    // If any output slot was reclaimed into the CPU intermediate reuse pool between
+    // invocations, fall through to normalExecution so exact output shapes are computed
+    // (handling data-dependent shapes cleanly) and satisfied from CpuSbsReusePool.
+    {
+      bool frozenMissingOutput = false;
+      auto& ctxOutsCheck = ctx.fastpath_out();
+      for (int i = 0; i < slot.wiring.numOutputs; i++) {
+        int outSi = slot.wiring.outputSlotIndices[i];
+        if (outSi < 0 || outSi >= totalOutputSlots_ || outputSlots_[outSi] == nullptr ||
+            i >= static_cast<int>(ctxOutsCheck.size()) || ctxOutsCheck[i] == nullptr) {
+          frozenMissingOutput = true;
+          break;
+        }
+      }
+      if (frozenMissingOutput) break;
+    }
 
     // Refresh ALL inputs from current outputSlots_[].
     // Gap ops (shape_of, gather, matmul) re-execute each step and write new

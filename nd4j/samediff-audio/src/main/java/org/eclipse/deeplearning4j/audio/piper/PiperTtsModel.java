@@ -79,6 +79,8 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
     private final int maxPhonemesPerChunk;
     @Getter
     private final int inputBucketLength;
+    @Getter
+    private final List<Integer> inputLengthBuckets;
     private final float interChunkPauseSeconds;
     private final PcmWavFileWriter wavWriter;
     private final String modelId;
@@ -128,6 +130,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
                 throw new IllegalArgumentException("inputBucketLength must be >= 0, got: " + builder.inputBucketLength);
             }
             this.inputBucketLength = builder.inputBucketLength;
+            this.inputLengthBuckets = normalizeBuckets(builder.inputLengthBuckets);
             this.interChunkPauseSeconds = builder.interChunkPauseSeconds;
             this.wavWriter = new PcmWavFileWriter(
                     resolvedConfig.getSampleRate(), builder.maxOutputSamples, builder.outOfRangeBehavior);
@@ -371,7 +374,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
             throw new IllegalArgumentException("tokenIds must not be empty");
         }
         int actualLength = tokenIds.length;
-        long[] effectiveTokens = padToBucket(tokenIds, actualLength, inputBucketLength);
+        long[] effectiveTokens = padToBucket(tokenIds, actualLength, inputLengthBuckets, inputBucketLength);
         return inferChunk(effectiveTokens, actualLength, noiseScale, lengthScale, noiseW, speakerId);
     }
 
@@ -458,11 +461,8 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         return inferChunk(tokenIds, actualLength, config.getNoiseScale(), config.getLengthScale(), config.getNoiseW(), speakerId);
     }
 
-    private long[] padToBucket(long[] tokenIds, int actualLength, int bucketLength) {
-        if (bucketLength <= 0) {
-            return tokenIds;
-        }
-        int targetLength = ((actualLength + bucketLength - 1) / bucketLength) * bucketLength;
+    private long[] padToBucket(long[] tokenIds, int actualLength, List<Integer> buckets, int bucketLength) {
+        int targetLength = resolveBucketLength(actualLength, buckets, bucketLength);
         if (targetLength <= tokenIds.length) {
             return tokenIds;
         }
@@ -472,6 +472,46 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
             Arrays.fill(padded, tokenIds.length, targetLength, padId);
         }
         return padded;
+    }
+
+    /**
+     * Resolve the padded token length for an input of {@code actualLength} tokens.
+     *
+     * <p>When explicit {@code buckets} are configured (e.g. {@code [128, 256]}), selects the
+     * smallest bucket {@code >= actualLength}, falling back to exact {@code actualLength} if
+     * longer than all configured buckets. Otherwise, when {@code bucketLength > 0}, rounds up
+     * to the smallest multiple of {@code bucketLength}.</p>
+     */
+    static int resolveBucketLength(int actualLength, List<Integer> buckets, int bucketLength) {
+        if (buckets != null && !buckets.isEmpty()) {
+            for (int b : buckets) {
+                if (b >= actualLength) {
+                    return b;
+                }
+            }
+            return actualLength;
+        }
+        if (bucketLength > 0 && actualLength <= bucketLength) {
+            return bucketLength;
+        }
+        return actualLength;
+    }
+
+    private static List<Integer> normalizeBuckets(List<Integer> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<Integer> sorted = new ArrayList<>();
+        for (Integer b : raw) {
+            if (b == null || b <= 0) {
+                throw new IllegalArgumentException("inputLengthBuckets entries must be > 0, got: " + b);
+            }
+            if (!sorted.contains(b)) {
+                sorted.add(b);
+            }
+        }
+        Collections.sort(sorted);
+        return Collections.unmodifiableList(sorted);
     }
 
     @Override
@@ -670,6 +710,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         private String outputName;
         private int maxPhonemesPerChunk = PiperTokenizer.DEFAULT_MAX_PHONEMES_PER_CHUNK;
         private int inputBucketLength = 0;
+        private List<Integer> inputLengthBuckets = Collections.emptyList();
         private float interChunkPauseSeconds = 0.08f;
         private long maxOutputSamples = 22_050L * 300L;
         private PcmWavFileWriter.OutOfRangeBehavior outOfRangeBehavior = PcmWavFileWriter.OutOfRangeBehavior.CLAMP;
@@ -759,14 +800,53 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
 
         /**
          * Optional fixed token-length bucket (e.g. {@code 256}) for padding {@code input} up to
-         * the smallest multiple of {@code inputBucketLength} while passing the true unpadded token
-         * count as {@code input_lengths}. Set to {@code 0} (default) to disable padding.
+         * {@code inputBucketLength} whenever {@code tokenIds.length <= inputBucketLength}, while
+         * passing the true unpadded token count as {@code input_lengths}. Sentences longer than
+         * {@code inputBucketLength} fall back cleanly to their exact token length without rounding
+         * up to a larger multiple. Set to {@code 0} (default) to disable padding.
          */
         public Builder inputBucketLength(int inputBucketLength) {
             if (inputBucketLength < 0) {
                 throw new IllegalArgumentException("inputBucketLength must be >= 0, got: " + inputBucketLength);
             }
             this.inputBucketLength = inputBucketLength;
+            return this;
+        }
+
+        /**
+         * Alias for {@link #inputBucketLength(int)} to pad {@code input} to a fixed token bucket
+         * while passing the true unpadded length in {@code input_lengths}.
+         */
+        public Builder padToBucketLength(int bucketLength) {
+            return inputBucketLength(bucketLength);
+        }
+
+        /**
+         * Explicit token-length buckets (e.g. {@code 128, 256}) for eliminating DSP shape-change
+         * plan rebuilds across variable-length sentences. Picks the smallest bucket {@code >= len},
+         * falling back to exact length if longer than the largest bucket.
+         */
+        public Builder inputLengthBuckets(int... buckets) {
+            if (buckets == null || buckets.length == 0) {
+                this.inputLengthBuckets = Collections.emptyList();
+                return this;
+            }
+            List<Integer> list = new ArrayList<>(buckets.length);
+            for (int b : buckets) {
+                if (b <= 0) {
+                    throw new IllegalArgumentException("inputLengthBuckets entries must be > 0, got: " + b);
+                }
+                list.add(b);
+            }
+            this.inputLengthBuckets = list;
+            return this;
+        }
+
+        /**
+         * Explicit token-length buckets list (e.g. {@code List.of(128, 256)}).
+         */
+        public Builder inputLengthBuckets(List<Integer> buckets) {
+            this.inputLengthBuckets = buckets == null ? Collections.emptyList() : new ArrayList<>(buckets);
             return this;
         }
 

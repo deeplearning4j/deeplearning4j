@@ -26,6 +26,9 @@
 #include <graph/kernelspec/ConvolutionWeightAxes.h>
 #if NOT_EXCLUDED(OP_deconv2d)
 
+#include <execution/Threads.h>
+#include <graph/DspDeviceDispatch.h>
+#include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/convo.h>
 #include <ops/declarable/helpers/addBias.h>
@@ -40,10 +43,239 @@
 #include <ops/declarable/helpers/widened_gradient_operands.h>
 
 #include <algorithm>
+#include <cstring>
+#include <type_traits>
 #include <utility>
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
+
+namespace {
+
+struct Deconv2dThreadScratchPool_ {
+  static constexpr size_t kMaxRetainedBytes = 16ULL * 1024ULL * 1024ULL;
+  struct Slot {
+    NDArray* storage = nullptr;
+    size_t capBytes = 0;
+    DataType dtype = DataType::FLOAT32;
+    ~Slot() { delete storage; }
+    DataBuffer* acquire(size_t needBytes, DataType dt, LaunchContext* ctx) {
+      if (storage != nullptr && dtype == dt && capBytes >= needBytes) {
+        return storage->dataBuffer();
+      }
+      const size_t elemBytes = std::max<size_t>(1, DataTypeUtils::sizeOf(dt));
+      const size_t targetBytes = std::min(kMaxRetainedBytes, std::max(needBytes, capBytes));
+      const LongType allocElems = static_cast<LongType>((targetBytes + elemBytes - 1) / elemBytes);
+      delete storage;
+      std::vector<LongType> allocShape = {allocElems};
+      storage = new NDArray('c', allocShape, dt, ctx);
+      capBytes = static_cast<size_t>(allocElems) * elemBytes;
+      dtype = dt;
+      return storage->dataBuffer();
+    }
+  };
+  Slot col;
+  Slot inTile;
+};
+
+Deconv2dThreadScratchPool_& deconv2dThreadScratch_() {
+  thread_local Deconv2dThreadScratchPool_ pool;
+  return pool;
+}
+
+template <typename Fn>
+void deconv2dRunSpinOrParallel_(LongType totalRows, LongType totalWork, Fn&& fn) {
+  if (totalRows <= 0) return;
+  if (totalRows <= 1 || totalWork <= 8192) {
+    fn(0, totalRows);
+    return;
+  }
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalRows;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalRows / c->numTasks;
+    const LongType rem = c->totalRows % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalRows, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalRows, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+
+bool deconvIsDenseC_(NDArray* arr) {
+  if (arr == nullptr || arr->ordering() != 'c') return false;
+  LongType expected = 1;
+  for (int d = arr->rankOf() - 1; d >= 0; --d) {
+    const LongType sz = arr->sizeAt(d);
+    if (sz > 1 && arr->strideAt(d) != expected) return false;
+    expected *= sz;
+  }
+  return true;
+}
+
+template <typename T>
+void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, int wFormat,
+                           LongType bS, LongType iC, LongType iW, LongType oC, LongType oW,
+                           LongType kW, LongType sW, LongType pW, LongType dW) {
+  auto* ctx = input->getContext();
+  const LongType colRows = oC * kW;
+
+  // Prepare weights for direct GEMM: [oC*kW, iC] * [iC, tw] -> [oC*kW, tw].
+  // For ONNX wFormat==1 ([iC, oC, 1, kW]), weights is already contiguous [iC, oC*kW] so
+  // transX=true avoids copying/transposing weights altogether.
+  NDArray* weightsCopy = nullptr;
+  NDArray* w2d = nullptr;
+  bool transW = false;
+  std::vector<LongType> w2dTransShape = {iC, colRows};
+  std::vector<LongType> w2dDirectShape = {colRows, iC};
+  if (wFormat == 1 && deconvIsDenseC_(weights)) {
+    w2d = weights->reshape('c', w2dTransShape, false);
+    transW = true;
+  } else if (wFormat == 1) {
+    weightsCopy = weights->dup('c');
+    w2d = weightsCopy->reshape('c', w2dTransShape, false);
+    transW = true;
+  } else if (wFormat == 0) {
+    // [1, kW, oC, iC] -> [oC, 1, kW, iC]
+    std::vector<LongType> perm0 = {2, 0, 1, 3};
+    NDArray* wp = weights->permute(perm0, false, false);
+    weightsCopy = wp->dup('c');
+    delete wp;
+    w2d = weightsCopy->reshape('c', w2dDirectShape, false);
+    transW = false;
+  } else {
+    // [iC, 1, kW, oC] -> [oC, 1, kW, iC]
+    std::vector<LongType> perm2 = {3, 1, 2, 0};
+    NDArray* wp = weights->permute(perm2, false, false);
+    weightsCopy = wp->dup('c');
+    delete wp;
+    w2d = weightsCopy->reshape('c', w2dDirectShape, false);
+    transW = false;
+  }
+
+  constexpr size_t kMaxTileColBytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(T);
+  const LongType maxTileW = std::max<LongType>(
+      1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, colRowBytes)));
+  const LongType tileW = std::min<LongType>(iW, maxTileW);
+
+  const size_t colTileBytes = static_cast<size_t>(colRows) * static_cast<size_t>(tileW) * sizeof(T);
+  const bool usePooledCol = colTileBytes <= Deconv2dThreadScratchPool_::kMaxRetainedBytes;
+  NDArray* ownedColTile = nullptr;
+  DataBuffer* colBuf = nullptr;
+  if (usePooledCol) {
+    colBuf = deconv2dThreadScratch_().col.acquire(colTileBytes, output->dataType(), ctx);
+  } else {
+    std::vector<LongType> colTileShape = {colRows, tileW};
+    ownedColTile = new NDArray('c', colTileShape, output->dataType(), ctx);
+    colBuf = ownedColTile->dataBuffer();
+  }
+
+  const bool needInPack = (tileW < iW);
+  const size_t inTileBytes = static_cast<size_t>(iC) * static_cast<size_t>(tileW) * sizeof(T);
+  const bool usePooledIn = needInPack && inTileBytes <= Deconv2dThreadScratchPool_::kMaxRetainedBytes;
+  NDArray* ownedInTile = nullptr;
+  DataBuffer* inPackBuf = nullptr;
+  if (needInPack) {
+    if (usePooledIn) {
+      inPackBuf = deconv2dThreadScratch_().inTile.acquire(inTileBytes, input->dataType(), ctx);
+    } else {
+      std::vector<LongType> inTileShape = {iC, tileW};
+      ownedInTile = new NDArray('c', inTileShape, input->dataType(), ctx);
+      inPackBuf = ownedInTile->dataBuffer();
+    }
+  }
+
+  const T* inBase = static_cast<const T*>(input->buffer());
+  T* outBase = static_cast<T*>(output->buffer());
+  const LongType inBatchStride = iC * iW;
+  const LongType outBatchStride = oC * oW;
+
+  for (LongType b = 0; b < bS; ++b) {
+    const T* inBatch = inBase + b * inBatchStride;
+    T* outBatch = outBase + b * outBatchStride;
+    std::memset(outBatch, 0, static_cast<size_t>(outBatchStride) * sizeof(T));
+
+    for (LongType iw0 = 0; iw0 < iW; iw0 += tileW) {
+      const LongType tw = std::min<LongType>(tileW, iW - iw0);
+      auto* colShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {colRows, tw});
+      NDArray colSlice(colBuf, colShapeInfo, ctx, 0, false);
+
+      if (!needInPack) {
+        auto* inShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {iC, iW});
+        NDArray inSlice(input->dataBuffer(), inShapeInfo, ctx, input->offset() + b * inBatchStride, false);
+        MmulHelper::matmul(w2d, &inSlice, &colSlice, transW, false, 1.0, 0.0);
+      } else {
+        auto* inShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {iC, tw});
+        NDArray inSlice(inPackBuf, inShapeInfo, ctx, 0, false);
+        T* inPackPtr = static_cast<T*>(inSlice.buffer());
+        const size_t copyBytes = static_cast<size_t>(tw) * sizeof(T);
+        deconv2dRunSpinOrParallel_(iC, iC * tw, [&](LongType cStart, LongType cEnd) {
+          for (LongType c = cStart; c < cEnd; ++c) {
+            std::memcpy(inPackPtr + c * tw, inBatch + c * iW + iw0, copyBytes);
+          }
+        });
+        MmulHelper::matmul(w2d, &inSlice, &colSlice, transW, false, 1.0, 0.0);
+      }
+
+      const T* colPtr = static_cast<const T*>(colSlice.buffer());
+      const LongType totalWork = oC * kW * tw;
+      deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+        for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+          T* outRow = outBatch + oc * oW;
+          const T* colCh = colPtr + oc * kW * tw;
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const T* colRow = colCh + kw * tw;
+            const LongType baseO = kw * dW - pW + iw0 * sW;
+            LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+            LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+            if (jStart < 0) jStart = 0;
+            if (jStart > tw) jStart = tw;
+            if (jEnd < jStart) jEnd = jStart;
+            if (jEnd > tw) jEnd = tw;
+            if (sW == 1) {
+              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j] += colRow[j];
+            } else {
+              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            }
+          }
+        }
+      });
+    }
+  }
+
+  delete ownedInTile;
+  delete ownedColTile;
+  delete w2d;
+  delete weightsCopy;
+}
+
+}  // namespace
 
 CUSTOM_OP_IMPL(deconv2d, 2, 1, false, 0, 9) {
   auto input = INPUT_VARIABLE(0);                               // [bS, iH, iW, iC] (NHWC) or [bS, iC, iH, iW] (NCHW)
@@ -118,6 +350,37 @@ CUSTOM_OP_IMPL(deconv2d, 2, 1, false, 0, 9) {
   // into `output` once.
   helpers::ConvolutionComputeTarget target(
       output, helpers::convolutionComputeType(output->dataType(), {input, weights, bias}));
+
+  // CPU 1D NCHW tiled fast path (HiFi-GAN / vocoder upsampling): avoids untiled 100+ MiB
+  // [bS, oC, 1, kW, 1, iW] columns allocation, avoids MmulHelper::tensorDot permute/copy overhead,
+  // reuses bounded thread-local <= 8 MiB tile scratch, and runs direct BLAS SGEMM + parallel scatter.
+  const DataType computeDt = target.get()->dataType();
+  const bool canCpuTiled1D =
+      !sd::graph::dspHasDeviceMemory() && isNCHW != 0 &&
+      iH == 1 && oH == 1 && kH == 1 && pH == 0 && sH == 1 && dH == 1 &&
+      sW > 0 && dW > 0 && bS > 0 && iC > 0 && iW > 0 && oC > 0 && oW > 0 && kW > 0 &&
+      (computeDt == DataType::FLOAT32 || computeDt == DataType::DOUBLE) &&
+      input->dataType() == computeDt && weights->dataType() == computeDt &&
+      deconvIsDenseC_(input) && deconvIsDenseC_(target.get()) &&
+      target.get()->dataBuffer() != input->dataBuffer() &&
+      target.get()->dataBuffer() != weights->dataBuffer() &&
+      (bias == nullptr || target.get()->dataBuffer() != bias->dataBuffer());
+  if (canCpuTiled1D) {
+    NDArray::preparePrimaryUse({target.get()}, {input, weights});
+    if (computeDt == DataType::FLOAT32) {
+      deconv1dCpuTiledNchw_<float>(input, weights, target.get(), wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+    } else {
+      deconv1dCpuTiledNchw_<double>(input, weights, target.get(), wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+    }
+    NDArray::registerPrimaryUse({target.get()}, {input, weights});
+    helpers::addConvolutionBias(block, *target.get(), bias, true);
+    target.roundIntoOutput();
+    if (!isNCHW) {
+      delete output;
+    }
+    return sd::Status::OK;
+  }
+
   NDArray columns(input->ordering(), colShape, target.get()->dataType(), block.launchContext());
 
   //----- calculation of output -----//

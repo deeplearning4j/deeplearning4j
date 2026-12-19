@@ -1040,10 +1040,42 @@ bool VulkanPipelineCache::acquire(
     }
   }
 
+  const bool unlockedPipelineBuild =
+      !artifactKey.empty() && VulkanSpirvDiskCache::pipelineBinariesActive();
   CachedPipeline cp;
-  if (!buildCachedPipeline(opName, std::move(spirv), physicalInterface, device,
-                           pushConstantBytes, artifactKey, targetCaps, cp)) {
+  if (unlockedPipelineBuild) {
+    // Tier-2 per-entry VkPipelineCache and atomic Tier-1/Tier-2 disk writes touch no
+    // cache-guarded state; release mutex_ so parallel precompile threads can run
+    // vkCreateComputePipelines concurrently across CPU cores (crucial on Pi 4B V3D).
+    guard.unlock();
+  }
+  const bool builtOk = buildCachedPipeline(opName, std::move(spirv), physicalInterface, device,
+                                           pushConstantBytes, artifactKey, targetCaps, cp);
+  if (builtOk && diskCacheActive && freshlyLowered && unlockedPipelineBuild) {
+    VulkanSpirvDiskCache::store(artifactKey, opName, cp.bytecode,
+                                cp.descriptorBindings, pushConstantBytes,
+                                targetCaps, mlirModuleStr, cp.emissionOracles);
+  }
+  if (unlockedPipelineBuild) {
+    guard.lock();
+  }
+  if (!builtOk) {
     return false;
+  }
+  if (unlockedPipelineBuild) {
+    auto raced = pipelineCache_.find(cacheKey);
+    if (raced != pipelineCache_.end()) {
+      CachedPipeline& live = pipelines_.at(raced->second);
+      std::string staleWhy;
+      if (oracleTapeCurrent(live.oracleStamp, live.emissionOracles, oracleStamp, staleWhy)) {
+        destroyCachedPipeline(cp);
+        totalCacheHits_.fetch_add(1, std::memory_order_relaxed);
+        sd::Environment::getInstance().triton().recordModuleSharedHit();
+        touchLocked(live);
+        return publish(live, true, "memory");
+      }
+      retireLocked(raced->second);
+    }
   }
   // Lowered here, or loaded from a tier that replayed its tape on load, under the settings stamped at entry.
   cp.oracleStamp = oracleStamp;
@@ -1052,12 +1084,33 @@ bool VulkanPipelineCache::acquire(
   // artifact or the Tier-1 disk cache. Counted once the pipeline exists.
   if (freshlyLowered) {
     sd::Environment::getInstance().triton().recordModuleCompile();
+    // Emit periodic progress during large cold shader compilations (e.g. Raspberry Pi 4B
+    // Broadcom V3D cold start) so operators never mistake an active compile for a stall.
+    static std::atomic<uint64_t> sColdCompiled{0};
+    static std::atomic<int64_t> sFirstCompileMs{0};
+    static std::atomic<int64_t> sLastProgressMs{0};
+    const uint64_t count = sColdCompiled.fetch_add(1, std::memory_order_relaxed) + 1;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t expectedZero = 0;
+    sFirstCompileMs.compare_exchange_strong(expectedZero, nowMs, std::memory_order_relaxed);
+    int64_t lastMs = sLastProgressMs.load(std::memory_order_relaxed);
+    if (count >= 25 && ((count % 50) == 0 || (nowMs - lastMs) >= 5000)) {
+      if (sLastProgressMs.compare_exchange_strong(lastMs, nowMs, std::memory_order_relaxed)) {
+        const double elapsedSec = (nowMs - sFirstCompileMs.load(std::memory_order_relaxed)) / 1000.0;
+        std::fprintf(stderr,
+                     "[Vulkan] Shader compile progress: %llu compiled in %.1fs (live pipelines=%zu, last op=%s)\n",
+                     static_cast<unsigned long long>(count), elapsedSec,
+                     pipelineCache_.size() + 1, opName.c_str());
+        std::fflush(stderr);
+      }
+    }
   } else {
     sd::Environment::getInstance().triton().recordModuleDiskLoad();
   }
 
   // The process-wide Tier-1 cache only receives words this process lowered.
-  if (diskCacheActive && freshlyLowered) {
+  if (diskCacheActive && freshlyLowered && !unlockedPipelineBuild) {
     VulkanSpirvDiskCache::store(artifactKey, opName, cp.bytecode,
                                 cp.descriptorBindings, pushConstantBytes,
                                 targetCaps, mlirModuleStr, cp.emissionOracles);

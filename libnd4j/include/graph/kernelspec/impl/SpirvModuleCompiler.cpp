@@ -120,7 +120,7 @@ class KernelCalleeToSpirvPass final
       // every guarded hot arithmetic site (preserves bit-exact execution, cuts register
       // pressure/spilling and shader compilation time).
       for (mlir::spirv::FuncOp sf : gpuModule.getOps<mlir::spirv::FuncOp>()) {
-        if (sf.getSymName().starts_with("__sd_subnormal_")) {
+        if (sf.getSymName().starts_with("__sd_subnormal_") || sf.getSymName().starts_with("__sd_softf64_")) {
           sf.setFunctionControl(mlir::spirv::FunctionControl::DontInline);
         }
       }

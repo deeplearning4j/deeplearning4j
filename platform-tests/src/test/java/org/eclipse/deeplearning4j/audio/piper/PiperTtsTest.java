@@ -420,6 +420,39 @@ public class PiperTtsTest {
 
         assertThrows(IllegalArgumentException.class,
                 () -> PiperTtsModel.builder().inputBucketLength(-1));
+        assertThrows(IllegalArgumentException.class,
+                () -> PiperTtsModel.builder().inputLengthBuckets(128, 0));
+
+        // Multi-bucket padding: picks smallest bucket >= len, falls back to exact len if longer
+        try (PiperTtsModel multiBucketed = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .config(cfg)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .inputLengthBuckets(64, 16)
+                .build()) {
+            assertEquals(List.of(16, 64), multiBucketed.getInputLengthBuckets());
+            long[] shortIds = multiBucketed.getTokenizer().encodePhonemes("hlo");
+            long[] midIds = multiBucketed.getTokenizer().encodePhonemes("həloʊ wəld");
+            assertTrue(shortIds.length <= 16);
+            assertTrue(midIds.length > 16 && midIds.length <= 64);
+            try (INDArray wShort = multiBucketed.inferChunk(shortIds, null);
+                 INDArray wMid = multiBucketed.inferChunk(midIds, null)) {
+                assertTrue(wShort.length() > 0L);
+                assertTrue(wMid.length() > 0L);
+                assertFalse(wShort.isNaN().any());
+                assertFalse(wMid.isNaN().any());
+            }
+        }
+
+        // padToBucketLength alias
+        try (PiperTtsModel aliased = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .config(cfg)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .padToBucketLength(32)
+                .build()) {
+            assertEquals(32, aliased.getInputBucketLength());
+        }
     }
 
     @Test
@@ -447,10 +480,11 @@ public class PiperTtsTest {
                 .modelPath(modelPath)
                 .configPath(configPath)
                 .phonemizer(KokoroPhonemizer.passthrough())
-                .inputBucketLength(256)
+                .padToBucketLength(256)
                 .build()) {
             Long sid = piper.supportsMultiSpeaker() ? 0L : null;
             final int cycles = 2;
+            long baselineRss = Pointer.physicalBytes();
             long cycle1Peak = 0L;
             long cycle2Peak = 0L;
             long cycle1End = 0L;
@@ -467,8 +501,9 @@ public class PiperTtsTest {
                     }
                     long ms = (System.nanoTime() - t0) / 1_000_000L;
                     long rss = Pointer.physicalBytes();
-                    System.out.printf("PIPER_BUCKET c%d.s%d rawTokens=%d->256 samples=%d exec=%dms physicalBytes=%dMB%n",
-                            c, i, ids.length, samples, ms, rss / (1024L * 1024L));
+                    long deltaMb = (rss - baselineRss) / (1024L * 1024L);
+                    System.out.printf("PIPER_BUCKET c%d.s%d rawTokens=%d->256 samples=%d exec=%dms physicalBytes=%dMB delta=%+dMB%n",
+                            c, i, ids.length, samples, ms, rss / (1024L * 1024L), deltaMb);
                     if (c == 0) {
                         cycle1Peak = Math.max(cycle1Peak, rss);
                         cycle1End = rss;
@@ -480,9 +515,11 @@ public class PiperTtsTest {
             }
             long peakGrowthMb = (cycle2Peak - cycle1Peak) / (1024L * 1024L);
             long endGrowthMb = (cycle2End - cycle1End) / (1024L * 1024L);
-            System.out.printf("PIPER_BUCKET cycle1->cycle2 peakGrowth=%dMB (%dMB->%dMB) endGrowth=%dMB (%dMB->%dMB)%n",
+            long peakOverBaselineMb = (Math.max(cycle1Peak, cycle2Peak) - baselineRss) / (1024L * 1024L);
+            System.out.printf("PIPER_BUCKET cycle1->cycle2 peakGrowth=%dMB (%dMB->%dMB) endGrowth=%dMB (%dMB->%dMB) peakOverBaseline=%dMB baseline=%dMB%n",
                     peakGrowthMb, cycle1Peak / (1024L * 1024L), cycle2Peak / (1024L * 1024L),
-                    endGrowthMb, cycle1End / (1024L * 1024L), cycle2End / (1024L * 1024L));
+                    endGrowthMb, cycle1End / (1024L * 1024L), cycle2End / (1024L * 1024L),
+                    peakOverBaselineMb, baselineRss / (1024L * 1024L));
             assertTrue(peakGrowthMb <= 128L && endGrowthMb <= 128L,
                     "Bucketed Piper RSS grew across repeated 6-sentence cycles on a single frozen plan: "
                             + "peakGrowth=" + peakGrowthMb + "MB endGrowth=" + endGrowthMb + "MB");

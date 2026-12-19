@@ -942,6 +942,70 @@ bool legalizeWideIntegers(mlir::ModuleOp module) {
   return applyWideIntegerConversion(module);
 }
 
+// Shared private func.func helpers for VulkanSoftFloat64Pass (analogous to SoftArmFunctions below).
+// Outlining heavy IEEE-754 binary64 software operations into private module-level functions avoids
+// duplicating 1,000-2,000 word-pair instructions at every call site AND prevents MLIR's
+// GreedyPatternRewriteDriver::processWorklist -> wouldOpBeTriviallyDead from walking thousands of
+// pure inlined arith/vector ops inside 0-result gpu.launch/scf.if regions in O(N^2) time.
+class SoftFloat64Functions {
+ public:
+  SoftFloat64Functions(mlir::ModuleOp module, bool hasInt64)
+      : module_(module), symbols_(module), hasInt64_(hasInt64) {}
+
+  template <typename EmitFn>
+  mlir::Value callI64(mlir::OpBuilder& callBuilder, mlir::Location loc, const std::string& key,
+                      mlir::ValueRange operands, EmitFn&& emitBody) {
+    mlir::func::FuncOp callee =
+        getOrBuild(key, operands.size(), callBuilder.getI64Type(),
+                   [&](SoftF64& s, mlir::OpBuilder&, mlir::Location, mlir::Block* entry) { return emitBody(s, entry); });
+    return callBuilder.create<mlir::func::CallOp>(loc, callee, operands).getResult(0);
+  }
+
+  // Returns an i1 predicate via an i32 (0/1) helper result so SPIR-V function signatures stay
+  // universal across Vulkan drivers (Broadcom V3D, NVIDIA, AMD, Mali, Lavapipe).
+  template <typename EmitFn>
+  mlir::Value callBool(mlir::OpBuilder& callBuilder, mlir::Location loc, const std::string& key,
+                       mlir::ValueRange operands, EmitFn&& emitBody) {
+    mlir::Type i32 = callBuilder.getI32Type();
+    mlir::func::FuncOp callee =
+        getOrBuild(key, operands.size(), i32,
+                   [&](SoftF64& s, mlir::OpBuilder& fnBuilder, mlir::Location fnLoc, mlir::Block* entry) {
+                     mlir::Value pred = emitBody(s, entry);
+                     return fnBuilder.create<mlir::arith::ExtUIOp>(fnLoc, i32, pred).getResult();
+                   });
+    mlir::Value raw = callBuilder.create<mlir::func::CallOp>(loc, callee, operands).getResult(0);
+    mlir::Value zero = callBuilder.create<mlir::arith::ConstantOp>(loc, callBuilder.getI32IntegerAttr(0));
+    return callBuilder.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, raw, zero);
+  }
+
+ private:
+  template <typename EmitFn>
+  mlir::func::FuncOp getOrBuild(const std::string& key, size_t arity, mlir::Type resultType, EmitFn&& emitBody) {
+    auto found = functions_.find(key);
+    if (found != functions_.end()) return found->second;
+    mlir::MLIRContext* context = module_.getContext();
+    const mlir::Location loc = module_.getLoc();
+    mlir::OpBuilder fnBuilder(context);
+    const mlir::IntegerType i64 = fnBuilder.getI64Type();
+    const llvm::SmallVector<mlir::Type, 3> inputs(arity, i64);
+    auto fn = mlir::func::FuncOp::create(loc, "__sd_softf64_" + key, fnBuilder.getFunctionType(inputs, {resultType}));
+    fn.setPrivate();
+    mlir::Block* entry = fn.addEntryBlock();
+    fnBuilder.setInsertionPointToStart(entry);
+    SoftF64 s(fnBuilder, loc, hasInt64_);
+    mlir::Value result = emitBody(s, fnBuilder, loc, entry);
+    fnBuilder.create<mlir::func::ReturnOp>(loc, result);
+    symbols_.insert(fn);
+    functions_.emplace(key, fn);
+    return fn;
+  }
+
+  mlir::ModuleOp module_;
+  mlir::SymbolTable symbols_;
+  bool hasInt64_;
+  std::map<std::string, mlir::func::FuncOp> functions_;
+};
+
 struct VulkanSoftFloat64Pass
     : public mlir::PassWrapper<VulkanSoftFloat64Pass, mlir::OperationPass<mlir::ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanSoftFloat64Pass)
@@ -1019,8 +1083,9 @@ struct VulkanSoftFloat64Pass
       function.setType(mlir::FunctionType::get(function.getContext(), inputs, results));
     });
 
+    SoftFloat64Functions helpers(module, hasInt64);
     for (mlir::Operation* op : worklist) {
-      if (!lower(op, hasInt64)) {
+      if (!lower(op, hasInt64, helpers)) {
         signalPassFailure();
         return;
       }
@@ -1050,7 +1115,7 @@ struct VulkanSoftFloat64Pass
  private:
   bool deferWideInt_ = false;
   // Replaces one f64-computing operation by its integer sequence. Every operand that was f64 is already the i64.
-  static bool lower(mlir::Operation* op, bool hasInt64) {
+  static bool lower(mlir::Operation* op, bool hasInt64, SoftFloat64Functions& helpers) {
     for (mlir::Value operand : op->getOperands()) {
       if (operand.getType().isF64()) {
         op->emitOpError("has an f64 operand no soft-float lowering produced");
@@ -1058,7 +1123,9 @@ struct VulkanSoftFloat64Pass
       }
     }
     mlir::OpBuilder builder(op);
-    SoftF64 s(builder, op->getLoc(), hasInt64);
+    const mlir::Location loc = op->getLoc();
+    const bool outline = op->getParentOfType<mlir::gpu::GPUModuleOp>() == nullptr;
+    SoftF64 s(builder, loc, hasInt64);
     mlir::Value replacement;
 
     if (auto constant = llvm::dyn_cast<mlir::arith::ConstantOp>(op)) {
@@ -1069,31 +1136,48 @@ struct VulkanSoftFloat64Pass
       }
       replacement = s.c(attribute.getValue().bitcastToAPInt().getZExtValue());
     } else if (llvm::isa<mlir::arith::AddFOp>(op)) {
-      replacement = s.add(op->getOperand(0), op->getOperand(1));
+      replacement = outline ? helpers.callI64(builder, loc, "add", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.add(e->getArgument(0), e->getArgument(1)); })
+                            : s.add(op->getOperand(0), op->getOperand(1));
     } else if (llvm::isa<mlir::arith::SubFOp>(op)) {
-      replacement = s.sub(op->getOperand(0), op->getOperand(1));
+      replacement = outline ? helpers.callI64(builder, loc, "sub", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.sub(e->getArgument(0), e->getArgument(1)); })
+                            : s.sub(op->getOperand(0), op->getOperand(1));
     } else if (llvm::isa<mlir::arith::MulFOp>(op)) {
-      replacement = s.mul(op->getOperand(0), op->getOperand(1));
+      replacement = outline ? helpers.callI64(builder, loc, "mul", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.mul(e->getArgument(0), e->getArgument(1)); })
+                            : s.mul(op->getOperand(0), op->getOperand(1));
     } else if (llvm::isa<mlir::arith::DivFOp>(op)) {
-      replacement = s.div(op->getOperand(0), op->getOperand(1));
+      replacement = outline ? helpers.callI64(builder, loc, "div", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.div(e->getArgument(0), e->getArgument(1)); })
+                            : s.div(op->getOperand(0), op->getOperand(1));
     } else if (llvm::isa<mlir::arith::NegFOp>(op)) {
       replacement = s.negf(op->getOperand(0));
     } else if (auto compare = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
-      replacement = s.compare(compare.getPredicate(), op->getOperand(0), op->getOperand(1));
+      const mlir::arith::CmpFPredicate pred = compare.getPredicate();
+      replacement = outline
+                        ? helpers.callBool(builder, loc, "cmp_" + std::to_string(static_cast<int>(pred)),
+                                           {op->getOperand(0), op->getOperand(1)},
+                                           [pred](SoftF64& fn, mlir::Block* e) {
+                                             return fn.compare(pred, e->getArgument(0), e->getArgument(1));
+                                           })
+                        : s.compare(pred, op->getOperand(0), op->getOperand(1));
     } else if (llvm::isa<mlir::arith::ExtFOp>(op)) {
       // The source goes through binary32 (exact for f16 and bf16, and legalized by the pipeline's own f16/bf16 passes),
       // so no 16-bit integer type, which needs its own SPIR-V capability, is ever introduced.
       mlir::Type source = op->getOperand(0).getType();
       mlir::Value single = op->getOperand(0);
       if (source.isF16() || source.isBF16()) {
-        single = builder.create<mlir::arith::ExtFOp>(op->getLoc(), builder.getF32Type(), single);
+        single = builder.create<mlir::arith::ExtFOp>(loc, builder.getF32Type(), single);
       } else if (!source.isF32()) {
         op->emitOpError("extends from a type other than f16, bf16 or f32");
         return false;
       }
-      mlir::Value word = builder.create<mlir::arith::BitcastOp>(op->getLoc(), builder.getI32Type(), single);
-      mlir::Value pattern = builder.create<mlir::arith::ExtUIOp>(op->getLoc(), builder.getI64Type(), word);
-      replacement = s.extend(pattern, kF32);
+      mlir::Value word = builder.create<mlir::arith::BitcastOp>(loc, builder.getI32Type(), single);
+      mlir::Value pattern = builder.create<mlir::arith::ExtUIOp>(loc, builder.getI64Type(), word);
+      replacement = outline ? helpers.callI64(builder, loc, "extend_f32", {pattern},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.extend(e->getArgument(0), kF32); })
+                            : s.extend(pattern, kF32);
     } else if (auto truncate = llvm::dyn_cast<mlir::arith::TruncFOp>(op)) {
       if (truncate.getRoundingmode().has_value() &&
           *truncate.getRoundingmode() != mlir::arith::RoundingMode::to_nearest_even) {
@@ -1102,19 +1186,27 @@ struct VulkanSoftFloat64Pass
       }
       mlir::Type target = op->getResult(0).getType();
       if (target.isF32()) {
-        mlir::Value pattern = s.narrow(op->getOperand(0), kF32);
-        mlir::Value word = builder.create<mlir::arith::TruncIOp>(op->getLoc(), builder.getI32Type(), pattern);
-        replacement = builder.create<mlir::arith::BitcastOp>(op->getLoc(), target, word);
+        mlir::Value pattern = outline
+                                  ? helpers.callI64(builder, loc, "narrow_f32", {op->getOperand(0)},
+                                                    [](SoftF64& fn, mlir::Block* e) { return fn.narrow(e->getArgument(0), kF32); })
+                                  : s.narrow(op->getOperand(0), kF32);
+        mlir::Value word = builder.create<mlir::arith::TruncIOp>(loc, builder.getI32Type(), pattern);
+        replacement = builder.create<mlir::arith::BitcastOp>(loc, target, word);
       } else if (target.isF16() || target.isBF16()) {
         // Rounded once, straight from binary64, to the narrow format (never through binary32: that would round
         // twice). The narrow value is then widened exactly to binary32 bits and returned through an exact truncf, so
         // no 16-bit integer type appears.
         const Format format = target.isF16() ? kF16 : kBF16;
-        mlir::Value narrow = s.narrow(op->getOperand(0), format);
-        mlir::Value single = s.narrow(s.extend(narrow, format), kF32);
-        mlir::Value word = builder.create<mlir::arith::TruncIOp>(op->getLoc(), builder.getI32Type(), single);
-        mlir::Value exact = builder.create<mlir::arith::BitcastOp>(op->getLoc(), builder.getF32Type(), word);
-        replacement = builder.create<mlir::arith::TruncFOp>(op->getLoc(), target, exact);
+        const std::string key = target.isF16() ? "narrow_f16_as_f32" : "narrow_bf16_as_f32";
+        mlir::Value single = outline ? helpers.callI64(builder, loc, key, {op->getOperand(0)},
+                                                       [format](SoftF64& fn, mlir::Block* e) {
+                                                         mlir::Value narrow = fn.narrow(e->getArgument(0), format);
+                                                         return fn.narrow(fn.extend(narrow, format), kF32);
+                                                       })
+                                     : s.narrow(s.extend(s.narrow(op->getOperand(0), format), format), kF32);
+        mlir::Value word = builder.create<mlir::arith::TruncIOp>(loc, builder.getI32Type(), single);
+        mlir::Value exact = builder.create<mlir::arith::BitcastOp>(loc, builder.getF32Type(), word);
+        replacement = builder.create<mlir::arith::TruncFOp>(loc, target, exact);
       } else {
         op->emitOpError("truncates f64 to a type other than f16, bf16 or f32");
         return false;
@@ -1128,20 +1220,30 @@ struct VulkanSoftFloat64Pass
       const bool isSigned = llvm::isa<mlir::arith::SIToFPOp>(op);
       mlir::Value word = op->getOperand(0);
       if (source.getWidth() < 64) {
-        word = isSigned ? mlir::Value(builder.create<mlir::arith::ExtSIOp>(op->getLoc(), builder.getI64Type(), word))
-                        : mlir::Value(builder.create<mlir::arith::ExtUIOp>(op->getLoc(), builder.getI64Type(), word));
+        word = isSigned ? mlir::Value(builder.create<mlir::arith::ExtSIOp>(loc, builder.getI64Type(), word))
+                        : mlir::Value(builder.create<mlir::arith::ExtUIOp>(loc, builder.getI64Type(), word));
       }
-      replacement = s.fromInteger(word, isSigned);
+      replacement = outline ? helpers.callI64(builder, loc, isSigned ? "from_si64" : "from_ui64", {word},
+                                              [isSigned](SoftF64& fn, mlir::Block* e) {
+                                                return fn.fromInteger(e->getArgument(0), isSigned);
+                                              })
+                            : s.fromInteger(word, isSigned);
     } else if (llvm::isa<mlir::arith::FPToSIOp, mlir::arith::FPToUIOp>(op)) {
       auto target = llvm::dyn_cast<mlir::IntegerType>(op->getResult(0).getType());
       if (!target || target.getWidth() > 64) {
         op->emitOpError("converts to an integer type wider than i64");
         return false;
       }
-      mlir::Value word = s.toInteger(op->getOperand(0), static_cast<int>(target.getWidth()),
-                                     llvm::isa<mlir::arith::FPToSIOp>(op));
+      const int width = static_cast<int>(target.getWidth());
+      const bool isSigned = llvm::isa<mlir::arith::FPToSIOp>(op);
+      const std::string key = (isSigned ? "to_si" : "to_ui") + std::to_string(width);
+      mlir::Value word = outline ? helpers.callI64(builder, loc, key, {op->getOperand(0)},
+                                                   [width, isSigned](SoftF64& fn, mlir::Block* e) {
+                                                     return fn.toInteger(e->getArgument(0), width, isSigned);
+                                                   })
+                                 : s.toInteger(op->getOperand(0), width, isSigned);
       replacement = target.getWidth() < 64
-                        ? mlir::Value(builder.create<mlir::arith::TruncIOp>(op->getLoc(), target, word))
+                        ? mlir::Value(builder.create<mlir::arith::TruncIOp>(loc, target, word))
                         : word;
     } else if (llvm::isa<mlir::arith::BitcastOp>(op)) {
       // f64 <-> i64: the word already is the bit pattern (the operand is the lowered i64 either way; the result type
@@ -1154,29 +1256,74 @@ struct VulkanSoftFloat64Pass
       }
       replacement = op->getOperand(0);
     } else if (llvm::isa<mlir::arith::MaximumFOp>(op)) {
-      replacement = s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/true, /*propagateNaN=*/true);
+      replacement = outline ? helpers.callI64(builder, loc, "max_nan", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.maxMin(e->getArgument(0), e->getArgument(1), true, true);
+                                              })
+                            : s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/true, /*propagateNaN=*/true);
     } else if (llvm::isa<mlir::arith::MinimumFOp>(op)) {
-      replacement = s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/false, /*propagateNaN=*/true);
+      replacement = outline ? helpers.callI64(builder, loc, "min_nan", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.maxMin(e->getArgument(0), e->getArgument(1), false, true);
+                                              })
+                            : s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/false, /*propagateNaN=*/true);
     } else if (llvm::isa<mlir::arith::MaxNumFOp>(op)) {
-      replacement = s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/true, /*propagateNaN=*/false);
+      replacement = outline ? helpers.callI64(builder, loc, "max_num", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.maxMin(e->getArgument(0), e->getArgument(1), true, false);
+                                              })
+                            : s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/true, /*propagateNaN=*/false);
     } else if (llvm::isa<mlir::arith::MinNumFOp>(op)) {
-      replacement = s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/false, /*propagateNaN=*/false);
+      replacement = outline ? helpers.callI64(builder, loc, "min_num", {op->getOperand(0), op->getOperand(1)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.maxMin(e->getArgument(0), e->getArgument(1), false, false);
+                                              })
+                            : s.maxMin(op->getOperand(0), op->getOperand(1), /*maximum=*/false, /*propagateNaN=*/false);
     } else if (llvm::isa<mlir::math::FmaOp>(op)) {
-      replacement = s.fma(op->getOperand(0), op->getOperand(1), op->getOperand(2));
+      replacement = outline ? helpers.callI64(builder, loc, "fma",
+                                              {op->getOperand(0), op->getOperand(1), op->getOperand(2)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.fma(e->getArgument(0), e->getArgument(1), e->getArgument(2));
+                                              })
+                            : s.fma(op->getOperand(0), op->getOperand(1), op->getOperand(2));
     } else if (llvm::isa<mlir::math::SqrtOp>(op)) {
-      replacement = s.sqrt(op->getOperand(0));
+      replacement = outline ? helpers.callI64(builder, loc, "sqrt", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.sqrt(e->getArgument(0)); })
+                            : s.sqrt(op->getOperand(0));
     } else if (llvm::isa<mlir::math::RsqrtOp>(op)) {
-      replacement = s.rsqrt(op->getOperand(0));
+      replacement = outline ? helpers.callI64(builder, loc, "rsqrt", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) { return fn.rsqrt(e->getArgument(0)); })
+                            : s.rsqrt(op->getOperand(0));
     } else if (llvm::isa<mlir::math::FloorOp>(op)) {
-      replacement = s.roundIntegral(op->getOperand(0), IntegralMode::FLOOR);
+      replacement = outline ? helpers.callI64(builder, loc, "floor", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.roundIntegral(e->getArgument(0), IntegralMode::FLOOR);
+                                              })
+                            : s.roundIntegral(op->getOperand(0), IntegralMode::FLOOR);
     } else if (llvm::isa<mlir::math::CeilOp>(op)) {
-      replacement = s.roundIntegral(op->getOperand(0), IntegralMode::CEIL);
+      replacement = outline ? helpers.callI64(builder, loc, "ceil", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.roundIntegral(e->getArgument(0), IntegralMode::CEIL);
+                                              })
+                            : s.roundIntegral(op->getOperand(0), IntegralMode::CEIL);
     } else if (llvm::isa<mlir::math::RoundOp>(op)) {
-      replacement = s.roundIntegral(op->getOperand(0), IntegralMode::ROUND_AWAY);
+      replacement = outline ? helpers.callI64(builder, loc, "round_away", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.roundIntegral(e->getArgument(0), IntegralMode::ROUND_AWAY);
+                                              })
+                            : s.roundIntegral(op->getOperand(0), IntegralMode::ROUND_AWAY);
     } else if (llvm::isa<mlir::math::RoundEvenOp>(op)) {
-      replacement = s.roundIntegral(op->getOperand(0), IntegralMode::ROUND_EVEN);
+      replacement = outline ? helpers.callI64(builder, loc, "round_even", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.roundIntegral(e->getArgument(0), IntegralMode::ROUND_EVEN);
+                                              })
+                            : s.roundIntegral(op->getOperand(0), IntegralMode::ROUND_EVEN);
     } else if (llvm::isa<mlir::math::TruncOp>(op)) {
-      replacement = s.roundIntegral(op->getOperand(0), IntegralMode::TRUNC);
+      replacement = outline ? helpers.callI64(builder, loc, "trunc", {op->getOperand(0)},
+                                              [](SoftF64& fn, mlir::Block* e) {
+                                                return fn.roundIntegral(e->getArgument(0), IntegralMode::TRUNC);
+                                              })
+                            : s.roundIntegral(op->getOperand(0), IntegralMode::TRUNC);
     } else if (llvm::isa<mlir::math::AbsFOp>(op)) {
       replacement = s.absf(op->getOperand(0));
     } else if (llvm::isa<mlir::math::CopySignOp>(op)) {
@@ -3197,6 +3344,163 @@ class VulkanDeferredBFloat16LoweringPass
   std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
 };
 
+// Recursively inspect MLIR types (peeling ShapedType / ComplexType) to see if any
+// operation or function signature in `module` references a type matching `pred`.
+template <typename Pred>
+bool moduleHasTypeMatching(mlir::ModuleOp module, Pred&& pred) {
+  auto matches = [&](auto& self, mlir::Type t) -> bool {
+    if (!t) return false;
+    if (pred(t)) return true;
+    if (auto shaped = llvm::dyn_cast<mlir::ShapedType>(t)) return self(self, shaped.getElementType());
+    if (auto complex = llvm::dyn_cast<mlir::ComplexType>(t)) return self(self, complex.getElementType());
+    if (auto fn = llvm::dyn_cast<mlir::FunctionType>(t)) {
+      for (mlir::Type it : fn.getInputs())
+        if (self(self, it)) return true;
+      for (mlir::Type rt : fn.getResults())
+        if (self(self, rt)) return true;
+    }
+    return false;
+  };
+  bool found = false;
+  module.walk([&](mlir::Operation* op) {
+    if (found) return mlir::WalkResult::interrupt();
+    for (mlir::Type t : op->getOperandTypes()) {
+      if (matches(matches, t)) {
+        found = true;
+        return mlir::WalkResult::interrupt();
+      }
+    }
+    for (mlir::Type t : op->getResultTypes()) {
+      if (matches(matches, t)) {
+        found = true;
+        return mlir::WalkResult::interrupt();
+      }
+    }
+    if (auto func = llvm::dyn_cast<mlir::FunctionOpInterface>(op)) {
+      if (matches(matches, func.getFunctionType())) {
+        found = true;
+        return mlir::WalkResult::interrupt();
+      }
+    }
+    return mlir::WalkResult::advance();
+  });
+  return found;
+}
+
+bool moduleContainsF64(mlir::ModuleOp module) {
+  return moduleHasTypeMatching(module, [](mlir::Type t) { return t.isF64(); });
+}
+
+bool moduleContainsI64(mlir::ModuleOp module) {
+  return moduleHasTypeMatching(module, [](mlir::Type t) { return t.isInteger(64); });
+}
+
+bool moduleContainsF16(mlir::ModuleOp module) {
+  return moduleHasTypeMatching(module, [](mlir::Type t) { return t.isF16(); });
+}
+
+// Run cleanup (Canonicalizer + CSE) before 64-bit emulation only when the module
+// actually contains f64 (when !fp64) or i64 (when !int64) operations.
+class VulkanPreEmulationCleanupPass
+    : public mlir::PassWrapper<VulkanPreEmulationCleanupPass, mlir::OperationPass<mlir::ModuleOp>> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanPreEmulationCleanupPass)
+
+  VulkanPreEmulationCleanupPass(bool checkF64, bool checkI64,
+                                std::function<bool(mlir::OpPassManager&, const char*)> cleanup)
+      : checkF64_(checkF64), checkI64_(checkI64), cleanup_(std::move(cleanup)) {}
+
+  mlir::StringRef getArgument() const final { return "vulkan-pre-emulation-cleanup"; }
+  mlir::StringRef getDescription() const final {
+    return "Run Canonicalizer + CSE before 64-bit emulation only when f64/i64 ops are present";
+  }
+
+  void runOnOperation() final {
+    if (!cleanup_) return;
+    mlir::ModuleOp module = getOperation();
+    const bool needed = (checkF64_ && moduleContainsF64(module)) || (checkI64_ && moduleContainsI64(module));
+    if (!needed) return;
+    mlir::OpPassManager nestedPm(mlir::ModuleOp::getOperationName());
+    if (!cleanup_(nestedPm, "before 64-bit emulation")) {
+      signalPassFailure();
+      return;
+    }
+    if (mlir::failed(runPipeline(nestedPm, module))) signalPassFailure();
+  }
+
+ private:
+  bool checkF64_;
+  bool checkI64_;
+  std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
+};
+
+// Run VulkanSoftFloat64Pass(+optional inter-stage cleanup) only when f64 is present
+// after Stage 1 lowering; skips redundant Canonicalizer+CSE on pure f32/i32 shaders.
+class VulkanDeferredSoftFloat64Pass
+    : public mlir::PassWrapper<VulkanDeferredSoftFloat64Pass, mlir::OperationPass<mlir::ModuleOp>> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanDeferredSoftFloat64Pass)
+
+  VulkanDeferredSoftFloat64Pass(bool deferWideInt, std::function<bool(mlir::OpPassManager&, const char*)> cleanup)
+      : deferWideInt_(deferWideInt), cleanup_(std::move(cleanup)) {}
+
+  mlir::StringRef getArgument() const final { return "vulkan-deferred-soft-f64"; }
+  mlir::StringRef getDescription() const final {
+    return "Run soft-f64 legalization and inter-stage cleanup only when f64 ops are present";
+  }
+
+  void runOnOperation() final {
+    mlir::ModuleOp module = getOperation();
+    if (!moduleContainsF64(module)) return;
+    mlir::OpPassManager nestedPm(mlir::ModuleOp::getOperationName());
+    nestedPm.addPass(std::make_unique<VulkanSoftFloat64Pass>(deferWideInt_));
+    if (deferWideInt_ && cleanup_ && !cleanup_(nestedPm, "between soft-f64 and wide-int")) {
+      signalPassFailure();
+      return;
+    }
+    if (mlir::failed(runPipeline(nestedPm, module))) signalPassFailure();
+  }
+
+ private:
+  bool deferWideInt_;
+  std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
+};
+
+// Run HALF software lowering + cleanup only when f16 is actually present after Stage 1
+// lowering (matching VulkanDeferredBFloat16LoweringPass above).
+class VulkanDeferredHalfLoweringPass
+    : public mlir::PassWrapper<VulkanDeferredHalfLoweringPass, mlir::OperationPass<mlir::ModuleOp>> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanDeferredHalfLoweringPass)
+
+  VulkanDeferredHalfLoweringPass(const char* producer,
+                                 std::function<bool(mlir::OpPassManager&, const char*)> cleanup)
+      : producer_(producer), cleanup_(std::move(cleanup)) {}
+
+  mlir::StringRef getArgument() const final { return "vulkan-deferred-half-lowering"; }
+  mlir::StringRef getDescription() const final {
+    return "Lower f16 storage and arithmetic after Stage 1 lowering only when f16 ops are present";
+  }
+
+  void runOnOperation() final {
+    mlir::ModuleOp module = getOperation();
+    if (!moduleContainsF16(module)) return;
+    mlir::PassManager nestedPm(module.getContext());
+    nestedPm.enableVerifier(false);
+    sd::mlirpasses::addHalfSoftwareLowering(nestedPm, producer_, &kernelspec::spirvSubgroupBitMover,
+                                            &kernelspec::populateHalfBitsConversionPatterns);
+    if (cleanup_ && !cleanup_(nestedPm, "after the HALF software lowering")) {
+      signalPassFailure();
+      return;
+    }
+    if (mlir::failed(runPipeline(nestedPm, module))) signalPassFailure();
+  }
+
+ private:
+  const char* producer_;
+  std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
+};
+
 }  // namespace
 
 bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
@@ -3213,19 +3517,18 @@ bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
   // constants and prune dead branches BEFORE expanding f64/i64 ops (e.g. MatchCondition's 15 mode
   // branches) and again between soft-f64 and wide-int so Canonicalizer never sees an unpruned 100x
   // expansion of dead bitwise ops on fp64-less/int64-less devices such as Raspberry Pi 4 v3dv.
+  // Each pre/inter-stage cleanup is gated at pass execution time on the presence of f64/i64 ops so
+  // pure-f32/i32 shaders skip redundant Canonicalizer+CSE passes.
   bool integerGroup = false;
-  if ((!profile.fp64 || !profile.int64) && !cleanup("before 64-bit emulation")) return false;
+  if (!profile.fp64 || !profile.int64) {
+    pm.addPass(std::make_unique<VulkanPreEmulationCleanupPass>(!profile.fp64, !profile.int64, stage.cleanup));
+  }
   if (profile.flavor == kernelspec::SpirvFlavor::SHADER || !profile.fp64) {
     pm.addPass(createVulkanF64MathExpansionPass());
     integerGroup = true;
   }
   if (!profile.fp64) {
-    if (!profile.int64) {
-      pm.addPass(std::make_unique<VulkanSoftFloat64Pass>(/*deferWideInt=*/true));
-      if (!cleanup("between soft-f64 and wide-int")) return false;
-    } else {
-      pm.addPass(createVulkanSoftFloat64Pass());
-    }
+    pm.addPass(std::make_unique<VulkanDeferredSoftFloat64Pass>(!profile.int64, stage.cleanup));
     integerGroup = true;
   }
   if (!profile.int64) {
@@ -3241,12 +3544,11 @@ bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
   // BF16 (the Triton contract: bf16 carriers, f32 compute, RNE store), checked at pass execution time
   // after Stage 1 lowering has materialized any intermediate bf16 ops (e.g. fused f32 -> bf16 -> f32/f64).
   pm.addPass(std::make_unique<VulkanDeferredBFloat16LoweringPass>(stage.producer, stage.cleanup));
-  // HALF (TypeLegalization::FP16_WIDEN_NARROW, ADR-0184) where it is not native. The gate is the target, never the
-  // carrier's operand types: a NARROW statement's rounding and a 16-bit bitcast create f16 values from f32 operands.
+  // HALF (TypeLegalization::FP16_WIDEN_NARROW, ADR-0184) where it is not native. Checked at pass execution
+  // time (after Stage 1 lowering materializes any NARROW/bitcast f16 ops) so pure-f32 shaders pay zero
+  // Canonicalizer+CSE cost on devices without native fp16 storage (e.g. Raspberry Pi 4B V3D).
   if (!kernelspec::spirvNativeHalfStorage(profile)) {
-    sd::mlirpasses::addHalfSoftwareLowering(pm, stage.producer, &kernelspec::spirvSubgroupBitMover,
-                                            &kernelspec::populateHalfBitsConversionPatterns);
-    if (!cleanup("after the HALF software lowering")) return false;
+    pm.addPass(std::make_unique<VulkanDeferredHalfLoweringPass>(stage.producer, stage.cleanup));
   }
   // 8- and 16-bit integer / BOOL scalar compute on devices without shaderInt8 or shaderInt16 (e.g. Raspberry Pi 4B
   // Broadcom V3D 4.2): promote all i8 (when !int8) and i16 (when !int16) compute ops to exact 32-bit integer arithmetic
