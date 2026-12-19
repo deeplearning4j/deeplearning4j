@@ -207,16 +207,53 @@ std::string tritonCompileScopeRejection(const NativeSlot& slot, const kernelspec
   const bool lifted = tritonSlotLiftedByRoutingPolicy(slot, outputSlots, totalOutputSlots);
   // A resolved zero-copy view producer (slotPhase.isViewProducer == true, e.g.
   // strided_slice/reshape/permute/expand_dims/squeeze that NativeDynamicShapePlan
-  // already verified produces an alias view with zero device work) must not be
-  // pulled into Triton as a GPU memory-copy kernel solely because a fine-grained
-  // pre-ADR-0141 token (e.g. GATHER/CONCAT/SPLIT/STACK -> DATA_MOVEMENT) matched
-  // its coarse category. Explicit segment overrides (scopeLiftedByPin), ADR-0167
-  // routing policy pins (lifted == true), and callers that explicitly name the
-  // canonical category (e.g. "DATA_MOVEMENT" / "SHAPE_MANIPULATION" in
-  // LaneUnderTest's catalogCategoryNames()) still compile it normally.
-  if (!lifted && slot.slotPhase.isViewProducer &&
+  // already verified produces an alias view with zero device work) or a resolved
+  // same-buffer identity alias (e.g. sd.identity output exports that warmup already
+  // aliased to input 0 — matching RoutingPolicySegmentHelpers::slotRecordsDeviceWork)
+  // must not be pulled into Triton as a GPU memory-copy kernel (which also triggers
+  // alias-conflict D2D bounce copies to copy a buffer onto itself) solely because a
+  // fine-grained pre-ADR-0141 token (e.g. GATHER/CONCAT/SPLIT/STACK -> DATA_MOVEMENT)
+  // or compileAll matched its coarse category. Explicit segment overrides
+  // (scopeLiftedByPin), ADR-0167 routing policy pins (lifted == true), and callers
+  // that explicitly name the canonical category (e.g. "DATA_MOVEMENT" /
+  // "SHAPE_MANIPULATION" / "ELEMENTWISE" in LaneUnderTest's catalogCategoryNames())
+  // still compile it normally.
+  bool resolvedIdentityAlias =
+      slot.isIdentityOp() && !slot.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD) &&
+      slot.wiring.numInputs == 1 && slot.wiring.numOutputs >= 1 &&
+      slot.wiring.inputSourceIndices != nullptr && slot.wiring.outputSlotIndices != nullptr;
+  if (resolvedIdentityAlias) {
+    const int inSrc = slot.wiring.inputSourceIndices[0];
+    if (inSrc >= 0) {
+      if (outputSlots == nullptr || inSrc >= totalOutputSlots || outputSlots[inSrc] == nullptr ||
+          outputSlots[inSrc]->dataBuffer() == nullptr) {
+        resolvedIdentityAlias = false;
+      } else {
+        NDArray* inArr = outputSlots[inSrc];
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+          const int outIdx = slot.wiring.outputSlotIndices[o];
+          if (outIdx < 0 || outIdx >= totalOutputSlots || outputSlots[outIdx] == nullptr) {
+            resolvedIdentityAlias = false;
+            break;
+          }
+          NDArray* outArr = outputSlots[outIdx];
+          if (outArr->dataBuffer() != inArr->dataBuffer() ||
+              outArr->dataType() != inArr->dataType() ||
+              outArr->offset() != inArr->offset()) {
+            resolvedIdentityAlias = false;
+            break;
+          }
+        }
+      }
+    } else {
+      resolvedIdentityAlias = (slot.ident.opName == "identity" || slot.ident.opName == "noop");
+    }
+  }
+  if (!lifted && (slot.slotPhase.isViewProducer || resolvedIdentityAlias) &&
       !tritonIncludeTypesExplicitlyNamesCategory(Environment::getInstance().tritonIncludeTypes(), row->category)) {
-    return "resolved zero-copy view producer stays native (zero device work)";
+    return resolvedIdentityAlias
+        ? "resolved zero-copy identity alias stays native (zero device work)"
+        : "resolved zero-copy view producer stays native (zero device work)";
   }
   return tritonCompileScopeRejection(row, policy, lifted);
 }
