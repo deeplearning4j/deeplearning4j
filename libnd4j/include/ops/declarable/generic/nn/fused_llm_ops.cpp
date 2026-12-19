@@ -449,10 +449,8 @@ CUSTOM_OP_IMPL(fused_qk_norm_rope, 4, 2, false, 0, 0) {
     REQUIRE_TRUE(keyOut->dataType() == key->dataType() && keyOut->isSameShape(key), 0,
                  "fused_qk_norm_rope: the key output must match the key shape and dtype");
 
-    helpers::fusedQkNormRope(block.launchContext(), query, gammaQ, position, queryOut, positionOffset, ropeType,
-                             rotaryDims, epsilon, freqBase, freqScale);
-    helpers::fusedQkNormRope(block.launchContext(), key, gammaK, position, keyOut, positionOffset, ropeType,
-                             rotaryDims, epsilon, freqBase, freqScale);
+    helpers::fusedQkNormRopePair(block.launchContext(), query, key, gammaQ, gammaK, position, queryOut, keyOut,
+                                 positionOffset, ropeType, rotaryDims, epsilon, freqBase, freqScale);
     return Status::OK;
 }
 

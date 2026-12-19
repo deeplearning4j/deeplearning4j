@@ -176,7 +176,166 @@ static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArra
       position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
       input->specialShapeInfo(), output->specialShapeInfo(), gamma->strideAt(0), rows, seqLen, heads, headDim,
       rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX, xDenseC, zDenseC);
-  DebugHelper::checkGlobalErrorCode("fusedQkNormRopeKernel failed");
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("fusedQkNormRopeKernel failed");
+  }
+}
+
+// Single-launch fused Q + K RMSNorm + RoPE kernel: runs all Q rows [0, rowsQ) and all
+// K rows [rowsQ, rowsQ + rowsK) in parallel across SMs in one kernel launch with direct
+// 4D stride offset calculation (zero global shapeInfo loads, exact rmsNormRowBlock sumSq tree).
+template <typename T, typename G, typename P>
+SD_KERNEL void fusedQkNormRopePairKernel(
+    const T* __restrict__ qIn, const G* __restrict__ gQ, T* __restrict__ qOut,
+    const T* __restrict__ kIn, const G* __restrict__ gK, T* __restrict__ kOut,
+    const P* __restrict__ position, LongType positionOffset,
+    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType qoS0, LongType qoS1, LongType qoS2, LongType qoS3,
+    LongType kS0, LongType kS1, LongType kS2, LongType kS3,
+    LongType koS0, LongType koS1, LongType koS2, LongType koS3,
+    LongType gQs, LongType gKs,
+    LongType seqLen, LongType qHeads, LongType kHeads, LongType rowsQ, LongType totalRows,
+    LongType headDim, LongType rotaryDims, int ropeType,
+    double epsilon, double freqBase, double freqScale, bool useSharedX) {
+  using NormAccT = QkNormAccT<T, G>;
+  using RopeAccT = typename simdOps::AggregateType<T>::type;
+  extern __shared__ double qkNormRopeShared[];
+  NormAccT* scratch = reinterpret_cast<NormAccT*>(qkNormRopeShared);
+  NormAccT* xSmem = scratch + (blockDim.x >> 5);
+  __shared__ NormAccT inv;
+  const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
+  const LongType halfRotate = rotaryDims / 2;
+  const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
+  const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
+  const LongType tid = static_cast<LongType>(threadIdx.x);
+  const bool singlePassHead = (headDim <= static_cast<LongType>(blockDim.x));
+
+  auto evalSinCos = [](RopeAccT theta, RopeAccT& cosOut, RopeAccT& sinOut) {
+    if constexpr (std::is_same<RopeAccT, float>::value) {
+      sincosf(theta, &sinOut, &cosOut);
+    } else {
+      cosOut = math::sd_cos<RopeAccT, RopeAccT>(theta);
+      sinOut = math::sd_sin<RopeAccT, RopeAccT>(theta);
+    }
+  };
+
+  for (LongType idx = blockIdx.x; idx < totalRows; idx += gridDim.x) {
+    const bool isKey = idx >= rowsQ;
+    const LongType row = isKey ? (idx - rowsQ) : idx;
+    const LongType heads = isKey ? kHeads : qHeads;
+    const LongType h = row % heads;
+    const LongType bs = row / heads;
+    const LongType s = bs % seqLen;
+    const LongType b = bs / seqLen;
+    const T* __restrict__ x = isKey ? kIn : qIn;
+    const G* __restrict__ g = isKey ? gK : gQ;
+    T* __restrict__ z = isKey ? kOut : qOut;
+    const LongType xo = isKey ? (b * kS0 + s * kS1 + h * kS2) : (b * qS0 + s * qS1 + h * qS2);
+    const LongType zo = isKey ? (b * koS0 + s * koS1 + h * koS2) : (b * qoS0 + s * qoS1 + h * qoS2);
+    const LongType xs = isKey ? kS3 : qS3;
+    const LongType zs = isKey ? koS3 : qoS3;
+    const LongType gs = isKey ? gKs : gQs;
+
+    NormAccT myVal = 0;
+    NormAccT sumSq = 0;
+    if (singlePassHead) {
+      if (tid < headDim) {
+        myVal = static_cast<NormAccT>(x[xo + tid * xs]);
+        if (useSharedX && tid < rotaryDims) xSmem[tid] = myVal;
+        sumSq = myVal * myVal;
+      }
+    } else {
+      for (LongType i = tid; i < headDim; i += blockDim.x) {
+        const NormAccT v = static_cast<NormAccT>(x[xo + i * xs]);
+        if (useSharedX) xSmem[i] = v;
+        sumSq += v * v;
+      }
+    }
+    const NormAccT total = sd::device::blockReduceSum(sumSq, scratch);
+    if (threadIdx.x == 0)
+      inv = NormAccT(1) / math::sd_sqrt<NormAccT, NormAccT>(total / NormAccT(headDim) + NormAccT(epsilon));
+    __syncthreads();
+    const NormAccT invVal = inv;
+
+    const RopeAccT pos = static_cast<RopeAccT>(start + s);
+    if (singlePassHead) {
+      if (tid < halfRotate) {
+        const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(tid), width);
+        const LongType first = ropeType == 1 ? 2 * tid : tid;
+        const LongType second = ropeType == 1 ? 2 * tid + 1 : tid + halfRotate;
+        const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
+        const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
+        const T a = static_cast<T>(xFirst * invVal * static_cast<NormAccT>(g[first * gs]));
+        const T bVal = static_cast<T>(xSecond * invVal * static_cast<NormAccT>(g[second * gs]));
+        RopeAccT cosVal, sinVal, outFirst, outSecond;
+        evalSinCos(theta, cosVal, sinVal);
+        ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(bVal), cosVal, sinVal,
+                                 outFirst, outSecond);
+        z[zo + first * zs] = static_cast<T>(outFirst);
+        z[zo + second * zs] = static_cast<T>(outSecond);
+      } else if (tid >= rotaryDims && tid < headDim) {
+        z[zo + tid * zs] = static_cast<T>(myVal * invVal * static_cast<NormAccT>(g[tid * gs]));
+      }
+    } else {
+      for (LongType p = tid; p < halfRotate; p += blockDim.x) {
+        const RopeAccT theta = pos * ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width);
+        const LongType first = ropeType == 1 ? 2 * p : p;
+        const LongType second = ropeType == 1 ? 2 * p + 1 : p + halfRotate;
+        const NormAccT xFirst = useSharedX ? xSmem[first] : static_cast<NormAccT>(x[xo + first * xs]);
+        const NormAccT xSecond = useSharedX ? xSmem[second] : static_cast<NormAccT>(x[xo + second * xs]);
+        const T a = static_cast<T>(xFirst * invVal * static_cast<NormAccT>(g[first * gs]));
+        const T bVal = static_cast<T>(xSecond * invVal * static_cast<NormAccT>(g[second * gs]));
+        RopeAccT cosVal, sinVal, outFirst, outSecond;
+        evalSinCos(theta, cosVal, sinVal);
+        ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(bVal), cosVal, sinVal,
+                                 outFirst, outSecond);
+        z[zo + first * zs] = static_cast<T>(outFirst);
+        z[zo + second * zs] = static_cast<T>(outSecond);
+      }
+      for (LongType i = rotaryDims + tid; i < headDim; i += blockDim.x) {
+        const NormAccT xTail = useSharedX ? xSmem[i] : static_cast<NormAccT>(x[xo + i * xs]);
+        z[zo + i * zs] = static_cast<T>(xTail * invVal * static_cast<NormAccT>(g[i * gs]));
+      }
+    }
+    if (idx + gridDim.x < totalRows) __syncthreads();
+  }
+}
+
+template <typename T, typename G, typename P>
+static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, NDArray* key, NDArray* gammaQ,
+                                      NDArray* gammaK, NDArray* position, NDArray* queryOut, NDArray* keyOut,
+                                      LongType positionOffset, int ropeType, LongType rotaryDims, double epsilon,
+                                      double freqBase, double freqScale) {
+  using AccT = QkNormAccT<T, G>;
+  const LongType batch = query->sizeAt(0), seqLen = query->sizeAt(1);
+  const LongType qHeads = query->sizeAt(2), kHeads = key->sizeAt(2), headDim = query->sizeAt(3);
+  const LongType rowsQ = batch * seqLen * qHeads;
+  const LongType totalRows = rowsQ + batch * seqLen * kHeads;
+  const dim3 dims = rmsLaunchDims(context, headDim);
+  const size_t reduceShared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
+  const size_t xSmemElems = (headDim <= static_cast<LongType>(dims.y)) ? static_cast<size_t>(rotaryDims)
+                                                                       : static_cast<size_t>(headDim);
+  const size_t sharedWithX = reduceShared + xSmemElems * sizeof(AccT);
+  const bool useSharedX = (headDim <= 256) && (sharedWithX <= rmsSharedMemoryPerBlock(context));
+  const size_t shared = useSharedX ? sharedWithX : reduceShared;
+  const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(totalRows, dims.x));
+  auto* stream = context->getCudaStream();
+  fusedQkNormRopePairKernel<T, G, P><<<blocks, dims.y, shared, *stream>>>(
+      static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
+      static_cast<T*>(queryOut->specialBuffer()),
+      static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
+      static_cast<T*>(keyOut->specialBuffer()),
+      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+      query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
+      queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2), queryOut->strideAt(3),
+      key->strideAt(0), key->strideAt(1), key->strideAt(2), key->strideAt(3),
+      keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2), keyOut->strideAt(3),
+      gammaQ->strideAt(0), gammaK->strideAt(0),
+      seqLen, qHeads, kHeads, rowsQ, totalRows,
+      headDim, rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("fusedQkNormRopePairKernel failed");
+  }
 }
 
 void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* position, NDArray* output,
@@ -198,6 +357,37 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
                          freqBase, freqScale),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
   NDArray::registerSpecialUse({output}, {input, gamma, posSrc});
+  if (castedPos != nullptr) MmulHelper::deleteTemporary(castedPos);
+}
+
+void fusedQkNormRopePair(LaunchContext* context, NDArray* query, NDArray* key, NDArray* gammaQ, NDArray* gammaK,
+                         NDArray* position, NDArray* queryOut, NDArray* keyOut, LongType positionOffset, int ropeType,
+                         LongType rotaryDims, double epsilon, double freqBase, double freqScale) {
+  if (query->isEmpty() && key->isEmpty()) return;
+  if (query->isEmpty() || key->isEmpty() ||
+      query->dataType() != key->dataType() || gammaQ->dataType() != gammaK->dataType() ||
+      query->rankOf() != 4 || key->rankOf() != 4 ||
+      query->sizeAt(0) != key->sizeAt(0) || query->sizeAt(1) != key->sizeAt(1) ||
+      query->sizeAt(3) != key->sizeAt(3)) {
+    fusedQkNormRope(context, query, gammaQ, position, queryOut, positionOffset, ropeType, rotaryDims, epsilon,
+                    freqBase, freqScale);
+    fusedQkNormRope(context, key, gammaK, position, keyOut, positionOffset, ropeType, rotaryDims, epsilon, freqBase,
+                    freqScale);
+    return;
+  }
+  NDArray* castedPos = nullptr;
+  NDArray* posSrc = position;
+  if (position != nullptr && position->dataType() != DataType::INT32 && position->dataType() != DataType::INT64) {
+    castedPos = position->cast(DataType::INT64);
+    posSrc = castedPos;
+  }
+  NDArray::prepareSpecialUse({queryOut, keyOut}, {query, key, gammaQ, gammaK, posSrc});
+  const auto positionType = posSrc != nullptr ? posSrc->dataType() : DataType::INT64;
+  BUILD_TRIPLE_SELECTOR(query->dataType(), gammaQ->dataType(), positionType, launchFusedQkNormRopePair,
+                        (context, query, key, gammaQ, gammaK, posSrc, queryOut, keyOut, positionOffset, ropeType,
+                         rotaryDims, epsilon, freqBase, freqScale),
+                        SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_INDEXING_TYPES);
+  NDArray::registerSpecialUse({queryOut, keyOut}, {query, key, gammaQ, gammaK, posSrc});
   if (castedPos != nullptr) MmulHelper::deleteTemporary(castedPos);
 }
 

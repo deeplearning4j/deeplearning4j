@@ -216,6 +216,15 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
   NDArray::registerPrimaryUse({output}, {input, gamma, position});
 }
 
+void fusedQkNormRopePair(LaunchContext* context, NDArray* query, NDArray* key, NDArray* gammaQ, NDArray* gammaK,
+                         NDArray* position, NDArray* queryOut, NDArray* keyOut, LongType positionOffset, int ropeType,
+                         LongType rotaryDims, double epsilon, double freqBase, double freqScale) {
+  fusedQkNormRope(context, query, gammaQ, position, queryOut, positionOffset, ropeType, rotaryDims, epsilon, freqBase,
+                  freqScale);
+  fusedQkNormRope(context, key, gammaK, position, keyOut, positionOffset, ropeType, rotaryDims, epsilon, freqBase,
+                  freqScale);
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

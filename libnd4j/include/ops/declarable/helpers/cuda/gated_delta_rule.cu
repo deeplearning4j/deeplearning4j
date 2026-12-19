@@ -963,11 +963,13 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
     if (loadStateViaShared || L > 0) {
         __syncthreads();
     }
+    bool tileStateDirtyRead = false;
     if (loadStateViaShared) {
         #pragma unroll
         for (int r = 0; r < PartRows; ++r) {
             regCol[r] = column[r * tileColumns];
         }
+        tileStateDirtyRead = true;
     }
 
     for (LongType t = 0; t < L; ++t) {
@@ -1013,12 +1015,21 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
             oHeadBase[t * oS1] = static_cast<T>(outputValue);
         }
 
+        bool stagedNext = false;
         if (updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
             const LongType prefixHeadOffset = ((t * B + b) * H + h) * kDepth * D_v;
             if (prefixWordAligned) {
+                if (tileStateDirtyRead) {
+                    __syncthreads();
+                    tileStateDirtyRead = false;
+                }
                 #pragma unroll
                 for (int r = 0; r < PartRows; ++r) {
                     column[r * tileColumns] = regCol[r];
+                }
+                if (t + 1 < L) {
+                    stageStepInputs(t + 1, curSlot ^ 1);
+                    stagedNext = true;
                 }
                 __syncthreads();
                 for (int row = wordRow; row < kDepth; row += rowStep) {
@@ -1026,6 +1037,7 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
                         prefixOut + prefixHeadOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn,
                         gatedDeltaLoadSharedWord<T>(sharedRow(row) + wordColumn));
                 }
+                tileStateDirtyRead = true;
             } else {
                 T* prefixColumn = prefixOut + prefixHeadOffset + static_cast<LongType>(firstRow) * D_v + dv;
                 #pragma unroll
@@ -1035,14 +1047,18 @@ SD_KERNEL void gatedDeltaRuleSplitRegKernel(
             }
         }
 
-        if (t + 1 < L) {
+        if (t + 1 < L && !stagedNext) {
             stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
+            tileStateDirtyRead = false;
         }
     }
 
     T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
     if (wordTile) {
+        if (tileStateDirtyRead) {
+            __syncthreads();
+        }
         #pragma unroll
         for (int r = 0; r < PartRows; ++r) {
             column[r * tileColumns] = regCol[r];

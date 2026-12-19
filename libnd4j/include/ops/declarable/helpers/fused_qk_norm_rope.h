@@ -57,6 +57,11 @@ SD_LIB_HIDDEN void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArr
                                    NDArray* output, LongType positionOffset, int ropeType, LongType rotaryDims,
                                    double epsilon, double freqBase, double freqScale);
 
+SD_LIB_HIDDEN void fusedQkNormRopePair(LaunchContext* context, NDArray* query, NDArray* key, NDArray* gammaQ,
+                                       NDArray* gammaK, NDArray* position, NDArray* queryOut, NDArray* keyOut,
+                                       LongType positionOffset, int ropeType, LongType rotaryDims, double epsilon,
+                                       double freqBase, double freqScale);
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

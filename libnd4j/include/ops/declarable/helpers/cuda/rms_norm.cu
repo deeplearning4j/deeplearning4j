@@ -182,14 +182,32 @@ static SD_DEVICE SD_INLINE AccT rmsGatedAct(AccT z, int gateAct) {
     return gateAct == 1 ? (z * sig) : sig;
 }
 
-// 0-barrier 1-warp-per-row vectorized kernel for FLOAT32 input/gamma/gate with dense-C
-// input/output and either dense-C gate or a 2-level strided gate view whose inner rows
-// (gateInnerRows x cols) are contiguous with 16B-aligned outer stride gateOuterStride
-// (e.g. Qwen3.5 GDN post-norm [B, L, 16, 128] sliced from [B, L, 2080] -> 1 float4/lane,
-// 5 warp shuffles, 0 __syncthreads, 0 shared memory, 0 stack spills, single coalesced store).
-template <typename OutT>
-static SD_KERNEL void rmsNormGatedWarpF32Kernel(
-    const float* __restrict__ x, const float* __restrict__ gamma, const float* __restrict__ gate,
+// 0-barrier 1-warp-per-row vectorized kernel for FLOAT32/HALF/BFLOAT16 input/gamma/gate/output
+// (all accumulating in FLOAT32) with dense-C input/output and either dense-C gate or a 2-level
+// strided gate view whose inner rows (gateInnerRows x cols) are contiguous with vec4-aligned
+// outer stride gateOuterStride (e.g. Qwen3.5 GDN post-norm [B, L, 16, 128] sliced from
+// [B, L, 2080] -> 1 float4/uint2 per lane, 5 warp shuffles, 0 __syncthreads, 0 shared memory,
+// 0 stack spills, single coalesced store).
+template <typename SrcT>
+static SD_DEVICE SD_INLINE float4 rmsLoadVec4AsFloat(const SrcT* base, LongType v) {
+    if constexpr (std::is_same<SrcT, float>::value) {
+        return __ldg(reinterpret_cast<const float4*>(base) + v);
+    } else if constexpr (sizeof(SrcT) == 2) {
+        const uint2 u = __ldg(reinterpret_cast<const uint2*>(base) + v);
+        SrcT vals[4];
+        memcpy(vals, &u, sizeof(uint2));
+        return make_float4(static_cast<float>(vals[0]), static_cast<float>(vals[1]),
+                           static_cast<float>(vals[2]), static_cast<float>(vals[3]));
+    } else {
+        const LongType c = v << 2;
+        return make_float4(static_cast<float>(base[c + 0]), static_cast<float>(base[c + 1]),
+                           static_cast<float>(base[c + 2]), static_cast<float>(base[c + 3]));
+    }
+}
+
+template <typename T, typename G, typename OutT>
+static SD_KERNEL void rmsNormGatedWarpKernel(
+    const T* __restrict__ x, const G* __restrict__ gamma, const T* __restrict__ gate,
     OutT* __restrict__ out, LongType rows, LongType cols,
     LongType gateInnerRows, LongType gateOuterStride, bool gateDense,
     float epsilon, int gateAct) {
@@ -220,17 +238,16 @@ static SD_KERNEL void rmsNormGatedWarpF32Kernel(
 
     if (vecCols == 32) {
         for (LongType row = globalWarp; row < rows; row += totalWarps) {
-            const float4* xRow = reinterpret_cast<const float4*>(x + row * 128);
-            const float4* gRow = reinterpret_cast<const float4*>(gamma);
+            const T* xRow = x + row * 128;
             const LongType gateOff = gateDense
                 ? (row * 128)
                 : ((row / gateInnerRows) * gateOuterStride + (row % gateInnerRows) * 128);
-            const float4* zRow = reinterpret_cast<const float4*>(gate + gateOff);
+            const T* zRow = gate + gateOff;
             OutT* outRow = out + row * 128;
 
-            const float4 xv = __ldg(xRow + lane);
-            const float4 gv = __ldg(gRow + lane);
-            const float4 zv = __ldg(zRow + lane);
+            const float4 xv = rmsLoadVec4AsFloat<T>(xRow, lane);
+            const float4 gv = rmsLoadVec4AsFloat<G>(gamma, lane);
+            const float4 zv = rmsLoadVec4AsFloat<T>(zRow, lane);
             float sumSq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
             for (int off = 16; off > 0; off >>= 1) {
                 sumSq += __shfl_xor_sync(0xffffffffu, sumSq, off);
@@ -246,17 +263,16 @@ static SD_KERNEL void rmsNormGatedWarpF32Kernel(
     }
 
     for (LongType row = globalWarp; row < rows; row += totalWarps) {
-        const float4* xRow = reinterpret_cast<const float4*>(x + row * cols);
-        const float4* gRow = reinterpret_cast<const float4*>(gamma);
+        const T* xRow = x + row * cols;
         const LongType gateOff = gateDense
             ? (row * cols)
             : ((row / gateInnerRows) * gateOuterStride + (row % gateInnerRows) * cols);
-        const float4* zRow = reinterpret_cast<const float4*>(gate + gateOff);
+        const T* zRow = gate + gateOff;
         OutT* outRow = out + row * cols;
 
         float sumSq = 0.0f;
         for (LongType v = lane; v < vecCols; v += 32) {
-            const float4 xv = __ldg(xRow + v);
+            const float4 xv = rmsLoadVec4AsFloat<T>(xRow, v);
             sumSq += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
         }
         for (int off = 16; off > 0; off >>= 1) {
@@ -265,9 +281,9 @@ static SD_KERNEL void rmsNormGatedWarpF32Kernel(
         const float invRms = 1.0f / sqrtf(sumSq / static_cast<float>(cols) + epsilon);
 
         for (LongType v = lane; v < vecCols; v += 32) {
-            const float4 xv = __ldg(xRow + v);
-            const float4 gv = __ldg(gRow + v);
-            const float4 zv = __ldg(zRow + v);
+            const float4 xv = rmsLoadVec4AsFloat<T>(xRow, v);
+            const float4 gv = rmsLoadVec4AsFloat<G>(gamma, v);
+            const float4 zv = rmsLoadVec4AsFloat<T>(zRow, v);
             const float r0 = (xv.x * invRms * gv.x) * rmsGatedAct<float>(zv.x, gateAct);
             const float r1 = (xv.y * invRms * gv.y) * rmsGatedAct<float>(zv.y, gateAct);
             const float r2 = (xv.z * invRms * gv.z) * rmsGatedAct<float>(zv.z, gateAct);
@@ -356,16 +372,42 @@ static void launchRmsNormGated(LaunchContext* context, NDArray* input, NDArray* 
     const bool gContig = gamma != nullptr && gamma->strideAt(0) == 1;
     auto* stream = context->getCudaStream();
 
-    if constexpr (std::is_same<T, float>::value && std::is_same<G, float>::value) {
-        const auto* xPtr = static_cast<const float*>(input->specialBuffer());
-        const auto* gPtr = gamma != nullptr ? static_cast<const float*>(gamma->specialBuffer()) : nullptr;
-        const auto* gatePtr = static_cast<const float*>(gate->specialBuffer());
+    constexpr bool fastT = std::is_same<T, float>::value
+#if defined(HAS_FLOAT16)
+        || std::is_same<T, float16>::value
+#endif
+#if defined(HAS_BFLOAT16)
+        || std::is_same<T, bfloat16>::value
+#endif
+        ;
+    constexpr bool fastG = std::is_same<G, float>::value
+#if defined(HAS_FLOAT16)
+        || std::is_same<G, float16>::value
+#endif
+#if defined(HAS_BFLOAT16)
+        || std::is_same<G, bfloat16>::value
+#endif
+        ;
+    constexpr bool fastOut = std::is_same<OutT, float>::value
+#if defined(HAS_FLOAT16)
+        || std::is_same<OutT, float16>::value
+#endif
+#if defined(HAS_BFLOAT16)
+        || std::is_same<OutT, bfloat16>::value
+#endif
+        ;
+    if constexpr (fastT && fastG && fastOut) {
+        const auto* xPtr = static_cast<const T*>(input->specialBuffer());
+        const auto* gPtr = gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr;
+        const auto* gatePtr = static_cast<const T*>(gate->specialBuffer());
         auto* outPtr = static_cast<OutT*>(output->specialBuffer());
-        constexpr size_t outVecAlign = (sizeof(OutT) == 2) ? 8u : (sizeof(OutT) == 4 ? 16u : sizeof(OutT));
+        constexpr size_t tVecAlign = (sizeof(T) == 2) ? 8u : 16u;
+        constexpr size_t gVecAlign = (sizeof(G) == 2) ? 8u : 16u;
+        constexpr size_t outVecAlign = (sizeof(OutT) == 2) ? 8u : 16u;
         const bool aligned = (gPtr != nullptr) &&
-                             ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) &&
-                             ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
-                             ((reinterpret_cast<uintptr_t>(gatePtr) & 15u) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(xPtr) & (tVecAlign - 1u)) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(gPtr) & (gVecAlign - 1u)) == 0u) &&
+                             ((reinterpret_cast<uintptr_t>(gatePtr) & (tVecAlign - 1u)) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(outPtr) & (outVecAlign - 1u)) == 0u);
         LongType gateInnerRows = rows;
         LongType gateOuterStride = rows * cols;
@@ -414,12 +456,12 @@ static void launchRmsNormGated(LaunchContext* context, NDArray* input, NDArray* 
             const unsigned int threads = warpsPerBlock * 32u;
             const unsigned int neededBlocks = static_cast<unsigned int>((rows + warpsPerBlock - 1) / warpsPerBlock);
             const unsigned int blocks = std::min<unsigned int>(dims.x, std::max<unsigned int>(1u, neededBlocks));
-            rmsNormGatedWarpF32Kernel<OutT><<<blocks, threads, 0, *stream>>>(
+            rmsNormGatedWarpKernel<T, G, OutT><<<blocks, threads, 0, *stream>>>(
                 xPtr, gPtr, gatePtr, outPtr, rows, cols,
                 gateInnerRows, gateOuterStride, gateDenseEffective,
                 static_cast<float>(epsilon), gateAct);
             if (!DebugHelper::streamIsBeingCaptured(stream)) {
-                DebugHelper::checkGlobalErrorCode("rmsNormGatedWarpF32Kernel failed");
+                DebugHelper::checkGlobalErrorCode("rmsNormGatedWarpKernel failed");
             }
             return;
         }
