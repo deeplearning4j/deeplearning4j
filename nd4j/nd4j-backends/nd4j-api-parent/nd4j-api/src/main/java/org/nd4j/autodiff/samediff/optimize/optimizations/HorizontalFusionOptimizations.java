@@ -619,8 +619,22 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 }
 
                 switch (opName) {
+                    // skip_rms_norm requires identical shapes for input[0] and input[1] (non-broadcasting
+                    // residual add + RMSNorm), so either operand soundly determines the output rank.
+                    case "skip_rms_norm": {
+                        int r0 = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
+                        if (r0 > 0) {
+                            result = r0;
+                            return result;
+                        }
+                        if (inputs.size() >= 2) {
+                            result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(1), visiting, memo, depth + 1);
+                            return result;
+                        }
+                        return -1;
+                    }
+
                     // Strictly rank-preserving on input[0]
-                    case "skip_rms_norm":
                     case "rms_norm":
                     case "layer_norm":
                     case "fused_layer_norm":

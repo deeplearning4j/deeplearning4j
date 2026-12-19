@@ -30,7 +30,9 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -305,9 +307,10 @@ public class TestHorizontalFusion {
                 activeProbes.add(p);
             }
         }
-        assertTrue(activeProbes.contains("/model/layers.0/attn/q_rotary/RotaryEmbedding/output_0"));
-        assertTrue(activeProbes.contains("/model/layers.0/attn/k_rotary/RotaryEmbedding/output_0"));
+        // FuseRoPEIntoOnnxMultiHeadAttention may absorb q_rotary/k_rotary directly into
+        // OnnxMultiHeadAttention, so verify logits plus at least one surviving layer-0 probe.
         assertTrue(activeProbes.contains("logits"));
+        assertTrue(activeProbes.size() >= 2, "Expected logits plus at least one layer-0 probe, got " + activeProbes);
         String[] probes = activeProbes.toArray(new String[0]);
         opt.setDspAutoCompileEnabled(true);
         opt.setDspNativeAutoCompileEnabled(true);
@@ -397,10 +400,21 @@ public class TestHorizontalFusion {
         }
 
         SameDiff optimized = GraphOptimizer.optimize(sd, "ffn", "z", "beta", "alpha");
-        assertEquals(2, countOpsOfType(optimized, Mmul.class),
-                "5 SERIAL_FMA matmuls must fuse into 2 (casted gate+up, float z+beta+alpha)");
-        assertEquals(1, countOpsOfType(optimized, Cast.class),
-                "2 per-sibling HALF casts must hoist into 1 shared cast for [matmul, cast] epilogue fusion");
+        int mmulCount = countOpsOfType(optimized, Mmul.class);
+        int swigluCount = countOpsOfType(optimized, FusedGemmSwiglu.class);
+        if (swigluCount == 1) {
+            // FuseParallelMatmuls fuses gate+up (hoisting cast) and z+beta+alpha, then
+            // FuseMixedPrecisionGatedMLP further folds gate+up+swish_mul into FusedGemmSwiglu.
+            assertEquals(1, mmulCount,
+                    "3 float SERIAL_FMA matmuls (z+beta+alpha) must fuse into 1 when gate+up folds into FusedGemmSwiglu");
+            assertEquals(0, countOpsOfType(optimized, Cast.class),
+                    "Hoisted HALF cast is absorbed into FusedGemmSwiglu");
+        } else {
+            assertEquals(2, mmulCount,
+                    "5 SERIAL_FMA matmuls must fuse into 2 (casted gate+up, float z+beta+alpha)");
+            assertEquals(1, countOpsOfType(optimized, Cast.class),
+                    "2 per-sibling HALF casts must hoist into 1 shared cast for [matmul, cast] epilogue fusion");
+        }
         for (SameDiffOp op : optimized.getOps().values()) {
             if (op.getOp() instanceof Mmul) {
                 Mmul m = (Mmul) op.getOp();
@@ -598,6 +612,55 @@ public class TestHorizontalFusion {
 
         SameDiff optMismatch = GraphOptimizer.optimize(mismatch, "q_rope", "k_rope");
         assertEquals(2, countOpsOfType(optMismatch, FusedRoPE.class), "Mismatched ropeType must not fuse");
+    }
+
+    /**
+     * Regression test for SkipRmsNorm emitted directly with attn/GDN output as input[0] (tracing
+     * through an opaque reshape) and residual stream as input[1]: resolveRank must fall back to
+     * input[1] because skip_rms_norm requires identical shapes for both operands, so downstream
+     * parallel projections still fuse horizontally with hoisted sole-consumer casts.
+     */
+    @Test
+    void testSkipRmsNormSecondInputRankFallback() {
+        Nd4j.getRandom().setSeed(20261219L);
+        final int hidden = 64;
+        SameDiff sd = SameDiff.create();
+        SDVariable residual = sd.placeHolder("residual", DataType.HALF, -1, -1, hidden);
+        SDVariable flatBranch = sd.placeHolder("flat_branch", DataType.HALF, -1, hidden);
+        SDVariable targetShape = sd.shape("res_shape", residual);
+        SDVariable attnOut = sd.reshape("attn_out", flatBranch, targetShape);
+        SDVariable gamma = sd.var("norm_w", Nd4j.ones(DataType.FLOAT, hidden).castTo(DataType.HALF));
+        SDVariable[] skipOut = new SkipRmsNorm(sd, attnOut, residual, gamma, null, 1e-6, 2).outputVariables();
+        SDVariable normed = skipOut[0].rename("normed");
+
+        SDVariable wA = sd.var("w_a", Nd4j.randn(DataType.FLOAT, 96, hidden).mul(0.05).castTo(DataType.HALF));
+        SDVariable wB = sd.var("w_b", Nd4j.randn(DataType.FLOAT, 64, hidden).mul(0.05).castTo(DataType.HALF));
+        SDVariable aAcc = new Mmul(sd, normed, wA.permute(1, 0), MMulTranspose.allFalse(),
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("a_acc");
+        SDVariable bAcc = new Mmul(sd, normed, wB.permute(1, 0), MMulTranspose.allFalse(),
+                Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT).outputVariable().rename("b_acc");
+        SDVariable outA = sd.castTo("out_a", aAcc, DataType.HALF);
+        SDVariable outB = sd.castTo("out_b", bAcc, DataType.HALF);
+        sd.setOutputs("out_a", "out_b");
+
+        INDArray resArr = Nd4j.randn(DataType.FLOAT, 1, 4, hidden).castTo(DataType.HALF);
+        INDArray flatArr = Nd4j.randn(DataType.FLOAT, 4, hidden).castTo(DataType.HALF);
+        Map<String, INDArray> ref = sd.output(Map.of("residual", resArr, "flat_branch", flatArr), "out_a", "out_b");
+        INDArray refA = ref.get("out_a").dup();
+        INDArray refB = ref.get("out_b").dup();
+
+        SameDiff optimized = GraphOptimizer.optimize(sd, "out_a", "out_b");
+        assertEquals(1, countOpsOfType(optimized, Mmul.class),
+                "Parallel projections after skip_rms_norm(reshape, residual) must fuse into 1 matmul");
+        assertEquals(1, countOpsOfType(optimized, Cast.class),
+                "Sole-consumer HALF casts must hoist into 1 shared cast");
+
+        Map<String, INDArray> optOut = optimized.output(
+                Map.of("residual", resArr, "flat_branch", flatArr), "out_a", "out_b");
+        assertArrayEquals(refA.castTo(DataType.FLOAT).toFloatVector(),
+                optOut.get("out_a").castTo(DataType.FLOAT).toFloatVector(), 1e-3f, "out_a parity");
+        assertArrayEquals(refB.castTo(DataType.FLOAT).toFloatVector(),
+                optOut.get("out_b").castTo(DataType.FLOAT).toFloatVector(), 1e-3f, "out_b parity");
     }
 
     private int countOpsOfType(SameDiff sd, Class<?> opType) {
