@@ -250,7 +250,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 if (!protectedInputs.contains(name) && arr != null && arr.dataType() == DataType.FLOAT) {
                     if (arr.rank() >= 2 && arr.length() >= MIN_ELEMENTS_FOR_LOW_PRECISION) {
                         fp32Bytes += arr.length() * 4;
-                        INDArray quantizedArr = arr.castTo(targetType);
+                        INDArray quantizedArr = OptimizationUtils.markConstant(arr.castTo(targetType));
                         constantArrays.removeArray(name);
                         constantArrays.setArray(name, quantizedArr);
                         if (quantizedArr != arr) {
@@ -269,7 +269,10 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                 if (!protectedInputs.contains(name) && arr != null && arr.dataType() == DataType.FLOAT) {
                     if (arr.rank() >= 2 && arr.length() >= MIN_ELEMENTS_FOR_LOW_PRECISION) {
                         fp32Bytes += arr.length() * 4;
-                        INDArray quantizedArr = arr.castTo(targetType);
+                        // Match SameDiffSerializer's immutability contract for inference weights so
+                        // cold ONNX imports (whose weights arrive as VariableType.VARIABLE with
+                        // isConstant=false) hit the mixed-precision matmul cast cache on first run.
+                        INDArray quantizedArr = OptimizationUtils.markConstant(arr.castTo(targetType));
                         variableArrays.removeArray(name);
                         variableArrays.setArray(name, quantizedArr);
                         if (quantizedArr != arr) {
@@ -517,7 +520,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                     fp32Bytes += arr.length() * 4;
 
                     QuantizationInfo info = computeQuantizationInfo(arr);
-                    INDArray int8Arr = quantizeToInt8(arr, info);
+                    INDArray int8Arr = OptimizationUtils.markConstant(quantizeToInt8(arr, info));
                     constantArrays.setArray(name, int8Arr);
 
                     int8Bytes += arr.length() * 1;
@@ -590,7 +593,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                     fp32Bytes += arr.length() * 4;
 
                     QuantizationInfo info = computeQuantizationInfo(arr);
-                    INDArray int8Arr = quantizeToInt8(arr, info);
+                    INDArray int8Arr = OptimizationUtils.markConstant(quantizeToInt8(arr, info));
                     constantArrays.setArray(name, int8Arr);
 
                     // Store scale as a separate constant for later retrieval
@@ -864,7 +867,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                         sd.renameVariable(tempName, outputVar);
                         if (constantArrays != null && constantArrays != sd.getConstantArrays()) {
                             constantArrays.removeArray(tempName);
-                            constantArrays.setArray(outputVar, foldedArr);
+                            constantArrays.setArray(outputVar, OptimizationUtils.markConstant(foldedArr));
                         }
                         if (helper != null) {
                             helper.updateVariable(tempName, null);

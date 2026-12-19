@@ -22,10 +22,13 @@ package org.nd4j.autodiff.samediff.optimize.optimizations;
 
 import lombok.NonNull;
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -176,6 +179,29 @@ public class OptimizationUtils {
     @Deprecated
     public static void removeVariable(@NonNull SameDiff sd, @NonNull String varToRemove){
         removeVariable(sd, null, varToRemove);
+    }
+
+    /**
+     * Mark an array and its backing data/shape buffers as constant before storing into an
+     * {@link ArrayHolder}, matching {@link SameDiff#setArrayForVariable}.
+     */
+    public static INDArray markConstant(INDArray arr) {
+        if (arr == null) {
+            return null;
+        }
+        arr = Nd4j.getDeallocatorService().registerPendingConstant(arr);
+        try {
+            if (arr.data() != null) {
+                arr.data().setConstant(true);
+            }
+            if (arr.shapeInfoDataBuffer() != null) {
+                arr.shapeInfoDataBuffer().setConstant(true);
+            }
+            arr.setCloseable(false);
+        } finally {
+            Nd4j.getDeallocatorService().releasePendingConstant(arr);
+        }
+        return arr;
     }
 
 }

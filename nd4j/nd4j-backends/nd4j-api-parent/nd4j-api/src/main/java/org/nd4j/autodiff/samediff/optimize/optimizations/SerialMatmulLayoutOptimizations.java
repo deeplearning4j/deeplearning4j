@@ -89,7 +89,7 @@ public class SerialMatmulLayoutOptimizations extends BaseOptimizerSet {
             INDArray stored = constantArrays.getArray(weightName);
             if (stored == null || stored.rank() != 2) return false;
 
-            INDArray kn = stored.transpose().dup('c');
+            INDArray kn = OptimizationUtils.markConstant(stored.transpose().dup('c'));
             constantArrays.removeArray(weightName);
             constantArrays.setArray(weightName, kn);
             if (stored != kn && !stored.wasClosed()) {

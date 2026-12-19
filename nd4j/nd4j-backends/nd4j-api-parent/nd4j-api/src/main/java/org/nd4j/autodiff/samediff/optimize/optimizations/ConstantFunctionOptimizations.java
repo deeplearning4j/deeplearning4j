@@ -215,7 +215,7 @@ public class ConstantFunctionOptimizations extends BaseOptimizerSet {
             for(int i=0; i<outputNames.size(); i++ ){
                 String n = outputNames.get(i);
                 sd.getVariable(n).setVariableType(VariableType.CONSTANT);
-                constantArrays.setArray(n, outputs[i]);
+                constantArrays.setArray(n, OptimizationUtils.markConstant(outputs[i]));
                 // Use fast O(1) lookup via helper instead of PatriciaTrie O(k)
                 helper.getVariable(n).setOutputOfOp(null);
             }
