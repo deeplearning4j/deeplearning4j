@@ -2780,48 +2780,47 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
     AccT accWeight[kMaxG];
     AccT wScale[kMaxG];
     if (tileSize <= 2 * WARP_SIZE) {
-      // Single-warp softmax fast path: covers tileSize <= 64 (2 rows/lane in warp 0).
-      // Warp 0 computes the exact tile max, exp weights, tile sum, and online blend in
-      // registers and publishes {accWeight, wScale, runMax, runSum} into warpMax[g*4+0..3],
-      // collapsing Steps 2 and 3 into a single __syncthreads().
+      // Warp-parallel single-warp softmax fast path: covers tileSize <= 64 (2 rows/lane).
+      // Each warp processes heads g = warpId, warpId + GQA_SPLITK_WARPS, ... in parallel
+      // (3x faster for G=3, 4x faster for G=4/8), computing the exact tile max, exp weights,
+      // tile sum, and online blend in registers and publishing {accWeight, wScale, runMax, runSum}
+      // into warpMax[g*4+0..3], collapsing Steps 2 and 3 into a single __syncthreads().
       static_assert(GQA_SPLITK_WARPS >= 4, "single-warp softmax packs 4 scalars per head into warpMax");
-      if (warpId == 0) {
-        const int lane1 = lane + WARP_SIZE;
-        const bool has0 = lane < tileSize;
-        const bool has1 = lane1 < tileSize;
-#pragma unroll
-        for (int g = 0; g < kMaxG; ++g) {
-          if (g >= G) break;
-          AccT* scoresG = sharedScores + g * GQA_SPLITK_TILE_KV;
-          const AccT scoreVal0 = has0 ? scoresG[lane] : masked;
-          const AccT scoreVal1 = has1 ? scoresG[lane1] : masked;
-          AccT localMax = kernelspec::softmaxRowMax(softmax, scoreVal0, scoreVal1);
-          for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-            localMax = kernelspec::softmaxRowMax(softmax, localMax, __shfl_down_sync(0xffffffff, localMax, offset));
-          }
-          decltype(kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], runMax[0])) frame{};
-          AccT frameMax = masked;
-          if (lane == 0) {
-            localMax = kernelspec::softmaxRowMax(softmax, localMax, masked);
-            frame = kernelspec::onlineSoftmaxFrame(softmax, runMax[g], runSum[g], localMax);
-            frameMax = frame.max;
-          }
-          frameMax = __shfl_sync(0xffffffff, frameMax, 0);
-          const AccT expScore0 = has0 ? kernelspec::softmaxWeight(softmax, scoreVal0, frameMax) : static_cast<AccT>(0);
-          const AccT expScore1 = has1 ? kernelspec::softmaxWeight(softmax, scoreVal1, frameMax) : static_cast<AccT>(0);
-          if (has0) scoresG[lane] = expScore0;
-          if (has1) scoresG[lane1] = expScore1;
-          AccT localSum = expScore0 + expScore1;
-          for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
-            localSum += __shfl_down_sync(0xffffffff, localSum, offset);
-          }
-          if (lane == 0) {
-            const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, localSum, /*normalizeBeforePv=*/true);
-            warpMax[g * GQA_SPLITK_WARPS + 0] = blend.accumulatorWeight;
-            warpMax[g * GQA_SPLITK_WARPS + 1] = blend.weightScale;
-            warpMax[g * GQA_SPLITK_WARPS + 2] = frame.max;
-            warpMax[g * GQA_SPLITK_WARPS + 3] = blend.mass;
-          }
+      const int lane1 = lane + WARP_SIZE;
+      const bool has0 = lane < tileSize;
+      const bool has1 = lane1 < tileSize;
+      for (int g = warpId; g < G; g += GQA_SPLITK_WARPS) {
+        AccT* scoresG = sharedScores + g * GQA_SPLITK_TILE_KV;
+        const AccT scoreVal0 = has0 ? scoresG[lane] : masked;
+        const AccT scoreVal1 = has1 ? scoresG[lane1] : masked;
+        AccT localMax = kernelspec::softmaxRowMax(softmax, scoreVal0, scoreVal1);
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+          localMax = kernelspec::softmaxRowMax(softmax, localMax, __shfl_down_sync(0xffffffff, localMax, offset));
+        }
+        decltype(kernelspec::onlineSoftmaxFrame(softmax, runMax[0], runSum[0], runMax[0])) frame{};
+        AccT frameMax = masked;
+        if (lane == 0) {
+          localMax = kernelspec::softmaxRowMax(softmax, localMax, masked);
+          const AccT prevMax = flashSelectReg<kMaxG>(runMax, g);
+          const AccT prevSum = flashSelectReg<kMaxG>(runSum, g);
+          frame = kernelspec::onlineSoftmaxFrame(softmax, prevMax, prevSum, localMax);
+          frameMax = frame.max;
+        }
+        frameMax = __shfl_sync(0xffffffff, frameMax, 0);
+        const AccT expScore0 = has0 ? kernelspec::softmaxWeight(softmax, scoreVal0, frameMax) : static_cast<AccT>(0);
+        const AccT expScore1 = has1 ? kernelspec::softmaxWeight(softmax, scoreVal1, frameMax) : static_cast<AccT>(0);
+        if (has0) scoresG[lane] = expScore0;
+        if (has1) scoresG[lane1] = expScore1;
+        AccT localSum = expScore0 + expScore1;
+        for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+          localSum += __shfl_down_sync(0xffffffff, localSum, offset);
+        }
+        if (lane == 0) {
+          const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, localSum, /*normalizeBeforePv=*/true);
+          warpMax[g * GQA_SPLITK_WARPS + 0] = blend.accumulatorWeight;
+          warpMax[g * GQA_SPLITK_WARPS + 1] = blend.weightScale;
+          warpMax[g * GQA_SPLITK_WARPS + 2] = frame.max;
+          warpMax[g * GQA_SPLITK_WARPS + 3] = blend.mass;
         }
       }
       __syncthreads();
@@ -6089,7 +6088,7 @@ static void fusedGQADecodeImplLauncher(
      int numSplits = desired < maxBySeq ? desired : maxBySeq;
      const LongType totalSplitBlocks = static_cast<LongType>(numSplits) * workUnits;
      const int oneWaveSplits = static_cast<int>(smCount / workUnits);
-     if (totalSplitBlocks > smCount && totalSplitBlocks < (static_cast<LongType>(smCount) * 3) / 2 &&
+     if (totalSplitBlocks > smCount && totalSplitBlocks <= (static_cast<LongType>(smCount) * 3) / 2 &&
          oneWaveSplits >= 2) {
        numSplits = oneWaveSplits;
      }
