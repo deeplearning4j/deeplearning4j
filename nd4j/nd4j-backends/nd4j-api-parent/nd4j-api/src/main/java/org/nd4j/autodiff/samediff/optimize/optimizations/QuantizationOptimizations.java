@@ -555,6 +555,18 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             }
             List<String> ins = prod.getInputsToOp();
             if (ins != null && !ins.isEmpty()) {
+                if ("matmul".equals(opName) || "mmul".equals(opName) || "add".equals(opName)
+                        || "multiply".equals(opName) || "skip_rms_norm".equals(opName)) {
+                    DataType first = resolveLiveArrayDtype(sd, ins.get(0), visiting, depth + 1);
+                    DataType second = ins.size() > 1 ? resolveLiveArrayDtype(sd, ins.get(1), visiting, depth + 1) : null;
+                    if (first == DataType.DOUBLE || second == DataType.DOUBLE) {
+                        return DataType.DOUBLE;
+                    }
+                    if (first == DataType.FLOAT || second == DataType.FLOAT) {
+                        return DataType.FLOAT;
+                    }
+                    return first != null ? first : second;
+                }
                 return resolveLiveArrayDtype(sd, ins.get(0), visiting, depth + 1);
             }
             SDVariable sdVar = sd.getVariable(varName);
@@ -868,11 +880,10 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             }
             DataType outputDtype = FlatBuffersMapper.getDataTypeFromByte((byte) iArgs[0]);
 
-            // Determine input dtype — prefer live array dtype so post-quantization HALF/BF16
-            // producers (e.g. gather(embed_tokens[HALF])) are not mistaken for stale FLOAT metadata.
-            DataType inputDtype = QuantizeConstantsToFP16.resolveLiveArrayDtype(sd, inputVar, new HashSet<>(), 0);
+            // Determine input dtype — try multiple sources
+            DataType inputDtype = null;
             SDVariable inputSdVar = sd.getVariable(inputVar);
-            if (inputDtype == null && inputSdVar != null) {
+            if (inputSdVar != null) {
                 inputDtype = inputSdVar.dataType();
             }
             // For ARRAY types, dataType() often returns null — try to infer from producer op

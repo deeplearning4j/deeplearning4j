@@ -4450,15 +4450,14 @@ void autoregressiveDecode(
         !useDraft &&
         !useNgram &&
         !useMtp &&
-        (config->mtpPlanHandle == nullptr) &&
         (config->cancelCallback == nullptr) &&
         (config->tokenCallback == nullptr) &&
-        (scalarNoEarlyStop || scalarNoRecurrentState) &&
+        (scalarNoEarlyStop || (scalarNoRecurrentState && config->mtpPlanHandle == nullptr && !useWindowSubstrate)) &&
         !DSP_DIAG_ENABLED(KV_CACHE) &&
         !DSP_DIAG_ENABLED(VERIFY) &&
+        !seamWatchEnabled &&
         (pinnedPlanOutputSamples == nullptr) &&
-        (pinnedCommittedStateSamples == nullptr) &&
-        !useWindowSubstrate;
+        (pinnedCommittedStateSamples == nullptr);
     struct PendingAsyncScalarStep {
         bool active = false;
         int slot = 0;
@@ -6753,9 +6752,10 @@ void autoregressiveDecode(
             (curTokenReadyEvent != nullptr) &&
             !DSP_DIAG_ENABLED(KV_CACHE) &&
             !DSP_DIAG_ENABLED(VERIFY) &&
+            !seamWatchEnabled &&
             (pinnedPlanOutputSamples == nullptr) &&
             (pinnedCommittedStateSamples == nullptr) &&
-            !useWindowSubstrate;
+            (!useWindowSubstrate || !useSpeculative);
         if (useTokenReadyEventOverlap) {
             auto earlyReadErr = sd::memory::CudaMemoryPool::memcpyAsync(
                 tokenDst, sampledToken->specialBuffer(), sizeof(LongType),
@@ -7101,11 +7101,21 @@ void autoregressiveDecode(
             curStepSettled &&
             preSyncNextStepUpdated &&
             (config->embeddingsExtIdx < 0 || preSyncEmbedUpdated) &&
-            (!commitAfterTokenReadback || scalarNoRecurrentState) &&
             !tokenSamplePolicyReadsHistory(stepSampleConfig) &&
             (scalarNoEarlyStop || !didCausalOrReformat) &&
             (tokensGenerated < maxNewTokens) &&
             (step + 1 < maxNewTokens);
+
+        // When recurrent state commit is deferred past tokenReady.event on a pipelined
+        // scalar step (allowed only when scalarNoEarlyStop holds, so step t will never
+        // be rolled back), enqueue commitRecurrentState() on *stream right after
+        // tokenReady.event and before waiting on step t-1 so GPU D2D copies overlap
+        // host wakeup and finish before step t+1 replays in stream FIFO order.
+        bool recurrentCommittedForPipeline = false;
+        if (canPipelineCurrentStep && commitAfterTokenReadback && !scalarNoRecurrentState) {
+            commitRecurrentState();
+            recurrentCommittedForPipeline = true;
+        }
 
         decode::Step curCommitStep = loopStep;
         if (pendingScalar.active) {
@@ -7211,7 +7221,7 @@ void autoregressiveDecode(
         // the copies complete before the next step's graph replay (and the final
         // syncForHostRead at exit drains them on the terminal token), while their
         // GPU execution overlaps with host post-sync + next-step frozen_fast_path.
-        if (commitAfterTokenReadback) {
+        if (commitAfterTokenReadback && !recurrentCommittedForPipeline) {
             commitRecurrentState();
         }
         emitCommittedStateSamples(step);
