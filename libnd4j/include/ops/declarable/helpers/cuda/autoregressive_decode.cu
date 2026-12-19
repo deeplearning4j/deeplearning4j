@@ -956,6 +956,196 @@ static void refillRepairMaskLauncher(const cudaStream_t* stream,
         vMask, wMax, rowLen, predictorBase, maskFill);
 }
 
+/**
+ * Fused pre-execution setup for executeMtpRepairBatchCuda:
+ * copies activeRows token IDs and activeRows hidden rows from the verified
+ * step outputs, updates both position and cachePosition scalars to
+ * predictorBase, and optionally refills the [wMax, rowLen] repair mask in a
+ * single kernel launch instead of 2 D2D memcpys + 2 tiny kernels.
+ */
+template <typename MaskT>
+static SD_KERNEL void prepareMtpRepairBatchInputsKernel(
+    void* vIdsDst,
+    const void* vIdsSrc,
+    LongType activeRows,
+    void* vHiddenDst,
+    const void* vHiddenSrc,
+    size_t hiddenBytes,
+    void* vPos0,
+    void* vPos1,
+    LongType predictorBase,
+    void* vMask,
+    LongType wMax,
+    LongType rowLen,
+    float maskFill) {
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (tid == 0) {
+        auto* idsDst = reinterpret_cast<LongType*>(vIdsDst);
+        const auto* idsSrc = reinterpret_cast<const LongType*>(vIdsSrc);
+        for (LongType i = 0; i < activeRows; ++i) {
+            idsDst[i] = idsSrc[i];
+        }
+        *reinterpret_cast<LongType*>(vPos0) = predictorBase;
+        *reinterpret_cast<LongType*>(vPos1) = predictorBase;
+    }
+    if (hiddenBytes > 0) {
+        if (((reinterpret_cast<uintptr_t>(vHiddenDst) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(vHiddenSrc) & 15u) == 0u) &&
+            ((hiddenBytes & 15u) == 0u)) {
+            auto* dstVec = reinterpret_cast<uint4*>(vHiddenDst);
+            const auto* srcVec = reinterpret_cast<const uint4*>(vHiddenSrc);
+            const LongType vecCount = static_cast<LongType>(hiddenBytes >> 4);
+            for (LongType idx = tid; idx < vecCount; idx += stride) {
+                dstVec[idx] = srcVec[idx];
+            }
+        } else {
+            auto* dstBytes = reinterpret_cast<unsigned char*>(vHiddenDst);
+            const auto* srcBytes = reinterpret_cast<const unsigned char*>(vHiddenSrc);
+            const LongType byteCount = static_cast<LongType>(hiddenBytes);
+            for (LongType idx = tid; idx < byteCount; idx += stride) {
+                dstBytes[idx] = srcBytes[idx];
+            }
+        }
+    }
+    if (vMask != nullptr && wMax > 0 && rowLen > 0) {
+        auto* mask = reinterpret_cast<MaskT*>(vMask);
+        const LongType totalElems = wMax * rowLen;
+        for (LongType idx = tid; idx < totalElems; idx += stride) {
+            const LongType row = idx / rowLen;
+            const LongType col = idx % rowLen;
+            mask[idx] = (col < predictorBase || col == predictorBase + row)
+                ? static_cast<MaskT>(0.0f) : static_cast<MaskT>(maskFill);
+        }
+    }
+}
+
+template <typename MaskT>
+static void prepareMtpRepairBatchInputsLauncher(const cudaStream_t* stream,
+                                                void* vIdsDst,
+                                                const void* vIdsSrc,
+                                                LongType activeRows,
+                                                void* vHiddenDst,
+                                                const void* vHiddenSrc,
+                                                size_t hiddenBytes,
+                                                void* vPos0,
+                                                void* vPos1,
+                                                LongType predictorBase,
+                                                void* vMask,
+                                                LongType wMax,
+                                                LongType rowLen) {
+    const float maskFill = (sizeof(MaskT) == 2) ? -65504.0f : -1e9f;
+    const LongType maskElems = (vMask != nullptr && wMax > 0 && rowLen > 0) ? (wMax * rowLen) : 0;
+    const LongType hiddenWork = static_cast<LongType>((hiddenBytes + 15u) >> 4);
+    const LongType workElems = std::max<LongType>(1, std::max<LongType>(maskElems, hiddenWork));
+    const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", workElems);
+    prepareMtpRepairBatchInputsKernel<MaskT><<<dims.x, dims.y, dims.z, *stream>>>(
+        vIdsDst, vIdsSrc, activeRows, vHiddenDst, vHiddenSrc, hiddenBytes,
+        vPos0, vPos1, predictorBase, vMask, wMax, rowLen, maskFill);
+}
+
+/**
+ * Fused post-repair MTP emit epilogue:
+ * remasks future predictor causal mask entries [maskBegin, maskEnd), copies the
+ * carried target hidden row to mtpTargetHidden, publishes the next predictor
+ * input token + position/cachePosition scalars, and stores the emitted token
+ * prefix into generatedTokenIds in one kernel launch.
+ */
+template <typename MaskT>
+static SD_KERNEL void mtpPostRepairEmitKernel(
+    void* vMask,
+    LongType maskBegin,
+    LongType maskEnd,
+    LongType maskLen,
+    float maskFill,
+    void* vMtpHiddenDst,
+    const void* vTargetHiddenRowSrc,
+    size_t hiddenBytes,
+    void* vMtpInputIdsDst,
+    const void* vSpecArgmaxSrc,
+    LongType carryRow,
+    void* vMtpPosOffsetDst,
+    void* vMtpCachePosDst,
+    LongType nextPredictorRow,
+    void* vGenTokensDst,
+    LongType prefixToStore) {
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (tid == 0) {
+        const auto* specArgmax = reinterpret_cast<const LongType*>(vSpecArgmaxSrc);
+        *reinterpret_cast<LongType*>(vMtpInputIdsDst) = specArgmax[carryRow];
+        *reinterpret_cast<LongType*>(vMtpPosOffsetDst) = nextPredictorRow;
+        *reinterpret_cast<LongType*>(vMtpCachePosDst) = nextPredictorRow;
+        if (vGenTokensDst != nullptr && prefixToStore > 0) {
+            auto* genTokens = reinterpret_cast<LongType*>(vGenTokensDst);
+            for (LongType i = 0; i < prefixToStore; ++i) {
+                genTokens[i] = specArgmax[i];
+            }
+        }
+    }
+    if (hiddenBytes > 0) {
+        if (((reinterpret_cast<uintptr_t>(vMtpHiddenDst) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(vTargetHiddenRowSrc) & 15u) == 0u) &&
+            ((hiddenBytes & 15u) == 0u)) {
+            auto* dstVec = reinterpret_cast<uint4*>(vMtpHiddenDst);
+            const auto* srcVec = reinterpret_cast<const uint4*>(vTargetHiddenRowSrc);
+            const LongType vecCount = static_cast<LongType>(hiddenBytes >> 4);
+            for (LongType idx = tid; idx < vecCount; idx += stride) {
+                dstVec[idx] = srcVec[idx];
+            }
+        } else {
+            auto* dstBytes = reinterpret_cast<unsigned char*>(vMtpHiddenDst);
+            const auto* srcBytes = reinterpret_cast<const unsigned char*>(vTargetHiddenRowSrc);
+            const LongType byteCount = static_cast<LongType>(hiddenBytes);
+            for (LongType idx = tid; idx < byteCount; idx += stride) {
+                dstBytes[idx] = srcBytes[idx];
+            }
+        }
+    }
+    if (vMask != nullptr) {
+        const LongType begin = maskBegin < 0 ? 0 : maskBegin;
+        const LongType end = maskEnd > maskLen ? maskLen : maskEnd;
+        if (begin < end) {
+            auto* mask = reinterpret_cast<MaskT*>(vMask);
+            for (LongType pos = begin + tid; pos < end; pos += stride) {
+                mask[pos] = static_cast<MaskT>(maskFill);
+            }
+        }
+    }
+}
+
+template <typename MaskT>
+static void mtpPostRepairEmitLauncher(const cudaStream_t* stream,
+                                      void* vMask,
+                                      LongType maskBegin,
+                                      LongType maskEnd,
+                                      LongType maskLen,
+                                      void* vMtpHiddenDst,
+                                      const void* vTargetHiddenRowSrc,
+                                      size_t hiddenBytes,
+                                      void* vMtpInputIdsDst,
+                                      const void* vSpecArgmaxSrc,
+                                      LongType carryRow,
+                                      void* vMtpPosOffsetDst,
+                                      void* vMtpCachePosDst,
+                                      LongType nextPredictorRow,
+                                      void* vGenTokensDst,
+                                      LongType prefixToStore) {
+    const float maskFill = (sizeof(MaskT) == 2) ? -65504.0f : -1e9f;
+    const LongType clampedBegin = std::max<LongType>(0, maskBegin);
+    const LongType clampedEnd = std::min<LongType>(maskEnd, maskLen);
+    const LongType maskElems = (vMask != nullptr && clampedBegin < clampedEnd) ? (clampedEnd - clampedBegin) : 0;
+    const LongType hiddenWork = static_cast<LongType>((hiddenBytes + 15u) >> 4);
+    const LongType workElems = std::max<LongType>(1, std::max<LongType>(maskElems, hiddenWork));
+    const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", workElems);
+    mtpPostRepairEmitKernel<MaskT><<<dims.x, dims.y, dims.z, *stream>>>(
+        vMask, clampedBegin, clampedEnd, maskLen, maskFill,
+        vMtpHiddenDst, vTargetHiddenRowSrc, hiddenBytes,
+        vMtpInputIdsDst, vSpecArgmaxSrc, carryRow,
+        vMtpPosOffsetDst, vMtpCachePosDst, nextPredictorRow,
+        vGenTokensDst, prefixToStore);
+}
+
 template <typename T>
 static void refillWindowCausalMaskLauncher(const cudaStream_t* stream,
                                            void* vMask,
@@ -3127,10 +3317,8 @@ void autoregressiveDecode(
         REQUIRE_TRUE(targetTokenPosition >= 1 && predictorRow >= 0, 0,
                      "autoregressive_decode: invalid KV-only repair target position");
         NDArray::prepareSpecialUse({config->mtpPositionOffset, config->mtpCachePosition}, {});
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpPositionOffset->specialBuffer(), predictorRow);
-        updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            config->mtpCachePosition->specialBuffer(), predictorRow);
+        updateTwoPositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+            config->mtpPositionOffset->specialBuffer(), config->mtpCachePosition->specialBuffer(), predictorRow);
         if (config->mtpRepairCausalMaskExtIdx >= 0) {
             NDArray::prepareSpecialUse({config->mtpCausalMask}, {config->mtpCausalMask});
             BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskLauncher,
@@ -3230,32 +3418,30 @@ void autoregressiveDecode(
                      0, "autoregressive_decode: batched repair KV caches must be matching BSHD arrays");
 
         const LongType hiddenRowBytes = hidden->sizeAt(2) * hidden->sizeOfT();
+        const size_t repairHiddenBytes = static_cast<size_t>(activeRows) * static_cast<size_t>(hiddenRowBytes);
+        const bool refillRepairMask = config->mtpRepairBatchCausalMaskExtIdx >= 0;
         // The graph may prune its mask input. Do not refill or publish a
         // fabricated mask write when no repair-plan consumer exists.
-        NDArray::prepareSpecialUse({ids, hidden, position, cachePosition},
+        NDArray::prepareSpecialUse({ids, hidden, position, cachePosition, refillRepairMask ? mask : nullptr},
                                    {specArgmaxDevice, targetHiddenRows});
-        auto repairIdsErr = sd::memory::CudaMemoryPool::memcpyAsync(ids->specialBuffer(),
-                        specArgmaxDevice->specialBuffer(),
-                        static_cast<size_t>(activeRows) * sizeof(LongType),
-                        cudaMemcpyDeviceToDevice, *stream);
-        auto repairHiddenErr = repairIdsErr != cudaSuccess ? repairIdsErr
-            : sd::memory::CudaMemoryPool::memcpyAsync(hidden->specialBuffer(), targetHiddenRows->specialBuffer(),
-                        static_cast<size_t>(activeRows) * hiddenRowBytes,
-                        cudaMemcpyDeviceToDevice, *stream);
-        REQUIRE_TRUE(repairHiddenErr == cudaSuccess, 0,
-                     "autoregressive_decode: batched repair input copy failed: %s",
-                     cudaGetErrorString(repairHiddenErr));
-        updateTwoPositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-            position->specialBuffer(), cachePosition->specialBuffer(), predictorBase);
-        if (config->mtpRepairBatchCausalMaskExtIdx >= 0) {
-            NDArray::prepareSpecialUse({mask}, {});
-            BUILD_SINGLE_SELECTOR(mask->dataType(), refillRepairMaskLauncher,
-                                  (stream, mask->specialBuffer(),
-                                   static_cast<LongType>(config->mtpRepairBatchWidth), maskLen,
-                                   predictorBase), SD_FLOAT_TYPES);
-            NDArray::registerSpecialUse({mask}, {});
+        if (refillRepairMask) {
+            BUILD_SINGLE_SELECTOR(
+                mask->dataType(), prepareMtpRepairBatchInputsLauncher,
+                (stream, ids->specialBuffer(), specArgmaxDevice->specialBuffer(),
+                 static_cast<LongType>(activeRows),
+                 hidden->specialBuffer(), targetHiddenRows->specialBuffer(), repairHiddenBytes,
+                 position->specialBuffer(), cachePosition->specialBuffer(), predictorBase,
+                 mask->specialBuffer(), static_cast<LongType>(config->mtpRepairBatchWidth), maskLen),
+                SD_FLOAT_TYPES);
+        } else {
+            prepareMtpRepairBatchInputsLauncher<float>(
+                stream, ids->specialBuffer(), specArgmaxDevice->specialBuffer(),
+                static_cast<LongType>(activeRows),
+                hidden->specialBuffer(), targetHiddenRows->specialBuffer(), repairHiddenBytes,
+                position->specialBuffer(), cachePosition->specialBuffer(), predictorBase,
+                nullptr, 0, 0);
         }
-        NDArray::registerSpecialUse({ids, hidden, position, cachePosition},
+        NDArray::registerSpecialUse({ids, hidden, position, cachePosition, refillRepairMask ? mask : nullptr},
                                     {specArgmaxDevice, targetHiddenRows});
 
         mtpCarryEvent.syncIfCrossStream(*stream);
@@ -6360,6 +6546,10 @@ void autoregressiveDecode(
                          step, cudaGetErrorString(finalizedUploadErr));
             NDArray::registerSpecialUse({specArgmaxDevice}, {});
 
+            const int tokenOutBase = tokensGenerated;
+            const int prefixToStore = std::min(n, std::max(0, maxNewTokens - tokensGenerated));
+            bool tokensStoredOnDevice = false;
+
             if (useMtp) {
                 REQUIRE_TRUE(config->targetHiddenOutputIdx >= 0
                                  && config->targetHiddenOutputIdx < numPlanOutputs
@@ -6465,29 +6655,102 @@ void autoregressiveDecode(
                 const LongType retainedPredictorEnd =
                     basePosition + static_cast<LongType>(consumedCount) - 1;  // exclusive
                 LongType nextMtpPosition = basePosition + consumedCount;
-                if (retainedPredictorEnd < mtpMaskLen) {
+                const bool remaskTail = retainedPredictorEnd < mtpMaskLen;
+                if (remaskTail) {
                     REQUIRE_TRUE(retainedPredictorEnd >= 0, 0,
                                  "autoregressive_decode: CUDA MTP future-row mask start "
                                  "%lld invalid at step %d",
                                  (long long)retainedPredictorEnd, step);
-                    NDArray::prepareSpecialUse({config->mtpCausalMask}, {config->mtpCausalMask});
-                    BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(),
-                                          maskCausalRangeLauncher,
-                                          (stream, config->mtpCausalMask->specialBuffer(),
-                                           retainedPredictorEnd, mtpMaskLen,
-                                           mtpMaskLen),
-                                          SD_FLOAT_TYPES);
-                    NDArray::registerSpecialUse({config->mtpCausalMask}, {config->mtpCausalMask});
                 }
 
-                setMtpTargetCarryCuda(
-                    planOutputs[config->targetHiddenOutputIdx], carryRow);
-                // Pending-input publication reads the FINALIZED upload: when the
-                // scalar rerun flipped the winner (verify A -> rerun B), the
-                // predictor must continue with B - the token the target actually
-                // emitted - not the superseded verification token.
-                setMtpNextInputCuda(
-                    specArgmaxDevice, carryRow, nextMtpPosition);
+                if (!DSP_DIAG_ENABLED(KV_CACHE)) {
+                    NDArray* targetHiddenRows = planOutputs[config->targetHiddenOutputIdx];
+                    REQUIRE_TRUE(config->mtpPlanHandle != nullptr && config->mtpExtInputContext != nullptr
+                                     && targetHiddenRows != nullptr
+                                     && targetHiddenRows->rankOf() == 3,
+                                 0, "autoregressive_decode: target hidden output must be rank 3 for CUDA MTP");
+                    REQUIRE_TRUE(carryRow >= 0 && carryRow < targetHiddenRows->sizeAt(1)
+                                     && targetHiddenRows->strideAt(2) == 1
+                                     && config->mtpTargetHidden->lengthOf() == targetHiddenRows->sizeAt(2)
+                                     && config->mtpTargetHidden->dataType() == targetHiddenRows->dataType(),
+                                 0, "autoregressive_decode: CUDA MTP target carry row/shape/type mismatch");
+                    REQUIRE_TRUE(nextMtpPosition >= 1, 0,
+                                 "autoregressive_decode: CUDA MTP pending target position %lld maps "
+                                 "to negative predictor row",
+                                 (long long)nextMtpPosition);
+                    REQUIRE_TRUE(specArgmaxDevice != nullptr
+                                     && specArgmaxDevice->dataType() == DataType::INT64
+                                     && carryRow >= 0 && carryRow < specArgmaxDevice->lengthOf(),
+                                 0, "autoregressive_decode: invalid CUDA MTP next-token source");
+                    const LongType nextPredictorRow = nextMtpPosition - 1;
+                    const size_t rowBytes = static_cast<size_t>(targetHiddenRows->sizeAt(2))
+                                            * targetHiddenRows->sizeOfT();
+                    NDArray::prepareSpecialUse(
+                        {config->mtpTargetHidden, config->mtpInputIds,
+                         config->mtpPositionOffset, config->mtpCachePosition,
+                         remaskTail ? config->mtpCausalMask : nullptr,
+                         prefixToStore > 0 ? generatedTokenIds : nullptr},
+                        {targetHiddenRows, specArgmaxDevice,
+                         remaskTail ? config->mtpCausalMask : nullptr});
+                    const void* hiddenSrc = static_cast<const char*>(targetHiddenRows->specialBuffer())
+                                            + static_cast<size_t>(carryRow)
+                                                  * targetHiddenRows->strideAt(1)
+                                                  * targetHiddenRows->sizeOfT();
+                    void* genTokensDst = (prefixToStore > 0)
+                        ? static_cast<void*>(static_cast<char*>(generatedTokenIds->specialBuffer())
+                                             + static_cast<size_t>(tokenOutBase) * sizeof(LongType))
+                        : nullptr;
+                    if (remaskTail) {
+                        BUILD_SINGLE_SELECTOR(
+                            config->mtpCausalMask->dataType(), mtpPostRepairEmitLauncher,
+                            (stream, config->mtpCausalMask->specialBuffer(),
+                             retainedPredictorEnd, mtpMaskLen, mtpMaskLen,
+                             config->mtpTargetHidden->specialBuffer(), hiddenSrc, rowBytes,
+                             config->mtpInputIds->specialBuffer(), specArgmaxDevice->specialBuffer(),
+                             static_cast<LongType>(carryRow),
+                             config->mtpPositionOffset->specialBuffer(),
+                             config->mtpCachePosition->specialBuffer(),
+                             nextPredictorRow, genTokensDst, static_cast<LongType>(prefixToStore)),
+                            SD_FLOAT_TYPES);
+                    } else {
+                        mtpPostRepairEmitLauncher<float>(
+                            stream, nullptr, 0, 0, 0,
+                            config->mtpTargetHidden->specialBuffer(), hiddenSrc, rowBytes,
+                            config->mtpInputIds->specialBuffer(), specArgmaxDevice->specialBuffer(),
+                            static_cast<LongType>(carryRow),
+                            config->mtpPositionOffset->specialBuffer(),
+                            config->mtpCachePosition->specialBuffer(),
+                            nextPredictorRow, genTokensDst, static_cast<LongType>(prefixToStore));
+                    }
+                    NDArray::registerSpecialUse(
+                        {config->mtpTargetHidden, config->mtpInputIds,
+                         config->mtpPositionOffset, config->mtpCachePosition,
+                         remaskTail ? config->mtpCausalMask : nullptr,
+                         prefixToStore > 0 ? generatedTokenIds : nullptr},
+                        {targetHiddenRows, specArgmaxDevice,
+                         remaskTail ? config->mtpCausalMask : nullptr});
+                    tokensStoredOnDevice = true;
+                } else {
+                    if (remaskTail) {
+                        NDArray::prepareSpecialUse({config->mtpCausalMask}, {config->mtpCausalMask});
+                        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(),
+                                              maskCausalRangeLauncher,
+                                              (stream, config->mtpCausalMask->specialBuffer(),
+                                               retainedPredictorEnd, mtpMaskLen,
+                                               mtpMaskLen),
+                                              SD_FLOAT_TYPES);
+                        NDArray::registerSpecialUse({config->mtpCausalMask}, {config->mtpCausalMask});
+                    }
+
+                    setMtpTargetCarryCuda(
+                        planOutputs[config->targetHiddenOutputIdx], carryRow);
+                    // Pending-input publication reads the FINALIZED upload: when the
+                    // scalar rerun flipped the winner (verify A -> rerun B), the
+                    // predictor must continue with B - the token the target actually
+                    // emitted - not the superseded verification token.
+                    setMtpNextInputCuda(
+                        specArgmaxDevice, carryRow, nextMtpPosition);
+                }
             }
 
             // (Finalized-emission reconstruction, acceptance counting, and the
@@ -6498,9 +6761,7 @@ void autoregressiveDecode(
             // -- Store accepted tokens to generatedTokenIds ------------------------
             // Coalesce the contiguous [0..storedCount) prefix into one D2D copy
             // instead of issuing one 8-byte memcpyAsync per emitted token.
-            const int tokenOutBase = tokensGenerated;
-            const int prefixToStore = std::min(n, std::max(0, maxNewTokens - tokensGenerated));
-            if (prefixToStore > 0) {
+            if (prefixToStore > 0 && !tokensStoredOnDevice) {
                 NDArray::prepareSpecialUse({generatedTokenIds}, {specArgmaxDevice});
                 void* dstPtr = static_cast<char*>(generatedTokenIds->specialBuffer())
                                + static_cast<size_t>(tokenOutBase) * sizeof(LongType);
