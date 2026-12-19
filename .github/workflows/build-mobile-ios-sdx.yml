@@ -197,8 +197,8 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${MIN_IOS}" \
             -DCMAKE_C_COMPILER_LAUNCHER="${LAUNCHER}" \
             -DCMAKE_CXX_COMPILER_LAUNCHER="${LAUNCHER}" \
-            -DCHUNK_TARGET_INSTANTIATIONS=8 \
-            -DMULTI_PASS_CHUNK_SIZE=40 \
+            -DCHUNK_TARGET_INSTANTIATIONS=3 \
+            -DMULTI_PASS_CHUNK_SIZE=25 \
             -DSD_CPU=ON \
             -DSD_IOS_BUILD=ON \
             -DSD_ALL_OPS=ON \
