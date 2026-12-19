@@ -2159,6 +2159,616 @@ struct VulkanWideIntegerPass : public mlir::PassWrapper<VulkanWideIntegerPass, m
   }
 };
 
+// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+//  8- and 16-bit integer / BOOL scalar compute on devices without shaderInt8 / shaderInt16 (e.g. Raspberry Pi 4B
+//  Broadcom V3D 4.2.14.0: storage8=yes, storage16=yes, int8=no, int16=no, fp16=no, fp64=no, int64=no).
+//
+//  MLIR's MemRefToSPIRV emulates memref<...xi8> and memref<...xi16> storage buffers as packed 32-bit words via
+//  bit-field extraction and atomic insert (emulateLT32BitScalarTypes), but ArithToSPIRV rejects unsigned i8/i16 ops
+//  ("bitwidth emulation is not implemented yet on unsigned op") and does not preserve 8/16-bit wrap-around or signed
+//  semantics on signed i8/i16 ops. This pass promotes every scalar (and register-tile vector) i8 (when !Int8) and i16
+//  (when !Int16) computation to canonical zero-extended i32 ([0, (1<<W)-1], high 32-W bits == 0), preserving bit-exact
+//  8/16-bit wrap-around, signedness, comparisons, conversions and BOOL truth values while leaving memref<...xi8>/i16
+//  loads and stores at the memory boundary bridged by arith.extui (iW -> i32) and arith.trunci (i32 -> iW).
+// ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+bool isEmulatedNarrowScalar(mlir::Type type, bool emulateInt8, bool emulateInt16) {
+  auto integer = llvm::dyn_cast<mlir::IntegerType>(type);
+  if (!integer || !integer.isSignless()) return false;
+  const unsigned w = integer.getWidth();
+  return (emulateInt8 && w == 8) || (emulateInt16 && w == 16);
+}
+
+bool isEmulatedNarrowValueType(mlir::Type type, bool emulateInt8, bool emulateInt16) {
+  if (isEmulatedNarrowScalar(type, emulateInt8, emulateInt16)) return true;
+  if (auto vec = llvm::dyn_cast<mlir::VectorType>(type))
+    return isEmulatedNarrowScalar(vec.getElementType(), emulateInt8, emulateInt16);
+  return false;
+}
+
+unsigned narrowScalarBitWidth(mlir::Type type) {
+  if (auto integer = llvm::dyn_cast<mlir::IntegerType>(type)) return integer.getWidth();
+  if (auto vec = llvm::dyn_cast<mlir::VectorType>(type)) {
+    if (auto elem = llvm::dyn_cast<mlir::IntegerType>(vec.getElementType())) return elem.getWidth();
+  }
+  return 0;
+}
+
+mlir::Type promotedNarrowValueType(mlir::Type type, bool emulateInt8, bool emulateInt16) {
+  if (isEmulatedNarrowScalar(type, emulateInt8, emulateInt16)) return mlir::IntegerType::get(type.getContext(), 32);
+  if (auto vec = llvm::dyn_cast<mlir::VectorType>(type)) {
+    if (isEmulatedNarrowScalar(vec.getElementType(), emulateInt8, emulateInt16)) {
+      return mlir::VectorType::get(vec.getShape(), mlir::IntegerType::get(type.getContext(), 32));
+    }
+  }
+  return type;
+}
+
+bool opHasNarrowScalarIO(mlir::Operation* op, bool emulateInt8, bool emulateInt16) {
+  for (mlir::Type t : op->getOperandTypes())
+    if (isEmulatedNarrowValueType(t, emulateInt8, emulateInt16)) return true;
+  for (mlir::Type t : op->getResultTypes())
+    if (isEmulatedNarrowValueType(t, emulateInt8, emulateInt16)) return true;
+  return false;
+}
+
+bool isSignedNarrowCmp(mlir::arith::CmpIPredicate pred) {
+  switch (pred) {
+    case mlir::arith::CmpIPredicate::slt:
+    case mlir::arith::CmpIPredicate::sle:
+    case mlir::arith::CmpIPredicate::sgt:
+    case mlir::arith::CmpIPredicate::sge: return true;
+    default: return false;
+  }
+}
+
+bool isNarrowRetypedOnly(mlir::Operation* op, bool emulateInt8, bool emulateInt16) {
+  if (llvm::isa<mlir::arith::SelectOp, mlir::arith::AndIOp, mlir::arith::OrIOp, mlir::arith::XOrIOp,
+                mlir::arith::DivUIOp, mlir::arith::CeilDivUIOp, mlir::arith::RemUIOp, mlir::arith::ShRUIOp,
+                mlir::arith::MinUIOp, mlir::arith::MaxUIOp, mlir::arith::UIToFPOp, mlir::math::CtPopOp,
+                mlir::gpu::ShuffleOp, mlir::func::CallOp, mlir::func::ReturnOp, mlir::spirv::CompositeConstructOp,
+                mlir::spirv::CompositeExtractOp>(op))
+    return true;
+  if (auto cmp = llvm::dyn_cast<mlir::arith::CmpIOp>(op)) return !isSignedNarrowCmp(cmp.getPredicate());
+  if (llvm::isa_and_nonnull<mlir::scf::SCFDialect>(op->getDialect())) return true;
+  // MemRef descriptor/metadata ops only carry memref<...xiW>, never narrow scalar operands/results.
+  if (llvm::isa<mlir::memref::DimOp, mlir::memref::SubViewOp, mlir::memref::CastOp, mlir::memref::ReinterpretCastOp,
+                mlir::memref::AllocOp, mlir::memref::AllocaOp, mlir::memref::DeallocOp,
+                mlir::memref::ExtractStridedMetadataOp>(op))
+    return !opHasNarrowScalarIO(op, emulateInt8, emulateInt16);
+  return false;
+}
+
+bool isNarrowReplacedOp(mlir::Operation* op) {
+  if (llvm::isa<mlir::arith::ConstantOp, mlir::arith::AddIOp, mlir::arith::SubIOp, mlir::arith::MulIOp,
+                mlir::arith::ShLIOp, mlir::arith::DivSIOp, mlir::arith::CeilDivSIOp, mlir::arith::FloorDivSIOp,
+                mlir::arith::RemSIOp, mlir::arith::ShRSIOp, mlir::arith::MinSIOp, mlir::arith::MaxSIOp,
+                mlir::arith::SIToFPOp, mlir::arith::FPToSIOp, mlir::arith::FPToUIOp, mlir::arith::ExtUIOp,
+                mlir::arith::ExtSIOp, mlir::arith::TruncIOp, mlir::arith::IndexCastOp, mlir::arith::IndexCastUIOp,
+                mlir::arith::AddUIExtendedOp, mlir::arith::MulUIExtendedOp, mlir::arith::MulSIExtendedOp,
+                mlir::math::AbsIOp, mlir::math::CountLeadingZerosOp, mlir::math::CountTrailingZerosOp>(op))
+    return true;
+  if (auto cmp = llvm::dyn_cast<mlir::arith::CmpIOp>(op)) return isSignedNarrowCmp(cmp.getPredicate());
+  return false;
+}
+
+mlir::Value maskNarrowI32(mlir::OpBuilder& b, mlir::Location loc, mlir::Value v32, unsigned width) {
+  const uint32_t mask = (width >= 32u) ? 0xFFFFFFFFu : ((uint32_t{1} << width) - 1u);
+  mlir::Value maskConst = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(mask), 32);
+  return b.create<mlir::arith::AndIOp>(loc, v32, maskConst);
+}
+
+mlir::Value sextNarrowI32(mlir::OpBuilder& b, mlir::Location loc, mlir::Value v32, unsigned width) {
+  const int32_t shiftAmt = static_cast<int32_t>(32u - width);
+  mlir::Value shift = b.create<mlir::arith::ConstantIntOp>(loc, shiftAmt, 32);
+  mlir::Value shl = b.create<mlir::arith::ShLIOp>(loc, v32, shift);
+  return b.create<mlir::arith::ShRSIOp>(loc, shl, shift);
+}
+
+struct NarrowOpRecord {
+  mlir::Operation* op = nullptr;
+  llvm::SmallVector<mlir::Type, 4> origOperandTypes;
+  llvm::SmallVector<mlir::Type, 2> origResultTypes;
+};
+
+struct VulkanNarrowIntegerPass
+    : public mlir::PassWrapper<VulkanNarrowIntegerPass, mlir::OperationPass<mlir::ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanNarrowIntegerPass)
+
+  explicit VulkanNarrowIntegerPass(std::function<bool(mlir::OpPassManager&, const char*)> cleanup = {})
+      : cleanup_(std::move(cleanup)) {}
+
+  llvm::StringRef getArgument() const override { return "vulkan-narrow-integer"; }
+  llvm::StringRef getDescription() const override {
+    return "Emulate 8- and 16-bit integer/BOOL scalar compute in 32-bit integers for Vulkan targets without "
+           "shaderInt8 or shaderInt16";
+  }
+
+  void getDependentDialects(mlir::DialectRegistry& registry) const override {
+    registry.insert<mlir::arith::ArithDialect, mlir::math::MathDialect, mlir::scf::SCFDialect,
+                    mlir::memref::MemRefDialect, mlir::func::FuncDialect, mlir::gpu::GPUDialect,
+                    mlir::vector::VectorDialect>();
+  }
+
+  void runOnOperation() override {
+    mlir::ModuleOp module = getOperation();
+    mlir::spirv::TargetEnv targetEnv(mlir::spirv::lookupTargetEnvOrDefault(module.getOperation()));
+    const bool emulateInt8 = !targetEnv.allows(mlir::spirv::Capability::Int8);
+    const bool emulateInt16 = !targetEnv.allows(mlir::spirv::Capability::Int16);
+    if (!emulateInt8 && !emulateInt16) return;
+
+    bool valid = true;
+    bool any = false;
+    llvm::SmallVector<std::pair<mlir::memref::LoadOp, mlir::Type>, 16> narrowLoads;
+    llvm::SmallVector<std::pair<mlir::memref::StoreOp, mlir::Type>, 16> narrowStores;
+    llvm::SmallVector<NarrowOpRecord, 32> worklist;
+
+    module.walk<mlir::WalkOrder::PreOrder>([&](mlir::Operation* op) {
+      if (auto load = llvm::dyn_cast<mlir::memref::LoadOp>(op)) {
+        if (isEmulatedNarrowScalar(load.getType(), emulateInt8, emulateInt16)) {
+          any = true;
+          narrowLoads.push_back({load, load.getType()});
+        }
+        return;
+      }
+      if (auto store = llvm::dyn_cast<mlir::memref::StoreOp>(op)) {
+        mlir::Type valTy = store.getValueToStore().getType();
+        if (isEmulatedNarrowScalar(valTy, emulateInt8, emulateInt16)) {
+          any = true;
+          narrowStores.push_back({store, valTy});
+        }
+        return;
+      }
+      if (!opHasNarrowScalarIO(op, emulateInt8, emulateInt16)) return;
+      any = true;
+      if (isNarrowReplacedOp(op)) {
+        // Scalar arithmetic only; composite vector ops (CompositeConstruct/Extract) are in isNarrowRetypedOnly.
+        for (mlir::Type t : op->getOperandTypes()) {
+          if (llvm::isa<mlir::VectorType>(t) && isEmulatedNarrowValueType(t, emulateInt8, emulateInt16)) {
+            op->emitOpError("holds a narrow-integer vector in arithmetic: VulkanNarrowIntegerPass is scalar");
+            valid = false;
+            return;
+          }
+        }
+        for (mlir::Type t : op->getResultTypes()) {
+          if (llvm::isa<mlir::VectorType>(t) && isEmulatedNarrowValueType(t, emulateInt8, emulateInt16)) {
+            op->emitOpError("produces a narrow-integer vector in arithmetic: VulkanNarrowIntegerPass is scalar");
+            valid = false;
+            return;
+          }
+        }
+        NarrowOpRecord rec;
+        rec.op = op;
+        rec.origOperandTypes.assign(op->getOperandTypes().begin(), op->getOperandTypes().end());
+        rec.origResultTypes.assign(op->getResultTypes().begin(), op->getResultTypes().end());
+        worklist.push_back(std::move(rec));
+        return;
+      }
+      if (isNarrowRetypedOnly(op, emulateInt8, emulateInt16)) return;
+      op->emitOpError("on narrow integer (i8/i16) has no VulkanNarrowIntegerPass lowering on a device without "
+                      "shaderInt8/shaderInt16");
+      valid = false;
+    });
+
+    module.walk([&](mlir::Block* block) {
+      for (mlir::BlockArgument arg : block->getArguments())
+        if (isEmulatedNarrowValueType(arg.getType(), emulateInt8, emulateInt16)) any = true;
+    });
+
+    if (!valid) {
+      signalPassFailure();
+      return;
+    }
+    if (!any) return;
+
+    // 1. Bridge narrow memref.load results to canonical zero-extended i32 via arith.extui.
+    llvm::DenseSet<mlir::Operation*> boundaryExtOps;
+    for (auto& [load, origTy] : narrowLoads) {
+      mlir::OpBuilder b(load->getContext());
+      b.setInsertionPointAfter(load);
+      mlir::Value ext = b.create<mlir::arith::ExtUIOp>(load.getLoc(), b.getI32Type(), load.getResult());
+      boundaryExtOps.insert(ext.getDefiningOp());
+      load.getResult().replaceAllUsesExcept(ext, ext.getDefiningOp());
+    }
+
+    // 2. Retype block arguments, func.func signatures, and structural/passthrough op results in place.
+    module.walk([&](mlir::Block* block) {
+      for (mlir::BlockArgument arg : block->getArguments()) {
+        if (isEmulatedNarrowValueType(arg.getType(), emulateInt8, emulateInt16)) {
+          arg.setType(promotedNarrowValueType(arg.getType(), emulateInt8, emulateInt16));
+        }
+      }
+    });
+    module.walk([&](mlir::func::FuncOp fn) {
+      llvm::SmallVector<mlir::Type, 4> inputs;
+      bool changed = false;
+      for (mlir::Type t : fn.getFunctionType().getInputs()) {
+        mlir::Type nt = promotedNarrowValueType(t, emulateInt8, emulateInt16);
+        changed |= (nt != t);
+        inputs.push_back(nt);
+      }
+      llvm::SmallVector<mlir::Type, 2> results;
+      for (mlir::Type t : fn.getFunctionType().getResults()) {
+        mlir::Type nt = promotedNarrowValueType(t, emulateInt8, emulateInt16);
+        changed |= (nt != t);
+        results.push_back(nt);
+      }
+      if (changed) fn.setType(mlir::FunctionType::get(fn.getContext(), inputs, results));
+    });
+    module.walk([&](mlir::Operation* op) {
+      if (boundaryExtOps.contains(op)) return;
+      if (llvm::isa<mlir::memref::LoadOp, mlir::memref::StoreOp>(op)) return;
+      if (!isNarrowRetypedOnly(op, emulateInt8, emulateInt16)) return;
+      for (mlir::OpResult res : op->getResults()) {
+        if (isEmulatedNarrowValueType(res.getType(), emulateInt8, emulateInt16)) {
+          res.setType(promotedNarrowValueType(res.getType(), emulateInt8, emulateInt16));
+        }
+      }
+    });
+
+    // 3. Lower every recorded arithmetic / comparison / conversion op in program order.
+    for (const NarrowOpRecord& rec : worklist) {
+      mlir::Operation* op = rec.op;
+      mlir::OpBuilder b(op);
+      const mlir::Location loc = op->getLoc();
+      mlir::Type i32 = b.getI32Type();
+
+      if (auto cst = llvm::dyn_cast<mlir::arith::ConstantOp>(op)) {
+        auto intAttr = llvm::dyn_cast<mlir::IntegerAttr>(cst.getValue());
+        if (!intAttr) {
+          op->emitOpError("non-integer constant on narrow integer type");
+          signalPassFailure();
+          return;
+        }
+        const int32_t zextVal = static_cast<int32_t>(intAttr.getValue().getZExtValue());
+        mlir::Value repl = b.create<mlir::arith::ConstantIntOp>(loc, zextVal, 32);
+        cst.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto add = llvm::dyn_cast<mlir::arith::AddIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value sum = b.create<mlir::arith::AddIOp>(loc, add.getLhs(), add.getRhs());
+        add.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, sum, w));
+        op->erase();
+        continue;
+      }
+      if (auto sub = llvm::dyn_cast<mlir::arith::SubIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value diff = b.create<mlir::arith::SubIOp>(loc, sub.getLhs(), sub.getRhs());
+        sub.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, diff, w));
+        op->erase();
+        continue;
+      }
+      if (auto mul = llvm::dyn_cast<mlir::arith::MulIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value prod = b.create<mlir::arith::MulIOp>(loc, mul.getLhs(), mul.getRhs());
+        mul.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, prod, w));
+        op->erase();
+        continue;
+      }
+      if (auto shl = llvm::dyn_cast<mlir::arith::ShLIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value shifted = b.create<mlir::arith::ShLIOp>(loc, shl.getLhs(), shl.getRhs());
+        shl.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, shifted, w));
+        op->erase();
+        continue;
+      }
+
+      if (auto cmp = llvm::dyn_cast<mlir::arith::CmpIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origOperandTypes[0]);
+        mlir::Value lhs = sextNarrowI32(b, loc, cmp.getLhs(), w);
+        mlir::Value rhs = sextNarrowI32(b, loc, cmp.getRhs(), w);
+        mlir::Value repl = b.create<mlir::arith::CmpIOp>(loc, cmp.getPredicate(), lhs, rhs);
+        cmp.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto div = llvm::dyn_cast<mlir::arith::DivSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value q = b.create<mlir::arith::DivSIOp>(loc, sextNarrowI32(b, loc, div.getLhs(), w),
+                                                       sextNarrowI32(b, loc, div.getRhs(), w));
+        div.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, q, w));
+        op->erase();
+        continue;
+      }
+      if (auto cdiv = llvm::dyn_cast<mlir::arith::CeilDivSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value q = b.create<mlir::arith::CeilDivSIOp>(loc, sextNarrowI32(b, loc, cdiv.getLhs(), w),
+                                                           sextNarrowI32(b, loc, cdiv.getRhs(), w));
+        cdiv.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, q, w));
+        op->erase();
+        continue;
+      }
+      if (auto fdiv = llvm::dyn_cast<mlir::arith::FloorDivSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value q = b.create<mlir::arith::FloorDivSIOp>(loc, sextNarrowI32(b, loc, fdiv.getLhs(), w),
+                                                            sextNarrowI32(b, loc, fdiv.getRhs(), w));
+        fdiv.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, q, w));
+        op->erase();
+        continue;
+      }
+      if (auto rem = llvm::dyn_cast<mlir::arith::RemSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value r = b.create<mlir::arith::RemSIOp>(loc, sextNarrowI32(b, loc, rem.getLhs(), w),
+                                                       sextNarrowI32(b, loc, rem.getRhs(), w));
+        rem.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, r, w));
+        op->erase();
+        continue;
+      }
+      if (auto shrsi = llvm::dyn_cast<mlir::arith::ShRSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        // Shift amount rhs is already canonical unsigned [0, (1<<w)-1]; sign-extend only lhs.
+        mlir::Value s = b.create<mlir::arith::ShRSIOp>(loc, sextNarrowI32(b, loc, shrsi.getLhs(), w), shrsi.getRhs());
+        shrsi.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, s, w));
+        op->erase();
+        continue;
+      }
+      if (auto mins = llvm::dyn_cast<mlir::arith::MinSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value m = b.create<mlir::arith::MinSIOp>(loc, sextNarrowI32(b, loc, mins.getLhs(), w),
+                                                       sextNarrowI32(b, loc, mins.getRhs(), w));
+        mins.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, m, w));
+        op->erase();
+        continue;
+      }
+      if (auto maxs = llvm::dyn_cast<mlir::arith::MaxSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value m = b.create<mlir::arith::MaxSIOp>(loc, sextNarrowI32(b, loc, maxs.getLhs(), w),
+                                                       sextNarrowI32(b, loc, maxs.getRhs(), w));
+        maxs.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, m, w));
+        op->erase();
+        continue;
+      }
+      if (auto absi = llvm::dyn_cast<mlir::math::AbsIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value a = b.create<mlir::math::AbsIOp>(loc, sextNarrowI32(b, loc, absi.getOperand(), w));
+        absi.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, a, w));
+        op->erase();
+        continue;
+      }
+      if (auto ctlz = llvm::dyn_cast<mlir::math::CountLeadingZerosOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value lz32 = b.create<mlir::math::CountLeadingZerosOp>(loc, ctlz.getOperand());
+        mlir::Value bias = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(32u - w), 32);
+        ctlz.getResult().replaceAllUsesWith(b.create<mlir::arith::SubIOp>(loc, lz32, bias));
+        op->erase();
+        continue;
+      }
+      if (auto cttz = llvm::dyn_cast<mlir::math::CountTrailingZerosOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value sentinel = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(uint32_t{1} << w), 32);
+        mlir::Value guarded = b.create<mlir::arith::OrIOp>(loc, cttz.getOperand(), sentinel);
+        cttz.getResult().replaceAllUsesWith(b.create<mlir::math::CountTrailingZerosOp>(loc, guarded));
+        op->erase();
+        continue;
+      }
+
+      if (auto addExt = llvm::dyn_cast<mlir::arith::AddUIExtendedOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        const uint32_t mask = (uint32_t{1} << w) - 1u;
+        mlir::Value sum = b.create<mlir::arith::AddIOp>(loc, addExt.getLhs(), addExt.getRhs());
+        mlir::Value maskConst = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(mask), 32);
+        mlir::Value lo = b.create<mlir::arith::AndIOp>(loc, sum, maskConst);
+        mlir::Value carry = b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ugt, sum, maskConst);
+        addExt.getSum().replaceAllUsesWith(lo);
+        addExt.getOverflow().replaceAllUsesWith(carry);
+        op->erase();
+        continue;
+      }
+      if (auto mulu = llvm::dyn_cast<mlir::arith::MulUIExtendedOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value prod = b.create<mlir::arith::MulIOp>(loc, mulu.getLhs(), mulu.getRhs());
+        mlir::Value lo = maskNarrowI32(b, loc, prod, w);
+        mlir::Value shift = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(w), 32);
+        mlir::Value hi = maskNarrowI32(b, loc, b.create<mlir::arith::ShRUIOp>(loc, prod, shift), w);
+        mulu.getLow().replaceAllUsesWith(lo);
+        mulu.getHigh().replaceAllUsesWith(hi);
+        op->erase();
+        continue;
+      }
+      if (auto muls = llvm::dyn_cast<mlir::arith::MulSIExtendedOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value prod = b.create<mlir::arith::MulIOp>(loc, sextNarrowI32(b, loc, muls.getLhs(), w),
+                                                         sextNarrowI32(b, loc, muls.getRhs(), w));
+        mlir::Value lo = maskNarrowI32(b, loc, prod, w);
+        mlir::Value shift = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(w), 32);
+        mlir::Value hi = maskNarrowI32(b, loc, b.create<mlir::arith::ShRSIOp>(loc, prod, shift), w);
+        muls.getLow().replaceAllUsesWith(lo);
+        muls.getHigh().replaceAllUsesWith(hi);
+        op->erase();
+        continue;
+      }
+
+      if (auto sitofp = llvm::dyn_cast<mlir::arith::SIToFPOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origOperandTypes[0]);
+        mlir::Value repl =
+            b.create<mlir::arith::SIToFPOp>(loc, rec.origResultTypes[0], sextNarrowI32(b, loc, sitofp.getIn(), w));
+        sitofp.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+      if (auto fptosi = llvm::dyn_cast<mlir::arith::FPToSIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value wide = b.create<mlir::arith::FPToSIOp>(loc, i32, fptosi.getIn());
+        fptosi.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, wide, w));
+        op->erase();
+        continue;
+      }
+      if (auto fptoui = llvm::dyn_cast<mlir::arith::FPToUIOp>(op)) {
+        const unsigned w = narrowScalarBitWidth(rec.origResultTypes[0]);
+        mlir::Value wide = b.create<mlir::arith::FPToUIOp>(loc, i32, fptoui.getIn());
+        fptoui.getResult().replaceAllUsesWith(maskNarrowI32(b, loc, wide, w));
+        op->erase();
+        continue;
+      }
+
+      if (auto extui = llvm::dyn_cast<mlir::arith::ExtUIOp>(op)) {
+        const mlir::Type origSrc = rec.origOperandTypes[0];
+        const mlir::Type origDst = rec.origResultTypes[0];
+        const bool srcNarrow = isEmulatedNarrowScalar(origSrc, emulateInt8, emulateInt16);
+        const bool dstNarrow = isEmulatedNarrowScalar(origDst, emulateInt8, emulateInt16);
+        mlir::Value in = extui.getIn();
+        mlir::Value repl;
+        if (!srcNarrow && dstNarrow) {
+          // e.g. i1 -> iW (or native i8 -> emulated i16): zero-extend directly into canonical i32.
+          repl = (in.getType() == i32) ? in : mlir::Value(b.create<mlir::arith::ExtUIOp>(loc, i32, in));
+        } else if (srcNarrow && dstNarrow) {
+          // Emulated i8 -> emulated i16: already canonical zero-extended i32 in [0, 255].
+          repl = in;
+        } else {
+          // srcNarrow -> non-narrow dst (native i16, i32, or i64).
+          const unsigned dstW = narrowScalarBitWidth(origDst);
+          if (dstW == 32) {
+            repl = in;
+          } else if (dstW > 32) {
+            repl = b.create<mlir::arith::ExtUIOp>(loc, origDst, in);
+          } else {
+            repl = b.create<mlir::arith::TruncIOp>(loc, origDst, in);
+          }
+        }
+        extui.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto extsi = llvm::dyn_cast<mlir::arith::ExtSIOp>(op)) {
+        const mlir::Type origSrc = rec.origOperandTypes[0];
+        const mlir::Type origDst = rec.origResultTypes[0];
+        const bool srcNarrow = isEmulatedNarrowScalar(origSrc, emulateInt8, emulateInt16);
+        const bool dstNarrow = isEmulatedNarrowScalar(origDst, emulateInt8, emulateInt16);
+        const unsigned srcW = narrowScalarBitWidth(origSrc);
+        const unsigned dstW = narrowScalarBitWidth(origDst);
+        mlir::Value in = extsi.getIn();
+        mlir::Value repl;
+        if (srcW == 1 && dstNarrow) {
+          const uint32_t mask = (uint32_t{1} << dstW) - 1u;
+          mlir::Value ones = b.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(mask), 32);
+          mlir::Value zero = b.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
+          repl = b.create<mlir::arith::SelectOp>(loc, in, ones, zero);
+        } else if (!srcNarrow && dstNarrow) {
+          mlir::Value s = b.create<mlir::arith::ExtSIOp>(loc, i32, in);
+          repl = maskNarrowI32(b, loc, s, dstW);
+        } else if (srcNarrow && dstNarrow) {
+          repl = maskNarrowI32(b, loc, sextNarrowI32(b, loc, in, srcW), dstW);
+        } else {
+          mlir::Value s = sextNarrowI32(b, loc, in, srcW);
+          if (dstW == 32) {
+            repl = s;
+          } else if (dstW > 32) {
+            repl = b.create<mlir::arith::ExtSIOp>(loc, origDst, s);
+          } else {
+            repl = b.create<mlir::arith::TruncIOp>(loc, origDst, s);
+          }
+        }
+        extsi.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto trunci = llvm::dyn_cast<mlir::arith::TruncIOp>(op)) {
+        const mlir::Type origSrc = rec.origOperandTypes[0];
+        const mlir::Type origDst = rec.origResultTypes[0];
+        const bool srcNarrow = isEmulatedNarrowScalar(origSrc, emulateInt8, emulateInt16);
+        const bool dstNarrow = isEmulatedNarrowScalar(origDst, emulateInt8, emulateInt16);
+        const unsigned dstW = narrowScalarBitWidth(origDst);
+        mlir::Value in = trunci.getIn();
+        mlir::Value repl;
+        if (srcNarrow && !dstNarrow) {
+          // e.g. iW -> i1 (or emulated i16 -> native i8)
+          repl = b.create<mlir::arith::TruncIOp>(loc, origDst, in);
+        } else if (srcNarrow && dstNarrow) {
+          // emulated i16 -> emulated i8
+          repl = maskNarrowI32(b, loc, in, dstW);
+        } else {
+          // non-narrow src (i64, i32, or native i16) -> emulated iW
+          mlir::Value as32 = in;
+          const unsigned srcW = narrowScalarBitWidth(origSrc);
+          if (srcW > 32) {
+            as32 = b.create<mlir::arith::TruncIOp>(loc, i32, in);
+          } else if (srcW < 32) {
+            as32 = b.create<mlir::arith::ExtUIOp>(loc, i32, in);
+          }
+          repl = maskNarrowI32(b, loc, as32, dstW);
+        }
+        trunci.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto idxCast = llvm::dyn_cast<mlir::arith::IndexCastOp>(op)) {
+        const mlir::Type origSrc = rec.origOperandTypes[0];
+        const mlir::Type origDst = rec.origResultTypes[0];
+        mlir::Value repl;
+        if (isEmulatedNarrowScalar(origSrc, emulateInt8, emulateInt16)) {
+          repl = b.create<mlir::arith::IndexCastOp>(
+              loc, origDst, sextNarrowI32(b, loc, idxCast.getIn(), narrowScalarBitWidth(origSrc)));
+        } else {
+          mlir::Value as32 = b.create<mlir::arith::IndexCastOp>(loc, i32, idxCast.getIn());
+          repl = maskNarrowI32(b, loc, as32, narrowScalarBitWidth(origDst));
+        }
+        idxCast.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      if (auto idxCastUi = llvm::dyn_cast<mlir::arith::IndexCastUIOp>(op)) {
+        const mlir::Type origSrc = rec.origOperandTypes[0];
+        const mlir::Type origDst = rec.origResultTypes[0];
+        mlir::Value repl;
+        if (isEmulatedNarrowScalar(origSrc, emulateInt8, emulateInt16)) {
+          repl = b.create<mlir::arith::IndexCastUIOp>(loc, origDst, idxCastUi.getIn());
+        } else {
+          mlir::Value as32 = b.create<mlir::arith::IndexCastUIOp>(loc, i32, idxCastUi.getIn());
+          repl = maskNarrowI32(b, loc, as32, narrowScalarBitWidth(origDst));
+        }
+        idxCastUi.getResult().replaceAllUsesWith(repl);
+        op->erase();
+        continue;
+      }
+
+      op->emitOpError("unexpected narrow-integer op in VulkanNarrowIntegerPass worklist");
+      signalPassFailure();
+      return;
+    }
+
+    // 4. Bridge canonical i32 values back to narrow memref.store operands via arith.trunci.
+    llvm::DenseSet<mlir::Operation*> boundaryTruncOps;
+    for (auto& [store, origTy] : narrowStores) {
+      mlir::OpBuilder b(store);
+      mlir::Value trunc = b.create<mlir::arith::TruncIOp>(store.getLoc(), origTy, store.getValueToStore());
+      boundaryTruncOps.insert(trunc.getDefiningOp());
+      store.getValueMutable().assign(trunc);
+    }
+
+    // 5. Verify no non-boundary scalar narrow integer remains anywhere in the module.
+    bool leftover = false;
+    module.walk([&](mlir::Operation* op) {
+      if (llvm::isa<mlir::memref::LoadOp, mlir::memref::StoreOp>(op)) return;
+      if (boundaryExtOps.contains(op) || boundaryTruncOps.contains(op)) return;
+      if (!opHasNarrowScalarIO(op, emulateInt8, emulateInt16)) return;
+      op->emitOpError("still holds a narrow integer (i8/i16) after VulkanNarrowIntegerPass");
+      leftover = true;
+    });
+    if (leftover) {
+      signalPassFailure();
+      return;
+    }
+
+    if (cleanup_) {
+      mlir::OpPassManager nestedPm(mlir::ModuleOp::getOperationName());
+      if (!cleanup_(nestedPm, "after narrow integer emulation") || mlir::failed(runPipeline(nestedPm, module))) {
+        signalPassFailure();
+      }
+    }
+  }
+
+ private:
+  std::function<bool(mlir::OpPassManager&, const char*)> cleanup_;
+};
+
 }  // namespace
 
 std::unique_ptr<mlir::Pass> createVulkanSoftFloat64Pass() { return std::make_unique<VulkanSoftFloat64Pass>(); }
@@ -2637,6 +3247,14 @@ bool addSpirvLegalizationPasses(mlir::PassManager& pm, mlir::ModuleOp module,
     sd::mlirpasses::addHalfSoftwareLowering(pm, stage.producer, &kernelspec::spirvSubgroupBitMover,
                                             &kernelspec::populateHalfBitsConversionPatterns);
     if (!cleanup("after the HALF software lowering")) return false;
+  }
+  // 8- and 16-bit integer / BOOL scalar compute on devices without shaderInt8 or shaderInt16 (e.g. Raspberry Pi 4B
+  // Broadcom V3D 4.2): promote all i8 (when !int8) and i16 (when !int16) compute ops to exact 32-bit integer arithmetic
+  // while leaving memref<...xi8/i16> boundary loads/stores for MemRefToSPIRV's packed 32-bit word emulation. Placed
+  // before VulkanSubnormalArithmeticPass (and running cleanup only when narrow-int ops exist) so pure-f32 shaders pay
+  // zero Canonicalizer cost over soft-subnormal expansions.
+  if (!profile.int8 || !profile.int16) {
+    pm.addPass(std::make_unique<VulkanNarrowIntegerPass>(stage.cleanup));
   }
   // Uniform subnormals (ADR-0177 amendment) for each hardware width whose subnormals the target flushes, after the
   // bf16 / half lowerings (their compute is f32 by then) and before the conversion legalizations, which own extf /

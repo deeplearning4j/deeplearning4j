@@ -382,7 +382,11 @@ void removeCapability(DeviceProfile& profile, DeviceCapability capability) {
       break;
     case DeviceCapability::INT8:
       profile.int8 = false;
-      withoutTypes(profile.computeTypes, {DataType::BOOL, DataType::INT8, DataType::UINT8});
+      // Vulkan lowers BOOL/INT8/UINT8 compute via VulkanNarrowIntegerPass when shaderInt8 is absent,
+      // so removing INT8 disables the hardware capability without dropping compute admission on Vulkan.
+      if (profile.engine != kEngineVulkan) {
+        withoutTypes(profile.computeTypes, {DataType::BOOL, DataType::INT8, DataType::UINT8});
+      }
       break;
     case DeviceCapability::STORAGE16:
       profile.storage16 = false;

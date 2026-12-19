@@ -97,12 +97,17 @@ kernelspec::DeviceProfile vulkanDeviceProfile(int deviceId, const VkPhysicalDevi
   profile.ordinal = deviceId;
 
   profile.storageTypes = {DataType::FLOAT32, DataType::INT32, DataType::UINT32};
-  profile.computeTypes = {DataType::FLOAT32, DataType::HALF, DataType::BFLOAT16, DataType::INT32, DataType::UINT32};
+  // Every Vulkan device computes FLOAT32/HALF/BFLOAT16 (f32 ALU), INT32/UINT32 natively, and BOOL/INT8/UINT8/INT16/
+  // UINT16 either natively (when shaderInt8 / shaderInt16 is enabled) or via VulkanNarrowIntegerPass in
+  // VulkanSoftFloat64.cpp (exact masked/sign-extended i32 arithmetic over MemRefToSPIRV packed 32-bit word storage),
+  // so devices like Raspberry Pi 4B Broadcom V3D 4.2 (storage8=yes, storage16=yes, int8=no, int16=no) admit BOOL and
+  // narrow integer ops without narrowing. profile.int8 below still reports the honest hardware shaderInt8 fact.
+  profile.computeTypes = {DataType::FLOAT32, DataType::HALF,  DataType::BFLOAT16, DataType::BOOL,  DataType::INT8,
+                          DataType::UINT8,   DataType::INT16, DataType::UINT16,   DataType::INT32, DataType::UINT32};
   if (vulkanNativeHalfStorage(caps)) profile.storageTypes.push_back(DataType::HALF);
   if (caps.storage16 && caps.int16) {
     profile.storageTypes.insert(profile.storageTypes.end(), {DataType::BFLOAT16, DataType::INT16, DataType::UINT16});
   }
-  if (caps.int16) profile.computeTypes.insert(profile.computeTypes.end(), {DataType::INT16, DataType::UINT16});
   // DOUBLE is held and computed EXACTLY on every Vulkan device: by hardware binary64 with shaderFloat64, otherwise by
   // the lane's own compiler, which inserts VulkanSoftFloat64Pass (IEEE binary64 on integer words, ADR-0178 Phase 4a,
   // exactly when !caps.fp64) and, below it, MLIR's wide-integer emulation of the i64 words when the device also has
@@ -123,7 +128,6 @@ kernelspec::DeviceProfile vulkanDeviceProfile(int deviceId, const VkPhysicalDevi
     profile.storageTypes.insert(profile.storageTypes.end(), {DataType::BOOL, DataType::INT8, DataType::UINT8,
                                                              DataType::FLOAT8, DataType::FLOAT8_E5M2});
   }
-  if (caps.int8) profile.computeTypes.insert(profile.computeTypes.end(), {DataType::BOOL, DataType::INT8, DataType::UINT8});
 
   profile.fp16 = caps.fp16;
   // BFLOAT16 and FLOAT8 are storage-only on Vulkan (no native ALU op; both

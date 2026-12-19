@@ -234,6 +234,7 @@ void applyDeviceProfileOverride(VulkanDeviceCaps& caps) {
   if (removed(DeviceCapability::INT8)) caps.int8 = false;
   if (removed(DeviceCapability::STORAGE16)) {
     caps.storage16 = false;
+    caps.int16 = false;
     caps.hardwareDenormPreserveOps &= ~0x0040u;
   }
   if (removed(DeviceCapability::SUBGROUP)) {
