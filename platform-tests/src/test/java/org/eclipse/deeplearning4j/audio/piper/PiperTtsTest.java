@@ -328,6 +328,116 @@ public class PiperTtsTest {
         }
     }
 
+    @Test
+    void testPiperInputBucketLengthAndExplicitActualLength() throws Exception {
+        Path singlePath = writeSyntheticPiperOnnx("synthetic_piper_bucket.onnx", false);
+        PiperVoiceConfig cfg = minimalConfig(false);
+
+        try (PiperTtsModel bucketed = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .config(cfg)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .inputBucketLength(32)
+                .build()) {
+            assertEquals(32, bucketed.getInputBucketLength());
+            long[] shortIds = bucketed.getTokenizer().encodePhonemes("hlo");
+            long[] longerIds = bucketed.getTokenizer().encodePhonemes("həloʊ wəld");
+            assertTrue(shortIds.length < 32);
+            assertTrue(longerIds.length < 32);
+
+            try (INDArray w1 = bucketed.inferChunk(shortIds, null);
+                 INDArray w2 = bucketed.inferChunk(longerIds, null)) {
+                assertTrue(w1.length() > 0L);
+                assertTrue(w2.length() > 0L);
+                assertFalse(w1.isNaN().any());
+                assertFalse(w2.isNaN().any());
+            }
+
+            // Explicit pre-padded buffer + separate actualLength
+            long[] padded = new long[32];
+            System.arraycopy(shortIds, 0, padded, 0, shortIds.length);
+            try (INDArray wExplicit = bucketed.inferChunk(padded, shortIds.length, null)) {
+                assertTrue(wExplicit.length() > 0L);
+                assertFalse(wExplicit.isNaN().any());
+            }
+
+            assertThrows(IllegalArgumentException.class,
+                    () -> bucketed.inferChunk(padded, 0, null));
+            assertThrows(IllegalArgumentException.class,
+                    () -> bucketed.inferChunk(padded, padded.length + 1, null));
+        }
+
+        assertThrows(IllegalArgumentException.class,
+                () -> PiperTtsModel.builder().inputBucketLength(-1));
+    }
+
+    @Test
+    void testRealPiperBucketedMultiSentenceMemoryBound() throws Exception {
+        String dirProp = System.getProperty("piper.model.dir", "");
+        Assumptions.assumeTrue(!dirProp.isBlank(),
+                "Set -Dpiper.model.dir=<dir containing *.onnx + *.onnx.json> to run bucketed Piper memory test");
+        Path dir = Path.of(dirProp);
+        Path modelPath = dir.resolve("en_US-lessac-medium.onnx");
+        Assumptions.assumeTrue(Files.isRegularFile(modelPath),
+                "Missing en_US-lessac-medium.onnx in " + dir);
+        Path configPath = Path.of(modelPath.toAbsolutePath() + ".json");
+        assertTrue(Files.isRegularFile(configPath), "Missing companion config for " + modelPath);
+
+        String[] sentencesIpa = {
+                "ðə kwˈɪk bɹˈaʊn fˈɑːks dʒˈʌmps ˈoʊvɚ ðə lˈeɪzi dˈɔːɡ.",
+                "həlˈoʊ wˈɜːld, ðɪs ɪz pˈaɪpɚ.",
+                "ˌɑːɹtɪfˈɪʃəl ɪntˈɛlɪdʒəns ˈɔːdioʊ sˈɪnθəsɪs ɹˈʌnz lˈoʊkəli ɑːn ɛdʒ hˈɑːɹdwɛɹ wɪðˈaʊt klˈaʊd lˈeɪtənsi.",
+                "ɡˈʊd mˈɔːɹnɪŋ.",
+                "pˈiːs ənd kwˈaɪət ɪn ðə mˈaʊntənz ət sˈʌnɹaɪz, wɪð kˈuːl ˈɛɹ.",
+                "ðɪs lˈɔːŋɡɚ sˈɛntəns tˈɛsts dˈeɪtə dɪpˈɛndənt dɪkˈoʊdɚ lˈɛŋθs əkɹˈɔːs pˈædɪd bˈʌkɪts wɪðˈaʊt lˈiːkɪŋ."
+        };
+
+        try (PiperTtsModel piper = PiperTtsModel.builder()
+                .modelPath(modelPath)
+                .configPath(configPath)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .inputBucketLength(256)
+                .build()) {
+            Long sid = piper.supportsMultiSpeaker() ? 0L : null;
+            final int cycles = 2;
+            long cycle1Peak = 0L;
+            long cycle2Peak = 0L;
+            long cycle1End = 0L;
+            long cycle2End = 0L;
+            for (int c = 0; c < cycles; c++) {
+                for (int i = 0; i < sentencesIpa.length; i++) {
+                    long[] ids = piper.getTokenizer().encodePhonemes(sentencesIpa[i]);
+                    long t0 = System.nanoTime();
+                    long samples;
+                    try (INDArray w = piper.inferChunk(ids, sid)) {
+                        samples = w.length();
+                        assertTrue(samples > 1000L, "cycle " + c + " sentence " + i + " produced too few samples: " + samples);
+                        assertFalse(w.isNaN().any(), "cycle " + c + " sentence " + i + " produced NaN");
+                    }
+                    long ms = (System.nanoTime() - t0) / 1_000_000L;
+                    long rss = Pointer.physicalBytes();
+                    System.out.printf("PIPER_BUCKET c%d.s%d rawTokens=%d->256 samples=%d exec=%dms physicalBytes=%dMB%n",
+                            c, i, ids.length, samples, ms, rss / (1024L * 1024L));
+                    if (c == 0) {
+                        cycle1Peak = Math.max(cycle1Peak, rss);
+                        cycle1End = rss;
+                    } else {
+                        cycle2Peak = Math.max(cycle2Peak, rss);
+                        cycle2End = rss;
+                    }
+                }
+            }
+            long peakGrowthMb = (cycle2Peak - cycle1Peak) / (1024L * 1024L);
+            long endGrowthMb = (cycle2End - cycle1End) / (1024L * 1024L);
+            System.out.printf("PIPER_BUCKET cycle1->cycle2 peakGrowth=%dMB (%dMB->%dMB) endGrowth=%dMB (%dMB->%dMB)%n",
+                    peakGrowthMb, cycle1Peak / (1024L * 1024L), cycle2Peak / (1024L * 1024L),
+                    endGrowthMb, cycle1End / (1024L * 1024L), cycle2End / (1024L * 1024L));
+            assertTrue(peakGrowthMb <= 128L && endGrowthMb <= 128L,
+                    "Bucketed Piper RSS grew across repeated 6-sentence cycles on a single frozen plan: "
+                            + "peakGrowth=" + peakGrowthMb + "MB endGrowth=" + endGrowthMb + "MB");
+        }
+    }
+
     static Stream<Arguments> realPiperModels() throws IOException {
         String dirProp = System.getProperty("piper.model.dir");
         if (dirProp == null || dirProp.isBlank()) {

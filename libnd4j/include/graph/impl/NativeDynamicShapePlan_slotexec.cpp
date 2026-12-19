@@ -35,6 +35,7 @@
 #include <graph/DspHashUtils.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspAnalysisUtils.h>
+#include <graph/DspSegmentOutputUtils.h>
 #include <graph/FusionPass.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <graph/NativeSlotRegion.h>
@@ -4198,7 +4199,32 @@ Status NativeDynamicShapePlan::executeSlot(
       }
     }
 
-    if (!tl_graphExecutionActive && !isSlotArrayShared(cached, slotIdx)) {
+    // Check only exact NDArray* pointer aliasing across other live slots (matching
+    // writeOutputSlot): if another slot holds the same NDArray* pointer, that slot
+    // still owns the reference and will retire it when overwritten.
+    // Do NOT block retirement on DataBuffer sharing (isSlotArrayShared): when a
+    // data-dependent producer's shape changes on a new execution, downstream view
+    // slots (reshape/squeeze/permute/slice) have not run yet and still point at the
+    // previous execution's DataBuffer. Skipping deferred retirement here permanently
+    // orphans the old owning NDArray in planOwnedArrays_ once those downstream views
+    // update later in the same execution. Queueing into deferredSlotDeletes_ is safe
+    // because flushDeferredSlotDeletes() runs at end-of-execution and retains any
+    // owning array whose DataBuffer is still referenced by a live slot
+    // (shouldRetainDeferredSlotArray).
+    bool exactPointerShared = false;
+    if (outputSlots_ != nullptr) {
+      for (int j = 0; j < totalOutputSlots_; ++j) {
+        if (j != slotIdx && outputSlots_[j] == cached) {
+          exactPointerShared = true;
+          break;
+        }
+      }
+    }
+    DataBuffer* cachedDb = cached->dataBuffer();
+    const bool isProtectedWeight = cachedDb != nullptr && protectedWeightBuffers_.count(cachedDb) > 0;
+    const bool dbUnsafe = cachedDb != nullptr && !cachedDb->isValid();
+
+    if (!tl_graphExecutionActive && !exactPointerShared && !isProtectedWeight) {
       const bool owned = planOwnedArrays_.erase(cached) > 0;
       // Defer deletion until after executeSlot completes to prevent heap
       // corruption.  Inline delete here frees the NDArray memory, which the
@@ -4208,18 +4234,37 @@ Status NativeDynamicShapePlan::executeSlot(
       // Workspace, producing SIGSEGV in Workspace::allocateBytes with a
       // garbage `this` pointer full of ASCII string data.
       // A caller's wrapper published by an identity step is borrowed, never deleted.
-      if (owned || !isBorrowedExternalWrapper(cached)) {
+      if (!dbUnsafe && (owned || !isBorrowedExternalWrapper(cached))) {
+        void* oldSpecial = (cachedDb != nullptr && !cached->isView() && cachedDb->special() != nullptr)
+                               ? cachedDb->special()
+                               : nullptr;
+        if (oldSpecial != nullptr) {
+          int sealedSegStart = -1;
+          for (const auto& seg : segments_) {
+            const int producerOp = dsp::findSegmentOutputProducer(
+                slots_, numSlots_, seg.def.startSlot, seg.def.endSlot, totalOutputSlots_, slotIdx);
+            if (seg.exec.segPhase.isSealed() && producerOp >= 0) {
+              sealedSegStart = seg.def.startSlot;
+              break;
+            }
+          }
+          if (sealedSegStart >= 0) {
+            int dbDev = cachedDb->deviceId();
+            platformPinGraphBakedAddress(oldSpecial, dbDev);
+            graphPinnedAddrs_.push_back({oldSpecial, dbDev, sealedSegStart, /*externalOwned=*/false});
+          }
+        }
         deferredSlotDeletes_.push_back(cached);
         DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s deferred-delete=%p",
                  slotIdx, tag, (void*)cached);
       } else {
-        DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s borrowed=%p",
-                 slotIdx, tag, (void*)cached);
+        DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s borrowedOrUnsafe=%p dbUnsafe=%d",
+                 slotIdx, tag, (void*)cached, dbUnsafe ? 1 : 0);
       }
     } else {
-      DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s preserved=%p sharedOrCapturing=%d",
+      DSP_DIAG(MEMORY, "discardCachedSlotArray: slot=%d tag=%s preserved=%p capturing=%d exactShared=%d protected=%d",
                slotIdx, tag, (void*)cached,
-               (tl_graphExecutionActive || isSlotArrayShared(cached, slotIdx)) ? 1 : 0);
+               tl_graphExecutionActive ? 1 : 0, exactPointerShared ? 1 : 0, isProtectedWeight ? 1 : 0);
     }
 
     if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {

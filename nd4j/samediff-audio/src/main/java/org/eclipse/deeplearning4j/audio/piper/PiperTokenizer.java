@@ -53,6 +53,13 @@ public final class PiperTokenizer {
     }
 
     /**
+     * Primary pad token ID used for interleaving and optional fixed-bucket input padding.
+     */
+    public long getPadTokenId() {
+        return padIds.length > 0 ? padIds[0] : 0L;
+    }
+
+    /**
      * Encode an IPA phoneme string into Piper VITS {@code int64} token IDs:
      * {@code [BOS, PAD, p_0, PAD, p_1, PAD, ..., p_{k-1}, PAD, EOS]}.
      */

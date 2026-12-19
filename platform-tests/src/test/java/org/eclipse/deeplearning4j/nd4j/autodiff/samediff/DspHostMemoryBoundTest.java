@@ -32,6 +32,7 @@ import java.util.Collections;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -197,5 +198,66 @@ public class DspHostMemoryBoundTest {
         Map<String, INDArray> secondOrder = sd.calculateGradients(Collections.emptyMap(), "x");
         assertNotNull(secondOrder.get("x"), "second-order gradient missing for graph " + index);
         // Deliberately not closed: sd becomes unreachable when this method returns.
+    }
+
+    /**
+     * Invariant: when a single frozen DSP plan (fixed placeholder shapes, zero plan switches)
+     * contains data-dependent internal shapes followed by downstream view ops (e.g. Piper VITS
+     * duration-predicted {@code mel_frames} feeding HiFi-GAN {@code conv1d}/{@code deconv2d} ->
+     * {@code reshape}/{@code squeeze}/{@code permute}), replacing a producer's cached output array
+     * on shape drift must retire the old owning {@code DataBuffer} once downstream views update
+     * instead of permanently orphaning it in {@code planOwnedArrays_}.
+     */
+    @Test
+    @Timeout(value = 5, unit = TimeUnit.MINUTES)
+    public void hostRssStaysBoundedAcrossDataDependentShapeChangesWithDownstreamView() {
+        final int iterations = 20;
+        final int warmup = 3;
+        final long cols = 1024L;
+        final long[] rowCycle = {4096L, 3072L, 5120L, 2560L, 4608L, 6144L, 3584L};
+
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable shapeVec = sd.placeHolder("shapeVec", DataType.INT64, 2);
+            SDVariable filled = sd.fill("filled", shapeVec, DataType.FLOAT, 1.5);
+            SDVariable added = filled.add("added", 0.5);
+            // Downstream view op sharing `added`'s DataBuffer: on each subsequent iteration with a
+            // different row count, `added` runs before `viewed` and sees `viewed` still holding
+            // the previous iteration's view of `added`'s old DataBuffer.
+            SDVariable viewed = added.reshape(-1, 512);
+            SDVariable scaled = viewed.mul("scaled", 2.0);
+            SDVariable out = scaled.sum("out");
+
+            long rssAfterWarmup = 0L;
+            long rssFinal = 0L;
+            for (int i = 0; i < iterations; i++) {
+                long rows = rowCycle[i % rowCycle.length];
+                try (INDArray shapeArr = Nd4j.createFromArray(new long[]{rows, cols})) {
+                    Map<String, INDArray> res = sd.output(Collections.singletonMap("shapeVec", shapeArr), out.name());
+                    try (INDArray outArr = res.get(out.name())) {
+                        assertNotNull(outArr, "missing output at iteration " + i);
+                        double expected = (double) rows * cols * 4.0;
+                        assertEquals(expected, outArr.getDouble(0), expected * 1e-4,
+                                "numeric mismatch at iteration " + i + " (rows=" + rows + ")");
+                    }
+                }
+                Nd4j.getExecutioner().commit();
+                long rss = Pointer.physicalBytes();
+                log.info("DspHostMemoryBoundTest(dynamicView): iter={} rows={} physicalBytes={}MB",
+                        i, rows, rss / (1024L * 1024L));
+                if (i == warmup - 1) {
+                    rssAfterWarmup = rss;
+                }
+                rssFinal = rss;
+            }
+
+            long growth = rssFinal - rssAfterWarmup;
+            log.info("DspHostMemoryBoundTest(dynamicView): post-warmup ({} iters) physicalBytes growth={}MB (bound={}MB)",
+                    iterations - warmup, growth / (1024L * 1024L), MAX_POST_WARMUP_GROWTH_BYTES / (1024L * 1024L));
+            assertTrue(growth <= MAX_POST_WARMUP_GROWTH_BYTES,
+                    "host RSS grew " + (growth / (1024L * 1024L)) + "MB across " + (iterations - warmup)
+                            + " data-dependent shape changes on a single frozen plan (bound "
+                            + (MAX_POST_WARMUP_GROWTH_BYTES / (1024L * 1024L)) + "MB); old owning slot buffers "
+                            + "shared with previous-step downstream views must be retired via deferredSlotDeletes_");
+        }
     }
 }

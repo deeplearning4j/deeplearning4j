@@ -77,6 +77,8 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
     private final String speakerIdInputName;
     private final String outputName;
     private final int maxPhonemesPerChunk;
+    @Getter
+    private final int inputBucketLength;
     private final float interChunkPauseSeconds;
     private final PcmWavFileWriter wavWriter;
     private final String modelId;
@@ -122,6 +124,10 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
             this.outputName = resolveOutput(loadedGraph, builder.outputName, "output", "audio", "waveform");
 
             this.maxPhonemesPerChunk = builder.maxPhonemesPerChunk;
+            if (builder.inputBucketLength < 0) {
+                throw new IllegalArgumentException("inputBucketLength must be >= 0, got: " + builder.inputBucketLength);
+            }
+            this.inputBucketLength = builder.inputBucketLength;
             this.interChunkPauseSeconds = builder.interChunkPauseSeconds;
             this.wavWriter = new PcmWavFileWriter(
                     resolvedConfig.getSampleRate(), builder.maxOutputSamples, builder.outOfRangeBehavior);
@@ -351,8 +357,9 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
 
     /**
      * Synthesize directly from pre-encoded Piper {@code int64} token IDs (including BOS/PAD/EOS).
-     * Thread-safe across concurrent callers on the same {@link PiperTtsModel} instance; all
-     * temporary native arrays are closed before returning the caller-owned mono FLOAT32 waveform.
+     * When {@link #getInputBucketLength()} is positive, pads {@code tokenIds} up to the smallest
+     * multiple of {@code inputBucketLength} while passing the unpadded token count as
+     * {@code input_lengths} so VITS masks out trailing pad tokens and DSP reuses a single frozen plan.
      */
     public INDArray inferChunk(long[] tokenIds,
                                float noiseScale,
@@ -362,6 +369,31 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         Objects.requireNonNull(tokenIds, "tokenIds");
         if (tokenIds.length == 0) {
             throw new IllegalArgumentException("tokenIds must not be empty");
+        }
+        int actualLength = tokenIds.length;
+        long[] effectiveTokens = padToBucket(tokenIds, actualLength, inputBucketLength);
+        return inferChunk(effectiveTokens, actualLength, noiseScale, lengthScale, noiseW, speakerId);
+    }
+
+    /**
+     * Synthesize from (optionally pre-padded) Piper {@code int64} token IDs with an explicit
+     * unpadded {@code actualLength} passed to the VITS {@code input_lengths} placeholder.
+     * Thread-safe across concurrent callers on the same {@link PiperTtsModel} instance; all
+     * temporary native arrays are closed before returning the caller-owned mono FLOAT32 waveform.
+     */
+    public INDArray inferChunk(long[] tokenIds,
+                               int actualLength,
+                               float noiseScale,
+                               float lengthScale,
+                               float noiseW,
+                               Long speakerId) {
+        Objects.requireNonNull(tokenIds, "tokenIds");
+        if (tokenIds.length == 0) {
+            throw new IllegalArgumentException("tokenIds must not be empty");
+        }
+        if (actualLength <= 0 || actualLength > tokenIds.length) {
+            throw new IllegalArgumentException(
+                    "actualLength must be in [1, " + tokenIds.length + "], got: " + actualLength);
         }
         if (!Float.isFinite(lengthScale) || lengthScale <= 0.0f) {
             throw new IllegalArgumentException("lengthScale must be finite and positive, got: " + lengthScale);
@@ -375,7 +407,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         Map<String, INDArray> outputs = null;
         try {
             input = Nd4j.createFromArray(tokenIds).reshape(1, tokenIds.length);
-            inputLengths = Nd4j.createFromArray(new long[]{tokenIds.length});
+            inputLengths = Nd4j.createFromArray(new long[]{actualLength});
             scales = Nd4j.createFromArray(new float[]{noiseScale, lengthScale, noiseW});
 
             Map<String, INDArray> placeholders = new LinkedHashMap<>();
@@ -417,6 +449,29 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
      */
     public INDArray inferChunk(long[] tokenIds, Long speakerId) {
         return inferChunk(tokenIds, config.getNoiseScale(), config.getLengthScale(), config.getNoiseW(), speakerId);
+    }
+
+    /**
+     * Convenience overload using explicit {@code actualLength} and the voice config's default inference scales.
+     */
+    public INDArray inferChunk(long[] tokenIds, int actualLength, Long speakerId) {
+        return inferChunk(tokenIds, actualLength, config.getNoiseScale(), config.getLengthScale(), config.getNoiseW(), speakerId);
+    }
+
+    private long[] padToBucket(long[] tokenIds, int actualLength, int bucketLength) {
+        if (bucketLength <= 0) {
+            return tokenIds;
+        }
+        int targetLength = ((actualLength + bucketLength - 1) / bucketLength) * bucketLength;
+        if (targetLength <= tokenIds.length) {
+            return tokenIds;
+        }
+        long[] padded = Arrays.copyOf(tokenIds, targetLength);
+        long padId = tokenizer.getPadTokenId();
+        if (padId != 0L) {
+            Arrays.fill(padded, tokenIds.length, targetLength, padId);
+        }
+        return padded;
     }
 
     @Override
@@ -614,6 +669,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         private String speakerIdInputName;
         private String outputName;
         private int maxPhonemesPerChunk = PiperTokenizer.DEFAULT_MAX_PHONEMES_PER_CHUNK;
+        private int inputBucketLength = 0;
         private float interChunkPauseSeconds = 0.08f;
         private long maxOutputSamples = 22_050L * 300L;
         private PcmWavFileWriter.OutOfRangeBehavior outOfRangeBehavior = PcmWavFileWriter.OutOfRangeBehavior.CLAMP;
@@ -698,6 +754,19 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
 
         public Builder maxPhonemesPerChunk(int maxPhonemesPerChunk) {
             this.maxPhonemesPerChunk = maxPhonemesPerChunk;
+            return this;
+        }
+
+        /**
+         * Optional fixed token-length bucket (e.g. {@code 256}) for padding {@code input} up to
+         * the smallest multiple of {@code inputBucketLength} while passing the true unpadded token
+         * count as {@code input_lengths}. Set to {@code 0} (default) to disable padding.
+         */
+        public Builder inputBucketLength(int inputBucketLength) {
+            if (inputBucketLength < 0) {
+                throw new IllegalArgumentException("inputBucketLength must be >= 0, got: " + inputBucketLength);
+            }
+            this.inputBucketLength = inputBucketLength;
             return this;
         }
 
