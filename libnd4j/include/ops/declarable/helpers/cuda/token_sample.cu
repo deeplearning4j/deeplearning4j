@@ -1749,6 +1749,114 @@ static SD_KERNEL __launch_bounds__(256, 2) void tokenSampleProbabilitiesKernel(
   }
 }
 
+// Multi-block split-vocab temperature softmax for large-vocab, small-batch rows (e.g. decode
+// batch 1..5 with 50k-260k vocab) when top-k and top-p filters are inactive. Spreads every row
+// across SMs via context->getReductionPointer() (no cudaMalloc, CUDA-graph safe) and evaluates
+// exp() once per element instead of twice (Stage 2 writes unnormalized weights into out[v],
+// Stage 3 normalizes in place).
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 2) void tokenSampleProbMaxSplitKernel(
+    const T* __restrict__ logits, float* __restrict__ partialMax, LongType vocabSize, LongType rowStride,
+    LongType elemStride, LongType rowOffset, float invTemp, LongType chunkLen) {
+  extern __shared__ unsigned char tokenSampleSharedMemory[];
+  const TokenSampleShared<float> shared(tokenSampleSharedMemory);
+  const LongType chunk = blockIdx.x;
+  const LongType b = blockIdx.y;
+  const LongType begin = chunk * chunkLen;
+  const LongType end = sd::math::sd_min<LongType>(vocabSize, begin + chunkLen);
+  const T* rowLogits = logits + b * rowStride + rowOffset;
+
+  float localMax = -DataTypeUtils::max<float>();
+  for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+    const float scaled = tokenSampleScaled<float>(static_cast<float>(rowLogits[v * elemStride]), invTemp);
+    if (scaled > localMax) localMax = scaled;
+  }
+  shared.first[threadIdx.x] = localMax;
+  tokenSampleFold([&](unsigned int into, unsigned int from) {
+    if (shared.first[from] > shared.first[into]) shared.first[into] = shared.first[from];
+  });
+  if (threadIdx.x == 0) {
+    partialMax[b * static_cast<LongType>(gridDim.x) + chunk] = shared.first[0];
+  }
+}
+
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 2) void tokenSampleProbExpSplitKernel(
+    const T* __restrict__ logits, const float* __restrict__ partialMax, float* __restrict__ probabilities,
+    float* __restrict__ partialSum, LongType probabilityRowStride, LongType vocabSize, LongType rowStride,
+    LongType elemStride, LongType rowOffset, float invTemp, LongType chunkLen, LongType splits) {
+  extern __shared__ unsigned char tokenSampleSharedMemory[];
+  const TokenSampleShared<float> shared(tokenSampleSharedMemory);
+  const LongType chunk = blockIdx.x;
+  const LongType b = blockIdx.y;
+  const float* rowPartialMax = partialMax + b * splits;
+
+  float m = -DataTypeUtils::max<float>();
+  for (LongType c = static_cast<LongType>(threadIdx.x); c < splits; c += static_cast<LongType>(blockDim.x)) {
+    const float v = rowPartialMax[c];
+    if (v > m) m = v;
+  }
+  shared.first[threadIdx.x] = m;
+  tokenSampleFold([&](unsigned int into, unsigned int from) {
+    if (shared.first[from] > shared.first[into]) shared.first[into] = shared.first[from];
+  });
+  const float rowMax = shared.first[0];
+  __syncthreads();
+
+  const LongType begin = chunk * chunkLen;
+  const LongType end = sd::math::sd_min<LongType>(vocabSize, begin + chunkLen);
+  const T* rowLogits = logits + b * rowStride + rowOffset;
+  float* out = probabilities + b * probabilityRowStride;
+
+  float mass = 0.0f;
+  for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+    const float raw = static_cast<float>(rowLogits[v * elemStride]);
+    const float w = tokenSampleWeight<float>(tokenSampleScaled<float>(raw, invTemp), rowMax,
+                                             tokenSampleIsSentinel<T>(raw));
+    out[v] = w;
+    if (w > 0.0f) mass = reproducible::add<float>(mass, w);
+  }
+  shared.first[threadIdx.x] = mass;
+  tokenSampleFold([&](unsigned int into, unsigned int from) {
+    shared.first[into] = reproducible::add<float>(shared.first[into], shared.first[from]);
+  });
+  if (threadIdx.x == 0) {
+    partialSum[b * splits + chunk] = shared.first[0];
+  }
+}
+
+static SD_KERNEL __launch_bounds__(256, 2) void tokenSampleProbNormSplitKernel(
+    float* __restrict__ probabilities, const float* __restrict__ partialSum, LongType probabilityRowStride,
+    LongType vocabSize, LongType chunkLen, LongType splits) {
+  __shared__ float sharedTotal;
+  const LongType chunk = blockIdx.x;
+  const LongType b = blockIdx.y;
+  if (threadIdx.x == 0) {
+    const float* rowPartialSum = partialSum + b * splits;
+    float total = 0.0f;
+    for (LongType c = 0; c < splits; ++c) {
+      total = reproducible::add<float>(total, rowPartialSum[c]);
+    }
+    sharedTotal = total;
+  }
+  __syncthreads();
+  const float total = sharedTotal;
+  const LongType begin = chunk * chunkLen;
+  const LongType end = sd::math::sd_min<LongType>(vocabSize, begin + chunkLen);
+  float* out = probabilities + b * probabilityRowStride;
+
+  if (total > 0.0f) {
+    for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+      const float w = out[v];
+      out[v] = w > 0.0f ? reproducible::divide<float>(w, total) : 0.0f;
+    }
+  } else {
+    for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+      out[v] = 0.0f;
+    }
+  }
+}
+
 template <typename T>
 static void tokenSampleProbabilities_(NDArray* logits, NDArray* probabilities, double temperature, int topK,
                                       double topP, LaunchContext* context) {
@@ -1761,10 +1869,52 @@ static void tokenSampleProbabilities_(NDArray* logits, NDArray* probabilities, d
   const dim3 dims = getLaunchDims("token_sample");
   const size_t sharedBytes = TokenSampleShared<AccT>::bytes(dims.y);
   NDArray::prepareSpecialUse({probabilities}, {logits});
-  tokenSampleProbabilitiesKernel<T><<<rows.batch, dims.y, sharedBytes, *stream>>>(
-      static_cast<const T*>(logits->specialBuffer()), static_cast<float*>(probabilities->specialBuffer()),
-      rows.vocabSize, rows.vocabSize, rows.rowStride, rows.elemStride, rows.rowOffset, invTemp, topK, keepMass,
-      greedy);
+
+  bool dispatchedSplit = false;
+  if constexpr (std::is_same<AccT, float>::value) {
+    const bool pureTemp = !greedy && (topK <= 0 || topK >= rows.vocabSize) && (topP <= 0.0 || topP >= 1.0);
+    void* staging = context->getReductionPointer();
+    if (pureTemp && staging != nullptr && rows.vocabSize >= 4096 && rows.batch > 0 && rows.batch <= 65535 &&
+        dims.x > 1 && tokenSampleBlockIsValid(static_cast<LongType>(dims.y))) {
+      const LongType threads = static_cast<LongType>(dims.y);
+      const LongType minColumnsPerBlock = threads * kGreedySplitMinColumnsPerThread;
+      const LongType byWork = rows.vocabSize / minColumnsPerBlock;
+      const LongType byGrid = static_cast<LongType>(dims.x) / rows.batch;
+      const LongType partialBytes = static_cast<LongType>(2 * sizeof(float));
+      const LongType byStaging = kGreedySplitStagingBytes / (partialBytes * rows.batch);
+      const LongType maxSplits = sd::math::sd_min<LongType>(static_cast<LongType>(64), threads);
+      LongType splits = sd::math::sd_min<LongType>(
+          maxSplits, sd::math::sd_min<LongType>(byWork, sd::math::sd_min<LongType>(byGrid, byStaging)));
+      if (splits >= 2) {
+        const LongType rawChunkLen = (rows.vocabSize + splits - 1) / splits;
+        const LongType chunkLen = (rawChunkLen + 7) & ~static_cast<LongType>(7);
+        splits = (rows.vocabSize + chunkLen - 1) / chunkLen;
+        if (splits >= 2) {
+          auto* partialMax = reinterpret_cast<float*>(staging);
+          auto* partialSum = partialMax + rows.batch * splits;
+          const dim3 splitGrid(static_cast<unsigned int>(splits), static_cast<unsigned int>(rows.batch), 1);
+          const auto* logitsPtr = static_cast<const T*>(logits->specialBuffer());
+          auto* probsPtr = static_cast<float*>(probabilities->specialBuffer());
+          tokenSampleProbMaxSplitKernel<T><<<splitGrid, dims.y, sharedBytes, *stream>>>(
+              logitsPtr, partialMax, rows.vocabSize, rows.rowStride, rows.elemStride, rows.rowOffset, invTemp,
+              chunkLen);
+          tokenSampleProbExpSplitKernel<T><<<splitGrid, dims.y, sharedBytes, *stream>>>(
+              logitsPtr, partialMax, probsPtr, partialSum, rows.vocabSize, rows.vocabSize, rows.rowStride,
+              rows.elemStride, rows.rowOffset, invTemp, chunkLen, splits);
+          tokenSampleProbNormSplitKernel<<<splitGrid, dims.y, 0, *stream>>>(
+              probsPtr, partialSum, rows.vocabSize, rows.vocabSize, chunkLen, splits);
+          dispatchedSplit = true;
+        }
+      }
+    }
+  }
+
+  if (!dispatchedSplit) {
+    tokenSampleProbabilitiesKernel<T><<<rows.batch, dims.y, sharedBytes, *stream>>>(
+        static_cast<const T*>(logits->specialBuffer()), static_cast<float*>(probabilities->specialBuffer()),
+        rows.vocabSize, rows.vocabSize, rows.rowStride, rows.elemStride, rows.rowOffset, invTemp, topK, keepMass,
+        greedy);
+  }
   DebugHelper::checkErrorCode(stream, "tokenSampleProbabilitiesKernel failed");
   NDArray::registerSpecialUse({probabilities}, {logits});
   DebugHelper::checkGlobalErrorCode("tokenSampleProbabilities failed");

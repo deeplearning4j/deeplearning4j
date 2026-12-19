@@ -50,6 +50,80 @@ namespace helpers {
 // chunk's tokens. Correct for ANY block size (the launch registry's BLOCK is free).
 //////////////////////////////////////////////////////////////////////////////
 
+static constexpr LongType kSpecSplitStagingBytes = 65536;
+static constexpr LongType kSpecSplitMinColumnsPerThread = 8;
+
+// Coalesced shared-memory index-order scan over one contiguous chunk [winStart, winEnd).
+// All threads load tiles of blockDim.x weights coalesced into tileW[], and thread 0 walks
+// tileW[] in exact ascending index order until cumulative >= target.
+template <typename AccT, typename WeightFn>
+static SD_DEVICE LongType indexOrderDrawChunkCoalesced(WeightFn weight, LongType winStart, LongType winEnd,
+                                                       AccT startCumulative, AccT target, LongType fallbackToken,
+                                                       AccT* tileW, LongType* drawn) {
+    const AccT zero = static_cast<AccT>(0);
+    if (threadIdx.x == 0) *drawn = -1;
+    __syncthreads();
+    AccT cumulative = startCumulative;
+    for (LongType base = winStart; base < winEnd; base += static_cast<LongType>(blockDim.x)) {
+        const LongType v = base + static_cast<LongType>(threadIdx.x);
+        tileW[threadIdx.x] = v < winEnd ? weight(v) : zero;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const LongType rem = winEnd - base;
+            const LongType tileLen = rem < static_cast<LongType>(blockDim.x) ? rem : static_cast<LongType>(blockDim.x);
+            for (LongType i = 0; i < tileLen; ++i) {
+                const AccT w = tileW[i];
+                if (w > zero) {
+                    cumulative += w;
+                    if (cumulative >= target) {
+                        *drawn = base + i;
+                        break;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (*drawn >= 0) return *drawn;
+    }
+    return fallbackToken;
+}
+
+// Block-wide reduction of (mass, lastPositiveIdx) for any blockDim.x (power-of-two tree fold
+// when blockDim.x is a power of two, linear thread-0 fold otherwise).
+template <typename AccT>
+static SD_DEVICE void specReduceMassAndLast(AccT localMass, LongType localLast, LongType* sLast, AccT* sMass,
+                                            AccT& outMass, LongType& outLast) {
+    sMass[threadIdx.x] = localMass;
+    sLast[threadIdx.x] = localLast;
+    __syncthreads();
+    if ((blockDim.x & (blockDim.x - 1)) == 0) {
+        for (unsigned int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+            if (threadIdx.x < stride) {
+                sMass[threadIdx.x] += sMass[threadIdx.x + stride];
+                const LongType otherLast = sLast[threadIdx.x + stride];
+                if (otherLast > sLast[threadIdx.x]) sLast[threadIdx.x] = otherLast;
+            }
+            __syncthreads();
+        }
+        outMass = sMass[0];
+        outLast = sLast[0];
+    } else {
+        if (threadIdx.x == 0) {
+            AccT total = static_cast<AccT>(0);
+            LongType bestLast = -1;
+            for (unsigned int i = 0; i < blockDim.x; ++i) {
+                total += sMass[i];
+                if (sLast[i] > bestLast) bestLast = sLast[i];
+            }
+            sMass[0] = total;
+            sLast[0] = bestLast;
+        }
+        __syncthreads();
+        outMass = sMass[0];
+        outLast = sLast[0];
+    }
+}
+
 // Every thread of the block calls this. Draws the first index (index order) whose running positive weight
 // reaches uniform * totalMass; the last positive index when rounding leaves none; -1 when no weight is
 // positive. The result is returned to every thread (through *drawn).
@@ -248,6 +322,417 @@ static SD_KERNEL void probabilityRowSampleKernel(const T* __restrict__ probabili
             vocabSize, u, chunkLast, chunkMass, &drawn);
     }
     if (threadIdx.x == 0) tokens[speculativeElementOffset(tokensInfo, r)] = token < 0 ? 0 : token;
+}
+
+template <typename T>
+static SD_KERNEL void probabilityRowSampleSplitKernel(const T* __restrict__ probabilities, const LongType* probsInfo,
+                                                      LongType* __restrict__ partialLast,
+                                                      typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialMass,
+                                                      const LongType vocabSize, const LongType chunkLen,
+                                                      const LongType splits, const bool probsDenseC) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ unsigned char specSharedRaw[];
+    LongType* sLast = reinterpret_cast<LongType*>(specSharedRaw);
+    AccT* sMass = reinterpret_cast<AccT*>(sLast + blockDim.x);
+
+    const LongType chunk = blockIdx.x;
+    const LongType r = blockIdx.y;
+    const LongType begin = chunk * chunkLen;
+    const LongType end = begin + chunkLen < vocabSize ? begin + chunkLen : vocabSize;
+    const AccT zero = static_cast<AccT>(0);
+
+    AccT localMass = zero;
+    LongType localLast = -1;
+    if (probsDenseC) {
+        const T* rowPtr = probabilities + r * vocabSize;
+        for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+            const AccT w = static_cast<AccT>(rowPtr[v]);
+            if (w > zero) {
+                localMass += w;
+                localLast = v;
+            }
+        }
+    } else {
+        for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+            const AccT w = static_cast<AccT>(probabilities[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
+            if (w > zero) {
+                localMass += w;
+                localLast = v;
+            }
+        }
+    }
+
+    AccT chunkMass = zero;
+    LongType chunkLast = -1;
+    specReduceMassAndLast<AccT>(localMass, localLast, sLast, sMass, chunkMass, chunkLast);
+    if (threadIdx.x == 0) {
+        const LongType slot = r * splits + chunk;
+        partialLast[slot] = chunkLast;
+        partialMass[slot] = chunkMass;
+    }
+}
+
+template <typename T>
+static SD_KERNEL void probabilityRowSampleMergeKernel(
+    const T* __restrict__ probabilities, const LongType* probsInfo, const float* __restrict__ uniforms,
+    const LongType* uniformsInfo, const LongType* __restrict__ partialLast,
+    const typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialMass,
+    LongType* __restrict__ tokens, const LongType* tokensInfo, const LongType rootSeed, const LongType firstRow,
+    const LongType vocabSize, const LongType chunkLen, const LongType splits, const bool probsDenseC) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ unsigned char specSharedRaw[];
+    AccT* tileW = reinterpret_cast<AccT*>(specSharedRaw);
+    __shared__ LongType winChunkShared;
+    __shared__ LongType fallbackShared;
+    __shared__ LongType drawnShared;
+    __shared__ AccT startCumShared;
+    __shared__ AccT targetShared;
+
+    const LongType r = blockIdx.x;
+    const AccT zero = static_cast<AccT>(0);
+    if (threadIdx.x == 0) {
+        const LongType* rowLast = partialLast + r * splits;
+        const AccT* rowMass = partialMass + r * splits;
+        AccT total = zero;
+        LongType lastAll = -1;
+        for (LongType c = 0; c < splits; ++c) {
+            if (rowLast[c] < 0) continue;
+            total += rowMass[c];
+            lastAll = rowLast[c];
+        }
+        if (lastAll < 0) {
+            winChunkShared = -1;
+            fallbackShared = -1;
+            startCumShared = zero;
+            targetShared = zero;
+        } else {
+            const AccT u = uniforms != nullptr
+                               ? static_cast<AccT>(uniforms[speculativeElementOffset(uniformsInfo, r)])
+                               : static_cast<AccT>(tokenSampleUniform(rootSeed, firstRow + r, kTokenSampleDrawTarget));
+            const AccT target = u * total;
+            AccT cumulative = zero;
+            LongType winC = -1;
+            LongType winFallback = lastAll;
+            for (LongType c = 0; c < splits; ++c) {
+                if (rowLast[c] < 0) continue;
+                const AccT next = cumulative + rowMass[c];
+                if (next >= target) {
+                    winC = c;
+                    winFallback = rowLast[c];
+                    break;
+                }
+                cumulative = next;
+            }
+            winChunkShared = winC;
+            fallbackShared = winFallback;
+            startCumShared = cumulative;
+            targetShared = target;
+        }
+    }
+    __syncthreads();
+
+    LongType token = fallbackShared;
+    const LongType winC = winChunkShared;
+    if (winC >= 0) {
+        const LongType winStart = winC * chunkLen;
+        const LongType winEnd = winStart + chunkLen < vocabSize ? winStart + chunkLen : vocabSize;
+        if (probsDenseC) {
+            const T* rowPtr = probabilities + r * vocabSize;
+            token = indexOrderDrawChunkCoalesced<AccT>(
+                [&](LongType v) { return static_cast<AccT>(rowPtr[v]); }, winStart, winEnd, startCumShared,
+                targetShared, fallbackShared, tileW, &drawnShared);
+        } else {
+            token = indexOrderDrawChunkCoalesced<AccT>(
+                [&](LongType v) {
+                    return static_cast<AccT>(probabilities[speculativeElementOffset(probsInfo, r * vocabSize + v)]);
+                },
+                winStart, winEnd, startCumShared, targetShared, fallbackShared, tileW, &drawnShared);
+        }
+    }
+    if (threadIdx.x == 0) tokens[speculativeElementOffset(tokensInfo, r)] = token < 0 ? 0 : token;
+}
+
+template <typename T, typename I>
+static SD_KERNEL void treeSpeculativeSamplingSplitKernel(
+    const T* __restrict__ targetProbs, const LongType* targetInfo, const T* __restrict__ draftProbs,
+    const LongType* draftInfo, const I* __restrict__ draftTokenIds, const LongType* idsInfo,
+    const float* __restrict__ randVals, const LongType* randInfo, LongType* __restrict__ partialTgtLast,
+    LongType* __restrict__ partialResLast,
+    typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialTgtMass,
+    typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialResMass,
+    const LongType rootSeed, const LongType rowBase, const LongType batchSize, const LongType maxSpecLen,
+    const LongType vocabSize, const LongType chunkLen, const LongType splits) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ unsigned char specSharedRaw[];
+    LongType* sLast = reinterpret_cast<LongType*>(specSharedRaw);
+    AccT* sMass = reinterpret_cast<AccT*>(sLast + blockDim.x);
+    __shared__ LongType scalars[2];  // accepted, rejectedToken
+
+    const LongType chunk = blockIdx.x;
+    const LongType b = blockIdx.y;
+    if (b >= batchSize) return;
+    const AccT zero = static_cast<AccT>(0);
+    const AccT one = static_cast<AccT>(1);
+
+    const LongType* tStrides = shape::stride(targetInfo);
+    const LongType* dStrides = draftProbs != nullptr ? shape::stride(draftInfo) : nullptr;
+    const T* batchTarget = targetProbs + b * tStrides[0];
+    const T* batchDraft = draftProbs != nullptr ? draftProbs + b * dStrides[0] : nullptr;
+
+    if (threadIdx.x == 0) {
+        LongType proposed = 0;
+        while (proposed < maxSpecLen &&
+               speculativeDraftIdValue<I>(draftTokenIds[speculativeElementOffset(idsInfo, b * maxSpecLen + proposed)]) >= 0) {
+            ++proposed;
+        }
+        LongType accepted = 0;
+        LongType rejectedToken = -1;
+        for (LongType r = 0; r < proposed; ++r) {
+            const LongType draftToken =
+                speculativeDraftIdValue<I>(draftTokenIds[speculativeElementOffset(idsInfo, b * maxSpecLen + r)]);
+            const AccT p = draftToken < vocabSize ? static_cast<AccT>(batchTarget[r * tStrides[1] + draftToken * tStrides[2]]) : zero;
+            const AccT q = batchDraft != nullptr
+                               ? (draftToken < vocabSize ? static_cast<AccT>(batchDraft[r * dStrides[1] + draftToken * dStrides[2]]) : zero)
+                               : one;
+            const AccT ratio = q > zero ? (p / q < one ? p / q : one) : (p > zero ? one : zero);
+            const LongType uIdx = b * (maxSpecLen + 1) + r;
+            const AccT u = randVals != nullptr
+                               ? static_cast<AccT>(randVals[speculativeElementOffset(randInfo, uIdx)])
+                               : static_cast<AccT>(tokenSampleUniform(rootSeed, rowBase + uIdx, kTokenSampleDrawTarget));
+            if (u < ratio) {
+                ++accepted;
+            } else {
+                rejectedToken = draftToken;
+                break;
+            }
+        }
+        scalars[0] = accepted;
+        scalars[1] = rejectedToken;
+    }
+    __syncthreads();
+    const LongType accepted = scalars[0];
+    const LongType rejectedToken = scalars[1];
+
+    const LongType begin = chunk * chunkLen;
+    const LongType end = begin + chunkLen < vocabSize ? begin + chunkLen : vocabSize;
+    const T* tRow = batchTarget + accepted * tStrides[1];
+    const LongType tElemStride = tStrides[2];
+    const T* dRow = batchDraft != nullptr ? batchDraft + accepted * dStrides[1] : nullptr;
+    const LongType dElemStride = dStrides != nullptr ? dStrides[2] : 0;
+
+    AccT localTgtMass = zero;
+    LongType localTgtLast = -1;
+    AccT localResMass = zero;
+    LongType localResLast = -1;
+    if (rejectedToken >= 0) {
+        if (dRow != nullptr) {
+            for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+                const AccT p = static_cast<AccT>(tRow[v * tElemStride]);
+                if (p > zero) {
+                    localTgtMass += p;
+                    localTgtLast = v;
+                }
+                const AccT q = static_cast<AccT>(dRow[v * dElemStride]);
+                const AccT res = p - q;
+                if (res > zero) {
+                    localResMass += res;
+                    localResLast = v;
+                }
+            }
+        } else {
+            for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+                const AccT p = static_cast<AccT>(tRow[v * tElemStride]);
+                if (p > zero) {
+                    localTgtMass += p;
+                    localTgtLast = v;
+                }
+                const AccT q = v == rejectedToken ? one : zero;
+                const AccT res = p - q;
+                if (res > zero) {
+                    localResMass += res;
+                    localResLast = v;
+                }
+            }
+        }
+    } else {
+        for (LongType v = begin + static_cast<LongType>(threadIdx.x); v < end; v += static_cast<LongType>(blockDim.x)) {
+            const AccT p = static_cast<AccT>(tRow[v * tElemStride]);
+            if (p > zero) {
+                localTgtMass += p;
+                localTgtLast = v;
+            }
+        }
+    }
+
+    AccT tgtMass = zero;
+    LongType tgtLast = -1;
+    specReduceMassAndLast<AccT>(localTgtMass, localTgtLast, sLast, sMass, tgtMass, tgtLast);
+    AccT resMass = zero;
+    LongType resLast = -1;
+    if (rejectedToken >= 0) {
+        specReduceMassAndLast<AccT>(localResMass, localResLast, sLast, sMass, resMass, resLast);
+    }
+    if (threadIdx.x == 0) {
+        const LongType slot = b * splits + chunk;
+        partialTgtLast[slot] = tgtLast;
+        partialTgtMass[slot] = tgtMass;
+        partialResLast[slot] = resLast;
+        partialResMass[slot] = resMass;
+    }
+}
+
+template <typename T, typename I>
+static SD_KERNEL void treeSpeculativeSamplingMergeKernel(
+    const T* __restrict__ targetProbs, const LongType* targetInfo, const T* __restrict__ draftProbs,
+    const LongType* draftInfo, const I* __restrict__ draftTokenIds, const LongType* idsInfo,
+    const float* __restrict__ randVals, const LongType* randInfo, const LongType* __restrict__ partialTgtLast,
+    const LongType* __restrict__ partialResLast,
+    const typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialTgtMass,
+    const typename std::conditional<std::is_same<T, double>::value, double, float>::type* __restrict__ partialResMass,
+    LongType* __restrict__ outputTokenIds, const LongType* outInfo, LongType* __restrict__ numAccepted,
+    const LongType* acceptedInfo, const LongType rootSeed, const LongType rowBase, const LongType batchSize,
+    const LongType maxSpecLen, const LongType vocabSize, const LongType chunkLen, const LongType splits) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    extern __shared__ unsigned char specSharedRaw[];
+    AccT* tileW = reinterpret_cast<AccT*>(specSharedRaw);
+    __shared__ LongType scalars[6];  // accepted, rejectedToken, useResidual, winC, fallback, drawn
+    __shared__ AccT startCumShared;
+    __shared__ AccT targetShared;
+
+    const LongType b = blockIdx.x;
+    if (b >= batchSize) return;
+    const AccT zero = static_cast<AccT>(0);
+    const AccT one = static_cast<AccT>(1);
+
+    const LongType* tStrides = shape::stride(targetInfo);
+    const LongType* dStrides = draftProbs != nullptr ? shape::stride(draftInfo) : nullptr;
+    const T* batchTarget = targetProbs + b * tStrides[0];
+    const T* batchDraft = draftProbs != nullptr ? draftProbs + b * dStrides[0] : nullptr;
+
+    auto storeToken = [&](LongType i, LongType value) {
+        outputTokenIds[speculativeElementOffset(outInfo, b * (maxSpecLen + 1) + i)] = value;
+    };
+    auto uniformAt = [&](LongType r) {
+        const LongType i = b * (maxSpecLen + 1) + r;
+        return randVals != nullptr
+                   ? static_cast<AccT>(randVals[speculativeElementOffset(randInfo, i)])
+                   : static_cast<AccT>(tokenSampleUniform(rootSeed, rowBase + i, kTokenSampleDrawTarget));
+    };
+
+    for (LongType i = threadIdx.x; i <= maxSpecLen; i += blockDim.x) storeToken(i, -1);
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        LongType proposed = 0;
+        while (proposed < maxSpecLen &&
+               speculativeDraftIdValue<I>(draftTokenIds[speculativeElementOffset(idsInfo, b * maxSpecLen + proposed)]) >= 0) {
+            ++proposed;
+        }
+        LongType accepted = 0;
+        LongType rejectedToken = -1;
+        for (LongType r = 0; r < proposed; ++r) {
+            const LongType draftToken =
+                speculativeDraftIdValue<I>(draftTokenIds[speculativeElementOffset(idsInfo, b * maxSpecLen + r)]);
+            const AccT p = draftToken < vocabSize ? static_cast<AccT>(batchTarget[r * tStrides[1] + draftToken * tStrides[2]]) : zero;
+            const AccT q = batchDraft != nullptr
+                               ? (draftToken < vocabSize ? static_cast<AccT>(batchDraft[r * dStrides[1] + draftToken * dStrides[2]]) : zero)
+                               : one;
+            const AccT ratio = q > zero ? (p / q < one ? p / q : one) : (p > zero ? one : zero);
+            if (uniformAt(r) < ratio) {
+                storeToken(accepted, draftToken);
+                ++accepted;
+            } else {
+                rejectedToken = draftToken;
+                break;
+            }
+        }
+
+        const LongType baseSlot = b * splits;
+        LongType useResidual = 0;
+        const LongType* selLast = partialTgtLast + baseSlot;
+        const AccT* selMass = partialTgtMass + baseSlot;
+        if (rejectedToken >= 0) {
+            bool anyRes = false;
+            for (LongType c = 0; c < splits; ++c) {
+                if (partialResLast[baseSlot + c] >= 0) {
+                    anyRes = true;
+                    break;
+                }
+            }
+            if (anyRes) {
+                useResidual = 1;
+                selLast = partialResLast + baseSlot;
+                selMass = partialResMass + baseSlot;
+            }
+        }
+
+        AccT total = zero;
+        LongType lastAll = -1;
+        for (LongType c = 0; c < splits; ++c) {
+            if (selLast[c] < 0) continue;
+            total += selMass[c];
+            lastAll = selLast[c];
+        }
+        LongType winC = -1;
+        LongType winFallback = lastAll;
+        AccT cumulative = zero;
+        AccT target = zero;
+        if (lastAll >= 0) {
+            const AccT u = uniformAt(maxSpecLen);
+            target = u * total;
+            for (LongType c = 0; c < splits; ++c) {
+                if (selLast[c] < 0) continue;
+                const AccT next = cumulative + selMass[c];
+                if (next >= target) {
+                    winC = c;
+                    winFallback = selLast[c];
+                    break;
+                }
+                cumulative = next;
+            }
+        }
+        scalars[0] = accepted;
+        scalars[1] = rejectedToken;
+        scalars[2] = useResidual;
+        scalars[3] = winC;
+        scalars[4] = winFallback;
+        startCumShared = cumulative;
+        targetShared = target;
+    }
+    __syncthreads();
+
+    const LongType accepted = scalars[0];
+    const LongType rejectedToken = scalars[1];
+    const LongType useResidual = scalars[2];
+    const LongType winC = scalars[3];
+    const LongType fallback = scalars[4];
+    LongType token = fallback;
+    if (winC >= 0) {
+        const LongType winStart = winC * chunkLen;
+        const LongType winEnd = winStart + chunkLen < vocabSize ? winStart + chunkLen : vocabSize;
+        const T* tRow = batchTarget + accepted * tStrides[1];
+        const LongType tElemStride = tStrides[2];
+        if (useResidual) {
+            const T* dRow = batchDraft != nullptr ? batchDraft + accepted * dStrides[1] : nullptr;
+            const LongType dElemStride = dStrides != nullptr ? dStrides[2] : 0;
+            token = indexOrderDrawChunkCoalesced<AccT>(
+                [&](LongType v) {
+                    const AccT p = static_cast<AccT>(tRow[v * tElemStride]);
+                    const AccT q = dRow != nullptr ? static_cast<AccT>(dRow[v * dElemStride]) : (v == rejectedToken ? one : zero);
+                    const AccT res = p - q;
+                    return res > zero ? res : zero;
+                },
+                winStart, winEnd, startCumShared, targetShared, fallback, tileW, &scalars[5]);
+        } else {
+            token = indexOrderDrawChunkCoalesced<AccT>(
+                [&](LongType v) { return static_cast<AccT>(tRow[v * tElemStride]); }, winStart, winEnd, startCumShared,
+                targetShared, fallback, tileW, &scalars[5]);
+        }
+    }
+    if (threadIdx.x == 0) {
+        storeToken(accepted, token < 0 ? 0 : token);
+        numAccepted[speculativeElementOffset(acceptedInfo, b)] = accepted;
+    }
 }
 
 // uniforms[i] = tokenSampleUniform(rootSeed, firstRow + i, kTokenSampleDrawTarget): the decode sampler's Philox
@@ -513,8 +998,43 @@ static void treeSpeculativeSamplingLauncher_(const void* targetProbs, const Long
                                              void* outputTokenIds, const LongType* outInfo, void* numAccepted,
                                              const LongType* acceptedInfo, LongType rootSeed, LongType rowBase,
                                              LongType batchSize, LongType maxSpecLen, LongType vocabSize, int threads,
-                                             size_t smemFloor, cudaStream_t stream) {
-    treeSpeculativeSamplingKernel<T, I><<<batchSize, threads, indexOrderDrawSharedBytes<T>(threads, smemFloor), stream>>>(
+                                             size_t smemFloor, void* staging, cudaStream_t stream) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    const size_t smem = indexOrderDrawSharedBytes<T>(threads, smemFloor);
+    LongType splits = 1;
+    if (staging != nullptr && vocabSize >= 4096 && batchSize > 0 && batchSize <= 65535 && threads > 0) {
+        const LongType minColumnsPerBlock = static_cast<LongType>(threads) * kSpecSplitMinColumnsPerThread;
+        const LongType byWork = vocabSize / minColumnsPerBlock;
+        const LongType partialBytes = static_cast<LongType>(2 * (sizeof(LongType) + sizeof(AccT)));
+        const LongType byStaging = kSpecSplitStagingBytes / (partialBytes * batchSize);
+        splits = sd::math::sd_min<LongType>(static_cast<LongType>(64), sd::math::sd_min<LongType>(byWork, byStaging));
+    }
+    if (splits >= 2) {
+        const LongType rawChunkLen = (vocabSize + splits - 1) / splits;
+        const LongType chunkLen = (rawChunkLen + 7) & ~static_cast<LongType>(7);
+        splits = (vocabSize + chunkLen - 1) / chunkLen;
+        if (splits >= 2) {
+            const LongType totalSlots = batchSize * splits;
+            auto* partialTgtLast = reinterpret_cast<LongType*>(staging);
+            auto* partialResLast = partialTgtLast + totalSlots;
+            auto* partialTgtMass = reinterpret_cast<AccT*>(partialResLast + totalSlots);
+            auto* partialResMass = partialTgtMass + totalSlots;
+            const dim3 splitGrid(static_cast<unsigned int>(splits), static_cast<unsigned int>(batchSize), 1);
+            treeSpeculativeSamplingSplitKernel<T, I><<<splitGrid, threads, smem, stream>>>(
+                static_cast<const T*>(targetProbs), targetInfo, static_cast<const T*>(draftProbs), draftInfo,
+                static_cast<const I*>(draftTokenIds), idsInfo, static_cast<const float*>(randVals), randInfo,
+                partialTgtLast, partialResLast, partialTgtMass, partialResMass, rootSeed, rowBase, batchSize,
+                maxSpecLen, vocabSize, chunkLen, splits);
+            treeSpeculativeSamplingMergeKernel<T, I><<<batchSize, threads, smem, stream>>>(
+                static_cast<const T*>(targetProbs), targetInfo, static_cast<const T*>(draftProbs), draftInfo,
+                static_cast<const I*>(draftTokenIds), idsInfo, static_cast<const float*>(randVals), randInfo,
+                partialTgtLast, partialResLast, partialTgtMass, partialResMass,
+                static_cast<LongType*>(outputTokenIds), outInfo, static_cast<LongType*>(numAccepted), acceptedInfo,
+                rootSeed, rowBase, batchSize, maxSpecLen, vocabSize, chunkLen, splits);
+            return;
+        }
+    }
+    treeSpeculativeSamplingKernel<T, I><<<batchSize, threads, smem, stream>>>(
         static_cast<const T*>(targetProbs), targetInfo, static_cast<const T*>(draftProbs), draftInfo,
         static_cast<const I*>(draftTokenIds), idsInfo, static_cast<const float*>(randVals), randInfo,
         static_cast<LongType*>(outputTokenIds), outInfo, static_cast<LongType*>(numAccepted), acceptedInfo, rootSeed,
@@ -525,8 +1045,38 @@ template <typename T>
 static void probabilityRowSampleLauncher_(const void* probabilities, const LongType* probsInfo, const void* uniforms,
                                           const LongType* uniformsInfo, void* tokens, const LongType* tokensInfo,
                                           LongType rows, LongType rootSeed, LongType firstRow, LongType vocabSize,
-                                          bool probsDenseC, int threads, size_t smemFloor, cudaStream_t stream) {
-    probabilityRowSampleKernel<T><<<rows, threads, indexOrderDrawSharedBytes<T>(threads, smemFloor), stream>>>(
+                                          bool probsDenseC, int threads, size_t smemFloor, void* staging,
+                                          cudaStream_t stream) {
+    using AccT = typename std::conditional<std::is_same<T, double>::value, double, float>::type;
+    const size_t smem = indexOrderDrawSharedBytes<T>(threads, smemFloor);
+    LongType splits = 1;
+    if (staging != nullptr && vocabSize >= 4096 && rows > 0 && rows <= 65535 && threads > 0) {
+        const LongType minColumnsPerBlock = static_cast<LongType>(threads) * kSpecSplitMinColumnsPerThread;
+        const LongType byWork = vocabSize / minColumnsPerBlock;
+        const LongType partialBytes = static_cast<LongType>(sizeof(LongType) + sizeof(AccT));
+        const LongType byStaging = kSpecSplitStagingBytes / (partialBytes * rows);
+        splits = sd::math::sd_min<LongType>(static_cast<LongType>(64), sd::math::sd_min<LongType>(byWork, byStaging));
+    }
+    if (splits >= 2) {
+        const LongType rawChunkLen = (vocabSize + splits - 1) / splits;
+        const LongType chunkLen = (rawChunkLen + 7) & ~static_cast<LongType>(7);
+        splits = (vocabSize + chunkLen - 1) / chunkLen;
+        if (splits >= 2) {
+            const LongType totalSlots = rows * splits;
+            auto* partialLast = reinterpret_cast<LongType*>(staging);
+            auto* partialMass = reinterpret_cast<AccT*>(partialLast + totalSlots);
+            const dim3 splitGrid(static_cast<unsigned int>(splits), static_cast<unsigned int>(rows), 1);
+            probabilityRowSampleSplitKernel<T><<<splitGrid, threads, smem, stream>>>(
+                static_cast<const T*>(probabilities), probsInfo, partialLast, partialMass, vocabSize, chunkLen, splits,
+                probsDenseC);
+            probabilityRowSampleMergeKernel<T><<<rows, threads, smem, stream>>>(
+                static_cast<const T*>(probabilities), probsInfo, static_cast<const float*>(uniforms), uniformsInfo,
+                partialLast, partialMass, static_cast<LongType*>(tokens), tokensInfo, rootSeed, firstRow, vocabSize,
+                chunkLen, splits, probsDenseC);
+            return;
+        }
+    }
+    probabilityRowSampleKernel<T><<<rows, threads, smem, stream>>>(
         static_cast<const T*>(probabilities), probsInfo, static_cast<const float*>(uniforms), uniformsInfo,
         static_cast<LongType*>(tokens), tokensInfo, rootSeed, firstRow, vocabSize, probsDenseC);
 }
@@ -591,7 +1141,7 @@ static void treeSpeculativeSamplingRun(LaunchContext* context, NDArray* targetPr
                            randVals != nullptr ? randVals->specialBuffer() : nullptr, randInfo,
                            outputTokenIds->specialBuffer(), outInfo, numAccepted->specialBuffer(), acceptedInfo,
                            rootSeed, rowBase, batchSize, maxSpecLen, vocabSize, static_cast<int>(dims.y),
-                           static_cast<size_t>(dims.z), *stream),
+                           static_cast<size_t>(dims.z), context->getReductionPointer(), *stream),
                           SD_FLOAT_TYPES, SD_INTEGER_TYPES);
 
     DebugHelper::checkGlobalErrorCode("treeSpeculativeSampling failed");
@@ -659,7 +1209,8 @@ static void probabilityRowSampleRun(NDArray* probabilities, NDArray* uniforms, L
                           (probabilities->specialBuffer(), probsInfo,
                            uniforms != nullptr ? uniforms->specialBuffer() : nullptr, uniformsInfo,
                            tokens->specialBuffer(), tokensInfo, rows, rootSeed, firstRow, vocabSize, probsDenseC,
-                           static_cast<int>(dims.y), static_cast<size_t>(dims.z), *stream),
+                           static_cast<int>(dims.y), static_cast<size_t>(dims.z), context->getReductionPointer(),
+                           *stream),
                           SD_FLOAT_TYPES);
     DebugHelper::checkGlobalErrorCode("probabilityRowSample failed");
     NDArray::registerSpecialUse({tokens}, reads);
@@ -713,26 +1264,43 @@ void speculativeRowProbabilities(NDArray* logits, LongType logitsRow, NDArray* s
                         "window logits");
     }
 
-    // The window row, copied: every stage below rewrites its input in place.
     const std::vector<LongType> rowIndices = logitsRank == 3
         ? std::vector<LongType>{0, 1, logitsRow, logitsRow + 1, 0, vocab}
         : std::vector<LongType>{logitsRow, logitsRow + 1, 0, vocab};
+    const std::vector<LongType> probabilityIndices = probabilityRank == 3
+        ? std::vector<LongType>{0, 1, probabilitiesRow, probabilitiesRow + 1, 0, vocab}
+        : std::vector<LongType>{probabilitiesRow, probabilitiesRow + 1, 0, vocab};
+
+    const bool hasStopSuppress = config.minNewTokens > 0 && config.generatedTokenOffset < config.minNewTokens &&
+                                 config.stopTokenIds != nullptr && config.stopTokenCount > 0;
+    const bool hasPenalties =
+        history != nullptr && (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0);
+    const bool hasMinP = config.minP > 0.0;
+    const bool hasTypicalP = config.typicalP > 0.0 && config.typicalP < 1.0;
+
     NDArray* rowView = (*logits)(rowIndices, true);
+    NDArray* probabilitiesView = (*probabilities)(probabilityIndices, true);
+    if (!hasStopSuppress && !hasPenalties && !hasMinP && !hasTypicalP) {
+        // No in-place logit mutation stages are active: compute probabilities straight from rowView
+        // without copying a full vocabulary row into scratch.
+        tokenSampleProbabilities(rowView, probabilitiesView, config.temperature, config.topK, config.topP, context);
+        delete probabilitiesView;
+        delete rowView;
+        return;
+    }
+
+    // The window row, copied: every stage below rewrites its input in place.
     scratch->assign(rowView);
     delete rowView;
 
     // The stages tokenSamplePolicy runs for a SAMPLE step, in its order.
-    suppressStopTokens(scratch, config, context);
-    if (history != nullptr && (config.repPenalty != 1.0 || config.freqPenalty != 0.0 || config.presPenalty != 0.0)) {
+    if (hasStopSuppress) suppressStopTokens(scratch, config, context);
+    if (hasPenalties) {
         applyLogitPenalties(scratch, history, config.repPenalty, config.freqPenalty, config.presPenalty, context);
     }
-    if (config.minP > 0.0) applyMinPFilter(scratch, config.minP, context);
-    if (config.typicalP > 0.0 && config.typicalP < 1.0) applyTypicalPFilter(scratch, config.typicalP, context);
+    if (hasMinP) applyMinPFilter(scratch, config.minP, context);
+    if (hasTypicalP) applyTypicalPFilter(scratch, config.typicalP, context);
 
-    const std::vector<LongType> probabilityIndices = probabilityRank == 3
-        ? std::vector<LongType>{0, 1, probabilitiesRow, probabilitiesRow + 1, 0, vocab}
-        : std::vector<LongType>{probabilitiesRow, probabilitiesRow + 1, 0, vocab};
-    NDArray* probabilitiesView = (*probabilities)(probabilityIndices, true);
     tokenSampleProbabilities(scratch, probabilitiesView, config.temperature, config.topK, config.topP, context);
     delete probabilitiesView;
 }
@@ -776,7 +1344,6 @@ void enqueueSampledVerification(SampledSpeculation& state, NDArray* windowLogits
         windowLogits->sizeAt(1) < proposed + 1 || tokensGenerated < 0) {
         THROW_EXCEPTION("enqueueSampledVerification: the window does not match the sampled speculation state");
     }
-    NDArray* scratch = speculativeScratchFor(state.targetScratch, windowLogits, context);
 
     // Penalty history of row r = the output ids so far ++ drafts [0, r): exactly what the scalar sampler
     // would read at the step that consumes the r accepted drafts (token_sample.h tokenSamplePolicyReadsHistory).
@@ -800,21 +1367,47 @@ void enqueueSampledVerification(SampledSpeculation& state, NDArray* windowLogits
         delete draftsSrc;
     }
 
-    for (int row = 0; row <= proposed; ++row) {
-        TokenSampleConfig rowConfig = windowConfig;
-        rowConfig.generatedTokenOffset = windowConfig.generatedTokenOffset + row;
-        NDArray* history = nullptr;
-        if (readsHistory) {
-            const LongType length = static_cast<LongType>(tokensGenerated) + row;
-            history = length > 0 ? (*state.history)({0, length}, true) : fallbackHistory;
+    const bool hasStopSuppress = windowConfig.minNewTokens > 0 &&
+                                 windowConfig.generatedTokenOffset < windowConfig.minNewTokens &&
+                                 windowConfig.stopTokenIds != nullptr && windowConfig.stopTokenCount > 0;
+    const bool hasFilters = windowConfig.minP > 0.0 || (windowConfig.typicalP > 0.0 && windowConfig.typicalP < 1.0);
+    bool batchedTargetProbs = false;
+    if (!readsHistory && !hasStopSuppress && !hasFilters && windowConfig.xtcProbability <= 0.0 &&
+        windowLogits->sizeAt(0) == 1 && windowLogits->ordering() == 'c' && windowLogits->ews() == 1 &&
+        state.targetProbs->ordering() == 'c' && state.targetProbs->ews() == 1) {
+        const LongType numRows = static_cast<LongType>(proposed + 1);
+        NDArray* logitsSlice = (*windowLogits)({0, 1, 0, numRows, 0, state.vocab}, true);
+        NDArray* probsSlice = (*state.targetProbs)({0, 1, 0, numRows, 0, state.vocab}, true);
+        std::vector<LongType> shape2d{numRows, state.vocab};
+        if (logitsSlice->ordering() == 'c' && logitsSlice->ews() == 1 &&
+            probsSlice->ordering() == 'c' && probsSlice->ews() == 1 &&
+            logitsSlice->reshapei('c', shape2d) && probsSlice->reshapei('c', shape2d)) {
+            tokenSampleProbabilities(logitsSlice, probsSlice, windowConfig.temperature, windowConfig.topK,
+                                     windowConfig.topP, context);
+            batchedTargetProbs = true;
         }
-        speculativeRowProbabilities(windowLogits, row, scratch, history, state.targetProbs, row, rowConfig, context);
-        if (history != nullptr && history != fallbackHistory) delete history;
+        delete probsSlice;
+        delete logitsSlice;
     }
 
-    tokenSampleUniforms(state.uniforms, stepRootSeed, kSpeculativeVerifyRowBase, context);
-    treeSpeculativeSampling(context, state.targetProbs, state.draftProbs, state.draftIds, state.uniforms,
-                            state.outTokens, state.numAccepted);
+    if (!batchedTargetProbs) {
+        NDArray* scratch = speculativeScratchFor(state.targetScratch, windowLogits, context);
+        for (int row = 0; row <= proposed; ++row) {
+            TokenSampleConfig rowConfig = windowConfig;
+            rowConfig.generatedTokenOffset = windowConfig.generatedTokenOffset + row;
+            NDArray* history = nullptr;
+            if (readsHistory) {
+                const LongType length = static_cast<LongType>(tokensGenerated) + row;
+                history = length > 0 ? (*state.history)({0, length}, true) : fallbackHistory;
+            }
+            speculativeRowProbabilities(windowLogits, row, scratch, history, state.targetProbs, row, rowConfig,
+                                        context);
+            if (history != nullptr && history != fallbackHistory) delete history;
+        }
+    }
+
+    treeSpeculativeSamplingFromSeed(context, state.targetProbs, state.draftProbs, state.draftIds, stepRootSeed,
+                                    kSpeculativeVerifyRowBase, state.outTokens, state.numAccepted);
 }
 
 void enqueueSampledDraft(SampledSpeculation& state, NDArray* draftLogits, int slot,
@@ -839,9 +1432,8 @@ void enqueueSampledDraft(SampledSpeculation& state, NDArray* draftLogits, int sl
     draftConfig.xtcProbability = 0.0;
     NDArray* scratch = speculativeScratchFor(state.draftScratch, draftLogits, context);
     speculativeRowProbabilities(draftLogits, 0, scratch, nullptr, state.draftProbs, slot, draftConfig, context);
-    tokenSampleUniforms(state.draftUniform, stepRootSeed, kSpeculativeDraftRowBase + slot, context);
     NDArray* row = (*state.draftProbs)({0, 1, static_cast<LongType>(slot), static_cast<LongType>(slot + 1), 0, state.vocab}, true);
-    probabilityRowSample(row, state.draftUniform, tokenOut, context);
+    probabilityRowSampleFromSeed(row, stepRootSeed, kSpeculativeDraftRowBase + slot, tokenOut, context);
     delete row;
 }
 
