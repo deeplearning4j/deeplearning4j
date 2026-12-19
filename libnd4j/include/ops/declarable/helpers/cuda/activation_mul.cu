@@ -1660,8 +1660,8 @@ static SD_DEVICE SD_INLINE void serialSwiGluFillNormActSlab(
     }
 }
 
-// Single-projection strictly ascending SERIAL_FMA dot-product slab (used by Split-Warp M=2..8).
-// Kept lean on registers (<= 72 regs/thread) so Cols=2 sustains 14 blocks/SM = 28 warps/SM on sm_89.
+// Single-projection strictly ascending SERIAL_FMA dot-product slab (used by Split-Warp M=1..8).
+// #pragma unroll 4 overlaps LDS.128 loads in flight (35.4 us/layer vs 41.1 us at unroll 2 / REG=64).
 template <typename T, int TileK>
 static SD_DEVICE SD_INLINE void serialSwiGluAccumSingleSlab(
     const uint16_t* __restrict__ sARow,
@@ -1929,9 +1929,9 @@ static SD_KERNEL void fusedGemmSwiGLUSerialFmaSingleWarpKernel(
     }
 }
 
-// Split-Warp M=2..8 kernel: 2 warps/CTA (warp 0 = Gate, warp 1 = Up), TileK = 128,
-// dual-row cooperative 32-lane cp.async loads. At Cols=2 on N=3584 (1792 blocks = 14.0/SM),
-// sustains 28 warps/SM (1 full wave, 69.9 KB SMEM <= 100 KB carveout, <= 72 regs/thread).
+// Split-Warp M=1..8 kernel: 2 warps/CTA (warp 0 = Gate, warp 1 = Up), TileK = 128,
+// dual-row cooperative 32-lane cp.async loads. At Cols=2 on N=3584, runs parallel
+// Gate/Up warps (half the serial FMA chain per warp vs SingleWarp at M=1) with 4x unrolled LDS.128.
 template <typename T, typename G, bool HasSkipRms, int RowsM, int Cols>
 static SD_KERNEL void fusedGemmSwiGLUSerialFmaSplitWarpKernel(
     const T* __restrict__ x, const T* __restrict__ wGate, const T* __restrict__ wUp,
@@ -2339,20 +2339,14 @@ static bool launchFusedGemmSwiGLUSerialFmaImpl(LaunchContext* context, NDArray* 
         launchSerialSwiGluPrefill<T, G, HasSkipRms, 16, 8, 4>(
             stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
             M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
-    } else if (M == 1) {
-        if (N > 512) {
-            launchSerialSwiGluSingleWarp<T, G, HasSkipRms, 8, 2>(
-                stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
-                M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
-        } else {
-            launchSerialSwiGluSingleWarp<T, G, HasSkipRms, 8, 1>(
-                stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
-                M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
-        }
     } else if (N > 512) {
-        // Cols=2 launches 14.0 blocks/SM (28 warps/SM) at N=3584 with dual-row 32-lane cp.async,
-        // doubling SM memory-level parallelism vs Cols=4 (14 warps/SM) in one full wave.
+        // Cols=2 launches 14.0 blocks/SM at N=3584 with dual-row 32-lane cp.async and
+        // parallel Gate/Up warps (halving the serial FMA chain per warp vs SingleWarp at M=1).
         launchSerialSwiGluSplitWarp<T, G, HasSkipRms, 8, 2>(
+            stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
+            M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
+    } else if (M == 1) {
+        launchSerialSwiGluSingleWarp<T, G, HasSkipRms, 8, 1>(
             stream, dims, xPtr, wGatePtr, wUpPtr, skipPtr, gammaPtr, hiddenOutPtr, yPtr,
             M, K, N, gammaStride, epsF, alignedA, cpAsyncB, vec8SkipAligned);
     } else {
