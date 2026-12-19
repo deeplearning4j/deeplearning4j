@@ -99,6 +99,43 @@ class SDZZeroExtractionLoadTest {
     }
 
     @Test
+    void loadsStoredMultiShardSdzWithParallelChunkedPread() throws Exception {
+        SameDiff original = buildLargeWeightModel();
+        INDArray input = Nd4j.linspace(DataType.FLOAT, -0.4, 0.6, 2 * 512).reshape(2, 512);
+        INDArray expectedOut = original.outputSingle(Collections.singletonMap("x", input), "out").dup();
+
+        Path saveDir = tempDir.resolve("parallel-pread-shards");
+        Files.createDirectories(saveDir);
+        SameDiffSerializer.saveSharded(original, saveDir.resolve("model.sdnb").toFile(), false,
+                2, Collections.emptyMap());
+        File[] shardFiles = saveDir.toFile().listFiles((d, n) -> n.endsWith(".sdnb"));
+        assertNotNull(shardFiles);
+        assertTrue(shardFiles.length >= 2);
+        java.util.Arrays.sort(shardFiles, java.util.Comparator.comparing(File::getName));
+
+        File sdzFile = tempDir.resolve("parallel-pread.sdz").toFile();
+        packStoredZip(sdzFile, shardFiles);
+
+        long prevThreshold = SameDiffSerializer.parallelPreadThresholdBytes;
+        int prevChunk = SameDiffSerializer.parallelPreadChunkBytes;
+        try {
+            // Force multi-chunk parallel positional pread64 across both >= 1 MiB tensors (5 chunks each).
+            SameDiffSerializer.parallelPreadThresholdBytes = 1024L;
+            SameDiffSerializer.parallelPreadChunkBytes = 256 * 1024;
+            SameDiff loaded = SDZSerializer.load(sdzFile, false);
+            assertNotNull(loaded);
+            INDArray actualOut = loaded.outputSingle(Collections.singletonMap("x", input), "out");
+            assertEquals(expectedOut, actualOut);
+            assertEquals(original.getArrForVarName("w1"), loaded.getArrForVarName("w1"));
+            assertEquals(original.getArrForVarName("w2"), loaded.getArrForVarName("w2"));
+            assertEquals(original.getArrForVarName("b"), loaded.getArrForVarName("b"));
+        } finally {
+            SameDiffSerializer.parallelPreadThresholdBytes = prevThreshold;
+            SameDiffSerializer.parallelPreadChunkBytes = prevChunk;
+        }
+    }
+
+    @Test
     void loadsSyntheticZip64StoredSdzDirectly() throws Exception {
         SameDiff original = buildLargeWeightModel();
         INDArray input = Nd4j.linspace(DataType.FLOAT, 0.2, 0.8, 2 * 512).reshape(2, 512);

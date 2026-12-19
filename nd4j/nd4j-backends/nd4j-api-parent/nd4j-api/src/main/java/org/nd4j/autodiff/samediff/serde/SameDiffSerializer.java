@@ -62,6 +62,14 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -174,6 +182,92 @@ public class SameDiffSerializer {
 
     // For writing/reading raw array chunks directly to file stream/channel
     private static final int RAW_IO_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8MB chunks
+
+    // Parallel positional FileChannel.read (pread64) threshold & chunk size for large appended weight shards.
+    // Parallelizes both NVMe queue depth and OS 4KB page-faulting on freshly allocated multi-GB weight buffers
+    // while keeping all ND4J/CUDA allocation, association, and GPU sync strictly on the calling thread.
+    static volatile long parallelPreadThresholdBytes = 16L * 1024 * 1024; // 16 MiB
+    static volatile int parallelPreadChunkBytes = 16 * 1024 * 1024; // 16 MiB
+    private static final int PARALLEL_PREAD_MAX_THREADS = 8;
+    private static final AtomicInteger PREAD_THREAD_SEQ = new AtomicInteger(1);
+    private static volatile ThreadPoolExecutor parallelPreadExecutor;
+
+    private static int parallelPreadWorkerCount() {
+        int cpus = Runtime.getRuntime().availableProcessors();
+        if (cpus <= 1) {
+            return 1;
+        }
+        return Math.min(PARALLEL_PREAD_MAX_THREADS, Math.max(2, cpus / 2));
+    }
+
+    private static ExecutorService getParallelPreadExecutor(int workers) {
+        ThreadPoolExecutor exec = parallelPreadExecutor;
+        if (exec != null && !exec.isShutdown()) {
+            return exec;
+        }
+        synchronized (SameDiffSerializer.class) {
+            exec = parallelPreadExecutor;
+            if (exec == null || exec.isShutdown()) {
+                ThreadPoolExecutor created = new ThreadPoolExecutor(
+                        workers, workers, 5L, TimeUnit.SECONDS,
+                        new LinkedBlockingQueue<>(),
+                        r -> {
+                            Thread t = new Thread(r, "samediff-sdnb-pread-" + PREAD_THREAD_SEQ.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        });
+                created.allowCoreThreadTimeOut(true);
+                parallelPreadExecutor = created;
+                exec = created;
+            }
+            return exec;
+        }
+    }
+
+    private static void preadFully(FileChannel channel, ByteBuffer dst, long filePos, String label) throws IOException {
+        long pos = filePos;
+        long startReadTime = System.currentTimeMillis();
+        while (dst.hasRemaining()) {
+            int n = channel.read(dst, pos);
+            if (n == -1) {
+                throw new EOFException("EOF encountered while reading data for '" + label + "' at file offset " + pos);
+            }
+            if (n == 0) {
+                try {
+                    Thread.sleep(1);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Read interrupted for '" + label + "'", ie);
+                }
+            } else {
+                pos += n;
+            }
+            if (System.currentTimeMillis() - startReadTime > 300000L) {
+                throw new IOException("Read timeout (>5min) while reading data for '" + label + "' at file offset " + pos);
+            }
+        }
+    }
+
+    private static final class PendingAppendedEntry {
+        final String name;
+        final INDArray resultArr;
+        final DataBuffer targetBuffer;
+        final DataType dtype;
+        final long lengthBytes;
+        final boolean isString;
+        final ByteOrder payloadByteOrder;
+
+        PendingAppendedEntry(String name, INDArray resultArr, DataBuffer targetBuffer, DataType dtype,
+                             long lengthBytes, boolean isString, ByteOrder payloadByteOrder) {
+            this.name = name;
+            this.resultArr = resultArr;
+            this.targetBuffer = targetBuffer;
+            this.dtype = dtype;
+            this.lengthBytes = lengthBytes;
+            this.isString = isString;
+            this.payloadByteOrder = payloadByteOrder;
+        }
+    }
 
     // Metadata keys
     public static final String META_ND4J_FORMAT_VERSION = "nd4j.format.version";
@@ -2374,7 +2468,22 @@ public class SameDiffSerializer {
         // OPTIMIZATION: Track buffers for batch GPU sync at end
         List<DataBuffer> buffersToSync = new ArrayList<>();
 
-        log.info("Loading raw data for {} variables from manifest (optimized batch mode).", manifest.size());
+        long totalManifestBytes = 0L;
+        for (Pair<Long, Long> span : manifest.values()) {
+            if (span != null && span.getSecond() != null && span.getSecond() > 0L) {
+                totalManifestBytes += span.getSecond();
+            }
+        }
+        final int preadWorkers = parallelPreadWorkerCount();
+        final boolean useParallelPread = preadWorkers > 1 && totalManifestBytes >= parallelPreadThresholdBytes;
+        final ExecutorService preadExecutor = useParallelPread ? getParallelPreadExecutor(preadWorkers) : null;
+        final List<Future<Void>> preadFutures = useParallelPread ? new ArrayList<>() : null;
+        final List<PendingAppendedEntry> pendingEntries = useParallelPread ? new ArrayList<>(manifest.size()) : null;
+        final int preadChunkCap = Math.max(64 * 1024, parallelPreadChunkBytes);
+        ArrayBlockingQueue<ByteBuffer> oversizeBouncePool = null;
+
+        log.info("Loading raw data for {} variables from manifest (optimized batch mode, parallelPread={}, workers={}).",
+                manifest.size(), useParallelPread, useParallelPread ? preadWorkers : 1);
         long totalLoadStartTime = System.currentTimeMillis();
 
         for (Map.Entry<String, Pair<Long, Long>> entry : manifest.entrySet()) {
@@ -2542,6 +2651,71 @@ public class SameDiffSerializer {
 
             // --- Read Data From Channel into Array Buffer ---
             // Skip reading if array is empty
+            if (useParallelPread) {
+                if (lengthBytes > 0 && !mapped && !isString) {
+                    long arrayOffsetBytes = resultArr.offset() * targetBuffer.getElementSize();
+                    ByteBuffer targetNio = targetBuffer.asNio();
+                    if (targetNio != null && lengthBytes <= Integer.MAX_VALUE
+                            && arrayOffsetBytes <= Integer.MAX_VALUE
+                            && (arrayOffsetBytes + lengthBytes) <= Integer.MAX_VALUE) {
+                        for (long cOff = 0; cOff < lengthBytes; cOff += preadChunkCap) {
+                            int cLen = (int) Math.min(preadChunkCap, lengthBytes - cOff);
+                            ByteBuffer slice = targetNio.duplicate();
+                            slice.order(ByteOrder.nativeOrder());
+                            slice.position((int) (arrayOffsetBytes + cOff));
+                            slice.limit((int) (arrayOffsetBytes + cOff + cLen));
+                            final long chunkFilePos = fileOffset + cOff;
+                            final String label = name;
+                            preadFutures.add(preadExecutor.submit((Callable<Void>) () -> {
+                                preadFully(channel, slice, chunkFilePos, label);
+                                return null;
+                            }));
+                        }
+                    } else {
+                        final Pointer targetPointer = targetBuffer.pointer();
+                        if (targetPointer == null || targetPointer.isNull()) {
+                            throw new IOException("Cannot get native pointer for parallel chunked copy for variable '" + name + "'.");
+                        }
+                        if (oversizeBouncePool == null) {
+                            oversizeBouncePool = new ArrayBlockingQueue<>(preadWorkers);
+                            for (int wi = 0; wi < preadWorkers; wi++) {
+                                oversizeBouncePool.add(ByteBuffer.allocateDirect(RAW_IO_CHUNK_SIZE_BYTES));
+                            }
+                        }
+                        final ArrayBlockingQueue<ByteBuffer> poolRef = oversizeBouncePool;
+                        for (long cOff = 0; cOff < lengthBytes; cOff += RAW_IO_CHUNK_SIZE_BYTES) {
+                            final int cLen = (int) Math.min(RAW_IO_CHUNK_SIZE_BYTES, lengthBytes - cOff);
+                            final long chunkFilePos = fileOffset + cOff;
+                            final long dstOffset = arrayOffsetBytes + cOff;
+                            final String label = name;
+                            preadFutures.add(preadExecutor.submit((Callable<Void>) () -> {
+                                ByteBuffer bounce;
+                                try {
+                                    bounce = poolRef.take();
+                                } catch (InterruptedException ie) {
+                                    Thread.currentThread().interrupt();
+                                    throw new IOException("Interrupted waiting for pread bounce buffer for '" + label + "'", ie);
+                                }
+                                try {
+                                    bounce.clear();
+                                    bounce.limit(cLen);
+                                    preadFully(channel, bounce, chunkFilePos, label);
+                                    BytePointer srcPtr = new BytePointer(bounce);
+                                    BytePointer dstPtr = new BytePointer(targetPointer);
+                                    dstPtr.position(dstOffset);
+                                    Pointer.memcpy(dstPtr, srcPtr, cLen);
+                                } finally {
+                                    poolRef.offer(bounce);
+                                }
+                                return null;
+                            }));
+                        }
+                    }
+                }
+                pendingEntries.add(new PendingAppendedEntry(
+                        name, resultArr, targetBuffer, dtype, lengthBytes, isString, payloadByteOrder));
+                continue;
+            }
             if (lengthBytes > 0 && !mapped && !isString) {
                 long arrayOffsetBytes = resultArr.offset() * targetBuffer.getElementSize(); // Offset within the DataBuffer
 
@@ -2664,71 +2838,42 @@ public class SameDiffSerializer {
                 log.debug("Skipping data reading for empty array '{}'", name);
             }
 
-            // A payload stored in the other byte order has each element's bytes reversed into this host's order.
-            // A mapped load writes its private copy-on-write mapping, never the file. String storage was decoded in
-            // its stored byte order by stringArrayFromStorage.
-            if (lengthBytes > 0 && targetBuffer != null && !isString && dtype.width() > 1
-                    && !payloadByteOrder.equals(ByteOrder.nativeOrder())) {
-                swapElementBytes(targetBuffer.pointer(), resultArr.offset() * targetBuffer.getElementSize(),
-                        lengthBytes, dtype.width());
-            }
-
-            // OPTIMIZATION: Mark host buffer as written but DEFER sync to end for batch processing
-            // This allows overlapping host-to-device transfers with file I/O for subsequent arrays.
-            if (lengthBytes > 0 && targetBuffer != null) {
-                OpaqueDataBuffer opaqueBuffer = targetBuffer.opaqueBuffer();
-                if (opaqueBuffer != null) {
-                    NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-                    // Mark that we wrote to the host buffer
-                    nativeOps.dbTickHostWrite(opaqueBuffer);
-                    // Collect buffer for batch sync at end instead of immediate sync
-                    buffersToSync.add(targetBuffer);
-                }
-            }
-
-            // --- Associate Array with SameDiff Instance ---
-            log.debug("Associating loaded array with variable '{}' in target SameDiff instance.", name);
-            try {
-                // This is the single authoritative association path: it validates the
-                // variable type and dispatches to the correct ArrayHolder. Repeating the
-                // holder assignment would turn initialization into DeviceLocalNDArray.update(),
-                // which creates an unnecessary delayed full-size copy on multi-device backends.
-                //
-                // Loaded arrays get the same immutability contract as the inline path
-                // (deserializeSmallNdArrayFromInlineBuffer): constant data/shape buffers and
-                // non-closeable. Without this, whether a loaded VARIABLE carried DataBuffer
-                // constness depended only on its serialized size (APPEND_THRESHOLD_BYTES), so
-                // every >= 1MB weight looked mutable to immutability-keyed consumers (the
-                // mixed-precision matmul cast cache re-cast them on every execution). Marking
-                // BEFORE association lets the array holders propagate constness to their copies.
-                resultArr = Nd4j.getDeallocatorService().registerPendingConstant(resultArr);
-                try {
-                    if (resultArr.data() != null) {
-                        resultArr.data().setConstant(true);
-                    }
-                    if (resultArr.shapeInfoDataBuffer() != null) {
-                        resultArr.shapeInfoDataBuffer().setConstant(true);
-                    }
-                    resultArr.setCloseable(false);
-                } finally {
-                    Nd4j.getDeallocatorService().releasePendingConstant(resultArr);
-                }
-                targetSD.setArrayForVariable(name, resultArr);
-
-                // Quick verification (only check for null, skip detailed logging)
-                INDArray checkArr = targetSD.getArrForVarName(name);
-                if (checkArr == null) {
-                    throw new IllegalStateException("Verification failed: Array is null after setting for variable '" + name + "'.");
-                }
-
-                log.debug("Loaded and associated array for variable '{}'.", name);
-
-            } catch (Exception e) {
-                log.error("FATAL: Error during array association or verification for variable '{}'", name, e);
-                throw new IOException("Failed to associate or verify array for variable '" + name + "'", e);
-            }
+            finalizeLoadedAppendedEntry(targetSD, buffersToSync, name, resultArr, targetBuffer,
+                    dtype, lengthBytes, isString, payloadByteOrder);
 
         } // End loop through manifest entries
+
+        if (useParallelPread) {
+            IOException firstError = null;
+            for (Future<Void> f : preadFutures) {
+                try {
+                    f.get();
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    if (firstError == null) {
+                        firstError = new IOException("Interrupted during parallel pread of appended array data", ie);
+                    }
+                } catch (ExecutionException ee) {
+                    Throwable cause = ee.getCause();
+                    if (firstError == null) {
+                        firstError = (cause instanceof IOException)
+                                ? (IOException) cause
+                                : new IOException("Failed during parallel pread of appended array data", cause);
+                    }
+                }
+            }
+            if (firstError != null) {
+                for (Future<Void> f : preadFutures) {
+                    f.cancel(true);
+                }
+                throw firstError;
+            }
+            for (PendingAppendedEntry pending : pendingEntries) {
+                finalizeLoadedAppendedEntry(targetSD, buffersToSync, pending.name, pending.resultArr,
+                        pending.targetBuffer, pending.dtype, pending.lengthBytes, pending.isString,
+                        pending.payloadByteOrder);
+            }
+        }
 
         // OPTIMIZATION: Batch GPU synchronization - sync all buffers to device at once
         // This is more efficient than per-array sync because:
@@ -2752,6 +2897,63 @@ public class SameDiffSerializer {
         long totalLoadTime = System.currentTimeMillis() - totalLoadStartTime;
         log.info("Finished loading {} arrays from manifest in {} ms ({} ms avg per array)",
                 manifest.size(), totalLoadTime, manifest.size() > 0 ? totalLoadTime / manifest.size() : 0);
+    }
+
+    private static void finalizeLoadedAppendedEntry(
+            SameDiff targetSD,
+            List<DataBuffer> buffersToSync,
+            String name,
+            INDArray resultArr,
+            DataBuffer targetBuffer,
+            DataType dtype,
+            long lengthBytes,
+            boolean isString,
+            ByteOrder payloadByteOrder) throws IOException {
+        // A payload stored in the other byte order has each element's bytes reversed into this host's order.
+        // A mapped load writes its private copy-on-write mapping, never the file. String storage was decoded in
+        // its stored byte order by stringArrayFromStorage.
+        if (lengthBytes > 0 && targetBuffer != null && !isString && dtype.width() > 1
+                && !payloadByteOrder.equals(ByteOrder.nativeOrder())) {
+            swapElementBytes(targetBuffer.pointer(), resultArr.offset() * targetBuffer.getElementSize(),
+                    lengthBytes, dtype.width());
+        }
+
+        // OPTIMIZATION: Mark host buffer as written but DEFER sync to end for batch processing.
+        if (lengthBytes > 0 && targetBuffer != null) {
+            OpaqueDataBuffer opaqueBuffer = targetBuffer.opaqueBuffer();
+            if (opaqueBuffer != null) {
+                NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+                nativeOps.dbTickHostWrite(opaqueBuffer);
+                buffersToSync.add(targetBuffer);
+            }
+        }
+
+        // --- Associate Array with SameDiff Instance ---
+        log.debug("Associating loaded array with variable '{}' in target SameDiff instance.", name);
+        try {
+            resultArr = Nd4j.getDeallocatorService().registerPendingConstant(resultArr);
+            try {
+                if (resultArr.data() != null) {
+                    resultArr.data().setConstant(true);
+                }
+                if (resultArr.shapeInfoDataBuffer() != null) {
+                    resultArr.shapeInfoDataBuffer().setConstant(true);
+                }
+                resultArr.setCloseable(false);
+            } finally {
+                Nd4j.getDeallocatorService().releasePendingConstant(resultArr);
+            }
+            targetSD.setArrayForVariable(name, resultArr);
+
+            INDArray checkArr = targetSD.getArrForVarName(name);
+            if (checkArr == null) {
+                throw new IllegalStateException("Verification failed: Array is null after setting for variable '" + name + "'.");
+            }
+            log.debug("Loaded and associated array for variable '{}'.", name);
+        } catch (Exception e) {
+            log.error("FATAL: Error during array association or verification for variable '{}'", name, e);
+            throw new IOException("Failed to associate or verify array for variable '" + name + "'", e);
+        }
     }
 
 
