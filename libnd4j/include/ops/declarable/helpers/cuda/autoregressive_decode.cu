@@ -906,7 +906,12 @@ static SD_KERNEL void refillWindowCausalMaskKernel(void* vMask,
                                                     LongType wMax,
                                                     LongType maxKvLen,
                                                     LongType currentPos,
-                                                    float maskFill) {
+                                                    float maskFill,
+                                                    void* vActualSeqLen = nullptr,
+                                                    LongType activeWindow = 0) {
+    if (vActualSeqLen != nullptr && blockIdx.x == 0 && threadIdx.x == 0) {
+        *reinterpret_cast<LongType*>(vActualSeqLen) = activeWindow;
+    }
     LongType totalElems = wMax * maxKvLen;
     auto mask = reinterpret_cast<T*>(vMask);
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -1146,12 +1151,100 @@ static void mtpPostRepairEmitLauncher(const cudaStream_t* stream,
         vGenTokensDst, prefixToStore);
 }
 
+/**
+ * Fused post-exec MTP draft carry + target input-row wiring:
+ * copies mtpHidden -> mtpTargetHidden, writes draftToken -> mtpInputIds[0],
+ * and optionally writes draftToken -> inputIds[draftSlot + 1] in one launch.
+ */
+static SD_KERNEL void mtpDraftCarryAndWireKernel(
+    void* vMtpHiddenDst,
+    const void* vMtpHiddenSrc,
+    size_t hiddenBytes,
+    void* vMtpInputIdsDst,
+    const void* vDraftPtr,
+    void* vTargetInputSlotDst) {
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (tid == 0) {
+        const LongType draftToken = *reinterpret_cast<const LongType*>(vDraftPtr);
+        *reinterpret_cast<LongType*>(vMtpInputIdsDst) = draftToken;
+        if (vTargetInputSlotDst != nullptr) {
+            *reinterpret_cast<LongType*>(vTargetInputSlotDst) = draftToken;
+        }
+    }
+    if (hiddenBytes > 0) {
+        if (((reinterpret_cast<uintptr_t>(vMtpHiddenDst) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(vMtpHiddenSrc) & 15u) == 0u) &&
+            ((hiddenBytes & 15u) == 0u)) {
+            auto* dstVec = reinterpret_cast<uint4*>(vMtpHiddenDst);
+            const auto* srcVec = reinterpret_cast<const uint4*>(vMtpHiddenSrc);
+            const LongType vecCount = static_cast<LongType>(hiddenBytes >> 4);
+            for (LongType idx = tid; idx < vecCount; idx += stride) {
+                dstVec[idx] = srcVec[idx];
+            }
+        } else {
+            auto* dstBytes = reinterpret_cast<unsigned char*>(vMtpHiddenDst);
+            const auto* srcBytes = reinterpret_cast<const unsigned char*>(vMtpHiddenSrc);
+            const LongType byteCount = static_cast<LongType>(hiddenBytes);
+            for (LongType idx = tid; idx < byteCount; idx += stride) {
+                dstBytes[idx] = srcBytes[idx];
+            }
+        }
+    }
+}
+
+static void mtpDraftCarryAndWireLauncher(const cudaStream_t* stream,
+                                         void* vMtpHiddenDst,
+                                         const void* vMtpHiddenSrc,
+                                         size_t hiddenBytes,
+                                         void* vMtpInputIdsDst,
+                                         const void* vDraftPtr,
+                                         void* vTargetInputSlotDst) {
+    const LongType workElems = std::max<LongType>(1, static_cast<LongType>((hiddenBytes + 15u) >> 4));
+    const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", workElems);
+    mtpDraftCarryAndWireKernel<<<dims.x, dims.y, dims.z, *stream>>>(
+        vMtpHiddenDst, vMtpHiddenSrc, hiddenBytes,
+        vMtpInputIdsDst, vDraftPtr, vTargetInputSlotDst);
+}
+
+/**
+ * Fused speculative-step tail scalar update: writes positionIds, inputIds[0],
+ * and up to two GGUF in-graph position scalars (position_offset, cache_position)
+ * in a single 1-thread launch instead of 4 separate launches.
+ */
+static SD_KERNEL void updateSpeculativeTailScalarsKernel(
+    void* vPosIds,
+    LongType posIdsVal,
+    void* vInputIds,
+    LongType nextTokenId,
+    void* vScalar0,
+    LongType scalar0Val,
+    void* vScalar1,
+    LongType scalar1Val) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        if (vPosIds != nullptr) {
+            *reinterpret_cast<LongType*>(vPosIds) = posIdsVal;
+        }
+        if (vInputIds != nullptr) {
+            *reinterpret_cast<LongType*>(vInputIds) = nextTokenId;
+        }
+        if (vScalar0 != nullptr) {
+            *reinterpret_cast<LongType*>(vScalar0) = scalar0Val;
+        }
+        if (vScalar1 != nullptr) {
+            *reinterpret_cast<LongType*>(vScalar1) = scalar1Val;
+        }
+    }
+}
+
 template <typename T>
 static void refillWindowCausalMaskLauncher(const cudaStream_t* stream,
                                            void* vMask,
                                            LongType wMax,
                                            LongType maxKvLen,
-                                           LongType currentPos) {
+                                           LongType currentPos,
+                                           void* vActualSeqLen = nullptr,
+                                           LongType activeWindow = 0) {
     // Match DecoderInputBuilder.buildInGraphWindowMask fill values: -65504 for
     // 2-byte float types (half/bfloat16 - exp() underflows to 0 either way),
     // -1e9 for float/double.
@@ -1159,7 +1252,7 @@ static void refillWindowCausalMaskLauncher(const cudaStream_t* stream,
     LongType totalElems = wMax * maxKvLen;  // >= 2: the caller requires sizeAt(2) > 1 and currentPosition < causalMaskLen
     const dim3 dims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
     refillWindowCausalMaskKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(
-        vMask, wMax, maxKvLen, currentPos, maskFill);
+        vMask, wMax, maxKvLen, currentPos, maskFill, vActualSeqLen, activeWindow);
 }
 
 /**
@@ -4182,9 +4275,38 @@ void autoregressiveDecode(
             REQUIRE_TRUE(mtpHidden->lengthOf() == config->mtpTargetHidden->lengthOf()
                              && mtpHidden->dataType() == config->mtpTargetHidden->dataType(),
                          0, "autoregressive_decode: CUDA MTP hidden carry shape/type mismatch");
-            writeMtpCarry(config->mtpTargetHidden, config->mtpTargetHiddenExtIdx,
-                          mtpHidden->specialBuffer(),
-                          static_cast<size_t>(mtpHidden->lengthOf()) * mtpHidden->sizeOfT());
+            if (writeTargetRow) {
+                REQUIRE_TRUE(config->planOwnsKvScatter
+                                 && inputIds->dataType() == DataType::INT64
+                                 && inputIds->lengthOf() > draftSlot + 1,
+                             0, "autoregressive_decode: target input cannot receive CUDA MTP draft %d",
+                             draftSlot);
+            }
+            static thread_local std::vector<NDArray*> draftCarryWrites;
+            static thread_local std::vector<NDArray*> draftCarryReads;
+            draftCarryWrites.clear();
+            draftCarryReads.clear();
+            draftCarryWrites.push_back(config->mtpTargetHidden);
+            draftCarryWrites.push_back(config->mtpInputIds);
+            draftCarryReads.push_back(mtpHidden);
+            draftCarryReads.push_back(mtpDraftDevice);
+            if (writeTargetRow) {
+                draftCarryWrites.push_back(inputIds);
+                draftCarryReads.push_back(inputIds);
+            }
+            NDArray::prepareSpecialUse(draftCarryWrites, draftCarryReads);
+            void* targetTokenPtr = writeTargetRow
+                ? static_cast<void*>(static_cast<LongType*>(inputIds->specialBuffer()) + draftSlot + 1)
+                : nullptr;
+            mtpDraftCarryAndWireLauncher(
+                stream,
+                config->mtpTargetHidden->specialBuffer(),
+                mtpHidden->specialBuffer(),
+                static_cast<size_t>(mtpHidden->lengthOf()) * mtpHidden->sizeOfT(),
+                config->mtpInputIds->specialBuffer(),
+                draftPtr,
+                targetTokenPtr);
+            NDArray::registerSpecialUse(draftCarryWrites, draftCarryReads);
         }
 
         if (chainProbe) {
@@ -4192,32 +4314,13 @@ void autoregressiveDecode(
                             mtpChainSampleBytes[draftSlot], cudaMemcpyDeviceToHost, *stream);
         }
 
-        writeMtpCarry(config->mtpInputIds, config->mtpInputIdsExtIdx,
-                      draftPtr, sizeof(LongType));
-        // P01: single device-side barrier for BOTH carry writes, only when the
+        // P01: single device-side barrier for carry + target-row writes, only when the
         // DSP execution stream actually differs from *stream (reusing one event).
         mtpCarryEvent.syncIfCrossStream(*stream);
         DSP_DIAG(KV_CACHE,
                  "MTP_CALL row=%lld targetPos=%lld slot=%d - predictor invoked (chained input token; "
                  "carry = previous call self-hidden, epilogue overrides for next step's slot 0)",
                  (long long)predictorRow, (long long)targetTokenPosition, draftSlot);
-
-        if (writeTargetRow) {
-            REQUIRE_TRUE(config->planOwnsKvScatter
-                             && inputIds->dataType() == DataType::INT64
-                             && inputIds->lengthOf() > draftSlot + 1,
-                         0, "autoregressive_decode: target input cannot receive CUDA MTP draft %d",
-                         draftSlot);
-            void* targetTokenPtr = static_cast<LongType*>(inputIds->specialBuffer())
-                                   + draftSlot + 1;
-            NDArray::prepareSpecialUse({inputIds}, {mtpDraftDevice});
-            auto draftRowErr = sd::memory::CudaMemoryPool::memcpyAsync(targetTokenPtr, draftPtr,
-                            sizeof(LongType), cudaMemcpyDeviceToDevice, *stream);
-            REQUIRE_TRUE(draftRowErr == cudaSuccess, 0,
-                         "autoregressive_decode: CUDA MTP draft %d target-row copy failed: %s",
-                         draftSlot, cudaGetErrorString(draftRowErr));
-            NDArray::registerSpecialUse({inputIds}, {mtpDraftDevice});
-        }
     };
 
     // Draft model: one scalar forward of the draft decoder at TARGET position `position`, consuming the INT64 token at
@@ -4996,15 +5099,20 @@ void autoregressiveDecode(
         // Recurrent GDN/causal-conv kernels must process exactly the live target
         // verification width. The Java warmup initializes this scalar to 1; speculative
         // proposal construction above may expand activeWindow for this replay.
+        NDArray* pendingActualSeqLen = nullptr;
         if (config->actualSequenceLengthExtIdx >= 0
                 && config->actualSequenceLengthExtIdx < numExtInputs) {
-            NDArray* actualSeqLen = extInputs[config->actualSequenceLengthExtIdx];
-            if (actualSeqLen != nullptr) {
-                NDArray::prepareSpecialUse({actualSeqLen}, {});
-                updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
-                    actualSeqLen->specialBuffer(), static_cast<LongType>(config->activeWindow));
-                NDArray::registerSpecialUse({actualSeqLen}, {});
-            }
+            pendingActualSeqLen = extInputs[config->actualSequenceLengthExtIdx];
+        }
+        const bool fuseActualSeqLenIntoWindowMask =
+            pendingActualSeqLen != nullptr && config->planOwnsKvScatter
+            && causalMask != nullptr && currentPosition >= 0 && currentPosition < causalMaskLen
+            && causalMask->rankOf() == 4 && causalMask->sizeAt(2) > 1;
+        if (pendingActualSeqLen != nullptr && !fuseActualSeqLenIntoWindowMask) {
+            NDArray::prepareSpecialUse({pendingActualSeqLen}, {});
+            updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                pendingActualSeqLen->specialBuffer(), static_cast<LongType>(config->activeWindow));
+            NDArray::registerSpecialUse({pendingActualSeqLen}, {});
         }
 
         // -- Step 1b: Pre-unmask the CURRENT position in causal mask --
@@ -5032,12 +5140,23 @@ void autoregressiveDecode(
                     // W-wide window mask: the per-row causal band moves with
                     // currentPosition every step - a single-column unmask only
                     // ever advances row 0 (flat index < maxKvLen). Refill all rows.
-                    NDArray::prepareSpecialUse({causalMask}, {});
-                    BUILD_SINGLE_SELECTOR(causalMask->dataType(), refillWindowCausalMaskLauncher,
-                                          (stream, causalMask->specialBuffer(),
-                                           causalMask->sizeAt(2), causalMask->sizeAt(3), currentPosition),
-                                          SD_FLOAT_TYPES);
-                    NDArray::registerSpecialUse({causalMask}, {});
+                    if (fuseActualSeqLenIntoWindowMask) {
+                        NDArray::prepareSpecialUse({causalMask, pendingActualSeqLen}, {});
+                        BUILD_SINGLE_SELECTOR(causalMask->dataType(), refillWindowCausalMaskLauncher,
+                                              (stream, causalMask->specialBuffer(),
+                                               causalMask->sizeAt(2), causalMask->sizeAt(3), currentPosition,
+                                               pendingActualSeqLen->specialBuffer(),
+                                               static_cast<LongType>(config->activeWindow)),
+                                              SD_FLOAT_TYPES);
+                        NDArray::registerSpecialUse({causalMask, pendingActualSeqLen}, {});
+                    } else {
+                        NDArray::prepareSpecialUse({causalMask}, {});
+                        BUILD_SINGLE_SELECTOR(causalMask->dataType(), refillWindowCausalMaskLauncher,
+                                              (stream, causalMask->specialBuffer(),
+                                               causalMask->sizeAt(2), causalMask->sizeAt(3), currentPosition),
+                                              SD_FLOAT_TYPES);
+                        NDArray::registerSpecialUse({causalMask}, {});
+                    }
                 } else {
                     NDArray::prepareSpecialUse({causalMask}, {causalMask});
                     BUILD_SINGLE_SELECTOR(causalMask->dataType(), updateCausalMaskLauncher,
@@ -6976,12 +7095,8 @@ void autoregressiveDecode(
                 publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
             }
 
-            // Update position IDs to the next committed position.
-            if (storedCount > 0) {
-                NDArray::prepareSpecialUse({positionIds}, {});
-                updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(positionIds->specialBuffer(), currentPosition);
-                NDArray::registerSpecialUse({positionIds}, {});
-            }
+            // Defer positionIds update into the fused speculative tail scalar kernel below.
+            const bool updateSpecPosIds = (storedCount > 0 && positionIds != nullptr);
 
             // -- Update n-gram tables from the verified emission sequence ---------
             // Rejected drafts are never learned. MTP has its own persistent state.
@@ -7025,18 +7140,51 @@ void autoregressiveDecode(
                                       SD_COMMON_TYPES);
                 NDArray::registerSpecialUse({decodeEmbedding}, {embeddingTable});
             }
+            // Fuse positionIds + inputIds[0] + up to two GGUF in-graph position scalars
+            // into one 1-thread launch and one prepareSpecialUse/registerSpecialUse bracket.
             // inputIds is W-wide in window mode and the kernel writes element 0 only: read AND write.
-            NDArray::prepareSpecialUse({inputIds}, {inputIds});
-            updateInputIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(inputIds->specialBuffer(), nextTokenId);
-            NDArray::registerSpecialUse({inputIds}, {inputIds});
-
-            // Update GGUF in-graph KV scalars
-            decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
-                [&](NDArray* scalar, LongType value) {
-                    NDArray::prepareSpecialUse({scalar}, {});
-                    updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(scalar->specialBuffer(), value);
-                    NDArray::registerSpecialUse({scalar}, {});
-                });
+            {
+                NDArray* scalar0Arr = nullptr;
+                LongType scalar0Val = 0;
+                NDArray* scalar1Arr = nullptr;
+                LongType scalar1Val = 0;
+                static thread_local std::vector<std::pair<NDArray*, LongType>> extraScalars;
+                extraScalars.clear();
+                decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
+                    [&](NDArray* scalar, LongType value) {
+                        if (scalar0Arr == nullptr) {
+                            scalar0Arr = scalar;
+                            scalar0Val = value;
+                        } else if (scalar1Arr == nullptr) {
+                            scalar1Arr = scalar;
+                            scalar1Val = value;
+                        } else {
+                            extraScalars.emplace_back(scalar, value);
+                        }
+                    });
+                static thread_local std::vector<NDArray*> specTailWrites;
+                static thread_local std::vector<NDArray*> specTailReads;
+                specTailWrites.clear();
+                specTailReads.clear();
+                if (updateSpecPosIds) specTailWrites.push_back(positionIds);
+                specTailWrites.push_back(inputIds);
+                specTailReads.push_back(inputIds);
+                if (scalar0Arr != nullptr) specTailWrites.push_back(scalar0Arr);
+                if (scalar1Arr != nullptr) specTailWrites.push_back(scalar1Arr);
+                NDArray::prepareSpecialUse(specTailWrites, specTailReads);
+                updateSpeculativeTailScalarsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                    updateSpecPosIds ? positionIds->specialBuffer() : nullptr, currentPosition,
+                    inputIds->specialBuffer(), nextTokenId,
+                    scalar0Arr != nullptr ? scalar0Arr->specialBuffer() : nullptr, scalar0Val,
+                    scalar1Arr != nullptr ? scalar1Arr->specialBuffer() : nullptr, scalar1Val);
+                NDArray::registerSpecialUse(specTailWrites, specTailReads);
+                for (const auto& extra : extraScalars) {
+                    NDArray::prepareSpecialUse({extra.first}, {});
+                    updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                        extra.first->specialBuffer(), extra.second);
+                    NDArray::registerSpecialUse({extra.first}, {});
+                }
+            }
 
             // Step timing breakdown (speculative path)
             if (stepTimingEnabled) {
