@@ -287,14 +287,14 @@ CUSTOM_OP_IMPL(causal_conv1d_with_prefix, 2, 3, false, 0, 0) {
 }
 
 DECLARE_TYPES(causal_conv1d_with_prefix) {
-    // Not OP_TRAIT_FULLY_WRITING (causal_conv1d, whose every output element is written, declares it): prefixOut
-    // slot t is written only for t < min(actualLen, L) and the later slots are intentionally untouched
-    // (helpers/causal_conv1d.h). A DSP slot that is not fully writing has its outputs pre-zeroed before it runs
-    // (NativeSlot::needsPrezero), so those untouched slots read as zero instead of a reused buffer's stale history.
+    // Fully writing: every element of output, stateOut, and prefixOut is unconditionally written
+    // (live prefix slots t < min(actualLen, L) receive the raw-input history; tail slots
+    // min(actualLen, L) <= t < W are explicitly zero-filled to +0.0 inside the native helpers),
+    // matching gated_delta_rule_with_prefix so DSP does not emit redundant pre-zero memsets.
     getOpDescriptor()
         ->setAllowedInputTypes({ALL_FLOATS, ALL_INTS})
         ->setAllowedOutputTypes({ALL_FLOATS});
-    getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT);
+    getOpDescriptor()->addTraits(OP_TRAIT_DATA_DEPENDENT | OP_TRAIT_FULLY_WRITING);
 }
 
 DECLARE_SHAPE_FN(causal_conv1d_with_prefix) {

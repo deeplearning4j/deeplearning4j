@@ -1191,6 +1191,29 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
 }
 #endif
 
+template <typename S>
+static inline void zeroPrefixTailCpu_(NDArray* prefixOut, LongType effectiveLen,
+                                      LongType B, LongType D, LongType stateLen,
+                                      LongType pS0, LongType pS1, LongType pS2, LongType pS3) {
+    if (prefixOut == nullptr || stateLen <= 0 || B <= 0 || D <= 0) return;
+    const LongType prefixW = prefixOut->sizeAt(0);
+    if (effectiveLen >= prefixW) return;
+    S* prefixBase = prefixOut->bufferAsT<S>();
+    const S zeroS = static_cast<S>(0);
+    for (LongType mIdx = effectiveLen; mIdx < prefixW; ++mIdx) {
+        const LongType mBase = mIdx * pS0;
+        for (LongType b = 0; b < B; ++b) {
+            const LongType mbBase = mBase + b * pS1;
+            for (LongType d = 0; d < D; ++d) {
+                const LongType mbdBase = mbBase + d * pS2;
+                for (LongType kk = 0; kk < stateLen; ++kk) {
+                    prefixBase[mbdBase + kk * pS3] = zeroS;
+                }
+            }
+        }
+    }
+}
+
 template <typename X, typename W, typename S>
 static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, NDArray* bias,
                            NDArray* stateIn, NDArray* actualLen, NDArray* output, NDArray* stateOut,
@@ -1264,6 +1287,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
                                        prefixBase, prefixW, activation,
                                        xS0, xS1, wChanStride, wDimStride, oS0, oS1,
                                        soS0, soS1, soS2, siS0, siS1, siS2, pS0, pS1, pS2, pS3);
+            zeroPrefixTailCpu_<S>(prefixOut, effectiveLen, B, D, stateLen, pS0, pS1, pS2, pS3);
             if (logTiming) {
                 static std::atomic<int> loggedAvx2{0};
                 static std::atomic<int> loggedDecode{0};
@@ -1381,6 +1405,7 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
         }
     };
     samediff::Threads::parallel_tad(func, 0, B * D);
+    zeroPrefixTailCpu_<S>(prefixOut, effectiveLen, B, D, stateLen, pS0, pS1, pS2, pS3);
     if (logScalarTiming) {
         static std::atomic<int> loggedScalar{0};
         if (loggedScalar.fetch_add(1, std::memory_order_relaxed) < 3) {
@@ -1440,10 +1465,8 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
 #if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::preparePrimaryUse({output, stateOut}, {x, weight, bias, actualLen});
     if (stateIn != nullptr) NDArray::preparePrimaryUse({}, {stateIn});
-    // prefixOut is partially written: only slots t < min(actualLen, L) are produced and every other slot is
-    // left as the caller supplied it (causal_conv1d.h). A write-only listing would not make the untouched slots
-    // current, so it is in BOTH lists, exactly as the CUDA helper lists it.
-    if (prefixOut != nullptr) NDArray::preparePrimaryUse({prefixOut}, {prefixOut});
+    // prefixOut is fully written (live slots < effectiveLen hold history, tail slots [effectiveLen, W) are zero-filled).
+    if (prefixOut != nullptr) NDArray::preparePrimaryUse({prefixOut}, {});
 #endif
 
     const auto stateType = stateIn != nullptr ? stateIn->dataType() : x->dataType();
@@ -1454,7 +1477,7 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
 #if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse({output, stateOut}, {x, weight, bias, actualLen});
     if (stateIn != nullptr) NDArray::registerPrimaryUse({}, {stateIn});
-    if (prefixOut != nullptr) NDArray::registerPrimaryUse({prefixOut}, {prefixOut});
+    if (prefixOut != nullptr) NDArray::registerPrimaryUse({prefixOut}, {});
 #endif
 }
 

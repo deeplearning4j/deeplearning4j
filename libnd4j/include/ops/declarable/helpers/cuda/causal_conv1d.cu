@@ -196,7 +196,10 @@ SD_KERNEL void convPrefixHistoryKernel(
         if (effectiveLen < 0) effectiveLen = 0;
         if (effectiveLen > L) effectiveLen = L;
     }
-    if (mIdx >= effectiveLen) return;  // inactive slots stay untouched (deterministic)
+    if (mIdx >= effectiveLen) {
+        prefixOut[mIdx * pS0 + b * pS1 + d * pS2 + kk * pS3] = static_cast<S>(0);
+        return;
+    }
 
     const LongType m = mIdx + 1;
     const LongType srcT = m - stateLen + kk;
@@ -634,6 +637,12 @@ SD_KERNEL void causalConv1dWindowFusedKernel(
                 prefixOut[pBase + kk * pS3] = val;
             }
         }
+        for (LongType mIdx = activePrefixes; mIdx < prefixW; ++mIdx) {
+            const LongType pBase = mIdx * pS0 + pBD;
+            for (LongType kk = 0; kk < stateLen; ++kk) {
+                prefixOut[pBase + kk * pS3] = static_cast<S>(0);
+            }
+        }
     }
 
     // 3. Final conv state update directly from register-held xReg & sReg (in-place safe).
@@ -755,7 +764,7 @@ SD_KERNEL void causalConv1dWindowFusedK4Kernel(
 
     const LongType activePrefixes =
         (prefixOut != nullptr && prefixW > 0) ? (effectiveLen < prefixW ? effectiveLen : prefixW) : 0;
-    const LongType pBD = (activePrefixes > 0) ? (b * pS1 + d * pS2) : 0;
+    const LongType pBD = (prefixOut != nullptr && prefixW > 0) ? (b * pS1 + d * pS2) : 0;
 
     AccT h1 = static_cast<AccT>(st2);
     AccT h2 = static_cast<AccT>(st1);
@@ -803,6 +812,16 @@ SD_KERNEL void causalConv1dWindowFusedK4Kernel(
             final0 = st0;
             final1 = st1;
             final2 = st2;
+        }
+    }
+
+    if (prefixOut != nullptr && activePrefixes < prefixW) {
+        const S zeroS = static_cast<S>(0);
+        for (LongType t = activePrefixes; t < prefixW; ++t) {
+            const LongType pBase = t * pS0 + pBD;
+            prefixOut[pBase] = zeroS;
+            prefixOut[pBase + pS3] = zeroS;
+            prefixOut[pBase + 2 * pS3] = zeroS;
         }
     }
 
@@ -1033,8 +1052,8 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
 
     NDArray::prepareSpecialUse({output, stateOut}, {x, weight, bias, actualLen});
     if (stateIn != nullptr) NDArray::prepareSpecialUse({}, {stateIn});
-    // prefixOut is partially written (slots >= the effective length are left as the caller supplied them): in both lists.
-    if (prefixOut != nullptr) NDArray::prepareSpecialUse({prefixOut}, {prefixOut});
+    // prefixOut is fully written (live slots < effectiveLen hold history, tail slots [effectiveLen, W) are zero-filled).
+    if (prefixOut != nullptr) NDArray::prepareSpecialUse({prefixOut}, {});
 
     const auto stateType = stateIn != nullptr ? stateIn->dataType() : x->dataType();
     BUILD_TRIPLE_SELECTOR(
@@ -1044,7 +1063,7 @@ void causalConv1dWithPrefix(LaunchContext* context, NDArray* x, NDArray* weight,
 
     NDArray::registerSpecialUse({output, stateOut}, {x, weight, bias, actualLen});
     if (stateIn != nullptr) NDArray::registerSpecialUse({}, {stateIn});
-    if (prefixOut != nullptr) NDArray::registerSpecialUse({prefixOut}, {prefixOut});
+    if (prefixOut != nullptr) NDArray::registerSpecialUse({prefixOut}, {});
 }
 
 }  // namespace helpers
