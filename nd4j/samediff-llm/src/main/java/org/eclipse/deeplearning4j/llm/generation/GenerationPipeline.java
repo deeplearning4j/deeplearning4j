@@ -3206,6 +3206,13 @@ public class GenerationPipeline implements AutoCloseable {
                         logitsSamplePos = usePrefillLastPos
                                 ? 0
                                 : Math.min(actualChunkLen - 1, (int) prefillLogits.shape()[1] - 1);
+                        List<INDArray> retainedLastChunkOutputs = new ArrayList<>(prefillRecurrentCopyDonors.size() + 2);
+                        retainedLastChunkOutputs.add(prefillLogits);
+                        if (targetPrefillHidden != null) {
+                            retainedLastChunkOutputs.add(targetPrefillHidden);
+                        }
+                        retainedLastChunkOutputs.addAll(prefillRecurrentCopyDonors);
+                        closeOutputsExcept(chunkOutputs, retainedLastChunkOutputs);
                     }
                 }
             } finally {
@@ -4035,7 +4042,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         if (!nativePlanAvailable) {
-            closeGeneratedKvOutputs(decodeOutputs, kvInputNames);
+            closeOutputsExcept(decodeOutputs, Collections.emptyList());
             if (targetPrefillHidden != null && !targetPrefillHidden.wasClosed()) targetPrefillHidden.close();
             if (targetWarmupHidden != null && !targetWarmupHidden.wasClosed()) targetWarmupHidden.close();
             log.warn("Native plan handle not available for GGUF -- returning partial result");
@@ -4097,9 +4104,17 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
 
-        // Decode requested K/V outputs only to keep the DSP output contract identical to prefill.
-        // The native loop updates the retained KV inputs in-place, so these one-step arrays are not owners.
-        closeGeneratedKvOutputs(decodeOutputs, kvInputNames);
+        // Close all warmup decode outputs not retained as recurrent copy donors or MTP hidden input.
+        // In addition to K/V outputs (k_rope_N / v_heads_N), hybrid GDN/conv models with speculative
+        // decode request 96 prefix-capture outputs (gdn_state_prefix_N / conv_state_prefix_N, ~734 MB
+        // on Qwen3.8-27B W=5) on the warmup forward so the frozen plan carries their output slots;
+        // leaving them open leaks ~736 MB of device pool memory per turn under nopointergc=true.
+        List<INDArray> retainedWarmupOutputs = new ArrayList<>(warmupRecurrentCopyDonors.size() + 1);
+        retainedWarmupOutputs.addAll(warmupRecurrentCopyDonors);
+        if (useNativeMtp && targetWarmupHidden != null) {
+            retainedWarmupOutputs.add(targetWarmupHidden);
+        }
+        closeOutputsExcept(decodeOutputs, retainedWarmupOutputs);
 
         int inputIdsExtIdx = resolveExtInputIdx(executor, inputIdsName);
         int causalMaskExtIdx = (!elideCausalMask && causalMaskName != null)
@@ -4229,7 +4244,20 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             } finally {
                 // The retained state owns the repair leases from capture on, so a failure here or
-                // later in this boundary releases them in this method's catch.
+                // later in this boundary releases them in this method's catch. Close any superseded
+                // prior-turn lease before overwriting so fixed-buffer reuse never leaks native bindings.
+                if (ownedState.mtpRepairBinding != null
+                        && ownedState.mtpRepairBinding != preparedMtp.repairBinding) {
+                    try {
+                        ownedState.mtpRepairBinding.close();
+                    } catch (RuntimeException ignored) { }
+                }
+                if (ownedState.mtpRepairBatchBinding != null
+                        && ownedState.mtpRepairBatchBinding != preparedMtp.repairBatchBinding) {
+                    try {
+                        ownedState.mtpRepairBatchBinding.close();
+                    } catch (RuntimeException ignored) { }
+                }
                 ownedState.mtpRepairBinding = preparedMtp.repairBinding;
                 ownedState.mtpRepairBatchBinding = preparedMtp.repairBatchBinding;
             }
@@ -8657,6 +8685,31 @@ public class GenerationPipeline implements AutoCloseable {
                     + "using the legacy predictor repair path");
         }
         if (enableMtpRepair) {
+            boolean canReuseScalarRepair = reuseState != null
+                    && reuseState.mtpRepairBinding != null
+                    && reuseState.mtpRepairSession != null
+                    && reuseState.mtpInputIds == prepared.inputIds
+                    && reuseState.mtpTargetHiddenStates == prepared.targetHiddenStates
+                    && reuseState.mtpCausalMask == prepared.causalMask
+                    && reuseState.mtpPositionOffset == prepared.positionOffset
+                    && reuseState.mtpCachePosition == prepared.cachePosition
+                    && reuseState.mtpKvBuffers == prepared.kvBuffers;
+            boolean repairSlotBySlot = decoder.getGraphExecutionMode() == GraphExecutionMode.SLOT_BY_SLOT
+                    || Nd4j.getEnvironment().tritonSkipKernels();
+            if (canReuseScalarRepair) {
+                prepared.repairSession = reuseState.mtpRepairSession;
+                prepared.repairBinding = reuseState.mtpRepairBinding;
+                prepared.repairNumPlanExternalInputs = reuseState.mtpRepairNumPlanExternalInputs;
+                prepared.repairNumPlanOutputs = reuseState.mtpRepairNumPlanOutputs;
+                prepared.repairInputIdsExtIdx = reuseState.mtpRepairInputIdsExtIdx;
+                prepared.repairTargetHiddenExtIdx = reuseState.mtpRepairTargetHiddenExtIdx;
+                prepared.repairCausalMaskExtIdx = reuseState.mtpRepairCausalMaskExtIdx;
+                prepared.repairPositionOffsetExtIdx = reuseState.mtpRepairPositionOffsetExtIdx;
+                prepared.repairCachePositionExtIdx = reuseState.mtpRepairCachePositionExtIdx;
+                prepared.repairKvInputExtIndices = reuseState.mtpRepairKvInputExtIndices;
+                prepared.repairKeyOutputIdx = reuseState.mtpRepairKeyOutputIdx;
+                prepared.repairValueOutputIdx = reuseState.mtpRepairValueOutputIdx;
+            } else {
             prepared.repairSession = reuseState != null && reuseState.mtpRepairSession != null
                     ? reuseState.mtpRepairSession : decoder.getInferenceFactory().create(decoder);
         List<String> repairOutputsRequested = Arrays.asList(
@@ -8676,8 +8729,6 @@ public class GenerationPipeline implements AutoCloseable {
         }
         repairExecutor.setMaxKvCacheLength((int) maxKvLen);
         repairExecutor.configureMaxAllocationForKvCache(repairOutputs);
-        boolean repairSlotBySlot = decoder.getGraphExecutionMode() == GraphExecutionMode.SLOT_BY_SLOT
-                || Nd4j.getEnvironment().tritonSkipKernels();
         if (!repairSlotBySlot) repairExecutor.setShapesFrozen(true);
         try {
             prepared.repairBinding = repairExecutor.captureNativeExecutionBinding();
@@ -8741,8 +8792,33 @@ public class GenerationPipeline implements AutoCloseable {
                 prepared.repairTargetHiddenExtIdx);
             repairKey.close();
             repairValue.close();
+            }
 
             if (enableMtpBatchRepair) {
+            boolean canReuseBatchRepair = reuseState != null
+                    && reuseState.mtpRepairBatchBinding != null
+                    && reuseState.mtpRepairBatchSession != null
+                    && reuseState.mtpRepairBatchWidth == repairWidth
+                    && reuseState.mtpRepairBatchInputIds == prepared.repairBatchInputIds
+                    && reuseState.mtpRepairBatchTargetHiddenStates == prepared.repairBatchTargetHiddenStates
+                    && reuseState.mtpRepairBatchCausalMask == prepared.repairBatchCausalMask
+                    && reuseState.mtpRepairBatchPositionOffset == prepared.repairBatchPositionOffset
+                    && reuseState.mtpRepairBatchCachePosition == prepared.repairBatchCachePosition
+                    && reuseState.mtpKvBuffers == prepared.kvBuffers;
+            if (canReuseBatchRepair) {
+                prepared.repairBatchSession = reuseState.mtpRepairBatchSession;
+                prepared.repairBatchBinding = reuseState.mtpRepairBatchBinding;
+                prepared.repairBatchNumPlanExternalInputs = reuseState.mtpRepairBatchNumPlanExternalInputs;
+                prepared.repairBatchNumPlanOutputs = reuseState.mtpRepairBatchNumPlanOutputs;
+                prepared.repairBatchInputIdsExtIdx = reuseState.mtpRepairBatchInputIdsExtIdx;
+                prepared.repairBatchTargetHiddenExtIdx = reuseState.mtpRepairBatchTargetHiddenExtIdx;
+                prepared.repairBatchCausalMaskExtIdx = reuseState.mtpRepairBatchCausalMaskExtIdx;
+                prepared.repairBatchPositionOffsetExtIdx = reuseState.mtpRepairBatchPositionOffsetExtIdx;
+                prepared.repairBatchCachePositionExtIdx = reuseState.mtpRepairBatchCachePositionExtIdx;
+                prepared.repairBatchKvInputExtIndices = reuseState.mtpRepairBatchKvInputExtIndices;
+                prepared.repairBatchKeyOutputIdx = reuseState.mtpRepairBatchKeyOutputIdx;
+                prepared.repairBatchValueOutputIdx = reuseState.mtpRepairBatchValueOutputIdx;
+            } else {
             // Capture a second, fixed-width K/V-only plan against the independent
             // B=1 repair arrays. The scalar plan above remains available whenever
             // the optional batch metadata is absent.
@@ -8878,6 +8954,7 @@ public class GenerationPipeline implements AutoCloseable {
                     prepared.repairBatchKvInputExtIndices[1]);
             batchRepairKey.close();
             batchRepairValue.close();
+            }
             } else {
                 log.info("[MTP-REPAIR] batched repair disabled by nd4j.mtp.kvRepairBatch=false; "
                         + "using the scalar KV-only repair path");
@@ -8964,10 +9041,20 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Close every array in {@code outputs} that {@code kept} does not also hold (by identity). */
     private static void closeOutputsExcept(Map<String, INDArray> outputs, Map<String, INDArray> kept) {
+        closeOutputsExcept(outputs, kept != null ? kept.values() : Collections.emptyList());
+    }
+
+    /** Close every array in {@code outputs} not present in {@code kept} (by identity). */
+    static void closeOutputsExcept(Map<String, INDArray> outputs, Collection<INDArray> kept) {
+        if (outputs == null || outputs.isEmpty()) return;
         Set<INDArray> keep = Collections.newSetFromMap(new IdentityHashMap<>());
-        keep.addAll(kept.values());
+        if (kept != null) {
+            for (INDArray item : kept) {
+                if (item != null) keep.add(item);
+            }
+        }
         for (INDArray array : outputs.values()) {
-            if (!keep.contains(array)) closeOutput(array);
+            if (array != null && !keep.contains(array)) closeOutput(array);
         }
     }
 

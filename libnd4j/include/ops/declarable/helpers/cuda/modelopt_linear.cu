@@ -704,6 +704,47 @@ static ModelOptPrefillScratch acquireModelOptPrefillScratch(cudaStream_t stream,
   return slab;
 }
 
+// NVFP4 16-element block-vectorized prefill strip dequantization: each thread decodes one full
+// 16-element NVFP4 scale block (one aligned 64-bit uint2 load + one UE4M3 scale load + one
+// blockScale * globalScale multiply) directly to X (bfloat16/float16) and emits two 128-bit uint4
+// stores, eliminating duplicate scale loads, 15/16 of global-scale multiplies, and the X->float->X
+// round-trip while staying bit-identical to modelOptNvfp4Weight<X, float> (ADR 0122).
+template <typename X>
+SD_KERNEL static void modelOptDequantNvfp4StripKernel(const ModelOptNvfp4::Storage* __restrict__ w,
+                                                      const ModelOptNvfp4::ScaleStorage* __restrict__ scale,
+                                                      const ModelOptNvfp4::Scale* __restrict__ secondScale,
+                                                      X* __restrict__ dst, LongType colStart, LongType stripCols,
+                                                      LongType depth) {
+  using Format = ModelOptNvfp4;
+  static_assert(sizeof(X) == 2 && Format::kBlockLength == 16 && Format::kWeightsPerStorage == 2,
+                "NVFP4 block-vectorized strip dequant requires 16-element blocks and 2-byte X");
+  const float globalScale =
+      modelOptScaleChecked(secondScale != nullptr ? *secondScale : 1.0f);
+  const LongType blocksPerRow = depth / Format::kBlockLength;
+  const LongType totalBlocks = stripCols * blocksPerRow;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  auto* dstVec = reinterpret_cast<uint4*>(dst);
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalBlocks; idx += stride) {
+    const LongType localCol = idx / blocksPerRow;
+    const LongType block = idx % blocksPerRow;
+    const LongType n = colStart + localCol;
+    const float blockScale = modelOptScaleChecked(static_cast<float>(scale[n * blocksPerRow + block]));
+    const float effScale = reproducible::multiply<float>(blockScale, globalScale);
+    const uint2 packed = reinterpret_cast<const uint2*>(w + n * (depth / Format::kWeightsPerStorage))[block];
+    alignas(16) X lo[8];
+    alignas(16) X hi[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+      lo[e] = static_cast<X>(
+          reproducible::multiply<float>(static_cast<float>(Format::Weight::unpack(packed.x, e)), effScale));
+      hi[e] = static_cast<X>(
+          reproducible::multiply<float>(static_cast<float>(Format::Weight::unpack(packed.y, e)), effScale));
+    }
+    dstVec[idx * 2] = *reinterpret_cast<const uint4*>(lo);
+    dstVec[idx * 2 + 1] = *reinterpret_cast<const uint4*>(hi);
+  }
+}
+
 template <typename X, typename Format, bool kPreScale = false>
 SD_KERNEL static void modelOptDequantStripKernel(const typename Format::Storage* __restrict__ w,
                                                  const typename Format::ScaleStorage* __restrict__ scale,
@@ -909,12 +950,21 @@ static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, ND
 
   for (LongType colStart = 0; colStart < columns; colStart += maxStripCols) {
     const LongType stripCols = std::min(maxStripCols, columns - colStart);
-    const LongType totalWords = stripCols * wordsPerRow;
-    const LongType neededBlocks = (totalWords + threads - 1) / threads;
-    const unsigned int blocks =
-        neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
-    modelOptDequantStripKernel<X, Format><<<blocks, threads, 0, *stream>>>(
-        wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth, scaleStride);
+    if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
+      const LongType totalBlocks = stripCols * (depth / ModelOptNvfp4::kBlockLength);
+      const LongType neededBlocks = (totalBlocks + threads - 1) / threads;
+      const unsigned int blocks =
+          neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
+      modelOptDequantNvfp4StripKernel<X><<<blocks, threads, 0, *stream>>>(
+          wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth);
+    } else {
+      const LongType totalWords = stripCols * wordsPerRow;
+      const LongType neededBlocks = (totalWords + threads - 1) / threads;
+      const unsigned int blocks =
+          neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
+      modelOptDequantStripKernel<X, Format><<<blocks, threads, 0, *stream>>>(
+          wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth, scaleStride);
+    }
     void* zColPtr = zBase + static_cast<size_t>(colStart) * zElemSize;
     if constexpr (kPostScaleFp32) {
       void* gemmOutPtr = needTempFp32Out ? static_cast<void*>(fp32StripOut) : zColPtr;
