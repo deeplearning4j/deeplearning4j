@@ -90,6 +90,7 @@
 #include "mkldnnUtils.h"
 
 #include <execution/Threads.h>
+#include <graph/DspDiagnosticsCore.h>
 #include <graph/kernelspec/ConvolutionPadding.h>
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/OneDnnNumerics.h>
@@ -102,6 +103,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -112,7 +114,9 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
-#if defined(__aarch64__)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
 
@@ -339,13 +343,45 @@ bool oneDnnConvIsDenseContiguousOrPermuted(NDArray* array) {
   return expected == array->lengthOf();
 }
 
-uint64_t oneDnnConvFastHash64(const void* data, size_t bytes) {
-  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
-  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+static inline uint64_t oneDnnConvHashChunk(const uint8_t* p, size_t bytes, uint64_t seed) {
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ seed ^ static_cast<uint64_t>(bytes);
+  uint64_t h1 = 0xbf58476d1ce4e5b9ULL ^ (seed * 0x9e3779b185ebca87ULL);
   uint64_t h2 = 0x94d049bb133111ebULL;
   uint64_t h3 = 0x517cc1b727220a95ULL;
-  const auto* p = static_cast<const uint8_t*>(data);
   size_t i = 0;
+#if defined(__AVX2__)
+  if (bytes >= 128) {
+    const __m256i m0 = _mm256_set1_epi32(static_cast<int>(0x85ebca6bU));
+    const __m256i m1 = _mm256_set1_epi32(static_cast<int>(0xc2b2ae35U));
+    const __m256i m2 = _mm256_set1_epi32(static_cast<int>(0x27d4eb2fU));
+    const __m256i m3 = _mm256_set1_epi32(static_cast<int>(0x165667b1U));
+    __m256i v0 = _mm256_set1_epi64x(static_cast<long long>(h0));
+    __m256i v1 = _mm256_set1_epi64x(static_cast<long long>(h1));
+    __m256i v2 = _mm256_set1_epi64x(static_cast<long long>(h2));
+    __m256i v3 = _mm256_set1_epi64x(static_cast<long long>(h3));
+    for (; i + 128 <= bytes; i += 128) {
+      __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+      __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32));
+      __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 64));
+      __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 96));
+      v0 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v0, _MM_SHUFFLE(2, 3, 0, 1)), d0), m0);
+      v1 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v1, _MM_SHUFFLE(2, 3, 0, 1)), d1), m1);
+      v2 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v2, _MM_SHUFFLE(2, 3, 0, 1)), d2), m2);
+      v3 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v3, _MM_SHUFFLE(2, 3, 0, 1)), d3), m3);
+    }
+    alignas(32) uint64_t lanes[16];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 0), v0);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 4), v1);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 8), v2);
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 12), v3);
+    for (int k = 0; k < 4; ++k) {
+      h0 = (h0 ^ lanes[0 + k]) * 0x9e3779b185ebca87ULL;
+      h1 = (h1 ^ lanes[4 + k]) * 0xc2b2ae3d27d4eb4fULL;
+      h2 = (h2 ^ lanes[8 + k]) * 0x165667b19e3779f9ULL;
+      h3 = (h3 ^ lanes[12 + k]) * 0x85ebca77c2b2ae63ULL;
+    }
+  }
+#endif
   for (; i + 32 <= bytes; i += 32) {
     uint64_t w0, w1, w2, w3;
     std::memcpy(&w0, p + i, 8);
@@ -372,6 +408,42 @@ uint64_t oneDnnConvFastHash64(const void* data, size_t bytes) {
   h *= 0x94d049bb133111ebULL;
   h ^= h >> 31;
   return h;
+}
+
+uint64_t oneDnnConvFastHash64(const void* data, size_t bytes) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  if (bytes >= 128ULL * 1024ULL) {
+    const int nChunks = static_cast<int>(std::min<size_t>(8u, bytes / (64ULL * 1024ULL)));
+    if (nChunks >= 2) {
+      struct HashCtx {
+        const uint8_t* base;
+        size_t totalBytes;
+        int nChunks;
+        uint64_t out[8];
+      } ctx{p, bytes, nChunks, {0, 0, 0, 0, 0, 0, 0, 0}};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<HashCtx*>(vctx);
+        const size_t rawChunk = (c->totalBytes + static_cast<size_t>(c->nChunks) - 1u) / static_cast<size_t>(c->nChunks);
+        const size_t alignedChunk = (rawChunk + 127u) & ~size_t(127u);
+        const size_t start = static_cast<size_t>(tid) * alignedChunk;
+        if (start >= c->totalBytes) {
+          c->out[tid] = static_cast<uint64_t>(tid) * 0x9e3779b97f4a7c15ULL;
+          return;
+        }
+        const size_t end = (tid + 1 == c->nChunks) ? c->totalBytes : std::min(c->totalBytes, start + alignedChunk);
+        c->out[tid] = oneDnnConvHashChunk(c->base + start, end - start, static_cast<uint64_t>(tid) + 1ULL);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nChunks, taskFn, &ctx)) {
+        uint64_t acc = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+        for (int k = 0; k < nChunks; ++k) {
+          acc = (acc ^ ctx.out[k]) * 0x94d049bb133111ebULL;
+          acc ^= acc >> 29;
+        }
+        return acc;
+      }
+    }
+  }
+  return oneDnnConvHashChunk(p, bytes, 0ULL);
 }
 
 // Thread-local 64-byte-aligned reusable scratch buffers for src/dst reorders.
@@ -413,7 +485,7 @@ OneDnnConvThreadScratch& oneDnnConvThreadScratch() {
 // while strictly capping total retained weight bytes and re-packing on in-place mutation.
 class OneDnnPackedWeightCache {
  public:
-  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxBytes = 384ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 512;
 
   struct Entry {
@@ -535,8 +607,8 @@ OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
 // with 0 ms cold start and ~0.4-0.6 ms total runtime regardless of oW.
 class OneDnnDeconv1dPackedWeightCache {
  public:
-  static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
-  static constexpr size_t kMaxEntries = 64;
+  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxEntries = 128;
 
   struct Entry {
     const void* weightPtr = nullptr;
@@ -1254,6 +1326,7 @@ struct ForwardArtifact {
   dnnl::reorder dstReorder;
   size_t dstReorderScratchBytes = 0;
   dnnl::memory dstReorderScratchMem;
+  std::string implInfo;
 };
 
 ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowRegion& region, ConvKind kind,
@@ -1291,6 +1364,7 @@ ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowReg
     const auto spDesc = built.deconvPd.scratchpad_desc();
     built.convScratchBytes = spDesc.get_size();
     if (built.convScratchBytes > 0) built.convScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
+    built.implInfo = built.deconvPd.impl_info_str();
   } else {
     built.convPd = dnnl::convolution_forward::primitive_desc(engine, dnnl::prop_kind::forward_inference,
                                                              dnnl::algorithm::convolution_auto, xAny, wMkl, bMkl,
@@ -1300,6 +1374,7 @@ ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowReg
     const auto spDesc = built.convPd.scratchpad_desc();
     built.convScratchBytes = spDesc.get_size();
     if (built.convScratchBytes > 0) built.convScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
+    built.implInfo = built.convPd.impl_info_str();
   }
 
   built.srcDesc = built.deconv ? built.deconvPd.src_desc() : built.convPd.src_desc();
@@ -1549,14 +1624,46 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
 
   Status runForward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
                     NDArray* w, NDArray* bias, NDArray* z) {
+    const bool diagConv1d = (region.spatial == 1 && sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_TIMING) &&
+                             sd::graph::dspDiagLevel() == sd::graph::DSP_LEVEL_FULL);
+    const auto tStart = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (kind == ConvKind::DECONV && tryRunOneDnnFast1dDeconvF32(region, x, w, bias, z)) {
+      if (diagConv1d) {
+        const double totalUs =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tStart).count();
+        DSP_DIAG(TIMING,
+                 "onednn_conv1d_detail kind=deconv in=[%lld,%lld,%lld] out=[%lld,%lld,%lld] k=%lld s=%lld d=%lld "
+                 "p=%lld impl=fast_deconv1d_sgemm needR=(0,0,0) wConst=%d total_us=%.1f",
+                 static_cast<long long>(x->sizeAt(0)), static_cast<long long>(channelExtent(x, region.channelsFirst)),
+                 static_cast<long long>(region.spatialInput[0]), static_cast<long long>(z->sizeAt(0)),
+                 static_cast<long long>(channelExtent(z, region.channelsFirst)),
+                 static_cast<long long>(region.spatialOutput[0]), static_cast<long long>(region.kernel[0]),
+                 static_cast<long long>(region.strides[0]), static_cast<long long>(region.dilations[0]),
+                 static_cast<long long>(region.padsBegin[0]),
+                 (w->dataBuffer() != nullptr && w->dataBuffer()->isConstant) ? 1 : 0, totalUs);
+      }
       return Status::OK;
     }
     if (kind == ConvKind::PLAIN && tryRunOneDnnFast1dConvF32(region, x, w, bias, z)) {
+      if (diagConv1d) {
+        const double totalUs =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tStart).count();
+        DSP_DIAG(TIMING,
+                 "onednn_conv1d_detail kind=plain in=[%lld,%lld,%lld] out=[%lld,%lld,%lld] k=%lld s=%lld d=%lld "
+                 "p=%lld impl=fast_pointwise_sgemm needR=(0,0,0) wConst=%d total_us=%.1f",
+                 static_cast<long long>(x->sizeAt(0)), static_cast<long long>(channelExtent(x, region.channelsFirst)),
+                 static_cast<long long>(region.spatialInput[0]), static_cast<long long>(z->sizeAt(0)),
+                 static_cast<long long>(channelExtent(z, region.channelsFirst)),
+                 static_cast<long long>(region.spatialOutput[0]), static_cast<long long>(region.kernel[0]),
+                 static_cast<long long>(region.strides[0]), static_cast<long long>(region.dilations[0]),
+                 static_cast<long long>(region.padsBegin[0]),
+                 (w->dataBuffer() != nullptr && w->dataBuffer()->isConstant) ? 1 : 0, totalUs);
+      }
       return Status::OK;
     }
     ForwardArtifact& artifact =
         _forward.getOrBuild(call, [&]() { return buildForward(x, w, z, region, kind, bias); });
+    const auto tAfterBuild = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     dnnl::stream& stream = onednnUtils::threadStream();
@@ -1579,6 +1686,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       const dnnl_status_t st = dnnl_primitive_execute(artifact.srcReorder.get(), stream.get(), nSrcArgs, srcArgs);
       if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution src");
     }
+    const auto tAfterSrc = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     dnnl_memory_t weightsHandle = nullptr;
     if (artifact.needWeightsReorder) {
@@ -1608,6 +1716,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       artifact.wUserMem.set_data_handle(w->buffer());
       weightsHandle = artifact.wUserMem.get();
     }
+    const auto tAfterW = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (artifact.needDstReorder) {
       artifact.dstScratchMem.set_data_handle(scratch.dst.acquire(artifact.dstScratchBytes, transientDst));
@@ -1630,6 +1739,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
     const dnnl_primitive_t prim = artifact.deconv ? artifact.deconvPrimitive.get() : artifact.convPrimitive.get();
     const dnnl_status_t convSt = dnnl_primitive_execute(prim, stream.get(), nArgs, execArgs);
     if (convSt != dnnl_success) throw dnnl::error(convSt, "could not execute convolution primitive");
+    const auto tAfterConv = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     if (artifact.needDstReorder) {
       dnnl_exec_arg_t dstArgs[3];
@@ -1645,6 +1755,28 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       if (dstSt != dnnl_success) throw dnnl::error(dstSt, "could not reorder convolution dst");
     }
     stream.wait();
+    if (diagConv1d) {
+      const auto tEnd = std::chrono::steady_clock::now();
+      const double buildUs = std::chrono::duration<double, std::micro>(tAfterBuild - tStart).count();
+      const double srcUs = std::chrono::duration<double, std::micro>(tAfterSrc - tAfterBuild).count();
+      const double wUs = std::chrono::duration<double, std::micro>(tAfterW - tAfterSrc).count();
+      const double convUs = std::chrono::duration<double, std::micro>(tAfterConv - tAfterW).count();
+      const double dstUs = std::chrono::duration<double, std::micro>(tEnd - tAfterConv).count();
+      const double totalUs = std::chrono::duration<double, std::micro>(tEnd - tStart).count();
+      DSP_DIAG(TIMING,
+               "onednn_conv1d_detail kind=%s in=[%lld,%lld,%lld] out=[%lld,%lld,%lld] k=%lld s=%lld d=%lld p=%lld "
+               "impl=%s needR=(%d,%d,%d) wConst=%d total_us=%.1f (build=%.1f srcR=%.1f wPack=%.1f conv=%.1f dstR=%.1f)",
+               kind == ConvKind::DECONV ? "deconv" : (kind == ConvKind::DEPTHWISE ? "dw" : "plain"),
+               static_cast<long long>(x->sizeAt(0)), static_cast<long long>(channelExtent(x, region.channelsFirst)),
+               static_cast<long long>(region.spatialInput[0]), static_cast<long long>(z->sizeAt(0)),
+               static_cast<long long>(channelExtent(z, region.channelsFirst)),
+               static_cast<long long>(region.spatialOutput[0]), static_cast<long long>(region.kernel[0]),
+               static_cast<long long>(region.strides[0]), static_cast<long long>(region.dilations[0]),
+               static_cast<long long>(region.padsBegin[0]), artifact.implInfo.c_str(),
+               artifact.needSrcReorder ? 1 : 0, artifact.needWeightsReorder ? 1 : 0, artifact.needDstReorder ? 1 : 0,
+               (w->dataBuffer() != nullptr && w->dataBuffer()->isConstant) ? 1 : 0, totalUs, buildUs, srcUs, wUs,
+               convUs, dstUs);
+    }
     return Status::OK;
   }
 

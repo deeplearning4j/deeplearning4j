@@ -1176,7 +1176,7 @@ struct SegmentTopologyCacheEntry {
 };
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
-static constexpr int kDynamicShapeDriftStabilizeThreshold = 3;
+static constexpr int kDynamicShapeDriftStabilizeThreshold = 1;
 
 static inline bool canStabilizeDynamicShapeDrift(
     GraphExecutionMode mode,
