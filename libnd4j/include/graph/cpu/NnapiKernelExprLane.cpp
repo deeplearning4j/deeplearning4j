@@ -452,6 +452,43 @@ void nnapiCheckOpAbi(ANeuralNetworksOperationType opCode, size_t rank, int32_t o
   }
 }
 
+std::string nnapiFormatShape(const std::vector<uint32_t>& dims) {
+  std::string out = "[";
+  for (size_t i = 0; i < dims.size(); ++i) {
+    if (i > 0) out += ",";
+    out += std::to_string(dims[i]);
+  }
+  out += "]";
+  return out;
+}
+
+void nnapiCheckNonZeroDims(const char* where, const std::vector<uint32_t>& dims) {
+  for (uint32_t d : dims) {
+    if (d == 0) {
+      throw NnapiLibraryLimit(
+          "NNAPI_ZERO_EXTENT",
+          std::string(where) + ": NNAPI does not support zero-sized static tensor shape " + nnapiFormatShape(dims));
+    }
+  }
+}
+
+std::vector<uint32_t> nnapiBroadcastShape(const std::vector<uint32_t>& a, const std::vector<uint32_t>& b) {
+  const size_t rank = std::max(a.size(), b.size());
+  std::vector<uint32_t> out(rank, 1U);
+  for (size_t i = 0; i < rank; ++i) {
+    const uint32_t da = i < rank - a.size() ? 1U : a[i - (rank - a.size())];
+    const uint32_t db = i < rank - b.size() ? 1U : b[i - (rank - b.size())];
+    if (da != db && da != 1U && db != 1U) {
+      const std::string msg = "NNAPI incompatible broadcast shapes " + nnapiFormatShape(a) + " and " +
+                              nnapiFormatShape(b);
+      THROW_EXCEPTION(msg.c_str());
+    }
+    out[i] = std::max(da, db);
+  }
+  if (out.empty()) out.push_back(1U);
+  return out;
+}
+
 // Adds one NNAPI operation with a single, freshly-declared output operand of
 // `outTypeCode`/`outDims`, and returns that output's index. Every elementwise
 // and tensor-token statement below emits exactly one operation this way; a
@@ -461,6 +498,7 @@ void nnapiCheckOpAbi(ANeuralNetworksOperationType opCode, size_t rank, int32_t o
 bool addOperation(const NnapiKernelExprContext& ctx, ANeuralNetworksOperationType opCode,
                   const std::vector<uint32_t>& inputs, int32_t outTypeCode, const std::vector<uint32_t>& outDims,
                   uint32_t* outIdx) {
+  nnapiCheckNonZeroDims("addOperation", outDims);
   nnapiCheckOpAbi(opCode, outDims.size(), outTypeCode);
   if (!addFreshOperand(ctx, outTypeCode, outDims, outIdx)) return false;
   return ctx.addOperation(opCode, inputs, {*outIdx}) == ANEURALNETWORKS_NO_ERROR;
@@ -544,6 +582,113 @@ bool nnapiReshapeTo(const NnapiKernelExprContext& ctx, const NnapiValue& src, co
   return true;
 }
 
+// Numpy-style broadcast of `input` to `target`: a lower-rank operand is right-aligned
+// (leading size-1 axes, a metadata RESHAPE), then an identity size-1 axis TILEs by the
+// target's extent, every other axis must already match. A single-element higher-rank
+// tensor (all axes == 1) is squeezed to [1] before right-aligning. For TENSOR_BOOL8,
+// neither RESHAPE nor TILE supports BOOL8 (NeuralNetworksTypes.h), so boolean broadcast
+// emits ANEURALNETWORKS_LOGICAL_OR against an all-false target tensor (native broadcasting,
+// rank >= 1, bit-exact).
+bool nnapiBroadcastTo(const NnapiKernelExprContext& ctx, const NnapiValue& input,
+                      const std::vector<uint32_t>& target, NnapiValue* out) {
+  nnapiCheckNonZeroDims("nnapiBroadcastTo(src)", input.shape);
+  nnapiCheckNonZeroDims("nnapiBroadcastTo(target)", target);
+  if (!input.valid) {
+    THROW_EXCEPTION(("NNAPI BROADCAST received invalid operand (target=" + nnapiFormatShape(target) + ")").c_str());
+  }
+  NnapiValue src = input;
+  if (src.shape == target) {
+    *out = src;
+    return true;
+  }
+  if (src.shape.size() > target.size()) {
+    bool allOnes = true;
+    for (uint32_t d : src.shape) {
+      if (d != 1U) {
+        allOnes = false;
+        break;
+      }
+    }
+    if (allOnes) {
+      NnapiValue squeezed;
+      if (!nnapiReshapeTo(ctx, src, {1U}, &squeezed)) return false;
+      src = squeezed;
+    } else {
+      const std::string msg = "NNAPI BROADCAST cannot shrink rank from " + nnapiFormatShape(src.shape) + " to " +
+                              nnapiFormatShape(target) + " (typeCode=" + std::to_string(src.typeCode) + ")";
+      THROW_EXCEPTION(msg.c_str());
+    }
+  }
+  const size_t rankOffset = target.size() - src.shape.size();
+  for (size_t i = 0; i < src.shape.size(); ++i) {
+    if (src.shape[i] != target[rankOffset + i] && src.shape[i] != 1U) {
+      const std::string msg = "NNAPI BROADCAST incompatible shapes " + nnapiFormatShape(src.shape) + " -> " +
+                              nnapiFormatShape(target) + " (typeCode=" + std::to_string(src.typeCode) + ")";
+      THROW_EXCEPTION(msg.c_str());
+    }
+  }
+  if (src.shape == target) {
+    *out = src;
+    return true;
+  }
+  if (src.typeCode == ANEURALNETWORKS_TENSOR_BOOL8) {
+    uint32_t falseOperand = 0;
+    if (!addConstantFill(ctx, ANEURALNETWORKS_TENSOR_BOOL8, target, 0.0, &falseOperand)) {
+      THROW_EXCEPTION(("NNAPI BROADCAST BOOL8 false-fill failed: src=" + nnapiFormatShape(src.shape) +
+                       " target=" + nnapiFormatShape(target))
+                          .c_str());
+    }
+    uint32_t outIdx = 0;
+    if (!addOperation(ctx, ANEURALNETWORKS_LOGICAL_OR, {src.operand, falseOperand}, ANEURALNETWORKS_TENSOR_BOOL8,
+                      target, &outIdx)) {
+      THROW_EXCEPTION(("NNAPI BROADCAST LOGICAL_OR failed: src=" + nnapiFormatShape(src.shape) +
+                       " target=" + nnapiFormatShape(target))
+                          .c_str());
+    }
+    *out = NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, target, src.type);
+    return true;
+  }
+  if (src.shape.size() < target.size()) {
+    std::vector<uint32_t> aligned(rankOffset, 1U);
+    aligned.insert(aligned.end(), src.shape.begin(), src.shape.end());
+    NnapiValue reshaped;
+    if (!nnapiReshapeTo(ctx, src, aligned, &reshaped)) {
+      THROW_EXCEPTION(("NNAPI BROADCAST RESHAPE failed: src=" + nnapiFormatShape(src.shape) +
+                       " aligned=" + nnapiFormatShape(aligned) + " typeCode=" + std::to_string(src.typeCode))
+                          .c_str());
+    }
+    src = reshaped;
+  }
+  std::vector<int32_t> multiples(target.size());
+  bool identity = true;
+  for (size_t i = 0; i < target.size(); ++i) {
+    if (src.shape[i] == target[i]) {
+      multiples[i] = 1;
+      continue;
+    }
+    multiples[i] = static_cast<int32_t>(target[i]);
+    identity = false;
+  }
+  if (identity) {
+    *out = src;
+    return true;
+  }
+  uint32_t multOperand = 0;
+  if (!addInt32Vector(ctx, multiples, &multOperand)) {
+    THROW_EXCEPTION(("NNAPI BROADCAST multiples constant failed: src=" + nnapiFormatShape(src.shape) +
+                     " target=" + nnapiFormatShape(target))
+                        .c_str());
+  }
+  uint32_t outIdx = 0;
+  if (!addOperation(ctx, ANEURALNETWORKS_TILE, {src.operand, multOperand}, src.typeCode, target, &outIdx)) {
+    THROW_EXCEPTION(("NNAPI BROADCAST TILE failed: src=" + nnapiFormatShape(src.shape) +
+                     " target=" + nnapiFormatShape(target) + " typeCode=" + std::to_string(src.typeCode))
+                        .c_str());
+  }
+  *out = NnapiValue(outIdx, src.typeCode, target, src.type);
+  return true;
+}
+
 // Reverses every axis: PERMUTE's 'f' order (the expanded READ's column-major half).
 bool nnapiTransposeReverse(const NnapiKernelExprContext& ctx, const NnapiValue& src, NnapiValue* out) {
   nnapiCheckOpAbi(ANEURALNETWORKS_TRANSPOSE, src.shape.size(), src.typeCode);
@@ -612,16 +757,17 @@ struct NnapiExprLane {
     inputTotal = static_cast<int>(kernel.inputs.size());
     if (arguments.size() != kernel.inputs.size()) return "NNAPI kernel argument count changed after binding";
     if (!kernel.outputs.empty()) {
-      shape.clear();
+      stageShape.clear();
       for (LongType dimension : kernelspec::stageOutputShape(kernel, stage)) {
         // An NNAPI operand dimension is uint32_t (addOperation's shape type);
         // narrowing without a check would wrap a huge or negative extent.
         if (dimension < 0 || dimension > static_cast<LongType>(0xFFFFFFFFu))
           return "NNAPI operand dimensions are uint32_t; the stage output's "
                  + std::to_string(dimension) + " lies outside [0, UINT32_MAX]";
-        shape.push_back(static_cast<uint32_t>(dimension));
+        stageShape.push_back(static_cast<uint32_t>(dimension));
       }
-      if (shape.empty()) shape.push_back(1);  // NNAPI has no rank-0 tensors; scalars live at [1]
+      if (stageShape.empty()) stageShape.push_back(1);  // NNAPI has no rank-0 tensors; scalars live at [1]
+      shape = stageShape;
     }
     results.resize(kernel.outputs.size());
     return "";
@@ -656,7 +802,8 @@ struct NnapiExprLane {
     streams[static_cast<size_t>(stream)] = load(0, 'c');
   }
 
-  std::vector<uint32_t> shape;  // the invocation's uniform (whole-space) shape
+  std::vector<uint32_t> shape;       // the active expression's whole-space shape
+  std::vector<uint32_t> stageShape;  // the stage's own output shape (for INPUT_GATHER / OUTPUT_COORD / OUTPUT_EXTENT)
   // ExprOp::REDUCE_POSITION (ReduceContract.h's matchPositionProgram): bound by KernelTemplates.h's
   // emittedPass for the duration of one REDUCE pass's own .map() call -- the pass's pre-reduction
   // shape and which of its axes are reduced (RowDispatch.cpp's admitGeometry already proves them
@@ -857,6 +1004,46 @@ struct NnapiExprLane {
   void bind(const kernelspec::ExprGraph& body, std::vector<Value> values) {
     graph = &body;
     inputTotal = static_cast<int>(values.size());
+    // Mirror AclExprLane::bind: recompute the active expression's broadcast shape from the
+    // ExprOp::INPUT values actually referenced by `body`, keeping `stageShape` for
+    // INPUT_GATHER / OUTPUT_COORD / OUTPUT_EXTENT or constant-only bodies. Intermediate
+    // Emitter::map() calls (e.g. SwiGLU/HALVES, RMSNorm/reduction epilogues, BELOW masks)
+    // run over shapes smaller than `stageShape`; leaving `shape` pinned to `stageShape`
+    // caused emission outputs to hold `stageShape` and fail the trailing broadcast.
+    bool usesOutputSpace = false;
+    std::vector<bool> referenced(values.size(), false);
+    bool anyReferenced = false;
+    for (const auto& node : body.nodes()) {
+      if (node.op == ExprOp::INPUT_GATHER || node.op == ExprOp::OUTPUT_COORD ||
+          node.op == ExprOp::OUTPUT_EXTENT) {
+        usesOutputSpace = true;
+        break;
+      }
+      if (node.op == ExprOp::INPUT && node.index >= 0 && static_cast<size_t>(node.index) < values.size()) {
+        referenced[static_cast<size_t>(node.index)] = true;
+        anyReferenced = true;
+      }
+    }
+    if (usesOutputSpace || !anyReferenced) {
+      shape = stageShape;
+    } else {
+      size_t rank = 0;
+      for (size_t i = 0; i < values.size(); ++i)
+        if (referenced[i]) rank = std::max(rank, values[i].shape.size());
+      shape.assign(rank, 1U);
+      for (size_t i = 0; i < values.size(); ++i) {
+        if (!referenced[i]) continue;
+        const auto& value = values[i];
+        const size_t leading = rank - value.shape.size();
+        for (size_t d = 0; d < value.shape.size(); ++d) {
+          uint32_t& extent = shape[leading + d];
+          if (extent == 1U) extent = value.shape[d];
+          else if (value.shape[d] != 1U && value.shape[d] != extent)
+            THROW_EXCEPTION("NNAPI expression operands have incompatible broadcast extents");
+        }
+      }
+      if (shape.empty()) shape.push_back(1U);
+    }
     inputs = std::move(values);
   }
 };
@@ -881,12 +1068,17 @@ NnapiValue kexprInput(NnapiExprLane& lane, const NnapiExprArgs& args) {
 }
 
 NnapiValue kexprConstant(NnapiExprLane& lane, const NnapiExprArgs& args) {
+  // Emit a 1-element [1] constant: every NNAPI binary/compare/logical op broadcasts [1]
+  // natively, kexprSelect/kexprGather broadcast explicitly, and Emitter::map() broadcasts
+  // constant-only graph outputs to its exact target shape. Avoids allocating full-tensor
+  // constant buffers and prevents stale stageShape leakage into smaller intermediate maps.
+  const std::vector<uint32_t> scalarShape{1U};
   uint32_t idx = 0;
-  if (!addLiteralFill(lane.ctx, lane.computeCode, lane.shape, args.resolvedLiteral(), &idx)) {
+  if (!addLiteralFill(lane.ctx, lane.computeCode, scalarShape, args.resolvedLiteral(), &idx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(idx, lane.computeCode, lane.shape);
+  return NnapiValue(idx, lane.computeCode, scalarShape);
 }
 
 NnapiValue kexprUnary(NnapiExprLane& lane, const NnapiExprArgs& args) {
@@ -901,11 +1093,11 @@ NnapiValue kexprUnary(NnapiExprLane& lane, const NnapiExprArgs& args) {
       return {};
   }
   uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, op, {args.a->operand}, lane.computeCode, lane.shape, &outIdx)) {
+  if (!addOperation(lane.ctx, op, {args.a->operand}, lane.computeCode, args.a->shape, &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, lane.computeCode, lane.shape);
+  return NnapiValue(outIdx, lane.computeCode, args.a->shape);
 }
 
 // EXP/LOG/SIN/TANH: ANEURALNETWORKS_EXP/LOG/SIN/TANH, each a real NNAPI
@@ -928,21 +1120,21 @@ NnapiValue kexprNnapiTranscendental(NnapiExprLane& lane, const NnapiExprArgs& ar
       return {};
   }
   uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, op, {args.a->operand}, lane.computeCode, lane.shape, &outIdx)) {
+  if (!addOperation(lane.ctx, op, {args.a->operand}, lane.computeCode, args.a->shape, &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, lane.computeCode, lane.shape);
+  return NnapiValue(outIdx, lane.computeCode, args.a->shape);
 }
 
 NnapiValue kexprNot(NnapiExprLane& lane, const NnapiExprArgs& args) {
   uint32_t outIdx = 0;
   if (!addOperation(lane.ctx, ANEURALNETWORKS_LOGICAL_NOT, {args.a->operand}, ANEURALNETWORKS_TENSOR_BOOL8,
-                    lane.shape, &outIdx)) {
+                    args.a->shape, &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape);
+  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, args.a->shape);
 }
 
 // admitDivNotIntegral<NnapiExprLane> (template, NnapiLaneMetadata.h): reads
@@ -967,6 +1159,7 @@ NnapiValue kexprArith(NnapiExprLane& lane, const NnapiExprArgs& args) {
       THROW_EXCEPTION("NnapiKernelExprLane: KernelExpr op has no direct NNAPI binary statement");
       return {};
   }
+  const std::vector<uint32_t> outShape = nnapiBroadcastShape(args.a->shape, args.b->shape);
   std::vector<uint32_t> ins{args.a->operand, args.b->operand};
   if (fused) {
     // Always ANEURALNETWORKS_FUSED_NONE, by contract: this is one ExprOp
@@ -983,11 +1176,11 @@ NnapiValue kexprArith(NnapiExprLane& lane, const NnapiExprArgs& args) {
     ins.push_back(fusedIdx);
   }
   uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, op, ins, lane.computeCode, lane.shape, &outIdx)) {
+  if (!addOperation(lane.ctx, op, ins, lane.computeCode, outShape, &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, lane.computeCode, lane.shape);
+  return NnapiValue(outIdx, lane.computeCode, outShape);
 }
 
 // A literal in exactly `targetCode`'s type. TENSOR_FLOAT32 / TENSOR_INT32 /
@@ -1036,13 +1229,14 @@ NnapiValue kexprCompare(NnapiExprLane& lane, const NnapiExprArgs& args) {
       THROW_EXCEPTION("NnapiKernelExprLane: KernelExpr op has no direct NNAPI comparison statement");
       return {};
   }
+  const std::vector<uint32_t> outShape = nnapiBroadcastShape(args.a->shape, args.b->shape);
   uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, op, {args.a->operand, args.b->operand}, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape,
+  if (!addOperation(lane.ctx, op, {args.a->operand, args.b->operand}, ANEURALNETWORKS_TENSOR_BOOL8, outShape,
                     &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape);
+  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, outShape);
 }
 
 // ExprOp::TRUTH (truthy(), KernelSpecOpTable.cpp): native truthiness of `a`,
@@ -1056,43 +1250,53 @@ NnapiValue kexprCompare(NnapiExprLane& lane, const NnapiExprArgs& args) {
 // lane holds).
 NnapiValue kexprTruth(NnapiExprLane& lane, const NnapiExprArgs& args) {
   NnapiValue zero;
-  if (!addLiteralInType(lane, args.a->typeCode, args.a->shape, 0.0, &zero)) {
+  if (!addLiteralInType(lane, args.a->typeCode, {1U}, 0.0, &zero)) {
     lane.failed = true;
     return {};
   }
   uint32_t outIdx = 0;
   if (!addOperation(lane.ctx, ANEURALNETWORKS_NOT_EQUAL, {args.a->operand, zero.operand},
-                    ANEURALNETWORKS_TENSOR_BOOL8, lane.shape, &outIdx)) {
+                    ANEURALNETWORKS_TENSOR_BOOL8, args.a->shape, &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape);
+  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, args.a->shape);
 }
 
 NnapiValue kexprLogical(NnapiExprLane& lane, const NnapiExprArgs& args) {
   const ANeuralNetworksOperationType op =
       args.node.op == ExprOp::AND ? ANEURALNETWORKS_LOGICAL_AND : ANEURALNETWORKS_LOGICAL_OR;
+  const std::vector<uint32_t> outShape = nnapiBroadcastShape(args.a->shape, args.b->shape);
   uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, op, {args.a->operand, args.b->operand}, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape,
+  if (!addOperation(lane.ctx, op, {args.a->operand, args.b->operand}, ANEURALNETWORKS_TENSOR_BOOL8, outShape,
                     &outIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, lane.shape);
+  return NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, outShape);
 }
 
 NnapiValue kexprSelect(NnapiExprLane& lane, const NnapiExprArgs& args) {
+  const std::vector<uint32_t> outShape =
+      nnapiBroadcastShape(nnapiBroadcastShape(args.a->shape, args.b->shape), args.c->shape);
+  NnapiValue cond, ifTrue, ifFalse;
+  if (!nnapiBroadcastTo(lane.ctx, *args.a, outShape, &cond) ||
+      !nnapiBroadcastTo(lane.ctx, *args.b, outShape, &ifTrue) ||
+      !nnapiBroadcastTo(lane.ctx, *args.c, outShape, &ifFalse)) {
+    lane.failed = true;
+    return {};
+  }
   uint32_t outIdx = 0;
   const bool ok =
       lane.computeCode == ANEURALNETWORKS_TENSOR_BOOL8
-          ? addBoolSelect(lane.ctx, args.a->operand, args.b->operand, args.c->operand, lane.shape, &outIdx)
-          : addOperation(lane.ctx, ANEURALNETWORKS_SELECT, {args.a->operand, args.b->operand, args.c->operand},
-                         lane.computeCode, lane.shape, &outIdx);
+          ? addBoolSelect(lane.ctx, cond.operand, ifTrue.operand, ifFalse.operand, outShape, &outIdx)
+          : addOperation(lane.ctx, ANEURALNETWORKS_SELECT, {cond.operand, ifTrue.operand, ifFalse.operand},
+                         lane.computeCode, outShape, &outIdx);
   if (!ok) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(outIdx, lane.computeCode, lane.shape);
+  return NnapiValue(outIdx, lane.computeCode, outShape);
 }
 
 // STORAGE_ROUND is a NARROW(compute -> storage) immediately re-WIDENed
@@ -1115,16 +1319,16 @@ kernelspec::RouteVerdict admitStorageRoundCastable(const NnapiExprLane& lane, co
 NnapiValue kexprStorageRound(NnapiExprLane& lane, const NnapiExprArgs& args) {
   if (lane.storageCode == lane.computeCode) return *args.a;
   uint32_t downIdx = 0;
-  if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {args.a->operand}, lane.storageCode, lane.shape, &downIdx)) {
+  if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {args.a->operand}, lane.storageCode, args.a->shape, &downIdx)) {
     lane.failed = true;
     return {};
   }
   uint32_t upIdx = 0;
-  if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {downIdx}, lane.computeCode, lane.shape, &upIdx)) {
+  if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {downIdx}, lane.computeCode, args.a->shape, &upIdx)) {
     lane.failed = true;
     return {};
   }
-  return NnapiValue(upIdx, lane.computeCode, lane.shape);
+  return NnapiValue(upIdx, lane.computeCode, args.a->shape);
 }
 
 // ExprOp::INPUT_GATHER: args.gatherInput selects lane.arguments[gatherInput] (the gathered
@@ -1146,18 +1350,22 @@ NnapiValue kexprGather(NnapiExprLane& lane, const NnapiExprArgs& args) {
     THROW_EXCEPTION("NNAPI INPUT_GATHER coordinate count does not match the gathered input's rank");
   std::vector<NnapiValue> coordinates(coords.size());
   for (size_t axis = 0; axis < coords.size(); ++axis) {
-    const NnapiValue& coord = coords[axis];
-    if (coord.typeCode == ANEURALNETWORKS_TENSOR_INT32) {
-      coordinates[axis] = coord;
-      continue;
+    NnapiValue coord = coords[axis];
+    if (coord.typeCode != ANEURALNETWORKS_TENSOR_INT32) {
+      uint32_t castIdx = 0;
+      if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {coord.operand}, ANEURALNETWORKS_TENSOR_INT32, coord.shape,
+                        &castIdx)) {
+        lane.failed = true;
+        return {};
+      }
+      coord = NnapiValue(castIdx, ANEURALNETWORKS_TENSOR_INT32, coord.shape);
     }
-    uint32_t castIdx = 0;
-    if (!addOperation(lane.ctx, ANEURALNETWORKS_CAST, {coord.operand}, ANEURALNETWORKS_TENSOR_INT32, coord.shape,
-                      &castIdx)) {
+    NnapiValue broadcastCoord;
+    if (!nnapiBroadcastTo(lane.ctx, coord, lane.shape, &broadcastCoord)) {
       lane.failed = true;
       return {};
     }
-    coordinates[axis] = NnapiValue(castIdx, ANEURALNETWORKS_TENSOR_INT32, coord.shape);
+    coordinates[axis] = broadcastCoord;
   }
   return kernelspec::TensorizedCarriedRegion<NnapiExprLane>(lane).gather(
       source, nnapiLongShape(source.shape), kernelspec::nnapiStorageElements().dataTypeOf(source.typeCode),
@@ -1795,66 +2003,12 @@ std::vector<NnapiValue> tokenPrefix(NnapiExprLane& lane, const NnapiTokenArgs& a
 // (NeuralNetworksTypes.h), so boolean broadcast emits ANEURALNETWORKS_LOGICAL_OR
 // against an all-false target tensor (native broadcasting, rank >= 1, bit-exact).
 std::vector<NnapiValue> tokenBroadcast(NnapiExprLane& lane, const NnapiTokenArgs& args) {
-  NnapiValue src = args.operands[0];
-  const std::vector<uint32_t> target = nnapiDims(args.shape);
-  if (src.shape.size() > target.size()) {
+  NnapiValue out;
+  if (!nnapiBroadcastTo(lane.ctx, args.operands[0], nnapiDims(args.shape), &out)) {
     lane.failed = true;
     return {};
   }
-  const size_t rankOffset = target.size() - src.shape.size();
-  for (size_t i = 0; i < src.shape.size(); ++i) {
-    if (src.shape[i] != target[rankOffset + i] && src.shape[i] != 1) {
-      lane.failed = true;
-      return {};
-    }
-  }
-  if (src.shape == target) return tokenValue(src);
-  if (src.typeCode == ANEURALNETWORKS_TENSOR_BOOL8) {
-    uint32_t falseOperand = 0;
-    if (!addConstantFill(lane.ctx, ANEURALNETWORKS_TENSOR_BOOL8, target, 0.0, &falseOperand)) {
-      lane.failed = true;
-      return {};
-    }
-    uint32_t outIdx = 0;
-    if (!addOperation(lane.ctx, ANEURALNETWORKS_LOGICAL_OR, {src.operand, falseOperand},
-                      ANEURALNETWORKS_TENSOR_BOOL8, target, &outIdx)) {
-      lane.failed = true;
-      return {};
-    }
-    return tokenValue(NnapiValue(outIdx, ANEURALNETWORKS_TENSOR_BOOL8, target));
-  }
-  if (src.shape.size() < target.size()) {
-    std::vector<uint32_t> aligned(rankOffset, 1U);
-    aligned.insert(aligned.end(), src.shape.begin(), src.shape.end());
-    NnapiValue reshaped;
-    if (!nnapiReshapeTo(lane.ctx, src, aligned, &reshaped)) {
-      lane.failed = true;
-      return {};
-    }
-    src = reshaped;
-  }
-  std::vector<int32_t> multiples(target.size());
-  bool identity = true;
-  for (size_t i = 0; i < target.size(); ++i) {
-    if (src.shape[i] == target[i]) {
-      multiples[i] = 1;
-      continue;
-    }
-    multiples[i] = static_cast<int32_t>(target[i]);
-    identity = false;
-  }
-  if (identity) return tokenValue(src);
-  uint32_t multOperand = 0;
-  if (!addInt32Vector(lane.ctx, multiples, &multOperand)) {
-    lane.failed = true;
-    return {};
-  }
-  uint32_t outIdx = 0;
-  if (!addOperation(lane.ctx, ANEURALNETWORKS_TILE, {src.operand, multOperand}, src.typeCode, target, &outIdx)) {
-    lane.failed = true;
-    return {};
-  }
-  return tokenValue(NnapiValue(outIdx, src.typeCode, target, src.type));
+  return tokenValue(std::move(out));
 }
 
 std::vector<NnapiValue> tokenReshape(NnapiExprLane& lane, const NnapiTokenArgs& args) {
@@ -2002,20 +2156,26 @@ std::vector<NnapiValue> tokenIota(NnapiExprLane& lane, const NnapiTokenArgs& arg
 }
 
 std::vector<NnapiValue> tokenSelect(NnapiExprLane& lane, const NnapiTokenArgs& args) {
-  const NnapiValue& cond = args.operands[0];
-  const NnapiValue& ifTrue = args.operands[1];
-  const NnapiValue& ifFalse = args.operands[2];
+  const std::vector<uint32_t> outShape =
+      nnapiBroadcastShape(nnapiBroadcastShape(args.operands[0].shape, args.operands[1].shape), args.operands[2].shape);
+  NnapiValue cond, ifTrue, ifFalse;
+  if (!nnapiBroadcastTo(lane.ctx, args.operands[0], outShape, &cond) ||
+      !nnapiBroadcastTo(lane.ctx, args.operands[1], outShape, &ifTrue) ||
+      !nnapiBroadcastTo(lane.ctx, args.operands[2], outShape, &ifFalse)) {
+    lane.failed = true;
+    return {};
+  }
   uint32_t outIdx = 0;
   const bool ok =
       ifTrue.typeCode == ANEURALNETWORKS_TENSOR_BOOL8
-          ? addBoolSelect(lane.ctx, cond.operand, ifTrue.operand, ifFalse.operand, ifTrue.shape, &outIdx)
+          ? addBoolSelect(lane.ctx, cond.operand, ifTrue.operand, ifFalse.operand, outShape, &outIdx)
           : addOperation(lane.ctx, ANEURALNETWORKS_SELECT, {cond.operand, ifTrue.operand, ifFalse.operand},
-                         ifTrue.typeCode, ifTrue.shape, &outIdx);
+                         ifTrue.typeCode, outShape, &outIdx);
   if (!ok) {
     lane.failed = true;
     return {};
   }
-  return tokenValue(NnapiValue(outIdx, ifTrue.typeCode, ifTrue.shape));
+  return tokenValue(NnapiValue(outIdx, ifTrue.typeCode, outShape, ifTrue.type));
 }
 
 // TAKE: the stream's element at each position, its elements taken in C order,
@@ -2510,6 +2670,7 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
     for (const auto& input : kernel.inputs) {
       std::vector<uint32_t> dims = toUint32Shape(input.shape);
       if (dims.empty()) dims.push_back(1);  // a rank-0 operand is declared as [1], as buildModel's own inputs are
+      nnapiCheckNonZeroDims("probeEmission(input)", dims);
       uint32_t opIdx = 0;
       if (input.type == DataType::BFLOAT16) {
         // buildModel's Phase 1 binding of a BFLOAT16 input: its bytes, [elements, 2] (kNnapiBf16Bytes*).
