@@ -35,6 +35,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -96,9 +97,14 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
         boolean ownsVoices = loadedVoices == null;
         try {
             if (loadedGraph == null) {
+                List<String> reqOuts = (builder.waveformOutputName != null && !builder.waveformOutputName.isBlank())
+                        ? Collections.singletonList(builder.waveformOutputName)
+                        : Collections.emptyList();
                 loadedGraph = SameDiffGraphCache.loadOrImport(
                         Objects.requireNonNull(builder.modelPath, "modelPath or graph"),
-                        builder.graphCachePath);
+                        builder.graphCachePath,
+                        builder.optimizeGraph,
+                        reqOuts);
             }
             if (loadedVoices == null) {
                 loadedVoices = KokoroVoicePack.load(Objects.requireNonNull(builder.voicesPath, "voicesPath or voicePack"));
@@ -574,6 +580,7 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
     public static final class Builder {
         private Path modelPath;
         private Path graphCachePath;
+        private boolean optimizeGraph = false;
         private SameDiff graph;
         private Path voicesPath;
         private KokoroVoicePack voicePack;
@@ -612,6 +619,15 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
          */
         public Builder graphCachePath(Path value) {
             this.graphCachePath = value;
+            return this;
+        }
+
+        /**
+         * Run {@code GraphOptimizer} when loading/importing the model and persist a schema-versioned
+         * cache sidecar alongside {@link #graphCachePath(Path)}.
+         */
+        public Builder optimizeGraph(boolean value) {
+            this.optimizeGraph = value;
             return this;
         }
 

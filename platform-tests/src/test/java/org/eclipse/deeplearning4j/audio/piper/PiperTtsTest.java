@@ -454,14 +454,35 @@ public class PiperTtsTest {
             }
         }
 
-        // padToBucketLength alias
+        // padToBucketLength alias + opt-in schema-versioned GraphOptimizer cache sidecar
+        Path optCachePath = tempDir.resolve("synthetic_piper_opt.sd");
         try (PiperTtsModel aliased = PiperTtsModel.builder()
                 .modelPath(singlePath)
+                .graphCachePath(optCachePath)
+                .optimizeGraph(true)
                 .config(cfg)
                 .phonemizer(KokoroPhonemizer.passthrough())
                 .padToBucketLength(32)
                 .build()) {
             assertEquals(32, aliased.getInputBucketLength());
+            assertTrue(Files.isRegularFile(optCachePath), "Expected optimized .sd cache file to be saved");
+            assertTrue(Files.isRegularFile(Path.of(optCachePath + ".meta")),
+                    "Expected schema-versioned .meta sidecar alongside optimized .sd cache");
+        }
+        // Reload from cached optimized .sd + .meta sidecar
+        try (PiperTtsModel reloaded = PiperTtsModel.builder()
+                .modelPath(singlePath)
+                .graphCachePath(optCachePath)
+                .optimizeGraph(true)
+                .config(cfg)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .padToBucketLength(32)
+                .build()) {
+            long[] ids = reloaded.getTokenizer().encodePhonemes("hlo");
+            try (INDArray w = reloaded.inferChunk(ids, null)) {
+                assertTrue(w.length() > 0L);
+                assertFalse(w.isNaN().any());
+            }
         }
     }
 

@@ -22,6 +22,7 @@
 #include <array/NDArrayFactory.h>
 #include <array/ScalarOperandTypes.h>
 #include <execution/AffinityManager.h>
+#include <execution/Threads.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspVerifyUtils.h>
 #include <helpers/ConstantTadHelper.h>
@@ -29,16 +30,28 @@
 #include <helpers/ShapeUtils.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <ops/declarable/LegacyScalarOp.h>
+#include <system/Environment.h>
 #include <system/env_functions.h>
 
 #include <ops/declarable/OpRegistrator.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <system/op_enums.h>
 
+#include <algorithm>
 #include <cstring>
+#include <thread>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void *), void *ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void *), void *ctx);
+}  // namespace detail
 #ifdef SD_CUDA
 SD_LIB_EXPORT bool isCudaGraphCaptureActiveForScalarOps(void *stream);
 #endif
@@ -159,6 +172,249 @@ NDArray *scalarOfValue(DataType operandType, double held, LaunchContext *context
   return NDArrayFactory::create(scalar_operands::scalarKernelType(operandType), held, context);
 }
 
+// Bit-exact dense-C FLOAT32 SIMD kernels for hot legacy scalar ops on CPU.
+// Eliminates scalar[0] pointer-aliasing barriers in ScalarTransform and dispatches
+// across MmulM1SpinPool_ instead of mutex/condvar ThreadPool wakeups.
+bool isFastCpuScalarOpF32_(int opNum) {
+  switch (opNum) {
+    case scalar::LeakyRELU:
+    case scalar::Add:
+    case scalar::Subtract:
+    case scalar::Multiply:
+    case scalar::Divide:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void execFastCpuScalarRangeF32_(int opNum, const float *x, float *z, float s, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  switch (opNum) {
+    case scalar::LeakyRELU: {
+#if defined(__aarch64__)
+      const float32x4_t vZero = vdupq_n_f32(0.0f);
+      const float32x4_t vAlpha = vdupq_n_f32(s);
+      for (; i + 16 <= stop; i += 16) {
+        __builtin_prefetch(x + i + 64, 0, 1);
+        float32x4_t v0 = vld1q_f32(x + i);
+        float32x4_t v1 = vld1q_f32(x + i + 4);
+        float32x4_t v2 = vld1q_f32(x + i + 8);
+        float32x4_t v3 = vld1q_f32(x + i + 12);
+        uint32x4_t m0 = vcltq_f32(v0, vZero);
+        uint32x4_t m1 = vcltq_f32(v1, vZero);
+        uint32x4_t m2 = vcltq_f32(v2, vZero);
+        uint32x4_t m3 = vcltq_f32(v3, vZero);
+        vst1q_f32(z + i, vbslq_f32(m0, vmulq_f32(v0, vAlpha), v0));
+        vst1q_f32(z + i + 4, vbslq_f32(m1, vmulq_f32(v1, vAlpha), v1));
+        vst1q_f32(z + i + 8, vbslq_f32(m2, vmulq_f32(v2, vAlpha), v2));
+        vst1q_f32(z + i + 12, vbslq_f32(m3, vmulq_f32(v3, vAlpha), v3));
+      }
+      for (; i + 4 <= stop; i += 4) {
+        float32x4_t v = vld1q_f32(x + i);
+        uint32x4_t m = vcltq_f32(v, vZero);
+        vst1q_f32(z + i, vbslq_f32(m, vmulq_f32(v, vAlpha), v));
+      }
+#elif defined(__AVX2__)
+      const __m256 vZero = _mm256_setzero_ps();
+      const __m256 vAlpha = _mm256_set1_ps(s);
+      for (; i + 32 <= stop; i += 32) {
+        __m256 v0 = _mm256_loadu_ps(x + i);
+        __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        __m256 v2 = _mm256_loadu_ps(x + i + 16);
+        __m256 v3 = _mm256_loadu_ps(x + i + 24);
+        __m256 m0 = _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ);
+        __m256 m1 = _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ);
+        __m256 m2 = _mm256_cmp_ps(v2, vZero, _CMP_LT_OQ);
+        __m256 m3 = _mm256_cmp_ps(v3, vZero, _CMP_LT_OQ);
+        _mm256_storeu_ps(z + i, _mm256_blendv_ps(v0, _mm256_mul_ps(v0, vAlpha), m0));
+        _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(v1, _mm256_mul_ps(v1, vAlpha), m1));
+        _mm256_storeu_ps(z + i + 16, _mm256_blendv_ps(v2, _mm256_mul_ps(v2, vAlpha), m2));
+        _mm256_storeu_ps(z + i + 24, _mm256_blendv_ps(v3, _mm256_mul_ps(v3, vAlpha), m3));
+      }
+      for (; i + 8 <= stop; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        __m256 m = _mm256_cmp_ps(v, vZero, _CMP_LT_OQ);
+        _mm256_storeu_ps(z + i, _mm256_blendv_ps(v, _mm256_mul_ps(v, vAlpha), m));
+      }
+#else
+      PRAGMA_OMP_SIMD
+      for (sd::LongType k = start; k < stop; ++k) {
+        const float v = x[k];
+        z[k] = v < 0.0f ? (s * v) : v;
+      }
+      return;
+#endif
+      for (; i < stop; ++i) {
+        const float v = x[i];
+        z[i] = v < 0.0f ? (s * v) : v;
+      }
+      return;
+    }
+    case scalar::Add: {
+#if defined(__aarch64__)
+      const float32x4_t vs = vdupq_n_f32(s);
+      for (; i + 16 <= stop; i += 16) {
+        __builtin_prefetch(x + i + 64, 0, 1);
+        vst1q_f32(z + i, vaddq_f32(vld1q_f32(x + i), vs));
+        vst1q_f32(z + i + 4, vaddq_f32(vld1q_f32(x + i + 4), vs));
+        vst1q_f32(z + i + 8, vaddq_f32(vld1q_f32(x + i + 8), vs));
+        vst1q_f32(z + i + 12, vaddq_f32(vld1q_f32(x + i + 12), vs));
+      }
+      for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vaddq_f32(vld1q_f32(x + i), vs));
+#elif defined(__AVX2__)
+      const __m256 vs = _mm256_set1_ps(s);
+      for (; i + 32 <= stop; i += 32) {
+        _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), vs));
+        _mm256_storeu_ps(z + i + 8, _mm256_add_ps(_mm256_loadu_ps(x + i + 8), vs));
+        _mm256_storeu_ps(z + i + 16, _mm256_add_ps(_mm256_loadu_ps(x + i + 16), vs));
+        _mm256_storeu_ps(z + i + 24, _mm256_add_ps(_mm256_loadu_ps(x + i + 24), vs));
+      }
+      for (; i + 8 <= stop; i += 8) _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_loadu_ps(x + i), vs));
+#else
+      PRAGMA_OMP_SIMD
+      for (sd::LongType k = start; k < stop; ++k) z[k] = x[k] + s;
+      return;
+#endif
+      for (; i < stop; ++i) z[i] = x[i] + s;
+      return;
+    }
+    case scalar::Subtract: {
+#if defined(__aarch64__)
+      const float32x4_t vs = vdupq_n_f32(s);
+      for (; i + 16 <= stop; i += 16) {
+        __builtin_prefetch(x + i + 64, 0, 1);
+        vst1q_f32(z + i, vsubq_f32(vld1q_f32(x + i), vs));
+        vst1q_f32(z + i + 4, vsubq_f32(vld1q_f32(x + i + 4), vs));
+        vst1q_f32(z + i + 8, vsubq_f32(vld1q_f32(x + i + 8), vs));
+        vst1q_f32(z + i + 12, vsubq_f32(vld1q_f32(x + i + 12), vs));
+      }
+      for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vsubq_f32(vld1q_f32(x + i), vs));
+#elif defined(__AVX2__)
+      const __m256 vs = _mm256_set1_ps(s);
+      for (; i + 32 <= stop; i += 32) {
+        _mm256_storeu_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), vs));
+        _mm256_storeu_ps(z + i + 8, _mm256_sub_ps(_mm256_loadu_ps(x + i + 8), vs));
+        _mm256_storeu_ps(z + i + 16, _mm256_sub_ps(_mm256_loadu_ps(x + i + 16), vs));
+        _mm256_storeu_ps(z + i + 24, _mm256_sub_ps(_mm256_loadu_ps(x + i + 24), vs));
+      }
+      for (; i + 8 <= stop; i += 8) _mm256_storeu_ps(z + i, _mm256_sub_ps(_mm256_loadu_ps(x + i), vs));
+#else
+      PRAGMA_OMP_SIMD
+      for (sd::LongType k = start; k < stop; ++k) z[k] = x[k] - s;
+      return;
+#endif
+      for (; i < stop; ++i) z[i] = x[i] - s;
+      return;
+    }
+    case scalar::Multiply: {
+#if defined(__aarch64__)
+      const float32x4_t vs = vdupq_n_f32(s);
+      for (; i + 16 <= stop; i += 16) {
+        __builtin_prefetch(x + i + 64, 0, 1);
+        vst1q_f32(z + i, vmulq_f32(vld1q_f32(x + i), vs));
+        vst1q_f32(z + i + 4, vmulq_f32(vld1q_f32(x + i + 4), vs));
+        vst1q_f32(z + i + 8, vmulq_f32(vld1q_f32(x + i + 8), vs));
+        vst1q_f32(z + i + 12, vmulq_f32(vld1q_f32(x + i + 12), vs));
+      }
+      for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vmulq_f32(vld1q_f32(x + i), vs));
+#elif defined(__AVX2__)
+      const __m256 vs = _mm256_set1_ps(s);
+      for (; i + 32 <= stop; i += 32) {
+        _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vs));
+        _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vs));
+        _mm256_storeu_ps(z + i + 16, _mm256_mul_ps(_mm256_loadu_ps(x + i + 16), vs));
+        _mm256_storeu_ps(z + i + 24, _mm256_mul_ps(_mm256_loadu_ps(x + i + 24), vs));
+      }
+      for (; i + 8 <= stop; i += 8) _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vs));
+#else
+      PRAGMA_OMP_SIMD
+      for (sd::LongType k = start; k < stop; ++k) z[k] = x[k] * s;
+      return;
+#endif
+      for (; i < stop; ++i) z[i] = x[i] * s;
+      return;
+    }
+    case scalar::Divide: {
+#if defined(__aarch64__)
+      const float32x4_t vs = vdupq_n_f32(s);
+      for (; i + 16 <= stop; i += 16) {
+        __builtin_prefetch(x + i + 64, 0, 1);
+        vst1q_f32(z + i, vdivq_f32(vld1q_f32(x + i), vs));
+        vst1q_f32(z + i + 4, vdivq_f32(vld1q_f32(x + i + 4), vs));
+        vst1q_f32(z + i + 8, vdivq_f32(vld1q_f32(x + i + 8), vs));
+        vst1q_f32(z + i + 12, vdivq_f32(vld1q_f32(x + i + 12), vs));
+      }
+      for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vdivq_f32(vld1q_f32(x + i), vs));
+#elif defined(__AVX2__)
+      const __m256 vs = _mm256_set1_ps(s);
+      for (; i + 32 <= stop; i += 32) {
+        _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), vs));
+        _mm256_storeu_ps(z + i + 8, _mm256_div_ps(_mm256_loadu_ps(x + i + 8), vs));
+        _mm256_storeu_ps(z + i + 16, _mm256_div_ps(_mm256_loadu_ps(x + i + 16), vs));
+        _mm256_storeu_ps(z + i + 24, _mm256_div_ps(_mm256_loadu_ps(x + i + 24), vs));
+      }
+      for (; i + 8 <= stop; i += 8) _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_loadu_ps(x + i), vs));
+#else
+      PRAGMA_OMP_SIMD
+      for (sd::LongType k = start; k < stop; ++k) z[k] = x[k] / s;
+      return;
+#endif
+      for (; i < stop; ++i) z[i] = x[i] / s;
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+void execFastCpuScalarF32_(int opNum, const float *x, float *z, float s, sd::LongType len) {
+#if defined(__aarch64__)
+  constexpr sd::LongType kInlineThreshold = 32768;
+#else
+  constexpr sd::LongType kInlineThreshold = 16384;
+#endif
+  if (len <= kInlineThreshold) {
+    execFastCpuScalarRangeF32_(opNum, x, z, s, 0, len);
+    return;
+  }
+  const sd::LongType envMax =
+      std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+#if defined(__aarch64__) && !HAVE_ONEDNN
+  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmOpenBlas) {
+    physMax = std::min<sd::LongType>(physMax, 2);
+  }
+#endif
+  const sd::LongType byWork = std::max<sd::LongType>(1, len / 16384);
+  const int numTasks = static_cast<int>(std::max<sd::LongType>(1, std::min<sd::LongType>(physMax, byWork)));
+  if (numTasks <= 1) {
+    execFastCpuScalarRangeF32_(opNum, x, z, s, 0, len);
+    return;
+  }
+  struct SpinCtx {
+    int opNum;
+    const float *x;
+    float *z;
+    float s;
+    sd::LongType len;
+    int numTasks;
+  } ctx{opNum, x, z, s, len, numTasks};
+  auto spinFn = +[](int taskId, void *raw) {
+    const auto *c = static_cast<const SpinCtx *>(raw);
+    const sd::LongType base = c->len / c->numTasks;
+    const sd::LongType rem = c->len % c->numTasks;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) execFastCpuScalarRangeF32_(c->opNum, c->x, c->z, c->s, st, en);
+  };
+  if (numTasks <= 8 && sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+  if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+  auto func = PRAGMA_THREADS_FOR { execFastCpuScalarRangeF32_(opNum, x, z, s, start, stop); };
+  samediff::Threads::parallel_for(func, 0, len, 1, numTasks);
+}
+
 // Runs the scalar kernel in computeType (ScalarOperandTypes.h scalarKernelType): x and the
 // scalar are converted when their types differ, and a z of another type
 // receives the result by assignment, so the kernel neither reinterprets nor
@@ -175,6 +431,17 @@ void execScalarInType(LaunchContext *context, int opNum, DataType computeType, N
   if (z->dataType() != computeType) {
     if (convertedX.array == nullptr) temporary.array = x->ulike();
     output = convertedX.array != nullptr ? convertedX.array : temporary.array;
+  }
+
+  if (sd::env_isCPU() && computeType == DataType::FLOAT32 && isFastCpuScalarOpF32_(opNum) &&
+      !input->isEmpty() && input->lengthOf() == output->lengthOf() &&
+      shape::isDenseRowMajor(input->shapeInfo()) && shape::isDenseRowMajor(output->shapeInfo())) {
+    NDArray::preparePrimaryUse({output}, {input, operand});
+    const float s = operand->bufferAsT<float>()[0];
+    execFastCpuScalarF32_(opNum, input->bufferAsT<float>(), output->bufferAsT<float>(), s, input->lengthOf());
+    NDArray::registerPrimaryUse({output}, {input, operand});
+    if (output != z) z->assign(output);
+    return;
   }
 
   NDArray::prepareSpecialUse({output}, {input, operand});

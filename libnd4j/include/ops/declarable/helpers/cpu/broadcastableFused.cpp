@@ -20,10 +20,13 @@
 #include <system/Environment.h>
 #include <algorithm>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -40,7 +43,15 @@ static inline sd::LongType bfPhysicalThreads_(sd::LongType workItems, sd::LongTy
   if (workItems <= minItemsPerThread) return 1;
   const sd::LongType envMax =
       std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
-  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+#if defined(__aarch64__) && !HAVE_ONEDNN
+  // On <=4-core ARM64 with OpenBLAS (whose workers spin between GEMMs), cap memory-bandwidth
+  // elementwise ops to 2 threads so they saturate LPDDR4 without colliding with OpenBLAS spinners.
+  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmOpenBlas) {
+    physMax = std::min<sd::LongType>(physMax, 2);
+  }
+#endif
   const sd::LongType byWork = std::max<sd::LongType>(1, workItems / std::max<sd::LongType>(1, minItemsPerThread));
   return std::max<sd::LongType>(1, std::min<sd::LongType>(physMax, byWork));
 }
@@ -714,11 +725,114 @@ static __attribute__((target("avx2"))) void divContigRangeAvx2F32Stream_(
   _mm_sfence();
   for (; i < stop; ++i) z[i] = x[i] / y[i];
 }
+#elif defined(__aarch64__)
+static void addContigRangeNeonF32_(const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    __builtin_prefetch(y + i + 64, 0, 0);
+    float32x4_t a0 = vld1q_f32(x + i + 0);
+    float32x4_t b0 = vld1q_f32(y + i + 0);
+    float32x4_t a1 = vld1q_f32(x + i + 4);
+    float32x4_t b1 = vld1q_f32(y + i + 4);
+    float32x4_t a2 = vld1q_f32(x + i + 8);
+    float32x4_t b2 = vld1q_f32(y + i + 8);
+    float32x4_t a3 = vld1q_f32(x + i + 12);
+    float32x4_t b3 = vld1q_f32(y + i + 12);
+    vst1q_f32(z + i + 0, vaddq_f32(a0, b0));
+    vst1q_f32(z + i + 4, vaddq_f32(a1, b1));
+    vst1q_f32(z + i + 8, vaddq_f32(a2, b2));
+    vst1q_f32(z + i + 12, vaddq_f32(a3, b3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, vaddq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] + y[i];
+}
 
+static void subContigRangeNeonF32_(const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    __builtin_prefetch(y + i + 64, 0, 0);
+    float32x4_t a0 = vld1q_f32(x + i + 0);
+    float32x4_t b0 = vld1q_f32(y + i + 0);
+    float32x4_t a1 = vld1q_f32(x + i + 4);
+    float32x4_t b1 = vld1q_f32(y + i + 4);
+    float32x4_t a2 = vld1q_f32(x + i + 8);
+    float32x4_t b2 = vld1q_f32(y + i + 8);
+    float32x4_t a3 = vld1q_f32(x + i + 12);
+    float32x4_t b3 = vld1q_f32(y + i + 12);
+    vst1q_f32(z + i + 0, vsubq_f32(a0, b0));
+    vst1q_f32(z + i + 4, vsubq_f32(a1, b1));
+    vst1q_f32(z + i + 8, vsubq_f32(a2, b2));
+    vst1q_f32(z + i + 12, vsubq_f32(a3, b3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, vsubq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] - y[i];
+}
+
+static void mulContigRangeNeonF32_(const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    __builtin_prefetch(y + i + 64, 0, 0);
+    float32x4_t a0 = vld1q_f32(x + i + 0);
+    float32x4_t b0 = vld1q_f32(y + i + 0);
+    float32x4_t a1 = vld1q_f32(x + i + 4);
+    float32x4_t b1 = vld1q_f32(y + i + 4);
+    float32x4_t a2 = vld1q_f32(x + i + 8);
+    float32x4_t b2 = vld1q_f32(y + i + 8);
+    float32x4_t a3 = vld1q_f32(x + i + 12);
+    float32x4_t b3 = vld1q_f32(y + i + 12);
+    vst1q_f32(z + i + 0, vmulq_f32(a0, b0));
+    vst1q_f32(z + i + 4, vmulq_f32(a1, b1));
+    vst1q_f32(z + i + 8, vmulq_f32(a2, b2));
+    vst1q_f32(z + i + 12, vmulq_f32(a3, b3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, vmulq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] * y[i];
+}
+
+static void divContigRangeNeonF32_(const float* x, const float* y, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    __builtin_prefetch(y + i + 64, 0, 0);
+    float32x4_t a0 = vld1q_f32(x + i + 0);
+    float32x4_t b0 = vld1q_f32(y + i + 0);
+    float32x4_t a1 = vld1q_f32(x + i + 4);
+    float32x4_t b1 = vld1q_f32(y + i + 4);
+    float32x4_t a2 = vld1q_f32(x + i + 8);
+    float32x4_t b2 = vld1q_f32(y + i + 8);
+    float32x4_t a3 = vld1q_f32(x + i + 12);
+    float32x4_t b3 = vld1q_f32(y + i + 12);
+    vst1q_f32(z + i + 0, vdivq_f32(a0, b0));
+    vst1q_f32(z + i + 4, vdivq_f32(a1, b1));
+    vst1q_f32(z + i + 8, vdivq_f32(a2, b2));
+    vst1q_f32(z + i + 12, vdivq_f32(a3, b3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, vdivq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
+  }
+  for (; i < stop; ++i) z[i] = x[i] / y[i];
+}
+#endif
+
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
 template <typename T>
 static void bfDispatchContig_(const T* x, const T* y, T* z, sd::LongType len,
                               void (*rangeFn)(const T*, const T*, T*, sd::LongType, sd::LongType)) {
-  if (len <= 4096) {
+#if defined(__aarch64__)
+  constexpr sd::LongType kInlineThreshold = 32768;
+#else
+  constexpr sd::LongType kInlineThreshold = 4096;
+#endif
+  if (len <= kInlineThreshold) {
     rangeFn(x, y, z, 0, len);
     return;
   }
@@ -879,6 +993,11 @@ static void addContiguous_(const void* vx, const void* vy, void* vz, sd::LongTyp
       return;
     }
   }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchContig_(x, y, z, len, addContigRangeNeonF32_);
+    return;
+  }
 #endif
 
   if (len <= 16384) {
@@ -922,6 +1041,11 @@ static void subtractContiguous_(const void* vx, const void* vy, void* vz, sd::Lo
       bfDispatchContig_(x, y, z, len, subContigRangeAvx2Bf16_);
       return;
     }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchContig_(x, y, z, len, subContigRangeNeonF32_);
+    return;
   }
 #endif
 
@@ -967,6 +1091,11 @@ static void multiplyContiguous_(const void* vx, const void* vy, void* vz, sd::Lo
       return;
     }
   }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchContig_(x, y, z, len, mulContigRangeNeonF32_);
+    return;
+  }
 #endif
 
   if (len <= 16384) {
@@ -1010,6 +1139,11 @@ static void divideContiguous_(const void* vx, const void* vy, void* vz, sd::Long
       bfDispatchContig_(x, y, z, len, divContigRangeAvx2Bf16_);
       return;
     }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchContig_(x, y, z, len, divContigRangeNeonF32_);
+    return;
   }
 #endif
 

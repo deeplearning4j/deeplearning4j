@@ -94,9 +94,14 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         try {
             Path modelPath = builder.modelPath;
             if (loadedGraph == null) {
+                List<String> reqOuts = (builder.outputName != null && !builder.outputName.isBlank())
+                        ? Collections.singletonList(builder.outputName)
+                        : Collections.emptyList();
                 loadedGraph = SameDiffGraphCache.loadOrImport(
                         Objects.requireNonNull(modelPath, "modelPath or graph"),
-                        builder.graphCachePath);
+                        builder.graphCachePath,
+                        builder.optimizeGraph,
+                        reqOuts);
             }
             PiperVoiceConfig resolvedConfig = builder.config;
             if (resolvedConfig == null) {
@@ -718,6 +723,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         private String scalesInputName;
         private String speakerIdInputName;
         private String outputName;
+        private boolean optimizeGraph = false;
         private int maxPhonemesPerChunk = PiperTokenizer.DEFAULT_MAX_PHONEMES_PER_CHUNK;
         private int inputBucketLength = 0;
         private List<Integer> inputLengthBuckets = Collections.emptyList();
@@ -740,6 +746,16 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
          */
         public Builder graphCachePath(Path graphCachePath) {
             this.graphCachePath = graphCachePath;
+            return this;
+        }
+
+        /**
+         * Run {@code GraphOptimizer} when loading/importing the model and persist a schema-versioned
+         * cache sidecar alongside {@link #graphCachePath(Path)}. Defaults to {@code false} for Piper
+         * because ONNX import already folds symmetric 1D conv pads.
+         */
+        public Builder optimizeGraph(boolean optimizeGraph) {
+            this.optimizeGraph = optimizeGraph;
             return this;
         }
 

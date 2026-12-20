@@ -15,23 +15,27 @@ package org.eclipse.deeplearning4j.audio.synthesis;
 
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
-import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
 
 /**
- * Loads a {@link SameDiff} model from either a pre-serialized {@code .sd} file or an
- * {@code .onnx} model, optionally caching imported ONNX graphs as FlatBuffers {@code .sd}
- * files for fast cold-start reload on subsequent launches.
+ * Loads a {@link SameDiff} model from either a pre-serialized {@code .sd}/{@code .sdz} file or an
+ * {@code .onnx} model, optionally running {@link GraphOptimizer} and caching the resulting graph
+ * with a schema-versioned sidecar ({@code .meta}) for fast cold-start reload on subsequent launches.
  */
 @Slf4j
 public final class SameDiffGraphCache {
@@ -40,28 +44,57 @@ public final class SameDiffGraphCache {
     }
 
     /**
-     * Load a SameDiff graph from {@code modelPath}. When {@code modelPath} is an {@code .onnx}
-     * file and {@code cacheFile} is non-null:
-     * <ol>
-     *   <li>If {@code cacheFile} exists, is non-empty, and is at least as new as {@code modelPath},
-     *       loads directly via {@link SameDiff#load(File, boolean)}.</li>
-     *   <li>Otherwise imports via {@link OnnxFrameworkImporter} and atomically saves the imported
-     *       graph to {@code cacheFile} (best-effort; save failures are logged and do not fail load).</li>
-     * </ol>
+     * Load a SameDiff graph from {@code modelPath} without running {@link GraphOptimizer}.
      */
     public static SameDiff loadOrImport(Path modelPath, Path cacheFile) throws IOException {
+        return loadOrImport(modelPath, cacheFile, false, Collections.emptyList());
+    }
+
+    /**
+     * Load a SameDiff graph from {@code modelPath}, optionally running {@link GraphOptimizer} and
+     * caching the resulting graph at {@code cacheFile} with a schema-versioned {@code .meta}
+     * sidecar so stale caches are regenerated when {@link GraphOptimizer#SCHEMA_VERSION} or
+     * {@link OnnxFrameworkImporter#IMPORT_SEMANTICS_VERSION} changes.
+     */
+    public static SameDiff loadOrImport(Path modelPath,
+                                        Path cacheFile,
+                                        boolean optimizeGraph,
+                                        List<String> requiredOutputs) throws IOException {
         Objects.requireNonNull(modelPath, "modelPath");
         if (!Files.isRegularFile(modelPath)) {
             throw new IOException("Model file not found: " + modelPath);
         }
+        boolean optimizerEnabled = optimizeGraph && !isOptimizerGloballyDisabled();
+        String expectedMeta = optimizerEnabled ? buildOptimizationMeta(modelPath) : null;
+
         String lower = modelPath.getFileName().toString().toLowerCase(Locale.ROOT);
         if (!lower.endsWith(".onnx")) {
-            return SameDiff.load(modelPath.toFile(), true);
+            if (optimizerEnabled && cacheFile != null && isOptimizedCacheFresh(modelPath, cacheFile, expectedMeta)) {
+                try {
+                    log.info("Loading cached optimized SameDiff graph from {} (source: {})", cacheFile, modelPath);
+                    return SameDiff.load(cacheFile.toFile(), true);
+                } catch (RuntimeException e) {
+                    log.warn("Failed to load cached optimized SameDiff graph {}; reloading from {}",
+                            cacheFile, modelPath, e);
+                }
+            }
+            SameDiff loaded = SameDiff.load(modelPath.toFile(), true);
+            if (!optimizerEnabled) {
+                return loaded;
+            }
+            SameDiff optimized = optimizeAndCloseOriginal(loaded, requiredOutputs);
+            if (cacheFile != null) {
+                saveCacheAtomically(optimized, cacheFile, expectedMeta);
+            }
+            return optimized;
         }
 
-        if (cacheFile != null && isCacheFresh(modelPath, cacheFile)) {
+        if (cacheFile != null && (optimizerEnabled
+                ? isOptimizedCacheFresh(modelPath, cacheFile, expectedMeta)
+                : isCacheFresh(modelPath, cacheFile))) {
             try {
-                log.info("Loading cached SameDiff graph from {} (source: {})", cacheFile, modelPath);
+                log.info("Loading cached{} SameDiff graph from {} (source: {})",
+                        optimizerEnabled ? " optimized" : "", cacheFile, modelPath);
                 return SameDiff.load(cacheFile.toFile(), true);
             } catch (RuntimeException e) {
                 log.warn("Failed to load cached SameDiff graph {}; re-importing from {}",
@@ -72,11 +105,68 @@ public final class SameDiffGraphCache {
         log.info("Importing ONNX model from {}", modelPath);
         OnnxFrameworkImporter importer = new OnnxFrameworkImporter();
         SameDiff sd = importer.runImport(modelPath.toAbsolutePath().toString(), Collections.emptyMap(), false, false);
+        if (optimizerEnabled) {
+            sd = optimizeAndCloseOriginal(sd, requiredOutputs);
+        }
 
         if (cacheFile != null) {
-            saveCacheAtomically(sd, cacheFile);
+            saveCacheAtomically(sd, cacheFile, expectedMeta);
         }
         return sd;
+    }
+
+    private static boolean isOptimizerGloballyDisabled() {
+        String raw = System.getProperty(ND4JSystemProperties.OPTIMIZER_ENABLED);
+        if (raw == null) {
+            return false;
+        }
+        String trimmed = raw.trim().toLowerCase(Locale.ROOT);
+        return "false".equals(trimmed) || "0".equals(trimmed) || "off".equals(trimmed);
+    }
+
+    private static SameDiff optimizeAndCloseOriginal(SameDiff original, List<String> requiredOutputs) {
+        List<String> outputs = (requiredOutputs != null && !requiredOutputs.isEmpty())
+                ? requiredOutputs
+                : (original.outputs() != null ? original.outputs() : Collections.emptyList());
+        int opsBefore = original.getOps().size();
+        SameDiff optimized = GraphOptimizer.optimize(original, outputs);
+        if (optimized != original) {
+            int opsAfter = optimized.getOps().size();
+            log.info("GraphOptimizer ({}) finished: {} -> {} ops",
+                    GraphOptimizer.SCHEMA_VERSION, opsBefore, opsAfter);
+            original.close();
+        }
+        return optimized;
+    }
+
+    private static String buildOptimizationMeta(Path sourceModel) throws IOException {
+        long size = Files.size(sourceModel);
+        long mtime = Files.getLastModifiedTime(sourceModel).toMillis();
+        return "schema=" + GraphOptimizer.SCHEMA_VERSION
+                + "\nimportSemantics=" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION
+                + "\nloadSemantics=" + SameDiffSerializer.loadSemanticsVersion()
+                + "\nsourceSize=" + size
+                + "\nsourceMtimeMs=" + mtime + "\n";
+    }
+
+    private static Path metaFileFor(Path cacheFile) {
+        return Path.of(cacheFile.toAbsolutePath().normalize() + ".meta");
+    }
+
+    private static boolean isOptimizedCacheFresh(Path sourceModel, Path cacheFile, String expectedMeta) {
+        if (!isCacheFresh(sourceModel, cacheFile)) {
+            return false;
+        }
+        try {
+            Path metaPath = metaFileFor(cacheFile);
+            if (!Files.isRegularFile(metaPath)) {
+                return false;
+            }
+            String actual = Files.readString(metaPath, StandardCharsets.UTF_8);
+            return expectedMeta.equals(actual);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static boolean isCacheFresh(Path sourceModel, Path cacheFile) {
@@ -92,7 +182,7 @@ public final class SameDiffGraphCache {
         }
     }
 
-    private static void saveCacheAtomically(SameDiff sd, Path cacheFile) {
+    private static void saveCacheAtomically(SameDiff sd, Path cacheFile, String metaContent) {
         Path tmp = null;
         try {
             Path normalized = cacheFile.toAbsolutePath().normalize();
@@ -108,6 +198,9 @@ public final class SameDiffGraphCache {
                 Files.move(tmp, normalized, StandardCopyOption.REPLACE_EXISTING);
             }
             tmp = null;
+            if (metaContent != null) {
+                Files.writeString(metaFileFor(normalized), metaContent, StandardCharsets.UTF_8);
+            }
             log.info("Cached imported SameDiff graph to {}", normalized);
         } catch (IOException | RuntimeException e) {
             log.warn("Failed to save SameDiff graph cache to {}", cacheFile, e);

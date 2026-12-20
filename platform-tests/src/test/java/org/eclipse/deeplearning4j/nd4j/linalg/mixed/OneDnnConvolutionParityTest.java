@@ -23,6 +23,8 @@ import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.KernelCatalogComparison
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.MatmulContractionBound;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -35,7 +37,9 @@ import org.nd4j.nativeblas.NativeOpsHolder;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Supplier;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -706,6 +710,113 @@ public class OneDnnConvolutionParityTest {
                     .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, 6, 12)).build())[0]);
             assertTrue(Transforms.abs(out2.sub(ref2)).maxNumber().doubleValue() < 1e-4, "matmul 2D post-mutation");
             assertTrue(Transforms.abs(out2.sub(out1)).maxNumber().doubleValue() > 1e-2, "matmul 2D must change");
+        }
+    }
+
+    @Test
+    void deconv1dWriteOnlyCol2imMultiTileAndLreluFastPathParity() {
+        assumeTrue(cpuWithOnednn());
+        // Sweep HiFi-GAN R=2 upsamplers ((16,8,4), (8,4,2), (4,2,1)), R=3 ((12,4,3)), and odd pad (16,8,5),
+        // with and without bias, including a multi-tile seam case (> 16 MiB col buffer) where tile seams
+        // cross between consecutive GEMM tiles. Compare native write-only col2im (helpers=false) against
+        // oneDNN deconvolution (helpers=true).
+        long[][] specs = {
+                // {bS, iC, oC, iW, kW, sW, pW}
+                {2, 8, 6, 17, 16, 8, 4},
+                {1, 8, 4, 21, 8, 4, 2},
+                {1, 6, 4, 19, 4, 2, 1},
+                {1, 4, 4, 15, 12, 4, 3},
+                {1, 4, 4, 13, 16, 8, 5},
+                // Multi-tile seam crossing: colBytes = 256 * 16 * 1200 * 4 = 19.66 MiB > 16 MiB tile budget
+                {1, 16, 256, 1200, 16, 8, 4},
+        };
+        for (long[] s : specs) {
+            long bS = s[0], iC = s[1], oC = s[2], iW = s[3], kW = s[4], sW = s[5], pW = s[6];
+            long oW = (iW - 1) * sW + kW - 2 * pW;
+            INDArray x = sequence(bS, iC, 1, iW);
+            INDArray w = sequence(iC, oC, 1, kW);
+            INDArray b = sequence(oC);
+            long[] iArgs = {1, kW, 1, sW, 0, pW, 1, 1, 0, 0, 1};
+            for (boolean useBias : new boolean[]{false, true}) {
+                INDArray[] inputs = useBias ? new INDArray[]{x, w, b} : new INDArray[]{x, w};
+                INDArray nativeOut = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                        .addInputs(inputs).addIntegerArguments(iArgs)
+                        .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, bS, oC, 1, oW)).build())[0]);
+                INDArray onednnOut = withHelpers(true, () -> Nd4j.exec(DynamicCustomOp.builder("deconv2d")
+                        .addInputs(inputs).addIntegerArguments(iArgs)
+                        .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, bS, oC, 1, oW)).build())[0]);
+                double maxDiff = Transforms.abs(nativeOut.sub(onednnOut)).maxNumber().doubleValue();
+                assertTrue(maxDiff < 1e-3,
+                        "deconv1d write-only col2im mismatch for kW=" + kW + " sW=" + sW + " pW=" + pW
+                                + " iW=" + iW + " bias=" + useBias + ": maxDiff=" + maxDiff);
+            }
+        }
+
+        // Verify lrelu fast F32 path preserves exact IEEE-754 edge cases (NaN, -0.0f, +0.0f, +-Inf)
+        // and matches across >64K multi-threaded buffers both out-of-place and in-place.
+        float[] edgeVals = {Float.NaN, -0.0f, +0.0f, Float.NEGATIVE_INFINITY, Float.POSITIVE_INFINITY, -3.5f, 2.25f, -1e-7f};
+        float alpha = 0.1f;
+        int n = 70_000;
+        float[] data = new float[n];
+        for (int i = 0; i < n; i++) {
+            data[i] = i < edgeVals.length ? edgeVals[i] : ((i % 2 == 0 ? 1f : -1f) * (i % 97) * 0.125f);
+        }
+        INDArray in = Nd4j.createFromArray(data);
+        INDArray out = withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("lrelu")
+                .addInputs(in).addFloatingPointArguments((double) alpha)
+                .addOutputs(Nd4j.createUninitialized(DataType.FLOAT, n)).build())[0]);
+        float[] got = out.toFloatVector();
+        assertTrue(Float.isNaN(got[0]), "lrelu must preserve NaN");
+        assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(got[1]), "lrelu must preserve -0.0f");
+        assertEquals(Float.floatToRawIntBits(+0.0f), Float.floatToRawIntBits(got[2]), "lrelu must preserve +0.0f");
+        assertEquals(Float.NEGATIVE_INFINITY, got[3], "lrelu must preserve -Inf");
+        assertEquals(Float.POSITIVE_INFINITY, got[4], "lrelu must preserve +Inf");
+        for (int i = 5; i < n; i++) {
+            float expected = data[i] < 0.0f ? (alpha * data[i]) : data[i];
+            assertEquals(Float.floatToRawIntBits(expected), Float.floatToRawIntBits(got[i]),
+                    "lrelu bit-exact mismatch at index " + i);
+        }
+        // Also verify in-place execution bit-exactness.
+        INDArray inPlace = in.dup();
+        withHelpers(false, () -> Nd4j.exec(DynamicCustomOp.builder("lrelu")
+                .addInputs(inPlace).addFloatingPointArguments((double) alpha)
+                .addOutputs(inPlace).build()));
+        float[] gotInPlace = inPlace.toFloatVector();
+        assertTrue(Float.isNaN(gotInPlace[0]), "lrelu in-place must preserve NaN");
+        for (int i = 1; i < n; i++) {
+            assertEquals(Float.floatToRawIntBits(got[i]), Float.floatToRawIntBits(gotInPlace[i]),
+                    "lrelu in-place bit-exact mismatch at index " + i);
+        }
+
+        // Verify LegacyScalarOp fast CPU F32 path (Piper executes ONNX LeakyRelu via LegacyScalarOp::LeakyRELU)
+        // plus scalar Add/Sub/Mul/Div across >64K buffers with bit-exact IEEE-754 edge handling.
+        try (SameDiff sd = SameDiff.create()) {
+            SDVariable vx = sd.placeHolder("x", DataType.FLOAT, n);
+            SDVariable vLrelu = sd.nn().leakyRelu("lr", vx, alpha);
+            SDVariable vAdd = vx.add("sadd", 1.5);
+            SDVariable vSub = vx.sub("ssub", 0.75);
+            SDVariable vMul = vx.mul("smul", -2.5);
+            SDVariable vDiv = vx.div("sdiv", 4.0);
+            Map<String, INDArray> res = withHelpers(false, () -> sd.output(
+                    Collections.singletonMap("x", in), "lr", "sadd", "ssub", "smul", "sdiv"));
+            float[] lr = res.get("lr").toFloatVector();
+            float[] sa = res.get("sadd").toFloatVector();
+            float[] ss = res.get("ssub").toFloatVector();
+            float[] sm = res.get("smul").toFloatVector();
+            float[] sdOut = res.get("sdiv").toFloatVector();
+            assertTrue(Float.isNaN(lr[0]), "LegacyScalarOp LeakyRELU must preserve NaN");
+            for (int i = 1; i < n; i++) {
+                assertEquals(Float.floatToRawIntBits(got[i]), Float.floatToRawIntBits(lr[i]),
+                        "LegacyScalarOp LeakyRELU bit-exact mismatch at index " + i);
+                assertEquals(Float.floatToRawIntBits(data[i] + 1.5f), Float.floatToRawIntBits(sa[i]),
+                        "LegacyScalarOp Add bit-exact mismatch at index " + i);
+                assertEquals(Float.floatToRawIntBits(data[i] - 0.75f), Float.floatToRawIntBits(ss[i]),
+                        "LegacyScalarOp Subtract bit-exact mismatch at index " + i);
+                assertEquals(Float.floatToRawIntBits(data[i] * -2.5f), Float.floatToRawIntBits(sm[i]),
+                        "LegacyScalarOp Multiply bit-exact mismatch at index " + i);
+                assertEquals(Float.floatToRawIntBits(data[i] / 4.0f), Float.floatToRawIntBits(sdOut[i]),
+                        "LegacyScalarOp Divide bit-exact mismatch at index " + i);
+            }
         }
     }
 }

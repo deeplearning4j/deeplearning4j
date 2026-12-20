@@ -47,6 +47,9 @@
 #include <thread>
 #include <type_traits>
 #include <utility>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace sd {
 namespace detail {
@@ -154,7 +157,125 @@ bool deconvIsDenseC_(NDArray* arr) {
 }
 
 template <typename T>
-void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, int wFormat,
+static inline void deconv1dWriteInteriorR2_(T* __restrict outRow, const T* __restrict colCh, LongType tw,
+                                            LongType iw0, LongType sW, LongType pW, LongType jBegin, LongType jEnd,
+                                            bool fuseBias, T bVal) {
+  LongType j = jBegin;
+#if defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    if (sW == 4 || sW == 8) {
+      const float32x4_t vZero = vdupq_n_f32(0.0f);
+      const float32x4_t vBias = vdupq_n_f32(bVal);
+      auto transpose4x4 = [](float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t r3,
+                             float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+        const float32x4_t t0 = vtrn1q_f32(r0, r1);
+        const float32x4_t t1 = vtrn2q_f32(r0, r1);
+        const float32x4_t t2 = vtrn1q_f32(r2, r3);
+        const float32x4_t t3 = vtrn2q_f32(r2, r3);
+        c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+        c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+        c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+        c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+      };
+      if (sW == 4) {
+        const float* p0 = colCh + 0 * tw;
+        const float* p1 = colCh + 1 * tw;
+        const float* p2 = colCh + 2 * tw;
+        const float* p3 = colCh + 3 * tw;
+        const float* q0 = colCh + 4 * tw;
+        const float* q1 = colCh + 5 * tw;
+        const float* q2 = colCh + 6 * tw;
+        const float* q3 = colCh + 7 * tw;
+        for (; j + 4 <= jEnd; j += 4) {
+          float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p0 + j)), vld1q_f32(q0 + j - 1));
+          float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p1 + j)), vld1q_f32(q1 + j - 1));
+          float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p2 + j)), vld1q_f32(q2 + j - 1));
+          float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p3 + j)), vld1q_f32(q3 + j - 1));
+          if (fuseBias) {
+            a0 = vaddq_f32(a0, vBias);
+            a1 = vaddq_f32(a1, vBias);
+            a2 = vaddq_f32(a2, vBias);
+            a3 = vaddq_f32(a3, vBias);
+          }
+          float32x4_t o0, o1, o2, o3;
+          transpose4x4(a0, a1, a2, a3, o0, o1, o2, o3);
+          float* dst = outRow + (iw0 + j) * 4 - pW;
+          vst1q_f32(dst + 0, o0);
+          vst1q_f32(dst + 4, o1);
+          vst1q_f32(dst + 8, o2);
+          vst1q_f32(dst + 12, o3);
+        }
+      } else {
+        const float* p0 = colCh + 0 * tw;
+        const float* p1 = colCh + 1 * tw;
+        const float* p2 = colCh + 2 * tw;
+        const float* p3 = colCh + 3 * tw;
+        const float* p4 = colCh + 4 * tw;
+        const float* p5 = colCh + 5 * tw;
+        const float* p6 = colCh + 6 * tw;
+        const float* p7 = colCh + 7 * tw;
+        const float* q0 = colCh + 8 * tw;
+        const float* q1 = colCh + 9 * tw;
+        const float* q2 = colCh + 10 * tw;
+        const float* q3 = colCh + 11 * tw;
+        const float* q4 = colCh + 12 * tw;
+        const float* q5 = colCh + 13 * tw;
+        const float* q6 = colCh + 14 * tw;
+        const float* q7 = colCh + 15 * tw;
+        for (; j + 4 <= jEnd; j += 4) {
+          float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p0 + j)), vld1q_f32(q0 + j - 1));
+          float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p1 + j)), vld1q_f32(q1 + j - 1));
+          float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p2 + j)), vld1q_f32(q2 + j - 1));
+          float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p3 + j)), vld1q_f32(q3 + j - 1));
+          float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p4 + j)), vld1q_f32(q4 + j - 1));
+          float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p5 + j)), vld1q_f32(q5 + j - 1));
+          float32x4_t a6 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p6 + j)), vld1q_f32(q6 + j - 1));
+          float32x4_t a7 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(p7 + j)), vld1q_f32(q7 + j - 1));
+          if (fuseBias) {
+            a0 = vaddq_f32(a0, vBias);
+            a1 = vaddq_f32(a1, vBias);
+            a2 = vaddq_f32(a2, vBias);
+            a3 = vaddq_f32(a3, vBias);
+            a4 = vaddq_f32(a4, vBias);
+            a5 = vaddq_f32(a5, vBias);
+            a6 = vaddq_f32(a6, vBias);
+            a7 = vaddq_f32(a7, vBias);
+          }
+          float32x4_t lo0, lo1, lo2, lo3;
+          float32x4_t hi0, hi1, hi2, hi3;
+          transpose4x4(a0, a1, a2, a3, lo0, lo1, lo2, lo3);
+          transpose4x4(a4, a5, a6, a7, hi0, hi1, hi2, hi3);
+          float* dst = outRow + (iw0 + j) * 8 - pW;
+          vst1q_f32(dst + 0, lo0);
+          vst1q_f32(dst + 4, hi0);
+          vst1q_f32(dst + 8, lo1);
+          vst1q_f32(dst + 12, hi1);
+          vst1q_f32(dst + 16, lo2);
+          vst1q_f32(dst + 20, hi2);
+          vst1q_f32(dst + 24, lo3);
+          vst1q_f32(dst + 28, hi3);
+        }
+      }
+    }
+  }
+#endif
+  const T zeroT = static_cast<T>(0);
+  for (; j < jEnd; ++j) {
+    T* dst = outRow + (iw0 + j) * sW - pW;
+    if (fuseBias) {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = ((zeroT + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)]) + bVal;
+      }
+    } else {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = (zeroT + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)];
+      }
+    }
+  }
+}
+
+template <typename T>
+void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, const T* biasPtr, int wFormat,
                            LongType bS, LongType iC, LongType iW, LongType oC, LongType oW,
                            LongType kW, LongType sW, LongType pW, LongType dW) {
   auto* ctx = input->getContext();
@@ -230,13 +351,66 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, in
   T* outBase = static_cast<T*>(output->buffer());
   const LongType inBatchStride = iC * iW;
   const LongType outBatchStride = oC * oW;
+  const bool fuseBias = (biasPtr != nullptr);
+
+  // Fast write-only col2im + fused bias for dW == 1, pW >= 0, kW >= sW, kW % sW == 0
+  // (covers 100% of HiFi-GAN/VITS upsampling deconvs: (16,8), (8,4), (4,2)).
+  // Each tile owns a disjoint interior output range [oIntBegin, oIntEnd) written ONCE
+  // contiguously without memset or kW-pass stride-sW read-modify-write; only tiny seams
+  // (~sW floats per tile boundary) are zeroed, scatter-accumulated, and bias-added.
+  const bool useWriteOnlyCol2im = (dW == 1 && pW >= 0 && sW >= 1 && kW >= sW && (kW % sW) == 0);
+  const LongType R = useWriteOnlyCol2im ? (kW / sW) : 0;
+  struct TileBounds_ {
+    LongType iw0;
+    LongType tw;
+    LongType jIntBegin;
+    LongType jIntEnd;
+    LongType oIntBegin;
+    LongType oIntEnd;
+  };
+  std::vector<TileBounds_> tiles;
+  std::vector<std::pair<LongType, LongType>> seams;
+  if (useWriteOnlyCol2im) {
+    const LongType gMinNonNeg = (pW + sW - 1) / sW;
+    const LongType gMaxEnd = (oW + pW) / sW;
+    LongType coveredEnd = 0;
+    for (LongType iw0 = 0; iw0 < iW; iw0 += tileW) {
+      const LongType tw = std::min<LongType>(tileW, iW - iw0);
+      LongType jB = std::max<LongType>(R - 1, gMinNonNeg - iw0);
+      LongType jE = std::min<LongType>(tw, gMaxEnd - iw0);
+      if (jB > tw) jB = tw;
+      if (jE < jB) jE = jB;
+      const LongType oB = (jB < jE) ? ((iw0 + jB) * sW - pW) : 0;
+      const LongType oE = (jB < jE) ? ((iw0 + jE) * sW - pW) : 0;
+      tiles.push_back(TileBounds_{iw0, tw, jB, jE, oB, oE});
+      if (jB < jE) {
+        if (oB > coveredEnd) {
+          seams.push_back({coveredEnd, oB});
+        }
+        coveredEnd = oE;
+      }
+    }
+    if (coveredEnd < oW) {
+      seams.push_back({coveredEnd, oW});
+    }
+  }
 
   for (LongType b = 0; b < bS; ++b) {
     const T* inBatch = inBase + b * inBatchStride;
     T* outBatch = outBase + b * outBatchStride;
-    std::memset(outBatch, 0, static_cast<size_t>(outBatchStride) * sizeof(T));
+    if (!useWriteOnlyCol2im) {
+      std::memset(outBatch, 0, static_cast<size_t>(outBatchStride) * sizeof(T));
+    } else if (!seams.empty()) {
+      for (LongType oc = 0; oc < oC; ++oc) {
+        T* outRow = outBatch + oc * oW;
+        for (const auto& s : seams) {
+          std::memset(outRow + s.first, 0, static_cast<size_t>(s.second - s.first) * sizeof(T));
+        }
+      }
+    }
 
-    for (LongType iw0 = 0; iw0 < iW; iw0 += tileW) {
+    size_t tileIdx = 0;
+    for (LongType iw0 = 0; iw0 < iW; iw0 += tileW, ++tileIdx) {
       const LongType tw = std::min<LongType>(tileW, iW - iw0);
       auto* colShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {colRows, tw});
       NDArray colSlice(colBuf, colShapeInfo, ctx, 0, false);
@@ -260,27 +434,111 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, in
 
       const T* colPtr = static_cast<const T*>(colSlice.buffer());
       const LongType totalWork = oC * kW * tw;
-      deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
-        for (LongType oc = ocStart; oc < ocEnd; ++oc) {
-          T* outRow = outBatch + oc * oW;
-          const T* colCh = colPtr + oc * kW * tw;
-          for (LongType kw = 0; kw < kW; ++kw) {
-            const T* colRow = colCh + kw * tw;
-            const LongType baseO = kw * dW - pW + iw0 * sW;
-            LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
-            LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
-            if (jStart < 0) jStart = 0;
-            if (jStart > tw) jStart = tw;
-            if (jEnd < jStart) jEnd = jStart;
-            if (jEnd > tw) jEnd = tw;
-            if (sW == 1) {
-              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j] += colRow[j];
-            } else {
-              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+      if (useWriteOnlyCol2im) {
+        const TileBounds_& tb = tiles[tileIdx];
+        const bool hasInterior = (tb.jIntBegin < tb.jIntEnd);
+        const T zeroT = static_cast<T>(0);
+        deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+            T* outRow = outBatch + oc * oW;
+            const T* colCh = colPtr + oc * kW * tw;
+            const T bVal = fuseBias ? biasPtr[oc] : zeroT;
+
+            // 1. Write-only contiguous interior (99.9%+ of output, exact kw=r + kw=r+sW + ... + bias order).
+            if (hasInterior) {
+              if (R == 2) {
+                deconv1dWriteInteriorR2_<T>(outRow, colCh, tw, iw0, sW, pW, tb.jIntBegin, tb.jIntEnd, fuseBias, bVal);
+              } else {
+                for (LongType j = tb.jIntBegin; j < tb.jIntEnd; ++j) {
+                  T* dst = outRow + (iw0 + j) * sW - pW;
+                  for (LongType r = 0; r < sW; ++r) {
+                    T acc = zeroT;
+                    for (LongType m = 0; m < R; ++m) {
+                      acc += colCh[(r + m * sW) * tw + (j - m)];
+                    }
+                    if (fuseBias) acc += bVal;
+                    dst[r] = acc;
+                  }
+                }
+              }
+            }
+
+            // 2. Tiny boundary/seam scatter (only outputs strictly outside [oIntBegin, oIntEnd)).
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const T* colRow = colCh + kw * tw;
+              const LongType baseO = kw - pW + iw0 * sW;
+              LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+              LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+              if (jStart < 0) jStart = 0;
+              if (jStart > tw) jStart = tw;
+              if (jEnd < jStart) jEnd = jStart;
+              if (jEnd > tw) jEnd = tw;
+              if (!hasInterior) {
+                for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+              } else {
+                // Skip the interior range [oIntBegin, oIntEnd) in O(1): only visit the <= R edge indices.
+                LongType jSkipBegin = (tb.oIntBegin <= baseO) ? 0 : (tb.oIntBegin - baseO + sW - 1) / sW;
+                LongType jSkipEnd = (tb.oIntEnd <= baseO) ? 0 : (tb.oIntEnd - baseO + sW - 1) / sW;
+                if (jSkipBegin < jStart) jSkipBegin = jStart;
+                if (jSkipBegin > jEnd) jSkipBegin = jEnd;
+                if (jSkipEnd < jSkipBegin) jSkipEnd = jSkipBegin;
+                if (jSkipEnd > jEnd) jSkipEnd = jEnd;
+                for (LongType j = jStart; j < jSkipBegin; ++j) outRow[baseO + j * sW] += colRow[j];
+                for (LongType j = jSkipEnd; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+              }
+            }
+          }
+        });
+      } else {
+        deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+            T* outRow = outBatch + oc * oW;
+            const T* colCh = colPtr + oc * kW * tw;
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const T* colRow = colCh + kw * tw;
+              const LongType baseO = kw * dW - pW + iw0 * sW;
+              LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+              LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+              if (jStart < 0) jStart = 0;
+              if (jStart > tw) jStart = tw;
+              if (jEnd < jStart) jEnd = jStart;
+              if (jEnd > tw) jEnd = tw;
+              if (sW == 1) {
+                for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j] += colRow[j];
+              } else {
+                for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+              }
+            }
+          }
+        });
+      }
+    }
+
+    if (fuseBias) {
+      if (useWriteOnlyCol2im) {
+        if (!seams.empty()) {
+          for (LongType oc = 0; oc < oC; ++oc) {
+            T* outRow = outBatch + oc * oW;
+            const T bVal = biasPtr[oc];
+            for (const auto& s : seams) {
+              for (LongType o = s.first; o < s.second; ++o) {
+                outRow[o] += bVal;
+              }
             }
           }
         }
-      });
+      } else {
+        deconv2dRunSpinOrParallel_(oC, outBatchStride, [&](LongType ocStart, LongType ocEnd) {
+          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+            T* outRow = outBatch + oc * oW;
+            const T bVal = biasPtr[oc];
+            PRAGMA_OMP_SIMD
+            for (LongType o = 0; o < oW; ++o) {
+              outRow[o] += bVal;
+            }
+          }
+        });
+      }
     }
   }
 
@@ -381,14 +639,27 @@ CUSTOM_OP_IMPL(deconv2d, 2, 1, false, 0, 9) {
       target.get()->dataBuffer() != weights->dataBuffer() &&
       (bias == nullptr || target.get()->dataBuffer() != bias->dataBuffer());
   if (canCpuTiled1D) {
-    NDArray::preparePrimaryUse({target.get()}, {input, weights});
-    if (computeDt == DataType::FLOAT32) {
-      deconv1dCpuTiledNchw_<float>(input, weights, target.get(), wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+    const bool fuseBias =
+        bias != nullptr && bias->dataType() == computeDt && bias->lengthOf() == oC &&
+        shape::isDenseRowMajor(bias->shapeInfo());
+    if (fuseBias) {
+      NDArray::preparePrimaryUse({target.get()}, {input, weights, bias});
     } else {
-      deconv1dCpuTiledNchw_<double>(input, weights, target.get(), wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+      NDArray::preparePrimaryUse({target.get()}, {input, weights});
     }
-    NDArray::registerPrimaryUse({target.get()}, {input, weights});
-    helpers::addConvolutionBias(block, *target.get(), bias, true);
+    if (computeDt == DataType::FLOAT32) {
+      const float* biasF32 = fuseBias ? static_cast<const float*>(bias->buffer()) : nullptr;
+      deconv1dCpuTiledNchw_<float>(input, weights, target.get(), biasF32, wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+    } else {
+      const double* biasF64 = fuseBias ? static_cast<const double*>(bias->buffer()) : nullptr;
+      deconv1dCpuTiledNchw_<double>(input, weights, target.get(), biasF64, wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+    }
+    if (fuseBias) {
+      NDArray::registerPrimaryUse({target.get()}, {input, weights, bias});
+    } else {
+      NDArray::registerPrimaryUse({target.get()}, {input, weights});
+      helpers::addConvolutionBias(block, *target.get(), bias, true);
+    }
     target.roundIntoOutput();
     if (!isNCHW) {
       delete output;
