@@ -108,6 +108,25 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
     }
   }
 
+  if (xRank == yRank && xRank >= 2 && y->sizeAt(-1) == 1 && x->isSameShape(z) &&
+      shape::isDenseRowMajor(z->shapeInfo()) &&
+#if defined(SD_CUDA)
+      shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
+#else
+      (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)
+#endif
+  ) {
+    bool leadingMatch = true;
+    for (int i = 0; i < xRank - 1; ++i) {
+      if (x->sizeAt(i) != y->sizeAt(i)) { leadingMatch = false; break; }
+    }
+    if (leadingMatch) {
+      helpers::fusedSubtractRowBroadcast(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+  }
+
   auto tZ = BroadcastHelper::broadcastApply(BroadcastOpsTuple::Subtract(), x, y, z);
   if (tZ == nullptr) {
     cleanupCasts();

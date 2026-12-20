@@ -432,6 +432,33 @@ static __attribute__((target("avx2,f16c"))) void addRowBroadcastRangeAvx2F16_(
   }
 }
 
+static __attribute__((target("avx2,f16c"))) void subRowBroadcastRangeAvx2F16_(
+    const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  const auto* xb = reinterpret_cast<const uint16_t*>(x);
+  auto* zb = reinterpret_cast<uint16_t*>(z);
+  const __m128i vCanonNan = _mm_set1_epi16(static_cast<short>(0x7fff));
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const uint16_t* xRowB = xb + row * lastDim;
+    uint16_t* zRowB = zb + row * lastDim;
+    const float16* xRow = x + row * lastDim;
+    float16* zRow = z + row * lastDim;
+    const float16 yr = y[row];
+    const __m256 vy = _mm256_set1_ps(static_cast<float>(yr));
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __m256 vx0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      __m256 vx1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i + 8)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_sub_ps(vx0, vy), vCanonNan));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i + 8), bfF32ToF16Exact_(_mm256_sub_ps(vx1, vy), vCanonNan));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      __m256 vx = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(xRowB + i)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(zRowB + i), bfF32ToF16Exact_(_mm256_sub_ps(vx, vy), vCanonNan));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] - yr;
+  }
+}
+
 static __attribute__((target("avx2,f16c"))) void mulRowBroadcastRangeAvx2F16_(
     const float16* x, const float16* y, float16* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
   const auto* xb = reinterpret_cast<const uint16_t*>(x);
@@ -602,6 +629,27 @@ static __attribute__((target("avx2"))) void addRowBroadcastRangeAvx2F32_(
       _mm256_storeu_ps(zRow + i, _mm256_add_ps(_mm256_loadu_ps(xRow + i), vy));
     }
     for (; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+  }
+}
+
+static __attribute__((target("avx2"))) void subRowBroadcastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const __m256 vy = _mm256_set1_ps(yr);
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_sub_ps(_mm256_loadu_ps(xRow + i), vy));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 8), vy));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 16), vy));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 24), vy));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_sub_ps(_mm256_loadu_ps(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] - yr;
   }
 }
 
@@ -820,6 +868,132 @@ static void divContigRangeNeonF32_(const float* x, const float* y, float* z, sd:
     vst1q_f32(z + i, vdivq_f32(vld1q_f32(x + i), vld1q_f32(y + i)));
   }
   for (; i < stop; ++i) z[i] = x[i] / y[i];
+}
+
+static void add1DLastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      vst1q_f32(zRow + i + 0, vaddq_f32(vld1q_f32(xRow + i + 0), vld1q_f32(y + i + 0)));
+      vst1q_f32(zRow + i + 4, vaddq_f32(vld1q_f32(xRow + i + 4), vld1q_f32(y + i + 4)));
+      vst1q_f32(zRow + i + 8, vaddq_f32(vld1q_f32(xRow + i + 8), vld1q_f32(y + i + 8)));
+      vst1q_f32(zRow + i + 12, vaddq_f32(vld1q_f32(xRow + i + 12), vld1q_f32(y + i + 12)));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vaddq_f32(vld1q_f32(xRow + i), vld1q_f32(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + y[i];
+  }
+}
+
+static void mul1DLastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      vst1q_f32(zRow + i + 0, vmulq_f32(vld1q_f32(xRow + i + 0), vld1q_f32(y + i + 0)));
+      vst1q_f32(zRow + i + 4, vmulq_f32(vld1q_f32(xRow + i + 4), vld1q_f32(y + i + 4)));
+      vst1q_f32(zRow + i + 8, vmulq_f32(vld1q_f32(xRow + i + 8), vld1q_f32(y + i + 8)));
+      vst1q_f32(zRow + i + 12, vmulq_f32(vld1q_f32(xRow + i + 12), vld1q_f32(y + i + 12)));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vmulq_f32(vld1q_f32(xRow + i), vld1q_f32(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+static void addRowBroadcastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const float32x4_t vy = vdupq_n_f32(yr);
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __builtin_prefetch(xRow + i + 64, 0, 0);
+      vst1q_f32(zRow + i + 0, vaddq_f32(vld1q_f32(xRow + i + 0), vy));
+      vst1q_f32(zRow + i + 4, vaddq_f32(vld1q_f32(xRow + i + 4), vy));
+      vst1q_f32(zRow + i + 8, vaddq_f32(vld1q_f32(xRow + i + 8), vy));
+      vst1q_f32(zRow + i + 12, vaddq_f32(vld1q_f32(xRow + i + 12), vy));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vaddq_f32(vld1q_f32(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+  }
+}
+
+static void subRowBroadcastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const float32x4_t vy = vdupq_n_f32(yr);
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __builtin_prefetch(xRow + i + 64, 0, 0);
+      vst1q_f32(zRow + i + 0, vsubq_f32(vld1q_f32(xRow + i + 0), vy));
+      vst1q_f32(zRow + i + 4, vsubq_f32(vld1q_f32(xRow + i + 4), vy));
+      vst1q_f32(zRow + i + 8, vsubq_f32(vld1q_f32(xRow + i + 8), vy));
+      vst1q_f32(zRow + i + 12, vsubq_f32(vld1q_f32(xRow + i + 12), vy));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vsubq_f32(vld1q_f32(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] - yr;
+  }
+}
+
+static void mulRowBroadcastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const float32x4_t vy = vdupq_n_f32(yr);
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __builtin_prefetch(xRow + i + 64, 0, 0);
+      vst1q_f32(zRow + i + 0, vmulq_f32(vld1q_f32(xRow + i + 0), vy));
+      vst1q_f32(zRow + i + 4, vmulq_f32(vld1q_f32(xRow + i + 4), vy));
+      vst1q_f32(zRow + i + 8, vmulq_f32(vld1q_f32(xRow + i + 8), vy));
+      vst1q_f32(zRow + i + 12, vmulq_f32(vld1q_f32(xRow + i + 12), vy));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vmulq_f32(vld1q_f32(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] * yr;
+  }
+}
+
+static void divRowBroadcastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    const float yr = y[row];
+    const float32x4_t vy = vdupq_n_f32(yr);
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      __builtin_prefetch(xRow + i + 64, 0, 0);
+      vst1q_f32(zRow + i + 0, vdivq_f32(vld1q_f32(xRow + i + 0), vy));
+      vst1q_f32(zRow + i + 4, vdivq_f32(vld1q_f32(xRow + i + 4), vy));
+      vst1q_f32(zRow + i + 8, vdivq_f32(vld1q_f32(xRow + i + 8), vy));
+      vst1q_f32(zRow + i + 12, vdivq_f32(vld1q_f32(xRow + i + 12), vy));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vdivq_f32(vld1q_f32(xRow + i), vy));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] / yr;
+  }
 }
 #endif
 
@@ -1189,6 +1363,11 @@ static void add1DLast_(const void* vx, const void* vy, void* vz, sd::LongType nu
       return;
     }
   }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, add1DLastRangeNeonF32_);
+    return;
+  }
 #endif
 
   auto func = PRAGMA_THREADS_FOR {
@@ -1232,6 +1411,11 @@ static void multiply1DLast_(const void* vx, const void* vy, void* vz, sd::LongTy
       bfDispatchRows_(x, y, z, numRows, lastDim, mul1DLastRangeAvx2Bf16_);
       return;
     }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, mul1DLastRangeNeonF32_);
+    return;
   }
 #endif
 
@@ -1385,6 +1569,7 @@ static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) 
       if constexpr (std::is_same<T, float>::value) {
         if (useAvx2F32) {
           if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
           else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
           else divRowBroadcastRangeAvx2F32_(xRow, yPtr, zRow, 0, 1, lastDim);
           continue;
@@ -1392,16 +1577,26 @@ static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) 
       } else if constexpr (std::is_same<T, float16>::value) {
         if (useAvx2F16) {
           if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
           else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
           else divRowBroadcastRangeAvx2F16_(xRow, yPtr, zRow, 0, 1, lastDim);
           continue;
         }
+      }
+#elif defined(__aarch64__)
+      if constexpr (std::is_same<T, float>::value) {
+        if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+        else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+        else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+        else divRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+        continue;
       }
 #endif
       const T yr = *yPtr;
       PRAGMA_OMP_SIMD
       for (sd::LongType i = 0; i < lastDim; ++i) {
         if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yr;
+        else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yr;
         else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yr;
         else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yr);
       }
@@ -1434,6 +1629,10 @@ static void divStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
 template <typename T>
 static void addRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
   rowBroadcastStridedInnerContig_<T, StridedBinOp_::ADD>(x, y, z);
+}
+template <typename T>
+static void subRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  rowBroadcastStridedInnerContig_<T, StridedBinOp_::SUB>(x, y, z);
 }
 template <typename T>
 static void mulRowBroadcastStrided_(NDArray& x, NDArray& y, NDArray& z) {
@@ -1546,6 +1745,11 @@ static void addRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongT
       return;
     }
   }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, addRowBroadcastRangeNeonF32_);
+    return;
+  }
 #endif
 
   auto func = PRAGMA_THREADS_FOR {
@@ -1555,6 +1759,49 @@ static void addRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongT
       const T yr = y[row];
       PRAGMA_OMP_SIMD
       for (sd::LongType i = 0; i < lastDim; ++i) zRow[i] = xRow[i] + yr;
+    }
+  };
+  if (numRows <= 1 || totalElems <= 32768) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T>
+static void subtractRowBroadcast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, subRowBroadcastRangeAvx2F32_);
+      return;
+    }
+  } else if constexpr (std::is_same<T, float16>::value) {
+    if (bfHasAvx2F16c_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, subRowBroadcastRangeAvx2F16_);
+      return;
+    }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, subRowBroadcastRangeNeonF32_);
+    return;
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      const T yr = y[row];
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) zRow[i] = xRow[i] - yr;
     }
   };
   if (numRows <= 1 || totalElems <= 32768) {
@@ -1583,6 +1830,11 @@ static void multiplyRowBroadcast_(const void* vx, const void* vy, void* vz, sd::
       bfDispatchRows_(x, y, z, numRows, lastDim, mulRowBroadcastRangeAvx2F16_);
       return;
     }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, mulRowBroadcastRangeNeonF32_);
+    return;
   }
 #endif
 
@@ -1622,6 +1874,11 @@ static void divideRowBroadcast_(const void* vx, const void* vy, void* vz, sd::Lo
       return;
     }
   }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, divRowBroadcastRangeNeonF32_);
+    return;
+  }
 #endif
 
   auto func = PRAGMA_THREADS_FOR {
@@ -1654,6 +1911,21 @@ void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
     return;
   }
   BUILD_SINGLE_SELECTOR(x.dataType(), addRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+void fusedSubtractRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo()) || !shape::isDenseRowMajor(y.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), subRowBroadcastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
+  BUILD_SINGLE_SELECTOR(x.dataType(), subtractRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
 void fusedMultiplyRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {

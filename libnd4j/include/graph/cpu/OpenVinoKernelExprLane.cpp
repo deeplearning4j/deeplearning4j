@@ -11332,6 +11332,32 @@ std::vector<kernelspec::ProgramApiMapping> openVinoApiMappings() {
         widenLayoutCompute(mapping, type);
         mappings.push_back(std::move(mapping));
       }
+      {
+        auto mapping = kernelspec::sliceLayoutMapping("openvino.opset", "Slice", 8, type,
+                                                      kernelspec::ProgramRoute::DELEGATE);
+        widenLayoutCompute(mapping, type);
+        mappings.push_back(std::move(mapping));
+      }
+      for (const kernelspec::LayoutExpansion expansion :
+           {kernelspec::LayoutExpansion::SPLIT, kernelspec::LayoutExpansion::SPLIT_V,
+            kernelspec::LayoutExpansion::UNSTACK}) {
+        auto mapping = kernelspec::splitLikeLayoutMapping("openvino.opset", "VariadicSplit", 1, type, expansion,
+                                                          kernelspec::ProgramRoute::DELEGATE);
+        widenLayoutCompute(mapping, type);
+        mappings.push_back(std::move(mapping));
+      }
+      // OpenVINO CPU Pad supports f32/i32/bf16/f16/i8/u8 natively and widens other <=32-bit
+      // integers via i32 (lossless for i16/u16/bool, saturating for u32 >= 2^31).
+      if (type != DataType::UINT32) {
+        auto mapping = kernelspec::padLayoutMapping("openvino.opset", "Pad", 12, type,
+                                                    kernelspec::ProgramRoute::DELEGATE);
+        mapping.constraints.push_back(
+            kernelspec::programInts("pad_mode", {static_cast<LongType>(kernelspec::LayoutBoundaryRule::CONSTANT)}));
+        mapping.constraints.push_back(kernelspec::programInts("pad_value_input", {-1}));
+        mapping.constraints.push_back(kernelspec::programInts("pad_linear", {0}));
+        widenLayoutCompute(mapping, type);
+        mappings.push_back(std::move(mapping));
+      }
     }
     if (kernelspec::openVinoStorageMapped(type)) {
       auto mapping = kernelspec::flatCopyLayoutMapping("openvino.opset", "Reshape", 1, type,
@@ -12102,6 +12128,273 @@ std::vector<OvValue> openVinoReshapeLayout(const kernelspec::ResolvedProgramCall
   return {result};
 }
 
+OvValue ovPadScalarConstant(DataType storage, double val) {
+  switch (storage) {
+    case DataType::FLOAT32:
+      return ov::op::v0::Constant::create(ov::element::f32, ov::Shape{}, {static_cast<float>(val)})->output(0);
+    case DataType::HALF:
+      return ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, {ov::float16(static_cast<float>(val))})
+          ->output(0);
+    case DataType::BFLOAT16:
+      return ov::op::v0::Constant::create(ov::element::bf16, ov::Shape{}, {ov::bfloat16(static_cast<float>(val))})
+          ->output(0);
+    case DataType::INT32:
+      return ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {static_cast<int32_t>(static_cast<int64_t>(val))})
+          ->output(0);
+    case DataType::INT16:
+      return ov::op::v0::Constant::create(ov::element::i16, ov::Shape{}, {static_cast<int16_t>(static_cast<int64_t>(val))})
+          ->output(0);
+    case DataType::UINT16:
+      return ov::op::v0::Constant::create(ov::element::u16, ov::Shape{}, {static_cast<uint16_t>(static_cast<int64_t>(val))})
+          ->output(0);
+    case DataType::INT8:
+      return ov::op::v0::Constant::create(ov::element::i8, ov::Shape{}, {static_cast<int8_t>(static_cast<int64_t>(val))})
+          ->output(0);
+    case DataType::UINT8:
+      return ov::op::v0::Constant::create(ov::element::u8, ov::Shape{}, {static_cast<uint8_t>(static_cast<int64_t>(val))})
+          ->output(0);
+    case DataType::BOOL:
+      return ov::op::v0::Constant::create(ov::element::boolean, ov::Shape{}, {val != 0.0})->output(0);
+    default:
+      THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad received an unsupported storage type");
+  }
+}
+
+std::vector<OvValue> openVinoPadLayout(const kernelspec::ResolvedProgramCall& call,
+                                       const std::vector<OvValue>& operands) {
+  if (operands.size() != 1 || call.operands.size() != 1 || call.results.size() != 1)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad has an incomplete ABI signature");
+  const auto& inDesc = call.operands[0];
+  const auto& outDesc = call.results[0];
+  if (inDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      outDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      operands[0].get_element_type() != tokenStorage(inDesc.type) ||
+      !operands[0].get_partial_shape().compatible(ov::PartialShape(ovShape(inDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad operand differs from its central descriptor");
+
+  std::vector<LongType> paddings;
+  bool foundPaddings = false;
+  LongType padMode = -1;
+  double padConstant = 0.0;
+  LongType padValueInput = -1;
+  LongType padLinear = 0;
+  for (const auto& attr : call.attributes) {
+    if (attr.name == "paddings" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS) {
+      paddings = attr.integers;
+      foundPaddings = true;
+    } else if (attr.name == "pad_mode" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+               attr.integers.size() == 1) {
+      padMode = attr.integers[0];
+    } else if (attr.name == "pad_constant" && attr.kind == kernelspec::ProgramAttribute::Kind::REALS &&
+               attr.reals.size() == 1) {
+      padConstant = attr.reals[0];
+    } else if (attr.name == "pad_value_input" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+               attr.integers.size() == 1) {
+      padValueInput = attr.integers[0];
+    } else if (attr.name == "pad_linear" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+               attr.integers.size() == 1) {
+      padLinear = attr.integers[0];
+    }
+  }
+  if (!foundPaddings || padMode != static_cast<LongType>(kernelspec::LayoutBoundaryRule::CONSTANT) ||
+      padValueInput != -1 || padLinear != 0)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad received unsupported pad attributes");
+
+  const size_t rank = inDesc.shape.size();
+  if (paddings.size() != 2 * rank)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad paddings length differs from 2 * rank");
+
+  bool anyInZero = false;
+  for (LongType d : inDesc.shape)
+    if (d == 0) anyInZero = true;
+  bool anyOutZero = false;
+  for (LongType d : outDesc.shape)
+    if (d == 0) anyOutZero = true;
+
+  OvValue result;
+  if (anyOutZero) {
+    result = ov::op::v0::Constant::create(tokenStorage(outDesc.type), ovShape(outDesc.shape), std::vector<int64_t>{})
+                 ->output(0);
+  } else if (rank == 0) {
+    result = operands[0];
+  } else if (anyInZero) {
+    const OvValue padVal = ovPadScalarConstant(inDesc.type, padConstant);
+    result = std::make_shared<ov::op::v3::Broadcast>(padVal, i32VectorConstant(outDesc.shape),
+                                                     ov::op::BroadcastType::NUMPY)
+                 ->output(0);
+  } else {
+    std::vector<LongType> padsBegin(rank);
+    std::vector<LongType> padsEnd(rank);
+    bool allZeroPad = true;
+    for (size_t d = 0; d < rank; ++d) {
+      padsBegin[d] = paddings[2 * d];
+      padsEnd[d] = paddings[2 * d + 1];
+      if (padsBegin[d] < 0 || padsEnd[d] < 0)
+        THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad received negative padding");
+      if (padsBegin[d] != 0 || padsEnd[d] != 0) allZeroPad = false;
+    }
+    if (allZeroPad) {
+      result = operands[0];
+    } else {
+      const OvValue padVal = ovPadScalarConstant(inDesc.type, padConstant);
+      result = std::make_shared<ov::op::v12::Pad>(operands[0], i32VectorConstant(padsBegin),
+                                                  i32VectorConstant(padsEnd), padVal, ov::op::PadMode::CONSTANT)
+                   ->output(0);
+    }
+  }
+  if (result.get_element_type() != tokenStorage(outDesc.type) ||
+      !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Pad result differs from its central descriptor");
+  return {result};
+}
+
+std::vector<OvValue> openVinoSliceLayout(const kernelspec::ResolvedProgramCall& call,
+                                         const std::vector<OvValue>& operands) {
+  if (operands.size() != 1 || call.operands.size() != 1 || call.results.size() != 1)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Slice has an incomplete ABI signature");
+  const auto& inDesc = call.operands[0];
+  const auto& outDesc = call.results[0];
+  if (inDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      outDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      operands[0].get_element_type() != tokenStorage(inDesc.type) ||
+      !operands[0].get_partial_shape().compatible(ov::PartialShape(ovShape(inDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Slice operand differs from its central descriptor");
+
+  std::vector<LongType> sliceBegin, sliceEnd, sliceStride;
+  bool foundBegin = false, foundEnd = false, foundStride = false;
+  for (const auto& attr : call.attributes) {
+    if (attr.name == "slice_begin" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS) {
+      sliceBegin = attr.integers;
+      foundBegin = true;
+    } else if (attr.name == "slice_end" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS) {
+      sliceEnd = attr.integers;
+      foundEnd = true;
+    } else if (attr.name == "slice_stride" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS) {
+      sliceStride = attr.integers;
+      foundStride = true;
+    }
+  }
+  const size_t rank = inDesc.shape.size();
+  if (!foundBegin || !foundEnd || !foundStride || sliceBegin.size() != rank || sliceEnd.size() != rank ||
+      sliceStride.size() != rank)
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Slice is missing resolved slice window attributes");
+
+  bool anyOutZero = false;
+  for (LongType d : outDesc.shape)
+    if (d == 0) anyOutZero = true;
+
+  OvValue result;
+  if (anyOutZero) {
+    result = ov::op::v0::Constant::create(tokenStorage(outDesc.type), ovShape(outDesc.shape), std::vector<int64_t>{})
+                 ->output(0);
+  } else if (rank == 0) {
+    result = outDesc.shape.empty() ? operands[0] : reshapeTo(operands[0], outDesc.shape);
+  } else {
+    bool isIdentity = true;
+    std::vector<int32_t> starts(rank), stops(rank), steps(rank), axes(rank);
+    for (size_t d = 0; d < rank; ++d) {
+      const LongType beg = sliceBegin[d];
+      const LongType end = sliceEnd[d];
+      const LongType stp = sliceStride[d];
+      if (stp == 0) THROW_EXCEPTION("OpenVINO LAYOUT/1 Slice received zero stride");
+      if (beg != 0 || end != inDesc.shape[d] || stp != 1) isIdentity = false;
+      starts[d] = static_cast<int32_t>(beg);
+      steps[d] = static_cast<int32_t>(stp);
+      // In LayoutContract, negative stride with end < 0 walks through index 0 inclusive.
+      // OpenVINO v8::Slice treats stop = -1 as dim - 1, so pass INT32_MIN to clamp below 0.
+      stops[d] = (stp < 0 && end < 0) ? std::numeric_limits<int32_t>::min() : static_cast<int32_t>(end);
+      axes[d] = static_cast<int32_t>(d);
+    }
+    OvValue sliced = isIdentity
+                         ? operands[0]
+                         : std::make_shared<ov::op::v8::Slice>(operands[0], i32VectorConstant(starts),
+                                                               i32VectorConstant(stops), i32VectorConstant(steps),
+                                                               i32VectorConstant(axes))
+                               ->output(0);
+    result = sliced.get_partial_shape() == ov::PartialShape(ovShape(outDesc.shape))
+                 ? sliced
+                 : reshapeTo(sliced, outDesc.shape);
+  }
+  if (result.get_element_type() != tokenStorage(outDesc.type) ||
+      !result.get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 Slice result differs from its central descriptor");
+  return {result};
+}
+
+std::vector<OvValue> openVinoSplitLayout(const kernelspec::ResolvedProgramCall& call,
+                                         const std::vector<OvValue>& operands) {
+  if (operands.size() != 1 || call.operands.size() != 1 || call.results.empty())
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 VariadicSplit has an incomplete ABI signature");
+  const auto& inDesc = call.operands[0];
+  if (inDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+      operands[0].get_element_type() != tokenStorage(inDesc.type) ||
+      !operands[0].get_partial_shape().compatible(ov::PartialShape(ovShape(inDesc.shape))))
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 VariadicSplit operand differs from its central descriptor");
+
+  LongType axis = -1;
+  bool foundAxis = false;
+  std::vector<LongType> chunkExtents;
+  bool foundChunks = false;
+  for (const auto& attr : call.attributes) {
+    if (attr.name == "axis" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS &&
+        attr.integers.size() == 1) {
+      axis = attr.integers[0];
+      foundAxis = true;
+    } else if (attr.name == "chunk_extents" && attr.kind == kernelspec::ProgramAttribute::Kind::INTEGERS) {
+      chunkExtents = attr.integers;
+      foundChunks = true;
+    }
+  }
+  if (!foundAxis || !foundChunks || axis < 0 || axis >= static_cast<LongType>(inDesc.shape.size()) ||
+      chunkExtents.size() != call.results.size())
+    THROW_EXCEPTION("OpenVINO LAYOUT/1 VariadicSplit is missing valid axis/chunk_extents attributes");
+
+  bool anyInZero = false;
+  for (LongType d : inDesc.shape)
+    if (d == 0) anyInZero = true;
+
+  std::vector<OvValue> results;
+  results.reserve(call.results.size());
+  if (anyInZero) {
+    for (const auto& outDesc : call.results) {
+      results.push_back(
+          ov::op::v0::Constant::create(tokenStorage(outDesc.type), ovShape(outDesc.shape), std::vector<int64_t>{})
+              ->output(0));
+    }
+  } else if (call.results.size() == 1) {
+    const auto& outDesc = call.results[0];
+    OvValue r = operands[0];
+    if (r.get_partial_shape() != ov::PartialShape(ovShape(outDesc.shape))) r = reshapeTo(r, outDesc.shape);
+    results.push_back(r);
+  } else {
+    auto split = std::make_shared<ov::op::v1::VariadicSplit>(
+        operands[0], i32Constant(static_cast<int32_t>(axis)), i32VectorConstant(chunkExtents));
+    for (size_t i = 0; i < call.results.size(); ++i) {
+      const auto& outDesc = call.results[i];
+      bool anyOutZero = false;
+      for (LongType d : outDesc.shape)
+        if (d == 0) anyOutZero = true;
+      OvValue r = anyOutZero
+                      ? ov::op::v0::Constant::create(tokenStorage(outDesc.type), ovShape(outDesc.shape),
+                                                     std::vector<int64_t>{})
+                            ->output(0)
+                      : split->output(i);
+      if (!anyOutZero && r.get_partial_shape() != ov::PartialShape(ovShape(outDesc.shape))) {
+        r = reshapeTo(r, outDesc.shape);
+      }
+      results.push_back(r);
+    }
+  }
+  for (size_t i = 0; i < call.results.size(); ++i) {
+    const auto& outDesc = call.results[i];
+    if (outDesc.quantFormat != kernelspec::QuantFormat::NONE ||
+        results[i].get_element_type() != tokenStorage(outDesc.type) ||
+        !results[i].get_partial_shape().compatible(ov::PartialShape(ovShape(outDesc.shape))))
+      THROW_EXCEPTION("OpenVINO LAYOUT/1 VariadicSplit result differs from its central descriptor");
+  }
+  return results;
+}
+
 std::vector<OpenVinoExprLane::Value> OpenVinoExprLane::emitMappedCall(
     const kernelspec::ResolvedProgramCall& call, const std::vector<Value>& operands) {
   if (call.route == kernelspec::ProgramRoute::TRANSLATE && call.api == "openvino.static_view")
@@ -12116,6 +12409,12 @@ std::vector<OpenVinoExprLane::Value> OpenVinoExprLane::emitMappedCall(
     return openVinoConcatLayout(call, operands);
   if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Reshape")
     return openVinoReshapeLayout(call, operands);
+  if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Pad")
+    return openVinoPadLayout(call, operands);
+  if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "Slice")
+    return openVinoSliceLayout(call, operands);
+  if (call.route == kernelspec::ProgramRoute::DELEGATE && call.api == "openvino.opset" && call.entry == "VariadicSplit")
+    return openVinoSplitLayout(call, operands);
   if (call.route != kernelspec::ProgramRoute::DELEGATE || call.api != "openvino.opset" ||
       call.operands.size() != operands.size())
     THROW_EXCEPTION("OpenVINO mapped call has no complete delegated API signature");

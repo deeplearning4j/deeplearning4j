@@ -529,11 +529,12 @@ class MlirEagerHelper final : public PlatformHelper {
                opName == "exp" || opName == "log" || opName == "sqrt" || opName == "rsqrt" ||
                opName == "abs" || opName == "neg" || opName == "sin" || opName == "cos" ||
                opName == "ceil" || opName == "floor" || opName == "round" ||
-               opName == "Pow" || opName == "pow" || opName == "clipbyvalue" ||
+               opName == "Pow" || opName == "pow" || opName == "clipbyvalue" || opName == "ClipByValue" ||
                opName == "less" || opName == "less_equal" || opName == "greater" || opName == "greater_equal" ||
+               opName == "lessthan_scalar" || opName == "boolean_and" ||
                opName == "equals" || opName == "not_equals" || opName == "maximum" || opName == "minimum" ||
                opName == "reduce_mean" || opName == "reduce_sum" || opName == "reduce_max" ||
-               opName == "reduce_min" || opName == "reduce_prod" ||
+               opName == "reduce_min" || opName == "reduce_prod" || opName == "mean_square" ||
                opName == "cumsum" || opName == "cumprod" ||
                opName == "zeros_as" || opName == "zeroslike" || opName == "ones_as" || opName == "create" ||
                opName == "range" || opName == "broadcast_to" ||
@@ -541,8 +542,13 @@ class MlirEagerHelper final : public PlatformHelper {
                opName == "unstack" || opName == "slice" || opName == "strided_slice" || opName == "gather" ||
                opName == "gather_nd" || opName == "permute" || opName == "transpose" || opName == "squeeze" ||
                opName == "expand_dims" || opName == "tile" || opName == "pad" || opName == "scatter_nd_update" ||
-               opName == "where_np" || opName == "where" || opName == "unique" || opName == "unique_with_counts" ||
-               opName == "listdiff" ||
+               opName == "where_np" || opName == "where" || opName == "Where" || opName == "unique" ||
+               opName == "unique_with_counts" || opName == "listdiff" ||
+               opName == "reverse" || opName == "reverse_v2" ||
+               opName == "stft" || opName == "dft" || opName == "hann_window" ||
+               opName == "hamming_window" || opName == "blackman_window" ||
+               opName == "image_resize" || opName == "atan" || opName == "atan2" ||
+               opName == "dot_product_attention_v2" || opName == "lstmLayer" ||
                opName == "random_normal" || opName == "randomnormal" || opName == "randomuniform" ||
                opName == "random_bernoulli" || opName == "random_exponential" || opName == "random_gamma" ||
                opName == "ggml_dequantize" || opName == "ggml_qmatmul";

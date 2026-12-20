@@ -89,20 +89,24 @@ void SD_HOST ReduceSameFunction<X>::execScalar(const void *vx, const sd::LongTyp
 
   if (strideAwareWalk) {
     auto func = PRAGMA_THREADS_FOR {
+      InterType acc = startingValue;
       for (auto i = start; i < stop; i++) {
         sd::LongType coords[SD_MAX_RANK];
         INDEX2COORDS(i, xRank, xShape, coords);
         sd::LongType indexOffset;
         COORDS2INDEX(xRank, xStride, coords, indexOffset);
-        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], simdOps::reduceOpInterAt<OpType>(x[indexOffset], i, extraParams), extraParams);
+        acc = OpType::updateInter(acc, simdOps::reduceOpInterAt<OpType>(x[indexOffset], i, extraParams), extraParams);
       }
+      intermediate[thread_id] = acc;
     };
     maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
   } else {
     auto func = PRAGMA_THREADS_FOR {
+      InterType acc = startingValue;
       for (auto i = start; i < stop; i++) {
-        intermediate[thread_id] = OpType::updateInter(intermediate[thread_id], simdOps::reduceOpInterAt<OpType>(x[i], i, extraParams), extraParams);
+        acc = OpType::updateInter(acc, simdOps::reduceOpInterAt<OpType>(x[i], i, extraParams), extraParams);
       }
+      intermediate[thread_id] = acc;
     };
     maxThreads = samediff::Threads::parallel_for(func, 0, length, 1, maxThreads);
   }
@@ -136,6 +140,13 @@ X SD_HOST ReduceSameFunction<X>::execScalar(const void *vx, const sd::LongType *
   }
 
   auto startingValue = OpType::startingValueInter(x);
+  const bool strideAwareWalk = shape::order(xShapeInfo) != 'c' || !sd::isContiguousLayoutForLoops(xShapeInfo);
+  if (!strideAwareWalk) {
+    for (sd::LongType i = 0; i < length; i++) {
+      startingValue = OpType::updateInter(startingValue, simdOps::reduceOpInterAt<OpType>(x[i], i, extraParams), extraParams);
+    }
+    return OpType::postProcessInter(startingValue, length, extraParams);
+  }
   sd::LongType xRank = shape::rank(xShapeInfo);
   sd::LongType* xShape = shape::shapeOf(xShapeInfo);
   sd::LongType* xStride = shape::stride(xShapeInfo);

@@ -28,6 +28,13 @@
 #include <types/types.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace sd {
 namespace detail {
@@ -75,6 +82,244 @@ static void tfRunSpinOrParallelDo_(sd::LongType zLen, bool allowParallelism, Fn&
   auto func = PRAGMA_THREADS_DO { fn(thread_id, numThreads); };
   samediff::Threads::parallel_do(func, numThreads);
 }
+
+#ifdef HAS_FLOAT32
+static inline bool tfSameOrDisjointF32_(const float* x, const float* z, sd::LongType n) {
+  if (x == z) return true;
+  const auto xs = reinterpret_cast<uintptr_t>(x);
+  const auto zs = reinterpret_cast<uintptr_t>(z);
+  const uintptr_t bytes = static_cast<uintptr_t>(n) * sizeof(float);
+  return (xs + bytes <= zs) || (zs + bytes <= xs);
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool tfHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void tfRoundF32Avx2_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  const __m256 vSign = _mm256_set1_ps(-0.0f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 x0 = _mm256_loadu_ps(x + i);
+    const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+    const __m256 t0 = _mm256_round_ps(x0, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 t1 = _mm256_round_ps(x1, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 f0 = _mm256_andnot_ps(vSign, _mm256_sub_ps(x0, t0));
+    const __m256 f1 = _mm256_andnot_ps(vSign, _mm256_sub_ps(x1, t1));
+    const __m256 b0 = _mm256_cmp_ps(f0, vHalf, _CMP_GE_OQ);
+    const __m256 b1 = _mm256_cmp_ps(f1, vHalf, _CMP_GE_OQ);
+    const __m256 s0 = _mm256_or_ps(_mm256_and_ps(x0, vSign), vOne);
+    const __m256 s1 = _mm256_or_ps(_mm256_and_ps(x1, vSign), vOne);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(t0, _mm256_add_ps(t0, s0), b0));
+    _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(t1, _mm256_add_ps(t1, s1), b1));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m256 x0 = _mm256_loadu_ps(x + i);
+    const __m256 t0 = _mm256_round_ps(x0, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 f0 = _mm256_andnot_ps(vSign, _mm256_sub_ps(x0, t0));
+    const __m256 b0 = _mm256_cmp_ps(f0, vHalf, _CMP_GE_OQ);
+    const __m256 s0 = _mm256_or_ps(_mm256_and_ps(x0, vSign), vOne);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(t0, _mm256_add_ps(t0, s0), b0));
+  }
+  for (; i < e; ++i) z[i] = roundf(x[i]);
+}
+
+template <int Mode>
+static __attribute__((target("avx2"))) void tfRoundModeF32Avx2_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  sd::LongType i = s;
+  for (; i + 32 <= e; i += 32) {
+    _mm256_storeu_ps(z + i, _mm256_round_ps(_mm256_loadu_ps(x + i), Mode));
+    _mm256_storeu_ps(z + i + 8, _mm256_round_ps(_mm256_loadu_ps(x + i + 8), Mode));
+    _mm256_storeu_ps(z + i + 16, _mm256_round_ps(_mm256_loadu_ps(x + i + 16), Mode));
+    _mm256_storeu_ps(z + i + 24, _mm256_round_ps(_mm256_loadu_ps(x + i + 24), Mode));
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_round_ps(_mm256_loadu_ps(x + i), Mode));
+  }
+  for (; i < e; ++i) {
+    if constexpr (Mode == (_MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC)) {
+      z[i] = floorf(x[i]);
+    } else if constexpr (Mode == (_MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC)) {
+      z[i] = ceilf(x[i]);
+    } else {
+      z[i] = rintf(x[i]);
+    }
+  }
+}
+
+static __attribute__((target("avx2"))) void tfClipF32Avx2_(
+    const float* x, float* z, float lo, float hi, sd::LongType s, sd::LongType e) {
+  const __m256 vLo = _mm256_set1_ps(lo);
+  const __m256 vHi = _mm256_set1_ps(hi);
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    __m256 r0 = _mm256_blendv_ps(v0, vLo, _mm256_cmp_ps(v0, vLo, _CMP_LT_OQ));
+    __m256 r1 = _mm256_blendv_ps(v1, vLo, _mm256_cmp_ps(v1, vLo, _CMP_LT_OQ));
+    r0 = _mm256_blendv_ps(r0, vHi, _mm256_cmp_ps(v0, vHi, _CMP_GT_OQ));
+    r1 = _mm256_blendv_ps(r1, vHi, _mm256_cmp_ps(v1, vHi, _CMP_GT_OQ));
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    __m256 r0 = _mm256_blendv_ps(v0, vLo, _mm256_cmp_ps(v0, vLo, _CMP_LT_OQ));
+    r0 = _mm256_blendv_ps(r0, vHi, _mm256_cmp_ps(v0, vHi, _CMP_GT_OQ));
+    _mm256_storeu_ps(z + i, r0);
+  }
+  for (; i < e; ++i) {
+    const float v = x[i];
+    z[i] = (v > hi) ? hi : ((v < lo) ? lo : v);
+  }
+}
+#elif defined(__aarch64__)
+static void tfRoundF32Neon_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    vst1q_f32(z + i, vrndaq_f32(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, vrndaq_f32(vld1q_f32(x + i + 4)));
+    vst1q_f32(z + i + 8, vrndaq_f32(vld1q_f32(x + i + 8)));
+    vst1q_f32(z + i + 12, vrndaq_f32(vld1q_f32(x + i + 12)));
+  }
+  for (; i + 4 <= e; i += 4) vst1q_f32(z + i, vrndaq_f32(vld1q_f32(x + i)));
+  for (; i < e; ++i) z[i] = roundf(x[i]);
+}
+
+static void tfFloorF32Neon_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    vst1q_f32(z + i, vrndmq_f32(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, vrndmq_f32(vld1q_f32(x + i + 4)));
+    vst1q_f32(z + i + 8, vrndmq_f32(vld1q_f32(x + i + 8)));
+    vst1q_f32(z + i + 12, vrndmq_f32(vld1q_f32(x + i + 12)));
+  }
+  for (; i + 4 <= e; i += 4) vst1q_f32(z + i, vrndmq_f32(vld1q_f32(x + i)));
+  for (; i < e; ++i) z[i] = floorf(x[i]);
+}
+
+static void tfCeilF32Neon_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    vst1q_f32(z + i, vrndpq_f32(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, vrndpq_f32(vld1q_f32(x + i + 4)));
+    vst1q_f32(z + i + 8, vrndpq_f32(vld1q_f32(x + i + 8)));
+    vst1q_f32(z + i + 12, vrndpq_f32(vld1q_f32(x + i + 12)));
+  }
+  for (; i + 4 <= e; i += 4) vst1q_f32(z + i, vrndpq_f32(vld1q_f32(x + i)));
+  for (; i < e; ++i) z[i] = ceilf(x[i]);
+}
+
+static void tfRintF32Neon_(const float* x, float* z, sd::LongType s, sd::LongType e) {
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    vst1q_f32(z + i, vrndiq_f32(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, vrndiq_f32(vld1q_f32(x + i + 4)));
+    vst1q_f32(z + i + 8, vrndiq_f32(vld1q_f32(x + i + 8)));
+    vst1q_f32(z + i + 12, vrndiq_f32(vld1q_f32(x + i + 12)));
+  }
+  for (; i + 4 <= e; i += 4) vst1q_f32(z + i, vrndiq_f32(vld1q_f32(x + i)));
+  for (; i < e; ++i) z[i] = rintf(x[i]);
+}
+
+static void tfClipF32Neon_(const float* x, float* z, float lo, float hi, sd::LongType s, sd::LongType e) {
+  const float32x4_t vLo = vdupq_n_f32(lo);
+  const float32x4_t vHi = vdupq_n_f32(hi);
+  sd::LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    const float32x4_t v1 = vld1q_f32(x + i + 4);
+    float32x4_t r0 = vbslq_f32(vcltq_f32(v0, vLo), vLo, v0);
+    float32x4_t r1 = vbslq_f32(vcltq_f32(v1, vLo), vLo, v1);
+    r0 = vbslq_f32(vcgtq_f32(v0, vHi), vHi, r0);
+    r1 = vbslq_f32(vcgtq_f32(v1, vHi), vHi, r1);
+    vst1q_f32(z + i, r0);
+    vst1q_f32(z + i + 4, r1);
+  }
+  for (; i + 4 <= e; i += 4) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    float32x4_t r0 = vbslq_f32(vcltq_f32(v0, vLo), vLo, v0);
+    r0 = vbslq_f32(vcgtq_f32(v0, vHi), vHi, r0);
+    vst1q_f32(z + i, r0);
+  }
+  for (; i < e; ++i) {
+    const float v = x[i];
+    z[i] = (v > hi) ? hi : ((v < lo) ? lo : v);
+  }
+}
+#endif
+
+static bool tryRunFastTransformSameF32_(int opNum, const void* hX, const sd::LongType* hXShapeInfo,
+                                        void* hZ, const sd::LongType* hZShapeInfo, void* extraParams) {
+  if (opNum != sd::transform::Round && opNum != sd::transform::Floor && opNum != sd::transform::Ceiling &&
+      !(opNum == sd::transform::ClipByValue && extraParams != nullptr)) {
+    return false;
+  }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (!tfHasAvx2_()) return false;
+#elif !defined(__aarch64__)
+  return false;
+#endif
+  if (!shape::isDenseRowMajor(hXShapeInfo) || !shape::isDenseRowMajor(hZShapeInfo)) return false;
+  const sd::LongType len = shape::length(hZShapeInfo);
+  if (len <= 0 || shape::length(hXShapeInfo) != len) return false;
+  const auto* x = static_cast<const float*>(hX);
+  auto* z = static_cast<float*>(hZ);
+  if (!tfSameOrDisjointF32_(x, z, len)) return false;
+
+  const float clipLo = (opNum == sd::transform::ClipByValue) ? static_cast<const float*>(extraParams)[0] : 0.0f;
+  const float clipHi = (opNum == sd::transform::ClipByValue) ? static_cast<const float*>(extraParams)[1] : 0.0f;
+  tfRunSpinOrParallelDo_(len, true, [&](sd::LongType tid, sd::LongType nT) {
+    const sd::LongType s = (tid * len) / nT;
+    const sd::LongType e = ((tid + 1) * len) / nT;
+    if (s >= e) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (opNum == sd::transform::Round) tfRoundF32Avx2_(x, z, s, e);
+    else if (opNum == sd::transform::Floor) tfRoundModeF32Avx2_<_MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC>(x, z, s, e);
+    else if (opNum == sd::transform::Ceiling) tfRoundModeF32Avx2_<_MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC>(x, z, s, e);
+    else tfClipF32Avx2_(x, z, clipLo, clipHi, s, e);
+#elif defined(__aarch64__)
+    if (opNum == sd::transform::Round) tfRoundF32Neon_(x, z, s, e);
+    else if (opNum == sd::transform::Floor) tfFloorF32Neon_(x, z, s, e);
+    else if (opNum == sd::transform::Ceiling) tfCeilF32Neon_(x, z, s, e);
+    else tfClipF32Neon_(x, z, clipLo, clipHi, s, e);
+#endif
+  });
+  return true;
+}
+
+static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::LongType* hXShapeInfo,
+                                          void* hZ, const sd::LongType* hZShapeInfo) {
+  if (opNum != sd::transform::Rint) return false;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (!tfHasAvx2_()) return false;
+#elif !defined(__aarch64__)
+  return false;
+#endif
+  if (!shape::isDenseRowMajor(hXShapeInfo) || !shape::isDenseRowMajor(hZShapeInfo)) return false;
+  const sd::LongType len = shape::length(hZShapeInfo);
+  if (len <= 0 || shape::length(hXShapeInfo) != len) return false;
+  const auto* x = static_cast<const float*>(hX);
+  auto* z = static_cast<float*>(hZ);
+  if (!tfSameOrDisjointF32_(x, z, len)) return false;
+
+  tfRunSpinOrParallelDo_(len, true, [&](sd::LongType tid, sd::LongType nT) {
+    const sd::LongType s = (tid * len) / nT;
+    const sd::LongType e = ((tid + 1) * len) / nT;
+    if (s >= e) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    tfRoundModeF32Avx2_<_MM_FROUND_CUR_DIRECTION | _MM_FROUND_NO_EXC>(x, z, s, e);
+#elif defined(__aarch64__)
+    tfRintF32Neon_(x, z, s, e);
+#endif
+  });
+  return true;
+}
+#endif
 
 }  // namespace
 
@@ -205,6 +450,12 @@ void NativeOpExecutioner::execTransformSame(sd::LaunchContext *lc, int opNum, co
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
   if (xType != zType)
     THROW_EXCEPTION("NativeOpExecutioner::execTransformSame requires X & Z to have the same type");
+#ifdef HAS_FLOAT32
+  if (xType == sd::DataType::FLOAT32 &&
+      tryRunFastTransformSameF32_(opNum, hX, hXShapeInfo, hZ, hZShapeInfo, extraParams)) {
+    return;
+  }
+#endif
 
   tfRunSpinOrParallelDo_(shape::length(hZShapeInfo), true, [&](sd::LongType thread_id, sd::LongType numThreads) {
     BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformSame,
@@ -226,6 +477,12 @@ void NativeOpExecutioner::execTransformStrict(sd::LaunchContext *lc, int opNum, 
   auto zType = sd::ArrayOptions::dataType(hZShapeInfo);
   if (!sd::DataTypeUtils::isR(xType) || xType != zType)
     THROW_EXCEPTION("NativeOpExecutioner::execTransformStrict requires matching floating types");
+#ifdef HAS_FLOAT32
+  if (xType == sd::DataType::FLOAT32 &&
+      tryRunFastTransformStrictF32_(opNum, hX, hXShapeInfo, hZ, hZShapeInfo)) {
+    return;
+  }
+#endif
   tfRunSpinOrParallelDo_(shape::length(hZShapeInfo), true, [&](sd::LongType thread_id, sd::LongType numThreads) {
     BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformStrict,
                           ::exec(opNum, hX, hXShapeInfo, hZ, hZShapeInfo, extraParams, thread_id, numThreads),

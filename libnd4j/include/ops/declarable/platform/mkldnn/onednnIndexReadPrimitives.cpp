@@ -115,14 +115,15 @@ Status indexedReorder(const ResolvedProgramCall& call, const IndexReadProgram& p
     allSlicesDense = isDenseTrailingSlice_(inputs.at(ordinal), tailRank);
   }
 
-  // Fast Path A: single-table dense C-order gather (unclamped, tupleDepth==0).
-  // Copies contiguous slices directly with memcpy/memset (parallelized when > 64KB),
-  // avoiding per-slice dnnl::reorder::execute barrier storms (100x-900x faster on
-  // Vision Encoder position embeddings and Prefill/Decode token embeddings) while
-  // remaining 100% storage-bit-exact for every dtype (including NaN payloads, FP8, INT64, BOOL).
+  // Fast Path A: single-table dense C-order gather (unclamped, tupleDepth==0), both tensor indices
+  // and literal iArg indices (e.g. ONNX Gather extracting real/imag channels from STFT [1,T,F,2]).
+  // Copies contiguous slices directly with typed strided loops or memcpy/memset (parallelized when > 64KB),
+  // avoiding per-slice visitIndexReadSlices/dnnl::reorder overhead while remaining 100% storage-bit-exact
+  // for every dtype (including NaN payloads, FP8, INT64, BOOL).
+  const bool fastPathAIndicesReady =
+      (!p.literalIndicesPresent && indices != nullptr) || (p.literalIndicesPresent && !p.literalIndices.empty());
   if (allSlicesDense && p.binding.dataInputs.size() == 1 && p.tupleDepth == 0 && !p.clampOutOfRange &&
-      !p.literalIndicesPresent && indices != nullptr && p.axis >= 0 &&
-      p.axis < static_cast<int>(p.tableShape.size())) {
+      fastPathAIndicesReady && p.axis >= 0 && p.axis < static_cast<int>(p.tableShape.size())) {
     NDArray* source = inputs.at(p.binding.dataInputs.at(0));
     if (source->rankOf() == static_cast<int>(p.tableShape.size()) && isDenseCOrder_(source) &&
         isDenseCOrder_(output)) {
@@ -132,11 +133,11 @@ Status indexedReorder(const ResolvedProgramCall& call, const IndexReadProgram& p
       const LongType axisSize = p.tableShape[axis];
       LongType innerElems = 1;
       for (size_t d = static_cast<size_t>(axis + 1); d < p.tableShape.size(); ++d) innerElems *= p.tableShape[d];
-      const LongType numIndices = indices->lengthOf();
+      const LongType numIndices =
+          p.literalIndicesPresent ? static_cast<LongType>(p.literalIndices.size()) : indices->lengthOf();
       if (outerSize > 0 && axisSize > 0 && innerElems > 0 &&
           outerSize * axisSize * innerElems == source->lengthOf() &&
           outerSize * numIndices * innerElems == output->lengthOf()) {
-        const bool idxDense = isDenseCOrder_(indices);
         LongType idxStack[64];
         std::vector<LongType> idxHeap;
         LongType* idxBuf = idxStack;
@@ -145,7 +146,13 @@ Status indexedReorder(const ResolvedProgramCall& call, const IndexReadProgram& p
           idxBuf = idxHeap.data();
         }
         bool anyBad = false;
-        if (idxDense) {
+        if (p.literalIndicesPresent) {
+          for (LongType i = 0; i < numIndices; ++i) {
+            const LongType v = p.literalIndices[static_cast<size_t>(i)];
+            idxBuf[i] = v;
+            if (v < 0 || v >= axisSize) anyBad = true;
+          }
+        } else if (isDenseCOrder_(indices)) {
           for (LongType i = 0; i < numIndices; ++i) {
             const LongType v = static_cast<LongType>(ids[i]);
             idxBuf[i] = v;
@@ -167,6 +174,43 @@ Status indexedReorder(const ResolvedProgramCall& call, const IndexReadProgram& p
         auto* dstBytes = static_cast<uint8_t*>(output->buffer());
         const size_t innerBytes = static_cast<size_t>(innerElems) * static_cast<size_t>(bytes);
         const size_t totalOutBytes = static_cast<size_t>(outerSize) * static_cast<size_t>(numIndices) * innerBytes;
+
+        // Specialized typed strided extract when gathering a single index along the last axis
+        // (e.g. STFT real/imag [1, T, F, 2] -> [1, T, F]): avoids per-element memcpy overhead.
+        if (outerSize > 1 && numIndices == 1 && innerElems == 1 &&
+            (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8)) {
+          const LongType idx = idxBuf[0];
+          if (idx < 0 || idx >= axisSize) {
+            std::memset(dstBytes, 0, totalOutBytes);
+            return Status::OK;
+          }
+          auto runTypedStrided = [&](auto tag) {
+            using RawT = decltype(tag);
+            const auto* srcT = reinterpret_cast<const RawT*>(srcBytes) + idx;
+            auto* dstT = reinterpret_cast<RawT*>(dstBytes);
+            auto copyChunk = [&](LongType oStart, LongType oStop) {
+              for (LongType o = oStart; o < oStop; ++o) {
+                dstT[o] = srcT[o * axisSize];
+              }
+            };
+            if (totalOutBytes <= 65536) {
+              copyChunk(0, outerSize);
+            } else {
+              auto func = PRAGMA_THREADS_FOR { copyChunk(start, stop); };
+              samediff::Threads::parallel_tad(func, 0, outerSize);
+            }
+          };
+          if (bytes == 4) {
+            runTypedStrided(uint32_t{});
+          } else if (bytes == 8) {
+            runTypedStrided(uint64_t{});
+          } else if (bytes == 2) {
+            runTypedStrided(uint16_t{});
+          } else {
+            runTypedStrided(uint8_t{});
+          }
+          return Status::OK;
+        }
 
         if (outerSize == 1) {
           auto copyRange = [&](LongType start, LongType stop) {
@@ -229,6 +273,133 @@ Status indexedReorder(const ResolvedProgramCall& call, const IndexReadProgram& p
             }
           };
           samediff::Threads::parallel_tad(func, 0, totalSlices);
+        }
+        return Status::OK;
+      }
+    }
+  }
+
+  // Fast Path A2: single-table, single-index gather along the LAST axis of a STRIDED (e.g. permuted)
+  // source tensor into a dense C-order output (e.g. Kokoro STFT -> permute [1,11,T,2] -> gather axis=3).
+  if (allSlicesDense && p.binding.dataInputs.size() == 1 && p.tupleDepth == 0 && !p.clampOutOfRange &&
+      fastPathAIndicesReady && p.axis >= 0 && p.axis == static_cast<int>(p.tableShape.size()) - 1 &&
+      (bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8)) {
+    NDArray* source = inputs.at(p.binding.dataInputs.at(0));
+    const int srcRank = source->rankOf();
+    const LongType numIndices =
+        p.literalIndicesPresent ? static_cast<LongType>(p.literalIndices.size()) : indices->lengthOf();
+    if (numIndices == 1 && srcRank == static_cast<int>(p.tableShape.size()) && srcRank >= 2 && srcRank <= 8 &&
+        isDenseCOrder_(output)) {
+      const LongType axisSize = p.tableShape[static_cast<size_t>(p.axis)];
+      LongType idx = 0;
+      if (p.literalIndicesPresent) {
+        idx = p.literalIndices[0];
+      } else if (isDenseCOrder_(indices)) {
+        idx = static_cast<LongType>(ids[0]);
+      } else {
+        std::vector<LongType> indexCoordinates;
+        kernelspec::indexReadCoordinates(0, p.indexOperandShape, indexCoordinates);
+        idx = static_cast<LongType>(ids[elementOffset(indices, indexCoordinates)]);
+      }
+      if (checkIds && (idx < 0 || idx >= axisSize))
+        THROW_EXCEPTION("oneDNN indexed reorder ran on an unadmitted call: a checked id lies outside its table");
+
+      LongType outerDims[8];
+      LongType outerStrides[8];
+      int effRank = 0;
+      LongType totalOut = 1;
+      for (int d = 0; d < p.axis; ++d) {
+        const LongType sz = p.tableShape[static_cast<size_t>(d)];
+        if (sz > 1) {
+          outerDims[effRank] = sz;
+          outerStrides[effRank] = source->stridesOf()[d];
+          ++effRank;
+        }
+        totalOut *= sz;
+      }
+      if (totalOut == output->lengthOf() && totalOut > 0) {
+        auto* dstBytes = static_cast<uint8_t*>(output->buffer());
+        const size_t totalOutBytes = static_cast<size_t>(totalOut) * static_cast<size_t>(bytes);
+        if (idx < 0 || idx >= axisSize) {
+          std::memset(dstBytes, 0, totalOutBytes);
+          return Status::OK;
+        }
+        const LongType axisOffset = idx * source->stridesOf()[p.axis];
+        const auto* srcBytes = static_cast<const uint8_t*>(source->buffer());
+        auto runStridedExtract = [&](auto tag) {
+          using RawT = decltype(tag);
+          const auto* srcT = reinterpret_cast<const RawT*>(srcBytes) + axisOffset;
+          auto* dstT = reinterpret_cast<RawT*>(dstBytes);
+          if (effRank == 0) {
+            dstT[0] = srcT[0];
+          } else if (effRank == 1) {
+            const LongType d0 = outerDims[0];
+            const LongType s0 = outerStrides[0];
+            auto copy1 = [&](LongType a, LongType b) {
+              for (LongType i = a; i < b; ++i) dstT[i] = srcT[i * s0];
+            };
+            if (totalOutBytes <= 65536) {
+              copy1(0, d0);
+            } else {
+              auto func = PRAGMA_THREADS_FOR { copy1(start, stop); };
+              samediff::Threads::parallel_tad(func, 0, d0);
+            }
+          } else if (effRank == 2) {
+            const LongType d0 = outerDims[0];
+            const LongType d1 = outerDims[1];
+            const LongType s0 = outerStrides[0];
+            const LongType s1 = outerStrides[1];
+            auto copy2Rows = [&](LongType rStart, LongType rStop) {
+              for (LongType i0 = rStart; i0 < rStop; ++i0) {
+                const RawT* rowIn = srcT + i0 * s0;
+                RawT* rowOut = dstT + i0 * d1;
+                for (LongType i1 = 0; i1 < d1; ++i1) rowOut[i1] = rowIn[i1 * s1];
+              }
+            };
+            if (totalOutBytes <= 65536) {
+              copy2Rows(0, d0);
+            } else if (d0 >= 8) {
+              auto func = PRAGMA_THREADS_FOR { copy2Rows(start, stop); };
+              samediff::Threads::parallel_tad(func, 0, d0);
+            } else {
+              auto func = PRAGMA_THREADS_FOR {
+                for (LongType flat = start; flat < stop; ++flat) {
+                  const LongType i0 = flat / d1;
+                  const LongType i1 = flat % d1;
+                  dstT[flat] = srcT[i0 * s0 + i1 * s1];
+                }
+              };
+              samediff::Threads::parallel_tad(func, 0, totalOut);
+            }
+          } else {
+            auto copyGen = [&](LongType a, LongType b) {
+              for (LongType flat = a; flat < b; ++flat) {
+                LongType rem = flat;
+                LongType off = 0;
+                for (int d = effRank - 1; d >= 0; --d) {
+                  const LongType c = rem % outerDims[d];
+                  rem /= outerDims[d];
+                  off += c * outerStrides[d];
+                }
+                dstT[flat] = srcT[off];
+              }
+            };
+            if (totalOutBytes <= 65536) {
+              copyGen(0, totalOut);
+            } else {
+              auto func = PRAGMA_THREADS_FOR { copyGen(start, stop); };
+              samediff::Threads::parallel_tad(func, 0, totalOut);
+            }
+          }
+        };
+        if (bytes == 4) {
+          runStridedExtract(uint32_t{});
+        } else if (bytes == 8) {
+          runStridedExtract(uint64_t{});
+        } else if (bytes == 2) {
+          runStridedExtract(uint16_t{});
+        } else {
+          runStridedExtract(uint8_t{});
         }
         return Status::OK;
       }

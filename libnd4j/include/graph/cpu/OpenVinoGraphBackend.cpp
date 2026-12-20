@@ -610,7 +610,9 @@ static void storeOvArtifactBuildMeta(const std::string& artifactIdentity,
                                      std::shared_ptr<const OvArtifactBuildMeta> meta) {
   if (artifactIdentity.empty() || !meta) return;
   std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
-  ovBuildMetaCacheMap()[artifactIdentity] = std::move(meta);
+  auto& map = ovBuildMetaCacheMap();
+  if (map.size() > 512) map.clear();
+  map[artifactIdentity] = std::move(meta);
 }
 
 static std::unordered_map<std::string, std::shared_ptr<const OvArtifactPortMeta>>& ovPortMetaCacheMap() {
@@ -644,7 +646,7 @@ static std::shared_ptr<OvBoundRequestState> getOvBoundRequestState(const ov::Inf
   {
     std::lock_guard<std::mutex> lock(ovBoundStateMutex());
     auto& map = ovBoundStateMap();
-    if (map.size() > 4096) map.clear();
+    if (map.size() > 512) map.clear();
     auto& slot = map[reqPtr];
     if (!slot) slot = std::make_shared<OvBoundRequestState>();
     state = slot;
@@ -746,7 +748,7 @@ static std::shared_ptr<const OvArtifactPortMeta> getOvArtifactPortMeta(
     {
       std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
       auto& map = ovPortMetaCacheMap();
-      if (map.size() > 4096) map.clear();
+      if (map.size() > 512) map.clear();
       map[artifactIdentity] = meta;
     }
   }

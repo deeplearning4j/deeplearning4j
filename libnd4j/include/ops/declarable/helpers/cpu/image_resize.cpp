@@ -276,6 +276,34 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
   const sd::LongType totalWork = totalRows * outWidth * channels;
   const bool unitChan = (inC == 1 && outC == 1);
 
+  if (totalRows == 1 && outWidth > 1) {
+    const sd::LongType inY = resizeNearestAxisIndex<Scaler>(0, st.heightScale, nearestMode, inHeight);
+    const T* srcRow = input + inY * inH;
+    Z* dstRow = target;
+    imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+      if (unitChan) {
+        for (sd::LongType x = xStart; x < xStop; ++x) {
+          const T* srcPix = srcRow + inXOffPtr[x];
+          Z* dstPix = dstRow + x * outW;
+          if constexpr (std::is_same<T, Z>::value) {
+            std::memcpy(dstPix, srcPix, static_cast<size_t>(channels) * sizeof(T));
+          } else {
+            for (sd::LongType e = 0; e < channels; ++e) dstPix[e] = static_cast<Z>(srcPix[e]);
+          }
+        }
+      } else {
+        for (sd::LongType x = xStart; x < xStop; ++x) {
+          const T* srcPix = srcRow + inXOffPtr[x];
+          Z* dstPix = dstRow + x * outW;
+          for (sd::LongType e = 0; e < channels; ++e) {
+            dstPix[e * outC] = static_cast<Z>(srcPix[e * inC]);
+          }
+        }
+      }
+    });
+    return;
+  }
+
   imgResizeRunSpinOrParallel_(totalRows, totalWork, [=](sd::LongType start, sd::LongType stop) {
     for (sd::LongType row = start; row < stop; ++row) {
       const sd::LongType b = row / outHeight;
@@ -881,6 +909,47 @@ static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, ND
 
   auto res = computeSpans(transformationKernel, outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
   if (res != sd::Status::OK) return res;
+
+  // 1D horizontal-only resize (inputHeight == 1 && outHeight == 1, e.g. Kokoro audio upsampling):
+  // the vertical span has size 1 with normalized weight 1.0, so intermediate[b,0,x,c] == static_cast<C>(input[b,0,x,c]).
+  // Skip intermediate allocation and gatherRows completely, and parallelize directly across batchSize * outWidth.
+  if (inputHeight == 1 && outHeight == 1) {
+    const int spanSize = colSpans._spanSize;
+    const int* colStarts = colSpans._starts->template bufferAsT<int>();
+    const C* colWeights = colSpans._weights->template bufferAsT<C>();
+    const X* imagePtr = input->template bufferAsT<X>();
+    Z* outPtr = output->template bufferAsT<Z>();
+    const sd::LongType inB = input->strideAt(0);
+    const sd::LongType inW = input->strideAt(2);
+    const sd::LongType inC = input->strideAt(3);
+    const sd::LongType outB = output->strideAt(0);
+    const sd::LongType outW = output->strideAt(2);
+    const sd::LongType outC = output->strideAt(3);
+    const sd::LongType totalCols = batchSize * outWidth;
+    const sd::LongType totalWork = totalCols * channels * std::max<sd::LongType>(1, spanSize);
+    imgResizeRunSpinOrParallel_(totalCols, totalWork, [=](sd::LongType start, sd::LongType stop) {
+      for (sd::LongType idx = start; idx < stop; ++idx) {
+        const sd::LongType b = idx / outWidth;
+        const sd::LongType x = idx % outWidth;
+        const int xStart = colStarts[x];
+        const int realSpanSize = math::sd_min(xStart + spanSize, static_cast<int>(inputWidth)) - xStart;
+        const C* weightsStart = colWeights + x * spanSize;
+        const C* weightsEnd = weightsStart + realSpanSize;
+        const X* inBase = imagePtr + b * inB + static_cast<sd::LongType>(xStart) * inW;
+        Z* outPix = outPtr + b * outB + x * outW;
+        for (sd::LongType c = 0; c < channels; ++c) {
+          C sum = C(0);
+          const X* pixel = inBase + c * inC;
+          for (const C* wPtr = weightsStart; wPtr != weightsEnd; ++wPtr, pixel += inW) {
+            sum += *wPtr * static_cast<C>(*pixel);
+          }
+          outPix[c * outC] = static_cast<Z>(sum);
+        }
+      }
+    });
+    return sd::Status::OK;
+  }
+
   Spans rowSpans;
   res = computeSpans(transformationKernel, outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
 

@@ -39,6 +39,7 @@
     NOT_EXCLUDED(OP_swish_mul_bp) || NOT_EXCLUDED(OP_fused_gemm_swiglu_bp) || \
     NOT_EXCLUDED(OP_rms_norm_linear_bp) || NOT_EXCLUDED(OP_mean_square_bp)
 
+#include <execution/Threads.h>
 #include <ops/declarable/headers/llm.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/FlashAttentionHelper.h>
@@ -1420,6 +1421,92 @@ CUSTOM_OP_IMPL(mean_square, 1, 1, false, 0, 0) {
     auto output = OUTPUT_VARIABLE(0);
 
     bool keepDims = block.getIArguments()->size() > 0 ? INT_ARG(0) != 0 : true;
+
+#if !defined(__CUDACC__) && !defined(SD_CUDA)
+    // Zero-allocation fused row-sum-of-squares CPU fast path for dense C-order FLOAT32/DOUBLE:
+    // eliminates allocating and scanning a full-size temporary `(*input) * (*input)` tensor
+    // (33x 15 MB temporaries per Kokoro vocoder inference).
+    if (Environment::getInstance().isCPU() && !input->isEmpty() && !output->isEmpty() && input->rankOf() >= 1 &&
+        input->dataType() == output->dataType() &&
+        (input->dataType() == DataType::FLOAT32 || input->dataType() == DataType::DOUBLE) &&
+        !input->hasPaddedBuffer() && !output->hasPaddedBuffer() &&
+        shape::isDenseRowMajor(input->shapeInfo()) && shape::isDenseRowMajor(output->shapeInfo())) {
+        const LongType inner = input->sizeAt(input->rankOf() - 1);
+        const LongType outer = output->lengthOf();
+        if (inner > 0 && outer > 0 && outer * inner == input->lengthOf()) {
+            NDArray::preparePrimaryUse({output}, {input});
+            if (input->dataType() == DataType::FLOAT32) {
+                const float* inPtr = static_cast<const float*>(input->bufferWithOffset(0));
+                float* outPtr = static_cast<float*>(output->bufferWithOffset(0));
+                const float invInner = 1.0f / static_cast<float>(inner);
+                auto runRows = [&](LongType rStart, LongType rStop) {
+                    for (LongType r = rStart; r < rStop; ++r) {
+                        const float* row = inPtr + r * inner;
+                        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                        LongType j = 0;
+                        for (; j + 4 <= inner; j += 4) {
+                            const float v0 = row[j];
+                            const float v1 = row[j + 1];
+                            const float v2 = row[j + 2];
+                            const float v3 = row[j + 3];
+                            s0 += v0 * v0;
+                            s1 += v1 * v1;
+                            s2 += v2 * v2;
+                            s3 += v3 * v3;
+                        }
+                        float sum = (s0 + s1) + (s2 + s3);
+                        for (; j < inner; ++j) {
+                            const float v = row[j];
+                            sum += v * v;
+                        }
+                        outPtr[r] = sum * invInner;
+                    }
+                };
+                if (outer <= 1 || outer * inner <= 16384) {
+                    runRows(0, outer);
+                } else {
+                    auto func = PRAGMA_THREADS_FOR { runRows(start, stop); };
+                    samediff::Threads::parallel_tad(func, 0, outer);
+                }
+            } else {
+                const double* inPtr = static_cast<const double*>(input->bufferWithOffset(0));
+                double* outPtr = static_cast<double*>(output->bufferWithOffset(0));
+                const double invInner = 1.0 / static_cast<double>(inner);
+                auto runRows = [&](LongType rStart, LongType rStop) {
+                    for (LongType r = rStart; r < rStop; ++r) {
+                        const double* row = inPtr + r * inner;
+                        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+                        LongType j = 0;
+                        for (; j + 4 <= inner; j += 4) {
+                            const double v0 = row[j];
+                            const double v1 = row[j + 1];
+                            const double v2 = row[j + 2];
+                            const double v3 = row[j + 3];
+                            s0 += v0 * v0;
+                            s1 += v1 * v1;
+                            s2 += v2 * v2;
+                            s3 += v3 * v3;
+                        }
+                        double sum = (s0 + s1) + (s2 + s3);
+                        for (; j < inner; ++j) {
+                            const double v = row[j];
+                            sum += v * v;
+                        }
+                        outPtr[r] = sum * invInner;
+                    }
+                };
+                if (outer <= 1 || outer * inner <= 16384) {
+                    runRows(0, outer);
+                } else {
+                    auto func = PRAGMA_THREADS_FOR { runRows(start, stop); };
+                    samediff::Threads::parallel_tad(func, 0, outer);
+                }
+            }
+            NDArray::registerPrimaryUse({output}, {input});
+            return Status::OK;
+        }
+    }
+#endif
 
     // mean(x * x) along last dimension
     NDArray* squared = (*input) * (*input);

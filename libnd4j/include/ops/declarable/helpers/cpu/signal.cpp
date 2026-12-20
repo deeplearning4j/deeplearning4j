@@ -25,7 +25,13 @@
 #include <execution/Threads.h>
 #include <ops/declarable/helpers/signal.h>
 #include <system/Environment.h>
+#include <type_traits>
 #include <vector>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -185,6 +191,169 @@ void dft(LaunchContext* context, NDArray* input, int axis,
                           SD_FLOAT_TYPES);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool sigHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void stftRangeAvx2F32_(
+    const float* signalPtr, const float* windowPtr, const float* cosData, const float* sinData,
+    float* outputPtr, sd::LongType signalLength, sd::LongType numFrames, int frameStep,
+    int frameLength, sd::LongType numBins, sd::LongType t0, sd::LongType t1) {
+  std::vector<float> fb(static_cast<size_t>(frameLength) * 8);
+  float* fbPtr = fb.data();
+  const float* sigRows[8];
+  float* outPtrs[8];
+  alignas(32) float rOut[8];
+  alignas(32) float iOut[8];
+
+  sd::LongType t = t0;
+  for (; t + 8 <= t1; t += 8) {
+    for (int lane = 0; lane < 8; ++lane) {
+      const sd::LongType tl = t + lane;
+      const sd::LongType b = tl / numFrames;
+      const sd::LongType f = tl % numFrames;
+      sigRows[lane] = signalPtr + b * signalLength + f * frameStep;
+      outPtrs[lane] = outputPtr + (b * numFrames + f) * numBins * 2;
+    }
+    if (windowPtr != nullptr) {
+      for (int n = 0; n < frameLength; ++n) {
+        const float w = windowPtr[n];
+        float* dst = fbPtr + static_cast<size_t>(n) * 8;
+        for (int lane = 0; lane < 8; ++lane) {
+          dst[lane] = sigRows[lane][n] * w;
+        }
+      }
+    } else {
+      for (int n = 0; n < frameLength; ++n) {
+        float* dst = fbPtr + static_cast<size_t>(n) * 8;
+        for (int lane = 0; lane < 8; ++lane) {
+          dst[lane] = sigRows[lane][n];
+        }
+      }
+    }
+    for (sd::LongType k = 0; k < numBins; ++k) {
+      const float* cRow = cosData + k * frameLength;
+      const float* sRow = sinData + k * frameLength;
+      __m256 vReal = _mm256_setzero_ps();
+      __m256 vImag = _mm256_setzero_ps();
+      for (int n = 0; n < frameLength; ++n) {
+        const __m256 vFn = _mm256_loadu_ps(fbPtr + static_cast<size_t>(n) * 8);
+        vReal = _mm256_add_ps(vReal, _mm256_mul_ps(vFn, _mm256_set1_ps(cRow[n])));
+        vImag = _mm256_add_ps(vImag, _mm256_mul_ps(vFn, _mm256_set1_ps(sRow[n])));
+      }
+      _mm256_store_ps(rOut, vReal);
+      _mm256_store_ps(iOut, vImag);
+      for (int lane = 0; lane < 8; ++lane) {
+        outPtrs[lane][k * 2] = rOut[lane];
+        outPtrs[lane][k * 2 + 1] = iOut[lane];
+      }
+    }
+  }
+  for (; t < t1; ++t) {
+    const sd::LongType b = t / numFrames;
+    const sd::LongType f = t % numFrames;
+    const float* sigRow = signalPtr + b * signalLength + f * frameStep;
+    for (int i = 0; i < frameLength; ++i) {
+      fbPtr[i] = windowPtr != nullptr ? (sigRow[i] * windowPtr[i]) : sigRow[i];
+    }
+    float* outFrame = outputPtr + (b * numFrames + f) * numBins * 2;
+    for (sd::LongType k = 0; k < numBins; ++k) {
+      const float* cRow = cosData + k * frameLength;
+      const float* sRow = sinData + k * frameLength;
+      float sumReal = 0.0f;
+      float sumImag = 0.0f;
+      for (int n = 0; n < frameLength; ++n) {
+        const float fn = fbPtr[n];
+        sumReal += fn * cRow[n];
+        sumImag += fn * sRow[n];
+      }
+      outFrame[k * 2] = sumReal;
+      outFrame[k * 2 + 1] = sumImag;
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void stftRangeNeonF32_(
+    const float* signalPtr, const float* windowPtr, const float* cosData, const float* sinData,
+    float* outputPtr, sd::LongType signalLength, sd::LongType numFrames, int frameStep,
+    int frameLength, sd::LongType numBins, sd::LongType t0, sd::LongType t1) {
+  std::vector<float> fb(static_cast<size_t>(frameLength) * 4);
+  float* fbPtr = fb.data();
+  const float* sigRows[4];
+  float* outPtrs[4];
+  alignas(16) float rOut[4];
+  alignas(16) float iOut[4];
+
+  sd::LongType t = t0;
+  for (; t + 4 <= t1; t += 4) {
+    for (int lane = 0; lane < 4; ++lane) {
+      const sd::LongType tl = t + lane;
+      const sd::LongType b = tl / numFrames;
+      const sd::LongType f = tl % numFrames;
+      sigRows[lane] = signalPtr + b * signalLength + f * frameStep;
+      outPtrs[lane] = outputPtr + (b * numFrames + f) * numBins * 2;
+    }
+    if (windowPtr != nullptr) {
+      for (int n = 0; n < frameLength; ++n) {
+        const float w = windowPtr[n];
+        float* dst = fbPtr + static_cast<size_t>(n) * 4;
+        for (int lane = 0; lane < 4; ++lane) {
+          dst[lane] = sigRows[lane][n] * w;
+        }
+      }
+    } else {
+      for (int n = 0; n < frameLength; ++n) {
+        float* dst = fbPtr + static_cast<size_t>(n) * 4;
+        for (int lane = 0; lane < 4; ++lane) {
+          dst[lane] = sigRows[lane][n];
+        }
+      }
+    }
+    for (sd::LongType k = 0; k < numBins; ++k) {
+      const float* cRow = cosData + k * frameLength;
+      const float* sRow = sinData + k * frameLength;
+      float32x4_t vReal = vdupq_n_f32(0.0f);
+      float32x4_t vImag = vdupq_n_f32(0.0f);
+      for (int n = 0; n < frameLength; ++n) {
+        const float32x4_t vFn = vld1q_f32(fbPtr + static_cast<size_t>(n) * 4);
+        vReal = vaddq_f32(vReal, vmulq_f32(vFn, vdupq_n_f32(cRow[n])));
+        vImag = vaddq_f32(vImag, vmulq_f32(vFn, vdupq_n_f32(sRow[n])));
+      }
+      vst1q_f32(rOut, vReal);
+      vst1q_f32(iOut, vImag);
+      for (int lane = 0; lane < 4; ++lane) {
+        outPtrs[lane][k * 2] = rOut[lane];
+        outPtrs[lane][k * 2 + 1] = iOut[lane];
+      }
+    }
+  }
+  for (; t < t1; ++t) {
+    const sd::LongType b = t / numFrames;
+    const sd::LongType f = t % numFrames;
+    const float* sigRow = signalPtr + b * signalLength + f * frameStep;
+    for (int i = 0; i < frameLength; ++i) {
+      fbPtr[i] = windowPtr != nullptr ? (sigRow[i] * windowPtr[i]) : sigRow[i];
+    }
+    float* outFrame = outputPtr + (b * numFrames + f) * numBins * 2;
+    for (sd::LongType k = 0; k < numBins; ++k) {
+      const float* cRow = cosData + k * frameLength;
+      const float* sRow = sinData + k * frameLength;
+      float sumReal = 0.0f;
+      float sumImag = 0.0f;
+      for (int n = 0; n < frameLength; ++n) {
+        const float fn = fbPtr[n];
+        sumReal += fn * cRow[n];
+        sumImag += fn * sRow[n];
+      }
+      outFrame[k * 2] = sumReal;
+      outFrame[k * 2 + 1] = sumImag;
+    }
+  }
+}
+#endif
+
 template <typename T>
 static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
                    NDArray* window, int frameLength, bool onesided, NDArray* output) {
@@ -202,24 +371,73 @@ static void stft_(LaunchContext* context, NDArray* signal, int frameStep,
     const bool useTwiddle = (totalFrames > 1) && (static_cast<sd::LongType>(numBins) * frameLength <= 262144);
     std::vector<T> cosTab;
     std::vector<T> sinTab;
+    const T* cosData = nullptr;
+    const T* sinData = nullptr;
     if (useTwiddle) {
-        cosTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
-        sinTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
-        runSignalRange_(numBins, frameLength * 8, [&](sd::LongType k0, sd::LongType k1) {
-            for (sd::LongType k = k0; k < k1; ++k) {
-                T* cRow = cosTab.data() + k * frameLength;
-                T* sRow = sinTab.data() + k * frameLength;
-                for (int n = 0; n < frameLength; ++n) {
-                    const T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
-                    cRow[n] = std::cos(angle);
-                    sRow[n] = std::sin(angle);
-                }
+        if constexpr (std::is_same<T, float>::value) {
+            thread_local int cachedFrameLen = -1;
+            thread_local sd::LongType cachedNumBins = -1;
+            thread_local std::vector<float> cachedCos;
+            thread_local std::vector<float> cachedSin;
+            if (cachedFrameLen != frameLength || cachedNumBins != numBins) {
+                cachedCos.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+                cachedSin.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+                runSignalRange_(numBins, frameLength * 8, [&](sd::LongType k0, sd::LongType k1) {
+                    for (sd::LongType k = k0; k < k1; ++k) {
+                        float* cRow = cachedCos.data() + k * frameLength;
+                        float* sRow = cachedSin.data() + k * frameLength;
+                        for (int n = 0; n < frameLength; ++n) {
+                            const float angle = static_cast<float>(-2.0 * M_PI * k * n / frameLength);
+                            cRow[n] = std::cos(angle);
+                            sRow[n] = std::sin(angle);
+                        }
+                    }
+                });
+                cachedFrameLen = frameLength;
+                cachedNumBins = numBins;
             }
-        });
+            cosData = cachedCos.data();
+            sinData = cachedSin.data();
+        } else {
+            cosTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+            sinTab.resize(static_cast<size_t>(numBins) * static_cast<size_t>(frameLength));
+            runSignalRange_(numBins, frameLength * 8, [&](sd::LongType k0, sd::LongType k1) {
+                for (sd::LongType k = k0; k < k1; ++k) {
+                    T* cRow = cosTab.data() + k * frameLength;
+                    T* sRow = sinTab.data() + k * frameLength;
+                    for (int n = 0; n < frameLength; ++n) {
+                        const T angle = static_cast<T>(-2.0 * M_PI * k * n / frameLength);
+                        cRow[n] = std::cos(angle);
+                        sRow[n] = std::sin(angle);
+                    }
+                }
+            });
+            cosData = cosTab.data();
+            sinData = sinTab.data();
+        }
     }
 
-    const T* cosData = useTwiddle ? cosTab.data() : nullptr;
-    const T* sinData = useTwiddle ? sinTab.data() : nullptr;
+    if constexpr (std::is_same<T, float>::value) {
+        if (useTwiddle) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            if (sigHasAvx2_()) {
+                runSignalRange_(totalFrames, static_cast<sd::LongType>(numBins) * frameLength * 2,
+                                [&](sd::LongType t0, sd::LongType t1) {
+                    stftRangeAvx2F32_(signalPtr, windowPtr, cosData, sinData, outputPtr,
+                                      signalLength, numFrames, frameStep, frameLength, numBins, t0, t1);
+                });
+                return;
+            }
+#elif defined(__aarch64__)
+            runSignalRange_(totalFrames, static_cast<sd::LongType>(numBins) * frameLength * 2,
+                            [&](sd::LongType t0, sd::LongType t1) {
+                stftRangeNeonF32_(signalPtr, windowPtr, cosData, sinData, outputPtr,
+                                  signalLength, numFrames, frameStep, frameLength, numBins, t0, t1);
+            });
+            return;
+#endif
+        }
+    }
     runSignalRange_(totalFrames, static_cast<sd::LongType>(numBins) * frameLength * (useTwiddle ? 2 : 16),
                     [&](sd::LongType t0, sd::LongType t1) {
         std::vector<T> frame(static_cast<size_t>(frameLength));

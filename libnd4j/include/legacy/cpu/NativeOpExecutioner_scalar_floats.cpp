@@ -388,6 +388,98 @@ static void scDispatchContig_(const T* x, T* z, float s, sd::LongType len, bool 
   samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
+#if defined(HAS_INT32)
+template <int Op>
+static __attribute__((target("avx2"))) void scRangeAvx2I32_(
+    const int32_t* x, int32_t* z, int32_t s, sd::LongType start, sd::LongType stop) {
+  const __m256i vs = _mm256_set1_epi32(s);
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+    const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 8));
+    const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 16));
+    const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 24));
+    __m256i r0, r1, r2, r3;
+    if constexpr (Op == 0) {
+      r0 = _mm256_add_epi32(v0, vs); r1 = _mm256_add_epi32(v1, vs);
+      r2 = _mm256_add_epi32(v2, vs); r3 = _mm256_add_epi32(v3, vs);
+    } else if constexpr (Op == 1) {
+      r0 = _mm256_sub_epi32(v0, vs); r1 = _mm256_sub_epi32(v1, vs);
+      r2 = _mm256_sub_epi32(v2, vs); r3 = _mm256_sub_epi32(v3, vs);
+    } else if constexpr (Op == 2) {
+      r0 = _mm256_mullo_epi32(v0, vs); r1 = _mm256_mullo_epi32(v1, vs);
+      r2 = _mm256_mullo_epi32(v2, vs); r3 = _mm256_mullo_epi32(v3, vs);
+    } else {
+      r0 = _mm256_sub_epi32(vs, v0); r1 = _mm256_sub_epi32(vs, v1);
+      r2 = _mm256_sub_epi32(vs, v2); r3 = _mm256_sub_epi32(vs, v3);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i), r0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i + 8), r1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i + 16), r2);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i + 24), r3);
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i));
+    __m256i r0;
+    if constexpr (Op == 0) r0 = _mm256_add_epi32(v0, vs);
+    else if constexpr (Op == 1) r0 = _mm256_sub_epi32(v0, vs);
+    else if constexpr (Op == 2) r0 = _mm256_mullo_epi32(v0, vs);
+    else r0 = _mm256_sub_epi32(vs, v0);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i), r0);
+  }
+  for (; i < stop; ++i) {
+    const uint32_t ux = static_cast<uint32_t>(x[i]);
+    const uint32_t us = static_cast<uint32_t>(s);
+    if constexpr (Op == 0) z[i] = static_cast<int32_t>(ux + us);
+    else if constexpr (Op == 1) z[i] = static_cast<int32_t>(ux - us);
+    else if constexpr (Op == 2) z[i] = static_cast<int32_t>(ux * us);
+    else z[i] = static_cast<int32_t>(us - ux);
+  }
+}
+
+static void scDispatchContigI32_(const int32_t* x, int32_t* z, int32_t s, sd::LongType len, bool allowParallelism,
+                                 void (*rangeFn)(const int32_t*, int32_t*, int32_t, sd::LongType, sd::LongType)) {
+  if (!allowParallelism || len <= 8192) {
+    rangeFn(x, z, s, 0, len);
+    return;
+  }
+  struct SpinCtx {
+    const int32_t* x;
+    int32_t* z;
+    int32_t s;
+    sd::LongType len;
+    int numTasks;
+    void (*fn)(const int32_t*, int32_t*, int32_t, sd::LongType, sd::LongType);
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->len / c->numTasks;
+    const sd::LongType rem = c->len % c->numTasks;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) c->fn(c->x, c->z, c->s, st, en);
+  };
+  if (len <= 65536) {
+    const int numTasks = static_cast<int>(std::min<sd::LongType>(8, std::max<sd::LongType>(2, (len + 4095) / 4096)));
+    SpinCtx ctx{x, z, s, len, numTasks, rangeFn};
+    if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    if (len <= 32768) {
+      rangeFn(x, z, s, 0, len);
+      return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(scPhysicalThreads_(len, 8192));
+    if (numTasks > 1) {
+      SpinCtx ctx{x, z, s, len, numTasks, rangeFn};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  const sd::LongType numThreads = scPhysicalThreads_(len, 8192);
+  auto func = PRAGMA_THREADS_FOR { rangeFn(x, z, s, start, stop); };
+  samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
+}
+#endif
+
 static bool tryFastScalarAvx2_(int opNum, sd::DataType xType, const void* hX, const sd::LongType* hXShapeInfo,
                                void* hZ, const sd::LongType* hZShapeInfo, const void* hScalar,
                                sd::LongType zLen, bool allowParallelism) {
@@ -452,6 +544,22 @@ static bool tryFastScalarAvx2_(int opNum, sd::DataType xType, const void* hX, co
       case 3: scDispatchContig_(x, z, s, zLen, allowParallelism, scRangeAvx2Bf16_<3>); return true;
       case 4: scDispatchContig_(x, z, s, zLen, allowParallelism, scRangeAvx2Bf16_<4>); return true;
       case 5: scDispatchContig_(x, z, s, zLen, allowParallelism, scRangeAvx2Bf16_<5>); return true;
+      default: return false;
+    }
+  }
+#endif
+#if defined(HAS_INT32)
+  if (xType == sd::DataType::INT32 && scHasAvx2_() &&
+      (opKind == 0 || opKind == 1 || opKind == 2 || opKind == 4)) {
+    const auto* x = reinterpret_cast<const int32_t*>(hX);
+    auto* z = reinterpret_cast<int32_t*>(hZ);
+    if (hX != hZ && !scDisjointRanges_(x, z, zLen)) return false;
+    const int32_t s = *reinterpret_cast<const int32_t*>(hScalar);
+    switch (opKind) {
+      case 0: scDispatchContigI32_(x, z, s, zLen, allowParallelism, scRangeAvx2I32_<0>); return true;
+      case 1: scDispatchContigI32_(x, z, s, zLen, allowParallelism, scRangeAvx2I32_<1>); return true;
+      case 2: scDispatchContigI32_(x, z, s, zLen, allowParallelism, scRangeAvx2I32_<2>); return true;
+      case 4: scDispatchContigI32_(x, z, s, zLen, allowParallelism, scRangeAvx2I32_<4>); return true;
       default: return false;
     }
   }

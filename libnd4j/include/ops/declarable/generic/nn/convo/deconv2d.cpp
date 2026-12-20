@@ -43,12 +43,19 @@
 #include <ops/declarable/helpers/widened_gradient_operands.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
+#include <list>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
-#if defined(__aarch64__)
+#include <vector>
+#if !defined(__CUDACC__) && defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
 #endif
 
 namespace sd {
@@ -154,6 +161,210 @@ bool deconvIsDenseC_(NDArray* arr) {
     expected *= sz;
   }
   return true;
+}
+
+uint64_t deconv1dFastHash64_(const void* data, size_t bytes) {
+  uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+  uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+  uint64_t h2 = 0x94d049bb133111ebULL;
+  uint64_t h3 = 0x517cc1b727220a95ULL;
+  const auto* p = static_cast<const uint8_t*>(data);
+  size_t i = 0;
+  for (; i + 32 <= bytes; i += 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p + i, 8);
+    std::memcpy(&w1, p + i + 8, 8);
+    std::memcpy(&w2, p + i + 16, 8);
+    std::memcpy(&w3, p + i + 24, 8);
+    h0 = (h0 ^ w0) * 0x9e3779b185ebca87ULL;
+    h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4fULL;
+    h2 = (h2 ^ w2) * 0x165667b19e3779f9ULL;
+    h3 = (h3 ^ w3) * 0x85ebca77c2b2ae63ULL;
+  }
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h0 = (h0 ^ w) * 0x9e3779b185ebca87ULL;
+  }
+  for (; i < bytes; ++i) {
+    h1 = (h1 ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+  }
+  uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebULL) ^ (h2 * 0xbf58476d1ce4e5b9ULL) ^ (h3 * 0x517cc1b727220a95ULL);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h;
+}
+
+static inline void deconv1dWidenHalfRowToF32_(const uint16_t* __restrict src, float* __restrict dst, LongType n) {
+  LongType i = 0;
+#if !defined(__CUDACC__) && defined(__F16C__) && defined(__AVX2__)
+  for (; i + 8 <= n; i += 8) {
+    __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h8));
+  }
+#elif !defined(__CUDACC__) && defined(__aarch64__)
+  for (; i + 4 <= n; i += 4) {
+    float16x4_t h4 = vreinterpret_f16_u16(vld1_u16(src + i));
+    vst1q_f32(dst + i, vcvt_f32_f16(h4));
+  }
+#endif
+  const auto* hPtr = reinterpret_cast<const float16*>(src);
+  for (; i < n; ++i) {
+    dst[i] = static_cast<float>(hPtr[i]);
+  }
+}
+
+static inline void deconv1dWidenBf16RowToF32_(const uint16_t* __restrict src, float* __restrict dst, LongType n) {
+  for (LongType i = 0; i < n; ++i) {
+    const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
+}
+
+class Deconv1dWidenedWeightCache_ {
+ public:
+  static constexpr size_t kMaxBytes = 32ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxEntries = 16;
+
+  struct Entry {
+    const void* weightPtr = nullptr;
+    DataType srcType = DataType::HALF;
+    LongType iC = 0;
+    LongType oC = 0;
+    LongType kW = 0;
+    LongType sIc = 0;
+    LongType sOc = 0;
+    LongType sKw = 0;
+    bool asTransposed = false;  // true => [iC, oC * kW], false => [oC * kW, iC]
+    size_t userBytes = 0;
+    uint64_t userHash = 0;
+    std::vector<float> packed;
+  };
+
+  float* getOrPackStrided(const void* wPtr, DataType srcType, LongType iC, LongType oC, LongType kW, LongType sIc,
+                          LongType sOc, LongType sKw, bool asTransposed) {
+    const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
+    const size_t userBytes = elems * sizeof(uint16_t);
+    const size_t packedBytes = elems * sizeof(float);
+    const uint64_t userHash = deconv1dFastHash64_(wPtr, userBytes);
+    auto mapIt = _byPtr.find(wPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->srcType == srcType && it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc &&
+            it->sOc == sOc && it->sKw == sKw && it->asTransposed == asTransposed) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (it->userBytes != userBytes || it->userHash != userHash) {
+            packAndWidenStrided(wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, it->packed);
+            it->userBytes = userBytes;
+            it->userHash = userHash;
+          }
+          return it->packed.data();
+        }
+      }
+    }
+    std::vector<float> packed(elems);
+    packAndWidenStrided(wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, packed);
+    while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, userBytes, userHash,
+                          std::move(packed)});
+    _byPtr[wPtr].push_back(_lru.begin());
+    _totalBytes += packedBytes;
+    return _lru.front().packed.data();
+  }
+
+  static void packAndWidenStrided(const void* wPtr, DataType srcType, LongType iC, LongType oC, LongType kW,
+                                  LongType sIc, LongType sOc, LongType sKw, bool asTransposed,
+                                  std::vector<float>& dst) {
+    const auto* src16 = static_cast<const uint16_t*>(wPtr);
+    const bool isHalf = (srcType == DataType::HALF);
+    const LongType totalElems = iC * oC * kW;
+    if (asTransposed) {
+      // Backing buffer is contiguous [iC, oC * kW] (dense wFormat==1 OR ONNX ConvTranspose_weightsPerm
+      // permuted view): pure parallel SIMD widen with zero permute!
+      const LongType rowLen = oC * kW;
+      deconv2dRunSpinOrParallel_(iC, totalElems * 2, [&](LongType start, LongType stop) {
+        for (LongType ic = start; ic < stop; ++ic) {
+          if (isHalf) {
+            deconv1dWidenHalfRowToF32_(src16 + ic * rowLen, dst.data() + ic * rowLen, rowLen);
+          } else {
+            deconv1dWidenBf16RowToF32_(src16 + ic * rowLen, dst.data() + ic * rowLen, rowLen);
+          }
+        }
+      });
+    } else if (sIc == 1) {
+      // iC is contiguous: parallel fused permute + SIMD row widen into [oC * kW, iC].
+      const LongType totalRows = oC * kW;
+      deconv2dRunSpinOrParallel_(totalRows, totalElems * 2, [&](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
+          const LongType oc = row / kW;
+          const LongType kw = row % kW;
+          const uint16_t* sRow = src16 + oc * sOc + kw * sKw;
+          float* dRow = dst.data() + row * iC;
+          if (isHalf) {
+            deconv1dWidenHalfRowToF32_(sRow, dRow, iC);
+          } else {
+            deconv1dWidenBf16RowToF32_(sRow, dRow, iC);
+          }
+        }
+      });
+    } else {
+      // General strided gather + widen into [oC * kW, iC].
+      const LongType totalRows = oC * kW;
+      const auto* hPtr = reinterpret_cast<const float16*>(src16);
+      deconv2dRunSpinOrParallel_(totalRows, totalElems * 2, [&](LongType start, LongType stop) {
+        for (LongType row = start; row < stop; ++row) {
+          const LongType oc = row / kW;
+          const LongType kw = row % kW;
+          const LongType base = oc * sOc + kw * sKw;
+          float* dRow = dst.data() + row * iC;
+          if (isHalf) {
+            for (LongType ic = 0; ic < iC; ++ic) {
+              dRow[ic] = static_cast<float>(hPtr[base + ic * sIc]);
+            }
+          } else {
+            for (LongType ic = 0; ic < iC; ++ic) {
+              const uint32_t bits = static_cast<uint32_t>(src16[base + ic * sIc]) << 16;
+              std::memcpy(dRow + ic, &bits, sizeof(float));
+            }
+          }
+        }
+      });
+    }
+  }
+
+ private:
+
+  void evictBack() {
+    auto lastIt = std::prev(_lru.end());
+    _totalBytes -= lastIt->packed.size() * sizeof(float);
+    auto mapIt = _byPtr.find(lastIt->weightPtr);
+    if (mapIt != _byPtr.end()) {
+      auto& vec = mapIt->second;
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == lastIt) {
+          vec[i] = vec.back();
+          vec.pop_back();
+          break;
+        }
+      }
+      if (vec.empty()) _byPtr.erase(mapIt);
+    }
+    _lru.erase(lastIt);
+  }
+
+  std::list<Entry> _lru;
+  std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
+  size_t _totalBytes = 0;
+};
+
+Deconv1dWidenedWeightCache_& deconv1dWidenedWeightCache_() {
+  static thread_local Deconv1dWidenedWeightCache_ cache;
+  return cache;
 }
 
 template <typename T>
@@ -283,35 +494,86 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, co
 
   // Prepare weights for direct GEMM: [oC*kW, iC] * [iC, tw] -> [oC*kW, tw].
   // For ONNX wFormat==1 ([iC, oC, 1, kW]), weights is already contiguous [iC, oC*kW] so
-  // transX=true avoids copying/transposing weights altogether.
+  // transX=true avoids copying/transposing weights altogether. When weights are stored in
+  // HALF/BFLOAT16 (e.g. .sdz FP16 weight quantization), fuse SIMD widen + layout pack once
+  // into the content-hash-verified thread-local cache (eliminating ~38ms scalar cast+dup).
+  NDArray* weightsCast = nullptr;
   NDArray* weightsCopy = nullptr;
   NDArray* w2d = nullptr;
   bool transW = false;
   std::vector<LongType> w2dTransShape = {iC, colRows};
   std::vector<LongType> w2dDirectShape = {colRows, iC};
-  if (wFormat == 1 && deconvIsDenseC_(weights)) {
-    w2d = weights->reshape('c', w2dTransShape, false);
-    transW = true;
-  } else if (wFormat == 1) {
-    weightsCopy = weights->dup('c');
-    w2d = weightsCopy->reshape('c', w2dTransShape, false);
-    transW = true;
-  } else if (wFormat == 0) {
-    // [1, kW, oC, iC] -> [oC, 1, kW, iC]
-    std::vector<LongType> perm0 = {2, 0, 1, 3};
-    NDArray* wp = weights->permute(perm0, false, false);
-    weightsCopy = wp->dup('c');
-    delete wp;
-    w2d = weightsCopy->reshape('c', w2dDirectShape, false);
-    transW = false;
-  } else {
-    // [iC, 1, kW, oC] -> [oC, 1, kW, iC]
-    std::vector<LongType> perm2 = {3, 1, 2, 0};
-    NDArray* wp = weights->permute(perm2, false, false);
-    weightsCopy = wp->dup('c');
-    delete wp;
-    w2d = weightsCopy->reshape('c', w2dDirectShape, false);
-    transW = false;
+  bool usedFastWiden = false;
+  std::vector<float> transientWidenedW;
+  if constexpr (std::is_same<T, float>::value) {
+    const DataType wDt = weights->dataType();
+    if ((wDt == DataType::HALF || wDt == DataType::BFLOAT16) && !weights->hasPaddedBuffer() &&
+        weights->rankOf() == 4 && weights->lengthOf() == iC * oC * kW &&
+        (wFormat == 0 || wFormat == 1 || wFormat == 2)) {
+      int axKw = 1, axOc = 2, axIc = 3;
+      if (wFormat == 1) {
+        axIc = 0; axOc = 1; axKw = 3;
+      } else if (wFormat == 2) {
+        axIc = 0; axKw = 2; axOc = 3;
+      }
+      if (weights->sizeAt(axKw) == kW && weights->sizeAt(axOc) == oC && weights->sizeAt(axIc) == iC) {
+        const LongType sKw = weights->strideAt(axKw);
+        const LongType sOc = weights->strideAt(axOc);
+        const LongType sIc = weights->strideAt(axIc);
+        if (sKw >= 0 && sOc >= 0 && sIc >= 0) {
+          const bool isContigIcOcKw = (kW == 1 || sKw == 1) && (oC == 1 || sOc == kW) && (iC == 1 || sIc == oC * kW);
+          const LongType maxOff = (iC - 1) * sIc + (oC - 1) * sOc + (kW - 1) * sKw;
+          const LongType totalElems = iC * oC * kW;
+          const void* wBase = weights->bufferWithOffset(0);
+          float* packedPtr = nullptr;
+          if (maxOff == totalElems - 1) {
+            packedPtr = deconv1dWidenedWeightCache_().getOrPackStrided(wBase, wDt, iC, oC, kW, sIc, sOc, sKw,
+                                                                       isContigIcOcKw);
+          } else {
+            transientWidenedW.resize(static_cast<size_t>(totalElems));
+            Deconv1dWidenedWeightCache_::packAndWidenStrided(wBase, wDt, iC, oC, kW, sIc, sOc, sKw, isContigIcOcKw,
+                                                             transientWidenedW);
+            packedPtr = transientWidenedW.data();
+          }
+          if (isContigIcOcKw) {
+            w2d = new NDArray(packedPtr, 'c', w2dTransShape, DataType::FLOAT32, ctx, false);
+            transW = true;
+          } else {
+            w2d = new NDArray(packedPtr, 'c', w2dDirectShape, DataType::FLOAT32, ctx, false);
+            transW = false;
+          }
+          usedFastWiden = true;
+        }
+      }
+    }
+  }
+  if (!usedFastWiden) {
+    weightsCast = (weights->dataType() != output->dataType()) ? weights->cast(output->dataType()) : nullptr;
+    NDArray* wSrc = weightsCast != nullptr ? weightsCast : weights;
+    if (wFormat == 1 && deconvIsDenseC_(wSrc)) {
+      w2d = wSrc->reshape('c', w2dTransShape, false);
+      transW = true;
+    } else if (wFormat == 1) {
+      weightsCopy = wSrc->dup('c');
+      w2d = weightsCopy->reshape('c', w2dTransShape, false);
+      transW = true;
+    } else if (wFormat == 0) {
+      // [1, kW, oC, iC] -> [oC, 1, kW, iC]
+      std::vector<LongType> perm0 = {2, 0, 1, 3};
+      NDArray* wp = wSrc->permute(perm0, false, false);
+      weightsCopy = wp->dup('c');
+      delete wp;
+      w2d = weightsCopy->reshape('c', w2dDirectShape, false);
+      transW = false;
+    } else {
+      // [iC, 1, kW, oC] -> [oC, 1, kW, iC]
+      std::vector<LongType> perm2 = {3, 1, 2, 0};
+      NDArray* wp = wSrc->permute(perm2, false, false);
+      weightsCopy = wp->dup('c');
+      delete wp;
+      w2d = weightsCopy->reshape('c', w2dDirectShape, false);
+      transW = false;
+    }
   }
 
   const size_t maxTileColBytes = sd::detail::cpuConv1dTileColBytes();
@@ -438,57 +700,72 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, co
         const TileBounds_& tb = tiles[tileIdx];
         const bool hasInterior = (tb.jIntBegin < tb.jIntEnd);
         const T zeroT = static_cast<T>(0);
-        deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
-          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
-            T* outRow = outBatch + oc * oW;
-            const T* colCh = colPtr + oc * kW * tw;
-            const T bVal = fuseBias ? biasPtr[oc] : zeroT;
-
-            // 1. Write-only contiguous interior (99.9%+ of output, exact kw=r + kw=r+sW + ... + bias order).
-            if (hasInterior) {
-              if (R == 2) {
-                deconv1dWriteInteriorR2_<T>(outRow, colCh, tw, iw0, sW, pW, tb.jIntBegin, tb.jIntEnd, fuseBias, bVal);
-              } else {
-                for (LongType j = tb.jIntBegin; j < tb.jIntEnd; ++j) {
-                  T* dst = outRow + (iw0 + j) * sW - pW;
-                  for (LongType r = 0; r < sW; ++r) {
-                    T acc = zeroT;
-                    for (LongType m = 0; m < R; ++m) {
-                      acc += colCh[(r + m * sW) * tw + (j - m)];
-                    }
-                    if (fuseBias) acc += bVal;
-                    dst[r] = acc;
-                  }
+        auto writeInteriorRange = [&](T* outRow, const T* colCh, T bVal, LongType jStart, LongType jStop) {
+          if (R == 2) {
+            deconv1dWriteInteriorR2_<T>(outRow, colCh, tw, iw0, sW, pW, jStart, jStop, fuseBias, bVal);
+          } else {
+            for (LongType j = jStart; j < jStop; ++j) {
+              T* dst = outRow + (iw0 + j) * sW - pW;
+              for (LongType r = 0; r < sW; ++r) {
+                T acc = zeroT;
+                for (LongType m = 0; m < R; ++m) {
+                  acc += colCh[(r + m * sW) * tw + (j - m)];
                 }
-              }
-            }
-
-            // 2. Tiny boundary/seam scatter (only outputs strictly outside [oIntBegin, oIntEnd)).
-            for (LongType kw = 0; kw < kW; ++kw) {
-              const T* colRow = colCh + kw * tw;
-              const LongType baseO = kw - pW + iw0 * sW;
-              LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
-              LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
-              if (jStart < 0) jStart = 0;
-              if (jStart > tw) jStart = tw;
-              if (jEnd < jStart) jEnd = jStart;
-              if (jEnd > tw) jEnd = tw;
-              if (!hasInterior) {
-                for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
-              } else {
-                // Skip the interior range [oIntBegin, oIntEnd) in O(1): only visit the <= R edge indices.
-                LongType jSkipBegin = (tb.oIntBegin <= baseO) ? 0 : (tb.oIntBegin - baseO + sW - 1) / sW;
-                LongType jSkipEnd = (tb.oIntEnd <= baseO) ? 0 : (tb.oIntEnd - baseO + sW - 1) / sW;
-                if (jSkipBegin < jStart) jSkipBegin = jStart;
-                if (jSkipBegin > jEnd) jSkipBegin = jEnd;
-                if (jSkipEnd < jSkipBegin) jSkipEnd = jSkipBegin;
-                if (jSkipEnd > jEnd) jSkipEnd = jEnd;
-                for (LongType j = jStart; j < jSkipBegin; ++j) outRow[baseO + j * sW] += colRow[j];
-                for (LongType j = jSkipEnd; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+                if (fuseBias) acc += bVal;
+                dst[r] = acc;
               }
             }
           }
-        });
+        };
+        auto writeSeams = [&](T* outRow, const T* colCh) {
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const T* colRow = colCh + kw * tw;
+            const LongType baseO = kw - pW + iw0 * sW;
+            LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+            LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+            if (jStart < 0) jStart = 0;
+            if (jStart > tw) jStart = tw;
+            if (jEnd < jStart) jEnd = jStart;
+            if (jEnd > tw) jEnd = tw;
+            if (!hasInterior) {
+              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            } else {
+              // Skip the interior range [oIntBegin, oIntEnd) in O(1): only visit the <= R edge indices.
+              LongType jSkipBegin = (tb.oIntBegin <= baseO) ? 0 : (tb.oIntBegin - baseO + sW - 1) / sW;
+              LongType jSkipEnd = (tb.oIntEnd <= baseO) ? 0 : (tb.oIntEnd - baseO + sW - 1) / sW;
+              if (jSkipBegin < jStart) jSkipBegin = jStart;
+              if (jSkipBegin > jEnd) jSkipBegin = jEnd;
+              if (jSkipEnd < jSkipBegin) jSkipEnd = jSkipBegin;
+              if (jSkipEnd > jEnd) jSkipEnd = jEnd;
+              for (LongType j = jStart; j < jSkipBegin; ++j) outRow[baseO + j * sW] += colRow[j];
+              for (LongType j = jSkipEnd; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            }
+          }
+        };
+        if (oC >= 8) {
+          deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+            for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+              T* outRow = outBatch + oc * oW;
+              const T* colCh = colPtr + oc * kW * tw;
+              const T bVal = fuseBias ? biasPtr[oc] : zeroT;
+              if (hasInterior) writeInteriorRange(outRow, colCh, bVal, tb.jIntBegin, tb.jIntEnd);
+              writeSeams(outRow, colCh);
+            }
+          });
+        } else {
+          const LongType jLen = hasInterior ? (tb.jIntEnd - tb.jIntBegin) : 0;
+          for (LongType oc = 0; oc < oC; ++oc) {
+            T* outRow = outBatch + oc * oW;
+            const T* colCh = colPtr + oc * kW * tw;
+            const T bVal = fuseBias ? biasPtr[oc] : zeroT;
+            if (hasInterior) {
+              deconv2dRunSpinOrParallel_(jLen, jLen * kW * 2, [&](LongType offStart, LongType offEnd) {
+                writeInteriorRange(outRow, colCh, bVal, tb.jIntBegin + offStart, tb.jIntBegin + offEnd);
+              });
+            }
+            writeSeams(outRow, colCh);
+          }
+        }
       } else {
         deconv2dRunSpinOrParallel_(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
           for (LongType oc = ocStart; oc < ocEnd; ++oc) {
@@ -546,6 +823,7 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, co
   delete ownedColTile;
   delete w2d;
   delete weightsCopy;
+  delete weightsCast;
 }
 
 }  // namespace
@@ -633,7 +911,7 @@ CUSTOM_OP_IMPL(deconv2d, 2, 1, false, 0, 9) {
       iH == 1 && oH == 1 && kH == 1 && pH == 0 && sH == 1 && dH == 1 &&
       sW > 0 && dW > 0 && bS > 0 && iC > 0 && iW > 0 && oC > 0 && oW > 0 && kW > 0 &&
       (computeDt == DataType::FLOAT32 || computeDt == DataType::DOUBLE) &&
-      input->dataType() == computeDt && weights->dataType() == computeDt &&
+      input->dataType() == computeDt && DataTypeUtils::isR(weights->dataType()) &&
       deconvIsDenseC_(input) && deconvIsDenseC_(target.get()) &&
       target.get()->dataBuffer() != input->dataBuffer() &&
       target.get()->dataBuffer() != weights->dataBuffer() &&

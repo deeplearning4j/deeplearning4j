@@ -89,6 +89,7 @@
 #include "onednnConvolution.h"
 #include "mkldnnUtils.h"
 
+#include <execution/Threads.h>
 #include <graph/kernelspec/ConvolutionPadding.h>
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/OneDnnNumerics.h>
@@ -96,18 +97,32 @@
 #include <graph/kernelspec/RowDispatch.h>
 #include <helpers/MKLDNNStream.h>
 
+#if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <oneapi/dnnl/dnnl_threadpool.h>
+#endif
+
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <list>
 #include <string>
+#include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 using namespace dnnl;
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace platforms {
 
@@ -352,6 +367,7 @@ struct OneDnnConvThreadScratch {
   OneDnnConvScratchBuffer src;
   OneDnnConvScratchBuffer dst;
   OneDnnConvScratchBuffer nonDenseWeights;
+  OneDnnConvScratchBuffer scratchpad;
 };
 
 OneDnnConvThreadScratch& oneDnnConvThreadScratch() {
@@ -365,7 +381,7 @@ OneDnnConvThreadScratch& oneDnnConvThreadScratch() {
 // while strictly capping total retained weight bytes and re-packing on in-place mutation.
 class OneDnnPackedWeightCache {
  public:
-  static constexpr size_t kMaxBytes = 256ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 512;
 
   struct Entry {
@@ -379,19 +395,28 @@ class OneDnnPackedWeightCache {
 
   dnnl::memory& getOrPack(const void* weightPtr, const dnnl::memory::desc& wDesc, size_t userBytes, uint64_t userHash,
                           const dnnl::engine& engine, const dnnl::stream& stream, dnnl::memory& wUserMem,
-                          const dnnl::reorder& wReorder) {
+                          const dnnl::reorder& wReorder, size_t wReorderScratchBytes,
+                          dnnl::memory& wReorderScratchMem, OneDnnConvScratchBuffer& scratchBuf) {
+    auto execReorder = [&](dnnl::memory& dstMem) {
+      std::vector<uint8_t> transientSp;
+      dnnl_exec_arg_t wArgs[3];
+      int nWArgs = 0;
+      wArgs[nWArgs++] = {DNNL_ARG_FROM, wUserMem.get()};
+      wArgs[nWArgs++] = {DNNL_ARG_TO, dstMem.get()};
+      if (wReorderScratchBytes > 0) {
+        wReorderScratchMem.set_data_handle(scratchBuf.acquire(wReorderScratchBytes, transientSp));
+        wArgs[nWArgs++] = {DNNL_ARG_SCRATCHPAD, wReorderScratchMem.get()};
+      }
+      const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), nWArgs, wArgs);
+      if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+    };
     auto mapIt = _byPtr.find(weightPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->wDesc == wDesc) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
           if (it->userBytes != userBytes || it->userHash != userHash) {
-            const dnnl_exec_arg_t wArgs[2] = {
-                {DNNL_ARG_FROM, wUserMem.get()},
-                {DNNL_ARG_TO, it->packedMem.get()},
-            };
-            const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
-            if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+            execReorder(it->packedMem);
             it->userBytes = userBytes;
             it->userHash = userHash;
           }
@@ -401,12 +426,7 @@ class OneDnnPackedWeightCache {
     }
     const size_t packedBytes = wDesc.get_size();
     dnnl::memory packedMem(wDesc, engine);
-    const dnnl_exec_arg_t wArgs[2] = {
-        {DNNL_ARG_FROM, wUserMem.get()},
-        {DNNL_ARG_TO, packedMem.get()},
-    };
-    const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
-    if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
+    execReorder(packedMem);
 
     while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
@@ -447,6 +467,596 @@ OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
 }
 
 //////////////////////////////////////////////////////////////////////////
+// Fast 1D strided FP32 deconvolution via oneDNN's own dnnl_sgemm + tiled
+// write-only col2im.
+//
+// Why this exists inside OneDnnConvolutionPrimitive (rather than calling
+// dnnl::deconvolution_forward for strided 1D FP32 deconvs):
+// Upstream oneDNN 3.8.1's brgemm_convolution_bwd_strided_t has two compounding
+// bugs whenever sW > 1 and oW % sW == 0 has a large prime factor (e.g. Kokoro
+// iSTFT oW = 72620 = 20 * 3631, oW = 71420 = 20 * 3571, Piper HiFi-GAN
+// oW = 150016 = 512 * 293):
+//   1) jit_brgemm_conv_bwd_utils.cpp enforces `iw % spb == 0` when
+//      `has_uneven_iw == false`, collapsing `iw_block` down to 20 (M=4) and
+//      exploding `nb_iw` to 3,631.
+//   2) jit_brgemm_conv_bwd_strided.cpp checks `if (kw_f == jcp.kw && kw_s == 0) break;`
+//      instead of `kw_s == sw`, so for sw = 1..sW-1 the loop NEVER breaks and
+//      walks all `nb_iw` blocks twice in pd_t::init and twice in create_kernels
+//      (~271 ms primitive creation + ~26.4 ms execution for a 0.06 GFLOP op).
+// Running oneDNN's own row-major SGEMM (`dnnl_threadpool_interop_sgemm` /
+// `dnnl_sgemm`) with zero-copy tiled input (`ldb = iW`), hash-verified packed
+// weights, and disjoint write-only col2im stays 100% inside the oneDNN helper
+// with 0 ms cold start and ~0.4-0.6 ms total runtime regardless of oW.
+class OneDnnDeconv1dPackedWeightCache {
+ public:
+  static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxEntries = 64;
+
+  struct Entry {
+    const void* weightPtr = nullptr;
+    LongType iC = 0;
+    LongType oC = 0;
+    LongType kW = 0;
+    LongType sIc = 0;
+    LongType sOc = 0;
+    LongType sKw = 0;
+    size_t userBytes = 0;
+    uint64_t userHash = 0;
+    std::vector<float> packed;  // [oC * kW, iC] row-major
+  };
+
+  const float* getOrPackStrided(const float* wPtr, LongType iC, LongType oC, LongType kW, LongType sIc, LongType sOc,
+                                LongType sKw) {
+    const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
+    const size_t userBytes = elems * sizeof(float);
+    const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
+    auto mapIt = _byPtr.find(wPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc && it->sOc == sOc && it->sKw == sKw) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (it->userBytes != userBytes || it->userHash != userHash) {
+            packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, it->packed);
+            it->userBytes = userBytes;
+            it->userHash = userHash;
+          }
+          return it->packed.data();
+        }
+      }
+    }
+    std::vector<float> packed(elems);
+    packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, packed);
+    while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sIc, sOc, sKw, userBytes, userHash, std::move(packed)});
+    _byPtr[wPtr].push_back(_lru.begin());
+    _totalBytes += userBytes;
+    return _lru.front().packed.data();
+  }
+
+  static void packWeightsStrided(const float* src, LongType iC, LongType oC, LongType kW, LongType sIc, LongType sOc,
+                                 LongType sKw, std::vector<float>& dst) {
+    if (sIc == 1) {
+      const size_t rowBytes = static_cast<size_t>(iC) * sizeof(float);
+      for (LongType oc = 0; oc < oC; ++oc) {
+        for (LongType kw = 0; kw < kW; ++kw) {
+          std::memcpy(dst.data() + (oc * kW + kw) * iC, src + oc * sOc + kw * sKw, rowBytes);
+        }
+      }
+    } else {
+      for (LongType oc = 0; oc < oC; ++oc) {
+        for (LongType kw = 0; kw < kW; ++kw) {
+          float* dstRow = dst.data() + (oc * kW + kw) * iC;
+          const float* srcBase = src + oc * sOc + kw * sKw;
+          for (LongType ic = 0; ic < iC; ++ic) {
+            dstRow[ic] = srcBase[ic * sIc];
+          }
+        }
+      }
+    }
+  }
+
+ private:
+
+  void evictBack() {
+    auto lastIt = std::prev(_lru.end());
+    _totalBytes -= lastIt->userBytes;
+    auto mapIt = _byPtr.find(lastIt->weightPtr);
+    if (mapIt != _byPtr.end()) {
+      auto& vec = mapIt->second;
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == lastIt) {
+          vec[i] = vec.back();
+          vec.pop_back();
+          break;
+        }
+      }
+      if (vec.empty()) _byPtr.erase(mapIt);
+    }
+    _lru.erase(lastIt);
+  }
+
+  std::list<Entry> _lru;
+  std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
+  size_t _totalBytes = 0;
+};
+
+OneDnnDeconv1dPackedWeightCache& oneDnnDeconv1dWeightCache() {
+  static thread_local OneDnnDeconv1dPackedWeightCache cache;
+  return cache;
+}
+
+template <typename Fn>
+void oneDnnDeconv1dParallel(LongType totalRows, LongType totalWork, Fn&& fn) {
+  if (totalRows <= 0) return;
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 65536;
+#else
+  constexpr LongType kInlineThreshold = 8192;
+#endif
+  if (totalRows <= 1 || totalWork <= kInlineThreshold) {
+    fn(0, totalRows);
+    return;
+  }
+  const LongType envMax =
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalRows;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalRows / c->numTasks;
+    const LongType rem = c->totalRows % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalRows, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalRows, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+
+static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const float* __restrict colCh, LongType tw,
+                                                 LongType iw0, LongType sW, LongType pW, LongType jBegin, LongType jEnd,
+                                                 bool fuseBias, float bVal) {
+  LongType j = jBegin;
+#if defined(__aarch64__)
+  if (sW == 4 || sW == 8) {
+    const float32x4_t vZero = vdupq_n_f32(0.0f);
+    const float32x4_t vBias = vdupq_n_f32(bVal);
+    auto transpose4x4 = [](float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t r3,
+                           float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+      const float32x4_t t0 = vtrn1q_f32(r0, r1);
+      const float32x4_t t1 = vtrn2q_f32(r0, r1);
+      const float32x4_t t2 = vtrn1q_f32(r2, r3);
+      const float32x4_t t3 = vtrn2q_f32(r2, r3);
+      c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+      c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+      c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+      c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+    };
+    if (sW == 4) {
+      for (; j + 4 <= jEnd; j += 4) {
+        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 4 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 5 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 6 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 7 * tw + j - 1));
+        if (fuseBias) {
+          a0 = vaddq_f32(a0, vBias);
+          a1 = vaddq_f32(a1, vBias);
+          a2 = vaddq_f32(a2, vBias);
+          a3 = vaddq_f32(a3, vBias);
+        }
+        float32x4_t o0, o1, o2, o3;
+        transpose4x4(a0, a1, a2, a3, o0, o1, o2, o3);
+        float* dst = outRow + (iw0 + j) * 4 - pW;
+        vst1q_f32(dst + 0, o0);
+        vst1q_f32(dst + 4, o1);
+        vst1q_f32(dst + 8, o2);
+        vst1q_f32(dst + 12, o3);
+      }
+    } else {
+      for (; j + 4 <= jEnd; j += 4) {
+        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 8 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 9 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 12 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 13 * tw + j - 1));
+        float32x4_t a6 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 6 * tw + j)), vld1q_f32(colCh + 14 * tw + j - 1));
+        float32x4_t a7 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 7 * tw + j)), vld1q_f32(colCh + 15 * tw + j - 1));
+        if (fuseBias) {
+          a0 = vaddq_f32(a0, vBias);
+          a1 = vaddq_f32(a1, vBias);
+          a2 = vaddq_f32(a2, vBias);
+          a3 = vaddq_f32(a3, vBias);
+          a4 = vaddq_f32(a4, vBias);
+          a5 = vaddq_f32(a5, vBias);
+          a6 = vaddq_f32(a6, vBias);
+          a7 = vaddq_f32(a7, vBias);
+        }
+        float32x4_t lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
+        transpose4x4(a0, a1, a2, a3, lo0, lo1, lo2, lo3);
+        transpose4x4(a4, a5, a6, a7, hi0, hi1, hi2, hi3);
+        float* dst = outRow + (iw0 + j) * 8 - pW;
+        vst1q_f32(dst + 0, lo0);
+        vst1q_f32(dst + 4, hi0);
+        vst1q_f32(dst + 8, lo1);
+        vst1q_f32(dst + 12, hi1);
+        vst1q_f32(dst + 16, lo2);
+        vst1q_f32(dst + 20, hi2);
+        vst1q_f32(dst + 24, lo3);
+        vst1q_f32(dst + 28, hi3);
+      }
+    }
+  }
+#endif
+  for (; j < jEnd; ++j) {
+    float* dst = outRow + (iw0 + j) * sW - pW;
+    if (fuseBias) {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = ((0.0f + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)]) + bVal;
+      }
+    } else {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = (0.0f + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)];
+      }
+    }
+  }
+}
+
+bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
+  if (!region.channelsFirst) return false;
+  if (region.spatial != 1 && region.spatial != 2) return false;
+  if (region.spatial == 2) {
+    if (region.spatialInput[0] != 1 || region.spatialOutput[0] != 1 || region.kernel[0] != 1 ||
+        region.strides[0] != 1 || region.padsBegin[0] != 0 || region.dilations[0] != 1) {
+      return false;
+    }
+  }
+  const int ax = region.spatial - 1;
+  const LongType kW = region.kernel[ax];
+  const LongType sW = region.strides[ax];
+  const LongType pW = region.padsBegin[ax];
+  const LongType dW = region.dilations[ax];
+  const LongType iW = region.spatialInput[ax];
+  const LongType oW = region.spatialOutput[ax];
+  if (dW != 1 || sW <= 1 || kW < 1 || pW < 0 || iW < 1 || oW < 1) return false;
+  if (region.weightLayout < 0 || region.weightLayout > 2) return false;
+  if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (bias != nullptr && bias->dataType() != DataType::FLOAT32) return false;
+  if (!oneDnnConvIsDenseC(x) || w == nullptr || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
+  if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
+
+  const LongType bS = x->sizeAt(0);
+  const LongType iC = x->sizeAt(1);
+  const LongType oC = z->sizeAt(1);
+  if (bS < 1 || iC < 1 || oC < 1) return false;
+  if (x->lengthOf() != bS * iC * iW || w->lengthOf() != iC * oC * kW || z->lengthOf() != bS * oC * oW) return false;
+  if (bias != nullptr && bias->lengthOf() != oC) return false;
+
+  // Resolve weight axis indices and strides (handles both dense wFormat 0/1/2 AND
+  // permuted views such as ONNX ConvTranspose_weightsPerm = permute([iC,oC,1,kW], {2,3,1,0})).
+  int axKw = 0, axOc = 0, axIc = 0;
+  if (region.spatial == 2) {
+    if (w->rankOf() != 4) return false;
+    if (region.weightLayout == 0) {
+      axKw = 1; axOc = 2; axIc = 3;
+    } else if (region.weightLayout == 1) {
+      axIc = 0; axOc = 1; axKw = 3;
+    } else {
+      axIc = 0; axKw = 2; axOc = 3;
+    }
+  } else {
+    if (w->rankOf() != 3) return false;
+    if (region.weightLayout == 0) {
+      axKw = 0; axOc = 1; axIc = 2;
+    } else if (region.weightLayout == 1) {
+      axIc = 0; axOc = 1; axKw = 2;
+    } else {
+      axIc = 0; axKw = 1; axOc = 2;
+    }
+  }
+  if (w->sizeAt(axKw) != kW || w->sizeAt(axOc) != oC || w->sizeAt(axIc) != iC) return false;
+  const LongType sKw = w->strideAt(axKw);
+  const LongType sOc = w->strideAt(axOc);
+  const LongType sIc = w->strideAt(axIc);
+  if (sKw < 0 || sOc < 0 || sIc < 0) return false;
+
+  const float* inBase = static_cast<const float*>(x->bufferWithOffset(0));
+  const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
+  const float* biasPtr = bias != nullptr ? static_cast<const float*>(bias->bufferWithOffset(0)) : nullptr;
+  float* outBase = static_cast<float*>(z->bufferWithOffset(0));
+  const bool fuseBias = (biasPtr != nullptr);
+
+  const LongType colRows = oC * kW;
+  char transA = 'N';
+  const float* wPtrA = nullptr;
+  dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+  std::vector<float> transientPackedW;
+  const bool isContigIcOcKw = (kW == 1 || sKw == 1) && (oC == 1 || sOc == kW) && (iC == 1 || sIc == oC * kW);
+  const bool isContigOcKwIc = (iC == 1 || sIc == 1) && (kW == 1 || sKw == iC) && (oC == 1 || sOc == kW * iC);
+  if (isContigIcOcKw) {
+    // Contiguous [iC, oC * kW] row-major in memory (both dense wFormat==1 AND
+    // ONNX ConvTranspose_weightsPerm permuted view): zero-copy transA='T'!
+    transA = 'T';
+    wPtrA = wRaw;
+    lda = static_cast<dnnl_dim_t>(colRows);
+  } else if (isContigOcKwIc) {
+    // Already contiguous [oC * kW, iC] row-major in memory: zero-copy transA='N'!
+    transA = 'N';
+    wPtrA = wRaw;
+    lda = static_cast<dnnl_dim_t>(iC);
+  } else {
+    transA = 'N';
+    lda = static_cast<dnnl_dim_t>(iC);
+    const LongType maxOff = (iC - 1) * sIc + (oC - 1) * sOc + (kW - 1) * sKw;
+    const LongType totalElems = iC * oC * kW;
+    if (maxOff == totalElems - 1) {
+      wPtrA = oneDnnDeconv1dWeightCache().getOrPackStrided(wRaw, iC, oC, kW, sIc, sOc, sKw);
+    } else {
+      transientPackedW.resize(static_cast<size_t>(totalElems));
+      OneDnnDeconv1dPackedWeightCache::packWeightsStrided(wRaw, iC, oC, kW, sIc, sOc, sKw, transientPackedW);
+      wPtrA = transientPackedW.data();
+    }
+  }
+
+  constexpr size_t kTargetColBytes = 4ULL * 1024ULL * 1024ULL;
+  const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
+  const LongType maxTileW =
+      std::max<LongType>(1, static_cast<LongType>(kTargetColBytes / std::max<size_t>(1, colRowBytes)));
+  const LongType tileW = std::min<LongType>(iW, maxTileW);
+  const size_t colTileBytes = static_cast<size_t>(colRows) * static_cast<size_t>(tileW) * sizeof(float);
+
+  auto& scratch = oneDnnConvThreadScratch();
+  std::vector<uint8_t> transientCol;
+  float* colPtr = static_cast<float*>(scratch.src.acquire(colTileBytes, transientCol));
+
+#if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  dnnl::stream& stream = onednnUtils::threadStream();
+  void* tp = nullptr;
+  const bool hasTp =
+      (dnnl_threadpool_interop_stream_get_threadpool(stream.get(), &tp) == dnnl_success && tp != nullptr);
+#endif
+
+  const bool useWriteOnlyCol2im = (kW >= sW && (kW % sW) == 0);
+  const LongType R = useWriteOnlyCol2im ? (kW / sW) : 0;
+  struct TileBounds {
+    LongType iw0;
+    LongType tw;
+    LongType jIntBegin;
+    LongType jIntEnd;
+    LongType oIntBegin;
+    LongType oIntEnd;
+  };
+  std::vector<TileBounds> tiles;
+  std::vector<std::pair<LongType, LongType>> seams;
+  tiles.reserve(static_cast<size_t>((iW + tileW - 1) / tileW));
+  for (LongType iw0 = 0; iw0 < iW; iw0 += tileW) {
+    const LongType tw = std::min<LongType>(tileW, iW - iw0);
+    TileBounds tb{iw0, tw, 0, 0, 0, 0};
+    if (useWriteOnlyCol2im) {
+      LongType jMin = R - 1;
+      if (pW > iw0 * sW) {
+        const LongType jPad = (pW - iw0 * sW + sW - 1) / sW;
+        if (jPad > jMin) jMin = jPad;
+      }
+      LongType jMax = (oW + pW) / sW - iw0;
+      if (jMax > tw) jMax = tw;
+      if (jMin < jMax) {
+        tb.jIntBegin = jMin;
+        tb.jIntEnd = jMax;
+        tb.oIntBegin = (iw0 + jMin) * sW - pW;
+        tb.oIntEnd = (iw0 + jMax) * sW - pW;
+      }
+    }
+    tiles.push_back(tb);
+  }
+  if (useWriteOnlyCol2im) {
+    LongType cur = 0;
+    for (const auto& tb : tiles) {
+      if (tb.oIntBegin < tb.oIntEnd) {
+        if (cur < tb.oIntBegin) seams.emplace_back(cur, tb.oIntBegin);
+        cur = tb.oIntEnd;
+      }
+    }
+    if (cur < oW) seams.emplace_back(cur, oW);
+  }
+
+  const LongType inBatchStride = iC * iW;
+  const LongType outBatchStride = oC * oW;
+
+  for (LongType b = 0; b < bS; ++b) {
+    const float* inBatch = inBase + b * inBatchStride;
+    float* outBatch = outBase + b * outBatchStride;
+
+    if (!useWriteOnlyCol2im) {
+      std::memset(outBatch, 0, static_cast<size_t>(outBatchStride) * sizeof(float));
+    } else if (!seams.empty()) {
+      for (LongType oc = 0; oc < oC; ++oc) {
+        float* outRow = outBatch + oc * oW;
+        for (const auto& s : seams) {
+          std::memset(outRow + s.first, 0, static_cast<size_t>(s.second - s.first) * sizeof(float));
+        }
+      }
+    }
+
+    for (const auto& tb : tiles) {
+      const LongType iw0 = tb.iw0;
+      const LongType tw = tb.tw;
+      const float* bPtr = inBatch + iw0;
+
+      dnnl_status_t gemmSt = dnnl_success;
+#if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
+      if (hasTp) {
+        gemmSt = dnnl_threadpool_interop_sgemm(
+            transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw), static_cast<dnnl_dim_t>(iC),
+            1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f, colPtr, static_cast<dnnl_dim_t>(tw), tp);
+      } else {
+        gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw),
+                            static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
+                            colPtr, static_cast<dnnl_dim_t>(tw));
+      }
+#else
+      gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw),
+                          static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
+                          colPtr, static_cast<dnnl_dim_t>(tw));
+#endif
+      if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D deconv SGEMM");
+
+      const LongType totalWork = oC * kW * tw * 2;
+      if (useWriteOnlyCol2im) {
+        const bool hasInterior = (tb.jIntBegin < tb.jIntEnd);
+        auto writeInteriorRange = [&](float* outRow, const float* colCh, float bVal, LongType jStart, LongType jStop) {
+          if (R == 1) {
+            for (LongType j = jStart; j < jStop; ++j) {
+              float* dst = outRow + (iw0 + j) * sW - pW;
+              if (fuseBias) {
+                for (LongType r = 0; r < sW; ++r) dst[r] = (0.0f + colCh[r * tw + j]) + bVal;
+              } else {
+                for (LongType r = 0; r < sW; ++r) dst[r] = 0.0f + colCh[r * tw + j];
+              }
+            }
+          } else if (R == 2) {
+            oneDnnDeconv1dWriteInteriorR2(outRow, colCh, tw, iw0, sW, pW, jStart, jStop, fuseBias, bVal);
+          } else if (R == 4) {
+            for (LongType j = jStart; j < jStop; ++j) {
+              float* dst = outRow + (iw0 + j) * sW - pW;
+              for (LongType r = 0; r < sW; ++r) {
+                float acc = (((0.0f + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)]) +
+                             colCh[(r + 2 * sW) * tw + (j - 2)]) +
+                            colCh[(r + 3 * sW) * tw + (j - 3)];
+                if (fuseBias) acc += bVal;
+                dst[r] = acc;
+              }
+            }
+          } else {
+            for (LongType j = jStart; j < jStop; ++j) {
+              float* dst = outRow + (iw0 + j) * sW - pW;
+              for (LongType r = 0; r < sW; ++r) {
+                float acc = 0.0f;
+                for (LongType t = 0; t < R; ++t) acc += colCh[(r + t * sW) * tw + (j - t)];
+                if (fuseBias) acc += bVal;
+                dst[r] = acc;
+              }
+            }
+          }
+        };
+        auto writeSeams = [&](float* outRow, const float* colCh) {
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const float* colRow = colCh + kw * tw;
+            const LongType baseO = kw - pW + iw0 * sW;
+            LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+            LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+            if (jStart < 0) jStart = 0;
+            if (jStart > tw) jStart = tw;
+            if (jEnd < jStart) jEnd = jStart;
+            if (jEnd > tw) jEnd = tw;
+            if (!hasInterior) {
+              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            } else {
+              LongType jSkipBegin = (tb.oIntBegin <= baseO) ? 0 : (tb.oIntBegin - baseO + sW - 1) / sW;
+              LongType jSkipEnd = (tb.oIntEnd <= baseO) ? 0 : (tb.oIntEnd - baseO + sW - 1) / sW;
+              if (jSkipBegin < jStart) jSkipBegin = jStart;
+              if (jSkipBegin > jEnd) jSkipBegin = jEnd;
+              if (jSkipEnd < jSkipBegin) jSkipEnd = jSkipBegin;
+              if (jSkipEnd > jEnd) jSkipEnd = jEnd;
+              for (LongType j = jStart; j < jSkipBegin; ++j) outRow[baseO + j * sW] += colRow[j];
+              for (LongType j = jSkipEnd; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            }
+          }
+        };
+        if (oC >= 8) {
+          oneDnnDeconv1dParallel(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+            for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+              float* outRow = outBatch + oc * oW;
+              const float* colCh = colPtr + oc * kW * tw;
+              const float bVal = fuseBias ? biasPtr[oc] : 0.0f;
+              if (hasInterior) writeInteriorRange(outRow, colCh, bVal, tb.jIntBegin, tb.jIntEnd);
+              writeSeams(outRow, colCh);
+            }
+          });
+        } else {
+          const LongType jLen = hasInterior ? (tb.jIntEnd - tb.jIntBegin) : 0;
+          for (LongType oc = 0; oc < oC; ++oc) {
+            float* outRow = outBatch + oc * oW;
+            const float* colCh = colPtr + oc * kW * tw;
+            const float bVal = fuseBias ? biasPtr[oc] : 0.0f;
+            if (hasInterior) {
+              oneDnnDeconv1dParallel(jLen, jLen * kW * 2, [&](LongType offStart, LongType offEnd) {
+                writeInteriorRange(outRow, colCh, bVal, tb.jIntBegin + offStart, tb.jIntBegin + offEnd);
+              });
+            }
+            writeSeams(outRow, colCh);
+          }
+        }
+      } else {
+        oneDnnDeconv1dParallel(oC, totalWork, [&](LongType ocStart, LongType ocEnd) {
+          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+            float* outRow = outBatch + oc * oW;
+            const float* colCh = colPtr + oc * kW * tw;
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const float* colRow = colCh + kw * tw;
+              const LongType baseO = kw - pW + iw0 * sW;
+              LongType jStart = baseO >= 0 ? 0 : (-baseO + sW - 1) / sW;
+              LongType jEnd = (oW - 1 - baseO) < 0 ? 0 : (oW - 1 - baseO) / sW + 1;
+              if (jStart < 0) jStart = 0;
+              if (jStart > tw) jStart = tw;
+              if (jEnd < jStart) jEnd = jStart;
+              if (jEnd > tw) jEnd = tw;
+              for (LongType j = jStart; j < jEnd; ++j) outRow[baseO + j * sW] += colRow[j];
+            }
+          }
+        });
+      }
+    }
+
+    if (fuseBias) {
+      if (useWriteOnlyCol2im) {
+        if (!seams.empty()) {
+          for (LongType oc = 0; oc < oC; ++oc) {
+            float* outRow = outBatch + oc * oW;
+            const float bVal = biasPtr[oc];
+            for (const auto& s : seams) {
+              for (LongType o = s.first; o < s.second; ++o) outRow[o] += bVal;
+            }
+          }
+        }
+      } else {
+        oneDnnDeconv1dParallel(oC, outBatchStride, [&](LongType ocStart, LongType ocEnd) {
+          for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+            float* outRow = outBatch + oc * oW;
+            const float bVal = biasPtr[oc];
+            PRAGMA_OMP_SIMD
+            for (LongType o = 0; o < oW; ++o) outRow[o] += bVal;
+          }
+        });
+      }
+    }
+  }
+  return true;
+}
+
+//////////////////////////////////////////////////////////////////////////
 // Forward (CONV_IM2COL_GEMM / DEPTHWISE_IM2COL_GEMM / DECONV_GEMM_COL2IM):
 // dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
 // conv2dMKLDNN / depthwiseConv2dMKLDNN / deconv2dMKLDNN's forward halves.
@@ -461,21 +1071,31 @@ struct ForwardArtifact {
   bool hasBias = false;
 
   // Lightweight descriptor-only memory handles (no owned activation buffers) and
-  // pre-built reorders. Activation scratch comes from oneDnnConvThreadScratch() and
-  // packed weights come from oneDnnConvPackedWeightCache().
+  // pre-built reorders. Activation scratch and user-mode primitive scratchpad come
+  // from oneDnnConvThreadScratch() (preventing per-primitive concurrent_scratchpad_t
+  // retention under DNNL_ENABLE_CONCURRENT_EXEC=ON) and packed weights come from
+  // oneDnnConvPackedWeightCache().
   dnnl::memory xUserMem, wUserMem, zUserMem, biasMem;
+  size_t convScratchBytes = 0;
+  dnnl::memory convScratchMem;
   bool needSrcReorder = false;
   size_t srcScratchBytes = 0;
   dnnl::memory srcScratchMem;
   dnnl::reorder srcReorder;
+  size_t srcReorderScratchBytes = 0;
+  dnnl::memory srcReorderScratchMem;
   bool needWeightsReorder = false;
   size_t wScratchBytes = 0;
   dnnl::memory wScratchMem;
   dnnl::reorder wReorder;
+  size_t wReorderScratchBytes = 0;
+  dnnl::memory wReorderScratchMem;
   bool needDstReorder = false;
   size_t dstScratchBytes = 0;
   dnnl::memory dstScratchMem;
   dnnl::reorder dstReorder;
+  size_t dstReorderScratchBytes = 0;
+  dnnl::memory dstReorderScratchMem;
 };
 
 ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowRegion& region, ConvKind kind,
@@ -503,17 +1123,25 @@ ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowReg
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   const dnnl::memory::desc xAny(g.xDims, xType, dnnl::memory::format_tag::any);
   const dnnl::memory::desc zAny(g.zDims, zType, dnnl::memory::format_tag::any);
+  dnnl::primitive_attr userScratchAttr = kernelspec::oneDnnStrictAttr();
+  userScratchAttr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
   if (built.deconv) {
     built.deconvPd = dnnl::deconvolution_forward::primitive_desc(
         engine, dnnl::prop_kind::forward_inference, dnnl::algorithm::deconvolution_direct, xAny, wMkl, bMkl, zAny,
-        g.strides, g.dilation, g.padding, g.paddingR, kernelspec::oneDnnStrictAttr());
+        g.strides, g.dilation, g.padding, g.paddingR, userScratchAttr);
     built.deconvPrimitive = dnnl::deconvolution_forward(built.deconvPd);
+    const auto spDesc = built.deconvPd.scratchpad_desc();
+    built.convScratchBytes = spDesc.get_size();
+    if (built.convScratchBytes > 0) built.convScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   } else {
     built.convPd = dnnl::convolution_forward::primitive_desc(engine, dnnl::prop_kind::forward_inference,
                                                              dnnl::algorithm::convolution_auto, xAny, wMkl, bMkl,
                                                              zAny, g.strides, g.dilation, g.padding, g.paddingR,
-                                                             kernelspec::oneDnnStrictAttr());
+                                                             userScratchAttr);
     built.convPrimitive = dnnl::convolution_forward(built.convPd);
+    const auto spDesc = built.convPd.scratchpad_desc();
+    built.convScratchBytes = spDesc.get_size();
+    if (built.convScratchBytes > 0) built.convScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   }
 
   built.srcDesc = built.deconv ? built.deconvPd.src_desc() : built.convPd.src_desc();
@@ -530,22 +1158,31 @@ ForwardArtifact buildForward(NDArray* x, NDArray* w, NDArray* z, const WindowReg
   if (built.needSrcReorder) {
     built.srcScratchBytes = built.srcDesc.get_size();
     built.srcScratchMem = dnnl::memory(built.srcDesc, engine, DNNL_MEMORY_NONE);
-    built.srcReorder = dnnl::reorder(
-        dnnl::reorder::primitive_desc(engine, built.xUser, engine, built.srcDesc, kernelspec::oneDnnStrictAttr()));
+    dnnl::reorder::primitive_desc srcPd(engine, built.xUser, engine, built.srcDesc, userScratchAttr);
+    built.srcReorder = dnnl::reorder(srcPd);
+    const auto spDesc = srcPd.scratchpad_desc();
+    built.srcReorderScratchBytes = spDesc.get_size();
+    if (built.srcReorderScratchBytes > 0) built.srcReorderScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   }
   built.needWeightsReorder = (built.wDesc != built.wUser);
   if (built.needWeightsReorder) {
     built.wScratchBytes = built.wDesc.get_size();
     built.wScratchMem = dnnl::memory(built.wDesc, engine, DNNL_MEMORY_NONE);
-    built.wReorder = dnnl::reorder(
-        dnnl::reorder::primitive_desc(engine, built.wUser, engine, built.wDesc, kernelspec::oneDnnStrictAttr()));
+    dnnl::reorder::primitive_desc wPd(engine, built.wUser, engine, built.wDesc, userScratchAttr);
+    built.wReorder = dnnl::reorder(wPd);
+    const auto spDesc = wPd.scratchpad_desc();
+    built.wReorderScratchBytes = spDesc.get_size();
+    if (built.wReorderScratchBytes > 0) built.wReorderScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   }
   built.needDstReorder = (built.dstDesc != built.zUser);
   if (built.needDstReorder) {
     built.dstScratchBytes = built.dstDesc.get_size();
     built.dstScratchMem = dnnl::memory(built.dstDesc, engine, DNNL_MEMORY_NONE);
-    built.dstReorder = dnnl::reorder(
-        dnnl::reorder::primitive_desc(engine, built.dstDesc, engine, built.zUser, kernelspec::oneDnnStrictAttr()));
+    dnnl::reorder::primitive_desc dstPd(engine, built.dstDesc, engine, built.zUser, userScratchAttr);
+    built.dstReorder = dnnl::reorder(dstPd);
+    const auto spDesc = dstPd.scratchpad_desc();
+    built.dstReorderScratchBytes = spDesc.get_size();
+    if (built.dstReorderScratchBytes > 0) built.dstReorderScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   }
   return built;
 }
@@ -754,23 +1391,31 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
 
   Status runForward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
                     NDArray* w, NDArray* bias, NDArray* z) {
+    if (kind == ConvKind::DECONV && tryRunOneDnnFast1dDeconvF32(region, x, w, bias, z)) {
+      return Status::OK;
+    }
     ForwardArtifact& artifact =
         _forward.getOrBuild(call, [&]() { return buildForward(x, w, z, region, kind, bias); });
 
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     dnnl::stream& stream = onednnUtils::threadStream();
     auto& scratch = oneDnnConvThreadScratch();
-    std::vector<uint8_t> transientSrc, transientDst, transientW;
+    std::vector<uint8_t> transientSrc, transientDst, transientW, transientSp;
 
     artifact.xUserMem.set_data_handle(x->buffer());
     artifact.zUserMem.set_data_handle(z->buffer());
     if (artifact.needSrcReorder) {
       artifact.srcScratchMem.set_data_handle(scratch.src.acquire(artifact.srcScratchBytes, transientSrc));
-      const dnnl_exec_arg_t srcArgs[2] = {
-          {DNNL_ARG_FROM, artifact.xUserMem.get()},
-          {DNNL_ARG_TO, artifact.srcScratchMem.get()},
-      };
-      const dnnl_status_t st = dnnl_primitive_execute(artifact.srcReorder.get(), stream.get(), 2, srcArgs);
+      dnnl_exec_arg_t srcArgs[3];
+      int nSrcArgs = 0;
+      srcArgs[nSrcArgs++] = {DNNL_ARG_FROM, artifact.xUserMem.get()};
+      srcArgs[nSrcArgs++] = {DNNL_ARG_TO, artifact.srcScratchMem.get()};
+      if (artifact.srcReorderScratchBytes > 0) {
+        artifact.srcReorderScratchMem.set_data_handle(
+            scratch.scratchpad.acquire(artifact.srcReorderScratchBytes, transientSp));
+        srcArgs[nSrcArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.srcReorderScratchMem.get()};
+      }
+      const dnnl_status_t st = dnnl_primitive_execute(artifact.srcReorder.get(), stream.get(), nSrcArgs, srcArgs);
       if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution src");
     }
 
@@ -781,15 +1426,21 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
         const size_t wBytes = static_cast<size_t>(w->lengthOf()) * w->sizeOfT();
         const uint64_t wHash = oneDnnConvFastHash64(w->buffer(), wBytes);
         dnnl::memory& packed = oneDnnConvPackedWeightCache().getOrPack(
-            w->buffer(), artifact.wDesc, wBytes, wHash, engine, stream, artifact.wUserMem, artifact.wReorder);
+            w->buffer(), artifact.wDesc, wBytes, wHash, engine, stream, artifact.wUserMem, artifact.wReorder,
+            artifact.wReorderScratchBytes, artifact.wReorderScratchMem, scratch.scratchpad);
         weightsHandle = packed.get();
       } else {
         artifact.wScratchMem.set_data_handle(scratch.nonDenseWeights.acquire(artifact.wScratchBytes, transientW));
-        const dnnl_exec_arg_t wArgs[2] = {
-            {DNNL_ARG_FROM, artifact.wUserMem.get()},
-            {DNNL_ARG_TO, artifact.wScratchMem.get()},
-        };
-        const dnnl_status_t st = dnnl_primitive_execute(artifact.wReorder.get(), stream.get(), 2, wArgs);
+        dnnl_exec_arg_t wArgs[3];
+        int nWArgs = 0;
+        wArgs[nWArgs++] = {DNNL_ARG_FROM, artifact.wUserMem.get()};
+        wArgs[nWArgs++] = {DNNL_ARG_TO, artifact.wScratchMem.get()};
+        if (artifact.wReorderScratchBytes > 0) {
+          artifact.wReorderScratchMem.set_data_handle(
+              scratch.scratchpad.acquire(artifact.wReorderScratchBytes, transientSp));
+          wArgs[nWArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.wReorderScratchMem.get()};
+        }
+        const dnnl_status_t st = dnnl_primitive_execute(artifact.wReorder.get(), stream.get(), nWArgs, wArgs);
         if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
         weightsHandle = artifact.wScratchMem.get();
       }
@@ -802,7 +1453,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       artifact.dstScratchMem.set_data_handle(scratch.dst.acquire(artifact.dstScratchBytes, transientDst));
     }
 
-    dnnl_exec_arg_t execArgs[4];
+    dnnl_exec_arg_t execArgs[5];
     int nArgs = 0;
     execArgs[nArgs++] = {DNNL_ARG_SRC, (artifact.needSrcReorder ? artifact.srcScratchMem : artifact.xUserMem).get()};
     execArgs[nArgs++] = {DNNL_ARG_WEIGHTS, weightsHandle};
@@ -811,17 +1462,26 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       artifact.biasMem.set_data_handle(const_cast<void*>(bias->buffer()));
       execArgs[nArgs++] = {DNNL_ARG_BIAS, artifact.biasMem.get()};
     }
+    if (artifact.convScratchBytes > 0) {
+      artifact.convScratchMem.set_data_handle(scratch.scratchpad.acquire(artifact.convScratchBytes, transientSp));
+      execArgs[nArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.convScratchMem.get()};
+    }
 
     const dnnl_primitive_t prim = artifact.deconv ? artifact.deconvPrimitive.get() : artifact.convPrimitive.get();
     const dnnl_status_t convSt = dnnl_primitive_execute(prim, stream.get(), nArgs, execArgs);
     if (convSt != dnnl_success) throw dnnl::error(convSt, "could not execute convolution primitive");
 
     if (artifact.needDstReorder) {
-      const dnnl_exec_arg_t dstArgs[2] = {
-          {DNNL_ARG_FROM, artifact.dstScratchMem.get()},
-          {DNNL_ARG_TO, artifact.zUserMem.get()},
-      };
-      const dnnl_status_t dstSt = dnnl_primitive_execute(artifact.dstReorder.get(), stream.get(), 2, dstArgs);
+      dnnl_exec_arg_t dstArgs[3];
+      int nDstArgs = 0;
+      dstArgs[nDstArgs++] = {DNNL_ARG_FROM, artifact.dstScratchMem.get()};
+      dstArgs[nDstArgs++] = {DNNL_ARG_TO, artifact.zUserMem.get()};
+      if (artifact.dstReorderScratchBytes > 0) {
+        artifact.dstReorderScratchMem.set_data_handle(
+            scratch.scratchpad.acquire(artifact.dstReorderScratchBytes, transientSp));
+        dstArgs[nDstArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.dstReorderScratchMem.get()};
+      }
+      const dnnl_status_t dstSt = dnnl_primitive_execute(artifact.dstReorder.get(), stream.get(), nDstArgs, dstArgs);
       if (dstSt != dnnl_success) throw dnnl::error(dstSt, "could not reorder convolution dst");
     }
     stream.wait();
@@ -917,8 +1577,8 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
     return Status::OK;
   }
 
-  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward{256};
-  kernelspec::DelegationArtifactCache<BackwardArtifact> _backward;
+  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward{96};
+  kernelspec::DelegationArtifactCache<BackwardArtifact> _backward{64};
 };
 
 kernelspec::VendorPrimitive& oneDnnConvolutionPrimitive() {

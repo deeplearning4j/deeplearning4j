@@ -98,7 +98,9 @@ bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
          opName == "dot_product_attention_v2" || opName == "causal_conv1d" ||
          opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
          opName == "reshape" || opName == "reduce_sum" || opName == "add_scalar" ||
-         opName == "mul_scalar" || opName == "sqrt" || opName == "softplus" || opName == "size_at";
+         opName == "mul_scalar" || opName == "sqrt" || opName == "softplus" || opName == "size_at" ||
+         opName == "stft" || opName == "sin" || opName == "cos" || opName == "image_resize" ||
+         opName == "reduce_min" || opName == "round";
 }
 }  // namespace
 #endif

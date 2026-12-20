@@ -84,8 +84,8 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
   auto source =
       inRank == 4
-          ? image->reshape(image->ordering(), imageShape1)
-          : image->reshape(image->ordering(),imageShape2);
+          ? image->reshape(image->ordering(), imageShape1, false)
+          : image->reshape(image->ordering(), imageShape2, false);
 
   std::vector<sd::LongType> outputShape1(output->shapeOf(), output->shapeOf() + inRank);
   std::vector<sd::LongType> outputShape2 = {1, output->sizeAt(0), output->sizeAt(1), output->sizeAt(2)};

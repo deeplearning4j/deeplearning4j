@@ -1168,7 +1168,36 @@ struct SegmentTopologyCacheEntry {
   std::vector<std::pair<int, int>> funcExtBindings;  // (externalIndex, sourceType)
   std::vector<int> funcCrossSegIndices;
   std::vector<int> funcProducedOutputIndices;
+
+  // Dynamic-shape drift stabilization state (CPU GEM_AUTO only).
+  int driftConsecutiveUnreplayed = 0;
+  bool driftWaitingForRepeat = false;
+  LongType driftPendingShapeKey = 0;
 };
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+static constexpr int kDynamicShapeDriftStabilizeThreshold = 3;
+
+static inline bool canStabilizeDynamicShapeDrift(
+    GraphExecutionMode mode,
+    bool hasDynamicSegmentBoundaries,
+    const GraphBackendRequest& request,
+    const std::vector<std::string>& backendPriority,
+    const GraphSegment& seg) {
+  if (!hasDynamicSegmentBoundaries) return false;
+  if (mode != GraphExecutionMode::GEM_AUTO) return false;
+  if (request.explicitSegmentOverride) return false;
+  if (!backendPriority.empty()) return false;
+  if (sd::coverage::ledgerEnabled()) return false;
+  auto& routing = sd::config::RoutingPolicy::getInstance();
+  if (routing.hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE) ||
+      routing.hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE)) {
+    return false;
+  }
+  if (seg.exec.executionCount <= 0) return false;
+  return true;
+}
+#endif
 
 uint64_t computeSegmentStructuralSig(
     const NativeSlot* slots, int startSlot, int endSlot, int numSlots,
@@ -2401,6 +2430,75 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     request.liveOutputSlots = outputSlots_;
     request.numLiveOutputSlots = totalOutputSlots_;
   }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+  if (seg.exec.executionCount == 0) {
+    SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+        this, seg, slots_, numSlots_, totalOutputSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    segTopo.driftConsecutiveUnreplayed = 0;
+    segTopo.driftWaitingForRepeat = false;
+    segTopo.driftPendingShapeKey = 0;
+  } else if (canStabilizeDynamicShapeDrift(
+                 graphExecutionMode_, hasDynamicSegmentBoundaries_,
+                 request, backendPriority_, seg)) {
+    SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+        this, seg, slots_, numSlots_, totalOutputSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    if (segTopo.driftWaitingForRepeat) {
+      if (outputSlots_ != nullptr) {
+        const int firstOutputSlot = dsp::firstSegmentOutputSlot(
+            slots_, numSlots_, seg.def.startSlot, seg.def.endSlot, totalOutputSlots_);
+        if (firstOutputSlot >= 0 && outputSlots_[firstOutputSlot] != nullptr) {
+          refreshStaleViewWrappersInSegment(seg, externalArrays, numExt);
+        }
+      }
+      for (int refreshSlotIdx : segTopo.identitySlots) {
+        NativeSlot& refreshSlot = slots_[refreshSlotIdx];
+        const int refreshSrcIdx = refreshSlot.wiring.inputSourceIndices[0];
+        NDArray* refreshInput =
+            planSourceArray(refreshSrcIdx, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+        if (refreshInput == nullptr) continue;
+        for (int oi = 0; oi < refreshSlot.wiring.numOutputs; ++oi) {
+          const int refreshOutSi = refreshSlot.wiring.outputSlotIndices[oi];
+          if (refreshOutSi < 0 || refreshOutSi >= totalOutputSlots_) continue;
+          if (outputSlots_[refreshOutSi] == refreshInput) continue;
+          writeOutputSlot(refreshOutSi, refreshInput, "identity-alias");
+        }
+      }
+      const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+      if (liveShapeKey != 0 && liveShapeKey == segTopo.driftPendingShapeKey) {
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(liveShapeKey));
+        segTopo.driftWaitingForRepeat = false;
+        segTopo.driftConsecutiveUnreplayed = 0;
+        segTopo.driftPendingShapeKey = 0;
+      } else {
+        platformResetGapCaches();
+        platformResetBatchD2D();
+        Status warmupStatus = Status::OK;
+        {
+          ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
+          warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+        }
+        if (warmupStatus != Status::OK) return warmupStatus;
+        if (seg.exec.segPhase.needsWarmup()) {
+          SegmentLifecycle::markWarmupDone(seg.exec);
+        }
+        resetBuildSegmentsLiveMemoEntries();
+        segTopo.driftPendingShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+        seg.def.shapeKeyState.recordComputed(segTopo.driftPendingShapeKey);
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d) — "
+                 "deferred speculative compile until shape repeats",
+                 seg.def.startSlot, seg.def.endSlot,
+                 static_cast<long long>(segTopo.driftPendingShapeKey),
+                 segTopo.driftConsecutiveUnreplayed);
+        return DspExecutionResult(Status::OK, false, true);
+      }
+    }
+  }
+#endif
   // Steady-state sealed replay fast path: when the segment is already sealed on
   // a ready artifact, shapes have not drifted, and neither DispatchEpoch (routing
   // policy, numerics permissions, helper config) nor execution mode changed since
@@ -3137,7 +3235,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     }
   }
 
-  const SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+  SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
       this, seg, slots_, numSlots_, totalOutputSlots_,
       requestedOutputSlotIndices_, numRequestedOutputs_);
 
@@ -3180,6 +3278,43 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           ? shapeKeyHint.key
           : computeSegmentShapeKey(seg, externalArrays, numExt);
   seg.def.shapeKeyState.recordComputed(segShapeKey);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+  if (segTopo.driftWaitingForRepeat &&
+      canStabilizeDynamicShapeDrift(
+          graphExecutionMode_, hasDynamicSegmentBoundaries_,
+          request, backendPriority_, seg)) {
+    if (segShapeKey != 0 && segShapeKey == segTopo.driftPendingShapeKey) {
+      DSP_DIAG(COMPILE,
+               "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
+               seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+      segTopo.driftWaitingForRepeat = false;
+      segTopo.driftConsecutiveUnreplayed = 0;
+      segTopo.driftPendingShapeKey = 0;
+    } else {
+      platformResetGapCaches();
+      platformResetBatchD2D();
+      Status warmupStatus = Status::OK;
+      {
+        ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
+        warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
+      }
+      if (warmupStatus != Status::OK) return warmupStatus;
+      if (seg.exec.segPhase.needsWarmup()) {
+        SegmentLifecycle::markWarmupDone(seg.exec);
+      }
+      resetBuildSegmentsLiveMemoEntries();
+      segTopo.driftPendingShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+      seg.def.shapeKeyState.recordComputed(segTopo.driftPendingShapeKey);
+      DSP_DIAG(COMPILE,
+               "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d) — "
+               "deferred speculative compile until shape repeats",
+               seg.def.startSlot, seg.def.endSlot,
+               static_cast<long long>(segTopo.driftPendingShapeKey),
+               segTopo.driftConsecutiveUnreplayed);
+      return DspExecutionResult(Status::OK, false, true);
+    }
+  }
+#endif
   const bool backendIdentityChanged = seg.resolvedGraphBackend != backend;
   bool needsCompile = seg.exec.segPhase.needsCompile() ||
                       seg.def.shapeKeyState.hasDrifted() ||
@@ -3224,6 +3359,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   }
 
   const uint64_t previousCompiledShapeKey = seg.def.shapeKeyState.compiledShapeKey;
+  const bool hadRealShapeDrift = seg.def.shapeKeyState.hasDrifted();
 
   if (isRecompileDueToShapeChange) {
     DSP_SEG_EVENT(seg, RECOMPILE_TRIGGERED,
@@ -3242,6 +3378,28 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     segShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
     needsCompile = true;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+    if (hadRealShapeDrift &&
+        canStabilizeDynamicShapeDrift(
+            graphExecutionMode_, hasDynamicSegmentBoundaries_,
+            request, backendPriority_, seg)) {
+      ++segTopo.driftConsecutiveUnreplayed;
+      if (segTopo.driftConsecutiveUnreplayed >= kDynamicShapeDriftStabilizeThreshold) {
+        segTopo.driftWaitingForRepeat = true;
+        segTopo.driftPendingShapeKey = segShapeKey;
+        if (planLifecycle_.isReplaying()) {
+          planLifecycle_.unseal();
+        }
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_STABILIZE_ENTER: seg[%d-%d] consecutiveUnreplayedDrifts=%d "
+                 "pendingShapeKey=%lld — deferring recompile until shape repeats",
+                 seg.def.startSlot, seg.def.endSlot,
+                 segTopo.driftConsecutiveUnreplayed,
+                 static_cast<long long>(segShapeKey));
+        return DspExecutionResult(Status::OK, false, true);
+      }
+    }
+#endif
   }
 
   if (needsCompile) {
@@ -4309,6 +4467,11 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   }
 
   if (status == Status::OK) {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+    segTopo.driftConsecutiveUnreplayed = 0;
+    segTopo.driftWaitingForRepeat = false;
+    segTopo.driftPendingShapeKey = 0;
+#endif
     // Publish backend identity on every successful path, including a sticky
     // backend selected by the outer cascade. A direct graph backend's compiled
     // artifact is its steady-state executable; it reaches SEALED without being

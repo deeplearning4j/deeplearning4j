@@ -26,12 +26,15 @@
 #include <ops/impl/specials_double.hpp>
 #include <system/op_boilerplate.h>
 #include <types/saturating_cast.h>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -238,6 +241,272 @@ static __attribute__((target("avx2,f16c"))) void assignBF16ToF16RangeAvx2_(
         dst[i] = h.data.x;
     }
 }
+
+// 0-ULP bit-identical to sd_cast<float, uint8_t>: NaN -> 0, clamp [0, 255], truncate toward zero.
+static __attribute__((target("avx2"))) void assignF32ToU8RangeAvx2_(
+    const float* src, uint8_t* dst, LongType start, LongType stop) {
+    const __m256 vZero = _mm256_setzero_ps();
+    const __m256 vMax = _mm256_set1_ps(255.0f);
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const __m256 f0 = _mm256_loadu_ps(src + i);
+        const __m256 f1 = _mm256_loadu_ps(src + i + 8);
+        const __m256 o0 = _mm256_cmp_ps(f0, f0, _CMP_ORD_Q);
+        const __m256 o1 = _mm256_cmp_ps(f1, f1, _CMP_ORD_Q);
+        const __m256 c0 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f0, o0), vZero), vMax);
+        const __m256 c1 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f1, o1), vZero), vMax);
+        const __m256i i0 = _mm256_cvttps_epi32(c0);
+        const __m256i i1 = _mm256_cvttps_epi32(c1);
+        const __m128i p16_0 = _mm_packus_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+        const __m128i p16_1 = _mm_packus_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packus_epi16(p16_0, p16_1));
+    }
+    for (; i < stop; ++i) {
+        dst[i] = sd::sd_cast<float, uint8_t>(src[i]);
+    }
+}
+
+// 0-ULP bit-identical to sd_cast<float, int8_t>: NaN -> 0, clamp [-128, 127], truncate toward zero.
+static __attribute__((target("avx2"))) void assignF32ToI8RangeAvx2_(
+    const float* src, int8_t* dst, LongType start, LongType stop) {
+    const __m256 vMin = _mm256_set1_ps(-128.0f);
+    const __m256 vMax = _mm256_set1_ps(127.0f);
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const __m256 f0 = _mm256_loadu_ps(src + i);
+        const __m256 f1 = _mm256_loadu_ps(src + i + 8);
+        const __m256 o0 = _mm256_cmp_ps(f0, f0, _CMP_ORD_Q);
+        const __m256 o1 = _mm256_cmp_ps(f1, f1, _CMP_ORD_Q);
+        const __m256 c0 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f0, o0), vMin), vMax);
+        const __m256 c1 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f1, o1), vMin), vMax);
+        const __m256i i0 = _mm256_cvttps_epi32(c0);
+        const __m256i i1 = _mm256_cvttps_epi32(c1);
+        const __m128i p16_0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extracti128_si256(i0, 1));
+        const __m128i p16_1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extracti128_si256(i1, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_packs_epi16(p16_0, p16_1));
+    }
+    for (; i < stop; ++i) {
+        dst[i] = sd::sd_cast<float, int8_t>(src[i]);
+    }
+}
+
+// 0-ULP bit-identical to sd_cast<float, int32_t>: NaN -> 0, saturate [INT32_MIN, INT32_MAX], truncate toward zero.
+static __attribute__((target("avx2"))) void assignF32ToI32RangeAvx2_(
+    const float* src, int32_t* dst, LongType start, LongType stop) {
+    const __m256 vLo = _mm256_set1_ps(-2147483648.0f);
+    const __m256 vHi = _mm256_set1_ps(2147483648.0f);
+    const __m256 vHiBelow = _mm256_set1_ps(2147483520.0f);
+    const __m256i vIntMax = _mm256_set1_epi32(INT32_MAX);
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const __m256 f0 = _mm256_loadu_ps(src + i);
+        const __m256 f1 = _mm256_loadu_ps(src + i + 8);
+        const __m256 o0 = _mm256_cmp_ps(f0, f0, _CMP_ORD_Q);
+        const __m256 o1 = _mm256_cmp_ps(f1, f1, _CMP_ORD_Q);
+        const __m256 c0 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f0, o0), vLo), vHiBelow);
+        const __m256 c1 = _mm256_min_ps(_mm256_max_ps(_mm256_and_ps(f1, o1), vLo), vHiBelow);
+        __m256i t0 = _mm256_cvttps_epi32(c0);
+        __m256i t1 = _mm256_cvttps_epi32(c1);
+        const __m256i ge0 = _mm256_castps_si256(_mm256_cmp_ps(f0, vHi, _CMP_GE_OQ));
+        const __m256i ge1 = _mm256_castps_si256(_mm256_cmp_ps(f1, vHi, _CMP_GE_OQ));
+        t0 = _mm256_and_si256(_mm256_blendv_epi8(t0, vIntMax, ge0), _mm256_castps_si256(o0));
+        t1 = _mm256_and_si256(_mm256_blendv_epi8(t1, vIntMax, ge1), _mm256_castps_si256(o1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), t0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), t1);
+    }
+    for (; i < stop; ++i) {
+        dst[i] = sd::sd_cast<float, int32_t>(src[i]);
+    }
+}
+
+static __attribute__((target("avx2"))) void assignU8ToF32RangeAvx2_(
+    const uint8_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 32 <= stop; i += 32) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b0)));
+        _mm256_storeu_ps(dst + i + 8, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8))));
+        _mm256_storeu_ps(dst + i + 16, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b1)));
+        _mm256_storeu_ps(dst + i + 24, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8))));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void assignI8ToF32RangeAvx2_(
+    const int8_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 32 <= stop; i += 32) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0)));
+        _mm256_storeu_ps(dst + i + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8))));
+        _mm256_storeu_ps(dst + i + 16, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1)));
+        _mm256_storeu_ps(dst + i + 24, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8))));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void assignI32ToF32RangeAvx2_(
+    const int32_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 32 <= stop; i += 32) {
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+        _mm256_storeu_ps(dst + i + 8, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 8))));
+        _mm256_storeu_ps(dst + i + 16, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 16))));
+        _mm256_storeu_ps(dst + i + 24, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 24))));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void assignU8ToI32RangeAvx2_(
+    const uint8_t* src, int32_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 32 <= stop; i += 32) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepu8_epi32(b0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(b0, 8)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16), _mm256_cvtepu8_epi32(b1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 24), _mm256_cvtepu8_epi32(_mm_srli_si128(b1, 8)));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepu8_epi32(b));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void assignI8ToI32RangeAvx2_(
+    const int8_t* src, int32_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 32 <= stop; i += 32) {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i b1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepi8_epi32(b0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), _mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 16), _mm256_cvtepi8_epi32(b1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 24), _mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8)));
+    }
+    for (; i + 8 <= stop; i += 8) {
+        const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepi8_epi32(b));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+#elif defined(__aarch64__)
+static void assignF32ToU8RangeNeon_(const float* src, uint8_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const uint16x8_t u0 = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(vld1q_f32(src + i))),
+                                           vqmovn_u32(vcvtq_u32_f32(vld1q_f32(src + i + 4))));
+        const uint16x8_t u1 = vcombine_u16(vqmovn_u32(vcvtq_u32_f32(vld1q_f32(src + i + 8))),
+                                           vqmovn_u32(vcvtq_u32_f32(vld1q_f32(src + i + 12))));
+        vst1q_u8(dst + i, vcombine_u8(vqmovn_u16(u0), vqmovn_u16(u1)));
+    }
+    for (; i < stop; ++i) dst[i] = sd::sd_cast<float, uint8_t>(src[i]);
+}
+
+static void assignF32ToI8RangeNeon_(const float* src, int8_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const int16x8_t s0 = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(vld1q_f32(src + i))),
+                                          vqmovn_s32(vcvtq_s32_f32(vld1q_f32(src + i + 4))));
+        const int16x8_t s1 = vcombine_s16(vqmovn_s32(vcvtq_s32_f32(vld1q_f32(src + i + 8))),
+                                          vqmovn_s32(vcvtq_s32_f32(vld1q_f32(src + i + 12))));
+        vst1q_s8(dst + i, vcombine_s8(vqmovn_s16(s0), vqmovn_s16(s1)));
+    }
+    for (; i < stop; ++i) dst[i] = sd::sd_cast<float, int8_t>(src[i]);
+}
+
+static void assignF32ToI32RangeNeon_(const float* src, int32_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        vst1q_s32(dst + i, vcvtq_s32_f32(vld1q_f32(src + i)));
+        vst1q_s32(dst + i + 4, vcvtq_s32_f32(vld1q_f32(src + i + 4)));
+        vst1q_s32(dst + i + 8, vcvtq_s32_f32(vld1q_f32(src + i + 8)));
+        vst1q_s32(dst + i + 12, vcvtq_s32_f32(vld1q_f32(src + i + 12)));
+    }
+    for (; i < stop; ++i) dst[i] = sd::sd_cast<float, int32_t>(src[i]);
+}
+
+static void assignU8ToF32RangeNeon_(const uint8_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const uint8x16_t b = vld1q_u8(src + i);
+        const uint16x8_t lo = vmovl_u8(vget_low_u8(b));
+        const uint16x8_t hi = vmovl_u8(vget_high_u8(b));
+        vst1q_f32(dst + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo))));
+        vst1q_f32(dst + i + 4, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo))));
+        vst1q_f32(dst + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi))));
+        vst1q_f32(dst + i + 12, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi))));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void assignI8ToF32RangeNeon_(const int8_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const int8x16_t b = vld1q_s8(src + i);
+        const int16x8_t lo = vmovl_s8(vget_low_s8(b));
+        const int16x8_t hi = vmovl_s8(vget_high_s8(b));
+        vst1q_f32(dst + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))));
+        vst1q_f32(dst + i + 4, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))));
+        vst1q_f32(dst + i + 8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))));
+        vst1q_f32(dst + i + 12, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void assignI32ToF32RangeNeon_(const int32_t* src, float* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
+        vst1q_f32(dst + i + 4, vcvtq_f32_s32(vld1q_s32(src + i + 4)));
+        vst1q_f32(dst + i + 8, vcvtq_f32_s32(vld1q_s32(src + i + 8)));
+        vst1q_f32(dst + i + 12, vcvtq_f32_s32(vld1q_s32(src + i + 12)));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void assignU8ToI32RangeNeon_(const uint8_t* src, int32_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const uint8x16_t b = vld1q_u8(src + i);
+        const uint16x8_t lo = vmovl_u8(vget_low_u8(b));
+        const uint16x8_t hi = vmovl_u8(vget_high_u8(b));
+        vst1q_s32(dst + i, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo))));
+        vst1q_s32(dst + i + 4, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(lo))));
+        vst1q_s32(dst + i + 8, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi))));
+        vst1q_s32(dst + i + 12, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(hi))));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+
+static void assignI8ToI32RangeNeon_(const int8_t* src, int32_t* dst, LongType start, LongType stop) {
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+        const int8x16_t b = vld1q_s8(src + i);
+        const int16x8_t lo = vmovl_s8(vget_low_s8(b));
+        const int16x8_t hi = vmovl_s8(vget_high_s8(b));
+        vst1q_s32(dst + i, vmovl_s16(vget_low_s16(lo)));
+        vst1q_s32(dst + i + 4, vmovl_s16(vget_high_s16(lo)));
+        vst1q_s32(dst + i + 8, vmovl_s16(vget_low_s16(hi)));
+        vst1q_s32(dst + i + 12, vmovl_s16(vget_high_s16(hi)));
+    }
+    for (; i < stop; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
 #endif
 
 template <typename X, typename Z>
@@ -273,6 +542,40 @@ static inline void assignContiguousChunk_(const X* xBuffer, Z* zBuffer, sd::Long
             assignBF16ToF16RangeAvx2_(reinterpret_cast<const uint16_t*>(xBuffer), reinterpret_cast<uint16_t*>(zBuffer), 0, len);
             return;
         }
+    } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, uint8_t>::value) {
+        if (len >= 16 && assignHasAvx2_()) { assignF32ToU8RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int8_t>::value) {
+        if (len >= 16 && assignHasAvx2_()) { assignF32ToI8RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 16 && assignHasAvx2_()) { assignF32ToI32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 8 && assignHasAvx2_()) { assignU8ToF32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 8 && assignHasAvx2_()) { assignI8ToF32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int32_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 8 && assignHasAvx2_()) { assignI32ToF32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 8 && assignHasAvx2_()) { assignU8ToI32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 8 && assignHasAvx2_()) { assignI8ToI32RangeAvx2_(xBuffer, zBuffer, 0, len); return; }
+    }
+#elif defined(__aarch64__)
+    if constexpr (std::is_same<X, float>::value && std::is_same<Z, uint8_t>::value) {
+        if (len >= 16) { assignF32ToU8RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int8_t>::value) {
+        if (len >= 16) { assignF32ToI8RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 16) { assignF32ToI32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 16) { assignU8ToF32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 16) { assignI8ToF32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int32_t>::value && std::is_same<Z, float>::value) {
+        if (len >= 16) { assignI32ToF32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 16) { assignU8ToI32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
+    } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, int32_t>::value) {
+        if (len >= 16) { assignI8ToI32RangeNeon_(xBuffer, zBuffer, 0, len); return; }
     }
 #endif
     for (sd::LongType i = 0; i < len; ++i) {
@@ -318,7 +621,7 @@ static void assignDenseMemcpy_(const void* xBuffer, void* zBuffer, size_t totalB
     std::memcpy(zBuffer, xBuffer, totalBytes);
 }
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
 static void dispatchAssignRangeImpl_(LongType len, void (*rangeFn)(const void*, void*, LongType, LongType),
                                      const void* src, void* dst) {
     if (len <= 16384) {
@@ -372,6 +675,7 @@ static void dispatchAssignRangeImpl_(LongType len, void (*rangeFn)(const void*, 
     samediff::Threads::parallel_for(func, 0, len, 1, numThreads);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 static void assignF32ToF16Thunk_(const void* s, void* d, LongType a, LongType b) {
     assignF32ToF16RangeAvx2_(static_cast<const float*>(s), static_cast<uint16_t*>(d), a, b);
 }
@@ -390,6 +694,56 @@ static void assignF16ToBF16Thunk_(const void* s, void* d, LongType a, LongType b
 static void assignBF16ToF16Thunk_(const void* s, void* d, LongType a, LongType b) {
     assignBF16ToF16RangeAvx2_(static_cast<const uint16_t*>(s), static_cast<uint16_t*>(d), a, b);
 }
+static void assignF32ToU8Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToU8RangeAvx2_(static_cast<const float*>(s), static_cast<uint8_t*>(d), a, b);
+}
+static void assignF32ToI8Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToI8RangeAvx2_(static_cast<const float*>(s), static_cast<int8_t*>(d), a, b);
+}
+static void assignF32ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToI32RangeAvx2_(static_cast<const float*>(s), static_cast<int32_t*>(d), a, b);
+}
+static void assignU8ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignU8ToF32RangeAvx2_(static_cast<const uint8_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignI8ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI8ToF32RangeAvx2_(static_cast<const int8_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignI32ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI32ToF32RangeAvx2_(static_cast<const int32_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignU8ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignU8ToI32RangeAvx2_(static_cast<const uint8_t*>(s), static_cast<int32_t*>(d), a, b);
+}
+static void assignI8ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI8ToI32RangeAvx2_(static_cast<const int8_t*>(s), static_cast<int32_t*>(d), a, b);
+}
+#elif defined(__aarch64__)
+static void assignF32ToU8Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToU8RangeNeon_(static_cast<const float*>(s), static_cast<uint8_t*>(d), a, b);
+}
+static void assignF32ToI8Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToI8RangeNeon_(static_cast<const float*>(s), static_cast<int8_t*>(d), a, b);
+}
+static void assignF32ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignF32ToI32RangeNeon_(static_cast<const float*>(s), static_cast<int32_t*>(d), a, b);
+}
+static void assignU8ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignU8ToF32RangeNeon_(static_cast<const uint8_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignI8ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI8ToF32RangeNeon_(static_cast<const int8_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignI32ToF32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI32ToF32RangeNeon_(static_cast<const int32_t*>(s), static_cast<float*>(d), a, b);
+}
+static void assignU8ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignU8ToI32RangeNeon_(static_cast<const uint8_t*>(s), static_cast<int32_t*>(d), a, b);
+}
+static void assignI8ToI32Thunk_(const void* s, void* d, LongType a, LongType b) {
+    assignI8ToI32RangeNeon_(static_cast<const int8_t*>(s), static_cast<int32_t*>(d), a, b);
+}
+#endif
 #endif
 
 static void assignDispatchWorkImpl_(LongType numItems, LongType len, LongType smallLen, LongType elemDivisor,
@@ -489,6 +843,88 @@ static void assignImpl_(NDArray* source, NDArray* target) {
         } else if constexpr (std::is_same<X, bfloat16>::value && std::is_same<Z, float16>::value) {
             if (len >= 16 && assignHasAvx2F16c_()) {
                 dispatchAssignRangeImpl_(len, assignBF16ToF16Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, uint8_t>::value) {
+            if (len >= 16 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToU8Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int8_t>::value) {
+            if (len >= 16 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToI8Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 16 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToI32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 8 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignU8ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 8 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI8ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int32_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 8 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI32ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 8 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignU8ToI32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 8 && assignHasAvx2_() && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI8ToI32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        }
+#elif defined(__aarch64__)
+        if constexpr (std::is_same<X, float>::value && std::is_same<Z, uint8_t>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToU8Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int8_t>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToI8Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, float>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignF32ToI32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignU8ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI8ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int32_t>::value && std::is_same<Z, float>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI32ToF32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, uint8_t>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignU8ToI32Thunk_, xBuffer, zBuffer);
+                return;
+            }
+        } else if constexpr (std::is_same<X, int8_t>::value && std::is_same<Z, int32_t>::value) {
+            if (len >= 16 && static_cast<const void*>(xBuffer) != static_cast<const void*>(zBuffer)) {
+                dispatchAssignRangeImpl_(len, assignI8ToI32Thunk_, xBuffer, zBuffer);
                 return;
             }
         }

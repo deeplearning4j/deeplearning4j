@@ -468,9 +468,15 @@ ElementwiseTeamScope::~ElementwiseTeamScope() { tl_teamLimit = _previousLimit; }
 dnnl::engine& getEngine(void* ptr) {
   static std::once_flag cacheInitFlag;
   std::call_once(cacheInitFlag, []() {
-    // Set primitive cache capacity to 2048 (default is typically 1024)
-    // This helps when running inference with repeating tensor shapes
-    dnnl::set_primitive_cache_capacity(2048);
+    // Respect explicit ONEDNN_PRIMITIVE_CACHE_CAPACITY / DNNL_PRIMITIVE_CACHE_CAPACITY.
+    // Otherwise cap the global primitive cache at 256: hot KernelSpec primitives already live
+    // in per-op DelegationArtifactCache instances, while a 2048-entry global cache retains
+    // hundreds of stale dynamic-shape JIT VMAs and brgemm descriptors across TTS/audio calls.
+    const char* envCap = std::getenv("ONEDNN_PRIMITIVE_CACHE_CAPACITY");
+    if (envCap == nullptr || envCap[0] == '\0') envCap = std::getenv("DNNL_PRIMITIVE_CACHE_CAPACITY");
+    if (envCap == nullptr || envCap[0] == '\0') {
+      dnnl::set_primitive_cache_capacity(256);
+    }
   });
   syncCreationConcurrency();
   auto eng = reinterpret_cast<dnnl::engine*>(ptr);

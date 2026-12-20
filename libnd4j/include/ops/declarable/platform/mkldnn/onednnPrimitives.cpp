@@ -1050,6 +1050,34 @@ class OneDnnEltwisePrimitive final : public kernelspec::StatefulVendorPrimitive 
 // Reduction primitive (REDUCE/1): dnnl::reduction, ported from reductions.cpp.
 // ============================================================================
 
+// Shared thread-local 64-byte-aligned scratchpad for user-mode oneDNN primitives.
+// Under DNNL_ENABLE_CONCURRENT_EXEC=ON, default scratchpad_mode::library allocates a
+// private concurrent_scratchpad_t inside every cached dnnl::primitive instance; sharing
+// one bounded thread_local buffer across cached primitives eliminates O(N_cached) RSS
+// bloat on dynamic-shape models (e.g. Piper VITS / Kokoro TTS).
+struct OneDnnSharedScratchBuffer {
+  static constexpr size_t kMaxRetainedBytes = 16ULL * 1024ULL * 1024ULL;
+  std::vector<uint8_t> retained;
+
+  void* acquire(size_t bytes, std::vector<uint8_t>& transient) {
+    const size_t need = bytes + 64u;
+    std::vector<uint8_t>* target = &retained;
+    if (bytes > kMaxRetainedBytes) {
+      transient.resize(need);
+      target = &transient;
+    } else if (retained.size() < need) {
+      retained.resize(need);
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(target->data());
+    return reinterpret_cast<void*>((addr + 63u) & ~uintptr_t(63u));
+  }
+};
+
+OneDnnSharedScratchBuffer& oneDnnSharedPrimitiveScratchpad() {
+  static thread_local OneDnnSharedScratchBuffer buf;
+  return buf;
+}
+
 struct ReduceArtifact {
   dnnl::memory::desc xDesc;
   dnnl::memory::desc zDesc;
@@ -1064,6 +1092,8 @@ struct ReduceArtifact {
   dnnl::reorder copyPrimitive;
   dnnl::memory xMem;
   dnnl::memory zMem;
+  size_t scratchBytes = 0;
+  dnnl::memory scratchMem;
 };
 
 // Shared by capability() and run() below: the central "reduce"/"axes"
@@ -1210,14 +1240,22 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
       entry.identity = true;
       for (int i = 0; i < rank; ++i)
         if (decoded.reducedAxis[i] && x->sizeAt(i) != 1) entry.identity = false;
+      dnnl::primitive_attr userScratchAttr = kernelspec::oneDnnStrictAttr();
+      userScratchAttr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
       if (entry.identity) {
         entry.copyDesc =
-            dnnl::reorder::primitive_desc(engine, entry.xDesc, engine, entry.zDesc, kernelspec::oneDnnStrictAttr());
+            dnnl::reorder::primitive_desc(engine, entry.xDesc, engine, entry.zDesc, userScratchAttr);
         entry.copyPrimitive = dnnl::reorder(entry.copyDesc);
+        const auto spDesc = entry.copyDesc.scratchpad_desc();
+        entry.scratchBytes = spDesc.get_size();
+        if (entry.scratchBytes > 0) entry.scratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
       } else {
         entry.primDesc = dnnl::reduction::primitive_desc(engine, alg, entry.xDesc, entry.zDesc, 0.f, 0.f,
-                                                         kernelspec::oneDnnStrictAttr());
+                                                         userScratchAttr);
         entry.primitive = dnnl::reduction(entry.primDesc);
+        const auto spDesc = entry.primDesc.scratchpad_desc();
+        entry.scratchBytes = spDesc.get_size();
+        if (entry.scratchBytes > 0) entry.scratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
       }
       entry.xMem = dnnl::memory(entry.xDesc, engine, DNNL_MEMORY_NONE);
       entry.zMem = dnnl::memory(entry.zDesc, engine, DNNL_MEMORY_NONE);
@@ -1225,21 +1263,27 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
     });
     const onednnUtils::ElementwiseTeamScope team(x->lengthOf());
     dnnl::stream& stream = onednnUtils::threadStream();
+    std::vector<uint8_t> transientSp;
     artifact.xMem.set_data_handle(x->buffer());
     artifact.zMem.set_data_handle(z->buffer());
-    const dnnl_exec_arg_t execArgs[2] = {
-        {DNNL_ARG_SRC, artifact.xMem.get()},
-        {DNNL_ARG_DST, artifact.zMem.get()},
-    };
+    dnnl_exec_arg_t execArgs[3];
+    int nArgs = 0;
+    execArgs[nArgs++] = {DNNL_ARG_SRC, artifact.xMem.get()};
+    execArgs[nArgs++] = {DNNL_ARG_DST, artifact.zMem.get()};
+    if (artifact.scratchBytes > 0) {
+      artifact.scratchMem.set_data_handle(
+          oneDnnSharedPrimitiveScratchpad().acquire(artifact.scratchBytes, transientSp));
+      execArgs[nArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.scratchMem.get()};
+    }
     dnnl_primitive_t prim = artifact.identity ? artifact.copyPrimitive.get() : artifact.primitive.get();
-    const dnnl_status_t st = dnnl_primitive_execute(prim, stream.get(), 2, execArgs);
+    const dnnl_status_t st = dnnl_primitive_execute(prim, stream.get(), nArgs, execArgs);
     if (st != dnnl_success) throw dnnl::error(st, "could not execute a primitive");
     stream.wait();
     return Status::OK;
   }
 
  private:
-  kernelspec::DelegationArtifactCache<ReduceArtifact> _cache;
+  kernelspec::DelegationArtifactCache<ReduceArtifact> _cache{96};
 };
 
 // ============================================================================
@@ -1690,6 +1734,8 @@ struct SoftmaxForwardArtifact {
   dnnl::memory::desc xUser, zUser;
   dnnl::softmax_forward::primitive_desc pd;
   dnnl::softmax_forward primitive;
+  size_t scratchBytes = 0;
+  dnnl::memory scratchMem;
 };
 
 struct SoftmaxBackwardArtifact {
@@ -1705,11 +1751,16 @@ SoftmaxForwardArtifact buildSoftmax(NDArray* x, NDArray* z, LongType axis, bool 
   built.xUser = normUserDesc(*x, shape, type);
   built.zUser = normUserDesc(*z, shape, type);
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
+  dnnl::primitive_attr attr = kernelspec::oneDnnStrictAttr();
+  attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
   built.pd = dnnl::softmax_forward::primitive_desc(
       engine, dnnl::prop_kind::forward_inference,
       logarithmic ? dnnl::algorithm::softmax_log : dnnl::algorithm::softmax_accurate, built.xUser, built.zUser,
-      static_cast<int>(axis), kernelspec::oneDnnStrictAttr());
+      static_cast<int>(axis), attr);
   built.primitive = dnnl::softmax_forward(built.pd);
+  const auto spDesc = built.pd.scratchpad_desc();
+  built.scratchBytes = spDesc.get_size();
+  if (built.scratchBytes > 0) built.scratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
   return built;
 }
 
@@ -1717,9 +1768,15 @@ void runSoftmax(SoftmaxForwardArtifact& artifact, NDArray* x, NDArray* z) {
   auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
   std::unordered_map<int, dnnl::memory> args;
   dnnl::stream& stream = onednnUtils::threadStream();
+  std::vector<uint8_t> transientSp;
   onednnUtils::loadDataToMklStream(*x, engine, stream, artifact.xUser, artifact.pd.src_desc(), args[DNNL_ARG_SRC]);
   auto zMem =
       onednnUtils::loadDataToMklStream(*z, engine, stream, artifact.zUser, artifact.pd.dst_desc(), args[DNNL_ARG_DST]);
+  if (artifact.scratchBytes > 0) {
+    artifact.scratchMem.set_data_handle(
+        oneDnnSharedPrimitiveScratchpad().acquire(artifact.scratchBytes, transientSp));
+    args[DNNL_ARG_SCRATCHPAD] = artifact.scratchMem;
+  }
   artifact.primitive.execute(stream, args);
   if (artifact.pd.dst_desc() != zMem.get_desc())
     dnnl::reorder(args[DNNL_ARG_DST], zMem, kernelspec::oneDnnStrictAttr()).execute(stream, args[DNNL_ARG_DST], zMem);
@@ -2436,6 +2493,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     MatmulScratchBuffer src;
     MatmulScratchBuffer dst;
     MatmulScratchBuffer nonDenseWeights;
+    MatmulScratchBuffer scratchpad;
   };
 
   static MatmulThreadScratch& matmulThreadScratch() {
@@ -2537,6 +2595,8 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     bool hasBias = false;
 
     dnnl::memory xUserMem, yUserMem, zUserMem, biasMem;
+    size_t matmulScratchBytes = 0;
+    dnnl::memory matmulScratchMem;
     bool needSrcReorder = false;
     size_t srcScratchBytes = 0;
     dnnl::memory srcScratchMem;
@@ -2597,6 +2657,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       onednnUtils::setBlockStrides(*z, built.zUser);
 
       dnnl::primitive_attr attr = kernelspec::oneDnnStrictAttr();
+      attr.set_scratchpad_mode(dnnl::scratchpad_mode::user);
       built.hasBias = epilogue.members > 0 && epilogue.bias != nullptr;
       dnnl::memory::desc biasMkl;
       if (built.hasBias) {
@@ -2608,6 +2669,9 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       built.pd = built.hasBias ? dnnl::matmul::primitive_desc(engine, xMkl, yMkl, biasMkl, zMkl, attr)
                                : dnnl::matmul::primitive_desc(engine, xMkl, yMkl, zMkl, attr);
       built.primitive = dnnl::matmul(built.pd);
+      const auto spDesc = built.pd.scratchpad_desc();
+      built.matmulScratchBytes = spDesc.get_size();
+      if (built.matmulScratchBytes > 0) built.matmulScratchMem = dnnl::memory(spDesc, engine, DNNL_MEMORY_NONE);
 
       built.srcDesc = built.pd.src_desc();
       built.wDesc = built.pd.weights_desc();
@@ -2697,7 +2761,8 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       dstHandle = artifact.zUserMem.get();
     }
 
-    dnnl_exec_arg_t execArgs[4];
+    std::vector<uint8_t> transientSp;
+    dnnl_exec_arg_t execArgs[5];
     int nArgs = 0;
     execArgs[nArgs++] = {DNNL_ARG_SRC, (artifact.needSrcReorder ? artifact.srcScratchMem : artifact.xUserMem).get()};
     execArgs[nArgs++] = {DNNL_ARG_WEIGHTS, weightsHandle};
@@ -2705,6 +2770,10 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     if (artifact.hasBias) {
       artifact.biasMem.set_data_handle(epilogue.bias->buffer());
       execArgs[nArgs++] = {DNNL_ARG_BIAS, artifact.biasMem.get()};
+    }
+    if (artifact.matmulScratchBytes > 0) {
+      artifact.matmulScratchMem.set_data_handle(scratch.scratchpad.acquire(artifact.matmulScratchBytes, transientSp));
+      execArgs[nArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.matmulScratchMem.get()};
     }
 
     const dnnl_status_t mmSt = dnnl_primitive_execute(artifact.primitive.get(), stream.get(), nArgs, execArgs);
@@ -2768,8 +2837,8 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     z->assign(&dense);
   }
 
-  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache{256};
-  kernelspec::DelegationArtifactCache<EltwiseForwardArtifact> _activation;
+  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache{96};
+  kernelspec::DelegationArtifactCache<EltwiseForwardArtifact> _activation{96};
 };
 
 #ifdef HAVE_MKL_VML

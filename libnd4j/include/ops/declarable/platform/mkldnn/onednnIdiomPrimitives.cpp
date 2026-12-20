@@ -25,6 +25,7 @@
 // store), the row declares it (onednnOps.cpp's prelu rows, VendorEdgeFacts.h).
 //
 
+#include <execution/Threads.h>
 #include <graph/cpu/CpuIslandSupplier.h>
 #include <graph/kernelspec/ElementwiseBinaryRegion.h>
 #include <graph/kernelspec/OneDnnElements.h>
@@ -36,21 +37,340 @@
 #include <helpers/shape.h>
 #include <ops/declarable/platform/VendorNativeFixup.h>
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 #include "mkldnnUtils.h"
 #include "onednnIdiomPrimitives.h"
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace platforms {
 
 using kernelspec::ResolvedProgramCall;
 
 namespace {
+
+bool idiomIsDenseC_(NDArray* arr) {
+  return arr != nullptr && !arr->hasPaddedBuffer() && shape::isDenseRowMajor(arr->shapeInfo());
+}
+
+template <typename Fn>
+void idiomRunSpinOrParallel_(LongType totalRows, LongType totalWork, Fn&& fn) {
+  if (totalRows <= 0) return;
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 65536;
+#else
+  constexpr LongType kInlineThreshold = 16384;
+#endif
+  if (totalRows <= 1 || totalWork <= kInlineThreshold) {
+    fn(0, totalRows);
+    return;
+  }
+  const LongType envMax =
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType totalRows;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->totalRows / c->numTasks;
+    const LongType rem = c->totalRows % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (totalWork <= 131072) {
+    const int numTasks = static_cast<int>(std::min<LongType>({totalRows, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(totalRows, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&fn, totalRows, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+}
+
+// Classify a BROADCAST operand with right-aligned shape `aligned` relative to dense output `z`:
+//   RowBroadcast: leading dims match z (product = outer), trailing dims are all 1 (product = inner).
+//   ColBroadcast: leading dims are all 1 (product = outer), trailing dims match z (product = inner).
+enum class FastBroadcastKind { NONE, ROW_BROADCAST, COL_BROADCAST };
+
+FastBroadcastKind classifyFastBroadcast_(const std::vector<LongType>& aligned, NDArray* z, LongType& outerOut,
+                                         LongType& innerOut) {
+  const int rank = z->rankOf();
+  if (static_cast<int>(aligned.size()) != rank || rank < 2) return FastBroadcastKind::NONE;
+  // Split at the first axis where aligned[d] != z->sizeAt(d) (skipping size-1 output axes).
+  // Check RowBroadcast: [matching prefix..., trailing 1s...]
+  {
+    int split = rank;
+    for (int d = rank - 1; d >= 0; --d) {
+      if (z->sizeAt(d) == 1) continue;
+      if (aligned[static_cast<size_t>(d)] == 1) {
+        split = d;
+      } else {
+        break;
+      }
+    }
+    if (split > 0 && split < rank) {
+      bool ok = true;
+      LongType outer = 1;
+      LongType inner = 1;
+      for (int d = 0; d < split; ++d) {
+        if (aligned[static_cast<size_t>(d)] != z->sizeAt(d)) {
+          ok = false;
+          break;
+        }
+        outer *= z->sizeAt(d);
+      }
+      for (int d = split; d < rank; ++d) {
+        if (aligned[static_cast<size_t>(d)] != 1) {
+          ok = false;
+          break;
+        }
+        inner *= z->sizeAt(d);
+      }
+      if (ok && outer > 0 && inner > 1) {
+        outerOut = outer;
+        innerOut = inner;
+        return FastBroadcastKind::ROW_BROADCAST;
+      }
+    }
+  }
+  // Check ColBroadcast: [leading 1s..., matching suffix...]
+  {
+    int split = 0;
+    for (int d = 0; d < rank; ++d) {
+      if (z->sizeAt(d) == 1) {
+        split = d + 1;
+        continue;
+      }
+      if (aligned[static_cast<size_t>(d)] == 1) {
+        split = d + 1;
+      } else {
+        break;
+      }
+    }
+    if (split > 0 && split < rank) {
+      bool ok = true;
+      LongType outer = 1;
+      LongType inner = 1;
+      for (int d = 0; d < split; ++d) {
+        if (aligned[static_cast<size_t>(d)] != 1) {
+          ok = false;
+          break;
+        }
+        outer *= z->sizeAt(d);
+      }
+      for (int d = split; d < rank; ++d) {
+        if (aligned[static_cast<size_t>(d)] != z->sizeAt(d)) {
+          ok = false;
+          break;
+        }
+        inner *= z->sizeAt(d);
+      }
+      if (ok && outer > 1 && inner > 0) {
+        outerOut = outer;
+        innerOut = inner;
+        return FastBroadcastKind::COL_BROADCAST;
+      }
+    }
+  }
+  return FastBroadcastKind::NONE;
+}
+
+template <int OpCode>
+static inline float applyBinaryF32_(float x, float y) {
+  if constexpr (OpCode == 0) return x + y;
+  if constexpr (OpCode == 1) return x - y;
+  if constexpr (OpCode == 2) return x * y;
+  return x / y;
+}
+
+template <int OpCode>
+bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacement pA,
+                         const std::vector<LongType>& alignedA, kernelspec::ElementwisePlacement pB,
+                         const std::vector<LongType>& alignedB, NDArray* z) {
+  using kernelspec::ElementwisePlacement;
+  const LongType n = z->lengthOf();
+  if (n <= 0) return true;
+  const float* aPtr = static_cast<const float*>(a->buffer());
+  const float* bPtr = static_cast<const float*>(b->buffer());
+  float* zPtr = static_cast<float*>(z->buffer());
+
+  if (pA == ElementwisePlacement::FULL && pB == ElementwisePlacement::FULL) {
+    if (!idiomIsDenseC_(a) || !idiomIsDenseC_(b)) return false;
+    idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
+      PRAGMA_OMP_SIMD
+      for (LongType i = start; i < stop; ++i) {
+        zPtr[i] = applyBinaryF32_<OpCode>(aPtr[i], bPtr[i]);
+      }
+    });
+    return true;
+  }
+  if (pA == ElementwisePlacement::FULL && pB == ElementwisePlacement::SINGLE_ELEMENT) {
+    if (!idiomIsDenseC_(a)) return false;
+    const float s = bPtr[0];
+    idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
+      PRAGMA_OMP_SIMD
+      for (LongType i = start; i < stop; ++i) {
+        zPtr[i] = applyBinaryF32_<OpCode>(aPtr[i], s);
+      }
+    });
+    return true;
+  }
+  if (pA == ElementwisePlacement::SINGLE_ELEMENT && pB == ElementwisePlacement::FULL) {
+    if (!idiomIsDenseC_(b) || zPtr == aPtr) return false;
+    const float s = aPtr[0];
+    idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
+      PRAGMA_OMP_SIMD
+      for (LongType i = start; i < stop; ++i) {
+        zPtr[i] = applyBinaryF32_<OpCode>(s, bPtr[i]);
+      }
+    });
+    return true;
+  }
+  if (pA == ElementwisePlacement::FULL && pB == ElementwisePlacement::BROADCAST) {
+    if (!idiomIsDenseC_(a) || !idiomIsDenseC_(b)) return false;
+    LongType outer = 0, inner = 0;
+    const FastBroadcastKind kind = classifyFastBroadcast_(alignedB, z, outer, inner);
+    if (kind == FastBroadcastKind::ROW_BROADCAST && b->lengthOf() == outer) {
+      if (outer >= 8) {
+        idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
+          for (LongType r = rStart; r < rStop; ++r) {
+            const float s = bPtr[r];
+            const float* aRow = aPtr + r * inner;
+            float* zRow = zPtr + r * inner;
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < inner; ++j) {
+              zRow[j] = applyBinaryF32_<OpCode>(aRow[j], s);
+            }
+          }
+        });
+      } else {
+        for (LongType r = 0; r < outer; ++r) {
+          const float s = bPtr[r];
+          const float* aRow = aPtr + r * inner;
+          float* zRow = zPtr + r * inner;
+          idiomRunSpinOrParallel_(inner, inner, [&](LongType jStart, LongType jStop) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = jStart; j < jStop; ++j) {
+              zRow[j] = applyBinaryF32_<OpCode>(aRow[j], s);
+            }
+          });
+        }
+      }
+      return true;
+    }
+    if (kind == FastBroadcastKind::COL_BROADCAST && b->lengthOf() == inner) {
+      idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
+        for (LongType r = rStart; r < rStop; ++r) {
+          const float* aRow = aPtr + r * inner;
+          float* zRow = zPtr + r * inner;
+          PRAGMA_OMP_SIMD
+          for (LongType j = 0; j < inner; ++j) {
+            zRow[j] = applyBinaryF32_<OpCode>(aRow[j], bPtr[j]);
+          }
+        }
+      });
+      return true;
+    }
+  }
+  if (pA == ElementwisePlacement::BROADCAST && pB == ElementwisePlacement::FULL) {
+    if (!idiomIsDenseC_(a) || !idiomIsDenseC_(b) || zPtr == aPtr) return false;
+    LongType outer = 0, inner = 0;
+    const FastBroadcastKind kind = classifyFastBroadcast_(alignedA, z, outer, inner);
+    if (kind == FastBroadcastKind::ROW_BROADCAST && a->lengthOf() == outer) {
+      if (outer >= 8) {
+        idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
+          for (LongType r = rStart; r < rStop; ++r) {
+            const float s = aPtr[r];
+            const float* bRow = bPtr + r * inner;
+            float* zRow = zPtr + r * inner;
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < inner; ++j) {
+              zRow[j] = applyBinaryF32_<OpCode>(s, bRow[j]);
+            }
+          }
+        });
+      } else {
+        for (LongType r = 0; r < outer; ++r) {
+          const float s = aPtr[r];
+          const float* bRow = bPtr + r * inner;
+          float* zRow = zPtr + r * inner;
+          idiomRunSpinOrParallel_(inner, inner, [&](LongType jStart, LongType jStop) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = jStart; j < jStop; ++j) {
+              zRow[j] = applyBinaryF32_<OpCode>(s, bRow[j]);
+            }
+          });
+        }
+      }
+      return true;
+    }
+    if (kind == FastBroadcastKind::COL_BROADCAST && a->lengthOf() == inner) {
+      idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
+        for (LongType r = rStart; r < rStop; ++r) {
+          const float* bRow = bPtr + r * inner;
+          float* zRow = zPtr + r * inner;
+          PRAGMA_OMP_SIMD
+          for (LongType j = 0; j < inner; ++j) {
+            zRow[j] = applyBinaryF32_<OpCode>(aPtr[j], bRow[j]);
+          }
+        }
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
+bool tryRunFastBinaryF32_(kernelspec::ExprOp op, NDArray* a, NDArray* b, kernelspec::ElementwisePlacement pA,
+                          const std::vector<LongType>& alignedA, kernelspec::ElementwisePlacement pB,
+                          const std::vector<LongType>& alignedB, NDArray* z) {
+  if (a->dataType() != DataType::FLOAT32 || b->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (!idiomIsDenseC_(z) || z->buffer() == b->buffer()) return false;
+  switch (op) {
+    case kernelspec::ExprOp::ADD:
+      return runFastBinaryF32Op_<0>(a, b, pA, alignedA, pB, alignedB, z);
+    case kernelspec::ExprOp::SUB:
+      return runFastBinaryF32Op_<1>(a, b, pA, alignedA, pB, alignedB, z);
+    case kernelspec::ExprOp::MUL:
+      return runFastBinaryF32Op_<2>(a, b, pA, alignedA, pB, alignedB, z);
+    case kernelspec::ExprOp::DIV:
+      return runFastBinaryF32Op_<3>(a, b, pA, alignedA, pB, alignedB, z);
+    default:
+      return false;
+  }
+}
 
 // A broadcast operand at its right-aligned shape: dense C strides over that shape (a capability() check
 // proves the operand's own buffer is dense C with exactly that many elements), in the row's storage type.
@@ -278,15 +598,38 @@ class OneDnnBinaryArithmeticPrimitive final : public kernelspec::StatefulVendorP
     const dnnl::algorithm algorithm = binaryArithmeticAlgorithm(region.op);
     if (algorithm == dnnl::algorithm::undef)
       THROW_EXCEPTION("oneDNN binary arithmetic: unsupported elementwise body");
-    const std::string inPlace = z->buffer() == a->buffer() ? "inplace" : "";
-    BinaryArithmeticArtifact& artifact = _artifacts.getOrBuild(call, inPlace, [&]() {
-      return buildBinaryArithmetic(algorithm, a, b, region.placements.a, region.alignedShape0, region.placements.b,
-                                   region.alignedShape1, z);
+    // Direct parallel IEEE-754 FLOAT32 path for dense C-order full, scalar, row-broadcast,
+    // and column-broadcast binary arithmetic: eliminates per-shape dnnl::binary JIT builds on
+    // dynamic TTS lengths and fixes oneDNN 3.8.1's 24x scalar ref_binary_t fallback on
+    // reverse-broadcast SUB/DIV (where operand swapping is not legal).
+    if (tryRunFastBinaryF32_(region.op, a, b, region.placements.a, region.alignedShape0, region.placements.b,
+                             region.alignedShape1, z)) {
+      return Status::OK;
+    }
+    // oneDNN 3.8.1's x64 JIT (jit_uni_binary_t) only broadcasts SRC_1, never SRC_0:
+    // passing a BROADCAST/SINGLE_ELEMENT SRC_0 with a FULL SRC_1 silently falls back to
+    // scalar ref_binary_t (~24x slower). For commutative ops (ADD, MUL), swapping (a, b)
+    // puts the FULL operand in SRC_0 so jit_uni_binary_t runs directly (matching native's
+    // add.cpp / multiply.cpp operand swap on reverse row-broadcast). capability() already
+    // rejects z->buffer() == b->buffer(), so swapped execution is never in-place on SRC_0.
+    const bool swapCommutative =
+        (region.op == kernelspec::ExprOp::ADD || region.op == kernelspec::ExprOp::MUL) &&
+        region.placements.a != kernelspec::ElementwisePlacement::FULL &&
+        region.placements.b == kernelspec::ElementwisePlacement::FULL;
+    NDArray* src0 = swapCommutative ? b : a;
+    NDArray* src1 = swapCommutative ? a : b;
+    const kernelspec::ElementwisePlacement placement0 = swapCommutative ? region.placements.b : region.placements.a;
+    const kernelspec::ElementwisePlacement placement1 = swapCommutative ? region.placements.a : region.placements.b;
+    const std::vector<LongType>& aligned0 = swapCommutative ? region.alignedShape1 : region.alignedShape0;
+    const std::vector<LongType>& aligned1 = swapCommutative ? region.alignedShape0 : region.alignedShape1;
+    const std::string cacheTag = swapCommutative ? "swap" : (z->buffer() == a->buffer() ? "inplace" : "");
+    BinaryArithmeticArtifact& artifact = _artifacts.getOrBuild(call, cacheTag, [&]() {
+      return buildBinaryArithmetic(algorithm, src0, src1, placement0, aligned0, placement1, aligned1, z);
     });
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     dnnl::stream& stream = onednnUtils::threadStream();
-    dnnl::memory aMemory(artifact.aMd, engine, a->buffer());
-    dnnl::memory bMemory(artifact.bMd, engine, b->buffer());
+    dnnl::memory aMemory(artifact.aMd, engine, src0->buffer());
+    dnnl::memory bMemory(artifact.bMd, engine, src1->buffer());
     dnnl::memory zMemory(artifact.pd.dst_desc(), engine, z->buffer());
     const onednnUtils::ElementwiseTeamScope team(z->lengthOf());
     artifact.primitive.execute(stream, {{DNNL_ARG_SRC_0, aMemory}, {DNNL_ARG_SRC_1, bMemory}, {DNNL_ARG_DST, zMemory}});
@@ -531,6 +874,106 @@ CastArtifact buildCast(DataType from, DataType to, NDArray* x, NDArray* z, bool 
   return built;
 }
 
+bool canRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
+  if (!idiomIsDenseC_(x) || !idiomIsDenseC_(z) || x->buffer() == z->buffer()) return false;
+  if (to == DataType::FLOAT32) {
+    return from == DataType::UINT8 || from == DataType::INT8 || from == DataType::BOOL ||
+           from == DataType::INT32 || from == DataType::HALF || from == DataType::BFLOAT16;
+  }
+  if (to == DataType::INT32) {
+    return from == DataType::UINT8 || from == DataType::INT8 || from == DataType::BOOL;
+  }
+  return false;
+}
+
+bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
+  if (!canRunFastDenseCast_(from, to, x, z)) return false;
+  const LongType n = z->lengthOf();
+  if (n <= 0) return true;
+  if (to == DataType::FLOAT32) {
+    float* dst = static_cast<float*>(z->buffer());
+    switch (from) {
+      case DataType::UINT8:
+      case DataType::BOOL: {
+        const auto* src = static_cast<const uint8_t*>(x->buffer());
+        idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+          PRAGMA_OMP_SIMD
+          for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+        });
+        return true;
+      }
+      case DataType::INT8: {
+        const auto* src = static_cast<const int8_t*>(x->buffer());
+        idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+          PRAGMA_OMP_SIMD
+          for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+        });
+        return true;
+      }
+      case DataType::INT32: {
+        const auto* src = static_cast<const int32_t*>(x->buffer());
+        idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+          PRAGMA_OMP_SIMD
+          for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+        });
+        return true;
+      }
+      case DataType::BFLOAT16: {
+        const auto* src = static_cast<const uint16_t*>(x->buffer());
+        idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+          for (LongType i = s; i < e; ++i) {
+            const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+            std::memcpy(dst + i, &bits, sizeof(float));
+          }
+        });
+        return true;
+      }
+      case DataType::HALF: {
+        const auto* src16 = static_cast<const uint16_t*>(x->buffer());
+        const auto* srcH = static_cast<const float16*>(x->buffer());
+        idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+          LongType i = s;
+#if defined(__F16C__) && defined(__AVX2__)
+          for (; i + 8 <= e; i += 8) {
+            __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src16 + i));
+            _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h8));
+          }
+#elif defined(__aarch64__)
+          for (; i + 4 <= e; i += 4) {
+            float16x4_t h4 = vreinterpret_f16_u16(vld1_u16(src16 + i));
+            vst1q_f32(dst + i, vcvt_f32_f16(h4));
+          }
+#endif
+          for (; i < e; ++i) dst[i] = static_cast<float>(srcH[i]);
+        });
+        return true;
+      }
+      default:
+        return false;
+    }
+  }
+  if (to == DataType::INT32) {
+    int32_t* dst = static_cast<int32_t*>(z->buffer());
+    if (from == DataType::UINT8 || from == DataType::BOOL) {
+      const auto* src = static_cast<const uint8_t*>(x->buffer());
+      idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+        PRAGMA_OMP_SIMD
+        for (LongType i = s; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+      });
+      return true;
+    }
+    if (from == DataType::INT8) {
+      const auto* src = static_cast<const int8_t*>(x->buffer());
+      idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+        PRAGMA_OMP_SIMD
+        for (LongType i = s; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
 // The CAST/1 region of `call`, decoded once per call through its DelegationCallState.
 const kernelspec::CastRegionCall& castRegion(const ResolvedProgramCall& call, kernelspec::DelegationCallState& state) {
   return state.region<kernelspec::CastRegionCall>(
@@ -572,6 +1015,9 @@ class OneDnnCastPrimitive final : public kernelspec::StatefulVendorPrimitive {
     if (!sourceRejection.empty()) return sourceRejection;
     const std::string resultRejection = onednnUtils::operandRejection("ONEDNN CAST", {z}, 1, DNNL_MAX_NDIMS, {region.to});
     if (!resultRejection.empty()) return resultRejection;
+    // Dense C-order exact/RNE widening pairs are served directly in run() and guaranteed
+    // supported by oneDNN plain-to-plain reorder, so skip the per-call primitive_desc probe.
+    if (canRunFastDenseCast_(region.from, region.to, x, z)) return "";
     // The library must have a reorder for this pair at these strides. Which implementation it selects (a JIT
     // kernel, or the reference "simple:any" reorder, whose -0 -> +0 and faithfully rounded 16-bit
     // conversions are the vendor's convention, a reported difference) is not an admission question.
@@ -586,6 +1032,7 @@ class OneDnnCastPrimitive final : public kernelspec::StatefulVendorPrimitive {
     const kernelspec::CastRegionCall& region = castRegion(call, state);
     NDArray* x = inputs.at(0);
     NDArray* z = outputs.at(0);
+    if (tryRunFastDenseCast_(region.from, region.to, x, z)) return Status::OK;
     CastArtifact& artifact = _artifacts.getOrBuild(
         call, "", [&]() { return buildCast(region.from, region.to, x, z, /*allowEmpty=*/false); });
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
