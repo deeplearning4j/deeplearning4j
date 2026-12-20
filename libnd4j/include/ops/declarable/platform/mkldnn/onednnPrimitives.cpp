@@ -2718,12 +2718,111 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     return array != nullptr && !array->hasPaddedBuffer() && shape::isDenseRowMajor(array->shapeInfo());
   }
 
-  static uint64_t matmulFastHash64(const void* data, size_t bytes) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static inline bool matmulCpuHasAvx2() {
+#if defined(__AVX2__)
+    return true;
+#else
+    static const bool has = __builtin_cpu_supports("avx2");
+    return has;
+#endif
+  }
+
+  static __attribute__((target("avx2"))) uint64_t matmulFastHash64Avx2_(const uint8_t* p, size_t bytes) {
     uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
     uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
     uint64_t h2 = 0x94d049bb133111ebULL;
     uint64_t h3 = 0x517cc1b727220a95ULL;
+    size_t i = 0;
+    if (bytes >= 128) {
+      const __m256i m0 = _mm256_set1_epi32(static_cast<int>(0x85ebca6bU));
+      const __m256i m1 = _mm256_set1_epi32(static_cast<int>(0xc2b2ae35U));
+      const __m256i m2 = _mm256_set1_epi32(static_cast<int>(0x27d4eb2fU));
+      const __m256i m3 = _mm256_set1_epi32(static_cast<int>(0x165667b1U));
+      __m256i v0 = _mm256_set1_epi64x(static_cast<long long>(h0));
+      __m256i v1 = _mm256_set1_epi64x(static_cast<long long>(h1));
+      __m256i v2 = _mm256_set1_epi64x(static_cast<long long>(h2));
+      __m256i v3 = _mm256_set1_epi64x(static_cast<long long>(h3));
+      for (; i + 128 <= bytes; i += 128) {
+        __m256i d0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        __m256i d1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32));
+        __m256i d2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 64));
+        __m256i d3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 96));
+        v0 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v0, _MM_SHUFFLE(2, 3, 0, 1)), d0), m0);
+        v1 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v1, _MM_SHUFFLE(2, 3, 0, 1)), d1), m1);
+        v2 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v2, _MM_SHUFFLE(2, 3, 0, 1)), d2), m2);
+        v3 = _mm256_mullo_epi32(_mm256_xor_si256(_mm256_shuffle_epi32(v3, _MM_SHUFFLE(2, 3, 0, 1)), d3), m3);
+      }
+      alignas(32) uint64_t lanes[16];
+      _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 0), v0);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 4), v1);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 8), v2);
+      _mm256_store_si256(reinterpret_cast<__m256i*>(lanes + 12), v3);
+      for (int k = 0; k < 4; ++k) {
+        h0 = (h0 ^ lanes[0 + k]) * 0x9e3779b185ebca87ULL;
+        h1 = (h1 ^ lanes[4 + k]) * 0xc2b2ae3d27d4eb4fULL;
+        h2 = (h2 ^ lanes[8 + k]) * 0x165667b19e3779f9ULL;
+        h3 = (h3 ^ lanes[12 + k]) * 0x85ebca77c2b2ae63ULL;
+      }
+    }
+    for (; i + 8 <= bytes; i += 8) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      h0 = (h0 ^ w) * 0x9e3779b185ebca87ULL;
+    }
+    for (; i < bytes; ++i) {
+      h1 = (h1 ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+    }
+    uint64_t h = h0 ^ (h1 * 0x94d049bb133111ebULL) ^ (h2 * 0xbf58476d1ce4e5b9ULL) ^ (h3 * 0x517cc1b727220a95ULL);
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+  }
+
+  static __attribute__((target("avx2"))) void addBiasRowAvx2_(float* dst, const float* bias, LongType n) {
+    LongType j = 0;
+    for (; j + 8 <= n; j += 8) {
+      __m256 zv = _mm256_loadu_ps(dst + j);
+      __m256 bv = _mm256_loadu_ps(bias + j);
+      _mm256_storeu_ps(dst + j, _mm256_add_ps(zv, bv));
+    }
+    for (; j < n; ++j) dst[j] += bias[j];
+  }
+#endif
+
+  static inline void addBiasRowF32(float* dst, const float* bias, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (n >= 8 && matmulCpuHasAvx2()) {
+      addBiasRowAvx2_(dst, bias, n);
+      return;
+    }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    LongType j = 0;
+    for (; j + 4 <= n; j += 4) {
+      float32x4_t zv = vld1q_f32(dst + j);
+      float32x4_t bv = vld1q_f32(bias + j);
+      vst1q_f32(dst + j, vaddq_f32(zv, bv));
+    }
+    for (; j < n; ++j) dst[j] += bias[j];
+    return;
+#endif
+    for (LongType j = 0; j < n; ++j) dst[j] += bias[j];
+  }
+
+  static uint64_t matmulFastHash64(const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (bytes >= 128 && matmulCpuHasAvx2()) {
+      return matmulFastHash64Avx2_(p, bytes);
+    }
+#endif
+    uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
+    uint64_t h2 = 0x94d049bb133111ebULL;
+    uint64_t h3 = 0x517cc1b727220a95ULL;
     size_t i = 0;
     for (; i + 32 <= bytes; i += 32) {
       uint64_t w0, w1, w2, w3;
@@ -2942,23 +3041,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
           float* zPtr = static_cast<float*>(z->buffer());
           const float* bPtr = static_cast<const float*>(epilogue.bias->buffer());
           const LongType n = z->sizeAt(-1);
-          LongType j = 0;
-#if defined(__AVX2__)
-          for (; j + 8 <= n; j += 8) {
-            __m256 zv = _mm256_loadu_ps(zPtr + j);
-            __m256 bv = _mm256_loadu_ps(bPtr + j);
-            _mm256_storeu_ps(zPtr + j, _mm256_add_ps(zv, bv));
-          }
-#elif defined(__aarch64__) || defined(__ARM_NEON)
-          for (; j + 4 <= n; j += 4) {
-            float32x4_t zv = vld1q_f32(zPtr + j);
-            float32x4_t bv = vld1q_f32(bPtr + j);
-            vst1q_f32(zPtr + j, vaddq_f32(zv, bv));
-          }
-#endif
-          for (; j < n; ++j) {
-            zPtr[j] += bPtr[j];
-          }
+          addBiasRowF32(zPtr, bPtr, n);
           applied = epilogue.members;
         }
         return Status::OK;
@@ -3085,22 +3168,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
                   }
                   if (bPtr != nullptr) {
                     for (LongType r = 0; r < mLen; ++r) {
-                      float* row = cTile + r * ldc;
-                      LongType j = 0;
-#if defined(__AVX2__)
-                      for (; j + 8 <= N; j += 8) {
-                        __m256 zv = _mm256_loadu_ps(row + j);
-                        __m256 bv = _mm256_loadu_ps(bPtr + j);
-                        _mm256_storeu_ps(row + j, _mm256_add_ps(zv, bv));
-                      }
-#elif defined(__aarch64__) || defined(__ARM_NEON)
-                      for (; j + 4 <= N; j += 4) {
-                        float32x4_t zv = vld1q_f32(row + j);
-                        float32x4_t bv = vld1q_f32(bPtr + j);
-                        vst1q_f32(row + j, vaddq_f32(zv, bv));
-                      }
-#endif
-                      for (; j < N; ++j) row[j] += bPtr[j];
+                      addBiasRowF32(cTile + r * ldc, bPtr, N);
                     }
                   }
                 }

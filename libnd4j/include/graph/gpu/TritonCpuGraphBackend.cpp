@@ -57,6 +57,7 @@
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/SegmentEmissionIdentity.h>
 #include <graph/gpu/JitArtifactDiskCache.h>
+#include <ops/declarable/platform/mkldnn/OneDnnFastConv1d.h>
 #include <mlir/runtime/MLIREngine.h>
 #include <triton_lowering_abi.h>
 #include <system/Environment.h>
@@ -3393,6 +3394,120 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         }
       }
     }
+
+    // Fused conv1d + residual add (HiFi-GAN / ISTFTNet / WaveNet residual blocks):
+    //   native:conv1d(x, w[, bias]) -> compiled:add(convOut, residual)
+    // Eliminates the dead convOut DRAM write+read (~89 MB short / ~178 MB long on Kokoro)
+    // by adding residual + bias directly inside fast_conv1d_s1_sgemm / fast_pointwise_sgemm's
+    // L1/L2-hot tile epilogue.
+    if (step.native && nativeExecutor_ != nullptr && stepIdx + 1 < compiledSeg->schedule.size() &&
+        slots != nullptr && outputSlots != nullptr) {
+      const ScheduleStep& st1 = compiledSeg->schedule[stepIdx + 1];
+      const int sConv = step.last;
+      const int sAdd = st1.first;
+      if (!st1.native && st1.first == st1.last && !isSlotFrozenValid(sConv) && !isSlotFrozenValid(sAdd) &&
+          slots[sConv].ident.opName == "conv1d" && slots[sAdd].ident.opName == "add") {
+        const auto& wConv = slots[sConv].wiring;
+        const auto& wAdd = slots[sAdd].wiring;
+        const auto& aConv = slots[sConv].args;
+        if ((wConv.numInputs == 2 || wConv.numInputs == 3) && wConv.numOutputs == 1 &&
+            wConv.inputSourceIndices != nullptr && wConv.outputSlotIndices != nullptr &&
+            wAdd.numInputs == 2 && wAdd.numOutputs == 1 &&
+            wAdd.inputSourceIndices != nullptr && wAdd.outputSlotIndices != nullptr &&
+            aConv.numIArgs >= 5 && aConv.iArgs != nullptr) {
+          const int convOut = wConv.outputSlotIndices[0];
+          const int addOut = wAdd.outputSlotIndices[0];
+          const int a0 = wAdd.inputSourceIndices[0];
+          const int a1 = wAdd.inputSourceIndices[1];
+          int resSrc = 0;
+          bool matchedRes = false;
+          if (a0 == convOut && a1 != convOut) {
+            resSrc = a1;
+            matchedRes = true;
+          } else if (a1 == convOut && a0 != convOut) {
+            resSrc = a0;
+            matchedRes = true;
+          }
+          const LongType paddingMode = aConv.iArgs[4];
+          const bool isNCW = (aConv.numIArgs > 5 ? aConv.iArgs[5] : 1) == 0;
+          const int wFormat = static_cast<int>(aConv.numIArgs > 6 ? aConv.iArgs[6] : 0);
+          if (matchedRes && convOut >= 0 && convOut < totalOutputSlots &&
+              addOut >= 0 && addOut < totalOutputSlots && convOut != addOut &&
+              paddingMode == 0 && isNCW && wFormat >= 0 && wFormat <= 2) {
+            ensurePlanSlotUseCount();
+            if (planSlotUseCount[static_cast<size_t>(convOut)] == 1) {
+              if (step.first < sConv) {
+                const Status prefixSt = runNativeRange(step.first, sConv - 1);
+                if (prefixSt != Status::OK) return prefixSt;
+              }
+              NDArray* xArr = planSourceArray(wConv.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                              outputSlots, totalOutputSlots);
+              NDArray* wArr = planSourceArray(wConv.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                              outputSlots, totalOutputSlots);
+              NDArray* bArr = (wConv.numInputs == 3)
+                                  ? planSourceArray(wConv.inputSourceIndices[2], externalInputs, numExternalInputs,
+                                                    outputSlots, totalOutputSlots)
+                                  : nullptr;
+              NDArray* resArr = planSourceArray(resSrc, externalInputs, numExternalInputs, outputSlots,
+                                                totalOutputSlots);
+              NDArray* outArr = outputSlots[addOut];
+              LongType kW = aConv.iArgs[0];
+              if (kW <= 0 && wArr != nullptr && wArr->rankOf() == 3) {
+                const int kwAxis = (wFormat == 0) ? 0 : (wFormat == 1 ? 2 : 1);
+                kW = wArr->sizeAt(kwAxis);
+              }
+              const LongType sW = aConv.iArgs[1];
+              const LongType pW = aConv.iArgs[2];
+              const LongType dW = aConv.iArgs[3];
+              bool fusedConvOk = false;
+              if (xArr != nullptr && wArr != nullptr && resArr != nullptr && outArr != nullptr &&
+                  xArr->dataBuffer() != outArr->dataBuffer() && wArr->dataBuffer() != outArr->dataBuffer() &&
+                  resArr->dataBuffer() != outArr->dataBuffer() &&
+                  (bArr == nullptr || bArr->dataBuffer() != outArr->dataBuffer())) {
+                const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
+                                               : std::chrono::steady_clock::time_point{};
+                fusedConvOk = sd::ops::platforms::tryRunOneDnnFast1dConvWithResidualF32(
+                    xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat);
+                if (fusedConvOk && recordProfile) {
+                  const double us =
+                      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tf0).count();
+                  totalNativeUs += us;
+                  const std::string label = "fused:conv1d_add";
+                  auto& agg = opAgg[label];
+                  agg.totalUs += us;
+                  if (us > agg.maxUs) agg.maxUs = us;
+                  ++agg.count;
+                  topSteps.push_back({label, sConv, sAdd, us});
+                }
+              }
+              if (fusedConvOk) {
+                for (int s = step.first; s <= st1.last; ++s) {
+                  if (!slots[s].hasDynamicOutputSize()) continue;
+                  for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+                    const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+                    if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+                  }
+                }
+                stepIdx += 1;
+                continue;
+              }
+              // Runtime preconditions not met: run sConv natively (prefix already ran) and let st1 run normally.
+              const Status convSt = runNativeRange(sConv, sConv);
+              if (convSt != Status::OK) return convSt;
+              for (int s = step.first; s <= step.last; ++s) {
+                if (!slots[s].hasDynamicOutputSize()) continue;
+                for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+                  const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+                  if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+                }
+              }
+              continue;
+            }
+          }
+        }
+      }
+    }
+
     bool sliceRoutedNative = false;
     if (!step.native && step.first == step.last && nativeExecutor_ != nullptr) {
       const NativeSlot& s0 = slots[step.first];
