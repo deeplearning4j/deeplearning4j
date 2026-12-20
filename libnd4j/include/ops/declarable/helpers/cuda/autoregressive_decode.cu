@@ -1694,14 +1694,18 @@ static void argmaxLauncher(const cudaStream_t* stream, const void* logitsPtr,
 }
 
 // ── Confidence-gated adaptive MTP early-exit helpers ─────────────────────────
+// Optional opt-in knob (ND4J_MTP_CONFIDENCE_THRESHOLD in (0, 1], default 0 = off).
 // Reads the exact probability of the drawn draft token for slot `slot` so the
-// MTP proposal loop can stop drafting early when cumulative acceptance
-// confidence drops below the break-even threshold (100% lossless for both
-// greedy and sampled speculative verification).
+// MTP proposal loop can stop drafting early when cumulative draft probability
+// drops below threshold (100% lossless for greedy and sampled verify). Kept
+// opt-in because under sampled decode (T > 0), acceptance min(1, p_target/p_draft)
+// can be 1.0 even when p_draft is low, so gating on cumDraftProb < 0.20 at K=4
+// cut accepted tokens/step more than step latency (-3.6% to -7.4% tok/s on
+// Qwen3.8-27B-NVFP4 Spark GB10), whereas K=6..7 bursts benefit from opt-in gating.
 
 static float parseMtpConfidenceThreshold() {
     const char* env = std::getenv("ND4J_MTP_CONFIDENCE_THRESHOLD");
-    if (env == nullptr || env[0] == '\0') return 0.20f;
+    if (env == nullptr || env[0] == '\0') return 0.0f;
     if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
         std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
         std::strcmp(env, "FALSE") == 0) {
