@@ -2655,12 +2655,18 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
     std::vector<std::vector<int32_t>> int32Pool;
     std::vector<std::vector<float>> floatPool;
     std::vector<std::vector<uint8_t>> boolPool;
+    // buildModel's Phase 3 / identifyInputsAndOutputs twins: the operands an API operation writes, and the
+    // disposable model's declared inputs. Without identified inputs every declared input is an unwritten
+    // TEMPORARY_VARIABLE and ANeuralNetworksModel_finish rejects the model with BAD_DATA.
+    std::unordered_set<uint32_t> operationOutputs;
+    std::vector<uint32_t> probeInputs;
     NnapiKernelExprContext ctx;
     ctx.model = model;
     ctx.nextOperand = &nextOperand;
     ctx.int32Pool = &int32Pool;
     ctx.floatPool = &floatPool;
     ctx.boolPool = &boolPool;
+    ctx.operationOutputOperands = &operationOutputs;
     ctx.sourceSlot = -1;
 
     NnapiExprLane lane;
@@ -2687,11 +2693,13 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
             ANeuralNetworksModel_addOperand(ctx.model, &bytesType) != ANEURALNETWORKS_NO_ERROR)
           THROW_EXCEPTION("NNAPI probe: could not declare a disposable BFLOAT16 bytes input operand");
         opIdx = (*ctx.nextOperand)++;
+        probeInputs.push_back(opIdx);
         lane.arguments.emplace_back(opIdx, kNnapiBf16BytesCode, dims, input.type);
         continue;
       }
       if (!addFreshOperand(ctx, dataTypeToNnapiCode(input.type), dims, &opIdx))
         THROW_EXCEPTION("NNAPI probe: could not declare a disposable input operand");
+      probeInputs.push_back(opIdx);
       lane.arguments.emplace_back(opIdx, dataTypeToNnapiCode(input.type), dims, input.type);
     }
     if (!nnapiPresentBf16Arguments(lane))
@@ -2706,12 +2714,74 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
       if (!lane.results[o].valid && !kernelspec::slotOutputElided(probe.slot, o))  // ADR-0141: needs no value
         THROW_EXCEPTION("NNAPI probe: central dispatch left an output unbound");
 
-    // Model-level topology validation only, mirroring NnapiGraphBackend::
-    // buildModel's own ANeuralNetworksModel_finish call -- no
-    // ANeuralNetworksCompilation_* call follows, so this probe never
-    // compiles or executes the model.
-    if (ANeuralNetworksModel_finish(model) != ANEURALNETWORKS_NO_ERROR)
-      THROW_EXCEPTION("NNAPI probe: disposable model failed to finish/validate");
+    // buildModel's Phase 3: a model output must be a distinct operand an API operation writes. A program that
+    // forwards an input or constant, or returns one value twice, gets an identity publication -- RESHAPE, or
+    // LOGICAL_AND(x, x) for TENSOR_BOOL8, which RESHAPE does not accept.
+    std::vector<uint32_t> probeOutputs;
+    std::unordered_set<uint32_t> publishedOutputs;
+    for (size_t o = 0; o < lane.results.size(); ++o) {
+      const auto& value = lane.results[o];
+      if (!value.valid) continue;  // elided (ADR-0141): no boundary exposes it
+      uint32_t outputOperand = value.operand;
+      if (operationOutputs.count(outputOperand) == 0 || publishedOutputs.count(outputOperand) != 0) {
+        std::vector<uint32_t> dims = value.shape;
+        if (dims.empty()) dims.push_back(1);
+        bool published = false;
+        if (value.typeCode == ANEURALNETWORKS_TENSOR_BOOL8) {
+          published = addOperation(ctx, ANEURALNETWORKS_LOGICAL_AND, {value.operand, value.operand},
+                                   value.typeCode, dims, &outputOperand);
+        } else {
+          std::vector<int32_t> shapeValues(dims.begin(), dims.end());
+          uint32_t shapeOperand = 0;
+          published = addInt32Vector(ctx, shapeValues, &shapeOperand) &&
+                      addOperation(ctx, ANEURALNETWORKS_RESHAPE, {value.operand, shapeOperand}, value.typeCode,
+                                   dims, &outputOperand);
+        }
+        if (!published) {
+          const std::string msg = "NNAPI probe: could not publish output " + std::to_string(o) +
+                                  " (typeCode=" + std::to_string(value.typeCode) + ", shape=" +
+                                  nnapiFormatShape(dims) + ") as a distinct model output";
+          THROW_EXCEPTION(msg.c_str());
+        }
+      }
+      publishedOutputs.insert(outputOperand);
+      probeOutputs.push_back(outputOperand);
+    }
+
+    // A row whose every output is elided exposes nothing for model-level validation to check; its emission
+    // above already ran every statement.
+    if (!probeOutputs.empty()) {
+      int status = ANeuralNetworksModel_identifyInputsAndOutputs(
+          model, static_cast<uint32_t>(probeInputs.size()), probeInputs.data(),
+          static_cast<uint32_t>(probeOutputs.size()), probeOutputs.data());
+      if (status != ANEURALNETWORKS_NO_ERROR) {
+        const std::string msg = "NNAPI probe: identifyInputsAndOutputs failed (status=" + std::to_string(status) +
+                                ", inputs=" + std::to_string(probeInputs.size()) +
+                                ", outputs=" + std::to_string(probeOutputs.size()) + ")";
+        THROW_EXCEPTION(msg.c_str());
+      }
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 28
+      // buildModel states FLOAT32 computation precision explicitly; the probe validates the same model.
+      status = ANeuralNetworksModel_relaxComputationFloat32toFloat16(model, false);
+      if (status != ANEURALNETWORKS_NO_ERROR) {
+        const std::string msg =
+            "NNAPI probe: relaxComputationFloat32toFloat16(false) failed (status=" + std::to_string(status) + ")";
+        THROW_EXCEPTION(msg.c_str());
+      }
+#endif
+      // Model-level topology validation only, mirroring NnapiGraphBackend::
+      // buildModel's own ANeuralNetworksModel_finish call -- no
+      // ANeuralNetworksCompilation_* call follows, so this probe never
+      // compiles or executes the model.
+      status = ANeuralNetworksModel_finish(model);
+      if (status != ANEURALNETWORKS_NO_ERROR) {
+        const std::string msg = "NNAPI probe: disposable model failed to finish/validate (status=" +
+                                std::to_string(status) + ", operands=" + std::to_string(nextOperand) +
+                                ", inputs=" + std::to_string(probeInputs.size()) +
+                                ", outputs=" + std::to_string(probeOutputs.size()) + ")";
+        THROW_EXCEPTION(msg.c_str());
+      }
+    }
   } catch (const NnapiLibraryLimit& e) {
     // Hard NNAPI NDK ABI ceiling (rank-4 limit or unsupported op/dtype tuple), not a lane defect.
     result.verdict = kernelspec::RouteVerdict::libraryLimit(e.constraint, e.what());

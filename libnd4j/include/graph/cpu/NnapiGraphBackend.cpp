@@ -1314,8 +1314,23 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
       // OperandMapping is ever constructed with that transform, so this
       // always declares a plain operand at the mapping's bound dtype.
       uint32_t outputOperand = 0;
-      if (!addRawOperandDescriptor(toNnapiOperandType(mapping.bindingDataType), dimensions, 0.0f, 0, &outputOperand))
+      const int32_t outputCode = toNnapiOperandType(mapping.bindingDataType);
+      if (!addRawOperandDescriptor(outputCode, dimensions, 0.0f, 0, &outputOperand))
         return false;
+      NnapiKernelExprContext ctx;
+      ctx.model = model;
+      ctx.operationSourceSlots = &operationSourceSlots;
+      ctx.operationOutputOperands = &operationOutputOperands;
+      ctx.sourceSlot = findProducerSlot(slots, endSlot + 1, mapping.sourceIndex);
+      if (ctx.sourceSlot < startSlot || ctx.sourceSlot > endSlot) return false;
+      if (outputCode == ANEURALNETWORKS_TENSOR_BOOL8) {
+        // RESHAPE has no TENSOR_BOOL8 signature; LOGICAL_AND(x, x) is the exact boolean identity.
+        if (ctx.addOperation(ANEURALNETWORKS_LOGICAL_AND, {mapping.operand, mapping.operand}, {outputOperand}) !=
+            ANEURALNETWORKS_NO_ERROR) return false;
+        mapping.operand = outputOperand;
+        publishedOutputOperands.insert(mapping.operand);
+        continue;
+      }
       vectorStorage.emplace_back(dimensions.begin(), dimensions.end());
       uint32_t shapeOperand = 0;
       if (!addRawOperandDescriptor(ANEURALNETWORKS_TENSOR_INT32,
@@ -1323,13 +1338,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
           ANeuralNetworksModel_setOperandValue(model, shapeOperand, vectorStorage.back().data(),
                                                vectorStorage.back().size() * sizeof(int32_t)) !=
               ANEURALNETWORKS_NO_ERROR) return false;
-      NnapiKernelExprContext ctx;
-      ctx.model = model;
-      ctx.operationSourceSlots = &operationSourceSlots;
-      ctx.operationOutputOperands = &operationOutputOperands;
-      ctx.sourceSlot = findProducerSlot(slots, endSlot + 1, mapping.sourceIndex);
-      if (ctx.sourceSlot < startSlot || ctx.sourceSlot > endSlot ||
-          ctx.addOperation(ANEURALNETWORKS_RESHAPE, {mapping.operand, shapeOperand}, {outputOperand}) !=
+      if (ctx.addOperation(ANEURALNETWORKS_RESHAPE, {mapping.operand, shapeOperand}, {outputOperand}) !=
               ANEURALNETWORKS_NO_ERROR) return false;
       mapping.operand = outputOperand;
     }
