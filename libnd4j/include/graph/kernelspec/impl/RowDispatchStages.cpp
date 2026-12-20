@@ -572,9 +572,8 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
       const auto program = positionProgramOf(d, output);
       if (!program.supported()) return failedStages(program.reason);
       KernelStage stage{static_cast<int>(output), -1, d.slot.outputs[output].elements(), 0, {}};
-      if (hasShapeTable && traits.stageRowsFromShapeTable && d.slot.outputs.size() == 1 &&
-          d.slot.outputs[output].elements() > 0) {
-        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+      if (hasShapeTable && traits.stageRowsFromShapeTable && d.slot.outputs[output].elements() > 0) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size() + output);
         for (size_t axis = 0; axis < d.slot.outputs[output].shape.size(); ++axis) {
           stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
         }
@@ -976,6 +975,21 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     case RowProgramKind::MATMUL: {
       const LongType rows = outputElements(d);
       auto stages = contractionStagesOf({rows});
+      bool hasShapeTable = false;
+      for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+        if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) {
+          hasShapeTable = true;
+          break;
+        }
+      }
+      if (hasShapeTable && traits.stageRowsFromShapeTable && !traits.wholeSpace &&
+          d.slot.outputs.size() == 1 && rows > 0 && !stages.stages.empty()) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+        for (size_t axis = 0; axis < d.slot.outputs[0].shape.size(); ++axis) {
+          stages.stages.front().rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+        }
+        return stages;
+      }
       if (!d.matmulProgram.passes.empty() && !traits.wholeSpace) {
         ReduceOrder order;
         const auto why = dispatchFoldOrder(d, traits, stages.stages.front(), order);

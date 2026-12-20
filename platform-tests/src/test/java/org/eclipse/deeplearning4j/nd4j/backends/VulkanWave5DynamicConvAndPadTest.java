@@ -340,6 +340,112 @@ public class VulkanWave5DynamicConvAndPadTest {
                 "Dynamic cast must reuse one Vulkan pipeline across varying shapes");
     }
 
+    @Test
+    void testWave5cDynamicPadSplitMatmulZeroRecompile() {
+        assumeTrue(vulkanBackend, "Requires Vulkan backend (-Dbackend.artifactId=nd4j-vulkan)");
+
+        // 1. Constant-mode pad: 0 recompiles across varying input lengths AND varying right-pad.
+        INDArray pIn1 = deterministicTensor(new long[]{1, 8, 17}, 11);
+        INDArray pOut1 = Nd4j.exec(DynamicCustomOp.builder("pad")
+                .addInputs(pIn1, Nd4j.createFromArray(new int[][]{{0, 0}, {0, 0}, {1, 5}}))
+                .addIntegerArguments(0)
+                .addFloatingPointArguments(0.0)
+                .build())[0];
+        assertEquals(1 * 8 * 23, pOut1.length());
+        long afterFirstPad = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray pIn2 = deterministicTensor(new long[]{2, 12, 31}, 23);
+        INDArray pOut2 = Nd4j.exec(DynamicCustomOp.builder("pad")
+                .addInputs(pIn2, Nd4j.createFromArray(new int[][]{{0, 0}, {0, 0}, {1, 13}}))
+                .addIntegerArguments(0)
+                .addFloatingPointArguments(0.0)
+                .build())[0];
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstPad,
+                "Dynamic pad must reuse one Vulkan pipeline across varying input lengths and right-padding");
+        assertEquals(2 * 12 * 45, pOut2.length());
+        float[] pIn2V = pIn2.toFloatVector();
+        float[] pOut2V = pOut2.toFloatVector();
+        for (int b = 0; b < 2; b++) {
+            for (int c = 0; c < 12; c++) {
+                int outBase = (b * 12 + c) * 45;
+                int inBase = (b * 12 + c) * 31;
+                assertEquals(0.0f, pOut2V[outBase], 0.0f);
+                for (int t = 0; t < 31; t++) {
+                    assertEquals(pIn2V[inBase + t], pOut2V[outBase + 1 + t], 0.0f);
+                }
+                for (int t = 32; t < 45; t++) {
+                    assertEquals(0.0f, pOut2V[outBase + t], 0.0f);
+                }
+            }
+        }
+
+        // 2. split_v: 0 recompiles across varying lengths AND varying split sizes.
+        INDArray svIn1 = deterministicTensor(new long[]{1, 16, 17}, 41);
+        INDArray[] svOut1 = Nd4j.exec(DynamicCustomOp.builder("split_v")
+                .addInputs(svIn1, Nd4j.createFromArray(new int[]{6, 10}))
+                .addIntegerArguments(1)
+                .build());
+        assertEquals(2, svOut1.length);
+        assertEquals(1 * 6 * 17, svOut1[0].length());
+        assertEquals(1 * 10 * 17, svOut1[1].length());
+        long afterFirstSplitV = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray svIn2 = deterministicTensor(new long[]{2, 24, 33}, 47);
+        INDArray[] svOut2 = Nd4j.exec(DynamicCustomOp.builder("split_v")
+                .addInputs(svIn2, Nd4j.createFromArray(new int[]{9, 15}))
+                .addIntegerArguments(1)
+                .build());
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstSplitV,
+                "Dynamic split_v must reuse Vulkan pipelines across varying tensor shapes and split sizes");
+        float[] svIn2V = svIn2.toFloatVector();
+        float[] sv0V = svOut2[0].toFloatVector();
+        float[] sv1V = svOut2[1].toFloatVector();
+        for (int b = 0; b < 2; b++) {
+            for (int c = 0; c < 9; c++) {
+                for (int t = 0; t < 33; t++) {
+                    assertEquals(svIn2V[(b * 24 + c) * 33 + t], sv0V[(b * 9 + c) * 33 + t], 0.0f);
+                }
+            }
+            for (int c = 0; c < 15; c++) {
+                for (int t = 0; t < 33; t++) {
+                    assertEquals(svIn2V[(b * 24 + (9 + c)) * 33 + t], sv1V[(b * 15 + c) * 33 + t], 0.0f);
+                }
+            }
+        }
+
+        // 3. Batched 3D matmul: 0 recompiles across varying (B, M, K, N) including batch broadcast.
+        INDArray mmA1 = deterministicTensor(new long[]{1, 17, 32}, 53);
+        INDArray mmB1 = deterministicTensor(new long[]{1, 32, 24}, 59);
+        INDArray mmC1 = Nd4j.exec(DynamicCustomOp.builder("matmul")
+                .addInputs(mmA1, mmB1)
+                .build())[0];
+        assertEquals(1 * 17 * 24, mmC1.length());
+        long afterFirstMatmul = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray mmA2 = deterministicTensor(new long[]{2, 29, 20}, 61);
+        INDArray mmB2 = deterministicTensor(new long[]{1, 20, 36}, 67);
+        INDArray mmC2 = Nd4j.exec(DynamicCustomOp.builder("matmul")
+                .addInputs(mmA2, mmB2)
+                .build())[0];
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstMatmul,
+                "Dynamic batched matmul must reuse one Vulkan pipeline across varying B, M, K, N and batch broadcast");
+        float[] a2V = mmA2.toFloatVector();
+        float[] b2V = mmB2.toFloatVector();
+        float[] expectedMm = new float[2 * 29 * 36];
+        for (int b = 0; b < 2; b++) {
+            for (int m = 0; m < 29; m++) {
+                for (int n = 0; n < 36; n++) {
+                    float acc = 0.0f;
+                    for (int k = 0; k < 20; k++) {
+                        acc += a2V[(b * 29 + m) * 20 + k] * b2V[k * 36 + n];
+                    }
+                    expectedMm[(b * 29 + m) * 36 + n] = acc;
+                }
+            }
+        }
+        assertArrayClose(expectedMm, mmC2, 1e-4f);
+    }
+
     private static void runConv1dEagerAndVerify(int b, int iC, int oC, int t, int k, int s, int p, int d) {
         INDArray x = deterministicTensor(new long[]{b, iC, t}, 17 + t);
         INDArray w = deterministicTensor(new long[]{oC, iC, k}, 37 + iC);

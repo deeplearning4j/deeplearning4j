@@ -625,10 +625,35 @@ bool canonicalizeRuntimeExtentsCarrier(
   const bool eligibleCast =
       dispatch.kind == kernelspec::RowProgramKind::CAST &&
       dispatch.castPairs.size() == 1 && dispatch.slot.outputs.size() == 1;
+  const bool eligiblePad =
+      dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+      dispatch.layout.supported() &&
+      dispatch.layout.expansion == kernelspec::LayoutExpansion::PAD &&
+      dispatch.layout.boundary == kernelspec::LayoutBoundaryRule::CONSTANT &&
+      dispatch.layout.padValueInput < 0 &&
+      dispatch.slot.inputs.size() >= 2 && dispatch.slot.outputs.size() == 1;
+  const bool eligibleSplit =
+      dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+      dispatch.layout.supported() &&
+      (dispatch.layout.expansion == kernelspec::LayoutExpansion::SPLIT_V ||
+       dispatch.layout.expansion == kernelspec::LayoutExpansion::SPLIT) &&
+      !dispatch.slot.inputs.empty() && !dispatch.slot.outputs.empty();
+  const bool eligibleMatmul =
+      dispatch.kind == kernelspec::RowProgramKind::MATMUL &&
+      dispatch.slot.opName == "matmul" && dispatch.matmulParts.empty() &&
+      dispatch.matmulAddressing.supported() && dispatch.matmulProgram.passes.empty() &&
+      !dispatch.matmulProgram.hasLeftPrologue() &&
+      dispatch.matmulAddressing.rightInputs.size() == 1 &&
+      dispatch.matmulAddressing.paramInputs.empty() &&
+      dispatch.matmulAddressing.outputScratch < 0 &&
+      dispatch.matmul.alpha == 1.0 && dispatch.matmul.beta == 0.0 &&
+      dispatch.matmulProgram.epilogue.nodes().size() <= 1 &&
+      dispatch.slot.outputs.size() == 1;
   const bool eligibleKind =
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
-      eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast;
+      eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast ||
+      eligiblePad || eligibleSplit || eligibleMatmul;
   if (!eligibleKind) return false;
 
   auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
@@ -697,6 +722,73 @@ bool canonicalizeRuntimeExtentsCarrier(
     const LongType yFirst = static_cast<LongType>(2) << (maxRank - yRank);
     canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(srcIdx)], xFirst);
     canonicalizeDenseAllAxes(candidate.outputs[0], yFirst);
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
+    }
+  } else if (eligiblePad) {
+    const size_t rank = candidate.outputs[0].shape.size();
+    if (candidate.inputs.size() < 2 || candidate.inputs[0].shape.size() != rank ||
+        dispatch.layout.padAxes.size() != rank ||
+        candidate.inputs[1].values.size() != 2 * rank) {
+      return false;
+    }
+    canonicalizeDenseAllAxes(candidate.inputs[0]);
+    candidate.outputs[0].shape.resize(rank);
+    for (size_t a = 0; a < rank; ++a) {
+      const LongType before = dispatch.layout.padAxes[a].before;
+      candidate.inputs[1].values[2 * a] = static_cast<double>(before);
+      candidate.inputs[1].values[2 * a + 1] = 0.0;
+      candidate.outputs[0].shape[a] = 2 + before;
+    }
+    candidate.outputs[0].order = 'c';
+    candidate.outputs[0].strides.assign(rank, 1);
+    LongType stride = 1;
+    for (size_t d = rank; d-- > 0;) {
+      candidate.outputs[0].strides[d] = stride;
+      stride *= candidate.outputs[0].shape[d] > 0 ? candidate.outputs[0].shape[d] : 1;
+    }
+    candidate.inputs[0].values.clear();
+    candidate.inputs[0].valuesKnown = false;
+    candidate.inputs[0].valuesKeyed = false;
+  } else if (eligibleSplit) {
+    const int axis = dispatch.layout.axis;
+    const int dataIdx = !dispatch.layout.dataSrcs.empty() ? dispatch.layout.dataSrcs[0] : -1;
+    const size_t numOut = candidate.outputs.size();
+    if (dataIdx < 0 || static_cast<size_t>(dataIdx) >= candidate.inputs.size() || numOut == 0) return false;
+    kernelspec::SlotOperand& dataOp = candidate.inputs[static_cast<size_t>(dataIdx)];
+    const size_t rank = dataOp.shape.size();
+    if (axis < 0 || static_cast<size_t>(axis) >= rank) return false;
+    canonicalizeDenseAllAxes(dataOp);
+    dataOp.shape[static_cast<size_t>(axis)] = static_cast<LongType>(2 * numOut);
+    dataOp.strides.assign(rank, 1);
+    LongType stride = 1;
+    for (size_t d = rank; d-- > 0;) {
+      dataOp.strides[d] = stride;
+      stride *= dataOp.shape[d] > 0 ? dataOp.shape[d] : 1;
+    }
+    dataOp.values.clear();
+    dataOp.valuesKnown = false;
+    dataOp.valuesKeyed = false;
+    if (dispatch.layout.expansion == kernelspec::LayoutExpansion::SPLIT_V && candidate.inputs.size() >= 2) {
+      candidate.inputs[1].values.clear();
+      candidate.inputs[1].valuesKnown = false;
+      candidate.inputs[1].valuesKeyed = false;
+    }
+    for (kernelspec::SlotOperand& outOp : candidate.outputs) {
+      canonicalizeDenseAllAxes(outOp);
+    }
+  } else if (eligibleMatmul) {
+    const int leftIdx = dispatch.matmulAddressing.leftInput;
+    const int rightIdx = dispatch.matmulAddressing.rightInputs[0];
+    if (leftIdx < 0 || static_cast<size_t>(leftIdx) >= candidate.inputs.size() ||
+        rightIdx < 0 || static_cast<size_t>(rightIdx) >= candidate.inputs.size()) {
+      return false;
+    }
+    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(leftIdx)]);
+    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(rightIdx)]);
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
     for (kernelspec::SlotOperand& input : candidate.inputs) {
       if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
         input.values.clear();
@@ -911,6 +1003,60 @@ bool canonicalizeRuntimeExtentsCarrier(
         checkDispatch.castPairs[0].program.from != dispatch.castPairs[0].program.from ||
         checkDispatch.castPairs[0].program.to != dispatch.castPairs[0].program.to) {
       return false;
+    }
+  }
+  if (eligiblePad) {
+    if (!checkDispatch.layout.supported() ||
+        checkDispatch.layout.expansion != kernelspec::LayoutExpansion::PAD ||
+        checkDispatch.layout.boundary != kernelspec::LayoutBoundaryRule::CONSTANT ||
+        checkDispatch.layout.padValueInput >= 0 ||
+        checkDispatch.layout.padConstant != dispatch.layout.padConstant ||
+        checkDispatch.layout.padAxes.size() != dispatch.layout.padAxes.size()) {
+      return false;
+    }
+    for (size_t a = 0; a < dispatch.layout.padAxes.size(); ++a) {
+      if (checkDispatch.layout.padAxes[a].before != dispatch.layout.padAxes[a].before) {
+        return false;
+      }
+    }
+  }
+  if (eligibleSplit) {
+    if (!checkDispatch.layout.supported() ||
+        checkDispatch.layout.expansion != dispatch.layout.expansion ||
+        checkDispatch.layout.axis != dispatch.layout.axis ||
+        checkDispatch.layout.dataSrcs != dispatch.layout.dataSrcs ||
+        checkDispatch.slot.outputs.size() != dispatch.slot.outputs.size()) {
+      return false;
+    }
+  }
+  if (eligibleMatmul) {
+    const kernelspec::MatmulAddressing& origA = dispatch.matmulAddressing;
+    const kernelspec::MatmulAddressing& checkA = checkDispatch.matmulAddressing;
+    if (!checkA.supported() || checkDispatch.matmul.kind != dispatch.matmul.kind ||
+        checkA.leftInput != origA.leftInput || checkA.rightInputs != origA.rightInputs ||
+        checkA.left.size() != origA.left.size() || checkA.rights.size() != origA.rights.size() ||
+        checkA.rights[0].size() != origA.rights[0].size() || checkA.output.size() != origA.output.size()) {
+      return false;
+    }
+    const size_t mRank = origA.left.size();
+    auto isSimpleBatchAxis = [](const kernelspec::MatmulDim& dim) {
+      return dim.component == kernelspec::MatmulDim::BATCH ||
+             (dim.component == kernelspec::MatmulDim::ZERO && dim.at == 0);
+    };
+    for (size_t i = 0; i < mRank; ++i) {
+      if (i + 2 < mRank) {
+        if (!isSimpleBatchAxis(origA.left[i]) || checkA.left[i].component != kernelspec::MatmulDim::BATCH ||
+            !isSimpleBatchAxis(origA.rights[0][i]) || checkA.rights[0][i].component != kernelspec::MatmulDim::BATCH ||
+            !isSimpleBatchAxis(origA.output[i]) || checkA.output[i].component != kernelspec::MatmulDim::BATCH) {
+          return false;
+        }
+      } else {
+        if (checkA.left[i].component != origA.left[i].component ||
+            checkA.rights[0][i].component != origA.rights[0][i].component ||
+            checkA.output[i].component != origA.output[i].component) {
+          return false;
+        }
+      }
     }
   }
   for (size_t r = 0; r < dispatch.runtimeState.size(); ++r) {

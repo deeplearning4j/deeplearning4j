@@ -5538,6 +5538,7 @@ struct DynamicLaunchHelper {
   mlir::Value rowI32;
   std::vector<mlir::Value> yExtI32;
   std::vector<mlir::Value> yStrIdx;
+  std::vector<mlir::Value> yCoordI32;
   mlir::Value yOff;
   mlir::Value yAddr;
 
@@ -5565,13 +5566,13 @@ struct DynamicLaunchHelper {
                                   const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
                                   const kernelspec::RuntimeShapeTableLayout& layout,
                                   mlir::Value shapeTableMem, mlir::Value offsetsMem,
-                                  size_t numKernelInputs, size_t yRank) {
+                                  size_t numKernelInputs, size_t yRank, size_t outputIdx = 0) {
     DynamicLaunchHelper h;
     const mlir::Type idxTy = rewriter.getIndexType();
     const mlir::IntegerType i32Ty = rewriter.getI32Type();
     const kernelspec::StageSchedule sched =
-        kernelspec::spirvStageSchedule(stages.stages[0].rows, stages.stages[0].lanes, /*dynamicRows=*/true,
-                                       d.slot.device);
+        kernelspec::spirvStageSchedule(stages.stages[outputIdx].rows, stages.stages[outputIdx].lanes,
+                                       /*dynamicRows=*/true, d.slot.device);
     const mlir::Value rawGrid = rewriter.create<mlir::memref::LoadOp>(
         loc, offsetsMem, mlir::ValueRange{kernelspec::spirvIdxConst(rewriter, loc, 0)});
     const mlir::Value launchGridX = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, rawGrid);
@@ -5584,14 +5585,16 @@ struct DynamicLaunchHelper {
     const mlir::DenseI64ArrayAttr extRangeAttr =
         haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
 
-    const kernelspec::ShapeTableOperandRef yRef{kernelspec::ShapeTableOperandKind::OUTPUT, 0};
+    const kernelspec::ShapeTableOperandRef yRef{kernelspec::ShapeTableOperandKind::OUTPUT,
+                                                static_cast<int32_t>(outputIdx)};
     h.yExtI32.resize(yRank);
     h.yStrIdx.resize(yRank);
     for (size_t a = 0; a < yRank; ++a) {
       h.yExtI32[a] = loadExtentI32(rewriter, loc, shapeTableMem, layout, extRangeAttr, yRef, static_cast<int32_t>(a));
       h.yStrIdx[a] = loadStrideIdx(rewriter, loc, shapeTableMem, layout, yRef, static_cast<int32_t>(a));
     }
-    h.yOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, static_cast<int>(numKernelInputs));
+    h.yOff = kernelspec::spirvArgumentElementOffset(
+        rewriter, loc, offsetsMem, static_cast<int>(numKernelInputs + outputIdx));
 
     h.totalRowsI32 = h.yExtI32[0];
     for (size_t a = 1; a < yRank; ++a) {
@@ -5619,7 +5622,22 @@ struct DynamicLaunchHelper {
     rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
 
     h.rowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, h.row);
-    h.yAddr = emitDynamicStridedAddr(rewriter, loc, h.rowI32, h.yExtI32, h.yStrIdx, h.yOff);
+    h.yCoordI32.resize(yRank);
+    mlir::Value remI32 = h.rowI32;
+    for (size_t a = yRank; a-- > 0;) {
+      if (a == 0) {
+        h.yCoordI32[0] = remI32;
+      } else {
+        h.yCoordI32[a] = rewriter.create<mlir::arith::RemUIOp>(loc, remI32, h.yExtI32[a]);
+        remI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remI32, h.yExtI32[a]);
+      }
+    }
+    h.yAddr = h.yOff;
+    for (size_t a = 0; a < yRank; ++a) {
+      const mlir::Value cIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, h.yCoordI32[a]);
+      h.yAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, h.yAddr, rewriter.create<mlir::arith::MulIOp>(loc, cIdx, h.yStrIdx[a]));
+    }
     return h;
   }
 
@@ -6257,6 +6275,427 @@ class VulkanDynamicCastToSpirv final
     const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr});
     const mlir::Value converted = emitDynamicScalarConvert(rewriter, loc, raw, xOp.type, yOp.type);
     rewriter.create<mlir::memref::StoreOp>(loc, converted, yMem, mlir::ValueRange{h.yAddr});
+
+    h.finish(rewriter, loc, op);
+    return mlir::success();
+  }
+};
+
+/// Dynamic-extent ADR-0194 SPIR-V lowering for constant-mode `pad` (`LAYOUT`):
+/// reads input/output extents and strides from SHAPE_TABLE; after-paddings never
+/// appear in the kernel, so one pipeline serves all input lengths and right-pads.
+class VulkanDynamicPadToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanDynamicPadToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() != 0) return mlir::failure();
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::LAYOUT) {
+      return mlir::failure();
+    }
+    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
+    if (cached == nullptr) return mlir::failure();
+
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    const kernelspec::KernelStages& stages = cached->stages;
+    if (stages.stages.size() != 1 || stages.stages[0].rowExtents.empty() || !stages.stages[0].scratch.empty()) {
+      return mlir::failure();
+    }
+    const kernelspec::LayoutContract& c = d.layout;
+    if (!c.supported() || c.expansion != kernelspec::LayoutExpansion::PAD ||
+        c.boundary != kernelspec::LayoutBoundaryRule::CONSTANT || c.padValueInput >= 0 ||
+        d.slot.inputs.size() < 2 || d.slot.outputs.size() != 1) {
+      return mlir::failure();
+    }
+    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+    if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+        kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+      return mlir::failure();
+    }
+    const size_t numKernelInputs = kernel.inputs.size();
+    const size_t numKernelOutputs = kernel.outputs.size();
+    if (numKernelOutputs != 1 || func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
+      return mlir::failure();
+    }
+    const kernelspec::SlotOperand& xOp = d.slot.inputs[0];
+    const kernelspec::SlotOperand& yOp = d.slot.outputs[0];
+    const size_t rank = yOp.shape.size();
+    if (rank == 0 || xOp.shape.size() != rank || c.padAxes.size() != rank || xOp.type != yOp.type) {
+      return mlir::failure();
+    }
+
+    mlir::Value xMem = func.getArgument(0);
+    mlir::Value shapeTableMem = func.getArgument(static_cast<unsigned>(kernel.shapeTableInput));
+    mlir::Value yMem = func.getArgument(static_cast<unsigned>(numKernelInputs));
+    mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numKernelInputs + numKernelOutputs));
+    if (!memrefMatchesDataType(xMem, xOp.type) || !memrefMatchesDataType(yMem, yOp.type)) {
+      return mlir::failure();
+    }
+
+    const kernelspec::RuntimeShapeTableLayout layout =
+        kernelspec::RuntimeShapeTableLayout::of(d.slot, kernelspec::shapeTableArgumentCount(d));
+    rewriter.setInsertionPoint(op);
+    const mlir::Location loc = op.getLoc();
+    const mlir::Type idxTy = rewriter.getIndexType();
+    const mlir::IntegerType i32Ty = rewriter.getI32Type();
+    const mlir::Type elemTy = llvm::cast<mlir::MemRefType>(yMem.getType()).getElementType();
+
+    DynamicLaunchHelper h = DynamicLaunchHelper::open(
+        rewriter, loc, d, stages, layout, shapeTableMem, offsetsMem, numKernelInputs, rank);
+
+    int64_t extLow = 0, extHigh = 0;
+    const bool haveExtRange =
+        kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
+    const mlir::DenseI64ArrayAttr extRangeAttr =
+        haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
+
+    const kernelspec::ShapeTableOperandRef xRef{kernelspec::ShapeTableOperandKind::INPUT, 0};
+    const mlir::Value xOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, 0);
+    mlir::Value xAddr = xOff;
+    mlir::Value inBounds = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getBoolAttr(true));
+    for (size_t a = 0; a < rank; ++a) {
+      const mlir::Value xExt = DynamicLaunchHelper::loadExtentI32(
+          rewriter, loc, shapeTableMem, layout, extRangeAttr, xRef, static_cast<int32_t>(a));
+      const mlir::Value xStr = DynamicLaunchHelper::loadStrideIdx(
+          rewriter, loc, shapeTableMem, layout, xRef, static_cast<int32_t>(a));
+      const mlir::Value beforeI32 = rewriter.create<mlir::arith::ConstantOp>(
+          loc, rewriter.getI32IntegerAttr(static_cast<int32_t>(c.padAxes[a].before)));
+      const mlir::Value geBefore = rewriter.create<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::uge, h.yCoordI32[a], beforeI32);
+      const mlir::Value inC = rewriter.create<mlir::arith::SubIOp>(loc, h.yCoordI32[a], beforeI32);
+      const mlir::Value ltExt = rewriter.create<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::ult, inC, xExt);
+      inBounds = rewriter.create<mlir::arith::AndIOp>(
+          loc, inBounds, rewriter.create<mlir::arith::AndIOp>(loc, geBefore, ltExt));
+      const mlir::Value inCIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, inC);
+      xAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, xAddr, rewriter.create<mlir::arith::MulIOp>(loc, inCIdx, xStr));
+    }
+
+    auto ifOp = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{elemTy}, inBounds, /*withElseRegion=*/true);
+    rewriter.setInsertionPointToStart(&ifOp.getThenRegion().front());
+    const mlir::Value loaded = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr});
+    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{loaded});
+    rewriter.setInsertionPointToStart(&ifOp.getElseRegion().front());
+    mlir::Value padVal;
+    if (yOp.type == DataType::FLOAT32) {
+      padVal = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(elemTy, static_cast<float>(c.padConstant)));
+    } else if (yOp.type == DataType::HALF) {
+      const mlir::Value f32v = rewriter.create<mlir::arith::ConstantOp>(
+          loc, rewriter.getFloatAttr(rewriter.getF32Type(), static_cast<float>(c.padConstant)));
+      padVal = kernelspec::convertFloat(rewriter, loc, f32v, rewriter.getF16Type());
+    } else if (yOp.type == DataType::BOOL) {
+      padVal = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getIntegerAttr(elemTy, c.padConstant != 0.0 ? 1 : 0));
+    } else {
+      padVal = rewriter.create<mlir::arith::ConstantOp>(
+          loc, rewriter.getIntegerAttr(elemTy, static_cast<int64_t>(c.padConstant)));
+    }
+    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{padVal});
+    rewriter.setInsertionPointAfter(ifOp);
+    rewriter.create<mlir::memref::StoreOp>(loc, ifOp.getResult(0), yMem, mlir::ValueRange{h.yAddr});
+
+    h.finish(rewriter, loc, op);
+    return mlir::success();
+  }
+};
+
+/// Dynamic-extent ADR-0194 SPIR-V lowering for `split` / `split_v` (`LAYOUT`):
+/// reads input/output extents, strides, and `chunkOffset = sum_{j<stage} yExt[j][axis]`
+/// from SHAPE_TABLE so one compiled pipeline serves all tensor lengths and split sizes.
+class VulkanDynamicSplitToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanDynamicSplitToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() < 0) return mlir::failure();
+    const size_t stageIdx = static_cast<size_t>(stageAttr.getInt());
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::LAYOUT) {
+      return mlir::failure();
+    }
+    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
+    if (cached == nullptr) return mlir::failure();
+
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    const kernelspec::KernelStages& stages = cached->stages;
+    if (stageIdx >= stages.stages.size() || stages.stages[stageIdx].rowExtents.empty() ||
+        !stages.stages[stageIdx].scratch.empty()) {
+      return mlir::failure();
+    }
+    const kernelspec::LayoutContract& c = d.layout;
+    if (!c.supported() ||
+        (c.expansion != kernelspec::LayoutExpansion::SPLIT_V && c.expansion != kernelspec::LayoutExpansion::SPLIT)) {
+      return mlir::failure();
+    }
+    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+    if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+        kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+      return mlir::failure();
+    }
+    const size_t numKernelInputs = kernel.inputs.size();
+    const size_t numKernelOutputs = kernel.outputs.size();
+    const int dataIdx = !c.dataSrcs.empty() ? c.dataSrcs[0] : -1;
+    if (stageIdx >= numKernelOutputs || dataIdx < 0 ||
+        static_cast<size_t>(dataIdx) >= d.slot.inputs.size() ||
+        func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
+      return mlir::failure();
+    }
+    const kernelspec::SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(dataIdx)];
+    const kernelspec::SlotOperand& yOp = d.slot.outputs[stageIdx];
+    const size_t rank = yOp.shape.size();
+    if (rank == 0 || xOp.shape.size() != rank || c.axis < 0 || static_cast<size_t>(c.axis) >= rank ||
+        xOp.type != yOp.type) {
+      return mlir::failure();
+    }
+
+    mlir::Value xMem = func.getArgument(static_cast<unsigned>(dataIdx));
+    mlir::Value shapeTableMem = func.getArgument(static_cast<unsigned>(kernel.shapeTableInput));
+    mlir::Value yMem = func.getArgument(static_cast<unsigned>(numKernelInputs + stageIdx));
+    mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numKernelInputs + numKernelOutputs));
+    if (!memrefMatchesDataType(xMem, xOp.type) || !memrefMatchesDataType(yMem, yOp.type)) {
+      return mlir::failure();
+    }
+
+    const kernelspec::RuntimeShapeTableLayout layout =
+        kernelspec::RuntimeShapeTableLayout::of(d.slot, kernelspec::shapeTableArgumentCount(d));
+    rewriter.setInsertionPoint(op);
+    const mlir::Location loc = op.getLoc();
+    const mlir::Type idxTy = rewriter.getIndexType();
+
+    DynamicLaunchHelper h = DynamicLaunchHelper::open(
+        rewriter, loc, d, stages, layout, shapeTableMem, offsetsMem, numKernelInputs, rank, stageIdx);
+
+    int64_t extLow = 0, extHigh = 0;
+    const bool haveExtRange =
+        kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
+    const mlir::DenseI64ArrayAttr extRangeAttr =
+        haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
+
+    mlir::Value chunkOffsetI32 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(0));
+    for (size_t prev = 0; prev < stageIdx; ++prev) {
+      const kernelspec::ShapeTableOperandRef prevRef{kernelspec::ShapeTableOperandKind::OUTPUT,
+                                                     static_cast<int32_t>(prev)};
+      const mlir::Value prevExt = DynamicLaunchHelper::loadExtentI32(
+          rewriter, loc, shapeTableMem, layout, extRangeAttr, prevRef, static_cast<int32_t>(c.axis));
+      chunkOffsetI32 = rewriter.create<mlir::arith::AddIOp>(loc, chunkOffsetI32, prevExt);
+    }
+
+    const kernelspec::ShapeTableOperandRef xRef{kernelspec::ShapeTableOperandKind::INPUT,
+                                                static_cast<int32_t>(dataIdx)};
+    const mlir::Value xOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, dataIdx);
+    mlir::Value xAddr = xOff;
+    for (size_t a = 0; a < rank; ++a) {
+      const mlir::Value xStr = DynamicLaunchHelper::loadStrideIdx(
+          rewriter, loc, shapeTableMem, layout, xRef, static_cast<int32_t>(a));
+      mlir::Value xc = h.yCoordI32[a];
+      if (static_cast<int>(a) == c.axis && stageIdx > 0) {
+        xc = rewriter.create<mlir::arith::AddIOp>(loc, xc, chunkOffsetI32);
+      }
+      const mlir::Value xcIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, xc);
+      xAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, xAddr, rewriter.create<mlir::arith::MulIOp>(loc, xcIdx, xStr));
+    }
+    const mlir::Value val = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr});
+    rewriter.create<mlir::memref::StoreOp>(loc, val, yMem, mlir::ValueRange{h.yAddr});
+
+    h.finish(rewriter, loc, op);
+    return mlir::success();
+  }
+};
+
+/// Dynamic-extent ADR-0194 SPIR-V lowering for general non-GEMV `matmul`:
+/// reads batch, M, N, K extents and all A/B/C strides from SHAPE_TABLE and
+/// accumulates K in strictly ascending SERIAL_FMA / TILED_DOT order.
+class VulkanDynamicMatmulToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanDynamicMatmulToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() != 0) return mlir::failure();
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::MATMUL) {
+      return mlir::failure();
+    }
+    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
+    if (cached == nullptr) return mlir::failure();
+
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    const kernelspec::KernelStages& stages = cached->stages;
+    if (stages.stages.size() != 1 || stages.stages[0].rowExtents.empty() || !stages.stages[0].scratch.empty()) {
+      return mlir::failure();
+    }
+    const kernelspec::MatmulAddressing& a = d.matmulAddressing;
+    if (!a.supported() || !d.matmulParts.empty() || !d.matmulProgram.passes.empty() ||
+        d.matmulProgram.hasLeftPrologue() || a.rightInputs.size() != 1 || !a.paramInputs.empty() ||
+        a.outputScratch >= 0 || d.matmul.alpha != 1.0 || d.matmul.beta != 0.0 ||
+        d.matmulProgram.epilogue.nodes().size() > 1 || d.compute != DataType::FLOAT32) {
+      return mlir::failure();
+    }
+    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+    if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+        kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+      return mlir::failure();
+    }
+    const size_t numKernelInputs = kernel.inputs.size();
+    const size_t numKernelOutputs = kernel.outputs.size();
+    if (numKernelOutputs != 1 || func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
+      return mlir::failure();
+    }
+    const kernelspec::SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(a.leftInput)];
+    const kernelspec::SlotOperand& wOp = d.slot.inputs[static_cast<size_t>(a.rightInputs[0])];
+    const kernelspec::SlotOperand& yOp = d.slot.outputs[0];
+    const size_t rank = yOp.shape.size();
+    if (rank < 2 || xOp.shape.size() != rank || wOp.shape.size() != rank ||
+        a.left.size() != rank || a.rights[0].size() != rank || a.output.size() != rank) {
+      return mlir::failure();
+    }
+
+    int aM = -1, aK = -1, bK = -1, bN = -1, cM = -1, cN = -1;
+    for (size_t i = rank - 2; i < rank; ++i) {
+      if (a.left[i].component == kernelspec::MatmulDim::M) aM = static_cast<int>(i);
+      else if (a.left[i].component == kernelspec::MatmulDim::K) aK = static_cast<int>(i);
+      if (a.rights[0][i].component == kernelspec::MatmulDim::K) bK = static_cast<int>(i);
+      else if (a.rights[0][i].component == kernelspec::MatmulDim::N) bN = static_cast<int>(i);
+      if (a.output[i].component == kernelspec::MatmulDim::M) cM = static_cast<int>(i);
+      else if (a.output[i].component == kernelspec::MatmulDim::N) cN = static_cast<int>(i);
+    }
+    if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return mlir::failure();
+
+    mlir::Value xMem = func.getArgument(static_cast<unsigned>(a.leftInput));
+    mlir::Value wMem = func.getArgument(static_cast<unsigned>(a.rightInputs[0]));
+    mlir::Value shapeTableMem = func.getArgument(static_cast<unsigned>(kernel.shapeTableInput));
+    mlir::Value yMem = func.getArgument(static_cast<unsigned>(numKernelInputs));
+    mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numKernelInputs + numKernelOutputs));
+    if (!memrefMatchesDataType(xMem, xOp.type) || !memrefMatchesDataType(wMem, wOp.type) ||
+        !memrefMatchesDataType(yMem, yOp.type)) {
+      return mlir::failure();
+    }
+
+    const kernelspec::RuntimeShapeTableLayout layout =
+        kernelspec::RuntimeShapeTableLayout::of(d.slot, kernelspec::shapeTableArgumentCount(d));
+    rewriter.setInsertionPoint(op);
+    const mlir::Location loc = op.getLoc();
+    const mlir::Location exactLoc = kernelspec::spirvSeparatelyRoundedLoc(loc);
+    const mlir::Type idxTy = rewriter.getIndexType();
+    const mlir::FloatType f32Ty = rewriter.getF32Type();
+    const mlir::FloatType f16Ty = rewriter.getF16Type();
+    const bool serialFma = d.matmul.kind == kernelspec::MatmulProgramKind::SERIAL_FMA;
+
+    DynamicLaunchHelper h = DynamicLaunchHelper::open(
+        rewriter, loc, d, stages, layout, shapeTableMem, offsetsMem, numKernelInputs, rank);
+
+    int64_t extLow = 0, extHigh = 0;
+    const bool haveExtRange =
+        kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
+    const mlir::DenseI64ArrayAttr extRangeAttr =
+        haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
+
+    const kernelspec::ShapeTableOperandRef xRef{kernelspec::ShapeTableOperandKind::INPUT, a.leftInput};
+    const kernelspec::ShapeTableOperandRef wRef{kernelspec::ShapeTableOperandKind::INPUT, a.rightInputs[0]};
+    const mlir::Value xOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, a.leftInput);
+    const mlir::Value wOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, a.rightInputs[0]);
+
+    const mlir::Value zeroI32 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(0));
+    const mlir::Value oneI32 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(1));
+    mlir::Value aBase = xOff;
+    mlir::Value bBase = wOff;
+    for (size_t b = 0; b + 2 < rank; ++b) {
+      const mlir::Value xBExt = DynamicLaunchHelper::loadExtentI32(
+          rewriter, loc, shapeTableMem, layout, extRangeAttr, xRef, static_cast<int32_t>(b));
+      const mlir::Value wBExt = DynamicLaunchHelper::loadExtentI32(
+          rewriter, loc, shapeTableMem, layout, extRangeAttr, wRef, static_cast<int32_t>(b));
+      const mlir::Value xBStr = DynamicLaunchHelper::loadStrideIdx(
+          rewriter, loc, shapeTableMem, layout, xRef, static_cast<int32_t>(b));
+      const mlir::Value wBStr = DynamicLaunchHelper::loadStrideIdx(
+          rewriter, loc, shapeTableMem, layout, wRef, static_cast<int32_t>(b));
+      const mlir::Value aBC = rewriter.create<mlir::arith::SelectOp>(
+          loc, rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, xBExt, oneI32),
+          zeroI32, h.yCoordI32[b]);
+      const mlir::Value bBC = rewriter.create<mlir::arith::SelectOp>(
+          loc, rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, wBExt, oneI32),
+          zeroI32, h.yCoordI32[b]);
+      aBase = rewriter.create<mlir::arith::AddIOp>(
+          loc, aBase,
+          rewriter.create<mlir::arith::MulIOp>(
+              loc, rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, aBC), xBStr));
+      bBase = rewriter.create<mlir::arith::AddIOp>(
+          loc, bBase,
+          rewriter.create<mlir::arith::MulIOp>(
+              loc, rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, bBC), wBStr));
+    }
+
+    const mlir::Value aMStr = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, xRef, aM);
+    const mlir::Value aKStr = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, xRef, aK);
+    const mlir::Value bKStr = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, wRef, bK);
+    const mlir::Value bNStr = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, wRef, bN);
+    const mlir::Value kDimI32 = DynamicLaunchHelper::loadExtentI32(
+        rewriter, loc, shapeTableMem, layout, extRangeAttr, xRef, aK);
+    const mlir::Value kDimIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, kDimI32);
+
+    const mlir::Value mIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, h.yCoordI32[static_cast<size_t>(cM)]);
+    const mlir::Value nIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, h.yCoordI32[static_cast<size_t>(cN)]);
+    aBase = rewriter.create<mlir::arith::AddIOp>(loc, aBase, rewriter.create<mlir::arith::MulIOp>(loc, mIdx, aMStr));
+    bBase = rewriter.create<mlir::arith::AddIOp>(loc, bBase, rewriter.create<mlir::arith::MulIOp>(loc, nIdx, bNStr));
+
+    const mlir::Value zeroF32 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(f32Ty, 0.0f));
+    auto kLoop = rewriter.create<mlir::scf::ForOp>(
+        loc, kernelspec::spirvIdxConst(rewriter, loc, 0), kDimIdx,
+        kernelspec::spirvIdxConst(rewriter, loc, 1), mlir::ValueRange{zeroF32});
+    rewriter.setInsertionPointToStart(kLoop.getBody());
+    const mlir::Value kIdx = kLoop.getInductionVar();
+    const mlir::Value aAddr = rewriter.create<mlir::arith::AddIOp>(
+        loc, aBase, rewriter.create<mlir::arith::MulIOp>(loc, kIdx, aKStr));
+    const mlir::Value bAddr = rewriter.create<mlir::arith::AddIOp>(
+        loc, bBase, rewriter.create<mlir::arith::MulIOp>(loc, kIdx, bKStr));
+    mlir::Value aVal = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{aAddr});
+    mlir::Value bVal = rewriter.create<mlir::memref::LoadOp>(loc, wMem, mlir::ValueRange{bAddr});
+    if (xOp.type == DataType::HALF) aVal = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, aVal);
+    if (wOp.type == DataType::HALF) bVal = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, bVal);
+    mlir::Value nextAcc;
+    if (serialFma) {
+      nextAcc = rewriter.create<mlir::math::FmaOp>(exactLoc, aVal, bVal, kLoop.getRegionIterArg(0));
+    } else {
+      const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, aVal, bVal);
+      nextAcc = rewriter.create<mlir::arith::AddFOp>(exactLoc, kLoop.getRegionIterArg(0), prod);
+    }
+    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextAcc});
+    rewriter.setInsertionPointAfter(kLoop);
+
+    const mlir::Value outVal = yOp.type == DataType::HALF
+                                   ? kernelspec::convertFloat(rewriter, exactLoc, kLoop.getResult(0), f16Ty)
+                                   : kLoop.getResult(0);
+    rewriter.create<mlir::memref::StoreOp>(loc, outVal, yMem, mlir::ValueRange{h.yAddr});
 
     h.finish(rewriter, loc, op);
     return mlir::success();
@@ -7123,6 +7562,9 @@ void populateVulkanLoweringPatterns(mlir::RewritePatternSet& patterns) {
   patterns.add<VulkanDynamicRangeToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicFillToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicCastToSpirv>(patterns.getContext());
+  patterns.add<VulkanDynamicPadToSpirv>(patterns.getContext());
+  patterns.add<VulkanDynamicSplitToSpirv>(patterns.getContext());
+  patterns.add<VulkanDynamicMatmulToSpirv>(patterns.getContext());
   patterns.add<VulkanFusedRopeToSpirv>(patterns.getContext());
   patterns.add<VulkanNmsSelectToSpirv>(patterns.getContext());
   patterns.add<VulkanCachedRowDispatchPattern>(patterns.getContext());
@@ -7233,7 +7675,7 @@ namespace {
 // v55 Wave 5: dynamic channel+kernel loop bounds in VulkanDynamicConvToSpirv + scrub flags.isCustomOp from carrier key.
 // v56 Wave 5b: dynamic SHAPE_TABLE SPIR-V lowerings for Gaussian random_normal/randomnormal, shape_of, range, fill/create, and single-pair cast.
 // v57 Wave 5b-fix: correctly-rounded IEEE-754 composeRoundedSqrt in VulkanDynamicRandomGaussianToSpirv for bit-exact parity.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v57";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v58";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();

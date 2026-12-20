@@ -13936,6 +13936,132 @@ bool castReadsExtentsFromShapeTable(const RowDispatch& d) {
          operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
 }
 
+// ADR-0194 dynamic-extent constant-mode PAD: reads input/output extents and
+// strides from SHAPE_TABLE (after-paddings never appear in the kernel).
+bool padReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::LAYOUT || !d.layout.supported()) return false;
+  if (d.layout.expansion != LayoutExpansion::PAD ||
+      d.layout.boundary != LayoutBoundaryRule::CONSTANT ||
+      d.layout.padValueInput >= 0) {
+    return false;
+  }
+  if (d.slot.inputs.size() < 2 || d.slot.outputs.size() != 1) return false;
+  const SlotOperand& xOp = d.slot.inputs[0];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.shape.empty() || xOp.shape.size() != yOp.shape.size() ||
+      d.layout.padAxes.size() != xOp.shape.size() || yOp.elements() <= 0) {
+    return false;
+  }
+  if (xOp.type != yOp.type) return false;
+  return operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) &&
+         operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
+}
+
+// ADR-0194 dynamic-extent SPLIT / SPLIT_V: reads input/output extents, strides,
+// and per-stage chunkOffset = sum_{j<stage} yExt[j][axis] from SHAPE_TABLE.
+bool splitReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::LAYOUT || !d.layout.supported()) return false;
+  if (d.layout.expansion != LayoutExpansion::SPLIT_V && d.layout.expansion != LayoutExpansion::SPLIT) {
+    return false;
+  }
+  if (d.slot.inputs.empty() || d.slot.outputs.empty() || d.layout.dataSrcs.empty()) return false;
+  const int dataIdx = d.layout.dataSrcs[0];
+  if (dataIdx < 0 || static_cast<size_t>(dataIdx) >= d.slot.inputs.size()) return false;
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(dataIdx)];
+  if (xOp.shape.empty() || d.layout.axis < 0 ||
+      static_cast<size_t>(d.layout.axis) >= xOp.shape.size()) {
+    return false;
+  }
+  if (!operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true)) return false;
+  for (const SlotOperand& yOp : d.slot.outputs) {
+    if (yOp.shape.size() != xOp.shape.size() || yOp.elements() <= 0 || yOp.type != xOp.type ||
+        !operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ADR-0194 dynamic-extent MATMUL for non-GEMV / general-shape float matmuls
+// (e.g. Piper VITS dynamic-T attention matmul). Preserves VulkanCoalescedMatmulToSpirv
+// for LLM decode/MTP small-M GEMVs and large K-contiguous projections.
+bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::MATMUL || d.slot.opName != "matmul" || !d.matmulParts.empty()) {
+    return false;
+  }
+  const MatmulAddressing& a = d.matmulAddressing;
+  if (!a.supported() || !d.matmulProgram.passes.empty() || d.matmulProgram.hasLeftPrologue() ||
+      a.rightInputs.size() != 1 || !a.paramInputs.empty() || a.outputScratch >= 0) {
+    return false;
+  }
+  if (d.matmul.alpha != 1.0 || d.matmul.beta != 0.0 || d.matmulProgram.epilogue.nodes().size() > 1) {
+    return false;
+  }
+  if (d.compute != DataType::FLOAT32 ||
+      (d.matmul.kind != MatmulProgramKind::TILED_DOT && d.matmul.kind != MatmulProgramKind::SERIAL_FMA)) {
+    return false;
+  }
+  if (a.batch < 1 || a.m < 1 || a.n < 1 || a.k < 1) return false;
+  if (d.slot.outputs.size() != 1 || a.leftInput < 0 ||
+      static_cast<size_t>(a.leftInput) >= d.slot.inputs.size() ||
+      a.rightInputs[0] < 0 || static_cast<size_t>(a.rightInputs[0]) >= d.slot.inputs.size()) {
+    return false;
+  }
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(a.leftInput)];
+  const SlotOperand& wOp = d.slot.inputs[static_cast<size_t>(a.rightInputs[0])];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  auto isSupportedFloat = [&](const SlotOperand& op) {
+    if (op.empty() || op.quantFormat != QuantFormat::NONE) return false;
+    if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
+    return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+  };
+  if (!isSupportedFloat(xOp) || !isSupportedFloat(wOp) || !isSupportedFloat(yOp)) return false;
+  const size_t rank = yOp.shape.size();
+  if (rank < 2 || xOp.shape.size() != rank || wOp.shape.size() != rank) return false;
+  if (a.left.size() != rank || a.rights[0].size() != rank || a.output.size() != rank) return false;
+
+  // Verify simple 1-to-1 axis mapping: leading rank-2 batch axes (including extent-1
+  // unit/broadcast batch axes, whose component is ZERO with at==0) + 1 M + 1 K in A,
+  // leading rank-2 batch axes + 1 K + 1 N in B, leading rank-2 batch axes + 1 M + 1 N in C.
+  auto isSimpleBatchAxis = [](const MatmulDim& dim) {
+    return dim.component == MatmulDim::BATCH || (dim.component == MatmulDim::ZERO && dim.at == 0);
+  };
+  int aM = -1, aK = -1, bK = -1, bN = -1, cM = -1, cN = -1;
+  for (size_t i = 0; i < rank; ++i) {
+    if (i < rank - 2) {
+      if (!isSimpleBatchAxis(a.left[i]) || !isSimpleBatchAxis(a.rights[0][i]) ||
+          !isSimpleBatchAxis(a.output[i])) {
+        return false;
+      }
+      if (xOp.shape[i] != yOp.shape[i] && xOp.shape[i] != 1) return false;
+      if (wOp.shape[i] != yOp.shape[i] && wOp.shape[i] != 1) return false;
+    } else {
+      if (a.left[i].component == MatmulDim::M && a.left[i].divisor == 1 && a.left[i].extent == a.m) aM = static_cast<int>(i);
+      else if (a.left[i].component == MatmulDim::K && a.left[i].divisor == 1 && a.left[i].extent == a.k) aK = static_cast<int>(i);
+      else return false;
+
+      if (a.rights[0][i].component == MatmulDim::K && a.rights[0][i].divisor == 1 && a.rights[0][i].extent == a.k) bK = static_cast<int>(i);
+      else if (a.rights[0][i].component == MatmulDim::N && a.rights[0][i].divisor == 1 && a.rights[0][i].extent == a.n) bN = static_cast<int>(i);
+      else return false;
+
+      if (a.output[i].component == MatmulDim::M && a.output[i].divisor == 1 && a.output[i].extent == a.m) cM = static_cast<int>(i);
+      else if (a.output[i].component == MatmulDim::N && a.output[i].divisor == 1 && a.output[i].extent == a.n) cN = static_cast<int>(i);
+      else return false;
+    }
+  }
+  if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
+
+  // Keep VulkanCoalescedMatmulToSpirv for small-M LLM decode/MTP GEMVs and large K-contiguous prefill GEMMs.
+  if (a.batch == 1 && a.m <= 8 && a.k >= 32) return false;
+  const bool bKContig = wOp.strides.size() == rank && wOp.strides[static_cast<size_t>(bK)] == 1 &&
+                        wOp.strides[static_cast<size_t>(bN)] > 1;
+  if (bKContig && a.k >= 128 && a.n >= 256) return false;
+  return yOp.elements() > 0;
+}
+
 }  // namespace
 
 // RUNTIME_STATE: the draw's generator words (section 2b) and the draws one
@@ -14020,6 +14146,19 @@ void describeRuntimeState(RowDispatch& d) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
   if (d.kind == RowProgramKind::CAST && castReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
+  // ADR-0194 Wave 5c dynamic-extent PAD, SPLIT/SPLIT_V, and general non-GEMV MATMUL.
+  if (d.kind == RowProgramKind::LAYOUT && padReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
+  if (d.kind == RowProgramKind::LAYOUT && splitReadsExtentsFromShapeTable(d)) {
+    std::vector<LongType> derived;
+    derived.reserve(d.slot.outputs.size());
+    for (const SlotOperand& yOp : d.slot.outputs) derived.push_back(yOp.elements());
+    appendRuntimeShapeTable(d, derived);
+  }
+  if (d.kind == RowProgramKind::MATMUL && matmulReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
   // A composite whose row-call parts read SCALAR_INTEGRAL values carries them in its own SHAPE_TABLE
