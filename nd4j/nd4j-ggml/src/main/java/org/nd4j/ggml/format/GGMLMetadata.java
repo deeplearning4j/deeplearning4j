@@ -447,10 +447,11 @@ public class GGMLMetadata {
             return 0;
         }
         // LLaMA 1-3 (GGUF converter permutes Q/K weights to NORM), Mistral, Mixtral, Phi-2,
-        // DeepSeek, Yi, and InternLM use adjacent pairing (type 1, ggml NORM).
+        // DeepSeek, Yi, InternLM, and Muse Glimmer use adjacent pairing (type 1, ggml NORM).
         if (arch.contains("llama") || arch.contains("mistral") || arch.contains("mixtral")
                 || arch.contains("phi") || arch.contains("deepseek") || arch.contains("yi")
-                || arch.contains("internlm")) {
+                || arch.contains("internlm") || arch.contains("muse-glimmer")
+                || arch.contains("muse_glimmer") || arch.contains("museglimmer")) {
             return 1;
         }
         // Default: split-half RoPE for unknown architectures

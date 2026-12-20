@@ -50,6 +50,7 @@ public final class FamilyMessage {
     private final String content;
     private final String reasoningContent;
     private final String toolsJson;
+    private final String toolCallId;
     private final List<ToolCall> toolCalls;
 
     private FamilyMessage(Builder builder) {
@@ -60,6 +61,7 @@ public final class FamilyMessage {
         this.content = builder.content == null ? "" : builder.content;
         this.reasoningContent = builder.reasoningContent == null ? "" : builder.reasoningContent;
         this.toolsJson = builder.toolsJson == null ? "" : builder.toolsJson;
+        this.toolCallId = builder.toolCallId == null ? "" : builder.toolCallId;
         this.toolCalls = builder.toolCalls == null
                 ? List.of() : List.copyOf(builder.toolCalls);
     }
@@ -122,6 +124,11 @@ public final class FamilyMessage {
     /** DeepSeek tool calls attached to an assistant message. */
     public List<ToolCall> getToolCalls() {
         return toolCalls;
+    }
+
+    /** Tool call identifier / tool name attached to a tool result message. Empty string, never null. */
+    public String getToolCallId() {
+        return toolCallId;
     }
 
     public boolean isToolCall() {

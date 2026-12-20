@@ -88,14 +88,16 @@ public class VisionEncoderIOConfig {
     public static VisionEncoderIOConfig discover(SameDiff visionEncoder) {
         // --- Discover inputs ---
         String pixelValuesName = null;
+        String fallbackPixelName = null;
         String pixelAttentionMaskName = null;
 
         for (String input : visionEncoder.inputs()) {
             String lower = input.toLowerCase();
             if (pixelValuesName == null && lower.contains("pixel_value")) {
                 pixelValuesName = input;
-            } else if (pixelValuesName == null && lower.contains("pixel") && !lower.contains("mask")) {
-                pixelValuesName = input;
+            } else if (fallbackPixelName == null && lower.contains("pixel")
+                    && !lower.contains("mask") && !lower.contains("index")) {
+                fallbackPixelName = input;
             }
             if (pixelAttentionMaskName == null && lower.contains("pixel_attention_mask")) {
                 pixelAttentionMaskName = input;
@@ -103,7 +105,7 @@ public class VisionEncoderIOConfig {
         }
 
         if (pixelValuesName == null) {
-            pixelValuesName = "pixel_values";
+            pixelValuesName = fallbackPixelName != null ? fallbackPixelName : "pixel_values";
         }
 
         // --- Discover outputs ---

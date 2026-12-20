@@ -153,6 +153,10 @@ public class ArchitectureRegistry {
         register(new Qwen35MoeArchitecture());
         // Qwen4 / Qwen4-MoE / Qwen4-Exp (GGUF "qwen4exp"): Hyper-Connections + GDN(sigmoid) + QSA + PLE + MoE/Dense + MTP
         register(new Qwen4Architecture());
+        // Meta Muse Glimmer 1.0/1.5 (GGUF "muse-glimmer"): normed embeddings + SWA/NoPE + QK-norm + attn gate + sandwich norms + softcap
+        register(new MuseGlimmerArchitecture());
+        // Meta Muse Glimmer 1.0/1.5 Vision Encoder + Multimodal Adapter/Projection (GGUF mmproj "clip" + projector_type "muse_glimmer"/"muse_glimmer_1_5")
+        register(new MuseGlimmerVisionArchitecture());
         register(new GenericArchitecture());
     }
 

@@ -51,6 +51,8 @@ public final class FamilyChatTemplates {
                 return GlmFamilyChatTemplate.instance();
             case DEEPSEEK:
                 return DeepSeekFamilyChatTemplate.instance();
+            case MUSE_GLIMMER:
+                return MuseGlimmerFamilyChatTemplate.instance();
             default:
                 throw new IllegalArgumentException("Unsupported chat template family: " + family);
         }
@@ -79,5 +81,10 @@ public final class FamilyChatTemplates {
     /** DeepSeek-V4.1-Flash prompt encoder. */
     public static DeepSeekFamilyChatTemplate deepseek() {
         return DeepSeekFamilyChatTemplate.instance();
+    }
+
+    /** Meta Muse Glimmer 1.0 / 1.5 ({@code meta-models/Muse-Glimmer-1.5-30B}) template. */
+    public static MuseGlimmerFamilyChatTemplate museGlimmer() {
+        return MuseGlimmerFamilyChatTemplate.instance();
     }
 }

@@ -26,6 +26,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.ggml.architecture.ArchitectureRegistry;
+import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.convert.ConversionOptions;
 
 import java.io.File;
 import java.io.IOException;
@@ -108,6 +111,23 @@ public class MultimodalGGUFLoader {
      */
     public static MultimodalModel loadMultimodal(File llmGguf, File mmprojGguf)
             throws IOException, GGMLImportException {
+        return loadMultimodal(llmGguf, mmprojGguf, null, null);
+    }
+
+    /**
+     * Load a multimodal model from explicitly specified LLM and mmproj GGUF files with explicit
+     * conversion options for each component.
+     *
+     * <p>When {@code visionOptions} does not specify an {@code architectureOverride}, the loader
+     * inspects {@code mmprojGguf}'s metadata via {@link ArchitectureRegistry#detectArchitecture}
+     * and supplies the detected vision architecture (for example {@code muse-glimmer-vision} when
+     * {@code clip.projector_type} is {@code muse_glimmer} or {@code muse_glimmer_1_5}) so auxiliary
+     * {@code mmproj} artifacts import cleanly.</p>
+     */
+    public static MultimodalModel loadMultimodal(File llmGguf, File mmprojGguf,
+                                                 ConversionOptions llmOptions,
+                                                 ConversionOptions visionOptions)
+            throws IOException, GGMLImportException {
 
         validateFile(llmGguf, "LLM GGUF");
         validateFile(mmprojGguf, "mmproj GGUF");
@@ -128,11 +148,14 @@ public class MultimodalGGUFLoader {
                 visionMetadata.getArchitecture(),
                 visionMetadata.getTotalParameters() / 1_000_000L);
 
+        ConversionOptions effectiveLlmOpts = llmOptions != null ? llmOptions : ConversionOptions.forInference();
+        ConversionOptions effectiveVisionOpts = resolveVisionConversionOptions(visionMetadata, visionOptions);
+
         // Load both models in parallel — each is an independent, read-only operation.
         CompletableFuture<SameDiff> llmFuture =
-                CompletableFuture.supplyAsync(() -> importQuiet(llmGguf, "LLM"));
+                CompletableFuture.supplyAsync(() -> importQuiet(llmGguf, effectiveLlmOpts, "LLM"));
         CompletableFuture<SameDiff> visionFuture =
-                CompletableFuture.supplyAsync(() -> importQuiet(mmprojGguf, "vision encoder"));
+                CompletableFuture.supplyAsync(() -> importQuiet(mmprojGguf, effectiveVisionOpts, "vision encoder"));
 
         SameDiff llm;
         SameDiff visionEncoder;
@@ -144,6 +167,9 @@ public class MultimodalGGUFLoader {
             Throwable cause = e.getCause();
             if (cause instanceof GGMLImportException) throw (GGMLImportException) cause;
             if (cause instanceof IOException)         throw (IOException) cause;
+            if (cause != null && cause.getCause() instanceof GGMLImportException) {
+                throw (GGMLImportException) cause.getCause();
+            }
             throw new IOException("Parallel GGUF loading failed", cause);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -270,15 +296,30 @@ public class MultimodalGGUFLoader {
         }
     }
 
+    private static ConversionOptions resolveVisionConversionOptions(GGMLMetadata visionMetadata,
+                                                                    ConversionOptions visionOptions) {
+        ConversionOptions effective = visionOptions != null ? visionOptions : ConversionOptions.forInference();
+        if (effective.getArchitectureOverride() == null && visionMetadata != null && !visionMetadata.isStandaloneModel()) {
+            ModelArchitecture detected = ArchitectureRegistry.detectArchitecture(visionMetadata);
+            if (detected != null && !"generic".equalsIgnoreCase(detected.getName())) {
+                log.info("Resolved mmproj vision architecture '{}' for clip/mmproj file", detected.getName());
+                effective.setArchitectureOverride(detected.getName());
+            }
+        }
+        return effective;
+    }
+
     /**
      * Import a GGUF file, wrapping checked exceptions into unchecked ones so the result can
      * be supplied from a {@link CompletableFuture}.
      */
-    private static SameDiff importQuiet(File file, String label) {
+    private static SameDiff importQuiet(File file, ConversionOptions options, String label) {
         try {
             log.info("Loading {} from: {}", label, file.getName());
             long t0 = System.currentTimeMillis();
-            SameDiff sd = GGMLModelImport.importModel(file);
+            SameDiff sd = options != null
+                    ? GGMLModelImport.importModel(file, options)
+                    : GGMLModelImport.importModel(file);
             log.info("Loaded {} in {}ms", label, System.currentTimeMillis() - t0);
             return sd;
         } catch (GGMLImportException e) {

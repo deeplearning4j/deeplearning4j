@@ -136,6 +136,10 @@ public class ChatTemplate {
         if (template.contains("<end_of_utterance>")) {
             // Idefics3/SmolDocling multimodal format
             return applyIdefics3(messages, addGenerationPrompt);
+        } else if (template.contains("<|start|>") && template.contains("<|message|>")
+                && template.contains("<|eot|>")) {
+            // Meta Muse Glimmer format
+            return applyMuseGlimmer(messages, addGenerationPrompt);
         } else if (template.contains("<|im_start|>")) {
             // ChatML format
             return applyChatML(messages, addGenerationPrompt);
@@ -536,6 +540,33 @@ public class ChatTemplate {
         } catch (Exception e) {
             throw new IllegalArgumentException("Tool schema is not JSON serializable", e);
         }
+    }
+
+    /**
+     * Apply Meta Muse Glimmer format ({@code <|start|>role<|message|>content<|eot|>}).
+     */
+    private String applyMuseGlimmer(List<Message> messages, boolean addGenerationPrompt) {
+        StringBuilder sb = new StringBuilder();
+        if (template.contains("bos_token") && bosToken != null && !bosToken.isEmpty()) {
+            sb.append(bosToken);
+        }
+        for (Message msg : messages) {
+            String role = msg.getRole();
+            if ("assistant".equals(role)) {
+                sb.append("<|start|>assistant to=user<|message|>");
+            } else {
+                sb.append("<|start|>").append(role).append("<|message|>");
+            }
+            String content = msg.getContent() == null ? "" : msg.getContent()
+                    .replace("<|", "< |")
+                    .replace("<image>", "< image>")
+                    .replace("<video>", "< video>");
+            sb.append(content).append("<|eot|>");
+        }
+        if (addGenerationPrompt) {
+            sb.append("<|start|>assistant");
+        }
+        return sb.toString();
     }
 
     /**

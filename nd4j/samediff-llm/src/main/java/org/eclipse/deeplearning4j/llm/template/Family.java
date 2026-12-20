@@ -31,5 +31,7 @@ public enum Family {
     /** GLM-5.x (zai-org) square-bracket roles with reasoning-effort system block. */
     GLM,
     /** DeepSeek-V4.1 full-width-bar prompt encoder format. */
-    DEEPSEEK
+    DEEPSEEK,
+    /** Meta Muse Glimmer 1.0/1.5 ({@code <|start|>role<|message|>...<|eot|>}). */
+    MUSE_GLIMMER
 }

@@ -140,6 +140,45 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         return sd;
     }
 
+    /**
+     * Load the standalone vision encoder + multimodal projector graph from a multimodal SafeTensors
+     * directory (such as Meta Muse Glimmer {@code MuseGlimmerForConditionalGeneration}).
+     *
+     * @param file model directory, {@code model.safetensors.index.json}, or any shard file
+     * @param config load configuration (dtype, dequantization policy)
+     * @return executable SameDiff vision encoder graph producing {@code image_embeds}
+     * @throws IOException if the checkpoint has no supported vision encoder or cannot be read
+     */
+    public SameDiff loadVisionModel(File file, LoadConfig config) throws IOException {
+        if (file == null || !file.exists()) {
+            throw new IOException("File not found: " + file);
+        }
+        File modelDir = file.isDirectory() ? file : file.getParentFile();
+        if (modelDir == null || !modelDir.isDirectory()) {
+            throw new IOException("Invalid SafeTensors model directory: " + modelDir);
+        }
+        File configFile = new File(modelDir, "config.json");
+        if (!configFile.isFile()) {
+            throw new IOException("Missing config.json in SafeTensors directory: " + modelDir);
+        }
+        Map<String, Object> modelConfig = parseConfigJson(configFile);
+        SafeTensorsArchitecture arch = SafeTensorsArchitectureRegistry.detect(modelConfig);
+        if (arch == null || !arch.hasVisionEncoder(modelConfig)) {
+            throw new IOException("No multimodal vision SafeTensors architecture detected in " + modelDir
+                    + " (model_type=" + (modelConfig != null ? modelConfig.get("model_type") : null) + ")");
+        }
+        List<File> shardFiles = resolveShardFiles(modelDir, null, file);
+        if (shardFiles.isEmpty()) {
+            throw new IOException("No SafeTensors shard files resolved in " + modelDir);
+        }
+        Map<String, INDArray> weights = loadFilteredVisionWeights(shardFiles, arch, modelConfig);
+        log.info("Loaded {} vision tensor(s) for SafeTensors architecture '{}' from {} shard(s)",
+                weights.size(), arch.getName(), shardFiles.size());
+        SameDiff graph = arch.buildVisionGraphOwned(weights, modelConfig, config);
+        releaseUnattachedWeights(weights, graph);
+        return graph;
+    }
+
     private SameDiff tryLoadWithArchitecture(File modelDir, List<File> manifestFiles,
                                              File inputFile, LoadConfig config) throws IOException {
         if (modelDir == null || !modelDir.isDirectory()) {
@@ -338,6 +377,38 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         }
         if (skipped > 0) {
             log.info("Skipped {} unused tensor(s) for architecture '{}'", skipped, arch.getName());
+        }
+        return weights;
+    }
+
+    private static Map<String, INDArray> loadFilteredVisionWeights(List<File> shardFiles,
+                                                                   SafeTensorsArchitecture arch,
+                                                                   Map<String, Object> modelConfig) throws IOException {
+        Map<String, INDArray> weights = new LinkedHashMap<>();
+        int skipped = 0;
+        int shardTotal = shardFiles.size();
+        for (int i = 0; i < shardTotal; i++) {
+            File shard = shardFiles.get(i);
+            long shardStart = System.currentTimeMillis();
+            int loadedInShard = 0;
+            try (SafeTensorsReader reader = SafeTensorsReader.open(shard)) {
+                for (String name : reader.getTensorNames()) {
+                    if (!arch.shouldLoadVisionTensor(name, modelConfig)) {
+                        skipped++;
+                        continue;
+                    }
+                    weights.put(name, reader.readTensor(name));
+                    loadedInShard++;
+                }
+            }
+            if (shardTotal > 1) {
+                log.info("Loaded vision SafeTensors shard {}/{}: {} ({} tensors in {}ms)",
+                        i + 1, shardTotal, shard.getName(), loadedInShard,
+                        System.currentTimeMillis() - shardStart);
+            }
+        }
+        if (skipped > 0) {
+            log.info("Skipped {} non-vision tensor(s) for architecture '{}'", skipped, arch.getName());
         }
         return weights;
     }

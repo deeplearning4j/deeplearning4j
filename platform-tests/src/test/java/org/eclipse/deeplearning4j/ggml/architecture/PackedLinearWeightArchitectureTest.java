@@ -33,6 +33,8 @@ import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.architecture.GraniteArchitecture;
 import org.nd4j.ggml.architecture.MiniCPMVArchitecture;
 import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
+import org.nd4j.ggml.architecture.MuseGlimmerVisionArchitecture;
 import org.nd4j.ggml.architecture.NemotronArchitecture;
 import org.nd4j.ggml.architecture.Qwen3VLArchitecture;
 import org.nd4j.ggml.architecture.SmolVLM2Architecture;
@@ -285,6 +287,137 @@ public class PackedLinearWeightArchitectureTest {
                 "encoder.blocks.0.attn.query.proj", "encoder.blocks.0.attn.out.proj",
                 "encoder.blocks.0.mlp.0.proj", "decoder.blocks.0.attn.key.proj",
                 "decoder.blocks.0.cross_attn.value.proj", "decoder.blocks.0.mlp.2.proj");
+    }
+
+    @Test
+    @DisplayName("Muse Glimmer: SWA + NoPE layers, attention gate, FFN and LM head run Q4_K packed weights")
+    void museGlimmer() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".post_attention_norm", hidden);
+            addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+            w.put(p + ".attn_q_norm.weight", Nd4j.valueArrayOf(new long[]{headDim}, 3.87f, DataType.FLOAT));
+            w.put(p + ".attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            addLinear(w, p + ".attn_gate", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addNorm(w, p + ".post_ffw_norm", hidden);
+            addSwiGLU(w, p, hidden, intermediate);
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("muse-glimmer.attention.sliding_window", 4);
+        raw.put("muse-glimmer.attention.sliding_window_pattern", new boolean[]{true, false});
+        raw.put("muse-glimmer.logit_scale", 0.25);
+        raw.put("muse-glimmer.final_logit_softcapping", 20.0);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("muse-glimmer")
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(500_000.0f)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(17, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new MuseGlimmerArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "q_proj_0_fp32", "k_proj_0_fp32", "v_proj_0_fp32",
+                "attn_gate_0_fp32", "attn_projection_0_fp32",
+                "ffn_gate_0_fp32", "ffn_up_0_fp32", "ffn_down_0_fp32",
+                "q_proj_1_fp32", "attn_gate_1_fp32", "logits_raw", "logits_last_raw");
+    }
+
+    @Test
+    @DisplayName("Muse Glimmer vision encoder (mmproj): packed Q8_0 across all ViT + adapter/projection linears")
+    void museGlimmerVision() {
+        int hidden = 64;
+        int intermediate = 128;
+        int heads = 4;
+        int mergeSize = 2;
+        int outHidden = hidden * mergeSize * mergeSize;
+        int projHidden = 64;
+        int llmHidden = 64;
+        int patchSize = 2;
+        int patchInputDim = 2 * 3 * patchSize * patchSize;
+
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("v.patch_embd.weight", rand(hidden, patchInputDim));
+        w.put("v.position_embd.weight", rand(16, hidden));
+        addLayerNorm(w, "v.pre_ln", hidden);
+        addLayerNorm(w, "v.post_ln", hidden);
+
+        for (int l = 0; l < 2; l++) {
+            String p = "v.blk." + l;
+            addLayerNorm(w, p + ".ln1", hidden);
+            addLayerNorm(w, p + ".ln2", hidden);
+            addLinear(w, p + ".attn_q", hidden, hidden, true);
+            addLinear(w, p + ".attn_k", hidden, hidden, true);
+            addLinear(w, p + ".attn_v", hidden, hidden, true);
+            addLinear(w, p + ".attn_out", hidden, hidden, true);
+            addLinear(w, p + ".ffn_up", intermediate, hidden, true);
+            addLinear(w, p + ".ffn_down", hidden, intermediate, true);
+        }
+        addLinear(w, "mm.0", projHidden, outHidden, false);
+        addLinear(w, "mm.1", projHidden, projHidden, false);
+        addLinear(w, "mm.2", llmHidden, projHidden, false);
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_HAS_VISION_ENCODER, Boolean.TRUE);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_PROJECTOR_TYPE, MuseGlimmerVisionArchitecture.PROJECTOR_TYPE_V1_5);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_EMBEDDING_LENGTH, hidden);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_BLOCK_COUNT, 2);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_FFN_LENGTH, intermediate);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_HEAD_COUNT, heads);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_LN_EPS, 1e-5);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_PATCH_SIZE, patchSize);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_VISION_SPATIAL_MERGE_SIZE, mergeSize);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_POS_EMB_HEIGHT, 4);
+        raw.put(MuseGlimmerVisionArchitecture.RAW_KEY_POS_EMB_WIDTH, 4);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("clip")
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(heads)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(10_000.0f)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q8_0, DataType.HALF);
+        assertEquals(15, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new MuseGlimmerVisionArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT8, ND4JInferenceWeightDataType.FLOAT16,
+                "q_proj_0_fp32", "k_proj_0_fp32", "v_proj_0_fp32", "attn_proj_0_fp32",
+                "ffn_up_0_fp32", "ffn_down_0_fp32",
+                "q_proj_1_fp32", "ffn_down_1_fp32",
+                "mm_0_fp32", "mm_1_fp32", "mm_2_fp32");
     }
 
     // ========================================================================

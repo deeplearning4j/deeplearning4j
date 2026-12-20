@@ -49,6 +49,7 @@ public class SafeTensorsArchitectureRegistry {
         register(new Qwen3VLSafeTensorsBuilder());
         register(new Qwen35SafeTensorsBuilder());
         register(new Qwen4SafeTensorsBuilder());
+        register(new MuseGlimmerSafeTensorsBuilder());
         register(new SmolVLM2SafeTensorsBuilder());
     }
 

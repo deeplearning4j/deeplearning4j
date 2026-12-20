@@ -96,6 +96,40 @@ public interface SafeTensorsArchitecture {
     }
 
     /**
+     * Returns {@code true} if this architecture supports building a standalone vision encoder graph
+     * for {@code config} (for example a multimodal checkpoint containing {@code vision_config}).
+     */
+    default boolean hasVisionEncoder(Map<String, Object> config) {
+        return false;
+    }
+
+    /**
+     * Predicate selecting tensors required by {@link #buildVisionGraph}.
+     */
+    default boolean shouldLoadVisionTensor(String tensorName, Map<String, Object> config) {
+        return false;
+    }
+
+    /**
+     * Build the standalone vision encoder + multimodal projector graph for a multimodal SafeTensors
+     * checkpoint.
+     */
+    default SameDiff buildVisionGraph(Map<String, INDArray> weights, Map<String, Object> config,
+                                      PipelineLoader.LoadConfig loadConfig) {
+        throw new UnsupportedOperationException(
+                "SafeTensors architecture '" + getName() + "' does not support standalone vision graph import");
+    }
+
+    /**
+     * Ownership-taking variant of {@link #buildVisionGraph}, allowing the builder to eagerly close
+     * raw input tensors once superseded.
+     */
+    default SameDiff buildVisionGraphOwned(Map<String, INDArray> weights, Map<String, Object> config,
+                                           PipelineLoader.LoadConfig loadConfig) {
+        return buildVisionGraph(weights, config, loadConfig);
+    }
+
+    /**
      * Get the HuggingFace weight name to SameDiff variable name mappings.
      * Uses {layer} as a placeholder for layer indices.
      */

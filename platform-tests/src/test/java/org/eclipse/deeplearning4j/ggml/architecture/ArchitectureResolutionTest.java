@@ -40,6 +40,8 @@ import org.nd4j.ggml.architecture.Llama4Architecture;
 import org.nd4j.ggml.architecture.MiniCPMVArchitecture;
 import org.nd4j.ggml.architecture.MistralArchitecture;
 import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
+import org.nd4j.ggml.architecture.MuseGlimmerVisionArchitecture;
 import org.nd4j.ggml.architecture.NemotronArchitecture;
 import org.nd4j.ggml.architecture.OLMoArchitecture;
 import org.nd4j.ggml.architecture.OpenELMArchitecture;
@@ -109,6 +111,11 @@ class ArchitectureResolutionTest {
         add(table, Qwen3NextArchitecture.class, "qwen3next");
         add(table, Qwen35MoeArchitecture.class, "qwen35moe");
         add(table, Qwen4Architecture.class, "qwen4", "qwen4_exp", "qwen4_moe", "qwen4exp", "qwen4moe");
+        add(table, MuseGlimmerArchitecture.class,
+                "muse-glimmer", "muse_glimmer", "museglimmer", "muse_glimmer_text", "muse-glimmer-text");
+        add(table, MuseGlimmerVisionArchitecture.class,
+                "muse-glimmer-vision", "muse_glimmer_vision", "muse-glimmer-1.5-vision",
+                "muse_glimmer_1_5_vision", "museglimmer-vision");
         add(table, GraniteArchitecture.class, "granite");
         add(table, MistralArchitecture.class, "mistral", "mixtral", "codestral", "pixtral", "mistral_nemo");
         add(table, GemmaArchitecture.class, "gemma", "gemma2", "gemma3", "gemma4");
@@ -179,6 +186,23 @@ class ArchitectureResolutionTest {
         assertEquals(Qwen3NextArchitecture.class, resolvedClass("Qwen3Next"));
         assertEquals(DeepSeek2Architecture.class, resolvedClass("DeepSeek2"));
         assertThrows(UnsupportedArchitectureException.class, () -> resolvedClass("QWEN3NEXTMOE"));
+    }
+
+    @Test
+    @DisplayName("CLIP mmproj metadata with Muse Glimmer projector_type resolves to MuseGlimmerVisionArchitecture")
+    void clipMmprojResolvesMuseGlimmerVision() {
+        for (String projectorType : new String[]{"muse_glimmer", "muse_glimmer_1_5"}) {
+            Map<String, Object> raw = new LinkedHashMap<>();
+            raw.put("clip.has_vision_encoder", Boolean.TRUE);
+            raw.put("clip.projector_type", projectorType);
+            GGMLMetadata meta = GGMLMetadata.builder()
+                    .architecture("clip")
+                    .rawMetadata(raw)
+                    .build();
+            assertEquals(MuseGlimmerVisionArchitecture.class,
+                    ArchitectureRegistry.detectArchitecture(meta).getClass(),
+                    "clip.projector_type=" + projectorType);
+        }
     }
 
     @Test
