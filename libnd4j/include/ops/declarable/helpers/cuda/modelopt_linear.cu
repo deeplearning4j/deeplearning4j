@@ -696,12 +696,15 @@ static ModelOptPrefillScratch acquireModelOptPrefillScratch(cudaStream_t stream,
     if (err != cudaSuccess) DebugHelper::clearExpectedCudaErrorNoexcept(err, "acquireModelOptPrefillScratch");
     return {nullptr, 0};
   }
+  // Zero the trailing 16 bytes once at slab creation so cuBLASLt device-scalar alpha calls have a
+  // persistent, capture-safe device-resident 0.0f beta pointer without any extra allocation.
+  (void)cudaMemset(static_cast<char*>(ptr) + allocBytes - 16, 0, 16);
   const ModelOptPrefillScratch slab{ptr, allocBytes};
   slabs.emplace(key, slab);
   return slab;
 }
 
-template <typename X, typename Format>
+template <typename X, typename Format, bool kPreScale = false>
 SD_KERNEL static void modelOptDequantStripKernel(const typename Format::Storage* __restrict__ w,
                                                  const typename Format::ScaleStorage* __restrict__ scale,
                                                  const typename Format::Scale* __restrict__ secondScale,
@@ -721,14 +724,35 @@ SD_KERNEL static void modelOptDequantStripKernel(const typename Format::Storage*
     const LongType n = colStart + localCol;
     alignas(16) X packed[kElementsPerWord];
     if constexpr (std::is_same<Format, ModelOptFp8WeightOnly>::value) {
-      // Raw E4M3 codes convert bit-exactly to HALF and BFLOAT16 (3 mantissa bits <= 7/10);
-      // per-tensor / per-channel FP32 scaling is applied in full FP32 after the cuBLASLt GEMM.
-      const typename Format::Storage* wordWeights = w + n * depth + word * kElementsPerWord;
-      for (int e = 0; e < kElementsPerWord; e += 2) {
-        float pair[2];
-        math::sd_convert_n<typename Format::Weight, float, 2>(wordWeights + e, pair);
-        packed[e] = static_cast<X>(pair[0]);
-        packed[e + 1] = static_cast<X>(pair[1]);
+      // Load 8 E4M3 bytes as two 32-bit words.
+      const auto* wordPtr32 = reinterpret_cast<const uint32_t*>(w + n * depth + word * kElementsPerWord);
+      alignas(8) uint32_t rawWords[2] = {wordPtr32[0], wordPtr32[1]};
+      const auto* rawBytes = reinterpret_cast<const typename Format::Storage*>(rawWords);
+      if constexpr (kPreScale) {
+        // Per-channel BF16 prefill: BF16 carries the full FP32 8-bit exponent range (no underflow)
+        // and 7-bit mantissa (matching ModelOptNvfp4's prefill dequant), allowing direct BF16->BF16
+        // cuBLASLt output without a temp FP32 strip buffer or post-scale DRAM round-trip.
+        const float chScale = modelOptScaleChecked(scale[n * scaleStride]);
+        for (int e = 0; e < kElementsPerWord; e += 2) {
+          float pair[2];
+          math::sd_convert_n<typename Format::Weight, float, 2>(rawBytes + e, pair);
+          packed[e] = static_cast<X>(reproducible::multiply<float>(pair[0], chScale));
+          packed[e + 1] = static_cast<X>(reproducible::multiply<float>(pair[1], chScale));
+        }
+      } else {
+        // Validate per-channel / per-tensor scale once per output column on device so fused
+        // cuBLASLt device-scalar epilogue scaling preserves the device-side validation contract.
+        if (word == 0 && scale != nullptr) {
+          (void)modelOptScaleChecked(scale[n * scaleStride]);
+        }
+        // Raw E4M3 codes convert bit-exactly to HALF and BFLOAT16 (3 mantissa bits <= 7/10);
+        // per-tensor FP32 scaling is applied in cuBLASLt's epilogue (or post-scale kernel).
+        for (int e = 0; e < kElementsPerWord; e += 2) {
+          float pair[2];
+          math::sd_convert_n<typename Format::Weight, float, 2>(rawBytes + e, pair);
+          packed[e] = static_cast<X>(pair[0]);
+          packed[e + 1] = static_cast<X>(pair[1]);
+        }
       }
     } else {
       float vals[kElementsPerWord];
@@ -823,6 +847,65 @@ static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, ND
   const LongType wordsPerRow = depth / kElementsPerWord;
   const size_t zElemSize = static_cast<size_t>(z->sizeOfT());
   auto* zBase = static_cast<char*>(z->specialBuffer());
+
+  // Fast paths for ModelOptFp8WeightOnly that avoid the temp FP32 strip output buffer, the
+  // post-scale DRAM round-trip, and modelOptApplyChannelScaleKernel while doubling strip width:
+  //   1. Per-tensor (scaleStride == 0): fuse FP32 scale into cuBLASLt's epilogue via
+  //      CUBLASLT_POINTER_MODE_DEVICE (exact FP32 post-scale; falls back cleanly on ZLUDA).
+  //   2. Per-channel BF16->BF16 (scaleStride == 1, X == bfloat16, z == BFLOAT16): fold the
+  //      channel scale during BF16 weight dequantization (full 8-bit FP32 exponent range, matching
+  //      ModelOptNvfp4 prefill) and write BF16 straight into z from cuBLASLt.
+  if constexpr (kPostScaleFp32) {
+    const auto* fp32ScalePtr = static_cast<const float*>(scale->specialBuffer());
+    const LongType fusedMaxStripCols =
+        (static_cast<LongType>((slab.bytes - 256ULL) / static_cast<size_t>(rowBytes)) / kModelOptPrefillStripAlign) *
+        kModelOptPrefillStripAlign;
+    if (fusedMaxStripCols >= kModelOptPrefillStripAlign) {
+      if (scaleStride == 0 && (reinterpret_cast<uintptr_t>(fp32ScalePtr) % kModelOptLtAlignment) == 0) {
+        const float* devZeroPtr = reinterpret_cast<const float*>(static_cast<const char*>(slab.ptr) + slab.bytes - 16);
+        bool fusedOk = true;
+        for (LongType colStart = 0; colStart < columns; colStart += fusedMaxStripCols) {
+          const LongType stripCols = std::min(fusedMaxStripCols, columns - colStart);
+          const LongType totalWords = stripCols * wordsPerRow;
+          const LongType neededBlocks = (totalWords + threads - 1) / threads;
+          const unsigned int blocks =
+              neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
+          modelOptDequantStripKernel<X, Format, false><<<blocks, threads, 0, *stream>>>(
+              wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth, scaleStride);
+          void* zColPtr = zBase + static_cast<size_t>(colStart) * zElemSize;
+          if (!MmulHelper::ltMatmulScaled(context, x->specialBuffer(), scratch, zColPtr, rows, stripCols, depth,
+                                          x->dataType(), z->dataType(), nullptr, nullptr, columns,
+                                          fp32ScalePtr, devZeroPtr)) {
+            if (colStart == 0) {
+              fusedOk = false;
+              break;
+            }
+            THROW_EXCEPTION("ModelOpt FP8-WO prefill device-alpha cuBLASLt failed mid-strip");
+          }
+        }
+        if (fusedOk) return true;
+      } else if constexpr (std::is_same<X, bfloat16>::value) {
+        if (scaleStride == 1 && z->dataType() == DataType::BFLOAT16) {
+          for (LongType colStart = 0; colStart < columns; colStart += fusedMaxStripCols) {
+            const LongType stripCols = std::min(fusedMaxStripCols, columns - colStart);
+            const LongType totalWords = stripCols * wordsPerRow;
+            const LongType neededBlocks = (totalWords + threads - 1) / threads;
+            const unsigned int blocks =
+                neededBlocks < maxBlocks ? static_cast<unsigned int>(neededBlocks) : maxBlocks;
+            modelOptDequantStripKernel<X, Format, true><<<blocks, threads, 0, *stream>>>(
+                wPtr, scalePtr, secondScalePtr, dstScratch, colStart, stripCols, depth, scaleStride);
+            void* zColPtr = zBase + static_cast<size_t>(colStart) * zElemSize;
+            if (!MmulHelper::ltMatmulScaled(context, x->specialBuffer(), scratch, zColPtr, rows, stripCols, depth,
+                                            x->dataType(), z->dataType(), nullptr, nullptr, columns)) {
+              if (colStart == 0) return false;
+              THROW_EXCEPTION("ModelOpt FP8-WO prefill BF16 pre-scaled cuBLASLt failed mid-strip");
+            }
+          }
+          return true;
+        }
+      }
+    }
+  }
 
   for (LongType colStart = 0; colStart < columns; colStart += maxStripCols) {
     const LongType stripCols = std::min(maxStripCols, columns - colStart);

@@ -536,6 +536,7 @@ struct LtMatmulCacheKey {
   int deterministic = 0;   // 1 when selection excluded every split-K reduction scheme
   int tf32 = 0;            // 1 when CUBLAS_COMPUTE_32F_FAST_TF32 was explicitly opted into
   int ldc = 0;             // output leading dimension (0 = packed/default N)
+  int alphaMode = 0;       // 0 = host scalar, 1 = device scalar (CUBLASLT_POINTER_MODE_DEVICE)
 
   bool operator==(const LtMatmulCacheKey& other) const {
     return deviceId == other.deviceId && M == other.M && N == other.N && K == other.K &&
@@ -545,7 +546,7 @@ struct LtMatmulCacheKey {
            workspaceSizeHint == other.workspaceSizeHint &&
            graphCaptureEnabled == other.graphCaptureEnabled &&
            scaledOperands == other.scaledOperands && deterministic == other.deterministic &&
-           tf32 == other.tf32 && ldc == other.ldc;
+           tf32 == other.tf32 && ldc == other.ldc && alphaMode == other.alphaMode;
   }
 };
 
@@ -569,6 +570,7 @@ struct LtMatmulCacheKeyHash {
     h ^= std::hash<int>{}(key.deterministic) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.tf32) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.ldc) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(key.alphaMode) + 0x9e3779b9 + (h << 6) + (h >> 2);
     return h;
   }
 };
@@ -896,6 +898,21 @@ static bool ltLaunch(cublasLtHandle_t handle, const LtMatmulDescriptors& descrip
                         workspace, workspaceSize, stream) == CUBLAS_STATUS_SUCCESS;
 }
 
+static bool ltLaunchDeviceAlpha(cublasLtHandle_t handle, const LtMatmulDescriptors& descriptors,
+                                const LtMatmulAlgoCacheEntry& entry, const float* alphaDevice,
+                                const float* betaPtr, const void* a, const void* b, void* d,
+                                cudaStream_t stream) {
+  void* workspace = nullptr;
+  size_t workspaceSize = 0;
+  if (entry.workspaceSize > 0 && tl_cublasWorkspacePtr != nullptr && entry.workspaceSize <= tl_cublasWorkspaceSize) {
+    workspace = tl_cublasWorkspacePtr;
+    workspaceSize = entry.workspaceSize;
+  }
+  return cublasLtMatmul(handle, descriptors.operation, alphaDevice, a, descriptors.a, b,
+                        descriptors.b, betaPtr, d, descriptors.c, d, descriptors.c, &entry.algo,
+                        workspace, workspaceSize, stream) == CUBLAS_STATUS_SUCCESS;
+}
+
 // cuBLASLt as a consumer of a DSP matmul epilogue offer
 // (graph/kernelspec/MatmulEpilogueBinding.h, EpilogueDescriptor.h):
 //   - bias: CUBLASLT_EPILOGUE_BIAS, D = alpha*A*B + beta*C + bias -- applied
@@ -1138,7 +1155,8 @@ static constexpr LongType kLtDecodeClassRows = 16;
 // — the TN form low-precision cuBLASLt kernels require.
 static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType rows, LongType columns,
                                      LongType depth, cudaDataType operandType, cudaDataType outputType,
-                                     const float* xScale, const float* wScale, LongType ldc = 0) {
+                                     const float* xScale, const float* wScale, LongType ldc = 0,
+                                     int alphaMode = 0) {
   // cuBLASLt FP8 tensor-core kernels require CUBLAS_COMPUTE_32F (CUBLAS_COMPUTE_32F_PEDANTIC is
   // rejected with CUBLAS_STATUS_NOT_SUPPORTED for CUDA_R_8F_E4M3 / CUDA_R_8F_E5M2 operands), and
   // FP16/BF16 quantized-linear prefill GEMMs (ModelOpt NVFP4/FP8-WO dequant-cublaslt) also need
@@ -1151,6 +1169,11 @@ static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType 
       isFp8Operand || operandType == CUDA_R_16F || operandType == CUDA_R_16BF;
   const cublasComputeType_t computeType = isLowPrecisionTensorCore ? CUBLAS_COMPUTE_32F : kLtComputeType;
   cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, computeType, CUDA_R_32F);
+  if (status == CUBLAS_STATUS_SUCCESS && alphaMode != 0) {
+    const cublasLtPointerMode_t ptrMode = CUBLASLT_POINTER_MODE_DEVICE;
+    status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptrMode,
+                                            sizeof(ptrMode));
+  }
   if (status == CUBLAS_STATUS_SUCCESS && isFp8Operand) {
     const int8_t fastAccum = 0;
     status = cublasLtMatmulDescSetAttribute(descriptors.operation, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fastAccum,
@@ -1184,23 +1207,29 @@ static void buildScaledLtDescriptors(LtMatmulDescriptors& descriptors, LongType 
 bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const void* w, void* z,
                                 LongType rows, LongType columns, LongType depth, DataType operandType,
                                 DataType outputType, const float* xScale, const float* wScale,
-                                LongType ldc) {
+                                LongType ldc, const float* alphaDevice, const float* betaDeviceZero) {
   cudaDataType operandCudaType, outputCudaType;
   if (!sdToCudaDataType(operandType, operandCudaType) || !sdToCudaDataType(outputType, outputCudaType))
     return false;
+  int alphaMode = 0;
+  if (alphaDevice != nullptr) {
+    if (zluda::isZludaRuntimeAvailable() || betaDeviceZero == nullptr) return false;
+    alphaMode = 1;
+  }
   auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
 
   const LongType outLd = ldc > 0 ? ldc : columns;
   LtMatmulDescriptors launch;
-  buildScaledLtDescriptors(launch, rows, columns, depth, operandCudaType, outputCudaType, xScale, wScale, outLd);
+  buildScaledLtDescriptors(launch, rows, columns, depth, operandCudaType, outputCudaType, xScale, wScale, outLd,
+                           alphaMode);
   if (!launch.valid) {
     DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the scaled descriptors: status=%d rows=%lld columns=%lld "
-             "depth=%lld ldc=%lld operand=%d output=%d compute=%d", static_cast<int>(launch.status),
+             "depth=%lld ldc=%lld operand=%d output=%d compute=%d alphaMode=%d", static_cast<int>(launch.status),
              static_cast<long long>(rows), static_cast<long long>(columns), static_cast<long long>(depth),
              static_cast<long long>(outLd), static_cast<int>(operandCudaType), static_cast<int>(outputCudaType),
-             static_cast<int>(kLtComputeType));
+             static_cast<int>(kLtComputeType), alphaMode);
     return false;
   }
 
@@ -1226,6 +1255,7 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   key.scaledOperands = (xScale != nullptr || wScale != nullptr) ? 1 : 0;
   key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
   key.ldc = (outLd != columns) ? static_cast<int>(outLd) : 0;
+  key.alphaMode = alphaMode;
 
   LtMatmulAlgoCacheEntry entry;
   if (selectionRows == rows) {
@@ -1233,7 +1263,7 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   } else {
     LtMatmulDescriptors selection;
     buildScaledLtDescriptors(selection, selectionRows, columns, depth, operandCudaType, outputCudaType, xScale,
-                             wScale, outLd);
+                             wScale, outLd, alphaMode);
     if (!selection.valid || !ltSelectAlgorithm(*ltHandle, key, selection, 0, kLtReductionSchemes, entry))
       return false;
     cublasLtMatmulHeuristicResult_t check;
@@ -1244,7 +1274,10 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
                        " rows; running it on another path would break bit-parity across decode widths")
                           .c_str());
   }
-  return ltLaunch(*ltHandle, launch, entry, 1.0, 0.0, w, x, z, *context->getCudaStream());
+  if (alphaMode == 0) {
+    return ltLaunch(*ltHandle, launch, entry, 1.0, 0.0, w, x, z, *context->getCudaStream());
+  }
+  return ltLaunchDeviceAlpha(*ltHandle, launch, entry, alphaDevice, betaDeviceZero, w, x, z, *context->getCudaStream());
 }
 
 //////////////////////////////////////////////////////////////////////////////

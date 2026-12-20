@@ -2156,4 +2156,75 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
         INDArray roundTripped = restored.outputSingle(Map.of("x", x), "out");
         assertEquals(expected, roundTripped);
     }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWeightOnlyFp8PrefillFusedAlphaPath(Nd4jBackend backend) {
+        Random rng = new Random(20261220L);
+        int rows = 64, n = 256, k = 512;
+        byte[] wBytes = new byte[n * k];
+        for (int i = 0; i < wBytes.length; i++) {
+            wBytes[i] = (byte) ((0x28 + rng.nextInt(32)) | (rng.nextBoolean() ? 128 : 0));
+        }
+        float[] chScales = new float[n];
+        for (int i = 0; i < n; i++) chScales[i] = 0.05f + 0.01f * (i % 17);
+        float[] xVals = new float[rows * k];
+        for (int i = 0; i < xVals.length; i++) xVals[i] = ((i * 13) % 31 - 15) / 16.0f;
+
+        boolean isCudaNonZluda = !Nd4j.getEnvironment().isCPU()
+                && backend.getClass().getName().toLowerCase(java.util.Locale.ROOT).contains("cublas")
+                && !Nd4j.getBackend().buildInfo().toLowerCase(java.util.Locale.ROOT).contains("zluda");
+
+        for (DataType dt : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
+            INDArray x = Nd4j.create(xVals, new long[]{rows, k}, dt);
+            INDArray w = raw(DataType.FLOAT8, wBytes, n, k);
+            for (boolean perChannel : new boolean[]{false, true}) {
+                INDArray scale = perChannel
+                        ? Nd4j.create(chScales, new long[]{n, 1}, DataType.FLOAT)
+                        : Nd4j.create(new float[]{0.35f}, new long[]{1, 1}, DataType.FLOAT);
+                for (boolean floatOut : new boolean[]{false, true}) {
+                    String diag = "";
+                    INDArray z;
+                    if (isCudaNonZluda) {
+                        int prevLevel = Nd4j.getNativeOps().dspDiagGetLevel();
+                        try (DspDiagnostics.Scope scope = DspDiagnostics.scope(DspDiagnostics.BACKEND)) {
+                            DspDiagnostics.clear();
+                            DspDiagnostics.setLevel(Math.max(prevLevel, DspDiagnostics.LEVEL_DETAILED));
+                            z = Nd4j.exec(new ModelOptFp8Linear(x, w, scale, floatOut))[0];
+                            diag = DspDiagnostics.getJsonReport();
+                        } finally {
+                            DspDiagnostics.setLevel(prevLevel);
+                        }
+                    } else {
+                        z = Nd4j.exec(new ModelOptFp8Linear(x, w, scale, floatOut))[0];
+                    }
+                    DataType expectedDt = floatOut ? DataType.FLOAT : dt;
+                    assertEquals(expectedDt, z.dataType());
+                    assertArrayEquals(new long[]{rows, n}, z.shape());
+                    String label = "WO-FP8 prefill fused-alpha dt=" + dt + " perCh=" + perChannel + " floatOut=" + floatOut;
+                    if (isCudaNonZluda) {
+                        assertTrue(diag.contains("path=dequant-cublaslt"),
+                                label + " did not take dequant-cublaslt: " + diag);
+                        assertFalse(diag.contains("cuBLASLt rejected"),
+                                label + " cuBLASLt rejected device-alpha descriptor: " + diag);
+                        assertFalse(diag.contains("cuBLASLt selected no algorithm"),
+                                label + " cuBLASLt declined device-alpha algorithm (fell back!): " + diag);
+                    }
+                    double tol = (expectedDt == DataType.BFLOAT16) ? 1.5e-1 : 3e-2;
+                    for (int r = 0; r < rows; r += 7) {
+                        for (int c = 0; c < n; c += 19) {
+                            float sVal = perChannel ? chScales[c] : 0.35f;
+                            double sum = 0.0;
+                            for (int kk = 0; kk < k; kk++) {
+                                sum += x.getDouble(r, kk) * fp8Weight(DataType.FLOAT, wBytes[c * k + kk] & 255, sVal);
+                            }
+                            double ref = round(sum, expectedDt);
+                            assertEquals(ref, z.getDouble(r, c), tol + Math.abs(ref) * 1.5e-2,
+                                    label + " [" + r + "," + c + "]");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

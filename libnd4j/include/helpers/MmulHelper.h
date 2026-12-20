@@ -322,7 +322,9 @@ class SD_LIB_EXPORT MmulHelper {
                              LongType rows, LongType columns, LongType depth,
                              DataType operandType, DataType outputType,
                              const float* xScale, const float* wScale,
-                             LongType ldc = 0);
+                             LongType ldc = 0,
+                             const float* alphaDevice = nullptr,
+                             const float* betaDeviceZero = nullptr);
 #endif
 
 #ifndef __JAVACPP_HACK__
