@@ -466,6 +466,7 @@ final class SdxGgufModelPreparer {
         Path temporaryRoot = cache.root().resolve("tmp").toAbsolutePath().normalize();
         Files.createDirectories(temporaryRoot);
         System.setProperty(ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY, temporaryRoot.toString());
+        System.setProperty("java.io.tmpdir", temporaryRoot.toString());
         return temporaryRoot;
     }
 

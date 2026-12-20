@@ -92,6 +92,19 @@ final class SdxNativeLibs {
             if (System.getProperty("java.awt.headless") == null) {
                 System.setProperty("java.awt.headless", "true");
             }
+            // Native Image on Android/iOS bakes a non-writable default java.io.tmpdir (/tmp).
+            // Propagate host TMPDIR into java.io.tmpdir and org.nd4j.tempdir on isolate startup.
+            String envTmpDir = System.getenv("TMPDIR");
+            if (envTmpDir != null && !envTmpDir.isBlank()) {
+                Path envTmpPath = Paths.get(envTmpDir).toAbsolutePath().normalize();
+                if (Files.isDirectory(envTmpPath)) {
+                    System.setProperty("java.io.tmpdir", envTmpPath.toString());
+                    if (System.getProperty(org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY) == null) {
+                        System.setProperty(org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY,
+                                envTmpPath.toString());
+                    }
+                }
+            }
         }
 
         if (!nativeImage && hasClassifierJarsOnClasspath()) {

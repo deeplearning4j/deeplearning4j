@@ -1,6 +1,7 @@
 package org.nd4j.ggml.convert;
 
 import org.bytedeco.javacpp.BytePointer;
+import org.nd4j.common.util.ND4JFileUtils;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
@@ -26,9 +27,12 @@ final class FileBackedTensor {
         if (bytes <= 0 || bytes > Integer.MAX_VALUE) {
             throw new IllegalArgumentException("Mapped conversion tensor must contain 1..2147483647 bytes");
         }
-        // Explicit directory avoids the JDK's cached startup temp directory.
+        // Explicit directory avoids the JDK's cached startup temp directory and honors
+        // org.nd4j.tempdir (required on Android/iOS Native Image where /tmp is not writable).
         // The caller must select disk-backed storage, not tmpfs, for reclaimable pages.
-        Path temporary = Files.createTempFile(Path.of(System.getProperty("java.io.tmpdir")),
+        Path tempDir = ND4JFileUtils.getTempDir().toPath().toAbsolutePath().normalize();
+        Files.createDirectories(tempDir);
+        Path temporary = Files.createTempFile(tempDir,
                 "sdx-converted-tensor-", ".bin");
         try (FileChannel channel = FileChannel.open(temporary, StandardOpenOption.READ,
                 StandardOpenOption.WRITE, StandardOpenOption.DELETE_ON_CLOSE)) {
