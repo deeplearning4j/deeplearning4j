@@ -1024,9 +1024,26 @@ KernelStages familyStages(FamilyTag<RowProgramKind::RANDOM_GENERATION>, const Ro
   }
   // Every position draws on its own: one positions stage over output 0 (a permutation of fewer than two rows is
   // its stage 0, the element copy; a whole-space lane runs the whole permutation as that one stage).
-  result.stages.push_back(KernelStage{plan.program == RandomFamilyProgram::PERMUTATION && !traits.wholeSpace &&
-                                          plan.elements > 0 ? 0 : -1,
-                                      -1, plan.elements, 0, {}});
+  KernelStage stage{plan.program == RandomFamilyProgram::PERMUTATION && !traits.wholeSpace &&
+                        plan.elements > 0 ? 0 : -1,
+                    -1, plan.elements, 0, {}};
+  if (plan.program != RandomFamilyProgram::PERMUTATION && traits.stageRowsFromShapeTable && plan.elements > 0 &&
+      !dispatch.slot.outputs.empty()) {
+    bool hasShapeTable = false;
+    for (size_t state = 0; state < dispatch.runtimeState.size(); ++state) {
+      if (runtimeStateContent(dispatch, state) == RuntimeStateContent::SHAPE_TABLE) {
+        hasShapeTable = true;
+        break;
+      }
+    }
+    if (hasShapeTable) {
+      const int spaceArgument = static_cast<int>(dispatch.slot.inputs.size() + dispatch.runtimeState.size());
+      for (size_t axis = 0; axis < dispatch.slot.outputs[0].shape.size(); ++axis) {
+        stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+      }
+    }
+  }
+  result.stages.push_back(std::move(stage));
   return result;
 }
 

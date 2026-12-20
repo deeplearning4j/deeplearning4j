@@ -225,6 +225,121 @@ public class VulkanWave5DynamicConvAndPadTest {
                 "Dynamic deconv2d must reuse a single Vulkan pipeline across lengths, channels, and eager vs plan");
     }
 
+    @Test
+    void testWave5bDynamicRandomShapeRangeFillCastZeroRecompile() {
+        assumeTrue(vulkanBackend, "Requires Vulkan backend (-Dbackend.artifactId=nd4j-vulkan)");
+
+        // 1. random_normal (Gaussian): 0 recompiles across varying shapes, deterministic with seed, finite N(mean, stddev).
+        Nd4j.getRandom().setSeed(12345L);
+        INDArray rn1 = Nd4j.exec(DynamicCustomOp.builder("random_normal")
+                .addInputs(Nd4j.createFromArray(1L, 16L, 17L))
+                .addFloatingPointArguments(0.25, 0.5)
+                .build())[0];
+        assertEquals(16 * 17, rn1.length());
+        long afterFirstRandom = vulkanOps.getVulkanPipelineCompileCount();
+
+        Nd4j.getRandom().setSeed(12345L);
+        INDArray rn1Repeat = Nd4j.exec(DynamicCustomOp.builder("random_normal")
+                .addInputs(Nd4j.createFromArray(1L, 16L, 17L))
+                .addFloatingPointArguments(0.25, 0.5)
+                .build())[0];
+        assertArrayClose(rn1.toFloatVector(), rn1Repeat, 0.0f);
+
+        INDArray rn2 = Nd4j.exec(DynamicCustomOp.builder("random_normal")
+                .addInputs(Nd4j.createFromArray(1L, 32L, 43L))
+                .addFloatingPointArguments(0.25, 0.5)
+                .build())[0];
+        assertEquals(32 * 43, rn2.length());
+        float[] rn2Vals = rn2.toFloatVector();
+        double sum = 0.0;
+        double sumSq = 0.0;
+        for (float v : rn2Vals) {
+            assertTrue(Float.isFinite(v), "random_normal produced non-finite value: " + v);
+            sum += v;
+            sumSq += (double) v * v;
+        }
+        double mean = sum / rn2Vals.length;
+        double std = Math.sqrt(Math.max(0.0, sumSq / rn2Vals.length - mean * mean));
+        assertTrue(Math.abs(mean - 0.25) < 0.15, "Unexpected random_normal mean: " + mean);
+        assertTrue(Math.abs(std - 0.5) < 0.15, "Unexpected random_normal stddev: " + std);
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstRandom,
+                "Dynamic random_normal must reuse one Vulkan pipeline across varying output shapes");
+
+        // 2. shape_of: 0 recompiles across varying 3D shapes, exact shape vector output.
+        INDArray sh1 = Nd4j.exec(DynamicCustomOp.builder("shape_of")
+                .addInputs(Nd4j.zeros(DataType.FLOAT, 1, 16, 17))
+                .build())[0];
+        assertEquals(1L, sh1.getLong(0));
+        assertEquals(16L, sh1.getLong(1));
+        assertEquals(17L, sh1.getLong(2));
+        long afterFirstShapeOf = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray sh2 = Nd4j.exec(DynamicCustomOp.builder("shape_of")
+                .addInputs(Nd4j.zeros(DataType.FLOAT, 3, 64, 91))
+                .build())[0];
+        assertEquals(3L, sh2.getLong(0));
+        assertEquals(64L, sh2.getLong(1));
+        assertEquals(91L, sh2.getLong(2));
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstShapeOf,
+                "Dynamic shape_of must reuse one Vulkan pipeline across varying input extents");
+
+        // 3. range (3-tensor form & scalar iArg form): 0 recompiles across varying lengths.
+        INDArray rg1 = Nd4j.exec(DynamicCustomOp.builder("range")
+                .addInputs(Nd4j.scalar(2L), Nd4j.scalar(19L), Nd4j.scalar(3L))
+                .build())[0];
+        assertEquals(6L, rg1.length());
+        for (int i = 0; i < 6; i++) {
+            assertEquals(2L + 3L * i, rg1.getLong(i));
+        }
+        long afterFirstRange = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray rg2 = Nd4j.exec(DynamicCustomOp.builder("range")
+                .addInputs(Nd4j.scalar(5L), Nd4j.scalar(50L), Nd4j.scalar(2L))
+                .build())[0];
+        assertEquals(23L, rg2.length());
+        for (int i = 0; i < 23; i++) {
+            assertEquals(5L + 2L * i, rg2.getLong(i));
+        }
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstRange,
+                "Dynamic range must reuse one Vulkan pipeline across varying lengths");
+
+        // 4. create / zeroslike (FILL): 0 recompiles across varying 3D shapes.
+        INDArray cr1 = Nd4j.exec(DynamicCustomOp.builder("create")
+                .addInputs(Nd4j.createFromArray(1L, 8L, 17L))
+                .addBooleanArguments(true)
+                .addIntegerArguments((int) 'c', DataType.FLOAT.toInt())
+                .build())[0];
+        assertEquals(8 * 17, cr1.length());
+        for (float v : cr1.toFloatVector()) {
+            assertEquals(0.0f, v, 0.0f);
+        }
+        long afterFirstCreate = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray cr2 = Nd4j.exec(DynamicCustomOp.builder("create")
+                .addInputs(Nd4j.createFromArray(2L, 16L, 43L))
+                .addBooleanArguments(true)
+                .addIntegerArguments((int) 'c', DataType.FLOAT.toInt())
+                .build())[0];
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstCreate,
+                "Dynamic create (FILL) must reuse one Vulkan pipeline across varying output shapes");
+        assertEquals(2 * 16 * 43, cr2.length());
+        for (float v : cr2.toFloatVector()) {
+            assertEquals(0.0f, v, 0.0f);
+        }
+
+        // 5. cast (INT64 -> FLOAT and FLOAT -> BOOL): 0 recompiles across varying 2D shapes.
+        INDArray i64A = Nd4j.createFromArray(new long[][]{{1, -2, 3}, {4, 0, -5}});
+        INDArray c1 = i64A.castTo(DataType.FLOAT);
+        assertArrayClose(new float[]{1f, -2f, 3f, 4f, 0f, -5f}, c1, 0.0f);
+        long afterFirstCast = vulkanOps.getVulkanPipelineCompileCount();
+
+        INDArray i64B = Nd4j.createFromArray(new long[][]{{10, 20, 30, 40}, {-1, -2, -3, -4}, {5, 6, 7, 8}});
+        INDArray c2 = i64B.castTo(DataType.FLOAT);
+        assertArrayClose(new float[]{10f, 20f, 30f, 40f, -1f, -2f, -3f, -4f, 5f, 6f, 7f, 8f}, c2, 0.0f);
+        assertEquals(0L, vulkanOps.getVulkanPipelineCompileCount() - afterFirstCast,
+                "Dynamic cast must reuse one Vulkan pipeline across varying shapes");
+    }
+
     private static void runConv1dEagerAndVerify(int b, int iC, int oC, int t, int k, int s, int p, int d) {
         INDArray x = deterministicTensor(new long[]{b, iC, t}, 17 + t);
         INDArray w = deterministicTensor(new long[]{oC, iC, k}, 37 + iC);

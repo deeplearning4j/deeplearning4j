@@ -13810,6 +13810,132 @@ bool convolutionReadsExtentsFromShapeTable(const RowDispatch& d) {
   return true;
 }
 
+bool isVulkanDynamicShapeTableScalarType(const DeviceProfile& device, DataType t, bool allowBool) {
+  switch (t) {
+    case DataType::FLOAT32:
+    case DataType::INT32:
+    case DataType::UINT32:
+      return true;
+    case DataType::HALF:
+      return device.fp16 && device.storage16;
+    case DataType::INT64:
+      return device.hasOrLegalizes(DeviceCapability::INT64);
+    case DataType::BOOL:
+      return allowBool;
+    default:
+      return false;
+  }
+}
+
+bool operandPlainTypeSupported(const DeviceProfile& device, const SlotOperand& op, bool allowBool) {
+  if (op.empty() || op.quantFormat != QuantFormat::NONE) return false;
+  if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
+  return isVulkanDynamicShapeTableScalarType(device, op.type, allowBool);
+}
+
+// ADR-0194 dynamic-extent RANDOM_GENERATION (GAUSSIAN: random_normal / randomnormal)
+// for device lanes that read runtime extents from SHAPE_TABLE (Vulkan): computes
+// total = prod(yExt) and middle = (total + 1) / 2 at runtime and runs a compact
+// 10-round Philox loop so one compiled SPIR-V pipeline serves all output shapes.
+bool randomGaussianReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::RANDOM_GENERATION || !d.randomGeneration.ok() ||
+      d.randomGeneration.kind != ConstantGenRngKind::GAUSSIAN) {
+    return false;
+  }
+  const bool legacyPerElement =
+      d.row != nullptr && d.row->identity == KernelIdentityKind::LEGACY &&
+      !d.slot.inputs.empty() && DataTypeUtils::isR(operandLiveType(d.slot.inputs[0]));
+  if (legacyPerElement || d.slot.inputs.size() > 1 ||
+      d.slot.tArgs.size() < 2 || d.slot.outputs.size() != 1) {
+    return false;
+  }
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (yOp.empty() || yOp.shape.empty() || yOp.elements() <= 0 || yOp.quantFormat != QuantFormat::NONE) return false;
+  if (yOp.liveType != DataType::UNKNOWN && yOp.liveType != yOp.type) return false;
+  if (yOp.type == DataType::FLOAT32) return true;
+  return yOp.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16;
+}
+
+// ADR-0194 dynamic-extent SHAPE_METADATA (shape_of): reads input 0's runtime
+// extents directly from SHAPE_TABLE instead of baking shape constants per tensor.
+bool shapeOfReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::SHAPE_METADATA || !d.shapeMetadata.ok() ||
+      d.shapeMetadata.kind != ConstantGenIotaKind::SHAPE_OF) {
+    return false;
+  }
+  if (d.slot.inputs.empty() || d.slot.outputs.size() != 1) return false;
+  const size_t rank = d.slot.inputs[0].shape.size();
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (rank == 0 || yOp.empty() || yOp.shape.size() != 1 || yOp.shape[0] != static_cast<LongType>(rank)) return false;
+  if (yOp.quantFormat != QuantFormat::NONE || (yOp.liveType != DataType::UNKNOWN && yOp.liveType != yOp.type)) {
+    return false;
+  }
+  return yOp.type == DataType::INT32 ||
+         (yOp.type == DataType::INT64 && d.slot.device.hasOrLegalizes(DeviceCapability::INT64));
+}
+
+// ADR-0194 dynamic-extent ARITHMETIC_SEQUENCE (range): reads runtime output length
+// and stride from SHAPE_TABLE so one SPIR-V pipeline serves all sequence lengths.
+bool rangeReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::ARITHMETIC_SEQUENCE || !d.arithmeticSequence.ok() ||
+      d.slot.outputs.size() != 1) {
+    return false;
+  }
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (yOp.shape.size() != 1 || yOp.shape[0] <= 0 || !operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/false)) {
+    return false;
+  }
+  if (d.arithmeticSequence.startFromTensorInput) {
+    if (d.slot.inputs.empty() || !operandPlainTypeSupported(d.slot.device, d.slot.inputs[0], /*allowBool=*/false)) {
+      return false;
+    }
+  }
+  if (d.arithmeticSequence.deltaFromTensorInput) {
+    if (d.slot.inputs.size() <= 2 || !operandPlainTypeSupported(d.slot.device, d.slot.inputs[2], /*allowBool=*/false)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ADR-0194 dynamic-extent FILL / SCALAR_FILL (create, zeroslike, ones_as, fill):
+// reads output extents and strides from SHAPE_TABLE.
+bool fillReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if ((d.kind != RowProgramKind::FILL && d.kind != RowProgramKind::SCALAR_FILL) || d.slot.outputs.size() != 1) {
+    return false;
+  }
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (yOp.shape.empty() || yOp.elements() <= 0 || !operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true)) {
+    return false;
+  }
+  if (d.kind == RowProgramKind::SCALAR_FILL && d.scalarFill.tensorValueInput >= 0) {
+    const size_t srcIdx = static_cast<size_t>(d.scalarFill.tensorValueInput);
+    if (srcIdx >= d.slot.inputs.size() ||
+        !operandPlainTypeSupported(d.slot.device, d.slot.inputs[srcIdx], /*allowBool=*/true)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// ADR-0194 dynamic-extent CAST (cast, identity, assign): single-pair cast reading
+// input/output extents and strides from SHAPE_TABLE.
+bool castReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::CAST || d.castPairs.size() != 1 || d.slot.outputs.size() != 1) return false;
+  const int srcIdx = d.castPairs[0].source;
+  if (srcIdx < 0 || static_cast<size_t>(srcIdx) >= d.slot.inputs.size()) return false;
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(srcIdx)];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.shape.empty() || yOp.shape.empty() || yOp.elements() <= 0 || xOp.elements() != yOp.elements()) return false;
+  return operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) &&
+         operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
+}
+
 }  // namespace
 
 // RUNTIME_STATE: the draw's generator words (section 2b) and the draws one
@@ -13881,6 +14007,21 @@ void describeRuntimeState(RowDispatch& d) {
     const LongType outElems = d.slot.outputs[0].elements();
     if (outElems > 0) appendRuntimeShapeTable(d, {outElems});
   }
+  // ADR-0194 dynamic-extent SHAPE_OF, ARITHMETIC_SEQUENCE (range), FILL/SCALAR_FILL
+  // (create/zeroslike/ones_as/fill), and single-pair CAST (cast/identity/assign).
+  if (d.kind == RowProgramKind::SHAPE_METADATA && shapeOfReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {static_cast<LongType>(d.slot.inputs[0].shape.size())});
+  }
+  if (d.kind == RowProgramKind::ARITHMETIC_SEQUENCE && rangeReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].shape[0]});
+  }
+  if ((d.kind == RowProgramKind::FILL || d.kind == RowProgramKind::SCALAR_FILL) &&
+      fillReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
+  if (d.kind == RowProgramKind::CAST && castReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
   // A composite whose row-call parts read SCALAR_INTEGRAL values carries them in its own SHAPE_TABLE
   // (describeRowGraphNodes hoisted them; ruling a6ef380a), staged by every lane as any dispatch's table is.
   // A composite with a single RNG row-call part likewise hoists its GENERATOR operand onto the composite.
@@ -13951,6 +14092,9 @@ void describeRuntimeState(RowDispatch& d) {
                             : RowDispatch::RandomStateSource::LIVE;
   appendState(RuntimeStateContent::GENERATOR, DataType::UINT32, 4);
   d.randomDrawCount = count;
+  if (d.kind == RowProgramKind::RANDOM_GENERATION && randomGaussianReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
 }
 
 // Every RowDispatch member is a value type whose supported() / ok() is

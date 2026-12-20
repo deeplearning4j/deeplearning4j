@@ -600,14 +600,109 @@ bool canonicalizeRuntimeExtentsCarrier(
        dispatch.convolution.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM) &&
       (dispatch.convolution.rank == kernelspec::ConvSpatialRank::RANK_1D ||
        dispatch.convolution.rank == kernelspec::ConvSpatialRank::RANK_2D);
+  const bool eligibleRandomGaussian =
+      dispatch.kind == kernelspec::RowProgramKind::RANDOM_GENERATION &&
+      dispatch.randomGeneration.ok() &&
+      dispatch.randomGeneration.kind == kernelspec::ConstantGenRngKind::GAUSSIAN &&
+      !(dispatch.row != nullptr && dispatch.row->identity == kernelspec::KernelIdentityKind::LEGACY &&
+        !dispatch.slot.inputs.empty() &&
+        DataTypeUtils::isR(kernelspec::operandLiveType(dispatch.slot.inputs[0]))) &&
+      dispatch.slot.inputs.size() <= 1 &&
+      dispatch.slot.tArgs.size() >= 2 &&
+      dispatch.slot.outputs.size() == 1;
+  const bool eligibleShapeOf =
+      dispatch.kind == kernelspec::RowProgramKind::SHAPE_METADATA &&
+      dispatch.shapeMetadata.ok() &&
+      dispatch.shapeMetadata.kind == kernelspec::ConstantGenIotaKind::SHAPE_OF &&
+      !dispatch.slot.inputs.empty() && dispatch.slot.outputs.size() == 1;
+  const bool eligibleRange =
+      dispatch.kind == kernelspec::RowProgramKind::ARITHMETIC_SEQUENCE &&
+      dispatch.arithmeticSequence.ok() && dispatch.slot.outputs.size() == 1;
+  const bool eligibleFill =
+      (dispatch.kind == kernelspec::RowProgramKind::FILL ||
+       dispatch.kind == kernelspec::RowProgramKind::SCALAR_FILL) &&
+      dispatch.slot.outputs.size() == 1;
+  const bool eligibleCast =
+      dispatch.kind == kernelspec::RowProgramKind::CAST &&
+      dispatch.castPairs.size() == 1 && dispatch.slot.outputs.size() == 1;
   const bool eligibleKind =
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
-      eligibleConv;
+      eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast;
   if (!eligibleKind) return false;
 
+  auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
+    const size_t r = op.shape.size();
+    op.shape.assign(r, 2);
+    if (r > 0) op.shape[0] = firstAxisValue;
+    op.order = 'c';
+    op.strides.assign(r, 1);
+    LongType stride = 1;
+    for (size_t d = r; d-- > 0;) {
+      op.strides[d] = stride;
+      stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+    }
+  };
+
   kernelspec::SlotDescriptor candidate = carried;
-  if (eligibleConv) {
+  if (eligibleShapeOf) {
+    canonicalizeDenseAllAxes(candidate.inputs[0]);
+    candidate.inputs[0].values.clear();
+    candidate.inputs[0].valuesKnown = false;
+    candidate.inputs[0].valuesKeyed = false;
+    candidate.outputs[0].order = 'c';
+    candidate.outputs[0].strides = {1};
+  } else if (eligibleRange) {
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      input.values.clear();
+      input.valuesKnown = false;
+      input.valuesKeyed = false;
+    }
+    // Scalar iArgs/tArgs form: limit only sizes output.shape[0] and is never read by
+    // the kernel (start + i * delta), so normalize limit to 0 in the cache key.
+    if (candidate.inputs.empty()) {
+      if (candidate.iArgs.size() == 1) candidate.iArgs[0] = 0;
+      else if (candidate.iArgs.size() >= 2) candidate.iArgs[1] = 0;
+      else if (candidate.tArgs.size() == 1) candidate.tArgs[0] = 0.0;
+      else if (candidate.tArgs.size() >= 2) candidate.tArgs[1] = 0.0;
+    }
+  } else if (eligibleRandomGaussian) {
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      canonicalizeDenseAllAxes(input);
+      input.values.clear();
+      input.valuesKnown = false;
+      input.valuesKeyed = false;
+    }
+  } else if (eligibleFill) {
+    const int scalarSrc =
+        dispatch.kind == kernelspec::RowProgramKind::SCALAR_FILL ? dispatch.scalarFill.tensorValueInput : -1;
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
+    for (size_t i = 0; i < candidate.inputs.size(); ++i) {
+      if (static_cast<int>(i) == scalarSrc) continue;
+      canonicalizeDenseAllAxes(candidate.inputs[i]);
+      candidate.inputs[i].values.clear();
+      candidate.inputs[i].valuesKnown = false;
+      candidate.inputs[i].valuesKeyed = false;
+    }
+  } else if (eligibleCast) {
+    const int srcIdx = dispatch.castPairs[0].source;
+    if (srcIdx < 0 || static_cast<size_t>(srcIdx) >= candidate.inputs.size()) return false;
+    const size_t xRank = candidate.inputs[static_cast<size_t>(srcIdx)].shape.size();
+    const size_t yRank = candidate.outputs[0].shape.size();
+    const size_t maxRank = std::max(xRank, yRank);
+    if (xRank == 0 || yRank == 0 || maxRank > 20) return false;
+    const LongType xFirst = static_cast<LongType>(2) << (maxRank - xRank);
+    const LongType yFirst = static_cast<LongType>(2) << (maxRank - yRank);
+    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(srcIdx)], xFirst);
+    canonicalizeDenseAllAxes(candidate.outputs[0], yFirst);
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
+    }
+  } else if (eligibleConv) {
     const kernelspec::ConvolutionContract& c = dispatch.convolution;
     const kernelspec::ConvolutionBindings& b = c.bindings;
     const int spatial = static_cast<int>(c.rank);
@@ -768,6 +863,53 @@ bool canonicalizeRuntimeExtentsCarrier(
     const kernelspec::ConvolutionSchedule checkSched = kernelspec::dispatchConvolutionSchedule(checkDispatch, 0);
     if (!origSched.ok() || !checkSched.ok() || origSched.quantized || checkSched.quantized ||
         checkSched.stageType() != origSched.stageType()) {
+      return false;
+    }
+  }
+  if (eligibleRandomGaussian) {
+    if (!checkDispatch.randomGeneration.ok() ||
+        checkDispatch.randomGeneration.kind != dispatch.randomGeneration.kind ||
+        checkDispatch.slot.tArgs != dispatch.slot.tArgs) {
+      return false;
+    }
+  }
+  if (eligibleShapeOf) {
+    if (!checkDispatch.shapeMetadata.ok() ||
+        checkDispatch.shapeMetadata.kind != dispatch.shapeMetadata.kind) {
+      return false;
+    }
+  }
+  if (eligibleRange) {
+    if (!checkDispatch.arithmeticSequence.ok() ||
+        checkDispatch.arithmeticSequence.integerValued != dispatch.arithmeticSequence.integerValued ||
+        checkDispatch.arithmeticSequence.startFromTensorInput != dispatch.arithmeticSequence.startFromTensorInput ||
+        checkDispatch.arithmeticSequence.deltaFromTensorInput != dispatch.arithmeticSequence.deltaFromTensorInput ||
+        checkDispatch.arithmeticSequence.start != dispatch.arithmeticSequence.start ||
+        checkDispatch.arithmeticSequence.delta != dispatch.arithmeticSequence.delta ||
+        checkDispatch.arithmeticSequence.integerStart != dispatch.arithmeticSequence.integerStart ||
+        checkDispatch.arithmeticSequence.integerDelta != dispatch.arithmeticSequence.integerDelta) {
+      return false;
+    }
+  }
+  if (eligibleFill) {
+    if (dispatch.kind == kernelspec::RowProgramKind::FILL &&
+        checkDispatch.fill.fillValue != dispatch.fill.fillValue) {
+      return false;
+    }
+    if (dispatch.kind == kernelspec::RowProgramKind::SCALAR_FILL &&
+        (checkDispatch.scalarFill.tensorValueInput != dispatch.scalarFill.tensorValueInput ||
+         checkDispatch.scalarFill.integerValued != dispatch.scalarFill.integerValued ||
+         checkDispatch.scalarFill.integerValue != dispatch.scalarFill.integerValue ||
+         checkDispatch.scalarFill.value != dispatch.scalarFill.value)) {
+      return false;
+    }
+  }
+  if (eligibleCast) {
+    if (checkDispatch.castPairs.size() != 1 ||
+        checkDispatch.castPairs[0].source != dispatch.castPairs[0].source ||
+        checkDispatch.castPairs[0].program.step != dispatch.castPairs[0].program.step ||
+        checkDispatch.castPairs[0].program.from != dispatch.castPairs[0].program.from ||
+        checkDispatch.castPairs[0].program.to != dispatch.castPairs[0].program.to) {
       return false;
     }
   }

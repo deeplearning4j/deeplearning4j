@@ -559,13 +559,27 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
     return result;
   }
   if (hasPositionProgram(d.kind)) {
+    bool hasShapeTable = false;
+    for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+      if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) {
+        hasShapeTable = true;
+        break;
+      }
+    }
     KernelStages result;
     result.staged = d.slot.outputs.size() > 1;
     for (size_t output = 0; output < d.slot.outputs.size(); ++output) {
       const auto program = positionProgramOf(d, output);
       if (!program.supported()) return failedStages(program.reason);
-      result.stages.push_back(KernelStage{static_cast<int>(output), -1,
-          d.slot.outputs[output].elements(), 0, {}});
+      KernelStage stage{static_cast<int>(output), -1, d.slot.outputs[output].elements(), 0, {}};
+      if (hasShapeTable && traits.stageRowsFromShapeTable && d.slot.outputs.size() == 1 &&
+          d.slot.outputs[output].elements() > 0) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+        for (size_t axis = 0; axis < d.slot.outputs[output].shape.size(); ++axis) {
+          stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+        }
+      }
+      result.stages.push_back(std::move(stage));
     }
     return result;
   }
@@ -1000,13 +1014,47 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
       // CAST emission), so all destinations share one dispatch.
       LongType rows = 0;
       for (const SlotOperand& output : d.slot.outputs) rows = std::max(rows, output.elements());
-      result.stages.push_back(KernelStage{-1, -1, rows, 0, {}});
+      KernelStage stage{-1, -1, rows, 0, {}};
+      if (d.slot.outputs.size() == 1 && rows > 0 && traits.stageRowsFromShapeTable) {
+        bool hasShapeTable = false;
+        for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+          if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) {
+            hasShapeTable = true;
+            break;
+          }
+        }
+        if (hasShapeTable) {
+          const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+          for (size_t axis = 0; axis < d.slot.outputs[0].shape.size(); ++axis) {
+            stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+          }
+        }
+      }
+      result.stages.push_back(std::move(stage));
       return result;
     }
     case RowProgramKind::FILL:
-    case RowProgramKind::SCALAR_FILL:
-      result.stages.push_back(KernelStage{-1, -1, outputElements(d), 0, {}});
+    case RowProgramKind::SCALAR_FILL: {
+      const LongType rows = outputElements(d);
+      KernelStage stage{-1, -1, rows, 0, {}};
+      if (d.slot.outputs.size() == 1 && rows > 0 && traits.stageRowsFromShapeTable) {
+        bool hasShapeTable = false;
+        for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+          if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) {
+            hasShapeTable = true;
+            break;
+          }
+        }
+        if (hasShapeTable) {
+          const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+          for (size_t axis = 0; axis < d.slot.outputs[0].shape.size(); ++axis) {
+            stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+          }
+        }
+      }
+      result.stages.push_back(std::move(stage));
       return result;
+    }
     default:
       return failedStages(row_dispatch::missingCentralProgramReason(d.kind));
   }
