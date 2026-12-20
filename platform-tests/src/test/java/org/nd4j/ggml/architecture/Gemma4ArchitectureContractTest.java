@@ -65,6 +65,120 @@ class Gemma4ArchitectureContractTest {
     }
 
     @Test
+    void gemma431bMetadataLayoutAndKeqVFullAttentionMatchesReference() {
+        // Exact 60-layer Gemma 4 31B metadata contract (e.g. ego-ai/Gemma-4-31B-Persona-Voice-GGUF).
+        GGMLMetadata m31b = metadata(60, 5376, 256, 512, 0, 0);
+        boolean[] pattern31b = new boolean[60];
+        int[] kvHeads31b = new int[60];
+        for (int l = 0; l < 60; l++) {
+            boolean isLocal = (l % 6) != 5;
+            pattern31b[l] = isLocal;
+            kvHeads31b[l] = isLocal ? 16 : 4;
+        }
+        m31b.getRawMetadata().put("gemma4.attention.sliding_window_pattern", pattern31b);
+        m31b.getRawMetadata().put("gemma4.attention.head_count", 32);
+        m31b.getRawMetadata().put("gemma4.attention.head_count_kv", kvHeads31b);
+        m31b.getRawMetadata().put("gemma4.feed_forward_length", 21504);
+        m31b.getRawMetadata().put("gemma4.attention.sliding_window", 1024);
+        Gemma4Architecture.Layout c31b = new Gemma4Architecture.Layout(m31b);
+        for (int l = 0; l < 60; l++) {
+            boolean isLocal = (l % 6) != 5;
+            assertEquals(isLocal ? 256 : 512, c31b.headDim(l));
+            assertEquals(isLocal ? 16 : 4, c31b.kvHeads[l]);
+            assertEquals(l, c31b.donor[l]);
+            assertEquals(21504, c31b.ffn[l]);
+        }
+        assertEquals(0, c31b.ple);
+
+        // Runnable 2-layer Gemma 4 31B-style graph: ple=0, shared=0, heterogeneous kvHeads [2, 1],
+        // headDims [2, 4], and full-attention layer 1 omits blk.1.attn_v.weight (attention_k_eq_v=true).
+        int layers = 2;
+        boolean[] local = {true, false};
+        int[] kvHeads = {2, 1};
+        GGMLMetadata m = metadata(layers, H, 2, 4, 0, 0);
+        m.getRawMetadata().put("gemma4.attention.sliding_window_pattern", local);
+        m.getRawMetadata().put("gemma4.attention.head_count", HEADS);
+        m.getRawMetadata().put("gemma4.attention.head_count_kv", kvHeads);
+        m.getRawMetadata().put("gemma4.feed_forward_length", 6);
+
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        put(w, "token_embd.weight", VOCAB, H);
+        put(w, "output_norm.weight", H);
+        w.put("rope_freqs.weight", Nd4j.createFromArray(1.0f, 1e30f));
+        for (int l = 0; l < layers; l++) {
+            String p = "blk." + l + ".";
+            int d = local[l] ? 2 : 4;
+            int kvh = kvHeads[l];
+            put(w, p + "attn_q.weight", HEADS * d, H);
+            put(w, p + "attn_k.weight", kvh * d, H);
+            if (local[l]) {
+                put(w, p + "attn_v.weight", kvh * d, H);
+            }
+            put(w, p + "attn_output.weight", H, HEADS * d);
+            put(w, p + "attn_q_norm.weight", d);
+            put(w, p + "attn_k_norm.weight", d);
+            for (String norm : new String[]{"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"}) {
+                put(w, p + norm + ".weight", H);
+            }
+            put(w, p + "ffn_gate.weight", 6, H);
+            put(w, p + "ffn_up.weight", 6, H);
+            put(w, p + "ffn_down.weight", H, 6);
+            w.put(p + "layer_output_scale.weight", Nd4j.createFromArray(0.75f + 0.1f * l));
+        }
+
+        // Local sliding layer must still require attn_v.weight.
+        Map<String, INDArray> missingLocalV = new LinkedHashMap<>(w);
+        missingLocalV.remove("blk.0.attn_v.weight");
+        IllegalArgumentException localErr = assertThrows(IllegalArgumentException.class,
+                () -> new GemmaArchitecture().buildGraph(m, missingLocalV,
+                        ConversionOptions.builder().targetDataType(DataType.FLOAT).build()));
+        assertTrue(localErr.getMessage().contains("blk.0.attn_v.weight"), localErr.getMessage());
+
+        // Full-attention layer with absent attn_v.weight builds, reuses k_proj_1 for V before v_norm,
+        // and matches an explicit k_eq_v copy (attn_v.weight == attn_k.weight) bit-for-bit.
+        Map<String, INDArray> explicitCopy = new LinkedHashMap<>(w);
+        explicitCopy.put("blk.1.attn_v.weight", w.get("blk.1.attn_k.weight").dup());
+        int[][] ids = {{2, 4, 1, 5}};
+        Map<String, INDArray> feed = new HashMap<>();
+        feed.put("input_ids", Nd4j.createFromArray(new long[]{2, 4, 1, 5}).reshape(1, 4));
+        feed.put("position_offset", Nd4j.scalar(0L));
+        feed.put("cache_position", Nd4j.scalar(0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(4L));
+        float[] bias = new float[4 * 8];
+        for (int q = 0; q < 4; q++) {
+            for (int k = 0; k < 8; k++) {
+                if (k > q) bias[q * 8 + k] = -1e9f;
+            }
+        }
+        feed.put("_causal_mask", Nd4j.createFromArray(bias).reshape(1, 1, 4, 8));
+        feed.put("past_key_values.0.key", Nd4j.zeros(DataType.FLOAT, 1, 8, 2, 2));
+        feed.put("past_key_values.0.value", Nd4j.zeros(DataType.FLOAT, 1, 8, 2, 2));
+        feed.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, 1, 8, 1, 4));
+        feed.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, 1, 8, 1, 4));
+
+        Map<String, INDArray> feedCopy = new HashMap<>();
+        feed.forEach((k, v) -> feedCopy.put(k, v.dup()));
+
+        try (SameDiff sdKeqV = new GemmaArchitecture().buildGraph(m, w,
+                ConversionOptions.builder().targetDataType(DataType.FLOAT).build());
+             SameDiff sdExplicit = new GemmaArchitecture().buildGraph(m, explicitCopy,
+                ConversionOptions.builder().targetDataType(DataType.FLOAT).build())) {
+            assertNull(sdKeqV.getVariable("blk.1.attn_v.weight"));
+            assertNull(sdKeqV.getVariable("v_proj_1"));
+            assertArrayEquals(new long[]{-1, -1, 2, 2}, sdKeqV.getVariable("past_key_values.0.key").getShape());
+            assertArrayEquals(new long[]{-1, -1, 1, 4}, sdKeqV.getVariable("past_key_values.1.key").getShape());
+            assertEquals("k_proj_1", producer(sdKeqV, "v_projected_heads_1").getInputsToOp().get(0));
+
+            Map<String, INDArray> outKeqV = sdKeqV.output(feed, "logits", "lm_logits_last", "k_rope_1", "v_heads_1");
+            Map<String, INDArray> outExplicit = sdExplicit.output(feedCopy, "logits", "lm_logits_last", "k_rope_1", "v_heads_1");
+            assertValues(doubles(outExplicit.get("k_rope_1")), outKeqV.get("k_rope_1"), 1e-6);
+            assertValues(doubles(outExplicit.get("v_heads_1")), outKeqV.get("v_heads_1"), 1e-6);
+            assertValues(doubles(outExplicit.get("logits")), outKeqV.get("logits"), 1e-6);
+            assertValues(doubles(outExplicit.get("lm_logits_last")), outKeqV.get("lm_logits_last"), 1e-6);
+        }
+    }
+
+    @Test
     void graphContractCreatesSharedAliasesAndConsumesEveryNorm() {
         Map<String, INDArray> w = weights(H);
         try (SameDiff sd = build(w, DataType.FLOAT)) {

@@ -120,10 +120,12 @@ public final class Gemma4Architecture implements ModelArchitecture {
             q = rmsNorm(sd, "q_norm_" + l, q, weight(sd, weights, p + "attn_q_norm.weight"), c.epsilon);
             q = rope(sd, "q_rope_" + l, q, trig[type], d);
             if (c.donor[l] == l) {
-                SDVariable k = linear(sd, weights, "k_proj_" + l, normed, p + "attn_k.weight", dtype);
-                SDVariable v = linear(sd, weights, "v_proj_" + l, normed, p + "attn_v.weight", dtype);
-                k = sd.reshape("k_heads_" + l, k, shape(sd, ids, c.kvHeads[l], d));
-                v = sd.reshape("v_projected_heads_" + l, v, shape(sd, ids, c.kvHeads[l], d));
+                SDVariable kProj = linear(sd, weights, "k_proj_" + l, normed, p + "attn_k.weight", dtype);
+                SDVariable vProj = weights.containsKey(p + "attn_v.weight")
+                        ? linear(sd, weights, "v_proj_" + l, normed, p + "attn_v.weight", dtype)
+                        : kProj;
+                SDVariable k = sd.reshape("k_heads_" + l, kProj, shape(sd, ids, c.kvHeads[l], d));
+                SDVariable v = sd.reshape("v_projected_heads_" + l, vProj, shape(sd, ids, c.kvHeads[l], d));
                 k = rmsNorm(sd, "k_norm_" + l, k, weight(sd, weights, p + "attn_k_norm.weight"), c.epsilon);
                 keys[l] = rope(sd, "k_rope_" + l, k, trig[type], d);
                 values[l] = rmsNorm(sd, "v_heads_" + l, v, null, c.epsilon);
@@ -325,7 +327,11 @@ public final class Gemma4Architecture implements ModelArchitecture {
             vector(weights, p + "attn_q_norm.weight", d);
             if (c.donor[l] == l) {
                 matrix(weights, p + "attn_k.weight", c.kvHeads[l] * d, c.hidden);
-                matrix(weights, p + "attn_v.weight", c.kvHeads[l] * d, c.hidden);
+                // Gemma 4 31B (attention_k_eq_v=true) omits attn_v.weight on full-attention layers
+                // and reuses the pre-norm k_proj output as V before parameterless v_norm.
+                if (c.local[l] || weights.containsKey(p + "attn_v.weight")) {
+                    matrix(weights, p + "attn_v.weight", c.kvHeads[l] * d, c.hidden);
+                }
                 vector(weights, p + "attn_k_norm.weight", d);
             }
             for (String norm : new String[]{"attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"}) {
