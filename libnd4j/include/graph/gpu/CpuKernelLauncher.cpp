@@ -130,7 +130,7 @@ int chooseCpuKernelThreads(int64_t elementCount, uint32_t gridX) {
   // compute-bound kernels double throughput and keep all 16 wide spin workers hot across layers.
   const int l3Max = std::min(envMax, topo.l3PhysicalCores);
   const int physMax = std::min(envMax, topo.physicalCores);
-  int desired = (elementCount >= 524288LL) ? physMax : l3Max;
+  int desired = (elementCount >= 131072LL) ? physMax : l3Max;
   if (elementCount < 65536LL) {
     const int64_t scaled = (elementCount + 4095LL) / 4096LL;
     desired = static_cast<int>(std::min<int64_t>(std::max<int64_t>(2, scaled), l3Max));

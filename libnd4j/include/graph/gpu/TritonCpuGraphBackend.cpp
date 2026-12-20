@@ -2102,37 +2102,12 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: LAUNCH ARGS: [%d-%d] nElements=%lld wideIndex=%d",
              seg.def.startSlot, seg.def.endSlot, static_cast<long long>(elementCount),
              elementCount > static_cast<sd::LongType>(std::numeric_limits<int32_t>::max()) ? 1 : 0);
-    const bool useParallelTad =
-        stage.kernel.isValid() && stage.gridX >= 2 &&
-        ((computeHeavy || !isMatmul) && elementCount >= 65536);
-    if (useParallelTad) {
-      // Large Vision/Prefill transcendental and elementwise stages (>= 65536 elems) run right
-      // after multi-ms OpenMP oneDNN GEMMs when the decode spin pool is parked and OpenMP workers
-      // are spinning. Dispatching them on samediff::Threads::parallel_tad avoids waking pinned
-      // decode spin workers into OpenMP core contention, while decode/MTP matmuls and medium
-      // decode/MTP elementwise chains (< 65536 elems, e.g. Qwen3.5 10K-18K swish_mul/sigmoid/div)
-      // stay on CpuKernelLauncher's already-warm decode spin pool (zero ThreadPool wake contention).
-      const sd::LongType envMax = std::max<sd::LongType>(1, Environment::getInstance().maxMasterThreads());
-      const sd::LongType maxThreads =
-          (elementCount >= 8192) ? std::min<sd::LongType>(16, envMax) : std::min<sd::LongType>(8, envMax);
-      const sd::LongType targetThreads =
-          (stage.gridX <= 16) ? static_cast<sd::LongType>(stage.gridX)
-                              : std::max<sd::LongType>(2, static_cast<sd::LongType>(stage.gridX) / 4);
-      const sd::LongType numThreads = std::min<sd::LongType>(maxThreads, targetThreads);
-      if (numThreads > 1) {
-        TritonCpuKernel::FnPtr fn = stage.kernel.function();
-        const uint32_t gridX = stage.gridX;
-        samediff::Threads::parallel_tad(
-            [fn, tablePtr, elementCount, gridX](sd::LongType /*threadId*/, sd::LongType rangeStart,
-                                                sd::LongType rangeStop, sd::LongType rangeIncrement) {
-              for (sd::LongType pid = rangeStart; pid < rangeStop; pid += rangeIncrement) {
-                fn(tablePtr, elementCount, static_cast<uint32_t>(pid), 0, 0, gridX, 1, 1);
-              }
-            },
-            0, static_cast<sd::LongType>(gridX), 1, numThreads);
-        return Status::OK;
-      }
-    }
+    (void)computeHeavy;
+    (void)isMatmul;
+    // Dispatch all compiled stages through CpuKernelLauncher::launch onto the unified physical-core
+    // spin pool (CpuDecodeSpinPool / CpuWideSpinPool) shared with oneDNN (WorkerPoolThreadpool),
+    // eliminating ThreadPool CV wake latency and core contention between parallel_tad and still-spinning
+    // oneDNN wide spin workers on vocoder conv1d -> fused elementwise chains.
     if (!CpuKernelLauncher::launch(stage.kernel, tablePtr, elementCount, stage.gridX)) {
       return failSegment("CpuKernelLauncher::launch failed");
     }

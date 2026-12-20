@@ -4145,7 +4145,8 @@ Status OpenVinoGraphBackend::executeSegment(
            frozenPreSegOutputs[static_cast<size_t>(srcIdx)] != 0;
   };
 
-  const bool profileTiming = DSP_DIAG_ENABLED(TIMING) && seg.exec.executionCount == 4 &&
+  const bool profileTiming = DSP_DIAG_ENABLED(TIMING) &&
+                             (seg.exec.executionCount == 1 || seg.exec.executionCount == 4) &&
                              !compiled.executionSchedule.empty();
   double profTotalInferMs = 0.0;
   double profTotalIslandMs = 0.0;

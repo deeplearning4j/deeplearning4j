@@ -194,6 +194,174 @@ struct CarrierAxis {
 //  - a description still above DNNL_MAX_NDIMS takes its smallest axis out as a loop: one copy per index of it, each
 //    from base + index * stride * width, which addresses the same elements.
 // A rank-0 copy (every axis dropped) is the one element's bytes.
+// General bit-exact byte-copy for non-overlapping strided views (any non-negative strides, any dtype width).
+// Eliminates per-call dnnl::reorder::primitive_desc / dnnl::concat::primitive_desc JIT overhead on small-to-medium
+// TTS split / split_v / unstack / slice / strided concat tensors while preserving exact element bytes.
+static bool tryDirectCarrierByteCopy(const uint8_t* source, uint8_t* target, const std::vector<CarrierAxis>& merged,
+                                     bool folded, LongType width) {
+  if (source == nullptr || target == nullptr || width <= 0) return false;
+  if (merged.size() > 12) return false;
+  size_t totalElems = 1;
+  uint64_t maxSrcOff = 0;
+  uint64_t maxDstOff = 0;
+  for (const CarrierAxis& ax : merged) {
+    if (ax.extent <= 0) return true;
+    if (ax.sourceStride < 0 || ax.targetStride < 0) return false;
+    totalElems *= static_cast<size_t>(ax.extent);
+    maxSrcOff += static_cast<uint64_t>(ax.extent - 1) * static_cast<uint64_t>(ax.sourceStride) *
+                 static_cast<uint64_t>(width);
+    maxDstOff += static_cast<uint64_t>(ax.extent - 1) * static_cast<uint64_t>(ax.targetStride) *
+                 static_cast<uint64_t>(width);
+  }
+  const uintptr_t srcBegin = reinterpret_cast<uintptr_t>(source);
+  const uintptr_t dstBegin = reinterpret_cast<uintptr_t>(target);
+  const uintptr_t srcEnd = srcBegin + static_cast<uintptr_t>(maxSrcOff) + static_cast<uintptr_t>(width);
+  const uintptr_t dstEnd = dstBegin + static_cast<uintptr_t>(maxDstOff) + static_cast<uintptr_t>(width);
+  if (srcEnd < srcBegin || dstEnd < dstBegin) return false;
+  if (!(srcEnd <= dstBegin || dstEnd <= srcBegin)) return false;
+
+  const size_t elemW = static_cast<size_t>(width);
+  const size_t totalBytes = totalElems * elemW;
+  if (merged.empty()) {
+    std::memcpy(target, source, elemW);
+    return true;
+  }
+  if (folded) {
+    const size_t stripBytes = static_cast<size_t>(merged.back().extent) * elemW;
+    if (merged.size() == 1) {
+      if (stripBytes <= 65536) {
+        std::memcpy(target, source, stripBytes);
+      } else {
+        layoutCopyRunSpin_(static_cast<sd::LongType>(stripBytes), stripBytes,
+                           [&](sd::LongType b0, sd::LongType b1) {
+                             std::memcpy(target + b0, source + b0, static_cast<size_t>(b1 - b0));
+                           });
+      }
+      return true;
+    }
+    const int outerRank = static_cast<int>(merged.size()) - 1;
+    sd::LongType outerShape[12];
+    sd::LongType srcByteStrides[12];
+    sd::LongType dstByteStrides[12];
+    sd::LongType outerCount = 1;
+    for (int d = 0; d < outerRank; ++d) {
+      outerShape[d] = merged[static_cast<size_t>(d)].extent;
+      srcByteStrides[d] = merged[static_cast<size_t>(d)].sourceStride * width;
+      dstByteStrides[d] = merged[static_cast<size_t>(d)].targetStride * width;
+      outerCount *= outerShape[d];
+    }
+    layoutCopyRunSpin_(outerCount, totalBytes, [&](sd::LongType rStart, sd::LongType rEnd) {
+      sd::LongType coords[12];
+      sd::LongType rem = rStart;
+      sd::LongType sOff = 0;
+      sd::LongType dOff = 0;
+      for (int d = outerRank - 1; d >= 0; --d) {
+        const sd::LongType q = rem / outerShape[d];
+        const sd::LongType c = rem - q * outerShape[d];
+        coords[d] = c;
+        sOff += c * srcByteStrides[d];
+        dOff += c * dstByteStrides[d];
+        rem = q;
+      }
+      for (sd::LongType r = rStart; r < rEnd; ++r) {
+        std::memcpy(target + dOff, source + sOff, stripBytes);
+        if (r + 1 < rEnd) {
+          for (int d = outerRank - 1; d >= 0; --d) {
+            ++coords[d];
+            sOff += srcByteStrides[d];
+            dOff += dstByteStrides[d];
+            if (coords[d] < outerShape[d]) break;
+            sOff -= outerShape[d] * srcByteStrides[d];
+            dOff -= outerShape[d] * dstByteStrides[d];
+            coords[d] = 0;
+          }
+        }
+      }
+    });
+    return true;
+  }
+
+  // Non-folded innermost axis: copy element-by-element with typed fast paths for 1/2/4/8-byte elements.
+  const sd::LongType innerCount = merged.back().extent;
+  const sd::LongType innerSrcStep = merged.back().sourceStride * width;
+  const sd::LongType innerDstStep = merged.back().targetStride * width;
+  auto copyInner = [&](const uint8_t* sPtr, uint8_t* dPtr, sd::LongType n) {
+    if (elemW == 4) {
+      for (sd::LongType i = 0; i < n; ++i) {
+        uint32_t v;
+        std::memcpy(&v, sPtr + i * innerSrcStep, 4);
+        std::memcpy(dPtr + i * innerDstStep, &v, 4);
+      }
+    } else if (elemW == 8) {
+      for (sd::LongType i = 0; i < n; ++i) {
+        uint64_t v;
+        std::memcpy(&v, sPtr + i * innerSrcStep, 8);
+        std::memcpy(dPtr + i * innerDstStep, &v, 8);
+      }
+    } else if (elemW == 2) {
+      for (sd::LongType i = 0; i < n; ++i) {
+        uint16_t v;
+        std::memcpy(&v, sPtr + i * innerSrcStep, 2);
+        std::memcpy(dPtr + i * innerDstStep, &v, 2);
+      }
+    } else if (elemW == 1) {
+      for (sd::LongType i = 0; i < n; ++i) {
+        dPtr[i * innerDstStep] = sPtr[i * innerSrcStep];
+      }
+    } else {
+      for (sd::LongType i = 0; i < n; ++i) {
+        std::memcpy(dPtr + i * innerDstStep, sPtr + i * innerSrcStep, elemW);
+      }
+    }
+  };
+  if (merged.size() == 1) {
+    layoutCopyRunSpin_(innerCount, totalBytes, [&](sd::LongType i0, sd::LongType i1) {
+      copyInner(source + i0 * innerSrcStep, target + i0 * innerDstStep, i1 - i0);
+    });
+    return true;
+  }
+  const int outerRank = static_cast<int>(merged.size()) - 1;
+  sd::LongType outerShape[12];
+  sd::LongType srcByteStrides[12];
+  sd::LongType dstByteStrides[12];
+  sd::LongType outerCount = 1;
+  for (int d = 0; d < outerRank; ++d) {
+    outerShape[d] = merged[static_cast<size_t>(d)].extent;
+    srcByteStrides[d] = merged[static_cast<size_t>(d)].sourceStride * width;
+    dstByteStrides[d] = merged[static_cast<size_t>(d)].targetStride * width;
+    outerCount *= outerShape[d];
+  }
+  layoutCopyRunSpin_(outerCount, totalBytes, [&](sd::LongType rStart, sd::LongType rEnd) {
+    sd::LongType coords[12];
+    sd::LongType rem = rStart;
+    sd::LongType sOff = 0;
+    sd::LongType dOff = 0;
+    for (int d = outerRank - 1; d >= 0; --d) {
+      const sd::LongType q = rem / outerShape[d];
+      const sd::LongType c = rem - q * outerShape[d];
+      coords[d] = c;
+      sOff += c * srcByteStrides[d];
+      dOff += c * dstByteStrides[d];
+      rem = q;
+    }
+    for (sd::LongType r = rStart; r < rEnd; ++r) {
+      copyInner(source + sOff, target + dOff, innerCount);
+      if (r + 1 < rEnd) {
+        for (int d = outerRank - 1; d >= 0; --d) {
+          ++coords[d];
+          sOff += srcByteStrides[d];
+          dOff += dstByteStrides[d];
+          if (coords[d] < outerShape[d]) break;
+          sOff -= outerShape[d] * srcByteStrides[d];
+          dOff -= outerShape[d] * dstByteStrides[d];
+          coords[d] = 0;
+        }
+      }
+    }
+  });
+  return true;
+}
+
 void carrierCopy(uint8_t* source, uint8_t* target, const std::vector<CarrierAxis>& axes, LongType width,
                  dnnl::stream& stream, const LayoutCopyForm& form, const char* step) {
   std::vector<CarrierAxis> merged;
@@ -211,6 +379,9 @@ void carrierCopy(uint8_t* source, uint8_t* target, const std::vector<CarrierAxis
     merged.push_back(axis);
   }
   const bool folded = !merged.empty() && merged.back().sourceStride == 1 && merged.back().targetStride == 1;
+  if (form.trace == nullptr && tryDirectCarrierByteCopy(source, target, merged, folded, width)) {
+    return;
+  }
   // oneDNN's memory_desc_init_by_strides rejects strided descriptors whose sorted bounding boxes overlap
   // (stride[outer] < extent[inner] * stride[inner]), even when the sampled element offsets are disjoint
   // (e.g. slicing a length-5 innermost axis at stride 3, extent 2: offsets 0 and 3 < 5, yet 2*3 = 6 > 5).
@@ -390,15 +561,7 @@ void permuteCopy(NDArray* input, NDArray* output, const std::vector<LongType>& p
           }
         };
         const size_t totalBytes = static_cast<size_t>(totalElems) * elemBytes;
-        if (totalBytes <= 65536) {
-          copyRange(0, outerCount);
-        } else {
-          const LongType maxThreads = std::min<LongType>(
-              16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
-          const LongType numThreads = std::min<LongType>(maxThreads, outerCount);
-          auto func = PRAGMA_THREADS_FOR { copyRange(start, stop); };
-          samediff::Threads::parallel_tad(func, 0, outerCount, 1, numThreads);
-        }
+        layoutCopyRunSpin_(outerCount, totalBytes, copyRange);
         output->tickWriteHost();
         delete permuted;
         return;
@@ -422,24 +585,29 @@ void concatCopy(const std::vector<NDArray*>& nonEmpty, NDArray& output, int axis
   // The own-type form (oneDNN's storage table, OneDnnElements.h) is the facts report's.
   if (axis < 0) axis += output.rankOf();
 
-  // Fast bit-exact byte-copy path for dense C-order concat without diagnostic tracing:
+  // Fast bit-exact byte-copy path for concat without diagnostic tracing:
   // avoids per-call dnnl::concat::primitive_desc construction (~100 us overhead on small TTS tensors).
   if (form.trace == nullptr && output.rankOf() > 0 && axis >= 0 && axis < output.rankOf() &&
-      output.ordering() == 'c' && shape::isDenseRowMajor(output.shapeInfo()) && output.buffer() != nullptr) {
+      output.buffer() != nullptr) {
     const size_t elemBytes = DataTypeUtils::sizeOfElement(output.dataType());
-    bool canFastConcat = (elemBytes > 0);
+    const bool outDenseRM = shape::isDenseRowMajor(output.shapeInfo());
+    bool canFastDenseConcat = outDenseRM && (elemBytes > 0);
+    bool canGeneralStridedConcat = (elemBytes > 0) && (output.rankOf() <= 12);
     for (NDArray* src : nonEmpty) {
       if (src == nullptr || src->buffer() == nullptr || src->buffer() == output.buffer() ||
           DataTypeUtils::sizeOfElement(src->dataType()) != elemBytes) {
-        canFastConcat = false;
+        canFastDenseConcat = false;
+        canGeneralStridedConcat = false;
         break;
       }
-      if (src->rankOf() > 0 && !(src->ordering() == 'c' && shape::isDenseRowMajor(src->shapeInfo()))) {
-        canFastConcat = false;
-        break;
+      if (src->rankOf() > 0 && !shape::isDenseRowMajor(src->shapeInfo())) {
+        canFastDenseConcat = false;
+      }
+      if (src->rankOf() != 0 && src->rankOf() != output.rankOf()) {
+        canGeneralStridedConcat = false;
       }
     }
-    if (canFastConcat) {
+    if (canFastDenseConcat) {
       sd::LongType outerSize = 1;
       for (int d = 0; d < axis; ++d) outerSize *= output.sizeAt(d);
       sd::LongType innerElems = 1;
@@ -493,6 +661,76 @@ void concatCopy(const std::vector<NDArray*>& nonEmpty, NDArray& output, int axis
         }
       });
       return;
+    }
+    if (canGeneralStridedConcat) {
+      const LongType width = static_cast<LongType>(elemBytes);
+      auto* outBytes = static_cast<uint8_t*>(output.buffer());
+      const int outRank = output.rankOf();
+      const LongType outAxisStride = output.strideAt(axis);
+      // Pre-check that no source overlaps the output's byte span before mutating output.
+      uint64_t outMaxOff = 0;
+      bool validOutStrides = (outAxisStride >= 0);
+      for (int d = 0; d < outRank && validOutStrides; ++d) {
+        if (output.strideAt(d) < 0) {
+          validOutStrides = false;
+          break;
+        }
+        if (output.sizeAt(d) > 1) {
+          outMaxOff += static_cast<uint64_t>(output.sizeAt(d) - 1) * static_cast<uint64_t>(output.strideAt(d)) *
+                       static_cast<uint64_t>(width);
+        }
+      }
+      const uintptr_t outBegin = reinterpret_cast<uintptr_t>(outBytes);
+      const uintptr_t outEnd = outBegin + static_cast<uintptr_t>(outMaxOff) + static_cast<uintptr_t>(width);
+      bool allNonOverlap = validOutStrides && (outEnd >= outBegin);
+      for (NDArray* src : nonEmpty) {
+        if (!allNonOverlap) break;
+        if (src->lengthOf() == 0) continue;
+        uint64_t srcMaxOff = 0;
+        for (int d = 0; d < src->rankOf(); ++d) {
+          if (src->strideAt(d) < 0) {
+            allNonOverlap = false;
+            break;
+          }
+          if (src->sizeAt(d) > 1) {
+            srcMaxOff += static_cast<uint64_t>(src->sizeAt(d) - 1) * static_cast<uint64_t>(src->strideAt(d)) *
+                         static_cast<uint64_t>(width);
+          }
+        }
+        const uintptr_t sBegin = reinterpret_cast<uintptr_t>(src->buffer());
+        const uintptr_t sEnd = sBegin + static_cast<uintptr_t>(srcMaxOff) + static_cast<uintptr_t>(width);
+        if (sEnd < sBegin || !(sEnd <= outBegin || outEnd <= sBegin)) {
+          allNonOverlap = false;
+        }
+      }
+      if (allNonOverlap) {
+        LongType axisOff = 0;
+        for (NDArray* src : nonEmpty) {
+          const LongType ext = (src->rankOf() == 0) ? 1 : src->sizeAt(axis);
+          if (src->lengthOf() > 0) {
+            std::vector<CarrierAxis> merged;
+            for (int d = 0; d < outRank; ++d) {
+              const LongType dim = (src->rankOf() == 0) ? 1 : src->sizeAt(d);
+              const LongType sStr = (src->rankOf() == 0) ? 1 : src->strideAt(d);
+              const LongType dStr = output.strideAt(d);
+              if (dim <= 1) continue;
+              if (!merged.empty()) {
+                CarrierAxis& outer = merged.back();
+                if (outer.sourceStride == sStr * dim && outer.targetStride == dStr * dim) {
+                  outer = {outer.extent * dim, sStr, dStr};
+                  continue;
+                }
+              }
+              merged.push_back({dim, sStr, dStr});
+            }
+            const bool folded = !merged.empty() && merged.back().sourceStride == 1 && merged.back().targetStride == 1;
+            tryDirectCarrierByteCopy(static_cast<const uint8_t*>(src->buffer()),
+                                     outBytes + axisOff * outAxisStride * width, merged, folded, width);
+          }
+          axisOff += ext;
+        }
+        return;
+      }
     }
   }
   const bool carrier = form.byteCarrier;
@@ -585,7 +823,7 @@ void splitCopy(NDArray* input, const std::vector<NDArray*>& outputs, int axis, b
   // Fast bit-exact byte-copy path for dense C-order split/split_v/unstack without diagnostic tracing:
   // avoids per-output dnnl::reorder::primitive_desc construction (~139 us overhead per split on small TTS tensors).
   if (form.trace == nullptr && input != nullptr && input->rankOf() > 0 && axis >= 0 && axis < input->rankOf() &&
-      input->ordering() == 'c' && shape::isDenseRowMajor(input->shapeInfo()) && input->buffer() != nullptr) {
+      shape::isDenseRowMajor(input->shapeInfo()) && input->buffer() != nullptr) {
     const size_t elemBytes = DataTypeUtils::sizeOfElement(input->dataType());
     bool canFastSplit = (elemBytes > 0);
     for (NDArray* out : outputs) {
@@ -599,7 +837,7 @@ void splitCopy(NDArray* input, const std::vector<NDArray*>& outputs, int axis, b
         canFastSplit = false;
         break;
       }
-      if (out->rankOf() > 0 && !(out->ordering() == 'c' && shape::isDenseRowMajor(out->shapeInfo()))) {
+      if (out->rankOf() > 0 && !shape::isDenseRowMajor(out->shapeInfo())) {
         canFastSplit = false;
         break;
       }

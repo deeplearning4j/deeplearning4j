@@ -422,14 +422,17 @@ class OneDnnPackedWeightCache {
     dnnl::memory::desc wDesc;
     size_t userBytes = 0;
     uint64_t userHash = 0;
+    uint64_t contentGen = 0;
+    bool isConstant = false;
     size_t packedBytes = 0;
     dnnl::memory packedMem;
   };
 
-  dnnl::memory& getOrPack(const void* weightPtr, const dnnl::memory::desc& wUser, const dnnl::memory::desc& wDesc,
-                          size_t userBytes, uint64_t userHash, const dnnl::engine& engine, const dnnl::stream& stream,
-                          dnnl::memory& wUserMem, const dnnl::reorder& wReorder, size_t wReorderScratchBytes,
-                          dnnl::memory& wReorderScratchMem, OneDnnConvScratchBuffer& scratchBuf) {
+  dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* wBuf, const dnnl::memory::desc& wUser,
+                          const dnnl::memory::desc& wDesc, size_t userBytes, const dnnl::engine& engine,
+                          const dnnl::stream& stream, dnnl::memory& wUserMem, const dnnl::reorder& wReorder,
+                          size_t wReorderScratchBytes, dnnl::memory& wReorderScratchMem,
+                          OneDnnConvScratchBuffer& scratchBuf) {
     auto execReorder = [&](dnnl::memory& dstMem) {
       std::vector<uint8_t> transientSp;
       dnnl_exec_arg_t wArgs[3];
@@ -443,20 +446,29 @@ class OneDnnPackedWeightCache {
       const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), nWArgs, wArgs);
       if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
     };
+    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
+    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(weightPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->wDesc == wDesc && it->wUser == wUser) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+            return it->packedMem;
+          }
+          const uint64_t userHash = oneDnnConvFastHash64(weightPtr, userBytes);
           if (it->userBytes != userBytes || it->userHash != userHash) {
             execReorder(it->packedMem);
             it->userBytes = userBytes;
             it->userHash = userHash;
           }
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
           return it->packedMem;
         }
       }
     }
+    const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(weightPtr, userBytes);
     const size_t packedBytes = wDesc.get_size();
     dnnl::memory packedMem(wDesc, engine);
     execReorder(packedMem);
@@ -464,7 +476,8 @@ class OneDnnPackedWeightCache {
     while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{weightPtr, wUser, wDesc, userBytes, userHash, packedBytes, std::move(packedMem)});
+    _lru.push_front(Entry{weightPtr, wUser, wDesc, userBytes, userHash, contentGen, isConst, packedBytes,
+                          std::move(packedMem)});
     _byPtr[weightPtr].push_back(_lru.begin());
     _totalBytes += packedBytes;
     return _lru.front().packedMem;
@@ -535,34 +548,44 @@ class OneDnnDeconv1dPackedWeightCache {
     LongType sKw = 0;
     size_t userBytes = 0;
     uint64_t userHash = 0;
+    uint64_t contentGen = 0;
+    bool isConstant = false;
     std::vector<float> packed;  // [oC * kW, iC] row-major
   };
 
-  const float* getOrPackStrided(const float* wPtr, LongType iC, LongType oC, LongType kW, LongType sIc, LongType sOc,
-                                LongType sKw) {
+  const float* getOrPackStrided(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
+                                LongType sIc, LongType sOc, LongType sKw) {
     const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
     const size_t userBytes = elems * sizeof(float);
-    const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
+    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
+    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(wPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc && it->sOc == sOc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+            return it->packed.data();
+          }
+          const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
           if (it->userBytes != userBytes || it->userHash != userHash) {
             packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, it->packed);
             it->userBytes = userBytes;
             it->userHash = userHash;
           }
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
           return it->packed.data();
         }
       }
     }
+    const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
     std::vector<float> packed(elems);
     packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, packed);
     while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{wPtr, iC, oC, kW, sIc, sOc, sKw, userBytes, userHash, std::move(packed)});
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sIc, sOc, sKw, userBytes, userHash, contentGen, isConst, std::move(packed)});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += userBytes;
     return _lru.front().packed.data();
@@ -845,7 +868,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     const LongType maxOff = (iC - 1) * sIc + (oC - 1) * sOc + (kW - 1) * sKw;
     const LongType totalElems = iC * oC * kW;
     if (maxOff == totalElems - 1) {
-      wPtrA = oneDnnDeconv1dWeightCache().getOrPackStrided(wRaw, iC, oC, kW, sIc, sOc, sKw);
+      wPtrA = oneDnnDeconv1dWeightCache().getOrPackStrided(wRaw, w->dataBuffer(), iC, oC, kW, sIc, sOc, sKw);
     } else {
       transientPackedW.resize(static_cast<size_t>(totalElems));
       OneDnnDeconv1dPackedWeightCache::packWeightsStrided(wRaw, iC, oC, kW, sIc, sOc, sKw, transientPackedW);
@@ -1562,9 +1585,8 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       artifact.wUserMem.set_data_handle(w->buffer());
       if (oneDnnConvIsDenseContiguousOrPermuted(w)) {
         const size_t wBytes = static_cast<size_t>(w->lengthOf()) * w->sizeOfT();
-        const uint64_t wHash = oneDnnConvFastHash64(w->buffer(), wBytes);
         dnnl::memory& packed = oneDnnConvPackedWeightCache().getOrPack(
-            w->buffer(), artifact.wUser, artifact.wDesc, wBytes, wHash, engine, stream, artifact.wUserMem,
+            w->buffer(), w->dataBuffer(), artifact.wUser, artifact.wDesc, wBytes, engine, stream, artifact.wUserMem,
             artifact.wReorder, artifact.wReorderScratchBytes, artifact.wReorderScratchMem, scratch.scratchpad);
         weightsHandle = packed.get();
       } else {

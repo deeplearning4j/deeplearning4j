@@ -13669,6 +13669,18 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
 
   using Clock = std::chrono::high_resolution_clock;
   auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
+  const bool profileReplaySegs =
+      dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
+      (executeCount_ == 1 || executeCount_ == 4);
+  struct ReplaySegSample {
+    int startSlot = 0;
+    int endSlot = 0;
+    const char* backend = "sbs";
+    bool usedGraph = false;
+    long long us = 0;
+  };
+  std::vector<ReplaySegSample> replaySegSamples;
+  if (profileReplaySegs) replaySegSamples.reserve(segments_.size());
 
   for (size_t segIdx = 0; segIdx < segments_.size(); segIdx++) {
     auto& segment = segments_[segIdx];
@@ -13703,7 +13715,7 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
       return migrationStatus;
     }
 
-    auto tSegStart = executionTimingEnabled_ ? Clock::now() : Clock::time_point{};
+    auto tSegStart = (executionTimingEnabled_ || profileReplaySegs) ? Clock::now() : Clock::time_point{};
     bool segUsedGraph = false;
     int segSlots = segment.def.endSlot - segment.def.startSlot + 1;
 
@@ -13897,16 +13909,26 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
       return dispatchStatus;
     }
 
-    if (executionTimingEnabled_) {
+    if (executionTimingEnabled_ || profileReplaySegs) {
       auto segUs = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tSegStart).count();
-      if (segUsedGraph) {
-        graphReplayUs += segUs;
-        graphReplaySegs++;
-        graphReplaySlots += segSlots;
-      } else {
-        slotBySlotUs += segUs;
-        slotBySlotSegs++;
-        slotBySlotSlots += segSlots;
+      if (executionTimingEnabled_) {
+        if (segUsedGraph) {
+          graphReplayUs += segUs;
+          graphReplaySegs++;
+          graphReplaySlots += segSlots;
+        } else {
+          slotBySlotUs += segUs;
+          slotBySlotSegs++;
+          slotBySlotSlots += segSlots;
+        }
+      }
+      if (profileReplaySegs) {
+        const char* bName = "sbs";
+        if (segUsedGraph) {
+          bName = !segment.exec.compiledByBackend.empty() ? segment.exec.compiledByBackend.c_str() : "graph";
+        }
+        replaySegSamples.push_back(
+            ReplaySegSample{segment.def.startSlot, segment.def.endSlot, bName, segUsedGraph, segUs});
       }
     }
 
@@ -14036,6 +14058,35 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
     DSP_DIAG(TIMING, "replay: graph=%lldus(%d segs/%d slots) sbs=%lldus(%d segs/%d slots)",
              graphReplayUs, graphReplaySegs, graphReplaySlots,
              slotBySlotUs, slotBySlotSegs, slotBySlotSlots);
+  }
+  if (profileReplaySegs && !replaySegSamples.empty()) {
+    long long totalUs = 0;
+    std::unordered_map<std::string, std::pair<long long, int>> byBackend;
+    for (const auto& s : replaySegSamples) {
+      totalUs += s.us;
+      auto& agg = byBackend[s.backend];
+      agg.first += s.us;
+      agg.second += 1;
+    }
+    std::string bSummary;
+    for (const auto& kv : byBackend) {
+      if (!bSummary.empty()) bSummary += " ";
+      char buf[96];
+      std::snprintf(buf, sizeof(buf), "%s=%.2fms(%d)", kv.first.c_str(), kv.second.first / 1000.0, kv.second.second);
+      bSummary += buf;
+    }
+    DSP_DIAG(TIMING, "replay_seg_profile SUMMARY exec=%d segs=%zu total_ms=%.2f | %s",
+             executeCount_, replaySegSamples.size(), totalUs / 1000.0, bSummary.c_str());
+    std::sort(replaySegSamples.begin(), replaySegSamples.end(),
+              [](const ReplaySegSample& a, const ReplaySegSample& b) { return a.us > b.us; });
+    const size_t topN = std::min<size_t>(replaySegSamples.size(), 20);
+    for (size_t i = 0; i < topN; ++i) {
+      const auto& s = replaySegSamples[i];
+      const char* firstOp = (s.startSlot >= 0 && s.startSlot < numSlots_) ? slots_[s.startSlot].ident.opName.c_str() : "?";
+      const char* lastOp = (s.endSlot >= 0 && s.endSlot < numSlots_) ? slots_[s.endSlot].ident.opName.c_str() : "?";
+      DSP_DIAG(TIMING, "replay_seg_profile TOP[%zu] seg=[%d-%d] (%d ops) backend=%s ms=%.3f (%s..%s)",
+               i, s.startSlot, s.endSlot, s.endSlot - s.startSlot + 1, s.backend, s.us / 1000.0, firstOp, lastOp);
+    }
   }
 
   if (stats != nullptr) {
