@@ -143,10 +143,45 @@ public class CausalConv1d extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         DataType x = inputDataTypes.get(0);
         DataType dt = x.isFPType() ? x : Nd4j.defaultFloatingPointType();
+        DataType stateType = dt;
+        int stateIdx = -1;
+        if (sameDiff != null && args() != null) {
+            SDVariable[] a = args();
+            for (int i = 2; i < a.length && i < inputDataTypes.size(); i++) {
+                long[] s = a[i] != null ? a[i].getShape() : null;
+                if (s != null && s.length == 3) {
+                    stateIdx = i;
+                    break;
+                }
+            }
+        } else if (inputArguments != null) {
+            for (int i = 2; i < inputArguments.size() && i < inputDataTypes.size(); i++) {
+                INDArray arr = inputArguments.get(i);
+                if (arr != null && arr.rank() == 3) {
+                    stateIdx = i;
+                    break;
+                }
+            }
+        }
+        if (stateIdx < 0 && inputDataTypes.size() >= 3) {
+            int end = inputDataTypes.size();
+            if (inputDataTypes.get(end - 1) == DataType.INT64) {
+                end--;
+            }
+            if (end >= 4) {
+                stateIdx = 3;
+            } else if (end == 3 && inputDataTypes.get(2).isFPType() && inputDataTypes.get(2) != x) {
+                stateIdx = 2;
+            }
+        }
+        if (stateIdx >= 0) {
+            DataType st = inputDataTypes.get(stateIdx);
+            stateType = st.isFPType() ? st : Nd4j.defaultFloatingPointType();
+        }
         boolean emitFloat32 = numBArguments() > 0 && Boolean.TRUE.equals(getBArgument(0))
                 && (dt == DataType.HALF || dt == DataType.BFLOAT16);
         DataType out0Dt = emitFloat32 ? DataType.FLOAT : dt;
-        return Arrays.asList(out0Dt, dt);
+        return Arrays.asList(out0Dt, stateType);
     }
 
     @Override

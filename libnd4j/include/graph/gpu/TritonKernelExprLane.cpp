@@ -4646,9 +4646,11 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
     }
   } else {
     rowsM = static_cast<int>(a.m <= 8 ? a.m : 8);
-    if (a.n > 8192) {
+    if (a.n > 16384) {
       // Large-N (e.g. LM head): 100% active threads across 2 warps, each thread
-      // reuses loaded B weights across all rowsM rows in registers.
+      // reuses loaded B weights across all rowsM rows in registers. Requiring N > 16384
+      // guarantees g > 256 (>= 2 waves on 128-SM GPUs) instead of landing N = 8224
+      // (fused GDN QKV+Z/A/B) on g = 129 (128 + 1 tail block, 2 warps/SM).
       warps = 2;
       cols = 64;
       tileK = both2B ? 128 : 64;

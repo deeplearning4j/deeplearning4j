@@ -1292,12 +1292,15 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
 
         // 1. QKV projection: [B, L, hidden] -> [B, L, qkvDim]
-        // Upcast to FP32 to prevent FP16 overflow (hidden=1024 dot products saturate in FP16).
+        // Keep the FP32 accumulator output (matching gate/alpha/beta below) so
+        // HorizontalFusionOptimizations fuses in_proj_qkv with in_proj_z/alpha/beta into
+        // one matmul per GDN layer and avoids a redundant FLOAT -> BF16/FP16 -> FLOAT round-trip
+        // across causal_conv1d (which natively accepts FP32 x with BF16/FP16 weights and state).
         SDVariable qkv;
         SDVariable fusedZ = null;
         if (qkvGateWeight != null) {
             SDVariable wQkvGate = sd.var(attnPrefix + "qkv_gate.weight", qkvGateWeight);
-            SDVariable qkvz = QuantizedLinear.matMul(sd, "gdn_qkvz_" + layerIdx, input, wQkvGate,
+            SDVariable qkvz = matMulAccumOutput(sd, "gdn_qkvz_" + layerIdx, input, wQkvGate,
                     weights, "blk." + layerIdx + ".attn_qkv_gate.weight", dtype);
             qkv = qkvz.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qkvDim));
             sd.updateVariableNameAndReference(qkv, "gdn_qkv_" + layerIdx);
@@ -1305,7 +1308,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
             sd.updateVariableNameAndReference(fusedZ, "gdn_gate_proj_" + layerIdx);
         } else {
             SDVariable wqkv = sd.var(attnPrefix + "qkv.weight", qkvWeight);
-            qkv = QuantizedLinear.matMul(sd, "gdn_qkv_" + layerIdx, input, wqkv,
+            qkv = matMulAccumOutput(sd, "gdn_qkv_" + layerIdx, input, wqkv,
                     weights, "blk." + layerIdx + ".attn_qkv.weight", dtype);
         }
 
