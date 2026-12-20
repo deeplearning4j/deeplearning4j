@@ -463,8 +463,11 @@ public class DspDiagnostics {
             extra |= EXECUTE;
         }
 
-        // nd4j.dsp.executionTiming -> TIMING
-        if (System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING) != null) {
+        // nd4j.dsp.executionTiming / ND4J_DSP_EXECUTION_TIMING -> TIMING
+        String execTimingProp = System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING);
+        String execTimingEnv = System.getenv("ND4J_DSP_EXECUTION_TIMING");
+        if ("true".equalsIgnoreCase(execTimingProp) || "1".equals(execTimingProp) ||
+                "1".equals(execTimingEnv) || "true".equalsIgnoreCase(execTimingEnv) || "yes".equalsIgnoreCase(execTimingEnv)) {
             extra |= TIMING;
         }
 

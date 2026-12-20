@@ -51,7 +51,7 @@ public class GraphOptimizer {
      */
     // Non-compile-time-constant (String.valueOf) so downstream modules like samediff-vlm
     // read the live value from nd4j-api instead of inlining a stale literal at compile time.
-    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v6-mtp-concat-rank-gdn-const-cast");
+    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v7-const64m-pad-conv-fusion");
 
     /**
      * Maximum number of optimization iterations. Can be overridden via system property.
@@ -88,6 +88,7 @@ public class GraphOptimizer {
                 new ConcatSplitOptimizations(),       // Flatten nested concat, eliminate concat-split pairs
                 new SelectWhereOptimizations(),       // Simplify select/where with constant conditions
                 new RedundancyEliminationOptimizations(), // Single-input concat, full-extent slice, identity gather
+                new PadConvFusionOptimizations(),     // Fold symmetric constant-zero pad into conv1d/conv2d padding
                 new ShapeFunctionOptimizations(),
                 new CommonSubexpressionElimination(), // Deduplicate identical ops (same opName+inputs+args)
                 new AttentionFusionOptimizations(),  // Fuse attention patterns (must run before horizontal fusion — HF replaces Q/K/V matmuls with fused+slice, breaking attention pattern matching)

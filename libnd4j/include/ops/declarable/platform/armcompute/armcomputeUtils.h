@@ -90,6 +90,10 @@ using namespace samediff;
 #include <system/BackendNamespace.h>
 
 namespace sd {
+namespace detail {
+void parkCpuSpinPoolForExternalPool();
+size_t cpuConv1dTileColBytes();
+}  // namespace detail
 namespace ops {
 namespace platforms {
 SD_BACKEND_PLATFORMS_INLINE_NAMESPACE_BEGIN
@@ -258,6 +262,7 @@ Arm_DataType getArmType(const sd::DataType& dType);
 // and aclResamplePrimitives.cpp so eager/slot-by-slot calls scale cleanly across
 // -Dnd4j.environment.maxMasterThreads=N and never oversubscribe against libnd4j's pool.
 inline void syncAclPrimitiveThreads() {
+  sd::detail::parkCpuSpinPoolForExternalPool();
   const int budget = sd::Environment::getInstance().maxMasterThreads();
   if (budget > 0) {
     auto& scheduler = arm_compute::Scheduler::get();

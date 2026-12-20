@@ -53,7 +53,7 @@ import java.util.List;
 public class ConstantFunctionOptimizations extends BaseOptimizerSet {
 
     public static final String CONSTANT_FN_FOLDING_MAX_SIZE = "optimizer.constants.function.max.output.size";
-    public static final long CONSTANT_FN_FOLDING_MAX_SIZE_DEFAULT = 4 * 1024 * 1024;    //4MB
+    public static final long CONSTANT_FN_FOLDING_MAX_SIZE_DEFAULT = 64L * 1024 * 1024;    // 64MB (covers weight-norm / static conv weights up to 512ch)
 
     public static class FoldConstantFunctions implements Optimizer {
         /**

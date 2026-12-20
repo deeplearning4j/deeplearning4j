@@ -687,6 +687,9 @@ int cpuDecodeSpinPoolMaxThreads() { return 0; }
 int cpuWideSpinPoolMaxThreads() { return 0; }
 bool tryRunCpuDecodeSpinTasks(int, void (*)(int, void*), void*) { return false; }
 bool tryRunCpuWideSpinTasks(int, void (*)(int, void*), void*) { return false; }
+void parkCpuSpinPoolForExternalPool() {}
+size_t cpuLastLevelCacheBytes() { return 16ULL * 1024ULL * 1024ULL; }  // CPU-only LLC query stub
+size_t cpuConv1dTileColBytes() { return 8ULL * 1024ULL * 1024ULL; }    // CPU-only 1D tile budget stub
 }  // namespace detail
 
 }  // namespace sd

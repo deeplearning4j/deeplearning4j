@@ -39,6 +39,7 @@ namespace sd {
 namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+size_t cpuConv1dTileColBytes();
 }  // namespace detail
 namespace ops {
 
@@ -244,15 +245,16 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
     }
 
     // Fast path B: 1D convolution (iH==1, oH==1, kH==1, pH==0, sH==1, dH==1) with large col buffer.
-    // Tile along oW so temporary col stays <= 16 MiB (cache-hot GEMM, avoids 300+ MiB vocoder spikes on ARM/Pi).
-    constexpr size_t kMaxTileColBytes = 16ULL * 1024ULL * 1024ULL;
+    // Tile along oW using half of host LLC (512 KiB on 1 MiB-L2 ARM64 / Pi 4B, up to 8 MiB on desktop L3)
+    // so im2col output stays cache-resident into GEMM instead of spilling to DRAM.
+    const size_t maxTileColBytes = sd::detail::cpuConv1dTileColBytes();
     const size_t elemBytesX = sizeof(X);
     const size_t fullColBytes = static_cast<size_t>(K) * static_cast<size_t>(spatial) * elemBytesX;
     const bool isTiled1D = (iH == 1 && oH == 1 && kH == 1 && pH == 0 && sH == 1 && dH == 1 && sW > 0 &&
-                            isDenseC(input) && fullColBytes > kMaxTileColBytes);
+                            isDenseC(input) && fullColBytes > maxTileColBytes);
     if (isTiled1D) {
       const LongType maxTileW = std::max<LongType>(
-          1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, static_cast<size_t>(K) * elemBytesX)));
+          1, static_cast<LongType>(maxTileColBytes / std::max<size_t>(1, static_cast<size_t>(K) * elemBytesX)));
       const LongType tileW = std::min<LongType>(oW, maxTileW);
       const size_t colTileBytes = static_cast<size_t>(K) * static_cast<size_t>(tileW) * elemBytesX;
       const size_t outElemBytes = DataTypeUtils::sizeOf(output->dataType());
@@ -281,6 +283,11 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
       const X* inBase = static_cast<const X*>(input->buffer());
       char* outBaseBytes = static_cast<char*>(output->buffer());
       const X zeroX = static_cast<X>(0);
+      const bool fuseF32Bias =
+          bias != nullptr && output->dataType() == DataType::FLOAT32 &&
+          bias->dataType() == DataType::FLOAT32 && bias->lengthOf() == oC &&
+          shape::isDenseRowMajor(bias->shapeInfo());
+      const float* biasF32 = fuseF32Bias ? static_cast<const float*>(bias->buffer()) : nullptr;
 
       for (LongType b = 0; b < bS; ++b) {
         const X* inBatchPtr = inBase + b * iC * iW;
@@ -325,11 +332,27 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
 
           MmulHelper::matmul(wNchw2d, &colSlice, &outSlice, false, false, 1.0, 0.0);
 
-          const char* outTileBytes = static_cast<const char*>(outSlice.buffer());
-          const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
-          for (LongType oc = 0; oc < oC; ++oc) {
-            std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
-                        outTileBytes + static_cast<size_t>(oc * tw) * outElemBytes, rowCopyBytes);
+          if (fuseF32Bias) {
+            const float* srcBase = static_cast<const float*>(outSlice.buffer());
+            float* dstBase = reinterpret_cast<float*>(outBatchBytes);
+            conv2dRunSpinOrParallel_(oC, oC * tw, [&](LongType ocStart, LongType ocStop) {
+              for (LongType oc = ocStart; oc < ocStop; ++oc) {
+                const float bVal = biasF32[oc];
+                const float* src = srcBase + oc * tw;
+                float* dst = dstBase + oc * oW + w0;
+                PRAGMA_OMP_SIMD
+                for (LongType j = 0; j < tw; ++j) {
+                  dst[j] = src[j] + bVal;
+                }
+              }
+            });
+          } else {
+            const char* outTileBytes = static_cast<const char*>(outSlice.buffer());
+            const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
+            for (LongType oc = 0; oc < oC; ++oc) {
+              std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
+                          outTileBytes + static_cast<size_t>(oc * tw) * outElemBytes, rowCopyBytes);
+            }
           }
         }
       }
@@ -338,7 +361,9 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
       delete ownedColTile;
       delete wNchw2d;
       delete weightsOIKW;
-      helpers::addConvolutionBias(block, *output, bias, true);
+      if (!fuseF32Bias) {
+        helpers::addConvolutionBias(block, *output, bias, true);
+      }
       return;
     }
 

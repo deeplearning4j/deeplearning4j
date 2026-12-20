@@ -549,7 +549,12 @@ int Threads::parallel_for(FUNC_1D function, sd::LongType start, sd::LongType sto
 
   const ThreadsTopology_ topo = threadsDetectTopology_();
   int maxTeam = topo.physicalCores;
-  if (numElements <= 4096) {
+#if defined(__aarch64__)
+  constexpr sd::LongType kInlineMaxTeamThreshold = 16384;
+#else
+  constexpr sd::LongType kInlineMaxTeamThreshold = 4096;
+#endif
+  if (numElements <= kInlineMaxTeamThreshold) {
     maxTeam = 1;
   } else if (numElements <= 262144) {
     const sd::LongType scaled = sd::math::sd_max<sd::LongType>(2, (numElements + 16383) / 16384);

@@ -2873,6 +2873,15 @@ public class DynamicShapePlanExecutor implements Closeable {
     /**
      * Enable/disable execution timing breakdown logging on the native plan.
      */
+    private static boolean isExecutionTimingEnabledByDefault() {
+        String prop = System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING);
+        if (prop != null && !prop.isEmpty()) {
+            return "true".equalsIgnoreCase(prop) || "1".equals(prop);
+        }
+        String env = System.getenv("ND4J_DSP_EXECUTION_TIMING");
+        return env != null && ("1".equals(env) || "true".equalsIgnoreCase(env) || "yes".equalsIgnoreCase(env));
+    }
+
     public void setExecutionTimingEnabled(boolean enabled) {
         executionTimingOverride = enabled;
         cachedExecTiming = enabled;
@@ -3182,8 +3191,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                             System.getProperty(ND4JSystemProperties.DSP_CUDA_GRAPHS_ENABLED, "true"));
                     cachedExecTiming = executionTimingOverride != null
                             ? executionTimingOverride
-                            : "true".equalsIgnoreCase(
-                                    System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING, "false"));
+                            : isExecutionTimingEnabledByDefault();
                     cachedTraceEnabled = traceEnabledOverride != null
                             ? traceEnabledOverride
                             : System.getProperty(ND4JSystemProperties.DSP_TRACE) != null;
@@ -3365,8 +3373,7 @@ public class DynamicShapePlanExecutor implements Closeable {
 
             cachedExecTiming = executionTimingOverride != null
                     ? executionTimingOverride
-                    : "true".equalsIgnoreCase(
-                            System.getProperty(ND4JSystemProperties.DSP_EXECUTION_TIMING, "false"));
+                    : isExecutionTimingEnabledByDefault();
             cachedTraceEnabled = traceEnabledOverride != null
                     ? traceEnabledOverride
                     : System.getProperty(ND4JSystemProperties.DSP_TRACE) != null;

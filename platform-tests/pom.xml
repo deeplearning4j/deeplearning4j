@@ -2354,6 +2354,7 @@
                         <ND4J_DSP_DIAGNOSTICS>${nd4j.dsp.diagnostics}</ND4J_DSP_DIAGNOSTICS>
                         <ND4J_DSP_DIAGNOSTICS_LEVEL>${nd4j.dsp.diagnostics.level}</ND4J_DSP_DIAGNOSTICS_LEVEL>
                         <ND4J_DSP_DIAGNOSTICS_FILE>${nd4j.dsp.diagnostics.file}</ND4J_DSP_DIAGNOSTICS_FILE>
+                        <ND4J_DSP_EXECUTION_TIMING>${nd4j.dsp.executionTiming}</ND4J_DSP_EXECUTION_TIMING>
                         <!-- Opt-in native staging fault injection for fail-closed DSP tests. -->
                         <ND4J_DSP_STAGING_FAULT>${nd4j.dsp.stagingFault}</ND4J_DSP_STAGING_FAULT>
                         <!-- Site selector for ND4J_DSP_STAGING_FAULT=composite_region_throw: preamble | mid_loop | no_owner. -->
@@ -2485,6 +2486,7 @@
                         <nd4j.dsp.diagnostics>${nd4j.dsp.diagnostics}</nd4j.dsp.diagnostics>
                         <nd4j.dsp.diagnostics.level>${nd4j.dsp.diagnostics.level}</nd4j.dsp.diagnostics.level>
                         <nd4j.dsp.diagnostics.file>${nd4j.dsp.diagnostics.file}</nd4j.dsp.diagnostics.file>
+                        <nd4j.dsp.executionTiming>${nd4j.dsp.executionTiming}</nd4j.dsp.executionTiming>
                         <nd4j.coverage.dir>${nd4j.coverage.dir}</nd4j.coverage.dir>
                         <nd4j.kernelspec.reportFile>${nd4j.kernelspec.reportFile}</nd4j.kernelspec.reportFile>
                         <nd4j.kernelspec.sharedReportFile>${nd4j.kernelspec.sharedReportFile}</nd4j.kernelspec.sharedReportFile>

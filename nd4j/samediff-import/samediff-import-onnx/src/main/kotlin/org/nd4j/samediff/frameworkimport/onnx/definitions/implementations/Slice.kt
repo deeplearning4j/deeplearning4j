@@ -25,15 +25,95 @@ import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
 import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
 import org.nd4j.samediff.frameworkimport.registry.OpMappingRegistry
 import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
+import java.nio.ByteOrder
 
 @PreHookRule(nodeNames = [], opNames = ["Slice"], frameworkName = "onnx")
 class Slice : PreImportHook {
+
+    private fun extractStaticLongs(
+        sd: SameDiff,
+        dynamicVariables: Map<String, GeneratedMessageV3>,
+        varName: String
+    ): LongArray? {
+        val existingArr = sd.getVariable(varName)?.getArr()
+        if (existingArr != null && existingArr.length() > 0L) {
+            val n = existingArr.length().toInt()
+            val flat = existingArr.reshape(-1)
+            return LongArray(n) { i -> flat.getLong(i.toLong()) }
+        }
+        val tensor = dynamicVariables[varName] as? Onnx.TensorProto ?: return null
+        if (tensor.int64DataCount > 0) {
+            return LongArray(tensor.int64DataCount) { i -> tensor.getInt64Data(i) }
+        }
+        if (tensor.int32DataCount > 0) {
+            return LongArray(tensor.int32DataCount) { i -> tensor.getInt32Data(i).toLong() }
+        }
+        if (tensor.rawData != null && tensor.rawData.size() > 0) {
+            val buf = tensor.rawData.asReadOnlyByteBuffer().order(ByteOrder.LITTLE_ENDIAN)
+            return when (tensor.dataType) {
+                Onnx.TensorProto.DataType.INT64.number -> {
+                    val lb = buf.asLongBuffer()
+                    LongArray(lb.remaining()) { lb.get() }
+                }
+                Onnx.TensorProto.DataType.INT32.number -> {
+                    val ib = buf.asIntBuffer()
+                    LongArray(ib.remaining()) { ib.get().toLong() }
+                }
+                else -> null
+            }
+        }
+        return null
+    }
+
+    private fun ensure1dInt64(sd: SameDiff, suffix: String, variable: SDVariable, staticVals: LongArray?): SDVariable {
+        if (staticVals != null) {
+            return sd.constant(suffix, Nd4j.createFromArray(*staticVals))
+        }
+        var v = variable
+        val shape = v.shape
+        if (shape == null || shape.size != 1) {
+            v = v.reshape(-1)
+        }
+        if (v.dataType() != DataType.INT64) {
+            v = v.castTo(DataType.INT64)
+        }
+        return v
+    }
+
+    private fun buildMaskedAxisVector(
+        sd: SameDiff,
+        name: String,
+        axesList: List<Int>,
+        numSpec: Int,
+        defaultVal: Long,
+        dyn1d: SDVariable,
+        staticVals: LongArray?
+    ): SDVariable? {
+        if (staticVals != null && staticVals.size == axesList.size) {
+            val full = LongArray(numSpec) { defaultVal }
+            for (i in axesList.indices) {
+                full[axesList[i]] = staticVals[i]
+            }
+            return sd.constant(name, Nd4j.createFromArray(*full))
+        }
+        if (axesList.size == 1) {
+            val axis = axesList[0]
+            return if (axis == 0) {
+                dyn1d
+            } else {
+                val prefix = sd.constant("${name}_pre", Nd4j.createFromArray(*LongArray(axis) { defaultVal }))
+                sd.concat(name, 0, prefix, dyn1d)
+            }
+        }
+        return null
+    }
 
     override fun doImport(
         sd: SameDiff,
@@ -47,116 +127,153 @@ class Slice : PreImportHook {
 
         val inputVariable = sd.getVariable(op.inputsToOp[0])
 
-        // Get the slice parameters
-        var starts = sd.getVariable(op.inputsToOp[1])
-        var ends = sd.getVariable(op.inputsToOp[2])
+        val startsName = op.inputsToOp[1]
+        val endsName = op.inputsToOp[2]
+        val startsStatic = extractStaticLongs(sd, dynamicVariables, startsName)
+        val endsStatic = extractStaticLongs(sd, dynamicVariables, endsName)
 
-        // Flatten the starts and ends to 1D if they have extra dimensions
-        starts = starts.reshape(-1)
-        ends = ends.reshape(-1)
-
-        // Cast to INT64 for compatibility
-        starts = starts.castTo(DataType.INT64)
-        ends = ends.castTo(DataType.INT64)
-
-        // Handle axes parameter (optional, 4th input) - if present, only slice specified axes
-        val hasAxes = op.inputsToOp.size >= 4 && op.inputsToOp[3] != null
-
-        // Handle steps parameter (optional, 5th input)
-        val hasSteps = op.inputsToOp.size >= 5 && op.inputsToOp[4] != null
-
-        val steps = if (hasSteps) {
-            var stepsVar = sd.getVariable(op.inputsToOp[4])
-            stepsVar = sd.reshape(stepsVar, -1)
-            stepsVar.castTo(DataType.INT64)
+        val hasAxes = op.inputsToOp.size >= 4 && op.inputsToOp[3] != null && op.inputsToOp[3].isNotEmpty()
+        val hasSteps = op.inputsToOp.size >= 5 && op.inputsToOp[4] != null && op.inputsToOp[4].isNotEmpty()
+        val stepsName = if (hasSteps) op.inputsToOp[4] else null
+        val stepsStatic: LongArray? = if (hasSteps && stepsName != null) {
+            extractStaticLongs(sd, dynamicVariables, stepsName)
+        } else if (startsStatic != null) {
+            LongArray(startsStatic.size) { 1L }
+        } else if (endsStatic != null) {
+            LongArray(endsStatic.size) { 1L }
         } else {
-            sd.onesLike(starts).castTo(DataType.INT64)
+            null
         }
 
         if (!hasAxes) {
-            // Simple case: no axes specified, slice all dimensions in order
+            val starts = ensure1dInt64(sd, "${op.name}_starts", sd.getVariable(startsName), startsStatic)
+            val ends = ensure1dInt64(sd, "${op.name}_ends", sd.getVariable(endsName), endsStatic)
+            val steps = if (hasSteps && stepsName != null) {
+                ensure1dInt64(sd, "${op.name}_steps", sd.getVariable(stepsName), stepsStatic)
+            } else if (stepsStatic != null) {
+                sd.constant("${op.name}_steps", Nd4j.createFromArray(*stepsStatic))
+            } else {
+                sd.onesLike(starts).castTo(DataType.INT64)
+            }
             val result = sd.stridedSlice(
                 outputNames[0],
                 inputVariable,
                 starts,
                 ends,
                 steps,
-                0,  // beginMask
-                0,  // endMask
-                0,  // ellipsisMask
-                0,  // newAxisMask
-                0   // shrinkAxisMask
+                0, 0, 0, 0, 0
             )
-
             return mapOf(outputNames[0] to listOf(result))
-        } else {
-            // Axes-based slicing: ONNX allows specifying which axes to slice
-            // For axes=[0] on a 1D tensor (common for shape tensor slicing), use directly
-            // For other cases, we need to build full arrays for all dimensions
+        }
 
-            // Try to get axes as static values from dynamicVariables
-            val axesName = op.inputsToOp[3]
-            val axesTensor = dynamicVariables[axesName] as? onnx.Onnx.TensorProto
+        val axesName = op.inputsToOp[3]
+        val axesStatic = extractStaticLongs(sd, dynamicVariables, axesName)
+        if (axesStatic != null && axesStatic.isNotEmpty()) {
+            val axesList = axesStatic.map { it.toInt() }
+            val distinctCount = axesList.toSet().size
 
-            if (axesTensor != null) {
-                // Extract static axes values
-                val axesList = when {
-                    axesTensor.int64DataCount > 0 -> axesTensor.int64DataList.map { it.toInt() }
-                    axesTensor.rawData != null && axesTensor.rawData.size() > 0 -> {
-                        val buffer = axesTensor.rawData.asReadOnlyByteBuffer()
-                        buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
-                        val longBuffer = buffer.asLongBuffer()
-                        (0 until longBuffer.remaining()).map { longBuffer.get().toInt() }
+            // Fast path 1: distinct non-negative static axes -> direct strided_slice with beginMask/endMask
+            // (trailing axes beyond maxAxis are auto-expanded as full slices via strided_slice's trailing ellipsis).
+            if (distinctCount == axesList.size && axesList.all { it in 0..15 }) {
+                val maxAxis = axesList.maxOrNull()!!
+                val numSpec = maxAxis + 1
+                var mask = 0
+                val axisSet = axesList.toSet()
+                for (d in 0 until numSpec) {
+                    if (d !in axisSet) {
+                        mask = mask or (1 shl d)
                     }
-                    else -> listOf(0)
                 }
+                val starts1d = ensure1dInt64(sd, "${op.name}_starts1d", sd.getVariable(startsName), startsStatic)
+                val ends1d = ensure1dInt64(sd, "${op.name}_ends1d", sd.getVariable(endsName), endsStatic)
+                val steps1d = if (hasSteps && stepsName != null) {
+                    ensure1dInt64(sd, "${op.name}_steps1d", sd.getVariable(stepsName), stepsStatic)
+                } else {
+                    sd.constant("${op.name}_steps1d", Nd4j.createFromArray(*LongArray(axesList.size) { 1L }))
+                }
+                val effStepsStatic = if (hasSteps) stepsStatic else LongArray(axesList.size) { 1L }
 
-                // For single axis=0 on 1D input (shape tensor slicing), use stridedSlice directly
-                if (axesList.size == 1 && axesList[0] == 0) {
+                val fullStarts = buildMaskedAxisVector(sd, "${op.name}_s", axesList, numSpec, 0L, starts1d, startsStatic)
+                val fullEnds = buildMaskedAxisVector(sd, "${op.name}_e", axesList, numSpec, 0L, ends1d, endsStatic)
+                val fullSteps = buildMaskedAxisVector(sd, "${op.name}_st", axesList, numSpec, 1L, steps1d, effStepsStatic)
+                if (fullStarts != null && fullEnds != null && fullSteps != null) {
                     val result = sd.stridedSlice(
                         outputNames[0],
                         inputVariable,
-                        starts,
-                        ends,
-                        steps,
-                        0, 0, 0, 0, 0
+                        fullStarts,
+                        fullEnds,
+                        fullSteps,
+                        mask, mask, 0, 0, 0
                     )
                     return mapOf(outputNames[0] to listOf(result))
                 }
             }
 
-            // Axes-based slicing: need to build full arrays for all dimensions
-            // For dimensions not in axes, use default values (0 for start, shape[dim] for end, 1 for step)
-            var axes = sd.getVariable(op.inputsToOp[3])
-            axes = axes.reshape(-1).castTo(DataType.INT64)
-
-            // Get input shape (as a 1D tensor of dimension sizes)
-            val inputShape = sd.shape(inputVariable).castTo(DataType.INT64)
-
-            // Build default arrays: starts=0, ends=shape[dim], steps=1
-            val defaultStarts = sd.zerosLike(inputShape)
-            val defaultEnds = inputShape
-            val defaultSteps = sd.onesLike(inputShape)
-
-            // Create indices for scatter: axes tells us which positions to update
-            val axesExpanded = sd.expandDims(axes, 1)
-
-            // Scatter the provided values into the default arrays at the specified axes positions
-            // scatterNdUpdate(input, indices, updates) - updates input at indices with updates values
-            val fullStarts = sd.scatterNdUpdate("${op.name}_fullStarts", defaultStarts, axesExpanded, starts)
-            val fullEnds = sd.scatterNdUpdate("${op.name}_fullEnds", defaultEnds, axesExpanded, ends)
-            val fullSteps = sd.scatterNdUpdate("${op.name}_fullSteps", defaultSteps, axesExpanded, steps)
-
-            val result = sd.stridedSlice(
-                outputNames[0],
-                inputVariable,
-                fullStarts,
-                fullEnds,
-                fullSteps,
-                0, 0, 0, 0, 0
-            )
-
-            return mapOf(outputNames[0] to listOf(result))
+            // Fast path 2: single last-axis slice (axes = [-1]) -> leading ellipsisMask = 1.
+            if (axesList.size == 1 && axesList[0] == -1) {
+                val starts1d = ensure1dInt64(sd, "${op.name}_starts1d", sd.getVariable(startsName), startsStatic)
+                val ends1d = ensure1dInt64(sd, "${op.name}_ends1d", sd.getVariable(endsName), endsStatic)
+                val fullStarts = if (startsStatic != null && startsStatic.size == 1) {
+                    sd.constant("${op.name}_s", Nd4j.createFromArray(0L, startsStatic[0]))
+                } else {
+                    sd.concat("${op.name}_s", 0, sd.constant("${op.name}_s0", Nd4j.createFromArray(0L)), starts1d)
+                }
+                val fullEnds = if (endsStatic != null && endsStatic.size == 1) {
+                    sd.constant("${op.name}_e", Nd4j.createFromArray(0L, endsStatic[0]))
+                } else {
+                    sd.concat("${op.name}_e", 0, sd.constant("${op.name}_e0", Nd4j.createFromArray(0L)), ends1d)
+                }
+                val fullSteps = if (!hasSteps) {
+                    sd.constant("${op.name}_st", Nd4j.createFromArray(1L, 1L))
+                } else if (stepsStatic != null && stepsStatic.size == 1) {
+                    sd.constant("${op.name}_st", Nd4j.createFromArray(1L, stepsStatic[0]))
+                } else {
+                    val steps1d = ensure1dInt64(sd, "${op.name}_steps1d", sd.getVariable(stepsName!!), stepsStatic)
+                    sd.concat("${op.name}_st", 0, sd.constant("${op.name}_st0", Nd4j.createFromArray(1L)), steps1d)
+                }
+                val result = sd.stridedSlice(
+                    outputNames[0],
+                    inputVariable,
+                    fullStarts,
+                    fullEnds,
+                    fullSteps,
+                    0, 0, 1, 0, 0
+                )
+                return mapOf(outputNames[0] to listOf(result))
+            }
         }
+
+        // General fallback for dynamic axes or complex negative multi-axes: build full per-dim arrays via scatterNdUpdate.
+        val starts = ensure1dInt64(sd, "${op.name}_starts", sd.getVariable(startsName), startsStatic)
+        val ends = ensure1dInt64(sd, "${op.name}_ends", sd.getVariable(endsName), endsStatic)
+        val steps = if (hasSteps && stepsName != null) {
+            ensure1dInt64(sd, "${op.name}_steps", sd.getVariable(stepsName), stepsStatic)
+        } else if (stepsStatic != null) {
+            sd.constant("${op.name}_steps", Nd4j.createFromArray(*stepsStatic))
+        } else {
+            sd.onesLike(starts).castTo(DataType.INT64)
+        }
+        val axes = ensure1dInt64(sd, "${op.name}_axes", sd.getVariable(axesName), axesStatic)
+
+        val inputShape = sd.shape(inputVariable).castTo(DataType.INT64)
+        val defaultStarts = sd.zerosLike(inputShape)
+        val defaultEnds = inputShape
+        val defaultSteps = sd.onesLike(inputShape)
+        val axesExpanded = sd.expandDims(axes, 1)
+
+        val fullStarts = sd.scatterNdUpdate("${op.name}_fullStarts", defaultStarts, axesExpanded, starts)
+        val fullEnds = sd.scatterNdUpdate("${op.name}_fullEnds", defaultEnds, axesExpanded, ends)
+        val fullSteps = sd.scatterNdUpdate("${op.name}_fullSteps", defaultSteps, axesExpanded, steps)
+
+        val result = sd.stridedSlice(
+            outputNames[0],
+            inputVariable,
+            fullStarts,
+            fullEnds,
+            fullSteps,
+            0, 0, 0, 0, 0
+        )
+
+        return mapOf(outputNames[0] to listOf(result))
     }
 }

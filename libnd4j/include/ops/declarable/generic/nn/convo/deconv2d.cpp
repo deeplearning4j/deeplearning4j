@@ -51,6 +51,7 @@ namespace sd {
 namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+size_t cpuConv1dTileColBytes();
 }  // namespace detail
 namespace ops {
 
@@ -178,10 +179,10 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, in
     transW = false;
   }
 
-  constexpr size_t kMaxTileColBytes = 8ULL * 1024ULL * 1024ULL;
+  const size_t maxTileColBytes = sd::detail::cpuConv1dTileColBytes();
   const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(T);
   const LongType maxTileW = std::max<LongType>(
-      1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, colRowBytes)));
+      1, static_cast<LongType>(maxTileColBytes / std::max<size_t>(1, colRowBytes)));
   const LongType tileW = std::min<LongType>(iW, maxTileW);
 
   const size_t colTileBytes = static_cast<size_t>(colRows) * static_cast<size_t>(tileW) * sizeof(T);

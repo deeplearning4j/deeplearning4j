@@ -5687,6 +5687,25 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   };
 #endif
 
+  const bool sbsProfileTiming =
+      executionTimingEnabled_ ||
+      (DSP_DIAG_ENABLED(TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
+       (seg.def.endSlot - seg.def.startSlot) >= 100 && seg.exec.executionCount == 0);
+  struct SbsOpAgg {
+    double totalUs = 0.0;
+    double maxUs = 0.0;
+    int count = 0;
+  };
+  struct SbsTopStep {
+    std::string label;
+    int slot = 0;
+    double us = 0.0;
+  };
+  std::unordered_map<std::string, SbsOpAgg> sbsOpAgg;
+  std::vector<SbsTopStep> sbsTopSteps;
+  double sbsTotalUs = 0.0;
+  if (sbsProfileTiming) sbsTopSteps.reserve(static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1));
+
   // ── Functional Replay Fast Path ────────────────────────────────────────
   // A finalized program records semantic commands, not just slot numbers.
   // Replay validates the borrowed op identity and resolves current invocation
@@ -5706,12 +5725,17 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       void* streamValue;
       bool captureActive;
       FastSlotFn* runFastSlot;
+      bool profileTiming;
+      std::unordered_map<std::string, SbsOpAgg>* opAgg;
+      std::vector<SbsTopStep>* topSteps;
+      double* totalUs;
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
       ReclaimStepFn* reclaimAfterStep;
 #endif
     } invocation{
         this, &seg, externalArrays, numExt, stream, segmentStream,
-        streamIsCapturing, &executeCpuSlotWithFastPaths
+        streamIsCapturing, &executeCpuSlotWithFastPaths,
+        sbsProfileTiming, &sbsOpAgg, &sbsTopSteps, &sbsTotalUs
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
         , reclaimCpuIntermediates ? &reclaimCpuIntermediatesAfterStep : nullptr
 #endif
@@ -5734,6 +5758,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (command.op == nullptr || replaySlot.ident.op != command.op) {
         return Status::BAD_GRAPH;
       }
+
+      const auto cmdT0 =
+          call->profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
       auto runSlot = [&]() -> Status {
         Status status = (*call->runFastSlot)(command.slotIndex);
@@ -5867,6 +5894,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         (*call->reclaimAfterStep)(command.slotIndex);
       }
 #endif
+      if (call->profileTiming && cmdStatus == Status::OK) {
+        const double us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - cmdT0).count();
+        *(call->totalUs) += us;
+        auto& agg = (*(call->opAgg))[replaySlot.ident.opName];
+        agg.totalUs += us;
+        if (us > agg.maxUs) agg.maxUs = us;
+        ++agg.count;
+        call->topSteps->push_back({replaySlot.ident.opName, command.slotIndex, us});
+      }
       return cmdStatus;
     };
 
@@ -5898,24 +5935,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 #endif
     functionalReplayCompleted = true;
   }
-
-  const bool sbsProfileTiming =
-      DSP_DIAG_ENABLED(TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
-      (seg.def.endSlot - seg.def.startSlot) >= 100 && seg.exec.executionCount == 0;
-  struct SbsOpAgg {
-    double totalUs = 0.0;
-    double maxUs = 0.0;
-    int count = 0;
-  };
-  struct SbsTopStep {
-    std::string label;
-    int slot = 0;
-    double us = 0.0;
-  };
-  std::unordered_map<std::string, SbsOpAgg> sbsOpAgg;
-  std::vector<SbsTopStep> sbsTopSteps;
-  double sbsTotalUs = 0.0;
-  if (sbsProfileTiming) sbsTopSteps.reserve(static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1));
 
   while (!functionalReplayCompleted && stepIdx <= seg.def.endSlot) {
     const auto sbsStepT0 =
@@ -6728,24 +6747,51 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     stepIdx++;
   }
 
-  if (sbsProfileTiming && sbsTotalUs >= 50000.0) {
-    DSP_DIAG(TIMING, "sbs_seg_profile SUMMARY seg=[%d-%d] exec=%d total_ms=%.3f ops=%zu",
-             seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount, sbsTotalUs / 1000.0, sbsTopSteps.size());
+  const double minProfileUs = executionTimingEnabled_ ? 1000.0 : 50000.0;
+  if (sbsProfileTiming && sbsTotalUs >= minProfileUs) {
+    const bool emitDiag = DSP_DIAG_ENABLED(TIMING);
+    const bool diagEchoes = emitDiag && dspDiagLevel() >= DSP_LEVEL_FULL;
+    const bool printDirect = executionTimingEnabled_ && !diagEchoes;
+    const char* modeLabel = functionalReplayCompleted ? "functional_replay" : "slot_by_slot";
+    if (emitDiag) {
+      DSP_DIAG(TIMING, "sbs_seg_profile SUMMARY mode=%s seg=[%d-%d] exec=%d total_ms=%.3f ops=%zu",
+               modeLabel, seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount,
+               sbsTotalUs / 1000.0, sbsTopSteps.size());
+    }
+    if (printDirect) {
+      sd_printf("[DSP_TIMING] sbs_seg_profile SUMMARY mode=%s seg=[%d-%d] exec=%d total_ms=%.3f ops=%zu\n",
+                modeLabel, seg.def.startSlot, seg.def.endSlot, seg.exec.executionCount,
+                sbsTotalUs / 1000.0, sbsTopSteps.size());
+    }
     std::vector<std::pair<std::string, SbsOpAgg>> sorted(sbsOpAgg.begin(), sbsOpAgg.end());
     std::sort(sorted.begin(), sorted.end(),
               [](const auto& a, const auto& b) { return a.second.totalUs > b.second.totalUs; });
     for (size_t i = 0; i < std::min<size_t>(sorted.size(), 25); ++i) {
       const auto& kv = sorted[i];
-      DSP_DIAG(TIMING, "sbs_seg_profile OP %-42s total_ms=%8.3f (%5.1f%%) count=%4d avg_us=%8.1f max_ms=%7.3f",
-               kv.first.c_str(), kv.second.totalUs / 1000.0,
-               sbsTotalUs > 0.0 ? 100.0 * kv.second.totalUs / sbsTotalUs : 0.0, kv.second.count,
-               kv.second.totalUs / std::max(1, kv.second.count), kv.second.maxUs / 1000.0);
+      if (emitDiag) {
+        DSP_DIAG(TIMING, "sbs_seg_profile OP %-42s total_ms=%8.3f (%5.1f%%) count=%4d avg_us=%8.1f max_ms=%7.3f",
+                 kv.first.c_str(), kv.second.totalUs / 1000.0,
+                 sbsTotalUs > 0.0 ? 100.0 * kv.second.totalUs / sbsTotalUs : 0.0, kv.second.count,
+                 kv.second.totalUs / std::max(1, kv.second.count), kv.second.maxUs / 1000.0);
+      }
+      if (printDirect) {
+        sd_printf("[DSP_TIMING] sbs_seg_profile OP %-42s total_ms=%8.3f (%5.1f%%) count=%4d avg_us=%8.1f max_ms=%7.3f\n",
+                  kv.first.c_str(), kv.second.totalUs / 1000.0,
+                  sbsTotalUs > 0.0 ? 100.0 * kv.second.totalUs / sbsTotalUs : 0.0, kv.second.count,
+                  kv.second.totalUs / std::max(1, kv.second.count), kv.second.maxUs / 1000.0);
+      }
     }
     std::sort(sbsTopSteps.begin(), sbsTopSteps.end(),
               [](const auto& a, const auto& b) { return a.us > b.us; });
     for (size_t i = 0; i < std::min<size_t>(sbsTopSteps.size(), 15); ++i) {
-      DSP_DIAG(TIMING, "sbs_seg_profile TOP[%zu] slot=%d %-40s ms=%.3f",
-               i, sbsTopSteps[i].slot, sbsTopSteps[i].label.c_str(), sbsTopSteps[i].us / 1000.0);
+      if (emitDiag) {
+        DSP_DIAG(TIMING, "sbs_seg_profile TOP[%zu] slot=%d %-40s ms=%.3f",
+                 i, sbsTopSteps[i].slot, sbsTopSteps[i].label.c_str(), sbsTopSteps[i].us / 1000.0);
+      }
+      if (printDirect) {
+        sd_printf("[DSP_TIMING] sbs_seg_profile TOP[%zu] slot=%d %-40s ms=%.3f\n",
+                  i, sbsTopSteps[i].slot, sbsTopSteps[i].label.c_str(), sbsTopSteps[i].us / 1000.0);
+      }
     }
   }
 

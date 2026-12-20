@@ -2849,11 +2849,12 @@ Status runAclDeconv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArr
     if (!entryPtr || entryPtr->weightHash != wHash) {
       auto built = std::make_unique<ArmDeconv1dGemmEntry>();
       built->weightHash = wHash;
-      // Fixed L2-sized tileW independent of dynamic iW so gemmMain hits 100% across sentences.
-      constexpr size_t kMaxTileColBytes = 1024ULL * 1024ULL;
+      // Fixed LLC-sized tileW (512 KiB on 1 MiB-L2 Pi 4B) independent of dynamic iW so gemmMain
+      // hits 100% across sentences while keeping colMain + xMain cache-resident.
+      const size_t maxTileColBytes = sd::detail::cpuConv1dTileColBytes();
       const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
       built->tileW = std::max<LongType>(
-          1, static_cast<LongType>(kMaxTileColBytes / std::max<size_t>(1, colRowBytes)));
+          1, static_cast<LongType>(maxTileColBytes / std::max<size_t>(1, colRowBytes)));
 
       built->wTensor.allocator()->init(
           Arm_TensorInfo(armReversedTensorShape({colRows, iC}), 1, getArmType(DataType::FLOAT32)));

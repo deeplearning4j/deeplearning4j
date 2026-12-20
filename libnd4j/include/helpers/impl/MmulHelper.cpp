@@ -1218,8 +1218,22 @@ static const MmulDecodeTopology_& mmulImplDetectDecodeTopology_() {
       out.maxThreads = std::max(1, l3Cores);
       const auto& dom0 = domCpus[0];
       const int wantWorkers = std::min(static_cast<int>(dom0.size()), out.maxThreads);
+#if defined(__aarch64__)
+      // On small single-cluster ARM64 systems (e.g. 4-core Cortex-A72 Pi 4B with one shared L2),
+      // hard-pinning spin workers onto CPUs 0..3 collides directly with OpenBLAS / ACL / JVM threads
+      // on the exact same 4 cores. Leave workers unpinned so the Linux scheduler can migrate cleanly.
+      const bool pinSingleClusterWorkers = (totalPhys > 4);
+#else
+      const bool pinSingleClusterWorkers = true;
+#endif
       for (size_t i = dom0.size(); i > 0 && static_cast<int>(out.workerCpus.size()) < wantWorkers; --i) {
-        pushWorker(dom0[i - 1], 0);
+        if (pinSingleClusterWorkers) {
+          pushWorker(dom0[i - 1], 0);
+        } else {
+          out.workerCpus.push_back(-1);
+          out.workerPhysCore.push_back(-1);
+          out.workerDomain.push_back(0);
+        }
       }
       out.decodeWorkerCount = static_cast<int>(out.workerCpus.size());
       if (out.decodeWorkerCount < out.maxThreads - 1) {
@@ -1454,7 +1468,13 @@ class MmulM1SpinPool_ {
   alignas(64) std::atomic<int> done_{0};
   alignas(64) std::atomic<int> nextChunk_{0};
   alignas(64) std::atomic<bool> inUse_{false};
+  alignas(64) std::atomic<bool> earlyPark_{false};
   std::atomic<bool> stop_{false};
+
+  static std::atomic<MmulM1SpinPool_*>& liveInstancePtr_() {
+    static std::atomic<MmulM1SpinPool_*> ptr{nullptr};
+    return ptr;
+  }
   uint64_t dispatchSeq_ = 0;
   uint32_t workerRot_ = 0;
   Job job_;
@@ -1523,12 +1543,19 @@ class MmulM1SpinPool_ {
     bool firstWait = true;
     for (;;) {
       uint64_t curGen = ctrl.gen.load(std::memory_order_acquire);
-      if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire)) {
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+      if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire) &&
+          !earlyPark_.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        constexpr auto kIdleSpinWindow = std::chrono::microseconds(100);
+#else
+        constexpr auto kIdleSpinWindow = std::chrono::microseconds(1500);
+#endif
+        const auto deadline = std::chrono::steady_clock::now() + kIdleSpinWindow;
         int iter = 0;
         while (true) {
           curGen = ctrl.gen.load(std::memory_order_acquire);
-          if (curGen != myGen || stop_.load(std::memory_order_acquire)) break;
+          if (curGen != myGen || stop_.load(std::memory_order_acquire) ||
+              earlyPark_.load(std::memory_order_acquire)) break;
           for (int p = 0; p < 4; ++p) mmulSpinPause_();
           if ((++iter & 255) == 0 && std::chrono::steady_clock::now() >= deadline) break;
         }
@@ -1643,10 +1670,12 @@ class MmulM1SpinPool_ {
     for (int w = 0; w < numWorkers_; ++w) {
       workers_.emplace_back(&MmulM1SpinPool_::workerLoop_, this, w, topo.workerCpus[static_cast<size_t>(w)]);
     }
+    liveInstancePtr_().store(this, std::memory_order_release);
   }
 
  public:
   ~MmulM1SpinPool_() {
+    liveInstancePtr_().store(nullptr, std::memory_order_release);
     stop_.store(true, std::memory_order_seq_cst);
     for (int w = 0; w < numWorkers_; ++w) {
       {
@@ -1665,6 +1694,13 @@ class MmulM1SpinPool_ {
   static MmulM1SpinPool_& instance() {
     static MmulM1SpinPool_ pool(mmulImplDetectDecodeTopology_());
     return pool;
+  }
+
+  static void parkIfLive() {
+    MmulM1SpinPool_* pool = liveInstancePtr_().load(std::memory_order_acquire);
+    if (pool != nullptr) {
+      pool->earlyPark_.store(true, std::memory_order_release);
+    }
   }
 
   bool tryDispatchCustom(int numTasks, void (*fn)(int, void*), void* ctx, int envMax, bool allowWide = false) {
@@ -1690,6 +1726,7 @@ class MmulM1SpinPool_ {
     job_.customFn = fn;
     job_.customCtx = ctx;
     job_.customNumTasks = numTasks;
+    earlyPark_.store(false, std::memory_order_release);
     done_.store(0, std::memory_order_relaxed);
     const uint64_t nextGen = ++dispatchSeq_;
     for (int i = 0; i < need; ++i) {
@@ -1756,6 +1793,7 @@ class MmulM1SpinPool_ {
     const int need = selectWorkers_(active - 1, chosen, callerCpu, hasCollision);
     const int effActive = need + 1;
     job_ = {aRow, bBase, cRow, K, N, stride, bNContig, effActive, nullptr, nullptr, 0};
+    earlyPark_.store(false, std::memory_order_release);
     done_.store(0, std::memory_order_relaxed);
     nextChunk_.store(0, std::memory_order_relaxed);
     const uint64_t nextGen = ++dispatchSeq_;
@@ -2174,6 +2212,71 @@ bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx) {
   if (envMax <= 1) return false;
   return MmulM1SpinPool_::instance().tryDispatchCustom(numTasks, fn, ctx, envMax, true);
 }
+
+void parkCpuSpinPoolForExternalPool() {
+  MmulM1SpinPool_::parkIfLive();
+}
+
+size_t cpuLastLevelCacheBytes() {
+  static const size_t cached = []() -> size_t {
+    size_t maxBytes = 0;
+#if defined(__linux__)
+    for (int idx = 0; idx < 8; ++idx) {
+      std::string path = "/sys/devices/system/cpu/cpu0/cache/index" + std::to_string(idx) + "/size";
+      std::ifstream f(path);
+      if (!f.is_open()) continue;
+      std::string token;
+      if (!(f >> token) || token.empty()) continue;
+      size_t mult = 1;
+      char last = token.back();
+      if (last == 'K' || last == 'k') {
+        mult = 1024ULL;
+        token.pop_back();
+      } else if (last == 'M' || last == 'm') {
+        mult = 1024ULL * 1024ULL;
+        token.pop_back();
+      } else if (last == 'G' || last == 'g') {
+        mult = 1024ULL * 1024ULL * 1024ULL;
+        token.pop_back();
+      }
+      try {
+        const size_t val = static_cast<size_t>(std::stoull(token)) * mult;
+        if (val > maxBytes) maxBytes = val;
+      } catch (...) {
+      }
+    }
+#endif
+    if (maxBytes == 0) {
+#if defined(__aarch64__)
+      maxBytes = 1024ULL * 1024ULL;  // Conservative 1 MiB L2 fallback (e.g. Raspberry Pi 4B)
+#else
+      maxBytes = 16ULL * 1024ULL * 1024ULL;
+#endif
+    }
+    return maxBytes;
+  }();
+  return cached;
+}
+
+size_t cpuConv1dTileColBytes() {
+  static const size_t cached = []() -> size_t {
+    const char* envKb = std::getenv("SD_CONV1D_TILE_KB");
+    if (envKb != nullptr) {
+      try {
+        const long long kb = std::stoll(std::string(envKb));
+        if (kb >= 64 && kb <= 65536) {
+          return static_cast<size_t>(kb) * 1024ULL;
+        }
+      } catch (...) {
+      }
+    }
+    const size_t halfLlc = cpuLastLevelCacheBytes() / 2ULL;
+    constexpr size_t kMinTileBytes = 256ULL * 1024ULL;
+    constexpr size_t kMaxTileBytes = 8ULL * 1024ULL * 1024ULL;
+    return std::max(kMinTileBytes, std::min(kMaxTileBytes, halfLlc));
+  }();
+  return cached;
+}
 }  // namespace detail
 #else
 namespace detail {
@@ -2181,6 +2284,9 @@ int cpuDecodeSpinPoolMaxThreads() { return 0; }
 int cpuWideSpinPoolMaxThreads() { return 0; }
 bool tryRunCpuDecodeSpinTasks(int, void (*)(int, void*), void*) { return false; }
 bool tryRunCpuWideSpinTasks(int, void (*)(int, void*), void*) { return false; }
+void parkCpuSpinPoolForExternalPool() {}
+size_t cpuLastLevelCacheBytes() { return 16ULL * 1024ULL * 1024ULL; }
+size_t cpuConv1dTileColBytes() { return 8ULL * 1024ULL * 1024ULL; }
 }  // namespace detail
 #endif
 

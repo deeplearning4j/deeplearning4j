@@ -24,6 +24,12 @@
 #include <execution/Threads.h>
 #include <system/Environment.h>
 #include <system/env_functions.h>
+
+namespace sd {
+namespace detail {
+void parkCpuSpinPoolForExternalPool();
+}  // namespace detail
+}  // namespace sd
 #include <graph/DspDeviceDispatch.h>
 #include <algorithm>
 #include <cstdlib>
@@ -168,6 +174,22 @@ void zeroSeededOuterProduct(CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TR
   }
 }
 
+std::atomic<bool> gExplicitBlasThreadsEnv_{false};
+std::atomic<int> gLastSyncedBlasThreads_{0};
+
+void syncExternalBlasThreadsAndParkSpinPool_() {
+  sd::detail::parkCpuSpinPoolForExternalPool();
+#if defined(HAVE_MKL) || (HAVE_OPENBLAS && !defined(SD_CUDA))
+  if (!gExplicitBlasThreadsEnv_.load(std::memory_order_relaxed)) {
+    const int envMax = sd::Environment::getInstance().maxMasterThreads();
+    if (envMax > 0 && envMax != gLastSyncedBlasThreads_.load(std::memory_order_relaxed)) {
+      gLastSyncedBlasThreads_.store(envMax, std::memory_order_relaxed);
+      BlasHelper::getInstance().setOpenblasThreads(envMax);
+    }
+  }
+#endif
+}
+
 template <typename T, typename Gemm>
 void zeroSeededGemm(Gemm forward, CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CBLAS_TRANSPOSE transB, int M, int N,
                     int K, T alpha, T* A, int lda, T* B, int ldb, T beta, T* C, int ldc) {
@@ -175,6 +197,7 @@ void zeroSeededGemm(Gemm forward, CBLAS_ORDER layout, CBLAS_TRANSPOSE transA, CB
     zeroSeededOuterProduct<T>(layout, transA, transB, M, N, alpha, A, lda, B, ldb, C, ldc, true);
     return;
   }
+  syncExternalBlasThreadsAndParkSpinPool_();
   forward(layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
 }
 
@@ -189,6 +212,7 @@ void zeroSeededGemmBatch(GemmBatch forward, CBLAS_ORDER layout, CBLAS_TRANSPOSE*
     anySeeded = needsZeroSeededOuterProduct(K[g], alpha[g], beta[g]);
   }
   if (!anySeeded) {
+    syncExternalBlasThreadsAndParkSpinPool_();
     forward(layout, transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc, groupCount, groupSize);
     return;
   }
@@ -859,6 +883,7 @@ void BlasHelper::initializeBlasThreading() {
     try {
       int threads = std::stoi(std::string(threadsEnv));
       if (threads > 0) {
+        gExplicitBlasThreadsEnv_.store(true, std::memory_order_relaxed);
         setOpenblasThreads(threads);
       }
     } catch (...) {
@@ -874,6 +899,7 @@ void BlasHelper::initializeBlasThreading() {
       try {
         int threads = std::stoi(std::string(openblasEnv));
         if (threads > 0) {
+          gExplicitBlasThreadsEnv_.store(true, std::memory_order_relaxed);
           setOpenblasThreads(threads);
         }
       } catch (...) {
@@ -883,11 +909,17 @@ void BlasHelper::initializeBlasThreading() {
   }
 
   if (_openblasThreads.load() == 0) {
-    // No explicit override: cap MKL/OpenBLAS default to physical cores instead of SMT logical count.
+    // No explicit override: respect Environment::maxMasterThreads() and cap to physical cores
+    // instead of SMT logical count so OpenBLAS/MKL never oversubscribe libnd4j's thread budget.
+    const int envMax = sd::Environment::getInstance().maxMasterThreads();
 #if defined(HAVE_MKL)
-    setOpenblasThreads(mkl_get_max_threads());
+    const int desired = envMax > 0 ? std::min(envMax, mkl_get_max_threads()) : mkl_get_max_threads();
+    gLastSyncedBlasThreads_.store(desired, std::memory_order_relaxed);
+    setOpenblasThreads(desired);
 #elif HAVE_OPENBLAS && !defined(SD_CUDA)
-    setOpenblasThreads(openblas_get_num_threads());
+    const int desired = envMax > 0 ? std::min(envMax, openblas_get_num_threads()) : openblas_get_num_threads();
+    gLastSyncedBlasThreads_.store(desired, std::memory_order_relaxed);
+    setOpenblasThreads(desired);
 #endif
   }
 }

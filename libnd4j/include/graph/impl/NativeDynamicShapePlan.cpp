@@ -1763,6 +1763,13 @@ NativeDynamicShapePlan::NativeDynamicShapePlan()
   trace_ = DspDiagnostics::getInstance().isEnabled(DSP_DIAG_ALL)
              ? new DspExecutionTrace()
              : nullptr;
+  if (const char* envTiming = std::getenv("ND4J_DSP_EXECUTION_TIMING")) {
+    if (std::strcmp(envTiming, "1") == 0 || std::strcmp(envTiming, "true") == 0 ||
+        std::strcmp(envTiming, "TRUE") == 0 || std::strcmp(envTiming, "yes") == 0) {
+      executionTimingEnabled_ = true;
+      DspDiagnostics::getInstance().enableCategories(DSP_DIAG_TIMING);
+    }
+  }
 #ifdef SD_CUDA
   initKernelStatusDevices();
 #endif
