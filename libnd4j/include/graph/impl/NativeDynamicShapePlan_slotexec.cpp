@@ -3293,7 +3293,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
           if (si < 0 || si >= totalOutputSlots_) continue;
           NDArray* arr = outputSlots_[si];
           if (arr == nullptr || arr->isEmpty()) continue;
-          const DataBuffer* db = arr->dataBuffer();
+          DataBuffer* db = arr->dataBuffer();
           if (db == nullptr || db->isClosed() || db->isConstant) continue;
           sealedBuffers.emplace_back(db, db->contentGeneration());
         }
