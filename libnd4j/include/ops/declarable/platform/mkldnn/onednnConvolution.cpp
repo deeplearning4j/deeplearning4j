@@ -1724,16 +1724,26 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
        residual->buffer() == z->buffer())) {
     return false;
   }
-  if (!oneDnnConvIsDenseC(x) || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
-  if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
-  if (x->buffer() == z->buffer()) return false;
-
   const LongType bS = x->sizeAt(0);
   const LongType iC = x->sizeAt(1);
   const LongType oC = z->sizeAt(1);
   if (bS < 1 || iC < 1 || oC < 1 || z->sizeAt(0) != bS) return false;
   if (x->lengthOf() != bS * iC * iW || z->lengthOf() != bS * oC * oW) return false;
   if (bias != nullptr && bias->lengthOf() != oC) return false;
+
+  const bool xDenseNcw = oneDnnConvIsDenseC(x);
+  // Zero-copy NWC-permuted view (e.g. Piper encoder LayerNorm [B, W, C] -> permute(0, 2, 1) -> [B, C, W]
+  // with strides [C*W, 1, C]): B_logical[iC, oW] is col-major = row-major [oW, iC], handled directly via transB='T'.
+  const bool xDenseNwcView = !xDenseNcw && !x->hasPaddedBuffer() &&
+                             (iC == 1 || x->strideAt(1) == 1) &&
+                             (iW == 1 || x->strideAt(2) == iC) &&
+                             (bS == 1 || x->strideAt(0) == iC * iW);
+  if ((!xDenseNcw && !xDenseNwcView) || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
+  if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
+  if (x->buffer() == z->buffer()) return false;
+  const char transB = xDenseNwcView ? 'T' : 'N';
+  const dnnl_dim_t ldb = static_cast<dnnl_dim_t>(xDenseNwcView ? iC : iW);
+  const LongType inColStep = xDenseNwcView ? iC : 1;
 
   int axOc = 0, axIc = 1, axKw = 2;
   resolveConv1dWeightAxes(weightLayout, axOc, axIc, axKw);
@@ -1801,8 +1811,8 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
     auto runWidthRange = [&](LongType wBegin, LongType wEnd) {
       const LongType len = wEnd - wBegin;
       const dnnl::status st = dnnl::threadpool_interop::sgemm(
-          transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(len), static_cast<dnnl_dim_t>(iC), 1.0f,
-          wPtrA, lda, inBatch + wBegin, static_cast<dnnl_dim_t>(iW), 0.0f, outBatch + wBegin,
+          transA, transB, static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(len), static_cast<dnnl_dim_t>(iC), 1.0f,
+          wPtrA, lda, inBatch + wBegin * inColStep, ldb, 0.0f, outBatch + wBegin,
           static_cast<dnnl_dim_t>(oW), &s_singlePool);
       if (st != dnnl::status::success) {
         failed.store(true, std::memory_order_relaxed);
@@ -1815,8 +1825,8 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
       const LongType ocLen = ocEnd - ocBegin;
       const float* wSlice = (transA == 'N') ? (wPtrA + ocBegin * iC) : (wPtrA + ocBegin);
       const dnnl::status st = dnnl::threadpool_interop::sgemm(
-          transA, 'N', static_cast<dnnl_dim_t>(ocLen), static_cast<dnnl_dim_t>(oW), static_cast<dnnl_dim_t>(iC), 1.0f,
-          wSlice, lda, inBatch, static_cast<dnnl_dim_t>(iW), 0.0f, outBatch + ocBegin * oW,
+          transA, transB, static_cast<dnnl_dim_t>(ocLen), static_cast<dnnl_dim_t>(oW), static_cast<dnnl_dim_t>(iC), 1.0f,
+          wSlice, lda, inBatch, ldb, 0.0f, outBatch + ocBegin * oW,
           static_cast<dnnl_dim_t>(oW), &s_singlePool);
       if (st != dnnl::status::success) {
         failed.store(true, std::memory_order_relaxed);
@@ -1870,8 +1880,8 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
     const float* resBatch = resBase != nullptr ? (resBase + b * outBatchStride) : nullptr;
     float* outBatch = outBase + b * outBatchStride;
     const dnnl_status_t gemmSt =
-        dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
-                   static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, static_cast<dnnl_dim_t>(iW), 0.0f,
+        dnnl_sgemm(transA, transB, static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
+                   static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, ldb, 0.0f,
                    outBatch, static_cast<dnnl_dim_t>(oW));
     if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D pointwise conv SGEMM");
     if (biasPtr != nullptr || resBatch != nullptr) {

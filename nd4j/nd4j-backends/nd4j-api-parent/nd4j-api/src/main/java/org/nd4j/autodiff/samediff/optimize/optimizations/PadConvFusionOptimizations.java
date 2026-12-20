@@ -25,6 +25,7 @@ import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
@@ -110,7 +111,7 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
                 return false;
             }
             Pad pad = (Pad) padOp.getOp();
-            if (!isConstantZeroPad(sd, padOp, pad)) {
+            if (!isConstantZeroPad(sd, padOp, pad, constantArrays)) {
                 return false;
             }
 
@@ -118,11 +119,14 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             if (padInputs == null || padInputs.size() < 2) {
                 return false;
             }
-            SDVariable padsVar = sd.getVariable(padInputs.get(1));
+            String padsName = padInputs.get(1);
+            SDVariable padsVar = sd.getVariable(padsName);
             if (padsVar == null || !padsVar.isConstant()) {
                 return false;
             }
-            INDArray padsArr = padsVar.getArr();
+            INDArray padsArr = constantArrays != null && constantArrays.hasArray(padsName)
+                    ? constantArrays.getArray(padsName)
+                    : padsVar.getArr();
             if (padsArr == null || !padsArr.dataType().isIntType() || padsArr.rank() != 2 || padsArr.size(1) != 2) {
                 return false;
             }
@@ -134,7 +138,7 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             }
         }
 
-        private static boolean isConstantZeroPad(SameDiff sd, SameDiffOp padOp, Pad pad) {
+        private static boolean isConstantZeroPad(SameDiff sd, SameDiffOp padOp, Pad pad, ArrayHolder constantArrays) {
             long[] padIArgs = pad.iArgs();
             // Pad.Mode.CONSTANT == ordinal 0 (default when omitted).
             if (padIArgs != null && padIArgs.length > 0 && padIArgs[0] != Pad.Mode.CONSTANT.ordinal()) {
@@ -146,11 +150,14 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             }
             List<String> padInputs = padOp.getInputsToOp();
             if (padInputs != null && padInputs.size() >= 3) {
-                SDVariable valVar = sd.getVariable(padInputs.get(2));
+                String valName = padInputs.get(2);
+                SDVariable valVar = sd.getVariable(valName);
                 if (valVar == null || !valVar.isConstant()) {
                     return false;
                 }
-                INDArray valArr = valVar.getArr();
+                INDArray valArr = constantArrays != null && constantArrays.hasArray(valName)
+                        ? constantArrays.getArray(valName)
+                        : valVar.getArr();
                 if (valArr == null || valArr.length() != 1 || valArr.getDouble(0) != 0.0) {
                     return false;
                 }
@@ -296,15 +303,36 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
                 return false;
             }
 
-            if (tryFuse(sd, helper, op, addInputs.get(0), addInputs.get(1), addOutName, graphOutputs, constantArrays)) {
+            if (tryFuse(sd, helper, op, addInputs.get(0), addInputs.get(1), addOutName, graphOutputs,
+                    constantArrays, variablesArrays)) {
                 return true;
             }
-            return tryFuse(sd, helper, op, addInputs.get(1), addInputs.get(0), addOutName, graphOutputs, constantArrays);
+            return tryFuse(sd, helper, op, addInputs.get(1), addInputs.get(0), addOutName, graphOutputs,
+                    constantArrays, variablesArrays);
+        }
+
+        private static INDArray resolveStaticArray(SDVariable var, String name,
+                                                   ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (var == null) {
+                return null;
+            }
+            VariableType vt = var.getVariableType();
+            if (vt != VariableType.CONSTANT && vt != VariableType.VARIABLE) {
+                return null;
+            }
+            if (constantArrays != null && constantArrays.hasArray(name)) {
+                return constantArrays.getArray(name);
+            }
+            if (variablesArrays != null && variablesArrays.hasArray(name)) {
+                return variablesArrays.getArray(name);
+            }
+            return var.getArr();
         }
 
         private static boolean tryFuse(SameDiff sd, OptimizationHelper helper, SameDiffOp addOp,
                                        String dataVarName, String biasTermName, String addOutName,
-                                       List<String> graphOutputs, ArrayHolder constantArrays) {
+                                       List<String> graphOutputs, ArrayHolder constantArrays,
+                                       ArrayHolder variablesArrays) {
             if (dataVarName.equals(biasTermName)) {
                 return false;
             }
@@ -377,12 +405,13 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             }
 
             // Determine output channel count oC from YXIO weights [kH, kW, oC, iC].
-            SDVariable wSdVar = sd.getVariable(deconvInputs.get(1));
+            String wName = deconvInputs.get(1);
+            SDVariable wSdVar = sd.getVariable(wName);
             if (wSdVar == null) {
                 return false;
             }
             long[] wShape = wSdVar.getShape();
-            INDArray wArr = wSdVar.isConstant() ? wSdVar.getArr() : null;
+            INDArray wArr = resolveStaticArray(wSdVar, wName, constantArrays, variablesArrays);
             if (wShape == null && wArr != null) {
                 wShape = wArr.shape();
             }
@@ -392,7 +421,7 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             long outChannels = wShape[2];
 
             // Resolve a 1D [outChannels] bias variable from biasTermName (either Reshape(bias1d, [1, C, 1{, 1}])
-            // or a constant array of shape [1, outChannels, 1{, 1}]).
+            // or a constant/parameter array of shape [1, outChannels, 1{, 1}]).
             String bias1dName = null;
             SameDiffOp biasReshapeOp = null;
             Variable biasTermVar = helper.getVariable(biasTermName);
@@ -415,8 +444,11 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
                         return false;
                     }
                     long[] bShape = origBiasSd.getShape();
-                    if (bShape == null && origBiasSd.isConstant() && origBiasSd.getArr() != null) {
-                        bShape = origBiasSd.getArr().shape();
+                    if (bShape == null) {
+                        INDArray origBiasArr = resolveStaticArray(origBiasSd, origBiasName, constantArrays, variablesArrays);
+                        if (origBiasArr != null) {
+                            bShape = origBiasArr.shape();
+                        }
                     }
                     if (bShape == null || bShape.length != 1 || bShape[0] != outChannels) {
                         return false;
@@ -431,12 +463,7 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
             }
             if (bias1dName == null) {
                 SDVariable biasTermSd = sd.getVariable(biasTermName);
-                if (biasTermSd == null || !biasTermSd.isConstant()) {
-                    return false;
-                }
-                INDArray bArr = constantArrays != null && constantArrays.hasArray(biasTermName)
-                        ? constantArrays.getArray(biasTermName)
-                        : biasTermSd.getArr();
+                INDArray bArr = resolveStaticArray(biasTermSd, biasTermName, constantArrays, variablesArrays);
                 if (bArr == null || !matchesChannelBroadcastShape(bArr.shape(), expectedBiasRank, outChannels)) {
                     return false;
                 }

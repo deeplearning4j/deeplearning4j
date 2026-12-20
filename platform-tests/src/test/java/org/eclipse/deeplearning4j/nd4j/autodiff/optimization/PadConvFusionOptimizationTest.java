@@ -20,9 +20,12 @@
 
 package org.eclipse.deeplearning4j.nd4j.autodiff.optimization;
 
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.autodiff.samediff.optimize.optimizations.PadConvFusionOptimizations;
@@ -36,8 +39,13 @@ import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv1DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
+import org.nd4j.linalg.api.ops.impl.transforms.Pad;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -311,5 +319,119 @@ public class PadConvFusionOptimizationTest {
                 }
             }
         }
+    }
+
+    @Test
+    void testRealPiperGraphOptimizerPadConvDiagnostics() {
+        String dirProp = System.getProperty("piper.model.dir", "");
+        Assumptions.assumeTrue(!dirProp.isBlank(), "Set -Dpiper.model.dir to run real Piper GraphOptimizer probe");
+        Path modelPath = Path.of(dirProp, System.getProperty("piper.model.name", "en_US-lessac-medium.onnx"));
+        Assumptions.assumeTrue(Files.isRegularFile(modelPath), "Missing " + modelPath);
+
+        OnnxFrameworkImporter importer = new OnnxFrameworkImporter();
+        try (SameDiff sd = importer.runImport(modelPath.toAbsolutePath().toString(), Collections.emptyMap(), false, false)) {
+            int opsBefore = sd.getOps().size();
+            int padBefore = 0;
+            int padToConvBefore = 0;
+            for (SameDiffOp op : sd.getOps().values()) {
+                if (op.getOp() instanceof Pad) {
+                    padBefore++;
+                    String outName = op.getOutputsOfOp().get(0);
+                    Variable outVar = sd.getVariables().get(outName);
+                    List<String> consumers = outVar != null ? outVar.getInputsForOp() : null;
+                    if (consumers != null && consumers.size() == 1) {
+                        SameDiffOp cOp = sd.getOps().get(consumers.get(0));
+                        if (cOp != null && cOp.getOp() instanceof Conv1D) {
+                            padToConvBefore++;
+                            if (padToConvBefore <= 5) {
+                                String padsIn = op.getInputsToOp().get(1);
+                                SDVariable padsVar = sd.getVariable(padsIn);
+                                Variable padsV = sd.getVariables().get(padsIn);
+                                String padsProd = padsV != null ? padsV.getOutputOfOp() : null;
+                                SameDiffOp padsProdOp = padsProd != null ? sd.getOps().get(padsProd) : null;
+                                Pad padOpFn = (Pad) op.getOp();
+                                Conv1D convOpFn = (Conv1D) cOp.getOp();
+                                System.out.printf("PIPER_PAD_CONV[%d] pad=%s padIArgs=%s padTArgs=%s padsVar=%s(type=%s,prod=%s) conv=%s convIArgs=%s%n",
+                                        padToConvBefore, op.getName(),
+                                        Arrays.toString(padOpFn.iArgs()),
+                                        Arrays.toString(padOpFn.tArgs()),
+                                        padsIn,
+                                        padsVar != null ? padsVar.getVariableType() : null,
+                                        padsProdOp != null ? padsProdOp.getOp().opName() : "none",
+                                        cOp.getName(),
+                                        Arrays.toString(convOpFn.iArgs()));
+                            }
+                        }
+                    }
+                }
+            }
+            System.out.printf("PIPER_OPT_BEFORE ops=%d pad=%d padToConv1d=%d outputs=%s%n",
+                    opsBefore, padBefore, padToConvBefore, sd.outputs());
+            try (SameDiff opt = GraphOptimizer.optimize(sd, sd.outputs())) {
+                int opsAfter = opt.getOps().size();
+                long padAfter = opt.getOps().values().stream().filter(o -> o.getOp() instanceof Pad).count();
+                System.out.printf("PIPER_OPT_AFTER sameInstance=%b ops=%d->%d pad=%d->%d%n",
+                        opt == sd, opsBefore, opsAfter, padBefore, padAfter);
+                assertTrue(opsAfter < opsBefore, "GraphOptimizer must reduce Piper op count");
+                assertTrue(padAfter < padBefore, "GraphOptimizer must fold Piper FFN Pad->Conv1D ops");
+            }
+        }
+    }
+
+    @Test
+    void testFuseVariableBiasIntoDeConv2D1dLiftedAndNwcPermutedPointwiseConv1dParity() {
+        Nd4j.getRandom().setSeed(2027L);
+        // 1. Verify FuseBiasIntoDeConv2D fuses ONNX-style VariableType.VARIABLE weights & [1, C, 1] bias.
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 16, 1, 13);
+        SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 1, 16, 8, 16).muli(0.1f));
+        SDVariable b = sd.var("b", Nd4j.randn(DataType.FLOAT, 1, 8, 1).muli(0.25f));
+        DeConv2DConfig cfg = DeConv2DConfig.builder()
+                .kH(1).kW(16).sH(1).sW(8).pH(0).pW(4).dH(1).dW(1)
+                .isSameMode(false)
+                .dataFormat("NCHW")
+                .build();
+        SDVariable deconv = sd.cnn().deconv2d("deconv", x, w, cfg);
+        SDVariable sq = sd.squeeze("sq", deconv, 2);
+        SDVariable added = sd.math().add("added", sq, b);
+        SDVariable out = sd.nn().leakyRelu("out", added, 0.1);
+
+        INDArray input = Nd4j.randn(DataType.FLOAT, 1, 16, 1, 13);
+        INDArray expected = sd.outputSingle(Map.of("x", input), out.name());
+
+        List<OptimizerSet> passes = Collections.singletonList(new PadConvFusionOptimizations());
+        SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(out.name()), passes);
+
+        assertFalse(optimized.getOps().values().stream().anyMatch(op -> "add".equals(op.getOp().opName())),
+                "Trailing VARIABLE [1, C, 1] bias add after deconv2d+squeeze must be fused into deconv2d");
+        long deconvWithBias = optimized.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DeConv2D && op.getInputsToOp().size() == 3)
+                .count();
+        assertEquals(1L, deconvWithBias, "DeConv2D must receive the 1D bias as its 3rd input");
+        INDArray actual = optimized.outputSingle(Map.of("x", input), out.name());
+        assertTrue(expected.equalsWithEps(actual, 1e-5),
+                "Fused VARIABLE deconv2d+bias output must match unfused deconv2d+squeeze+add");
+
+        // 2. Verify zero-copy NWC-permuted [B, W, C] -> permute(0, 2, 1) -> [B, C, W] k=1 Conv1D matches dense NCW.
+        INDArray xNwc = Nd4j.randn(DataType.FLOAT, 2, 256, 192).muli(0.2f);
+        INDArray xPermView = xNwc.permute(0, 2, 1);
+        INDArray xDenseNcw = xPermView.dup('c');
+        INDArray wPw = Nd4j.randn(DataType.FLOAT, 192, 192, 1).muli(0.1f);
+        INDArray bPw = Nd4j.randn(DataType.FLOAT, 192).muli(0.05f);
+        Conv1DConfig pwCfg = Conv1DConfig.builder()
+                .k(1).s(1).p(0).d(1)
+                .dataFormat(Conv1DConfig.NCW)
+                .weightsFormat(WeightsFormat.OIYX)
+                .paddingMode(PaddingMode.VALID)
+                .build();
+        SameDiff pwSd = SameDiff.create();
+        SDVariable px = pwSd.placeHolder("x", DataType.FLOAT, 2, 192, 256);
+        SDVariable pw = pwSd.constant("w", wPw);
+        SDVariable pb = pwSd.constant("b", bPw);
+        SDVariable py = pwSd.cnn().conv1d("y", px, pw, pb, pwCfg);
+        INDArray outDense = pwSd.outputSingle(Map.of("x", xDenseNcw), py.name());
+        INDArray outPerm = pwSd.outputSingle(Map.of("x", xPermView), py.name());
+        assertTrue(outDense.equalsWithEps(outPerm, 1e-4),
+                "Zero-copy NWC-permuted k=1 Conv1D must match dense NCW Conv1D");
     }
 }
