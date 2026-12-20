@@ -772,6 +772,206 @@ __attribute__((target("avx2"))) void fusedNormEpilogueRowsAvx2(
 }
 #endif
 
+#if defined(__aarch64__)
+static inline float32x4_t neonSinF32(float32x4_t x) {
+  const float32x4_t vAbs = vabsq_f32(x);
+  const uint32x4_t vBad = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(8192.0f)), vmvnq_u32(vceqq_f32(x, x)));
+  if (vmaxvq_u32(vBad) != 0) {
+    alignas(16) float in[4], out[4];
+    vst1q_f32(in, x);
+    for (int i = 0; i < 4; ++i) out[i] = std::sin(in[i]);
+    return vld1q_f32(out);
+  }
+  const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
+  const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
+  const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
+  const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
+  const float32x4_t vSign = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000U)));
+  const int32x4_t qInt = vcvtnq_s32_f32(vmulq_f32(vAbs, vInvPi2));
+  const float32x4_t qf = vcvtq_f32_s32(qInt);
+  float32x4_t r = vfmsq_f32(vAbs, qf, vPi2Hi);
+  r = vfmsq_f32(r, qf, vPi2Lo);
+  r = vfmsq_f32(r, qf, vPi2Lo2);
+  const float32x4_t r2 = vmulq_f32(r, r);
+  float32x4_t ps = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), r2, vdupq_n_f32(-1.9515295891e-4f));
+  ps = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), r2, ps);
+  const float32x4_t sinPoly = vfmaq_f32(r, vmulq_f32(r, r2), ps);
+  float32x4_t pc = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), r2, vdupq_n_f32(2.443315711809948e-5f));
+  pc = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), r2, pc);
+  const float32x4_t cosPoly = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), r2, vdupq_n_f32(0.5f)), vmulq_f32(r2, r2), pc);
+  const uint32x4_t useCos = vtstq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(1U));
+  const float32x4_t mag = vbslq_f32(useCos, cosPoly, sinPoly);
+  const uint32x4_t negMask = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(2U)), 30);
+  return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag), veorq_u32(vreinterpretq_u32_f32(vSign), negMask)));
+}
+
+void fusedNormEpilogueRowsNeon(
+    const float* __restrict x, float* __restrict meanOut, float* __restrict varOut,
+    float* __restrict stdOut, float* __restrict finalOut,
+    const float* __restrict gamma, NormParamMode gammaMode,
+    const float* __restrict beta, NormParamMode betaMode,
+    const float* __restrict alpha, NormParamMode alphaMode,
+    const float* __restrict invAlpha, NormParamMode invAlphaMode,
+    bool snakeDiv, float eps, float leakyAlpha, NormEpilogueKind epKind,
+    LongType rBegin, LongType rEnd, LongType rowLen) {
+  const float invN = 1.0f / static_cast<float>(rowLen);
+  const bool rowConstParams = (gammaMode != NormParamMode::PER_COL && betaMode != NormParamMode::PER_COL &&
+                               (epKind != NormEpilogueKind::AFFINE_SNAKE1D ||
+                                (alphaMode != NormParamMode::PER_COL && invAlphaMode != NormParamMode::PER_COL)));
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vLeaky = vdupq_n_f32(leakyAlpha);
+  for (LongType r = rBegin; r < rEnd; ++r) {
+    const float* __restrict xr = x + r * rowLen;
+    float* __restrict outr = finalOut + r * rowLen;
+    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+    LongType j = 0;
+    for (; j + 16 <= rowLen; j += 16) {
+      acc0 = vaddq_f32(acc0, vld1q_f32(xr + j));
+      acc1 = vaddq_f32(acc1, vld1q_f32(xr + j + 4));
+      acc2 = vaddq_f32(acc2, vld1q_f32(xr + j + 8));
+      acc3 = vaddq_f32(acc3, vld1q_f32(xr + j + 12));
+    }
+    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
+    for (; j + 4 <= rowLen; j += 4) acc0 = vaddq_f32(acc0, vld1q_f32(xr + j));
+    float sum = vaddvq_f32(acc0);
+    for (; j < rowLen; ++j) sum += xr[j];
+    const float mean = sum * invN;
+    meanOut[r] = mean;
+
+    const float32x4_t vMean = vdupq_n_f32(mean);
+    float32x4_t vacc0 = vdupq_n_f32(0.0f), vacc1 = vdupq_n_f32(0.0f);
+    float32x4_t vacc2 = vdupq_n_f32(0.0f), vacc3 = vdupq_n_f32(0.0f);
+    j = 0;
+    for (; j + 16 <= rowLen; j += 16) {
+      const float32x4_t d0 = vsubq_f32(vld1q_f32(xr + j), vMean);
+      const float32x4_t d1 = vsubq_f32(vld1q_f32(xr + j + 4), vMean);
+      const float32x4_t d2 = vsubq_f32(vld1q_f32(xr + j + 8), vMean);
+      const float32x4_t d3 = vsubq_f32(vld1q_f32(xr + j + 12), vMean);
+      vacc0 = vfmaq_f32(vacc0, d0, d0);
+      vacc1 = vfmaq_f32(vacc1, d1, d1);
+      vacc2 = vfmaq_f32(vacc2, d2, d2);
+      vacc3 = vfmaq_f32(vacc3, d3, d3);
+    }
+    vacc0 = vaddq_f32(vaddq_f32(vacc0, vacc1), vaddq_f32(vacc2, vacc3));
+    for (; j + 4 <= rowLen; j += 4) {
+      const float32x4_t d = vsubq_f32(vld1q_f32(xr + j), vMean);
+      vacc0 = vfmaq_f32(vacc0, d, d);
+    }
+    float vsum = vaddvq_f32(vacc0);
+    for (; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      vsum += d * d;
+    }
+    const float var = vsum * invN;
+    varOut[r] = var;
+    const float sdVal = std::sqrt(var + eps);
+    if (stdOut != nullptr) stdOut[r] = sdVal;
+    const float invStd = 1.0f / sdVal;
+
+    if (rowConstParams) {
+      const float g = (gammaMode == NormParamMode::SCALAR) ? gamma[0] : gamma[r];
+      const float b = (betaMode == NormParamMode::SCALAR) ? beta[0] : beta[r];
+      const float scale = invStd * g;
+      const float bias = b - mean * scale;
+      const float32x4_t vScale = vdupq_n_f32(scale);
+      const float32x4_t vBias = vdupq_n_f32(bias);
+      j = 0;
+      if (epKind == NormEpilogueKind::AFFINE) {
+        for (; j + 4 <= rowLen; j += 4) {
+          vst1q_f32(outr + j, vfmaq_f32(vBias, vld1q_f32(xr + j), vScale));
+        }
+        for (; j < rowLen; ++j) outr[j] = xr[j] * scale + bias;
+      } else if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+        for (; j + 4 <= rowLen; j += 4) {
+          const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          const uint32x4_t pos = vcgeq_f32(y, vZero);
+          vst1q_f32(outr + j, vbslq_f32(pos, y, vmulq_f32(y, vLeaky)));
+        }
+        for (; j < rowLen; ++j) {
+          const float y = xr[j] * scale + bias;
+          outr[j] = (y >= 0.0f) ? y : (y * leakyAlpha);
+        }
+      } else {
+        const float a = (alphaMode == NormParamMode::SCALAR) ? alpha[0] : alpha[r];
+        const float invA = snakeDiv ? (1.0f / a)
+                                    : ((invAlphaMode == NormParamMode::SCALAR) ? invAlpha[0] : invAlpha[r]);
+        const float32x4_t vAlpha = vdupq_n_f32(a);
+        const float32x4_t vInvAlpha = vdupq_n_f32(invA);
+        for (; j + 4 <= rowLen; j += 4) {
+          const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          const float32x4_t s = neonSinF32(vmulq_f32(y, vAlpha));
+          vst1q_f32(outr + j, vfmaq_f32(y, vmulq_f32(s, s), vInvAlpha));
+        }
+        for (; j < rowLen; ++j) {
+          const float y = xr[j] * scale + bias;
+          const float s = std::sin(y * a);
+          outr[j] = y + (s * s) * invA;
+        }
+      }
+    } else {
+      const float32x4_t vInvStd = vdupq_n_f32(invStd);
+      const float gRow = (gammaMode == NormParamMode::SCALAR) ? gamma[0] : (gammaMode == NormParamMode::PER_ROW ? gamma[r] : 0.0f);
+      const float bRow = (betaMode == NormParamMode::SCALAR) ? beta[0] : (betaMode == NormParamMode::PER_ROW ? beta[r] : 0.0f);
+      const float aRow = (epKind == NormEpilogueKind::AFFINE_SNAKE1D)
+                             ? ((alphaMode == NormParamMode::SCALAR) ? alpha[0] : (alphaMode == NormParamMode::PER_ROW ? alpha[r] : 0.0f))
+                             : 0.0f;
+      const float iaRow = (epKind == NormEpilogueKind::AFFINE_SNAKE1D && !snakeDiv)
+                              ? ((invAlphaMode == NormParamMode::SCALAR) ? invAlpha[0]
+                                                                         : (invAlphaMode == NormParamMode::PER_ROW ? invAlpha[r] : 0.0f))
+                              : 0.0f;
+      const float32x4_t vGRow = vdupq_n_f32(gRow);
+      const float32x4_t vBRow = vdupq_n_f32(bRow);
+      const float32x4_t vARow = vdupq_n_f32(aRow);
+      const float32x4_t vIARow = vdupq_n_f32(iaRow);
+      j = 0;
+      for (; j + 4 <= rowLen; j += 4) {
+        const float32x4_t vg = (gammaMode == NormParamMode::PER_COL) ? vld1q_f32(gamma + j) : vGRow;
+        const float32x4_t vb = (betaMode == NormParamMode::PER_COL) ? vld1q_f32(beta + j) : vBRow;
+        const float32x4_t diff = vsubq_f32(vld1q_f32(xr + j), vMean);
+        const float32x4_t y = vfmaq_f32(vb, vmulq_f32(diff, vInvStd), vg);
+        if (epKind == NormEpilogueKind::AFFINE) {
+          vst1q_f32(outr + j, y);
+        } else if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+          const uint32x4_t pos = vcgeq_f32(y, vZero);
+          vst1q_f32(outr + j, vbslq_f32(pos, y, vmulq_f32(y, vLeaky)));
+        } else {
+          const float32x4_t va = (alphaMode == NormParamMode::PER_COL) ? vld1q_f32(alpha + j) : vARow;
+          const float32x4_t s = neonSinF32(vmulq_f32(y, va));
+          const float32x4_t s2 = vmulq_f32(s, s);
+          if (snakeDiv) {
+            vst1q_f32(outr + j, vaddq_f32(y, vdivq_f32(s2, va)));
+          } else {
+            const float32x4_t via = (invAlphaMode == NormParamMode::PER_COL) ? vld1q_f32(invAlpha + j) : vIARow;
+            vst1q_f32(outr + j, vfmaq_f32(y, s2, via));
+          }
+        }
+      }
+      for (; j < rowLen; ++j) {
+        const float g = (gammaMode == NormParamMode::PER_COL) ? gamma[j] : gRow;
+        const float b = (betaMode == NormParamMode::PER_COL) ? beta[j] : bRow;
+        const float y = ((xr[j] - mean) * invStd) * g + b;
+        if (epKind == NormEpilogueKind::AFFINE) {
+          outr[j] = y;
+        } else if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+          outr[j] = (y >= 0.0f) ? y : (y * leakyAlpha);
+        } else {
+          const float a = (alphaMode == NormParamMode::PER_COL) ? alpha[j] : aRow;
+          const float s = std::sin(y * a);
+          const float s2 = s * s;
+          if (snakeDiv) {
+            outr[j] = y + (s2 / a);
+          } else {
+            const float ia = (invAlphaMode == NormParamMode::PER_COL) ? invAlpha[j] : iaRow;
+            outr[j] = y + s2 * ia;
+          }
+        }
+      }
+    }
+  }
+}
+#endif
+
 void fusedNormEpilogueRowsPortable(
     const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
     const float* gamma, NormParamMode gammaMode, const float* beta, NormParamMode betaMode,
@@ -871,6 +1071,12 @@ void runFusedNormEpilogueF32(
                                     c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
           return;
         }
+#elif defined(__aarch64__)
+        fusedNormEpilogueRowsNeon(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
+                                  c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                  c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                  c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+        return;
 #endif
         fusedNormEpilogueRowsPortable(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
                                       c->gamma, c->gammaMode, c->beta, c->betaMode,
@@ -887,6 +1093,11 @@ void runFusedNormEpilogueF32(
                               0, numRows, rowLen);
     return;
   }
+#elif defined(__aarch64__)
+  fusedNormEpilogueRowsNeon(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
+                            alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
+                            0, numRows, rowLen);
+  return;
 #endif
   fusedNormEpilogueRowsPortable(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
                                 alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,

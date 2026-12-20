@@ -820,9 +820,136 @@ void oneDnnDeconv1dParallel(LongType totalRows, LongType totalWork, Fn&& fn) {
   samediff::Threads::parallel_tad(work, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
 }
 
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+class OneDnnConvSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
+ public:
+  int get_num_threads() const override { return 1; }
+  bool get_in_parallel() const override { return true; }
+  uint64_t get_flags() const override { return 0; }
+  void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+    for (int i = 0; i < n; ++i) fn(i, n);
+  }
+};
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void oneDnnDeconv1dWriteInteriorR2Avx2_(
+    float* __restrict outRow, const float* __restrict colCh, LongType tw, LongType iw0, LongType sW, LongType pW,
+    LongType jBegin, LongType jEnd, bool fuseBias, float bVal) {
+  LongType j = jBegin;
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vBias = _mm256_set1_ps(bVal);
+  if (sW == 4) {
+    for (; j + 8 <= jEnd; j += 8) {
+      __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
+                                _mm256_loadu_ps(colCh + 4 * tw + j - 1));
+      __m256 a1 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 1 * tw + j)),
+                                _mm256_loadu_ps(colCh + 5 * tw + j - 1));
+      __m256 a2 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 2 * tw + j)),
+                                _mm256_loadu_ps(colCh + 6 * tw + j - 1));
+      __m256 a3 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 3 * tw + j)),
+                                _mm256_loadu_ps(colCh + 7 * tw + j - 1));
+      if (fuseBias) {
+        a0 = _mm256_add_ps(a0, vBias);
+        a1 = _mm256_add_ps(a1, vBias);
+        a2 = _mm256_add_ps(a2, vBias);
+        a3 = _mm256_add_ps(a3, vBias);
+      }
+      const __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 r0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 r1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 r2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 r3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      float* dst = outRow + (iw0 + j) * 4 - pW;
+      _mm256_storeu_ps(dst + 0, _mm256_permute2f128_ps(r0, r1, 0x20));
+      _mm256_storeu_ps(dst + 8, _mm256_permute2f128_ps(r2, r3, 0x20));
+      _mm256_storeu_ps(dst + 16, _mm256_permute2f128_ps(r0, r1, 0x31));
+      _mm256_storeu_ps(dst + 24, _mm256_permute2f128_ps(r2, r3, 0x31));
+    }
+  } else if (sW == 8) {
+    for (; j + 8 <= jEnd; j += 8) {
+      __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
+                                _mm256_loadu_ps(colCh + 8 * tw + j - 1));
+      __m256 a1 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 1 * tw + j)),
+                                _mm256_loadu_ps(colCh + 9 * tw + j - 1));
+      __m256 a2 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 2 * tw + j)),
+                                _mm256_loadu_ps(colCh + 10 * tw + j - 1));
+      __m256 a3 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 3 * tw + j)),
+                                _mm256_loadu_ps(colCh + 11 * tw + j - 1));
+      __m256 a4 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 4 * tw + j)),
+                                _mm256_loadu_ps(colCh + 12 * tw + j - 1));
+      __m256 a5 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 5 * tw + j)),
+                                _mm256_loadu_ps(colCh + 13 * tw + j - 1));
+      __m256 a6 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 6 * tw + j)),
+                                _mm256_loadu_ps(colCh + 14 * tw + j - 1));
+      __m256 a7 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 7 * tw + j)),
+                                _mm256_loadu_ps(colCh + 15 * tw + j - 1));
+      if (fuseBias) {
+        a0 = _mm256_add_ps(a0, vBias);
+        a1 = _mm256_add_ps(a1, vBias);
+        a2 = _mm256_add_ps(a2, vBias);
+        a3 = _mm256_add_ps(a3, vBias);
+        a4 = _mm256_add_ps(a4, vBias);
+        a5 = _mm256_add_ps(a5, vBias);
+        a6 = _mm256_add_ps(a6, vBias);
+        a7 = _mm256_add_ps(a7, vBias);
+      }
+      const __m256 lt0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 lt1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 lt2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 lt3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 lr0 = _mm256_shuffle_ps(lt0, lt2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 lr1 = _mm256_shuffle_ps(lt0, lt2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 lr2 = _mm256_shuffle_ps(lt1, lt3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 lr3 = _mm256_shuffle_ps(lt1, lt3, _MM_SHUFFLE(3, 2, 3, 2));
+
+      const __m256 ht0 = _mm256_unpacklo_ps(a4, a5);
+      const __m256 ht1 = _mm256_unpackhi_ps(a4, a5);
+      const __m256 ht2 = _mm256_unpacklo_ps(a6, a7);
+      const __m256 ht3 = _mm256_unpackhi_ps(a6, a7);
+      const __m256 hr0 = _mm256_shuffle_ps(ht0, ht2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 hr1 = _mm256_shuffle_ps(ht0, ht2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 hr2 = _mm256_shuffle_ps(ht1, ht3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 hr3 = _mm256_shuffle_ps(ht1, ht3, _MM_SHUFFLE(3, 2, 3, 2));
+
+      float* dst = outRow + (iw0 + j) * 8 - pW;
+      _mm256_storeu_ps(dst + 0, _mm256_permute2f128_ps(lr0, hr0, 0x20));
+      _mm256_storeu_ps(dst + 8, _mm256_permute2f128_ps(lr1, hr1, 0x20));
+      _mm256_storeu_ps(dst + 16, _mm256_permute2f128_ps(lr2, hr2, 0x20));
+      _mm256_storeu_ps(dst + 24, _mm256_permute2f128_ps(lr3, hr3, 0x20));
+      _mm256_storeu_ps(dst + 32, _mm256_permute2f128_ps(lr0, hr0, 0x31));
+      _mm256_storeu_ps(dst + 40, _mm256_permute2f128_ps(lr1, hr1, 0x31));
+      _mm256_storeu_ps(dst + 48, _mm256_permute2f128_ps(lr2, hr2, 0x31));
+      _mm256_storeu_ps(dst + 56, _mm256_permute2f128_ps(lr3, hr3, 0x31));
+    }
+  }
+  for (; j < jEnd; ++j) {
+    float* dst = outRow + (iw0 + j) * sW - pW;
+    if (fuseBias) {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = ((0.0f + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)]) + bVal;
+      }
+    } else {
+      for (LongType r = 0; r < sW; ++r) {
+        dst[r] = (0.0f + colCh[r * tw + j]) + colCh[(r + sW) * tw + (j - 1)];
+      }
+    }
+  }
+}
+#endif
+
 static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const float* __restrict colCh, LongType tw,
                                                  LongType iw0, LongType sW, LongType pW, LongType jBegin, LongType jEnd,
                                                  bool fuseBias, float bVal) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if ((sW == 4 || sW == 8) && (jEnd - jBegin) >= 8 && oneDnnConvCpuHasAvx2()) {
+    oneDnnDeconv1dWriteInteriorR2Avx2_(outRow, colCh, tw, iw0, sW, pW, jBegin, jEnd, fuseBias, bVal);
+    return;
+  }
+#endif
   LongType j = jBegin;
 #if defined(__aarch64__)
   if (sW == 4 || sW == 8) {
@@ -1007,6 +1134,191 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     }
   }
 
+  const bool useWriteOnlyCol2im = (kW >= sW && (kW % sW) == 0);
+  const LongType R = useWriteOnlyCol2im ? (kW / sW) : 0;
+
+  const LongType inBatchStride = iC * iW;
+  const LongType outBatchStride = oC * oW;
+
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  // Single-barrier L2-tiled zero-futex spin-pool path for write-only upsampling deconv1d
+  // (all HiFi-GAN & ISTFTNet upsamplers: kW == R * sW, e.g. k=20/s=10, k=12/s=6, k=16/s=8, k=8/s=4).
+  // Eliminates the 4 MB DRAM colPtr round-trip, memset(outBatch, 0), second barrier, and
+  // 32-thread futex tp wakeup by keeping each worker's colBuf L2-hot between sgemm and col2im.
+  if (useWriteOnlyCol2im) {
+    const LongType numQ = (oW + pW + sW - 1) / sW;
+    if (numQ >= 1) {
+      constexpr size_t kTargetDeconvL2Bytes = 160ULL * 1024ULL;
+      const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+      const int maxThreads = std::min(maxWide, envMax);
+      const uint64_t deconvMacs =
+          static_cast<uint64_t>(colRows) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(iW);
+      const size_t weightBytes =
+          static_cast<size_t>(colRows) * static_cast<size_t>(iC) * sizeof(float);
+      // Split along oC when weights exceed L2 (>256 KB) and oC >= 64 (e.g. Kokoro ups0 10.5 MB
+      // & ups1 1.57 MB, Piper ups0/ups1) so every worker reads a disjoint slice of W once instead
+      // of 12 cores redundantly re-reading the entire weight matrix. Split along q when weights
+      // fit in L2 or oC < 64 (e.g. Piper piper-150016 oC=32 W=128 KB, Kokoro iSTFT oC=1).
+      const bool splitByOc = (oC >= 64 && weightBytes > 256ULL * 1024ULL);
+      const int maxWorkTasks = splitByOc
+                                   ? static_cast<int>(std::max<LongType>(1, oC / 4))
+                                   : static_cast<int>(std::max<LongType>(1, numQ / 8));
+      const int nTasks = (deconvMacs < 65536ULL) ? 1 : std::max(1, std::min(maxThreads, maxWorkTasks));
+      static OneDnnConvSingleThreadPool s_deconvSinglePool;
+
+      for (LongType b = 0; b < bS; ++b) {
+        const float* inBatch = inBase + b * inBatchStride;
+        float* outBatch = outBase + b * outBatchStride;
+        std::atomic<bool> failed{false};
+
+        auto runSubRange = [&](LongType ocBegin, LongType ocEnd, LongType qBegin, LongType qEnd) {
+          const LongType ocLen = ocEnd - ocBegin;
+          const LongType subColRows = ocLen * kW;
+          const size_t subColRowBytes = static_cast<size_t>(subColRows) * sizeof(float);
+          const LongType rawTq =
+              static_cast<LongType>(kTargetDeconvL2Bytes / std::max<size_t>(1u, subColRowBytes));
+          const LongType tq = std::max<LongType>(16, std::min<LongType>(256, rawTq));
+
+          static thread_local std::vector<float> s_colBuf;
+          const size_t maxColElems = static_cast<size_t>(subColRows) * static_cast<size_t>(tq + R);
+          if (s_colBuf.size() < maxColElems) s_colBuf.resize(maxColElems);
+          float* colBuf = s_colBuf.data();
+
+          const float* wSlice =
+              (transA == 'N') ? (wPtrA + (ocBegin * kW) * iC) : (wPtrA + (ocBegin * kW));
+
+          for (LongType q0 = qBegin; q0 < qEnd; q0 += tq) {
+            const LongType tqCur = std::min<LongType>(tq, qEnd - q0);
+            const LongType iwStart = std::max<LongType>(0, q0 - (R - 1));
+            const LongType iwEnd = std::min<LongType>(iW, q0 + tqCur);
+            const LongType iwLen = iwEnd - iwStart;
+            if (iwLen > 0) {
+              const dnnl::status st = dnnl::threadpool_interop::sgemm(
+                  transA, 'N', static_cast<dnnl_dim_t>(subColRows), static_cast<dnnl_dim_t>(iwLen),
+                  static_cast<dnnl_dim_t>(iC), 1.0f, wSlice, lda, inBatch + iwStart, static_cast<dnnl_dim_t>(iW), 0.0f,
+                  colBuf, static_cast<dnnl_dim_t>(iwLen), &s_deconvSinglePool);
+              if (st != dnnl::status::success) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
+            }
+
+            // Interior q subrange inside [q0, q0 + tqCur) where all R taps are in [0, iW)
+            // and all sW outputs [q*sW - pW, q*sW + sW - pW) are in [0, oW).
+            LongType qIntBegin = std::max<LongType>(q0, R - 1);
+            if (pW > 0) {
+              const LongType qPad = (pW + sW - 1) / sW;
+              if (qPad > qIntBegin) qIntBegin = qPad;
+            }
+            LongType qIntEnd = std::min<LongType>(q0 + tqCur, iW);
+            const LongType qOutLimit = (oW + pW) / sW;
+            if (qOutLimit < qIntEnd) qIntEnd = qOutLimit;
+            const bool hasInt = (qIntBegin < qIntEnd && iwLen > 0);
+
+            auto writeBoundaryQ = [&](float* outRow, const float* colCh, float bVal, LongType qStart, LongType qStop) {
+              for (LongType q = qStart; q < qStop; ++q) {
+                for (LongType r = 0; r < sW; ++r) {
+                  const LongType o = q * sW + r - pW;
+                  if (o < 0 || o >= oW) continue;
+                  float acc = 0.0f;
+                  if (iwLen > 0) {
+                    for (LongType t = 0; t < R; ++t) {
+                      const LongType iw = q - t;
+                      if (iw >= 0 && iw < iW) {
+                        acc += colCh[(r + t * sW) * iwLen + (iw - iwStart)];
+                      }
+                    }
+                  }
+                  if (fuseBias) acc += bVal;
+                  outRow[o] = acc;
+                }
+              }
+            };
+
+            for (LongType ocLocal = 0; ocLocal < ocLen; ++ocLocal) {
+              const LongType oc = ocBegin + ocLocal;
+              float* outRow = outBatch + oc * oW;
+              const float* colCh = colBuf + ocLocal * kW * iwLen;
+              const float bVal = fuseBias ? biasPtr[oc] : 0.0f;
+              if (!hasInt) {
+                writeBoundaryQ(outRow, colCh, bVal, q0, q0 + tqCur);
+                continue;
+              }
+              if (q0 < qIntBegin) writeBoundaryQ(outRow, colCh, bVal, q0, qIntBegin);
+              const LongType jStart = qIntBegin - iwStart;
+              const LongType jStop = qIntEnd - iwStart;
+              if (R == 1) {
+                for (LongType j = jStart; j < jStop; ++j) {
+                  float* dst = outRow + (iwStart + j) * sW - pW;
+                  if (fuseBias) {
+                    for (LongType r = 0; r < sW; ++r) dst[r] = (0.0f + colCh[r * iwLen + j]) + bVal;
+                  } else {
+                    for (LongType r = 0; r < sW; ++r) dst[r] = 0.0f + colCh[r * iwLen + j];
+                  }
+                }
+              } else if (R == 2) {
+                oneDnnDeconv1dWriteInteriorR2(outRow, colCh, iwLen, iwStart, sW, pW, jStart, jStop, fuseBias, bVal);
+              } else if (R == 4) {
+                for (LongType j = jStart; j < jStop; ++j) {
+                  float* dst = outRow + (iwStart + j) * sW - pW;
+                  for (LongType r = 0; r < sW; ++r) {
+                    float acc = (((0.0f + colCh[r * iwLen + j]) + colCh[(r + sW) * iwLen + (j - 1)]) +
+                                 colCh[(r + 2 * sW) * iwLen + (j - 2)]) +
+                                colCh[(r + 3 * sW) * iwLen + (j - 3)];
+                    if (fuseBias) acc += bVal;
+                    dst[r] = acc;
+                  }
+                }
+              } else {
+                for (LongType j = jStart; j < jStop; ++j) {
+                  float* dst = outRow + (iwStart + j) * sW - pW;
+                  for (LongType r = 0; r < sW; ++r) {
+                    float acc = 0.0f;
+                    for (LongType t = 0; t < R; ++t) acc += colCh[(r + t * sW) * iwLen + (j - t)];
+                    if (fuseBias) acc += bVal;
+                    dst[r] = acc;
+                  }
+                }
+              }
+              if (qIntEnd < q0 + tqCur) writeBoundaryQ(outRow, colCh, bVal, qIntEnd, q0 + tqCur);
+            }
+          }
+        };
+
+        bool ranPar = false;
+        if (nTasks > 1) {
+          struct DeconvCtx {
+            decltype(runSubRange)* fn;
+            LongType oC;
+            LongType numQ;
+            int nTasks;
+            bool splitByOc;
+          } ctx{&runSubRange, oC, numQ, nTasks, splitByOc};
+          auto taskFn = [](int tid, void* vctx) {
+            auto* c = static_cast<DeconvCtx*>(vctx);
+            if (c->splitByOc) {
+              const LongType ocb = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+              const LongType oce = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+              if (ocb < oce) (*(c->fn))(ocb, oce, 0, c->numQ);
+            } else {
+              const LongType qb = (static_cast<LongType>(tid) * c->numQ) / c->nTasks;
+              const LongType qe = (static_cast<LongType>(tid + 1) * c->numQ) / c->nTasks;
+              if (qb < qe) (*(c->fn))(0, c->oC, qb, qe);
+            }
+          };
+          ranPar = sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx);
+        }
+        if (!ranPar) runSubRange(0, oC, 0, numQ);
+        if (failed.load(std::memory_order_relaxed)) {
+          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D deconv L2-tiled SGEMM");
+        }
+      }
+      return true;
+    }
+  }
+#endif
+
   constexpr size_t kTargetColBytes = 4ULL * 1024ULL * 1024ULL;
   const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
   const LongType maxTileW =
@@ -1025,8 +1337,6 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
       (dnnl_threadpool_interop_stream_get_threadpool(stream.get(), &tp) == dnnl_success && tp != nullptr);
 #endif
 
-  const bool useWriteOnlyCol2im = (kW >= sW && (kW % sW) == 0);
-  const LongType R = useWriteOnlyCol2im ? (kW / sW) : 0;
   struct TileBounds {
     LongType iw0;
     LongType tw;
@@ -1068,9 +1378,6 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     }
     if (cur < oW) seams.emplace_back(cur, oW);
   }
-
-  const LongType inBatchStride = iC * iW;
-  const LongType outBatchStride = oC * oW;
 
   for (LongType b = 0; b < bS; ++b) {
     const float* inBatch = inBase + b * inBatchStride;
@@ -1357,18 +1664,6 @@ OneDnnConv1dTapWeightCache& oneDnnConv1dTapWeightCache() {
   static thread_local OneDnnConv1dTapWeightCache cache;
   return cache;
 }
-
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-class OneDnnConvSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
- public:
-  int get_num_threads() const override { return 1; }
-  bool get_in_parallel() const override { return true; }
-  uint64_t get_flags() const override { return 0; }
-  void parallel_for(int n, const std::function<void(int, int)>& fn) override {
-    for (int i = 0; i < n; ++i) fn(i, n);
-  }
-};
-#endif
 
 static inline void applyBiasAndResidualTileF32(float* outBatch, const float* biasPtr, const float* resBatch,
                                                LongType oW, LongType ocBegin, LongType ocEnd, LongType t0,
