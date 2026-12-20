@@ -78,8 +78,17 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace sd {
+namespace detail {
+int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace graph {
 
 bool lookupOutputAxis1Slice(int outputSlotIdx, sd::LongType& outSliceRow);
@@ -205,6 +214,264 @@ TritonCpuCacheLru& tritonCpuCacheLru() {
 std::atomic<uint64_t>& tritonCpuRangeTemplateEpoch() {
   static auto* epoch = new std::atomic<uint64_t>(0);
   return *epoch;
+}
+
+bool tritonCpuIsDenseC(NDArray* arr) {
+  if (arr == nullptr || arr->lengthOf() == 0) return false;
+  const LongType* si = arr->shapeInfo();
+  const int r = shape::rank(si);
+  const LongType* shp = shape::shapeOf(si);
+  const LongType* str = shape::stride(si);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1) {
+      if (str[d] != expected) return false;
+      expected *= shp[d];
+    }
+  }
+  return true;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) void fusedMeanCenteredVarRowsAvx2(const float* x, float* meanOut, float* diffOut,
+                                                                  float* varOut, LongType rowBegin, LongType rowEnd,
+                                                                  LongType rowLen) {
+  const double invLen = 1.0 / static_cast<double>(rowLen);
+  for (LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* dr = diffOut + r * rowLen;
+
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    LongType j = 0;
+    for (; j + 32 <= rowLen; j += 32) {
+      s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
+      s1 = _mm256_add_ps(s1, _mm256_loadu_ps(xr + j + 8));
+      s2 = _mm256_add_ps(s2, _mm256_loadu_ps(xr + j + 16));
+      s3 = _mm256_add_ps(s3, _mm256_loadu_ps(xr + j + 24));
+    }
+    s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    for (; j + 8 <= rowLen; j += 8) {
+      s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
+    }
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, s0);
+    double sum = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                 static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
+                 static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
+    for (; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
+    const float mean = static_cast<float>(sum * invLen);
+    meanOut[r] = mean;
+
+    const __m256 vMean = _mm256_set1_ps(mean);
+    __m256 q0 = _mm256_setzero_ps();
+    __m256 q1 = _mm256_setzero_ps();
+    __m256 q2 = _mm256_setzero_ps();
+    __m256 q3 = _mm256_setzero_ps();
+    j = 0;
+    for (; j + 32 <= rowLen; j += 32) {
+      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+      const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
+      const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vMean);
+      const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vMean);
+      _mm256_storeu_ps(dr + j, d0);
+      _mm256_storeu_ps(dr + j + 8, d1);
+      _mm256_storeu_ps(dr + j + 16, d2);
+      _mm256_storeu_ps(dr + j + 24, d3);
+      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d0, d0));
+      q1 = _mm256_add_ps(q1, _mm256_mul_ps(d1, d1));
+      q2 = _mm256_add_ps(q2, _mm256_mul_ps(d2, d2));
+      q3 = _mm256_add_ps(q3, _mm256_mul_ps(d3, d3));
+    }
+    q0 = _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3));
+    for (; j + 8 <= rowLen; j += 8) {
+      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+      _mm256_storeu_ps(dr + j, d0);
+      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d0, d0));
+    }
+    _mm256_store_ps(tmp, q0);
+    double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                   static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
+                   static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
+    for (; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      dr[j] = d;
+      sumSq += static_cast<double>(d * d);
+    }
+    varOut[r] = static_cast<float>(sumSq * invLen);
+  }
+}
+#endif
+
+void fusedMeanCenteredVarRowsPortable(const float* x, float* meanOut, float* diffOut, float* varOut,
+                                      LongType rowBegin, LongType rowEnd, LongType rowLen) {
+  const double invLen = 1.0 / static_cast<double>(rowLen);
+  for (LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* dr = diffOut + r * rowLen;
+#if defined(__aarch64__)
+    float32x4_t s0 = vdupq_n_f32(0.0f);
+    float32x4_t s1 = vdupq_n_f32(0.0f);
+    float32x4_t s2 = vdupq_n_f32(0.0f);
+    float32x4_t s3 = vdupq_n_f32(0.0f);
+    LongType j = 0;
+    for (; j + 16 <= rowLen; j += 16) {
+      s0 = vaddq_f32(s0, vld1q_f32(xr + j));
+      s1 = vaddq_f32(s1, vld1q_f32(xr + j + 4));
+      s2 = vaddq_f32(s2, vld1q_f32(xr + j + 8));
+      s3 = vaddq_f32(s3, vld1q_f32(xr + j + 12));
+    }
+    s0 = vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3));
+    for (; j + 4 <= rowLen; j += 4) {
+      s0 = vaddq_f32(s0, vld1q_f32(xr + j));
+    }
+    float tmp[4];
+    vst1q_f32(tmp, s0);
+    double sum = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                 static_cast<double>(tmp[3]);
+    for (; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
+    const float mean = static_cast<float>(sum * invLen);
+    meanOut[r] = mean;
+
+    const float32x4_t vMean = vdupq_n_f32(mean);
+    float32x4_t q0 = vdupq_n_f32(0.0f);
+    float32x4_t q1 = vdupq_n_f32(0.0f);
+    float32x4_t q2 = vdupq_n_f32(0.0f);
+    float32x4_t q3 = vdupq_n_f32(0.0f);
+    j = 0;
+    for (; j + 16 <= rowLen; j += 16) {
+      const float32x4_t d0 = vsubq_f32(vld1q_f32(xr + j), vMean);
+      const float32x4_t d1 = vsubq_f32(vld1q_f32(xr + j + 4), vMean);
+      const float32x4_t d2 = vsubq_f32(vld1q_f32(xr + j + 8), vMean);
+      const float32x4_t d3 = vsubq_f32(vld1q_f32(xr + j + 12), vMean);
+      vst1q_f32(dr + j, d0);
+      vst1q_f32(dr + j + 4, d1);
+      vst1q_f32(dr + j + 8, d2);
+      vst1q_f32(dr + j + 12, d3);
+      q0 = vaddq_f32(q0, vmulq_f32(d0, d0));
+      q1 = vaddq_f32(q1, vmulq_f32(d1, d1));
+      q2 = vaddq_f32(q2, vmulq_f32(d2, d2));
+      q3 = vaddq_f32(q3, vmulq_f32(d3, d3));
+    }
+    q0 = vaddq_f32(vaddq_f32(q0, q1), vaddq_f32(q2, q3));
+    for (; j + 4 <= rowLen; j += 4) {
+      const float32x4_t d0 = vsubq_f32(vld1q_f32(xr + j), vMean);
+      vst1q_f32(dr + j, d0);
+      q0 = vaddq_f32(q0, vmulq_f32(d0, d0));
+    }
+    vst1q_f32(tmp, q0);
+    double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                   static_cast<double>(tmp[3]);
+    for (; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      dr[j] = d;
+      sumSq += static_cast<double>(d * d);
+    }
+    varOut[r] = static_cast<float>(sumSq * invLen);
+#else
+    double sum = 0.0;
+    for (LongType j = 0; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
+    const float mean = static_cast<float>(sum * invLen);
+    meanOut[r] = mean;
+    double sumSq = 0.0;
+    for (LongType j = 0; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      dr[j] = d;
+      sumSq += static_cast<double>(d * d);
+    }
+    varOut[r] = static_cast<float>(sumSq * invLen);
+#endif
+  }
+}
+
+void runFusedMeanCenteredVarF32(const float* x, float* meanOut, float* diffOut, float* varOut, LongType numRows,
+                                LongType rowLen) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  const LongType totalElems = numRows * rowLen;
+  if (numRows >= 2 && totalElems >= 16384) {
+    const int maxThreads = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(
+        static_cast<LongType>(maxThreads), std::min<LongType>(numRows, std::max<LongType>(1, totalElems / 8192))));
+    if (nTasks >= 2) {
+      struct TaskCtx {
+        const float* x;
+        float* meanOut;
+        float* diffOut;
+        float* varOut;
+        LongType numRows;
+        LongType rowLen;
+        int nTasks;
+        bool useAvx2;
+      } ctx{x, meanOut, diffOut, varOut, numRows, rowLen, nTasks, useAvx2};
+      auto fn = [](int tid, void* vctx) {
+        const auto* c = static_cast<const TaskCtx*>(vctx);
+        const LongType r0 = (c->numRows * tid) / c->nTasks;
+        const LongType r1 = (c->numRows * (tid + 1)) / c->nTasks;
+        if (r0 >= r1) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (c->useAvx2) {
+          fusedMeanCenteredVarRowsAvx2(c->x, c->meanOut, c->diffOut, c->varOut, r0, r1, c->rowLen);
+          return;
+        }
+#endif
+        fusedMeanCenteredVarRowsPortable(c->x, c->meanOut, c->diffOut, c->varOut, r0, r1, c->rowLen);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) return;
+    }
+  }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fusedMeanCenteredVarRowsAvx2(x, meanOut, diffOut, varOut, 0, numRows, rowLen);
+    return;
+  }
+#endif
+  fusedMeanCenteredVarRowsPortable(x, meanOut, diffOut, varOut, 0, numRows, rowLen);
+}
+
+bool isSingleLastAxisReduceMean(const NativeSlot& sl, int xRank, NDArray** externalInputs, int numExternalInputs,
+                                NDArray** outputSlots, int totalOutputSlots, bool& outKeepDims) {
+  if (sl.ident.opName != "reduce_mean" || sl.wiring.numInputs < 1 || sl.wiring.numInputs > 2 ||
+      sl.wiring.numOutputs != 1 || sl.wiring.inputSourceIndices == nullptr || sl.wiring.outputSlotIndices == nullptr) {
+    return false;
+  }
+  LongType axis = 0;
+  if (sl.wiring.numInputs == 1) {
+    if (sl.args.numIArgs != 1 || sl.args.iArgs == nullptr) return false;
+    axis = sl.args.iArgs[0];
+  } else {
+    if (sl.args.numIArgs != 0) return false;
+    const int axSrc = sl.wiring.inputSourceIndices[1];
+    NDArray* axArr = nullptr;
+    if (axSrc < 0) {
+      const int extIdx = -(axSrc + 1);
+      if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs != nullptr) axArr = externalInputs[extIdx];
+    } else if (axSrc < totalOutputSlots && outputSlots != nullptr) {
+      axArr = outputSlots[axSrc];
+    }
+    if (axArr == nullptr || axArr->lengthOf() != 1) return false;
+    const DataType dt = axArr->dataType();
+    if (dt == DataType::INT64) {
+      axis = *static_cast<const int64_t*>(axArr->buffer());
+    } else if (dt == DataType::INT32) {
+      axis = static_cast<LongType>(*static_cast<const int32_t*>(axArr->buffer()));
+    } else {
+      return false;
+    }
+  }
+  if (axis != -1 && axis != static_cast<LongType>(xRank - 1)) return false;
+  outKeepDims = false;
+  if (sl.args.numBArgs > 0 && sl.args.bArgs != nullptr) {
+    outKeepDims = sl.args.bArgs[0];
+  } else if (sl.args.numTArgs > 0 && sl.args.tArgs != nullptr) {
+    outKeepDims = (sl.args.tArgs[0] != 0.0);
+  }
+  return true;
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -2220,7 +2487,76 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     return true;
   };
 
-  for (const ScheduleStep& step : compiledSeg->schedule) {
+  // Lazily computed per-output-slot consumer count across the full plan so the
+  // fused mean+centered+variance pass can prove sqOutSlot is dead outside sVar.
+  std::vector<int> planSlotUseCount;
+  auto ensurePlanSlotUseCount = [&]() {
+    if (!planSlotUseCount.empty()) return;
+    planSlotUseCount.assign(static_cast<size_t>(std::max(0, totalOutputSlots)), 0);
+    if (slots != nullptr && owned != nullptr && owned->totalSlots > 0) {
+      for (int s = 0; s < owned->totalSlots; ++s) {
+        const auto& w = slots[s].wiring;
+        if (w.inputSourceIndices == nullptr) continue;
+        for (int i = 0; i < w.numInputs; ++i) {
+          const int src = w.inputSourceIndices[i];
+          if (src >= 0 && src < totalOutputSlots) {
+            planSlotUseCount[static_cast<size_t>(src)]++;
+          }
+        }
+      }
+    }
+    if (owned != nullptr) {
+      for (int req : owned->requestedOutputs) {
+        if (req >= 0 && req < totalOutputSlots) {
+          planSlotUseCount[static_cast<size_t>(req)]++;
+        }
+      }
+    }
+  };
+
+  auto runNativeRange = [&](int rangeFirst, int rangeLast) -> Status {
+    if (rangeFirst > rangeLast) return Status::OK;
+    if (recordProfile) {
+      for (int s = rangeFirst; s <= rangeLast; ++s) {
+        if (isSlotFrozenValid(s)) continue;
+        const auto ts0 = std::chrono::steady_clock::now();
+        const Status nativeStatus = nativeExecutor_(s, s);
+        if (nativeStatus != Status::OK) {
+          DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slot [%d] of segment [%d-%d] failed with status %d",
+                   s, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
+          return nativeStatus;
+        }
+        const double us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+        totalNativeUs += us;
+        const std::string label = "native:" + slots[s].ident.opName;
+        auto& agg = opAgg[label];
+        agg.totalUs += us;
+        if (us > agg.maxUs) agg.maxUs = us;
+        ++agg.count;
+        topSteps.push_back({label, s, s, us});
+      }
+      return Status::OK;
+    }
+    int s = rangeFirst;
+    while (s <= rangeLast) {
+      while (s <= rangeLast && isSlotFrozenValid(s)) ++s;
+      if (s > rangeLast) break;
+      const int runStart = s;
+      while (s <= rangeLast && !isSlotFrozenValid(s)) ++s;
+      const int runEnd = s - 1;
+      const Status nativeStatus = nativeExecutor_(runStart, runEnd);
+      if (nativeStatus != Status::OK) {
+        DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slots [%d-%d] of segment [%d-%d] failed with status %d",
+                 runStart, runEnd, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
+        return nativeStatus;
+      }
+    }
+    return Status::OK;
+  };
+
+  for (size_t stepIdx = 0; stepIdx < compiledSeg->schedule.size(); ++stepIdx) {
+    const ScheduleStep& step = compiledSeg->schedule[stepIdx];
     const auto t0 = recordProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Fast skip for steps where every slot is a sealed frozenConstantSlot() whose outputs are
     // already populated and pointer-stable (mirrors OpenVinoGraphBackend's frozen island skip).
@@ -2235,6 +2571,143 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       }
       if (allFrozenValid) {
         continue;
+      }
+    }
+
+    // L1-resident fused InstanceNorm / LayerNorm statistics pass:
+    //   reduce_mean(x, axis=-1, keepDims=true) ->
+    //   subtract(x, mean) + multiply(diff, diff) ->
+    //   reduce_mean(sq, axis=-1)
+    // Eliminates writing/reading the dead squared-diff buffer and avoids
+    // reading x twice from DRAM (~60% DRAM traffic reduction per AdaIN block).
+    if (step.native && nativeExecutor_ != nullptr && stepIdx + 2 < compiledSeg->schedule.size() &&
+        slots != nullptr && outputSlots != nullptr) {
+      const ScheduleStep& st1 = compiledSeg->schedule[stepIdx + 1];
+      const ScheduleStep& st2 = compiledSeg->schedule[stepIdx + 2];
+      const int sMean = step.last;
+      const int sSub = st1.first;
+      const int sMul = st1.last;
+      const int sVar = st2.first;
+      if (st2.native && sSub + 1 == sMul &&
+          !isSlotFrozenValid(sMean) && !isSlotFrozenValid(sSub) &&
+          !isSlotFrozenValid(sMul) && !isSlotFrozenValid(sVar) &&
+          slots[sMean].ident.opName == "reduce_mean" &&
+          slots[sSub].ident.opName == "subtract" &&
+          slots[sMul].ident.opName == "multiply" &&
+          slots[sVar].ident.opName == "reduce_mean") {
+        const auto& wMean = slots[sMean].wiring;
+        const auto& wSub = slots[sSub].wiring;
+        const auto& wMul = slots[sMul].wiring;
+        const auto& wVar = slots[sVar].wiring;
+        if (wMean.numInputs >= 1 && wMean.numOutputs == 1 && wMean.inputSourceIndices != nullptr &&
+            wMean.outputSlotIndices != nullptr &&
+            wSub.numInputs == 2 && wSub.numOutputs == 1 && wSub.inputSourceIndices != nullptr &&
+            wSub.outputSlotIndices != nullptr &&
+            wMul.numInputs == 2 && wMul.numOutputs == 1 && wMul.inputSourceIndices != nullptr &&
+            wMul.outputSlotIndices != nullptr &&
+            wVar.numInputs >= 1 && wVar.numOutputs == 1 && wVar.inputSourceIndices != nullptr &&
+            wVar.outputSlotIndices != nullptr) {
+          const int xSrc = wMean.inputSourceIndices[0];
+          const int meanOut = wMean.outputSlotIndices[0];
+          const int diffOut = wSub.outputSlotIndices[0];
+          const int sqOut = wMul.outputSlotIndices[0];
+          const int varOut = wVar.outputSlotIndices[0];
+          if (meanOut >= 0 && meanOut < totalOutputSlots &&
+              diffOut >= 0 && diffOut < totalOutputSlots &&
+              sqOut >= 0 && sqOut < totalOutputSlots &&
+              varOut >= 0 && varOut < totalOutputSlots &&
+              meanOut != diffOut && meanOut != sqOut && meanOut != varOut &&
+              diffOut != sqOut && diffOut != varOut && sqOut != varOut &&
+              wSub.inputSourceIndices[0] == xSrc && wSub.inputSourceIndices[1] == meanOut &&
+              wMul.inputSourceIndices[0] == diffOut && wMul.inputSourceIndices[1] == diffOut &&
+              wVar.inputSourceIndices[0] == sqOut) {
+            ensurePlanSlotUseCount();
+            if (planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
+              // Run any preceding native slots in `step` once before reading xArr.
+              if (step.first < sMean) {
+                const Status prefixSt = runNativeRange(step.first, sMean - 1);
+                if (prefixSt != Status::OK) return prefixSt;
+              }
+              NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+              NDArray* meanArr = outputSlots[meanOut];
+              NDArray* diffArr = outputSlots[diffOut];
+              NDArray* varArr = outputSlots[varOut];
+              bool meanKeepDims = false;
+              bool varKeepDims = false;
+              bool fusedOk = false;
+              if (xArr != nullptr && meanArr != nullptr && diffArr != nullptr && varArr != nullptr &&
+                  xArr->dataType() == DataType::FLOAT32 && meanArr->dataType() == DataType::FLOAT32 &&
+                  diffArr->dataType() == DataType::FLOAT32 && varArr->dataType() == DataType::FLOAT32 &&
+                  xArr->rankOf() >= 2 && diffArr->isSameShape(xArr) &&
+                  tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(meanArr) &&
+                  tritonCpuIsDenseC(diffArr) && tritonCpuIsDenseC(varArr) &&
+                  isSingleLastAxisReduceMean(slots[sMean], xArr->rankOf(), externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots, meanKeepDims) &&
+                  meanKeepDims &&
+                  isSingleLastAxisReduceMean(slots[sVar], xArr->rankOf(), externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots, varKeepDims)) {
+                const LongType rowLen = xArr->sizeAt(-1);
+                const LongType totalElems = xArr->lengthOf();
+                const LongType numRows = rowLen > 0 ? (totalElems / rowLen) : 0;
+                const DataBuffer* xDb = xArr->dataBuffer();
+                const DataBuffer* mDb = meanArr->dataBuffer();
+                const DataBuffer* dDb = diffArr->dataBuffer();
+                const DataBuffer* vDb = varArr->dataBuffer();
+                if (rowLen >= 32 && numRows >= 1 && totalElems >= 4096 &&
+                    meanArr->rankOf() == xArr->rankOf() && meanArr->sizeAt(-1) == 1 &&
+                    meanArr->lengthOf() == numRows && varArr->lengthOf() == numRows &&
+                    (!varKeepDims || (varArr->rankOf() == xArr->rankOf() && varArr->sizeAt(-1) == 1)) &&
+                    xDb != mDb && xDb != dDb && xDb != vDb && mDb != dDb && mDb != vDb && dDb != vDb) {
+                  const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
+                  runFusedMeanCenteredVarF32(static_cast<const float*>(xArr->buffer()),
+                                             static_cast<float*>(meanArr->buffer()),
+                                             static_cast<float*>(diffArr->buffer()),
+                                             static_cast<float*>(varArr->buffer()), numRows, rowLen);
+                  if (recordProfile) {
+                    const double us =
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tf0).count();
+                    totalCompiledUs += us;
+                    const std::string label = "fused:mean_centered_var";
+                    auto& agg = opAgg[label];
+                    agg.totalUs += us;
+                    if (us > agg.maxUs) agg.maxUs = us;
+                    ++agg.count;
+                    topSteps.push_back({label, sMean, sVar, us});
+                  }
+                  fusedOk = true;
+                }
+              }
+              if (fusedOk) {
+                if (sVar < st2.last) {
+                  const Status suffixSt = runNativeRange(sVar + 1, st2.last);
+                  if (suffixSt != Status::OK) return suffixSt;
+                }
+                for (int s = step.first; s <= st2.last; ++s) {
+                  if (!slots[s].hasDynamicOutputSize()) continue;
+                  for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+                    const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+                    if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+                  }
+                }
+                stepIdx += 2;
+                continue;
+              }
+              // Runtime preconditions not met (e.g., warmup allocation pending):
+              // run only sMean (prefix already ran) and let stepIdx+1/+2 run normally.
+              const Status meanSt = runNativeRange(sMean, sMean);
+              if (meanSt != Status::OK) return meanSt;
+              for (int s = step.first; s <= step.last; ++s) {
+                if (!slots[s].hasDynamicOutputSize()) continue;
+                for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+                  const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+                  if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+                }
+              }
+              continue;
+            }
+          }
+        }
       }
     }
     bool sliceRoutedNative = false;
