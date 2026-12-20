@@ -1346,6 +1346,7 @@ public class TestFusedGQADecodeKernel {
         // Both pure causal (no bias) and shared-head additive bias paths are verified.
         int[][] cases = new int[][]{
                 // {numQHeads, numKvHeads, headDim, window, maxKvLength, basePosition, withBias}
+                {24, 4, 256, 5, 640, 512, 1},  // totalQ=30 (Qwen3.8-27B K=4, kMaxSlots=2), shared-head bias
                 {24, 4, 256, 6, 640, 512, 0},  // totalQ=36 (partial kMaxSlots=3), pure causal
                 {24, 4, 256, 7, 640, 512, 1},  // totalQ=42 (partial kMaxSlots=3), shared-head bias
                 {24, 4, 256, 8, 640, 512, 0},  // totalQ=48 (full kMaxSlots=3), pure causal
@@ -1439,6 +1440,66 @@ public class TestFusedGQADecodeKernel {
                                     + ", D=" + headDim + ", W=" + window + ", bias=" + withBias
                                     + ") row " + q + " maxDiff=" + maxDiff + " > " + tol);
                 }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("GQA seqQ=1 high G*vCols (24 Q / 4 KV, headDim=256) matches manual FP32 reference")
+    public void testGqaSeq1HighGroupVColsMatchesReference() {
+        // Exercises the seqQ=1 GQA-grouped MultiQ Split-KV route (G=6, headDim=256 => G*vCols=48 > 32,
+        // used by Qwen3.8-27B MTP draft and K=0 decode) against an independent manual FP32 reference.
+        int numQHeads = 24;
+        int numKvHeads = 4;
+        int headDim = 256;
+        int maxKvLength = 640;
+        int basePosition = 512;
+        INDArray emptyQueryMask = Nd4j.empty(DataType.FLOAT);
+        INDArray emptyValueMask = Nd4j.empty(DataType.FLOAT);
+
+        for (DataType dt : new DataType[]{DataType.FLOAT, DataType.BFLOAT16}) {
+            double tol = dt == DataType.FLOAT ? 1e-4 : 2e-2;
+            for (boolean withBias : new boolean[]{false, true}) {
+                Nd4j.getRandom().setSeed(20261221L + (dt == DataType.BFLOAT16 ? 13L : 0L) + (withBias ? 1L : 0L));
+                INDArray query = Nd4j.randn(DataType.FLOAT, 1, 1, numQHeads, headDim).muli(0.15).castTo(dt);
+                INDArray curKey = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.15).castTo(dt);
+                INDArray curVal = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.15).castTo(dt);
+                INDArray keyCache = Nd4j.randn(DataType.FLOAT, 1, maxKvLength, numKvHeads, headDim).muli(0.15).castTo(dt);
+                INDArray valCache = Nd4j.randn(DataType.FLOAT, 1, maxKvLength, numKvHeads, headDim).muli(0.15).castTo(dt);
+
+                INDArray bias = null;
+                if (withBias) {
+                    float[] biasData = new float[maxKvLength];
+                    for (int k = 0; k < maxKvLength; k++) {
+                        biasData[k] = k <= basePosition ? 0.0f : -1.0e9f;
+                    }
+                    bias = Nd4j.create(biasData, new long[]{1, 1, 1, maxKvLength});
+                }
+
+                INDArray actual = Nd4j.exec(new DotProductAttentionV2(
+                        query, curVal, curKey,
+                        emptyQueryMask, emptyValueMask, keyCache, valCache,
+                        Nd4j.scalar(DataType.INT64, basePosition),
+                        bias, 0.0, 0.0, !withBias, false))[0];
+
+                assertFalse(actual.isNaN().any(), "NaN in seqQ=1 output dt=" + dt + " bias=" + withBias);
+                assertFalse(actual.isInfinite().any(), "Inf in seqQ=1 output dt=" + dt + " bias=" + withBias);
+
+                int validLen = basePosition + 1;
+                INDArray refQ = query.castTo(DataType.FLOAT).reshape(1, 1, numQHeads * headDim);
+                INDArray refK = keyCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT)
+                        .reshape(1, validLen, numKvHeads * headDim);
+                INDArray refV = valCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT)
+                        .reshape(1, validLen, numKvHeads * headDim);
+                INDArray expected = computeReferenceGQA(refQ, refK, refV, null,
+                        1, numQHeads, numKvHeads, headDim, validLen)
+                        .reshape(1, 1, numQHeads, headDim);
+
+                double maxDiff = actual.castTo(DataType.FLOAT).sub(expected).amaxNumber().doubleValue();
+                assertTrue(maxDiff <= tol,
+                        "seqQ=1 G=6 D=256 (" + dt + ", bias=" + withBias + ") maxDiff=" + maxDiff + " > " + tol);
             }
         }
     }
