@@ -396,10 +396,37 @@ void DspBufferColorMap::compute(
   for (int i = 0; i < totalOutputSlots; i++) {
     NDArray* arr = outputSlots[i];
     if (arr == nullptr || arr->dataBuffer() == nullptr) { numNull++; continue; }
+    DataBuffer* db = arr->dataBuffer();
+    // Shape-only placeholders (e.g. NNAPI/backendShapeOnlyWarmup metadata-only
+    // outputs, elided outputs, dead Switch branches) carry a DataBuffer with
+    // logical length but no primary/special storage. Coloring them saves no RAM,
+    // exposes storageless masters to live slots, and breaks eject() copyback.
+    const bool hasStorage = dspHasDeviceMemory()
+        ? (db->special() != nullptr || db->primary() != nullptr)
+        : (db->primary() != nullptr);
+    if (!db->isValid() || db->isClosed() || !hasStorage || db->getNumElements() < 1) {
+      numNull++;
+      continue;
+    }
+    const LongType* shapeInfo = arr->shapeInfo();
+    // apply() wraps non-master slots at offset 0 over masterDb; mirror
+    // recordWarmup/reuseWarmup so non-dense/strided/offset/empty layouts never
+    // trigger NDArray constructor 13's viewSpanRejection mid-apply.
+    if (shapeInfo == nullptr || shape::isEmptyConst(shapeInfo) || arr->lengthOf() <= 0 ||
+        arr->offset() != 0 || !isWarmupDenseContiguous_(shapeInfo)) {
+      numViews++;
+      continue;
+    }
+    const size_t requiredBytes =
+        static_cast<size_t>(arr->lengthOf()) * DataTypeUtils::sizeOfElement(arr->dataType());
+    if (db->getLenInBytes() < requiredBytes) {
+      numNull++;
+      continue;
+    }
     if (ownership[i].ownership != BufferOwnership::SLOT_OWNED) { numViews++; continue; }
     if (ownership[i].viewRefCount > 0) { numViewParents++; continue; }
     if (planOwnedArrays.count(arr) == 0) { numBorrowed++; continue; }
-    if (arrayRefCounts[arr] > 1 || bufferRefCounts[arr->dataBuffer()] > 1) {
+    if (arrayRefCounts[arr] > 1 || bufferRefCounts[db] > 1) {
       numAliased++;
       continue;
     }
@@ -798,8 +825,15 @@ int DspBufferColorMap::eject(
       try {
         freshDb.reset((switchDevice ? DspBufferPool::forDevice(slotDevice) : pool).acquire(numElements, dtype));
         // Copy current data from shared buffer to new dedicated buffer: a routed copy that
-        // follows the source's actual side and throws on failure.
-        if (sharedDb != nullptr) DataBuffer::memcpy(freshDb.get(), sharedDb, 0, 0, numElements);
+        // follows the source's actual side and throws on failure. Skip copy if the shared
+        // buffer is a storageless placeholder with no backing host/device memory.
+        const bool sharedHasCopyStorage =
+            sharedDb != nullptr && sharedDb->isValid() && !sharedDb->isClosed() &&
+            (dspHasDeviceMemory()
+                 ? ((sharedDb->isSpecialActual() && sharedDb->special() != nullptr) ||
+                    (sharedDb->isPrimaryActual() && sharedDb->primary() != nullptr))
+                 : (sharedDb->primary() != nullptr));
+        if (sharedHasCopyStorage) DataBuffer::memcpy(freshDb.get(), sharedDb, 0, 0, numElements);
       } catch (...) {
         if (switchDevice) AffinityManager::setCurrentNativeDevice(callerDevice);
         throw;

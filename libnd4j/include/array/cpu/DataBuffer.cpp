@@ -360,6 +360,9 @@ void memcpyWithT(DataBuffer* dst, DataBuffer* src, sd::LongType startingOffset, 
 
   auto* dstPtr = reinterpret_cast<int8_t*>(dst->primaryAtOffset<T>(dstOffset));
   const auto* srcPtr = reinterpret_cast<const int8_t*>(src->primaryAtOffset<T>(startingOffset));
+  if (dstPtr == nullptr || srcPtr == nullptr) {
+    THROW_EXCEPTION("DataBuffer::memcpy: missing primary copy storage");
+  }
   const uintptr_t dstAddr = reinterpret_cast<uintptr_t>(dstPtr);
   const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(srcPtr);
   const size_t nBytes = static_cast<size_t>(copyBytes);
