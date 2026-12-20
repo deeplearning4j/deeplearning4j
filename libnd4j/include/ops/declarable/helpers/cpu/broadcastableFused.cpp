@@ -44,11 +44,12 @@ static inline sd::LongType bfPhysicalThreads_(sd::LongType workItems, sd::LongTy
   const sd::LongType envMax =
       std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
   sd::LongType physMax = std::min<sd::LongType>(16, envMax);
-#if defined(__aarch64__) && !HAVE_ONEDNN
-  // On <=4-core ARM64 with OpenBLAS (whose workers spin between GEMMs), cap memory-bandwidth
-  // elementwise ops to 2 threads so they saturate LPDDR4 without colliding with OpenBLAS spinners.
-  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
-  if (kSmallArmOpenBlas) {
+#if defined(__aarch64__)
+  // On <=4-core single-cluster ARM64 (e.g. Raspberry Pi 4B with 1 MB shared L2 and one LPDDR4 channel),
+  // cap memory-bandwidth elementwise ops to 2 threads so they saturate LPDDR4 cleanly without 4-core
+  // barrier / unpinned-worker preemption contention across both OpenBLAS and oneDNN builds.
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmCluster) {
     physMax = std::min<sd::LongType>(physMax, 2);
   }
 #endif

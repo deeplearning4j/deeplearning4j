@@ -4967,6 +4967,12 @@ Status NativeDynamicShapePlan::executeSlot(
                                        allocDeviceFused, allocStreamFused,
                                        warmupAncestors(stepIdx), outputSlots_);
       }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+      if (output == nullptr && !firstPassColorFused && !outputEmpty &&
+          !DataTypeUtils::isS(primaryInput->dataType())) {
+        output = takeFromCpuSbsReusePool(outputShapeInfo, primaryInput->dataType(), ctorNullifyFused);
+      }
+#endif
       if (output == nullptr) {
         // Published through writeOutputSlot so the plan owns (and later frees) it.
         output = new NDArray(outputShapeInfo, true, LaunchContext::defaultContext(), ctorNullifyFused);
@@ -5024,13 +5030,15 @@ Status NativeDynamicShapePlan::executeSlot(
                             ? output->dataBuffer()->getLenInBytes()
                             : 0,
                         stream, "fused-chain-head");
-    // Populate intermediate chain slots with their OWN separate arrays.
-    // CRITICAL: do NOT alias intermediate slots to the final output pointer.
-    // The OpenVINO/OneDNN backend re-executes the segment and binds EACH slot's
-    // output buffer independently. If intermediate and final slots share the same
-    // NDArray, OV writes the intermediate result (e.g., add-only) on top of the
-    // final result (add+relu), corrupting it. Each slot needs its own buffer so
-    // the backend writes don't interfere.
+    // Populate intermediate chain slots with their OWN separate arrays only when
+    // a compiled segment backend (OpenVINO/OneDNN/Triton/GPU) may still inspect
+    // or re-execute the segment. On CPU with jitMode=off (3) or steady-state
+    // functional_replay (executeCount_ >= 2), nothing reads intermediate member
+    // slots, so skipping them avoids allocating and munmapping multi-MB unused
+    // buffers on every fused chain execution (e.g. HiFi-GAN add+div+leakyrelu).
+    const bool needFusedMemberBuffers =
+        sd::graph::dspHasDeviceMemory() || (static_cast<int>(jitMode_) != 3 && executeCount_ < 2);
+    if (needFusedMemberBuffers) {
     for (int ci = 0; ci < chainLength - 1; ci++) {
       const int chainSlotIdx = slot.fusedChain.fusedChainSlots[ci];
       const int chainOutputSlotIdx = slots_[chainSlotIdx].wiring.outputSlotIndices[0];
@@ -5083,6 +5091,7 @@ Status NativeDynamicShapePlan::executeSlot(
                                 : 0,
                             stream, "fused-chain-member");
       }
+    }
     }
 
     {

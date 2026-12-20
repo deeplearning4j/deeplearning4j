@@ -33,7 +33,7 @@
 #include <thread>
 #if defined(__aarch64__)
 #include <arm_neon.h>
-#elif defined(__AVX2__)
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #endif
 
@@ -46,31 +46,15 @@ namespace ops {
 
 namespace {
 
-static void lreluContigRangeF32_(const float* x, float* z, float alpha, sd::LongType start, sd::LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool lreluHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void lreluContigRangeAvx2F32_(
+    const float* x, float* z, float alpha, sd::LongType start, sd::LongType stop) {
   sd::LongType i = start;
-#if defined(__aarch64__)
-  const float32x4_t vZero = vdupq_n_f32(0.0f);
-  const float32x4_t vAlpha = vdupq_n_f32(alpha);
-  for (; i + 16 <= stop; i += 16) {
-    float32x4_t v0 = vld1q_f32(x + i + 0);
-    float32x4_t v1 = vld1q_f32(x + i + 4);
-    float32x4_t v2 = vld1q_f32(x + i + 8);
-    float32x4_t v3 = vld1q_f32(x + i + 12);
-    uint32x4_t m0 = vcltq_f32(v0, vZero);
-    uint32x4_t m1 = vcltq_f32(v1, vZero);
-    uint32x4_t m2 = vcltq_f32(v2, vZero);
-    uint32x4_t m3 = vcltq_f32(v3, vZero);
-    vst1q_f32(z + i + 0, vbslq_f32(m0, vmulq_f32(v0, vAlpha), v0));
-    vst1q_f32(z + i + 4, vbslq_f32(m1, vmulq_f32(v1, vAlpha), v1));
-    vst1q_f32(z + i + 8, vbslq_f32(m2, vmulq_f32(v2, vAlpha), v2));
-    vst1q_f32(z + i + 12, vbslq_f32(m3, vmulq_f32(v3, vAlpha), v3));
-  }
-  for (; i + 4 <= stop; i += 4) {
-    float32x4_t v = vld1q_f32(x + i);
-    uint32x4_t m = vcltq_f32(v, vZero);
-    vst1q_f32(z + i, vbslq_f32(m, vmulq_f32(v, vAlpha), v));
-  }
-#elif defined(__AVX2__)
   const __m256 vZero = _mm256_setzero_ps();
   const __m256 vAlpha = _mm256_set1_ps(alpha);
   for (; i + 32 <= stop; i += 32) {
@@ -92,6 +76,49 @@ static void lreluContigRangeF32_(const float* x, float* z, float alpha, sd::Long
     __m256 m = _mm256_cmp_ps(v, vZero, _CMP_LT_OQ);
     _mm256_storeu_ps(z + i, _mm256_blendv_ps(v, _mm256_mul_ps(v, vAlpha), m));
   }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = v < 0.0f ? (alpha * v) : v;
+  }
+}
+#endif
+
+static void lreluContigRangeF32_(const float* x, float* z, float alpha, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+#if defined(__aarch64__)
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vAlpha = vdupq_n_f32(alpha);
+  for (; i + 16 <= stop; i += 16) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    float32x4_t v0 = vld1q_f32(x + i + 0);
+    float32x4_t v1 = vld1q_f32(x + i + 4);
+    float32x4_t v2 = vld1q_f32(x + i + 8);
+    float32x4_t v3 = vld1q_f32(x + i + 12);
+    uint32x4_t m0 = vcltq_f32(v0, vZero);
+    uint32x4_t m1 = vcltq_f32(v1, vZero);
+    uint32x4_t m2 = vcltq_f32(v2, vZero);
+    uint32x4_t m3 = vcltq_f32(v3, vZero);
+    vst1q_f32(z + i + 0, vbslq_f32(m0, vmulq_f32(v0, vAlpha), v0));
+    vst1q_f32(z + i + 4, vbslq_f32(m1, vmulq_f32(v1, vAlpha), v1));
+    vst1q_f32(z + i + 8, vbslq_f32(m2, vmulq_f32(v2, vAlpha), v2));
+    vst1q_f32(z + i + 12, vbslq_f32(m3, vmulq_f32(v3, vAlpha), v3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    float32x4_t v = vld1q_f32(x + i);
+    uint32x4_t m = vcltq_f32(v, vZero);
+    vst1q_f32(z + i, vbslq_f32(m, vmulq_f32(v, vAlpha), v));
+  }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (lreluHasAvx2_()) {
+    lreluContigRangeAvx2F32_(x, z, alpha, start, stop);
+    return;
+  }
+  PRAGMA_OMP_SIMD
+  for (sd::LongType k = start; k < stop; ++k) {
+    const float v = x[k];
+    z[k] = v < 0.0f ? (alpha * v) : v;
+  }
+  return;
 #else
   PRAGMA_OMP_SIMD
   for (sd::LongType k = start; k < stop; ++k) {
@@ -119,9 +146,9 @@ static void lreluFastCpuF32_(const float* x, float* z, float alpha, sd::LongType
   const sd::LongType envMax =
       std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
   sd::LongType physMax = std::min<sd::LongType>(16, envMax);
-#if defined(__aarch64__) && !HAVE_ONEDNN
-  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
-  if (kSmallArmOpenBlas) {
+#if defined(__aarch64__)
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmCluster) {
     physMax = std::min<sd::LongType>(physMax, 2);
   }
 #endif

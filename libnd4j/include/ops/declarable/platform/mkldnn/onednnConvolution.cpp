@@ -134,6 +134,7 @@ namespace detail {
 int cpuWideSpinPoolMaxThreads();
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+size_t cpuLastLevelCacheBytes();
 }  // namespace detail
 namespace ops {
 namespace platforms {
@@ -1927,7 +1928,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   if (bS < 1 || iC < 1 || oC < 1 || iC > 2048 || oC > 2048 || z->sizeAt(0) != bS) return false;
   const uint64_t macs =
       static_cast<uint64_t>(oC) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(kW) * static_cast<uint64_t>(oW);
-  const bool widePath = (oW >= 512 && iC <= 256 && oC <= 256);
+  const bool widePath = (oW >= 512 && iC <= 512 && oC <= 512);
   const bool channelParallelPath = (!widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
   if (!widePath && !channelParallelPath) return false;
   if (x->lengthOf() != bS * iC * iW || z->lengthOf() != bS * oC * oW) return false;
@@ -2167,7 +2168,19 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       }
       wIm2Col = dstW;
     }
-    const LongType tileW = (iC <= 32) ? 256 : 128;
+    const size_t llcBytes = sd::detail::cpuLastLevelCacheBytes();
+    LongType tileW = (iC <= 32) ? 256 : 128;
+    const int initTasks = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oW / tileW))));
+    // Keep all active workers' im2col + output panels simultaneously inside the shared LLC
+    // (critical on 4-core Pi 4B Cortex-A72 where 4 cores share a single 1 MB L2 cache with no L3;
+    // on x86_64 with >=16 MB L3 this leaves tileW at 256/128 untouched).
+    const size_t perColTileBytes = static_cast<size_t>(Kfull + oC) * sizeof(float);
+    const size_t perThreadBudget = (llcBytes / 2u) / static_cast<size_t>(std::max(1, initTasks));
+    if (perColTileBytes > 0 && perThreadBudget < perColTileBytes * static_cast<size_t>(tileW)) {
+      LongType cappedW = static_cast<LongType>(perThreadBudget / perColTileBytes);
+      cappedW = (cappedW / 32) * 32;
+      tileW = std::max<LongType>(32, std::min<LongType>(tileW, cappedW));
+    }
     const int maxByWidth = static_cast<int>(std::max<LongType>(1, oW / tileW));
     const int nTasks = std::max(1, std::min(maxThreads, maxByWidth));
 
@@ -2286,15 +2299,19 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     wPtrA = transientPackedW.data();
   }
 
-  // Target ~192 KB active (in + out) working set per worker tile so output sub-tile stays L2-hot across all kW taps.
-  constexpr size_t kTargetL2Bytes = 192ULL * 1024ULL;
-  const size_t colPairBytes = static_cast<size_t>(iC + oC) * sizeof(float);
-  LongType rawSubTileW = static_cast<LongType>(kTargetL2Bytes / std::max<size_t>(1u, colPairBytes));
-  rawSubTileW = (rawSubTileW / 64) * 64;
-  const LongType subTileW = std::max<LongType>(64, std::min<LongType>(1024, rawSubTileW));
-
   const int maxByWidth = static_cast<int>(std::max<LongType>(1, oW / 64));
   const int nTasks = std::max(1, std::min(maxThreads, maxByWidth));
+
+  // Target ~192 KB active (in + out) working set per worker tile on private-L2/large-L3 CPUs,
+  // capped by (shared LLC / 2) / nTasks so all active workers fit simultaneously inside a small
+  // shared L2 (e.g. Raspberry Pi 4B's 1 MB shared L2 across 4 Cortex-A72 cores) without thrashing.
+  const size_t llcBytes = sd::detail::cpuLastLevelCacheBytes();
+  const size_t targetL2Bytes =
+      std::min<size_t>(192ULL * 1024ULL, std::max<size_t>(32ULL * 1024ULL, (llcBytes / 2u) / static_cast<size_t>(nTasks)));
+  const size_t colPairBytes = static_cast<size_t>(iC + oC) * sizeof(float);
+  LongType rawSubTileW = static_cast<LongType>(targetL2Bytes / std::max<size_t>(1u, colPairBytes));
+  rawSubTileW = (rawSubTileW / 64) * 64;
+  const LongType subTileW = std::max<LongType>(64, std::min<LongType>(1024, rawSubTileW));
 
   for (LongType b = 0; b < bS; ++b) {
     const float* inBatch = inBase + b * inBatchStride;

@@ -28,9 +28,12 @@
 #include <system/Environment.h>
 #include <algorithm>
 #include <cstdint>
+#include <thread>
 #include <type_traits>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #if NOT_EXCLUDED(OP_fused_elementwise_chain)
@@ -48,12 +51,29 @@ namespace {
 template <typename Fn>
 static void fusedChainRunSpinOrParallel_(LongType length, Fn&& fn) {
   if (length <= 0) return;
-  if (length <= 4096) {
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 32768;
+#else
+  constexpr LongType kInlineThreshold = 4096;
+#endif
+  if (length <= kInlineThreshold) {
     fn(0, length);
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
-  const int physMax = std::min(16, envMax);
+  int physMax = std::min(16, envMax);
+#if defined(__aarch64__)
+  // On <=4-core single-cluster ARM64 (e.g. Raspberry Pi 4B), memory-bandwidth-bound elementwise
+  // chains saturate LPDDR4 at 2 threads; 4 threads only add barrier & CFS preemption contention.
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmCluster) {
+    physMax = std::min(physMax, 2);
+  }
+#endif
+  if (physMax <= 1) {
+    fn(0, length);
+    return;
+  }
   using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
     FnT* fn;
@@ -104,9 +124,16 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_DIV:
     case FUSED_REVERSE_SUB:
     case FUSED_REVERSE_DIV:
+    case FUSED_SQUARED_SUB:
     case FUSED_NEG:
     case FUSED_ABS:
     case FUSED_SQUARE:
+    case FUSED_SQRT:
+    case FUSED_RECIPROCAL:
+    case FUSED_RELU:
+    case FUSED_RELU6:
+    case FUSED_LEAKY_RELU:
+    case FUSED_CLIP:
     case FUSED_TANH:
       return true;
     default:
@@ -224,6 +251,11 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
     const bool* secondaryIsConst, const float* secondaryConstVal,
     float clipLow, float clipHigh, LongType start, LongType stop) {
   const __m256 vSignMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vSix = _mm256_set1_ps(6.0f);
+  const __m256 vClipLow = _mm256_set1_ps(clipLow);
+  const __m256 vClipHigh = _mm256_set1_ps(clipHigh);
   __m256 scalarVec[FUSED_CHAIN_MAX_OPS];
   bool isScalarOp[FUSED_CHAIN_MAX_OPS];
   for (int m = 0; m < numOps; ++m) {
@@ -252,8 +284,8 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         s0 = _mm256_loadu_ps(secondary[m] + i);
         s1 = _mm256_loadu_ps(secondary[m] + i + 8);
       } else {
-        s0 = _mm256_setzero_ps();
-        s1 = _mm256_setzero_ps();
+        s0 = vZero;
+        s1 = vZero;
       }
       switch (codes[m]) {
         case FUSED_ADD:
@@ -280,6 +312,13 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = _mm256_div_ps(s0, v0);
           v1 = _mm256_div_ps(s1, v1);
           break;
+        case FUSED_SQUARED_SUB: {
+          __m256 d0 = _mm256_sub_ps(v0, s0);
+          __m256 d1 = _mm256_sub_ps(v1, s1);
+          v0 = _mm256_mul_ps(d0, d0);
+          v1 = _mm256_mul_ps(d1, d1);
+          break;
+        }
         case FUSED_NEG:
           v0 = _mm256_xor_ps(v0, vSignMask);
           v1 = _mm256_xor_ps(v1, vSignMask);
@@ -292,6 +331,36 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = _mm256_mul_ps(v0, v0);
           v1 = _mm256_mul_ps(v1, v1);
           break;
+        case FUSED_SQRT:
+          v0 = _mm256_sqrt_ps(v0);
+          v1 = _mm256_sqrt_ps(v1);
+          break;
+        case FUSED_RECIPROCAL:
+          v0 = _mm256_div_ps(vOne, v0);
+          v1 = _mm256_div_ps(vOne, v1);
+          break;
+        case FUSED_RELU:
+          v0 = _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ));
+          v1 = _mm256_blendv_ps(v1, vZero, _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ));
+          break;
+        case FUSED_RELU6: {
+          v0 = _mm256_blendv_ps(v0, s0, _mm256_cmp_ps(v0, s0, _CMP_LT_OQ));
+          v1 = _mm256_blendv_ps(v1, s1, _mm256_cmp_ps(v1, s1, _CMP_LT_OQ));
+          v0 = _mm256_blendv_ps(vSix, v0, _mm256_cmp_ps(v0, vSix, _CMP_LT_OQ));
+          v1 = _mm256_blendv_ps(vSix, v1, _mm256_cmp_ps(v1, vSix, _CMP_LT_OQ));
+          break;
+        }
+        case FUSED_LEAKY_RELU:
+          v0 = _mm256_blendv_ps(v0, _mm256_mul_ps(v0, s0), _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ));
+          v1 = _mm256_blendv_ps(v1, _mm256_mul_ps(v1, s1), _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ));
+          break;
+        case FUSED_CLIP: {
+          __m256 r0 = _mm256_blendv_ps(v0, vClipLow, _mm256_cmp_ps(v0, vClipLow, _CMP_LT_OQ));
+          __m256 r1 = _mm256_blendv_ps(v1, vClipLow, _mm256_cmp_ps(v1, vClipLow, _CMP_LT_OQ));
+          v0 = _mm256_blendv_ps(r0, vClipHigh, _mm256_cmp_ps(v0, vClipHigh, _CMP_GT_OQ));
+          v1 = _mm256_blendv_ps(r1, vClipHigh, _mm256_cmp_ps(v1, vClipHigh, _CMP_GT_OQ));
+          break;
+        }
         case FUSED_TANH:
           v0 = fusedChainTanh8F32Avx2_(v0);
           v1 = fusedChainTanh8F32Avx2_(v1);
@@ -306,7 +375,7 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
   for (; i + 8 <= stop; i += 8) {
     __m256 v = _mm256_loadu_ps(x + i);
     for (int m = 0; m < numOps; ++m) {
-      __m256 s = isScalarOp[m] ? scalarVec[m] : (secondary[m] != nullptr ? _mm256_loadu_ps(secondary[m] + i) : _mm256_setzero_ps());
+      __m256 s = isScalarOp[m] ? scalarVec[m] : (secondary[m] != nullptr ? _mm256_loadu_ps(secondary[m] + i) : vZero);
       switch (codes[m]) {
         case FUSED_ADD:         v = _mm256_add_ps(v, s); break;
         case FUSED_SUB:         v = _mm256_sub_ps(v, s); break;
@@ -314,14 +383,226 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         case FUSED_DIV:         v = _mm256_div_ps(v, s); break;
         case FUSED_REVERSE_SUB: v = _mm256_sub_ps(s, v); break;
         case FUSED_REVERSE_DIV: v = _mm256_div_ps(s, v); break;
+        case FUSED_SQUARED_SUB: { __m256 d = _mm256_sub_ps(v, s); v = _mm256_mul_ps(d, d); break; }
         case FUSED_NEG:         v = _mm256_xor_ps(v, vSignMask); break;
         case FUSED_ABS:         v = _mm256_andnot_ps(vSignMask, v); break;
         case FUSED_SQUARE:      v = _mm256_mul_ps(v, v); break;
+        case FUSED_SQRT:        v = _mm256_sqrt_ps(v); break;
+        case FUSED_RECIPROCAL:  v = _mm256_div_ps(vOne, v); break;
+        case FUSED_RELU:        v = _mm256_blendv_ps(v, vZero, _mm256_cmp_ps(v, vZero, _CMP_LT_OQ)); break;
+        case FUSED_RELU6:
+          v = _mm256_blendv_ps(v, s, _mm256_cmp_ps(v, s, _CMP_LT_OQ));
+          v = _mm256_blendv_ps(vSix, v, _mm256_cmp_ps(v, vSix, _CMP_LT_OQ));
+          break;
+        case FUSED_LEAKY_RELU:
+          v = _mm256_blendv_ps(v, _mm256_mul_ps(v, s), _mm256_cmp_ps(v, vZero, _CMP_LT_OQ));
+          break;
+        case FUSED_CLIP: {
+          __m256 r = _mm256_blendv_ps(v, vClipLow, _mm256_cmp_ps(v, vClipLow, _CMP_LT_OQ));
+          v = _mm256_blendv_ps(r, vClipHigh, _mm256_cmp_ps(v, vClipHigh, _CMP_GT_OQ));
+          break;
+        }
         case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
         default: break;
       }
     }
     _mm256_storeu_ps(z + i, v);
+  }
+  for (; i < stop; ++i) {
+    float value = x[i];
+    for (int m = 0; m < numOps; ++m) {
+      float operand = 0.0f;
+      if (secondary[m] != nullptr) {
+        operand = secondaryScalar[m] ? secondary[m][0] : secondary[m][i];
+      } else if (secondaryIsConst[m]) {
+        operand = secondaryConstVal[m];
+      }
+      value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+    }
+    z[i] = value;
+  }
+}
+#elif defined(__aarch64__)
+static bool fusedChainOpSupportedNeonF32_(int code) {
+  switch (code) {
+    case FUSED_ADD:
+    case FUSED_SUB:
+    case FUSED_MUL:
+    case FUSED_DIV:
+    case FUSED_REVERSE_SUB:
+    case FUSED_REVERSE_DIV:
+    case FUSED_SQUARED_SUB:
+    case FUSED_NEG:
+    case FUSED_ABS:
+    case FUSED_SQUARE:
+    case FUSED_SQRT:
+    case FUSED_RECIPROCAL:
+    case FUSED_RELU:
+    case FUSED_RELU6:
+    case FUSED_LEAKY_RELU:
+    case FUSED_CLIP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static void fusedChainLinearRangeNeonF32_(
+    const float* x, float* z, const int* codes, int numOps,
+    const float* const* secondary, const bool* secondaryScalar,
+    const bool* secondaryIsConst, const float* secondaryConstVal,
+    float clipLow, float clipHigh, LongType start, LongType stop) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vSix = vdupq_n_f32(6.0f);
+  const float32x4_t vClipLow = vdupq_n_f32(clipLow);
+  const float32x4_t vClipHigh = vdupq_n_f32(clipHigh);
+  float32x4_t scalarVec[FUSED_CHAIN_MAX_OPS];
+  bool isScalarOp[FUSED_CHAIN_MAX_OPS];
+  for (int m = 0; m < numOps; ++m) {
+    if (secondary[m] != nullptr && secondaryScalar[m]) {
+      scalarVec[m] = vdupq_n_f32(secondary[m][0]);
+      isScalarOp[m] = true;
+    } else if (secondaryIsConst[m]) {
+      scalarVec[m] = vdupq_n_f32(secondaryConstVal[m]);
+      isScalarOp[m] = true;
+    } else {
+      scalarVec[m] = vZero;
+      isScalarOp[m] = false;
+    }
+  }
+
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    __builtin_prefetch(x + i + 64, 0, 0);
+    float32x4_t v0 = vld1q_f32(x + i);
+    float32x4_t v1 = vld1q_f32(x + i + 4);
+    for (int m = 0; m < numOps; ++m) {
+      float32x4_t s0, s1;
+      if (isScalarOp[m]) {
+        s0 = scalarVec[m];
+        s1 = scalarVec[m];
+      } else if (secondary[m] != nullptr) {
+        s0 = vld1q_f32(secondary[m] + i);
+        s1 = vld1q_f32(secondary[m] + i + 4);
+      } else {
+        s0 = vZero;
+        s1 = vZero;
+      }
+      switch (codes[m]) {
+        case FUSED_ADD:
+          v0 = vaddq_f32(v0, s0);
+          v1 = vaddq_f32(v1, s1);
+          break;
+        case FUSED_SUB:
+          v0 = vsubq_f32(v0, s0);
+          v1 = vsubq_f32(v1, s1);
+          break;
+        case FUSED_MUL:
+          v0 = vmulq_f32(v0, s0);
+          v1 = vmulq_f32(v1, s1);
+          break;
+        case FUSED_DIV:
+          v0 = vdivq_f32(v0, s0);
+          v1 = vdivq_f32(v1, s1);
+          break;
+        case FUSED_REVERSE_SUB:
+          v0 = vsubq_f32(s0, v0);
+          v1 = vsubq_f32(s1, v1);
+          break;
+        case FUSED_REVERSE_DIV:
+          v0 = vdivq_f32(s0, v0);
+          v1 = vdivq_f32(s1, v1);
+          break;
+        case FUSED_SQUARED_SUB: {
+          float32x4_t d0 = vsubq_f32(v0, s0);
+          float32x4_t d1 = vsubq_f32(v1, s1);
+          v0 = vmulq_f32(d0, d0);
+          v1 = vmulq_f32(d1, d1);
+          break;
+        }
+        case FUSED_NEG:
+          v0 = vnegq_f32(v0);
+          v1 = vnegq_f32(v1);
+          break;
+        case FUSED_ABS:
+          v0 = vabsq_f32(v0);
+          v1 = vabsq_f32(v1);
+          break;
+        case FUSED_SQUARE:
+          v0 = vmulq_f32(v0, v0);
+          v1 = vmulq_f32(v1, v1);
+          break;
+        case FUSED_SQRT:
+          v0 = vsqrtq_f32(v0);
+          v1 = vsqrtq_f32(v1);
+          break;
+        case FUSED_RECIPROCAL:
+          v0 = vdivq_f32(vOne, v0);
+          v1 = vdivq_f32(vOne, v1);
+          break;
+        case FUSED_RELU:
+          v0 = vbslq_f32(vcltq_f32(v0, vZero), vZero, v0);
+          v1 = vbslq_f32(vcltq_f32(v1, vZero), vZero, v1);
+          break;
+        case FUSED_RELU6:
+          v0 = vbslq_f32(vcltq_f32(v0, s0), s0, v0);
+          v1 = vbslq_f32(vcltq_f32(v1, s1), s1, v1);
+          v0 = vbslq_f32(vcltq_f32(v0, vSix), v0, vSix);
+          v1 = vbslq_f32(vcltq_f32(v1, vSix), v1, vSix);
+          break;
+        case FUSED_LEAKY_RELU:
+          v0 = vbslq_f32(vcltq_f32(v0, vZero), vmulq_f32(v0, s0), v0);
+          v1 = vbslq_f32(vcltq_f32(v1, vZero), vmulq_f32(v1, s1), v1);
+          break;
+        case FUSED_CLIP: {
+          float32x4_t r0 = vbslq_f32(vcltq_f32(v0, vClipLow), vClipLow, v0);
+          float32x4_t r1 = vbslq_f32(vcltq_f32(v1, vClipLow), vClipLow, v1);
+          v0 = vbslq_f32(vcgtq_f32(v0, vClipHigh), vClipHigh, r0);
+          v1 = vbslq_f32(vcgtq_f32(v1, vClipHigh), vClipHigh, r1);
+          break;
+        }
+        default:
+          break;
+      }
+    }
+    vst1q_f32(z + i, v0);
+    vst1q_f32(z + i + 4, v1);
+  }
+  for (; i + 4 <= stop; i += 4) {
+    float32x4_t v = vld1q_f32(x + i);
+    for (int m = 0; m < numOps; ++m) {
+      float32x4_t s = isScalarOp[m] ? scalarVec[m] : (secondary[m] != nullptr ? vld1q_f32(secondary[m] + i) : vZero);
+      switch (codes[m]) {
+        case FUSED_ADD:         v = vaddq_f32(v, s); break;
+        case FUSED_SUB:         v = vsubq_f32(v, s); break;
+        case FUSED_MUL:         v = vmulq_f32(v, s); break;
+        case FUSED_DIV:         v = vdivq_f32(v, s); break;
+        case FUSED_REVERSE_SUB: v = vsubq_f32(s, v); break;
+        case FUSED_REVERSE_DIV: v = vdivq_f32(s, v); break;
+        case FUSED_SQUARED_SUB: { float32x4_t d = vsubq_f32(v, s); v = vmulq_f32(d, d); break; }
+        case FUSED_NEG:         v = vnegq_f32(v); break;
+        case FUSED_ABS:         v = vabsq_f32(v); break;
+        case FUSED_SQUARE:      v = vmulq_f32(v, v); break;
+        case FUSED_SQRT:        v = vsqrtq_f32(v); break;
+        case FUSED_RECIPROCAL:  v = vdivq_f32(vOne, v); break;
+        case FUSED_RELU:        v = vbslq_f32(vcltq_f32(v, vZero), vZero, v); break;
+        case FUSED_RELU6:
+          v = vbslq_f32(vcltq_f32(v, s), s, v);
+          v = vbslq_f32(vcltq_f32(v, vSix), v, vSix);
+          break;
+        case FUSED_LEAKY_RELU:
+          v = vbslq_f32(vcltq_f32(v, vZero), vmulq_f32(v, s), v);
+          break;
+        case FUSED_CLIP: {
+          float32x4_t r = vbslq_f32(vcltq_f32(v, vClipLow), vClipLow, v);
+          v = vbslq_f32(vcgtq_f32(v, vClipHigh), vClipHigh, r);
+          break;
+        }
+        default: break;
+      }
+    }
+    vst1q_f32(z + i, v);
   }
   for (; i < stop; ++i) {
     float value = x[i];
@@ -399,6 +680,25 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
       if (allAvx2) {
         fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
           fusedChainLinearRangeAvx2F32_(x, z, codes, numOps, secondary, secondaryScalar,
+                                        secondaryIsConst, secondaryConstVal, clipLow, clipHigh, start, stop);
+        });
+        return;
+      }
+    }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    if (linear && length >= 4) {
+      bool allNeon = true;
+      for (int m = 0; m < numOps; ++m) {
+        if (!fusedChainOpSupportedNeonF32_(codes[m])) {
+          allNeon = false;
+          break;
+        }
+      }
+      if (allNeon) {
+        fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
+          fusedChainLinearRangeNeonF32_(x, z, codes, numOps, secondary, secondaryScalar,
                                         secondaryIsConst, secondaryConstVal, clipLow, clipHigh, start, stop);
         });
         return;
