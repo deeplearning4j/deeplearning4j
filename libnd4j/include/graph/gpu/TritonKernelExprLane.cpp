@@ -8115,6 +8115,11 @@ enum class CpuDirectElemwiseOp : uint8_t {
   TANH = 8,
   EXP = 9,
   CAST = 10,
+  SIN = 11,
+  COS = 12,
+  SQUARE = 13,
+  POW = 14,
+  LEAKYRELU = 15,
 };
 
 enum class CpuDirectRhsKind : uint8_t {
@@ -8678,6 +8683,11 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       case CpuDirectElemwiseOp::TANH:
       case CpuDirectElemwiseOp::EXP:
       case CpuDirectElemwiseOp::CAST:
+      case CpuDirectElemwiseOp::SIN:
+      case CpuDirectElemwiseOp::COS:
+      case CpuDirectElemwiseOp::SQUARE:
+      case CpuDirectElemwiseOp::POW:
+      case CpuDirectElemwiseOp::LEAKYRELU:
         break;
     }
     return lhs;
@@ -9059,6 +9069,13 @@ enum class CpuDirectChainOperandKind : uint8_t {
   KERNEL_SCALAR = 2,
   CONST = 3,
   INTERNAL = 4,
+  KERNEL_ROW_BROADCAST = 5,
+};
+
+enum class CpuDirectChainInputKind : uint8_t {
+  TENSOR = 0,
+  SCALAR = 1,
+  ROW_BROADCAST = 2,
 };
 
 struct CpuDirectChainOperand {
@@ -9078,13 +9095,20 @@ struct CpuDirectChainStep {
 struct CpuDirectElemwiseChainSpec {
   DataType computeType = DataType::FLOAT32;
   int64_t totalElems = 0;
+  int64_t outerRows = 1;
+  int64_t innerCols = 1;
   int64_t gridX = 1;
   bool useWideIndex = false;
+  bool hasRowBroadcast = false;
   bool hasTranscendental = false;
+  bool needsZero = false;
   bool needsTanh = false;
   bool needsExp = false;
   bool needsLog1p = false;
-  std::vector<bool> inputIsScalar;
+  bool needsSin = false;
+  bool needsCos = false;
+  bool needsPow = false;
+  std::vector<CpuDirectChainInputKind> inputKinds;
   std::vector<DataType> inputTypes;
   std::vector<DataType> outputTypes;
   std::vector<CpuDirectChainStep> steps;
@@ -9160,8 +9184,10 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
     spec.outputTypes.push_back(ko.type);
   }
 
-  spec.inputIsScalar.reserve(kernel.inputs.size());
+  spec.inputKinds.reserve(kernel.inputs.size());
   spec.inputTypes.reserve(kernel.inputs.size());
+  int64_t sharedOuterRows = 0;
+  int64_t sharedInnerCols = 0;
   for (const kernelspec::SlotOperand& ki : kernel.inputs) {
     if (ki.liveType != DataType::UNKNOWN || ki.role == kernelspec::OperandRole::RUNTIME_STATE ||
         ki.role == kernelspec::OperandRole::STATUS_RECORD || !validOperandType(ki.type)) {
@@ -9173,13 +9199,54 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       kiElems *= dim;
     }
     if (ki.shape == space && sameOrder(ki)) {
-      spec.inputIsScalar.push_back(false);
+      spec.inputKinds.push_back(CpuDirectChainInputKind::TENSOR);
     } else if (kiElems == 1) {
-      spec.inputIsScalar.push_back(true);
+      spec.inputKinds.push_back(CpuDirectChainInputKind::SCALAR);
+    } else if (outC && isContigPackedC_(ki.shape, ki.strides) && ki.shape.size() <= space.size()) {
+      const size_t rank = space.size();
+      const size_t pad = rank - ki.shape.size();
+      std::vector<LongType> kiPad(rank, 1);
+      for (size_t i = 0; i < ki.shape.size(); ++i) kiPad[pad + i] = ki.shape[i];
+      for (size_t i = 0; i < rank; ++i) {
+        if (kiPad[i] != space[i] && kiPad[i] != 1) return false;
+      }
+      bool matchedRow = false;
+      for (size_t split = 1; split < rank; ++split) {
+        bool okRow = true;
+        for (size_t i = 0; i < split; ++i) {
+          if (kiPad[i] != space[i]) { okRow = false; break; }
+        }
+        for (size_t i = split; okRow && i < rank; ++i) {
+          if (kiPad[i] != 1) { okRow = false; break; }
+        }
+        if (okRow) {
+          int64_t o = 1, inn = 1;
+          for (size_t i = 0; i < split; ++i) o *= space[i];
+          for (size_t i = split; i < rank; ++i) inn *= space[i];
+          if (o > 1 && inn > 1 && o == kiElems) {
+            if (sharedOuterRows == 0) {
+              sharedOuterRows = o;
+              sharedInnerCols = inn;
+            } else if (sharedOuterRows != o || sharedInnerCols != inn) {
+              return false;
+            }
+            spec.inputKinds.push_back(CpuDirectChainInputKind::ROW_BROADCAST);
+            spec.hasRowBroadcast = true;
+            matchedRow = true;
+            break;
+          }
+        }
+      }
+      if (!matchedRow) return false;
     } else {
       return false;
     }
     spec.inputTypes.push_back(ki.type);
+  }
+  if (spec.hasRowBroadcast) {
+    if (sharedOuterRows < 8 && total >= 65536) return false;
+    spec.outerRows = sharedOuterRows;
+    spec.innerCols = sharedInnerCols;
   }
 
   spec.steps.reserve(members.size());
@@ -9207,9 +9274,12 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
         return true;
       }
       if (rs.argument < 0 || static_cast<size_t>(rs.argument) >= kernel.inputs.size()) return false;
-      outOpnd.kind = spec.inputIsScalar[static_cast<size_t>(rs.argument)]
+      const CpuDirectChainInputKind ik = spec.inputKinds[static_cast<size_t>(rs.argument)];
+      outOpnd.kind = (ik == CpuDirectChainInputKind::SCALAR)
                          ? CpuDirectChainOperandKind::KERNEL_SCALAR
-                         : CpuDirectChainOperandKind::KERNEL_TENSOR;
+                         : (ik == CpuDirectChainInputKind::ROW_BROADCAST
+                                ? CpuDirectChainOperandKind::KERNEL_ROW_BROADCAST
+                                : CpuDirectChainOperandKind::KERNEL_TENSOR);
       outOpnd.index = rs.argument;
       return true;
     };
@@ -9280,6 +9350,21 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       op = CpuDirectElemwiseOp::SWISH_MUL;
       spec.hasTranscendental = true;
       spec.needsExp = true;
+    } else if (name == "sin" || name == "Sin") {
+      op = CpuDirectElemwiseOp::SIN;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsSin = true;
+    } else if (name == "cos" || name == "Cosine") {
+      op = CpuDirectElemwiseOp::COS;
+      isUnary = true;
+      spec.hasTranscendental = true;
+      spec.needsCos = true;
+    } else if (name == "Pow" || name == "pow" || name == "pow_scalar") {
+      op = CpuDirectElemwiseOp::POW;
+    } else if (name == "leakyrelu" || name == "LeakyRELU") {
+      op = CpuDirectElemwiseOp::LEAKYRELU;
+      spec.needsZero = true;
     } else {
       return false;
     }
@@ -9306,11 +9391,28 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
     step.kernelOutIdx = kOutIdx;
     if (!resolveOperand(d.map.inputs[0], step.arg0)) return false;
     if (!isUnary && !resolveOperand(d.map.inputs[1], step.arg1)) return false;
+    if (step.op == CpuDirectElemwiseOp::POW) {
+      bool knownSquare = (step.arg1.kind == CpuDirectChainOperandKind::CONST && step.arg1.constant == 2.0);
+      if (!knownSquare && step.arg1.kind == CpuDirectChainOperandKind::KERNEL_SCALAR) {
+        const auto& expKi = kernel.inputs[static_cast<size_t>(step.arg1.index)];
+        if (expKi.valuesKnown && expKi.values.size() == 1 && expKi.values[0] == 2.0) {
+          knownSquare = true;
+        }
+      }
+      if (knownSquare) {
+        step.op = CpuDirectElemwiseOp::SQUARE;
+        step.arg1 = CpuDirectChainOperand{};
+      } else {
+        spec.hasTranscendental = true;
+        spec.needsPow = true;
+      }
+    }
 
     if (op == CpuDirectElemwiseOp::SWISH_MUL) {
       DataType gateType = DataType::UNKNOWN;
       if (step.arg0.kind == CpuDirectChainOperandKind::KERNEL_TENSOR ||
-          step.arg0.kind == CpuDirectChainOperandKind::KERNEL_SCALAR) {
+          step.arg0.kind == CpuDirectChainOperandKind::KERNEL_SCALAR ||
+          step.arg0.kind == CpuDirectChainOperandKind::KERNEL_ROW_BROADCAST) {
         gateType = spec.inputTypes[static_cast<size_t>(step.arg0.index)];
       } else if (step.arg0.kind == CpuDirectChainOperandKind::INTERNAL) {
         gateType = spec.steps[static_cast<size_t>(step.arg0.index)].outType;
@@ -9332,7 +9434,11 @@ bool planCpuDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& memb
       spec.gridX = std::min<int64_t>(8, (total + 1023) / 1024);
     }
   } else {
-    spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(8, (total + 4095) / 4096);
+    const int64_t maxGrid = (total >= 65536) ? 16 : 8;
+    spec.gridX = (total <= 8192) ? 1 : std::min<int64_t>(maxGrid, (total + 4095) / 4096);
+  }
+  if (spec.hasRowBroadcast) {
+    spec.gridX = std::max<int64_t>(1, std::min<int64_t>(spec.gridX, spec.outerRows));
   }
   spec.useWideIndex = total > 2147483647LL;
   return true;
@@ -9475,6 +9581,9 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
   mlir::func::FuncOp tanhFn;
   mlir::func::FuncOp expFn;
   mlir::func::FuncOp log1pFn;
+  mlir::func::FuncOp sinFn;
+  mlir::func::FuncOp cosFn;
+  mlir::func::FuncOp powFn;
   if (spec.needsTanh) {
     tanhFn = b.create<mlir::func::FuncOp>(loc, isF64 ? "tanh" : "sd_tanhf",
                                           b.getFunctionType({compScalarTy}, {compScalarTy}));
@@ -9489,6 +9598,21 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
     log1pFn = b.create<mlir::func::FuncOp>(loc, isF64 ? "log1p" : "log1pf",
                                            b.getFunctionType({compScalarTy}, {compScalarTy}));
     log1pFn.setPrivate();
+  }
+  if (spec.needsSin) {
+    sinFn = b.create<mlir::func::FuncOp>(loc, isF64 ? "sin" : "sinf",
+                                         b.getFunctionType({compScalarTy}, {compScalarTy}));
+    sinFn.setPrivate();
+  }
+  if (spec.needsCos) {
+    cosFn = b.create<mlir::func::FuncOp>(loc, isF64 ? "cos" : "cosf",
+                                         b.getFunctionType({compScalarTy}, {compScalarTy}));
+    cosFn.setPrivate();
+  }
+  if (spec.needsPow) {
+    powFn = b.create<mlir::func::FuncOp>(loc, isF64 ? "pow" : "powf",
+                                         b.getFunctionType({compScalarTy, compScalarTy}, {compScalarTy}));
+    powFn.setPrivate();
   }
 
   const bool canVectorizeChain = !spec.hasTranscendental || (!isF64 && !spec.needsLog1p);
@@ -9512,13 +9636,19 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
   std::vector<mlir::Value> ptrIn(numInputs);
   std::vector<mlir::Value> hoistedScalars(numInputs);
   std::vector<mlir::Value> hoistedVecs(numInputs);
+  std::vector<mlir::Value> hoistedScalarIsTwo(numInputs);
+  mlir::Value cTwoScalar = spec.needsPow ? cFloatScalar(2.0) : mlir::Value();
   for (size_t k = 0; k < numInputs; ++k) {
     ptrIn[k] = loadTablePtr(static_cast<int>(k));
-    if (spec.inputIsScalar[k]) {
+    if (spec.inputKinds[k] == CpuDirectChainInputKind::SCALAR) {
       mlir::Value rawS = b.create<mlir::LLVM::LoadOp>(loc, storageElemTy(spec.inputTypes[k]), ptrIn[k], /*alignment=*/1);
       hoistedScalars[k] = widenScalar(rawS, spec.inputTypes[k]);
       if (canVectorizeChain) {
         hoistedVecs[k] = b.create<mlir::vector::BroadcastOp>(loc, vCompTy, hoistedScalars[k]);
+      }
+      if (spec.needsPow) {
+        hoistedScalarIsTwo[k] =
+            b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OEQ, hoistedScalars[k], cTwoScalar);
       }
     }
   }
@@ -9527,35 +9657,12 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
     ptrOut[o] = loadTablePtr(static_cast<int>(numInputs + o));
   }
 
-  mlir::Value startIdx;
-  mlir::Value endIdx;
-  if (spec.gridX == 1) {
-    startIdx = cIdx(0);
-    endIdx = cIdx(spec.totalElems);
-  } else {
-    const int64_t chunkAlign = spec.hasTranscendental ? 16 : vecW;
-    const int64_t totalBlocks = (spec.totalElems + chunkAlign - 1) / chunkAlign;
-    mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
-    mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
-    mlir::Value totalBlocksIdx = cIdx(totalBlocks);
-    mlir::Value gridIdx = cIdx(spec.gridX);
-    mlir::Value totalIdx = cIdx(spec.totalElems);
-    mlir::Value blkStart = b.create<mlir::arith::DivUIOp>(
-        loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalBlocksIdx), gridIdx);
-    mlir::Value blkEnd = b.create<mlir::arith::DivUIOp>(
-        loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalBlocksIdx), gridIdx);
-    startIdx =
-        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkStart, cIdx(chunkAlign)), totalIdx);
-    endIdx =
-        b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkEnd, cIdx(chunkAlign)), totalIdx);
-  }
-
-  mlir::Value cZero = spec.hasTranscendental ? cFloatScalar(0.0) : mlir::Value();
+  mlir::Value cZero = (spec.hasTranscendental || spec.needsZero) ? cFloatScalar(0.0) : mlir::Value();
   mlir::Value cOne = spec.hasTranscendental ? cFloatScalar(1.0) : mlir::Value();
   mlir::Value cNeg88 = spec.hasTranscendental ? cFloatScalar(-88.0) : mlir::Value();
   mlir::Value cPos88 = spec.hasTranscendental ? cFloatScalar(88.0) : mlir::Value();
 
-  auto emitScalarBody = [&](mlir::Value elemOff) {
+  auto emitScalarBody = [&](mlir::Value elemOff, const std::vector<mlir::Value>& rowScalars) {
     std::vector<mlir::Value> cachedTensor(numInputs);
     std::vector<mlir::Value> stepVals(spec.steps.size());
     auto getScalarOpnd = [&](const CpuDirectChainOperand& opnd) -> mlir::Value {
@@ -9573,6 +9680,8 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         }
         case CpuDirectChainOperandKind::KERNEL_SCALAR:
           return hoistedScalars[static_cast<size_t>(opnd.index)];
+        case CpuDirectChainOperandKind::KERNEL_ROW_BROADCAST:
+          return rowScalars[static_cast<size_t>(opnd.index)];
         case CpuDirectChainOperandKind::CONST:
           return cFloatScalar(opnd.constant);
         case CpuDirectChainOperandKind::INTERNAL:
@@ -9607,6 +9716,39 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         case CpuDirectElemwiseOp::CAST:
           res = a;
           break;
+        case CpuDirectElemwiseOp::SIN:
+          res = b.create<mlir::func::CallOp>(loc, sinFn, mlir::ValueRange{a}).getResult(0);
+          break;
+        case CpuDirectElemwiseOp::COS:
+          res = b.create<mlir::func::CallOp>(loc, cosFn, mlir::ValueRange{a}).getResult(0);
+          break;
+        case CpuDirectElemwiseOp::SQUARE:
+          res = b.create<mlir::arith::MulFOp>(loc, a, a);
+          break;
+        case CpuDirectElemwiseOp::POW:
+          if (st.arg1.kind == CpuDirectChainOperandKind::KERNEL_SCALAR &&
+              hoistedScalarIsTwo[static_cast<size_t>(st.arg1.index)]) {
+            auto ifSq = b.create<mlir::scf::IfOp>(loc, mlir::TypeRange{compScalarTy},
+                                                  hoistedScalarIsTwo[static_cast<size_t>(st.arg1.index)],
+                                                  /*withElseRegion=*/true);
+            b.setInsertionPointToStart(ifSq.thenBlock());
+            b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{b.create<mlir::arith::MulFOp>(loc, a, a)});
+            b.setInsertionPointToStart(ifSq.elseBlock());
+            b.create<mlir::scf::YieldOp>(
+                loc, mlir::ValueRange{b.create<mlir::func::CallOp>(loc, powFn, mlir::ValueRange{a, rhs}).getResult(0)});
+            b.setInsertionPointAfter(ifSq);
+            res = ifSq.getResult(0);
+          } else {
+            res = b.create<mlir::func::CallOp>(loc, powFn, mlir::ValueRange{a, rhs}).getResult(0);
+          }
+          break;
+        case CpuDirectElemwiseOp::LEAKYRELU: {
+          mlir::Value alphaS = storageRoundScalar(rhs, st.outType);
+          mlir::Value ltZero = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, a, cZero);
+          mlir::Value negBranch = b.create<mlir::arith::MulFOp>(loc, alphaS, a);
+          res = b.create<mlir::arith::SelectOp>(loc, ltZero, negBranch, a);
+          break;
+        }
         case CpuDirectElemwiseOp::TANH:
           res = b.create<mlir::func::CallOp>(loc, tanhFn, mlir::ValueRange{a}).getResult(0);
           break;
@@ -9662,29 +9804,18 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
     }
   };
 
-  if (!canVectorizeChain) {
-    auto loopS = b.create<mlir::scf::ForOp>(loc, startIdx, endIdx, cIdx(1));
-    b.setInsertionPointToStart(loopS.getBody());
-    emitScalarBody(idxToI64(loopS.getInductionVar()));
-    b.setInsertionPointAfter(loopS);
-  } else {
-    mlir::Value vOne = spec.hasTranscendental ? cFloatVec(1.0) : mlir::Value();
-    mlir::Value vNeg88 = spec.hasTranscendental ? cFloatVec(-88.0) : mlir::Value();
-    mlir::Value vPos88 = spec.hasTranscendental ? cFloatVec(88.0) : mlir::Value();
-    auto clampVec = [&](mlir::Value x, mlir::Value lo, mlir::Value hi) -> mlir::Value {
-      mlir::Value ltLo = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, x, lo);
-      mlir::Value s1 = b.create<mlir::arith::SelectOp>(loc, ltLo, lo, x);
-      mlir::Value gtHi = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hi);
-      return b.create<mlir::arith::SelectOp>(loc, gtHi, hi, s1);
-    };
-    mlir::Value lenIdx = b.create<mlir::arith::SubIOp>(loc, endIdx, startIdx);
-    mlir::Value nV =
-        b.create<mlir::arith::MulIOp>(loc, b.create<mlir::arith::DivUIOp>(loc, lenIdx, cIdx(vecW)), cIdx(vecW));
-    mlir::Value endV = b.create<mlir::arith::AddIOp>(loc, startIdx, nV);
+  mlir::Value vZero = (canVectorizeChain && (spec.hasTranscendental || spec.needsZero)) ? cFloatVec(0.0) : mlir::Value();
+  mlir::Value vOne = (canVectorizeChain && spec.hasTranscendental) ? cFloatVec(1.0) : mlir::Value();
+  mlir::Value vNeg88 = (canVectorizeChain && spec.hasTranscendental) ? cFloatVec(-88.0) : mlir::Value();
+  mlir::Value vPos88 = (canVectorizeChain && spec.hasTranscendental) ? cFloatVec(88.0) : mlir::Value();
+  auto clampVec = [&](mlir::Value x, mlir::Value lo, mlir::Value hi) -> mlir::Value {
+    mlir::Value ltLo = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, x, lo);
+    mlir::Value s1 = b.create<mlir::arith::SelectOp>(loc, ltLo, lo, x);
+    mlir::Value gtHi = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OGT, x, hi);
+    return b.create<mlir::arith::SelectOp>(loc, gtHi, hi, s1);
+  };
 
-    auto loopV = b.create<mlir::scf::ForOp>(loc, startIdx, endV, cIdx(vecW));
-    b.setInsertionPointToStart(loopV.getBody());
-    mlir::Value iV = idxToI64(loopV.getInductionVar());
+  auto emitVecBody = [&](mlir::Value iV, const std::vector<mlir::Value>& rowVecs) {
     std::vector<mlir::Value> cachedVec(numInputs);
     std::vector<mlir::Value> stepVecVals(spec.steps.size());
     auto getVecOpnd = [&](const CpuDirectChainOperand& opnd) -> mlir::Value {
@@ -9702,6 +9833,8 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         }
         case CpuDirectChainOperandKind::KERNEL_SCALAR:
           return hoistedVecs[static_cast<size_t>(opnd.index)];
+        case CpuDirectChainOperandKind::KERNEL_ROW_BROADCAST:
+          return rowVecs[static_cast<size_t>(opnd.index)];
         case CpuDirectChainOperandKind::CONST:
           return cFloatVec(opnd.constant);
         case CpuDirectChainOperandKind::INTERNAL:
@@ -9710,6 +9843,25 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
           break;
       }
       return mlir::Value();
+    };
+    auto applyUnaryLibmVec = [&](mlir::func::FuncOp fn, mlir::Value xVec) -> mlir::Value {
+      mlir::Value acc = b.create<mlir::LLVM::UndefOp>(loc, vCompTy);
+      for (int64_t lane = 0; lane < vecW; ++lane) {
+        mlir::Value elem = b.create<mlir::vector::ExtractOp>(loc, xVec, llvm::ArrayRef<int64_t>{lane}).getResult();
+        mlir::Value called = b.create<mlir::func::CallOp>(loc, fn, mlir::ValueRange{elem}).getResult(0);
+        acc = b.create<mlir::vector::InsertOp>(loc, called, acc, llvm::ArrayRef<int64_t>{lane});
+      }
+      return acc;
+    };
+    auto applyBinaryLibmVec = [&](mlir::func::FuncOp fn, mlir::Value aVec, mlir::Value bVec) -> mlir::Value {
+      mlir::Value acc = b.create<mlir::LLVM::UndefOp>(loc, vCompTy);
+      for (int64_t lane = 0; lane < vecW; ++lane) {
+        mlir::Value ea = b.create<mlir::vector::ExtractOp>(loc, aVec, llvm::ArrayRef<int64_t>{lane}).getResult();
+        mlir::Value eb = b.create<mlir::vector::ExtractOp>(loc, bVec, llvm::ArrayRef<int64_t>{lane}).getResult();
+        mlir::Value called = b.create<mlir::func::CallOp>(loc, fn, mlir::ValueRange{ea, eb}).getResult(0);
+        acc = b.create<mlir::vector::InsertOp>(loc, called, acc, llvm::ArrayRef<int64_t>{lane});
+      }
+      return acc;
     };
     MlirVectorF32CompositionLane vecMath{b, loc, vF32Ty, vI32Ty};
     for (size_t s = 0; s < spec.steps.size(); ++s) {
@@ -9736,6 +9888,38 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
         case CpuDirectElemwiseOp::CAST:
           res = a;
           break;
+        case CpuDirectElemwiseOp::SIN:
+          res = applyUnaryLibmVec(sinFn, a);
+          break;
+        case CpuDirectElemwiseOp::COS:
+          res = applyUnaryLibmVec(cosFn, a);
+          break;
+        case CpuDirectElemwiseOp::SQUARE:
+          res = b.create<mlir::arith::MulFOp>(loc, a, a);
+          break;
+        case CpuDirectElemwiseOp::POW:
+          if (st.arg1.kind == CpuDirectChainOperandKind::KERNEL_SCALAR &&
+              hoistedScalarIsTwo[static_cast<size_t>(st.arg1.index)]) {
+            auto ifSq = b.create<mlir::scf::IfOp>(loc, mlir::TypeRange{vCompTy},
+                                                  hoistedScalarIsTwo[static_cast<size_t>(st.arg1.index)],
+                                                  /*withElseRegion=*/true);
+            b.setInsertionPointToStart(ifSq.thenBlock());
+            b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{b.create<mlir::arith::MulFOp>(loc, a, a)});
+            b.setInsertionPointToStart(ifSq.elseBlock());
+            b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{applyBinaryLibmVec(powFn, a, rhs)});
+            b.setInsertionPointAfter(ifSq);
+            res = ifSq.getResult(0);
+          } else {
+            res = applyBinaryLibmVec(powFn, a, rhs);
+          }
+          break;
+        case CpuDirectElemwiseOp::LEAKYRELU: {
+          mlir::Value alphaV = storageRoundVec(rhs, st.outType);
+          mlir::Value ltZero = b.create<mlir::arith::CmpFOp>(loc, mlir::arith::CmpFPredicate::OLT, a, vZero);
+          mlir::Value negBranch = b.create<mlir::arith::MulFOp>(loc, alphaV, a);
+          res = b.create<mlir::arith::SelectOp>(loc, ltZero, negBranch, a);
+          break;
+        }
         case CpuDirectElemwiseOp::TANH:
           res = math::kernel::composeTanhF32(vecMath, a);
           break;
@@ -9779,12 +9963,110 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
       }
       stepVecVals[s] = storageRoundVec(res, st.outType);
     }
-    b.setInsertionPointAfter(loopV);
+  };
 
-    auto loopTail = b.create<mlir::scf::ForOp>(loc, endV, endIdx, cIdx(1));
-    b.setInsertionPointToStart(loopTail.getBody());
-    emitScalarBody(idxToI64(loopTail.getInductionVar()));
-    b.setInsertionPointAfter(loopTail);
+  if (spec.hasRowBroadcast) {
+    mlir::Value rowStart;
+    mlir::Value rowEnd;
+    if (spec.gridX == 1) {
+      rowStart = cIdx(0);
+      rowEnd = cIdx(spec.outerRows);
+    } else {
+      mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+      mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+      mlir::Value rowsIdx = cIdx(spec.outerRows);
+      mlir::Value gridIdx = cIdx(spec.gridX);
+      rowStart = b.create<mlir::arith::DivUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, rowsIdx), gridIdx);
+      rowEnd = b.create<mlir::arith::DivUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, rowsIdx), gridIdx);
+    }
+    auto loopRow = b.create<mlir::scf::ForOp>(loc, rowStart, rowEnd, cIdx(1));
+    b.setInsertionPointToStart(loopRow.getBody());
+    mlir::Value rowIdx = loopRow.getInductionVar();
+    mlir::Value rowI64 = idxToI64(rowIdx);
+    mlir::Value rowBaseI64 = b.create<mlir::arith::MulIOp>(loc, rowI64, cI64(spec.innerCols));
+    std::vector<mlir::Value> rowScalars(numInputs);
+    std::vector<mlir::Value> rowVecs(numInputs);
+    for (size_t k = 0; k < numInputs; ++k) {
+      if (spec.inputKinds[k] == CpuDirectChainInputKind::ROW_BROADCAST) {
+        mlir::Value pRow = b.create<mlir::LLVM::GEPOp>(loc, ptrTy, storageElemTy(spec.inputTypes[k]), ptrIn[k],
+                                                       mlir::ValueRange{rowI64});
+        mlir::Value rawR = b.create<mlir::LLVM::LoadOp>(loc, storageElemTy(spec.inputTypes[k]), pRow, /*alignment=*/1);
+        rowScalars[k] = widenScalar(rawR, spec.inputTypes[k]);
+        if (canVectorizeChain) {
+          rowVecs[k] = b.create<mlir::vector::BroadcastOp>(loc, vCompTy, rowScalars[k]);
+        }
+      }
+    }
+    if (!canVectorizeChain) {
+      auto loopCol = b.create<mlir::scf::ForOp>(loc, cIdx(0), cIdx(spec.innerCols), cIdx(1));
+      b.setInsertionPointToStart(loopCol.getBody());
+      mlir::Value elemOff = b.create<mlir::arith::AddIOp>(loc, rowBaseI64, idxToI64(loopCol.getInductionVar()));
+      emitScalarBody(elemOff, rowScalars);
+      b.setInsertionPointAfter(loopCol);
+    } else {
+      const int64_t innerVecEnd = (spec.innerCols / vecW) * vecW;
+      if (innerVecEnd > 0) {
+        auto loopV = b.create<mlir::scf::ForOp>(loc, cIdx(0), cIdx(innerVecEnd), cIdx(vecW));
+        b.setInsertionPointToStart(loopV.getBody());
+        mlir::Value elemOff = b.create<mlir::arith::AddIOp>(loc, rowBaseI64, idxToI64(loopV.getInductionVar()));
+        emitVecBody(elemOff, rowVecs);
+        b.setInsertionPointAfter(loopV);
+      }
+      if (innerVecEnd < spec.innerCols) {
+        auto loopTail = b.create<mlir::scf::ForOp>(loc, cIdx(innerVecEnd), cIdx(spec.innerCols), cIdx(1));
+        b.setInsertionPointToStart(loopTail.getBody());
+        mlir::Value elemOff = b.create<mlir::arith::AddIOp>(loc, rowBaseI64, idxToI64(loopTail.getInductionVar()));
+        emitScalarBody(elemOff, rowScalars);
+        b.setInsertionPointAfter(loopTail);
+      }
+    }
+    b.setInsertionPointAfter(loopRow);
+  } else {
+    mlir::Value startIdx;
+    mlir::Value endIdx;
+    if (spec.gridX == 1) {
+      startIdx = cIdx(0);
+      endIdx = cIdx(spec.totalElems);
+    } else {
+      const int64_t chunkAlign = spec.hasTranscendental ? 16 : vecW;
+      const int64_t totalBlocks = (spec.totalElems + chunkAlign - 1) / chunkAlign;
+      mlir::Value pidIdx = b.create<mlir::arith::IndexCastUIOp>(loc, b.getIndexType(), pidX32);
+      mlir::Value nextPidIdx = b.create<mlir::arith::AddIOp>(loc, pidIdx, cIdx(1));
+      mlir::Value totalBlocksIdx = cIdx(totalBlocks);
+      mlir::Value gridIdx = cIdx(spec.gridX);
+      mlir::Value totalIdx = cIdx(spec.totalElems);
+      mlir::Value blkStart = b.create<mlir::arith::DivUIOp>(
+          loc, b.create<mlir::arith::MulIOp>(loc, pidIdx, totalBlocksIdx), gridIdx);
+      mlir::Value blkEnd = b.create<mlir::arith::DivUIOp>(
+          loc, b.create<mlir::arith::MulIOp>(loc, nextPidIdx, totalBlocksIdx), gridIdx);
+      startIdx =
+          b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkStart, cIdx(chunkAlign)), totalIdx);
+      endIdx =
+          b.create<mlir::arith::MinUIOp>(loc, b.create<mlir::arith::MulIOp>(loc, blkEnd, cIdx(chunkAlign)), totalIdx);
+    }
+    const std::vector<mlir::Value> emptyRowScalars;
+    const std::vector<mlir::Value> emptyRowVecs;
+    if (!canVectorizeChain) {
+      auto loopS = b.create<mlir::scf::ForOp>(loc, startIdx, endIdx, cIdx(1));
+      b.setInsertionPointToStart(loopS.getBody());
+      emitScalarBody(idxToI64(loopS.getInductionVar()), emptyRowScalars);
+      b.setInsertionPointAfter(loopS);
+    } else {
+      mlir::Value lenIdx = b.create<mlir::arith::SubIOp>(loc, endIdx, startIdx);
+      mlir::Value nV =
+          b.create<mlir::arith::MulIOp>(loc, b.create<mlir::arith::DivUIOp>(loc, lenIdx, cIdx(vecW)), cIdx(vecW));
+      mlir::Value endV = b.create<mlir::arith::AddIOp>(loc, startIdx, nV);
+
+      auto loopV = b.create<mlir::scf::ForOp>(loc, startIdx, endV, cIdx(vecW));
+      b.setInsertionPointToStart(loopV.getBody());
+      emitVecBody(idxToI64(loopV.getInductionVar()), emptyRowVecs);
+      b.setInsertionPointAfter(loopV);
+
+      auto loopTail = b.create<mlir::scf::ForOp>(loc, endV, endIdx, cIdx(1));
+      b.setInsertionPointToStart(loopTail.getBody());
+      emitScalarBody(idxToI64(loopTail.getInductionVar()), emptyRowScalars);
+      b.setInsertionPointAfter(loopTail);
+    }
   }
 
   b.create<mlir::func::ReturnOp>(loc);
@@ -10144,6 +10426,12 @@ void emitPtxElemwiseOp(std::ostringstream& os, CpuDirectElemwiseOp op, bool isF6
       emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::LOG1P, isF64, t1, t1);
       emitPtxStorageRoundVal(os, outType, isF64, t1);
       os << "  add.rn." << W << " " << dstReg << ", " << t2 << ", " << t1 << ";\n";
+      break;
+    case CpuDirectElemwiseOp::SIN:
+    case CpuDirectElemwiseOp::COS:
+    case CpuDirectElemwiseOp::SQUARE:
+    case CpuDirectElemwiseOp::POW:
+    case CpuDirectElemwiseOp::LEAKYRELU:
       break;
   }
 }

@@ -944,6 +944,9 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       rangeTemplateCacheEpoch = curEpoch;
     }
   }
+  static const std::string kTmplDiskCompilerVersion =
+      sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt3";
+  static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
   const std::string cachedDeviceProfileKey = device.profileKey();
   auto buildRangeTemplateKey = [&](const TritonCompileRange& range,
                                    std::vector<LongType>& canonToReal,
@@ -1271,9 +1274,6 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         }
       }
       if (!hitTemplate) {
-        static const std::string kTmplDiskCompilerVersion =
-            sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt2";
-        static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
         JitArtifactRequest tmplReq;
         tmplReq.engine = "triton-cpu";
         tmplReq.compilerVersion = kTmplDiskCompilerVersion;
@@ -1648,9 +1648,6 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
               writePod(objLen);
               writeBytes(obj.data(), obj.size());
             }
-            static const std::string kTmplDiskCompilerVersion =
-                sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt1";
-            static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
             JitArtifactRequest tmplReq;
             tmplReq.engine = "triton-cpu";
             tmplReq.compilerVersion = kTmplDiskCompilerVersion;
@@ -2211,7 +2208,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 
   const bool doCpuProfile =
       dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL && compiledSeg->schedule.size() >= 10;
-  const bool recordProfile = doCpuProfile && (seg.exec.executionCount == 4);
+  const bool recordProfile = doCpuProfile && (seg.exec.executionCount == 1 || seg.exec.executionCount == 4);
   struct CpuOpAgg {
     double totalUs = 0.0;
     double maxUs = 0.0;

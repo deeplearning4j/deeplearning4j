@@ -49,10 +49,50 @@
 using namespace dnnl;
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace platforms {
 
 namespace {
+
+template <typename Fn>
+static void layoutCopyRunSpin_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
+  if (workItems <= 1 || totalBytes <= 65536) {
+    if (workItems > 0) fn(0, workItems);
+    return;
+  }
+  const sd::LongType envMax =
+      std::max<sd::LongType>(1, static_cast<sd::LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const sd::LongType physMax = std::min<sd::LongType>(16, envMax);
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    sd::LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const sd::LongType base = c->total / c->workers;
+    const sd::LongType rem = c->total % c->workers;
+    const sd::LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const sd::LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  const int workers = static_cast<int>(std::min<sd::LongType>(
+      {workItems, physMax, totalBytes <= 1048576 ? 8LL : physMax,
+       std::max<sd::LongType>(2, static_cast<sd::LongType>(totalBytes / 32768))}));
+  if (workers > 1) {
+    SpinCtx ctx{&fn, workItems, workers};
+    const bool ok = (workers <= 8) ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                                   : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+    if (ok) return;
+  }
+  auto func = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(func, 0, workItems, 1, std::min<sd::LongType>(workItems, physMax));
+}
 
 using kernelspec::callInts;
 using kernelspec::LayoutExpansion;
@@ -381,6 +421,80 @@ void concatCopy(const std::vector<NDArray*>& nonEmpty, NDArray& output, int axis
   // output rank is < 7, so the description stays within DNNL_MAX_NDIMS), and `axis` names the same logical axis.
   // The own-type form (oneDNN's storage table, OneDnnElements.h) is the facts report's.
   if (axis < 0) axis += output.rankOf();
+
+  // Fast bit-exact byte-copy path for dense C-order concat without diagnostic tracing:
+  // avoids per-call dnnl::concat::primitive_desc construction (~100 us overhead on small TTS tensors).
+  if (form.trace == nullptr && output.rankOf() > 0 && axis >= 0 && axis < output.rankOf() &&
+      output.ordering() == 'c' && shape::isDenseRowMajor(output.shapeInfo()) && output.buffer() != nullptr) {
+    const size_t elemBytes = DataTypeUtils::sizeOfElement(output.dataType());
+    bool canFastConcat = (elemBytes > 0);
+    for (NDArray* src : nonEmpty) {
+      if (src == nullptr || src->buffer() == nullptr || src->buffer() == output.buffer() ||
+          DataTypeUtils::sizeOfElement(src->dataType()) != elemBytes) {
+        canFastConcat = false;
+        break;
+      }
+      if (src->rankOf() > 0 && !(src->ordering() == 'c' && shape::isDenseRowMajor(src->shapeInfo()))) {
+        canFastConcat = false;
+        break;
+      }
+    }
+    if (canFastConcat) {
+      sd::LongType outerSize = 1;
+      for (int d = 0; d < axis; ++d) outerSize *= output.sizeAt(d);
+      sd::LongType innerElems = 1;
+      for (int d = axis + 1; d < output.rankOf(); ++d) innerElems *= output.sizeAt(d);
+      const size_t innerBytes = static_cast<size_t>(innerElems) * elemBytes;
+      const size_t outAxisBytes = static_cast<size_t>(output.sizeAt(axis)) * innerBytes;
+      auto* outBytes = static_cast<uint8_t*>(output.buffer());
+      const size_t totalBytes = static_cast<size_t>(output.lengthOf()) * elemBytes;
+      if (outerSize == 1) {
+        size_t byteOff = 0;
+        for (NDArray* src : nonEmpty) {
+          const size_t srcBytes = static_cast<size_t>(src->lengthOf()) * elemBytes;
+          if (srcBytes > 0) std::memcpy(outBytes + byteOff, src->buffer(), srcBytes);
+          byteOff += srcBytes;
+        }
+        return;
+      }
+      const size_t nSrc = nonEmpty.size();
+      const uint8_t* srcPtrStack[32];
+      size_t srcChunkStack[32];
+      size_t dstOffStack[32];
+      std::vector<const uint8_t*> srcPtrHeap;
+      std::vector<size_t> srcChunkHeap;
+      std::vector<size_t> dstOffHeap;
+      const uint8_t** srcPtrs = srcPtrStack;
+      size_t* srcChunks = srcChunkStack;
+      size_t* dstOffs = dstOffStack;
+      if (nSrc > 32) {
+        srcPtrHeap.resize(nSrc);
+        srcChunkHeap.resize(nSrc);
+        dstOffHeap.resize(nSrc);
+        srcPtrs = srcPtrHeap.data();
+        srcChunks = srcChunkHeap.data();
+        dstOffs = dstOffHeap.data();
+      }
+      size_t curOff = 0;
+      for (size_t i = 0; i < nSrc; ++i) {
+        srcPtrs[i] = static_cast<const uint8_t*>(nonEmpty[i]->buffer());
+        const sd::LongType ext = (nonEmpty[i]->rankOf() == 0) ? 1 : nonEmpty[i]->sizeAt(axis);
+        srcChunks[i] = static_cast<size_t>(ext) * innerBytes;
+        dstOffs[i] = curOff;
+        curOff += srcChunks[i];
+      }
+      layoutCopyRunSpin_(outerSize, totalBytes, [&](sd::LongType rStart, sd::LongType rEnd) {
+        for (sd::LongType r = rStart; r < rEnd; ++r) {
+          uint8_t* dstRow = outBytes + static_cast<size_t>(r) * outAxisBytes;
+          for (size_t i = 0; i < nSrc; ++i) {
+            const size_t chunk = srcChunks[i];
+            if (chunk > 0) std::memcpy(dstRow + dstOffs[i], srcPtrs[i] + static_cast<size_t>(r) * chunk, chunk);
+          }
+        }
+      });
+      return;
+    }
+  }
   const bool carrier = form.byteCarrier;
   const dnnl::memory::data_type type =
       carrier ? dnnl::memory::data_type::u8 : onednnUtils::storageType(output.dataType());
@@ -467,6 +581,91 @@ dnnl::memory::desc splitMemoryDesc(NDArray& arr) {
 void splitCopy(NDArray* input, const std::vector<NDArray*>& outputs, int axis, bool removesAxis,
                const LayoutCopyForm& form = LayoutCopyForm()) {
   if (axis < 0) axis += input->rankOf();
+
+  // Fast bit-exact byte-copy path for dense C-order split/split_v/unstack without diagnostic tracing:
+  // avoids per-output dnnl::reorder::primitive_desc construction (~139 us overhead per split on small TTS tensors).
+  if (form.trace == nullptr && input != nullptr && input->rankOf() > 0 && axis >= 0 && axis < input->rankOf() &&
+      input->ordering() == 'c' && shape::isDenseRowMajor(input->shapeInfo()) && input->buffer() != nullptr) {
+    const size_t elemBytes = DataTypeUtils::sizeOfElement(input->dataType());
+    bool canFastSplit = (elemBytes > 0);
+    for (NDArray* out : outputs) {
+      if (out == nullptr) {
+        canFastSplit = false;
+        break;
+      }
+      if (out->lengthOf() == 0) continue;
+      if (out->buffer() == nullptr || out->buffer() == input->buffer() ||
+          DataTypeUtils::sizeOfElement(out->dataType()) != elemBytes) {
+        canFastSplit = false;
+        break;
+      }
+      if (out->rankOf() > 0 && !(out->ordering() == 'c' && shape::isDenseRowMajor(out->shapeInfo()))) {
+        canFastSplit = false;
+        break;
+      }
+    }
+    if (canFastSplit) {
+      sd::LongType outerSize = 1;
+      for (int d = 0; d < axis; ++d) outerSize *= input->sizeAt(d);
+      sd::LongType innerElems = 1;
+      for (int d = axis + 1; d < input->rankOf(); ++d) innerElems *= input->sizeAt(d);
+      const size_t innerBytes = static_cast<size_t>(innerElems) * elemBytes;
+      const size_t inAxisBytes = static_cast<size_t>(input->sizeAt(axis)) * innerBytes;
+      const auto* inBytes = static_cast<const uint8_t*>(input->buffer());
+      const size_t totalBytes = static_cast<size_t>(input->lengthOf()) * elemBytes;
+      if (outerSize == 1) {
+        size_t byteOff = 0;
+        for (NDArray* out : outputs) {
+          const sd::LongType ext = removesAxis ? 1 : out->sizeAt(axis);
+          const size_t chunkBytes = static_cast<size_t>(ext) * innerBytes;
+          if (out->lengthOf() > 0 && chunkBytes > 0) {
+            std::memcpy(out->buffer(), inBytes + byteOff, chunkBytes);
+          }
+          byteOff += chunkBytes;
+        }
+        return;
+      }
+      const size_t nOut = outputs.size();
+      uint8_t* dstPtrStack[32];
+      size_t dstChunkStack[32];
+      size_t srcOffStack[32];
+      std::vector<uint8_t*> dstPtrHeap;
+      std::vector<size_t> dstChunkHeap;
+      std::vector<size_t> srcOffHeap;
+      uint8_t** dstPtrs = dstPtrStack;
+      size_t* dstChunks = dstChunkStack;
+      size_t* srcOffs = srcOffStack;
+      if (nOut > 32) {
+        dstPtrHeap.resize(nOut);
+        dstChunkHeap.resize(nOut);
+        srcOffHeap.resize(nOut);
+        dstPtrs = dstPtrHeap.data();
+        dstChunks = dstChunkHeap.data();
+        srcOffs = srcOffHeap.data();
+      }
+      size_t curOff = 0;
+      for (size_t i = 0; i < nOut; ++i) {
+        const sd::LongType ext = removesAxis ? 1 : outputs[i]->sizeAt(axis);
+        const size_t chunk = static_cast<size_t>(ext) * innerBytes;
+        dstPtrs[i] = (outputs[i]->lengthOf() > 0) ? static_cast<uint8_t*>(outputs[i]->buffer()) : nullptr;
+        dstChunks[i] = chunk;
+        srcOffs[i] = curOff;
+        curOff += chunk;
+      }
+      layoutCopyRunSpin_(outerSize, totalBytes, [&](sd::LongType rStart, sd::LongType rEnd) {
+        for (sd::LongType r = rStart; r < rEnd; ++r) {
+          const uint8_t* srcRow = inBytes + static_cast<size_t>(r) * inAxisBytes;
+          for (size_t i = 0; i < nOut; ++i) {
+            const size_t chunk = dstChunks[i];
+            if (dstPtrs[i] != nullptr && chunk > 0) {
+              std::memcpy(dstPtrs[i] + static_cast<size_t>(r) * chunk, srcRow + srcOffs[i], chunk);
+            }
+          }
+        }
+      });
+      return;
+    }
+  }
 
   const onednnUtils::ElementwiseTeamScope team(input->lengthOf());
   dnnl::stream& stream = onednnUtils::threadStream();

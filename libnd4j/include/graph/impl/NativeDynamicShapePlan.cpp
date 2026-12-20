@@ -15932,12 +15932,22 @@ void endBuildSegmentsConstSourceMemo();
 }  // namespace kernelspec
 namespace graph {
 
-static bool backendHasEmissionProbe(const GraphBackend* backend) {
-  if (backend == nullptr) return false;
+static int backendAdmissionCostTier(const GraphBackend* backend) {
+  if (backend == nullptr) return 1;
   const char* engine = backend->kernelLaneEngine();
-  if (engine == nullptr || engine[0] == '\0') return false;
+  if (engine == nullptr || engine[0] == '\0') return 1;
   kernelspec::RegisteredLaneTables tables;
-  return kernelspec::findLaneTables(engine, tables) && tables.hasProbeEmission;
+  if (!kernelspec::findLaneTables(engine, tables)) return 1;
+  if (tables.hasProbeEmission) return 2;
+  const kernelspec::LaneTableTraits& traits = tables.traits(tables.accessor);
+  // Probe-free lowering lanes (e.g. Triton CPU/GPU) admit mixed segments on the first
+  // admitted slot in O(1), whereas delegation lanes (OneDNN Graph, MLX) validate every
+  // slot before declining. Checking tier 0 -> tier 1 -> tier 2 is an exact boolean OR.
+  return traits.kind == kernelspec::LaneKind::LOWERING ? 0 : 1;
+}
+
+static bool backendHasEmissionProbe(const GraphBackend* backend) {
+  return backendAdmissionCostTier(backend) == 2;
 }
 
 static bool graphBackendAdmitsSegment(
@@ -15951,13 +15961,13 @@ static bool graphBackendAdmitsSegment(
     if (resolvedOut == nullptr) {
       // Boolean-only admission check: stop at the first admitting candidate
       // instead of probing every lower-priority fallback backend. Check
-      // probe-free lanes (pure table admission) before lanes whose admission
-      // invokes vendor compile_model emission probes (exact boolean OR).
-      for (int pass = 0; pass < 2 && resolved.empty(); ++pass) {
-        const bool wantProbe = (pass == 1);
+      // probe-free lowering lanes (O(1) mixed admission), then probe-free
+      // delegation lanes, then lanes whose admission invokes vendor compile_model
+      // emission probes (exact boolean OR).
+      for (int tier = 0; tier < 3 && resolved.empty(); ++tier) {
         for (GraphBackend* backend : candidates) {
           if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(request)) continue;
-          if (backendHasEmissionProbe(backend) != wantProbe) continue;
+          if (backendAdmissionCostTier(backend) != tier) continue;
           if (dataDependentExtent && !backend->planningPolicy(request).supportsDataDependentExtents) continue;
           if (backend->canResolveSegment(request, slots, def.startSlot, def.endSlot)) {
             resolved.push_back(backend);
@@ -16916,12 +16926,15 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
     dummyProbe.def.isCapturable = true;
     unpinnedProbeRequest = makeSegmentGraphBackendRequest(dummyProbe);
     unpinnedRankedCandidates = segmentGraphBackendCandidates(dummyProbe);
-    for (GraphBackend* backend : unpinnedRankedCandidates) {
-      if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(unpinnedProbeRequest)) continue;
-      if (backendHasEmissionProbe(backend)) {
-        unpinnedAvailProbe.push_back(backend);
-      } else {
-        unpinnedAvailNoProbe.push_back(backend);
+    for (int tier = 0; tier < 3; ++tier) {
+      for (GraphBackend* backend : unpinnedRankedCandidates) {
+        if (backend == nullptr || !backend->isAvailable() || !backend->isResolvable(unpinnedProbeRequest)) continue;
+        if (backendAdmissionCostTier(backend) != tier) continue;
+        if (tier == 2) {
+          unpinnedAvailProbe.push_back(backend);
+        } else {
+          unpinnedAvailNoProbe.push_back(backend);
+        }
       }
     }
   }

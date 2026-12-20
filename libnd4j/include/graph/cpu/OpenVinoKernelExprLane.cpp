@@ -6487,6 +6487,113 @@ class TokenizerReplay {
     return live;
   }
 
+  // Incremental forward-causal replay for OpenVinoIslandTokenizer: advances committed prefix once in O(N)
+  // across all slots of an island, and evaluates each candidate fusion group from committedPrefix_ onward
+  // with an O(slot) undo log instead of re-tokenizing the entire island O(S * N) times.
+  bool prepareIncremental(const std::vector<const ov::Node*>& order) {
+    ensureOrderCache(order);
+    bodies_.clear();
+    owner_.clear();
+    committedPrefix_ = 0;
+    recordingUndo_ = false;
+    undoBodyLimit_ = 0;
+    undoDeadBodies_.clear();
+    undoOwner_.clear();
+    return orderCacheReady_ && allEdgesForward_;
+  }
+
+  int topoIndexOf(const ov::Node* node) const {
+    const auto it = topoIdx_.find(node);
+    return it == topoIdx_.end() ? -1 : it->second;
+  }
+
+  void advanceCommitted(size_t targetPrefix, const std::vector<uint8_t>& admittedMask) {
+    const size_t limit = std::min(targetPrefix, cachedOrder_.size());
+    while (committedPrefix_ < limit) {
+      const size_t i = committedPrefix_++;
+      if (!staticCandidate_[i] || !admittedMask[i]) continue;
+      const ov::Node* node = cachedOrder_[i];
+      if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+      tokenize(node);
+    }
+  }
+
+  bool tryIncremental(const std::vector<uint8_t>& admittedMask, const std::vector<uint32_t>& slotStamp,
+                      uint32_t activeStamp, const std::function<bool(const Body&)>& checkBody) {
+    const size_t savedBodiesSize = bodies_.size();
+    undoBodyLimit_ = savedBodiesSize;
+    undoDeadBodies_.clear();
+    undoOwner_.clear();
+    recordingUndo_ = true;
+    struct UndoGuard {
+      TokenizerReplay* self;
+      size_t savedBodiesSize;
+      ~UndoGuard() {
+        self->recordingUndo_ = false;
+        self->bodies_.resize(savedBodiesSize);
+        for (size_t b : self->undoDeadBodies_) self->bodies_[b].live = true;
+        for (size_t k = self->undoOwner_.size(); k > 0; --k) {
+          const OwnerUndo& entry = self->undoOwner_[k - 1];
+          if (entry.hadPrev) self->owner_[entry.node] = entry.prevBody;
+          else self->owner_.erase(entry.node);
+        }
+        self->undoDeadBodies_.clear();
+        self->undoOwner_.clear();
+      }
+    } guard{this, savedBodiesSize};
+
+    const size_t n = cachedOrder_.size();
+    for (size_t i = committedPrefix_; i < n; ++i) {
+      if (!staticCandidate_[i]) continue;
+      if (!admittedMask[i] && slotStamp[i] != activeStamp) continue;
+      const ov::Node* node = cachedOrder_[i];
+      if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+      tokenize(node);
+    }
+    for (size_t b = savedBodiesSize; b < bodies_.size(); ++b) {
+      if (!bodies_[b].live) continue;
+      if (!checkBody(bodies_[b])) return false;
+    }
+    return true;
+  }
+
+  size_t countLiveIncremental(const std::vector<uint8_t>& admittedMask) {
+    const size_t savedBodiesSize = bodies_.size();
+    undoBodyLimit_ = savedBodiesSize;
+    undoDeadBodies_.clear();
+    undoOwner_.clear();
+    recordingUndo_ = true;
+    struct UndoGuard {
+      TokenizerReplay* self;
+      size_t savedBodiesSize;
+      ~UndoGuard() {
+        self->recordingUndo_ = false;
+        self->bodies_.resize(savedBodiesSize);
+        for (size_t b : self->undoDeadBodies_) self->bodies_[b].live = true;
+        for (size_t k = self->undoOwner_.size(); k > 0; --k) {
+          const OwnerUndo& entry = self->undoOwner_[k - 1];
+          if (entry.hadPrev) self->owner_[entry.node] = entry.prevBody;
+          else self->owner_.erase(entry.node);
+        }
+        self->undoDeadBodies_.clear();
+        self->undoOwner_.clear();
+      }
+    } guard{this, savedBodiesSize};
+
+    const size_t n = cachedOrder_.size();
+    for (size_t i = committedPrefix_; i < n; ++i) {
+      if (!staticCandidate_[i] || !admittedMask[i]) continue;
+      const ov::Node* node = cachedOrder_[i];
+      if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+      tokenize(node);
+    }
+    size_t liveCount = 0;
+    for (const Body& body : bodies_) {
+      if (body.live) ++liveCount;
+    }
+    return liveCount;
+  }
+
   // The register demand of `body`: its members and the Converts the plugin drops between them and what they read;
   // every other producer but a constant is a body Parameter, and its outputs are the body Results in its order.
   RegisterSimulation simulateBody(const Body& body, size_t pool) {
@@ -6547,6 +6654,28 @@ class TokenizerReplay {
   uint32_t currentMergedStamp_ = 0;
   bool orderCacheReady_ = false;
   bool allEdgesForward_ = false;
+  struct OwnerUndo {
+    const ov::Node* node = nullptr;
+    bool hadPrev = false;
+    size_t prevBody = 0;
+  };
+  size_t committedPrefix_ = 0;
+  bool recordingUndo_ = false;
+  size_t undoBodyLimit_ = 0;
+  std::vector<size_t> undoDeadBodies_;
+  std::vector<OwnerUndo> undoOwner_;
+
+  void setOwner(const ov::Node* node, size_t bodyIdx) {
+    if (recordingUndo_) {
+      const auto it = owner_.find(node);
+      if (it == owner_.end()) {
+        undoOwner_.push_back({node, false, 0});
+      } else {
+        undoOwner_.push_back({node, true, it->second});
+      }
+    }
+    owner_[node] = bodyIdx;
+  }
 
   void ensureOrderCache(const std::vector<const ov::Node*>& order) {
     if (orderCacheReady_ && cachedOrder_.size() == order.size() &&
@@ -6819,7 +6948,7 @@ class TokenizerReplay {
     const std::shared_ptr<ov::Node> self = std::const_pointer_cast<ov::Node>(node->shared_from_this());
     for (size_t k = 0; k < self->get_output_size(); ++k) body.outputs.push_back(self->output(k));
     body.grouped = ov::snippets_fusion_group(*node, body.group);
-    owner_[node] = bodies_.size();
+    setOwner(node, bodies_.size());
     bodies_.push_back(std::move(body));
   }
 
@@ -6942,12 +7071,15 @@ class TokenizerReplay {
         body.grouped = true;
         body.group = input.group;
       }
+      if (recordingUndo_ && static_cast<size_t>(b) < undoBodyLimit_ && input.live) {
+        undoDeadBodies_.push_back(static_cast<size_t>(b));
+      }
       input.live = false;
     }
     body.params = std::move(external);
     body.outputs = std::move(outputs);
     const size_t index = bodies_.size();
-    for (const ov::Node* member : body.members) owner_[member] = index;
+    for (const ov::Node* member : body.members) setOwner(member, index);
     bodies_.push_back(std::move(body));
   }
 };
@@ -7273,10 +7405,51 @@ class OpenVinoIslandTokenizer {
         slotNodes_(std::move(slotNodes)),
         pool_(pool),
         tokenizer_(noBoundary_),
-        replay_(tokenizer_, openvino_register_sweep::snippetsAvailableGprs()) {}
+        replay_(tokenizer_, openvino_register_sweep::snippetsAvailableGprs()) {
+    incremental_ = replay_.prepareIncremental(order_);
+    if (incremental_) {
+      admittedMask_.assign(order_.size(), 1);
+      for (const ov::Node* node : slotNodes_) {
+        const int idx = replay_.topoIndexOf(node);
+        if (idx >= 0) admittedMask_[static_cast<size_t>(idx)] = 0;
+      }
+      slotStamp_.assign(order_.size(), 0);
+      while (firstUndecided_ < order_.size() && admittedMask_[firstUndecided_] != 0) ++firstUndecided_;
+      replay_.advanceCommitted(firstUndecided_, admittedMask_);
+    }
+  }
 
   // Whether every replayed Subgraph holding a node of `slot` fits the pool.
   bool fits(const openvino_register_sweep::NodeSet& slot) {
+    if (incremental_) {
+      if (++currentSlotStamp_ == 0) {
+        std::fill(slotStamp_.begin(), slotStamp_.end(), 0);
+        currentSlotStamp_ = 1;
+      }
+      const uint32_t stamp = currentSlotStamp_;
+      bool canIncremental = true;
+      for (const ov::Node* node : slot) {
+        const int idx = replay_.topoIndexOf(node);
+        if (idx < static_cast<int>(firstUndecided_)) {
+          canIncremental = false;
+          break;
+        }
+        slotStamp_[static_cast<size_t>(idx)] = stamp;
+      }
+      if (canIncremental) {
+        return replay_.tryIncremental(admittedMask_, slotStamp_, stamp,
+                                      [&](const openvino_register_sweep::TokenizerReplay::Body& body) {
+                                        if (std::none_of(body.members.begin(), body.members.end(),
+                                                         [&slot](const ov::Node* member) {
+                                                           return slot.count(member) != 0;
+                                                         }))
+                                          return true;
+                                        return fitsPool(body);
+                                      });
+      }
+      // Fallback: invalidate incremental state so run() rebuilds from scratch.
+      incremental_ = false;
+    }
     const auto bodies =
         replay_.run(order_, [&](const ov::Node* node) { return admits(node) || slot.count(node) != 0; });
     for (const auto& body : bodies) {
@@ -7288,10 +7461,29 @@ class OpenVinoIslandTokenizer {
     return true;
   }
 
-  void decide(const std::vector<const ov::Node*>& nodes) { decided_.insert(nodes.begin(), nodes.end()); }
+  void decide(const std::vector<const ov::Node*>& nodes) {
+    decided_.insert(nodes.begin(), nodes.end());
+    if (incremental_) {
+      for (const ov::Node* node : nodes) {
+        const int idx = replay_.topoIndexOf(node);
+        if (idx >= 0) {
+          if (static_cast<size_t>(idx) < firstUndecided_) {
+            incremental_ = false;
+            return;
+          }
+          admittedMask_[static_cast<size_t>(idx)] = 1;
+        }
+      }
+      while (firstUndecided_ < order_.size() && admittedMask_[firstUndecided_] != 0) ++firstUndecided_;
+      replay_.advanceCommitted(firstUndecided_, admittedMask_);
+    }
+  }
 
   // The Subgraphs the replay builds over the whole island.
   size_t subgraphs() {
+    if (incremental_) {
+      return replay_.countLiveIncremental(admittedMask_);
+    }
     return replay_.run(order_, [this](const ov::Node* node) { return admits(node); }).size();
   }
 
@@ -7305,6 +7497,11 @@ class OpenVinoIslandTokenizer {
   openvino_register_sweep::SnippetsTokenization tokenizer_;
   openvino_register_sweep::TokenizerReplay replay_;
   std::map<std::vector<size_t>, bool> fits_;  // (members, outputs) -> the body fits the pool
+  bool incremental_ = false;
+  size_t firstUndecided_ = 0;
+  std::vector<uint8_t> admittedMask_;
+  std::vector<uint32_t> slotStamp_;
+  uint32_t currentSlotStamp_ = 0;
 
   bool admits(const ov::Node* node) const { return slotNodes_.count(node) == 0 || decided_.count(node) != 0; }
 
