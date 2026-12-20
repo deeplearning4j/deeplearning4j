@@ -101,8 +101,12 @@
 #if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <oneapi/dnnl/dnnl_threadpool.h>
 #endif
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -124,6 +128,7 @@ using namespace dnnl;
 
 namespace sd {
 namespace detail {
+int cpuWideSpinPoolMaxThreads();
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
@@ -1286,8 +1291,293 @@ bool tryRunOneDnnFast1dConvF32(const WindowRegion& region, NDArray* x, NDArray* 
   return true;
 }
 
-//////////////////////////////////////////////////////////////////////////
-// Forward (CONV_IM2COL_GEMM / DEPTHWISE_IM2COL_GEMM / DECONV_GEMM_COL2IM):
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+// Thread-local length-independent packed weight cache for 1D stride-1 FP32 NCW
+// convolution taps: packs arbitrary strided [oC, iC, kW] weights into [kW, oC, iC]
+// contiguous [oC, iC] row-major tap matrices once per layer across all dynamic W.
+class OneDnnConv1dTapWeightCache {
+ public:
+  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxEntries = 256;
+
+  struct Entry {
+    const void* wPtr = nullptr;
+    LongType iC = 0, oC = 0, kW = 0;
+    LongType sOc = 0, sIc = 0, sKw = 0;
+    size_t userBytes = 0;
+    uint64_t userHash = 0;
+    uint64_t contentGen = 0;
+    bool isConstant = false;
+    std::vector<float> packed;
+  };
+
+  static void packTaps(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
+                       LongType sKw, std::vector<float>& dst) {
+    const size_t total = static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC);
+    dst.resize(total);
+    float* out = dst.data();
+    const size_t tapSize = static_cast<size_t>(oC) * static_cast<size_t>(iC);
+    for (LongType oc = 0; oc < oC; ++oc) {
+      const float* ocBase = src + oc * sOc;
+      for (LongType ic = 0; ic < iC; ++ic) {
+        const float* icBase = ocBase + ic * sIc;
+        const size_t matOff = static_cast<size_t>(oc) * static_cast<size_t>(iC) + static_cast<size_t>(ic);
+        for (LongType k = 0; k < kW; ++k) {
+          out[static_cast<size_t>(k) * tapSize + matOff] = icBase[k * sKw];
+        }
+      }
+    }
+  }
+
+  const float* getOrPack(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
+                         LongType sOc, LongType sIc, LongType sKw) {
+    const size_t userBytes =
+        static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
+    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
+    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
+    auto mapIt = _byPtr.find(wPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+            return it->packed.data();
+          }
+          const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
+          if (it->userBytes != userBytes || it->userHash != userHash) {
+            packTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packed);
+            it->userBytes = userBytes;
+            it->userHash = userHash;
+          }
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
+          return it->packed.data();
+        }
+      }
+    }
+    const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
+    std::vector<float> packed;
+    packTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, packed);
+    while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, userHash, contentGen, isConst,
+                          std::move(packed)});
+    _byPtr[wPtr].push_back(_lru.begin());
+    _totalBytes += userBytes;
+    return _lru.front().packed.data();
+  }
+
+ private:
+  void evictBack() {
+    auto lastIt = std::prev(_lru.end());
+    _totalBytes -= lastIt->userBytes;
+    auto mapIt = _byPtr.find(lastIt->wPtr);
+    if (mapIt != _byPtr.end()) {
+      auto& vec = mapIt->second;
+      for (size_t i = 0; i < vec.size(); ++i) {
+        if (vec[i] == lastIt) {
+          vec[i] = vec.back();
+          vec.pop_back();
+          break;
+        }
+      }
+      if (vec.empty()) _byPtr.erase(mapIt);
+    }
+    _lru.erase(lastIt);
+  }
+
+  std::list<Entry> _lru;
+  std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
+  size_t _totalBytes = 0;
+};
+
+OneDnnConv1dTapWeightCache& oneDnnConv1dTapWeightCache() {
+  static thread_local OneDnnConv1dTapWeightCache cache;
+  return cache;
+}
+
+class OneDnnConvSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
+ public:
+  int get_num_threads() const override { return 1; }
+  bool get_in_parallel() const override { return true; }
+  uint64_t get_flags() const override { return 0; }
+  void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+    for (int i = 0; i < n; ++i) fn(i, n);
+  }
+};
+
+// Zero-im2col, zero-reorder, zero-JIT L2-tiled kW-tap SGEMM for wide 1D FP32 NCW
+// stride-1 convolutions (e.g. Piper VITS and Kokoro ISTFTNet vocoder ResBlocks).
+// Eliminates per-length oneDNN primitive_desc JIT builds (~14 ms/sentence on Piper)
+// and ncw <-> nwc activation reorders (~10-15 ms/inference) by keeping each output
+// sub-tile hot in L2 cache across all kW taps on one wide spin-pool barrier.
+bool tryRunOneDnnFast1dConvS1F32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
+  if (!region.channelsFirst || region.spatial != 1) return false;
+  if (region.weightLayout < 0 || region.weightLayout > 2) return false;
+  const LongType kW = region.kernel[0];
+  const LongType sW = region.strides[0];
+  const LongType pW = region.padsBegin[0];
+  const LongType dW = region.dilations[0];
+  const LongType iW = region.spatialInput[0];
+  const LongType oW = region.spatialOutput[0];
+  if (sW != 1 || kW < 2 || kW > 15 || dW < 1 || iW < 1 || oW < 512) return false;
+  if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (bias != nullptr && bias->dataType() != DataType::FLOAT32) return false;
+  if (!oneDnnConvIsDenseC(x) || w == nullptr || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
+  if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
+  if (x->buffer() == z->buffer()) return false;
+  if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
+
+  const LongType bS = x->sizeAt(0);
+  const LongType iC = x->sizeAt(1);
+  const LongType oC = z->sizeAt(1);
+  if (bS < 1 || iC < 1 || oC < 1 || iC > 256 || oC > 256) return false;
+  if (x->lengthOf() != bS * iC * iW || z->lengthOf() != bS * oC * oW) return false;
+  if (bias != nullptr && bias->lengthOf() != oC) return false;
+
+  std::vector<LongType> weightShape(3);
+  for (int i = 0; i < 3; ++i) weightShape[static_cast<size_t>(i)] = w->sizeAt(i);
+  const WindowWeights ww = kernelspec::windowWeights(region, weightShape, /*grouped=*/false);
+  if (!ww.reason.empty()) return false;
+  const int axOc = ww.permutation.empty() ? 0 : static_cast<int>(ww.permutation[0]);
+  const int axIc = ww.permutation.empty() ? 1 : static_cast<int>(ww.permutation[1]);
+  const int axKw = ww.permutation.empty() ? 2 : static_cast<int>(ww.permutation[2]);
+  if (w->sizeAt(axOc) != oC || w->sizeAt(axIc) != iC || w->sizeAt(axKw) != kW) return false;
+  if (w->lengthOf() != oC * iC * kW) return false;
+
+  const LongType sOc = w->strideAt(axOc);
+  const LongType sIc = w->strideAt(axIc);
+  const LongType sKw = w->strideAt(axKw);
+  if (sOc < 0 || sIc < 0 || sKw < 0) return false;
+
+  const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
+  const LongType tapStride = oC * iC;
+  const bool isTapRowMajor = (iC == 1 || sIc == 1) && (oC == 1 || sOc == iC) && (kW == 1 || sKw == tapStride);
+  const bool isTapColMajor = (oC == 1 || sOc == 1) && (iC == 1 || sIc == oC) && (kW == 1 || sKw == tapStride);
+
+  char transA = 'N';
+  dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+  const float* wPtrA = nullptr;
+  std::vector<float> transientPackedW;
+  if (isTapRowMajor) {
+    transA = 'N';
+    lda = static_cast<dnnl_dim_t>(iC);
+    wPtrA = wRaw;
+  } else if (isTapColMajor) {
+    transA = 'T';
+    lda = static_cast<dnnl_dim_t>(oC);
+    wPtrA = wRaw;
+  } else if (oneDnnConvIsDenseContiguousOrPermuted(w)) {
+    wPtrA = oneDnnConv1dTapWeightCache().getOrPack(wRaw, w->dataBuffer(), iC, oC, kW, sOc, sIc, sKw);
+  } else {
+    OneDnnConv1dTapWeightCache::packTaps(wRaw, iC, oC, kW, sOc, sIc, sKw, transientPackedW);
+    wPtrA = transientPackedW.data();
+  }
+
+  const float* inBase = static_cast<const float*>(x->bufferWithOffset(0));
+  const float* biasPtr = bias != nullptr ? static_cast<const float*>(bias->bufferWithOffset(0)) : nullptr;
+  float* outBase = static_cast<float*>(z->bufferWithOffset(0));
+
+  const LongType inBatchStride = iC * iW;
+  const LongType outBatchStride = oC * oW;
+
+  // Target ~192 KB active (in + out) working set per worker tile so output sub-tile stays L2-hot across all kW taps.
+  constexpr size_t kTargetL2Bytes = 192ULL * 1024ULL;
+  const size_t colPairBytes = static_cast<size_t>(iC + oC) * sizeof(float);
+  LongType rawSubTileW = static_cast<LongType>(kTargetL2Bytes / std::max<size_t>(1u, colPairBytes));
+  rawSubTileW = (rawSubTileW / 64) * 64;
+  const LongType subTileW = std::max<LongType>(64, std::min<LongType>(1024, rawSubTileW));
+
+  const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int maxThreads = std::min(maxWide, envMax);
+  const int maxByWidth = static_cast<int>(std::max<LongType>(1, oW / 64));
+  const int nTasks = std::max(1, std::min(maxThreads, maxByWidth));
+
+  static OneDnnConvSingleThreadPool s_singlePool;
+
+  for (LongType b = 0; b < bS; ++b) {
+    const float* inBatch = inBase + b * inBatchStride;
+    float* outBatch = outBase + b * outBatchStride;
+    std::atomic<bool> failed{false};
+
+    auto runRange = [&](LongType wBegin, LongType wEnd) {
+      for (LongType t0 = wBegin; t0 < wEnd; t0 += subTileW) {
+        const LongType tw = std::min<LongType>(subTileW, wEnd - t0);
+        const LongType shift0 = -pW;
+        const LongType k0Begin = std::max<LongType>(t0, -shift0);
+        const LongType k0End = std::min<LongType>(t0 + tw, iW - shift0);
+        const bool fullTap0 = (k0Begin == t0 && k0End == t0 + tw);
+        if (!fullTap0) {
+          for (LongType oc = 0; oc < oC; ++oc) {
+            float* dstRow = outBatch + oc * oW + t0;
+            if (biasPtr != nullptr) {
+              const float bv = biasPtr[oc];
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = bv;
+            } else {
+              std::memset(dstRow, 0, static_cast<size_t>(tw) * sizeof(float));
+            }
+          }
+        }
+        for (LongType k = 0; k < kW; ++k) {
+          const LongType shift = k * dW - pW;
+          const LongType cBegin = std::max<LongType>(t0, -shift);
+          const LongType cEnd = std::min<LongType>(t0 + tw, iW - shift);
+          const LongType len = cEnd - cBegin;
+          if (len <= 0) continue;
+          const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
+          const float* wTap = wPtrA + k * tapStride;
+          const float* inSlice = inBatch + (cBegin + shift);
+          float* outSlice = outBatch + cBegin;
+          const dnnl::status st = dnnl::threadpool_interop::sgemm(
+              transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(len), static_cast<dnnl_dim_t>(iC),
+              1.0f, wTap, lda, inSlice, static_cast<dnnl_dim_t>(iW), beta, outSlice, static_cast<dnnl_dim_t>(oW),
+              &s_singlePool);
+          if (st != dnnl::status::success) {
+            failed.store(true, std::memory_order_relaxed);
+            return;
+          }
+        }
+        if (fullTap0 && biasPtr != nullptr) {
+          for (LongType oc = 0; oc < oC; ++oc) {
+            float* dstRow = outBatch + oc * oW + t0;
+            const float bv = biasPtr[oc];
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] += bv;
+          }
+        }
+      }
+    };
+
+    bool ranParallel = false;
+    if (nTasks > 1) {
+      struct ConvS1Ctx {
+        decltype(runRange)* fn;
+        LongType oW;
+        int nTasks;
+      } ctx{&runRange, oW, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<ConvS1Ctx*>(vctx);
+        const LongType wb = (static_cast<LongType>(tid) * c->oW) / c->nTasks;
+        const LongType we = (static_cast<LongType>(tid + 1) * c->oW) / c->nTasks;
+        if (wb < we) (*(c->fn))(wb, we);
+      };
+      ranParallel = sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx);
+    }
+    if (!ranParallel) {
+      runRange(0, oW);
+    }
+    if (failed.load(std::memory_order_relaxed)) {
+      throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 tiled conv SGEMM");
+    }
+  }
+  return true;
+}
+#endif
 // dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
 // conv2dMKLDNN / depthwiseConv2dMKLDNN / deconv2dMKLDNN's forward halves.
 struct ForwardArtifact {
@@ -1661,6 +1951,25 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
       }
       return Status::OK;
     }
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+    if (kind == ConvKind::PLAIN && tryRunOneDnnFast1dConvS1F32(region, x, w, bias, z)) {
+      if (diagConv1d) {
+        const double totalUs =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tStart).count();
+        DSP_DIAG(TIMING,
+                 "onednn_conv1d_detail kind=plain in=[%lld,%lld,%lld] out=[%lld,%lld,%lld] k=%lld s=%lld d=%lld "
+                 "p=%lld impl=fast_conv1d_s1_sgemm needR=(0,0,0) wConst=%d total_us=%.1f",
+                 static_cast<long long>(x->sizeAt(0)), static_cast<long long>(channelExtent(x, region.channelsFirst)),
+                 static_cast<long long>(region.spatialInput[0]), static_cast<long long>(z->sizeAt(0)),
+                 static_cast<long long>(channelExtent(z, region.channelsFirst)),
+                 static_cast<long long>(region.spatialOutput[0]), static_cast<long long>(region.kernel[0]),
+                 static_cast<long long>(region.strides[0]), static_cast<long long>(region.dilations[0]),
+                 static_cast<long long>(region.padsBegin[0]),
+                 (w->dataBuffer() != nullptr && w->dataBuffer()->isConstant) ? 1 : 0, totalUs);
+      }
+      return Status::OK;
+    }
+#endif
     ForwardArtifact& artifact =
         _forward.getOrBuild(call, [&]() { return buildForward(x, w, z, region, kind, bias); });
     const auto tAfterBuild = diagConv1d ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
