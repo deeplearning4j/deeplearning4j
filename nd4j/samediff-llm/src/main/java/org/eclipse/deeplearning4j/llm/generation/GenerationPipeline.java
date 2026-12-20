@@ -661,6 +661,12 @@ public class GenerationPipeline implements AutoCloseable {
                 log.info("[ONNX-KV] Native OnnxMultiHeadAttention causal mask enabled ({} ops) before DSP compilation",
                         updated);
             }
+            if (hasBundledMtpGraph(decoder)
+                    && config.getMaxSpeculativeTokens() > 0
+                    && config.getSpeculativeDrafter() != SpeculativeDrafter.NGRAM
+                    && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
+                MtpDraftLmHeadQuantizer.maybeOptimize(decoder, MTP_LOGITS_NAME);
+            }
             if (config.isDspEnabled()) {
                 declareNativeDecodeInputsMutable(decoder, ioConfig);
                 enableDspIfConfigured(decoder, "decoder");
