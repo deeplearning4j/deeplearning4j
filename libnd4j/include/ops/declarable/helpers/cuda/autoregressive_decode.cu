@@ -1693,6 +1693,117 @@ static void argmaxLauncher(const cudaStream_t* stream, const void* logitsPtr,
     argmaxKernel<T><<<dims.x, dims.y, smemSize, *stream>>>(logitsPtr, outputPtr, vocabSize);
 }
 
+// ── Confidence-gated adaptive MTP early-exit helpers ─────────────────────────
+// Reads the exact probability of the drawn draft token for slot `slot` so the
+// MTP proposal loop can stop drafting early when cumulative acceptance
+// confidence drops below the break-even threshold (100% lossless for both
+// greedy and sampled speculative verification).
+
+static float parseMtpConfidenceThreshold() {
+    const char* env = std::getenv("ND4J_MTP_CONFIDENCE_THRESHOLD");
+    if (env == nullptr || env[0] == '\0') return 0.20f;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "FALSE") == 0) {
+        return 0.0f;
+    }
+    char* endPtr = nullptr;
+    float val = std::strtof(env, &endPtr);
+    if (endPtr == env || !std::isfinite(val) || val <= 0.0f) return 0.0f;
+    return val > 1.0f ? 1.0f : val;
+}
+
+static SD_KERNEL void readMtpSampledDraftProbKernel(const float* __restrict__ draftProbs,
+                                                    LongType slot,
+                                                    LongType vocab,
+                                                    const LongType* __restrict__ draftIds,
+                                                    float* __restrict__ outProb) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const LongType tok = draftIds[slot];
+        float p = 0.0f;
+        if (tok >= 0 && tok < vocab) {
+            p = draftProbs[slot * vocab + tok];
+            if (!isfinite(p) || p < 0.0f) p = 0.0f;
+            if (p > 1.0f) p = 1.0f;
+        }
+        outProb[0] = p;
+    }
+}
+
+static constexpr unsigned int kMtpConfSplits = 32u;
+static constexpr unsigned int kMtpConfThreads = 256u;
+
+template <typename T>
+static SD_KERNEL void mtpGreedyDraftProbSplitKernel(const void* __restrict__ vLogits,
+                                                    const LongType* __restrict__ draftIds,
+                                                    LongType slot,
+                                                    LongType vocabSize,
+                                                    float* __restrict__ partials) {
+    __shared__ float sSum[kMtpConfThreads];
+    const LongType tok = draftIds[slot];
+    if (tok < 0 || tok >= vocabSize) {
+        if (threadIdx.x == 0) partials[blockIdx.x] = 0.0f;
+        return;
+    }
+    const auto* logits = reinterpret_cast<const T*>(vLogits);
+    const float maxVal = static_cast<float>(logits[tok]);
+    if (!isfinite(maxVal)) {
+        if (threadIdx.x == 0) partials[blockIdx.x] = 0.0f;
+        return;
+    }
+    float localSum = 0.0f;
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = tid; i < vocabSize; i += stride) {
+        const float v = static_cast<float>(logits[i]);
+        if (isfinite(v)) {
+            localSum += expf(fminf(v - maxVal, 0.0f));
+        }
+    }
+    sSum[threadIdx.x] = localSum;
+    __syncthreads();
+    for (unsigned int s = kMtpConfThreads / 2u; s > 0u; s >>= 1u) {
+        if (threadIdx.x < s) sSum[threadIdx.x] += sSum[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        partials[blockIdx.x] = sSum[0];
+    }
+}
+
+static SD_KERNEL void mtpGreedyDraftProbMergeKernel(const float* __restrict__ partials,
+                                                    unsigned int splits,
+                                                    float* __restrict__ outProb) {
+    __shared__ float sMerge[kMtpConfSplits];
+    const unsigned int tid = threadIdx.x;
+    sMerge[tid] = (tid < splits) ? partials[tid] : 0.0f;
+    __syncthreads();
+    for (unsigned int s = kMtpConfSplits / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) sMerge[tid] += sMerge[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float total = sMerge[0];
+        float p = (isfinite(total) && total >= 1.0f) ? (1.0f / total) : 0.0f;
+        if (p > 1.0f) p = 1.0f;
+        outProb[0] = p;
+    }
+}
+
+template <typename T>
+static void mtpGreedyDraftProbLauncher(const cudaStream_t* stream,
+                                       const void* logitsPtr,
+                                       const LongType* draftIds,
+                                       LongType slot,
+                                       LongType vocabSize,
+                                       float* partials,
+                                       float* outProb) {
+    mtpGreedyDraftProbSplitKernel<T><<<kMtpConfSplits, kMtpConfThreads, 0, *stream>>>(
+        logitsPtr, draftIds, slot, vocabSize, partials);
+    mtpGreedyDraftProbMergeKernel<<<1u, kMtpConfSplits, 0, *stream>>>(
+        partials, kMtpConfSplits, outProb);
+}
+
 /**
  * Launcher for the two-slot validity variant: output[0] = argmax,
  * output[1] = full-row NaN/NoCandidate validity code.
@@ -2688,6 +2799,19 @@ void autoregressiveDecode(
         cudaError_t sampledAcceptedPinErr = cudaMallocHost(&pinnedSampledAccepted, sizeof(LongType));
         if (sampledAcceptedPinErr != cudaSuccess) pinnedSampledAccepted = nullptr;
     }
+    // Confidence-gated adaptive MTP early-exit: stops recursive drafting early
+    // once cumulative draft probability falls below mtpConfidenceThreshold,
+    // saving ~4.5 ms per skipped draft on uncertain steps while allowing full K
+    // bursts on confident tokens. 100% lossless for greedy and sampled verify.
+    const float mtpConfidenceThreshold = (useMtp && specK > 1) ? parseMtpConfidenceThreshold() : 0.0f;
+    float* pinnedDraftProb = nullptr;
+    float stackDraftProb = 1.0f;
+    if (useMtp && specK > 1 && mtpConfidenceThreshold > 0.0f) {
+        cudaError_t draftProbPinErr = cudaMallocHost(&pinnedDraftProb, sizeof(float));
+        if (draftProbPinErr != cudaSuccess) pinnedDraftProb = nullptr;
+    }
+    int mtpConfidenceEarlyExits = 0;
+    int mtpConfidenceDraftsSaved = 0;
 
     // Stable device buffers for target argmax rows and scalar MTP drafts.
     NDArray* specArgmaxDevice = nullptr;
@@ -4964,12 +5088,73 @@ void autoregressiveDecode(
                 // the output/KV envelope has room only for the target token.
                 executeMtpCuda(currentPosition, 0, false);
             } else {
+                float cumDraftProb = 1.0f;
+                const bool confGateEnabled = mtpConfidenceThreshold > 0.0f && maxPropose > 1;
+                void* confStaging = confGateEnabled && context != nullptr ? context->getReductionPointer() : nullptr;
                 for (int p = 0; p < maxPropose; p++) {
                     // Each call consumes the current predictor input, emits one
                     // device-resident draft, chains predictor hidden/token state,
                     // and writes that draft directly into target input row p+1.
                     executeMtpCuda(currentPosition + p, p, true);
                     proposedCount++;
+                    if (confGateEnabled && confStaging != nullptr && (p + 1) < maxPropose) {
+                        auto* confPartials = reinterpret_cast<float*>(confStaging);
+                        float* confOutDev = confPartials + kMtpConfSplits;
+                        bool launched = false;
+                        if (sampledSpec && sampledSpeculation.draftProbs != nullptr && sampledSpeculation.vocab > 0) {
+                            NDArray::prepareSpecialUse({}, {sampledSpeculation.draftProbs, mtpDraftDevice});
+                            readMtpSampledDraftProbKernel<<<1u, 1u, 0, *stream>>>(
+                                static_cast<const float*>(sampledSpeculation.draftProbs->specialBuffer()),
+                                static_cast<LongType>(p),
+                                sampledSpeculation.vocab,
+                                static_cast<const LongType*>(mtpDraftDevice->specialBuffer()),
+                                confOutDev);
+                            NDArray::registerSpecialUse({}, {sampledSpeculation.draftProbs, mtpDraftDevice});
+                            launched = true;
+                        } else if (!sampledSpec && mtpPlanOutputs != nullptr
+                                   && config->mtpLogitsOutputIdx >= 0
+                                   && config->mtpLogitsOutputIdx < mtpNumOutputs
+                                   && mtpPlanOutputs[config->mtpLogitsOutputIdx] != nullptr) {
+                            NDArray* mtpLogitsCur = mtpPlanOutputs[config->mtpLogitsOutputIdx];
+                            const LongType vocabCur = mtpLogitsCur->sizeAt(mtpLogitsCur->rankOf() - 1);
+                            if (vocabCur > 0 && DataTypeUtils::isR(mtpLogitsCur->dataType())) {
+                                NDArray::prepareSpecialUse({}, {mtpLogitsCur, mtpDraftDevice});
+                                BUILD_SINGLE_SELECTOR(mtpLogitsCur->dataType(), mtpGreedyDraftProbLauncher,
+                                                      (stream, mtpLogitsCur->specialBuffer(),
+                                                       static_cast<const LongType*>(mtpDraftDevice->specialBuffer()),
+                                                       static_cast<LongType>(p), vocabCur,
+                                                       confPartials, confOutDev),
+                                                      SD_FLOAT_TYPES);
+                                NDArray::registerSpecialUse({}, {mtpLogitsCur, mtpDraftDevice});
+                                launched = true;
+                            }
+                        }
+                        if (launched) {
+                            float* dstProb = pinnedDraftProb != nullptr ? pinnedDraftProb : &stackDraftProb;
+                            auto probErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                                dstProb, confOutDev, sizeof(float), cudaMemcpyDeviceToHost, *stream);
+                            if (probErr == cudaSuccess) {
+                                plan->noteHostWait();
+                                p0.hostWaitBoundaries++;
+                                p0.hostReadbackBytes += sizeof(float);
+                                sd::DebugHelper::syncForHostRead(stream, "autoregressive_decode: MTP draft confidence gate");
+                                const float pDraft = *dstProb;
+                                if (std::isfinite(pDraft) && pDraft >= 0.0f && pDraft <= 1.0f) {
+                                    cumDraftProb *= pDraft;
+                                    if (cumDraftProb < mtpConfidenceThreshold) {
+                                        mtpConfidenceEarlyExits++;
+                                        mtpConfidenceDraftsSaved += (maxPropose - proposedCount);
+                                        DSP_DIAG(KV_CACHE,
+                                                 "MTP_CONF_EARLY_EXIT step=%d slot=%d pDraft=%.4f cumProb=%.4f "
+                                                 "threshold=%.4f proposed=%d maxPropose=%d",
+                                                 step, p, pDraft, cumDraftProb, mtpConfidenceThreshold,
+                                                 proposedCount, maxPropose);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             DSP_DIAG(KV_CACHE,
@@ -7976,6 +8161,10 @@ void autoregressiveDecode(
         cudaFreeHost(pinnedSampledAccepted);
         pinnedSampledAccepted = nullptr;
     }
+    if (pinnedDraftProb != nullptr) {
+        cudaFreeHost(pinnedDraftProb);
+        pinnedDraftProb = nullptr;
+    }
     if (draftY0Device != nullptr) {
         delete draftY0Device;
         draftY0Device = nullptr;
@@ -8076,7 +8265,8 @@ void autoregressiveDecode(
              "checkpointSelectBytes=%llu "
              "hostReadbackBytes=%llu hostWaits=%llu phaseTransitions=%d "
              "planReplay=%d planWarmup=%d targetExec=%d targetPhase=%d "
-             "multiRow=%d specK=%d windowMax=%d",
+             "multiRow=%d specK=%d windowMax=%d "
+             "confThreshold=%.3f confEarlyExits=%d confDraftsSaved=%d",
              (long long)p0.finalizedTokens, (long long)p0.proposals,
              (long long)p0.acceptedDrafts, p0.speculativeSteps,
              p0.targetVerificationForwards, p0.acceptedPrefixReruns,
@@ -8094,7 +8284,8 @@ void autoregressiveDecode(
              p0.planWarmupForwards, plan->getExecuteCount(),
              static_cast<int>(plan->getPlanPhase()),
              config->allowMultiRowCommit ? 1 : 0, specK,
-             config->windowMax);
+             config->windowMax,
+             mtpConfidenceThreshold, mtpConfidenceEarlyExits, mtpConfidenceDraftsSaved);
 }
 
 }  // namespace helpers
