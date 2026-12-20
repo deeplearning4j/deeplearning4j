@@ -71,6 +71,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <functional>
 #include <list>
@@ -472,6 +473,423 @@ bool isSingleLastAxisReduceMean(const NativeSlot& sl, int xRank, NDArray** exter
     outKeepDims = (sl.args.tArgs[0] != 0.0);
   }
   return true;
+}
+
+enum class NormParamMode { SCALAR, PER_ROW, PER_COL };
+
+enum class NormEpilogueKind { AFFINE, AFFINE_LEAKY_RELU, AFFINE_SNAKE1D };
+
+bool readScalarFloat(NDArray* arr, float& outVal) {
+  if (arr == nullptr || arr->lengthOf() != 1) return false;
+  const DataType dt = arr->dataType();
+  if (dt == DataType::FLOAT32) {
+    outVal = *static_cast<const float*>(arr->buffer());
+    return true;
+  }
+  if (dt == DataType::DOUBLE) {
+    outVal = static_cast<float>(*static_cast<const double*>(arr->buffer()));
+    return true;
+  }
+  if (dt == DataType::INT64) {
+    outVal = static_cast<float>(*static_cast<const int64_t*>(arr->buffer()));
+    return true;
+  }
+  if (dt == DataType::INT32) {
+    outVal = static_cast<float>(*static_cast<const int32_t*>(arr->buffer()));
+    return true;
+  }
+  return false;
+}
+
+bool classifyNormParam(NDArray* arr, NDArray* xArr, LongType numRows, LongType rowLen, NormParamMode& mode) {
+  if (arr == nullptr || arr->dataType() != DataType::FLOAT32 || !tritonCpuIsDenseC(arr)) return false;
+  const LongType len = arr->lengthOf();
+  if (len == 1) {
+    mode = NormParamMode::SCALAR;
+    return true;
+  }
+  if (len == numRows && arr->rankOf() == xArr->rankOf() && arr->sizeAt(-1) == 1) {
+    bool leadMatch = true;
+    for (int d = 0; d < xArr->rankOf() - 1; ++d) {
+      if (arr->sizeAt(d) != xArr->sizeAt(d)) {
+        leadMatch = false;
+        break;
+      }
+    }
+    if (leadMatch) {
+      mode = NormParamMode::PER_ROW;
+      return true;
+    }
+  }
+  if (len == rowLen && (arr->rankOf() == 1 || arr->sizeAt(-1) == rowLen)) {
+    mode = NormParamMode::PER_COL;
+    return true;
+  }
+  return false;
+}
+
+bool matchSquareSlot(const NativeSlot& sl, int inSlot, NDArray** externalInputs, int numExternalInputs,
+                     NDArray** outputSlots, int totalOutputSlots, int& outInternalUses) {
+  const auto& w = sl.wiring;
+  if (w.numOutputs != 1 || w.inputSourceIndices == nullptr || w.outputSlotIndices == nullptr) return false;
+  if (sl.ident.opName == "multiply" && w.numInputs == 2 &&
+      w.inputSourceIndices[0] == inSlot && w.inputSourceIndices[1] == inSlot) {
+    outInternalUses = 2;
+    return true;
+  }
+  if ((sl.ident.opName == "Pow" || sl.ident.opName == "pow") && w.numInputs >= 1 &&
+      w.inputSourceIndices[0] == inSlot) {
+    if (w.numInputs == 1 && sl.args.numTArgs >= 1 && sl.args.tArgs != nullptr && sl.args.tArgs[0] == 2.0) {
+      outInternalUses = 1;
+      return true;
+    }
+    if (w.numInputs == 2) {
+      const int expSrc = w.inputSourceIndices[1];
+      NDArray* expArr = nullptr;
+      if (expSrc < 0) {
+        const int extIdx = -(expSrc + 1);
+        if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs != nullptr) expArr = externalInputs[extIdx];
+      } else if (expSrc < totalOutputSlots && outputSlots != nullptr) {
+        expArr = outputSlots[expSrc];
+      }
+      float expVal = 0.0f;
+      if (readScalarFloat(expArr, expVal) && expVal == 2.0f) {
+        outInternalUses = 1;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) static inline __m256 avx2SinF32(__m256 x) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  const __m256 vLimit = _mm256_set1_ps(8192.0f);
+  const int slowMask = _mm256_movemask_ps(_mm256_cmp_ps(absX, vLimit, _CMP_NLE_UQ));
+  if (__builtin_expect(slowMask != 0, 0)) {
+    alignas(32) float inArr[8];
+    alignas(32) float outArr[8];
+    _mm256_store_ps(inArr, x);
+    for (int k = 0; k < 8; ++k) outArr[k] = std::sin(inArr[k]);
+    return _mm256_load_ps(outArr);
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256i q = _mm256_cvtps_epi32(y);
+
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(y, dp1));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp2));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp3));
+  const __m256 r2 = _mm256_mul_ps(r, r);
+
+  // Cephes minimax sin(r) and cos(r) on [-pi/4, pi/4] (< 0.6 ULP).
+  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
+  const __m256 sinR = _mm256_add_ps(r, _mm256_mul_ps(_mm256_mul_ps(r, r2), sp));
+
+  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
+  const __m256 r4 = _mm256_mul_ps(r2, r2);
+  const __m256 cosR = _mm256_add_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)),
+                                    _mm256_mul_ps(r4, cp));
+
+  const __m256i oddMask = _mm256_slli_epi32(q, 31);
+  const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(oddMask));
+  const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
+  return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+__attribute__((target("avx2"))) void fusedNormEpilogueRowsAvx2(
+    const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
+    const float* gamma, NormParamMode gammaMode, const float* beta, NormParamMode betaMode,
+    const float* alpha, NormParamMode alphaMode, const float* invAlpha, NormParamMode invAlphaMode,
+    bool snakeDiv, float eps, float leakyAlpha, NormEpilogueKind epKind,
+    LongType rowBegin, LongType rowEnd, LongType rowLen) {
+  const double invLen = 1.0 / static_cast<double>(rowLen);
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vLeaky = _mm256_set1_ps(leakyAlpha);
+  for (LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* outr = finalOut + r * rowLen;
+
+    __m256 s0 = _mm256_setzero_ps();
+    __m256 s1 = _mm256_setzero_ps();
+    __m256 s2 = _mm256_setzero_ps();
+    __m256 s3 = _mm256_setzero_ps();
+    LongType j = 0;
+    for (; j + 32 <= rowLen; j += 32) {
+      s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
+      s1 = _mm256_add_ps(s1, _mm256_loadu_ps(xr + j + 8));
+      s2 = _mm256_add_ps(s2, _mm256_loadu_ps(xr + j + 16));
+      s3 = _mm256_add_ps(s3, _mm256_loadu_ps(xr + j + 24));
+    }
+    s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+    for (; j + 8 <= rowLen; j += 8) s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
+    alignas(32) float tmp[8];
+    _mm256_store_ps(tmp, s0);
+    double sum = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                 static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
+                 static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
+    for (; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
+    const float mean = static_cast<float>(sum * invLen);
+    if (meanOut != nullptr) meanOut[r] = mean;
+
+    const __m256 vMean = _mm256_set1_ps(mean);
+    __m256 q0 = _mm256_setzero_ps();
+    __m256 q1 = _mm256_setzero_ps();
+    __m256 q2 = _mm256_setzero_ps();
+    __m256 q3 = _mm256_setzero_ps();
+    j = 0;
+    for (; j + 32 <= rowLen; j += 32) {
+      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+      const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
+      const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vMean);
+      const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vMean);
+      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d0, d0));
+      q1 = _mm256_add_ps(q1, _mm256_mul_ps(d1, d1));
+      q2 = _mm256_add_ps(q2, _mm256_mul_ps(d2, d2));
+      q3 = _mm256_add_ps(q3, _mm256_mul_ps(d3, d3));
+    }
+    q0 = _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3));
+    for (; j + 8 <= rowLen; j += 8) {
+      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d0, d0));
+    }
+    _mm256_store_ps(tmp, q0);
+    double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                   static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
+                   static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
+    for (; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      sumSq += static_cast<double>(d * d);
+    }
+    const float var = static_cast<float>(sumSq * invLen);
+    if (varOut != nullptr) varOut[r] = var;
+    const float stdVal = std::sqrt(var + eps);
+    if (stdOut != nullptr) stdOut[r] = stdVal;
+    const float invStd = 1.0f / stdVal;
+
+    const bool perColAffine = (gammaMode == NormParamMode::PER_COL || betaMode == NormParamMode::PER_COL);
+    if (epKind == NormEpilogueKind::AFFINE_SNAKE1D && !perColAffine &&
+        alphaMode != NormParamMode::PER_COL && invAlphaMode != NormParamMode::PER_COL) {
+      const float g = (gammaMode == NormParamMode::PER_ROW) ? gamma[r] : gamma[0];
+      const float b = (betaMode == NormParamMode::PER_ROW) ? beta[r] : beta[0];
+      const float a = (alphaMode == NormParamMode::PER_ROW) ? alpha[r] : alpha[0];
+      const float invA = snakeDiv ? (1.0f / ((invAlphaMode == NormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]))
+                                  : ((invAlphaMode == NormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+      const float effScale = invStd * g;
+      const __m256 vScale = _mm256_set1_ps(effScale);
+      const __m256 vBias = _mm256_set1_ps(b);
+      const __m256 vAlpha = _mm256_set1_ps(a);
+      const __m256 vInvAlpha = _mm256_set1_ps(invA);
+      j = 0;
+      for (; j + 8 <= rowLen; j += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 y = _mm256_add_ps(_mm256_mul_ps(d, vScale), vBias);
+        const __m256 s = avx2SinF32(_mm256_mul_ps(y, vAlpha));
+        const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+        _mm256_storeu_ps(outr + j, out);
+      }
+      for (; j < rowLen; ++j) {
+        const float y = (xr[j] - mean) * effScale + b;
+        const float s = std::sin(y * a);
+        outr[j] = y + (s * s) * invA;
+      }
+    } else if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU && !perColAffine) {
+      const float g = (gammaMode == NormParamMode::PER_ROW) ? gamma[r] : gamma[0];
+      const float b = (betaMode == NormParamMode::PER_ROW) ? beta[r] : beta[0];
+      const float effScale = invStd * g;
+      const __m256 vScale = _mm256_set1_ps(effScale);
+      const __m256 vBias = _mm256_set1_ps(b);
+      j = 0;
+      for (; j + 8 <= rowLen; j += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 y = _mm256_add_ps(_mm256_mul_ps(d, vScale), vBias);
+        const __m256 mask = _mm256_cmp_ps(y, vZero, _CMP_LT_OQ);
+        const __m256 out = _mm256_blendv_ps(y, _mm256_mul_ps(y, vLeaky), mask);
+        _mm256_storeu_ps(outr + j, out);
+      }
+      for (; j < rowLen; ++j) {
+        const float y = (xr[j] - mean) * effScale + b;
+        outr[j] = (y < 0.0f) ? (y * leakyAlpha) : y;
+      }
+    } else {
+      const __m256 vInvStd = _mm256_set1_ps(invStd);
+      const __m256 vGConst = (gammaMode == NormParamMode::PER_COL) ? vZero
+                             : _mm256_set1_ps((gammaMode == NormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+      const __m256 vBConst = (betaMode == NormParamMode::PER_COL) ? vZero
+                             : _mm256_set1_ps((betaMode == NormParamMode::PER_ROW) ? beta[r] : beta[0]);
+      j = 0;
+      for (; j + 8 <= rowLen; j += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 norm = _mm256_mul_ps(d, vInvStd);
+        const __m256 vg = (gammaMode == NormParamMode::PER_COL) ? _mm256_loadu_ps(gamma + j) : vGConst;
+        const __m256 vb = (betaMode == NormParamMode::PER_COL) ? _mm256_loadu_ps(beta + j) : vBConst;
+        __m256 y = _mm256_add_ps(_mm256_mul_ps(norm, vg), vb);
+        if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+          const __m256 mask = _mm256_cmp_ps(y, vZero, _CMP_LT_OQ);
+          y = _mm256_blendv_ps(y, _mm256_mul_ps(y, vLeaky), mask);
+        } else if (epKind == NormEpilogueKind::AFFINE_SNAKE1D) {
+          const __m256 va = (alphaMode == NormParamMode::PER_COL) ? _mm256_loadu_ps(alpha + j)
+                            : _mm256_set1_ps((alphaMode == NormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+          const __m256 via = (invAlphaMode == NormParamMode::PER_COL) ? _mm256_loadu_ps(invAlpha + j)
+                             : _mm256_set1_ps((invAlphaMode == NormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+          const __m256 s = avx2SinF32(_mm256_mul_ps(y, va));
+          const __m256 s2 = _mm256_mul_ps(s, s);
+          const __m256 term = snakeDiv ? _mm256_div_ps(s2, via) : _mm256_mul_ps(s2, via);
+          y = _mm256_add_ps(y, term);
+        }
+        _mm256_storeu_ps(outr + j, y);
+      }
+      for (; j < rowLen; ++j) {
+        const float g = (gammaMode == NormParamMode::PER_COL) ? gamma[j]
+                        : ((gammaMode == NormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+        const float b = (betaMode == NormParamMode::PER_COL) ? beta[j]
+                        : ((betaMode == NormParamMode::PER_ROW) ? beta[r] : beta[0]);
+        float y = ((xr[j] - mean) * invStd) * g + b;
+        if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+          if (y < 0.0f) y *= leakyAlpha;
+        } else if (epKind == NormEpilogueKind::AFFINE_SNAKE1D) {
+          const float a = (alphaMode == NormParamMode::PER_COL) ? alpha[j]
+                          : ((alphaMode == NormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+          const float ia = (invAlphaMode == NormParamMode::PER_COL) ? invAlpha[j]
+                           : ((invAlphaMode == NormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+          const float s = std::sin(y * a);
+          y += snakeDiv ? ((s * s) / ia) : ((s * s) * ia);
+        }
+        outr[j] = y;
+      }
+    }
+  }
+}
+#endif
+
+void fusedNormEpilogueRowsPortable(
+    const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
+    const float* gamma, NormParamMode gammaMode, const float* beta, NormParamMode betaMode,
+    const float* alpha, NormParamMode alphaMode, const float* invAlpha, NormParamMode invAlphaMode,
+    bool snakeDiv, float eps, float leakyAlpha, NormEpilogueKind epKind,
+    LongType rowBegin, LongType rowEnd, LongType rowLen) {
+  const double invLen = 1.0 / static_cast<double>(rowLen);
+  for (LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* outr = finalOut + r * rowLen;
+    double sum = 0.0;
+    for (LongType j = 0; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
+    const float mean = static_cast<float>(sum * invLen);
+    if (meanOut != nullptr) meanOut[r] = mean;
+    double sumSq = 0.0;
+    for (LongType j = 0; j < rowLen; ++j) {
+      const float d = xr[j] - mean;
+      sumSq += static_cast<double>(d * d);
+    }
+    const float var = static_cast<float>(sumSq * invLen);
+    if (varOut != nullptr) varOut[r] = var;
+    const float stdVal = std::sqrt(var + eps);
+    if (stdOut != nullptr) stdOut[r] = stdVal;
+    const float invStd = 1.0f / stdVal;
+    for (LongType j = 0; j < rowLen; ++j) {
+      const float g = (gammaMode == NormParamMode::PER_COL) ? gamma[j]
+                      : ((gammaMode == NormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+      const float b = (betaMode == NormParamMode::PER_COL) ? beta[j]
+                      : ((betaMode == NormParamMode::PER_ROW) ? beta[r] : beta[0]);
+      float y = ((xr[j] - mean) * invStd) * g + b;
+      if (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU) {
+        if (y < 0.0f) y *= leakyAlpha;
+      } else if (epKind == NormEpilogueKind::AFFINE_SNAKE1D) {
+        const float a = (alphaMode == NormParamMode::PER_COL) ? alpha[j]
+                        : ((alphaMode == NormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+        const float ia = (invAlphaMode == NormParamMode::PER_COL) ? invAlpha[j]
+                         : ((invAlphaMode == NormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+        const float s = std::sin(y * a);
+        y += snakeDiv ? ((s * s) / ia) : ((s * s) * ia);
+      }
+      outr[j] = y;
+    }
+  }
+}
+
+void runFusedNormEpilogueF32(
+    const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
+    const float* gamma, NormParamMode gammaMode, const float* beta, NormParamMode betaMode,
+    const float* alpha, NormParamMode alphaMode, const float* invAlpha, NormParamMode invAlphaMode,
+    bool snakeDiv, float eps, float leakyAlpha, NormEpilogueKind epKind,
+    LongType numRows, LongType rowLen) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  const LongType totalElems = numRows * rowLen;
+  if (numRows >= 2 && totalElems >= 16384) {
+    const int maxThreads = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(
+        static_cast<LongType>(maxThreads), std::min<LongType>(numRows, std::max<LongType>(1, totalElems / 8192))));
+    if (nTasks >= 2) {
+      struct TaskCtx {
+        const float* x;
+        float* meanOut;
+        float* varOut;
+        float* stdOut;
+        float* finalOut;
+        const float* gamma;
+        NormParamMode gammaMode;
+        const float* beta;
+        NormParamMode betaMode;
+        const float* alpha;
+        NormParamMode alphaMode;
+        const float* invAlpha;
+        NormParamMode invAlphaMode;
+        bool snakeDiv;
+        float eps;
+        float leakyAlpha;
+        NormEpilogueKind epKind;
+        LongType numRows;
+        LongType rowLen;
+        int nTasks;
+        bool useAvx2;
+      } ctx{x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode, alpha, alphaMode, invAlpha,
+            invAlphaMode, snakeDiv, eps, leakyAlpha, epKind, numRows, rowLen, nTasks, useAvx2};
+      auto fn = [](int tid, void* vctx) {
+        const auto* c = static_cast<const TaskCtx*>(vctx);
+        const LongType r0 = (c->numRows * tid) / c->nTasks;
+        const LongType r1 = (c->numRows * (tid + 1)) / c->nTasks;
+        if (r0 >= r1) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (c->useAvx2) {
+          fusedNormEpilogueRowsAvx2(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
+                                    c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                    c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                    c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+          return;
+        }
+#endif
+        fusedNormEpilogueRowsPortable(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
+                                      c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                      c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                      c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) return;
+    }
+  }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fusedNormEpilogueRowsAvx2(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
+                              alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
+                              0, numRows, rowLen);
+    return;
+  }
+#endif
+  fusedNormEpilogueRowsPortable(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
+                                alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
+                                0, numRows, rowLen);
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -2588,12 +3006,12 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       const int sSub = st1.first;
       const int sMul = st1.last;
       const int sVar = st2.first;
+      int diffInternalUses = 0;
       if (st2.native && sSub + 1 == sMul &&
           !isSlotFrozenValid(sMean) && !isSlotFrozenValid(sSub) &&
           !isSlotFrozenValid(sMul) && !isSlotFrozenValid(sVar) &&
           slots[sMean].ident.opName == "reduce_mean" &&
           slots[sSub].ident.opName == "subtract" &&
-          slots[sMul].ident.opName == "multiply" &&
           slots[sVar].ident.opName == "reduce_mean") {
         const auto& wMean = slots[sMean].wiring;
         const auto& wSub = slots[sSub].wiring;
@@ -2603,108 +3021,373 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             wMean.outputSlotIndices != nullptr &&
             wSub.numInputs == 2 && wSub.numOutputs == 1 && wSub.inputSourceIndices != nullptr &&
             wSub.outputSlotIndices != nullptr &&
-            wMul.numInputs == 2 && wMul.numOutputs == 1 && wMul.inputSourceIndices != nullptr &&
-            wMul.outputSlotIndices != nullptr &&
             wVar.numInputs >= 1 && wVar.numOutputs == 1 && wVar.inputSourceIndices != nullptr &&
             wVar.outputSlotIndices != nullptr) {
           const int xSrc = wMean.inputSourceIndices[0];
           const int meanOut = wMean.outputSlotIndices[0];
           const int diffOut = wSub.outputSlotIndices[0];
-          const int sqOut = wMul.outputSlotIndices[0];
           const int varOut = wVar.outputSlotIndices[0];
           if (meanOut >= 0 && meanOut < totalOutputSlots &&
               diffOut >= 0 && diffOut < totalOutputSlots &&
-              sqOut >= 0 && sqOut < totalOutputSlots &&
               varOut >= 0 && varOut < totalOutputSlots &&
-              meanOut != diffOut && meanOut != sqOut && meanOut != varOut &&
-              diffOut != sqOut && diffOut != varOut && sqOut != varOut &&
               wSub.inputSourceIndices[0] == xSrc && wSub.inputSourceIndices[1] == meanOut &&
-              wMul.inputSourceIndices[0] == diffOut && wMul.inputSourceIndices[1] == diffOut &&
-              wVar.inputSourceIndices[0] == sqOut) {
-            ensurePlanSlotUseCount();
-            if (planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
-              // Run any preceding native slots in `step` once before reading xArr.
-              if (step.first < sMean) {
-                const Status prefixSt = runNativeRange(step.first, sMean - 1);
-                if (prefixSt != Status::OK) return prefixSt;
-              }
-              NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
-              NDArray* meanArr = outputSlots[meanOut];
-              NDArray* diffArr = outputSlots[diffOut];
-              NDArray* varArr = outputSlots[varOut];
-              bool meanKeepDims = false;
-              bool varKeepDims = false;
-              bool fusedOk = false;
-              if (xArr != nullptr && meanArr != nullptr && diffArr != nullptr && varArr != nullptr &&
-                  xArr->dataType() == DataType::FLOAT32 && meanArr->dataType() == DataType::FLOAT32 &&
-                  diffArr->dataType() == DataType::FLOAT32 && varArr->dataType() == DataType::FLOAT32 &&
-                  xArr->rankOf() >= 2 && diffArr->isSameShape(xArr) &&
-                  tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(meanArr) &&
-                  tritonCpuIsDenseC(diffArr) && tritonCpuIsDenseC(varArr) &&
-                  isSingleLastAxisReduceMean(slots[sMean], xArr->rankOf(), externalInputs, numExternalInputs,
-                                             outputSlots, totalOutputSlots, meanKeepDims) &&
-                  meanKeepDims &&
-                  isSingleLastAxisReduceMean(slots[sVar], xArr->rankOf(), externalInputs, numExternalInputs,
-                                             outputSlots, totalOutputSlots, varKeepDims)) {
-                const LongType rowLen = xArr->sizeAt(-1);
-                const LongType totalElems = xArr->lengthOf();
-                const LongType numRows = rowLen > 0 ? (totalElems / rowLen) : 0;
-                const DataBuffer* xDb = xArr->dataBuffer();
-                const DataBuffer* mDb = meanArr->dataBuffer();
-                const DataBuffer* dDb = diffArr->dataBuffer();
-                const DataBuffer* vDb = varArr->dataBuffer();
-                if (rowLen >= 32 && numRows >= 1 && totalElems >= 4096 &&
-                    meanArr->rankOf() == xArr->rankOf() && meanArr->sizeAt(-1) == 1 &&
-                    meanArr->lengthOf() == numRows && varArr->lengthOf() == numRows &&
-                    (!varKeepDims || (varArr->rankOf() == xArr->rankOf() && varArr->sizeAt(-1) == 1)) &&
-                    xDb != mDb && xDb != dDb && xDb != vDb && mDb != dDb && mDb != vDb && dDb != vDb) {
-                  const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
-                                                 : std::chrono::steady_clock::time_point{};
-                  runFusedMeanCenteredVarF32(static_cast<const float*>(xArr->buffer()),
-                                             static_cast<float*>(meanArr->buffer()),
-                                             static_cast<float*>(diffArr->buffer()),
-                                             static_cast<float*>(varArr->buffer()), numRows, rowLen);
-                  if (recordProfile) {
-                    const double us =
-                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tf0).count();
-                    totalCompiledUs += us;
-                    const std::string label = "fused:mean_centered_var";
-                    auto& agg = opAgg[label];
-                    agg.totalUs += us;
-                    if (us > agg.maxUs) agg.maxUs = us;
-                    ++agg.count;
-                    topSteps.push_back({label, sMean, sVar, us});
+              matchSquareSlot(slots[sMul], diffOut, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                              diffInternalUses)) {
+            const int sqOut = wMul.outputSlotIndices[0];
+            if (sqOut >= 0 && sqOut < totalOutputSlots &&
+                meanOut != diffOut && meanOut != sqOut && meanOut != varOut &&
+                diffOut != sqOut && diffOut != varOut && sqOut != varOut &&
+                wVar.inputSourceIndices[0] == sqOut) {
+              ensurePlanSlotUseCount();
+              if (planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
+                // Run any preceding native slots in `step` once before reading xArr.
+                if (step.first < sMean) {
+                  const Status prefixSt = runNativeRange(step.first, sMean - 1);
+                  if (prefixSt != Status::OK) return prefixSt;
+                }
+                NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                NDArray* meanArr = outputSlots[meanOut];
+                NDArray* diffArr = outputSlots[diffOut];
+                NDArray* varArr = outputSlots[varOut];
+                bool meanKeepDims = false;
+                bool varKeepDims = false;
+                bool fusedOk = false;
+                size_t extraStepsConsumed = 2;
+                if (xArr != nullptr && meanArr != nullptr && varArr != nullptr &&
+                    xArr->dataType() == DataType::FLOAT32 && meanArr->dataType() == DataType::FLOAT32 &&
+                    varArr->dataType() == DataType::FLOAT32 && xArr->rankOf() >= 2 &&
+                    tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(meanArr) && tritonCpuIsDenseC(varArr) &&
+                    isSingleLastAxisReduceMean(slots[sMean], xArr->rankOf(), externalInputs, numExternalInputs,
+                                               outputSlots, totalOutputSlots, meanKeepDims) &&
+                    meanKeepDims &&
+                    isSingleLastAxisReduceMean(slots[sVar], xArr->rankOf(), externalInputs, numExternalInputs,
+                                               outputSlots, totalOutputSlots, varKeepDims)) {
+                  const LongType rowLen = xArr->sizeAt(-1);
+                  const LongType totalElems = xArr->lengthOf();
+                  const LongType numRows = rowLen > 0 ? (totalElems / rowLen) : 0;
+                  const DataBuffer* xDb = xArr->dataBuffer();
+                  const DataBuffer* mDb = meanArr->dataBuffer();
+                  const DataBuffer* vDb = varArr->dataBuffer();
+                  const bool baseGeomOk =
+                      rowLen >= 32 && numRows >= 1 && totalElems >= 4096 &&
+                      meanArr->rankOf() == xArr->rankOf() && meanArr->sizeAt(-1) == 1 &&
+                      meanArr->lengthOf() == numRows && varArr->lengthOf() == numRows &&
+                      (!varKeepDims || (varArr->rankOf() == xArr->rankOf() && varArr->sizeAt(-1) == 1)) &&
+                      xDb != mDb && xDb != vDb && mDb != vDb;
+
+                  // Try full 5-step L1-resident fusion through st3 (add+sqrt) and st4 (divide+affine[+leakyrelu|+snake1d]),
+                  // eliminating diffOut DRAM write+read completely when diffOut is dead outside st1/st4.
+                  if (baseGeomOk && sVar == st2.last && stepIdx + 4 < compiledSeg->schedule.size() &&
+                      planSlotUseCount[static_cast<size_t>(diffOut)] == diffInternalUses + 1) {
+                    const ScheduleStep& st3 = compiledSeg->schedule[stepIdx + 3];
+                    const ScheduleStep& st4 = compiledSeg->schedule[stepIdx + 4];
+                    const int sEps = st3.first;
+                    const int sSqrt = st3.last;
+                    const int st4Len = st4.last - st4.first + 1;
+                    if (sEps + 1 == sSqrt && (st4Len == 3 || st4Len == 4 || st4Len == 8) &&
+                        !isSlotFrozenValid(sEps) && !isSlotFrozenValid(sSqrt) &&
+                        slots[sSqrt].ident.opName == "sqrt") {
+                      bool st4NoFrozen = true;
+                      for (int s = st4.first; s <= st4.last; ++s) {
+                        if (isSlotFrozenValid(s)) { st4NoFrozen = false; break; }
+                      }
+                      const auto& wEps = slots[sEps].wiring;
+                      const auto& wSqrt = slots[sSqrt].wiring;
+                      float epsVal = 0.0f;
+                      bool epsOk = false;
+                      int varEpsOut = -1;
+                      if (st4NoFrozen && wEps.numOutputs == 1 && wEps.inputSourceIndices != nullptr &&
+                          wEps.outputSlotIndices != nullptr &&
+                          wSqrt.numInputs == 1 && wSqrt.numOutputs == 1 && wSqrt.inputSourceIndices != nullptr &&
+                          wSqrt.outputSlotIndices != nullptr) {
+                        varEpsOut = wEps.outputSlotIndices[0];
+                        if (varEpsOut >= 0 && varEpsOut < totalOutputSlots &&
+                            planSlotUseCount[static_cast<size_t>(varEpsOut)] == 1 &&
+                            wSqrt.inputSourceIndices[0] == varEpsOut) {
+                          if (slots[sEps].ident.opName == "add_scalar" && wEps.numInputs == 1 &&
+                              wEps.inputSourceIndices[0] == varOut &&
+                              slots[sEps].args.numTArgs >= 1 && slots[sEps].args.tArgs != nullptr) {
+                            epsVal = static_cast<float>(slots[sEps].args.tArgs[0]);
+                            epsOk = std::isfinite(epsVal) && epsVal >= 0.0f;
+                          } else if (slots[sEps].ident.opName == "add" && wEps.numInputs == 2) {
+                            int otherSrc = -1;
+                            if (wEps.inputSourceIndices[0] == varOut) otherSrc = wEps.inputSourceIndices[1];
+                            else if (wEps.inputSourceIndices[1] == varOut) otherSrc = wEps.inputSourceIndices[0];
+                            if (otherSrc != -1) {
+                              NDArray* epsArr = planSourceArray(otherSrc, externalInputs, numExternalInputs,
+                                                                outputSlots, totalOutputSlots);
+                              if (readScalarFloat(epsArr, epsVal) && std::isfinite(epsVal) && epsVal >= 0.0f) {
+                                epsOk = true;
+                              }
+                            }
+                          }
+                        }
+                      }
+                      const int stdOut = epsOk ? wSqrt.outputSlotIndices[0] : -1;
+                      if (epsOk && stdOut >= 0 && stdOut < totalOutputSlots) {
+                        // Match st4 prefix: divide(diffOut, stdOut) -> multiply(norm, gamma) -> add(t1, beta)
+                        const int sDiv = st4.first;
+                        const int sScale = st4.first + 1;
+                        const int sShift = st4.first + 2;
+                        const auto& wDiv = slots[sDiv].wiring;
+                        const auto& wScale = slots[sScale].wiring;
+                        const auto& wShift = slots[sShift].wiring;
+                        const bool isDivOp = (slots[sDiv].ident.opName == "divide" ||
+                                              slots[sDiv].ident.opName == "realdiv");
+                        if (isDivOp && slots[sScale].ident.opName == "multiply" &&
+                            slots[sShift].ident.opName == "add" &&
+                            wDiv.numInputs == 2 && wDiv.numOutputs == 1 &&
+                            wScale.numInputs == 2 && wScale.numOutputs == 1 &&
+                            wShift.numInputs == 2 && wShift.numOutputs == 1 &&
+                            wDiv.inputSourceIndices != nullptr && wDiv.outputSlotIndices != nullptr &&
+                            wScale.inputSourceIndices != nullptr && wScale.outputSlotIndices != nullptr &&
+                            wShift.inputSourceIndices != nullptr && wShift.outputSlotIndices != nullptr &&
+                            wDiv.inputSourceIndices[0] == diffOut && wDiv.inputSourceIndices[1] == stdOut) {
+                          const int normOut = wDiv.outputSlotIndices[0];
+                          const int t1Out = wScale.outputSlotIndices[0];
+                          const int yOut = wShift.outputSlotIndices[0];
+                          int gammaSrc = -1;
+                          if (wScale.inputSourceIndices[0] == normOut) gammaSrc = wScale.inputSourceIndices[1];
+                          else if (wScale.inputSourceIndices[1] == normOut) gammaSrc = wScale.inputSourceIndices[0];
+                          int betaSrc = -1;
+                          if (wShift.inputSourceIndices[0] == t1Out) betaSrc = wShift.inputSourceIndices[1];
+                          else if (wShift.inputSourceIndices[1] == t1Out) betaSrc = wShift.inputSourceIndices[0];
+
+                          if (normOut >= 0 && normOut < totalOutputSlots &&
+                              t1Out >= 0 && t1Out < totalOutputSlots &&
+                              yOut >= 0 && yOut < totalOutputSlots &&
+                              planSlotUseCount[static_cast<size_t>(normOut)] == 1 &&
+                              planSlotUseCount[static_cast<size_t>(t1Out)] == 1 &&
+                              gammaSrc != -1 && betaSrc != -1) {
+                            NDArray* gammaArr = planSourceArray(gammaSrc, externalInputs, numExternalInputs,
+                                                                outputSlots, totalOutputSlots);
+                            NDArray* betaArr = planSourceArray(betaSrc, externalInputs, numExternalInputs,
+                                                               outputSlots, totalOutputSlots);
+                            NormParamMode gammaMode = NormParamMode::SCALAR;
+                            NormParamMode betaMode = NormParamMode::SCALAR;
+                            if (classifyNormParam(gammaArr, xArr, numRows, rowLen, gammaMode) &&
+                                classifyNormParam(betaArr, xArr, numRows, rowLen, betaMode)) {
+                              bool epMatched = false;
+                              NormEpilogueKind epKind = NormEpilogueKind::AFFINE;
+                              int finalOutSlot = -1;
+                              float leakyAlpha = 0.01f;
+                              NDArray* alphaArr = nullptr;
+                              NDArray* invAlphaArr = nullptr;
+                              NormParamMode alphaMode = NormParamMode::SCALAR;
+                              NormParamMode invAlphaMode = NormParamMode::SCALAR;
+                              bool snakeDiv = false;
+
+                              if (st4Len == 3) {
+                                epKind = NormEpilogueKind::AFFINE;
+                                finalOutSlot = yOut;
+                                epMatched = true;
+                              } else if (st4Len == 4) {
+                                const int sAct = st4.first + 3;
+                                const auto& wAct = slots[sAct].wiring;
+                                if (slots[sAct].ident.opName == "leakyrelu" &&
+                                    wAct.numInputs == 1 && wAct.numOutputs == 1 &&
+                                    wAct.inputSourceIndices != nullptr && wAct.outputSlotIndices != nullptr &&
+                                    wAct.inputSourceIndices[0] == yOut &&
+                                    planSlotUseCount[static_cast<size_t>(yOut)] == 1) {
+                                  if (slots[sAct].args.numTArgs >= 1 && slots[sAct].args.tArgs != nullptr) {
+                                    leakyAlpha = static_cast<float>(slots[sAct].args.tArgs[0]);
+                                  }
+                                  epKind = NormEpilogueKind::AFFINE_LEAKY_RELU;
+                                  finalOutSlot = wAct.outputSlotIndices[0];
+                                  epMatched = true;
+                                }
+                              } else if (st4Len == 8 && planSlotUseCount[static_cast<size_t>(yOut)] == 2) {
+                                // Kokoro AdaIN Snake1D: y + sin(y * alpha)^2 * invAlpha (or / alpha)
+                                const int sMulA = st4.first + 3;
+                                const int sSin = st4.first + 4;
+                                const int sSq = st4.first + 5;
+                                const int sTerm = st4.first + 6;
+                                const int sAddF = st4.first + 7;
+                                const auto& wMulA = slots[sMulA].wiring;
+                                const auto& wSin = slots[sSin].wiring;
+                                const auto& wSq = slots[sSq].wiring;
+                                const auto& wTerm = slots[sTerm].wiring;
+                                const auto& wAddF = slots[sAddF].wiring;
+                                if (slots[sMulA].ident.opName == "multiply" &&
+                                    slots[sSin].ident.opName == "sin" &&
+                                    (slots[sTerm].ident.opName == "multiply" ||
+                                     slots[sTerm].ident.opName == "divide" ||
+                                     slots[sTerm].ident.opName == "realdiv") &&
+                                    slots[sAddF].ident.opName == "add" &&
+                                    wMulA.numInputs == 2 && wMulA.numOutputs == 1 &&
+                                    wSin.numInputs == 1 && wSin.numOutputs == 1 &&
+                                    wTerm.numInputs == 2 && wTerm.numOutputs == 1 &&
+                                    wAddF.numInputs == 2 && wAddF.numOutputs == 1 &&
+                                    wMulA.inputSourceIndices != nullptr && wMulA.outputSlotIndices != nullptr &&
+                                    wSin.inputSourceIndices != nullptr && wSin.outputSlotIndices != nullptr &&
+                                    wTerm.inputSourceIndices != nullptr && wTerm.outputSlotIndices != nullptr &&
+                                    wAddF.inputSourceIndices != nullptr && wAddF.outputSlotIndices != nullptr) {
+                                  int alphaSrc = -1;
+                                  if (wMulA.inputSourceIndices[0] == yOut) alphaSrc = wMulA.inputSourceIndices[1];
+                                  else if (wMulA.inputSourceIndices[1] == yOut) alphaSrc = wMulA.inputSourceIndices[0];
+                                  const int ayOut = wMulA.outputSlotIndices[0];
+                                  const int sOut = wSin.outputSlotIndices[0];
+                                  int sInternalUses = 0;
+                                  if (alphaSrc != -1 && ayOut >= 0 && ayOut < totalOutputSlots &&
+                                      sOut >= 0 && sOut < totalOutputSlots &&
+                                      wSin.inputSourceIndices[0] == ayOut &&
+                                      planSlotUseCount[static_cast<size_t>(ayOut)] == 1 &&
+                                      matchSquareSlot(slots[sSq], sOut, externalInputs, numExternalInputs,
+                                                      outputSlots, totalOutputSlots, sInternalUses) &&
+                                      planSlotUseCount[static_cast<size_t>(sOut)] == sInternalUses) {
+                                    const int s2Out = wSq.outputSlotIndices[0];
+                                    const int termOut = wTerm.outputSlotIndices[0];
+                                    int invAlphaSrc = -1;
+                                    if (slots[sTerm].ident.opName == "multiply") {
+                                      snakeDiv = false;
+                                      if (wTerm.inputSourceIndices[0] == s2Out) invAlphaSrc = wTerm.inputSourceIndices[1];
+                                      else if (wTerm.inputSourceIndices[1] == s2Out) invAlphaSrc = wTerm.inputSourceIndices[0];
+                                    } else {
+                                      snakeDiv = true;
+                                      if (wTerm.inputSourceIndices[0] == s2Out) invAlphaSrc = wTerm.inputSourceIndices[1];
+                                    }
+                                    const bool finalAddOk =
+                                        (wAddF.inputSourceIndices[0] == yOut && wAddF.inputSourceIndices[1] == termOut) ||
+                                        (wAddF.inputSourceIndices[1] == yOut && wAddF.inputSourceIndices[0] == termOut);
+                                    if (invAlphaSrc != -1 && finalAddOk &&
+                                        s2Out >= 0 && s2Out < totalOutputSlots &&
+                                        termOut >= 0 && termOut < totalOutputSlots &&
+                                        planSlotUseCount[static_cast<size_t>(s2Out)] == 1 &&
+                                        planSlotUseCount[static_cast<size_t>(termOut)] == 1) {
+                                      alphaArr = planSourceArray(alphaSrc, externalInputs, numExternalInputs,
+                                                                 outputSlots, totalOutputSlots);
+                                      invAlphaArr = planSourceArray(invAlphaSrc, externalInputs, numExternalInputs,
+                                                                    outputSlots, totalOutputSlots);
+                                      if (classifyNormParam(alphaArr, xArr, numRows, rowLen, alphaMode) &&
+                                          classifyNormParam(invAlphaArr, xArr, numRows, rowLen, invAlphaMode)) {
+                                        epKind = NormEpilogueKind::AFFINE_SNAKE1D;
+                                        finalOutSlot = wAddF.outputSlotIndices[0];
+                                        epMatched = true;
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+
+                              if (epMatched && finalOutSlot >= 0 && finalOutSlot < totalOutputSlots) {
+                                NDArray* finalOutArr = outputSlots[finalOutSlot];
+                                NDArray* stdArr = outputSlots[stdOut];
+                                const bool stdSlotLiveOutside = (planSlotUseCount[static_cast<size_t>(stdOut)] > 1);
+                                const bool stdReady =
+                                    stdArr != nullptr && stdArr->dataType() == DataType::FLOAT32 &&
+                                    tritonCpuIsDenseC(stdArr) && stdArr->lengthOf() == numRows &&
+                                    stdArr->dataBuffer() != xDb && stdArr->dataBuffer() != mDb &&
+                                    stdArr->dataBuffer() != vDb;
+                                if ((!stdSlotLiveOutside || stdReady) &&
+                                    finalOutArr != nullptr && finalOutArr->dataType() == DataType::FLOAT32 &&
+                                    finalOutArr->isSameShape(xArr) && tritonCpuIsDenseC(finalOutArr)) {
+                                  const DataBuffer* fDb = finalOutArr->dataBuffer();
+                                  const bool aliasFree =
+                                      fDb != xDb && fDb != mDb && fDb != vDb &&
+                                      (!stdReady || fDb != stdArr->dataBuffer()) &&
+                                      fDb != gammaArr->dataBuffer() && fDb != betaArr->dataBuffer() &&
+                                      (alphaArr == nullptr || fDb != alphaArr->dataBuffer()) &&
+                                      (invAlphaArr == nullptr || fDb != invAlphaArr->dataBuffer());
+                                  if (aliasFree) {
+                                    const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
+                                                                   : std::chrono::steady_clock::time_point{};
+                                    runFusedNormEpilogueF32(
+                                        static_cast<const float*>(xArr->buffer()),
+                                        static_cast<float*>(meanArr->buffer()),
+                                        static_cast<float*>(varArr->buffer()),
+                                        stdReady ? static_cast<float*>(stdArr->buffer()) : nullptr,
+                                        static_cast<float*>(finalOutArr->buffer()),
+                                        static_cast<const float*>(gammaArr->buffer()), gammaMode,
+                                        static_cast<const float*>(betaArr->buffer()), betaMode,
+                                        alphaArr != nullptr ? static_cast<const float*>(alphaArr->buffer()) : nullptr,
+                                        alphaMode,
+                                        invAlphaArr != nullptr ? static_cast<const float*>(invAlphaArr->buffer())
+                                                               : nullptr,
+                                        invAlphaMode, snakeDiv, epsVal, leakyAlpha, epKind, numRows, rowLen);
+                                    if (recordProfile) {
+                                      const double us = std::chrono::duration<double, std::micro>(
+                                                            std::chrono::steady_clock::now() - tf0)
+                                                            .count();
+                                      totalCompiledUs += us;
+                                      const std::string label =
+                                          (epKind == NormEpilogueKind::AFFINE_SNAKE1D)
+                                              ? "fused:instancenorm_snake1d"
+                                              : (epKind == NormEpilogueKind::AFFINE_LEAKY_RELU
+                                                     ? "fused:instancenorm_leakyrelu"
+                                                     : "fused:norm_affine");
+                                      auto& agg = opAgg[label];
+                                      agg.totalUs += us;
+                                      if (us > agg.maxUs) agg.maxUs = us;
+                                      ++agg.count;
+                                      topSteps.push_back({label, sMean, st4.last, us});
+                                    }
+                                    fusedOk = true;
+                                    extraStepsConsumed = 4;
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
                   }
-                  fusedOk = true;
+
+                  if (!fusedOk && baseGeomOk && diffArr != nullptr && diffArr->dataType() == DataType::FLOAT32 &&
+                      diffArr->isSameShape(xArr) && tritonCpuIsDenseC(diffArr)) {
+                    const DataBuffer* dDb = diffArr->dataBuffer();
+                    if (xDb != dDb && mDb != dDb && vDb != dDb) {
+                      const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
+                                                     : std::chrono::steady_clock::time_point{};
+                      runFusedMeanCenteredVarF32(static_cast<const float*>(xArr->buffer()),
+                                                 static_cast<float*>(meanArr->buffer()),
+                                                 static_cast<float*>(diffArr->buffer()),
+                                                 static_cast<float*>(varArr->buffer()), numRows, rowLen);
+                      if (recordProfile) {
+                        const double us =
+                            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tf0).count();
+                        totalCompiledUs += us;
+                        const std::string label = "fused:mean_centered_var";
+                        auto& agg = opAgg[label];
+                        agg.totalUs += us;
+                        if (us > agg.maxUs) agg.maxUs = us;
+                        ++agg.count;
+                        topSteps.push_back({label, sMean, sVar, us});
+                      }
+                      fusedOk = true;
+                      extraStepsConsumed = 2;
+                    }
+                  }
                 }
-              }
-              if (fusedOk) {
-                if (sVar < st2.last) {
-                  const Status suffixSt = runNativeRange(sVar + 1, st2.last);
-                  if (suffixSt != Status::OK) return suffixSt;
+                if (fusedOk) {
+                  if (extraStepsConsumed == 2 && sVar < st2.last) {
+                    const Status suffixSt = runNativeRange(sVar + 1, st2.last);
+                    if (suffixSt != Status::OK) return suffixSt;
+                  }
+                  const int endConsumedSlot = compiledSeg->schedule[stepIdx + extraStepsConsumed].last;
+                  for (int s = step.first; s <= endConsumedSlot; ++s) {
+                    if (!slots[s].hasDynamicOutputSize()) continue;
+                    for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+                      const int outputSlot = slots[s].wiring.outputSlotIndices[o];
+                      if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
+                    }
+                  }
+                  stepIdx += extraStepsConsumed;
+                  continue;
                 }
-                for (int s = step.first; s <= st2.last; ++s) {
+                // Runtime preconditions not met (e.g., warmup allocation pending):
+                // run only sMean (prefix already ran) and let stepIdx+1/+2 run normally.
+                const Status meanSt = runNativeRange(sMean, sMean);
+                if (meanSt != Status::OK) return meanSt;
+                for (int s = step.first; s <= step.last; ++s) {
                   if (!slots[s].hasDynamicOutputSize()) continue;
                   for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
                     const int outputSlot = slots[s].wiring.outputSlotIndices[o];
                     if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
                   }
                 }
-                stepIdx += 2;
                 continue;
               }
-              // Runtime preconditions not met (e.g., warmup allocation pending):
-              // run only sMean (prefix already ran) and let stepIdx+1/+2 run normally.
-              const Status meanSt = runNativeRange(sMean, sMean);
-              if (meanSt != Status::OK) return meanSt;
-              for (int s = step.first; s <= step.last; ++s) {
-                if (!slots[s].hasDynamicOutputSize()) continue;
-                for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
-                  const int outputSlot = slots[s].wiring.outputSlotIndices[o];
-                  if (outputSlot >= 0) narrowedOutputs.push_back(outputSlot);
-                }
-              }
-              continue;
             }
           }
         }
