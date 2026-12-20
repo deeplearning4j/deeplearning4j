@@ -3407,7 +3407,7 @@ static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double a
   if (aType == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
       M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
       A->buffer() != C->buffer() && B->buffer() != C->buffer() && hasAvx2F16cFmaSmallM &&
-      sd::env_isEnableBlas() && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff()) {
+      sd::env_isEnableBlas() && !BlasHelper::getInstance().delegationOff()) {
     const bool aKContig = (K == 1 || A->strideAt(1) == 1);
     const bool cNContig = (N == 1 || C->strideAt(1) == 1);
     const bool bNContig = (N == 1 || B->strideAt(1) == 1);
@@ -3999,7 +3999,7 @@ NDArray* MmulHelper::mmulNxN( NDArray* A,  NDArray* B, NDArray* C, const double 
       A->sizeAt(0) == 1 && C->sizeAt(0) == 1 && A->sizeAt(1) >= 1 && A->sizeAt(1) <= 4 &&
       A->dataType() == DataType::FLOAT32 && B->dataType() == DataType::FLOAT32 && C->dataType() == DataType::FLOAT32 &&
       alpha == 1.0 && beta == 0.0 && A->buffer() != C->buffer() && B->buffer() != C->buffer() &&
-      hasAvx2F16cFmaNxN && sd::env_isEnableBlas() && sd::env_helpersAllowed() &&
+      hasAvx2F16cFmaNxN && sd::env_isEnableBlas() &&
       !BlasHelper::getInstance().delegationOff()) {
     const sd::LongType M = A->sizeAt(1);
     const sd::LongType K = A->sizeAt(2);

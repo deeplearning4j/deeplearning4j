@@ -1089,6 +1089,108 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   return true;
 }
 
+// Fast pointwise (kW == 1, sW == 1, dW == 1, pW == 0) 1D FLOAT32 NCW convolution via
+// zero-copy weight views + direct dnnl_sgemm: eliminates per-T primitive_desc JIT builds
+// on dynamic TTS lengths and ncw <-> nCw8c activation reorders with zero im2col copy.
+// (kW > 1 stays on oneDNN's jit_avx2_conv which avoids the kW-fold im2col traffic.)
+bool tryRunOneDnnFast1dConvF32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
+  if (!region.channelsFirst || region.spatial != 1) return false;
+  if (region.weightLayout < 0 || region.weightLayout > 2) return false;
+  const LongType kW = region.kernel[0];
+  const LongType sW = region.strides[0];
+  const LongType pW = region.padsBegin[0];
+  const LongType dW = region.dilations[0];
+  const LongType iW = region.spatialInput[0];
+  const LongType oW = region.spatialOutput[0];
+  if (kW != 1 || sW != 1 || dW != 1 || pW != 0 || iW != oW || iW < 1) return false;
+  if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (bias != nullptr && bias->dataType() != DataType::FLOAT32) return false;
+  if (!oneDnnConvIsDenseC(x) || w == nullptr || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
+  if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
+  if (x->buffer() == z->buffer()) return false;
+  if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
+
+  const LongType bS = x->sizeAt(0);
+  const LongType iC = x->sizeAt(1);
+  const LongType oC = z->sizeAt(1);
+  if (bS < 1 || iC < 1 || oC < 1) return false;
+  if (x->lengthOf() != bS * iC * iW || z->lengthOf() != bS * oC * oW) return false;
+  if (bias != nullptr && bias->lengthOf() != oC) return false;
+
+  std::vector<LongType> weightShape(3);
+  for (int i = 0; i < 3; ++i) weightShape[static_cast<size_t>(i)] = w->sizeAt(i);
+  const WindowWeights ww = kernelspec::windowWeights(region, weightShape, /*grouped=*/false);
+  if (!ww.reason.empty()) return false;
+  const int axOc = ww.permutation.empty() ? 0 : static_cast<int>(ww.permutation[0]);
+  const int axIc = ww.permutation.empty() ? 1 : static_cast<int>(ww.permutation[1]);
+  const int axKw = ww.permutation.empty() ? 2 : static_cast<int>(ww.permutation[2]);
+  if (w->sizeAt(axOc) != oC || w->sizeAt(axIc) != iC || w->sizeAt(axKw) != 1) return false;
+  if (w->lengthOf() != oC * iC) return false;
+
+  const LongType sOc = w->strideAt(axOc);
+  const LongType sIc = w->strideAt(axIc);
+  if (sOc < 0 || sIc < 0) return false;
+
+  // For kW == 1, weights are a 2D [oC, iC] matrix in memory (row-major -> 'N', col-major -> 'T').
+  const bool isRowMajorOcIc = (iC == 1 || sIc == 1) && (oC == 1 || sOc == iC);
+  const bool isColMajorOcIc = (oC == 1 || sOc == 1) && (iC == 1 || sIc == oC);
+  if (!isRowMajorOcIc && !isColMajorOcIc) return false;
+
+  const char transA = isRowMajorOcIc ? 'N' : 'T';
+  const dnnl_dim_t lda = static_cast<dnnl_dim_t>(isRowMajorOcIc ? iC : oC);
+
+  const float* inBase = static_cast<const float*>(x->bufferWithOffset(0));
+  const float* wPtrA = static_cast<const float*>(w->bufferWithOffset(0));
+  const float* biasPtr = bias != nullptr ? static_cast<const float*>(bias->bufferWithOffset(0)) : nullptr;
+  float* outBase = static_cast<float*>(z->bufferWithOffset(0));
+
+#if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
+  dnnl::stream& stream = onednnUtils::threadStream();
+  void* tp = nullptr;
+  const bool hasTp =
+      (dnnl_threadpool_interop_stream_get_threadpool(stream.get(), &tp) == dnnl_success && tp != nullptr);
+#endif
+
+  const LongType inBatchStride = iC * iW;
+  const LongType outBatchStride = oC * oW;
+
+  for (LongType b = 0; b < bS; ++b) {
+    const float* inBatch = inBase + b * inBatchStride;
+    float* outBatch = outBase + b * outBatchStride;
+    dnnl_status_t gemmSt = dnnl_success;
+#if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
+    if (hasTp) {
+      gemmSt = dnnl_threadpool_interop_sgemm(transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
+                                             static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch,
+                                             static_cast<dnnl_dim_t>(iW), 0.0f, outBatch, static_cast<dnnl_dim_t>(oW), tp);
+    } else {
+      gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
+                          static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, static_cast<dnnl_dim_t>(iW), 0.0f,
+                          outBatch, static_cast<dnnl_dim_t>(oW));
+    }
+#else
+    gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
+                        static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, static_cast<dnnl_dim_t>(iW), 0.0f,
+                        outBatch, static_cast<dnnl_dim_t>(oW));
+#endif
+    if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D pointwise conv SGEMM");
+
+    if (biasPtr != nullptr) {
+      oneDnnDeconv1dParallel(oC, outBatchStride, [&](LongType ocStart, LongType ocEnd) {
+        for (LongType oc = ocStart; oc < ocEnd; ++oc) {
+          float* outRow = outBatch + oc * oW;
+          const float bVal = biasPtr[oc];
+          PRAGMA_OMP_SIMD
+          for (LongType j = 0; j < oW; ++j) outRow[j] += bVal;
+        }
+      });
+    }
+  }
+  return true;
+}
+
 //////////////////////////////////////////////////////////////////////////
 // Forward (CONV_IM2COL_GEMM / DEPTHWISE_IM2COL_GEMM / DECONV_GEMM_COL2IM):
 // dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
@@ -1425,6 +1527,9 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
   Status runForward(const ResolvedProgramCall& call, const WindowRegion& region, ConvKind kind, NDArray* x,
                     NDArray* w, NDArray* bias, NDArray* z) {
     if (kind == ConvKind::DECONV && tryRunOneDnnFast1dDeconvF32(region, x, w, bias, z)) {
+      return Status::OK;
+    }
+    if (kind == ConvKind::PLAIN && tryRunOneDnnFast1dConvF32(region, x, w, bias, z)) {
       return Status::OK;
     }
     ForwardArtifact& artifact =

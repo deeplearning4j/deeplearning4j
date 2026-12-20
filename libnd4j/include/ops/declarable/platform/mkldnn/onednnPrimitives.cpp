@@ -1313,6 +1313,158 @@ class OneDnnReductionPrimitive final : public kernelspec::VendorPrimitive {
             const std::vector<NDArray*>& outputs) override {
     NDArray* x = inputs[0];
     NDArray* z = outputs[0];
+    if ((call.entry == "reduction_mean" || call.entry == "reduction_sum") &&
+        x->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+        !x->hasPaddedBuffer() && !z->hasPaddedBuffer() &&
+        shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(z->shapeInfo())) {
+      const int rank = x->rankOf();
+      OneDnnReduceAxes decoded;
+      if (decodeOneDnnReduceAxes(call, rank, decoded).empty() && decoded.reducedCount > 0) {
+        // Match trailing contiguous reduced axes: [false, ..., false, true, ..., true].
+        bool isTrailing = true;
+        bool seenReduced = false;
+        for (int i = 0; i < rank; ++i) {
+          if (decoded.reducedAxis[i]) {
+            seenReduced = true;
+          } else if (seenReduced) {
+            isTrailing = false;
+            break;
+          }
+        }
+        const LongType xLen = x->lengthOf();
+        const LongType zLen = z->lengthOf();
+        const auto* xPtr = static_cast<const float*>(x->buffer());
+        auto* zPtr = static_cast<float*>(z->buffer());
+        const auto xs = reinterpret_cast<uintptr_t>(xPtr);
+        const auto zs = reinterpret_cast<uintptr_t>(zPtr);
+        const bool disjoint =
+            (xs + static_cast<uintptr_t>(xLen) * sizeof(float) <= zs) ||
+            (zs + static_cast<uintptr_t>(zLen) * sizeof(float) <= xs);
+        if (isTrailing && disjoint && xLen > 0 && zLen > 0 && (xLen % zLen) == 0) {
+          const LongType outer = zLen;
+          const LongType inner = xLen / zLen;
+          const bool isMean = (call.entry == "reduction_mean");
+          auto sumRowF32 = [](const float* p, LongType n) -> float {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            if (n >= 16 && primHasAvx2_()) {
+              auto avx2Sum = []() -> float (*)(const float*, LongType) {
+                static auto fn = +[](const float* ptr, LongType len) __attribute__((target("avx2"))) -> float {
+                  __m256 s0 = _mm256_setzero_ps();
+                  __m256 s1 = _mm256_setzero_ps();
+                  LongType i = 0;
+                  for (; i + 16 <= len; i += 16) {
+                    s0 = _mm256_add_ps(s0, _mm256_loadu_ps(ptr + i));
+                    s1 = _mm256_add_ps(s1, _mm256_loadu_ps(ptr + i + 8));
+                  }
+                  s0 = _mm256_add_ps(s0, s1);
+                  for (; i + 8 <= len; i += 8) s0 = _mm256_add_ps(s0, _mm256_loadu_ps(ptr + i));
+                  const __m128 lo = _mm256_castps256_ps128(s0);
+                  const __m128 hi = _mm256_extractf128_ps(s0, 1);
+                  __m128 m4 = _mm_add_ps(lo, hi);
+                  __m128 m2 = _mm_add_ps(m4, _mm_movehl_ps(m4, m4));
+                  __m128 m1 = _mm_add_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+                  float acc = _mm_cvtss_f32(m1);
+                  for (; i < len; ++i) acc += ptr[i];
+                  return acc;
+                };
+                return fn;
+              }();
+              return avx2Sum(p, n);
+            }
+#elif defined(__aarch64__)
+            if (n >= 8) {
+              float32x4_t s0 = vdupq_n_f32(0.0f);
+              float32x4_t s1 = vdupq_n_f32(0.0f);
+              LongType i = 0;
+              for (; i + 8 <= n; i += 8) {
+                s0 = vaddq_f32(s0, vld1q_f32(p + i));
+                s1 = vaddq_f32(s1, vld1q_f32(p + i + 4));
+              }
+              float acc = vaddvq_f32(vaddq_f32(s0, s1));
+              for (; i < n; ++i) acc += p[i];
+              return acc;
+            }
+#endif
+            float acc = 0.0f;
+            for (LongType i = 0; i < n; ++i) acc += p[i];
+            return acc;
+          };
+
+          const float invInner = isMean ? (1.0f / static_cast<float>(inner)) : 1.0f;
+          if (outer == 1) {
+            if (inner <= 16384) {
+              const float s = sumRowF32(xPtr, inner);
+              zPtr[0] = isMean ? (s * invInner) : s;
+            } else {
+              const int maxPhys = std::min<int>(16, std::max<int>(1, Environment::getInstance().maxMasterThreads()));
+              const int numTasks = static_cast<int>(std::min<LongType>(maxPhys, std::max<LongType>(2, inner / 8192)));
+              float partials[16];
+              struct WholeCtx {
+                const float* xPtr;
+                LongType inner;
+                int numTasks;
+                float* partials;
+                decltype(&sumRowF32) fn;
+              };
+              WholeCtx ctx{xPtr, inner, numTasks, partials, &sumRowF32};
+              auto taskFn = +[](int tid, void* raw) {
+                const auto* c = static_cast<const WholeCtx*>(raw);
+                const LongType s = (static_cast<LongType>(tid) * c->inner) / c->numTasks;
+                const LongType e = (static_cast<LongType>(tid + 1) * c->inner) / c->numTasks;
+                c->partials[tid] = (s < e) ? (*c->fn)(c->xPtr + s, e - s) : 0.0f;
+              };
+              const bool ran = (inner <= 65536)
+                                   ? sd::detail::tryRunCpuDecodeSpinTasks(numTasks, taskFn, &ctx)
+                                   : sd::detail::tryRunCpuWideSpinTasks(numTasks, taskFn, &ctx);
+              if (!ran) {
+                for (int t = 0; t < numTasks; ++t) taskFn(t, &ctx);
+              }
+              float total = 0.0f;
+              for (int t = 0; t < numTasks; ++t) total += partials[t];
+              zPtr[0] = isMean ? (total * invInner) : total;
+            }
+            return Status::OK;
+          }
+
+          auto runRows = [&](LongType rStart, LongType rStop) {
+            for (LongType r = rStart; r < rStop; ++r) {
+              const float s = sumRowF32(xPtr + r * inner, inner);
+              zPtr[r] = isMean ? (s * invInner) : s;
+            }
+          };
+          if (xLen <= 4096) {
+            runRows(0, outer);
+          } else {
+            const int maxPhys = std::min<int>(16, std::max<int>(1, Environment::getInstance().maxMasterThreads()));
+            const int numTasks = static_cast<int>(
+                std::min<LongType>(outer, (xLen <= 65536) ? std::min<LongType>(8, std::max<LongType>(2, xLen / 4096))
+                                                          : std::min<LongType>(maxPhys, std::max<LongType>(2, xLen / 4096))));
+            bool ran = false;
+            if (numTasks > 1) {
+              struct RowCtx {
+                decltype(&runRows) fn;
+                LongType outer;
+                int numTasks;
+              };
+              RowCtx ctx{&runRows, outer, numTasks};
+              auto taskFn = +[](int tid, void* raw) {
+                const auto* c = static_cast<const RowCtx*>(raw);
+                const LongType s = (static_cast<LongType>(tid) * c->outer) / c->numTasks;
+                const LongType e = (static_cast<LongType>(tid + 1) * c->outer) / c->numTasks;
+                if (s < e) (*c->fn)(s, e);
+              };
+              ran = (xLen <= 65536) ? sd::detail::tryRunCpuDecodeSpinTasks(numTasks, taskFn, &ctx)
+                                    : sd::detail::tryRunCpuWideSpinTasks(numTasks, taskFn, &ctx);
+            }
+            if (!ran) {
+              auto func = PRAGMA_THREADS_FOR { runRows(start, stop); };
+              samediff::Threads::parallel_tad(func, 0, outer);
+            }
+          }
+          return Status::OK;
+        }
+      }
+    }
     ReduceArtifact& artifact = _cache.getOrBuild(call, [&]() {
       const int rank = x->rankOf();
       OneDnnReduceAxes decoded;

@@ -2434,7 +2434,7 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     const bool preferSmallMCpuDecode =
         isFloat && !transX && M >= 1 && M <= 4 && K >= 1 && N >= 1 && alpha == 1.0 && beta == 0.0 &&
         x->buffer() != z->buffer() && y->buffer() != z->buffer() &&
-        sd::env_isEnableBlas() && sd::env_helpersAllowed() && !BlasHelper::getInstance().delegationOff();
+        sd::env_isEnableBlas() && !BlasHelper::getInstance().delegationOff();
 
     // The inline BLAS call is no matmul-epilogue consumer: an offered DSP
     // epilogue (kernelspec/MatmulEpilogueBinding.h) stays unclaimed and its

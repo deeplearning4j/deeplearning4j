@@ -952,4 +952,148 @@ public class Wave7TtsPerfParityTest {
             }
         }
     }
+
+    @Test
+    void testWave9Conv1dAndReduceParityAndTiming() {
+        // 1) Dilated & strided conv1d parity against brute-force reference across all 3 weight layouts + bias
+        int[][] cases = {
+                // {b, ic, oc, t, kw, sw, pw, dw}
+                {1, 16, 24, 64, 1, 1, 0, 1},   // pointwise kW=1
+                {1, 16, 24, 65, 3, 1, 3, 3},   // dilated dW=3
+                {1, 16, 20, 67, 7, 1, 15, 5},  // dilated dW=5 (Kokoro Snake/ResBlock style)
+                {2, 12, 16, 49, 5, 2, 2, 1},   // strided sW=2, batch=2
+        };
+        for (int[] cfg : cases) {
+            int b = cfg[0], ic = cfg[1], oc = cfg[2], t = cfg[3];
+            int kw = cfg[4], sw = cfg[5], pw = cfg[6], dw = cfg[7];
+            int ow = (t + 2 * pw - ((kw - 1) * dw + 1)) / sw + 1;
+            float[] xArr = new float[b * ic * t];
+            float[] wOicKw = new float[oc * ic * kw];
+            float[] biasArr = new float[oc];
+            for (int i = 0; i < xArr.length; i++) xArr[i] = ((i * 37) % 101 - 50) * 0.02f;
+            for (int i = 0; i < wOicKw.length; i++) wOicKw[i] = ((i * 19) % 83 - 41) * 0.015f;
+            for (int i = 0; i < biasArr.length; i++) biasArr[i] = (i - oc / 2.0f) * 0.05f;
+
+            float[] ref = new float[b * oc * ow];
+            for (int bi = 0; bi < b; bi++) {
+                for (int o = 0; o < oc; o++) {
+                    for (int xw = 0; xw < ow; xw++) {
+                        double acc = biasArr[o];
+                        for (int c = 0; c < ic; c++) {
+                            for (int k = 0; k < kw; k++) {
+                                int inPos = xw * sw + k * dw - pw;
+                                if (inPos >= 0 && inPos < t) {
+                                    acc += xArr[(bi * ic + c) * t + inPos] * wOicKw[(o * ic + c) * kw + k];
+                                }
+                            }
+                        }
+                        ref[(bi * oc + o) * ow + xw] = (float) acc;
+                    }
+                }
+            }
+
+            try (INDArray x = Nd4j.createFromArray(xArr).reshape('c', b, ic, t);
+                 INDArray w1 = Nd4j.createFromArray(wOicKw).reshape('c', oc, ic, kw);
+                 INDArray w0 = w1.permute(2, 1, 0).dup('c'); // YXIO [kW, iC, oC]
+                 INDArray w2 = w1.permute(0, 2, 1).dup('c'); // OYXI [oC, kW, iC]
+                 INDArray bias = Nd4j.createFromArray(biasArr)) {
+                INDArray[] weights = {w0, w1, w2};
+                for (int wf = 0; wf < 3; wf++) {
+                    try (INDArray out = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                            .addInputs(x, weights[wf], bias)
+                            .addIntegerArguments(kw, sw, pw, dw, 0, 0, wf)
+                            .build())[0]) {
+                        float[] got = out.toFloatVector();
+                        assertEquals(ref.length, got.length);
+                        double maxDiff = 0.0;
+                        for (int i = 0; i < ref.length; i++) {
+                            maxDiff = Math.max(maxDiff, Math.abs(ref[i] - got[i]));
+                        }
+                        assertTrue(maxDiff < 1e-3,
+                                "conv1d parity failed wf=" + wf + " kw=" + kw + " dw=" + dw + " sw=" + sw
+                                        + " maxDiff=" + maxDiff);
+                    }
+                }
+            }
+        }
+
+        // 2) Pointwise conv1d [1,512,726] kW=1 + trailing-axis reduce_mean [1,256,3631] timing
+        try (INDArray xPw = Nd4j.linspace(-1.0, 1.0, 512L * 726L, DataType.FLOAT).reshape('c', 1, 512, 726);
+             INDArray wPw = Nd4j.linspace(-0.1, 0.1, 512L * 512L, DataType.FLOAT).reshape('c', 512, 512, 1);
+             INDArray bPw = Nd4j.linspace(-0.05, 0.05, 512L, DataType.FLOAT)) {
+            for (int w = 0; w < 2; w++) {
+                try (INDArray o = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                        .addInputs(xPw, wPw, bPw).addIntegerArguments(1, 1, 0, 1, 0, 0, 1).build())[0]) {
+                    assertEquals(726L, o.size(2));
+                }
+            }
+            long t0 = System.nanoTime();
+            int iters = 10;
+            for (int it = 0; it < iters; it++) {
+                try (INDArray o = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                        .addInputs(xPw, wPw, bPw).addIntegerArguments(1, 1, 0, 1, 0, 0, 1).build())[0]) {
+                    assertEquals(726L, o.size(2));
+                }
+            }
+            double pwUs = (System.nanoTime() - t0) / 1000.0 / iters;
+            System.out.printf("WAVE9_BENCH conv1d_k1 [1,512,726] = %.1f us%n", pwUs);
+        }
+
+        // 3) Trailing-axis reduce_mean/sum/max/min & whole-array scalar reduce_max/min parity + timing
+        int outer = 256, inner = 3631;
+        float[] mat = new float[outer * inner];
+        for (int i = 0; i < mat.length; i++) mat[i] = ((i * 53) % 199 - 99) * 0.01f;
+        try (INDArray m = Nd4j.createFromArray(mat).reshape('c', 1, outer, inner);
+             INDArray meanOut = Nd4j.exec(DynamicCustomOp.builder("reduce_mean")
+                     .addInputs(m).addBooleanArguments(true).addIntegerArguments(2).build())[0];
+             INDArray maxScalar = Nd4j.exec(DynamicCustomOp.builder("reduce_max").addInputs(m).build())[0];
+             INDArray minScalar = Nd4j.exec(DynamicCustomOp.builder("reduce_min").addInputs(m).build())[0]) {
+            float[] gotMean = meanOut.toFloatVector();
+            for (int r = 0; r < outer; r++) {
+                double acc = 0.0;
+                int base = r * inner;
+                for (int j = 0; j < inner; j++) acc += mat[base + j];
+                double exp = acc / inner;
+                assertTrue(Math.abs(exp - gotMean[r]) < 1e-5,
+                        "reduce_mean mismatch at row=" + r + " exp=" + exp + " got=" + gotMean[r]);
+            }
+            long rm0 = System.nanoTime();
+            int rmIters = 20;
+            for (int it = 0; it < rmIters; it++) {
+                try (INDArray tmp = Nd4j.exec(DynamicCustomOp.builder("reduce_mean")
+                        .addInputs(m).addBooleanArguments(true).addIntegerArguments(2).build())[0]) {
+                    assertEquals(outer, tmp.length());
+                }
+            }
+            double rmUs = (System.nanoTime() - rm0) / 1000.0 / rmIters;
+            System.out.printf("WAVE9_BENCH reduce_mean [1,256,3631] axis=2 = %.1f us%n", rmUs);
+            assertEquals(Float.floatToRawIntBits(99 * 0.01f), Float.floatToRawIntBits(maxScalar.getFloat(0)));
+            assertEquals(Float.floatToRawIntBits(-99 * 0.01f), Float.floatToRawIntBits(minScalar.getFloat(0)));
+        }
+
+        // NaN-first (distinct quiet NaN payloads across thread chunks) & -0.0f vs +0.0f tie-break (INC-513fe7ccf87b)
+        int bigN = 100003;
+        float[] nanArr = new float[bigN];
+        for (int i = 0; i < bigN; i++) nanArr[i] = (i % 2 == 0) ? -1.0f : 1.0f;
+        int firstNanBits = 0x7fc01234;
+        int secondNanBits = 0x7fc05678;
+        nanArr[17321] = Float.intBitsToFloat(firstNanBits);
+        nanArr[81234] = Float.intBitsToFloat(secondNanBits);
+        try (INDArray xNan = Nd4j.createFromArray(nanArr);
+             INDArray gMax = Nd4j.exec(DynamicCustomOp.builder("reduce_max").addInputs(xNan).build())[0];
+             INDArray gMin = Nd4j.exec(DynamicCustomOp.builder("reduce_min").addInputs(xNan).build())[0]) {
+            assertEquals(firstNanBits, Float.floatToRawIntBits(gMax.getFloat(0)), "reduce_max must keep first NaN bits");
+            assertEquals(firstNanBits, Float.floatToRawIntBits(gMin.getFloat(0)), "reduce_min must keep first NaN bits");
+        }
+
+        float[] zeroTie = new float[bigN];
+        for (int i = 0; i < bigN; i++) zeroTie[i] = -1.0f;
+        zeroTie[12345] = -0.0f;
+        zeroTie[77777] = +0.0f;
+        try (INDArray xZero = Nd4j.createFromArray(zeroTie);
+             INDArray gMax = Nd4j.exec(DynamicCustomOp.builder("reduce_max").addInputs(xZero).build())[0]) {
+            assertEquals(Float.floatToRawIntBits(-0.0f), Float.floatToRawIntBits(gMax.getFloat(0)),
+                    "reduce_max signed-zero tie must keep lowest-position -0.0f");
+        }
+    }
 }

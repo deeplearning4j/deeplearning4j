@@ -54,11 +54,18 @@
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <vector>
 
 namespace sd {
+#if !defined(__CUDACC__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+#endif
 namespace ops {
 
 // Shared by rms_norm, rms_norm_bp, skip_rms_norm and rms_norm_linear.
@@ -1462,11 +1469,38 @@ CUSTOM_OP_IMPL(mean_square, 1, 1, false, 0, 0) {
                         outPtr[r] = sum * invInner;
                     }
                 };
-                if (outer <= 1 || outer * inner <= 16384) {
+                if (outer <= 1 || outer * inner <= 4096) {
                     runRows(0, outer);
                 } else {
-                    auto func = PRAGMA_THREADS_FOR { runRows(start, stop); };
-                    samediff::Threads::parallel_tad(func, 0, outer);
+                    bool dispatched = false;
+#if !defined(__CUDACC__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+                    const LongType totalElems = outer * inner;
+                    const int maxPhys = std::min<int>(16, std::max<int>(1, Environment::getInstance().maxMasterThreads()));
+                    const int desired = static_cast<int>(std::min<LongType>(
+                        outer, (totalElems <= 65536) ? std::min<LongType>(8, std::max<LongType>(2, totalElems / 4096))
+                                                     : std::min<LongType>(maxPhys, std::max<LongType>(2, totalElems / 4096))));
+                    if (desired > 1) {
+                        struct MeanSqSpinCtx {
+                            decltype(&runRows) fn;
+                            LongType outer;
+                            int numTasks;
+                        };
+                        MeanSqSpinCtx ctx{&runRows, outer, desired};
+                        auto spinFn = +[](int taskId, void* raw) {
+                            const auto* c = static_cast<const MeanSqSpinCtx*>(raw);
+                            const LongType s = (static_cast<LongType>(taskId) * c->outer) / c->numTasks;
+                            const LongType e = (static_cast<LongType>(taskId + 1) * c->outer) / c->numTasks;
+                            if (s < e) (*c->fn)(s, e);
+                        };
+                        dispatched = (totalElems <= 65536)
+                            ? sd::detail::tryRunCpuDecodeSpinTasks(desired, spinFn, &ctx)
+                            : sd::detail::tryRunCpuWideSpinTasks(desired, spinFn, &ctx);
+                    }
+#endif
+                    if (!dispatched) {
+                        auto func = PRAGMA_THREADS_FOR { runRows(start, stop); };
+                        samediff::Threads::parallel_tad(func, 0, outer);
+                    }
                 }
             } else {
                 const double* inPtr = static_cast<const double*>(input->bufferWithOffset(0));
