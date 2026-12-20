@@ -11,8 +11,16 @@
 
 package org.eclipse.deeplearning4j.nd4j.nativeimage;
 
+import org.eclipse.deeplearning4j.nd4j.linalg.api.ops.impl.transforms.clip.ClipByAvgNormBp;
+import org.eclipse.deeplearning4j.nd4j.linalg.api.ops.random.impl.GammaDistribution;
+import org.eclipse.deeplearning4j.nd4j.linalg.api.ops.random.impl.PoissonDistribution;
 import org.junit.jupiter.api.Test;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.autodiff.samediff.optimize.Optimizer;
+import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
+import org.nd4j.autodiff.samediff.optimize.optimizations.ActivationFusionOptimizations;
+import org.nd4j.autodiff.samediff.optimize.optimizations.AttentionFusionOptimizations;
+import org.nd4j.autodiff.samediff.optimize.optimizations.NormalizationFusionOptimizations;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TypicalPFilter;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.XtcFilter;
 import org.nd4j.nativeimage.Nd4jJavaCppClassScanner;
@@ -50,9 +58,35 @@ public class Nd4jOperationClassScannerTest {
                 "TypicalPFilter must be discovered automatically");
         assertTrue(operations.contains(XtcFilter.class),
                 "XtcFilter must be discovered automatically");
+        assertTrue(operations.contains(ClipByAvgNormBp.class),
+                "Eclipse-namespaced ClipByAvgNormBp must be discovered automatically");
+        assertTrue(operations.contains(PoissonDistribution.class),
+                "Eclipse-namespaced PoissonDistribution must be discovered automatically");
+        assertTrue(operations.contains(GammaDistribution.class),
+                "Eclipse-namespaced GammaDistribution must be discovered automatically");
         assertTrue(operations.stream()
                         .allMatch(DifferentialFunction.class::isAssignableFrom),
                 "Every discovered class must be a DifferentialFunction");
+    }
+
+    @Test
+    public void discoversSameDiffOptimizerCatalog() {
+        Set<Class<?>> optimizers = Nd4jOperationClassScanner.discoverOptimizerClasses();
+
+        assertTrue(optimizers.contains(ActivationFusionOptimizations.class),
+                "ActivationFusionOptimizations must be discovered automatically");
+        assertTrue(optimizers.contains(AttentionFusionOptimizations.class),
+                "AttentionFusionOptimizations must be discovered automatically");
+        assertTrue(optimizers.contains(NormalizationFusionOptimizations.class),
+                "NormalizationFusionOptimizations must be discovered automatically");
+        assertTrue(optimizers.stream().anyMatch(OptimizerSet.class::isAssignableFrom),
+                "Optimizer discovery must include OptimizerSet classes");
+        assertTrue(optimizers.stream().anyMatch(Optimizer.class::isAssignableFrom),
+                "Optimizer discovery must include nested Optimizer classes");
+        assertTrue(optimizers.stream()
+                        .allMatch(c -> OptimizerSet.class.isAssignableFrom(c)
+                                || Optimizer.class.isAssignableFrom(c)),
+                "Every discovered optimizer class must implement OptimizerSet or Optimizer");
     }
 
     @Test

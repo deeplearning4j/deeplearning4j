@@ -40,6 +40,12 @@ public final class Nd4jOpsReflectionFeature implements Feature {
             registerReflection(operation);
         }
 
+        Set<Class<?>> optimizers =
+                Nd4jOperationClassScanner.discoverOptimizerClasses();
+        for (Class<?> optimizer : optimizers) {
+            registerOptimizerReflection(optimizer);
+        }
+
         Set<Class<?>> javaCppBindings =
                 Nd4jJavaCppClassScanner.discoverBindingClasses(
                         access.getApplicationClassPath(),
@@ -52,13 +58,25 @@ public final class Nd4jOpsReflectionFeature implements Feature {
 
         System.err.println("[native-image] ND4J registered "
                 + operations.size()
-                + " operation classes for runtime reflection and "
+                + " operation classes, "
+                + optimizers.size()
+                + " graph optimizer classes, and "
                 + javaCppBindings.size()
                 + " JavaCPP binding classes for runtime reflection and JNI");
     }
 
     private static void registerReflection(Class<?> type) {
         RuntimeReflection.register(type);
+        RuntimeReflection.register(type.getDeclaredConstructors());
+        RuntimeReflection.register(type.getDeclaredMethods());
+        RuntimeReflection.register(type.getDeclaredFields());
+    }
+
+    private static void registerOptimizerReflection(Class<?> type) {
+        RuntimeReflection.register(type);
+        RuntimeReflection.registerAllDeclaredClasses(type);
+        RuntimeReflection.registerAllDeclaredMethods(type);
+        RuntimeReflection.registerAllDeclaredConstructors(type);
         RuntimeReflection.register(type.getDeclaredConstructors());
         RuntimeReflection.register(type.getDeclaredMethods());
         RuntimeReflection.register(type.getDeclaredFields());
