@@ -29,6 +29,7 @@
 #include "onednnPrimitives.h"
 
 #include <array/DataTypeUtils.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <graph/cpu/CpuIslandSupplier.h>
 #include <graph/kernelspec/BatchnormAffineTerms.h>
 #include <graph/kernelspec/ConvolutionPadding.h>
@@ -2802,14 +2803,20 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* weightBuf, const dnnl::memory::desc& wDesc,
                             size_t userBytes, const dnnl::engine& engine, const dnnl::stream& stream,
                             dnnl::memory& yUserMem, const dnnl::reorder& wReorder) {
-      const bool isConst = (weightBuf != nullptr && weightBuf->isConstant);
-      const uint64_t gen = isConst ? weightBuf->contentGeneration() : 0ULL;
+      bool isSealedFrozen = false;
+      const bool isConst =
+          (weightBuf != nullptr &&
+           (weightBuf->isConstant ||
+            (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(weightBuf, weightBuf->contentGeneration()))));
+      const uint64_t gen = (weightBuf != nullptr) ? weightBuf->contentGeneration() : 0ULL;
       auto mapIt = _byPtr.find(weightPtr);
       if (mapIt != _byPtr.end()) {
         for (auto it : mapIt->second) {
           if (it->wDesc == wDesc) {
             if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-            if (isConst && it->isConstant && it->contentGen == gen && it->userBytes == userBytes) {
+            if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == gen &&
+                it->userBytes == userBytes) {
+              it->isConstant = true;
               return it->packedMem;
             }
             const uint64_t userHash = matmulFastHash64(weightPtr, userBytes);

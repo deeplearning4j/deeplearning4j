@@ -87,6 +87,7 @@
 //
 
 #include "onednnConvolution.h"
+#include <graph/FrozenConstantBufferRegistry.h>
 #include "mkldnnUtils.h"
 
 #include <execution/Threads.h>
@@ -523,14 +524,20 @@ class OneDnnPackedWeightCache {
       const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), nWArgs, wArgs);
       if (st != dnnl_success) throw dnnl::error(st, "could not reorder convolution weights");
     };
-    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
-    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration()))));
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(weightPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->wDesc == wDesc && it->wUser == wUser) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
+              it->userBytes == userBytes) {
+            it->isConstant = true;
             return it->packedMem;
           }
           const uint64_t userHash = oneDnnConvFastHash64(weightPtr, userBytes);
@@ -634,14 +641,20 @@ class OneDnnDeconv1dPackedWeightCache {
                                 LongType sIc, LongType sOc, LongType sKw) {
     const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
     const size_t userBytes = elems * sizeof(float);
-    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
-    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration()))));
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(wPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc && it->sOc == sOc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
+              it->userBytes == userBytes) {
+            it->isConstant = true;
             return it->packed.data();
           }
           const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
@@ -1333,14 +1346,20 @@ class OneDnnConv1dTapWeightCache {
                          LongType sOc, LongType sIc, LongType sKw) {
     const size_t userBytes =
         static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
-    const bool isConst = (wBuf != nullptr && wBuf->isConstant);
-    const uint64_t contentGen = isConst ? wBuf->contentGeneration() : 0ULL;
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration()))));
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(wPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-          if (isConst && it->isConstant && it->contentGen == contentGen && it->userBytes == userBytes) {
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
+              it->userBytes == userBytes) {
+            it->isConstant = true;
             return it->packed.data();
           }
           const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
@@ -2083,7 +2102,12 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
                static_cast<long long>(region.strides[0]), static_cast<long long>(region.dilations[0]),
                static_cast<long long>(region.padsBegin[0]), artifact.implInfo.c_str(),
                artifact.needSrcReorder ? 1 : 0, artifact.needWeightsReorder ? 1 : 0, artifact.needDstReorder ? 1 : 0,
-               (w->dataBuffer() != nullptr && w->dataBuffer()->isConstant) ? 1 : 0, totalUs, buildUs, srcUs, wUs,
+               (w->dataBuffer() != nullptr &&
+                (w->dataBuffer()->isConstant ||
+                 sd::graph::isSealedFrozenConstantBuffer(w->dataBuffer(), w->dataBuffer()->contentGeneration())))
+                   ? 1
+                   : 0,
+               totalUs, buildUs, srcUs, wUs,
                convUs, dstUs);
     }
     return Status::OK;

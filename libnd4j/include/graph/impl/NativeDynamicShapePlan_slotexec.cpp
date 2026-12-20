@@ -33,6 +33,9 @@
 #include <graph/DspDeviceDispatch.h>
 #include <graph/gpu/DspCudaDispatch.h>
 #include <graph/DspHashUtils.h>
+#include <graph/FrozenConstantBufferRegistry.h>
+#include <atomic>
+#include <mutex>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspAnalysisUtils.h>
 #include <graph/DspSegmentOutputUtils.h>
@@ -70,6 +73,96 @@ namespace sd {
 void dspBatchSyncBuffersToPrimary(DataBuffer* const* bufs, size_t count);
 #endif
 namespace graph {
+
+namespace {
+struct FrozenConstantBufferEntry {
+  uint64_t contentGen = 0;
+  uint32_t refCount = 0;
+  bool conflict = false;
+};
+
+struct FrozenConstantBufferRegistryState {
+  std::mutex mu;
+  std::unordered_map<const sd::DataBuffer*, FrozenConstantBufferEntry> byBuffer;
+  std::unordered_map<const void*, std::vector<const sd::DataBuffer*>> byOwner;
+};
+
+static std::atomic<size_t> g_sealedFrozenBufferCount{0};
+
+static FrozenConstantBufferRegistryState& frozenConstantBufferRegistry() {
+  static auto* state = new FrozenConstantBufferRegistryState();
+  return *state;
+}
+
+static void clearOwnerLocked(FrozenConstantBufferRegistryState& reg, const void* planOwner) {
+  auto ownerIt = reg.byOwner.find(planOwner);
+  if (ownerIt == reg.byOwner.end()) return;
+  for (const sd::DataBuffer* db : ownerIt->second) {
+    auto bufIt = reg.byBuffer.find(db);
+    if (bufIt != reg.byBuffer.end()) {
+      if (bufIt->second.refCount <= 1) {
+        reg.byBuffer.erase(bufIt);
+      } else {
+        bufIt->second.refCount--;
+      }
+    }
+  }
+  reg.byOwner.erase(ownerIt);
+  g_sealedFrozenBufferCount.store(reg.byBuffer.size(), std::memory_order_release);
+}
+}  // namespace
+
+void registerSealedFrozenConstantBuffers(
+    const void* planOwner,
+    const std::vector<std::pair<const sd::DataBuffer*, uint64_t>>& buffers) {
+  if (planOwner == nullptr) return;
+  auto& reg = frozenConstantBufferRegistry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  clearOwnerLocked(reg, planOwner);
+  if (buffers.empty()) return;
+
+  std::unordered_map<const sd::DataBuffer*, uint64_t> uniqueBufs;
+  uniqueBufs.reserve(buffers.size());
+  for (const auto& entry : buffers) {
+    if (entry.first != nullptr) {
+      uniqueBufs[entry.first] = entry.second;
+    }
+  }
+  if (uniqueBufs.empty()) return;
+
+  std::vector<const sd::DataBuffer*> ownedList;
+  ownedList.reserve(uniqueBufs.size());
+  for (const auto& kv : uniqueBufs) {
+    ownedList.push_back(kv.first);
+    auto& slot = reg.byBuffer[kv.first];
+    if (slot.refCount == 0) {
+      slot.contentGen = kv.second;
+      slot.refCount = 1;
+      slot.conflict = false;
+    } else {
+      if (slot.contentGen != kv.second) slot.conflict = true;
+      slot.refCount++;
+    }
+  }
+  reg.byOwner.emplace(planOwner, std::move(ownedList));
+  g_sealedFrozenBufferCount.store(reg.byBuffer.size(), std::memory_order_release);
+}
+
+void clearSealedFrozenConstantBuffers(const void* planOwner) {
+  if (planOwner == nullptr || g_sealedFrozenBufferCount.load(std::memory_order_acquire) == 0) return;
+  auto& reg = frozenConstantBufferRegistry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  clearOwnerLocked(reg, planOwner);
+}
+
+bool isSealedFrozenConstantBuffer(const sd::DataBuffer* db, uint64_t contentGen) {
+  if (db == nullptr || g_sealedFrozenBufferCount.load(std::memory_order_acquire) == 0) return false;
+  auto& reg = frozenConstantBufferRegistry();
+  std::lock_guard<std::mutex> lock(reg.mu);
+  auto it = reg.byBuffer.find(db);
+  return it != reg.byBuffer.end() && it->second.refCount > 0 && !it->second.conflict &&
+         it->second.contentGen == contentGen;
+}
 
 // Re-entrancy guard preventing mutual recursion between executeSlot's
 // VALUE_SHAPE_CACHE_FAST dispatch and executeSlotGapFast's fallback to executeSlot.
@@ -3185,6 +3278,30 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     }
   }
 
+  // Register surviving sealed frozen-constant output buffers so downstream
+  // weight caches (oneDNN conv/LSTM/matmul) can treat them as immutable without
+  // re-hashing tens of MB of derived constant weights (WeightNorm, ONNX LSTM)
+  // on every replay. Unregistered on any invalidation, demotion, or teardown.
+  {
+    std::vector<std::pair<const sd::DataBuffer*, uint64_t>> sealedBuffers;
+    if (frozenConstCount > 0 && slots_ != nullptr && outputSlots_ != nullptr) {
+      for (int s = 0; s < numSlots_; s++) {
+        const auto& sl = slots_[s];
+        if (!sl.frozenConstantSlot() || sl.deadFrozenIntermediate) continue;
+        for (int o = 0; o < sl.wiring.numOutputs; o++) {
+          int si = sl.wiring.outputSlotIndices[o];
+          if (si < 0 || si >= totalOutputSlots_) continue;
+          NDArray* arr = outputSlots_[si];
+          if (arr == nullptr || arr->isEmpty()) continue;
+          const DataBuffer* db = arr->dataBuffer();
+          if (db == nullptr || db->isClosed() || db->isConstant) continue;
+          sealedBuffers.emplace_back(db, db->contentGeneration());
+        }
+      }
+    }
+    registerSealedFrozenConstantBuffers(this, sealedBuffers);
+  }
+
   // ── Diagnostics ──────────────────────────────────────────────────────────
   int javaManagedCount = 0;
   for (int si = 0; si < totalOutputSlots_; si++) {
@@ -3888,6 +4005,7 @@ Status NativeDynamicShapePlan::executeSlot(
           return Status::OK;
         } else if (ffVcr == VIEW_OFFSET_FN_FAIL) {
           if (slot.slotPhase.isSealed()) {
+            clearSealedFrozenConstantBuffers(this);
             slot.slotPhase.unseal(); slot.slotPhase.shapeCacheValid = true;  // PRIMARY: demote
           }
           break;  // fall through to normal path
@@ -5156,6 +5274,7 @@ Status NativeDynamicShapePlan::executeSlot(
           if (vcr == VIEW_OFFSET_FN_FAIL) {
             // The op's own ViewOffsetFn reported no view is possible — fall through to normal execution
             if (slot.slotPhase.isSealed()) {
+              clearSealedFrozenConstantBuffers(this);
               slot.slotPhase.unseal(); slot.slotPhase.shapeCacheValid = true;  // PRIMARY: demote
             }
             break;  // → normalExecution

@@ -19,6 +19,8 @@
 //
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
+#include <graph/DspDiagnostics.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <graph/dispatch/DelegationBackend.h>
 #include <graph/kernelspec/DenseRecurrenceRegionMapping.h>
 #include <graph/kernelspec/OneDnnElements.h>
@@ -26,11 +28,17 @@
 #include <graph/kernelspec/RecurrentLayerContract.h>
 #include <ops/declarable/OpRegistrator.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <list>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#endif
 
 #include "mkldnnUtils.h"
 #include "onednnDenseRecurrencePrimitives.h"
@@ -46,12 +54,94 @@ using kernelspec::VendorPrimitive;
 
 namespace {
 
+// Returns true when `arr` occupies the exact contiguous byte span
+// [arr->buffer(), arr->buffer() + arr->lengthOf() * arr->sizeOfT()) in any
+// axis permutation (e.g. dense row-major OR ONNX LSTM.kt transposed col-major
+// views `sd.permute(wReordered, 1, 0)` with strides [1, nIn]).
+static bool lstmIsContiguousSpan(NDArray* arr) {
+  if (arr == nullptr || arr->hasPaddedBuffer()) return false;
+  if (shape::isDenseRowMajor(arr->shapeInfo())) return true;
+  const int rank = arr->rankOf();
+  if (rank <= 0) return true;
+  if (rank > SD_MAX_RANK) return false;
+  std::pair<LongType, LongType> dims[SD_MAX_RANK];
+  int active = 0;
+  for (int d = 0; d < rank; ++d) {
+    const LongType sz = arr->sizeAt(d);
+    if (sz <= 1) continue;
+    const LongType st = arr->strideAt(d);
+    if (st <= 0) return false;
+    dims[active++] = {st, sz};
+  }
+  std::sort(dims, dims + active,
+            [](const std::pair<LongType, LongType>& a, const std::pair<LongType, LongType>& b) {
+              return a.first < b.first;
+            });
+  LongType expected = 1;
+  for (int i = 0; i < active; ++i) {
+    if (dims[i].first != expected) return false;
+    expected *= dims[i].second;
+  }
+  return expected == arr->lengthOf();
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool lstmHashHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) uint64_t lstmFastHash64Avx2_(const uint8_t* p, size_t bytes) {
+  __m256i v0 = _mm256_set1_epi64x(static_cast<long long>(0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes)));
+  __m256i v1 = _mm256_set1_epi64x(static_cast<long long>(0xbf58476d1ce4e5b9ULL));
+  __m256i v2 = _mm256_set1_epi64x(static_cast<long long>(0x94d049bb133111ebULL));
+  __m256i v3 = _mm256_set1_epi64x(static_cast<long long>(0x517cc1b727220a95ULL));
+  const __m256i kMul0 = _mm256_set1_epi32(static_cast<int>(0x85ebca6bU));
+  const __m256i kMul1 = _mm256_set1_epi32(static_cast<int>(0xc2b2ae35U));
+  size_t i = 0;
+  for (; i + 128 <= bytes; i += 128) {
+    v0 = _mm256_xor_si256(v0, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)));
+    v1 = _mm256_xor_si256(v1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32)));
+    v2 = _mm256_xor_si256(v2, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 64)));
+    v3 = _mm256_xor_si256(v3, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 96)));
+    v0 = _mm256_add_epi64(_mm256_mul_epu32(v0, kMul0), _mm256_srli_epi64(v0, 29));
+    v1 = _mm256_add_epi64(_mm256_mul_epu32(v1, kMul1), _mm256_srli_epi64(v1, 29));
+    v2 = _mm256_add_epi64(_mm256_mul_epu32(v2, kMul0), _mm256_srli_epi64(v2, 31));
+    v3 = _mm256_add_epi64(_mm256_mul_epu32(v3, kMul1), _mm256_srli_epi64(v3, 31));
+  }
+  __m256i acc = _mm256_xor_si256(_mm256_xor_si256(v0, v1), _mm256_xor_si256(v2, v3));
+  alignas(32) uint64_t lanes[4];
+  _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), acc);
+  uint64_t h = lanes[0] ^ (lanes[1] * 0x94d049bb133111ebULL) ^ (lanes[2] * 0xbf58476d1ce4e5b9ULL) ^
+               (lanes[3] * 0x517cc1b727220a95ULL);
+  for (; i + 8 <= bytes; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = (h ^ w) * 0x9e3779b185ebca87ULL;
+  }
+  for (; i < bytes; ++i) {
+    h = (h ^ static_cast<uint64_t>(p[i])) * 0xc2b2ae3d27d4eb4fULL;
+  }
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebULL;
+  h ^= h >> 31;
+  return h;
+}
+#endif
+
 static uint64_t lstmFastHash64(const void* data, size_t bytes) {
+  const auto* p = static_cast<const uint8_t*>(data);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (bytes >= 256 && lstmHashHasAvx2_()) {
+    return lstmFastHash64Avx2_(p, bytes);
+  }
+#endif
   uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(bytes);
   uint64_t h1 = 0xbf58476d1ce4e5b9ULL;
   uint64_t h2 = 0x94d049bb133111ebULL;
   uint64_t h3 = 0x517cc1b727220a95ULL;
-  const auto* p = static_cast<const uint8_t*>(data);
   size_t i = 0;
   for (; i + 32 <= bytes; i += 32) {
     uint64_t w0, w1, w2, w3;
@@ -117,6 +207,56 @@ static LstmThreadScratch& lstmThreadScratch() {
   return scratch;
 }
 
+static bool lstmIsDenseC(NDArray* arr) {
+  if (arr == nullptr || arr->lengthOf() == 0) return true;
+  const sd::LongType* si = arr->shapeInfo();
+  const int r = shape::rank(si);
+  const sd::LongType* shp = shape::shapeOf(si);
+  const sd::LongType* str = shape::stride(si);
+  sd::LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] > 1) {
+      if (str[d] != expected) return false;
+      expected *= shp[d];
+    }
+  }
+  return true;
+}
+
+static bool canUseDirectLstmWeight(NDArray* W, int dirDim, sd::LongType dimIn, sd::LongType nOut) {
+  if (W == nullptr || dimIn <= 0 || nOut <= 0 || W->lengthOf() <= 0) return false;
+  const sd::LongType* str = W->stridesOf();
+  if (dirDim == 1) {
+    if (W->rankOf() != 2) return false;
+    if (str[1] <= 0) return false;
+    if (dimIn > 1 && str[0] <= 0) return false;
+    return true;
+  }
+  if (W->rankOf() != 3) return false;
+  if (str[0] <= 0 || str[2] <= 0) return false;
+  if (dimIn > 1 && str[1] <= 0) return false;
+  return true;
+}
+
+static bool buildLstmWeightUserDesc(NDArray* W, int dirDim, sd::LongType dimIn, sd::LongType nOut,
+                                    dnnl::memory::data_type wType, dnnl::memory::desc& outDesc) {
+  if (!canUseDirectLstmWeight(W, dirDim, dimIn, nOut)) return false;
+  const sd::LongType* str = W->stridesOf();
+  if (dirDim == 1) {
+    const sd::LongType s1 = str[1];
+    const sd::LongType s0 = (dimIn > 1) ? str[0] : std::max<sd::LongType>(1, 4 * nOut * s1);
+    const sd::LongType span = (dimIn - 1) * s0 + (4 * nOut - 1) * s1 + 1;
+    outDesc = dnnl::memory::desc({1, 1, dimIn, 4, nOut}, wType, {span, span, s0, nOut * s1, s1});
+    return true;
+  }
+  const sd::LongType sd0 = str[0];
+  const sd::LongType s1 = str[2];
+  const sd::LongType s0 = (dimIn > 1) ? str[1] : std::max<sd::LongType>(1, 4 * nOut * s1);
+  const sd::LongType span = (dirDim - 1) * sd0 + (dimIn - 1) * s0 + (4 * nOut - 1) * s1 + 1;
+  outDesc = dnnl::memory::desc({1, dirDim, dimIn, 4, nOut}, wType, {span, sd0, s0, nOut * s1, s1});
+  return true;
+}
+
 class OneDnnLstmWeightCache {
  public:
   static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
@@ -138,14 +278,19 @@ class OneDnnLstmWeightCache {
   dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* weightBuf, const dnnl::memory::desc& userDesc,
                           const dnnl::memory::desc& targetDesc, size_t userBytes, const dnnl::engine& engine,
                           const dnnl::stream& stream, dnnl::memory& userMem, const dnnl::reorder& wReorder) {
-    const bool isConst = (weightBuf != nullptr && weightBuf->isConstant);
-    const uint64_t gen = isConst ? weightBuf->contentGeneration() : 0ULL;
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (weightBuf != nullptr &&
+         (weightBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(weightBuf, weightBuf->contentGeneration()))));
+    const uint64_t gen = (weightBuf != nullptr) ? weightBuf->contentGeneration() : 0ULL;
     auto mapIt = _byPtr.find(weightPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->targetDesc == targetDesc && it->userDesc == userDesc) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-          if (isConst && it->isConstant && it->contentGen == gen && it->userBytes == userBytes) {
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == gen && it->userBytes == userBytes) {
+            it->isConstant = true;
             return it->packedMem;
           }
           const uint64_t userHash = lstmFastHash64(weightPtr, userBytes);
@@ -408,7 +553,7 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   const int sL = x->sizeAt(0);
   const int bS = x->sizeAt(1);
   const int nIn = x->sizeAt(-1);
-  const int nOut = Wx->sizeAt(-1);
+  const int nOut = static_cast<int>(Wx->sizeAt(-1) / 4);
 
   const int dirDim = directionMode < 2 ? 1 : 2;
   const int hDirDim = directionMode <= 2 ? 1 : 2;
@@ -473,16 +618,20 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   key.hasCL = (cL != nullptr);
 
   key.xUser = dnnl::memory::desc({sL, bS, nIn}, xType, dnnl::memory::format_tag::tnc);
-  onednnUtils::setBlockStrides(*x, key.xUser);
+  if (!lstmIsDenseC(x)) onednnUtils::setBlockStrides(*x, key.xUser);
 
-  key.wxUser = dnnl::memory::desc({1, dirDim, nIn, 4, nOut}, wType, dnnl::memory::format_tag::ldigo);
-  onednnUtils::setBlockStrides(*Wx, key.wxUser);
+  if (!buildLstmWeightUserDesc(Wx, dirDim, nIn, nOut, wType, key.wxUser)) {
+    key.wxUser = dnnl::memory::desc({1, dirDim, nIn, 4, nOut}, wType, dnnl::memory::format_tag::ldigo);
+    onednnUtils::setBlockStrides(*Wx, key.wxUser);
+  }
 
-  key.wrUser = dnnl::memory::desc({1, dirDim, nOut, 4, nOut}, wType, dnnl::memory::format_tag::ldigo);
-  onednnUtils::setBlockStrides(*Wr, key.wrUser);
+  if (!buildLstmWeightUserDesc(Wr, dirDim, nOut, nOut, wType, key.wrUser)) {
+    key.wrUser = dnnl::memory::desc({1, dirDim, nOut, 4, nOut}, wType, dnnl::memory::format_tag::ldigo);
+    onednnUtils::setBlockStrides(*Wr, key.wrUser);
+  }
 
   key.hUser = dnnl::memory::desc({sL, bS, hDirDim * nOut}, hType, dnnl::memory::format_tag::tnc);
-  onednnUtils::setBlockStrides(*h, key.hUser);
+  if (!lstmIsDenseC(h)) onednnUtils::setBlockStrides(*h, key.hUser);
 
   if (b != nullptr) {
     key.bUser = dnnl::memory::desc({1, dirDim, 4, nOut}, bType, dnnl::memory::format_tag::ldgo);
@@ -504,6 +653,11 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
     key.cLUser = dnnl::memory::desc({1, dirDim, bS, nOut}, hType, dnnl::memory::format_tag::ldnc);
     onednnUtils::setBlockStrides(*cL, key.cLUser);
   }
+
+  const bool diagLstm =
+      sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_TIMING) &&
+      sd::graph::DspDiagnostics::getInstance().getLevel() >= sd::graph::DSP_LEVEL_FULL;
+  const auto tLstm0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   LstmArtifact& artifact = lstmPrimCache().getOrBuild(key, [&]() {
     LstmArtifact built;
@@ -602,6 +756,7 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
     return built;
   });
 
+  const auto tAfterBuild = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   dnnl::stream& stream = onednnUtils::threadStream();
   auto& scratch = lstmThreadScratch();
   std::vector<uint8_t> transientX, transientWx, transientWr, transientB, transientHI, transientCI;
@@ -615,12 +770,13 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
                  "could not reorder lstm src_layer");
     xHandle = artifact.xScratchMem.get();
   }
+  const auto tAfterX = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   artifact.wxUserMem.set_data_handle(Wx->buffer());
   dnnl_memory_t wxHandle = artifact.wxUserMem.get();
+  const bool wxContig = lstmIsContiguousSpan(Wx);
   if (artifact.needWxReorder) {
-    const bool wxDense = !Wx->hasPaddedBuffer() && shape::isDenseRowMajor(Wx->shapeInfo());
-    if (wxDense) {
+    if (wxContig) {
       const size_t wxBytes = static_cast<size_t>(Wx->lengthOf()) * Wx->sizeOfT();
       dnnl::memory& packed =
           lstmWeightCache().getOrPack(Wx->buffer(), Wx->dataBuffer(), artifact.wxUserDesc, artifact.wxTargetDesc,
@@ -633,12 +789,13 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
       wxHandle = artifact.wxScratchMem.get();
     }
   }
+  const auto tAfterWx = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   artifact.wrUserMem.set_data_handle(Wr->buffer());
   dnnl_memory_t wrHandle = artifact.wrUserMem.get();
+  const bool wrContig = lstmIsContiguousSpan(Wr);
   if (artifact.needWrReorder) {
-    const bool wrDense = !Wr->hasPaddedBuffer() && shape::isDenseRowMajor(Wr->shapeInfo());
-    if (wrDense) {
+    if (wrContig) {
       const size_t wrBytes = static_cast<size_t>(Wr->lengthOf()) * Wr->sizeOfT();
       dnnl::memory& packed =
           lstmWeightCache().getOrPack(Wr->buffer(), Wr->dataBuffer(), artifact.wrUserDesc, artifact.wrTargetDesc,
@@ -651,6 +808,7 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
       wrHandle = artifact.wrScratchMem.get();
     }
   }
+  const auto tAfterWr = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   dnnl_exec_arg_t execArgs[10];
   int nArgs = 0;
@@ -742,8 +900,10 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
     execArgs[nArgs++] = {DNNL_ARG_SCRATCHPAD, artifact.spMem.get()};
   }
 
+  const auto tBeforeExec = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   const dnnl_status_t execSt = dnnl_primitive_execute(artifact.primitive.get(), stream.get(), nArgs, execArgs);
   if (execSt != dnnl_success) throw dnnl::error(execSt, "could not execute lstm_forward primitive");
+  const auto tAfterExec = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
   if (artifact.needHReorder) {
     execReorder2(artifact.hReorder, stream, artifact.hScratchMem.get(), artifact.hUserMem.get(),
@@ -771,6 +931,28 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   }
 
   stream.wait();
+  if (diagLstm) {
+    const auto tEnd = std::chrono::steady_clock::now();
+    const auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+    DSP_DIAG(TIMING,
+             "onednn_lstm_detail sL=%lld bS=%lld nIn=%lld nOut=%lld dir=%d contig=(%d,%d) const=(%d,%d) needR=(%d,%d,%d,%d) "
+             "total_us=%.1f (build=%.1f xR=%.1f wxPack=%.1f wrPack=%.1f exec=%.1f post=%.1f)",
+             static_cast<long long>(sL), static_cast<long long>(bS), static_cast<long long>(nIn),
+             static_cast<long long>(nOut), directionMode, wxContig ? 1 : 0, wrContig ? 1 : 0,
+             (Wx->dataBuffer() != nullptr &&
+              (Wx->dataBuffer()->isConstant ||
+               sd::graph::isSealedFrozenConstantBuffer(Wx->dataBuffer(), Wx->dataBuffer()->contentGeneration())))
+                 ? 1
+                 : 0,
+             (Wr->dataBuffer() != nullptr &&
+              (Wr->dataBuffer()->isConstant ||
+               sd::graph::isSealedFrozenConstantBuffer(Wr->dataBuffer(), Wr->dataBuffer()->contentGeneration())))
+                 ? 1
+                 : 0,
+             artifact.needXReorder ? 1 : 0, artifact.needWxReorder ? 1 : 0, artifact.needWrReorder ? 1 : 0,
+             artifact.needHReorder ? 1 : 0, us(tLstm0, tEnd), us(tLstm0, tAfterBuild), us(tAfterBuild, tAfterX),
+             us(tAfterX, tAfterWx), us(tAfterWx, tAfterWr), us(tBeforeExec, tAfterExec), us(tAfterExec, tEnd));
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -950,21 +1132,6 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
 
     const int dirDim = directionMode < 2 ? 1 : 2;  // number of dimensions, 1 unidirectional, 2 for bidirectional
 
-    auto isDenseC = [](NDArray* arr) -> bool {
-      if (arr == nullptr) return true;
-      const LongType* si = arr->shapeInfo();
-      if (shape::order(si) != 'c' || !shape::strideDescendingCAscendingF(const_cast<LongType*>(si))) return false;
-      const int r = shape::rank(si);
-      const LongType* shp = shape::shapeOf(si);
-      const LongType* str = shape::stride(si);
-      LongType expected = 1;
-      for (int d = r - 1; d >= 0; --d) {
-        if (shp[d] > 1 && str[d] != expected) return false;
-        expected *= shp[d];
-      }
-      return true;
-    };
-
     // permute x and h to tnc format if they have ntc format
     NDArray *xP(const_cast<NDArray*>(x)), *hP(h);
     if (dataFormat == 1) {
@@ -973,30 +1140,32 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
       hP = h->permute(permute.data(), 3, false, false);
     }
 
-    // Materialize dense C-order staging buffers for F-order or non-contiguous views so C-order
-    // gate reshaping ([..., 4*nOut] -> [..., 4, nOut]) never scrambles F-order weights and
-    // outputs written to staged views are always copied back into h/hL/cL (matching mkldnn/gru.cpp).
+    // Materialize dense C-order staging buffers only when required; Wx/Wr with
+    // positive strides (including ONNX transposed col-major views [nIn, 4*nOut]
+    // with strides [1, nIn]) are passed zero-copy to lstmLayerMKLDNN via
+    // explicit 5D oneDNN strides so weight packing caches hit directly without
+    // per-call allocation or transpose copies.
     NDArray *xDenseOwned(nullptr), *wxDenseOwned(nullptr), *wrDenseOwned(nullptr), *bDenseOwned(nullptr);
     NDArray *hIDenseOwned(nullptr), *cIDenseOwned(nullptr);
     NDArray *hDenseOwned(nullptr), *hLDenseOwned(nullptr), *cLDenseOwned(nullptr);
 
     auto materializeInputC = [&](NDArray* src, NDArray*& owned) -> NDArray* {
-      if (src == nullptr || isDenseC(src)) return src;
+      if (src == nullptr || lstmIsDenseC(src)) return src;
       std::vector<sd::LongType> shp(src->shapeOf(), src->shapeOf() + src->rankOf());
       owned = new NDArray('c', shp, src->dataType(), src->getContext());
       owned->assign(src);
       return owned;
     };
     auto stageOutputC = [&](NDArray* dst, NDArray*& owned) -> NDArray* {
-      if (dst == nullptr || isDenseC(dst)) return dst;
+      if (dst == nullptr || lstmIsDenseC(dst)) return dst;
       std::vector<sd::LongType> shp(dst->shapeOf(), dst->shapeOf() + dst->rankOf());
       owned = new NDArray('c', shp, dst->dataType(), dst->getContext());
       return owned;
     };
 
     NDArray* xIn = materializeInputC(xP, xDenseOwned);
-    NDArray* wxIn = materializeInputC(Wx, wxDenseOwned);
-    NDArray* wrIn = materializeInputC(Wr, wrDenseOwned);
+    NDArray* wxIn = canUseDirectLstmWeight(Wx, dirDim, nIn, nOut) ? Wx : materializeInputC(Wx, wxDenseOwned);
+    NDArray* wrIn = canUseDirectLstmWeight(Wr, dirDim, nOut, nOut) ? Wr : materializeInputC(Wr, wrDenseOwned);
     NDArray* bIn = materializeInputC(b, bDenseOwned);
     NDArray* hIIn = materializeInputC(hI, hIDenseOwned);
     NDArray* cIIn = materializeInputC(cI, cIDenseOwned);
@@ -1005,13 +1174,8 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     NDArray* hLOut = stageOutputC(hL, hLDenseOwned);
     NDArray* cLOut = stageOutputC(cL, cLDenseOwned);
 
-    // reshape dense C-order arrays in accordance to mkl allowed formats (logical C-order gate split)
-    NDArray *WxR(nullptr), *WrR(nullptr), *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
-
-    std::vector<sd::LongType> shapeOne = {1, dirDim, nIn, 4, nOut};
-    WxR = wxIn->reshape('c', shapeOne, false);
-    std::vector<sd::LongType> shapeOneWr = {1, dirDim, nOut, 4, nOut};
-    WrR = wrIn->reshape('c', shapeOneWr, false);
+    // reshape dense C-order auxiliary arrays in accordance to mkl allowed formats
+    NDArray *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
 
     std::vector<sd::LongType> shapeTwo = {1, dirDim, 4, nOut};
     if (bIn)
@@ -1025,10 +1189,8 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     if (hLOut) hLR = hLOut->reshape('c', shapeThree, false);
     if (cLOut) cLR = cLOut->reshape('c', shapeThree, false);
 
-    lstmLayerMKLDNN(xIn, WxR, WrR, bR, hIR, cIR, params, hOut, hLR, cLR);
+    lstmLayerMKLDNN(xIn, wxIn, wrIn, bR, hIR, cIR, params, hOut, hLR, cLR);
 
-    delete WxR;
-    delete WrR;
     delete bR;
     delete hIR;
     delete cIR;

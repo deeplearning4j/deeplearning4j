@@ -26,6 +26,7 @@
 
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <cassert>
 #include <string>
 
@@ -638,6 +639,7 @@ static inline void invalidateForRebuild(NativeDynamicShapePlan* plan, GraphSegme
   // classifications persist — slots marked FROZEN_CONSTANT keep their old
   // output arrays (potentially wrong dtype) and are skipped during execution.
   plan->resetFrozenConstantDetection();
+  sd::graph::clearSealedFrozenConstantBuffers(plan);
 }
 
 // ── Targeted field operations ────────────────────────────────────────────

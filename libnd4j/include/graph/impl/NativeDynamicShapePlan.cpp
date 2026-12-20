@@ -36,6 +36,7 @@
 #include <graph/kernelspec/NumericsPermission.h>
 #include <graph/ModeContract.h>
 #include <graph/DspSegmentLifecycle.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <graph/DspSegmentHelpers.h>
 #include <graph/DspExecutionTrace.h>
 #include <graph/DspLoopStructure.h>
@@ -2811,6 +2812,7 @@ Status NativeDynamicShapePlan::executeListSlot(NativeSlot& slot, Context& contex
 }
 
 NativeDynamicShapePlan::~NativeDynamicShapePlan() {
+  clearSealedFrozenConstantBuffers(this);
   // Double-destruction canary: a second entry means an owner deleted an
   // already-torn-down plan (glibc "double free or corruption (out)" source).
   if (destructed_) {
@@ -5077,6 +5079,7 @@ Status NativeDynamicShapePlan::execute(
     }
     frozenSnapshot_.clear();
     frozenConstantDetectionDone_ = false;
+    clearSealedFrozenConstantBuffers(this);
     planLifecycle_.invalidateCompilation(
         "protected external buffers rebound (added=" + std::to_string(added) +
         " removed=" + std::to_string(removed) + ")");
@@ -8209,6 +8212,7 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
     }
     frozenSnapshot_.clear();
     frozenConstantDetectionDone_ = false;
+    clearSealedFrozenConstantBuffers(this);
     planLifecycle_.invalidateCompilation(
         "external input " + std::to_string(extIdx) + " marked variable");
     for (auto& seg : segments_) {
@@ -8260,6 +8264,7 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
   // were frozen because their transitive inputs appeared constant may now
   // depend on a variable external.
   frozenConstantDetectionDone_ = false;
+  clearSealedFrozenConstantBuffers(this);
 
   const char* name = (extIdx < static_cast<int>(externalInputNames_.size()))
                      ? externalInputNames_[extIdx].c_str() : "?";
@@ -14599,6 +14604,7 @@ int NativeDynamicShapePlan::releaseGpuIntermediatesAfterOutputCopy() {
 }
 
 int NativeDynamicShapePlan::releaseGpuIntermediates() {
+  clearSealedFrozenConstantBuffers(this);
   const size_t totalOwnedBytesBeforeRelease = estimatedOwnedBytes();
   size_t captureWorkspaceBytesBeforeRelease = 0;
   size_t cublasWorkspaceBytesBeforeRelease = 0;
