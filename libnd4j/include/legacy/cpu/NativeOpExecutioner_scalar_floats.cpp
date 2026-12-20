@@ -114,7 +114,8 @@ static inline __attribute__((always_inline, target("avx2"))) __m256 scApplyVecAv
   else if constexpr (OpKind == 2) return _mm256_mul_ps(vx, vs);
   else if constexpr (OpKind == 3) return _mm256_div_ps(vx, vs);
   else if constexpr (OpKind == 4) return _mm256_sub_ps(vs, vx);
-  else return _mm256_div_ps(vs, vx);
+  else if constexpr (OpKind == 5) return _mm256_div_ps(vs, vx);
+  else return _mm256_mul_ps(vx, vx);
 }
 
 template <int OpKind>
@@ -124,7 +125,8 @@ static inline float scApplyScalar_(float vx, float s) {
   else if constexpr (OpKind == 2) return vx * s;
   else if constexpr (OpKind == 3) return vx / s;
   else if constexpr (OpKind == 4) return s - vx;
-  else return s / vx;
+  else if constexpr (OpKind == 5) return s / vx;
+  else return vx * vx;
 }
 
 template <int OpKind, bool Stream>
@@ -494,6 +496,7 @@ static bool tryFastScalarAvx2_(int opNum, sd::DataType xType, const void* hX, co
     case sd::scalar::Divide: opKind = 3; break;
     case sd::scalar::ReverseSubtract: opKind = 4; break;
     case sd::scalar::ReverseDivide: opKind = 5; break;
+    case sd::scalar::Pow: opKind = 6; break;
     default: return false;
   }
   if (zLen <= 1 || !scDenseContigSameShape_(hXShapeInfo, hZShapeInfo)) return false;
@@ -501,6 +504,7 @@ static bool tryFastScalarAvx2_(int opNum, sd::DataType xType, const void* hX, co
     const auto* x = reinterpret_cast<const float*>(hX);
     auto* z = reinterpret_cast<float*>(hZ);
     const float s = *reinterpret_cast<const float*>(hScalar);
+    if (opKind == 6 && s != 2.0f) return false;
     const bool disj = scDisjointRanges_(x, z, zLen);
     if (hX != hZ && !disj) return false;
     const bool useStream = (zLen >= 2097152 && disj);
@@ -511,6 +515,7 @@ static bool tryFastScalarAvx2_(int opNum, sd::DataType xType, const void* hX, co
       case 3: scDispatchContig_(x, z, s, zLen, allowParallelism, useStream ? scRangeAvx2F32_<3, true> : scRangeAvx2F32_<3, false>); return true;
       case 4: scDispatchContig_(x, z, s, zLen, allowParallelism, useStream ? scRangeAvx2F32_<4, true> : scRangeAvx2F32_<4, false>); return true;
       case 5: scDispatchContig_(x, z, s, zLen, allowParallelism, useStream ? scRangeAvx2F32_<5, true> : scRangeAvx2F32_<5, false>); return true;
+      case 6: scDispatchContig_(x, z, s, zLen, allowParallelism, useStream ? scRangeAvx2F32_<6, true> : scRangeAvx2F32_<6, false>); return true;
       default: return false;
     }
   }

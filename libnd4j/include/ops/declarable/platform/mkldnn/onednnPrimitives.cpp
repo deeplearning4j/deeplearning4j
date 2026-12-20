@@ -59,12 +59,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <list>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
+#include <execution/Threads.h>
 
 #include "mkldnnEltwise.h"
 #include "mkldnnUtils.h"
@@ -72,10 +80,123 @@
 using namespace dnnl;
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
 namespace ops {
 namespace platforms {
 
 namespace {
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool primHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void primSquareF32Avx2_(const float* x, float* z, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(v0, v0));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(v1, v1));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(v0, v0));
+  }
+  for (; i < e; ++i) z[i] = x[i] * x[i];
+}
+#elif defined(__aarch64__)
+static void primSquareF32Neon_(const float* x, float* z, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    const float32x4_t v1 = vld1q_f32(x + i + 4);
+    vst1q_f32(z + i, vmulq_f32(v0, v0));
+    vst1q_f32(z + i + 4, vmulq_f32(v1, v1));
+  }
+  for (; i + 4 <= e; i += 4) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    vst1q_f32(z + i, vmulq_f32(v0, v0));
+  }
+  for (; i < e; ++i) z[i] = x[i] * x[i];
+}
+#endif
+
+static bool tryRunFastSquareF32_(NDArray* x, NDArray* z) {
+  if (x == nullptr || z == nullptr) return false;
+  if (x->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) return false;
+  if (x->hasPaddedBuffer() || z->hasPaddedBuffer()) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(z->shapeInfo())) return false;
+  const LongType n = z->lengthOf();
+  if (n <= 0 || x->lengthOf() != n) return false;
+  const auto* xPtr = static_cast<const float*>(x->buffer());
+  auto* zPtr = static_cast<float*>(z->buffer());
+  if (xPtr != zPtr) {
+    const auto xs = reinterpret_cast<uintptr_t>(xPtr);
+    const auto zs = reinterpret_cast<uintptr_t>(zPtr);
+    const uintptr_t bytes = static_cast<uintptr_t>(n) * sizeof(float);
+    if (!((xs + bytes <= zs) || (zs + bytes <= xs))) return false;
+  }
+  auto runRange = [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (primHasAvx2_()) {
+      primSquareF32Avx2_(xPtr, zPtr, s, e);
+      return;
+    }
+#elif defined(__aarch64__)
+    primSquareF32Neon_(xPtr, zPtr, s, e);
+    return;
+#endif
+    PRAGMA_OMP_SIMD
+    for (LongType i = s; i < e; ++i) zPtr[i] = xPtr[i] * xPtr[i];
+  };
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 65536;
+#else
+  constexpr LongType kInlineThreshold = 16384;
+#endif
+  if (n <= kInlineThreshold) {
+    runRange(0, n);
+    return true;
+  }
+  const LongType envMax =
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  using FnT = decltype(runRange);
+  struct SpinCtx {
+    FnT* fn;
+    LongType n;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->n / c->numTasks;
+    const LongType rem = c->n % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  if (n <= 131072) {
+    const int numTasks = static_cast<int>(std::min<LongType>({n, physMax, 8}));
+    if (numTasks > 1) {
+      SpinCtx ctx{&runRange, n, numTasks};
+      if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) return true;
+    }
+  } else {
+    const int numTasks = static_cast<int>(std::min<LongType>(n, physMax));
+    if (numTasks > 1) {
+      SpinCtx ctx{&runRange, n, numTasks};
+      if (sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)) return true;
+    }
+  }
+  auto work = PRAGMA_THREADS_FOR { runRange(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, n, 1, std::min<LongType>(n, physMax));
+  return true;
+}
 
 using kernelspec::EpilogueActivation;
 using kernelspec::EpilogueAdmission;
@@ -984,6 +1105,9 @@ class OneDnnEltwisePrimitive final : public kernelspec::StatefulVendorPrimitive 
     NDArray* z = outputs[0];
     // The exponent as native uses it: rounded to x's original storage type.
     const float exponent = storageRoundedParameter(unwidenedStorageType(call, x->dataType()), y->e<double>(0));
+    if (exponent == 2.0f && tryRunFastSquareF32_(x, z)) {
+      return Status::OK;
+    }
     const std::string suffix = kernelspec::valueBakedCacheKeySuffix(call, inputs);
     EltwiseForwardArtifact& artifact = _forward.getOrBuild(
         call, suffix, [&]() { return buildEltwiseForward(x, z, dnnl::algorithm::eltwise_pow, 1.f, exponent); });

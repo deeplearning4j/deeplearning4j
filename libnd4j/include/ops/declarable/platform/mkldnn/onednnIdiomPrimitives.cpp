@@ -213,6 +213,170 @@ static inline float applyBinaryF32_(float x, float y) {
   return x / y;
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool idiomHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static bool idiomHasAvx2F16c_() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  return supported;
+}
+
+template <int OpCode>
+static __attribute__((target("avx2"))) inline __m256 idiomApplyAvx2F32_(__m256 a, __m256 b) {
+  if constexpr (OpCode == 0) return _mm256_add_ps(a, b);
+  if constexpr (OpCode == 1) return _mm256_sub_ps(a, b);
+  if constexpr (OpCode == 2) return _mm256_mul_ps(a, b);
+  return _mm256_div_ps(a, b);
+}
+
+template <int OpCode>
+static __attribute__((target("avx2"))) void idiomVecVecF32Avx2_(const float* a, const float* b, float* z,
+                                                                LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 r0 = idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    const __m256 r1 = idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8));
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(z + i, idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], b[i]);
+}
+
+template <int OpCode>
+static __attribute__((target("avx2"))) void idiomVecScalarF32Avx2_(const float* a, float bVal, float* z,
+                                                                   LongType s, LongType e) {
+  const __m256 vb = _mm256_set1_ps(bVal);
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 r0 = idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i), vb);
+    const __m256 r1 = idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i + 8), vb);
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(z + i, idiomApplyAvx2F32_<OpCode>(_mm256_loadu_ps(a + i), vb));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], bVal);
+}
+
+template <int OpCode>
+static __attribute__((target("avx2"))) void idiomScalarVecF32Avx2_(float aVal, const float* b, float* z,
+                                                                   LongType s, LongType e) {
+  const __m256 va = _mm256_set1_ps(aVal);
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 r0 = idiomApplyAvx2F32_<OpCode>(va, _mm256_loadu_ps(b + i));
+    const __m256 r1 = idiomApplyAvx2F32_<OpCode>(va, _mm256_loadu_ps(b + i + 8));
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(z + i, idiomApplyAvx2F32_<OpCode>(va, _mm256_loadu_ps(b + i)));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(aVal, b[i]);
+}
+#elif defined(__aarch64__)
+template <int OpCode>
+static inline float32x4_t idiomApplyNeonF32_(float32x4_t a, float32x4_t b) {
+  if constexpr (OpCode == 0) return vaddq_f32(a, b);
+  if constexpr (OpCode == 1) return vsubq_f32(a, b);
+  if constexpr (OpCode == 2) return vmulq_f32(a, b);
+  return vdivq_f32(a, b);
+}
+
+template <int OpCode>
+static void idiomVecVecF32Neon_(const float* a, const float* b, float* z, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i), vld1q_f32(b + i)));
+    vst1q_f32(z + i + 4, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+  }
+  for (; i + 4 <= e; i += 4) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i), vld1q_f32(b + i)));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], b[i]);
+}
+
+template <int OpCode>
+static void idiomVecScalarF32Neon_(const float* a, float bVal, float* z, LongType s, LongType e) {
+  const float32x4_t vb = vdupq_n_f32(bVal);
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i), vb));
+    vst1q_f32(z + i + 4, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i + 4), vb));
+  }
+  for (; i + 4 <= e; i += 4) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(vld1q_f32(a + i), vb));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], bVal);
+}
+
+template <int OpCode>
+static void idiomScalarVecF32Neon_(float aVal, const float* b, float* z, LongType s, LongType e) {
+  const float32x4_t va = vdupq_n_f32(aVal);
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(va, vld1q_f32(b + i)));
+    vst1q_f32(z + i + 4, idiomApplyNeonF32_<OpCode>(va, vld1q_f32(b + i + 4)));
+  }
+  for (; i + 4 <= e; i += 4) {
+    vst1q_f32(z + i, idiomApplyNeonF32_<OpCode>(va, vld1q_f32(b + i)));
+  }
+  for (; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(aVal, b[i]);
+}
+#endif
+
+template <int OpCode>
+static inline void idiomVecVecF32_(const float* a, const float* b, float* z, LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (idiomHasAvx2_()) {
+    idiomVecVecF32Avx2_<OpCode>(a, b, z, s, e);
+    return;
+  }
+#elif defined(__aarch64__)
+  idiomVecVecF32Neon_<OpCode>(a, b, z, s, e);
+  return;
+#endif
+  PRAGMA_OMP_SIMD
+  for (LongType i = s; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], b[i]);
+}
+
+template <int OpCode>
+static inline void idiomVecScalarF32_(const float* a, float bVal, float* z, LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (idiomHasAvx2_()) {
+    idiomVecScalarF32Avx2_<OpCode>(a, bVal, z, s, e);
+    return;
+  }
+#elif defined(__aarch64__)
+  idiomVecScalarF32Neon_<OpCode>(a, bVal, z, s, e);
+  return;
+#endif
+  PRAGMA_OMP_SIMD
+  for (LongType i = s; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(a[i], bVal);
+}
+
+template <int OpCode>
+static inline void idiomScalarVecF32_(float aVal, const float* b, float* z, LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (idiomHasAvx2_()) {
+    idiomScalarVecF32Avx2_<OpCode>(aVal, b, z, s, e);
+    return;
+  }
+#elif defined(__aarch64__)
+  idiomScalarVecF32Neon_<OpCode>(aVal, b, z, s, e);
+  return;
+#endif
+  PRAGMA_OMP_SIMD
+  for (LongType i = s; i < e; ++i) z[i] = applyBinaryF32_<OpCode>(aVal, b[i]);
+}
+
 template <int OpCode>
 bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacement pA,
                          const std::vector<LongType>& alignedA, kernelspec::ElementwisePlacement pB,
@@ -227,10 +391,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
   if (pA == ElementwisePlacement::FULL && pB == ElementwisePlacement::FULL) {
     if (!idiomIsDenseC_(a) || !idiomIsDenseC_(b)) return false;
     idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
-      PRAGMA_OMP_SIMD
-      for (LongType i = start; i < stop; ++i) {
-        zPtr[i] = applyBinaryF32_<OpCode>(aPtr[i], bPtr[i]);
-      }
+      idiomVecVecF32_<OpCode>(aPtr, bPtr, zPtr, start, stop);
     });
     return true;
   }
@@ -238,10 +399,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
     if (!idiomIsDenseC_(a)) return false;
     const float s = bPtr[0];
     idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
-      PRAGMA_OMP_SIMD
-      for (LongType i = start; i < stop; ++i) {
-        zPtr[i] = applyBinaryF32_<OpCode>(aPtr[i], s);
-      }
+      idiomVecScalarF32_<OpCode>(aPtr, s, zPtr, start, stop);
     });
     return true;
   }
@@ -249,10 +407,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
     if (!idiomIsDenseC_(b) || zPtr == aPtr) return false;
     const float s = aPtr[0];
     idiomRunSpinOrParallel_(n, n, [&](LongType start, LongType stop) {
-      PRAGMA_OMP_SIMD
-      for (LongType i = start; i < stop; ++i) {
-        zPtr[i] = applyBinaryF32_<OpCode>(s, bPtr[i]);
-      }
+      idiomScalarVecF32_<OpCode>(s, bPtr, zPtr, start, stop);
     });
     return true;
   }
@@ -264,13 +419,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
       if (outer >= 8) {
         idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
           for (LongType r = rStart; r < rStop; ++r) {
-            const float s = bPtr[r];
-            const float* aRow = aPtr + r * inner;
-            float* zRow = zPtr + r * inner;
-            PRAGMA_OMP_SIMD
-            for (LongType j = 0; j < inner; ++j) {
-              zRow[j] = applyBinaryF32_<OpCode>(aRow[j], s);
-            }
+            idiomVecScalarF32_<OpCode>(aPtr + r * inner, bPtr[r], zPtr + r * inner, 0, inner);
           }
         });
       } else {
@@ -279,10 +428,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
           const float* aRow = aPtr + r * inner;
           float* zRow = zPtr + r * inner;
           idiomRunSpinOrParallel_(inner, inner, [&](LongType jStart, LongType jStop) {
-            PRAGMA_OMP_SIMD
-            for (LongType j = jStart; j < jStop; ++j) {
-              zRow[j] = applyBinaryF32_<OpCode>(aRow[j], s);
-            }
+            idiomVecScalarF32_<OpCode>(aRow, s, zRow, jStart, jStop);
           });
         }
       }
@@ -291,12 +437,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
     if (kind == FastBroadcastKind::COL_BROADCAST && b->lengthOf() == inner) {
       idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
         for (LongType r = rStart; r < rStop; ++r) {
-          const float* aRow = aPtr + r * inner;
-          float* zRow = zPtr + r * inner;
-          PRAGMA_OMP_SIMD
-          for (LongType j = 0; j < inner; ++j) {
-            zRow[j] = applyBinaryF32_<OpCode>(aRow[j], bPtr[j]);
-          }
+          idiomVecVecF32_<OpCode>(aPtr + r * inner, bPtr, zPtr + r * inner, 0, inner);
         }
       });
       return true;
@@ -310,13 +451,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
       if (outer >= 8) {
         idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
           for (LongType r = rStart; r < rStop; ++r) {
-            const float s = aPtr[r];
-            const float* bRow = bPtr + r * inner;
-            float* zRow = zPtr + r * inner;
-            PRAGMA_OMP_SIMD
-            for (LongType j = 0; j < inner; ++j) {
-              zRow[j] = applyBinaryF32_<OpCode>(s, bRow[j]);
-            }
+            idiomScalarVecF32_<OpCode>(aPtr[r], bPtr + r * inner, zPtr + r * inner, 0, inner);
           }
         });
       } else {
@@ -325,10 +460,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
           const float* bRow = bPtr + r * inner;
           float* zRow = zPtr + r * inner;
           idiomRunSpinOrParallel_(inner, inner, [&](LongType jStart, LongType jStop) {
-            PRAGMA_OMP_SIMD
-            for (LongType j = jStart; j < jStop; ++j) {
-              zRow[j] = applyBinaryF32_<OpCode>(s, bRow[j]);
-            }
+            idiomScalarVecF32_<OpCode>(s, bRow, zRow, jStart, jStop);
           });
         }
       }
@@ -337,12 +469,7 @@ bool runFastBinaryF32Op_(NDArray* a, NDArray* b, kernelspec::ElementwisePlacemen
     if (kind == FastBroadcastKind::COL_BROADCAST && a->lengthOf() == inner) {
       idiomRunSpinOrParallel_(outer, n, [&](LongType rStart, LongType rStop) {
         for (LongType r = rStart; r < rStop; ++r) {
-          const float* bRow = bPtr + r * inner;
-          float* zRow = zPtr + r * inner;
-          PRAGMA_OMP_SIMD
-          for (LongType j = 0; j < inner; ++j) {
-            zRow[j] = applyBinaryF32_<OpCode>(aPtr[j], bRow[j]);
-          }
+          idiomVecVecF32_<OpCode>(aPtr, bPtr + r * inner, zPtr + r * inner, 0, inner);
         }
       });
       return true;
@@ -886,6 +1013,197 @@ bool canRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
   return false;
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void idiomCastU8ToF32Avx2_(const uint8_t* src, float* dst, LongType s,
+                                                                  LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)));
+    _mm256_storeu_ps(dst + i + 8, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(b, 8))));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b)));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void idiomCastI8ToF32Avx2_(const int8_t* src, float* dst, LongType s,
+                                                                  LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)));
+    _mm256_storeu_ps(dst + i + 8, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(b, 8))));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b)));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void idiomCastI32ToF32Avx2_(const int32_t* src, float* dst, LongType s,
+                                                                   LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+    _mm256_storeu_ps(dst + i + 8,
+                     _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i + 8))));
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(dst + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i))));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void idiomCastBf16ToF32Avx2_(const uint16_t* src, float* dst, LongType s,
+                                                                    LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 8));
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h0), 16)));
+    _mm256_storeu_ps(dst + i + 8, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h1), 16)));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h0), 16)));
+  }
+  for (; i < e; ++i) {
+    const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
+}
+
+static __attribute__((target("avx2,f16c"))) void idiomCastHalfToF32Avx2F16c_(const uint16_t* src16,
+                                                                             const float16* srcH, float* dst,
+                                                                             LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src16 + i));
+    const __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src16 + i + 8));
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h0));
+    _mm256_storeu_ps(dst + i + 8, _mm256_cvtph_ps(h1));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i h0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src16 + i));
+    _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h0));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(srcH[i]);
+}
+
+static __attribute__((target("avx2"))) void idiomCastU8ToI32Avx2_(const uint8_t* src, int32_t* dst, LongType s,
+                                                                  LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepu8_epi32(b));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(b, 8)));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepu8_epi32(b));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+
+static __attribute__((target("avx2"))) void idiomCastI8ToI32Avx2_(const int8_t* src, int32_t* dst, LongType s,
+                                                                  LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepi8_epi32(b));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), _mm256_cvtepi8_epi32(_mm_srli_si128(b, 8)));
+  }
+  for (; i + 8 <= e; i += 8) {
+    const __m128i b = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_cvtepi8_epi32(b));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+#elif defined(__aarch64__)
+static void idiomCastU8ToF32Neon_(const uint8_t* src, float* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const uint8x16_t b = vld1q_u8(src + i);
+    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+    const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+    vst1q_f32(dst + i, vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))));
+    vst1q_f32(dst + i + 4, vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))));
+    vst1q_f32(dst + i + 8, vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))));
+    vst1q_f32(dst + i + 12, vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void idiomCastI8ToF32Neon_(const int8_t* src, float* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const int8x16_t b = vld1q_s8(src + i);
+    const int16x8_t lo16 = vmovl_s8(vget_low_s8(b));
+    const int16x8_t hi16 = vmovl_s8(vget_high_s8(b));
+    vst1q_f32(dst + i, vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))));
+    vst1q_f32(dst + i + 4, vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))));
+    vst1q_f32(dst + i + 8, vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))));
+    vst1q_f32(dst + i + 12, vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void idiomCastI32ToF32Neon_(const int32_t* src, float* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
+    vst1q_f32(dst + i + 4, vcvtq_f32_s32(vld1q_s32(src + i + 4)));
+  }
+  for (; i + 4 <= e; i += 4) vst1q_f32(dst + i, vcvtq_f32_s32(vld1q_s32(src + i)));
+  for (; i < e; ++i) dst[i] = static_cast<float>(src[i]);
+}
+
+static void idiomCastBf16ToF32Neon_(const uint16_t* src, float* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 8 <= e; i += 8) {
+    const uint16x8_t h = vld1q_u16(src + i);
+    vst1q_f32(dst + i, vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(h)), 16)));
+    vst1q_f32(dst + i + 4, vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(h)), 16)));
+  }
+  for (; i < e; ++i) {
+    const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(float));
+  }
+}
+
+static void idiomCastU8ToI32Neon_(const uint8_t* src, int32_t* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const uint8x16_t b = vld1q_u8(src + i);
+    const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+    const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+    vst1q_s32(dst + i, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(lo16))));
+    vst1q_s32(dst + i + 4, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(lo16))));
+    vst1q_s32(dst + i + 8, vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(hi16))));
+    vst1q_s32(dst + i + 12, vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(hi16))));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+
+static void idiomCastI8ToI32Neon_(const int8_t* src, int32_t* dst, LongType s, LongType e) {
+  LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const int8x16_t b = vld1q_s8(src + i);
+    const int16x8_t lo16 = vmovl_s8(vget_low_s8(b));
+    const int16x8_t hi16 = vmovl_s8(vget_high_s8(b));
+    vst1q_s32(dst + i, vmovl_s16(vget_low_s16(lo16)));
+    vst1q_s32(dst + i + 4, vmovl_s16(vget_high_s16(lo16)));
+    vst1q_s32(dst + i + 8, vmovl_s16(vget_low_s16(hi16)));
+    vst1q_s32(dst + i + 12, vmovl_s16(vget_high_s16(hi16)));
+  }
+  for (; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
+}
+#endif
+
 bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
   if (!canRunFastDenseCast_(from, to, x, z)) return false;
   const LongType n = z->lengthOf();
@@ -897,6 +1215,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
       case DataType::BOOL: {
         const auto* src = static_cast<const uint8_t*>(x->buffer());
         idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (idiomHasAvx2_()) {
+            idiomCastU8ToF32Avx2_(src, dst, s, e);
+            return;
+          }
+#elif defined(__aarch64__)
+          idiomCastU8ToF32Neon_(src, dst, s, e);
+          return;
+#endif
           PRAGMA_OMP_SIMD
           for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
         });
@@ -905,6 +1232,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
       case DataType::INT8: {
         const auto* src = static_cast<const int8_t*>(x->buffer());
         idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (idiomHasAvx2_()) {
+            idiomCastI8ToF32Avx2_(src, dst, s, e);
+            return;
+          }
+#elif defined(__aarch64__)
+          idiomCastI8ToF32Neon_(src, dst, s, e);
+          return;
+#endif
           PRAGMA_OMP_SIMD
           for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
         });
@@ -913,6 +1249,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
       case DataType::INT32: {
         const auto* src = static_cast<const int32_t*>(x->buffer());
         idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (idiomHasAvx2_()) {
+            idiomCastI32ToF32Avx2_(src, dst, s, e);
+            return;
+          }
+#elif defined(__aarch64__)
+          idiomCastI32ToF32Neon_(src, dst, s, e);
+          return;
+#endif
           PRAGMA_OMP_SIMD
           for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(src[i]);
         });
@@ -921,6 +1266,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
       case DataType::BFLOAT16: {
         const auto* src = static_cast<const uint16_t*>(x->buffer());
         idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (idiomHasAvx2_()) {
+            idiomCastBf16ToF32Avx2_(src, dst, s, e);
+            return;
+          }
+#elif defined(__aarch64__)
+          idiomCastBf16ToF32Neon_(src, dst, s, e);
+          return;
+#endif
           for (LongType i = s; i < e; ++i) {
             const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
             std::memcpy(dst + i, &bits, sizeof(float));
@@ -932,19 +1286,21 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
         const auto* src16 = static_cast<const uint16_t*>(x->buffer());
         const auto* srcH = static_cast<const float16*>(x->buffer());
         idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
-          LongType i = s;
-#if defined(__F16C__) && defined(__AVX2__)
-          for (; i + 8 <= e; i += 8) {
-            __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src16 + i));
-            _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(h8));
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (idiomHasAvx2F16c_()) {
+            idiomCastHalfToF32Avx2F16c_(src16, srcH, dst, s, e);
+            return;
           }
 #elif defined(__aarch64__)
+          LongType i = s;
           for (; i + 4 <= e; i += 4) {
             float16x4_t h4 = vreinterpret_f16_u16(vld1_u16(src16 + i));
             vst1q_f32(dst + i, vcvt_f32_f16(h4));
           }
-#endif
           for (; i < e; ++i) dst[i] = static_cast<float>(srcH[i]);
+          return;
+#endif
+          for (LongType i = s; i < e; ++i) dst[i] = static_cast<float>(srcH[i]);
         });
         return true;
       }
@@ -957,6 +1313,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
     if (from == DataType::UINT8 || from == DataType::BOOL) {
       const auto* src = static_cast<const uint8_t*>(x->buffer());
       idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (idiomHasAvx2_()) {
+          idiomCastU8ToI32Avx2_(src, dst, s, e);
+          return;
+        }
+#elif defined(__aarch64__)
+        idiomCastU8ToI32Neon_(src, dst, s, e);
+        return;
+#endif
         PRAGMA_OMP_SIMD
         for (LongType i = s; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
       });
@@ -965,6 +1330,15 @@ bool tryRunFastDenseCast_(DataType from, DataType to, NDArray* x, NDArray* z) {
     if (from == DataType::INT8) {
       const auto* src = static_cast<const int8_t*>(x->buffer());
       idiomRunSpinOrParallel_(n, n, [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (idiomHasAvx2_()) {
+          idiomCastI8ToI32Avx2_(src, dst, s, e);
+          return;
+        }
+#elif defined(__aarch64__)
+        idiomCastI8ToI32Neon_(src, dst, s, e);
+        return;
+#endif
         PRAGMA_OMP_SIMD
         for (LongType i = s; i < e; ++i) dst[i] = static_cast<int32_t>(src[i]);
       });

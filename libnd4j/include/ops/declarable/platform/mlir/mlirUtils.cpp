@@ -630,18 +630,34 @@ class MlirEagerLegacyHelper final : public PlatformHelperLegacy {
     bool _deferToNativeWhenUnforced = false;
 
     static bool hasFasterNativeLegacyCpuKernel(const std::string& opName) {
-        return opName == "add" || opName == "multiply" || opName == "subtract" || opName == "divide" ||
-               opName == "add_scalar" || opName == "multiply_scalar" ||
-               opName == "subtract_scalar" || opName == "divide_scalar" ||
-               opName == "sigmoid" || opName == "tanh" || opName == "exp" || opName == "log" ||
-               opName == "sqrt" || opName == "rsqrt" || opName == "abs" || opName == "neg" ||
-               opName == "sin" || opName == "cos" || opName == "relu" || opName == "leakyrelu" ||
-               opName == "softplus" || opName == "erf" || opName == "ceil" || opName == "floor" ||
-               opName == "round" || opName == "pow" ||
-               opName == "mean" || opName == "sum" || opName == "max" || opName == "min" || opName == "prod" ||
-               opName == "less" || opName == "less_equal" || opName == "greater" || opName == "greater_equal" ||
-               opName == "equals" || opName == "not_equals" || opName == "maximum" || opName == "minimum" ||
-               opName == "floordiv" || opName == "floormod";
+        // Legacy KernelSpec row names have the form "<family>/<Functor>" (e.g.
+        // "transform_strict/Sin", "transform_same/Round", "scalar/Pow",
+        // "transform_strict/Cosine", "transform_same/ClipByValue"). Strip any
+        // family prefix and compare lowercase so unforced CPU dispatch defers
+        // these ops to our multi-threaded AVX2/NEON native kernels instead of
+        // single-threaded scalar CPU-MLIR.
+        const size_t slash = opName.rfind('/');
+        std::string base = (slash != std::string::npos) ? opName.substr(slash + 1) : opName;
+        for (char& ch : base) {
+            if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        }
+        return base == "add" || base == "multiply" || base == "subtract" || base == "divide" ||
+               base == "reversesubtract" || base == "reversedivide" || base == "assign" ||
+               base == "add_scalar" || base == "multiply_scalar" ||
+               base == "subtract_scalar" || base == "divide_scalar" ||
+               base == "sigmoid" || base == "tanh" || base == "exp" || base == "log" ||
+               base == "sqrt" || base == "rsqrt" || base == "abs" || base == "neg" || base == "negative" ||
+               base == "sin" || base == "cos" || base == "cosine" || base == "atan" || base == "atan2" ||
+               base == "relu" || base == "leakyrelu" ||
+               base == "softplus" || base == "erf" || base == "ceil" || base == "ceiling" ||
+               base == "floor" || base == "round" || base == "rint" || base == "clipbyvalue" ||
+               base == "pow" || base == "square" || base == "cube" || base == "reciprocal" ||
+               base == "mean" || base == "sum" || base == "max" || base == "min" || base == "prod" ||
+               base == "less" || base == "lessthan" || base == "less_equal" || base == "lessthanorequal" ||
+               base == "greater" || base == "greaterthan" || base == "greater_equal" || base == "greaterthanorequal" ||
+               base == "equals" || base == "equalto" || base == "not_equals" || base == "notequalto" ||
+               base == "maximum" || base == "minimum" ||
+               base == "floordiv" || base == "floormod";
     }
 
 public:

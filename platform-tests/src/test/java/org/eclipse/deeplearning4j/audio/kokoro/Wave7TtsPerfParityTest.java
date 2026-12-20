@@ -21,11 +21,14 @@ import org.nd4j.linalg.api.ops.impl.transforms.same.Ceil;
 import org.nd4j.linalg.api.ops.impl.transforms.same.Floor;
 import org.nd4j.linalg.api.ops.impl.transforms.same.NativeTransformSameOp;
 import org.nd4j.linalg.api.ops.impl.transforms.same.Round;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Cos;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Rint;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Sin;
 import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.Arrays;
+import java.util.Random;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -801,6 +804,151 @@ public class Wave7TtsPerfParityTest {
                 assertEquals(128 - iv[i], gRSub[i]);
                 assertEquals(iv[i] + 128, gAdd[i]);
                 assertEquals(iv[i] * 128, gMul[i]);
+            }
+        }
+    }
+
+    @Test
+    void testWave8SinCosPowBinaryCastAndPermutedConvParityAndTiming() {
+        // 1) 0-ULP bit-exact Sin & Cos parity over edges + dense sweep across [-32768, 32768] + out-of-range
+        int sweepN = 100003;
+        float[] edges = new float[]{
+                0.0f, -0.0f, Float.MIN_VALUE, -Float.MIN_VALUE, 1e-20f, -1e-20f, 1e-6f, -1e-6f,
+                (float) (Math.PI / 4.0), (float) (-Math.PI / 4.0),
+                (float) (Math.PI / 2.0), (float) (-Math.PI / 2.0),
+                (float) Math.PI, (float) -Math.PI,
+                (float) (3.0 * Math.PI / 2.0), (float) (-3.0 * Math.PI / 2.0),
+                (float) (2.0 * Math.PI), (float) (-2.0 * Math.PI),
+                100.0f, -100.0f, 1000.5f, -1000.5f, 32767.75f, -32767.75f,
+                32768.0f, -32768.0f, 32768.25f, -32768.25f, 1e6f, -1e6f,
+                Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NaN
+        };
+        float[] src = new float[sweepN];
+        System.arraycopy(edges, 0, src, 0, edges.length);
+        Random rng = new Random(8088L);
+        for (int i = edges.length; i < sweepN; i++) {
+            if (i < edges.length + 50000) {
+                src[i] = -20.0f + 40.0f * (i - edges.length) / 50000.0f;
+            } else {
+                src[i] = (rng.nextFloat() * 2.0f - 1.0f) * 32768.0f;
+            }
+        }
+        try (INDArray x = Nd4j.createFromArray(src);
+             INDArray xStrided = Nd4j.createUninitialized(DataType.FLOAT, sweepN, 2);
+             INDArray sinOut = Nd4j.createUninitialized(DataType.FLOAT, sweepN);
+             INDArray cosOut = Nd4j.createUninitialized(DataType.FLOAT, sweepN);
+             INDArray sinRef = Nd4j.createUninitialized(DataType.FLOAT, sweepN);
+             INDArray cosRef = Nd4j.createUninitialized(DataType.FLOAT, sweepN)) {
+            xStrided.getColumn(0).assign(x);
+            INDArray xNonContig = xStrided.getColumn(0);
+            Nd4j.getExecutioner().exec(new Sin(x, sinOut));
+            Nd4j.getExecutioner().exec(new Cos(x, cosOut));
+            Nd4j.getExecutioner().exec(new Sin(xNonContig, sinRef));
+            Nd4j.getExecutioner().exec(new Cos(xNonContig, cosRef));
+            float[] gotSin = sinOut.toFloatVector();
+            float[] gotCos = cosOut.toFloatVector();
+            float[] refSin = sinRef.toFloatVector();
+            float[] refCos = cosRef.toFloatVector();
+            for (int i = 0; i < sweepN; i++) {
+                float v = src[i];
+                float expSin = (float) Math.sin(v);
+                float expCos = (float) Math.cos(v);
+                if (Float.isNaN(expSin)) {
+                    assertTrue(Float.isNaN(gotSin[i]), "Sin NaN mismatch at i=" + i + " v=" + v);
+                } else {
+                    assertEquals(Float.floatToRawIntBits(refSin[i]), Float.floatToRawIntBits(gotSin[i]),
+                            "Sin fast-path vs TransformLoops 0-ULP mismatch at i=" + i + " v=" + v);
+                    int ulp = Math.abs(Float.floatToRawIntBits(expSin) - Float.floatToRawIntBits(gotSin[i]));
+                    assertTrue(ulp <= 1, "Sin >1 ULP vs Math.sin at i=" + i + " v=" + v + " ulp=" + ulp);
+                }
+                if (Float.isNaN(expCos)) {
+                    assertTrue(Float.isNaN(gotCos[i]), "Cos NaN mismatch at i=" + i + " v=" + v);
+                } else {
+                    assertEquals(Float.floatToRawIntBits(refCos[i]), Float.floatToRawIntBits(gotCos[i]),
+                            "Cos fast-path vs TransformLoops 0-ULP mismatch at i=" + i + " v=" + v);
+                    int ulp = Math.abs(Float.floatToRawIntBits(expCos) - Float.floatToRawIntBits(gotCos[i]));
+                    assertTrue(ulp <= 1, "Cos >1 ULP vs Math.cos at i=" + i + " v=" + v + " ulp=" + ulp);
+                }
+            }
+        }
+
+        // 2) Kokoro Snake1D-sized Sin & Pow(x, 2.0f) timing + Pow(x, 2.0f) 0-ULP parity
+        int bigN = 256 * 3631;
+        try (INDArray bigX = Nd4j.linspace(-10.0, 10.0, bigN, DataType.FLOAT).reshape('c', 1, 256, 3631);
+             INDArray bigSin = Nd4j.createUninitialized(DataType.FLOAT, 1, 256, 3631);
+             INDArray exp2 = Nd4j.scalar(DataType.FLOAT, 2.0f);
+             INDArray bigPow = Nd4j.createUninitialized(DataType.FLOAT, 1, 256, 3631)) {
+            for (int w = 0; w < 2; w++) {
+                Nd4j.getExecutioner().exec(new Sin(bigX, bigSin));
+                Nd4j.exec(DynamicCustomOp.builder("Pow").addInputs(bigSin, exp2).addOutputs(bigPow).build());
+            }
+            long t0 = System.nanoTime();
+            int iters = 10;
+            for (int it = 0; it < iters; it++) Nd4j.getExecutioner().exec(new Sin(bigX, bigSin));
+            double sinUs = (System.nanoTime() - t0) / 1000.0 / iters;
+
+            long t1 = System.nanoTime();
+            for (int it = 0; it < iters; it++) {
+                Nd4j.exec(DynamicCustomOp.builder("Pow").addInputs(bigSin, exp2).addOutputs(bigPow).build());
+            }
+            double pow2Us = (System.nanoTime() - t1) / 1000.0 / iters;
+            System.out.printf("WAVE8_BENCH [1,256,3631] sin=%.1f us | pow2=%.1f us%n", sinUs, pow2Us);
+
+            // Bit-exact Pow(x, 2.0f) check on edge cases
+            try (INDArray ex = Nd4j.createFromArray(edges);
+                 INDArray ep = Nd4j.exec(DynamicCustomOp.builder("Pow").addInputs(ex, exp2).build())[0]) {
+                float[] gotP = ep.toFloatVector();
+                for (int i = 0; i < edges.length; i++) {
+                    float v = edges[i];
+                    float exp = v * v;
+                    if (Float.isNaN(exp)) {
+                        assertTrue(Float.isNaN(gotP[i]), "Pow2 NaN mismatch at i=" + i);
+                    } else {
+                        assertEquals(Float.floatToRawIntBits(exp), Float.floatToRawIntBits(gotP[i]),
+                                "Pow2 bit mismatch at i=" + i + " v=" + v);
+                    }
+                }
+            }
+        }
+
+        // 3) Permuted-weight conv1d packed weight cache parity + in-place weight mutation invalidation
+        int b = 1, ic = 32, oc = 48, t = 128, kw = 7;
+        try (INDArray x = Nd4j.linspace(-1.0, 1.0, (long) b * ic * t, DataType.FLOAT).reshape('c', b, ic, t);
+             INDArray wOicKw = Nd4j.linspace(-0.5, 0.5, (long) oc * ic * kw, DataType.FLOAT).reshape('c', oc, ic, kw);
+             INDArray wPerm = wOicKw.permute(2, 1, 0); // [kW, iC, oC] zero-copy permuted view
+             INDArray wContig = wPerm.dup('c')) {
+            // conv1d iArgs: [kW, sW, pW, dW, isSameMode(0=VALID), isNCW(0=NCW), wFormat(0=WIO)]
+            INDArray outRef1 = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                    .addInputs(x, wContig)
+                    .addIntegerArguments(kw, 1, 3, 1, 0, 0, 0)
+                    .build())[0];
+            INDArray outPerm1 = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                    .addInputs(x, wPerm)
+                    .addIntegerArguments(kw, 1, 3, 1, 0, 0, 0)
+                    .build())[0];
+            INDArray outPerm2 = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                    .addInputs(x, wPerm)
+                    .addIntegerArguments(kw, 1, 3, 1, 0, 0, 0)
+                    .build())[0];
+            try (INDArray d1 = outRef1.sub(outPerm1); INDArray d2 = outRef1.sub(outPerm2)) {
+                assertTrue(d1.amaxNumber().doubleValue() < 1e-4, "Permuted conv1d parity failed");
+                assertEquals(0.0, d2.amaxNumber().doubleValue(), 0.0, "Permuted conv1d cache replay must match");
+            }
+            // Mutate underlying buffer in place and verify cache invalidates & repacks!
+            wOicKw.muli(2.0f);
+            INDArray outPermMut = Nd4j.exec(DynamicCustomOp.builder("conv1d")
+                    .addInputs(x, wPerm)
+                    .addIntegerArguments(kw, 1, 3, 1, 0, 0, 0)
+                    .build())[0];
+            try (INDArray expMut = outPerm1.mul(2.0f); INDArray dMut = expMut.sub(outPermMut)) {
+                assertTrue(dMut.amaxNumber().doubleValue() < 1e-3,
+                        "Permuted conv1d cache failed to invalidate on in-place weight mutation: maxDiff="
+                                + dMut.amaxNumber().doubleValue());
+            } finally {
+                outRef1.close();
+                outPerm1.close();
+                outPerm2.close();
+                outPermMut.close();
             }
         }
     }
