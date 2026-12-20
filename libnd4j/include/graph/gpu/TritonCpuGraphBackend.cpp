@@ -2201,39 +2201,37 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
   double totalNativeUs = 0.0;
   if (recordProfile) topSteps.reserve(compiledSeg->schedule.size());
 
+  const bool canSkipFrozenSlots = (!seg.def.allFrozenConstants || seg.exec.executionCount >= 1) && slots != nullptr;
+  auto isSlotFrozenValid = [&](int s) -> bool {
+    if (!canSkipFrozenSlots) return false;
+    const NativeSlot& sl = slots[s];
+    if (!sl.frozenConstantSlot()) return false;
+    if (sl.deadFrozenIntermediate) return true;
+    for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+      const int si = sl.wiring.outputSlotIndices[o];
+      if (si < 0 || si >= totalOutputSlots || outputSlots[si] == nullptr) return false;
+      DataBuffer* db = outputSlots[si]->dataBuffer();
+      if (db == nullptr || db->isClosed()) return false;
+      if (o < static_cast<int>(sl.frozenOutputPtrs.size()) && sl.frozenOutputPtrs[o] != nullptr &&
+          db->primary() != sl.frozenOutputPtrs[o]) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   for (const ScheduleStep& step : compiledSeg->schedule) {
     const auto t0 = recordProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Fast skip for steps where every slot is a sealed frozenConstantSlot() whose outputs are
     // already populated and pointer-stable (mirrors OpenVinoGraphBackend's frozen island skip).
     // Only skipped when the segment is not awaiting its initial allFrozenConstants compiled exec.
-    if ((!seg.def.allFrozenConstants || seg.exec.executionCount >= 1) && slots != nullptr &&
-        step.first <= step.last) {
+    if (canSkipFrozenSlots && step.first <= step.last) {
       bool allFrozenValid = true;
       for (int s = step.first; s <= step.last; ++s) {
-        const NativeSlot& sl = slots[s];
-        if (!sl.frozenConstantSlot()) {
+        if (!isSlotFrozenValid(s)) {
           allFrozenValid = false;
           break;
         }
-        if (sl.deadFrozenIntermediate) continue;
-        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
-          const int si = sl.wiring.outputSlotIndices[o];
-          if (si < 0 || si >= totalOutputSlots || outputSlots[si] == nullptr) {
-            allFrozenValid = false;
-            break;
-          }
-          DataBuffer* db = outputSlots[si]->dataBuffer();
-          if (db == nullptr || db->isClosed()) {
-            allFrozenValid = false;
-            break;
-          }
-          if (o < static_cast<int>(sl.frozenOutputPtrs.size()) && sl.frozenOutputPtrs[o] != nullptr &&
-              db->primary() != sl.frozenOutputPtrs[o]) {
-            allFrozenValid = false;
-            break;
-          }
-        }
-        if (!allFrozenValid) break;
       }
       if (allFrozenValid) {
         continue;
@@ -2254,6 +2252,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     if (step.native || sliceRoutedNative) {
       if (recordProfile) {
         for (int s = step.first; s <= step.last; ++s) {
+          if (isSlotFrozenValid(s)) continue;
           const auto ts0 = std::chrono::steady_clock::now();
           const Status nativeStatus = nativeExecutor_(s, s);
           if (nativeStatus != Status::OK) {
@@ -2272,11 +2271,19 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           topSteps.push_back({label, s, s, us});
         }
       } else {
-        const Status nativeStatus = nativeExecutor_(step.first, step.last);
-        if (nativeStatus != Status::OK) {
-          DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slots [%d-%d] of segment [%d-%d] failed with status %d",
-                   step.first, step.last, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
-          return nativeStatus;
+        int s = step.first;
+        while (s <= step.last) {
+          while (s <= step.last && isSlotFrozenValid(s)) ++s;
+          if (s > step.last) break;
+          const int runStart = s;
+          while (s <= step.last && !isSlotFrozenValid(s)) ++s;
+          const int runEnd = s - 1;
+          const Status nativeStatus = nativeExecutor_(runStart, runEnd);
+          if (nativeStatus != Status::OK) {
+            DSP_DIAG(EXECUTE, "TritonCpuGraphBackend: native slots [%d-%d] of segment [%d-%d] failed with status %d",
+                     runStart, runEnd, seg.def.startSlot, seg.def.endSlot, static_cast<int>(nativeStatus));
+            return nativeStatus;
+          }
         }
       }
       // A data-dependent slot the planner kept native wrote its own exact

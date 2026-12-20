@@ -1737,7 +1737,7 @@ class OneDnnConvolutionPrimitive final : public kernelspec::StatefulVendorPrimit
     return Status::OK;
   }
 
-  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward{96};
+  kernelspec::DelegationArtifactCache<ForwardArtifact> _forward{256};
   kernelspec::DelegationArtifactCache<BackwardArtifact> _backward{64};
 };
 

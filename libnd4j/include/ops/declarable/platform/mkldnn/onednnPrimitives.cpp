@@ -2787,19 +2787,28 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       dnnl::memory::desc wDesc;
       size_t userBytes = 0;
       uint64_t userHash = 0;
+      bool hasHash = false;
+      bool isConstant = false;
+      uint64_t contentGen = 0;
       size_t packedBytes = 0;
       dnnl::memory packedMem;
     };
 
-    dnnl::memory& getOrPack(const void* weightPtr, const dnnl::memory::desc& wDesc, size_t userBytes,
-                            uint64_t userHash, const dnnl::engine& engine, const dnnl::stream& stream,
+    dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* weightBuf, const dnnl::memory::desc& wDesc,
+                            size_t userBytes, const dnnl::engine& engine, const dnnl::stream& stream,
                             dnnl::memory& yUserMem, const dnnl::reorder& wReorder) {
+      const bool isConst = (weightBuf != nullptr && weightBuf->isConstant);
+      const uint64_t gen = isConst ? weightBuf->contentGeneration() : 0ULL;
       auto mapIt = _byPtr.find(weightPtr);
       if (mapIt != _byPtr.end()) {
         for (auto it : mapIt->second) {
           if (it->wDesc == wDesc) {
             if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
-            if (it->userBytes != userBytes || it->userHash != userHash) {
+            if (isConst && it->isConstant && it->contentGen == gen && it->userBytes == userBytes) {
+              return it->packedMem;
+            }
+            const uint64_t userHash = matmulFastHash64(weightPtr, userBytes);
+            if (!it->hasHash || it->userBytes != userBytes || it->userHash != userHash) {
               const dnnl_exec_arg_t wArgs[2] = {
                   {DNNL_ARG_FROM, yUserMem.get()},
                   {DNNL_ARG_TO, it->packedMem.get()},
@@ -2808,7 +2817,10 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
               if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul weights");
               it->userBytes = userBytes;
               it->userHash = userHash;
+              it->hasHash = true;
             }
+            it->isConstant = isConst;
+            it->contentGen = gen;
             return it->packedMem;
           }
         }
@@ -2821,11 +2833,14 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       };
       const dnnl_status_t st = dnnl_primitive_execute(wReorder.get(), stream.get(), 2, wArgs);
       if (st != dnnl_success) throw dnnl::error(st, "could not reorder matmul weights");
+      const bool hasHash = !isConst;
+      const uint64_t userHash = hasHash ? matmulFastHash64(weightPtr, userBytes) : 0ULL;
 
       while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
         evictBack();
       }
-      _lru.push_front(Entry{weightPtr, wDesc, userBytes, userHash, packedBytes, std::move(packedMem)});
+      _lru.push_front(Entry{weightPtr, wDesc, userBytes, userHash, hasHash, isConst, gen, packedBytes,
+                            std::move(packedMem)});
       _byPtr[weightPtr].push_back(_lru.begin());
       _totalBytes += packedBytes;
       return _lru.front().packedMem;
@@ -2890,11 +2905,19 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
   Status runMatmul(const ResolvedProgramCall& call, NDArray* x, NDArray* y, NDArray* z,
                    const kernelspec::DelegatedEpilogue& epilogue, int& applied) {
     applied = 0;
-    // Fast path for FP32 plain M=1 decode GEMV (no bias/activation epilogue):
-    // bypasses dnnl::matmul's per-call unordered_map/memory wrapping and 32-thread ThreadPool
-    // futex wakeups, routing directly into MmulHelper::matmul's 0-ULP AVX2+FMA short-spin pool.
-    if (epilogue.members == 0 && x->dataType() == DataType::FLOAT32 && y->dataType() == DataType::FLOAT32 &&
-        z->dataType() == DataType::FLOAT32 && x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+    // Fast path for FP32 M=1 decode GEMV (plain or plain FP32 bias-only, e.g. xw_plus_b):
+    // bypasses dnnl::matmul's per-call wrapping and 32-thread ThreadPool futex wakeups,
+    // routing directly into MmulHelper::matmul's 0-ULP AVX2+FMA short-spin pool.
+    const bool noEpilogue = (epilogue.members == 0);
+    const bool plainFp32BiasOnly =
+        (epilogue.members == 1 && epilogue.bias != nullptr &&
+         epilogue.applied.activation == EpilogueActivation::NONE &&
+         epilogue.applied.residual == kernelspec::EpilogueResidual::NONE &&
+         epilogue.bias->dataType() == DataType::FLOAT32 && epilogue.bias->lengthOf() == z->sizeAt(-1) &&
+         matmulIsDenseC(epilogue.bias) && matmulIsDenseC(z) && epilogue.bias->dataBuffer() != z->dataBuffer());
+    if ((noEpilogue || plainFp32BiasOnly) && x->dataType() == DataType::FLOAT32 &&
+        y->dataType() == DataType::FLOAT32 && z->dataType() == DataType::FLOAT32 &&
+        x->dataBuffer() != z->dataBuffer() && y->dataBuffer() != z->dataBuffer()) {
       const int xRank = x->rankOf();
       const int yRank = y->rankOf();
       const int zRank = z->rankOf();
@@ -2903,6 +2926,29 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       const bool isM1Rank2 = (xRank == 2 && yRank == 2 && zRank == 2 && x->sizeAt(0) == 1 && z->sizeAt(0) == 1);
       if (isM1Rank3 || isM1Rank2) {
         MmulHelper::matmul(x, y, z, false, false, 1.0, 0.0);
+        if (plainFp32BiasOnly) {
+          float* zPtr = static_cast<float*>(z->buffer());
+          const float* bPtr = static_cast<const float*>(epilogue.bias->buffer());
+          const LongType n = z->sizeAt(-1);
+          LongType j = 0;
+#if defined(__AVX2__)
+          for (; j + 8 <= n; j += 8) {
+            __m256 zv = _mm256_loadu_ps(zPtr + j);
+            __m256 bv = _mm256_loadu_ps(bPtr + j);
+            _mm256_storeu_ps(zPtr + j, _mm256_add_ps(zv, bv));
+          }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+          for (; j + 4 <= n; j += 4) {
+            float32x4_t zv = vld1q_f32(zPtr + j);
+            float32x4_t bv = vld1q_f32(bPtr + j);
+            vst1q_f32(zPtr + j, vaddq_f32(zv, bv));
+          }
+#endif
+          for (; j < n; ++j) {
+            zPtr[j] += bPtr[j];
+          }
+          applied = epilogue.members;
+        }
         return Status::OK;
       }
     }
@@ -3002,9 +3048,9 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       artifact.yUserMem.set_data_handle(y->buffer());
       if (yDense) {
         const size_t yBytes = static_cast<size_t>(y->lengthOf()) * y->sizeOfT();
-        const uint64_t yHash = matmulFastHash64(y->buffer(), yBytes);
         dnnl::memory& packed = matmulPackedWeightCache().getOrPack(
-            y->buffer(), artifact.wDesc, yBytes, yHash, engine, stream, artifact.yUserMem, artifact.wReorder);
+            y->buffer(), y->dataBuffer(), artifact.wDesc, yBytes, engine, stream, artifact.yUserMem,
+            artifact.wReorder);
         weightsHandle = packed.get();
       } else {
         artifact.wScratchMem.set_data_handle(scratch.nonDenseWeights.acquire(artifact.wScratchBytes, transientW));
@@ -3113,7 +3159,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     z->assign(&dense);
   }
 
-  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache{96};
+  kernelspec::DelegationArtifactCache<MatmulArtifact> _cache{256};
   kernelspec::DelegationArtifactCache<EltwiseForwardArtifact> _activation{96};
 };
 
