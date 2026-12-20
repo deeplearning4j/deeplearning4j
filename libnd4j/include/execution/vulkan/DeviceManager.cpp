@@ -10,6 +10,7 @@
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
+#include <graph/vulkan/VulkanReplayHandle.h>
 
 #include <algorithm>
 #include <iomanip>
@@ -86,11 +87,13 @@ void DeviceManager::refresh() {
 void DeviceManager::shutdown() {
   if (!_initialized.exchange(false, std::memory_order_acq_rel)) return;
 
-  // Tear down in strict reverse dependency order: release resident caches
-  // while streams, events, pool, and devices are live; drain and tear down
-  // streams (which detaches live events as completed) before tombstoning pool
-  // allocations via suspendRelease(), then destroy events, logical VkDevice
-  // contexts, and the VkInstance.
+  // Tear down in strict reverse dependency order: invalidate replay handles and
+  // release resident caches while streams, events, pool, and devices are live;
+  // drain and tear down streams (which detaches live events as completed) before
+  // tombstoning pool allocations via suspendRelease(), then destroy events,
+  // logical VkDevice contexts, and the VkInstance.
+  graph::VulkanDeviceContext::setSuspended(true);
+  (void)graph::VulkanReplayHandle::invalidateAllForDeviceTeardown();
   graph::VulkanDeviceContext::releaseResidentCaches();
   graph::VulkanExecutionStream::destroyAll();
   graph::VulkanMemoryPool::getInstance().suspendRelease();

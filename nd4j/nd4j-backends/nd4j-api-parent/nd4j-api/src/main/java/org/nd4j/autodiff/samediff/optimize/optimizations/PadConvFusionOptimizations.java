@@ -32,9 +32,14 @@ import org.nd4j.autodiff.samediff.optimize.Optimizer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Conv1D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Conv2D;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.DeConv2D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
+import org.nd4j.linalg.api.ops.impl.shape.Reshape;
+import org.nd4j.linalg.api.ops.impl.shape.Squeeze;
 import org.nd4j.linalg.api.ops.impl.transforms.Pad;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -249,6 +254,313 @@ public class PadConvFusionOptimizations extends BaseOptimizerSet {
 
             log.debug("Folded Pad ({}) into Conv2D ({}) with pH={}->{}, pW={}->{}",
                     padOp.getName(), convOp.getName(), iArgs[4], newPH, iArgs[5], newPW);
+            return true;
+        }
+    }
+
+    /**
+     * Fuses a trailing broadcast channel-bias {@link AddOp} into an upstream bias-less NCHW
+     * {@link DeConv2D} (either directly {@code deconv2d -> add(bias[1,C,1,1])} or via a 1D-lifted
+     * {@code deconv2d -> squeeze(axis=2) -> add(bias[1,C,1])}).
+     * <p>
+     * Eliminates a full-tensor DRAM pass over the upsampled vocoder activation (e.g. pre-existing
+     * Piper/VITS {@code .sdz} graphs imported before ConvTranspose bias fusion) while preserving
+     * exact numerical output.
+     */
+    public static class FuseBiasIntoDeConv2D implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS = new HashSet<>();
+        static {
+            APPLICABLE_OPS.add(AddOp.class);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!(op.getOp() instanceof AddOp)) {
+                return false;
+            }
+            List<String> addInputs = op.getInputsToOp();
+            List<String> addOutputs = op.getOutputsOfOp();
+            if (addInputs == null || addInputs.size() != 2 || addOutputs == null || addOutputs.size() != 1) {
+                return false;
+            }
+            String addOutName = addOutputs.get(0);
+            List<String> graphOutputs = sd.outputs();
+            if (graphOutputs != null && graphOutputs.contains(addOutName)) {
+                return false;
+            }
+
+            if (tryFuse(sd, helper, op, addInputs.get(0), addInputs.get(1), addOutName, graphOutputs, constantArrays)) {
+                return true;
+            }
+            return tryFuse(sd, helper, op, addInputs.get(1), addInputs.get(0), addOutName, graphOutputs, constantArrays);
+        }
+
+        private static boolean tryFuse(SameDiff sd, OptimizationHelper helper, SameDiffOp addOp,
+                                       String dataVarName, String biasTermName, String addOutName,
+                                       List<String> graphOutputs, ArrayHolder constantArrays) {
+            if (dataVarName.equals(biasTermName)) {
+                return false;
+            }
+            Variable dataVar = helper.getVariable(dataVarName);
+            if (dataVar == null || dataVar.getOutputOfOp() == null) {
+                return false;
+            }
+            if (graphOutputs != null && graphOutputs.contains(dataVarName)) {
+                return false;
+            }
+            List<String> dataConsumers = dataVar.getInputsForOp();
+            if (dataConsumers == null || dataConsumers.size() != 1 || !addOp.getName().equals(dataConsumers.get(0))) {
+                return false;
+            }
+
+            SameDiffOp producerOp = sd.getOps().get(dataVar.getOutputOfOp());
+            if (producerOp == null) {
+                return false;
+            }
+
+            SameDiffOp deconvOp;
+            int expectedBiasRank;
+            if (producerOp.getOp() instanceof DeConv2D) {
+                deconvOp = producerOp;
+                expectedBiasRank = 4;
+            } else if (producerOp.getOp() instanceof Squeeze) {
+                if (!isSqueezeAxis2(sd, producerOp, (Squeeze) producerOp.getOp())) {
+                    return false;
+                }
+                List<String> sqInputs = producerOp.getInputsToOp();
+                if (sqInputs == null || sqInputs.isEmpty()) {
+                    return false;
+                }
+                String deconvOutName = sqInputs.get(0);
+                if (graphOutputs != null && graphOutputs.contains(deconvOutName)) {
+                    return false;
+                }
+                Variable deconvOutVar = helper.getVariable(deconvOutName);
+                if (deconvOutVar == null || deconvOutVar.getOutputOfOp() == null) {
+                    return false;
+                }
+                List<String> deconvConsumers = deconvOutVar.getInputsForOp();
+                if (deconvConsumers == null || deconvConsumers.size() != 1
+                        || !producerOp.getName().equals(deconvConsumers.get(0))) {
+                    return false;
+                }
+                SameDiffOp upstream = sd.getOps().get(deconvOutVar.getOutputOfOp());
+                if (upstream == null || !(upstream.getOp() instanceof DeConv2D)) {
+                    return false;
+                }
+                deconvOp = upstream;
+                expectedBiasRank = 3;
+            } else {
+                return false;
+            }
+
+            // DeConv2D must be bias-less (2 inputs), NCHW (iArgs[9] == 0), YXIO weights (wFormat == 0).
+            List<String> deconvInputs = deconvOp.getInputsToOp();
+            if (deconvInputs == null || deconvInputs.size() != 2) {
+                return false;
+            }
+            DeConv2D deconv = (DeConv2D) deconvOp.getOp();
+            long[] iArgs = deconv.iArgs();
+            if (iArgs == null || iArgs.length < 10 || iArgs[9] != 0L) {
+                return false;
+            }
+            long wFormat = iArgs.length >= 11 ? iArgs[10] : 0L;
+            if (wFormat != 0L) {
+                return false;
+            }
+
+            // Determine output channel count oC from YXIO weights [kH, kW, oC, iC].
+            SDVariable wSdVar = sd.getVariable(deconvInputs.get(1));
+            if (wSdVar == null) {
+                return false;
+            }
+            long[] wShape = wSdVar.getShape();
+            INDArray wArr = wSdVar.isConstant() ? wSdVar.getArr() : null;
+            if (wShape == null && wArr != null) {
+                wShape = wArr.shape();
+            }
+            if (wShape == null || wShape.length != 4 || wShape[2] <= 0) {
+                return false;
+            }
+            long outChannels = wShape[2];
+
+            // Resolve a 1D [outChannels] bias variable from biasTermName (either Reshape(bias1d, [1, C, 1{, 1}])
+            // or a constant array of shape [1, outChannels, 1{, 1}]).
+            String bias1dName = null;
+            SameDiffOp biasReshapeOp = null;
+            Variable biasTermVar = helper.getVariable(biasTermName);
+            if (biasTermVar == null) {
+                return false;
+            }
+            if (biasTermVar.getOutputOfOp() != null) {
+                SameDiffOp bOp = sd.getOps().get(biasTermVar.getOutputOfOp());
+                if (bOp != null && bOp.getOp() instanceof Reshape) {
+                    if (!isChannelBroadcastReshape(sd, bOp, (Reshape) bOp.getOp(), expectedBiasRank, outChannels)) {
+                        return false;
+                    }
+                    List<String> rInputs = bOp.getInputsToOp();
+                    if (rInputs == null || rInputs.isEmpty()) {
+                        return false;
+                    }
+                    String origBiasName = rInputs.get(0);
+                    SDVariable origBiasSd = sd.getVariable(origBiasName);
+                    if (origBiasSd == null) {
+                        return false;
+                    }
+                    long[] bShape = origBiasSd.getShape();
+                    if (bShape == null && origBiasSd.isConstant() && origBiasSd.getArr() != null) {
+                        bShape = origBiasSd.getArr().shape();
+                    }
+                    if (bShape == null || bShape.length != 1 || bShape[0] != outChannels) {
+                        return false;
+                    }
+                    if (wSdVar.dataType() != null && origBiasSd.dataType() != null
+                            && wSdVar.dataType() != origBiasSd.dataType()) {
+                        return false;
+                    }
+                    bias1dName = origBiasName;
+                    biasReshapeOp = bOp;
+                }
+            }
+            if (bias1dName == null) {
+                SDVariable biasTermSd = sd.getVariable(biasTermName);
+                if (biasTermSd == null || !biasTermSd.isConstant()) {
+                    return false;
+                }
+                INDArray bArr = constantArrays != null && constantArrays.hasArray(biasTermName)
+                        ? constantArrays.getArray(biasTermName)
+                        : biasTermSd.getArr();
+                if (bArr == null || !matchesChannelBroadcastShape(bArr.shape(), expectedBiasRank, outChannels)) {
+                    return false;
+                }
+                if (wSdVar.dataType() != null && bArr.dataType() != wSdVar.dataType()) {
+                    return false;
+                }
+                String flatName = biasTermName + "_deconvBias1d";
+                if (sd.hasVariable(flatName)) {
+                    return false;
+                }
+                INDArray flatBias = OptimizationUtils.markConstant(bArr.reshape(outChannels).dup('c'));
+                SDVariable created = sd.constant(flatName, flatBias);
+                if (constantArrays != null) {
+                    constantArrays.setArray(created.name(), flatBias);
+                }
+                bias1dName = created.name();
+            }
+
+            Variable bias1dVar = helper.getVariable(bias1dName);
+            if (bias1dVar == null) {
+                return false;
+            }
+
+            // Wire bias1dName as DeConv2D's 3rd input.
+            List<String> updatedDeconvInputs = new ArrayList<>(deconvInputs);
+            updatedDeconvInputs.add(bias1dName);
+            deconvOp.setInputsToOp(updatedDeconvInputs);
+            List<String> biasConsumers = bias1dVar.getInputsForOp();
+            if (biasConsumers == null) {
+                biasConsumers = new ArrayList<>();
+                bias1dVar.setInputsForOp(biasConsumers);
+            }
+            if (!biasConsumers.contains(deconvOp.getName())) {
+                biasConsumers.add(deconvOp.getName());
+            }
+
+            // Bypass and remove the trailing AddOp.
+            OptimizationUtils.replaceOpInputsWith(sd, helper, addOutName, dataVarName);
+            OptimizationUtils.removeOp(sd, helper, addOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, addOutName);
+
+            // Clean up now-dead bias reshape if no other consumer references it.
+            if (biasReshapeOp != null && (graphOutputs == null || !graphOutputs.contains(biasTermName))) {
+                List<String> remBiasConsumers = biasTermVar.getInputsForOp();
+                if (remBiasConsumers == null || remBiasConsumers.isEmpty()) {
+                    OptimizationUtils.removeOp(sd, helper, biasReshapeOp.getName());
+                    OptimizationUtils.removeVariable(sd, helper, biasTermName);
+                }
+            }
+
+            log.debug("Fused bias ({}) from Add ({}) into DeConv2D ({})",
+                    bias1dName, addOp.getName(), deconvOp.getName());
+            return true;
+        }
+
+        private static boolean isSqueezeAxis2(SameDiff sd, SameDiffOp sqOp, Squeeze squeeze) {
+            long[] iArgs = squeeze.iArgs();
+            if (iArgs != null && iArgs.length > 0) {
+                return iArgs.length == 1 && iArgs[0] == 2L;
+            }
+            List<String> inputs = sqOp.getInputsToOp();
+            if (inputs != null && inputs.size() >= 2) {
+                SDVariable axisVar = sd.getVariable(inputs.get(1));
+                if (axisVar != null && axisVar.isConstant() && axisVar.getArr() != null) {
+                    INDArray arr = axisVar.getArr();
+                    return arr.dataType().isIntType() && arr.length() == 1 && arr.getLong(0) == 2L;
+                }
+            }
+            return false;
+        }
+
+        private static boolean isChannelBroadcastReshape(SameDiff sd, SameDiffOp reshapeOp, Reshape reshape,
+                                                         int expectedRank, long outChannels) {
+            long[] shapeSpec = null;
+            long[] iArgs = reshape.iArgs();
+            if (iArgs != null && iArgs.length >= expectedRank) {
+                // Reshape iArgs may carry leading order flag (e.g. -99 for C order) followed by shape dims.
+                if (iArgs.length == expectedRank) {
+                    shapeSpec = iArgs;
+                } else if (iArgs.length == expectedRank + 1 && (iArgs[0] == -99L || iArgs[0] == -102L)) {
+                    shapeSpec = Arrays.copyOfRange(iArgs, 1, iArgs.length);
+                }
+            }
+            if (shapeSpec == null) {
+                List<String> inputs = reshapeOp.getInputsToOp();
+                if (inputs != null && inputs.size() >= 2) {
+                    SDVariable shapeVar = sd.getVariable(inputs.get(1));
+                    if (shapeVar != null && shapeVar.isConstant() && shapeVar.getArr() != null) {
+                        INDArray arr = shapeVar.getArr();
+                        if (arr.dataType().isIntType() && arr.length() == expectedRank) {
+                            shapeSpec = arr.toLongVector();
+                        }
+                    }
+                }
+            }
+            if (shapeSpec == null || shapeSpec.length != expectedRank) {
+                return false;
+            }
+            if (shapeSpec[0] != 1L) {
+                return false;
+            }
+            if (shapeSpec[1] != outChannels && shapeSpec[1] != -1L) {
+                return false;
+            }
+            for (int d = 2; d < expectedRank; d++) {
+                if (shapeSpec[d] != 1L) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static boolean matchesChannelBroadcastShape(long[] shape, int expectedRank, long outChannels) {
+            if (shape == null || shape.length != expectedRank) {
+                return false;
+            }
+            if (shape[0] != 1L || shape[1] != outChannels) {
+                return false;
+            }
+            for (int d = 2; d < expectedRank; d++) {
+                if (shape[d] != 1L) {
+                    return false;
+                }
+            }
             return true;
         }
     }

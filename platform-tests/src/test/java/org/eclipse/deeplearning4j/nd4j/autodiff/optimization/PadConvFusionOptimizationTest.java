@@ -31,8 +31,10 @@ import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.Conv1D;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.DeConv2D;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv1DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.DeConv2DConfig;
 import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -156,5 +158,158 @@ public class PadConvFusionOptimizationTest {
         assertEquals(2L, padCount, "Asymmetric and non-zero constant pads must NOT be folded");
         assertTrue(expectedAsym.equalsWithEps(optimized.outputSingle(Map.of("x", input), outAsym.name()), 1e-6));
         assertTrue(expectedNonZero.equalsWithEps(optimized.outputSingle(Map.of("x", input), outNonZero.name()), 1e-6));
+    }
+
+    @Test
+    void testFuseBiasIntoDeConv2D1dLiftedAnd2d() {
+        Nd4j.getRandom().setSeed(2026L);
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 16, 1, 13);
+        // YXIO weights: [kH=1, kW=16, oC=8, iC=16]
+        SDVariable w = sd.constant("w", Nd4j.randn(DataType.FLOAT, 1, 16, 8, 16).muli(0.1f));
+        SDVariable b = sd.constant("b", Nd4j.randn(DataType.FLOAT, 8).muli(0.25f));
+        DeConv2DConfig cfg = DeConv2DConfig.builder()
+                .kH(1).kW(16).sH(1).sW(8).pH(0).pW(4).dH(1).dW(1)
+                .isSameMode(false)
+                .dataFormat("NCHW")
+                .build();
+        SDVariable deconv = sd.cnn().deconv2d("deconv", x, w, cfg);
+        SDVariable sq = sd.squeeze("sq", deconv, 2);
+        SDVariable bReshaped = sd.reshape("bReshaped", b, 1, -1, 1);
+        SDVariable added = sd.math().add("added", sq, bReshaped);
+        SDVariable out = sd.nn().leakyRelu("out", added, 0.1);
+
+        INDArray input = Nd4j.randn(DataType.FLOAT, 1, 16, 1, 13);
+        INDArray expected = sd.outputSingle(Map.of("x", input), out.name());
+
+        List<OptimizerSet> passes = Collections.singletonList(new PadConvFusionOptimizations());
+        SameDiff optimized = GraphOptimizer.optimize(sd, Collections.singletonList(out.name()), passes);
+
+        assertFalse(optimized.getOps().values().stream().anyMatch(op -> "add".equals(op.getOp().opName())),
+                "Trailing bias add after deconv2d+squeeze must be fused into deconv2d");
+        assertFalse(optimized.getOps().values().stream().anyMatch(op -> "reshape".equals(op.getOp().opName())),
+                "Dead bias reshape must be removed after deconv2d bias fusion");
+        long deconvWithBias = optimized.getOps().values().stream()
+                .filter(op -> op.getOp() instanceof DeConv2D && op.getInputsToOp().size() == 3)
+                .count();
+        assertEquals(1L, deconvWithBias, "DeConv2D must receive the 1D bias as its 3rd input");
+
+        INDArray actual = optimized.outputSingle(Map.of("x", input), out.name());
+        assertTrue(expected.equalsWithEps(actual, 1e-5),
+                "Fused deconv2d+bias output must match unfused deconv2d+squeeze+add");
+    }
+
+    @Test
+    void testDynamicConv1dAndDeconv2dEdgeWidthsAndSameModeParity() {
+        Nd4j.getRandom().setSeed(6060L);
+        // Exercise Wave 6 4-pixel tiled conv1d across tail/edge/interior widths (1..129) and SAME mode,
+        // and 4-pixel same-phase stride-aligned deconv2d across sW=2,8 (VALID and SAME) with and without bias.
+        int[] convWidths = {1, 2, 3, 4, 5, 7, 13, 64, 129};
+        INDArray wConv = Nd4j.randn(DataType.FLOAT, 7, 12, 8).muli(0.1f);
+        INDArray bConv = Nd4j.randn(DataType.FLOAT, 8).muli(0.2f);
+        for (int w : convWidths) {
+            INDArray x = Nd4j.randn(DataType.FLOAT, 2, 12, w);
+            for (PaddingMode mode : new PaddingMode[]{PaddingMode.VALID, PaddingMode.SAME}) {
+                SameDiff sd = SameDiff.create();
+                SDVariable xVar = sd.placeHolder("x", DataType.FLOAT, 2, 12, w);
+                SDVariable wVar = sd.constant("w", wConv.dup());
+                SDVariable bVar = sd.constant("b", bConv.dup());
+                Conv1DConfig cfg = Conv1DConfig.builder()
+                        .k(7).s(1).p(mode == PaddingMode.VALID ? 9 : 0).d(3)
+                        .dataFormat(Conv1DConfig.NCW)
+                        .weightsFormat(WeightsFormat.YXIO)
+                        .paddingMode(mode)
+                        .build();
+                SDVariable yVar = sd.cnn().conv1d("y", xVar, wVar, bVar, cfg);
+                INDArray y = sd.outputSingle(Map.of("x", x), yVar.name());
+                assertEquals(2L, y.size(0));
+                assertEquals(8L, y.size(1));
+                assertEquals((long) w, y.size(2));
+                assertFalse(y.isNaN().any(), "conv1d output must not contain NaN for w=" + w + " mode=" + mode);
+                int pad = mode == PaddingMode.VALID ? 9 : Math.max(0, (w - 1) + (7 - 1) * 3 + 1 - w) / 2;
+                int[] sampleWs = w <= 4 ? new int[]{0, w - 1} : new int[]{0, 1, 3, 4, w / 2, w - 2, w - 1};
+                for (int ow : sampleWs) {
+                    float acc = 0.0f;
+                    for (int kw = 0; kw < 7; kw++) {
+                        int iw = ow - pad + kw * 3;
+                        if (iw >= 0 && iw < w) {
+                            for (int ic = 0; ic < 12; ic++) {
+                                acc += x.getFloat(0, ic, iw) * wConv.getFloat(kw, ic, 3);
+                            }
+                        }
+                    }
+                    acc += bConv.getFloat(3);
+                    assertEquals(acc, y.getFloat(0, 3, ow), 1e-4f,
+                            "conv1d mismatch at w=" + w + " mode=" + mode + " ow=" + ow);
+                }
+            }
+        }
+
+        // Exercise Wave 6 1D-lifted deconv2d (kW=16, sW=8, pW=4 and kW=4, sW=2, pW=1) across widths 1..17
+        int[][] deconvConfigs = {
+                {16, 8, 4},
+                {4, 2, 1}
+        };
+        int[] deconvInWidths = {1, 2, 3, 5, 17};
+        for (int[] dc : deconvConfigs) {
+            int kW = dc[0];
+            int sW = dc[1];
+            int pW = dc[2];
+            INDArray wDeconv = Nd4j.randn(DataType.FLOAT, 1, kW, 6, 10).muli(0.1f);
+            INDArray bDeconv = Nd4j.randn(DataType.FLOAT, 6).muli(0.2f);
+            for (int iw : deconvInWidths) {
+                INDArray x = Nd4j.randn(DataType.FLOAT, 2, 10, 1, iw);
+                for (boolean same : new boolean[]{false, true}) {
+                    SameDiff sd = SameDiff.create();
+                    SDVariable xVar = sd.placeHolder("x", DataType.FLOAT, 2, 10, 1, iw);
+                    SDVariable wVar = sd.constant("w", wDeconv.dup());
+                    SDVariable bVar = sd.constant("b", bDeconv.dup());
+                    DeConv2DConfig cfg = DeConv2DConfig.builder()
+                            .kH(1).kW(kW).sH(1).sW(sW).pH(0).pW(same ? 0 : pW).dH(1).dW(1)
+                            .isSameMode(same)
+                            .dataFormat("NCHW")
+                            .build();
+                    SDVariable yVar = sd.cnn().deconv2d("y", xVar, wVar, bVar, cfg);
+                    INDArray y = sd.outputSingle(Map.of("x", x), yVar.name());
+                    int oW = (int) y.size(3);
+                    assertEquals(2L, y.size(0));
+                    assertEquals(6L, y.size(1));
+                    assertEquals(1L, y.size(2));
+                    assertFalse(y.isNaN().any(), "deconv2d output must not contain NaN");
+                    int pad = same ? ((iw - 1) * sW + kW - oW) / 2 : pW;
+                    int[] sampleWs;
+                    if (oW <= 64) {
+                        sampleWs = new int[oW];
+                        for (int idx = 0; idx < oW; idx++) {
+                            sampleWs[idx] = idx;
+                        }
+                    } else {
+                        sampleWs = new int[]{0, 1, sW - 1, sW, oW / 2, oW - 2, oW - 1};
+                    }
+                    for (int ow : sampleWs) {
+                        if (ow < 0 || ow >= oW) {
+                            continue;
+                        }
+                        float acc = 0.0f;
+                        for (int kw = kW - 1; kw >= 0; kw--) {
+                            int num = ow + pad - kw;
+                            if (num >= 0 && (num % sW) == 0) {
+                                int inPos = num / sW;
+                                if (inPos < iw) {
+                                    float tap = 0.0f;
+                                    for (int xc = 0; xc < 10; xc++) {
+                                        tap += x.getFloat(0, xc, 0, inPos) * wDeconv.getFloat(0, kw, 2, xc);
+                                    }
+                                    acc += tap;
+                                }
+                            }
+                        }
+                        acc += bDeconv.getFloat(2);
+                        assertEquals(acc, y.getFloat(0, 2, 0, ow), 1e-4f,
+                                "deconv2d mismatch kW=" + kW + " sW=" + sW + " iw=" + iw + " same=" + same + " ow=" + ow);
+                    }
+                }
+            }
+        }
     }
 }

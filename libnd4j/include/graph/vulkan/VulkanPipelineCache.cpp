@@ -40,6 +40,7 @@
 #include <graph/KernelArtifactStore.h>
 
 #include <algorithm>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -303,6 +304,61 @@ bool oracleTapeCurrent(uint64_t& validatedStamp, const std::string& tape, uint64
   return true;
 }
 
+struct PipelineCacheLifecycleState {
+  size_t activeAcquires = 0;
+  bool shuttingDown = false;
+};
+
+struct PipelineCacheLifecycleRegistry {
+  std::mutex mutex;
+  std::condition_variable cv;
+  std::unordered_map<const VulkanPipelineCache*, PipelineCacheLifecycleState> states;
+};
+
+PipelineCacheLifecycleRegistry& pipelineCacheLifecycle() {
+  static auto* registry = new PipelineCacheLifecycleRegistry();
+  return *registry;
+}
+
+class AcquireLifecycleGuard {
+ public:
+  explicit AcquireLifecycleGuard(const VulkanPipelineCache* cache) : cache_(cache) {
+    auto& reg = pipelineCacheLifecycle();
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    auto it = reg.states.find(cache_);
+    if (it != reg.states.end() && !it->second.shuttingDown) {
+      ++it->second.activeAcquires;
+      acquired_ = true;
+    }
+  }
+
+  ~AcquireLifecycleGuard() {
+    if (!acquired_) return;
+    auto& reg = pipelineCacheLifecycle();
+    std::lock_guard<std::mutex> lk(reg.mutex);
+    auto it = reg.states.find(cache_);
+    if (it != reg.states.end()) {
+      if (it->second.activeAcquires > 0) --it->second.activeAcquires;
+      if (it->second.activeAcquires == 0 && it->second.shuttingDown) {
+        reg.cv.notify_all();
+      }
+    }
+  }
+
+  bool acquired() const { return acquired_; }
+
+ private:
+  const VulkanPipelineCache* cache_;
+  bool acquired_ = false;
+};
+
+bool isPipelineCacheShuttingDown(const VulkanPipelineCache* cache) {
+  auto& reg = pipelineCacheLifecycle();
+  std::lock_guard<std::mutex> lk(reg.mutex);
+  auto it = reg.states.find(cache);
+  return it == reg.states.end() || it->second.shuttingDown;
+}
+
 }  // namespace
 
 std::string VulkanPipelineCache::deviceTagOf(VkPhysicalDevice physicalDevice) {
@@ -335,11 +391,32 @@ VulkanPipelineCache::VulkanPipelineCache(VkDevice device, VkPhysicalDevice physD
       subgroupSize_(caps.subgroupSize),
       subgroupSupportedStages_(caps.subgroupSupportedStages),
       subgroupSupportedOperations_(caps.subgroupSupportedOperations) {
+  {
+    auto& life = pipelineCacheLifecycle();
+    std::lock_guard<std::mutex> lifeGuard(life.mutex);
+    life.states[this] = PipelineCacheLifecycleState{};
+  }
   std::lock_guard<std::mutex> guard(registryMutex_);
   instances_.insert(this);
 }
 
 VulkanPipelineCache::~VulkanPipelineCache() {
+  // Gate new acquire() calls and drain any in-flight unlocked MLIR lowering or
+  // vkCreateComputePipelines() calls before destroying pipelines or returning
+  // to VulkanDeviceContext::destroy() (which calls vkDestroyDevice).
+  {
+    auto& life = pipelineCacheLifecycle();
+    std::unique_lock<std::mutex> lifeLock(life.mutex);
+    auto it = life.states.find(this);
+    if (it != life.states.end()) {
+      it->second.shuttingDown = true;
+      life.cv.wait(lifeLock, [&]() {
+        auto cur = life.states.find(this);
+        return cur == life.states.end() || cur->second.activeAcquires == 0;
+      });
+      life.states.erase(this);
+    }
+  }
   {
     std::lock_guard<std::mutex> guard(registryMutex_);
     instances_.erase(this);
@@ -661,6 +738,11 @@ bool VulkanPipelineCache::acquire(
            ? "/op" + std::to_string(hardwareDenormPreserveOps_)
            : std::string()) + "\n";
   out = VulkanResolvedPipeline{};
+  AcquireLifecycleGuard lifecycleGuard(this);
+  if (!lifecycleGuard.acquired()) {
+    vulkanRecordCompileFailure("VulkanPipelineCache is shutting down (device teardown in progress)");
+    return false;
+  }
   // Stream-ordered release point (before mutex_: the completion query may
   // run stream callbacks that release pins): pins of handles destroyed with
   // a replay in flight become evictable once that replay retired, so the
@@ -1009,6 +1091,11 @@ bool VulkanPipelineCache::acquire(
     guard.unlock();
     spirv = mlirToSpirv(mlirModuleStr, pushConstantBytes);
     guard.lock();
+    if (isPipelineCacheShuttingDown(this)) {
+      vulkanRecordCompileFailure("VulkanPipelineCache shutting down during MLIR lowering for op '%s'",
+                                 opName.c_str());
+      return false;
+    }
     // Another thread may have lowered and inserted the same module while the
     // lock was released: the live entry wins and this lowering is dropped.
     auto raced = pipelineCache_.find(cacheKey);
@@ -1058,6 +1145,14 @@ bool VulkanPipelineCache::acquire(
   }
   if (unlockedPipelineBuild) {
     guard.lock();
+  }
+  if (isPipelineCacheShuttingDown(this)) {
+    if (builtOk) {
+      destroyCachedPipeline(cp);
+    }
+    vulkanRecordCompileFailure("VulkanPipelineCache shutting down during pipeline creation for op '%s'",
+                               opName.c_str());
+    return false;
   }
   if (!builtOk) {
     return false;

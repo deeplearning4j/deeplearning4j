@@ -56,12 +56,14 @@ class OnnxFrameworkImporter: FrameworkImporter {
          * 3: GroupQueryAttention imports as causal attention and no longer forwards seqlens_k.
          * 4: RotaryEmbedding honours rotary_embedding_dim, offset position_ids and 4D input,
          *    imports ai.onnx RotaryEmbedding-23, and no longer applies `scale`.
+         * 5: ConvTranspose fuses 1D/2D channel bias directly into deconv2d when no trailing
+         *    output zero-padding is appended.
          *
          * Not `const`: javac inlines constants into callers, so a cache module built
          * against an older import jar would keep the old version.
          */
         @JvmField
-        val IMPORT_SEMANTICS_VERSION = "onnx-import-4"
+        val IMPORT_SEMANTICS_VERSION = "onnx-import-5"
     }
 
     val onnxImporter = OnnxImportGraph()

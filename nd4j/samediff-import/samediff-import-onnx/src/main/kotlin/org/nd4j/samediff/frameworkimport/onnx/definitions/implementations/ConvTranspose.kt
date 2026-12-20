@@ -120,21 +120,29 @@ class ConvTranspose : PreImportHook {
                 ?: throw IllegalStateException("ConvTranspose1D ($opName) missing kernel width")
 
         val isDepthwise = group > 1 && origWeightsShape != null && group.toLong() == origWeightsShape[0]
+        // Fuse 1D bias directly into deconv2d whenever no trailing zero-padding is added after deconv2d
+        // (rightPad = max(0, outPad - pEnd) == 0). Eliminates a full-tensor [1, C, T_audio] broadcast add
+        // on CPU and Vulkan and activates libnd4j's fused-bias deconv1d col2im kernel.
+        val canFuseBias1D = bias != null && !isDepthwise && group == 1 &&
+            (isSameMode || (pBegin == pEnd && outPad == 0) || outPad <= pEnd)
 
         val rawOut3d: SDVariable = when {
             isDepthwise -> runDepthwise1D(sd, opName, input, origWeights, kW, sW, dW, pBegin, pEnd, outPad)
-            group == 1 -> runStandard1D(sd, opName, input, origWeights, kW, sW, dW, pBegin, pEnd, outPad, isSameMode)
+            group == 1 -> runStandard1D(
+                sd, opName, input, origWeights, if (canFuseBias1D) bias else null,
+                kW, sW, dW, pBegin, pEnd, outPad, isSameMode
+            )
             else -> {
                 val xGroups = sd.split(input, group, 1)
                 val wGroups = sd.split(origWeights, group, 0)
                 val outGroups = (0 until group).map { g ->
-                    runStandard1D(sd, "${opName}_g$g", xGroups[g], wGroups[g], kW, sW, dW, pBegin, pEnd, outPad, isSameMode)
+                    runStandard1D(sd, "${opName}_g$g", xGroups[g], wGroups[g], null, kW, sW, dW, pBegin, pEnd, outPad, isSameMode)
                 }
                 sd.concat("${opName}_gcat", 1, *outGroups.toTypedArray())
             }
         }
 
-        return if (bias != null) {
+        return if (bias != null && !canFuseBias1D) {
             val biasReshaped = sd.reshape("${opName}_biasReshaped", bias, 1, -1, 1)
             sd.math.add(outputName, rawOut3d, biasReshaped)
         } else {
@@ -147,6 +155,7 @@ class ConvTranspose : PreImportHook {
         opName: String,
         input: SDVariable,
         origWeights: SDVariable,
+        bias: SDVariable?,
         kW: Int,
         sW: Int,
         dW: Int,
@@ -174,7 +183,11 @@ class ConvTranspose : PreImportHook {
             .dataFormat("NCHW")
             .build()
 
-        val deconv4d = sd.cnn.deconv2d("${opName}_deconv", in4d, weightsPerm, config)
+        val deconv4d = if (bias != null) {
+            sd.cnn.deconv2d("${opName}_deconv", in4d, weightsPerm, bias, config)
+        } else {
+            sd.cnn.deconv2d("${opName}_deconv", in4d, weightsPerm, config)
+        }
         var out3d = sd.squeeze("${opName}_sq", deconv4d, 2)
 
         if (!isSameMode && !directPad) {
@@ -339,8 +352,10 @@ class ConvTranspose : PreImportHook {
                 ?: throw IllegalStateException("ConvTranspose2D ($opName) missing kW")
 
         val directPad = !isSameMode && pTop == pBottom && pLeft == pRight && outPadH == 0 && outPadW == 0
+        val canFuseBias2D = bias != null && group == 1 &&
+            (isSameMode || directPad || (outPadH <= pBottom && outPadW <= pRight))
 
-        val runGroup = { tag: String, xIn: SDVariable, wIn: SDVariable ->
+        val runGroup = { tag: String, xIn: SDVariable, wIn: SDVariable, groupBias: SDVariable? ->
             val weights = sd.permute("${tag}_weightsPerm", wIn, 2, 3, 1, 0)
             val config = DeConv2DConfig.builder()
                 .kH(kH.toLong())
@@ -354,7 +369,11 @@ class ConvTranspose : PreImportHook {
                 .isSameMode(isSameMode)
                 .dataFormat("NCHW")
                 .build()
-            var out = sd.cnn.deconv2d("${tag}_deconv", xIn, weights, config)
+            var out = if (groupBias != null) {
+                sd.cnn.deconv2d("${tag}_deconv", xIn, weights, groupBias, config)
+            } else {
+                sd.cnn.deconv2d("${tag}_deconv", xIn, weights, config)
+            }
             if (!isSameMode && !directPad) {
                 val cropBottom = maxOf(0, pBottom - outPadH)
                 val cropRight = maxOf(0, pRight - outPadW)
@@ -381,15 +400,15 @@ class ConvTranspose : PreImportHook {
         }
 
         val deconv = if (group == 1) {
-            runGroup(opName, input, origWeights)
+            runGroup(opName, input, origWeights, if (canFuseBias2D) bias else null)
         } else {
             val xGroups = sd.split(input, group, 1)
             val wGroups = sd.split(origWeights, group, 0)
-            val outs = (0 until group).map { g -> runGroup("${opName}_g$g", xGroups[g], wGroups[g]) }
+            val outs = (0 until group).map { g -> runGroup("${opName}_g$g", xGroups[g], wGroups[g], null) }
             sd.concat("${opName}_gcat", 1, *outs.toTypedArray())
         }
 
-        return if (bias != null) {
+        return if (bias != null && !canFuseBias2D) {
             val biasReshaped = sd.reshape("${opName}_biasReshaped", bias, 1, -1, 1, 1)
             sd.math.add(outputName, deconv, biasReshaped)
         } else {

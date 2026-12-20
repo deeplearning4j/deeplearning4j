@@ -1718,10 +1718,17 @@ sd::LongType vulkanGetQuarantinedAllocationCount() {
 }
 
 void vulkanShutdown() {
+  // Prevent concurrent threads from creating new device contexts during teardown
+  // and release all live replay handles (command pools, query pools, recorders,
+  // pipeline pins) while their borrowed VkDevice handles are still live.
+  sd::graph::VulkanDeviceContext::setSuspended(true);
+  (void)sd::graph::VulkanReplayHandle::invalidateAllForDeviceTeardown();
   // Process-wide caches of device-resident arrays (e.g. the token sampler's
   // scratch / sentinel / no-history buffers) are freed while streams, the
   // pool and the device contexts that own their memory are still alive.
   sd::graph::VulkanDeviceContext::releaseResidentCaches();
+  sd::graph::resetAllVulkanKernelStatusRecords();
+  (void)sd::graph::releaseAllVulkanExecutionStreamBindings();
   // Drain and tear down streams while execution events are still valid:
   // VulkanExecutionStream::destroyAll() detaches live events and marks them
   // completed before pool teardown and final event destruction.

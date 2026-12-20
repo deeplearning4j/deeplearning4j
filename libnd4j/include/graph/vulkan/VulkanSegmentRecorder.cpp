@@ -884,8 +884,8 @@ bool canonicalizeRuntimeExtentsCarrier(
       LongType canonOut = 2;
       if (!isDeconv) {
         if (c.padMode == kernelspec::ConvPadMode::SAME) {
-          canonIn = 2;
           canonOut = 2;
+          canonIn = 2 * c.stride[dim];
         } else {
           const LongType totalPad = c.padBefore[dim] + c.padAfter[dim];
           const LongType neededIn = (2 - 1) * c.stride[dim] + effK - totalPad;
@@ -897,8 +897,12 @@ bool canonicalizeRuntimeExtentsCarrier(
         }
       } else {
         canonIn = 2;
-        const LongType neededOut = (canonIn - 1) * c.stride[dim] + effK - 2 * c.padBefore[dim];
-        canonOut = neededOut > 2 ? neededOut : 2;
+        if (c.padMode == kernelspec::ConvPadMode::SAME) {
+          canonOut = 2 * c.stride[dim];
+        } else {
+          const LongType neededOut = (canonIn - 1) * c.stride[dim] + effK - 2 * c.padBefore[dim];
+          canonOut = neededOut > 2 ? neededOut : 2;
+        }
       }
       xOp.shape[axis] = canonIn;
       yOp.shape[axis] = canonOut;
@@ -947,7 +951,8 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
     for (int dim = 0; dim < static_cast<int>(origC.rank); ++dim) {
       if (checkC.kernel[dim] != origC.kernel[dim] || checkC.stride[dim] != origC.stride[dim] ||
-          checkC.dilation[dim] != origC.dilation[dim] || checkC.padBefore[dim] != origC.padBefore[dim]) {
+          checkC.dilation[dim] != origC.dilation[dim] ||
+          (origC.padMode != kernelspec::ConvPadMode::SAME && checkC.padBefore[dim] != origC.padBefore[dim])) {
         return false;
       }
     }

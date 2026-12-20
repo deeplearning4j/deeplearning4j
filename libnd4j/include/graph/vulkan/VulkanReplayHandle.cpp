@@ -140,10 +140,12 @@ VulkanReplayHandle::~VulkanReplayHandle() {
   // Any host wait below is a teardown wait (teardownHostWaits= in plan stats);
   // the contract is that there are none.
   VulkanTeardownWaitScope teardownScope;
-  {
-    std::lock_guard<std::recursive_mutex> guard(liveHandlesMutex());
-    liveHandles().erase(this);
-  }
+  // Hold liveHandlesMutex() across unregistration and cleanup() so
+  // invalidateAllForDeviceTeardown() (which uses the same recursive mutex and
+  // lock order) cannot return and let VulkanDeviceContext::destroy() call
+  // vkDestroyDevice() while this destructor is still destroying cmdPool_.
+  std::lock_guard<std::recursive_mutex> guard(liveHandlesMutex());
+  liveHandles().erase(this);
   // Replay is enqueue-only: the command buffer, workspace, host buffers and
   // recorder descriptors may still be read by the last submitted replay.
   // Never wait for it here: an in-flight replay hands everything over to
@@ -1224,10 +1226,12 @@ void VulkanReplayHandle::cleanup() {
     // Destroy only replay-local objects. The logical device and queue are
     // borrowed from VulkanDeviceContext and remain valid for other handles.
     // Command buffer is freed implicitly when the pool is destroyed.
+    // Guard against a torn-down VkDevice (e.g. concurrent SIGTERM shutdown).
     cmdBuffer_ = VK_NULL_HANDLE;
+    const bool deviceAlive = (deviceContext_ != nullptr && deviceContext_->device() == device_);
 
     if (timestampQueryPool_ != VK_NULL_HANDLE) {
-      vkDestroyQueryPool(device_, timestampQueryPool_, nullptr);
+      if (deviceAlive) vkDestroyQueryPool(device_, timestampQueryPool_, nullptr);
       timestampQueryPool_ = VK_NULL_HANDLE;
       timestampQueryCapacity_ = 0;
     }
@@ -1235,7 +1239,7 @@ void VulkanReplayHandle::cleanup() {
     timestampEntries_.clear();
 
     if (cmdPool_ != VK_NULL_HANDLE) {
-      vkDestroyCommandPool(device_, cmdPool_, nullptr);
+      if (deviceAlive) vkDestroyCommandPool(device_, cmdPool_, nullptr);
       cmdPool_ = VK_NULL_HANDLE;
     }
   }

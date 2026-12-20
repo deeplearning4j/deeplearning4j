@@ -13775,12 +13775,7 @@ bool convolutionReadsExtentsFromShapeTable(const RowDispatch& d) {
   const int spatial = static_cast<int>(c.rank);
   if (spatial != 1 && spatial != 2) return false;
   if (c.wFormat < 0 || c.wFormat > 2) return false;
-  if (c.padMode == ConvPadMode::SAME) {
-    if (isDeconv) return false;
-    for (int dim = 0; dim < spatial; ++dim) {
-      if (c.stride[dim] != 1) return false;
-    }
-  } else if (c.padMode == ConvPadMode::CAUSAL) {
+  if (c.padMode == ConvPadMode::CAUSAL) {
     return false;
   }
   const ConvolutionBindings& b = c.bindings;
