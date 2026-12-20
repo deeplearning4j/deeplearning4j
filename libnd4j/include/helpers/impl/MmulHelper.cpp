@@ -1546,7 +1546,7 @@ class MmulM1SpinPool_ {
       if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire) &&
           !earlyPark_.load(std::memory_order_acquire)) {
 #if defined(__aarch64__)
-        constexpr auto kIdleSpinWindow = std::chrono::microseconds(100);
+        constexpr auto kIdleSpinWindow = std::chrono::microseconds(25);
 #else
         constexpr auto kIdleSpinWindow = std::chrono::microseconds(1500);
 #endif
@@ -1652,6 +1652,15 @@ class MmulM1SpinPool_ {
     if (count < need && collisionW >= 0) {
       chosen[count++] = collisionW;
       hasCollisionOut = true;
+    }
+    // Unpinned workers (e.g. <=4-core ARM64 single-cluster) can share a core with the caller
+    // or OpenBLAS/JVM threads; signal hasCollisionOut so the caller yields early instead of
+    // busy-spinning 524,288 pauses while a worker is preempted on the same core.
+    for (int i = 0; i < count; ++i) {
+      if (topo_.workerPhysCore[static_cast<size_t>(chosen[i])] < 0) {
+        hasCollisionOut = true;
+        break;
+      }
     }
     return count;
   }
@@ -2270,10 +2279,12 @@ size_t cpuConv1dTileColBytes() {
       } catch (...) {
       }
     }
-    const size_t halfLlc = cpuLastLevelCacheBytes() / 2ULL;
-    constexpr size_t kMinTileBytes = 256ULL * 1024ULL;
-    constexpr size_t kMaxTileBytes = 8ULL * 1024ULL * 1024ULL;
-    return std::max(kMinTileBytes, std::min(kMaxTileBytes, halfLlc));
+    // Keep the 1D im2col/col2im tile large enough (16 MiB default) to amortize reading and
+    // packing large HiFi-GAN/VITS weight matrices (e.g. 11.5 MB conv1d, 33.5 MB deconv2d)
+    // across wide GEMM N dimensions instead of shrinking tileW to 16-23 on 1 MiB-L2 ARM64
+    // devices (which caused 32x extra weight DRAM traffic and 2.4x slowdown on cori-high),
+    // while still bounding temporary scratch RSS to <= 16 MiB (vs 180+ MiB un-tiled).
+    return 16ULL * 1024ULL * 1024ULL;
   }();
   return cached;
 }

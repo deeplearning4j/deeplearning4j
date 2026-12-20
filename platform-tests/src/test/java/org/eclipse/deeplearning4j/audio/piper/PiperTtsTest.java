@@ -423,7 +423,17 @@ public class PiperTtsTest {
         assertThrows(IllegalArgumentException.class,
                 () -> PiperTtsModel.builder().inputLengthBuckets(128, 0));
 
-        // Multi-bucket padding: picks smallest bucket >= len, falls back to exact len if longer
+        // Multi-bucket padding: picks smallest bucket >= len, snaps upward above max bucket (256 -> 384 -> 512)
+        assertEquals(128, PiperTtsModel.resolveBucketLength(1, List.of(128, 256), 0));
+        assertEquals(128, PiperTtsModel.resolveBucketLength(128, List.of(128, 256), 0));
+        assertEquals(256, PiperTtsModel.resolveBucketLength(129, List.of(128, 256), 0));
+        assertEquals(256, PiperTtsModel.resolveBucketLength(256, List.of(128, 256), 0));
+        assertEquals(384, PiperTtsModel.resolveBucketLength(257, List.of(128, 256), 0));
+        assertEquals(384, PiperTtsModel.resolveBucketLength(384, List.of(128, 256), 0));
+        assertEquals(512, PiperTtsModel.resolveBucketLength(385, List.of(128, 256), 0));
+        assertEquals(32, PiperTtsModel.resolveBucketLength(17, List.of(), 32));
+        assertEquals(64, PiperTtsModel.resolveBucketLength(33, List.of(), 32));
+
         try (PiperTtsModel multiBucketed = PiperTtsModel.builder()
                 .modelPath(singlePath)
                 .config(cfg)
@@ -461,9 +471,10 @@ public class PiperTtsTest {
         Assumptions.assumeTrue(!dirProp.isBlank(),
                 "Set -Dpiper.model.dir=<dir containing *.onnx + *.onnx.json> to run bucketed Piper memory test");
         Path dir = Path.of(dirProp);
-        Path modelPath = dir.resolve("en_US-lessac-medium.onnx");
+        String modelName = System.getProperty("piper.model.name", "en_US-lessac-medium.onnx");
+        Path modelPath = dir.resolve(modelName);
         Assumptions.assumeTrue(Files.isRegularFile(modelPath),
-                "Missing en_US-lessac-medium.onnx in " + dir);
+                "Missing " + modelName + " in " + dir);
         Path configPath = Path.of(modelPath.toAbsolutePath() + ".json");
         assertTrue(Files.isRegularFile(configPath), "Missing companion config for " + modelPath);
 

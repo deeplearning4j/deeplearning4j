@@ -478,8 +478,11 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
      * Resolve the padded token length for an input of {@code actualLength} tokens.
      *
      * <p>When explicit {@code buckets} are configured (e.g. {@code [128, 256]}), selects the
-     * smallest bucket {@code >= actualLength}, falling back to exact {@code actualLength} if
-     * longer than all configured buckets. Otherwise, when {@code bucketLength > 0}, rounds up
+     * smallest bucket {@code >= actualLength}; when {@code actualLength} exceeds the largest
+     * configured bucket, snaps upward to the next ceiling step above that bucket (step equals
+     * the gap between the last two buckets, or the single bucket size, e.g. {@code 256 -> 384 -> 512})
+     * so long sentences still hit a small bounded set of DSP shape buckets instead of triggering
+     * cold plans on every unique length. Otherwise, when {@code bucketLength > 0}, rounds up
      * to the smallest multiple of {@code bucketLength}.</p>
      */
     static int resolveBucketLength(int actualLength, List<Integer> buckets, int bucketLength) {
@@ -489,10 +492,17 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
                     return b;
                 }
             }
-            return actualLength;
+            int maxBucket = buckets.get(buckets.size() - 1);
+            int step = buckets.size() >= 2
+                    ? Math.max(1, maxBucket - buckets.get(buckets.size() - 2))
+                    : maxBucket;
+            int overflow = actualLength - maxBucket;
+            int steps = (overflow + step - 1) / step;
+            return maxBucket + steps * step;
         }
-        if (bucketLength > 0 && actualLength <= bucketLength) {
-            return bucketLength;
+        if (bucketLength > 0) {
+            int multiples = (actualLength + bucketLength - 1) / bucketLength;
+            return multiples * bucketLength;
         }
         return actualLength;
     }

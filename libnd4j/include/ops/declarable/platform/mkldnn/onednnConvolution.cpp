@@ -365,7 +365,7 @@ OneDnnConvThreadScratch& oneDnnConvThreadScratch() {
 // while strictly capping total retained weight bytes and re-packing on in-place mutation.
 class OneDnnPackedWeightCache {
  public:
-  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+  static constexpr size_t kMaxBytes = 256ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 512;
 
   struct Entry {

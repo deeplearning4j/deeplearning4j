@@ -351,6 +351,13 @@ void CoreConfig::initFromEnvironment() {
       _maxMasterThreads.store(v);
     }
   }
+  {
+    int v = readIntEnv("ND4J_CPU_THREADS", -1);
+    if (v > 0) {
+      _maxThreads.store(v);
+      _maxMasterThreads.store(v);
+    }
+  }
 #endif
 
   {
@@ -410,8 +417,10 @@ void CoreConfig::initFromEnvironment() {
   // OpenBLAS thread count is owned by BlasHelper (below Environment in init order); its
   // default was changed there from "pin to 1" to "native multi-threaded default".
 
-  if (std::getenv("SD_FORBID_HELPERS") != nullptr) {
-    _allowHelpers.store(false);
+  if (const char* forbidHelpers = std::getenv("SD_FORBID_HELPERS")) {
+    if (*forbidHelpers != '\0' && readBoolEnv("SD_FORBID_HELPERS", true)) {
+      _allowHelpers.store(false);
+    }
   }
   {
     int64_t v = readInt64Env("SD_MAX_PRIMARY_BYTES", -1);

@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 #include <utility>
 
@@ -91,12 +92,25 @@ Deconv2dThreadScratchPool_& deconv2dThreadScratch_() {
 template <typename Fn>
 void deconv2dRunSpinOrParallel_(LongType totalRows, LongType totalWork, Fn&& fn) {
   if (totalRows <= 0) return;
-  if (totalRows <= 1 || totalWork <= 8192) {
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 65536;
+#else
+  constexpr LongType kInlineThreshold = 8192;
+#endif
+  if (totalRows <= 1 || totalWork <= kInlineThreshold) {
     fn(0, totalRows);
     return;
   }
   const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
-  const LongType physMax = std::min<LongType>(16, envMax);
+  LongType physMax = std::min<LongType>(16, envMax);
+#if defined(__aarch64__) && !HAVE_ONEDNN
+  // On <=4-core ARM64 with OpenBLAS (whose workers spin between GEMMs), cap memory-bandwidth
+  // inPack/col2im loops to 2 threads so 7 runnable threads never fight over 4 cores.
+  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmOpenBlas) {
+    physMax = std::min<LongType>(physMax, 2);
+  }
+#endif
   using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
     FnT* fn;

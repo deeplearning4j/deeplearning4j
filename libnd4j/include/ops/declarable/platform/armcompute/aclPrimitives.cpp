@@ -2849,9 +2849,10 @@ Status runAclDeconv2DCore(const ResolvedProgramCall& call, NDArray* input, NDArr
     if (!entryPtr || entryPtr->weightHash != wHash) {
       auto built = std::make_unique<ArmDeconv1dGemmEntry>();
       built->weightHash = wHash;
-      // Fixed LLC-sized tileW (512 KiB on 1 MiB-L2 Pi 4B) independent of dynamic iW so gemmMain
-      // hits 100% across sentences while keeping colMain + xMain cache-resident.
-      const size_t maxTileColBytes = sd::detail::cpuConv1dTileColBytes();
+      // Weight-amortized tileW (8 MiB cap -> tileW=256 on cori-high colRows=8192) independent
+      // of dynamic iW so gemmMain hits 100% across sentences without tiny skinny-N tiles.
+      const size_t maxTileColBytes =
+          std::min<size_t>(sd::detail::cpuConv1dTileColBytes(), 8ULL * 1024ULL * 1024ULL);
       const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
       built->tileW = std::max<LongType>(
           1, static_cast<LongType>(maxTileColBytes / std::max<size_t>(1, colRowBytes)));

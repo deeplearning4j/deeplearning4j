@@ -105,7 +105,17 @@ public class CpuBackend extends Nd4jBackend {
 
         if(logInit) {
             try {
-                log.info("Backend build information:\n {} IP: {}", buildInfo(),ProcessHandle.current().pid());
+                String info = buildInfo();
+                log.info("Backend build information:\n {} IP: {}", info, ProcessHandle.current().pid());
+                Environment env = getEnvironment();
+                boolean hasOneDnn = info.contains("HAVE_ONEDNN");
+                boolean hasArmCompute = info.contains("HAVE_ARMCOMPUTE");
+                boolean hasOpenBlas = info.contains("HAVE_OPENBLAS");
+                boolean hasMkl = info.contains("HAVE_MKL");
+                log.info("CPU runtime summary: helpersAllowed={} maxThreads={} maxMasterThreads={} "
+                                + "compiledHelpers=[onednn={}, armcompute={}, openblas={}, mkl={}]",
+                        env.helpersAllowed(), env.maxThreads(), env.maxMasterThreads(),
+                        hasOneDnn, hasArmCompute, hasOpenBlas, hasMkl);
             } catch (Throwable t) {
                 log.debug("Error logging CPU backend ", t);
             }

@@ -145,18 +145,29 @@ ThreadPool::ThreadPool() {
       // _threads[e] = new std::thread(executionLoop_, e, _queues[e]);
 
 #ifdef LINUX_BUILD
-      const int cpu = allowedCpus[static_cast<size_t>(e) % allowedCpus.size()];
-      cpu_set_t cpuset;
-      CPU_ZERO(&cpuset);
-      CPU_SET(cpu, &cpuset);
-      // pthread_setaffinity_np returns the error number itself (errno is not set). A CPU of the process's own allowed
-      // set that the kernel refuses is a real error, never skipped.
-      const int rc = pthread_setaffinity_np(_threads[e].native_handle(), sizeof(cpu_set_t), &cpuset);
-      if (rc != 0) {
-        const std::string message = "ThreadPool: pthread_setaffinity_np(worker " + std::to_string(e) + ", cpu " +
-                                    std::to_string(cpu) + ") failed: errno " + std::to_string(rc) + " (" +
-                                    std::strerror(rc) + ")";
-        THROW_EXCEPTION(message.c_str());
+#if defined(__aarch64__)
+      // On <=4-core single-cluster ARM64 systems (e.g. Raspberry Pi 4B), hard-pinning workers 0..2
+      // to CPUs 0..2 collides with the caller thread 75% of the time at 4T while CPU 3 sits idle,
+      // and collides with OpenBLAS/ACL/JVM threads on the exact same 4 cores. Leave workers
+      // unpinned so Linux CFS places them on the cores the caller is not occupying.
+      const bool pinThreadPoolWorkers = (allowedCpus.size() > 4);
+#else
+      const bool pinThreadPoolWorkers = true;
+#endif
+      if (pinThreadPoolWorkers) {
+        const int cpu = allowedCpus[static_cast<size_t>(e) % allowedCpus.size()];
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(cpu, &cpuset);
+        // pthread_setaffinity_np returns the error number itself (errno is not set). A CPU of the process's own allowed
+        // set that the kernel refuses is a real error, never skipped.
+        const int rc = pthread_setaffinity_np(_threads[e].native_handle(), sizeof(cpu_set_t), &cpuset);
+        if (rc != 0) {
+          const std::string message = "ThreadPool: pthread_setaffinity_np(worker " + std::to_string(e) + ", cpu " +
+                                      std::to_string(cpu) + ") failed: errno " + std::to_string(rc) + " (" +
+                                      std::strerror(rc) + ")";
+          THROW_EXCEPTION(message.c_str());
+        }
       }
 #endif
     }

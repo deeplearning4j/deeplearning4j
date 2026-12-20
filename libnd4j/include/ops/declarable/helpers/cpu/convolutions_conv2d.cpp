@@ -20,6 +20,7 @@
 // @author Yurii Shyrma (iuriish@yahoo.com), created on 18.09.2018
 //
 #include <array/NDArrayFactory.h>
+#include <array/ShapeDescriptor.h>
 #include <execution/Threads.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
@@ -31,6 +32,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#include <thread>
 #include <type_traits>
 
 #if NOT_EXCLUDED(OP_conv2d) || NOT_EXCLUDED(OP_sconv2d) || NOT_EXCLUDED(OP_pointwise_conv2d)
@@ -89,12 +92,27 @@ Conv2dThreadScratchPool_& conv2dThreadScratch_() {
 
 template <typename Fn>
 void conv2dRunSpinOrParallel_(LongType totalRows, LongType totalElems, Fn&& fn) {
-  if (totalRows <= 1 || totalElems <= 8192) {
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 65536;
+#else
+  constexpr LongType kInlineThreshold = 8192;
+#endif
+  if (totalRows <= 1 || totalElems <= kInlineThreshold) {
     if (totalRows > 0) fn(0, totalRows);
     return;
   }
   const LongType envMax = std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
-  const LongType physMax = std::min<LongType>(16, envMax);
+  LongType physMax = std::min<LongType>(16, envMax);
+#if defined(__aarch64__) && !HAVE_ONEDNN
+  // On <=4-core ARM64 with OpenBLAS (which spins its own workers between GEMMs), cap pure
+  // memory-bandwidth im2col/copy loops to 2 threads: 2 Cortex-A72 cores already saturate LPDDR4
+  // bandwidth without colliding 7 runnable threads (3 OpenBLAS spinners + 3 spin workers + caller)
+  // onto 4 cores between consecutive tiled GEMM calls.
+  static const bool kSmallArmOpenBlas = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmOpenBlas) {
+    physMax = std::min<LongType>(physMax, 2);
+  }
+#endif
   using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
     FnT* fn;
@@ -270,14 +288,22 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
         ownedColTile = new NDArray('c', colTileShape, input->dataType(), input->getContext());
         colTileDataBuf = ownedColTile->dataBuffer();
       }
+      const bool canDirectStridedOut =
+          oC > 4 &&
+          (output->dataType() == DataType::FLOAT32 || output->dataType() == DataType::DOUBLE) &&
+          output->dataType() == input->dataType() &&
+          output->dataType() == weights->dataType() &&
+          oW <= static_cast<LongType>(std::numeric_limits<int>::max());
       NDArray* ownedOutTile = nullptr;
       DataBuffer* outTileDataBuf = nullptr;
-      if (outTileBytesTotal <= Conv2dThreadScratchPool_::kMaxRetainedBytes) {
-        outTileDataBuf = scratch.out.acquire(outTileBytesTotal, output->dataType(), input->getContext());
-      } else {
-        std::vector<LongType> outTileShape = {oC, tileW};
-        ownedOutTile = new NDArray('c', outTileShape, output->dataType(), input->getContext());
-        outTileDataBuf = ownedOutTile->dataBuffer();
+      if (!canDirectStridedOut) {
+        if (outTileBytesTotal <= Conv2dThreadScratchPool_::kMaxRetainedBytes) {
+          outTileDataBuf = scratch.out.acquire(outTileBytesTotal, output->dataType(), input->getContext());
+        } else {
+          std::vector<LongType> outTileShape = {oC, tileW};
+          ownedOutTile = new NDArray('c', outTileShape, output->dataType(), input->getContext());
+          outTileDataBuf = ownedOutTile->dataBuffer();
+        }
       }
 
       const X* inBase = static_cast<const X*>(input->buffer());
@@ -297,9 +323,6 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
           const LongType tw = std::min<LongType>(tileW, oW - w0);
           NDArray colSlice(colTileDataBuf,
                            ConstantShapeHelper::getInstance().createShapeInfo(input->dataType(), 'c', {K, tw}),
-                           input->getContext(), 0, false);
-          NDArray outSlice(outTileDataBuf,
-                           ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {oC, tw}),
                            input->getContext(), 0, false);
 
           X* colPtr = static_cast<X*>(colSlice.buffer());
@@ -330,28 +353,63 @@ static void conv2d_(sd::graph::Context& block, NDArray* input, NDArray* weights,
             }
           });
 
-          MmulHelper::matmul(wNchw2d, &colSlice, &outSlice, false, false, 1.0, 0.0);
-
-          if (fuseF32Bias) {
-            const float* srcBase = static_cast<const float*>(outSlice.buffer());
-            float* dstBase = reinterpret_cast<float*>(outBatchBytes);
-            conv2dRunSpinOrParallel_(oC, oC * tw, [&](LongType ocStart, LongType ocStop) {
-              for (LongType oc = ocStart; oc < ocStop; ++oc) {
-                const float bVal = biasF32[oc];
-                const float* src = srcBase + oc * tw;
-                float* dst = dstBase + oc * oW + w0;
-                PRAGMA_OMP_SIMD
-                for (LongType j = 0; j < tw; ++j) {
-                  dst[j] = src[j] + bVal;
+          if (canDirectStridedOut) {
+            // Direct strided GEMM write into output[b, :, w0:w0+tw] with ldC = oW:
+            // eliminates outTileDataBuf scratch and the entire outSlice -> outBatch copy pass.
+            ShapeDescriptor outDesc(output->dataType(), 'c', {oC, tw}, {oW, 1});
+            auto* outViewShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(&outDesc);
+            NDArray outView(output->dataBuffer(), outViewShapeInfo, output->getContext(),
+                            output->offset() + b * oC * oW + w0, false);
+            MmulHelper::matmul(wNchw2d, &colSlice, &outView, false, false, 1.0, 0.0);
+            if (fuseF32Bias) {
+              float* dstBase = reinterpret_cast<float*>(outBatchBytes);
+              auto addBiasInPlace = [&](LongType ocStart, LongType ocStop) {
+                for (LongType oc = ocStart; oc < ocStop; ++oc) {
+                  const float bVal = biasF32[oc];
+                  float* dst = dstBase + oc * oW + w0;
+                  PRAGMA_OMP_SIMD
+                  for (LongType j = 0; j < tw; ++j) {
+                    dst[j] += bVal;
+                  }
                 }
+              };
+#if defined(__aarch64__)
+              if (oC * tw <= 131072) {
+                addBiasInPlace(0, oC);
+              } else {
+                conv2dRunSpinOrParallel_(oC, oC * tw, addBiasInPlace);
               }
-            });
+#else
+              conv2dRunSpinOrParallel_(oC, oC * tw, addBiasInPlace);
+#endif
+            }
           } else {
-            const char* outTileBytes = static_cast<const char*>(outSlice.buffer());
-            const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
-            for (LongType oc = 0; oc < oC; ++oc) {
-              std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
-                          outTileBytes + static_cast<size_t>(oc * tw) * outElemBytes, rowCopyBytes);
+            NDArray outSlice(outTileDataBuf,
+                             ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', {oC, tw}),
+                             input->getContext(), 0, false);
+            MmulHelper::matmul(wNchw2d, &colSlice, &outSlice, false, false, 1.0, 0.0);
+
+            if (fuseF32Bias) {
+              const float* srcBase = static_cast<const float*>(outSlice.buffer());
+              float* dstBase = reinterpret_cast<float*>(outBatchBytes);
+              conv2dRunSpinOrParallel_(oC, oC * tw, [&](LongType ocStart, LongType ocStop) {
+                for (LongType oc = ocStart; oc < ocStop; ++oc) {
+                  const float bVal = biasF32[oc];
+                  const float* src = srcBase + oc * tw;
+                  float* dst = dstBase + oc * oW + w0;
+                  PRAGMA_OMP_SIMD
+                  for (LongType j = 0; j < tw; ++j) {
+                    dst[j] = src[j] + bVal;
+                  }
+                }
+              });
+            } else {
+              const char* outTileBytes = static_cast<const char*>(outSlice.buffer());
+              const size_t rowCopyBytes = static_cast<size_t>(tw) * outElemBytes;
+              for (LongType oc = 0; oc < oC; ++oc) {
+                std::memcpy(outBatchBytes + static_cast<size_t>(oc * oW + w0) * outElemBytes,
+                            outTileBytes + static_cast<size_t>(oc * tw) * outElemBytes, rowCopyBytes);
+              }
             }
           }
         }

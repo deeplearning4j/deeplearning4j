@@ -252,6 +252,8 @@
         <tests></tests>
         <excludedTests></excludedTests>
         <omp.num.threads>32</omp.num.threads>
+        <sd.forbid.helpers></sd.forbid.helpers>
+        <sd.conv1d.tile.kb></sd.conv1d.tile.kb>
         <!-- Used only by the explicit jemalloc instrumentation profile. -->
         <jemalloc.path></jemalloc.path>
         <jemalloc.mallocconf></jemalloc.mallocconf>
@@ -2355,6 +2357,8 @@
                         <ND4J_DSP_DIAGNOSTICS_LEVEL>${nd4j.dsp.diagnostics.level}</ND4J_DSP_DIAGNOSTICS_LEVEL>
                         <ND4J_DSP_DIAGNOSTICS_FILE>${nd4j.dsp.diagnostics.file}</ND4J_DSP_DIAGNOSTICS_FILE>
                         <ND4J_DSP_EXECUTION_TIMING>${nd4j.dsp.executionTiming}</ND4J_DSP_EXECUTION_TIMING>
+                        <SD_FORBID_HELPERS>${sd.forbid.helpers}</SD_FORBID_HELPERS>
+                        <SD_CONV1D_TILE_KB>${sd.conv1d.tile.kb}</SD_CONV1D_TILE_KB>
                         <!-- Opt-in native staging fault injection for fail-closed DSP tests. -->
                         <ND4J_DSP_STAGING_FAULT>${nd4j.dsp.stagingFault}</ND4J_DSP_STAGING_FAULT>
                         <!-- Site selector for ND4J_DSP_STAGING_FAULT=composite_region_throw: preamble | mid_loop | no_owner. -->
