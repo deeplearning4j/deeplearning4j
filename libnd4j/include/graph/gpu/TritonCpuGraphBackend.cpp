@@ -2203,6 +2203,42 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 
   for (const ScheduleStep& step : compiledSeg->schedule) {
     const auto t0 = recordProfile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // Fast skip for steps where every slot is a sealed frozenConstantSlot() whose outputs are
+    // already populated and pointer-stable (mirrors OpenVinoGraphBackend's frozen island skip).
+    // Only skipped when the segment is not awaiting its initial allFrozenConstants compiled exec.
+    if ((!seg.def.allFrozenConstants || seg.exec.executionCount >= 1) && slots != nullptr &&
+        step.first <= step.last) {
+      bool allFrozenValid = true;
+      for (int s = step.first; s <= step.last; ++s) {
+        const NativeSlot& sl = slots[s];
+        if (!sl.frozenConstantSlot()) {
+          allFrozenValid = false;
+          break;
+        }
+        if (sl.deadFrozenIntermediate) continue;
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int si = sl.wiring.outputSlotIndices[o];
+          if (si < 0 || si >= totalOutputSlots || outputSlots[si] == nullptr) {
+            allFrozenValid = false;
+            break;
+          }
+          DataBuffer* db = outputSlots[si]->dataBuffer();
+          if (db == nullptr || db->isClosed()) {
+            allFrozenValid = false;
+            break;
+          }
+          if (o < static_cast<int>(sl.frozenOutputPtrs.size()) && sl.frozenOutputPtrs[o] != nullptr &&
+              db->primary() != sl.frozenOutputPtrs[o]) {
+            allFrozenValid = false;
+            break;
+          }
+        }
+        if (!allFrozenValid) break;
+      }
+      if (allFrozenValid) {
+        continue;
+      }
+    }
     bool sliceRoutedNative = false;
     if (!step.native && step.first == step.last && nativeExecutor_ != nullptr) {
       const NativeSlot& s0 = slots[step.first];

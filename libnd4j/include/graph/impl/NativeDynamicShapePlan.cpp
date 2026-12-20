@@ -5821,6 +5821,18 @@ Status NativeDynamicShapePlan::execute(
       resetBuildSegmentsLiveMemoEntries();
       break;
     case PlanExecutionContext::ExecPhase::REPLAY:
+      if (executeCount_ >= 1 && !frozenConstantDetectionDone_ && !planLifecycle_.isSlotBySlot()) {
+        detectFrozenConstants();
+        for (auto& seg : segments_) {
+          seg.def.allFrozenConstants = true;
+          for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+            if (!slots_[s].frozenConstantSlot()) {
+              seg.def.allFrozenConstants = false;
+              break;
+            }
+          }
+        }
+      }
       phaseStatus = phaseReplay(externalInputs, numExternalInputs, stream, &phaseStats);
       break;
     case PlanExecutionContext::ExecPhase::SLOT_BY_SLOT:

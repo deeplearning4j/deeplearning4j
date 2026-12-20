@@ -2728,13 +2728,22 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
         if (color >= 0 && colorMap_.colorMemberCount(color) > 1) reusedBuffers.insert(db);
       }
       bool inputView = false;
-      if (sl.aliasesInput() && !sl.isInPlaceFused()) {
+      if (!sl.isInPlaceFused()) {
         for (int i = 0; i < sl.wiring.numInputs; i++) {
           int src = sl.wiring.inputSourceIndices[i];
           if (src >= 0 && src < totalOutputSlots_ && outputSlots_[src] != nullptr &&
               outputSlots_[src]->dataBuffer() == db) {
             inputView = true;
             break;
+          }
+          if (src < 0) {
+            int extIdx = -(src + 1);
+            if (extIdx >= 0 && extIdx < static_cast<int>(lastExternalInputsCopy_.size()) &&
+                lastExternalInputsCopy_[extIdx] != nullptr &&
+                lastExternalInputsCopy_[extIdx]->dataBuffer() == db) {
+              inputView = true;
+              break;
+            }
           }
         }
       }
@@ -4529,11 +4538,11 @@ Status NativeDynamicShapePlan::executeSlot(
   }
 
   // ── Frozen constant optimization ──────────────────────────────────────────
-  // Skip frozen constant slots from executeCount_ >= 2 onward. This ensures
-  // detectFrozenConstants() (which runs at executeCount_ == 1) has completed
-  // and all frozen slot outputs are populated from prior executions. The
-  // allOutputsPopulated check below provides an additional safety gate.
-  if (slot.frozenConstantSlot() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 2) {
+  // Skip frozen constant slots from executeCount_ >= 1 onward (detectFrozenConstants()
+  // runs at the end of warmup when executeCount_ becomes 1 and validates every frozen
+  // slot's outputs). The allOutputsPopulated and frozenOutputPtrs checks below ensure
+  // stale or reallocated buffers always fall through to re-execute.
+  if (slot.frozenConstantSlot() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 1) {
     if (slot.deadFrozenIntermediate) {
       DSP_DIAG(VERIFY, "SLOT_EXEC step=%d op=%s [SKIPPED:dead-frozen-intermediate]", stepIdx,
                slot.ident.opName.c_str());
