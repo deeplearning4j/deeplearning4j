@@ -47,6 +47,7 @@ import org.nd4j.ggml.architecture.PhiArchitecture;
 import org.nd4j.ggml.architecture.Qwen35MoeArchitecture;
 import org.nd4j.ggml.architecture.Qwen3NextArchitecture;
 import org.nd4j.ggml.architecture.Qwen3VLArchitecture;
+import org.nd4j.ggml.architecture.Qwen4Architecture;
 import org.nd4j.ggml.architecture.SmolVLM2Architecture;
 import org.nd4j.ggml.architecture.UnsupportedArchitectureException;
 import org.nd4j.ggml.architecture.WhisperArchitecture;
@@ -107,6 +108,7 @@ class ArchitectureResolutionTest {
                 "qwen3vl", "qwen3_vl", "qwen2_vl", "qwen2.5_vl", "qwen25_vl", "qwen2.5-vl", "qwen3-vl");
         add(table, Qwen3NextArchitecture.class, "qwen3next");
         add(table, Qwen35MoeArchitecture.class, "qwen35moe");
+        add(table, Qwen4Architecture.class, "qwen4", "qwen4_exp", "qwen4_moe", "qwen4exp", "qwen4moe");
         add(table, GraniteArchitecture.class, "granite");
         add(table, MistralArchitecture.class, "mistral", "mixtral", "codestral", "pixtral", "mistral_nemo");
         add(table, GemmaArchitecture.class, "gemma", "gemma2", "gemma3", "gemma4");
@@ -240,7 +242,7 @@ class ArchitectureResolutionTest {
     @DisplayName("The refusal lists the registered names of the family")
     void refusalListsTheRegisteredNamesOfTheFamily() {
         String qwen = registeredNamesListed("qwen3nextmoe");
-        for (String registered : List.of("qwen2,", "qwen35,", "qwen3next,", "qwen3vl]", "qwen2_vl,")) {
+        for (String registered : List.of("qwen2,", "qwen35,", "qwen3next,", "qwen3vl,", "qwen4moe]", "qwen2_vl,")) {
             assertTrue(qwen.contains(registered), registered + " missing from " + qwen);
         }
         assertFalse(qwen.contains("llama"), qwen);

@@ -152,6 +152,27 @@ public class LLaMAArchitecture implements ModelArchitecture {
     }
 
     @Override
+    public ArchitectureConfig getConfig(GGMLMetadata metadata) {
+        ArchitectureConfig config = ModelArchitecture.super.getConfig(metadata);
+        String arch = metadata.getArchitecture();
+        if (arch != null) {
+            String lower = arch.toLowerCase(Locale.ROOT);
+            // llama.cpp's qwen35 converter stores unequal-head GDN value-side tensors
+            // (v, gate z, beta, alpha, ssm_a, dt_bias, ssm_out) in TILED order (value head h
+            // pairs with key head h % n_k). Equal-head models (e.g. Qwen3.5-0.8B) coincide
+            // with GROUPED, and SafeTensors Qwen3.5 builds ArchitectureConfig directly in
+            // HuggingFace GROUPED order.
+            if (("qwen35".equals(lower) || "qwen3.5".equals(lower))
+                    && metadata.getSsmGroupCount() > 0
+                    && metadata.getSsmTimeStepRank() > 0
+                    && metadata.getSsmGroupCount() != metadata.getSsmTimeStepRank()) {
+                config.setGdnValueHeadOrder(ArchitectureConfig.GDN_V_HEADS_TILED);
+            }
+        }
+        return config;
+    }
+
+    @Override
     public SameDiff buildGraph(GGMLMetadata metadata, Map<String, INDArray> weights, ConversionOptions options) {
         return buildGraph(getConfig(metadata), weights, options);
     }
@@ -1567,6 +1588,11 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         gdnOut = GGMLDTypePolicy.castTo(
                 gdnOut, "gdn_output_cast_" + layerIdx, dtype);
+        if (valueHeadGather != null) {
+            // Restore the TILED value-head order that ssm_out.weight's input columns expect.
+            gdnOut = gatherHeadRows(sd, "gdn_out_ungather_" + layerIdx, gdnOut,
+                    groupedToTiledHeadGather(numGdnHeads, numKeyHeads), 2);
+        }
 
         // 10. Reshape from [B, L, H, D_v] to [B, L, H*D_v]
         SDVariable flatShape = sharedShapeVector(sd, input, layerIdx, config, vDim);
@@ -1599,6 +1625,20 @@ public class LLaMAArchitecture implements ModelArchitecture {
         int[] gather = new int[valueHeads];
         for (int h = 0; h < valueHeads; h++) {
             gather[h] = (h / group) + (h % group) * keyHeads;
+        }
+        return gather;
+    }
+
+    /**
+     * Inverse of {@link #tiledToGroupedHeadGather(int, int)}: stored TILED position
+     * {@code h = k + r * n_k} reads GROUPED head {@code k * g + r} so {@code ssm_out.weight}
+     * receives its input columns in the GGUF's stored TILED head order.
+     */
+    static int[] groupedToTiledHeadGather(int valueHeads, int keyHeads) {
+        int group = valueHeads / keyHeads;
+        int[] gather = new int[valueHeads];
+        for (int h = 0; h < valueHeads; h++) {
+            gather[h] = (h % keyHeads) * group + (h / keyHeads);
         }
         return gather;
     }
