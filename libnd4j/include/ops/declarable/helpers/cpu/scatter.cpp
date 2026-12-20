@@ -590,6 +590,134 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
   const bool denseSlices = scatterTailIsDenseC_(zSliceShape, zSliceStride, sliceRank) &&
                            scatterTailIsDenseC_(zSliceShape, ySliceStride, sliceRank);
 
+  // Fast path for dense-slice scatterND (CopyPws / scatter_nd_update always, and duplicate-free
+  // Add/Subtract): avoids 3x O(numRows) heap allocations, single-threaded O(N log N) std::sort,
+  // and per-element 64-bit integer divisions/modulos. Preserves exact last-writer-wins semantics
+  // for CopyPws (even with duplicates) and exact 0-ULP single-update semantics for unique Add/Sub.
+  if (denseSlices && updates.dataBuffer() != output.dataBuffer()) {
+    const bool isCopy = (op == pairwise::CopyPws);
+    const bool isAddSub = (op == pairwise::Add || op == pairwise::Subtract);
+    const bool isSub = (op == pairwise::Subtract);
+    const bool tryParallelUnique =
+        targetRows > 0 && targetRows <= (1LL << 22) &&
+        ((isCopy && numRows >= 4096) || (isAddSub && numRows >= 1024));
+
+    bool uniqueIndices = false;
+    if (tryParallelUnique) {
+      const size_t words = static_cast<size_t>((targetRows + 63) / 64);
+      auto* seen = new std::atomic<uint64_t>[words];
+      for (size_t w = 0; w < words; ++w) seen[w].store(0, std::memory_order_relaxed);
+      std::atomic<bool> hasDuplicate{false};
+      scatterRunSpinOrParallel_(numRows, numRows * std::max<LongType>(1, depth),
+                                [x, depth, zShape, seen, &hasDuplicate](LongType start, LongType stop) {
+                                  for (LongType u = start; u < stop; ++u) {
+                                    if (hasDuplicate.load(std::memory_order_relaxed)) return;
+                                    const LongType* xRow = x + u * depth;
+                                    LongType targetRow = 0;
+                                    bool valid = true;
+                                    for (LongType j = 0; j < depth; ++j) {
+                                      const LongType target = xRow[j];
+                                      if (target < 0 || target >= zShape[j]) {
+                                        valid = false;
+                                        break;
+                                      }
+                                      targetRow = targetRow * zShape[j] + target;
+                                    }
+                                    if (!valid) continue;
+                                    const uint64_t bit = uint64_t(1) << (targetRow & 63);
+                                    if (seen[static_cast<size_t>(targetRow >> 6)].fetch_or(
+                                            bit, std::memory_order_relaxed) &
+                                        bit) {
+                                      hasDuplicate.store(true, std::memory_order_relaxed);
+                                      return;
+                                    }
+                                  }
+                                });
+      delete[] seen;
+      uniqueIndices = !hasDuplicate.load(std::memory_order_relaxed);
+    }
+
+    if (uniqueIndices) {
+      scatterRunSpinOrParallel_(
+          numRows, numRows * std::max<LongType>(sliceLen, depth),
+          [x, y, z, depth, prefixRank, sliceLen, denseY, isCopy, isSub, xShape, yStride, zShape, zStride](
+              LongType start, LongType stop) {
+            LongType xCoords[SD_MAX_RANK];
+            for (LongType u = start; u < stop; ++u) {
+              const LongType* xRow = x + u * depth;
+              LongType zRowOffset = 0;
+              bool valid = true;
+              for (LongType j = 0; j < depth; ++j) {
+                const LongType target = xRow[j];
+                if (target < 0 || target >= zShape[j]) {
+                  valid = false;
+                  break;
+                }
+                zRowOffset += target * zStride[j];
+              }
+              if (!valid) continue;
+              LongType yRowOffset = 0;
+              if (denseY) {
+                yRowOffset = u * sliceLen;
+              } else if (prefixRank > 0) {
+                INDEX2COORDS(u, prefixRank, xShape, xCoords);
+                COORDS2INDEX(prefixRank, yStride, xCoords, yRowOffset);
+              }
+              Y* zRow = z + zRowOffset;
+              const Y* yRow = y + yRowOffset;
+              if (isCopy) {
+                if (sliceLen == 1) {
+                  *zRow = *yRow;
+                } else {
+                  std::memcpy(zRow, yRow, static_cast<size_t>(sliceLen) * sizeof(Y));
+                }
+              } else if (isSub) {
+                for (LongType s = 0; s < sliceLen; ++s) {
+                  const AccT acc = static_cast<AccT>(static_cast<AccT>(0) - static_cast<AccT>(yRow[s]));
+                  zRow[s] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[s]) + acc));
+                }
+              } else {
+                for (LongType s = 0; s < sliceLen; ++s) {
+                  zRow[s] = static_cast<Y>(static_cast<AccT>(static_cast<AccT>(zRow[s]) + static_cast<AccT>(yRow[s])));
+                }
+              }
+            }
+          });
+      return;
+    }
+
+    if (isCopy) {
+      LongType xCoords[SD_MAX_RANK];
+      for (LongType u = 0; u < numRows; ++u) {
+        const LongType* xRow = x + u * depth;
+        LongType zRowOffset = 0;
+        bool valid = true;
+        for (LongType j = 0; j < depth; ++j) {
+          const LongType target = xRow[j];
+          if (target < 0 || target >= zShape[j]) {
+            valid = false;
+            break;
+          }
+          zRowOffset += target * zStride[j];
+        }
+        if (!valid) continue;
+        LongType yRowOffset = 0;
+        if (denseY) {
+          yRowOffset = u * sliceLen;
+        } else if (prefixRank > 0) {
+          INDEX2COORDS(u, prefixRank, xShape, xCoords);
+          COORDS2INDEX(prefixRank, yStride, xCoords, yRowOffset);
+        }
+        if (sliceLen == 1) {
+          z[zRowOffset] = y[yRowOffset];
+        } else {
+          std::memcpy(z + zRowOffset, y + yRowOffset, static_cast<size_t>(sliceLen) * sizeof(Y));
+        }
+      }
+      return;
+    }
+  }
+
   constexpr LongType kNoKey = std::numeric_limits<LongType>::max();
   std::vector<LongType> rowY(static_cast<size_t>(numRows));
   std::vector<LongType> rowZ(static_cast<size_t>(numRows));

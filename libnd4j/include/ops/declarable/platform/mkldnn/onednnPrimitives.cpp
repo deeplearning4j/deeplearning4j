@@ -76,13 +76,18 @@
 
 #include "mkldnnEltwise.h"
 #include "mkldnnUtils.h"
+#if defined(DNNL_CPU_THREADING_RUNTIME) && DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
 
 using namespace dnnl;
 
 namespace sd {
 namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
 }  // namespace detail
 namespace ops {
 namespace platforms {
@@ -2951,6 +2956,181 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
         }
         return Status::OK;
       }
+#if defined(DNNL_CPU_THREADING_RUNTIME) && DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+      // Zero-futex spin-pool SGEMM fast path for rank >= 3 FP32 batched matmuls (e.g. multi-head
+      // attention Q*K^T and P*V in Piper/Kokoro/transformers). For rank >= 3, yDense2D is false so
+      // dnnl::matmul gets zero weight-packing benefit yet wakes the 32-thread oneDNN ThreadPool via
+      // futexes on every call (1-16 ms spikes on small 2-head [1,2,256,256]x[1,2,256,96] batches).
+      if (zRank >= 3 && xRank >= 2 && yRank >= 2 && xRank <= zRank && yRank <= zRank &&
+          !x->hasPaddedBuffer() && !y->hasPaddedBuffer() && !z->hasPaddedBuffer()) {
+        const LongType M = z->sizeAt(zRank - 2);
+        const LongType N = z->sizeAt(zRank - 1);
+        const LongType K = x->sizeAt(xRank - 1);
+        if (M >= 1 && N >= 1 && K >= 1 && x->sizeAt(xRank - 2) == M && y->sizeAt(yRank - 2) == K &&
+            y->sizeAt(yRank - 1) == N) {
+          const LongType* aS = x->stridesOf();
+          const LongType* bS = y->stridesOf();
+          const LongType* cS = z->stridesOf();
+          const bool aRowMaj = (K <= 1 || aS[xRank - 1] == 1) && (M <= 1 || aS[xRank - 2] >= K);
+          const bool aColMaj = !aRowMaj && (M <= 1 || aS[xRank - 2] == 1) && (K <= 1 || aS[xRank - 1] >= M);
+          const bool bRowMaj = (N <= 1 || bS[yRank - 1] == 1) && (K <= 1 || bS[yRank - 2] >= N);
+          const bool bColMaj = !bRowMaj && (K <= 1 || bS[yRank - 2] == 1) && (N <= 1 || bS[yRank - 1] >= K);
+          const bool cRowMaj = (N <= 1 || cS[zRank - 1] == 1) && (M <= 1 || cS[zRank - 2] >= N);
+          const int batchRank = zRank - 2;
+          if ((aRowMaj || aColMaj) && (bRowMaj || bColMaj) && cRowMaj && batchRank <= SD_MAX_RANK) {
+            const int xBatchOff = batchRank - (xRank - 2);
+            const int yBatchOff = batchRank - (yRank - 2);
+            LongType zBatchShape[SD_MAX_RANK];
+            LongType aBatchStride[SD_MAX_RANK];
+            LongType bBatchStride[SD_MAX_RANK];
+            LongType cBatchStride[SD_MAX_RANK];
+            LongType totalBatch = 1;
+            bool batchOk = true;
+            for (int d = 0; d < batchRank; ++d) {
+              const LongType dz = z->sizeAt(d);
+              const LongType dx = (d < xBatchOff) ? 1 : x->sizeAt(d - xBatchOff);
+              const LongType dy = (d < yBatchOff) ? 1 : y->sizeAt(d - yBatchOff);
+              if (dz <= 0 || (dx != dz && dx != 1) || (dy != dz && dy != 1)) {
+                batchOk = false;
+                break;
+              }
+              const LongType aStr = (d < xBatchOff || dx == 1) ? 0 : aS[d - xBatchOff];
+              const LongType bStr = (d < yBatchOff || dy == 1) ? 0 : bS[d - yBatchOff];
+              const LongType cStr = cS[d];
+              if (aStr < 0 || bStr < 0 || cStr < 0) {
+                batchOk = false;
+                break;
+              }
+              zBatchShape[d] = dz;
+              aBatchStride[d] = aStr;
+              bBatchStride[d] = bStr;
+              cBatchStride[d] = cStr;
+              totalBatch *= dz;
+            }
+            if (batchOk && totalBatch >= 1) {
+              const char transA = aRowMaj ? 'N' : 'T';
+              const char transB = bRowMaj ? 'N' : 'T';
+              const LongType lda = aRowMaj ? (M > 1 ? aS[xRank - 2] : K) : (K > 1 ? aS[xRank - 1] : M);
+              const LongType ldb = bRowMaj ? (K > 1 ? bS[yRank - 2] : N) : (N > 1 ? bS[yRank - 1] : K);
+              const LongType ldc = (M > 1 ? cS[zRank - 2] : N);
+
+              class OneDnnMatmulSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
+               public:
+                int get_num_threads() const override { return 1; }
+                bool get_in_parallel() const override { return true; }
+                uint64_t get_flags() const override { return 0; }
+                void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+                  for (int i = 0; i < n; ++i) fn(i, n);
+                }
+              };
+              static OneDnnMatmulSingleThreadPool s_singlePool;
+
+              const float* xPtr = static_cast<const float*>(x->buffer());
+              const float* yPtr = static_cast<const float*>(y->buffer());
+              float* zPtr = static_cast<float*>(z->buffer());
+              const float* bPtr = plainFp32BiasOnly ? static_cast<const float*>(epilogue.bias->buffer()) : nullptr;
+
+              const LongType totalMacs = totalBatch * M * N * K;
+              const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+              const bool useWidePool = (totalMacs >= 33554432LL);
+              const int poolCap =
+                  useWidePool ? std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()))
+                              : std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+              const int maxWorkers = (totalMacs < 32768LL) ? 1 : poolCap;
+
+              LongType mTile = M;
+              if (maxWorkers > 1 && totalBatch < maxWorkers && M >= 64) {
+                const LongType wantMTiles = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
+                mTile = std::max<LongType>(32, (M + wantMTiles - 1) / wantMTiles);
+              }
+              const LongType mTiles = (M + mTile - 1) / mTile;
+              const LongType totalTasks = totalBatch * mTiles;
+              std::atomic<bool> anyFailed{false};
+
+              auto runTaskRange = [&](LongType tStart, LongType tStop) {
+                for (LongType t = tStart; t < tStop; ++t) {
+                  const LongType b = t / mTiles;
+                  const LongType mt = t - b * mTiles;
+                  const LongType m0 = mt * mTile;
+                  const LongType mLen = std::min(mTile, M - m0);
+                  LongType rem = b;
+                  LongType aOff = 0;
+                  LongType bOff = 0;
+                  LongType cOff = 0;
+                  for (int d = batchRank - 1; d >= 0; --d) {
+                    const LongType dim = zBatchShape[d];
+                    const LongType coord = rem % dim;
+                    rem /= dim;
+                    aOff += coord * aBatchStride[d];
+                    bOff += coord * bBatchStride[d];
+                    cOff += coord * cBatchStride[d];
+                  }
+                  const float* aTile = xPtr + aOff + (transA == 'N' ? m0 * lda : m0);
+                  const float* bTile = yPtr + bOff;
+                  float* cTile = zPtr + cOff + m0 * ldc;
+                  const dnnl::status st = dnnl::threadpool_interop::sgemm(
+                      transA, transB, static_cast<dnnl_dim_t>(mLen), static_cast<dnnl_dim_t>(N),
+                      static_cast<dnnl_dim_t>(K), 1.0f, aTile, static_cast<dnnl_dim_t>(lda), bTile,
+                      static_cast<dnnl_dim_t>(ldb), 0.0f, cTile, static_cast<dnnl_dim_t>(ldc), &s_singlePool);
+                  if (st != dnnl::status::success) {
+                    anyFailed.store(true, std::memory_order_relaxed);
+                    return;
+                  }
+                  if (bPtr != nullptr) {
+                    for (LongType r = 0; r < mLen; ++r) {
+                      float* row = cTile + r * ldc;
+                      LongType j = 0;
+#if defined(__AVX2__)
+                      for (; j + 8 <= N; j += 8) {
+                        __m256 zv = _mm256_loadu_ps(row + j);
+                        __m256 bv = _mm256_loadu_ps(bPtr + j);
+                        _mm256_storeu_ps(row + j, _mm256_add_ps(zv, bv));
+                      }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+                      for (; j + 4 <= N; j += 4) {
+                        float32x4_t zv = vld1q_f32(row + j);
+                        float32x4_t bv = vld1q_f32(bPtr + j);
+                        vst1q_f32(row + j, vaddq_f32(zv, bv));
+                      }
+#endif
+                      for (; j < N; ++j) row[j] += bPtr[j];
+                    }
+                  }
+                }
+              };
+
+              if (maxWorkers <= 1 || totalTasks <= 1) {
+                runTaskRange(0, totalTasks);
+              } else {
+                const int numWorkers = static_cast<int>(std::min<LongType>(totalTasks, maxWorkers));
+                struct SpinCtx {
+                  decltype(runTaskRange)* fn;
+                  LongType total;
+                  int workers;
+                } sctx{&runTaskRange, totalTasks, numWorkers};
+                auto spinFn = [](int tid, void* raw) {
+                  auto* c = static_cast<SpinCtx*>(raw);
+                  const LongType s = (c->total * tid) / c->workers;
+                  const LongType e = (c->total * (tid + 1)) / c->workers;
+                  if (s < e) (*c->fn)(s, e);
+                };
+                const bool ran = useWidePool ? sd::detail::tryRunCpuWideSpinTasks(numWorkers, spinFn, &sctx)
+                                             : sd::detail::tryRunCpuDecodeSpinTasks(numWorkers, spinFn, &sctx);
+                if (!ran) {
+                  auto work = PRAGMA_THREADS_FOR { runTaskRange(start, stop); };
+                  samediff::Threads::parallel_for(work, 0, totalTasks, 1, numWorkers);
+                }
+              }
+
+              if (!anyFailed.load(std::memory_order_relaxed)) {
+                if (plainFp32BiasOnly) applied = epilogue.members;
+                return Status::OK;
+              }
+            }
+          }
+        }
+      }
+#endif
     }
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     const bool yDense = matmulIsDenseC(y);
