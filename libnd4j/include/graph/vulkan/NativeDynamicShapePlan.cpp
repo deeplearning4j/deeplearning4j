@@ -1962,7 +1962,7 @@ void NativeDynamicShapePlan::platformDumpLogitsArgmax(
 void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(
     NDArray** ext, int numExt, void* stream) {
   if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 &&
-      batchedGemmGroups_.empty() &&
+      batchedGemmGroups_.empty() && slotToBatchedGemmGroup_.empty() &&
       Environment::getInstance().dspBatchedGemm()) {
     detectBatchedGemmGroups(ext, numExt);
   }

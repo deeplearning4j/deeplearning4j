@@ -5116,7 +5116,8 @@ void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(NDArray** ext, 
   // (DspCpuBatchedGemmParityTest's HALF case: "never saw a
   // 'detectBatchedGemmGroups: found N groups' diagnostic line"). The
   // batchedGemmGroups_.empty() guard below still limits this to firing once.
-  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 && batchedGemmGroups_.empty() &&
+  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 &&
+      batchedGemmGroups_.empty() && slotToBatchedGemmGroup_.empty() &&
       Environment::getInstance().dspBatchedGemm()) {
     detectBatchedGemmGroups(ext, numExt);
     if (!batchedGemmGroups_.empty()) {

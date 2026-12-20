@@ -534,6 +534,7 @@ struct LtMatmulCacheKey {
   int graphCaptureEnabled;
   int scaledOperands = 0;  // 1 when A/B carry cuBLASLt scalar scale pointers
   int deterministic = 0;   // 1 when selection excluded every split-K reduction scheme
+  int tf32 = 0;            // 1 when CUBLAS_COMPUTE_32F_FAST_TF32 was explicitly opted into
   int ldc = 0;             // output leading dimension (0 = packed/default N)
 
   bool operator==(const LtMatmulCacheKey& other) const {
@@ -544,7 +545,7 @@ struct LtMatmulCacheKey {
            workspaceSizeHint == other.workspaceSizeHint &&
            graphCaptureEnabled == other.graphCaptureEnabled &&
            scaledOperands == other.scaledOperands && deterministic == other.deterministic &&
-           ldc == other.ldc;
+           tf32 == other.tf32 && ldc == other.ldc;
   }
 };
 
@@ -566,6 +567,7 @@ struct LtMatmulCacheKeyHash {
     h ^= std::hash<int>{}(key.graphCaptureEnabled) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.scaledOperands) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.deterministic) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int>{}(key.tf32) + 0x9e3779b9 + (h << 6) + (h >> 2);
     h ^= std::hash<int>{}(key.ldc) + 0x9e3779b9 + (h << 6) + (h >> 2);
     return h;
   }
@@ -996,11 +998,31 @@ static int claimCublasLtEpilogue(NDArray* C, NDArray* pA, NDArray* pB, NDArray* 
 // When B[K,N] is column-major (bColMajor=true, e.g. w[N,K].transpose()), memory is B[K,N] column-major (ld K, TRANSA=OP_T).
 // A[M,K] row-major is A^T[K,M] column-major (ld K, TRANSB=OP_N).
 // Optionally fuses a bias(+activation) epilogue (claimCublasLtEpilogue).
+static int ltDeviceSmMajor(int deviceId) {
+  static std::atomic<int> cache[64];
+  if (deviceId >= 0 && deviceId < 64) {
+    const int cached = cache[deviceId].load(std::memory_order_relaxed);
+    if (cached > 0) return cached;
+  }
+  int major = 0;
+  if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, deviceId) != cudaSuccess) {
+    return 0;
+  }
+  if (deviceId >= 0 && deviceId < 64 && major > 0) {
+    cache[deviceId].store(major, std::memory_order_relaxed);
+  }
+  return major;
+}
+
 static void buildRowMajorLtDescriptors(LtMatmulDescriptors& descriptors, int M, int N, int K,
                                        cudaDataType aType, cudaDataType bType, cudaDataType cType,
                                        cublasLtEpilogue_t epilogue, const void* biasPtr,
-                                       bool bColMajor = false) {
-  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, kLtComputeType, CUDA_R_32F);
+                                       bool bColMajor = false, bool useTf32 = false) {
+  const cublasComputeType_t computeType =
+      (useTf32 && aType == CUDA_R_32F && bType == CUDA_R_32F && cType == CUDA_R_32F)
+          ? CUBLAS_COMPUTE_32F_FAST_TF32
+          : kLtComputeType;
+  cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, computeType, CUDA_R_32F);
   const cublasOperation_t transAOp = bColMajor ? CUBLAS_OP_T : CUBLAS_OP_N;
   const cublasOperation_t noTranspose = CUBLAS_OP_N;
   if (status == CUBLAS_STATUS_SUCCESS)
@@ -1075,12 +1097,17 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   // changes between warmup, capture and replay -- an algorithm that followed it would
   // change the reduction order, and the bits, of the same computation. A miss under
   // capture runs the host-only heuristic, which returns that same algorithm.
+  const bool useTf32 = aType == CUDA_R_32F && bType == CUDA_R_32F && cType == CUDA_R_32F &&
+                       Environment::getInstance().cublasTf32Enabled() &&
+                       !zluda::isZludaRuntimeAvailable() &&
+                       ltDeviceSmMajor(key.deviceId) >= 8;
   key.workspaceSizeHint = 0;
   key.graphCaptureEnabled = 0;
   key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
+  key.tf32 = useTf32 ? 1 : 0;
 
   LtMatmulDescriptors descriptors;
-  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr, bColMajor);
+  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr, bColMajor, useTf32);
   if (!descriptors.valid) {
     DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the row-major descriptors: status=%d M=%d N=%d K=%d a=%d b=%d "
              "c=%d epilogue=%d compute=%d", static_cast<int>(descriptors.status), M, N, K, static_cast<int>(aType),

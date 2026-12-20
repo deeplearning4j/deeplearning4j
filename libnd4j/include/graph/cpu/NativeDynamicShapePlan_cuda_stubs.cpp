@@ -864,7 +864,8 @@ void NativeDynamicShapePlan::platformDumpLogitsArgmax(int execCount, void* strea
 // prepareBatchedGemmDevice(); it stays a no-op for symmetry with the CUDA
 // dispatch signature and in case a future CPU compiled-backend path wants it.
 void NativeDynamicShapePlan::platformDetectAndPrepareBatchedGemm(NDArray** ext, int numExt, void* stream) {
-  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 && batchedGemmGroups_.empty() &&
+  if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 1 &&
+      batchedGemmGroups_.empty() && slotToBatchedGemmGroup_.empty() &&
       Environment::getInstance().dspBatchedGemm()) {
     detectBatchedGemmGroups(ext, numExt);
   }
