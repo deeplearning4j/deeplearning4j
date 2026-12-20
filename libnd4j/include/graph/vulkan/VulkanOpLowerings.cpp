@@ -5004,7 +5004,6 @@ class VulkanDynamicConvToSpirv final
     if (xChannels <= 0 || yChannels <= 0) return mlir::failure();
     const int64_t groups = isDepthwise ? xChannels : 1;
     if (xChannels % groups != 0 || yChannels % groups != 0) return mlir::failure();
-    const int64_t inPerGroup = xChannels / groups;
     const int64_t outPerGroup = yChannels / groups;
 
     size_t wTapAxis[2] = {0, 0};
@@ -5085,13 +5084,25 @@ class VulkanDynamicConvToSpirv final
     const kernelspec::ShapeTableOperandRef wRef{kernelspec::ShapeTableOperandKind::INPUT, b.weights};
     const kernelspec::ShapeTableOperandRef yRef{kernelspec::ShapeTableOperandKind::OUTPUT, 0};
 
-    std::vector<mlir::Value> xExtI32(rank), xStrIdx(rank), wStrIdx(rank), yExtI32(rank), yStrIdx(rank);
+    std::vector<mlir::Value> xExtI32(rank), xStrIdx(rank), wExtI32(rank), wStrIdx(rank), yExtI32(rank), yStrIdx(rank);
     for (size_t a = 0; a < rank; ++a) {
       xExtI32[a] = loadExtentI32(xRef, static_cast<int32_t>(a));
       xStrIdx[a] = loadStrideIdx(xRef, static_cast<int32_t>(a));
+      wExtI32[a] = loadExtentI32(wRef, static_cast<int32_t>(a));
       wStrIdx[a] = loadStrideIdx(wRef, static_cast<int32_t>(a));
       yExtI32[a] = loadExtentI32(yRef, static_cast<int32_t>(a));
       yStrIdx[a] = loadStrideIdx(yRef, static_cast<int32_t>(a));
+    }
+    // Dynamic channel and kernel loop bounds from SHAPE_TABLE: keeps one SPIR-V
+    // pipeline across all channel widths (canonicalized in VulkanSegmentRecorder)
+    // and prevents Mesa V3D NIR from unrolling nested (kernel x channels) loops
+    // (e.g. 16 x 512 deconv2d taking 134s in V3D VIR register allocation).
+    const mlir::Value xChannelsIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, xExtI32[cAxis]);
+    mlir::Value kDimIdx[2];
+    mlir::Value kDimMinus1[2];
+    for (int dim = 0; dim < spatial; ++dim) {
+      kDimIdx[dim] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, wExtI32[wTapAxis[dim]]);
+      kDimMinus1[dim] = rewriter.create<mlir::arith::SubIOp>(loc, kDimIdx[dim], idxConst(1));
     }
     mlir::Value biasStr0;
     if (b.bias >= 0) {
@@ -5213,7 +5224,7 @@ class VulkanDynamicConvToSpirv final
           return rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, prod);
         }
         auto icLoop = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(inPerGroup), idxConst(1), mlir::ValueRange{curAcc});
+            loc, idxConst(0), xChannelsIdx, idxConst(1), mlir::ValueRange{curAcc});
         rewriter.setInsertionPointToStart(icLoop.getBody());
         const mlir::Value ic = icLoop.getInductionVar();
         const mlir::Value xAddr = rewriter.create<mlir::arith::AddIOp>(
@@ -5233,7 +5244,7 @@ class VulkanDynamicConvToSpirv final
 
       if (spatial == 1) {
         auto kwLoop = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[0]), idxConst(1), mlir::ValueRange{sum});
+            loc, idxConst(0), kDimIdx[0], idxConst(1), mlir::ValueRange{sum});
         rewriter.setInsertionPointToStart(kwLoop.getBody());
         const mlir::Value kwIdx = kwLoop.getInductionVar();
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
@@ -5264,7 +5275,7 @@ class VulkanDynamicConvToSpirv final
         sum = kwLoop.getResult(0);
       } else {
         auto khLoop = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[0]), idxConst(1), mlir::ValueRange{sum});
+            loc, idxConst(0), kDimIdx[0], idxConst(1), mlir::ValueRange{sum});
         rewriter.setInsertionPointToStart(khLoop.getBody());
         const mlir::Value khIdx = khLoop.getInductionVar();
         const mlir::Value khI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, khIdx);
@@ -5285,7 +5296,7 @@ class VulkanDynamicConvToSpirv final
         const mlir::Value wHBase = rewriter.create<mlir::arith::AddIOp>(
             loc, wOutBase, rewriter.create<mlir::arith::MulIOp>(loc, khIdx, wStrIdx[wTapAxis[0]]));
         auto kwLoop = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[1]), idxConst(1), mlir::ValueRange{khLoop.getRegionIterArg(0)});
+            loc, idxConst(0), kDimIdx[1], idxConst(1), mlir::ValueRange{khLoop.getRegionIterArg(0)});
         rewriter.setInsertionPointToStart(kwLoop.getBody());
         const mlir::Value kwIdx = kwLoop.getInductionVar();
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
@@ -5359,7 +5370,7 @@ class VulkanDynamicConvToSpirv final
 
       auto emitDeconvChannelLoop = [&](mlir::Value xTapBase, mlir::Value wTapBase, mlir::Value curAcc) -> mlir::Value {
         auto xcLoop = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(xChannels), idxConst(1), mlir::ValueRange{f32Const(0.0f)});
+            loc, idxConst(0), xChannelsIdx, idxConst(1), mlir::ValueRange{f32Const(0.0f)});
         rewriter.setInsertionPointToStart(xcLoop.getBody());
         const mlir::Value xc = xcLoop.getInductionVar();
         const mlir::Value xAddr = rewriter.create<mlir::arith::AddIOp>(
@@ -5381,10 +5392,10 @@ class VulkanDynamicConvToSpirv final
 
       if (spatial == 1) {
         auto revW = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[0]), idxConst(1), mlir::ValueRange{sum});
+            loc, idxConst(0), kDimIdx[0], idxConst(1), mlir::ValueRange{sum});
         rewriter.setInsertionPointToStart(revW.getBody());
         const mlir::Value kwIdx =
-            rewriter.create<mlir::arith::SubIOp>(loc, idxConst(c.kernel[0] - 1), revW.getInductionVar());
+            rewriter.create<mlir::arith::SubIOp>(loc, kDimMinus1[0], revW.getInductionVar());
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
         mlir::Value iwI32;
         const mlir::Value wOk = solveBackwardTap(0, kwI32, iwI32);
@@ -5405,10 +5416,10 @@ class VulkanDynamicConvToSpirv final
         sum = revW.getResult(0);
       } else {
         auto revH = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[0]), idxConst(1), mlir::ValueRange{sum});
+            loc, idxConst(0), kDimIdx[0], idxConst(1), mlir::ValueRange{sum});
         rewriter.setInsertionPointToStart(revH.getBody());
         const mlir::Value khIdx =
-            rewriter.create<mlir::arith::SubIOp>(loc, idxConst(c.kernel[0] - 1), revH.getInductionVar());
+            rewriter.create<mlir::arith::SubIOp>(loc, kDimMinus1[0], revH.getInductionVar());
         const mlir::Value khI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, khIdx);
         mlir::Value ihI32;
         const mlir::Value hOk = solveBackwardTap(0, khI32, ihI32);
@@ -5420,10 +5431,10 @@ class VulkanDynamicConvToSpirv final
         const mlir::Value wHBase = rewriter.create<mlir::arith::AddIOp>(
             loc, wYBase, rewriter.create<mlir::arith::MulIOp>(loc, khIdx, wStrIdx[wTapAxis[0]]));
         auto revW = rewriter.create<mlir::scf::ForOp>(
-            loc, idxConst(0), idxConst(c.kernel[1]), idxConst(1), mlir::ValueRange{revH.getRegionIterArg(0)});
+            loc, idxConst(0), kDimIdx[1], idxConst(1), mlir::ValueRange{revH.getRegionIterArg(0)});
         rewriter.setInsertionPointToStart(revW.getBody());
         const mlir::Value kwIdx =
-            rewriter.create<mlir::arith::SubIOp>(loc, idxConst(c.kernel[1] - 1), revW.getInductionVar());
+            rewriter.create<mlir::arith::SubIOp>(loc, kDimMinus1[1], revW.getInductionVar());
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
         mlir::Value iwI32;
         const mlir::Value wOk = solveBackwardTap(1, kwI32, iwI32);
@@ -6433,7 +6444,8 @@ namespace {
 // v51 Batch 5C Wave 5-7: NORM stagedOutput storageRound in valueCompute + SCATTER device status record.
 // v52 Batch 5C Wave 5-8: NORM FP8 WIDEN_COMPUTE storageRound in FLOAT32.
 // v53 ADR-0194 Vulkan dynamic-extent MAP/range + dynamic-spatial CONVOLUTION (conv1d/conv2d/depthwise/deconv2d) via SHAPE_TABLE.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v54";
+// v55 Wave 5: dynamic channel+kernel loop bounds in VulkanDynamicConvToSpirv + scrub flags.isCustomOp from carrier key.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v55";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -6787,12 +6799,23 @@ kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescrip
   // VulkanSpirvDiskCache across identical layers and forced eager vs precompile to
   // compile duplicate bit-identical SPIR-V binaries.
   {
+    // Never carry flags.isCustomOp into the carrier key: EagerDispatch leaves it false
+    // while NativePlanCompiler sets it true for every custom op, and no lowering reads it,
+    // which otherwise compiles every custom op twice (eager vs captured segment) into
+    // bit-identical SPIR-V.
     graph::SlotFlags cleanFlags{};
     cleanFlags.outputShapeDependsOnInputValues = carried.flags.outputShapeDependsOnInputValues;
-    cleanFlags.isCustomOp = carried.flags.isCustomOp;
     cleanFlags.priorOutputInputs = carried.flags.priorOutputInputs;
     cleanFlags.structuralIArgCount = carried.flags.structuralIArgCount;
     carried.flags = cleanFlags;
+
+    // Normalize all-zero optionalOutputs ({0, ...} from plan slots vs {} from eager slots)
+    // to empty: every reader treats out-of-range and 0 identically, so keeping trailing
+    // zeros otherwise doubles pipeline compiles across eager warmup and segment capture.
+    if (std::all_of(carried.optionalOutputs.begin(), carried.optionalOutputs.end(),
+                    [](uint8_t elided) { return elided == 0; })) {
+      carried.optionalOutputs.clear();
+    }
 
     graph::FusedChain cleanChain{};
     if (carried.opName == "fused_elementwise_chain" && !carried.iArgs.empty()) {

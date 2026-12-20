@@ -310,6 +310,26 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       }
       inputData[idx]->forceSyncToHost();
     };
+    // Sync declared shape-value and CONTROL inputs (e.g. pad paddings, mirror_pad,
+    // tile/repeat/roll/slice controls) to host before describeEager() reads them.
+    // On a frozen DSP plan whose host shape pre-pass is skipped (Beat 4+), a
+    // device-produced paddings/control tensor has isActualOnHostSide() == false,
+    // causing describeBoundOperands -> readHostValues to leave operand.values empty.
+    if (const auto* desc = slot.ident.op != nullptr ? slot.ident.op->getOpDescriptor() : nullptr) {
+      for (int i = 0; i < numInputs; ++i) {
+        if (inputData[i] == nullptr || inputData[i]->isEmpty() || inputData[i]->isS()) continue;
+        const bool shapeValue =
+            desc->declaresShapeValueInputs() &&
+            desc->usesInputValuesForShape(i, numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs);
+        const bool controlInput =
+            desc->inputRole(i, numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs) ==
+            sd::ops::InputRole::CONTROL;
+        if (shapeValue || controlInput) {
+          syncInputToHost(i);
+          slot.wiring.inputSourceTypes[i] = SOURCE_CONSTANT;
+        }
+      }
+    }
     if (kernelspec::isGradientMap(*eagerSpec) && numInputs == eagerSpec->numInputs + 1) {
       syncInputToHost(eagerSpec->numInputs);
     } else if (eagerSpec->name == "polygamma" && numInputs >= 2) {

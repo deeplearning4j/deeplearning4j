@@ -613,12 +613,16 @@ bool canonicalizeRuntimeExtentsCarrier(
     const int spatial = static_cast<int>(c.rank);
     const size_t rank = static_cast<size_t>(2 + spatial);
     const bool isDeconv = c.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM;
-    if (b.data < 0 || static_cast<size_t>(b.data) >= candidate.inputs.size() || candidate.outputs.empty()) {
+    const bool isDepthwise = c.expansion == kernelspec::ConvolutionExpansion::DEPTHWISE_IM2COL_GEMM;
+    if (b.data < 0 || static_cast<size_t>(b.data) >= candidate.inputs.size() ||
+        b.weights < 0 || static_cast<size_t>(b.weights) >= candidate.inputs.size() ||
+        c.wFormat < 0 || c.wFormat > 2 || candidate.outputs.empty()) {
       return false;
     }
     kernelspec::SlotOperand& xOp = candidate.inputs[static_cast<size_t>(b.data)];
+    kernelspec::SlotOperand& wOp = candidate.inputs[static_cast<size_t>(b.weights)];
     kernelspec::SlotOperand& yOp = candidate.outputs[0];
-    if (xOp.shape.size() != rank || yOp.shape.size() != rank) return false;
+    if (xOp.shape.size() != rank || wOp.shape.size() != rank || yOp.shape.size() != rank) return false;
 
     auto recomputeStrides = [](kernelspec::SlotOperand& op) {
       const size_t r = op.shape.size();
@@ -646,11 +650,46 @@ bool canonicalizeRuntimeExtentsCarrier(
       }
     };
 
-    // Canonicalize ONLY batch (axis 0) and spatial axes of data & output from fixed
-    // (kernel, stride, dilation, padBefore, padAfter) so channel counts, weights, and bias
-    // stay exact while all runtime batch/sequence/spatial lengths share one SPIR-V binary.
+    // Canonicalize batch (axis 0), spatial axes, channel widths, and layout order:
+    // VulkanDynamicConvToSpirv reads batch, spatial extents, channel counts, kernel
+    // bounds, and all operand strides from SHAPE_TABLE, so one compiled SPIR-V binary
+    // serves every runtime sequence/frame length and channel width for a given
+    // (kernel, stride, dilation, pad, wFormat, bias) signature.
+    const size_t cAxis = c.isNCHW ? 1u : (rank - 1u);
+    size_t wInAxis = 0;
+    size_t wOutAxis = 0;
+    if (c.wFormat == 0) {
+      wInAxis = static_cast<size_t>(spatial);
+      wOutAxis = static_cast<size_t>(spatial + 1);
+    } else if (c.wFormat == 1) {
+      wOutAxis = 0;
+      wInAxis = 1;
+    } else {
+      wOutAxis = 0;
+      wInAxis = static_cast<size_t>(spatial + 1);
+    }
+    const LongType origXChannels = xOp.shape[cAxis];
+    const LongType origYChannels = yOp.shape[cAxis];
+    const bool canonicalizeChannels = !isDepthwise || (origXChannels > 0 && origXChannels == origYChannels);
+
     xOp.shape[0] = 2;
     yOp.shape[0] = 2;
+    if (canonicalizeChannels) {
+      xOp.shape[cAxis] = 2;
+      yOp.shape[cAxis] = 2;
+      wOp.shape[wInAxis] = 2;
+      if (!isDepthwise) {
+        wOp.shape[wOutAxis] = 2;
+      }
+      if (b.bias >= 0 && static_cast<size_t>(b.bias) < candidate.inputs.size()) {
+        kernelspec::SlotOperand& biasOp = candidate.inputs[static_cast<size_t>(b.bias)];
+        if (biasOp.shape.size() == 1 && biasOp.shape[0] == origYChannels) {
+          biasOp.shape[0] = 2;
+          biasOp.order = 'c';
+          recomputeStrides(biasOp);
+        }
+      }
+    }
     for (int dim = 0; dim < spatial; ++dim) {
       const size_t axis = static_cast<size_t>(c.isNCHW ? (2 + dim) : (1 + dim));
       const LongType effK = (c.kernel[dim] - 1) * c.dilation[dim] + 1;
@@ -677,7 +716,11 @@ bool canonicalizeRuntimeExtentsCarrier(
       xOp.shape[axis] = canonIn;
       yOp.shape[axis] = canonOut;
     }
+    xOp.order = 'c';
+    wOp.order = 'c';
+    yOp.order = 'c';
     recomputeStrides(xOp);
+    recomputeStrides(wOp);
     recomputeStrides(yOp);
     for (kernelspec::SlotOperand& input : candidate.inputs) {
       if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
@@ -721,8 +764,10 @@ bool canonicalizeRuntimeExtentsCarrier(
         return false;
       }
     }
+    const kernelspec::ConvolutionSchedule origSched = kernelspec::dispatchConvolutionSchedule(dispatch, 0);
     const kernelspec::ConvolutionSchedule checkSched = kernelspec::dispatchConvolutionSchedule(checkDispatch, 0);
-    if (!checkSched.ok() || checkSched.quantized) {
+    if (!origSched.ok() || !checkSched.ok() || origSched.quantized || checkSched.quantized ||
+        checkSched.stageType() != origSched.stageType()) {
       return false;
     }
   }
