@@ -121,6 +121,12 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
         cleanupCasts();
         return Status::OK;
       }
+#if !defined(SD_CUDA)
+      if (helpers::tryFusedAddBroadcastGeneral(*x, *y, *z)) {
+        cleanupCasts();
+        return Status::OK;
+      }
+#endif
 
       std::vector<sd::LongType> dims = {xRank - 1};
       if (yRank > 1) {
@@ -169,29 +175,31 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
     }
   }
 
-  // Fast path: y has leading 1s, trailing dims match x
-  // Pattern: [batch, seq, hidden] + [1, seq, hidden] -> broadcast along dim 0
-  // Or: [batch, seq, hidden] + [1, 1, hidden] -> broadcast along dims 0,1
-  if (xRank == yRank && yRank >= 2) {
-    int leadingOnes = 0;
-    bool allTrailingMatch = true;
-    for (int i = 0; i < yRank; i++) {
-      if (y->sizeAt(i) == 1 && x->sizeAt(i) != 1) {
-        if (allTrailingMatch && leadingOnes == i) {
-          leadingOnes++;
-        } else {
-          allTrailingMatch = false;
-          break;
-        }
-      } else if (y->sizeAt(i) != x->sizeAt(i)) {
-        allTrailingMatch = false;
-        break;
-      }
+  // Fast path: y has leading 1s (including shared batch-1 dims), trailing dims match x
+  // Pattern: [1, 2, 256, 256] + [1, 1, 256, 256] or [B, S, H] + [1, S, H]
+  if (xRank == yRank && yRank >= 2 && x->isSameShape(z) && xLen > yLen && (xLen % yLen) == 0) {
+    int split = 0;
+    while (split < yRank && y->sizeAt(split) == 1) ++split;
+    bool allTrailingMatch = (split > 0 && split < yRank);
+    for (int i = split; allTrailingMatch && i < yRank; ++i) {
+      if (y->sizeAt(i) != x->sizeAt(i)) allTrailingMatch = false;
     }
-    if (allTrailingMatch && leadingOnes > 0 && leadingOnes < yRank) {
+    if (allTrailingMatch) {
+      if (shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedAdd1DLast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+#if !defined(SD_CUDA)
+      if (helpers::tryFusedAddBroadcastGeneral(*x, *y, *z)) {
+        cleanupCasts();
+        return Status::OK;
+      }
+#endif
       std::vector<sd::LongType> dims;
       std::vector<sd::LongType> yShape;
-      for (int i = leadingOnes; i < xRank; i++) {
+      for (int i = split; i < xRank; i++) {
         dims.push_back(i);
         yShape.push_back(y->sizeAt(i));
       }
@@ -203,27 +211,24 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
     }
   }
 
-  // Fast path: x has leading 1s, trailing dims match y (reverse of above)
-  if (xRank == yRank && xRank >= 2) {
-    int leadingOnes = 0;
-    bool allTrailingMatch = true;
-    for (int i = 0; i < xRank; i++) {
-      if (x->sizeAt(i) == 1 && y->sizeAt(i) != 1) {
-        if (allTrailingMatch && leadingOnes == i) {
-          leadingOnes++;
-        } else {
-          allTrailingMatch = false;
-          break;
-        }
-      } else if (x->sizeAt(i) != y->sizeAt(i)) {
-        allTrailingMatch = false;
-        break;
-      }
+  // Fast path: x has leading 1s (including shared batch-1 dims), trailing dims match y
+  if (xRank == yRank && xRank >= 2 && y->isSameShape(z) && yLen > xLen && (yLen % xLen) == 0) {
+    int split = 0;
+    while (split < xRank && x->sizeAt(split) == 1) ++split;
+    bool allTrailingMatch = (split > 0 && split < xRank);
+    for (int i = split; allTrailingMatch && i < xRank; ++i) {
+      if (x->sizeAt(i) != y->sizeAt(i)) allTrailingMatch = false;
     }
-    if (allTrailingMatch && leadingOnes > 0 && leadingOnes < xRank) {
+    if (allTrailingMatch) {
+      if (shape::isDenseRowMajor(y->shapeInfo()) && shape::isDenseRowMajor(x->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedAdd1DLast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
       std::vector<sd::LongType> dims;
       std::vector<sd::LongType> xShape;
-      for (int i = leadingOnes; i < yRank; i++) {
+      for (int i = split; i < yRank; i++) {
         dims.push_back(i);
         xShape.push_back(x->sizeAt(i));
       }
@@ -270,6 +275,13 @@ BROADCASTABLE_OP_IMPL(add, 0, 0) {
       }
     }
   }
+
+#if !defined(SD_CUDA)
+  if (helpers::tryFusedAddBroadcastGeneral(*x, *y, *z)) {
+    cleanupCasts();
+    return Status::OK;
+  }
+#endif
 
   // Standard path with broadcasting support
   auto tZ = BroadcastHelper::broadcastApply(BroadcastOpsTuple::Add(), x, y, z);

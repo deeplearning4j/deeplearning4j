@@ -107,6 +107,12 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
         cleanupCasts();
         return Status::OK;
       }
+#if !defined(SD_CUDA)
+      if (helpers::tryFusedMultiplyBroadcastGeneral(*x, *y, *z)) {
+        cleanupCasts();
+        return Status::OK;
+      }
+#endif
 
       std::vector<sd::LongType> dims = {xRank - 1};
       // applyBroadcast expects the other array to match TAD shape exactly,
@@ -152,23 +158,32 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
     }
   }
 
-  if (xRank == yRank && yRank >= 2) {
-    int leadingOnes = 0;
-    bool allTrailingMatch = true;
-    for (int i = 0; i < yRank; i++) {
-      if (y->sizeAt(i) == 1 && x->sizeAt(i) != 1) {
-        if (allTrailingMatch && leadingOnes == i) leadingOnes++;
-        else { allTrailingMatch = false; break; }
-      } else if (y->sizeAt(i) != x->sizeAt(i)) { allTrailingMatch = false; break; }
+  if (xRank == yRank && yRank >= 2 && x->isSameShape(z) && xLen > yLen && (xLen % yLen) == 0) {
+    int split = 0;
+    while (split < yRank && y->sizeAt(split) == 1) ++split;
+    bool allTrailingMatch = (split > 0 && split < yRank);
+    for (int i = split; allTrailingMatch && i < yRank; ++i) {
+      if (y->sizeAt(i) != x->sizeAt(i)) allTrailingMatch = false;
     }
-    if (allTrailingMatch && leadingOnes > 0 && leadingOnes < yRank) {
+    if (allTrailingMatch) {
+      if (shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedMultiply1DLast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
+#if !defined(SD_CUDA)
+      if (helpers::tryFusedMultiplyBroadcastGeneral(*x, *y, *z)) {
+        cleanupCasts();
+        return Status::OK;
+      }
+#endif
       std::vector<sd::LongType> dims;
       std::vector<sd::LongType> yShape;
-      for (int i = leadingOnes; i < xRank; i++) {
+      for (int i = split; i < xRank; i++) {
         dims.push_back(i);
         yShape.push_back(y->sizeAt(i));
       }
-      // Reshape y to match TAD shape (strip leading 1s)
       auto yReshaped = y->reshape(y->ordering(), yShape, false);
       x->applyBroadcast(broadcast::Multiply, &dims, yReshaped, z);
       delete yReshaped;
@@ -177,19 +192,23 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
     }
   }
 
-  if (xRank == yRank && xRank >= 2) {
-    int leadingOnes = 0;
-    bool allTrailingMatch = true;
-    for (int i = 0; i < xRank; i++) {
-      if (x->sizeAt(i) == 1 && y->sizeAt(i) != 1) {
-        if (allTrailingMatch && leadingOnes == i) leadingOnes++;
-        else { allTrailingMatch = false; break; }
-      } else if (x->sizeAt(i) != y->sizeAt(i)) { allTrailingMatch = false; break; }
+  if (xRank == yRank && xRank >= 2 && y->isSameShape(z) && yLen > xLen && (yLen % xLen) == 0) {
+    int split = 0;
+    while (split < xRank && x->sizeAt(split) == 1) ++split;
+    bool allTrailingMatch = (split > 0 && split < xRank);
+    for (int i = split; allTrailingMatch && i < xRank; ++i) {
+      if (x->sizeAt(i) != y->sizeAt(i)) allTrailingMatch = false;
     }
-    if (allTrailingMatch && leadingOnes > 0 && leadingOnes < xRank) {
+    if (allTrailingMatch) {
+      if (shape::isDenseRowMajor(y->shapeInfo()) && shape::isDenseRowMajor(x->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedMultiply1DLast(*y, *x, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
       std::vector<sd::LongType> dims;
       std::vector<sd::LongType> xShape;
-      for (int i = leadingOnes; i < yRank; i++) {
+      for (int i = split; i < yRank; i++) {
         dims.push_back(i);
         xShape.push_back(x->sizeAt(i));
       }
@@ -236,6 +255,13 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
       }
     }
   }
+
+#if !defined(SD_CUDA)
+  if (helpers::tryFusedMultiplyBroadcastGeneral(*x, *y, *z)) {
+    cleanupCasts();
+    return Status::OK;
+  }
+#endif
 
   auto tZ = BroadcastHelper::broadcastApply(BroadcastOpsTuple::Multiply(), x, y, z);
   if (tZ == nullptr) {

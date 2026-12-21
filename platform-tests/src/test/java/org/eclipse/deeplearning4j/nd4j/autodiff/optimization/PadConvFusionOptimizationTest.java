@@ -370,10 +370,14 @@ public class PadConvFusionOptimizationTest {
             try (SameDiff opt = GraphOptimizer.optimize(sd, sd.outputs())) {
                 int opsAfter = opt.getOps().size();
                 long padAfter = opt.getOps().values().stream().filter(o -> o.getOp() instanceof Pad).count();
-                System.out.printf("PIPER_OPT_AFTER sameInstance=%b ops=%d->%d pad=%d->%d%n",
-                        opt == sd, opsBefore, opsAfter, padBefore, padAfter);
+                long fusedLnAfter = opt.getOps().values().stream()
+                        .filter(o -> "fused_layer_norm".equals(o.getOp().opName()))
+                        .count();
+                System.out.printf("PIPER_OPT_AFTER sameInstance=%b ops=%d->%d pad=%d->%d fusedLayerNorm=%d%n",
+                        opt == sd, opsBefore, opsAfter, padBefore, padAfter, fusedLnAfter);
                 assertTrue(opsAfter < opsBefore, "GraphOptimizer must reduce Piper op count");
                 assertTrue(padAfter < padBefore, "GraphOptimizer must fold Piper FFN Pad->Conv1D ops");
+                assertTrue(fusedLnAfter >= 36, "GraphOptimizer must fuse all 36 Piper LayerNorm blocks");
             }
         }
     }

@@ -47,6 +47,14 @@ SD_LIB_HIDDEN void fusedSubtractRowBroadcast(NDArray& x, NDArray& y, NDArray& z)
 SD_LIB_HIDDEN void fusedMultiplyRowBroadcast(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z);
 
+// General dense-output row-wise SIMD broadcast (outer-product [...,M,1] op [...,1,N], strided views,
+// arbitrary-rank broadcasting) replacing per-element INDEX2COORDS/modulo fallback on CPU.
+// Returns true if executed, false to fall back to BroadcastHelper::broadcastApply.
+SD_LIB_HIDDEN bool tryFusedAddBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN bool tryFusedSubtractBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN bool tryFusedMultiplyBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN bool tryFusedDivideBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z);
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

@@ -122,6 +122,22 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
     }
   }
 
+  if (xRank == yRank && yRank >= 2 && x->isSameShape(z) && xLen > yLen && (xLen % yLen) == 0 &&
+      shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+      shape::isDenseRowMajor(z->shapeInfo())) {
+    int split = 0;
+    while (split < yRank && y->sizeAt(split) == 1) ++split;
+    bool allTrailingMatch = (split > 0 && split < yRank);
+    for (int i = split; allTrailingMatch && i < yRank; ++i) {
+      if (y->sizeAt(i) != x->sizeAt(i)) allTrailingMatch = false;
+    }
+    if (allTrailingMatch) {
+      helpers::fusedSubtract1DLast(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+  }
+
   if (xRank == yRank && xRank >= 2 && y->sizeAt(-1) == 1 && x->isSameShape(z) &&
       shape::isDenseRowMajor(z->shapeInfo()) &&
 #if defined(SD_CUDA)
@@ -140,6 +156,13 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
       return Status::OK;
     }
   }
+
+#if !defined(SD_CUDA)
+  if (helpers::tryFusedSubtractBroadcastGeneral(*x, *y, *z)) {
+    cleanupCasts();
+    return Status::OK;
+  }
+#endif
 
   auto tZ = BroadcastHelper::broadcastApply(BroadcastOpsTuple::Subtract(), x, y, z);
   if (tZ == nullptr) {

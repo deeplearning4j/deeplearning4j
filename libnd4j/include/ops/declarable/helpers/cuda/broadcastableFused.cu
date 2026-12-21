@@ -339,9 +339,9 @@ void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
+  const sd::LongType lastDim = y.lengthOf();
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
-  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty() || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   if (numRows == 0) return;
   auto stream = x.getContext()->getCudaStream();
@@ -355,8 +355,8 @@ void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
-  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType lastDim = y.lengthOf();
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty() || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   if (numRows == 0) return;
   auto stream = x.getContext()->getCudaStream();
@@ -370,9 +370,9 @@ void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
+  const sd::LongType lastDim = y.lengthOf();
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
-  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty() || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   if (numRows == 0) return;
   auto stream = x.getContext()->getCudaStream();
@@ -386,8 +386,8 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
-  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType lastDim = y.lengthOf();
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty() || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   if (numRows == 0) return;
   auto stream = x.getContext()->getCudaStream();
@@ -451,6 +451,11 @@ void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
   NDArray::registerSpecialUse({&z}, {&x, &y});
   sd::DebugHelper::checkErrorCode(stream, "fusedDivideRowBroadcast failed");
 }
+
+bool tryFusedAddBroadcastGeneral(NDArray&, NDArray&, NDArray&) { return false; }
+bool tryFusedSubtractBroadcastGeneral(NDArray&, NDArray&, NDArray&) { return false; }
+bool tryFusedMultiplyBroadcastGeneral(NDArray&, NDArray&, NDArray&) { return false; }
+bool tryFusedDivideBroadcastGeneral(NDArray&, NDArray&, NDArray&) { return false; }
 
 }  // namespace helpers
 }  // namespace ops

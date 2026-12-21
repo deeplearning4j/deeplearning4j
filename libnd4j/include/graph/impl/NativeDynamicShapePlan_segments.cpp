@@ -5330,57 +5330,200 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         !slot.shapeCache.cachedOutputShapes.empty() &&
         slot.shapeCache.cachedOutputShapes[0] != nullptr &&
         slot.wiring.numInputs >= 1 && slot.wiring.numOutputs == 1 &&
-        (slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy") &&
         !sd::coverage::ledgerEnabled() &&
         !graph::OpTimingTracker::getInstance().isEnabled()) {
-      const int outSi = slot.wiring.outputSlotIndices[0];
-      const int in0Src = slot.wiring.inputSourceIndices[0];
-      NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
-      NDArray* in0Arr =
-          (in0Src < 0)
-              ? ((-(in0Src + 1) < numExt) ? externalArrays[-(in0Src + 1)] : nullptr)
-              : ((in0Src < totalOutputSlots_) ? outputSlots_[in0Src] : nullptr);
-      if (outArr != nullptr && in0Arr != nullptr && in0Arr->dataBuffer() != nullptr &&
-          outArr->dataBuffer() == in0Arr->dataBuffer() &&
-          outArr->offset() == in0Arr->offset() &&
-          outArr->lengthOf() == in0Arr->lengthOf() &&
-          shape::equalsStrict(outArr->shapeInfo(), slot.shapeCache.cachedOutputShapes[0])) {
-        bool shapeMatches = true;
-        if (slot.wiring.numInputs >= 2) {
-          const int in1Src = slot.wiring.inputSourceIndices[1];
-          NDArray* shapeArr =
-              (in1Src < 0)
-                  ? ((-(in1Src + 1) < numExt) ? externalArrays[-(in1Src + 1)] : nullptr)
-                  : ((in1Src < totalOutputSlots_) ? outputSlots_[in1Src] : nullptr);
-          const int outRank = outArr->rankOf();
-          if (shapeArr == nullptr || shapeArr->isEmpty() || shapeArr->rankOf() > 1 ||
-              shapeArr->lengthOf() != outRank ||
-              (shapeArr->rankOf() == 1 && shapeArr->strideAt(0) != 1) ||
-              (shapeArr->dataType() != DataType::INT64 && shapeArr->dataType() != DataType::INT32)) {
-            shapeMatches = false;
-          } else {
-            int negOnes = 0;
-            const bool isI64 = (shapeArr->dataType() == DataType::INT64);
-            const LongType* p64 = isI64 ? shapeArr->bufferAsT<LongType>() : nullptr;
-            const int32_t* p32 = isI64 ? nullptr : shapeArr->bufferAsT<int32_t>();
-            for (int d = 0; d < outRank; ++d) {
-              const LongType req = isI64 ? p64[d] : static_cast<LongType>(p32[d]);
-              if (req == -1) {
-                if (++negOnes > 1) {
+      const char vc0 = slot.ident.opName.empty() ? '\0' : slot.ident.opName[0];
+      if (vc0 == 'r' && (slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy")) {
+        const int outSi = slot.wiring.outputSlotIndices[0];
+        const int in0Src = slot.wiring.inputSourceIndices[0];
+        NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+        NDArray* in0Arr =
+            (in0Src < 0)
+                ? ((-(in0Src + 1) < numExt) ? externalArrays[-(in0Src + 1)] : nullptr)
+                : ((in0Src < totalOutputSlots_) ? outputSlots_[in0Src] : nullptr);
+        if (outArr != nullptr && in0Arr != nullptr && in0Arr->dataBuffer() != nullptr &&
+            outArr->dataBuffer() == in0Arr->dataBuffer() &&
+            outArr->offset() == in0Arr->offset() &&
+            outArr->lengthOf() == in0Arr->lengthOf() &&
+            shape::equalsStrict(outArr->shapeInfo(), slot.shapeCache.cachedOutputShapes[0])) {
+          bool shapeMatches = true;
+          if (slot.wiring.numInputs >= 2) {
+            const int in1Src = slot.wiring.inputSourceIndices[1];
+            NDArray* shapeArr =
+                (in1Src < 0)
+                    ? ((-(in1Src + 1) < numExt) ? externalArrays[-(in1Src + 1)] : nullptr)
+                    : ((in1Src < totalOutputSlots_) ? outputSlots_[in1Src] : nullptr);
+            const int outRank = outArr->rankOf();
+            if (shapeArr == nullptr || shapeArr->isEmpty() || shapeArr->rankOf() > 1 ||
+                shapeArr->lengthOf() != outRank ||
+                (shapeArr->rankOf() == 1 && shapeArr->strideAt(0) != 1) ||
+                (shapeArr->dataType() != DataType::INT64 && shapeArr->dataType() != DataType::INT32)) {
+              shapeMatches = false;
+            } else {
+              int negOnes = 0;
+              const bool isI64 = (shapeArr->dataType() == DataType::INT64);
+              const LongType* p64 = isI64 ? shapeArr->bufferAsT<LongType>() : nullptr;
+              const int32_t* p32 = isI64 ? nullptr : shapeArr->bufferAsT<int32_t>();
+              for (int d = 0; d < outRank; ++d) {
+                const LongType req = isI64 ? p64[d] : static_cast<LongType>(p32[d]);
+                if (req == -1) {
+                  if (++negOnes > 1) {
+                    shapeMatches = false;
+                    break;
+                  }
+                } else if (req <= 0 || req != outArr->sizeAt(d)) {
                   shapeMatches = false;
                   break;
                 }
-              } else if (req <= 0 || req != outArr->sizeAt(d)) {
-                shapeMatches = false;
-                break;
               }
             }
           }
+          if (shapeMatches) {
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+            slot.bumpGeneration();
+            return Status::OK;
+          }
         }
-        if (shapeMatches) {
-          dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
-          slot.bumpGeneration();
-          return Status::OK;
+      } else if ((vc0 == 'e' && slot.ident.opName == "expand_dims") ||
+                 (vc0 == 'p' && slot.ident.opName == "permute") ||
+                 (vc0 == 's' && slot.ident.opName == "squeeze")) {
+        const int outSi = slot.wiring.outputSlotIndices[0];
+        const int in0Src = slot.wiring.inputSourceIndices[0];
+        NDArray* outArr = (outSi >= 0 && outSi < totalOutputSlots_) ? outputSlots_[outSi] : nullptr;
+        NDArray* in0Arr =
+            (in0Src < 0)
+                ? ((-(in0Src + 1) < numExt) ? externalArrays[-(in0Src + 1)] : nullptr)
+                : ((in0Src < totalOutputSlots_) ? outputSlots_[in0Src] : nullptr);
+        if (outArr != nullptr && in0Arr != nullptr && in0Arr->dataBuffer() != nullptr &&
+            outArr->dataBuffer() == in0Arr->dataBuffer() &&
+            outArr->offset() == in0Arr->offset() &&
+            outArr->lengthOf() == in0Arr->lengthOf() &&
+            outArr->dataType() == in0Arr->dataType() &&
+            shape::equalsStrict(outArr->shapeInfo(), slot.shapeCache.cachedOutputShapes[0])) {
+          bool viewVerified = false;
+          if (vc0 == 'e') {
+            const int inRank = in0Arr->rankOf();
+            const int outRank = outArr->rankOf();
+            bool haveAxis = false;
+            LongType axis = 0;
+            if (slot.args.numIArgs >= 1 && slot.args.iArgs != nullptr) {
+              axis = slot.args.iArgs[0];
+              haveAxis = true;
+            } else if (slot.wiring.numInputs >= 2) {
+              const int in1Src = slot.wiring.inputSourceIndices[1];
+              NDArray* axArr =
+                  (in1Src < 0)
+                      ? ((-(in1Src + 1) < numExt) ? externalArrays[-(in1Src + 1)] : nullptr)
+                      : ((in1Src < totalOutputSlots_) ? outputSlots_[in1Src] : nullptr);
+              if (axArr != nullptr && !axArr->isEmpty() && axArr->lengthOf() == 1 &&
+                  axArr->buffer() != nullptr &&
+                  (axArr->dataType() == DataType::INT64 || axArr->dataType() == DataType::INT32)) {
+                axis = (axArr->dataType() == DataType::INT64)
+                           ? *axArr->bufferAsT<LongType>()
+                           : static_cast<LongType>(*axArr->bufferAsT<int32_t>());
+                haveAxis = true;
+              }
+            }
+            if (haveAxis) {
+              if (axis < 0) axis += outRank;
+              if (outRank == inRank + 1 && axis >= 0 && axis < outRank &&
+                  outArr->sizeAt(static_cast<int>(axis)) == 1) {
+                viewVerified = true;
+                for (int id = 0, od = 0; id < inRank; ++id, ++od) {
+                  if (od == static_cast<int>(axis)) ++od;
+                  if (outArr->sizeAt(od) != in0Arr->sizeAt(id) ||
+                      (in0Arr->sizeAt(id) > 1 && outArr->strideAt(od) != in0Arr->strideAt(id))) {
+                    viewVerified = false;
+                    break;
+                  }
+                }
+              }
+            }
+          } else if (vc0 == 'p' && slot.args.numIArgs == in0Arr->rankOf() && slot.args.iArgs != nullptr) {
+            const int rank = in0Arr->rankOf();
+            if (outArr->rankOf() == rank && rank > 0 && rank <= SD_MAX_RANK) {
+              uint32_t seenMask = 0;
+              viewVerified = true;
+              for (int d = 0; d < rank; ++d) {
+                LongType p = slot.args.iArgs[d];
+                if (p < 0) p += rank;
+                if (p < 0 || p >= rank || (seenMask & (1u << p)) != 0 ||
+                    outArr->sizeAt(d) != in0Arr->sizeAt(static_cast<int>(p)) ||
+                    (in0Arr->sizeAt(static_cast<int>(p)) > 1 &&
+                     outArr->strideAt(d) != in0Arr->strideAt(static_cast<int>(p)))) {
+                  viewVerified = false;
+                  break;
+                }
+                seenMask |= (1u << p);
+              }
+            }
+          } else if (vc0 == 's') {
+            const int inRank = in0Arr->rankOf();
+            const int outRank = outArr->rankOf();
+            if (outRank <= inRank && inRank <= SD_MAX_RANK) {
+              uint32_t squeezeMask = 0;
+              bool maskOk = true;
+              if (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) {
+                for (int k = 0; k < slot.args.numIArgs; ++k) {
+                  LongType ax = slot.args.iArgs[k];
+                  if (ax < 0) ax += inRank;
+                  if (ax < 0 || ax >= inRank || in0Arr->sizeAt(static_cast<int>(ax)) != 1) {
+                    maskOk = false;
+                    break;
+                  }
+                  squeezeMask |= (1u << ax);
+                }
+              } else if (slot.wiring.numInputs >= 2) {
+                const int in1Src = slot.wiring.inputSourceIndices[1];
+                NDArray* axArr =
+                    (in1Src < 0)
+                        ? ((-(in1Src + 1) < numExt) ? externalArrays[-(in1Src + 1)] : nullptr)
+                        : ((in1Src < totalOutputSlots_) ? outputSlots_[in1Src] : nullptr);
+                if (axArr == nullptr || axArr->isEmpty() || axArr->rankOf() > 1 ||
+                    (axArr->rankOf() == 1 && axArr->strideAt(0) != 1) ||
+                    axArr->buffer() == nullptr ||
+                    (axArr->dataType() != DataType::INT64 && axArr->dataType() != DataType::INT32)) {
+                  maskOk = false;
+                } else {
+                  const bool isI64 = (axArr->dataType() == DataType::INT64);
+                  const LongType* p64 = isI64 ? axArr->bufferAsT<LongType>() : nullptr;
+                  const int32_t* p32 = isI64 ? nullptr : axArr->bufferAsT<int32_t>();
+                  for (LongType k = 0; k < axArr->lengthOf(); ++k) {
+                    LongType ax = isI64 ? p64[k] : static_cast<LongType>(p32[k]);
+                    if (ax < 0) ax += inRank;
+                    if (ax < 0 || ax >= inRank || in0Arr->sizeAt(static_cast<int>(ax)) != 1) {
+                      maskOk = false;
+                      break;
+                    }
+                    squeezeMask |= (1u << ax);
+                  }
+                }
+              } else {
+                for (int d = 0; d < inRank; ++d) {
+                  if (in0Arr->sizeAt(d) == 1) squeezeMask |= (1u << d);
+                }
+              }
+              if (maskOk) {
+                int od = 0;
+                viewVerified = true;
+                for (int id = 0; id < inRank; ++id) {
+                  if ((squeezeMask & (1u << id)) != 0) continue;
+                  if (od >= outRank || outArr->sizeAt(od) != in0Arr->sizeAt(id) ||
+                      (in0Arr->sizeAt(id) > 1 && outArr->strideAt(od) != in0Arr->strideAt(id))) {
+                    viewVerified = false;
+                    break;
+                  }
+                  ++od;
+                }
+                if (od != outRank) viewVerified = false;
+              }
+            }
+          }
+          if (viewVerified) {
+            dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+            slot.bumpGeneration();
+            return Status::OK;
+          }
         }
       }
     }
@@ -6066,16 +6209,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   double sbsTotalUs = 0.0;
   if (sbsProfileTiming) sbsTopSteps.reserve(static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1));
 
-  // ── Fused CPU conv1d + residual add in slot-by-slot & FunctionalReplay ───
-  // Mirrors TritonCpuGraphBackend's fused:conv1d_add so jitMode=off / EMULATED_REPLAY
-  // (e.g. Piper HiFi-GAN WaveNet/ResBlock on x86_64 and ARM64 Pi 4B) eliminates
-  // the dead conv1d output DRAM write+read by adding the residual directly inside
-  // fast_conv1d_s1_sgemm / fast_pointwise_sgemm's L1/L2-hot tile epilogue.
-  auto tryRunSbsFusedConv1dAdd = [&](int sConv, int sAdd) -> bool {
+  // ── Fused CPU conv1d + epilogue (residual add OR LeakyReLU) in SBS & FunctionalReplay ─
+  // Mirrors TritonCpuGraphBackend's fused:conv1d_add / fused:conv1d_leakyrelu so
+  // jitMode=off / EMULATED_REPLAY (e.g. Piper HiFi-GAN & Kokoro vocoders on x86_64 and
+  // ARM64 Pi 4B) eliminates dead conv1d output DRAM write+read passes inside the L1/L2-hot
+  // fast_conv1d_s1_sgemm / fast_pointwise_sgemm tile epilogue.
+  auto tryRunSbsFusedConv1dEpilogue = [&](int sConv, int sPost, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
     defined(HAVE_ONEDNN) && HAVE_ONEDNN
     if (executeCount_ < 1 || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
-        sConv < seg.def.startSlot || sAdd != sConv + 1 || sAdd > seg.def.endSlot ||
+        sConv < seg.def.startSlot || sPost != sConv + 1 || sPost > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -6084,46 +6227,57 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
     NativeSlot& convSlot = slots_[sConv];
-    NativeSlot& addSlot = slots_[sAdd];
-    if (convSlot.frozenConstantSlot() || addSlot.frozenConstantSlot() ||
+    NativeSlot& postSlot = slots_[sPost];
+    const bool postIsAdd = (postSlot.ident.opName == "add");
+    const bool postIsLeaky = (postSlot.ident.opName == "leakyrelu");
+    if (convSlot.frozenConstantSlot() || postSlot.frozenConstantSlot() ||
         convSlot.fusedChain.isFusedChainHead || convSlot.fusedChain.isFusedChainTail ||
-        addSlot.fusedChain.isFusedChainHead || addSlot.fusedChain.isFusedChainTail ||
-        convSlot.needsPrezero() || addSlot.needsPrezero() ||
-        convSlot.hasDynamicOutputSize() || addSlot.hasDynamicOutputSize() ||
-        convSlot.flags.ltEpilogueType != 0 || addSlot.flags.ltEpilogueType != 0 ||
-        convSlot.cf.controlFlowType != CF_NONE || addSlot.cf.controlFlowType != CF_NONE ||
-        convSlot.ident.opName != "conv1d" || addSlot.ident.opName != "add") {
+        postSlot.fusedChain.isFusedChainHead || postSlot.fusedChain.isFusedChainTail ||
+        convSlot.needsPrezero() || postSlot.needsPrezero() ||
+        convSlot.hasDynamicOutputSize() || postSlot.hasDynamicOutputSize() ||
+        convSlot.flags.ltEpilogueType != 0 || postSlot.flags.ltEpilogueType != 0 ||
+        convSlot.cf.controlFlowType != CF_NONE || postSlot.cf.controlFlowType != CF_NONE ||
+        convSlot.ident.opName != "conv1d" || (!postIsAdd && !postIsLeaky)) {
       return false;
     }
     if ((contextPool_[sConv] != nullptr && contextPool_[sConv]->engine() != samediff::ENGINE_ANY) ||
-        (contextPool_[sAdd] != nullptr && contextPool_[sAdd]->engine() != samediff::ENGINE_ANY)) {
+        (contextPool_[sPost] != nullptr && contextPool_[sPost]->engine() != samediff::ENGINE_ANY)) {
       return false;
     }
     const auto& wConv = convSlot.wiring;
-    const auto& wAdd = addSlot.wiring;
+    const auto& wPost = postSlot.wiring;
     const auto& aConv = convSlot.args;
     if ((wConv.numInputs != 2 && wConv.numInputs != 3) || wConv.numOutputs != 1 ||
         wConv.inputSourceIndices == nullptr || wConv.outputSlotIndices == nullptr ||
-        wAdd.numInputs != 2 || wAdd.numOutputs != 1 ||
-        wAdd.inputSourceIndices == nullptr || wAdd.outputSlotIndices == nullptr ||
+        wPost.numOutputs != 1 ||
+        wPost.inputSourceIndices == nullptr || wPost.outputSlotIndices == nullptr ||
         aConv.numIArgs < 5 || aConv.iArgs == nullptr) {
       return false;
     }
     const int convOut = wConv.outputSlotIndices[0];
-    const int addOut = wAdd.outputSlotIndices[0];
-    if (convOut < 0 || convOut >= totalOutputSlots_ || addOut < 0 || addOut >= totalOutputSlots_ ||
-        convOut == addOut) {
+    const int postOut = wPost.outputSlotIndices[0];
+    if (convOut < 0 || convOut >= totalOutputSlots_ || postOut < 0 || postOut >= totalOutputSlots_ ||
+        convOut == postOut) {
       return false;
     }
-    const int a0 = wAdd.inputSourceIndices[0];
-    const int a1 = wAdd.inputSourceIndices[1];
     int resSrc = 0;
-    if (a0 == convOut && a1 != convOut) {
-      resSrc = a1;
-    } else if (a1 == convOut && a0 != convOut) {
-      resSrc = a0;
+    float leakyAlpha = 0.01f;
+    if (postIsAdd) {
+      if (wPost.numInputs != 2) return false;
+      const int a0 = wPost.inputSourceIndices[0];
+      const int a1 = wPost.inputSourceIndices[1];
+      if (a0 == convOut && a1 != convOut) {
+        resSrc = a1;
+      } else if (a1 == convOut && a0 != convOut) {
+        resSrc = a0;
+      } else {
+        return false;
+      }
     } else {
-      return false;
+      if (wPost.numInputs != 1 || wPost.inputSourceIndices[0] != convOut) return false;
+      if (postSlot.args.numTArgs >= 1 && postSlot.args.tArgs != nullptr) {
+        leakyAlpha = static_cast<float>(postSlot.args.tArgs[0]);
+      }
     }
     const LongType paddingMode = aConv.iArgs[4];
     const bool isNCW = (aConv.numIArgs > 5 ? aConv.iArgs[5] : 1) == 0;
@@ -6173,14 +6327,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     NDArray* bArr = (wConv.numInputs == 3)
                         ? planSourceArray(wConv.inputSourceIndices[2], externalArrays, numExt, outputSlots_, totalOutputSlots_)
                         : nullptr;
-    NDArray* resArr = planSourceArray(resSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
-    if (xArr == nullptr || wArr == nullptr || resArr == nullptr ||
-        xArr->isEmpty() || wArr->isEmpty() || resArr->isEmpty() ||
+    NDArray* resArr = postIsAdd
+                          ? planSourceArray(resSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_)
+                          : nullptr;
+    if (xArr == nullptr || wArr == nullptr || xArr->isEmpty() || wArr->isEmpty() ||
         xArr->dataType() != DataType::FLOAT32 || wArr->dataType() != DataType::FLOAT32 ||
-        resArr->dataType() != DataType::FLOAT32 ||
         (bArr != nullptr && (bArr->isEmpty() || bArr->dataType() != DataType::FLOAT32)) ||
-        xArr->rankOf() != 3 || wArr->rankOf() != 3 || resArr->rankOf() != 3 ||
-        !shape::isDenseRowMajor(resArr->shapeInfo())) {
+        xArr->rankOf() != 3 || wArr->rankOf() != 3) {
       return false;
     }
     LongType kW = aConv.iArgs[0];
@@ -6190,37 +6343,46 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const LongType pW = aConv.iArgs[2];
     const LongType dW = aConv.iArgs[3];
     if (kW <= 0 || sW != 1 || pW < 0 || dW <= 0) return false;
+    const LongType bS = xArr->sizeAt(0);
     const LongType oC = (wFormat == 0) ? wArr->sizeAt(2) : wArr->sizeAt(0);
     const LongType kEff = (kW - 1) * dW + 1;
     const LongType oW = (xArr->sizeAt(2) + 2 * pW - kEff) / sW + 1;
-    if (oW <= 0 || resArr->sizeAt(0) != xArr->sizeAt(0) ||
-        resArr->sizeAt(1) != oC || resArr->sizeAt(2) != oW) {
-      return false;
+    if (oW <= 0) return false;
+    if (postIsAdd) {
+      if (resArr == nullptr || resArr->isEmpty() || resArr->dataType() != DataType::FLOAT32 ||
+          resArr->rankOf() != 3 || !shape::isDenseRowMajor(resArr->shapeInfo()) ||
+          resArr->sizeAt(0) != bS || resArr->sizeAt(1) != oC || resArr->sizeAt(2) != oW) {
+        return false;
+      }
     }
 
-    NDArray* outArr = outputSlots_[addOut];
+    NDArray* outArr = outputSlots_[postOut];
     if (outArr != nullptr) {
       const bool ownWritable =
           !outArr->isView() &&
           (slotOwnership_ == nullptr ||
-           slotOwnership_[addOut].ownership == BufferOwnership::SLOT_OWNED ||
-           slotOwnership_[addOut].ownership == BufferOwnership::WORKSPACE);
+           slotOwnership_[postOut].ownership == BufferOwnership::SLOT_OWNED ||
+           slotOwnership_[postOut].ownership == BufferOwnership::WORKSPACE);
       if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
-          !outArr->isSameShape(resArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+          outArr->rankOf() != 3 || outArr->sizeAt(0) != bS || outArr->sizeAt(1) != oC ||
+          outArr->sizeAt(2) != oW || !shape::isDenseRowMajor(outArr->shapeInfo())) {
         return false;
       }
     } else {
-      const LongType* wantShape = resArr->shapeInfo();
+      LongType outDims[3] = {bS, oC, oW};
+      const LongType* wantShape =
+          postIsAdd ? resArr->shapeInfo()
+                    : ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', 3, outDims);
       if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
         outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
       }
       if (outArr == nullptr) {
         outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
       }
-      writeOutputSlot(addOut, outArr, "sbs-fused-conv1d-add");
+      writeOutputSlot(postOut, outArr, postIsAdd ? "sbs-fused-conv1d-add" : "sbs-fused-conv1d-leakyrelu");
       if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
-        resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, addOut);
-        auto& info = slotOwnership_[addOut];
+        resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, postOut);
+        auto& info = slotOwnership_[postOut];
         info.deviceId = outArr->dataBuffer()->deviceId();
         info.ownership = BufferOwnership::SLOT_OWNED;
         info.parentSlotIdx = -1;
@@ -6229,21 +6391,26 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
         xArr->dataBuffer() == outArr->dataBuffer() || wArr->dataBuffer() == outArr->dataBuffer() ||
-        resArr->dataBuffer() == outArr->dataBuffer() ||
+        (resArr != nullptr && resArr->dataBuffer() == outArr->dataBuffer()) ||
         (bArr != nullptr && bArr->dataBuffer() == outArr->dataBuffer())) {
       return false;
     }
-    const bool ok = sd::ops::platforms::tryRunOneDnnFast1dConvWithResidualF32(
-        xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat);
+    const bool ok = sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
+        xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+        /*applyLeakyRelu=*/postIsLeaky, leakyAlpha);
     if (!ok) return false;
     outArr->tickWriteHost();
-    dirtySlotGenerations_[addOut] = currentDirtyGeneration_;
+    dirtySlotGenerations_[postOut] = currentDirtyGeneration_;
     convSlot.bumpGeneration();
-    addSlot.bumpGeneration();
+    postSlot.bumpGeneration();
+    if (outLabel != nullptr) {
+      *outLabel = postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu";
+    }
     return true;
 #else
     (void)sConv;
-    (void)sAdd;
+    (void)sPost;
+    (void)outLabel;
     return false;
 #endif
   };
@@ -6255,7 +6422,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   if (!planLifecycle_.isSlotBySlot() && executeCount_ >= 2 && !hasControlFlow_ &&
       functionalHandle != nullptr && functionalHandle->hasReplayProgram()) {
     using FastSlotFn = decltype(executeCpuSlotWithFastPaths);
-    using FusedConvAddFn = decltype(tryRunSbsFusedConv1dAdd);
+    using FusedConvEpFn = decltype(tryRunSbsFusedConv1dEpilogue);
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
     using ReclaimStepFn = decltype(reclaimCpuIntermediatesAfterStep);
 #endif
@@ -6269,7 +6436,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       void* streamValue;
       bool captureActive;
       FastSlotFn* runFastSlot;
-      FusedConvAddFn* tryFusedConvAdd;
+      FusedConvEpFn* tryFusedConvEp;
       const std::vector<FunctionalReplayCommand>* commands;
       size_t cmdCursor;
       int skipSlotIndex;
@@ -6282,7 +6449,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 #endif
     } invocation{
         this, &seg, externalArrays, numExt, stream, segmentStream,
-        streamIsCapturing, &executeCpuSlotWithFastPaths, &tryRunSbsFusedConv1dAdd,
+        streamIsCapturing, &executeCpuSlotWithFastPaths, &tryRunSbsFusedConv1dEpilogue,
         &replayCommands, 0, -1,
         sbsProfileTiming, &sbsOpAgg, &sbsTopSteps, &sbsTotalUs
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
@@ -6371,13 +6538,14 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
           if (call->commands != nullptr && myCmdIdx + 1 < call->commands->size()) {
             const auto& nextCmd = (*call->commands)[myCmdIdx + 1];
+            const char* fusedTag = "fused:conv1d_add";
             if (nextCmd.type == FunctionalReplayCommandType::EXECUTE_SLOT &&
                 nextCmd.slotIndex == command.slotIndex + 1 &&
-                (*call->tryFusedConvAdd)(command.slotIndex, nextCmd.slotIndex)) {
+                (*call->tryFusedConvEp)(command.slotIndex, nextCmd.slotIndex, &fusedTag)) {
               call->skipSlotIndex = nextCmd.slotIndex;
               if (opSanityEnabled(plan->diagnosticExecuteCount())) {
                 recordSlotOpSanity(
-                    "FUNCTIONAL_REPLAY_FUSED_CONV_ADD", call->segment->def.startSlot,
+                    "FUNCTIONAL_REPLAY_FUSED_CONV_EP", call->segment->def.startSlot,
                     nextCmd.slotIndex, plan->slots_, plan->outputSlots_,
                     plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
                     call->captureActive);
@@ -6391,7 +6559,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                 const double us =
                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - cmdT0).count();
                 *(call->totalUs) += us;
-                const std::string fusedLabel = "fused:conv1d_add";
+                const std::string fusedLabel = fusedTag;
                 auto& agg = (*(call->opAgg))[fusedLabel];
                 agg.totalUs += us;
                 if (us > agg.maxUs) agg.maxUs = us;
@@ -6853,18 +7021,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // ── Fused CPU conv1d + residual add (exec >= 1 live SBS / capture) ─
-    if (stepIdx + 1 <= seg.def.endSlot && tryRunSbsFusedConv1dAdd(stepIdx, stepIdx + 1)) {
+    // ── Fused CPU conv1d + epilogue (add / leakyrelu) (exec >= 1 live SBS / capture) ─
+    const char* sbsFusedConvTag = "fused:conv1d_add";
+    if (stepIdx + 1 <= seg.def.endSlot && tryRunSbsFusedConv1dEpilogue(stepIdx, stepIdx + 1, &sbsFusedConvTag)) {
       if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx) ||
           !recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + 1)) {
         DSP_DIAG(EXECUTE,
-                 "FUNCTIONAL_CAPTURE: failed to record fused conv1d+add slots %d-%d",
+                 "FUNCTIONAL_CAPTURE: failed to record fused conv1d epilogue slots %d-%d",
                  stepIdx, stepIdx + 1);
         return Status::BAD_GRAPH;
       }
       if (opSanityEnabled(diagnosticExecuteCount())) {
         recordSlotOpSanity(
-            "SLOT_BY_SLOT_FUSED_CONV_ADD", seg.def.startSlot, stepIdx + 1,
+            "SLOT_BY_SLOT_FUSED_CONV_EP", seg.def.startSlot, stepIdx + 1,
             slots_, outputSlots_, totalOutputSlots_, diagnosticExecuteCount(),
             streamIsCapturing);
       }
@@ -6877,7 +7046,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         const double us =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - sbsStepT0).count();
         sbsTotalUs += us;
-        const std::string fusedLabel = "fused:conv1d_add";
+        const std::string fusedLabel = sbsFusedConvTag;
         auto& agg = sbsOpAgg[fusedLabel];
         agg.totalUs += us;
         if (us > agg.maxUs) agg.maxUs = us;

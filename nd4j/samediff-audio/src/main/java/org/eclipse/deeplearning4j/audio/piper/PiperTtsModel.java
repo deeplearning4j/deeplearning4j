@@ -723,7 +723,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         private String scalesInputName;
         private String speakerIdInputName;
         private String outputName;
-        private boolean optimizeGraph = false;
+        private boolean optimizeGraph = true;
         private int maxPhonemesPerChunk = PiperTokenizer.DEFAULT_MAX_PHONEMES_PER_CHUNK;
         private int inputBucketLength = 0;
         private List<Integer> inputLengthBuckets = Collections.emptyList();
@@ -751,8 +751,8 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
 
         /**
          * Run {@code GraphOptimizer} when loading/importing the model and persist a schema-versioned
-         * cache sidecar alongside {@link #graphCachePath(Path)}. Defaults to {@code false} for Piper
-         * because ONNX import already folds symmetric 1D conv pads.
+         * cache sidecar alongside {@link #graphCachePath(Path)}. Defaults to {@code true} so Piper
+         * fuses all 36 decomposed LayerNorm blocks, folds FFN Pad-&gt;Conv1D ops, and fuses DeConv2D bias.
          */
         public Builder optimizeGraph(boolean optimizeGraph) {
             this.optimizeGraph = optimizeGraph;

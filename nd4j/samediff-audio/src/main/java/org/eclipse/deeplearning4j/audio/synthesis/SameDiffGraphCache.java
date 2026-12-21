@@ -16,7 +16,9 @@ package org.eclipse.deeplearning4j.audio.synthesis;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
+import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
+import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
@@ -124,16 +126,42 @@ public final class SameDiffGraphCache {
         return "false".equals(trimmed) || "0".equals(trimmed) || "off".equals(trimmed);
     }
 
+    private static boolean isExplicitWeightQuantizationRequested() {
+        String weightDtype = System.getProperty(ND4JSystemProperties.OPTIMIZER_WEIGHT_DTYPE);
+        if (weightDtype != null && !weightDtype.trim().isEmpty()) {
+            return ND4JInferenceWeightDataType.fromString(weightDtype) != ND4JInferenceWeightDataType.FLOAT32;
+        }
+        if ("true".equalsIgnoreCase(System.getProperty(ND4JSystemProperties.OPTIMIZER_BF16))) {
+            return true;
+        }
+        String legacyFp16 = System.getProperty(ND4JSystemProperties.OPTIMIZER_FP16);
+        return legacyFp16 != null && "true".equalsIgnoreCase(legacyFp16.trim());
+    }
+
+    private static String effectiveWeightPolicyTag() {
+        if (!isExplicitWeightQuantizationRequested()) {
+            return "fp32-preserved";
+        }
+        return ND4JInferenceWeightDataType.resolve().canonicalName();
+    }
+
     private static SameDiff optimizeAndCloseOriginal(SameDiff original, List<String> requiredOutputs) {
         List<String> outputs = (requiredOutputs != null && !requiredOutputs.isEmpty())
                 ? requiredOutputs
                 : (original.outputs() != null ? original.outputs() : Collections.emptyList());
         int opsBefore = original.getOps().size();
-        SameDiff optimized = GraphOptimizer.optimize(original, outputs);
+        // Audio/TTS synthesis models (Piper VITS/HiFi-GAN, Kokoro ISTFTNet) must preserve FP32
+        // weights by default: silent FP16 downcasting degrades vocoder precision and forces CPU
+        // conv1d/deconv2d off oneDNN and fused epilogue fast paths onto slow mixed-dtype fallbacks.
+        // Only run QuantizationOptimizations when the caller explicitly opts in via weightDtype/fp16/bf16.
+        List<OptimizerSet> passes = isExplicitWeightQuantizationRequested()
+                ? GraphOptimizer.defaultOptimizations()
+                : GraphOptimizer.defaultCorrectnessOptimizations();
+        SameDiff optimized = GraphOptimizer.optimize(original, outputs, passes);
         if (optimized != original) {
             int opsAfter = optimized.getOps().size();
-            log.info("GraphOptimizer ({}) finished: {} -> {} ops",
-                    GraphOptimizer.SCHEMA_VERSION, opsBefore, opsAfter);
+            log.info("GraphOptimizer ({}, weightPolicy={}) finished: {} -> {} ops",
+                    GraphOptimizer.SCHEMA_VERSION, effectiveWeightPolicyTag(), opsBefore, opsAfter);
             original.close();
         }
         return optimized;
@@ -143,6 +171,7 @@ public final class SameDiffGraphCache {
         long size = Files.size(sourceModel);
         long mtime = Files.getLastModifiedTime(sourceModel).toMillis();
         return "schema=" + GraphOptimizer.SCHEMA_VERSION
+                + "\nweightPolicy=" + effectiveWeightPolicyTag()
                 + "\nimportSemantics=" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION
                 + "\nloadSemantics=" + SameDiffSerializer.loadSemanticsVersion()
                 + "\nsourceSize=" + size

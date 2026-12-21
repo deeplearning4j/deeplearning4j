@@ -3606,44 +3606,54 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       }
     }
 
-    // Fused conv1d + residual add (HiFi-GAN / ISTFTNet / WaveNet residual blocks):
+    // Fused conv1d + epilogue (residual add OR LeakyReLU) for HiFi-GAN / ISTFTNet / WaveNet:
     //   native:conv1d(x, w[, bias]) -> compiled:add(convOut, residual)
+    //   native:conv1d(x, w[, bias]) -> compiled:leakyrelu(convOut, alpha)
     // Eliminates the dead convOut DRAM write+read (~89 MB short / ~178 MB long on Kokoro)
-    // by adding residual + bias directly inside fast_conv1d_s1_sgemm / fast_pointwise_sgemm's
-    // L1/L2-hot tile epilogue.
+    // by applying residual add or LeakyReLU directly inside fast_conv1d_s1_sgemm /
+    // fast_pointwise_sgemm's L1/L2-hot tile epilogue.
     if (step.native && nativeExecutor_ != nullptr && stepIdx + 1 < compiledSeg->schedule.size() &&
         slots != nullptr && outputSlots != nullptr) {
       const ScheduleStep& st1 = compiledSeg->schedule[stepIdx + 1];
       const int sConv = step.last;
-      const int sAdd = st1.first;
-      if (!st1.native && st1.first == st1.last && !isSlotFrozenValid(sConv) && !isSlotFrozenValid(sAdd) &&
-          slots[sConv].ident.opName == "conv1d" && slots[sAdd].ident.opName == "add") {
+      const int sPost = st1.first;
+      const bool postIsAdd = (slots[sPost].ident.opName == "add");
+      const bool postIsLeaky = (slots[sPost].ident.opName == "leakyrelu");
+      if (!st1.native && st1.first == st1.last && !isSlotFrozenValid(sConv) && !isSlotFrozenValid(sPost) &&
+          slots[sConv].ident.opName == "conv1d" && (postIsAdd || postIsLeaky)) {
         const auto& wConv = slots[sConv].wiring;
-        const auto& wAdd = slots[sAdd].wiring;
+        const auto& wPost = slots[sPost].wiring;
         const auto& aConv = slots[sConv].args;
         if ((wConv.numInputs == 2 || wConv.numInputs == 3) && wConv.numOutputs == 1 &&
             wConv.inputSourceIndices != nullptr && wConv.outputSlotIndices != nullptr &&
-            wAdd.numInputs == 2 && wAdd.numOutputs == 1 &&
-            wAdd.inputSourceIndices != nullptr && wAdd.outputSlotIndices != nullptr &&
+            wPost.numOutputs == 1 && wPost.inputSourceIndices != nullptr && wPost.outputSlotIndices != nullptr &&
             aConv.numIArgs >= 5 && aConv.iArgs != nullptr) {
           const int convOut = wConv.outputSlotIndices[0];
-          const int addOut = wAdd.outputSlotIndices[0];
-          const int a0 = wAdd.inputSourceIndices[0];
-          const int a1 = wAdd.inputSourceIndices[1];
+          const int postOut = wPost.outputSlotIndices[0];
           int resSrc = 0;
-          bool matchedRes = false;
-          if (a0 == convOut && a1 != convOut) {
-            resSrc = a1;
-            matchedRes = true;
-          } else if (a1 == convOut && a0 != convOut) {
-            resSrc = a0;
-            matchedRes = true;
+          bool matchedPost = false;
+          float leakyAlpha = 0.01f;
+          if (postIsAdd && wPost.numInputs == 2) {
+            const int a0 = wPost.inputSourceIndices[0];
+            const int a1 = wPost.inputSourceIndices[1];
+            if (a0 == convOut && a1 != convOut) {
+              resSrc = a1;
+              matchedPost = true;
+            } else if (a1 == convOut && a0 != convOut) {
+              resSrc = a0;
+              matchedPost = true;
+            }
+          } else if (postIsLeaky && wPost.numInputs == 1 && wPost.inputSourceIndices[0] == convOut) {
+            if (slots[sPost].args.numTArgs >= 1 && slots[sPost].args.tArgs != nullptr) {
+              leakyAlpha = static_cast<float>(slots[sPost].args.tArgs[0]);
+            }
+            matchedPost = true;
           }
           const LongType paddingMode = aConv.iArgs[4];
           const bool isNCW = (aConv.numIArgs > 5 ? aConv.iArgs[5] : 1) == 0;
           const int wFormat = static_cast<int>(aConv.numIArgs > 6 ? aConv.iArgs[6] : 0);
-          if (matchedRes && convOut >= 0 && convOut < totalOutputSlots &&
-              addOut >= 0 && addOut < totalOutputSlots && convOut != addOut &&
+          if (matchedPost && convOut >= 0 && convOut < totalOutputSlots &&
+              postOut >= 0 && postOut < totalOutputSlots && convOut != postOut &&
               paddingMode == 0 && isNCW && wFormat >= 0 && wFormat <= 2) {
             ensurePlanSlotUseCount();
             if (planSlotUseCount[static_cast<size_t>(convOut)] == 1) {
@@ -3659,9 +3669,11 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                   ? planSourceArray(wConv.inputSourceIndices[2], externalInputs, numExternalInputs,
                                                     outputSlots, totalOutputSlots)
                                   : nullptr;
-              NDArray* resArr = planSourceArray(resSrc, externalInputs, numExternalInputs, outputSlots,
-                                                totalOutputSlots);
-              NDArray* outArr = outputSlots[addOut];
+              NDArray* resArr = postIsAdd
+                                    ? planSourceArray(resSrc, externalInputs, numExternalInputs, outputSlots,
+                                                      totalOutputSlots)
+                                    : nullptr;
+              NDArray* outArr = outputSlots[postOut];
               LongType kW = aConv.iArgs[0];
               if (kW <= 0 && wArr != nullptr && wArr->rankOf() == 3) {
                 const int kwAxis = (wFormat == 0) ? 0 : (wFormat == 1 ? 2 : 1);
@@ -3671,24 +3683,25 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               const LongType pW = aConv.iArgs[2];
               const LongType dW = aConv.iArgs[3];
               bool fusedConvOk = false;
-              if (xArr != nullptr && wArr != nullptr && resArr != nullptr && outArr != nullptr &&
+              if (xArr != nullptr && wArr != nullptr && outArr != nullptr &&
+                  (!postIsAdd || (resArr != nullptr && resArr->dataBuffer() != outArr->dataBuffer())) &&
                   xArr->dataBuffer() != outArr->dataBuffer() && wArr->dataBuffer() != outArr->dataBuffer() &&
-                  resArr->dataBuffer() != outArr->dataBuffer() &&
                   (bArr == nullptr || bArr->dataBuffer() != outArr->dataBuffer())) {
                 const auto tf0 = recordProfile ? std::chrono::steady_clock::now()
                                                : std::chrono::steady_clock::time_point{};
-                fusedConvOk = sd::ops::platforms::tryRunOneDnnFast1dConvWithResidualF32(
-                    xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat);
+                fusedConvOk = sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
+                    xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+                    /*applyLeakyRelu=*/postIsLeaky, leakyAlpha);
                 if (fusedConvOk && recordProfile) {
                   const double us =
                       std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tf0).count();
                   totalNativeUs += us;
-                  const std::string label = "fused:conv1d_add";
+                  const std::string label = postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu";
                   auto& agg = opAgg[label];
                   agg.totalUs += us;
                   if (us > agg.maxUs) agg.maxUs = us;
                   ++agg.count;
-                  topSteps.push_back({label, sConv, sAdd, us});
+                  topSteps.push_back({label, sConv, sPost, us});
                 }
               }
               if (fusedConvOk) {

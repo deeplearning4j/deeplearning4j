@@ -28,14 +28,26 @@ namespace platforms {
 
 #if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 // Executes an FP32 NCW stride-1 1D convolution with an optional elementwise residual
-// addition (z = conv1d(x, w, bias) + residual) inside the L1/L2-hot tile epilogue,
-// eliminating the intermediate conv output DRAM write+read when convOut is dead
-// outside the following residual add. Returns false if the call does not satisfy
-// the fast-path preconditions so the caller can fall back cleanly.
-bool tryRunOneDnnFast1dConvWithResidualF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
+// addition and/or LeakyReLU activation (z = act(conv1d(x, w, bias) + residual)) inside
+// the L1/L2-hot tile epilogue, eliminating intermediate conv output DRAM write+read passes
+// when convOut is dead outside the following add/leakyrelu. Returns false if the call does
+// not satisfy the fast-path preconditions so the caller can fall back cleanly.
+bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                            LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
-                                           int weightLayout);
+                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha);
+
+inline bool tryRunOneDnnFast1dConvWithResidualF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
+                                                  LongType kW, LongType sW, LongType pW, LongType dW,
+                                                  bool channelsFirst, int weightLayout) {
+  return tryRunOneDnnFast1dConvWithEpilogueF32(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
+                                               /*applyLeakyRelu=*/false, /*leakyReluAlpha=*/0.0f);
+}
 #else
+inline bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, LongType, LongType,
+                                                  LongType, LongType, bool, int, bool, float) {
+  return false;
+}
+
 inline bool tryRunOneDnnFast1dConvWithResidualF32(NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, LongType, LongType,
                                                   LongType, LongType, bool, int) {
   return false;

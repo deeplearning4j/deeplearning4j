@@ -1940,9 +1940,9 @@ void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
+  const sd::LongType lastDim = y.lengthOf();
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
-  if (lastDim == 0) return;
+  if (lastDim == 0 || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   void* xBuf = x.buffer();
   void* yBuf = y.buffer();
@@ -1952,8 +1952,8 @@ void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
-  if (lastDim == 0) return;
+  const sd::LongType lastDim = y.lengthOf();
+  if (lastDim == 0 || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   void* xBuf = x.buffer();
   void* yBuf = y.buffer();
@@ -1963,9 +1963,9 @@ void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
+  const sd::LongType lastDim = y.lengthOf();
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
-  if (lastDim == 0) return;
+  if (lastDim == 0 || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   void* xBuf = x.buffer();
   void* yBuf = y.buffer();
@@ -1975,8 +1975,8 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
 }
 
 void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z) {
-  const sd::LongType lastDim = x.sizeAt(-1);
-  if (lastDim == 0) return;
+  const sd::LongType lastDim = y.lengthOf();
+  if (lastDim == 0 || (x.lengthOf() % lastDim) != 0) return;
   const sd::LongType numRows = x.lengthOf() / lastDim;
   void* xBuf = x.buffer();
   void* yBuf = y.buffer();
@@ -2215,6 +2215,326 @@ void fusedDivideRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {
     return;
   }
   BUILD_SINGLE_SELECTOR(x.dataType(), divideRowBroadcast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+//////////////////////////////////////////////////////////////////////////
+// General row-wise SIMD broadcast (arbitrary right-aligned ranks & strides,
+// outer-product [...,M,1] op [...,1,N], dense row-major output z)
+
+template <typename T, StridedBinOp_ Op>
+static void binaryBroadcastGeneralImpl_(const void* vx, const void* vy, void* vz,
+                                        const sd::LongType* zShape, const sd::LongType* xS,
+                                        const sd::LongType* yS, int zRank, sd::LongType totalElems) {
+  const T* xBase = reinterpret_cast<const T*>(vx);
+  const T* yBase = reinterpret_cast<const T*>(vy);
+  T* zBase = reinterpret_cast<T*>(vz);
+  const sd::LongType innerLen = zShape[zRank - 1];
+  if (innerLen <= 0 || totalElems <= 0) return;
+  const sd::LongType numRows = totalElems / innerLen;
+  const int outerRank = zRank - 1;
+  const sd::LongType xInner = xS[zRank - 1];
+  const sd::LongType yInner = yS[zRank - 1];
+
+  const bool useAvx2F32 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float>::value && bfHasAvx2_();
+#else
+      false;
+#endif
+  const bool useAvx2F16 =
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      std::is_same<T, float16>::value && bfHasAvx2F16c_();
+#else
+      false;
+#endif
+
+  auto runRowRange = [&](sd::LongType rStart, sd::LongType rStop) {
+    sd::LongType coords[SD_MAX_RANK];
+    sd::LongType xOff = 0;
+    sd::LongType yOff = 0;
+    if (outerRank > 0) {
+      INDEX2COORDS(rStart, outerRank, zShape, coords);
+      for (int d = 0; d < outerRank; ++d) {
+        xOff += coords[d] * xS[d];
+        yOff += coords[d] * yS[d];
+      }
+    }
+    for (sd::LongType row = rStart; row < rStop; ++row) {
+      const T* xRow = xBase + xOff;
+      const T* yRow = yBase + yOff;
+      T* zRow = zBase + row * innerLen;
+
+      if (xInner == 1 && yInner == 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if constexpr (std::is_same<T, float>::value) {
+          if (useAvx2F32) {
+            if constexpr (Op == StridedBinOp_::ADD) addContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+            else if constexpr (Op == StridedBinOp_::SUB) subContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+            else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+            else divContigRangeAvx2F32_(xRow, yRow, zRow, 0, innerLen);
+            goto advance_odometer;
+          }
+        } else if constexpr (std::is_same<T, float16>::value) {
+          if (useAvx2F16) {
+            if constexpr (Op == StridedBinOp_::ADD) addContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+            else if constexpr (Op == StridedBinOp_::SUB) subContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+            else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+            else divContigRangeAvx2F16_(xRow, yRow, zRow, 0, innerLen);
+            goto advance_odometer;
+          }
+        }
+#elif defined(__aarch64__)
+        if constexpr (std::is_same<T, float>::value) {
+          if constexpr (Op == StridedBinOp_::ADD) addContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::SUB) subContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else divContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          goto advance_odometer;
+        }
+#endif
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yRow[i];
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yRow[i];
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yRow[i];
+          else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yRow[i]);
+        }
+      } else if (xInner == 1 && yInner == 0) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if constexpr (std::is_same<T, float>::value) {
+          if (useAvx2F32) {
+            if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F32_(xRow, yRow, zRow, 0, 1, innerLen);
+            else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeAvx2F32_(xRow, yRow, zRow, 0, 1, innerLen);
+            else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F32_(xRow, yRow, zRow, 0, 1, innerLen);
+            else divRowBroadcastRangeAvx2F32_(xRow, yRow, zRow, 0, 1, innerLen);
+            goto advance_odometer;
+          }
+        } else if constexpr (std::is_same<T, float16>::value) {
+          if (useAvx2F16) {
+            if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F16_(xRow, yRow, zRow, 0, 1, innerLen);
+            else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeAvx2F16_(xRow, yRow, zRow, 0, 1, innerLen);
+            else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeAvx2F16_(xRow, yRow, zRow, 0, 1, innerLen);
+            else divRowBroadcastRangeAvx2F16_(xRow, yRow, zRow, 0, 1, innerLen);
+            goto advance_odometer;
+          }
+        }
+#elif defined(__aarch64__)
+        if constexpr (std::is_same<T, float>::value) {
+          if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeNeonF32_(xRow, yRow, zRow, 0, 1, innerLen);
+          else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeNeonF32_(xRow, yRow, zRow, 0, 1, innerLen);
+          else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeNeonF32_(xRow, yRow, zRow, 0, 1, innerLen);
+          else divRowBroadcastRangeNeonF32_(xRow, yRow, zRow, 0, 1, innerLen);
+          goto advance_odometer;
+        }
+#endif
+        const T sy = *yRow;
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + sy;
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - sy;
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * sy;
+          else zRow[i] = sd::math::sd_quotient<T>(xRow[i], sy);
+        }
+      } else if (xInner == 0 && yInner == 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if constexpr ((Op == StridedBinOp_::ADD || Op == StridedBinOp_::MUL) && std::is_same<T, float>::value) {
+          if (useAvx2F32) {
+            if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F32_(yRow, xRow, zRow, 0, 1, innerLen);
+            else mulRowBroadcastRangeAvx2F32_(yRow, xRow, zRow, 0, 1, innerLen);
+            goto advance_odometer;
+          }
+        } else if constexpr ((Op == StridedBinOp_::ADD || Op == StridedBinOp_::MUL) && std::is_same<T, float16>::value) {
+          if (useAvx2F16) {
+            if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeAvx2F16_(yRow, xRow, zRow, 0, 1, innerLen);
+            else mulRowBroadcastRangeAvx2F16_(yRow, xRow, zRow, 0, 1, innerLen);
+            goto advance_odometer;
+          }
+        }
+#elif defined(__aarch64__)
+        if constexpr ((Op == StridedBinOp_::ADD || Op == StridedBinOp_::MUL) && std::is_same<T, float>::value) {
+          if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeNeonF32_(yRow, xRow, zRow, 0, 1, innerLen);
+          else mulRowBroadcastRangeNeonF32_(yRow, xRow, zRow, 0, 1, innerLen);
+          goto advance_odometer;
+        }
+#endif
+        const T sx = *xRow;
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = sx + yRow[i];
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = sx - yRow[i];
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = sx * yRow[i];
+          else zRow[i] = sd::math::sd_quotient<T>(sx, yRow[i]);
+        }
+      } else if (xInner == 0 && yInner == 0) {
+        const T val = [&]() -> T {
+          if constexpr (Op == StridedBinOp_::ADD) return (*xRow) + (*yRow);
+          else if constexpr (Op == StridedBinOp_::SUB) return (*xRow) - (*yRow);
+          else if constexpr (Op == StridedBinOp_::MUL) return (*xRow) * (*yRow);
+          else return sd::math::sd_quotient<T>(*xRow, *yRow);
+        }();
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = val;
+      } else {
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          const T xv = xRow[i * xInner];
+          const T yv = yRow[i * yInner];
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xv + yv;
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xv - yv;
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xv * yv;
+          else zRow[i] = sd::math::sd_quotient<T>(xv, yv);
+        }
+      }
+
+    advance_odometer:
+      for (int d = outerRank - 1; d >= 0; --d) {
+        if (++coords[d] < zShape[d]) {
+          xOff += xS[d];
+          yOff += yS[d];
+          break;
+        }
+        coords[d] = 0;
+        xOff -= (zShape[d] - 1) * xS[d];
+        yOff -= (zShape[d] - 1) * yS[d];
+      }
+    }
+  };
+
+  if (numRows <= 1 || totalElems <= 8192) {
+    runRowRange(0, numRows);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, innerLen));
+    const int nW = static_cast<int>(bfPhysicalThreads_(numRows, minRows));
+    bool ranSpin = false;
+    if (nW >= 2) {
+      struct GenBcastCtx {
+        decltype(&runRowRange) fn;
+        sd::LongType numRows;
+        int workers;
+      } gctx{&runRowRange, numRows, nW};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<GenBcastCtx*>(raw);
+        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->numRows) / c->workers;
+        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->workers;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                    ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinTask, &gctx)
+                    : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                       sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &gctx));
+    }
+    if (!ranSpin) {
+      auto rowFunc = PRAGMA_THREADS_FOR { runRowRange(start, stop); };
+      samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, nW);
+    }
+  }
+}
+
+template <typename T>
+static void addBroadcastGeneral_(const void* vx, const void* vy, void* vz, const sd::LongType* zShape,
+                                 const sd::LongType* xS, const sd::LongType* yS, int zRank, sd::LongType totalElems) {
+  binaryBroadcastGeneralImpl_<T, StridedBinOp_::ADD>(vx, vy, vz, zShape, xS, yS, zRank, totalElems);
+}
+template <typename T>
+static void subBroadcastGeneral_(const void* vx, const void* vy, void* vz, const sd::LongType* zShape,
+                                 const sd::LongType* xS, const sd::LongType* yS, int zRank, sd::LongType totalElems) {
+  binaryBroadcastGeneralImpl_<T, StridedBinOp_::SUB>(vx, vy, vz, zShape, xS, yS, zRank, totalElems);
+}
+template <typename T>
+static void mulBroadcastGeneral_(const void* vx, const void* vy, void* vz, const sd::LongType* zShape,
+                                 const sd::LongType* xS, const sd::LongType* yS, int zRank, sd::LongType totalElems) {
+  binaryBroadcastGeneralImpl_<T, StridedBinOp_::MUL>(vx, vy, vz, zShape, xS, yS, zRank, totalElems);
+}
+template <typename T>
+static void divBroadcastGeneral_(const void* vx, const void* vy, void* vz, const sd::LongType* zShape,
+                                 const sd::LongType* xS, const sd::LongType* yS, int zRank, sd::LongType totalElems) {
+  binaryBroadcastGeneralImpl_<T, StridedBinOp_::DIV>(vx, vy, vz, zShape, xS, yS, zRank, totalElems);
+}
+
+static bool prepareGeneralBroadcast_(NDArray& x, NDArray& y, NDArray& z, sd::LongType (&zShapeOut)[SD_MAX_RANK],
+                                     sd::LongType (&xSOut)[SD_MAX_RANK], sd::LongType (&ySOut)[SD_MAX_RANK],
+                                     int& zRankOut, sd::LongType& totalElemsOut) {
+  if (x.isEmpty() || y.isEmpty() || z.isEmpty()) return false;
+  const DataType dt = x.dataType();
+  if (dt != y.dataType() || dt != z.dataType() || dt == DataType::BOOL) return false;
+  if (!(DataTypeUtils::isR(dt) || DataTypeUtils::isZ(dt))) return false;
+  if (!shape::isDenseRowMajor(z.shapeInfo())) return false;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr) return false;
+  if (xBuf == zBuf || yBuf == zBuf) return false;
+
+  const auto* xSI = x.shapeInfo();
+  const auto* ySI = y.shapeInfo();
+  const auto* zSI = z.shapeInfo();
+  const int xRank = shape::rank(xSI);
+  const int yRank = shape::rank(ySI);
+  const int zRank = shape::rank(zSI);
+  if (zRank < 1 || zRank > SD_MAX_RANK || xRank < 0 || xRank > zRank || yRank < 0 || yRank > zRank) return false;
+  const sd::LongType totalElems = shape::length(zSI);
+  if (totalElems <= 0) return false;
+
+  const sd::LongType* xShape = shape::shapeOf(xSI);
+  const sd::LongType* yShape = shape::shapeOf(ySI);
+  const sd::LongType* zShape = shape::shapeOf(zSI);
+  const sd::LongType* xStride = shape::stride(xSI);
+  const sd::LongType* yStride = shape::stride(ySI);
+  const int xPad = zRank - xRank;
+  const int yPad = zRank - yRank;
+
+  for (int d = 0; d < zRank; ++d) {
+    const sd::LongType zd = zShape[d];
+    if (zd <= 0) return false;
+    const sd::LongType xd = (d < xPad) ? 1 : xShape[d - xPad];
+    const sd::LongType yd = (d < yPad) ? 1 : yShape[d - yPad];
+    if ((xd != zd && xd != 1) || (yd != zd && yd != 1)) return false;
+    zShapeOut[d] = zd;
+    xSOut[d] = (d < xPad || xd == 1) ? 0 : xStride[d - xPad];
+    ySOut[d] = (d < yPad || yd == 1) ? 0 : yStride[d - yPad];
+  }
+  zRankOut = zRank;
+  totalElemsOut = totalElems;
+  return true;
+}
+
+bool tryFusedAddBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z) {
+  sd::LongType zShape[SD_MAX_RANK], xS[SD_MAX_RANK], yS[SD_MAX_RANK];
+  int zRank = 0;
+  sd::LongType totalElems = 0;
+  if (!prepareGeneralBroadcast_(x, y, z, zShape, xS, yS, zRank, totalElems)) return false;
+  BUILD_SINGLE_SELECTOR(x.dataType(), addBroadcastGeneral_,
+                        (x.buffer(), y.buffer(), z.buffer(), zShape, xS, yS, zRank, totalElems), SD_NUMERIC_TYPES);
+  return true;
+}
+
+bool tryFusedSubtractBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z) {
+  sd::LongType zShape[SD_MAX_RANK], xS[SD_MAX_RANK], yS[SD_MAX_RANK];
+  int zRank = 0;
+  sd::LongType totalElems = 0;
+  if (!prepareGeneralBroadcast_(x, y, z, zShape, xS, yS, zRank, totalElems)) return false;
+  BUILD_SINGLE_SELECTOR(x.dataType(), subBroadcastGeneral_,
+                        (x.buffer(), y.buffer(), z.buffer(), zShape, xS, yS, zRank, totalElems), SD_NUMERIC_TYPES);
+  return true;
+}
+
+bool tryFusedMultiplyBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z) {
+  sd::LongType zShape[SD_MAX_RANK], xS[SD_MAX_RANK], yS[SD_MAX_RANK];
+  int zRank = 0;
+  sd::LongType totalElems = 0;
+  if (!prepareGeneralBroadcast_(x, y, z, zShape, xS, yS, zRank, totalElems)) return false;
+  BUILD_SINGLE_SELECTOR(x.dataType(), mulBroadcastGeneral_,
+                        (x.buffer(), y.buffer(), z.buffer(), zShape, xS, yS, zRank, totalElems), SD_NUMERIC_TYPES);
+  return true;
+}
+
+bool tryFusedDivideBroadcastGeneral(NDArray& x, NDArray& y, NDArray& z) {
+  sd::LongType zShape[SD_MAX_RANK], xS[SD_MAX_RANK], yS[SD_MAX_RANK];
+  int zRank = 0;
+  sd::LongType totalElems = 0;
+  if (!prepareGeneralBroadcast_(x, y, z, zShape, xS, yS, zRank, totalElems)) return false;
+  BUILD_SINGLE_SELECTOR(x.dataType(), divBroadcastGeneral_,
+                        (x.buffer(), y.buffer(), z.buffer(), zShape, xS, yS, zRank, totalElems), SD_NUMERIC_TYPES);
+  return true;
 }
 
 }  // namespace helpers
