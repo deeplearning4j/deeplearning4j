@@ -581,7 +581,15 @@ public:
             !KernelSelectionEnvironment::isEngineDisabled(samediff::ENGINE_CPU) &&
             !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
             sd::Environment::getInstance().core().helperEnginePriorityOrder().empty()) {
-            return false;
+            // oneDNN does not admit DOUBLE softmax/log_softmax; keep CPU-MLIR active for
+            // DOUBLE softmax/log_softmax while deferring FLOAT/HALF/BFLOAT16 to oneDNN.
+            NDArray* in0 = block.isFastPath()
+                               ? (block.fastpath_in().empty() ? nullptr : block.fastpath_in()[0])
+                               : (block.width() > 0 && block.variable(0) != nullptr ? block.variable(0)->getNDArray() : nullptr);
+            const bool keepMlirDoubleSoftmax =
+                (_identity.opName == "softmax" || _identity.opName == "log_softmax") &&
+                in0 != nullptr && in0->dataType() == DataType::DOUBLE;
+            if (!keepMlirDoubleSoftmax) return false;
         }
         auto outputs = eagerOutputs(*this, block, outputCount(block));
         if (outputs.empty() || outputs[0] == nullptr || !_identity.rejection.empty() ||

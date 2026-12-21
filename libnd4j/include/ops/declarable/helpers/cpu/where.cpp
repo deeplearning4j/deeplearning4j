@@ -26,6 +26,7 @@
 #include <execution/Threads.h>
 #include <helpers/shape.h>
 #include <system/Environment.h>
+#include <system/openmp_pragmas.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -262,6 +263,152 @@ static void whereElementWiseTyped(const uint8_t* cond, NDArray& condition, NDArr
   const LongType* xStride = shape::stride(xShapeInfo);
   const LongType* yStride = shape::stride(yShapeInfo);
   const LongType* zStride = shape::stride(zShapeInfo);
+
+  // Fast path 3: general dense C-order broadcast select (e.g. Transformer attention masks
+  // cond=[1,1,T,T], x=[1,H,T,T], y=[] -> z=[1,H,T,T]). Coalesces contiguous trailing dims and
+  // executes pure SIMD inner loops with zero per-element INDEX2COORDS/COORDS2INDEX.
+  if (!selectSlices && xyzDenseC && zRank >= 1 && zRank <= SD_MAX_RANK && condRank <= zRank && xRank <= zRank &&
+      yRank <= zRank) {
+    if (zLen == 1) {
+      zBuf[0] = cond[0] ? xBuf[0] : yBuf[0];
+      return;
+    }
+    LongType condDenseStr[SD_MAX_RANK];
+    LongType xDenseStr[SD_MAX_RANK];
+    LongType yDenseStr[SD_MAX_RANK];
+    if (condRank > 0) {
+      condDenseStr[condRank - 1] = 1;
+      for (LongType k = condRank - 2; k >= 0; --k) condDenseStr[k] = condDenseStr[k + 1] * condShape[k + 1];
+    }
+    if (xRank > 0) {
+      xDenseStr[xRank - 1] = 1;
+      for (LongType k = xRank - 2; k >= 0; --k) xDenseStr[k] = xDenseStr[k + 1] * xShape[k + 1];
+    }
+    if (yRank > 0) {
+      yDenseStr[yRank - 1] = 1;
+      for (LongType k = yRank - 2; k >= 0; --k) yDenseStr[k] = yDenseStr[k + 1] * yShape[k + 1];
+    }
+
+    LongType cEff[SD_MAX_RANK];
+    LongType xEff[SD_MAX_RANK];
+    LongType yEff[SD_MAX_RANK];
+    for (LongType d = 0; d < zRank; ++d) {
+      const LongType ci = d - (zRank - condRank);
+      const LongType xi = d - (zRank - xRank);
+      const LongType yi = d - (zRank - yRank);
+      cEff[d] = (ci < 0 || condShape[ci] == 1) ? 0 : condDenseStr[ci];
+      xEff[d] = (xi < 0 || xShape[xi] == 1) ? 0 : xDenseStr[xi];
+      yEff[d] = (yi < 0 || yShape[yi] == 1) ? 0 : yDenseStr[yi];
+    }
+
+    LongType lastDim = zRank - 1;
+    while (lastDim > 0 && zShape[lastDim] == 1) --lastDim;
+
+    LongType innerLen = zShape[lastDim];
+    const LongType cS = cEff[lastDim];
+    const LongType xS = xEff[lastDim];
+    const LongType yS = yEff[lastDim];
+    LongType splitDim = lastDim - 1;
+    while (splitDim >= 0) {
+      if (zShape[splitDim] == 1) {
+        --splitDim;
+        continue;
+      }
+      const bool cOk = (cS == 0) ? (cEff[splitDim] == 0) : (cEff[splitDim] == innerLen);
+      const bool xOk = (xS == 0) ? (xEff[splitDim] == 0) : (xEff[splitDim] == innerLen);
+      const bool yOk = (yS == 0) ? (yEff[splitDim] == 0) : (yEff[splitDim] == innerLen);
+      if (cOk && xOk && yOk) {
+        innerLen *= zShape[splitDim];
+        --splitDim;
+      } else {
+        break;
+      }
+    }
+
+    LongType oShape[SD_MAX_RANK];
+    LongType oCStr[SD_MAX_RANK];
+    LongType oXStr[SD_MAX_RANK];
+    LongType oYStr[SD_MAX_RANK];
+    LongType oCount = 0;
+    for (LongType d = 0; d <= splitDim; ++d) {
+      if (zShape[d] > 1) {
+        oShape[oCount] = zShape[d];
+        oCStr[oCount] = cEff[d];
+        oXStr[oCount] = xEff[d];
+        oYStr[oCount] = yEff[d];
+        ++oCount;
+      }
+    }
+
+    const LongType numRows = zLen / innerLen;
+    const LongType chunkLen = (numRows < 16 && innerLen >= 4096) ? 2048 : innerLen;
+    const LongType chunksPerRow = (innerLen + chunkLen - 1) / chunkLen;
+    const LongType totalTasks = numRows * chunksPerRow;
+
+    whereRunSpinOrParallel_(totalTasks, totalBytes, [=](LongType tStart, LongType tStop) {
+      for (LongType t = tStart; t < tStop; ++t) {
+        const LongType row = t / chunksPerRow;
+        const LongType chunkIdx = t - row * chunksPerRow;
+        const LongType j0 = chunkIdx * chunkLen;
+        const LongType j1 = std::min<LongType>(innerLen, j0 + chunkLen);
+        const LongType len = j1 - j0;
+
+        LongType rem = row;
+        LongType cBase = 0;
+        LongType xBase = 0;
+        LongType yBase = 0;
+        for (LongType k = oCount - 1; k >= 0; --k) {
+          const LongType dim = oShape[k];
+          const LongType coord = rem % dim;
+          rem /= dim;
+          cBase += coord * oCStr[k];
+          xBase += coord * oXStr[k];
+          yBase += coord * oYStr[k];
+        }
+
+        X* __restrict zRow = zBuf + row * innerLen + j0;
+        if (cS == 0) {
+          if (cond[cBase]) {
+            if (xS != 0) {
+              std::memcpy(zRow, xBuf + xBase + j0, static_cast<size_t>(len) * sizeof(X));
+            } else {
+              std::fill_n(zRow, len, xBuf[xBase]);
+            }
+          } else {
+            if (yS != 0) {
+              std::memcpy(zRow, yBuf + yBase + j0, static_cast<size_t>(len) * sizeof(X));
+            } else {
+              std::fill_n(zRow, len, yBuf[yBase]);
+            }
+          }
+        } else {
+          const uint8_t* __restrict cRow = cond + cBase + j0;
+          if (xS != 0 && yS == 0) {
+            const X* __restrict xRow = xBuf + xBase + j0;
+            const X yVal = yBuf[yBase];
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < len; ++j) zRow[j] = cRow[j] ? xRow[j] : yVal;
+          } else if (xS == 0 && yS != 0) {
+            const X xVal = xBuf[xBase];
+            const X* __restrict yRow = yBuf + yBase + j0;
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < len; ++j) zRow[j] = cRow[j] ? xVal : yRow[j];
+          } else if (xS != 0 && yS != 0) {
+            const X* __restrict xRow = xBuf + xBase + j0;
+            const X* __restrict yRow = yBuf + yBase + j0;
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < len; ++j) zRow[j] = cRow[j] ? xRow[j] : yRow[j];
+          } else {
+            const X xVal = xBuf[xBase];
+            const X yVal = yBuf[yBase];
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < len; ++j) zRow[j] = cRow[j] ? xVal : yVal;
+          }
+        }
+      }
+    });
+    return;
+  }
 
   whereRunSpinOrParallel_(zLen, totalBytes, [=](LongType start, LongType stop) {
     for (LongType i = start; i < stop; ++i) {

@@ -10,6 +10,7 @@
 #include <ops/declarable/helpers/cpu/RowBlockFold.h>
 #include <ops/op_types.h>
 #include <system/Environment.h>
+#include <system/openmp_pragmas.h>
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
@@ -58,8 +59,15 @@ SD_INLINE void boundedRow(const T* input, LongType inputStride, T* output, LongT
   const AccT maximum =
       logarithmic ? kernelspec::logSoftmaxMax(lane, folded) : kernelspec::rowSoftmaxMax(lane, folded);
 
-  auto exponentialOf = [&](LongType j) {
+  auto exponentialOf = [&](LongType j) -> AccT {
     const AccT value = static_cast<AccT>(input[j * inputStride]);
+    // Exact short-circuit matching kernelspec::softmaxWeightRule (OnlineSoftmaxTemplates.h):
+    // avoids calling sd_exp on masked (-inf / -1e4) keys and on value == maximum while
+    // preserving NaN payloads and bit-exact IEEE-754 results for every finite/non-finite input.
+    if (value == lane.negativeInfinity()) return static_cast<AccT>(0);
+    const AccT shift = value - maximum;
+    if (shift < static_cast<AccT>(-kernelspec::kSoftmaxExpDomain)) return static_cast<AccT>(0);
+    if (value == maximum) return static_cast<AccT>(1);
     return logarithmic ? kernelspec::logSoftmaxExponential(lane, value, maximum)
                        : kernelspec::rowSoftmaxExponential(lane, value, maximum);
   };
@@ -82,6 +90,15 @@ SD_INLINE void boundedRow(const T* input, LongType inputStride, T* output, LongT
           kernelspec::logSoftmaxOutput(lane, static_cast<AccT>(input[j * inputStride]), maximum, logSum));
   } else {
     sum = kernelspec::rowSoftmaxSumFloor(lane, sum);
+    if constexpr (std::is_same<T, AccT>::value) {
+      if (outputStride == 1) {
+        PRAGMA_OMP_SIMD
+        for (LongType j = 0; j < length; ++j) {
+          output[j] = output[j] / sum;
+        }
+        return;
+      }
+    }
     for (LongType j = 0; j < length; ++j) {
       AccT exponential;
       if constexpr (std::is_same<T, AccT>::value)

@@ -60,6 +60,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -68,6 +69,12 @@
 #include <vector>
 
 namespace sd {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+#endif
 namespace ops {
 namespace platforms {
 namespace vendorfixup {
@@ -209,46 +216,123 @@ void fixupRowsAliasSafe(NDArray& x, NDArray& z, int axis, RowTrusted rowTrusted,
   const T* xp = x.bufferAsT<T>();
   T* zp = z.bufferAsT<T>();
 
+  const LongType totalElems = count * length;
+  auto runRowRange = [&](LongType numItems, auto&& bodyFn) {
+    if (numItems <= 0) return;
+    if (numItems <= 1 || totalElems <= 2048) {
+      bodyFn(0, numItems);
+      return;
+    }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+    using BodyT = typename std::remove_reference<decltype(bodyFn)>::type;
+    struct FixupSpinCtx {
+      BodyT* fn;
+      LongType total;
+      int workers;
+    };
+    auto spinFn = +[](int taskId, void* raw) {
+      const auto* c = static_cast<const FixupSpinCtx*>(raw);
+      const LongType base = c->total / c->workers;
+      const LongType rem = c->total % c->workers;
+      const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+      const LongType en = st + base + (taskId < rem ? 1 : 0);
+      if (st < en) (*c->fn)(st, en);
+    };
+    const LongType envMax =
+        std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    const LongType cap = (totalElems <= 65536) ? std::min<LongType>(8, physMax) : physMax;
+    const int workers =
+        static_cast<int>(std::min<LongType>({numItems, cap, std::max<LongType>(2, totalElems / 2048)}));
+    if (workers > 1) {
+      FixupSpinCtx sctx{&bodyFn, numItems, workers};
+      const bool ranSpin = (totalElems <= 65536) ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)
+                                                 : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx);
+      if (ranSpin) return;
+    }
+    auto parallelBody = PRAGMA_THREADS_FOR { bodyFn(start, stop); };
+    samediff::Threads::parallel_tad(parallelBody, 0, numItems, 1, std::min<LongType>(numItems, physMax));
+#else
+    auto parallelBody = PRAGMA_THREADS_FOR { bodyFn(start, stop); };
+    samediff::Threads::parallel_tad(parallelBody, 0, numItems);
+#endif
+  };
+
   std::vector<uint8_t> untrusted(static_cast<size_t>(count), 0);
-  std::atomic<bool> any{false};
-  auto scan = PRAGMA_THREADS_FOR {
-    for (auto i = start; i < stop; i++) {
+  std::atomic<LongType> untrustedCount{0};
+  runRowRange(count, [&](LongType start, LongType stop) {
+    LongType localUntrusted = 0;
+    for (LongType i = start; i < stop; i++) {
       if (!rowTrusted(xp + xOffsets[i], xStride, length)) {
         untrusted[static_cast<size_t>(i)] = 1;
-        any.store(true, std::memory_order_relaxed);
+        ++localUntrusted;
       }
     }
-  };
-  samediff::Threads::parallel_tad(scan, 0, count);
-  if (!any.load(std::memory_order_relaxed)) {
+    if (localUntrusted > 0) untrustedCount.fetch_add(localUntrusted, std::memory_order_relaxed);
+  });
+  const LongType fixTotal = untrustedCount.load(std::memory_order_relaxed);
+  if (fixTotal == 0) {
     vendor();
+    return;
+  }
+
+  // When every row is untrusted (e.g. masked attention softmax where every row holds -1e4 / -inf),
+  // nativeRow overwrites 100% of z, so running vendor() would waste a full pass and discard it.
+  if (fixTotal == count) {
+    if (x.buffer() != z.buffer()) {
+      runRowRange(count, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; i++)
+          nativeRow(xp + xOffsets[i], xStride, zp + zOffsets[i], zStride, length);
+      });
+      return;
+    }
+    std::vector<T> staged(static_cast<size_t>(count * length));
+    runRowRange(count, [&](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; i++)
+        nativeRow(xp + xOffsets[i], xStride, staged.data() + i * length, 1, length);
+    });
+    runRowRange(count, [&](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; i++) {
+        T* zRow = zp + zOffsets[i];
+        const T* srcRow = staged.data() + i * length;
+        if (zStride == 1) {
+          std::memcpy(zRow, srcRow, static_cast<size_t>(length) * sizeof(T));
+        } else {
+          for (LongType j = 0; j < length; j++) zRow[j * zStride] = srcRow[j];
+        }
+      }
+    });
     return;
   }
 
   if (x.buffer() != z.buffer()) {
     vendor();
-    auto repair = PRAGMA_THREADS_FOR {
-      for (auto i = start; i < stop; i++)
+    runRowRange(count, [&](LongType start, LongType stop) {
+      for (LongType i = start; i < stop; i++)
         if (untrusted[static_cast<size_t>(i)]) nativeRow(xp + xOffsets[i], xStride, zp + zOffsets[i], zStride, length);
-    };
-    samediff::Threads::parallel_tad(repair, 0, count);
+    });
     return;
   }
 
   std::vector<LongType> rows;
+  rows.reserve(static_cast<size_t>(fixTotal));
   for (LongType i = 0; i < count; i++)
     if (untrusted[static_cast<size_t>(i)]) rows.push_back(i);
   const LongType fixCount = static_cast<LongType>(rows.size());
   std::vector<T> staged(static_cast<size_t>(fixCount * length));
-  auto capture = PRAGMA_THREADS_FOR {
-    for (auto r = start; r < stop; r++)
+  runRowRange(fixCount, [&](LongType start, LongType stop) {
+    for (LongType r = start; r < stop; r++)
       nativeRow(xp + xOffsets[rows[static_cast<size_t>(r)]], xStride, staged.data() + r * length, 1, length);
-  };
-  samediff::Threads::parallel_tad(capture, 0, fixCount);
+  });
   vendor();
   for (LongType r = 0; r < fixCount; r++) {
     T* zRow = zp + zOffsets[rows[static_cast<size_t>(r)]];
-    for (LongType j = 0; j < length; j++) zRow[j * zStride] = staged[static_cast<size_t>(r * length + j)];
+    const T* srcRow = staged.data() + r * length;
+    if (zStride == 1) {
+      std::memcpy(zRow, srcRow, static_cast<size_t>(length) * sizeof(T));
+    } else {
+      for (LongType j = 0; j < length; j++) zRow[j * zStride] = srcRow[j];
+    }
   }
 }
 

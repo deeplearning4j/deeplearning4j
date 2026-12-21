@@ -4014,7 +4014,30 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
   // execution mode at all (see below), since nothing can change it until
   // setGraphExecutionMode()/setBackendPriority() reset the memo.
   if (graphBackendCandidatesBuilt_) {
-    return graphBackendCandidates_;
+    // setRuntimeCompilationAllowed() / setRuntimeArtifactDirectory() can be called
+    // after an early getGraphBackendCandidates() memoized candidates (e.g. jitMode=off
+    // toggling runtimeCompilationAllowed_ from true->false after plan construction).
+    // Verify cached candidates are still resolvable under the current policy, and
+    // re-resolve an empty memo if compilation or a runtime artifact directory became active.
+    const GraphBackendRequest currentReq = makeGraphBackendRequest();
+    bool cacheStillValid = true;
+    if (!graphBackendCandidates_.empty()) {
+      for (const GraphBackend* candidate : graphBackendCandidates_) {
+        if (candidate == nullptr || !candidate->isResolvable(currentReq)) {
+          cacheStillValid = false;
+          break;
+        }
+      }
+    } else if (graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+               (runtimeCompilationAllowed_ || !runtimeArtifactDirectory_.empty()) &&
+               !graphBackendCatalogEntries().empty()) {
+      cacheStillValid = false;
+    }
+    if (cacheStillValid) {
+      return graphBackendCandidates_;
+    }
+    graphBackendCandidatesBuilt_ = false;
+    graphBackendCandidates_.clear();
   }
 
   // The catalog comes from graphBackendCatalogEntries() -- the one table that also yields

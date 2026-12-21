@@ -2209,9 +2209,11 @@ class OneDnnSoftmaxPrimitive final : public kernelspec::StatefulVendorPrimitive 
       runSoftmaxBackward(artifact, inputs[2], inputs[1], outputs[0]);
     } else {
       const bool logarithmic = region.kind == Kind::LOG_SOFTMAX;
-      SoftmaxForwardArtifact& artifact = _forward.getOrBuild(
-          call, [&]() { return buildSoftmax(inputs[0], outputs[0], region.axes[0], logarithmic); });
-      const auto vendor = [&]() { runSoftmax(artifact, inputs[0], outputs[0]); };
+      const auto vendor = [&]() {
+        SoftmaxForwardArtifact& artifact = _forward.getOrBuild(
+            call, [&]() { return buildSoftmax(inputs[0], outputs[0], region.axes[0], logarithmic); });
+        runSoftmax(artifact, inputs[0], outputs[0]);
+      };
       // Row fix-up (VendorNativeFixup.h): oneDNN's jit exp flushes a shift below -86.989 to 0 and picks its
       // own convention for a non-finite element, where native's row contract (RowSoftmaxTemplates.h) bounds
       // the exponential at sd_exp's domain edge (|shift| <= 88) and keeps e^shift for every shift above it.
@@ -3180,10 +3182,10 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
               const LongType ldb = bRowMaj ? (K > 1 ? bS[yRank - 2] : N) : (N > 1 ? bS[yRank - 1] : K);
               const LongType ldc = (M > 1 ? cS[zRank - 2] : N);
 
-              const float* xPtr = static_cast<const float*>(x->buffer());
-              const float* yPtr = static_cast<const float*>(y->buffer());
-              float* zPtr = static_cast<float*>(z->buffer());
-              const float* bPtr = plainFp32BiasOnly ? static_cast<const float*>(epilogue.bias->buffer()) : nullptr;
+              const float* xPtr = x->bufferAsT<float>();
+              const float* yPtr = y->bufferAsT<float>();
+              float* zPtr = z->bufferAsT<float>();
+              const float* bPtr = plainFp32BiasOnly ? epilogue.bias->bufferAsT<float>() : nullptr;
 
               const LongType totalMacs = totalBatch * M * N * K;
               const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
