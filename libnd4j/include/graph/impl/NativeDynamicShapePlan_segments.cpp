@@ -2657,6 +2657,59 @@ static bool tryExecuteCpuInlineElemFastSlot(
       slot.bumpGeneration();
       return true;
     }
+    // Commutative swapped 1D-last broadcast: x is [1, ..., 1, D], y is [..., D]
+    if ((isAdd || isMul) && y->rankOf() >= 2 && x->rankOf() >= 1 && x->rankOf() <= y->rankOf() &&
+        x->lengthOf() == y->sizeAt(-1) && x->sizeAt(-1) == y->sizeAt(-1)) {
+      NDArray* outArr = acquireDenseF32OutputLike(y);
+      if (outArr == nullptr) return false;
+      if (isAdd) sd::ops::helpers::fusedAdd1DLast(*y, *x, *outArr);
+      else sd::ops::helpers::fusedMultiply1DLast(*y, *x, *outArr);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    // Trailing-1 row-scalar broadcast: x[..., N, D] op y[..., N, 1] (Piper dp.flows/enc_p & Kokoro AdaIN1d)
+    auto matchesRowBroadcast = [](NDArray* full, NDArray* bcast) -> bool {
+      const int fRank = full->rankOf();
+      const int bRank = bcast->rankOf();
+      if (fRank < 2 || bRank < 2 || bRank > fRank) return false;
+      if (bcast->sizeAt(-1) != 1) return false;
+      const LongType fLast = full->sizeAt(-1);
+      if (fLast <= 0) return false;
+      const LongType fRows = full->lengthOf() / fLast;
+      if (bcast->lengthOf() != fRows) return false;
+      const int shift = fRank - bRank;
+      for (int d = 0; d < shift; ++d) {
+        if (full->sizeAt(d) != 1) return false;
+      }
+      for (int d = 0; d < bRank - 1; ++d) {
+        if (bcast->sizeAt(d) != full->sizeAt(shift + d)) return false;
+      }
+      return true;
+    };
+    if (matchesRowBroadcast(x, y)) {
+      NDArray* outArr = acquireDenseF32OutputLike(x);
+      if (outArr == nullptr) return false;
+      if (isAdd) sd::ops::helpers::fusedAddRowBroadcast(*x, *y, *outArr);
+      else if (isMul) sd::ops::helpers::fusedMultiplyRowBroadcast(*x, *y, *outArr);
+      else if (isSub) sd::ops::helpers::fusedSubtractRowBroadcast(*x, *y, *outArr);
+      else sd::ops::helpers::fusedDivideRowBroadcast(*x, *y, *outArr);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    if ((isAdd || isMul) && matchesRowBroadcast(y, x)) {
+      NDArray* outArr = acquireDenseF32OutputLike(y);
+      if (outArr == nullptr) return false;
+      if (isAdd) sd::ops::helpers::fusedAddRowBroadcast(*y, *x, *outArr);
+      else sd::ops::helpers::fusedMultiplyRowBroadcast(*y, *x, *outArr);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
   }
   return false;
 }

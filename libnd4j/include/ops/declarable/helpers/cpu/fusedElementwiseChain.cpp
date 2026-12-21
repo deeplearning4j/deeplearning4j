@@ -2114,69 +2114,84 @@ static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn) {
   samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
 }
 
+SD_LIB_HIDDEN void fusedUnaryTanhRangeF32(const float* x, float* z, LongType start, LongType stop) {
+  if (start >= stop) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (stop - start >= 8 && fusedChainHasAvx2_()) {
+    fusedUnaryTanhRangeAvx2F32_(x, z, start, stop);
+    return;
+  }
+#elif defined(__aarch64__)
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, fusedChainTanh4F32Neon_(vld1q_f32(x + i + 4)));
+  }
+  for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
+  for (; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+  return;
+#endif
+  for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+}
+
+SD_LIB_HIDDEN void fusedUnarySigmoidRangeF32(const float* x, float* z, LongType start, LongType stop) {
+  if (start >= stop) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (stop - start >= 8 && fusedChainHasAvx2_()) {
+    fusedUnarySigmoidRangeAvx2F32_(x, z, start, stop);
+    return;
+  }
+#elif defined(__aarch64__)
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i + 4)));
+  }
+  for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
+  for (; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+  return;
+#endif
+  for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+}
+
+SD_LIB_HIDDEN void fusedUnaryExpRangeF32(const float* x, float* z, LongType start, LongType stop) {
+  if (start >= stop) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (stop - start >= 8 && fusedChainHasAvx2_()) {
+    fusedUnaryExpRangeAvx2F32_(x, z, start, stop);
+    return;
+  }
+#elif defined(__aarch64__)
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
+    vst1q_f32(z + i + 4, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i + 4)));
+  }
+  for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
+  for (; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+  return;
+#endif
+  for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+}
+
 SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len) {
   if (len <= 0) return;
   fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    if (stop - start >= 8 && fusedChainHasAvx2_()) {
-      fusedUnaryTanhRangeAvx2F32_(x, z, start, stop);
-      return;
-    }
-#elif defined(__aarch64__)
-    LongType i = start;
-    for (; i + 8 <= stop; i += 8) {
-      vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
-      vst1q_f32(z + i + 4, fusedChainTanh4F32Neon_(vld1q_f32(x + i + 4)));
-    }
-    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
-    for (; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
-    return;
-#endif
-    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+    fusedUnaryTanhRangeF32(x, z, start, stop);
   });
 }
 
 SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len) {
   if (len <= 0) return;
   fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    if (stop - start >= 8 && fusedChainHasAvx2_()) {
-      fusedUnarySigmoidRangeAvx2F32_(x, z, start, stop);
-      return;
-    }
-#elif defined(__aarch64__)
-    LongType i = start;
-    for (; i + 8 <= stop; i += 8) {
-      vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
-      vst1q_f32(z + i + 4, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i + 4)));
-    }
-    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
-    for (; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
-    return;
-#endif
-    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+    fusedUnarySigmoidRangeF32(x, z, start, stop);
   });
 }
 
 SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len) {
   if (len <= 0) return;
   fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-    if (stop - start >= 8 && fusedChainHasAvx2_()) {
-      fusedUnaryExpRangeAvx2F32_(x, z, start, stop);
-      return;
-    }
-#elif defined(__aarch64__)
-    LongType i = start;
-    for (; i + 8 <= stop; i += 8) {
-      vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
-      vst1q_f32(z + i + 4, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i + 4)));
-    }
-    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
-    for (; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
-    return;
-#endif
-    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+    fusedUnaryExpRangeF32(x, z, start, stop);
   });
 }
 

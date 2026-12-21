@@ -41,6 +41,13 @@ namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
+namespace ops {
+namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryTanhRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
+SD_LIB_HIDDEN void fusedUnarySigmoidRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
+SD_LIB_HIDDEN void fusedUnaryExpRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
+}  // namespace helpers
+}  // namespace ops
 }  // namespace sd
 
 namespace {
@@ -540,16 +547,19 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
             for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = cosf(xRow[i * xInnerStride]);
             break;
           case sd::transform::Exp:
-            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_exp<float, float>(xRow[i * xInnerStride]);
+            if (xInnerStride == 1) sd::ops::helpers::fusedUnaryExpRangeF32(xRow, zRow, 0, innerLen);
+            else for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_exp<float, float>(xRow[i * xInnerStride]);
             break;
           case sd::transform::Log:
             for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_log<float, float>(xRow[i * xInnerStride]);
             break;
           case sd::transform::Tanh:
-            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_tanh<float, float>(xRow[i * xInnerStride]);
+            if (xInnerStride == 1) sd::ops::helpers::fusedUnaryTanhRangeF32(xRow, zRow, 0, innerLen);
+            else for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_tanh<float, float>(xRow[i * xInnerStride]);
             break;
           case sd::transform::Sigmoid:
-            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_sigmoid<float, float>(xRow[i * xInnerStride]);
+            if (xInnerStride == 1) sd::ops::helpers::fusedUnarySigmoidRangeF32(xRow, zRow, 0, innerLen);
+            else for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_sigmoid<float, float>(xRow[i * xInnerStride]);
             break;
           case sd::transform::SoftPlus:
             for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_softplus<float, float>(xRow[i * xInnerStride]);
@@ -609,16 +619,16 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
         for (sd::LongType i = s; i < e; ++i) z[i] = cosf(x[i]);
         break;
       case sd::transform::Exp:
-        for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+        sd::ops::helpers::fusedUnaryExpRangeF32(x, z, s, e);
         break;
       case sd::transform::Log:
         for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_log<float, float>(x[i]);
         break;
       case sd::transform::Tanh:
-        for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+        sd::ops::helpers::fusedUnaryTanhRangeF32(x, z, s, e);
         break;
       case sd::transform::Sigmoid:
-        for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+        sd::ops::helpers::fusedUnarySigmoidRangeF32(x, z, s, e);
         break;
       case sd::transform::SoftPlus:
         for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_softplus<float, float>(x[i]);
