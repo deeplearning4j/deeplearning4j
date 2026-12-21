@@ -49,6 +49,7 @@
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
 #endif
+#include "OneDnnFastSgemm.h"
 #include "onednnDenseRecurrencePrimitives.h"
 
 using namespace dnnl;
@@ -1142,7 +1143,17 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   const sd::LongType nIn = x->sizeAt(-1);
   const sd::LongType nOut = Wx->sizeAt(-1) / 4;
   if (bS != 1 || sL <= 0 || nIn <= 0 || nOut <= 0) return false;
-  if (!lstmIsDenseC(x) || !lstmIsDenseC(h) ||
+  const bool xDenseC = lstmIsDenseC(x);
+  // Zero-copy transposed 2D view support for bS==1 (e.g. Kokoro conv1d [1, C, sL] -> permute(0, 2, 1)
+  // -> [1, sL, C] with strides [C*sL, 1, sL]): avoids per-call new NDArray + writeReshapedElements + delete.
+  bool xTrans = false;
+  if (!xDenseC && x->rankOf() == 3 && !x->hasPaddedBuffer()) {
+    const int seqAxis = (dataFormat == 1) ? 1 : 0;
+    const sd::LongType sSeq = x->strideAt(seqAxis);
+    const sd::LongType sFeat = x->strideAt(2);
+    xTrans = (sL == 1 || sSeq == 1) && (nIn == 1 || sFeat == sL);
+  }
+  if ((!xDenseC && !xTrans) || !lstmIsDenseC(h) ||
       (b != nullptr && !lstmIsDenseC(b)) ||
       (hI != nullptr && !lstmIsDenseC(hI)) ||
       (cI != nullptr && !lstmIsDenseC(cI)) ||
@@ -1206,8 +1217,10 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   float* cCurBase = s_cCur.data();
 
   const int maxThreads = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+  const char transXChar = xTrans ? 'T' : 'N';
+  const sd::LongType ldX = xTrans ? sL : nIn;
   const char transWxChar = wxTrans ? 'T' : 'N';
-  const dnnl_dim_t ldWx = static_cast<dnnl_dim_t>(wxTrans ? nIn : fourOut);
+  const sd::LongType ldWx = wxTrans ? nIn : fourOut;
   double wxUs = 0.0;
   double recUs = 0.0;
 
@@ -1223,8 +1236,6 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   // Step 1: Batched input projection + fused bias add across all directions in one parallel wave.
   {
     const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-    static OneDnnLstmSingleThreadPool s_singlePool;
     const sd::LongType wxOpsTotal = static_cast<sd::LongType>(dirDim) * sL * fourOut * nIn;
     const int tasksPerDir = (wxOpsTotal >= 65536 && fourOut >= 64)
                                 ? std::max(1, std::min(std::max(1, maxThreads / dirDim), static_cast<int>(fourOut / 32)))
@@ -1238,11 +1249,8 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
       const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
       float* gatesDir = gatesBase + static_cast<size_t>(d) * gatesDirStride;
       const float* wxSlice = wxTrans ? (wxPtr + gBegin * nIn) : (wxPtr + gBegin);
-      const dnnl::status st = dnnl::threadpool_interop::sgemm(
-          'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(gLen),
-          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxSlice, ldWx, 0.0f,
-          gatesDir + gBegin, static_cast<dnnl_dim_t>(fourOut), &s_singlePool);
-      if (st != dnnl::status::success) {
+      if (!sd::detail::fastSingleThreadSgemmF32(transXChar, transWxChar, sL, gLen, nIn, 1.0f, xPtr, ldX,
+                                                wxSlice, ldWx, 0.0f, gatesDir + gBegin, fourOut)) {
         failed.store(true, std::memory_order_relaxed);
         return;
       }
@@ -1278,25 +1286,6 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
       for (int d = 0; d < dirDim; ++d) runWxSlice(d, 0, fourOut);
     }
     if (failed.load(std::memory_order_relaxed)) return false;
-#else
-    for (int d = 0; d < dirDim; ++d) {
-      const float* wxPtr = wxBase + static_cast<sd::LongType>(d) * wxDirStride;
-      const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
-      float* gatesDir = gatesBase + static_cast<size_t>(d) * gatesDirStride;
-      const dnnl::status st = dnnl::sgemm(
-          'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(fourOut),
-          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxPtr, ldWx, 0.0f, gatesDir,
-          static_cast<dnnl_dim_t>(fourOut));
-      if (st != dnnl::status::success) return false;
-      if (bPtr != nullptr) {
-        for (sd::LongType t = 0; t < sL; ++t) {
-          float* row = gatesDir + t * fourOut;
-          PRAGMA_OMP_SIMD
-          for (sd::LongType g = 0; g < fourOut; ++g) row[g] += bPtr[g];
-        }
-      }
-    }
-#endif
     const auto tw1 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (diagLstm) wxUs += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
   }
@@ -2258,7 +2247,10 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
         lstmIsDenseC(h) && (hL == nullptr || lstmIsDenseC(hL)) && (cL == nullptr || lstmIsDenseC(cL))) {
       NDArray* xOwnedDirect = nullptr;
       NDArray* xDirect = const_cast<NDArray*>(x);
-      if (!lstmIsDenseC(xDirect)) {
+      const bool xDirectTrans2D = !lstmIsDenseC(xDirect) && xDirect->rankOf() == 3 && !xDirect->hasPaddedBuffer() &&
+                                  (sL == 1 || xDirect->strideAt(dataFormat == 1 ? 1 : 0) == 1) &&
+                                  (nIn == 1 || xDirect->strideAt(2) == sL);
+      if (!lstmIsDenseC(xDirect) && !xDirectTrans2D) {
         std::vector<sd::LongType> xShp(xDirect->shapeOf(), xDirect->shapeOf() + xDirect->rankOf());
         xOwnedDirect = new NDArray('c', xShp, DataType::FLOAT32, xDirect->getContext());
         sd::ops::helpers::writeReshapedElements(xDirect, xOwnedDirect, 'c');

@@ -131,6 +131,12 @@ bool tryRunOneDnnFast1dConvWithPostScaleF32(NDArray* x, NDArray* w, NDArray* bia
                                            int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
                                            bool applyInputLeakyRelu, float inputLeakyAlpha,
                                            int postScaleMode, float postScaleVal);
+bool tryRunOneDnnFast1dConvWithPostAdd2ScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual,
+                                               NDArray* residual2, NDArray* z,
+                                               LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
+                                               int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                               bool applyInputLeakyRelu, float inputLeakyAlpha,
+                                               int postScaleMode, float postScaleVal);
 }  // namespace platforms
 #endif
 }  // namespace ops
@@ -2529,7 +2535,15 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
       }
       return existing;
     }
-    NDArray* fresh = new NDArray(const_cast<LongType*>(wantShape), wantDt, true, LaunchContext::defaultContext(), false);
+    NDArray* fresh = nullptr;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+    if (!DataTypeUtils::isS(wantDt)) {
+      fresh = takeFromCpuSbsReusePool(wantShape, wantDt, false);
+    }
+#endif
+    if (fresh == nullptr) {
+      fresh = new NDArray(const_cast<LongType*>(wantShape), wantDt, true, LaunchContext::defaultContext(), false);
+    }
     plan->writeOutputSlot(outSi, fresh, "normal-alloc-output");
     if (slot.shapeCache.cachedOutputShapes.empty()) {
       slot.shapeCache.cachedOutputShapes.push_back(wantShape);
@@ -3081,7 +3095,19 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
         }
         if (outDt == DataType::INT64 || outDt == DataType::INT32) {
           const int rank = in0->rankOf();
-          const LongType* outShape = ConstantShapeHelper::getInstance().vectorShapeInfo(rank, outDt);
+          const LongType* outShape = nullptr;
+          if (!slot.shapeCache.cachedOutputShapes.empty()) {
+            const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+            if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
+                shape::rank(cached) == 1 && shape::shapeOf(cached)[0] == rank &&
+                shape::isDenseRowMajor(cached)) {
+              outShape = cached;
+            }
+          }
+          if (outShape == nullptr) {
+            outShape = ConstantShapeHelper::getInstance().vectorShapeInfo(rank, outDt);
+          }
           NDArray* outArr = acquireOwnedMetaOutput(outShape, outDt);
           if (outArr != nullptr) {
             if (outDt == DataType::INT64) {
@@ -3110,7 +3136,17 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           LongType dim = slot.args.iArgs[0];
           if (dim < 0) dim += rank;
           if (dim >= 0 && dim < rank) {
-            const LongType* outShape = ConstantShapeHelper::getInstance().scalarShapeInfo(outDt);
+            const LongType* outShape = nullptr;
+            if (!slot.shapeCache.cachedOutputShapes.empty()) {
+              const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+              if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                  ArrayOptions::dataType(cached) == outDt && shape::rank(cached) == 0) {
+                outShape = cached;
+              }
+            }
+            if (outShape == nullptr) {
+              outShape = ConstantShapeHelper::getInstance().scalarShapeInfo(outDt);
+            }
             NDArray* outArr = acquireOwnedMetaOutput(outShape, outDt);
             if (outArr != nullptr) {
               const LongType sz = in0->sizeAt(static_cast<int>(dim));
@@ -3120,6 +3156,135 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
               dirtySlotGenerations[outSi] = currentDirtyGeneration;
               slot.bumpGeneration();
               return true;
+            }
+          }
+        }
+      }
+    } else if (c0 == 'g' && slot.ident.opName == "gather" &&
+               (slot.wiring.numInputs == 1 || slot.wiring.numInputs == 2) &&
+               slot.args.numTArgs == 0 && slot.args.numDArgs == 0) {
+      // Fast inline CPU gather on axis 0 (e.g. ALBERT 48x shape_of->gather scalar dims and
+      // Piper/Kokoro embedding/row gathers): strictly validates 0 <= idx < limit (falling back to
+      // executeSlot on any out-of-range index so checkIndices / zero-slice semantics stay exact).
+      NDArray* in0 = resolveInput(0);
+      if (in0 != nullptr && !in0->isEmpty() && in0->lengthOf() > 0 && in0->rankOf() >= 1 &&
+          in0->rankOf() <= SD_MAX_RANK && in0->dataBuffer() != nullptr &&
+          in0->dataBuffer()->primary() != nullptr && !DataTypeUtils::isS(in0->dataType()) &&
+          in0->ordering() == 'c' && shape::isDenseRowMajor(in0->shapeInfo())) {
+        const int inRank = in0->rankOf();
+        LongType axis = (slot.args.numIArgs >= 1 && slot.args.iArgs != nullptr) ? slot.args.iArgs[0] : 0;
+        if (axis < 0) axis += inRank;
+        if (axis == 0) {
+          const LongType limit = in0->sizeAt(0);
+          const DataType dt = in0->dataType();
+          const size_t elemBytes = in0->sizeOfT();
+          const LongType sliceElems = (limit > 0) ? (in0->lengthOf() / limit) : 0;
+          const size_t sliceBytes = static_cast<size_t>(sliceElems) * elemBytes;
+          NDArray* idxArr = (slot.wiring.numInputs == 2) ? resolveInput(1) : nullptr;
+          bool okGather = false;
+          int outRank = 0;
+          LongType outDims[SD_MAX_RANK];
+          LongType idxLen = 0;
+          DataType idxDt = DataType::INT64;
+          const void* idxBuf = nullptr;
+          const LongType* iArgIndices = nullptr;
+          if (idxArr != nullptr) {
+            if (!idxArr->isEmpty() && idxArr->lengthOf() > 0 && idxArr->dataBuffer() != nullptr &&
+                idxArr->dataBuffer()->primary() != nullptr &&
+                (idxArr->dataType() == DataType::INT64 || idxArr->dataType() == DataType::INT32) &&
+                (idxArr->rankOf() == 0 ||
+                 (idxArr->ordering() == 'c' && shape::isDenseRowMajor(idxArr->shapeInfo())))) {
+              const int idxRank = idxArr->rankOf();
+              outRank = idxRank + (inRank - 1);
+              if (outRank >= 0 && outRank <= SD_MAX_RANK) {
+                for (int d = 0; d < idxRank; ++d) outDims[d] = idxArr->sizeAt(d);
+                for (int d = 1; d < inRank; ++d) outDims[idxRank + d - 1] = in0->sizeAt(d);
+                idxLen = idxArr->lengthOf();
+                idxDt = idxArr->dataType();
+                idxBuf = idxArr->bufferWithOffset(0);
+                okGather = true;
+              }
+            }
+          } else if (slot.args.numIArgs >= 2 && slot.args.iArgs != nullptr) {
+            const LongType nIdx = static_cast<LongType>(slot.args.numIArgs - 1);
+            outRank = (nIdx == 1 ? 0 : 1) + (inRank - 1);
+            if (outRank >= 0 && outRank <= SD_MAX_RANK) {
+              int od = 0;
+              if (nIdx > 1) outDims[od++] = nIdx;
+              for (int d = 1; d < inRank; ++d) outDims[od++] = in0->sizeAt(d);
+              idxLen = nIdx;
+              iArgIndices = slot.args.iArgs + 1;
+              okGather = true;
+            }
+          }
+          if (okGather && idxLen > 0 && sliceBytes > 0) {
+            bool boundsOk = true;
+            if (iArgIndices != nullptr) {
+              for (LongType i = 0; i < idxLen; ++i) {
+                if (iArgIndices[i] < 0 || iArgIndices[i] >= limit) { boundsOk = false; break; }
+              }
+            } else if (idxDt == DataType::INT64) {
+              const auto* p = static_cast<const int64_t*>(idxBuf);
+              for (LongType i = 0; i < idxLen; ++i) {
+                if (p[i] < 0 || p[i] >= limit) { boundsOk = false; break; }
+              }
+            } else {
+              const auto* p = static_cast<const int32_t*>(idxBuf);
+              for (LongType i = 0; i < idxLen; ++i) {
+                if (p[i] < 0 || p[i] >= limit) { boundsOk = false; break; }
+              }
+            }
+            if (boundsOk) {
+              const LongType* outShape = nullptr;
+              if (!slot.shapeCache.cachedOutputShapes.empty()) {
+                const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+                if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                    ArrayOptions::dataType(cached) == dt && shape::rank(cached) == outRank &&
+                    (outRank == 0 || (shape::order(cached) == 'c' && shape::isDenseRowMajor(cached)))) {
+                  bool match = true;
+                  if (outRank > 0) {
+                    const LongType* cDims = shape::shapeOf(cached);
+                    for (int d = 0; d < outRank; ++d) {
+                      if (cDims[d] != outDims[d]) { match = false; break; }
+                    }
+                  }
+                  if (match) outShape = cached;
+                }
+              }
+              if (outShape == nullptr) {
+                outShape = (outRank == 0)
+                               ? ConstantShapeHelper::getInstance().scalarShapeInfo(dt)
+                               : ConstantShapeHelper::getInstance().createShapeInfo(dt, 'c', outRank, outDims);
+              }
+              NDArray* outArr = acquireOwnedMetaOutput(outShape, dt);
+              if (outArr != nullptr && outArr->dataBuffer() != nullptr &&
+                  outArr->dataBuffer() != in0->dataBuffer() &&
+                  (idxArr == nullptr || outArr->dataBuffer() != idxArr->dataBuffer())) {
+                const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
+                auto* dstBase = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+                if (iArgIndices != nullptr) {
+                  for (LongType i = 0; i < idxLen; ++i) {
+                    std::memcpy(dstBase + static_cast<size_t>(i) * sliceBytes,
+                                srcBase + static_cast<size_t>(iArgIndices[i]) * sliceBytes, sliceBytes);
+                  }
+                } else if (idxDt == DataType::INT64) {
+                  const auto* p = static_cast<const int64_t*>(idxBuf);
+                  for (LongType i = 0; i < idxLen; ++i) {
+                    std::memcpy(dstBase + static_cast<size_t>(i) * sliceBytes,
+                                srcBase + static_cast<size_t>(p[i]) * sliceBytes, sliceBytes);
+                  }
+                } else {
+                  const auto* p = static_cast<const int32_t*>(idxBuf);
+                  for (LongType i = 0; i < idxLen; ++i) {
+                    std::memcpy(dstBase + static_cast<size_t>(i) * sliceBytes,
+                                srcBase + static_cast<size_t>(p[i]) * sliceBytes, sliceBytes);
+                  }
+                }
+                outArr->tickWriteHost();
+                dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                slot.bumpGeneration();
+                return true;
+              }
             }
           }
         }
@@ -8829,13 +8994,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   int stepIdx = seg.def.startSlot;
   int executedEnd = seg.def.endSlot;
 
-  // O(1) ownership classification index for large slot-by-slot warmup segments (executeCount_ < 2).
-  // Eliminates O(N^2) linear scans over externalArrays + outputSlots_[0..si-1] per slot (~2M heap
-  // dereferences on 1528-slot models) while falling back to classifyAndUpdateOwnership on any
-  // stale candidate so classification is bit-for-bit identical.
+  // Persistent per-execution O(1) ownership classification index for slot-by-slot warmup (executeCount_ < 2).
+  // Rebuilds external/slot hash tables ONCE per execution instead of on every segment (~97 segments in
+  // Kokoro × 1,513 ext arrays + 2,860 slots = ~12-18 ms saved on exec=0 and exec=1!) and covers ALL
+  // segment sizes (>= 1 op) so small segments never fall back to O(N) classifyAndUpdateOwnership scans.
   const bool useFastOwnershipIndex =
       slotOwnership_ != nullptr && executeCount_ < 2 && !hasControlFlow_ &&
-      (seg.def.endSlot - seg.def.startSlot + 1) >= 16;
+      (seg.def.endSlot - seg.def.startSlot + 1) >= 1;
   const bool useWarmupAncestorsTable =
       executeCount_ == 0 && !hasControlFlow_ && slotLiveness_ != nullptr &&
       slotLiveness_->producerStep != nullptr &&
@@ -8849,31 +9014,60 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   static thread_local std::unordered_set<const NDArray*> ownExtArrSet;
   static thread_local std::unordered_map<const DataBuffer*, int> ownSlotDbFirst;
   static thread_local std::unordered_map<const NDArray*, int> ownSlotArrFirst;
+  static thread_local const NativeDynamicShapePlan* ownExtCachedPlan = nullptr;
+  static thread_local int ownExtCachedExec = -1;
+  static thread_local NDArray* const* ownExtCachedPtr = nullptr;
+  static thread_local int ownExtCachedNum = -1;
+  static thread_local const NDArray* ownExtCachedFirst = nullptr;
+  static thread_local const NDArray* ownExtCachedLast = nullptr;
+  static thread_local const NativeDynamicShapePlan* ownSlotCachedPlan = nullptr;
+  static thread_local int ownSlotCachedExec = -1;
+  static thread_local int ownSlotCachedTotal = -1;
+  static thread_local int ownSlotLastSegEnd = -1;
   if (useFastOwnershipIndex) {
-    ownExtDbSet.clear();
-    ownExtArrSet.clear();
-    ownSlotDbFirst.clear();
-    ownSlotArrFirst.clear();
-    if (ownExtDbSet.bucket_count() < static_cast<size_t>(std::max(0, numExt)) * 2 + 16) {
-      ownExtDbSet.reserve(static_cast<size_t>(std::max(0, numExt)) * 2 + 16);
-      ownExtArrSet.reserve(static_cast<size_t>(std::max(0, numExt)) * 2 + 16);
-    }
-    for (int i = 0; i < numExt; ++i) {
-      if (externalArrays[i] != nullptr) {
-        ownExtArrSet.insert(externalArrays[i]);
-        if (auto* db = externalArrays[i]->dataBuffer()) ownExtDbSet.insert(db);
+    const NDArray* extFirst = (numExt > 0 && externalArrays != nullptr) ? externalArrays[0] : nullptr;
+    const NDArray* extLast = (numExt > 0 && externalArrays != nullptr) ? externalArrays[numExt - 1] : nullptr;
+    if (ownExtCachedPlan != this || ownExtCachedExec != executeCount_ ||
+        ownExtCachedPtr != externalArrays || ownExtCachedNum != numExt ||
+        ownExtCachedFirst != extFirst || ownExtCachedLast != extLast) {
+      ownExtDbSet.clear();
+      ownExtArrSet.clear();
+      if (ownExtDbSet.bucket_count() < static_cast<size_t>(std::max(0, numExt)) * 2 + 16) {
+        ownExtDbSet.reserve(static_cast<size_t>(std::max(0, numExt)) * 2 + 16);
+        ownExtArrSet.reserve(static_cast<size_t>(std::max(0, numExt)) * 2 + 16);
       }
-    }
-    if (ownSlotDbFirst.bucket_count() < static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16) {
-      ownSlotDbFirst.reserve(static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16);
-      ownSlotArrFirst.reserve(static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16);
-    }
-    for (int i = 0; i < totalOutputSlots_; ++i) {
-      if (outputSlots_[i] != nullptr) {
-        ownSlotArrFirst.emplace(outputSlots_[i], i);
-        if (auto* db = outputSlots_[i]->dataBuffer()) ownSlotDbFirst.emplace(db, i);
+      for (int i = 0; i < numExt; ++i) {
+        if (externalArrays[i] != nullptr) {
+          ownExtArrSet.insert(externalArrays[i]);
+          if (auto* db = externalArrays[i]->dataBuffer()) ownExtDbSet.insert(db);
+        }
       }
+      ownExtCachedPlan = this;
+      ownExtCachedExec = executeCount_;
+      ownExtCachedPtr = externalArrays;
+      ownExtCachedNum = numExt;
+      ownExtCachedFirst = extFirst;
+      ownExtCachedLast = extLast;
     }
+    if (ownSlotCachedPlan != this || ownSlotCachedExec != executeCount_ ||
+        ownSlotCachedTotal != totalOutputSlots_ || seg.def.startSlot <= ownSlotLastSegEnd) {
+      ownSlotDbFirst.clear();
+      ownSlotArrFirst.clear();
+      if (ownSlotDbFirst.bucket_count() < static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16) {
+        ownSlotDbFirst.reserve(static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16);
+        ownSlotArrFirst.reserve(static_cast<size_t>(std::max(0, totalOutputSlots_)) * 2 + 16);
+      }
+      for (int i = 0; i < totalOutputSlots_; ++i) {
+        if (outputSlots_[i] != nullptr) {
+          ownSlotArrFirst.emplace(outputSlots_[i], i);
+          if (auto* db = outputSlots_[i]->dataBuffer()) ownSlotDbFirst.emplace(db, i);
+        }
+      }
+      ownSlotCachedPlan = this;
+      ownSlotCachedExec = executeCount_;
+      ownSlotCachedTotal = totalOutputSlots_;
+    }
+    ownSlotLastSegEnd = seg.def.endSlot;
   }
   // A loop's last NextIteration ends a pass of the loop. While the loop's predicate holds, the
   // next pass starts at the loop's first Merge: the dead flags are set for it and the segment
@@ -10475,16 +10669,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumed = hasPreLeaky ? 2 : 1;
     int finalOutSi = convOut;
     bool postIsAdd = false;
+    bool postIsAdd2 = false;
     int postScaleMode = 0;  // 0=none, 1=mul, 2=div
     float postScaleVal = 1.0f;
     NDArray* postScaleArr = nullptr;
     bool applyLeaky = false;
     float leakyAlpha = 0.01f;
     int resSrc = 0;
+    int res2Src = 0;
 
     // Try attaching post-conv epilogue (add | leakyrelu) when convOut has single consumer at sConv + 1.
     // Allows FusionPass-headed add -> multiply/divide(scalar) chains (e.g. Kokoro AdainResBlk1d
-    // conv1d -> add -> div(sqrt(2)) and HiFi-GAN MRF conv1d -> add -> div(3.0)), enforced by the
+    // conv1d -> add -> div(sqrt(2)) and HiFi-GAN MRF conv1d -> add -> add -> div(3.0)), enforced by the
     // chain boundary guard below so a FusionPass chain is never split mid-chain.
     const int sPost = sConv + 1;
     const int postOffset = sPost - sStart;
@@ -10527,8 +10723,39 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
     if (consumed < 2) return false;
 
-    // Optional post-add scalar multiply/divide: [leakyrelu ->] conv1d -> add -> multiply|divide(scalar)
-    const int sPostScale = sConv + 2;
+    // Optional 2nd post-add: [leakyrelu ->] conv1d -> add(res1) -> add(res2)
+    // Targets Kokoro HiFi-GAN vocoder MRF branch 1 (conv1d -> add(res) -> add(b0)) and
+    // branch 2 (conv1d -> add(res) -> add(sum01) -> div(3.0)), eliminating 23 MB DRAM round-trips!
+    const int sPost2 = sConv + 2;
+    const int post2Offset = sPost2 - sStart;
+    if (postIsAdd && post2Offset < maxContig && sPost2 <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
+        slotFusableAllowInternalChain(sPost2)) {
+      NativeSlot& add2Slot = slots_[sPost2];
+      if (add2Slot.ident.opName == "add" && add2Slot.wiring.numInputs == 2 &&
+          add2Slot.args.numIArgs == 0 && add2Slot.args.numTArgs == 0 && add2Slot.args.numDArgs == 0) {
+        const int b0 = add2Slot.wiring.inputSourceIndices[0];
+        const int b1 = add2Slot.wiring.inputSourceIndices[1];
+        const int add2Out = add2Slot.wiring.outputSlotIndices[0];
+        if (add2Out >= 0 && add2Out < totalOutputSlots_ &&
+            add2Out != convOut && add2Out != finalOutSi && add2Out != preLeakyOut) {
+          if (b0 == finalOutSi && b1 != finalOutSi && b1 != convOut) {
+            res2Src = b1;
+            postIsAdd2 = true;
+            finalOutSi = add2Out;
+            consumed = post2Offset + 1;
+          } else if (b1 == finalOutSi && b0 != finalOutSi && b0 != convOut) {
+            res2Src = b0;
+            postIsAdd2 = true;
+            finalOutSi = add2Out;
+            consumed = post2Offset + 1;
+          }
+        }
+      }
+    }
+
+    // Optional post-add[2] scalar multiply/divide: [leakyrelu ->] conv1d -> add [-> add] -> multiply|divide(scalar)
+    const int sPostScale = sConv + (postIsAdd2 ? 3 : 2);
     const int postScaleOffset = sPostScale - sStart;
     if (postIsAdd && postScaleOffset < maxContig && sPostScale <= seg.def.endSlot &&
         tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
@@ -10565,8 +10792,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // Optional post-add[-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> mul|div(scalar)] -> leakyrelu
-    const int sPostLeaky = sConv + (postScaleMode != 0 ? 3 : 2);
+    // Optional post-add[2][-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> add] [-> mul|div(scalar)] -> leakyrelu
+    const int sPostLeaky = sConv + 2 + (postIsAdd2 ? 1 : 0) + (postScaleMode != 0 ? 1 : 0);
     const int postLeakyOffset = sPostLeaky - sStart;
     if (postIsAdd && postLeakyOffset < maxContig && sPostLeaky <= seg.def.endSlot &&
         tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
@@ -10601,6 +10828,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     NDArray* resArr = postIsAdd
                           ? planSourceArray(resSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_)
                           : nullptr;
+    NDArray* res2Arr = postIsAdd2
+                           ? planSourceArray(res2Src, externalArrays, numExt, outputSlots_, totalOutputSlots_)
+                           : nullptr;
     if (xArr == nullptr || wArr == nullptr || xArr->isEmpty() || wArr->isEmpty() ||
         xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
         wArr->dataBuffer() == nullptr || wArr->dataBuffer()->primary() == nullptr ||
@@ -10635,6 +10865,14 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           resArr->dataBuffer() == nullptr || resArr->dataBuffer()->primary() == nullptr ||
           resArr->rankOf() != 3 || !shape::isDenseRowMajor(resArr->shapeInfo()) ||
           resArr->sizeAt(0) != bS || resArr->sizeAt(1) != oC || resArr->sizeAt(2) != oW) {
+        return false;
+      }
+    }
+    if (postIsAdd2) {
+      if (res2Arr == nullptr || res2Arr->isEmpty() || res2Arr->dataType() != DataType::FLOAT32 ||
+          res2Arr->dataBuffer() == nullptr || res2Arr->dataBuffer()->primary() == nullptr ||
+          res2Arr->rankOf() != 3 || !shape::isDenseRowMajor(res2Arr->shapeInfo()) ||
+          res2Arr->sizeAt(0) != bS || res2Arr->sizeAt(1) != oC || res2Arr->sizeAt(2) != oW) {
         return false;
       }
     }
@@ -10681,14 +10919,15 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
         xArr->dataBuffer() == outArr->dataBuffer() || wArr->dataBuffer() == outArr->dataBuffer() ||
         (resArr != nullptr && resArr->dataBuffer() == outArr->dataBuffer()) ||
+        (res2Arr != nullptr && res2Arr->dataBuffer() == outArr->dataBuffer()) ||
         (bArr != nullptr && bArr->dataBuffer() == outArr->dataBuffer()) ||
         (postScaleArr != nullptr && postScaleArr->dataBuffer() == outArr->dataBuffer())) {
       return false;
     }
     const bool ok =
-        (postScaleMode != 0)
-            ? sd::ops::platforms::tryRunOneDnnFast1dConvWithPostScaleF32(
-                  xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+        (postIsAdd2 || postScaleMode != 0)
+            ? sd::ops::platforms::tryRunOneDnnFast1dConvWithPostAdd2ScaleF32(
+                  xArr, wArr, bArr, resArr, res2Arr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
                   /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha,
                   postScaleMode, postScaleVal)
             : sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
@@ -10701,7 +10940,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outConsumed != nullptr) *outConsumed = consumed;
     if (outLabel != nullptr) {
       if (hasPreLeaky) {
-        if (postScaleMode != 0) {
+        if (postIsAdd2) {
+          *outLabel = (postScaleMode != 0)
+                          ? (applyLeaky ? "fused:leakyrelu_conv1d_add2_scale_leakyrelu"
+                                        : "fused:leakyrelu_conv1d_add2_scale")
+                          : (applyLeaky ? "fused:leakyrelu_conv1d_add2_leakyrelu"
+                                        : "fused:leakyrelu_conv1d_add2");
+        } else if (postScaleMode != 0) {
           *outLabel = applyLeaky ? "fused:leakyrelu_conv1d_add_scale_leakyrelu"
                                  : "fused:leakyrelu_conv1d_add_scale";
         } else {
@@ -10711,7 +10956,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                                        : (applyLeaky ? "fused:leakyrelu_conv1d_leakyrelu" : "fused:leakyrelu_conv1d"));
         }
       } else {
-        if (postScaleMode != 0) {
+        if (postIsAdd2) {
+          *outLabel = (postScaleMode != 0)
+                          ? (applyLeaky ? "fused:conv1d_add2_scale_leakyrelu" : "fused:conv1d_add2_scale")
+                          : (applyLeaky ? "fused:conv1d_add2_leakyrelu" : "fused:conv1d_add2");
+        } else if (postScaleMode != 0) {
           *outLabel = applyLeaky ? "fused:conv1d_add_scale_leakyrelu" : "fused:conv1d_add_scale";
         } else {
           *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
@@ -12206,7 +12455,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumedConv = 0;
     const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
     if (maxConvAvail >= 2 &&
-        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 5), &consumedConv, &sbsFusedConvTag) &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 6), &consumedConv, &sbsFusedConvTag) &&
         consumedConv >= 2) {
       for (int k = 0; k < consumedConv; ++k) {
         if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
@@ -12678,9 +12927,14 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                 }
               }
               auto insArr = ownSlotArrFirst.emplace(outArr, si);
-              if (!insArr.second && si < insArr.first->second) insArr.first->second = si;
+              if (!insArr.second && (si < insArr.first->second || outputSlots_[insArr.first->second] != outArr)) {
+                insArr.first->second = si;
+              }
               auto insDb = ownSlotDbFirst.emplace(outBuf, si);
-              if (!insDb.second && si < insDb.first->second) insDb.first->second = si;
+              if (!insDb.second && (si < insDb.first->second || outputSlots_[insDb.first->second] == nullptr ||
+                                    outputSlots_[insDb.first->second]->dataBuffer() != outBuf)) {
+                insDb.first->second = si;
+              }
             }
           } else {
             classifyAndUpdateOwnership(
