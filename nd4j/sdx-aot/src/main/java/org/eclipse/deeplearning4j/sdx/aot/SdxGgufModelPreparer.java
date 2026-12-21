@@ -462,12 +462,45 @@ final class SdxGgufModelPreparer {
         return result.toString();
     }
 
-    private static Path configureTemporaryDirectory(SdxModelCache cache) throws IOException {
-        Path temporaryRoot = cache.root().resolve("tmp").toAbsolutePath().normalize();
-        Files.createDirectories(temporaryRoot);
-        System.setProperty(ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY, temporaryRoot.toString());
-        System.setProperty("java.io.tmpdir", temporaryRoot.toString());
-        return temporaryRoot;
+    static Path configureTemporaryDirectory(SdxModelCache cache) throws IOException {
+        Path stagingRoot = cache.root().resolve("tmp").toAbsolutePath().normalize();
+        Files.createDirectories(stagingRoot);
+        Path processTempRoot = resolveWritableProcessTempDirectory(cache.root(), stagingRoot);
+        System.setProperty(ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY, processTempRoot.toString());
+        System.setProperty("java.io.tmpdir", processTempRoot.toString());
+        return stagingRoot;
+    }
+
+    private static Path resolveWritableProcessTempDirectory(Path cacheRoot, Path fallbackRoot) {
+        Path normalizedCacheRoot = cacheRoot.toAbsolutePath().normalize();
+        Path envTemp = existingWritableDirectoryOutside(System.getenv("TMPDIR"), normalizedCacheRoot);
+        if (envTemp != null) {
+            return envTemp;
+        }
+        Path jvmTemp = existingWritableDirectoryOutside(
+                System.getProperty("java.io.tmpdir"), normalizedCacheRoot);
+        if (jvmTemp != null) {
+            return jvmTemp;
+        }
+        return fallbackRoot;
+    }
+
+    private static Path existingWritableDirectoryOutside(String candidate, Path excludedRoot) {
+        if (candidate == null || candidate.isBlank()) {
+            return null;
+        }
+        try {
+            Path path = Path.of(candidate).toAbsolutePath().normalize();
+            if (path.startsWith(excludedRoot)) {
+                return null;
+            }
+            if (Files.isDirectory(path) && Files.isWritable(path)) {
+                return path;
+            }
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+        return null;
     }
 
     private static String preparedJson(RawSourceIdentity sourceIdentity,

@@ -113,6 +113,7 @@ public final class SdxModelCache {
 
     private SdxModelCacheInventory inventoryUnlocked(SdxTargetProfile targetFilter)
             throws IOException {
+        purgeStaleJavaCppTempDirs();
         long totalPhysicalBytes = treePhysicalBytes(root);
         Path indexRoot = root.resolve("index");
         if (!Files.isDirectory(indexRoot, LinkOption.NOFOLLOW_LINKS)) {
@@ -783,6 +784,26 @@ public final class SdxModelCache {
         }
     }
 
+    private void purgeStaleJavaCppTempDirs() throws IOException {
+        Path temporaryRoot = root.resolve("tmp");
+        if (Files.isSymbolicLink(temporaryRoot)
+                || !Files.isDirectory(temporaryRoot, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        List<Path> staleEntries = new ArrayList<>();
+        try (Stream<Path> children = Files.list(temporaryRoot)) {
+            children.forEach(child -> {
+                Path name = child.getFileName();
+                if (name != null && name.toString().startsWith(".javacpp-")) {
+                    staleEntries.add(child);
+                }
+            });
+        }
+        for (Path entry : staleEntries) {
+            deleteTree(entry);
+        }
+    }
+
     private static long treePhysicalBytes(Path directory) throws IOException {
         if (!Files.exists(directory, LinkOption.NOFOLLOW_LINKS)) {
             return 0L;
@@ -1194,7 +1215,7 @@ public final class SdxModelCache {
     }
 
     static void deleteTree(Path root) throws IOException {
-        if (root == null || !Files.exists(root)) {
+        if (root == null || !Files.exists(root, LinkOption.NOFOLLOW_LINKS)) {
             return;
         }
         IOException[] failure = new IOException[1];

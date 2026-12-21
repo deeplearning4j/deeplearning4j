@@ -316,6 +316,68 @@ class SdxLlmCoreTokenizerTest {
                 failure.getMessage());
     }
 
+    @Test
+    void configureTemporaryDirectoryKeepsProcessTempOutsideCacheRoot() throws Exception {
+        Path externalTmp = Files.createDirectories(temporaryDirectory.resolve("external-tmp"));
+        Path cacheDir = temporaryDirectory.resolve("cache");
+        org.nd4j.dsp.model.SdxModelCache cache = new org.nd4j.dsp.model.SdxModelCache(cacheDir);
+        String previousJavaTmp = System.getProperty("java.io.tmpdir");
+        String previousNd4jTmp = System.getProperty(
+                org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY);
+        try {
+            System.setProperty("java.io.tmpdir", externalTmp.toString());
+            Path staging = SdxGgufModelPreparer.configureTemporaryDirectory(cache);
+            assertEquals(cache.root().resolve("tmp").toAbsolutePath().normalize(), staging);
+            Path configuredTmp = Path.of(System.getProperty("java.io.tmpdir"))
+                    .toAbsolutePath().normalize();
+            Path configuredNd4jTmp = Path.of(System.getProperty(
+                    org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY))
+                    .toAbsolutePath().normalize();
+            assertFalse(configuredTmp.startsWith(cache.root().toAbsolutePath().normalize()),
+                    "java.io.tmpdir must stay outside SDX model cache root: " + configuredTmp);
+            assertEquals(configuredTmp, configuredNd4jTmp);
+        } finally {
+            if (previousJavaTmp == null) {
+                System.clearProperty("java.io.tmpdir");
+            } else {
+                System.setProperty("java.io.tmpdir", previousJavaTmp);
+            }
+            if (previousNd4jTmp == null) {
+                System.clearProperty(
+                        org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY);
+            } else {
+                System.setProperty(
+                        org.nd4j.common.config.ND4JSystemProperties.ND4J_TEMP_DIR_PROPERTY,
+                        previousNd4jTmp);
+            }
+        }
+    }
+
+    @Test
+    void modelCacheInventoryPurgesLegacyJavaCppSymlinksInTmpOnly() throws Exception {
+        Path cacheDir = temporaryDirectory.resolve("symlink-cache");
+        org.nd4j.dsp.model.SdxModelCache cache = new org.nd4j.dsp.model.SdxModelCache(cacheDir);
+        Path targetLib = Files.writeString(temporaryDirectory.resolve("libopenblas.so.0"), "so");
+        Path legacyJavaCppDir = cache.root().resolve("tmp/.javacpp-u0_a551/cache/arm64");
+        Files.createDirectories(legacyJavaCppDir);
+        Path legacySymlink = legacyJavaCppDir.resolve("libopenblas.so");
+        Files.createSymbolicLink(legacySymlink, targetLib);
+
+        org.nd4j.dsp.model.SdxModelCacheInventory inventory = cache.inventory();
+        assertTrue(inventory.entries().isEmpty());
+        assertFalse(Files.exists(cache.root().resolve("tmp/.javacpp-u0_a551"),
+                java.nio.file.LinkOption.NOFOLLOW_LINKS));
+        assertTrue(Files.isRegularFile(targetLib), "must never follow or delete symlink target");
+
+        Path rogueSymlink = cache.root().resolve("sources/rogue.so");
+        Files.createDirectories(rogueSymlink.getParent());
+        Files.createSymbolicLink(rogueSymlink, targetLib);
+        java.io.IOException rejected = assertThrows(
+                java.io.IOException.class,
+                cache::inventory);
+        assertTrue(rejected.getMessage().contains("SDX cache storage contains a symlink"));
+    }
+
 
     @Test
     void embeddedNativeImageFreezesProcessOwnedSymbolResolutionAtBuildTime() throws Exception {
@@ -330,7 +392,9 @@ class SdxLlmCoreTokenizerTest {
                             "org.nd4j.nativeblas.NativeSymbolResolution"));
             assertTrue(configuration.contains(
                     "--initialize-at-run-time=org.nd4j.linalg.api.ops," +
+                            "org.eclipse.deeplearning4j.nd4j.linalg.api.ops," +
                             "org.nd4j.autodiff.samediff," +
+                            "org.eclipse.deeplearning4j.nd4j.autodiff.samediff," +
                             "org.nd4j.linalg.learning.config," +
                             "org.nd4j.linalg.api.memory.deallocation.DeallocatorService"),
                     "Stateful ND4J operation classes must initialize at runtime");
