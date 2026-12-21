@@ -122,6 +122,11 @@ void vulkanSetEagerCaptureHint(bool active) {
   tlsEagerSingleUseCapture = active;
 }
 
+bool vulkanIsEagerCaptureHint() {
+  return tlsEagerSingleUseCapture;
+}
+
+extern void vulkanEagerFlushAllBatches();
 extern void vulkanEagerDrainHandlePool();
 extern int vulkanEagerPooledHandleCount();
 
@@ -133,7 +138,9 @@ int VulkanReplayHandle::liveHandleCount() {
 }
 
 int VulkanReplayHandle::invalidateAllForDeviceTeardown() {
-  // Release any idle pooled eager handles first so they don't keep devices/pools alive.
+  // Flush any open fused eager batches and release idle pooled eager handles
+  // first so they don't keep devices/pools alive across teardown.
+  vulkanEagerFlushAllBatches();
   vulkanEagerDrainHandlePool();
   // Backend teardown: the replay-idle waits below (counted by the stream's
   // waitPending/waitSubmission) are teardown-attributed host waits, whoever

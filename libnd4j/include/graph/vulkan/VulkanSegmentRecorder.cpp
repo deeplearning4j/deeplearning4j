@@ -1444,6 +1444,8 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
   return true;
 }
 
+extern bool vulkanIsEagerCaptureHint();
+
 int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
   if (handle_ == nullptr) {
     lastRecordFailureReason_ = "no replay handle";
@@ -1479,11 +1481,46 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
   staged.operand.buffer = record.buffer;
   staged.operand.bytes = size;
   staged.operand.exactLenBytes = size;
-  // Read by the recorded dispatches, never written by them; the host stages
-  // its bytes before every replay (prepareReplayInputs), never here.
+  // Read by the recorded dispatches, never written by them; for reusable DSP
+  // segments the host stages bytes before every replay (prepareReplayInputs).
+  // For single-use eager recordings, stage inline right now: direct memcpy on
+  // UMA (Pi 4B V3D) or vkCmdUpdateBuffer inside the active compute command
+  // buffer on discrete GPUs (eliminating 2 extra copyHostToDeviceAsync submits
+  // per eager op for offsetTable + shapeTable).
   staged.operand.readBeforeWrite = true;
   staged.operand.writtenBySegment = false;
   staged.bytes = std::move(bytes);
+  if (vulkanIsEagerCaptureHint()) {
+    if (record.hostVisible && record.mappedPtr != nullptr &&
+        (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
+        pool.isHostAddressable(token)) {
+      std::memcpy(token, staged.bytes.data(), static_cast<size_t>(size));
+      staged.uploadedBytes = staged.bytes;
+      staged.uploadedGeneration = record.generation;
+      staged.uploaded = true;
+      staged.dirty = false;
+    } else if (!record.hostVisible && size <= 65536u && (size & 3u) == 0u &&
+               handle_->getState() == ReplayState::CAPTURING &&
+               handle_->getCommandBuffer() != VK_NULL_HANDLE) {
+      VkCommandBuffer cmd = handle_->getCommandBuffer();
+      vkCmdUpdateBuffer(cmd, record.buffer, 0, size, staged.bytes.data());
+      VkBufferMemoryBarrier barrier = {};
+      barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+      barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = record.buffer;
+      barrier.offset = 0;
+      barrier.size = size;
+      vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           0, 0, nullptr, 1, &barrier, 0, nullptr);
+      staged.uploadedBytes = staged.bytes;
+      staged.uploadedGeneration = record.generation;
+      staged.uploaded = true;
+      staged.dirty = false;
+    }
+  }
   return static_cast<int>(stagedBuffers_.size() - 1);
 }
 

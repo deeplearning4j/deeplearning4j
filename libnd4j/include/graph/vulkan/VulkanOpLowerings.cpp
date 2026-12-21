@@ -1061,16 +1061,17 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
         laneAcc = ifN.getResult(0);
       }
 
-      // When subgroupSize == 32 and colsPerWg divides 32 (e.g. colsPerWg = 8 -> 4 kLanes
-      // per warp), reduce across kLanes inside each warp via gpu.shuffle xor first so
-      // shared memory shrinks by 4x (32 floats instead of 128/256) and final merge does
-      // only (numWarps - 1) = 3 adds instead of 15..31 serial shared-memory loads.
-      const bool useWarpShuffle = d.slot.device.subgroups && d.slot.device.subgroupSize == 32 &&
-                                  colsPerWg < 32 && (32 % colsPerWg) == 0 && (blockSize % 32) == 0;
+      // When subgroupSize is 16 (Broadcom V3D 4.2) or 32 (NVIDIA/AMD) and colsPerWg
+      // divides subgroupSize (e.g. colsPerWg = 8 -> 2 kLanes on V3D, 4 kLanes on 32-wide),
+      // reduce across kLanes inside each subgroup via gpu.shuffle xor first so shared
+      // memory shrinks by (subgroupSize / colsPerWg)x and final merge does fewer serial adds.
+      const int64_t sgSize = d.slot.device.subgroupSize;
+      const bool useWarpShuffle = d.slot.device.subgroups && (sgSize == 16 || sgSize == 32) &&
+                                  colsPerWg < sgSize && (sgSize % colsPerWg) == 0 && (blockSize % sgSize) == 0;
       if (useWarpShuffle) {
-        const int64_t numWarps = blockSize / 32;
+        const int64_t numWarps = blockSize / sgSize;
         mlir::Value cur = laneAcc;
-        const mlir::Value w32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 32, 32);
+        const mlir::Value wSg = rewriter.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(sgSize), 32);
         auto emitWarpAdd = [&](mlir::Value lhs, mlir::Value rhs) -> mlir::Value {
           if (aElemTy != f32Ty && bElemTy != f32Ty) {
             return rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs);
@@ -1089,14 +1090,15 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
           }
           return ifS.getResult(0);
         };
-        for (int32_t offset = 16; offset >= static_cast<int32_t>(colsPerWg); offset >>= 1) {
+        for (int32_t offset = static_cast<int32_t>(sgSize / 2); offset >= static_cast<int32_t>(colsPerWg);
+             offset >>= 1) {
           mlir::Value offVal = rewriter.create<mlir::arith::ConstantIntOp>(loc, offset, 32);
           mlir::Value peer =
-              rewriter.create<mlir::gpu::ShuffleOp>(loc, cur, offVal, w32, mlir::gpu::ShuffleMode::XOR).getShuffleResult();
+              rewriter.create<mlir::gpu::ShuffleOp>(loc, cur, offVal, wSg, mlir::gpu::ShuffleMode::XOR).getShuffleResult();
           cur = emitWarpAdd(cur, peer);
         }
-        const mlir::Value warpId = divIdx(tid, 32);
-        const mlir::Value laneInWarp = remIdx(tid, 32);
+        const mlir::Value warpId = divIdx(tid, sgSize);
+        const mlir::Value laneInWarp = remIdx(tid, sgSize);
         const mlir::Value isWarpColLeader =
             rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, laneInWarp, idxConst(colsPerWg));
         if (numWarps == 1) {
@@ -9098,14 +9100,26 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
     return true;
   }
 
+  const bool narrowSubgroupGpu = device.subgroupSize > 0 && device.subgroupSize <= 16;
   int64_t blockSize = baseSched.blockSize;
   int64_t colsPerWg = baseSched.blockSize;
   int64_t gridX = baseSched.gridX;
+  if (narrowSubgroupGpu && blockSize > 128 && (a.n % 128) == 0) {
+    const int64_t candGridX = (a.batch * a.m) * (a.n / 128);
+    if (candGridX >= 1 && candGridX <= limits.maxGroupCountX) {
+      blockSize = 128;
+      colsPerWg = 128;
+      gridX = candGridX;
+    }
+  }
   // Multi-row B-reuse (e.g. MTP K=4 verifier M=5): one workgroup loads each B
   // K-slab ONCE into shared memory and accumulates all mTile == a.m rows in
   // registers, cutting DRAM bandwidth on lm_head & linear projections by up to Mx.
+  // Cap mTile at 4 on narrow-subgroup GPUs (Broadcom V3D 4.2, 64 physical QPU
+  // registers) to stay within the 4-thread/slice register budget without spills.
+  const int64_t maxMultiRowM = narrowSubgroupGpu ? 4 : 8;
   const bool useMultiRowReuse =
-      a.m >= 2 && a.m <= 8 && a.k >= 128 && aSimpleM && cSimpleM && aMCount == 1 && cMCount == 1;
+      a.m >= 2 && a.m <= maxMultiRowM && a.k >= 128 && aSimpleM && cSimpleM && aMCount == 1 && cMCount == 1;
   const int64_t mTile = useMultiRowReuse ? a.m : 1;
   const int64_t rowGroupsFactor = useMultiRowReuse ? a.batch : (a.batch * a.m);
 
@@ -9189,8 +9203,9 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
       device.sharedMemoryBytes > 16384
           ? std::min<int64_t>(device.sharedMemoryBytes - 1024, 32768)
           : 16000;
-  const int64_t maxKVec =
-      colsPerWg <= 8 ? 8 : (colsPerWg <= 64 ? 4 : (colsPerWg <= 128 ? 2 : 1));
+  const int64_t maxKVec = narrowSubgroupGpu
+      ? (mTile > 1 ? 1 : 2)
+      : (colsPerWg <= 8 ? 8 : (colsPerWg <= 64 ? 4 : (colsPerWg <= 128 ? 2 : 1)));
   int64_t kVec = 0;
   int64_t tileK = 0;
   int64_t bShStride = 0;

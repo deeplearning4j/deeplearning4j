@@ -44,6 +44,10 @@ std::unordered_map<int, VulkanExecutionStream*> VulkanExecutionStream::defaultCo
 std::mutex VulkanExecutionEvent::registryMutex_;
 std::unordered_set<VulkanExecutionEvent*> VulkanExecutionEvent::events_;
 
+extern void vulkanEagerFlushBatchesForStream(void* streamPtr);
+extern void vulkanEagerFlushBatchesForDevice(int deviceId);
+extern void vulkanEagerFlushAllBatches();
+
 namespace {
 
 thread_local VulkanExecutionStream* currentExecutionStream = nullptr;
@@ -1136,6 +1140,8 @@ uint64_t VulkanExecutionStream::enqueueCommands(
 
 bool VulkanExecutionStream::orderAfter(VulkanExecutionStream* producer) {
   if (producer == nullptr || !isActive() || !producer->isActive()) return false;
+  vulkanEagerFlushBatchesForStream(producer);
+  vulkanEagerFlushBatchesForStream(this);
   if (producer->deviceId() == deviceId_) return true;  // canonical queue order
 #if !defined(_WIN32)
   if (isCrossDeviceCopySupported(producer->deviceId(), deviceId_)) {
@@ -1302,6 +1308,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
                                         VkDeviceSize srcOffset) {
   if (!isActive() || dst == nullptr || src == nullptr || direction < 0 || direction > 3) return false;
   if (bytes == 0) return true;
+  vulkanEagerFlushBatchesForStream(this);
 
   if (direction == 3) {
     VulkanAllocRecord source;
@@ -1688,6 +1695,7 @@ bool VulkanExecutionStream::enqueueDeviceCopyRegions(void* dst, const void* src,
                                                      const std::vector<VkBufferCopy>& regions) {
   if (!isActive() || dst == nullptr || src == nullptr) return false;
   if (regions.empty()) return true;
+  vulkanEagerFlushBatchesForStream(this);
   // vkCmdCopyBuffer takes a uint32_t region count.
   if (regions.size() > std::numeric_limits<uint32_t>::max()) return false;
 
@@ -1741,6 +1749,7 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
                                         VkDeviceSize dstOffset) {
   if (!isActive() || dst == nullptr) return false;
   if (bytes == 0) return true;
+  vulkanEagerFlushBatchesForStream(this);
   auto& pool = VulkanMemoryPool::getInstance();
   VulkanAllocRecord record;
   // dst may be an interior (view) pointer; fold its offset into every
@@ -1836,6 +1845,7 @@ uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer) {
 
 uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer, std::function<void()> onSuccess) {
   if (!isActive() || commandBuffer == VK_NULL_HANDLE) return 0;
+  vulkanEagerFlushBatchesForStream(this);
   std::lock_guard<std::mutex> guard(mutex_);
   std::vector<std::function<void()>> completed;
   if (onSuccess) completed.emplace_back(std::move(onSuccess));
@@ -1847,6 +1857,7 @@ uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer, st
 
 uint64_t VulkanExecutionStream::enqueueHostCallback(std::function<void()> callback) {
   if (!isActive() || !callback) return 0;
+  vulkanEagerFlushBatchesForStream(this);
   std::lock_guard<std::mutex> guard(mutex_);
   // An empty batch is enough: a fence signal operation's first
   // synchronization scope covers every command submitted earlier to the
@@ -2023,6 +2034,7 @@ bool VulkanExecutionStream::isComplete(uint64_t sequence) {
 }
 
 bool VulkanExecutionStream::synchronize() {
+  vulkanEagerFlushBatchesForStream(this);
   std::lock_guard<std::mutex> guard(mutex_);
   const uint64_t target = nextSequence_ - 1;
   noteHostWaitRequest(target);
@@ -2044,6 +2056,7 @@ bool VulkanExecutionStream::waitEvent(const VulkanExecutionEvent& event) {
 
 bool VulkanExecutionStream::releaseAfterQueuedWork(std::function<void()>& release) {
   if (!release || !isActive()) return false;
+  vulkanEagerFlushBatchesForStream(this);
   std::lock_guard<std::mutex> guard(mutex_);
   collectCompleted(false, 0);
   if (pending_.empty()) return false;
@@ -2057,6 +2070,7 @@ bool VulkanExecutionStream::releaseAfterQueuedWork(std::function<void()>& releas
 
 bool VulkanExecutionStream::retireAllocation(void* ptr, uint64_t generation) {
   if (!isActive() || ptr == nullptr) return false;
+  vulkanEagerFlushBatchesForStream(this);
   auto& pool = VulkanMemoryPool::getInstance();
   // A caller-recorded identity that is invalidated or no longer current is
   // settled here without touching any live allocation.

@@ -2053,6 +2053,17 @@ void VulkanDeviceContext::destroy() {
   importSemaphoreFdFn_ = nullptr;
 }
 
+extern void vulkanEagerFlushBatchesForDevice(int deviceId);
+
+namespace {
+thread_local std::unordered_map<int, int> tlsDeferredDepthByDevice;
+}
+
+bool vulkanDeviceDeferredActiveOnThisThread(int deviceId) {
+  auto it = tlsDeferredDepthByDevice.find(deviceId);
+  return it != tlsDeferredDepthByDevice.end() && it->second > 0;
+}
+
 // ── Canonical queue synchronization ────────────────────────────────────────
 
 VkResult VulkanDeviceContext::submitCompute(
@@ -2064,6 +2075,7 @@ VkResult VulkanDeviceContext::submitCompute(
   }
   // A lost device (driver-reported or injected) accepts no further work.
   if (isLost()) return VK_ERROR_DEVICE_LOST;
+  vulkanEagerFlushBatchesForDevice(deviceId_);
   for (;;) {
     if (deferredPending_.load(std::memory_order_acquire)) {
       // Work deferred earlier was logically enqueued first: it must reach the
@@ -2130,10 +2142,12 @@ bool VulkanDeviceContext::beginDeferredSubmission() {
     deferredOwner_ = self;
     deferredDepth_ = 1;
     deferredWindowActive_.store(true, std::memory_order_release);
+    ++tlsDeferredDepthByDevice[deviceId_];
     return true;
   }
   if (deferredOwner_ != self) return false;
   ++deferredDepth_;
+  ++tlsDeferredDepthByDevice[deviceId_];
   return true;
 }
 
@@ -2150,9 +2164,30 @@ bool VulkanDeviceContext::rejectNextDeferredSubmitForTesting(VkResult result) {
 
 VkResult VulkanDeviceContext::endDeferredSubmission() {
   const std::thread::id self = std::this_thread::get_id();
+  bool willClose = false;
+  {
+    std::lock_guard<std::mutex> deferredLock(deferredMtx_);
+    if (deferredDepth_ <= 0 || deferredOwner_ != self) return VK_SUCCESS;
+    if (deferredDepth_ > 1) {
+      --deferredDepth_;
+      auto it = tlsDeferredDepthByDevice.find(deviceId_);
+      if (it != tlsDeferredDepthByDevice.end() && it->second > 0) --it->second;
+      return VK_SUCCESS;
+    }
+    willClose = true;
+  }
+  if (willClose) {
+    vulkanEagerFlushBatchesForDevice(deviceId_);
+  }
   std::lock_guard<std::mutex> deferredLock(deferredMtx_);
   if (deferredDepth_ <= 0 || deferredOwner_ != self) return VK_SUCCESS;
-  if (--deferredDepth_ > 0) return VK_SUCCESS;
+  if (--deferredDepth_ > 0) {
+    auto it = tlsDeferredDepthByDevice.find(deviceId_);
+    if (it != tlsDeferredDepthByDevice.end() && it->second > 0) --it->second;
+    return VK_SUCCESS;
+  }
+  auto it = tlsDeferredDepthByDevice.find(deviceId_);
+  if (it != tlsDeferredDepthByDevice.end()) it->second = 0;
   deferredOwner_ = std::thread::id();
   deferredWindowActive_.store(false, std::memory_order_release);
   const VkResult result = flushDeferredLocked();
@@ -2249,6 +2284,7 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
 }
 
 VkResult VulkanDeviceContext::flushDeferredSubmission() {
+  vulkanEagerFlushBatchesForDevice(deviceId_);
   if (!deferredPending_.load(std::memory_order_acquire)) return VK_SUCCESS;
   std::lock_guard<std::mutex> deferredLock(deferredMtx_);
   return flushDeferredLocked();

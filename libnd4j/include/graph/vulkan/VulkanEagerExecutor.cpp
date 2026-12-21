@@ -27,6 +27,7 @@
 #include <graph/vulkan/VulkanEagerExecutor.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #include <graph/vulkan/VulkanReplayHandle.h>
+#include <graph/dispatch/LayoutContractSlot.h>
 #include <graph/vulkan/VulkanSegmentRecorder.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/StringMovement.h>
@@ -38,6 +39,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -45,10 +47,12 @@ namespace sd {
 namespace graph {
 
 extern void vulkanSetEagerCaptureHint(bool active);
+extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
 
 namespace {
 
 constexpr size_t kMaxPooledEagerHandlesPerDevice = 64u;
+constexpr int kMaxFusedEagerBatchOps = 32;
 
 struct EagerHandlePoolState {
   std::mutex mutex;
@@ -101,13 +105,173 @@ struct ScopedEagerCaptureHint {
   ~ScopedEagerCaptureHint() { vulkanSetEagerCaptureHint(false); }
 };
 
+bool sameCompilationPolicy(const GraphCompilationPolicy& a, const GraphCompilationPolicy& b) {
+  return a.runtimeCompilationAllowed == b.runtimeCompilationAllowed &&
+         a.runtimeArtifactDirectory == b.runtimeArtifactDirectory &&
+         a.artifactOutputDirectory == b.artifactOutputDirectory;
+}
+
+struct ActiveEagerBatch {
+  std::thread::id ownerThread;
+  int deviceId = -1;
+  VulkanExecutionStream* stream = nullptr;
+  GraphCompilationPolicy policy = GraphCompilationPolicy::standaloneEagerOp();
+  std::shared_ptr<VulkanReplayHandle> handle;
+  std::unique_ptr<VulkanSegmentRecorder> recorder;
+  int opCount = 0;
+};
+
+struct OpenEagerBatchRegistry {
+  std::mutex mutex;
+  std::vector<ActiveEagerBatch> batches;
+  std::atomic<int> openCount{0};
+};
+
+OpenEagerBatchRegistry& openEagerBatches() {
+  static auto* reg = new OpenEagerBatchRegistry();
+  return *reg;
+}
+
+thread_local bool tlsFlushingEagerBatch = false;
+
+struct ScopedFlushingEagerBatch {
+  bool prev = false;
+  ScopedFlushingEagerBatch() : prev(tlsFlushingEagerBatch) { tlsFlushingEagerBatch = true; }
+  ~ScopedFlushingEagerBatch() { tlsFlushingEagerBatch = prev; }
+};
+
+bool flushDetachedEagerBatch(ActiveEagerBatch&& batch) {
+  if (!batch.handle || !batch.recorder || batch.stream == nullptr) return true;
+  ScopedFlushingEagerBatch flushingGuard;
+  const int devId = batch.deviceId;
+  VulkanExecutionStream* stream = batch.stream;
+  if (batch.handle->getNumDispatches() <= 0 || !stream->isActive() ||
+      batch.handle->isInvalidatedByTeardown()) {
+    batch.recorder.reset();
+    releaseEagerReplayHandle(devId, std::move(batch.handle));
+    return true;
+  }
+  VulkanExecutionStreamGuard streamGuard(stream);
+  if (!batch.handle->endCapture(stream)) {
+    batch.recorder.reset();
+    return false;
+  }
+  if (!batch.handle->finalize()) {
+    batch.recorder.reset();
+    return false;
+  }
+  if (!batch.recorder->prepareReplayInputs(stream)) {
+    batch.recorder.reset();
+    return false;
+  }
+  batch.handle->setRecorder(std::move(batch.recorder));
+  if (!batch.handle->replay(stream)) {
+    return false;
+  }
+  if (batch.handle->getRecorder() != nullptr && batch.handle->getRecorder()->bindsKernelStatusRecord()) {
+    publishVulkanKernelStatus(devId, stream);
+  }
+  std::function<void()> release = [retired = std::move(batch.handle), devId]() mutable {
+    releaseEagerReplayHandle(devId, std::move(retired));
+  };
+  (void)stream->releaseAfterQueuedWork(release);
+  return true;
+}
+
+template <typename Pred>
+void flushMatchingEagerBatches(Pred&& pred) {
+  auto& reg = openEagerBatches();
+  if (reg.openCount.load(std::memory_order_acquire) == 0 || tlsFlushingEagerBatch) return;
+  std::vector<ActiveEagerBatch> toFlush;
+  {
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    for (auto it = reg.batches.begin(); it != reg.batches.end();) {
+      if (pred(*it)) {
+        toFlush.push_back(std::move(*it));
+        it = reg.batches.erase(it);
+        reg.openCount.fetch_sub(1, std::memory_order_acq_rel);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& batch : toFlush) {
+    (void)flushDetachedEagerBatch(std::move(batch));
+  }
+}
+
+bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionStream* stream,
+                            const GraphCompilationPolicy& policy, ActiveEagerBatch& out) {
+  auto& reg = openEagerBatches();
+  if (reg.openCount.load(std::memory_order_acquire) == 0) return false;
+  std::vector<ActiveEagerBatch> mismatched;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    for (auto it = reg.batches.begin(); it != reg.batches.end();) {
+      if (it->ownerThread == self || it->stream == stream) {
+        if (!found && it->ownerThread == self && it->deviceId == deviceId &&
+            it->stream == stream && sameCompilationPolicy(it->policy, policy)) {
+          out = std::move(*it);
+          found = true;
+        } else {
+          mismatched.push_back(std::move(*it));
+        }
+        it = reg.batches.erase(it);
+        reg.openCount.fetch_sub(1, std::memory_order_acq_rel);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto& batch : mismatched) {
+    (void)flushDetachedEagerBatch(std::move(batch));
+  }
+  return found;
+}
+
+void parkOpenEagerBatch(ActiveEagerBatch&& batch) {
+  auto& reg = openEagerBatches();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  reg.batches.push_back(std::move(batch));
+  reg.openCount.fetch_add(1, std::memory_order_release);
+}
+
 }  // namespace
+
+bool vulkanEagerHasOpenBatchOnThisThread() {
+  return openEagerBatches().openCount.load(std::memory_order_relaxed) > 0 && !tlsFlushingEagerBatch;
+}
+
+void vulkanEagerFlushBatchesForStream(void* streamPtr) {
+  flushMatchingEagerBatches([streamPtr](const ActiveEagerBatch& b) {
+    return static_cast<void*>(b.stream) == streamPtr;
+  });
+}
+
+void vulkanEagerFlushBatchesForDevice(int deviceId) {
+  flushMatchingEagerBatches([deviceId](const ActiveEagerBatch& b) {
+    return b.deviceId == deviceId;
+  });
+}
+
+void vulkanEagerFlushCurrentThreadBatches() {
+  const std::thread::id self = std::this_thread::get_id();
+  flushMatchingEagerBatches([self](const ActiveEagerBatch& b) {
+    return b.ownerThread == self;
+  });
+}
+
+void vulkanEagerFlushAllBatches() {
+  flushMatchingEagerBatches([](const ActiveEagerBatch&) { return true; });
+}
 
 int vulkanEagerPooledHandleCount() {
   return eagerHandlePool().pooledCount.load(std::memory_order_acquire);
 }
 
 void vulkanEagerDrainHandlePool() {
+  vulkanEagerFlushAllBatches();
   std::unordered_map<int, std::vector<std::shared_ptr<VulkanReplayHandle>>> drained;
   {
     auto& pool = eagerHandlePool();
@@ -448,9 +612,130 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
   try {
     VulkanExecutionStreamGuard streamGuard(&stream);
     ScopedEagerCaptureHint eagerCaptureHint;
+    const int replayDeviceId = stream.deviceId();
+    const kernelspec::KernelSpec* postSpec = kernelspec::eagerRow(call);
+    const bool isNmsCompaction =
+        postSpec != nullptr &&
+        postSpec->compactionKind == kernelspec::KernelSpec::CompactionKind::NON_MAX_SUPPRESSION;
+
+    // Single-command-buffer fused eager batching when a deferred step submission
+    // window is active on this thread (e.g. DSP slot_by_slot execution on Pi 4B V3D
+    // and desktop GPUs). Collapses up to kMaxFusedEagerBatchOps consecutive
+    // device-resident eager ops into one VkCommandBuffer + one VulkanSegmentRecorder
+    // + one recycled VkDescriptorPool, avoiding per-op DRM CSD job submissions and
+    // per-op command-buffer reset/begin/end overhead.
+    bool canFuseIntoBatch = vulkanDeviceDeferredActiveOnThisThread(replayDeviceId) &&
+                            randomState == nullptr && !isNmsCompaction;
+    if (canFuseIntoBatch && inputData != nullptr) {
+      for (int i = 0; i < numInputs; ++i) {
+        NDArray* in = inputData[i];
+        if (in != nullptr && !in->isEmpty() && !in->isActualOnDeviceSide()) {
+          canFuseIntoBatch = false;
+          break;
+        }
+      }
+    }
+    if (canFuseIntoBatch && outputData != nullptr) {
+      for (int o = 0; o < numOutputs; ++o) {
+        NDArray* out = outputData[o];
+        if (out != nullptr && !out->isEmpty() && !out->isActualOnDeviceSide() &&
+            !kernelspec::layoutCoversDataBuffer(out)) {
+          canFuseIntoBatch = false;
+          break;
+        }
+      }
+    }
+
+    if (canFuseIntoBatch) {
+      const std::thread::id self = std::this_thread::get_id();
+      ActiveEagerBatch batch;
+      const bool reusedBatch = takeReusableEagerBatch(self, replayDeviceId, &stream, compilationPolicy, batch);
+      if (!reusedBatch) {
+        batch.ownerThread = self;
+        batch.deviceId = replayDeviceId;
+        batch.stream = &stream;
+        batch.policy = compilationPolicy;
+        batch.handle = acquireEagerReplayHandle(replayDeviceId);
+        if (!batch.handle->beginCapture(&stream)) {
+          setError(errorMessage, "Vulkan eager command capture could not begin for " +
+                                     opLabel + ": " +
+                                     batch.handle->lastReplayFailureReason());
+          return Status::KERNEL_FAILURE;
+        }
+        batch.recorder = std::make_unique<VulkanSegmentRecorder>(batch.handle.get(), compilationPolicy);
+        batch.opCount = 0;
+      }
+      const int prevDispatches = batch.handle->getNumDispatches();
+      const size_t prevNoOps = batch.recorder->deliberateNoOpCount();
+      VulkanSegmentRecorder::HostGuardArrays hostGuards;
+      hostGuards.externalInputs = inputData;
+      hostGuards.numExternalInputs = numInputs;
+      hostGuards.outputSlots = outputData;
+      hostGuards.numOutputSlots = numOutputs;
+      if (!batch.recorder->recordOp(described, slot, inputData, numInputs, outputData, numOutputs, randomState,
+                                    &hostGuards)) {
+        const std::string reason = batch.recorder->lastRecordFailureReason();
+        const std::string hostGuardFailure = batch.recorder->lastHostGuardFailure();
+        const bool admissionRejected = batch.recorder->lastRecordAdmissionRejected();
+        if (batch.opCount > 0 && batch.handle->getNumDispatches() == prevDispatches) {
+          (void)flushDetachedEagerBatch(std::move(batch));
+        } else {
+          batch.recorder.reset();
+        }
+        if (!hostGuardFailure.empty()) {
+          setError(errorMessage, hostGuardFailure);
+          return Status::BAD_PARAMS;
+        }
+        if (admissionRejected) {
+          setError(errorMessage, "Vulkan eager execution does not support " +
+                                     (reason.empty() ? opLabel : reason));
+          return Status::VALIDATION;
+        }
+        setError(errorMessage, "Vulkan eager recording failed: recordOp failed: " +
+                                   (reason.empty() ? opLabel : reason));
+        return Status::KERNEL_FAILURE;
+      }
+      const int newDispatches = batch.handle->getNumDispatches();
+      if (newDispatches <= prevDispatches) {
+        if (batch.recorder->deliberateNoOpCount() > prevNoOps) {
+          if (batch.opCount > 0) {
+            parkOpenEagerBatch(std::move(batch));
+          } else {
+            batch.recorder.reset();
+            releaseEagerReplayHandle(replayDeviceId, std::move(batch.handle));
+          }
+          return Status::OK;
+        }
+        if (batch.opCount > 0) {
+          (void)flushDetachedEagerBatch(std::move(batch));
+        } else {
+          batch.recorder.reset();
+        }
+        setError(errorMessage,
+                 "Vulkan eager recording or finalization failed: recordOp "
+                 "produced zero dispatches for " + opLabel);
+        return Status::KERNEL_FAILURE;
+      }
+      batch.recorder->markReplayOutputs();
+      ++tlsEagerReplayCount;
+      ++batch.opCount;
+      if (batch.opCount >= kMaxFusedEagerBatchOps || batch.recorder->bindsKernelStatusRecord()) {
+        if (!flushDetachedEagerBatch(std::move(batch))) {
+          setError(errorMessage, "Vulkan eager fused batch submission failed for " + opLabel);
+          return Status::KERNEL_FAILURE;
+        }
+      } else {
+        parkOpenEagerBatch(std::move(batch));
+      }
+      return Status::OK;
+    }
+
+    // Non-batchable eager op: flush any open fused batch on this stream first so
+    // exact FIFO stream ordering is preserved before recording this solo op.
+    vulkanEagerFlushBatchesForStream(&stream);
+
     // Reuse an idle per-device handle (keeping its VkCommandPool + VkCommandBuffer
     // warm instead of vkCreateCommandPool/vkDestroyCommandPool on every eager op).
-    const int replayDeviceId = stream.deviceId();
     auto handle = acquireEagerReplayHandle(replayDeviceId);
     if (!handle->beginCapture(&stream)) {
       setError(errorMessage, "Vulkan eager command capture could not begin for " +

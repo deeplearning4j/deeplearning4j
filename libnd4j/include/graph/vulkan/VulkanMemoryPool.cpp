@@ -2205,10 +2205,16 @@ sd::memory::MemoryPressureEvent VulkanMemoryPool::getLastMemoryPressureEvent() c
   return lastPressureEvent_;
 }
 
+extern bool vulkanEagerHasOpenBatchOnThisThread();
+extern void vulkanEagerFlushCurrentThreadBatches();
+
 // ── free ──────────────────────────────────────────────────────────────────
 
 bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
   if (!ptr) return true;
+  if (vulkanEagerHasOpenBatchOnThisThread()) {
+    vulkanEagerFlushCurrentThreadBatches();
+  }
 
   VulkanAllocRecord rec;
   bool found = false;
@@ -2300,6 +2306,9 @@ void VulkanMemoryPool::sweep(int deviceId, uint64_t completedTimeline) {
 
 void VulkanMemoryPool::freeImmediate(void* ptr) {
   if (!ptr) return;
+  if (vulkanEagerHasOpenBatchOnThisThread()) {
+    vulkanEagerFlushCurrentThreadBatches();
+  }
   if (deferVulkanGraphBakedFreeIfPinned(ptr, 0, 0)) return;
   // Hold devicesMtx_ for the duration: doReclaim() requires it,
   // and retire-list removal also needs it.
