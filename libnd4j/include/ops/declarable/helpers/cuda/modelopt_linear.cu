@@ -1029,13 +1029,24 @@ static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray*
 // the K-loop (amortized across 4 M-tiles per warp = 1 weight dequant per mma.m16n8k16), and accumulating
 // in FP32 with exact ADR 0122 arithmetic. Zero scratch slab, zero dynamic allocation, capture-safe.
 
-static bool modelOptFusedPrefillEnabled() {
-  static const bool enabled = []() {
+// Wave 25b measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
+//   - ModelOptFp8WeightOnly: fused-prefill-mma beats dequant-cublaslt by +16.5% (4090) and +29.6% (GB10, -110 ms/chunk),
+//     so it is enabled by default.
+//   - ModelOptNvfp4: per-block FP32 dequant inside the K-loop trails cuBLASLt's native BF16 Tensor Core kernel by
+//     5% (4090) and 18.9% (GB10), so NVFP4 defaults to dequant-cublaslt (opt-in via ND4J_MODELOPT_FUSED_PREFILL=all).
+template <typename Format>
+static bool modelOptFusedPrefillEnabledFor() {
+  static const int mode = []() {
     const char* env = std::getenv("ND4J_MODELOPT_FUSED_PREFILL");
-    if (env == nullptr || env[0] == '\0') return true;
-    return !(env[0] == '0' && env[1] == '\0');
+    if (env == nullptr || env[0] == '\0') return 1;  // 1 = FP8-WO only (default)
+    if (env[0] == '0' && env[1] == '\0') return 0;   // 0 = disabled
+    if (std::strcmp(env, "all") == 0 || std::strcmp(env, "nvfp4") == 0) return 2;  // 2 = FP8-WO + NVFP4
+    return 1;
   }();
-  return enabled;
+  if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
+    return mode == 2;
+  }
+  return mode >= 1;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1402,7 +1413,7 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
 template <typename Format>
 static bool modelOptFusedPrefillEligible(NDArray* x, NDArray* w, NDArray* scale, NDArray* z,
                                          const cudaDeviceProp& prop) {
-  if (!modelOptFusedPrefillEnabled()) return false;
+  if (!modelOptFusedPrefillEnabledFor<Format>()) return false;
   if (prop.major < 8 || sd::zluda::isZludaRuntimeAvailable()) return false;
   const DataType xType = x->dataType();
   if (xType != DataType::BFLOAT16 && xType != DataType::HALF) return false;

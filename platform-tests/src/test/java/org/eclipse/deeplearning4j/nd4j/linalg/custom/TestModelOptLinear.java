@@ -2241,7 +2241,9 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                 && backend.getClass().getName().toLowerCase(java.util.Locale.ROOT).contains("cublas")
                 && !Nd4j.getBackend().buildInfo().toLowerCase(java.util.Locale.ROOT).contains("zluda")
                 && Nd4j.getNativeOps().getDeviceMajor(Nd4j.getAffinityManager().getDeviceForCurrentThread()) >= 8;
-        boolean fusedEnabled = !"0".equals(System.getenv("ND4J_MODELOPT_FUSED_PREFILL"));
+        String fusedEnv = System.getenv("ND4J_MODELOPT_FUSED_PREFILL");
+        boolean fusedFp8Enabled = !"0".equals(fusedEnv);
+        boolean fusedNvEnabled = "all".equals(fusedEnv) || "nvfp4".equals(fusedEnv);
 
         int[][] shapes = {{37, 192, 72}, {130, 256, 136}};
         for (int[] shape : shapes) {
@@ -2287,9 +2289,12 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                                 } finally {
                                     DspDiagnostics.setLevel(prevLevel);
                                 }
-                                if (fusedEnabled) {
+                                if (fusedNvEnabled) {
                                     assertTrue(diagNv.contains("path=fused-prefill-mma"),
-                                            "NVFP4 prefill should take fused-prefill-mma: " + diagNv);
+                                            "NVFP4 prefill should take fused-prefill-mma when opted in: " + diagNv);
+                                } else {
+                                    assertTrue(diagNv.contains("path=dequant-cublaslt"),
+                                            "NVFP4 prefill should default to dequant-cublaslt: " + diagNv);
                                 }
                             } else {
                                 zNv = Nd4j.exec(new ModelOptNvfp4Linear(x, wNv, sNv, gNv, floatOut))[0];
@@ -2330,7 +2335,7 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                                 } finally {
                                     DspDiagnostics.setLevel(prevLevel);
                                 }
-                                if (fusedEnabled) {
+                                if (fusedFp8Enabled) {
                                     assertTrue(diagFp8.contains("path=fused-prefill-mma"),
                                             "FP8-WO prefill should take fused-prefill-mma: " + diagFp8);
                                 }
