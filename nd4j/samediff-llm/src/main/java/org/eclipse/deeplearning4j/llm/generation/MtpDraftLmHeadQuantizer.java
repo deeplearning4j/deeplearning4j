@@ -318,7 +318,7 @@ final class MtpDraftLmHeadQuantizer {
 
         final BytePointer wBase = new BytePointer(fp8Weight.data().pointer());
         final int numWorkers = (int) Math.min(
-                Math.max(1, Math.min(16, Runtime.getRuntime().availableProcessors())),
+                Math.max(1, Math.min(24, Runtime.getRuntime().availableProcessors())),
                 Math.max(1L, (rows + CHUNK_ROWS - 1L) / CHUNK_ROWS));
 
         // Pass 1: parallel global amax using integer max over E4M3 magnitude codes (0x00..0x7E strictly monotonic).
@@ -385,6 +385,33 @@ final class MtpDraftLmHeadQuantizer {
         final BytePointer packedBase = new BytePointer(packedArr.data().pointer());
         final BytePointer scalesBase = new BytePointer(blockScaleArr.data().pointer());
 
+        // For per-tensor scales, precompute the entire (blkMaxCode -> scaleCode) and
+        // (scaleCode, magCode) -> e2m1Mag 16 KB L1D LUT once and share read-only across workers.
+        final byte[] sharedScaleByMax;
+        final byte[] sharedLut;
+        if (!perChannel) {
+            final float s0 = scales[0];
+            final float[] scaledVals = new float[127];
+            for (int mc = 0; mc < 127; mc++) {
+                scaledVals[mc] = E4M3_POS_VALUES[mc] * s0;
+            }
+            sharedScaleByMax = new byte[127];
+            for (int mc = 0; mc < 127; mc++) {
+                float bs = scaledVals[mc] / blockDenominator;
+                if (bs == 0.0f) {
+                    bs = 1.0f;
+                }
+                sharedScaleByMax[mc] = (byte) encodeE4m3(bs);
+            }
+            sharedLut = new byte[127 * 128];
+            for (int sc = 0; sc < 127; sc++) {
+                fillRowScaleLut(sharedLut, sc << 7, scaledVals, E4M3_POS_VALUES[sc] * global);
+            }
+        } else {
+            sharedScaleByMax = null;
+            sharedLut = null;
+        }
+
         // Pass 2: parallel block-16 quantize & pack directly into native UBYTE / FLOAT8 buffers with reusable per-worker tiles.
         IntStream.range(0, numWorkers).parallel().forEach(workerId -> {
             final long wRowStart = (rows * workerId) / numWorkers;
@@ -393,6 +420,12 @@ final class MtpDraftLmHeadQuantizer {
             final byte[] rowBuf = new byte[maxChunk * colsInt];
             final byte[] packedBuf = new byte[maxChunk * packedCols];
             final byte[] scaleBuf = new byte[maxChunk * blocksPerRow];
+
+            // Per-worker L1D-resident row LUT cache for per-channel scales (16 KB, stamped per row).
+            final float[] rowScaled = perChannel ? new float[127] : null;
+            final byte[] rowLut = perChannel ? new byte[127 * 128] : sharedLut;
+            final int[] rowLutStamp = perChannel ? new int[127] : null;
+            int stamp = 0;
 
             final BytePointer src = new BytePointer(wBase).capacity(totalBytes);
             final BytePointer dstPack = new BytePointer(packedBase).capacity(packedTotalBytes);
@@ -403,33 +436,66 @@ final class MtpDraftLmHeadQuantizer {
                 src.position(rStart * cols).get(rowBuf, 0, rCount * colsInt);
 
                 for (int r = 0; r < rCount; r++) {
-                    final float rowScale = perChannel ? scales[(int) (rStart + r)] : scales[0];
                     final int rowInBase = r * colsInt;
                     final int rowPackBase = r * packedCols;
                     final int rowScaleBase = r * blocksPerRow;
 
+                    if (perChannel) {
+                        if (++stamp == 0) {
+                            Arrays.fill(rowLutStamp, 0);
+                            stamp = 1;
+                        }
+                        final float rowScale = scales[(int) (rStart + r)];
+                        for (int mc = 0; mc < 127; mc++) {
+                            rowScaled[mc] = E4M3_POS_VALUES[mc] * rowScale;
+                        }
+                    }
+
                     for (int b = 0; b < blocksPerRow; b++) {
                         final int blkBase = rowInBase + b * BLOCK;
-                        int blkMaxCode = 0;
-                        for (int i = 0; i < BLOCK; i++) {
-                            int magCode = rowBuf[blkBase + i] & 0x7F;
-                            if (magCode > blkMaxCode) {
-                                blkMaxCode = magCode;
+                        int m0 = rowBuf[blkBase] & 0x7F;
+                        int m1 = rowBuf[blkBase + 1] & 0x7F;
+                        int m2 = rowBuf[blkBase + 2] & 0x7F;
+                        int m3 = rowBuf[blkBase + 3] & 0x7F;
+                        for (int i = 4; i < BLOCK; i += 4) {
+                            int v0 = rowBuf[blkBase + i] & 0x7F;
+                            int v1 = rowBuf[blkBase + i + 1] & 0x7F;
+                            int v2 = rowBuf[blkBase + i + 2] & 0x7F;
+                            int v3 = rowBuf[blkBase + i + 3] & 0x7F;
+                            if (v0 > m0) m0 = v0;
+                            if (v1 > m1) m1 = v1;
+                            if (v2 > m2) m2 = v2;
+                            if (v3 > m3) m3 = v3;
+                        }
+                        int blkMaxCode = Math.max(Math.max(m0, m1), Math.max(m2, m3));
+
+                        final int scaleCode;
+                        if (perChannel) {
+                            float blockScale = rowScaled[blkMaxCode] / blockDenominator;
+                            if (blockScale == 0.0f) {
+                                blockScale = 1.0f;
                             }
+                            scaleCode = encodeE4m3(blockScale);
+                            if (rowLutStamp[scaleCode] != stamp) {
+                                rowLutStamp[scaleCode] = stamp;
+                                fillRowScaleLut(rowLut, scaleCode << 7, rowScaled, E4M3_POS_VALUES[scaleCode] * global);
+                            }
+                        } else {
+                            scaleCode = sharedScaleByMax[blkMaxCode] & 0xFF;
                         }
-                        final float blockAmax = E4M3_POS_VALUES[blkMaxCode] * rowScale;
-                        float blockScale = blockAmax / blockDenominator;
-                        if (blockScale == 0.0f) {
-                            blockScale = 1.0f;
-                        }
-                        final int scaleCode = encodeE4m3(blockScale);
                         scaleBuf[rowScaleBase + b] = (byte) scaleCode;
-                        final float denom = E4M3_POS_VALUES[scaleCode] * global;
+
+                        final int lutBase = scaleCode << 7;
                         final int packOut = rowPackBase + b * (BLOCK / 2);
                         for (int i = 0; i < BLOCK; i += 2) {
-                            int c0 = encodeE2m1((E4M3_DECODE[rowBuf[blkBase + i] & 0xFF] * rowScale) / denom);
-                            int c1 = encodeE2m1((E4M3_DECODE[rowBuf[blkBase + i + 1] & 0xFF] * rowScale) / denom);
-                            packedBuf[packOut + (i >>> 1)] = (byte) ((c0 & 0x0F) | ((c1 & 0x0F) << 4));
+                            int b0 = rowBuf[blkBase + i];
+                            int b1 = rowBuf[blkBase + i + 1];
+                            int mc0 = b0 & 0x7F;
+                            int mc1 = b1 & 0x7F;
+                            // For mc in 1..126, (-mc) has bit 7 set; for mc == 0 (-0.0f/+0.0f), (-0) == 0 -> +0 code.
+                            int c0 = (rowLut[lutBase | mc0] & 0x07) | ((b0 & -mc0 & 0x80) >>> 4);
+                            int c1 = (rowLut[lutBase | mc1] & 0x07) | ((b1 & -mc1 & 0x80) >>> 4);
+                            packedBuf[packOut + (i >>> 1)] = (byte) (c0 | (c1 << 4));
                         }
                     }
                 }
@@ -445,54 +511,87 @@ final class MtpDraftLmHeadQuantizer {
         return new QuantizedResult(packedArr, blockScaleArr, globalScaleArr);
     }
 
-    /** E2M1 code of a scaled value: nearest magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to even code. */
-    private static int encodeE2m1(float value) {
-        final float mag = Math.abs(value);
-        int code;
-        if (mag < 1.75f) {
-            if (mag < 0.75f) {
-                code = (mag > 0.25f) ? 1 : 0;
-            } else if (mag < 1.25f) {
-                code = 2; // 0.75 (tie to even=2) .. <1.25 -> 2
-            } else {
-                code = (mag > 1.25f) ? 3 : 2; // 1.25 ties to even=2
+    /**
+     * Fill {@code lut[lutBase .. lutBase + 126]} with bit-identical unsigned E2M1 codes for
+     * {@code encodeE2m1Pos(rowScaled[mc] / denom)} using monotonic binary search over the 7 code transitions
+     * (~32 float divisions instead of 127, 100% bit-identical to elementwise division).
+     */
+    private static void fillRowScaleLut(byte[] lut, int lutBase, float[] rowScaled, float denom) {
+        if (denom == 0.0f) {
+            lut[lutBase] = (byte) encodeE2m1(0.0f / 0.0f);
+            Arrays.fill(lut, lutBase + 1, lutBase + 127, (byte) 7);
+            return;
+        }
+        int prevCut = 0;
+        for (int code = 0; code < 7; code++) {
+            int lo = prevCut;
+            int hi = 127;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (encodeE2m1Pos(rowScaled[mid] / denom) <= code) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
             }
-        } else if (mag < 3.5f) {
-            if (mag < 2.5f) {
-                code = 4; // 1.75 (tie to even=4) .. <2.5 -> 4
-            } else {
-                code = (mag > 2.5f) ? 5 : 4; // 2.5 ties to even=4
+            for (int k = prevCut; k < lo; k++) {
+                lut[lutBase + k] = (byte) code;
             }
-        } else {
-            if (mag < 5.0f) {
-                code = 6; // 3.5 (tie to even=6) .. <5.0 -> 6
-            } else {
-                code = (mag > 5.0f) ? 7 : 6; // 5.0 ties to even=6
+            prevCut = lo;
+            if (prevCut == 127) {
+                return;
             }
         }
+        for (int k = prevCut; k < 127; k++) {
+            lut[lutBase + k] = (byte) 7;
+        }
+    }
+
+    /** Non-negative E2M1 magnitude code {0..7}, nearest with ties to even code. */
+    private static int encodeE2m1Pos(float mag) {
+        if (mag < 1.75f) {
+            if (mag < 0.75f) {
+                return (mag > 0.25f) ? 1 : 0;
+            }
+            if (mag < 1.25f) {
+                return 2; // 0.75 (tie to even=2) .. <1.25 -> 2
+            }
+            return (mag > 1.25f) ? 3 : 2; // 1.25 ties to even=2
+        }
+        if (mag < 3.5f) {
+            if (mag < 2.5f) {
+                return 4; // 1.75 (tie to even=4) .. <2.5 -> 4
+            }
+            return (mag > 2.5f) ? 5 : 4; // 2.5 ties to even=4
+        }
+        if (mag < 5.0f) {
+            return 6; // 3.5 (tie to even=6) .. <5.0 -> 6
+        }
+        return (mag > 5.0f) ? 7 : 6; // 5.0 ties to even=6
+    }
+
+    /** E2M1 code of a scaled value: nearest magnitude {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to even code. */
+    private static int encodeE2m1(float value) {
+        final int code = encodeE2m1Pos(Math.abs(value));
         return value < 0.0f ? (code | 8) : code;
     }
 
-    /** E4M3FN code of a non-negative value below 464: nearest, ties to even code. */
-    private static int encodeE4m3(float value) {
+    /**
+     * E4M3FN code of a non-negative value below 464: nearest, ties to even code.
+     * Branchless O(1) IEEE-754 rounding, bit-identical to binary search over {@link #E4M3_POS_VALUES}.
+     */
+    static int encodeE4m3(float value) {
         if (!(value >= 0.0f && value < E4M3_ROUNDING_LIMIT)) {
             throw new IllegalArgumentException("Block scale outside E4M3 range: " + value);
         }
-        int low = 0;
-        int high = E4M3_POS_VALUES.length - 1;
-        while (high - low > 1) {
-            int mid = (low + high) >>> 1;
-            if (E4M3_POS_VALUES[mid] <= value) {
-                low = mid;
-            } else {
-                high = mid;
-            }
+        if (value < 0.015625f) {
+            // Subnormal range [0, 2^-6): step is 2^-9, Math.rint rounds half-to-even (returns 0..8).
+            return (int) Math.rint(value * 512.0f);
         }
-        float below = value - E4M3_POS_VALUES[low];
-        float above = E4M3_POS_VALUES[high] - value;
-        if (below < above) return low;
-        if (above < below) return high;
-        return (low & 1) == 0 ? low : high;
+        final int bits = Float.floatToRawIntBits(value);
+        final int rounded = bits + 0x7FFFF + ((bits >>> 20) & 1);
+        final int code = (rounded >>> 20) - 960;
+        return code > 126 ? 126 : code;
     }
 
     private static boolean isDenseRowMajor2D(INDArray arr) {

@@ -72,10 +72,13 @@ public class TestMtpDraftLmHeadQuantizer {
             int sign = rng.nextBoolean() ? 0x80 : 0;
             fp8Codes[i] = (byte) (sign | mag);
         }
-        // Force an all-zero block to verify the zero-block scale=1.0 convention.
+        // Force an all-zero block (mixing +0.0 and -0.0 codes) to verify zero-block & negative-zero bit-identity.
         for (int k = 0; k < 16; k++) {
-            fp8Codes[17 * cols + 32 + k] = 0;
+            fp8Codes[17 * cols + 32 + k] = (k % 2 == 0) ? (byte) 0x00 : (byte) 0x80;
         }
+        // Force a block mixing -0.0 (0x80) and tiny negative nonzero (-2^-9 = 0x81) to pin sign-bit rules.
+        fp8Codes[18 * cols + 32] = (byte) 0x80;
+        fp8Codes[18 * cols + 33] = (byte) 0x81;
 
         // Case 1: per-channel FLOAT32 scales
         float[] chScales = new float[rows];
@@ -277,6 +280,60 @@ public class TestMtpDraftLmHeadQuantizer {
                 q.blockScales.close();
                 q.globalScale.close();
             }
+        }
+    }
+
+    @Test
+    public void testEncodeE4m3BitExactAtAllBoundaries() {
+        float[] posValues = new float[127];
+        for (int code = 0; code < 127; code++) {
+            int exp = code >>> 3;
+            int mant = code & 7;
+            posValues[code] = (exp == 0)
+                    ? Math.scalb((float) mant, -9)
+                    : Math.scalb(1.0f + mant / 8.0f, exp - 7);
+        }
+        java.util.function.Function<Float, Integer> refEncode = value -> {
+            int low = 0, high = posValues.length - 1;
+            while (high - low > 1) {
+                int mid = (low + high) >>> 1;
+                if (posValues[mid] <= value) low = mid;
+                else high = mid;
+            }
+            float below = value - posValues[low];
+            float above = posValues[high] - value;
+            if (below < above) return low;
+            if (above < below) return high;
+            return (low & 1) == 0 ? low : high;
+        };
+
+        for (int i = 0; i < 127; i++) {
+            float v = posValues[i];
+            assertEquals(i, MtpDraftLmHeadQuantizer.encodeE4m3(v), "Exact E4M3 value mismatch at code=" + i);
+            if (v > 0.0f) {
+                float dn = Math.nextDown(v);
+                assertEquals(refEncode.apply(dn), MtpDraftLmHeadQuantizer.encodeE4m3(dn), "nextDown mismatch at code=" + i);
+            }
+            float up = Math.nextUp(v);
+            if (up < 464.0f) {
+                assertEquals(refEncode.apply(up), MtpDraftLmHeadQuantizer.encodeE4m3(up), "nextUp mismatch at code=" + i);
+            }
+            if (i + 1 < 127) {
+                float mid = 0.5f * (posValues[i] + posValues[i + 1]);
+                for (float probe : new float[]{Math.nextDown(mid), mid, Math.nextUp(mid)}) {
+                    assertEquals(refEncode.apply(probe), MtpDraftLmHeadQuantizer.encodeE4m3(probe),
+                            "Midpoint mismatch between " + i + " and " + (i + 1) + " probe=" + probe);
+                }
+            }
+        }
+        float nearLimit = Math.nextDown(464.0f);
+        assertEquals(126, MtpDraftLmHeadQuantizer.encodeE4m3(nearLimit));
+
+        Random rng = new Random(20261221L);
+        for (int i = 0; i < 100_000; i++) {
+            float v = (i % 5 == 0) ? rng.nextFloat() * 0.03f : rng.nextFloat() * 463.99f;
+            assertEquals(refEncode.apply(v), MtpDraftLmHeadQuantizer.encodeE4m3(v),
+                    "Random E4M3 mismatch at v=" + v);
         }
     }
 
