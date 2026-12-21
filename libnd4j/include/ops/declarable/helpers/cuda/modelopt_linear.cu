@@ -758,6 +758,49 @@ SD_KERNEL static void modelOptDequantNvfp4StripKernel(const ModelOptNvfp4::Stora
       hi[b * 2]     = static_cast<X>(reproducible::multiply<float>(fy.x, effScale));
       hi[b * 2 + 1] = static_cast<X>(reproducible::multiply<float>(fy.y, effScale));
     }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    // Exact E2M1 -> E4M3 * 64.0f identity (valid for all 16 codes incl. +/-0.0 and subnormal +/-0.5):
+    // e4m3 = (sign << 7) | (mag << 2) decodes via hardware cvt.rn.f16x2.e4m3x2 to exact e2m1 / 64.0f.
+    const bool useScale64 = (effScale < 1.0e35f);
+    const float s = useScale64 ? (effScale * 64.0f) : effScale;
+    auto* lo32 = reinterpret_cast<uint32_t*>(lo);
+    auto* hi32 = reinterpret_cast<uint32_t*>(hi);
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const uint32_t bx = (packed.x >> (b * 8)) & 0xFFu;
+      const uint32_t by = (packed.y >> (b * 8)) & 0xFFu;
+      const uint16_t ex = static_cast<uint16_t>(
+          ((bx & 0x08u) << 4) | ((bx & 0x07u) << 2) | ((bx & 0x80u) << 8) | ((bx & 0x70u) << 6));
+      const uint16_t ey = static_cast<uint16_t>(
+          ((by & 0x08u) << 4) | ((by & 0x07u) << 2) | ((by & 0x80u) << 8) | ((by & 0x70u) << 6));
+      uint32_t hx = 0u, hy = 0u;
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hx) : "h"(ex));
+      asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(hy) : "h"(ey));
+      __half2 h2x, h2y;
+      memcpy(&h2x, &hx, sizeof(__half2));
+      memcpy(&h2y, &hy, sizeof(__half2));
+      float2 fx = __half22float2(h2x);
+      float2 fy = __half22float2(h2y);
+      if (!useScale64) {
+        fx.x *= 64.0f; fx.y *= 64.0f;
+        fy.x *= 64.0f; fy.y *= 64.0f;
+      }
+      const float lx0 = reproducible::multiply<float>(fx.x, s);
+      const float lx1 = reproducible::multiply<float>(fx.y, s);
+      const float hx0 = reproducible::multiply<float>(fy.x, s);
+      const float hx1 = reproducible::multiply<float>(fy.y, s);
+      if constexpr (std::is_same<X, bfloat16>::value) {
+        const __nv_bfloat162 pl = __floats2bfloat162_rn(lx0, lx1);
+        const __nv_bfloat162 ph = __floats2bfloat162_rn(hx0, hx1);
+        memcpy(&lo32[b], &pl, sizeof(uint32_t));
+        memcpy(&hi32[b], &ph, sizeof(uint32_t));
+      } else {
+        const __half2 pl = __floats2half2_rn(lx0, lx1);
+        const __half2 ph = __floats2half2_rn(hx0, hx1);
+        memcpy(&lo32[b], &pl, sizeof(uint32_t));
+        memcpy(&hi32[b], &ph, sizeof(uint32_t));
+      }
+    }
 #else
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
@@ -1180,6 +1223,18 @@ static SD_DEVICE SD_INLINE float2 moE2m1PairToFloat2(uint8_t packedByte, float r
   __half2 hh;
   memcpy(&hh, &h2, sizeof(__half2));
   return __half22float2(hh);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  // Exact E2M1 -> E4M3 / 64.0f via hardware cvt.rn.f16x2.e4m3x2 (zero SHFL / MIO-pipe stall on sm_89 and plain sm_121).
+  // Caller folds *64.0f into globalScale once outside the K-loop when safe.
+  (void)rE2m1;
+  const uint32_t w = static_cast<uint32_t>(packedByte);
+  const uint16_t e4m3Pair = static_cast<uint16_t>(
+      ((w & 0x08u) << 4) | ((w & 0x07u) << 2) | ((w & 0x80u) << 8) | ((w & 0x70u) << 6));
+  uint32_t h2 = 0u;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(e4m3Pair));
+  __half2 hh;
+  memcpy(&hh, &h2, sizeof(__half2));
+  return __half22float2(hh);
 #else
   return make_float2(
       __shfl_sync(0xFFFFFFFFu, rE2m1, packedByte & 0xFu),
@@ -1251,11 +1306,24 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
   const int member = lane & 3;  // 0..3
 
   float globalScale = 1.0f;
+  float globalScaleMul = 1.0f;
+  bool e2m1NeedsMul64 = false;
   float rE2m1 = 0.0f;
   if constexpr (kIsNvfp4) {
     globalScale = modelOptScaleChecked(secondScale != nullptr ? *secondScale : 1.0f);
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
-      (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)))
+    globalScaleMul = globalScale;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    // Hardware cvt.rn.f16x2.e2m1x2 returns exact unscaled E2M1 values.
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    // moE2m1PairToFloat2 returns exact e2m1 / 64.0f via cvt.rn.f16x2.e4m3x2; fold *64.0f into
+    // globalScale once (exact IEEE-754 exponent +6, 0-ULP bit-identical) when safe.
+    if (globalScale >= 1.0e-30f && globalScale < 1.0e32f) {
+      globalScaleMul = globalScale * 64.0f;
+    } else {
+      e2m1NeedsMul64 = true;
+    }
+#else
     static constexpr float kE2m1Tbl[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
@@ -1405,11 +1473,15 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
           uint32_t b0, b1;
           if constexpr (kIsNvfp4) {
             const uint8_t sByte = static_cast<uint8_t>((scPacked[nt] >> (kStep * 8)) & 0xFFu);
-            const float effScale = reproducible::multiply<float>(moE4m3ByteToFloat(sByte), globalScale);
+            const float effScale = reproducible::multiply<float>(moE4m3ByteToFloat(sByte), globalScaleMul);
             const uint8_t p0 = sW[cur][nRow * kWRowStride + kStep * 8 + member];
             const uint8_t p1 = sW[cur][nRow * kWRowStride + kStep * 8 + member + 4];
-            const float2 f01 = moE2m1PairToFloat2(p0, rE2m1);
-            const float2 f23 = moE2m1PairToFloat2(p1, rE2m1);
+            float2 f01 = moE2m1PairToFloat2(p0, rE2m1);
+            float2 f23 = moE2m1PairToFloat2(p1, rE2m1);
+            if (e2m1NeedsMul64) {
+              f01.x *= 64.0f; f01.y *= 64.0f;
+              f23.x *= 64.0f; f23.y *= 64.0f;
+            }
             b0 = moPackPairToMmaWord<X>(reproducible::multiply<float>(f01.x, effScale),
                                         reproducible::multiply<float>(f01.y, effScale));
             b1 = moPackPairToMmaWord<X>(reproducible::multiply<float>(f23.x, effScale),

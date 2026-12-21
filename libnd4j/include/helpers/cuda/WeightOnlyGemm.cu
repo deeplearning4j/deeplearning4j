@@ -42,6 +42,8 @@
 #include <vector>
 
 #if HAVE_CUTLASS
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/arch/mma_sm80.h>
 #include <cutlass/numeric_types.h>
@@ -349,10 +351,32 @@ struct ModelOptNvfp4Weights {
   SD_DEVICE LaneWeights unpack(const Packed& raw) const {
     LaneWeights lane;
     lane.packed = raw.packed;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    static_assert(kLaneBlocks == 2 && sizeof(ScaleStorage) == 1 && std::is_same<Scale, float>::value,
+                  "sm_89+ fast scale unpack expects 2 E4M3 block scales");
+    uint16_t raw2 = 0u;
+    memcpy(&raw2, raw.scales.values, sizeof(uint16_t));
+    // Valid positive finite E4M3 byte satisfies 0x01 <= b <= 0x7E.
+    const uint32_t s2 = static_cast<uint32_t>(raw2);
+    const uint32_t neg = s2 & 0x8080u;
+    const uint32_t zero = (s2 - 0x0101u) & (~s2) & 0x8080u;
+    const uint32_t nan = (s2 + 0x0101u) & 0x8080u;
+    if ((neg | zero | nan) != 0u) {
+      ops::helpers::modelOptScaleChecked(0.0f);
+    }
+    uint32_t h2 = 0u;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(raw2));
+    __half2 hh;
+    memcpy(&hh, &h2, sizeof(__half2));
+    const float2 ff = __half22float2(hh);
+    lane.blockScale[0] = ff.x;
+    lane.blockScale[1] = ff.y;
+#else
     math::sd_convert_n<ScaleStorage, Scale, kLaneBlocks>(raw.scales.values, lane.blockScale);
     CUTLASS_PRAGMA_UNROLL
     for (int block = 0; block < kLaneBlocks; ++block)
       lane.blockScale[block] = ops::helpers::modelOptScaleChecked(lane.blockScale[block]);
+#endif
     return lane;
   }
 
@@ -365,10 +389,68 @@ struct ModelOptNvfp4Weights {
     static_assert(kCodesPerWord % 4 == 0 && Format::kBlockLength % 4 == 0, "a step's codes share a word and a block");
     const Word word = reinterpret_cast<const Word*>(&lane.packed)[4 * step / kCodesPerWord];
     const Scale blockScale = lane.blockScale[4 * step / Format::kBlockLength];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const float effScale = ops::helpers::reproducible::multiply<float>(blockScale, global);
+    const uint32_t raw16 = (word >> ((step & 1) * 16)) & 0xFFFFu;
+    const uint32_t b0 = raw16 & 0xFFu;
+    const uint32_t b1 = raw16 >> 8;
+#if __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t h0 = 0u, h1 = 0u;
+    const uint16_t t0 = static_cast<uint16_t>(b0);
+    const uint16_t t1 = static_cast<uint16_t>(b1);
+    asm("{ .reg .b8 __t0, __t1; mov.b16 {__t0, __t1}, %1; cvt.rn.f16x2.e2m1x2 %0, __t0; }"
+        : "=r"(h0) : "h"(t0));
+    asm("{ .reg .b8 __t0, __t1; mov.b16 {__t0, __t1}, %1; cvt.rn.f16x2.e2m1x2 %0, __t0; }"
+        : "=r"(h1) : "h"(t1));
+    __half2 hh0, hh1;
+    memcpy(&hh0, &h0, sizeof(__half2));
+    memcpy(&hh1, &h1, sizeof(__half2));
+    const float2 f01 = __half22float2(hh0);
+    const float2 f23 = __half22float2(hh1);
+    const float s = effScale;
+#else
+    // Exact E2M1 -> E4M3 * 64.0f identity via hardware cvt.rn.f16x2.e4m3x2 (bit-identical for all 16 codes).
+    const uint16_t e0 = static_cast<uint16_t>(
+        ((b0 & 0x08u) << 4) | ((b0 & 0x07u) << 2) | ((b0 & 0x80u) << 8) | ((b0 & 0x70u) << 6));
+    const uint16_t e1 = static_cast<uint16_t>(
+        ((b1 & 0x08u) << 4) | ((b1 & 0x07u) << 2) | ((b1 & 0x80u) << 8) | ((b1 & 0x70u) << 6));
+    uint32_t h0 = 0u, h1 = 0u;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(e0));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(e1));
+    __half2 hh0, hh1;
+    memcpy(&hh0, &h0, sizeof(__half2));
+    memcpy(&hh1, &h1, sizeof(__half2));
+    float2 f01 = __half22float2(hh0);
+    float2 f23 = __half22float2(hh1);
+    const bool useScale64 = (effScale < 1.0e35f);
+    const float s = useScale64 ? (effScale * 64.0f) : effScale;
+    if (!useScale64) {
+      f01.x *= 64.0f; f01.y *= 64.0f;
+      f23.x *= 64.0f; f23.y *= 64.0f;
+    }
+#endif
+    const float w0 = ops::helpers::reproducible::multiply<float>(f01.x, s);
+    const float w1 = ops::helpers::reproducible::multiply<float>(f01.y, s);
+    const float w2 = ops::helpers::reproducible::multiply<float>(f23.x, s);
+    const float w3 = ops::helpers::reproducible::multiply<float>(f23.y, s);
+    if constexpr (std::is_same<X, bfloat16>::value) {
+      const __nv_bfloat162 p0 = __floats2bfloat162_rn(w0, w1);
+      const __nv_bfloat162 p1 = __floats2bfloat162_rn(w2, w3);
+      memcpy(&weights[0], &p0, sizeof(uint32_t));
+      memcpy(&weights[2], &p1, sizeof(uint32_t));
+    } else {
+      const __half2 p0 = __floats2half2_rn(w0, w1);
+      const __half2 p1 = __floats2half2_rn(w2, w3);
+      memcpy(&weights[0], &p0, sizeof(uint32_t));
+      memcpy(&weights[2], &p1, sizeof(uint32_t));
+    }
+#else
     CUTLASS_PRAGMA_UNROLL
     for (int e = 0; e < 4; ++e)
       weights[e] = ops::helpers::modelOptNvfp4Weight<Element<X>, Scale>(
           Format::Weight::unpack(word, (4 * step + e) % kCodesPerWord), blockScale, global);
+#endif
   }
 
   // A unit's staged tile: its kColumnsPerBlock packed rows over the unit's K

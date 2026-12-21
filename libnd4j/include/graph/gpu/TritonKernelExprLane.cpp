@@ -4628,10 +4628,11 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = 64;
       tileK = both2B ? 128 : 64;
       mParallel = false;
-    } else if (a.n >= 256) {
-      // Standard prefill / vision-encoder projections: 16x8 output tile across 4 warps
-      // (128/128 = 100% active threads, 4x fewer HBM reads of B, 8x fewer reads of A,
-      // 12.7 KB shared mem with full 128-bit v4.u32 loads at tileK=256/128).
+    } else if (a.n >= 256 || (a.m >= 256 && a.n >= 32)) {
+      // Standard prefill / vision-encoder projections (and large-M small-N GDN alpha/beta
+      // projections such as M=2048, N=48): 16x8 output tile across 4 warps (128/128 active
+      // threads, 2-4x fewer HBM reads of B, 2-8x fewer reads of A, 12.7 KB shared mem with
+      // full 128-bit v4.u32 loads at tileK=256/128).
       rowsM = 16;
       cols = 8;
       warps = 4;
@@ -6157,7 +6158,7 @@ bool planCudaRmsNormSingle(const kernelspec::RowDispatch& d,
   const int rank = static_cast<int>(c.inputShape.size());
   if (c.axes.size() != 1 || c.axes[0] != rank - 1) return false;
   const int64_t cols = c.count;
-  if (cols < 1 || cols > 4096) return false;
+  if (cols < 1 || cols > 8192) return false;
   int64_t rows = 1;
   std::vector<int> outerDims;
   for (int i = 0; i < rank - 1; ++i) {
