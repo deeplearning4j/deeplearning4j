@@ -1888,8 +1888,115 @@ OneDnnConv1dTapWeightCache& oneDnnConv1dTapWeightCache() {
 
 static inline void applyBiasAndResidualTileF32(float* outBatch, const float* biasPtr, const float* resBatch,
                                                LongType oW, LongType ocBegin, LongType ocEnd, LongType t0,
-                                               LongType tw, bool applyLeakyRelu = false, float leakyAlpha = 0.0f) {
-  if (biasPtr == nullptr && resBatch == nullptr && !applyLeakyRelu) return;
+                                               LongType tw, bool applyLeakyRelu = false, float leakyAlpha = 0.0f,
+                                               int postScaleMode = 0, float postScaleVal = 1.0f) {
+  if (biasPtr == nullptr && resBatch == nullptr && !applyLeakyRelu && postScaleMode == 0) return;
+  if (postScaleMode != 0) {
+    const bool isMul = (postScaleMode == 1);
+    for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+      float* dstRow = outBatch + oc * oW + t0;
+      const float bv = biasPtr != nullptr ? biasPtr[oc] : 0.0f;
+      const float* resRow = resBatch != nullptr ? (resBatch + oc * oW + t0) : nullptr;
+      if (!applyLeakyRelu) {
+        if (resRow != nullptr) {
+          if (biasPtr != nullptr) {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = ((dstRow[j] + bv) + resRow[j]) * postScaleVal;
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = ((dstRow[j] + bv) + resRow[j]) / postScaleVal;
+            }
+          } else {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = (dstRow[j] + resRow[j]) * postScaleVal;
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = (dstRow[j] + resRow[j]) / postScaleVal;
+            }
+          }
+        } else if (biasPtr != nullptr) {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = (dstRow[j] + bv) * postScaleVal;
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = (dstRow[j] + bv) / postScaleVal;
+          }
+        } else {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = dstRow[j] * postScaleVal;
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = dstRow[j] / postScaleVal;
+          }
+        }
+      } else {
+        if (resRow != nullptr) {
+          if (biasPtr != nullptr) {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = ((dstRow[j] + bv) + resRow[j]) * postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = ((dstRow[j] + bv) + resRow[j]) / postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            }
+          } else {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = (dstRow[j] + resRow[j]) * postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = (dstRow[j] + resRow[j]) / postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            }
+          }
+        } else if (biasPtr != nullptr) {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = (dstRow[j] + bv) * postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = (dstRow[j] + bv) / postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          }
+        } else {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = dstRow[j] * postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = dstRow[j] / postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
   for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
     float* dstRow = outBatch + oc * oW + t0;
     const float bv = biasPtr != nullptr ? biasPtr[oc] : 0.0f;
@@ -1956,7 +2063,8 @@ static inline void resolveConv1dWeightAxes(int weightLayout, int& axOc, int& axI
 
 bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                             LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
-                                            int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f) {
+                                            int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f,
+                                            int postScaleMode = 0, float postScaleVal = 1.0f) {
   if (!channelsFirst || weightLayout < 0 || weightLayout > 2) return false;
   if (kW != 1 || sW != 1 || dW != 1 || pW != 0) return false;
   if (x == nullptr || w == nullptr || z == nullptr) return false;
@@ -2063,7 +2171,8 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
         failed.store(true, std::memory_order_relaxed);
         return;
       }
-      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, wBegin, len, applyLeakyRelu, leakyAlpha);
+      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, wBegin, len, applyLeakyRelu, leakyAlpha,
+                                  postScaleMode, postScaleVal);
     };
 
     auto runChannelRange = [&](LongType ocBegin, LongType ocEnd) {
@@ -2074,7 +2183,8 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
         failed.store(true, std::memory_order_relaxed);
         return;
       }
-      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu, leakyAlpha);
+      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu, leakyAlpha,
+                                  postScaleMode, postScaleVal);
     };
 
     bool ranParallel = false;
@@ -2126,9 +2236,10 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
                    static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, ldb, 0.0f,
                    outBatch, static_cast<dnnl_dim_t>(oW));
     if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D pointwise conv SGEMM");
-    if (biasPtr != nullptr || resBatch != nullptr || applyLeakyRelu) {
+    if (biasPtr != nullptr || resBatch != nullptr || applyLeakyRelu || postScaleMode != 0) {
       oneDnnDeconv1dParallel(oC, outBatchStride, [&](LongType ocStart, LongType ocEnd) {
-        applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocStart, ocEnd, 0, oW, applyLeakyRelu, leakyAlpha);
+        applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocStart, ocEnd, 0, oW, applyLeakyRelu, leakyAlpha,
+                                    postScaleMode, postScaleVal);
       });
     }
   }
@@ -2223,7 +2334,115 @@ static inline void applyInputLeakyReluSliceF32(const float* src, float* dst, Lon
 static void scatterPanelWithBiasResidualLeakyF32(const float* __restrict cPanel, float* __restrict outBatch,
                                                  const float* __restrict biasPtr, const float* __restrict resBatch,
                                                  LongType oW, LongType ocBegin, LongType ocEnd, LongType t0,
-                                                 LongType tw, bool applyLeakyRelu, float leakyAlpha) {
+                                                 LongType tw, bool applyLeakyRelu, float leakyAlpha,
+                                                 int postScaleMode = 0, float postScaleVal = 1.0f) {
+  if (postScaleMode != 0) {
+    const bool isMul = (postScaleMode == 1);
+    for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+      const float* srcRow = cPanel + (oc - ocBegin) * tw;
+      float* dstRow = outBatch + oc * oW + t0;
+      const float bv = biasPtr != nullptr ? biasPtr[oc] : 0.0f;
+      const float* resRow = resBatch != nullptr ? (resBatch + oc * oW + t0) : nullptr;
+      if (!applyLeakyRelu) {
+        if (resRow != nullptr) {
+          if (biasPtr != nullptr) {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = ((srcRow[j] + bv) + resRow[j]) * postScaleVal;
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = ((srcRow[j] + bv) + resRow[j]) / postScaleVal;
+            }
+          } else {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = (srcRow[j] + resRow[j]) * postScaleVal;
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) dstRow[j] = (srcRow[j] + resRow[j]) / postScaleVal;
+            }
+          }
+        } else if (biasPtr != nullptr) {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = (srcRow[j] + bv) * postScaleVal;
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = (srcRow[j] + bv) / postScaleVal;
+          }
+        } else {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = srcRow[j] * postScaleVal;
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) dstRow[j] = srcRow[j] / postScaleVal;
+          }
+        }
+      } else {
+        if (resRow != nullptr) {
+          if (biasPtr != nullptr) {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = ((srcRow[j] + bv) + resRow[j]) * postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = ((srcRow[j] + bv) + resRow[j]) / postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            }
+          } else {
+            if (isMul) {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = (srcRow[j] + resRow[j]) * postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            } else {
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < tw; ++j) {
+                const float v = (srcRow[j] + resRow[j]) / postScaleVal;
+                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+              }
+            }
+          }
+        } else if (biasPtr != nullptr) {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = (srcRow[j] + bv) * postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = (srcRow[j] + bv) / postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          }
+        } else {
+          if (isMul) {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = srcRow[j] * postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          } else {
+            PRAGMA_OMP_SIMD
+            for (LongType j = 0; j < tw; ++j) {
+              const float v = srcRow[j] / postScaleVal;
+              dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
   for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
     const float* srcRow = cPanel + (oc - ocBegin) * tw;
     float* dstRow = outBatch + oc * oW + t0;
@@ -2281,7 +2500,8 @@ static void scatterPanelWithBiasResidualLeakyF32(const float* __restrict cPanel,
 bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                      LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
                                      int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f,
-                                     bool applyInputLeakyRelu = false, float inputLeakyAlpha = 0.0f) {
+                                     bool applyInputLeakyRelu = false, float inputLeakyAlpha = 0.0f,
+                                     int postScaleMode = 0, float postScaleVal = 1.0f) {
   if (!channelsFirst || weightLayout < 0 || weightLayout > 2) return false;
   if (x == nullptr || w == nullptr || z == nullptr) return false;
   if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
@@ -2454,7 +2674,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             return;
           }
           applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu,
-                                      leakyAlpha);
+                                      leakyAlpha, postScaleMode, postScaleVal);
         };
 
         bool ranPar = false;
@@ -2546,9 +2766,10 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         }
         if (fullTap0) {
           applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu,
-                                      leakyAlpha);
-        } else if (applyLeakyRelu) {
-          applyBiasAndResidualTileF32(outBatch, nullptr, nullptr, oW, ocBegin, ocEnd, 0, oW, true, leakyAlpha);
+                                      leakyAlpha, postScaleMode, postScaleVal);
+        } else if (applyLeakyRelu || postScaleMode != 0) {
+          applyBiasAndResidualTileF32(outBatch, nullptr, nullptr, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu,
+                                      leakyAlpha, postScaleMode, postScaleVal);
         }
       };
       bool ranPar = false;
@@ -2668,55 +2889,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             failed.store(true, std::memory_order_relaxed);
             return;
           }
-          for (LongType oc = 0; oc < oC; ++oc) {
-            const float* srcRow = cPanel + oc * tw;
-            float* dstRow = outBatch + oc * oW + t0;
-            const float bv = biasPtr != nullptr ? biasPtr[oc] : 0.0f;
-            if (!applyLeakyRelu) {
-              if (resBatch != nullptr) {
-                const float* resRow = resBatch + oc * oW + t0;
-                if (biasPtr != nullptr) {
-                  PRAGMA_OMP_SIMD
-                  for (LongType j = 0; j < tw; ++j) dstRow[j] = srcRow[j] + resRow[j] + bv;
-                } else {
-                  PRAGMA_OMP_SIMD
-                  for (LongType j = 0; j < tw; ++j) dstRow[j] = srcRow[j] + resRow[j];
-                }
-              } else if (biasPtr != nullptr) {
-                PRAGMA_OMP_SIMD
-                for (LongType j = 0; j < tw; ++j) dstRow[j] = srcRow[j] + bv;
-              } else {
-                std::memcpy(dstRow, srcRow, static_cast<size_t>(tw) * sizeof(float));
-              }
-            } else if (resBatch != nullptr) {
-              const float* resRow = resBatch + oc * oW + t0;
-              if (biasPtr != nullptr) {
-                PRAGMA_OMP_SIMD
-                for (LongType j = 0; j < tw; ++j) {
-                  const float v = srcRow[j] + resRow[j] + bv;
-                  dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
-                }
-              } else {
-                PRAGMA_OMP_SIMD
-                for (LongType j = 0; j < tw; ++j) {
-                  const float v = srcRow[j] + resRow[j];
-                  dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
-                }
-              }
-            } else if (biasPtr != nullptr) {
-              PRAGMA_OMP_SIMD
-              for (LongType j = 0; j < tw; ++j) {
-                const float v = srcRow[j] + bv;
-                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
-              }
-            } else {
-              PRAGMA_OMP_SIMD
-              for (LongType j = 0; j < tw; ++j) {
-                const float v = srcRow[j];
-                dstRow[j] = (v < 0.0f) ? (v * leakyAlpha) : v;
-              }
-            }
-          }
+          scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw,
+                                               applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal);
         }
       };
 
@@ -2865,7 +3039,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
           scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, t0, tw,
-                                               applyLeakyRelu, leakyAlpha);
+                                               applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal);
         };
 
         bool ranPar = false;
@@ -2956,7 +3130,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
           scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw,
-                                               applyLeakyRelu, leakyAlpha);
+                                               applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal);
         } else {
           if (!fullTap0) {
             for (LongType oc = 0; oc < oC; ++oc) {
@@ -2996,9 +3170,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
           if (fullTap0) {
-            applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw, applyLeakyRelu, leakyAlpha);
-          } else if (applyLeakyRelu) {
-            applyBiasAndResidualTileF32(outBatch, nullptr, nullptr, oW, 0, oC, t0, tw, true, leakyAlpha);
+            applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw, applyLeakyRelu, leakyAlpha,
+                                        postScaleMode, postScaleVal);
+          } else if (applyLeakyRelu || postScaleMode != 0) {
+            applyBiasAndResidualTileF32(outBatch, nullptr, nullptr, oW, 0, oC, t0, tw, applyLeakyRelu, leakyAlpha,
+                                        postScaleMode, postScaleVal);
           }
         }
       }
@@ -3893,18 +4069,20 @@ void appendOneDnnConvolutionOps(std::vector<kernelspec::DelegatedOp>& ops) {
   }
 }
 
-bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
+bool tryRunOneDnnFast1dConvWithPostScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                            LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
                                            int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
-                                           bool applyInputLeakyRelu, float inputLeakyAlpha) {
+                                           bool applyInputLeakyRelu, float inputLeakyAlpha,
+                                           int postScaleMode, float postScaleVal) {
   if (kW == 1) {
     if (applyInputLeakyRelu) return false;
     return tryRunOneDnnFast1dConvPointwiseF32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
-                                                  applyLeakyRelu, leakyReluAlpha);
+                                                  applyLeakyRelu, leakyReluAlpha, postScaleMode, postScaleVal);
   }
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   return tryRunOneDnnFast1dConvS1F32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
-                                         applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha);
+                                         applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha,
+                                         postScaleMode, postScaleVal);
 #else
   (void)x;
   (void)w;
@@ -3920,8 +4098,19 @@ bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias
   (void)leakyReluAlpha;
   (void)applyInputLeakyRelu;
   (void)inputLeakyAlpha;
+  (void)postScaleMode;
+  (void)postScaleVal;
   return false;
 #endif
+}
+
+bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
+                                           LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
+                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                           bool applyInputLeakyRelu, float inputLeakyAlpha) {
+  return tryRunOneDnnFast1dConvWithPostScaleF32(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
+                                                applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha,
+                                                0, 1.0f);
 }
 
 }  // namespace platforms

@@ -32,7 +32,10 @@
 #include <ops/declarable/helpers/operand_gradient_type.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <system/Environment.h>
+#include <algorithm>
 #include <array>
+#include <cstddef>
+#include <thread>
 // Full NativeSlot definition: needed here (a leaf .cpp, not a shared header)
 // to implement this op's OpDescriptor::ViewOffsetFn (stridedSliceViewOffset,
 // below), which reads slot.args.iArgs/numIArgs. OpDescriptor.h itself only
@@ -41,6 +44,14 @@
 #include <graph/NativeDynamicShapePlan.h>
 
 namespace sd {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+#endif
 namespace ops {
 
 constexpr size_t kShrinkAxis = -1, kNewAxis = -2;
@@ -669,22 +680,59 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
       const LongType* xStrides = x->stridesOf();
       const LongType* zDims = z->shapeOf();
       const LongType* zStrides = z->stridesOf();
+      LongType effXStrides[SD_MAX_RANK];
+      LongType stepPerDim[SD_MAX_RANK];
       LongType startOffset = 0;
       bool validFast = true;
+      bool hasNonUnitStep = false;
       for (int d = 0; d < xRankFast; ++d) {
         const LongType dim = xDims[d];
-        if (dim <= 0) { validFast = false; break; }
+        if (dim <= 0 || xStrides[d] < 0 || zStrides[d] < 0) { validFast = false; break; }
         const LongType step = (d < nS) ? sStack[d] : 1;
-        if (step != 1) { validFast = false; break; }
-        LongType b = (d < nB && !(begin_mask & (1 << d))) ? bStack[d] : 0;
-        LongType e = (d < nE && !(end_mask & (1 << d))) ? eStack[d] : dim;
-        if (b < 0) b += dim;
-        if (e < 0) e += dim;
-        if (b < 0) b = 0;
-        else if (b > dim) b = dim;
-        if (e < 0) e = 0;
-        else if (e > dim) e = dim;
-        if (e <= b || (e - b) != zDims[d]) { validFast = false; break; }
+        if (step == 0) { validFast = false; break; }
+        stepPerDim[d] = step;
+        if (step != 1) hasNonUnitStep = true;
+        LongType b = 0;
+        if (step > 0) {
+          b = (d < nB && !(begin_mask & (1 << d))) ? bStack[d] : 0;
+          LongType e = (d < nE && !(end_mask & (1 << d))) ? eStack[d] : dim;
+          if (b < 0) b += dim;
+          if (e < 0) e += dim;
+          if (b < 0) b = 0;
+          else if (b > dim) b = dim;
+          if (e < 0) e = 0;
+          else if (e > dim) e = dim;
+          if (e <= b) { validFast = false; break; }
+          const LongType expectedDim = (e - b + step - 1) / step;
+          if (expectedDim != zDims[d] || b >= dim || b + (expectedDim - 1) * step >= dim) {
+            validFast = false;
+            break;
+          }
+        } else {
+          const bool bMasked = !(d < nB && !(begin_mask & (1 << d)));
+          const bool eMasked = !(d < nE && !(end_mask & (1 << d)));
+          b = bMasked ? (dim - 1) : bStack[d];
+          LongType e = eMasked ? -1 : eStack[d];
+          if (!bMasked) {
+            if (b < 0) b += dim;
+            if (b < -1) b = -1;
+            else if (b > dim - 1) b = dim - 1;
+          }
+          if (!eMasked) {
+            if (e < 0) e += dim;
+            if (e < -1) e = -1;
+            else if (e > dim - 1) e = dim - 1;
+          }
+          if (b <= e) { validFast = false; break; }
+          const LongType negStep = -step;
+          const LongType expectedDim = (b - e + negStep - 1) / negStep;
+          const LongType lastIdx = b + (expectedDim - 1) * step;
+          if (expectedDim != zDims[d] || b < 0 || b >= dim || lastIdx < 0 || lastIdx >= dim) {
+            validFast = false;
+            break;
+          }
+        }
+        effXStrides[d] = xStrides[d] * step;
         startOffset += b * xStrides[d];
       }
       if (validFast) {
@@ -694,14 +742,19 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
                                    (xBuffer->primary() != nullptr && xBuffer->primary() == zBuffer->primary()) ||
                                    (xBuffer->special() != nullptr && xBuffer->special() == zBuffer->special());
         if (sharesStorage) {
-          const bool exactView = z->offset() == x->offset() + startOffset;
-          REQUIRE_TRUE(exactView, 0,
-                       "STRIDED_SLICE op: output shares the input's storage at offset %lld, but the slice starts at "
-                       "offset %lld",
-                       static_cast<long long>(z->offset()), static_cast<long long>(x->offset() + startOffset));
-          return Status::OK;
+          if (!hasNonUnitStep) {
+            const bool exactView = z->offset() == x->offset() + startOffset;
+            REQUIRE_TRUE(exactView, 0,
+                         "STRIDED_SLICE op: output shares the input's storage at offset %lld, but the slice starts at "
+                         "offset %lld",
+                         static_cast<long long>(z->offset()), static_cast<long long>(x->offset() + startOffset));
+            return Status::OK;
+          }
+          validFast = false;
         }
-        // Collapse the largest contiguous C-order suffix across both x and z into a single memcpy chunk.
+      }
+      if (validFast) {
+        // Collapse the largest contiguous unit-stride C-order suffix across both x and z into a single memcpy chunk.
         LongType innerElems = 1;
         int splitDim = xRankFast;
         for (int d = xRankFast - 1; d >= 0; --d) {
@@ -709,21 +762,14 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
             splitDim = d;
             continue;
           }
-          if (xStrides[d] == innerElems && zStrides[d] == innerElems) {
+          if (stepPerDim[d] == 1 && effXStrides[d] == innerElems && zStrides[d] == innerElems) {
             innerElems *= zDims[d];
             splitDim = d;
           } else {
             break;
           }
         }
-        bool outerStridesOk = true;
-        for (int d = 0; d < splitDim; ++d) {
-          if (zDims[d] > 1 && (xStrides[d] < 0 || zStrides[d] < 0)) {
-            outerStridesOk = false;
-            break;
-          }
-        }
-        if (outerStridesOk) {
+        if (!hasNonUnitStep || innerElems >= 1) {
           x->syncToHost();
           const size_t elemBytes = x->sizeOfT();
           const size_t chunkBytes = static_cast<size_t>(innerElems) * elemBytes;
@@ -733,14 +779,14 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
             std::memcpy(dstBase, srcBase, chunkBytes);
           } else {
             LongType oDims[SD_MAX_RANK];
-            size_t oXStrideBytes[SD_MAX_RANK];
-            size_t oZStrideBytes[SD_MAX_RANK];
+            ptrdiff_t oXStrideBytes[SD_MAX_RANK];
+            ptrdiff_t oZStrideBytes[SD_MAX_RANK];
             int nOuter = 0;
             for (int d = 0; d < splitDim; ++d) {
               if (zDims[d] > 1) {
                 oDims[nOuter] = zDims[d];
-                oXStrideBytes[nOuter] = static_cast<size_t>(xStrides[d]) * elemBytes;
-                oZStrideBytes[nOuter] = static_cast<size_t>(zStrides[d]) * elemBytes;
+                oXStrideBytes[nOuter] = static_cast<ptrdiff_t>(effXStrides[d]) * static_cast<ptrdiff_t>(elemBytes);
+                oZStrideBytes[nOuter] = static_cast<ptrdiff_t>(zStrides[d]) * static_cast<ptrdiff_t>(elemBytes);
                 ++nOuter;
               }
             }
@@ -748,21 +794,66 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
               std::memcpy(dstBase, srcBase, chunkBytes);
             } else if (nOuter == 1) {
               const LongType count0 = oDims[0];
-              const size_t xs0 = oXStrideBytes[0];
-              const size_t zs0 = oZStrideBytes[0];
-              const uint8_t* sp = srcBase;
-              uint8_t* dp = dstBase;
-              for (LongType i = 0; i < count0; ++i, sp += xs0, dp += zs0) {
-                std::memcpy(dp, sp, chunkBytes);
+              const ptrdiff_t xs0 = oXStrideBytes[0];
+              const ptrdiff_t zs0 = oZStrideBytes[0];
+              const size_t totalBytes = static_cast<size_t>(count0) * chunkBytes;
+              bool ranPar = false;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+              if (count0 >= 2 && totalBytes >= 65536) {
+                int physMax = std::min(16, std::max(1, sd::Environment::getInstance().maxMasterThreads()));
+#if defined(__aarch64__)
+                static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+                if (kSmallArmCluster) physMax = std::min(physMax, 2);
+#endif
+                const int cap = (totalBytes <= 1048576)
+                                    ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
+                                    : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+                const int workers = static_cast<int>(std::min<LongType>(
+                    {count0, static_cast<LongType>(cap),
+                     std::max<LongType>(2, static_cast<LongType>(totalBytes / 32768))}));
+                if (workers > 1) {
+                  struct Slice1dCtx {
+                    const uint8_t* srcBase;
+                    uint8_t* dstBase;
+                    ptrdiff_t xs0;
+                    ptrdiff_t zs0;
+                    size_t chunkBytes;
+                    LongType count0;
+                    int workers;
+                  } ctx{srcBase, dstBase, xs0, zs0, chunkBytes, count0, workers};
+                  auto fn = +[](int tid, void* raw) {
+                    const auto* c = static_cast<const Slice1dCtx*>(raw);
+                    const LongType base = c->count0 / c->workers;
+                    const LongType rem = c->count0 % c->workers;
+                    const LongType st = tid * base + (tid < rem ? tid : rem);
+                    const LongType en = st + base + (tid < rem ? 1 : 0);
+                    const uint8_t* sp = c->srcBase + static_cast<ptrdiff_t>(st) * c->xs0;
+                    uint8_t* dp = c->dstBase + static_cast<ptrdiff_t>(st) * c->zs0;
+                    for (LongType i = st; i < en; ++i, sp += c->xs0, dp += c->zs0) {
+                      std::memcpy(dp, sp, c->chunkBytes);
+                    }
+                  };
+                  ranPar = (totalBytes <= 1048576)
+                               ? sd::detail::tryRunCpuDecodeSpinTasks(workers, fn, &ctx)
+                               : sd::detail::tryRunCpuWideSpinTasks(workers, fn, &ctx);
+                }
+              }
+#endif
+              if (!ranPar) {
+                const uint8_t* sp = srcBase;
+                uint8_t* dp = dstBase;
+                for (LongType i = 0; i < count0; ++i, sp += xs0, dp += zs0) {
+                  std::memcpy(dp, sp, chunkBytes);
+                }
               }
             } else if (nOuter == 2) {
               const LongType count0 = oDims[0];
               const LongType count1 = oDims[1];
-              const size_t xs0 = oXStrideBytes[0], xs1 = oXStrideBytes[1];
-              const size_t zs0 = oZStrideBytes[0], zs1 = oZStrideBytes[1];
+              const ptrdiff_t xs0 = oXStrideBytes[0], xs1 = oXStrideBytes[1];
+              const ptrdiff_t zs0 = oZStrideBytes[0], zs1 = oZStrideBytes[1];
               for (LongType i0 = 0; i0 < count0; ++i0) {
-                const uint8_t* sp = srcBase + static_cast<size_t>(i0) * xs0;
-                uint8_t* dp = dstBase + static_cast<size_t>(i0) * zs0;
+                const uint8_t* sp = srcBase + static_cast<ptrdiff_t>(i0) * xs0;
+                uint8_t* dp = dstBase + static_cast<ptrdiff_t>(i0) * zs0;
                 for (LongType i1 = 0; i1 < count1; ++i1, sp += xs1, dp += zs1) {
                   std::memcpy(dp, sp, chunkBytes);
                 }
@@ -772,11 +863,11 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
               LongType totalOuter = 1;
               for (int k = 0; k < nOuter; ++k) totalOuter *= oDims[k];
               for (LongType it = 0; it < totalOuter; ++it) {
-                size_t xOffBytes = 0;
-                size_t zOffBytes = 0;
+                ptrdiff_t xOffBytes = 0;
+                ptrdiff_t zOffBytes = 0;
                 for (int k = 0; k < nOuter; ++k) {
-                  xOffBytes += static_cast<size_t>(coords[k]) * oXStrideBytes[k];
-                  zOffBytes += static_cast<size_t>(coords[k]) * oZStrideBytes[k];
+                  xOffBytes += static_cast<ptrdiff_t>(coords[k]) * oXStrideBytes[k];
+                  zOffBytes += static_cast<ptrdiff_t>(coords[k]) * oZStrideBytes[k];
                 }
                 std::memcpy(dstBase + zOffBytes, srcBase + xOffBytes, chunkBytes);
                 for (int k = nOuter - 1; k >= 0; --k) {

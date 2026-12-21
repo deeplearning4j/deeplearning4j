@@ -120,7 +120,19 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
     LongType pH, LongType pW, LongType dH, LongType dW,
     int paddingMode, int isNCHW, int wFormat);
 #endif
+#if NOT_EXCLUDED(OP_concat)
+void concat(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output, const int axis);
+#endif
 }  // namespace helpers
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+namespace platforms {
+bool tryRunOneDnnFast1dConvWithPostScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
+                                           LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
+                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                           bool applyInputLeakyRelu, float inputLeakyAlpha,
+                                           int postScaleMode, float postScaleVal);
+}  // namespace platforms
+#endif
 }  // namespace ops
 }  // namespace sd
 
@@ -292,6 +304,74 @@ __attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinSqF32(__m256 
   return sbsAvx2SinCoreF32<true>(x);
 }
 
+template <bool ReturnSquare>
+__attribute__((always_inline, target("avx2,fma"))) static inline void sbsAvx2SinCore2x8F32(
+    __m256 x0, __m256 x1, __m256& out0, __m256& out1) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX0 = _mm256_andnot_ps(vSignMask, x0);
+  const __m256 absX1 = _mm256_andnot_ps(vSignMask, x1);
+  const __m256 vLimit = _mm256_set1_ps(8192.0f);
+  const __m256 vBad = _mm256_or_ps(_mm256_cmp_ps(absX0, vLimit, _CMP_NLE_UQ),
+                                   _mm256_cmp_ps(absX1, vLimit, _CMP_NLE_UQ));
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    out0 = sbsAvx2SinCoreF32<ReturnSquare>(x0);
+    out1 = sbsAvx2SinCoreF32<ReturnSquare>(x1);
+    return;
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y0 = _mm256_round_ps(_mm256_mul_ps(x0, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 y1 = _mm256_round_ps(_mm256_mul_ps(x1, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256i q0 = _mm256_cvtps_epi32(y0);
+  const __m256i q1 = _mm256_cvtps_epi32(y1);
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r0 = _mm256_fnmadd_ps(y0, dp1, x0);
+  __m256 r1 = _mm256_fnmadd_ps(y1, dp1, x1);
+  r0 = _mm256_fnmadd_ps(y0, dp2, r0);
+  r1 = _mm256_fnmadd_ps(y1, dp2, r1);
+  r0 = _mm256_fnmadd_ps(y0, dp3, r0);
+  r1 = _mm256_fnmadd_ps(y1, dp3, r1);
+
+  const __m256 r2_0 = _mm256_mul_ps(r0, r0);
+  const __m256 r2_1 = _mm256_mul_ps(r1, r1);
+  const __m256 r4_0 = _mm256_mul_ps(r2_0, r2_0);
+  const __m256 r4_1 = _mm256_mul_ps(r2_1, r2_1);
+
+  const __m256 sc1 = _mm256_set1_ps(-1.6666654611e-1f);
+  const __m256 sc2 = _mm256_set1_ps(8.3321608736e-3f);
+  const __m256 sc3 = _mm256_set1_ps(-1.9515295891e-4f);
+  const __m256 sp0 = _mm256_fmadd_ps(r4_0, sc3, _mm256_fmadd_ps(r2_0, sc2, sc1));
+  const __m256 sp1 = _mm256_fmadd_ps(r4_1, sc3, _mm256_fmadd_ps(r2_1, sc2, sc1));
+  const __m256 sinR0 = _mm256_fmadd_ps(_mm256_mul_ps(r0, r2_0), sp0, r0);
+  const __m256 sinR1 = _mm256_fmadd_ps(_mm256_mul_ps(r1, r2_1), sp1, r1);
+
+  const __m256 cc1 = _mm256_set1_ps(4.166664568298827e-2f);
+  const __m256 cc2 = _mm256_set1_ps(-1.388731625493765e-3f);
+  const __m256 cc3 = _mm256_set1_ps(2.443315711809948e-5f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 cp0 = _mm256_fmadd_ps(r4_0, cc3, _mm256_fmadd_ps(r2_0, cc2, cc1));
+  const __m256 cp1 = _mm256_fmadd_ps(r4_1, cc3, _mm256_fmadd_ps(r2_1, cc2, cc1));
+  const __m256 cosR0 = _mm256_fmadd_ps(r4_0, cp0, _mm256_fnmadd_ps(vHalf, r2_0, vOne));
+  const __m256 cosR1 = _mm256_fmadd_ps(r4_1, cp1, _mm256_fnmadd_ps(vHalf, r2_1, vOne));
+
+  const __m256i odd0 = _mm256_slli_epi32(q0, 31);
+  const __m256i odd1 = _mm256_slli_epi32(q1, 31);
+  const __m256 res0 = _mm256_blendv_ps(sinR0, cosR0, _mm256_castsi256_ps(odd0));
+  const __m256 res1 = _mm256_blendv_ps(sinR1, cosR1, _mm256_castsi256_ps(odd1));
+  if constexpr (ReturnSquare) {
+    out0 = _mm256_mul_ps(res0, res0);
+    out1 = _mm256_mul_ps(res1, res1);
+    return;
+  }
+  const __m256i vTwo = _mm256_set1_epi32(2);
+  const __m256i neg0 = _mm256_slli_epi32(_mm256_and_si256(q0, vTwo), 30);
+  const __m256i neg1 = _mm256_slli_epi32(_mm256_and_si256(q1, vTwo), 30);
+  out0 = _mm256_xor_ps(res0, _mm256_castsi256_ps(neg0));
+  out1 = _mm256_xor_ps(res1, _mm256_castsi256_ps(neg1));
+}
+
 __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
     const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
@@ -305,52 +385,90 @@ __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
   for (sd::LongType r = rowBegin; r < rowEnd; ++r) {
     const float* xr = x + r * rowLen;
     float* outr = finalOut + r * rowLen;
-    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps(), s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+    // Single-pass shifted FP64 mean + variance (eliminates 2nd input read pass for 99.99% of rows;
+    // falls back to exact 2nd pass only on catastrophic cancellation where var < 1% of shifted E[d^2]).
+    const float x0f = (rowLen > 0 && std::isfinite(xr[0])) ? xr[0] : 0.0f;
+    const double x0d = static_cast<double>(x0f);
+    const __m256d vx0 = _mm256_set1_pd(x0d);
+    __m256d sd0 = _mm256_setzero_pd(), sd1 = _mm256_setzero_pd(), sd2 = _mm256_setzero_pd(), sd3 = _mm256_setzero_pd();
+    __m256d sq0 = _mm256_setzero_pd(), sq1 = _mm256_setzero_pd(), sq2 = _mm256_setzero_pd(), sq3 = _mm256_setzero_pd();
     sd::LongType j = 0;
-    for (; j + 32 <= rowLen; j += 32) {
-      s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
-      s1 = _mm256_add_ps(s1, _mm256_loadu_ps(xr + j + 8));
-      s2 = _mm256_add_ps(s2, _mm256_loadu_ps(xr + j + 16));
-      s3 = _mm256_add_ps(s3, _mm256_loadu_ps(xr + j + 24));
+    for (; j + 16 <= rowLen; j += 16) {
+      const __m256 f0 = _mm256_loadu_ps(xr + j);
+      const __m256 f1 = _mm256_loadu_ps(xr + j + 8);
+      const __m256d d0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(f0)), vx0);
+      const __m256d d1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(f0, 1)), vx0);
+      const __m256d d2 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(f1)), vx0);
+      const __m256d d3 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(f1, 1)), vx0);
+      sd0 = _mm256_add_pd(sd0, d0);
+      sd1 = _mm256_add_pd(sd1, d1);
+      sd2 = _mm256_add_pd(sd2, d2);
+      sd3 = _mm256_add_pd(sd3, d3);
+      sq0 = _mm256_fmadd_pd(d0, d0, sq0);
+      sq1 = _mm256_fmadd_pd(d1, d1, sq1);
+      sq2 = _mm256_fmadd_pd(d2, d2, sq2);
+      sq3 = _mm256_fmadd_pd(d3, d3, sq3);
     }
-    s0 = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
-    for (; j + 8 <= rowLen; j += 8) s0 = _mm256_add_ps(s0, _mm256_loadu_ps(xr + j));
-    alignas(32) float tmp[8];
-    _mm256_store_ps(tmp, s0);
-    double sum = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
-                 static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
-                 static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
-    for (; j < rowLen; ++j) sum += static_cast<double>(xr[j]);
-    const float mean = static_cast<float>(sum * invLen);
+    sd0 = _mm256_add_pd(_mm256_add_pd(sd0, sd1), _mm256_add_pd(sd2, sd3));
+    sq0 = _mm256_add_pd(_mm256_add_pd(sq0, sq1), _mm256_add_pd(sq2, sq3));
+    for (; j + 8 <= rowLen; j += 8) {
+      const __m256 f0 = _mm256_loadu_ps(xr + j);
+      const __m256d d0 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(f0)), vx0);
+      const __m256d d1 = _mm256_sub_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(f0, 1)), vx0);
+      sd0 = _mm256_add_pd(sd0, _mm256_add_pd(d0, d1));
+      sq0 = _mm256_fmadd_pd(d0, d0, sq0);
+      sq0 = _mm256_fmadd_pd(d1, d1, sq0);
+    }
+    alignas(32) double tmpD[4];
+    _mm256_store_pd(tmpD, sd0);
+    double sumD = (tmpD[0] + tmpD[1]) + (tmpD[2] + tmpD[3]);
+    _mm256_store_pd(tmpD, sq0);
+    double sumD2 = (tmpD[0] + tmpD[1]) + (tmpD[2] + tmpD[3]);
+    for (; j < rowLen; ++j) {
+      const double d = static_cast<double>(xr[j]) - x0d;
+      sumD += d;
+      sumD2 += d * d;
+    }
+    const double meanD = sumD * invLen;
+    const float mean = static_cast<float>(x0d + meanD);
     if (meanOut != nullptr) meanOut[r] = mean;
 
     const __m256 vMean = _mm256_set1_ps(mean);
-    __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps(), q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
-    j = 0;
-    for (; j + 32 <= rowLen; j += 32) {
-      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
-      const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
-      const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vMean);
-      const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vMean);
-      q0 = _mm256_fmadd_ps(d0, d0, q0);
-      q1 = _mm256_fmadd_ps(d1, d1, q1);
-      q2 = _mm256_fmadd_ps(d2, d2, q2);
-      q3 = _mm256_fmadd_ps(d3, d3, q3);
+    const double meanSqD = sumD2 * invLen;
+    const double varRaw = meanSqD - meanD * meanD;
+    float var = 0.0f;
+    if (__builtin_expect(std::isfinite(sumD2) && sumD2 >= 0.0 &&
+                         (sumD2 == 0.0 || varRaw >= 0.01 * meanSqD), 1)) {
+      var = static_cast<float>(varRaw > 0.0 ? varRaw : 0.0);
+    } else {
+      __m256 q0 = _mm256_setzero_ps(), q1 = _mm256_setzero_ps(), q2 = _mm256_setzero_ps(), q3 = _mm256_setzero_ps();
+      j = 0;
+      for (; j + 32 <= rowLen; j += 32) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
+        const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vMean);
+        const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vMean);
+        q0 = _mm256_fmadd_ps(d0, d0, q0);
+        q1 = _mm256_fmadd_ps(d1, d1, q1);
+        q2 = _mm256_fmadd_ps(d2, d2, q2);
+        q3 = _mm256_fmadd_ps(d3, d3, q3);
+      }
+      q0 = _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3));
+      for (; j + 8 <= rowLen; j += 8) {
+        const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        q0 = _mm256_fmadd_ps(d, d, q0);
+      }
+      alignas(32) float tmp[8];
+      _mm256_store_ps(tmp, q0);
+      double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
+                     static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
+                     static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
+      for (; j < rowLen; ++j) {
+        const float d = xr[j] - mean;
+        sumSq += static_cast<double>(d * d);
+      }
+      var = static_cast<float>(sumSq * invLen);
     }
-    q0 = _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3));
-    for (; j + 8 <= rowLen; j += 8) {
-      const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
-      q0 = _mm256_fmadd_ps(d, d, q0);
-    }
-    _mm256_store_ps(tmp, q0);
-    double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
-                   static_cast<double>(tmp[3]) + static_cast<double>(tmp[4]) + static_cast<double>(tmp[5]) +
-                   static_cast<double>(tmp[6]) + static_cast<double>(tmp[7]);
-    for (; j < rowLen; ++j) {
-      const float d = xr[j] - mean;
-      sumSq += static_cast<double>(d * d);
-    }
-    const float var = static_cast<float>(sumSq * invLen);
     if (varOut != nullptr) varOut[r] = var;
     const float stdVal = std::sqrt(var + eps);
     if (stdOut != nullptr) stdOut[r] = stdVal;
@@ -369,6 +487,16 @@ __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
       const __m256 vAlpha = _mm256_set1_ps(a);
       const __m256 vInvAlpha = _mm256_set1_ps(invA);
       j = 0;
+      for (; j + 16 <= rowLen; j += 16) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
+        const __m256 y0 = _mm256_fmadd_ps(d0, vScale, vBias);
+        const __m256 y1 = _mm256_fmadd_ps(d1, vScale, vBias);
+        __m256 s2_0, s2_1;
+        sbsAvx2SinCore2x8F32<true>(_mm256_mul_ps(y0, vAlpha), _mm256_mul_ps(y1, vAlpha), s2_0, s2_1);
+        _mm256_storeu_ps(outr + j, _mm256_fmadd_ps(s2_0, vInvAlpha, y0));
+        _mm256_storeu_ps(outr + j + 8, _mm256_fmadd_ps(s2_1, vInvAlpha, y1));
+      }
       for (; j + 8 <= rowLen; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
         const __m256 y = _mm256_fmadd_ps(d, vScale, vBias);
@@ -388,6 +516,16 @@ __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
       const __m256 vScale = _mm256_set1_ps(effScale);
       const __m256 vBias = _mm256_set1_ps(b);
       j = 0;
+      for (; j + 16 <= rowLen; j += 16) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
+        const __m256 y0 = _mm256_fmadd_ps(d0, vScale, vBias);
+        const __m256 y1 = _mm256_fmadd_ps(d1, vScale, vBias);
+        const __m256 m0 = _mm256_cmp_ps(y0, vZero, _CMP_LT_OQ);
+        const __m256 m1 = _mm256_cmp_ps(y1, vZero, _CMP_LT_OQ);
+        _mm256_storeu_ps(outr + j, _mm256_blendv_ps(y0, _mm256_mul_ps(y0, vLeaky), m0));
+        _mm256_storeu_ps(outr + j + 8, _mm256_blendv_ps(y1, _mm256_mul_ps(y1, vLeaky), m1));
+      }
       for (; j + 8 <= rowLen; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
         const __m256 y = _mm256_fmadd_ps(d, vScale, vBias);
@@ -511,6 +649,73 @@ static inline float32x4_t sbsNeonSinSqF32(float32x4_t x) {
   return sbsNeonSinCoreF32<true>(x);
 }
 
+template <bool ReturnSquare>
+static inline void sbsNeonSinCore2x4F32(float32x4_t x0, float32x4_t x1, float32x4_t& out0, float32x4_t& out1) {
+  const float32x4_t vAbs0 = vabsq_f32(x0);
+  const float32x4_t vAbs1 = vabsq_f32(x1);
+  const float32x4_t vLim = vdupq_n_f32(8192.0f);
+  const uint32x4_t vBad0 = vorrq_u32(vcgtq_f32(vAbs0, vLim), vmvnq_u32(vceqq_f32(x0, x0)));
+  const uint32x4_t vBad1 = vorrq_u32(vcgtq_f32(vAbs1, vLim), vmvnq_u32(vceqq_f32(x1, x1)));
+  if (__builtin_expect(vmaxvq_u32(vorrq_u32(vBad0, vBad1)) != 0, 0)) {
+    out0 = sbsNeonSinCoreF32<ReturnSquare>(x0);
+    out1 = sbsNeonSinCoreF32<ReturnSquare>(x1);
+    return;
+  }
+  const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
+  const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
+  const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
+  const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
+  const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vAbs0, vInvPi2));
+  const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vAbs1, vInvPi2));
+  const float32x4_t qf0 = vcvtq_f32_s32(q0);
+  const float32x4_t qf1 = vcvtq_f32_s32(q1);
+  float32x4_t r0 = vfmsq_f32(vAbs0, qf0, vPi2Hi);
+  float32x4_t r1 = vfmsq_f32(vAbs1, qf1, vPi2Hi);
+  r0 = vfmsq_f32(r0, qf0, vPi2Lo);
+  r1 = vfmsq_f32(r1, qf1, vPi2Lo);
+  r0 = vfmsq_f32(r0, qf0, vPi2Lo2);
+  r1 = vfmsq_f32(r1, qf1, vPi2Lo2);
+  const float32x4_t r2_0 = vmulq_f32(r0, r0);
+  const float32x4_t r2_1 = vmulq_f32(r1, r1);
+  const float32x4_t r4_0 = vmulq_f32(r2_0, r2_0);
+  const float32x4_t r4_1 = vmulq_f32(r2_1, r2_1);
+
+  const float32x4_t sc1 = vdupq_n_f32(-1.6666654611e-1f);
+  const float32x4_t sc2 = vdupq_n_f32(8.3321608736e-3f);
+  const float32x4_t sc3 = vdupq_n_f32(-1.9515295891e-4f);
+  const float32x4_t ps0 = vfmaq_f32(vfmaq_f32(sc1, r2_0, sc2), r4_0, sc3);
+  const float32x4_t ps1 = vfmaq_f32(vfmaq_f32(sc1, r2_1, sc2), r4_1, sc3);
+  const float32x4_t sin0 = vfmaq_f32(r0, vmulq_f32(r0, r2_0), ps0);
+  const float32x4_t sin1 = vfmaq_f32(r1, vmulq_f32(r1, r2_1), ps1);
+
+  const float32x4_t cc1 = vdupq_n_f32(4.166664568298827e-2f);
+  const float32x4_t cc2 = vdupq_n_f32(-1.388731625493765e-3f);
+  const float32x4_t cc3 = vdupq_n_f32(2.443315711809948e-5f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vHalf = vdupq_n_f32(0.5f);
+  const float32x4_t pc0 = vfmaq_f32(vfmaq_f32(cc1, r2_0, cc2), r4_0, cc3);
+  const float32x4_t pc1 = vfmaq_f32(vfmaq_f32(cc1, r2_1, cc2), r4_1, cc3);
+  const float32x4_t cos0 = vfmaq_f32(vfmsq_f32(vOne, r2_0, vHalf), r4_0, pc0);
+  const float32x4_t cos1 = vfmaq_f32(vfmsq_f32(vOne, r2_1, vHalf), r4_1, pc1);
+
+  const uint32x4_t uOne = vdupq_n_u32(1U);
+  const float32x4_t mag0 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q0), uOne), cos0, sin0);
+  const float32x4_t mag1 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q1), uOne), cos1, sin1);
+  if constexpr (ReturnSquare) {
+    out0 = vmulq_f32(mag0, mag0);
+    out1 = vmulq_f32(mag1, mag1);
+    return;
+  }
+  const uint32x4_t uSign = vdupq_n_u32(0x80000000U);
+  const uint32x4_t uTwo = vdupq_n_u32(2U);
+  const uint32x4_t sgn0 = vandq_u32(vreinterpretq_u32_f32(x0), uSign);
+  const uint32x4_t sgn1 = vandq_u32(vreinterpretq_u32_f32(x1), uSign);
+  const uint32x4_t neg0 = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q0), uTwo), 30);
+  const uint32x4_t neg1 = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q1), uTwo), 30);
+  out0 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag0), veorq_u32(sgn0, neg0)));
+  out1 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag1), veorq_u32(sgn1, neg1)));
+}
+
 static void sbsFusedNormEpilogueRowsNeon(
     const float* __restrict x, float* __restrict meanOut, float* __restrict varOut,
     float* __restrict stdOut, float* __restrict finalOut,
@@ -520,7 +725,7 @@ static void sbsFusedNormEpilogueRowsNeon(
     const float* __restrict invAlpha, SbsNormParamMode invAlphaMode,
     bool snakeDiv, float eps, float leakyAlpha, SbsNormEpilogueKind epKind,
     sd::LongType rBegin, sd::LongType rEnd, sd::LongType rowLen) {
-  const float invN = 1.0f / static_cast<float>(rowLen);
+  const double invLen = 1.0 / static_cast<double>(rowLen);
   const bool rowConstParams = (gammaMode != SbsNormParamMode::PER_COL && betaMode != SbsNormParamMode::PER_COL &&
                                (epKind != SbsNormEpilogueKind::AFFINE_SNAKE1D ||
                                 (alphaMode != SbsNormParamMode::PER_COL && invAlphaMode != SbsNormParamMode::PER_COL)));
@@ -529,47 +734,82 @@ static void sbsFusedNormEpilogueRowsNeon(
   for (sd::LongType r = rBegin; r < rEnd; ++r) {
     const float* __restrict xr = x + r * rowLen;
     float* __restrict outr = finalOut + r * rowLen;
-    float32x4_t acc0 = vdupq_n_f32(0.0f), acc1 = vdupq_n_f32(0.0f);
-    float32x4_t acc2 = vdupq_n_f32(0.0f), acc3 = vdupq_n_f32(0.0f);
+    const float x0f = (rowLen > 0 && std::isfinite(xr[0])) ? xr[0] : 0.0f;
+    const double x0d = static_cast<double>(x0f);
+    const float64x2_t vx0 = vdupq_n_f64(x0d);
+    float64x2_t sd0 = vdupq_n_f64(0.0), sd1 = vdupq_n_f64(0.0), sd2 = vdupq_n_f64(0.0), sd3 = vdupq_n_f64(0.0);
+    float64x2_t sq0 = vdupq_n_f64(0.0), sq1 = vdupq_n_f64(0.0), sq2 = vdupq_n_f64(0.0), sq3 = vdupq_n_f64(0.0);
     sd::LongType j = 0;
-    for (; j + 16 <= rowLen; j += 16) {
-      acc0 = vaddq_f32(acc0, vld1q_f32(xr + j));
-      acc1 = vaddq_f32(acc1, vld1q_f32(xr + j + 4));
-      acc2 = vaddq_f32(acc2, vld1q_f32(xr + j + 8));
-      acc3 = vaddq_f32(acc3, vld1q_f32(xr + j + 12));
+    for (; j + 8 <= rowLen; j += 8) {
+      const float32x4_t f0 = vld1q_f32(xr + j);
+      const float32x4_t f1 = vld1q_f32(xr + j + 4);
+      const float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(f0)), vx0);
+      const float64x2_t d1 = vsubq_f64(vcvt_f64_f32(vget_high_f32(f0)), vx0);
+      const float64x2_t d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(f1)), vx0);
+      const float64x2_t d3 = vsubq_f64(vcvt_f64_f32(vget_high_f32(f1)), vx0);
+      sd0 = vaddq_f64(sd0, d0);
+      sd1 = vaddq_f64(sd1, d1);
+      sd2 = vaddq_f64(sd2, d2);
+      sd3 = vaddq_f64(sd3, d3);
+      sq0 = vfmaq_f64(sq0, d0, d0);
+      sq1 = vfmaq_f64(sq1, d1, d1);
+      sq2 = vfmaq_f64(sq2, d2, d2);
+      sq3 = vfmaq_f64(sq3, d3, d3);
     }
-    acc0 = vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3));
-    for (; j + 4 <= rowLen; j += 4) acc0 = vaddq_f32(acc0, vld1q_f32(xr + j));
-    float sum = vaddvq_f32(acc0);
-    for (; j < rowLen; ++j) sum += xr[j];
-    const float mean = sum * invN;
+    sd0 = vaddq_f64(vaddq_f64(sd0, sd1), vaddq_f64(sd2, sd3));
+    sq0 = vaddq_f64(vaddq_f64(sq0, sq1), vaddq_f64(sq2, sq3));
+    for (; j + 4 <= rowLen; j += 4) {
+      const float32x4_t f0 = vld1q_f32(xr + j);
+      const float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(f0)), vx0);
+      const float64x2_t d1 = vsubq_f64(vcvt_f64_f32(vget_high_f32(f0)), vx0);
+      sd0 = vaddq_f64(sd0, vaddq_f64(d0, d1));
+      sq0 = vfmaq_f64(sq0, d0, d0);
+      sq0 = vfmaq_f64(sq0, d1, d1);
+    }
+    double sumD = vaddvq_f64(sd0);
+    double sumD2 = vaddvq_f64(sq0);
+    for (; j < rowLen; ++j) {
+      const double d = static_cast<double>(xr[j]) - x0d;
+      sumD += d;
+      sumD2 += d * d;
+    }
+    const double meanD = sumD * invLen;
+    const float mean = static_cast<float>(x0d + meanD);
     if (meanOut != nullptr) meanOut[r] = mean;
 
-    const float32x4_t vMean = vdupq_n_f32(mean);
-    float32x4_t vacc0 = vdupq_n_f32(0.0f), vacc1 = vdupq_n_f32(0.0f);
-    float32x4_t vacc2 = vdupq_n_f32(0.0f), vacc3 = vdupq_n_f32(0.0f);
-    j = 0;
-    for (; j + 16 <= rowLen; j += 16) {
-      const float32x4_t d0 = vsubq_f32(vld1q_f32(xr + j), vMean);
-      const float32x4_t d1 = vsubq_f32(vld1q_f32(xr + j + 4), vMean);
-      const float32x4_t d2 = vsubq_f32(vld1q_f32(xr + j + 8), vMean);
-      const float32x4_t d3 = vsubq_f32(vld1q_f32(xr + j + 12), vMean);
-      vacc0 = vfmaq_f32(vacc0, d0, d0);
-      vacc1 = vfmaq_f32(vacc1, d1, d1);
-      vacc2 = vfmaq_f32(vacc2, d2, d2);
-      vacc3 = vfmaq_f32(vacc3, d3, d3);
+    const double meanSqD = sumD2 * invLen;
+    const double varRaw = meanSqD - meanD * meanD;
+    float var = 0.0f;
+    if (__builtin_expect(std::isfinite(sumD2) && sumD2 >= 0.0 &&
+                         (sumD2 == 0.0 || varRaw >= 0.01 * meanSqD), 1)) {
+      var = static_cast<float>(varRaw > 0.0 ? varRaw : 0.0);
+    } else {
+      const float32x4_t vMean = vdupq_n_f32(mean);
+      float32x4_t vacc0 = vdupq_n_f32(0.0f), vacc1 = vdupq_n_f32(0.0f);
+      float32x4_t vacc2 = vdupq_n_f32(0.0f), vacc3 = vdupq_n_f32(0.0f);
+      j = 0;
+      for (; j + 16 <= rowLen; j += 16) {
+        const float32x4_t d0 = vsubq_f32(vld1q_f32(xr + j), vMean);
+        const float32x4_t d1 = vsubq_f32(vld1q_f32(xr + j + 4), vMean);
+        const float32x4_t d2 = vsubq_f32(vld1q_f32(xr + j + 8), vMean);
+        const float32x4_t d3 = vsubq_f32(vld1q_f32(xr + j + 12), vMean);
+        vacc0 = vfmaq_f32(vacc0, d0, d0);
+        vacc1 = vfmaq_f32(vacc1, d1, d1);
+        vacc2 = vfmaq_f32(vacc2, d2, d2);
+        vacc3 = vfmaq_f32(vacc3, d3, d3);
+      }
+      vacc0 = vaddq_f32(vaddq_f32(vacc0, vacc1), vaddq_f32(vacc2, vacc3));
+      for (; j + 4 <= rowLen; j += 4) {
+        const float32x4_t d = vsubq_f32(vld1q_f32(xr + j), vMean);
+        vacc0 = vfmaq_f32(vacc0, d, d);
+      }
+      double vsum = static_cast<double>(vaddvq_f32(vacc0));
+      for (; j < rowLen; ++j) {
+        const float d = xr[j] - mean;
+        vsum += static_cast<double>(d * d);
+      }
+      var = static_cast<float>(vsum * invLen);
     }
-    vacc0 = vaddq_f32(vaddq_f32(vacc0, vacc1), vaddq_f32(vacc2, vacc3));
-    for (; j + 4 <= rowLen; j += 4) {
-      const float32x4_t d = vsubq_f32(vld1q_f32(xr + j), vMean);
-      vacc0 = vfmaq_f32(vacc0, d, d);
-    }
-    float vsum = vaddvq_f32(vacc0);
-    for (; j < rowLen; ++j) {
-      const float d = xr[j] - mean;
-      vsum += d * d;
-    }
-    const float var = vsum * invN;
     if (varOut != nullptr) varOut[r] = var;
     const float sdVal = std::sqrt(var + eps);
     if (stdOut != nullptr) stdOut[r] = sdVal;
@@ -584,9 +824,19 @@ static void sbsFusedNormEpilogueRowsNeon(
       const float32x4_t vBias = vdupq_n_f32(bias);
       j = 0;
       if (epKind == SbsNormEpilogueKind::AFFINE) {
+        for (; j + 8 <= rowLen; j += 8) {
+          vst1q_f32(outr + j, vfmaq_f32(vBias, vld1q_f32(xr + j), vScale));
+          vst1q_f32(outr + j + 4, vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale));
+        }
         for (; j + 4 <= rowLen; j += 4) vst1q_f32(outr + j, vfmaq_f32(vBias, vld1q_f32(xr + j), vScale));
         for (; j < rowLen; ++j) outr[j] = xr[j] * scale + bias;
       } else if (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU) {
+        for (; j + 8 <= rowLen; j += 8) {
+          const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
+          vst1q_f32(outr + j, vbslq_f32(vcgeq_f32(y0, vZero), y0, vmulq_f32(y0, vLeaky)));
+          vst1q_f32(outr + j + 4, vbslq_f32(vcgeq_f32(y1, vZero), y1, vmulq_f32(y1, vLeaky)));
+        }
         for (; j + 4 <= rowLen; j += 4) {
           const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
           vst1q_f32(outr + j, vbslq_f32(vcgeq_f32(y, vZero), y, vmulq_f32(y, vLeaky)));
@@ -604,8 +854,8 @@ static void sbsFusedNormEpilogueRowsNeon(
         for (; j + 8 <= rowLen; j += 8) {
           const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
           const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
-          const float32x4_t s2_0 = sbsNeonSinSqF32(vmulq_f32(y0, vAlpha));
-          const float32x4_t s2_1 = sbsNeonSinSqF32(vmulq_f32(y1, vAlpha));
+          float32x4_t s2_0, s2_1;
+          sbsNeonSinCore2x4F32<true>(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
           vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
           vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
         }
@@ -825,6 +1075,14 @@ __attribute__((target("avx2,fma"))) static void sbsFusedAffineSnake1dRowsAvx2(
       const __m256 vInvAlpha = _mm256_set1_ps(invA);
       sd::LongType j = 0;
       if (hasAffine) {
+        for (; j + 16 <= rowLen; j += 16) {
+          const __m256 y0 = _mm256_fmadd_ps(_mm256_loadu_ps(xr + j), vG, vB);
+          const __m256 y1 = _mm256_fmadd_ps(_mm256_loadu_ps(xr + j + 8), vG, vB);
+          __m256 s2_0, s2_1;
+          sbsAvx2SinCore2x8F32<true>(_mm256_mul_ps(y0, vAlpha), _mm256_mul_ps(y1, vAlpha), s2_0, s2_1);
+          _mm256_storeu_ps(outr + j, _mm256_fmadd_ps(s2_0, vInvAlpha, y0));
+          _mm256_storeu_ps(outr + j + 8, _mm256_fmadd_ps(s2_1, vInvAlpha, y1));
+        }
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 xv = _mm256_loadu_ps(xr + j);
           const __m256 y = _mm256_fmadd_ps(xv, vG, vB);
@@ -838,6 +1096,14 @@ __attribute__((target("avx2,fma"))) static void sbsFusedAffineSnake1dRowsAvx2(
           outr[j] = y + (s * s) * invA;
         }
       } else {
+        for (; j + 16 <= rowLen; j += 16) {
+          const __m256 y0 = _mm256_loadu_ps(xr + j);
+          const __m256 y1 = _mm256_loadu_ps(xr + j + 8);
+          __m256 s2_0, s2_1;
+          sbsAvx2SinCore2x8F32<true>(_mm256_mul_ps(y0, vAlpha), _mm256_mul_ps(y1, vAlpha), s2_0, s2_1);
+          _mm256_storeu_ps(outr + j, _mm256_fmadd_ps(s2_0, vInvAlpha, y0));
+          _mm256_storeu_ps(outr + j + 8, _mm256_fmadd_ps(s2_1, vInvAlpha, y1));
+        }
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 y = _mm256_loadu_ps(xr + j);
           const __m256 s2 = sbsAvx2SinSqF32(_mm256_mul_ps(y, vAlpha));
@@ -924,8 +1190,8 @@ static void sbsFusedAffineSnake1dRowsNeon(
           y0 = vfmaq_f32(vB, y0, vG);
           y1 = vfmaq_f32(vB, y1, vG);
         }
-        const float32x4_t s2_0 = sbsNeonSinSqF32(vmulq_f32(y0, vAlpha));
-        const float32x4_t s2_1 = sbsNeonSinSqF32(vmulq_f32(y1, vAlpha));
+        float32x4_t s2_0, s2_1;
+        sbsNeonSinCore2x4F32<true>(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
         vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
         vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
       }
@@ -1097,6 +1363,12 @@ __attribute__((target("avx2"))) static void sbsLeakyReluRangeAvx2(
 __attribute__((target("avx2,fma"))) static void sbsSinRangeAvx2Fma(
     const float* x, float* z, sd::LongType start, sd::LongType stop) {
   sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 r0, r1;
+    sbsAvx2SinCore2x8F32<false>(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i + 8), r0, r1);
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
   for (; i + 8 <= stop; i += 8) {
     _mm256_storeu_ps(z + i, sbsAvx2SinF32(_mm256_loadu_ps(x + i)));
   }
@@ -1131,8 +1403,8 @@ static void sbsLeakyReluRangeNeon(
 static void sbsSinRangeNeon(const float* x, float* z, sd::LongType start, sd::LongType stop) {
   sd::LongType i = start;
   for (; i + 8 <= stop; i += 8) {
-    const float32x4_t r0 = sbsNeonSinF32(vld1q_f32(x + i));
-    const float32x4_t r1 = sbsNeonSinF32(vld1q_f32(x + i + 4));
+    float32x4_t r0, r1;
+    sbsNeonSinCore2x4F32<false>(vld1q_f32(x + i), vld1q_f32(x + i + 4), r0, r1);
     vst1q_f32(z + i, r0);
     vst1q_f32(z + i + 4, r1);
   }
@@ -3339,8 +3611,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
     }
   }
 
-#if NOT_EXCLUDED(OP_matmul) || NOT_EXCLUDED(OP_xw_plus_b) || NOT_EXCLUDED(OP_conv1d) || NOT_EXCLUDED(OP_depthwise_conv2d)
-  auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims) -> NDArray* {
+#if NOT_EXCLUDED(OP_matmul) || NOT_EXCLUDED(OP_xw_plus_b) || NOT_EXCLUDED(OP_conv1d) || NOT_EXCLUDED(OP_depthwise_conv2d) || NOT_EXCLUDED(OP_concat)
+  auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims,
+                                           DataType outDt = DataType::FLOAT32) -> NDArray* {
     NDArray* outArr = outputSlots[outSi];
     if (outArr != nullptr) {
       const bool ownWritable =
@@ -3348,7 +3621,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
           (slotOwnership == nullptr ||
            slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
            slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
-      if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+      if (!ownWritable || outArr->isEmpty() || outArr->dataType() != outDt ||
           outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
           outArr->rankOf() != outRank || !shape::isDenseRowMajor(outArr->shapeInfo())) {
         return nullptr;
@@ -3362,7 +3635,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
     if (!slot.shapeCache.cachedOutputShapes.empty()) {
       const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
       if (cached != nullptr && !ArrayOptions::isView(cached) &&
-          ArrayOptions::dataType(cached) == DataType::FLOAT32 && shape::order(cached) == 'c' &&
+          ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
           shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
         const LongType* cDims = shape::shapeOf(cached);
         bool match = true;
@@ -3374,10 +3647,10 @@ static bool tryExecuteCpuInlineElemFastSlot(
     }
     if (wantShape == nullptr) {
       wantShape = ConstantShapeHelper::getInstance().createShapeInfo(
-          DataType::FLOAT32, 'c', outRank, const_cast<LongType*>(outDims));
+          outDt, 'c', outRank, const_cast<LongType*>(outDims));
     }
     if (wantShape == nullptr) return nullptr;
-    outArr = takeFromCpuSbsReusePool(wantShape, DataType::FLOAT32, false);
+    outArr = takeFromCpuSbsReusePool(wantShape, outDt, false);
     if (outArr == nullptr) {
       outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
     }
@@ -3693,6 +3966,82 @@ static bool tryExecuteCpuInlineElemFastSlot(
                 (b == nullptr || b->dataBuffer() != outArr->dataBuffer())) {
               if (sd::ops::helpers::tryRunCpuDirectDepthwiseConv2dF32(
                       x, w, b, outArr, kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW, wFormat)) {
+                outArr->tickWriteHost();
+                dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                slot.bumpGeneration();
+                return true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+#endif
+#if NOT_EXCLUDED(OP_concat)
+  // Inline CPU concat fast path: bypasses Context/ShapeList/CustomOp overhead and reuses
+  // CpuSbsReusePool output while delegating directly to the multi-threaded byte-chunk / view-slice
+  // helpers::concat path.
+  if (c0 == 'c' && slot.wiring.numInputs >= 2 && slot.args.numTArgs == 0 && slot.args.numDArgs == 0 &&
+      slot.ident.opName == "concat") {
+    const bool axisInLastArr = (slot.args.numBArgs > 0 && slot.args.bArgs != nullptr && slot.args.bArgs[0]);
+    const int numArrIn = axisInLastArr ? (slot.wiring.numInputs - 1) : slot.wiring.numInputs;
+    LongType rawAxis = 0;
+    bool haveAxis = false;
+    if (axisInLastArr && numArrIn >= 2) {
+      NDArray* axArr = resolveInput(numArrIn);
+      if (axArr != nullptr && !axArr->isEmpty() && axArr->lengthOf() == 1 && axArr->buffer() != nullptr) {
+        if (axArr->dataType() == DataType::INT64) {
+          rawAxis = *static_cast<const int64_t*>(axArr->bufferWithOffset(0));
+          haveAxis = true;
+        } else if (axArr->dataType() == DataType::INT32) {
+          rawAxis = *static_cast<const int32_t*>(axArr->bufferWithOffset(0));
+          haveAxis = true;
+        }
+      }
+    } else if (!axisInLastArr && numArrIn >= 2 && slot.args.numIArgs >= 1 && slot.args.iArgs != nullptr) {
+      rawAxis = slot.args.iArgs[0];
+      haveAxis = true;
+    }
+    if (haveAxis) {
+      NDArray* first = resolveInput(0);
+      if (first != nullptr && !first->isEmpty() && first->lengthOf() > 0 && first->rankOf() >= 1 &&
+          first->rankOf() <= SD_MAX_RANK && first->dataBuffer() != nullptr &&
+          first->dataBuffer()->primary() != nullptr && !DataTypeUtils::isS(first->dataType())) {
+        const DataType dt = first->dataType();
+        const int rank = first->rankOf();
+        LongType axis = rawAxis < 0 ? (rawAxis + rank) : rawAxis;
+        if (axis >= 0 && axis < rank) {
+          LongType outDims[SD_MAX_RANK];
+          for (int d = 0; d < rank; ++d) outDims[d] = first->sizeAt(d);
+          std::vector<NDArray*> inArrs;
+          inArrs.reserve(static_cast<size_t>(numArrIn));
+          inArrs.push_back(first);
+          bool allOk = true;
+          for (int k = 1; k < numArrIn; ++k) {
+            NDArray* ak = resolveInput(k);
+            if (ak == nullptr || ak->isEmpty() || ak->lengthOf() <= 0 || ak->dataType() != dt ||
+                ak->rankOf() != rank || ak->dataBuffer() == nullptr || ak->dataBuffer()->primary() == nullptr) {
+              allOk = false;
+              break;
+            }
+            for (int d = 0; d < rank; ++d) {
+              if (d == axis) continue;
+              if (ak->sizeAt(d) != outDims[d]) { allOk = false; break; }
+            }
+            if (!allOk) break;
+            outDims[axis] += ak->sizeAt(axis);
+            inArrs.push_back(ak);
+          }
+          if (allOk) {
+            NDArray* outArr = acquireDenseF32OutputWithDims(rank, outDims, dt);
+            if (outArr != nullptr && outArr->dataBuffer() != nullptr && outArr->dataBuffer()->primary() != nullptr) {
+              bool aliased = false;
+              for (NDArray* ak : inArrs) {
+                if (ak->dataBuffer() == outArr->dataBuffer()) { aliased = true; break; }
+              }
+              if (!aliased) {
+                sd::ops::helpers::concat(LaunchContext::defaultContext(), inArrs, *outArr, static_cast<int>(axis));
                 outArr->tickWriteHost();
                 dirtySlotGenerations[outSi] = currentDirtyGeneration;
                 slot.bumpGeneration();
@@ -6803,8 +7152,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         }
         if (slot.fusedChain.isFusedChainTail) continue;
 
+        const bool replayDynViewOp =
+            slot.hasDynamicOutputSize() &&
+            (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
+             slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy");
         const bool slotMetaBase =
-            allowMetadataBypass && !slot.hasDynamicOutputSize() &&
+            allowMetadataBypass && (!slot.hasDynamicOutputSize() || replayDynViewOp) &&
             !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
             !slot.needsPrezero() && !slot.fusedChain.isFusedChainHead &&
             !slot.fusedChain.isFusedChainTail && slot.flags.ltEpilogueType == 0 &&
@@ -6834,7 +7187,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
             continue;
           }
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
-          if (allowDirectCpuDecodeOps && slot.wiring.numOutputs == 1 &&
+          if (allowDirectCpuDecodeOps && !slot.hasDynamicOutputSize() && slot.wiring.numOutputs == 1 &&
               tryExecuteCpuInlineElemFastSlot(
                   this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
                   dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, s)) {
@@ -6842,7 +7195,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           }
 #endif
 #endif
-          if (outArr != nullptr && slot.wiring.numOutputs == 1) {
+          if (slot.hasDynamicOutputSize()) {
+            // Dynamic-output view op missed inline view path; fall through to executeSlot.
+          } else if (outArr != nullptr && slot.wiring.numOutputs == 1) {
 #if !defined(SD_TPU) && NOT_EXCLUDED(OP_matmul)
             if (c0 == 'm' && allowDirectCpuDecodeOps && slot.wiring.numInputs == 2 &&
                 slot.args.numDArgs == 0 && slot.ident.opName == "matmul" &&
@@ -9865,7 +10220,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         return false;
       }
     } else {
-      if (!slotFusableBase(sStart) || !slotFusableBase(sStart + 1)) return false;
+      if (!slotFusableBase(sStart) || slots_[sStart + 1].fusedChain.isFusedChainTail ||
+          !slotFusableAllowInternalChain(sStart + 1)) {
+        return false;
+      }
     }
 
     struct SbsSlotUseCache {
@@ -10117,15 +10475,22 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumed = hasPreLeaky ? 2 : 1;
     int finalOutSi = convOut;
     bool postIsAdd = false;
+    int postScaleMode = 0;  // 0=none, 1=mul, 2=div
+    float postScaleVal = 1.0f;
+    NDArray* postScaleArr = nullptr;
     bool applyLeaky = false;
     float leakyAlpha = 0.01f;
     int resSrc = 0;
 
     // Try attaching post-conv epilogue (add | leakyrelu) when convOut has single consumer at sConv + 1.
+    // Allows FusionPass-headed add -> multiply/divide(scalar) chains (e.g. Kokoro AdainResBlk1d
+    // conv1d -> add -> div(sqrt(2)) and HiFi-GAN MRF conv1d -> add -> div(3.0)), enforced by the
+    // chain boundary guard below so a FusionPass chain is never split mid-chain.
     const int sPost = sConv + 1;
     const int postOffset = sPost - sStart;
     if (postOffset < maxContig && sPost <= seg.def.endSlot &&
-        tlUseCache.useCount[static_cast<size_t>(convOut)] == 1 && slotFusableBase(sPost)) {
+        tlUseCache.useCount[static_cast<size_t>(convOut)] == 1 &&
+        !slots_[sPost].fusedChain.isFusedChainTail && slotFusableAllowInternalChain(sPost)) {
       NativeSlot& postSlot = slots_[sPost];
       const bool candAdd = (postSlot.ident.opName == "add");
       const bool candLeaky = (postSlot.ident.opName == "leakyrelu");
@@ -10162,11 +10527,50 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
     if (consumed < 2) return false;
 
-    // Optional post-add leakyrelu: [leakyrelu ->] conv1d -> add -> leakyrelu
-    const int sPostLeaky = sConv + 2;
+    // Optional post-add scalar multiply/divide: [leakyrelu ->] conv1d -> add -> multiply|divide(scalar)
+    const int sPostScale = sConv + 2;
+    const int postScaleOffset = sPostScale - sStart;
+    if (postIsAdd && postScaleOffset < maxContig && sPostScale <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
+        slotFusableAllowInternalChain(sPostScale)) {
+      NativeSlot& scSlot = slots_[sPostScale];
+      const bool isMul = (scSlot.ident.opName == "multiply");
+      const bool isDiv = (scSlot.ident.opName == "divide" || scSlot.ident.opName == "realdiv");
+      if ((isMul || isDiv) && scSlot.wiring.numInputs == 2 &&
+          scSlot.args.numIArgs == 0 && scSlot.args.numTArgs == 0 && scSlot.args.numDArgs == 0) {
+        int scSrc = 0;
+        bool scValid = false;
+        if (scSlot.wiring.inputSourceIndices[0] == finalOutSi && scSlot.wiring.inputSourceIndices[1] != finalOutSi) {
+          scSrc = scSlot.wiring.inputSourceIndices[1];
+          scValid = true;
+        } else if (isMul && scSlot.wiring.inputSourceIndices[1] == finalOutSi &&
+                   scSlot.wiring.inputSourceIndices[0] != finalOutSi) {
+          scSrc = scSlot.wiring.inputSourceIndices[0];
+          scValid = true;
+        }
+        const int scOut = scSlot.wiring.outputSlotIndices[0];
+        if (scValid && scOut >= 0 && scOut < totalOutputSlots_ &&
+            scOut != convOut && scOut != finalOutSi && scOut != preLeakyOut) {
+          NDArray* candScale = planSourceArray(scSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+          if (candScale != nullptr && !candScale->isEmpty() && candScale->dataType() == DataType::FLOAT32 &&
+              candScale->lengthOf() == 1 && candScale->rankOf() <= 3 &&
+              candScale->dataBuffer() != nullptr && candScale->dataBuffer()->primary() != nullptr) {
+            postScaleArr = candScale;
+            postScaleVal = *static_cast<const float*>(candScale->bufferWithOffset(0));
+            postScaleMode = isMul ? 1 : 2;
+            finalOutSi = scOut;
+            consumed = postScaleOffset + 1;
+          }
+        }
+      }
+    }
+
+    // Optional post-add[-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> mul|div(scalar)] -> leakyrelu
+    const int sPostLeaky = sConv + (postScaleMode != 0 ? 3 : 2);
     const int postLeakyOffset = sPostLeaky - sStart;
     if (postIsAdd && postLeakyOffset < maxContig && sPostLeaky <= seg.def.endSlot &&
-        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 && slotFusableBase(sPostLeaky)) {
+        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
+        slotFusableAllowInternalChain(sPostLeaky)) {
       NativeSlot& leakySlot = slots_[sPostLeaky];
       if (leakySlot.ident.opName == "leakyrelu" && leakySlot.wiring.numInputs == 1 &&
           leakySlot.wiring.inputSourceIndices[0] == finalOutSi &&
@@ -10182,6 +10586,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           consumed = postLeakyOffset + 1;
         }
       }
+    }
+
+    // Boundary guard: never split a FusionPass chain mid-chain.
+    if (sStart + consumed <= seg.def.endSlot && slots_[sStart + consumed].fusedChain.isFusedChainTail) {
+      return false;
     }
 
     NDArray* xArr = planSourceArray(xSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
@@ -10272,12 +10681,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
         xArr->dataBuffer() == outArr->dataBuffer() || wArr->dataBuffer() == outArr->dataBuffer() ||
         (resArr != nullptr && resArr->dataBuffer() == outArr->dataBuffer()) ||
-        (bArr != nullptr && bArr->dataBuffer() == outArr->dataBuffer())) {
+        (bArr != nullptr && bArr->dataBuffer() == outArr->dataBuffer()) ||
+        (postScaleArr != nullptr && postScaleArr->dataBuffer() == outArr->dataBuffer())) {
       return false;
     }
-    const bool ok = sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
-        xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
-        /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha);
+    const bool ok =
+        (postScaleMode != 0)
+            ? sd::ops::platforms::tryRunOneDnnFast1dConvWithPostScaleF32(
+                  xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+                  /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha,
+                  postScaleMode, postScaleVal)
+            : sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
+                  xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+                  /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha);
     if (!ok) return false;
     outArr->tickWriteHost();
     dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
@@ -10285,13 +10701,22 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outConsumed != nullptr) *outConsumed = consumed;
     if (outLabel != nullptr) {
       if (hasPreLeaky) {
-        *outLabel = (postIsAdd && applyLeaky)
-                        ? "fused:leakyrelu_conv1d_add_leakyrelu"
-                        : (postIsAdd ? "fused:leakyrelu_conv1d_add"
-                                     : (applyLeaky ? "fused:leakyrelu_conv1d_leakyrelu" : "fused:leakyrelu_conv1d"));
+        if (postScaleMode != 0) {
+          *outLabel = applyLeaky ? "fused:leakyrelu_conv1d_add_scale_leakyrelu"
+                                 : "fused:leakyrelu_conv1d_add_scale";
+        } else {
+          *outLabel = (postIsAdd && applyLeaky)
+                          ? "fused:leakyrelu_conv1d_add_leakyrelu"
+                          : (postIsAdd ? "fused:leakyrelu_conv1d_add"
+                                       : (applyLeaky ? "fused:leakyrelu_conv1d_leakyrelu" : "fused:leakyrelu_conv1d"));
+        }
       } else {
-        *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
-                                    : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
+        if (postScaleMode != 0) {
+          *outLabel = applyLeaky ? "fused:conv1d_add_scale_leakyrelu" : "fused:conv1d_add_scale";
+        } else {
+          *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
+                                      : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
+        }
       }
     }
     return true;
@@ -11781,7 +12206,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumedConv = 0;
     const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
     if (maxConvAvail >= 2 &&
-        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 4), &consumedConv, &sbsFusedConvTag) &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 5), &consumedConv, &sbsFusedConvTag) &&
         consumedConv >= 2) {
       for (int k = 0; k < consumedConv; ++k) {
         if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
