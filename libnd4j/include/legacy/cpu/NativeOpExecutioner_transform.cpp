@@ -497,12 +497,77 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
     default:
       return false;
   }
-  if (!shape::isDenseRowMajor(hXShapeInfo) || !shape::isDenseRowMajor(hZShapeInfo)) return false;
+  if (!shape::isDenseRowMajor(hZShapeInfo)) return false;
   const sd::LongType len = shape::length(hZShapeInfo);
   if (len <= 0 || shape::length(hXShapeInfo) != len) return false;
   const auto* x = static_cast<const float*>(hX);
   auto* z = static_cast<float*>(hZ);
-  if (!tfSameOrDisjointF32_(x, z, len)) return false;
+  const bool xDense = shape::isDenseRowMajor(hXShapeInfo);
+  if (xDense && !tfSameOrDisjointF32_(x, z, len)) return false;
+
+  if (!xDense) {
+    if (!shape::shapeEquals(hXShapeInfo, hZShapeInfo)) return false;
+    const int rank = shape::rank(hXShapeInfo);
+    if (rank < 2 || rank > SD_MAX_RANK) return false;
+    const sd::LongType* xShape = shape::shapeOf(hXShapeInfo);
+    const sd::LongType* xStride = shape::stride(hXShapeInfo);
+    const sd::LongType innerLen = xShape[rank - 1];
+    const sd::LongType xInnerStride = xStride[rank - 1];
+    if (innerLen <= 0) return false;
+    if (x == z) return false;
+    const sd::LongType numRows = len / innerLen;
+    const int outerRank = rank - 1;
+    tfRunSpinOrParallelDo_(numRows, true, [&](sd::LongType tid, sd::LongType nT) {
+      const sd::LongType r0 = (tid * numRows) / nT;
+      const sd::LongType r1 = ((tid + 1) * numRows) / nT;
+      sd::LongType coords[SD_MAX_RANK];
+      for (sd::LongType row = r0; row < r1; ++row) {
+        INDEX2COORDS(row, outerRank, xShape, coords);
+        sd::LongType xOff = 0;
+        for (int d = 0; d < outerRank; ++d) xOff += coords[d] * xStride[d];
+        const float* xRow = x + xOff;
+        float* zRow = z + row * innerLen;
+        switch (opNum) {
+          case sd::transform::Rint:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = rintf(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Sin:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sinf(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Cosine:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = cosf(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Exp:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_exp<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Log:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_log<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Tanh:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_tanh<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Sigmoid:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_sigmoid<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::SoftPlus:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_softplus<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::Erf:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_erf<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::ATan:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_atan<float, float>(xRow[i * xInnerStride]);
+            break;
+          case sd::transform::SoftSign:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_softsign<float, float>(xRow[i * xInnerStride]);
+            break;
+          default:
+            break;
+        }
+      }
+    });
+    return true;
+  }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   const bool hasAvx2 = tfHasAvx2_();

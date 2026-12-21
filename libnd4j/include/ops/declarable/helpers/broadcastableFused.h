@@ -35,9 +35,11 @@ SD_LIB_HIDDEN void fusedSubtractContiguous(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedMultiplyContiguous(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z);
 
-// 1D broadcast along last dimension (bias add pattern): x[..., N] + y[N] -> z[..., N]
+// 1D broadcast along last dimension (bias add/sub/mul/div pattern): x[..., N] op y[N] -> z[..., N]
 SD_LIB_HIDDEN void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z);
 SD_LIB_HIDDEN void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z);
+SD_LIB_HIDDEN void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z);
 
 // Trailing-1 row-scalar broadcast (L2-norm / RMSNorm / softmax / AdaIN1d pattern): x[..., N, D] op y[..., N, 1] -> z[..., N, D]
 SD_LIB_HIDDEN void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z);

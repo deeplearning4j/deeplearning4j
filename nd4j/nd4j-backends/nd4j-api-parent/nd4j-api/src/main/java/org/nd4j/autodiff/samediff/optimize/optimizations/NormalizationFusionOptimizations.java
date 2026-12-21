@@ -384,6 +384,12 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
             if (!expectedX.equals(meanInputVar)) {
                 return null;
             }
+            if (meanFunc instanceof Mean) {
+                SDVariable xCandidate = sd.getVariable(expectedX);
+                if (xCandidate == null || !isTrailingAxisMeanVar(sd, (Mean) meanFunc, meanOp.getInputsToOp(), xCandidate)) {
+                    return null;
+                }
+            }
 
             RmsNormMatch m = new RmsNormMatch();
             // Use the pre-cast x so fused rms_norm produces output in the original type
@@ -499,10 +505,50 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
 
         private Double scalarFromVariable(SameDiff sd, String varName) {
             SDVariable v = sd.getVariable(varName);
-            if (v == null || v.getArr() == null || !v.getArr().isScalar()) {
+            if (v == null) {
                 return null;
             }
-            return v.getArr().getDouble(0);
+            INDArray arr = v.getArr();
+            if (arr == null && sd.getConstantArrays() != null) {
+                arr = sd.getConstantArrays().getArray(varName);
+            }
+            if (arr == null && sd.getVariablesArrays() != null) {
+                arr = sd.getVariablesArrays().getArray(varName);
+            }
+            if (arr == null || arr.length() != 1) {
+                return null;
+            }
+            return arr.getDouble(0);
+        }
+
+        private boolean isTrailingAxisMeanVar(SameDiff sd, Mean meanFunc, List<String> meanInputs, SDVariable x) {
+            long[] xShape = x.getShape();
+            long trailingPos = (xShape != null && xShape.length > 0) ? (xShape.length - 1) : -1;
+            if (meanInputs != null && meanInputs.size() == 2) {
+                String axesVar = meanInputs.get(1);
+                INDArray axesArr = sd.getConstantArrays() != null ? sd.getConstantArrays().getArray(axesVar) : null;
+                if (axesArr == null && sd.getVariablesArrays() != null) {
+                    axesArr = sd.getVariablesArrays().getArray(axesVar);
+                }
+                if (axesArr == null) {
+                    SDVariable av = sd.getVariable(axesVar);
+                    if (av != null) axesArr = av.getArr();
+                }
+                if (axesArr == null || axesArr.length() != 1) {
+                    return false;
+                }
+                long axis = axesArr.getLong(0);
+                return axis == -1 || (trailingPos >= 0 && axis == trailingPos);
+            }
+            if (meanInputs == null || meanInputs.size() != 1) {
+                return false;
+            }
+            long[] dims = meanFunc.getDimensions();
+            if (dims == null || dims.length != 1) {
+                return false;
+            }
+            long axis = dims[0];
+            return axis == -1 || (trailingPos >= 0 && axis == trailingPos);
         }
 
         private Double scalarFromScalarOp(SameDiffOp op) {
@@ -689,7 +735,14 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
 
             if (meanInputs.size() == 2) {
                 String axesVar = meanInputs.get(1);
-                INDArray axesArr = sd.getConstantArrays().getArray(axesVar);
+                INDArray axesArr = sd.getConstantArrays() != null ? sd.getConstantArrays().getArray(axesVar) : null;
+                if (axesArr == null && sd.getVariablesArrays() != null) {
+                    axesArr = sd.getVariablesArrays().getArray(axesVar);
+                }
+                if (axesArr == null) {
+                    SDVariable av = sd.getVariable(axesVar);
+                    if (av != null) axesArr = av.getArr();
+                }
                 if (axesArr == null || axesArr.length() != 1) {
                     return false;
                 }

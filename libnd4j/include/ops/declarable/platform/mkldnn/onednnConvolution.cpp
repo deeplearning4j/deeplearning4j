@@ -1928,7 +1928,16 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
        residual->buffer() == z->buffer())) {
     return false;
   }
-  if (!oneDnnConvIsDenseC(x) || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
+  const bool xDenseC = oneDnnConvIsDenseC(x);
+  bool xDenseNwcView = false;
+  if (!xDenseC && x->rankOf() == 3 && !x->hasPaddedBuffer()) {
+    const LongType* xSt = x->stridesOf();
+    const LongType bS0 = x->sizeAt(0);
+    const LongType iC0 = x->sizeAt(1);
+    const LongType iW0 = x->sizeAt(2);
+    xDenseNwcView = (xSt[1] == 1 && (iW0 == 1 || xSt[2] == iC0) && (bS0 == 1 || xSt[0] == iC0 * iW0));
+  }
+  if ((!xDenseC && !xDenseNwcView) || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
   if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
   if (x->buffer() == z->buffer()) return false;
 
@@ -1936,11 +1945,6 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   const LongType iC = x->sizeAt(1);
   const LongType oC = z->sizeAt(1);
   if (bS < 1 || iC < 1 || oC < 1 || iC > 2048 || oC > 2048 || z->sizeAt(0) != bS) return false;
-  const uint64_t macs =
-      static_cast<uint64_t>(oC) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(kW) * static_cast<uint64_t>(oW);
-  const bool widePath = (oW >= 512 && iC <= 512 && oC <= 512);
-  const bool channelParallelPath = (!widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
-  if (!widePath && !channelParallelPath) return false;
   if (x->lengthOf() != bS * iC * iW || z->lengthOf() != bS * oC * oW) return false;
   if (bias != nullptr && bias->lengthOf() != oC) return false;
 
@@ -1954,6 +1958,30 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   const LongType sKw = w->strideAt(axKw);
   if (sOc < 0 || sIc < 0 || sKw < 0) return false;
 
+  const LongType Kfull = iC * kW;
+  const bool isContigOcIcKw =
+      (kW == 1 || sKw == 1) && (iC == 1 || sIc == kW) && (oC == 1 || sOc == Kfull);
+
+  const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  const int maxThreads = std::min(maxWide, envMax);
+
+  const uint64_t macs =
+      static_cast<uint64_t>(oC) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(kW) * static_cast<uint64_t>(oW);
+  const size_t im2colBytes = static_cast<size_t>(Kfull) * static_cast<size_t>(oW) * sizeof(float);
+  // Prefer oC-parallel single-SGEMM im2col whenever oW is below 512 OR when oW cannot saturate
+  // all wide-pool threads in Path 3 (oW / 64 < maxThreads) with contiguous [oC,iC,kW] weights
+  // and <= 4 MB im2col scratch (e.g. Piper WaveNet Flow oW=526 on 16-core x86_64: 16T vs 8T).
+  // On 4-core Pi 4B (maxThreads=4), maxThreads*64=256 < 512 so oW>=512 stays on zero-im2col Path 3.
+  const bool preferZeroPackChannelParallel =
+      isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
+      im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
+      (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64);
+  const bool widePath = (!xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
+  const bool channelParallelPath =
+      preferZeroPackChannelParallel || (!xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
+  if (!widePath && !channelParallelPath) return false;
+
   const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
   const float* inBase = static_cast<const float*>(x->bufferWithOffset(0));
   const float* biasPtr = bias != nullptr ? static_cast<const float*>(bias->bufferWithOffset(0)) : nullptr;
@@ -1962,13 +1990,6 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 
   const LongType inBatchStride = iC * iW;
   const LongType outBatchStride = oC * oW;
-  const LongType Kfull = iC * kW;
-  const bool isContigOcIcKw =
-      (kW == 1 || sKw == 1) && (iC == 1 || sIc == kW) && (oC == 1 || sOc == Kfull);
-
-  const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
-  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
-  const int maxThreads = std::min(maxWide, envMax);
   static OneDnnConvSingleThreadPool s_singlePool;
 
   // Path 1: Short/medium width, high channel count (Kokoro decoder & Piper WaveNet flow).
@@ -2002,8 +2023,15 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
                 std::memset(dstRow, 0, static_cast<size_t>(oW) * sizeof(float));
               } else {
                 if (cBegin > 0) std::memset(dstRow, 0, static_cast<size_t>(cBegin) * sizeof(float));
-                std::memcpy(dstRow + cBegin, inRow + (cBegin + shift),
-                            static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+                if (!xDenseNwcView) {
+                  std::memcpy(dstRow + cBegin, inRow + (cBegin + shift),
+                              static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+                } else {
+                  const float* nwcCol = inBatch + ic;
+                  for (LongType c = cBegin; c < cEnd; ++c) {
+                    dstRow[c] = nwcCol[(c + shift) * iC];
+                  }
+                }
                 if (cEnd < oW) std::memset(dstRow + cEnd, 0, static_cast<size_t>(oW - cEnd) * sizeof(float));
               }
             }

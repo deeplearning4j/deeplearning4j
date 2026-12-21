@@ -62,6 +62,14 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
       cleanupCasts();
       return Status::OK;
     }
+#if !defined(SD_CUDA)
+    if (zContiguous && x->rankOf() >= 2 && x->isSameShape(z) &&
+        x->buffer() != z->buffer() && y->buffer() != z->buffer()) {
+      helpers::fusedSubtractContiguous(*x, *y, *z);
+      cleanupCasts();
+      return Status::OK;
+    }
+#endif
 
     x->applyPairwiseTransform(pairwise::Subtract, y, z, nullptr);
     cleanupCasts();
@@ -94,6 +102,12 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
       if (y->sizeAt(i) != 1) { compatible = false; break; }
     }
     if (compatible && (yRank == 1 || y->sizeAt(-1) == x->sizeAt(-1))) {
+      if (shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo()) &&
+          shape::isDenseRowMajor(z->shapeInfo())) {
+        helpers::fusedSubtract1DLast(*x, *y, *z);
+        cleanupCasts();
+        return Status::OK;
+      }
       std::vector<sd::LongType> dims = {xRank - 1};
       if (yRank > 1) {
         std::vector<sd::LongType> yShape = {yLen};
@@ -113,7 +127,7 @@ BROADCASTABLE_OP_IMPL(subtract, 0, 0) {
 #if defined(SD_CUDA)
       shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())
 #else
-      (x->strideAt(-1) == 1 || x->sizeAt(-1) == 1)
+      ((x->strideAt(-1) == 1 || x->sizeAt(-1) == 1) || (x->buffer() != z->buffer() && y->buffer() != z->buffer()))
 #endif
   ) {
     bool leadingMatch = true;

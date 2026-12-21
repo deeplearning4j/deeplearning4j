@@ -64,8 +64,9 @@ BROADCASTABLE_OP_IMPL(multiply, 0, 0) {
       return Status::OK;
     }
 #if !defined(SD_CUDA)
-    if (zContiguous && x->rankOf() >= 2 && x->sizeAt(-1) >= 8 &&
-        x->strideAt(-1) == 1 && y->strideAt(-1) == 1 && x->isSameShape(z)) {
+    if (zContiguous && x->rankOf() >= 2 && x->isSameShape(z) &&
+        ((x->sizeAt(-1) >= 8 && x->strideAt(-1) == 1 && y->strideAt(-1) == 1) ||
+         (x->buffer() != z->buffer() && y->buffer() != z->buffer()))) {
       helpers::fusedMultiplyContiguous(*x, *y, *z);
       cleanupCasts();
       return Status::OK;

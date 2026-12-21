@@ -578,6 +578,25 @@ static __attribute__((target("avx2"))) void add1DLastRangeAvx2F32_(
   }
 }
 
+static __attribute__((target("avx2"))) void sub1DLastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_sub_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 8), _mm256_loadu_ps(y + i + 8)));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 16), _mm256_loadu_ps(y + i + 16)));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_sub_ps(_mm256_loadu_ps(xRow + i + 24), _mm256_loadu_ps(y + i + 24)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_sub_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] - y[i];
+  }
+}
+
 static __attribute__((target("avx2"))) void mul1DLastRangeAvx2F32_(
     const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
   for (sd::LongType row = startRow; row < stopRow; ++row) {
@@ -594,6 +613,25 @@ static __attribute__((target("avx2"))) void mul1DLastRangeAvx2F32_(
       _mm256_storeu_ps(zRow + i, _mm256_mul_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
     }
     for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+static __attribute__((target("avx2"))) void div1DLastRangeAvx2F32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 32 <= lastDim; i += 32) {
+      _mm256_storeu_ps(zRow + i, _mm256_div_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+      _mm256_storeu_ps(zRow + i + 8, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 8), _mm256_loadu_ps(y + i + 8)));
+      _mm256_storeu_ps(zRow + i + 16, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 16), _mm256_loadu_ps(y + i + 16)));
+      _mm256_storeu_ps(zRow + i + 24, _mm256_div_ps(_mm256_loadu_ps(xRow + i + 24), _mm256_loadu_ps(y + i + 24)));
+    }
+    for (; i + 8 <= lastDim; i += 8) {
+      _mm256_storeu_ps(zRow + i, _mm256_div_ps(_mm256_loadu_ps(xRow + i), _mm256_loadu_ps(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] / y[i];
   }
 }
 
@@ -890,6 +928,25 @@ static void add1DLastRangeNeonF32_(
   }
 }
 
+static void sub1DLastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      vst1q_f32(zRow + i + 0, vsubq_f32(vld1q_f32(xRow + i + 0), vld1q_f32(y + i + 0)));
+      vst1q_f32(zRow + i + 4, vsubq_f32(vld1q_f32(xRow + i + 4), vld1q_f32(y + i + 4)));
+      vst1q_f32(zRow + i + 8, vsubq_f32(vld1q_f32(xRow + i + 8), vld1q_f32(y + i + 8)));
+      vst1q_f32(zRow + i + 12, vsubq_f32(vld1q_f32(xRow + i + 12), vld1q_f32(y + i + 12)));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vsubq_f32(vld1q_f32(xRow + i), vld1q_f32(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] - y[i];
+  }
+}
+
 static void mul1DLastRangeNeonF32_(
     const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
   for (sd::LongType row = startRow; row < stopRow; ++row) {
@@ -906,6 +963,25 @@ static void mul1DLastRangeNeonF32_(
       vst1q_f32(zRow + i, vmulq_f32(vld1q_f32(xRow + i), vld1q_f32(y + i)));
     }
     for (; i < lastDim; ++i) zRow[i] = xRow[i] * y[i];
+  }
+}
+
+static void div1DLastRangeNeonF32_(
+    const float* x, const float* y, float* z, sd::LongType startRow, sd::LongType stopRow, sd::LongType lastDim) {
+  for (sd::LongType row = startRow; row < stopRow; ++row) {
+    const float* xRow = x + row * lastDim;
+    float* zRow = z + row * lastDim;
+    sd::LongType i = 0;
+    for (; i + 16 <= lastDim; i += 16) {
+      vst1q_f32(zRow + i + 0, vdivq_f32(vld1q_f32(xRow + i + 0), vld1q_f32(y + i + 0)));
+      vst1q_f32(zRow + i + 4, vdivq_f32(vld1q_f32(xRow + i + 4), vld1q_f32(y + i + 4)));
+      vst1q_f32(zRow + i + 8, vdivq_f32(vld1q_f32(xRow + i + 8), vld1q_f32(y + i + 8)));
+      vst1q_f32(zRow + i + 12, vdivq_f32(vld1q_f32(xRow + i + 12), vld1q_f32(y + i + 12)));
+    }
+    for (; i + 4 <= lastDim; i += 4) {
+      vst1q_f32(zRow + i, vdivq_f32(vld1q_f32(xRow + i), vld1q_f32(y + i)));
+    }
+    for (; i < lastDim; ++i) zRow[i] = xRow[i] / y[i];
   }
 }
 
@@ -1390,6 +1466,45 @@ static void add1DLast_(const void* vx, const void* vy, void* vz, sd::LongType nu
 }
 
 template <typename T>
+static void subtract1DLast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, sub1DLastRangeAvx2F32_);
+      return;
+    }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, sub1DLastRangeNeonF32_);
+    return;
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) {
+        zRow[i] = xRow[i] - y[i];
+      }
+    }
+  };
+  if (numRows <= 1 || totalElems <= 16384) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
+template <typename T>
 static void multiply1DLast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
@@ -1438,6 +1553,45 @@ static void multiply1DLast_(const void* vx, const void* vy, void* vz, sd::LongTy
   }
 }
 
+template <typename T>
+static void divide1DLast_(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType totalElems = numRows * lastDim;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if constexpr (std::is_same<T, float>::value) {
+    if (bfHasAvx2_()) {
+      bfDispatchRows_(x, y, z, numRows, lastDim, div1DLastRangeAvx2F32_);
+      return;
+    }
+  }
+#elif defined(__aarch64__)
+  if constexpr (std::is_same<T, float>::value) {
+    bfDispatchRows_(x, y, z, numRows, lastDim, div1DLastRangeNeonF32_);
+    return;
+  }
+#endif
+
+  auto func = PRAGMA_THREADS_FOR {
+    for (auto row = start; row < stop; ++row) {
+      const T* xRow = x + row * lastDim;
+      T* zRow = z + row * lastDim;
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = 0; i < lastDim; ++i) {
+        zRow[i] = sd::math::sd_quotient<T>(xRow[i], y[i]);
+      }
+    }
+  };
+  if (numRows <= 1 || totalElems <= 16384) {
+    func(0, 0, numRows, 1);
+  } else {
+    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
+    samediff::Threads::parallel_tad(func, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+  }
+}
+
 //////////////////////////////////////////////////////////////////////////
 // Inner-contiguous strided-view helpers (stride[-1] == 1, dense output z)
 
@@ -1452,6 +1606,9 @@ static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
   const sd::LongType* xStride = shape::stride(xShapeInfo);
   const sd::LongType* yStride = shape::stride(yShapeInfo);
   const sd::LongType innerLen = xShape[rank - 1];
+  const sd::LongType xInnerStride = xStride[rank - 1];
+  const sd::LongType yInnerStride = yStride[rank - 1];
+  const bool unitInner = (xInnerStride == 1 && yInnerStride == 1);
   const sd::LongType totalElems = z.lengthOf();
   if (innerLen <= 0 || totalElems <= 0) return;
   const sd::LongType numRows = totalElems / innerLen;
@@ -1463,20 +1620,20 @@ static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
 
   const bool useAvx2F32 =
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      std::is_same<T, float>::value && bfHasAvx2_();
+      unitInner && std::is_same<T, float>::value && bfHasAvx2_();
 #else
       false;
 #endif
   const bool useAvx2F16 =
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      std::is_same<T, float16>::value && bfHasAvx2F16c_();
+      unitInner && std::is_same<T, float16>::value && bfHasAvx2F16c_();
 #else
       false;
 #endif
 
-  auto rowFunc = PRAGMA_THREADS_FOR {
+  auto runRowRange = [&](sd::LongType rStart, sd::LongType rStop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto row = start; row < stop; ++row) {
+    for (auto row = rStart; row < rStop; ++row) {
       INDEX2COORDS(row, outerRank, xShape, coords);
       sd::LongType xOff = 0, yOff = 0;
       for (int d = 0; d < outerRank; ++d) {
@@ -1504,21 +1661,64 @@ static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
           continue;
         }
       }
+#elif defined(__aarch64__)
+      if constexpr (std::is_same<T, float>::value) {
+        if (unitInner) {
+          if constexpr (Op == StridedBinOp_::ADD) addContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::SUB) subContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else if constexpr (Op == StridedBinOp_::MUL) mulContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          else divContigRangeNeonF32_(xRow, yRow, zRow, 0, innerLen);
+          continue;
+        }
+      }
 #endif
-      PRAGMA_OMP_SIMD
-      for (sd::LongType i = 0; i < innerLen; ++i) {
-        if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yRow[i];
-        else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yRow[i];
-        else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yRow[i];
-        else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yRow[i]);
+      if (unitInner) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yRow[i];
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yRow[i];
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yRow[i];
+          else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yRow[i]);
+        }
+      } else {
+        for (sd::LongType i = 0; i < innerLen; ++i) {
+          const T xv = xRow[i * xInnerStride];
+          const T yv = yRow[i * yInnerStride];
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xv + yv;
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xv - yv;
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xv * yv;
+          else zRow[i] = sd::math::sd_quotient<T>(xv, yv);
+        }
       }
     }
   };
-  if (numRows <= 1 || totalElems <= 32768) {
-    rowFunc(0, 0, numRows, 1);
+  if (numRows <= 1 || totalElems <= 8192) {
+    runRowRange(0, numRows);
   } else {
-    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, innerLen));
-    samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+    const sd::LongType minRows = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, innerLen));
+    const int nW = static_cast<int>(bfPhysicalThreads_(numRows, minRows));
+    bool ranSpin = false;
+    if (nW >= 2) {
+      struct StridedBinCtx {
+        decltype(&runRowRange) fn;
+        sd::LongType numRows;
+        int workers;
+      } sctx{&runRowRange, numRows, nW};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<StridedBinCtx*>(raw);
+        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->numRows) / c->workers;
+        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->workers;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                    ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinTask, &sctx)
+                    : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                       sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx));
+    }
+    if (!ranSpin) {
+      auto rowFunc = PRAGMA_THREADS_FOR { runRowRange(start, stop); };
+      samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, nW);
+    }
   }
 }
 
@@ -1531,6 +1731,8 @@ static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) 
   const sd::LongType* xStride = shape::stride(xShapeInfo);
   const sd::LongType* yStride = shape::stride(yShapeInfo);
   const sd::LongType lastDim = xShape[rank - 1];
+  const sd::LongType xInnerStride = xStride[rank - 1];
+  const bool unitInner = (xInnerStride == 1);
   const sd::LongType totalElems = z.lengthOf();
   if (lastDim <= 0 || totalElems <= 0) return;
   const sd::LongType numRows = totalElems / lastDim;
@@ -1543,20 +1745,20 @@ static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) 
   const bool yDense = shape::isDenseRowMajor(yShapeInfo);
   const bool useAvx2F32 =
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      std::is_same<T, float>::value && bfHasAvx2_();
+      unitInner && std::is_same<T, float>::value && bfHasAvx2_();
 #else
       false;
 #endif
   const bool useAvx2F16 =
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      std::is_same<T, float16>::value && bfHasAvx2F16c_();
+      unitInner && std::is_same<T, float16>::value && bfHasAvx2F16c_();
 #else
       false;
 #endif
 
-  auto rowFunc = PRAGMA_THREADS_FOR {
+  auto runRowRange = [&](sd::LongType rStart, sd::LongType rStop) {
     sd::LongType coords[SD_MAX_RANK];
-    for (auto row = start; row < stop; ++row) {
+    for (auto row = rStart; row < rStop; ++row) {
       INDEX2COORDS(row, outerRank, xShape, coords);
       sd::LongType xOff = 0, yOff = 0;
       for (int d = 0; d < outerRank; ++d) {
@@ -1586,28 +1788,62 @@ static void rowBroadcastStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) 
       }
 #elif defined(__aarch64__)
       if constexpr (std::is_same<T, float>::value) {
-        if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
-        else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
-        else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
-        else divRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
-        continue;
+        if (unitInner) {
+          if constexpr (Op == StridedBinOp_::ADD) addRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::SUB) subRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else if constexpr (Op == StridedBinOp_::MUL) mulRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          else divRowBroadcastRangeNeonF32_(xRow, yPtr, zRow, 0, 1, lastDim);
+          continue;
+        }
       }
 #endif
       const T yr = *yPtr;
-      PRAGMA_OMP_SIMD
-      for (sd::LongType i = 0; i < lastDim; ++i) {
-        if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yr;
-        else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yr;
-        else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yr;
-        else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yr);
+      if (unitInner) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = 0; i < lastDim; ++i) {
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xRow[i] + yr;
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xRow[i] - yr;
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xRow[i] * yr;
+          else zRow[i] = sd::math::sd_quotient<T>(xRow[i], yr);
+        }
+      } else {
+        for (sd::LongType i = 0; i < lastDim; ++i) {
+          const T xv = xRow[i * xInnerStride];
+          if constexpr (Op == StridedBinOp_::ADD) zRow[i] = xv + yr;
+          else if constexpr (Op == StridedBinOp_::SUB) zRow[i] = xv - yr;
+          else if constexpr (Op == StridedBinOp_::MUL) zRow[i] = xv * yr;
+          else zRow[i] = sd::math::sd_quotient<T>(xv, yr);
+        }
       }
     }
   };
-  if (numRows <= 1 || totalElems <= 32768) {
-    rowFunc(0, 0, numRows, 1);
+  if (numRows <= 1 || totalElems <= 8192) {
+    runRowRange(0, numRows);
   } else {
-    const sd::LongType minRows = std::max<sd::LongType>(1, 8192 / std::max<sd::LongType>(1, lastDim));
-    samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, bfPhysicalThreads_(numRows, minRows));
+    const sd::LongType minRows = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, lastDim));
+    const int nW = static_cast<int>(bfPhysicalThreads_(numRows, minRows));
+    bool ranSpin = false;
+    if (nW >= 2) {
+      struct StridedRowCtx {
+        decltype(&runRowRange) fn;
+        sd::LongType numRows;
+        int workers;
+      } sctx{&runRowRange, numRows, nW};
+      auto spinTask = +[](int tid, void* raw) {
+        auto* c = static_cast<StridedRowCtx*>(raw);
+        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->numRows) / c->workers;
+        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->workers;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                    ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinTask, &sctx)
+                    : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                       sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx));
+    }
+    if (!ranSpin) {
+      auto rowFunc = PRAGMA_THREADS_FOR { runRowRange(start, stop); };
+      samediff::Threads::parallel_tad(rowFunc, 0, numRows, 1, nW);
+    }
   }
 }
 
@@ -1715,6 +1951,17 @@ void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
   BUILD_SINGLE_SELECTOR(x.dataType(), add1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
+void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  BUILD_SINGLE_SELECTOR(x.dataType(), subtract1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
 void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   const sd::LongType lastDim = x.sizeAt(-1);
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
@@ -1725,6 +1972,17 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
   BUILD_SINGLE_SELECTOR(x.dataType(), multiply1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
+}
+
+void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  void* xBuf = x.buffer();
+  void* yBuf = y.buffer();
+  void* zBuf = z.buffer();
+  if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  BUILD_SINGLE_SELECTOR(x.dataType(), divide1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
 template <typename T>

@@ -105,6 +105,22 @@ SD_KERNEL static void add1DLastKernel(const void* vx, const void* vy, void* vz, 
 }
 
 template <typename T>
+SD_KERNEL static void subtract1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+
+  sd::LongType totalLen = numRows * lastDim;
+  for (sd::LongType i = tid; i < totalLen; i += step) {
+    sd::LongType col = i % lastDim;
+    z[i] = x[i] - y[col];
+  }
+}
+
+template <typename T>
 SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
@@ -117,6 +133,22 @@ SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void*
   for (sd::LongType i = tid; i < totalLen; i += step) {
     sd::LongType col = i % lastDim;
     z[i] = x[i] * y[col];
+  }
+}
+
+template <typename T>
+SD_KERNEL static void divide1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+
+  sd::LongType totalLen = numRows * lastDim;
+  for (sd::LongType i = tid; i < totalLen; i += step) {
+    sd::LongType col = i % lastDim;
+    z[i] = sd::math::sd_quotient<T>(x[i], y[col]);
   }
 }
 
@@ -207,9 +239,21 @@ static void add1DLastLauncher(const void* vx, const void* vy, void* vz, sd::Long
 }
 
 template <typename T>
+static void subtract1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  subtract1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
+}
+
+template <typename T>
 static void multiply1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
   const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
   multiply1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
+}
+
+template <typename T>
+static void divide1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
+  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  divide1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
@@ -310,6 +354,21 @@ void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
   sd::DebugHelper::checkErrorCode(stream, "fusedAdd1DLast failed");
 }
 
+void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  if (numRows == 0) return;
+  auto stream = x.getContext()->getCudaStream();
+
+  NDArray::prepareSpecialUse({&z}, {&x, &y});
+  BUILD_SINGLE_SELECTOR(x.dataType(), subtract1DLastLauncher,
+    (x.specialBuffer(), y.specialBuffer(), z.specialBuffer(), numRows, lastDim, stream), SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({&z}, {&x, &y});
+
+  sd::DebugHelper::checkErrorCode(stream, "fusedSubtract1DLast failed");
+}
+
 void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   const sd::LongType lastDim = x.sizeAt(-1);
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
@@ -324,6 +383,21 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   NDArray::registerSpecialUse({&z}, {&x, &y});
 
   sd::DebugHelper::checkErrorCode(stream, "fusedMultiply1DLast failed");
+}
+
+void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z) {
+  const sd::LongType lastDim = x.sizeAt(-1);
+  if (lastDim == 0 || x.isEmpty() || y.isEmpty()) return;
+  const sd::LongType numRows = x.lengthOf() / lastDim;
+  if (numRows == 0) return;
+  auto stream = x.getContext()->getCudaStream();
+
+  NDArray::prepareSpecialUse({&z}, {&x, &y});
+  BUILD_SINGLE_SELECTOR(x.dataType(), divide1DLastLauncher,
+    (x.specialBuffer(), y.specialBuffer(), z.specialBuffer(), numRows, lastDim, stream), SD_COMMON_TYPES);
+  NDArray::registerSpecialUse({&z}, {&x, &y});
+
+  sd::DebugHelper::checkErrorCode(stream, "fusedDivide1DLast failed");
 }
 
 void fusedAddRowBroadcast(NDArray& x, NDArray& y, NDArray& z) {

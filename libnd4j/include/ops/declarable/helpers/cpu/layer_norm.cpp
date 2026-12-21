@@ -34,6 +34,8 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -311,6 +313,172 @@ static __attribute__((target("avx2,f16c"))) void layerNormStoredF32Avx2_(
     z[i] = val;
   }
 }
+#elif defined(__aarch64__)
+static SD_INLINE float layerNormAddF32Neon_(float a, float b) { return a + b; }
+
+// 0-ULP bit-exact ARM64 NEON tree merge for a 32-lane group (no FMA contraction):
+// exact binary pairing p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
+static SD_INLINE float layerNormTreeMerge32Neon_(const float* p) {
+  const float32x4_t a0 = vaddq_f32(vld1q_f32(p + 0), vld1q_f32(p + 16));
+  const float32x4_t a1 = vaddq_f32(vld1q_f32(p + 4), vld1q_f32(p + 20));
+  const float32x4_t a2 = vaddq_f32(vld1q_f32(p + 8), vld1q_f32(p + 24));
+  const float32x4_t a3 = vaddq_f32(vld1q_f32(p + 12), vld1q_f32(p + 28));
+  const float32x4_t b0 = vaddq_f32(a0, a2);
+  const float32x4_t b1 = vaddq_f32(a1, a3);
+  const float32x4_t c = vaddq_f32(b0, b1);
+  const float32x2_t d = vadd_f32(vget_low_f32(c), vget_high_f32(c));
+  return vget_lane_f32(d, 0) + vget_lane_f32(d, 1);
+}
+
+static SD_INLINE float layerNormFinishPartialsNeon_(float* partials, int lanes, int group) {
+  const int groups = lanes / group;
+  if (group == 32) {
+    alignas(16) float groupTotals[32];
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int g = 0; g < 32; g += 4) vst1q_f32(groupTotals + g, zero);
+    for (int g = 0; g < groups; ++g) groupTotals[g] = layerNormTreeMerge32Neon_(partials + g * 32);
+    return layerNormTreeMerge32Neon_(groupTotals);
+  }
+  for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, layerNormAddF32Neon_);
+  float groupTotals[kRowBlockFoldMaxLanes];
+  for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+  for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+  rowBlockTreeMerge(groupTotals, group / 2, layerNormAddF32Neon_);
+  return groupTotals[0];
+}
+
+static float layerNormRowBlockSumNeon_(const float* xF32, LongType rowLen, int lanes, int group) {
+  alignas(16) float partials[kRowBlockFoldMaxLanes];
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
+  LongType base = 0;
+  for (; base + lanes <= rowLen; base += lanes) {
+    const float* rowChunk = xF32 + base;
+    for (int l = 0; l < lanes; l += 4) {
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), vld1q_f32(rowChunk + l)));
+    }
+  }
+  const int rem = static_cast<int>(rowLen - base);
+  if (rem > 0) {
+    const float* rowChunk = xF32 + base;
+    int l = 0;
+    for (; l + 4 <= rem; l += 4) {
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), vld1q_f32(rowChunk + l)));
+    }
+    for (; l < rem; ++l) partials[l] = partials[l] + rowChunk[l];
+  }
+  return layerNormFinishPartialsNeon_(partials, lanes, group);
+}
+
+static float layerNormRowBlockVarSumNeon_(const float* xF32, LongType rowLen, float mean, int lanes, int group) {
+  alignas(16) float partials[kRowBlockFoldMaxLanes];
+  const float32x4_t vMean = vdupq_n_f32(mean);
+  LongType base = 0;
+  if (rowLen >= lanes) {
+    for (int l = 0; l < lanes; l += 4) {
+      const float32x4_t dev = vsubq_f32(vld1q_f32(xF32 + l), vMean);
+      vst1q_f32(partials + l, vmulq_f32(dev, dev));
+    }
+    base = lanes;
+  } else {
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+    for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
+  }
+  for (; base + lanes <= rowLen; base += lanes) {
+    const float* rowChunk = xF32 + base;
+    for (int l = 0; l < lanes; l += 4) {
+      const float32x4_t dev = vsubq_f32(vld1q_f32(rowChunk + l), vMean);
+      float32x4_t sq = vmulq_f32(dev, dev);
+      asm("" : "+w"(sq));
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), sq));
+    }
+  }
+  const int rem = static_cast<int>(rowLen - base);
+  if (rem > 0) {
+    const float* rowChunk = xF32 + base;
+    int l = 0;
+    for (; l + 4 <= rem; l += 4) {
+      const float32x4_t dev = vsubq_f32(vld1q_f32(rowChunk + l), vMean);
+      float32x4_t sq = vmulq_f32(dev, dev);
+      asm("" : "+w"(sq));
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), sq));
+    }
+    for (; l < rem; ++l) {
+      const float dev = rowChunk[l] - mean;
+      float sq = dev * dev;
+      asm("" : "+w"(sq));
+      partials[l] = partials[l] + sq;
+    }
+  }
+  return layerNormFinishPartialsNeon_(partials, lanes, group);
+}
+
+template <typename Z>
+static void layerNormFusedStoreNeon_(const float* xF32, const float* gF32, const float* bF32, Z* z, LongType rowLen,
+                                     float mean, float invStd) {
+  const float32x4_t vMean = vdupq_n_f32(mean);
+  const float32x4_t vInvStd = vdupq_n_f32(invStd);
+  LongType i = 0;
+  for (; i + 4 <= rowLen; i += 4) {
+    float32x4_t dev = vsubq_f32(vld1q_f32(xF32 + i), vMean);
+    float32x4_t norm = vmulq_f32(dev, vInvStd);
+    asm("" : "+w"(norm));
+    float32x4_t out = vmulq_f32(norm, vld1q_f32(gF32 + i));
+    asm("" : "+w"(out));
+    if (bF32 != nullptr) {
+      out = vaddq_f32(out, vld1q_f32(bF32 + i));
+      asm("" : "+w"(out));
+    }
+    if constexpr (std::is_same<Z, float>::value) {
+      vst1q_f32(z + i, out);
+    } else {
+      alignas(16) float outTmp[4];
+      vst1q_f32(outTmp, out);
+      for (int j = 0; j < 4; ++j) z[i + j] = static_cast<Z>(outTmp[j]);
+    }
+  }
+  for (; i < rowLen; ++i) {
+    float val = (xF32[i] - mean) * invStd;
+    asm("" : "+w"(val));
+    val = val * gF32[i];
+    asm("" : "+w"(val));
+    if (bF32 != nullptr) {
+      val = val + bF32[i];
+      asm("" : "+w"(val));
+    }
+    z[i] = static_cast<Z>(val);
+  }
+}
+
+static void layerNormStoredF32Neon_(const float* xF32, const float* gF32, const float* bF32, float* z, LongType rowLen,
+                                    float mean, float stdev) {
+  const float32x4_t vMean = vdupq_n_f32(mean);
+  const float32x4_t vStdev = vdupq_n_f32(stdev);
+  LongType i = 0;
+  for (; i + 4 <= rowLen; i += 4) {
+    float32x4_t dev = vsubq_f32(vld1q_f32(xF32 + i), vMean);
+    float32x4_t quot = vdivq_f32(dev, vStdev);
+    asm("" : "+w"(quot));
+    float32x4_t out = vmulq_f32(quot, vld1q_f32(gF32 + i));
+    asm("" : "+w"(out));
+    if (bF32 != nullptr) {
+      out = vaddq_f32(out, vld1q_f32(bF32 + i));
+      asm("" : "+w"(out));
+    }
+    vst1q_f32(z + i, out);
+  }
+  for (; i < rowLen; ++i) {
+    float val = (xF32[i] - mean) / stdev;
+    asm("" : "+w"(val));
+    val = val * gF32[i];
+    asm("" : "+w"(val));
+    if (bF32 != nullptr) {
+      val = val + bF32[i];
+      asm("" : "+w"(val));
+    }
+    z[i] = val;
+  }
+}
 #endif
 
 // The mean of one row and its centered variance sum, two-pass, folded
@@ -379,15 +547,21 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
 
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
-  const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c && xs == 1 && zs == 1 && rowLen <= 8192 &&
+  const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c && zs == 1 && rowLen <= 8192 &&
                        gF32 != nullptr &&
                        (value == LayerNormValue::FUSED || (std::is_same<T, float>::value && std::is_same<Z, float>::value));
 #else
   const bool useAvx2 = false;
 #endif
+#if defined(__aarch64__)
+  const bool useNeon = std::is_same<AccT, float>::value && zs == 1 && rowLen <= 8192 && gF32 != nullptr &&
+                       (value == LayerNormValue::FUSED || (std::is_same<T, float>::value && std::is_same<Z, float>::value));
+#else
+  const bool useNeon = false;
+#endif
 
   auto runRange = [&](LongType start, LongType stop, LongType increment) {
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+#if ((defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)) || defined(__aarch64__)
     alignas(32) float xBufStack[8192];
 #endif
     for (LongType row = start; row < stop; row += increment) {
@@ -398,9 +572,18 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
         if constexpr (std::is_same<AccT, float>::value) {
           const float* xF32 = nullptr;
           if constexpr (std::is_same<T, float>::value) {
-            xF32 = xRow;
+            if (xs == 1) {
+              xF32 = xRow;
+            } else {
+              for (LongType i = 0; i < rowLen; ++i) xBufStack[i] = xRow[i * xs];
+              xF32 = xBufStack;
+            }
           } else {
-            layerNormConvertToF32Avx2_<T>(xRow, xBufStack, rowLen);
+            if (xs == 1) {
+              layerNormConvertToF32Avx2_<T>(xRow, xBufStack, rowLen);
+            } else {
+              for (LongType i = 0; i < rowLen; ++i) xBufStack[i] = static_cast<float>(xRow[i * xs]);
+            }
             xF32 = xBufStack;
           }
           const bool fastTree = (block.lanes >= 8 && (block.lanes & 7) == 0 && block.lanes <= kRowBlockFoldMaxLanes &&
@@ -430,7 +613,53 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
           }
         }
       }
+#elif defined(__aarch64__)
+      if (useNeon) {
+        if constexpr (std::is_same<AccT, float>::value) {
+          const float* xF32 = nullptr;
+          if constexpr (std::is_same<T, float>::value) {
+            if (xs == 1) {
+              xF32 = xRow;
+            } else {
+              for (LongType i = 0; i < rowLen; ++i) xBufStack[i] = xRow[i * xs];
+              xF32 = xBufStack;
+            }
+          } else {
+            for (LongType i = 0; i < rowLen; ++i) xBufStack[i] = static_cast<float>(xRow[i * xs]);
+            xF32 = xBufStack;
+          }
+          const bool fastTree = (block.lanes >= 4 && (block.lanes & 3) == 0 && block.lanes <= kRowBlockFoldMaxLanes &&
+                                 block.group <= block.lanes);
+          const float sum = fastTree ? layerNormRowBlockSumNeon_(xF32, rowLen, block.lanes, block.group)
+                                     : rowBlockFold<float>(
+                                           rowLen, block, [&](LongType i) { return xF32[i]; },
+                                           [](float acc, float v) { return acc + v; });
+          const float mean = sum / static_cast<float>(rowLen);
+          const float varSum = fastTree ? layerNormRowBlockVarSumNeon_(xF32, rowLen, mean, block.lanes, block.group)
+                                        : rowBlockFold<float>(
+                                              rowLen, block, [&](LongType i) { return xF32[i]; },
+                                              [&](float acc, float xi) {
+                                                const float dev = xi - mean;
+                                                float sq = dev * dev;
+                                                asm("" : "+w"(sq));
+                                                return acc + sq;
+                                              });
+          if (value == LayerNormValue::FUSED) {
+            const float invStd =
+                1.0f / math::sd_sqrt<float, float>(varSum / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+            layerNormFusedStoreNeon_<Z>(xF32, gF32, bF32, zRow, rowLen, mean, invStd);
+            continue;
+          } else if constexpr (std::is_same<T, float>::value && std::is_same<Z, float>::value) {
+            const float stdev =
+                math::sd_sqrt<float, float>(varSum / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+            layerNormStoredF32Neon_(xF32, gF32, bF32, zRow, rowLen, mean, stdev);
+            continue;
+          }
+        }
+      }
 #endif
+      (void)useAvx2;
+      (void)useNeon;
       // Element i is read before it is written, so output may alias input.
       auto readG = [&](LongType i) -> AccT { return g != nullptr ? static_cast<AccT>(g[i]) : static_cast<AccT>(gF32[i]); };
       auto readB = [&](LongType i) -> AccT { return b != nullptr ? static_cast<AccT>(b[i]) : static_cast<AccT>(bF32[i]); };
