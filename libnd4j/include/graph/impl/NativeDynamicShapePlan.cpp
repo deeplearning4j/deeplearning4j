@@ -2509,6 +2509,11 @@ void NativeDynamicShapePlan::demoteViewProducer(
            planLifecycle_.displayName(), executeCount_);
 
   if (needsClear) {
+    if (slots_[producerSlotIdx].frozenConstantSlot()) {
+      slots_[producerSlotIdx].slotPhase.unseal();
+      slots_[producerSlotIdx].frozenOutputPtrs.clear();
+      slots_[producerSlotIdx].deadFrozenIntermediate = false;
+    }
     clearOutputSlot(outputSlotIdx, tag, /*deferDelete=*/hasValidShape);
   }
 }

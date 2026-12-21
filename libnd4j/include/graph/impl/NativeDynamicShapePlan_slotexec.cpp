@@ -2010,6 +2010,48 @@ int NativeDynamicShapePlan::refreshStaleViewWrappersInSegment(
       vIdent.valid = false;
       continue;
     }
+    // A sealed frozen constant view (e.g. strided_slice over a constant weight whose
+    // upstream shape-control tensor was reclaimed after warmup) already holds its final
+    // immutable output. Refreshing it against reclaimed control inputs would fail
+    // tryCreateViewForSlot and falsely demote/clear the sealed frozen output.
+    if (slot.frozenConstantSlot()) {
+      if (slot.deadFrozenIntermediate) {
+        vIdent.valid = false;
+        continue;
+      }
+      bool frozenOutputsValid = (slot.wiring.numOutputs > 0);
+      for (int fo = 0; fo < slot.wiring.numOutputs; ++fo) {
+        const int fsi = slot.wiring.outputSlotIndices[fo];
+        if (fsi < 0 || fsi >= totalOutputSlots_) continue;
+        NDArray* fc = outputSlots_[fsi];
+        if (fc == nullptr || !safeHasValidShapeInfo(fc)) {
+          frozenOutputsValid = false;
+          break;
+        }
+        DataBuffer* fdb = fc->dataBuffer();
+        if (fdb == nullptr || !fdb->isValid() || fdb->isClosed()) {
+          frozenOutputsValid = false;
+          break;
+        }
+        if (fo < static_cast<int>(slot.frozenOutputPtrs.size()) &&
+            slot.frozenOutputPtrs[fo] != nullptr &&
+            fdb->primary() != slot.frozenOutputPtrs[fo]) {
+          frozenOutputsValid = false;
+          break;
+        }
+      }
+      if (frozenOutputsValid && slot.wiring.numInputs >= 1 && slot.wiring.numOutputs == 1) {
+        const int fsi0 = slot.wiring.outputSlotIndices[0];
+        NDArray* fIn0 = resolveFast(slot.wiring.inputSourceIndices[0]);
+        NDArray* fc0 = (fsi0 >= 0 && fsi0 < totalOutputSlots_) ? outputSlots_[fsi0] : nullptr;
+        if (fIn0 != nullptr && fc0 != nullptr && fIn0->dataBuffer() != fc0->dataBuffer()) {
+          frozenOutputsValid = false;
+        }
+      }
+      if (frozenOutputsValid) {
+        continue;
+      }
+    }
     const bool slotHasViewOffsetFn = meta.hasViewOffsetFn != 0;
 
     // Fast path for stable single-output view slots whose inputs have no migration
