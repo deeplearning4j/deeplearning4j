@@ -8262,6 +8262,210 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
+      // Inline CPU fast path for tiny INT64/INT32 elementwise ops (add/subtract/multiply/floordiv/floormod)
+      // and scalar-broadcast FP32 add/subtract/multiply (e.g. Piper dp.flows spline index math & encoder
+      // shape arithmetic), bypassing full DeclarableOp/Context/ShapeUtils dispatch overhead.
+      if (allowDirectCpuOps && outArr != nullptr && !outArr->isEmpty() && outArr->buffer() != nullptr &&
+          slot.wiring.numOutputs == 1 && slot.wiring.numInputs == 2 &&
+          (c0 == 'a' || c0 == 's' || c0 == 'm' || c0 == 'f')) {
+        const DataType outDt = outArr->dataType();
+        const LongType outLen = outArr->lengthOf();
+        const bool outDenseC =
+            shape::strideDescendingCAscendingF(outArr->shapeInfo()) &&
+            (outArr->rankOf() <= 1 || outArr->ordering() == 'c');
+        if (outDenseC && outLen >= 1 && outLen <= 8192 &&
+            (outDt == DataType::INT64 || outDt == DataType::INT32 || outDt == DataType::FLOAT32)) {
+          int opKind = -1;
+          if (c0 == 'a' && slot.ident.opName == "add") opKind = 0;
+          else if (c0 == 's' && slot.ident.opName == "subtract") opKind = 1;
+          else if (c0 == 'm' && slot.ident.opName == "multiply") opKind = 2;
+          else if (c0 == 'f' && outDt != DataType::FLOAT32 && slot.ident.opName == "floordiv") opKind = 3;
+          else if (c0 == 'f' && outDt != DataType::FLOAT32 && slot.ident.opName == "floormod") opKind = 4;
+          if (opKind >= 0) {
+            NDArray* x = resolveSlotInput(0);
+            NDArray* y = resolveSlotInput(1);
+            if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+                x->buffer() != nullptr && y->buffer() != nullptr &&
+                x->dataType() == outDt && y->dataType() == outDt) {
+              const bool xScalar = (x->lengthOf() == 1);
+              const bool yScalar = (y->lengthOf() == 1);
+              const bool xMatch = xScalar || (x->isSameShape(outArr) &&
+                                              shape::strideDescendingCAscendingF(x->shapeInfo()) &&
+                                              (x->rankOf() <= 1 || x->ordering() == 'c'));
+              const bool yMatch = yScalar || (y->isSameShape(outArr) &&
+                                              shape::strideDescendingCAscendingF(y->shapeInfo()) &&
+                                              (y->rankOf() <= 1 || y->ordering() == 'c'));
+              if (xMatch && yMatch) {
+                if (outDt == DataType::FLOAT32) {
+                  const float* xp = x->bufferAsT<float>();
+                  const float* yp = y->bufferAsT<float>();
+                  float* zp = outArr->bufferAsT<float>();
+                  if (!xScalar && yScalar) {
+                    const float yv = yp[0];
+                    if (opKind == 0) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] + yv; }
+                    else if (opKind == 1) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] - yv; }
+                    else { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] * yv; }
+                  } else if (xScalar && !yScalar) {
+                    const float xv = xp[0];
+                    if (opKind == 0) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xv + yp[i]; }
+                    else if (opKind == 1) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xv - yp[i]; }
+                    else { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xv * yp[i]; }
+                  } else if (xScalar && yScalar) {
+                    zp[0] = (opKind == 0) ? (xp[0] + yp[0]) : ((opKind == 1) ? (xp[0] - yp[0]) : (xp[0] * yp[0]));
+                  } else {
+                    if (opKind == 0) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] + yp[i]; }
+                    else if (opKind == 1) { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] - yp[i]; }
+                    else { PRAGMA_OMP_SIMD for (LongType i = 0; i < outLen; ++i) zp[i] = xp[i] * yp[i]; }
+                  }
+                  outArr->tickWriteHost();
+                  dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                  slot.bumpGeneration();
+                  return Status::OK;
+                } else {
+                  auto runIntOp = [&](auto tag) -> bool {
+                    using IT = decltype(tag);
+                    const IT* xp = x->bufferAsT<IT>();
+                    const IT* yp = y->bufferAsT<IT>();
+                    IT* zp = outArr->bufferAsT<IT>();
+                    const IT x0 = xp[0];
+                    const IT y0 = yp[0];
+                    if (opKind == 0) {
+                      for (LongType i = 0; i < outLen; ++i) zp[i] = (xScalar ? x0 : xp[i]) + (yScalar ? y0 : yp[i]);
+                      return true;
+                    } else if (opKind == 1) {
+                      for (LongType i = 0; i < outLen; ++i) zp[i] = (xScalar ? x0 : xp[i]) - (yScalar ? y0 : yp[i]);
+                      return true;
+                    } else if (opKind == 2) {
+                      for (LongType i = 0; i < outLen; ++i) zp[i] = (xScalar ? x0 : xp[i]) * (yScalar ? y0 : yp[i]);
+                      return true;
+                    } else {
+                      const IT minVal = std::numeric_limits<IT>::min();
+                      for (LongType i = 0; i < outLen; ++i) {
+                        const IT a = xScalar ? x0 : xp[i];
+                        const IT b = yScalar ? y0 : yp[i];
+                        if (b == IT(0) || (a == minVal && b == IT(-1))) return false;
+                      }
+                      if (opKind == 3) {
+                        for (LongType i = 0; i < outLen; ++i) {
+                          const IT a = xScalar ? x0 : xp[i];
+                          const IT b = yScalar ? y0 : yp[i];
+                          IT q = a / b;
+                          const IT r = a % b;
+                          if (r != IT(0) && ((r < IT(0)) != (b < IT(0)))) --q;
+                          zp[i] = q;
+                        }
+                      } else {
+                        for (LongType i = 0; i < outLen; ++i) {
+                          const IT a = xScalar ? x0 : xp[i];
+                          const IT b = yScalar ? y0 : yp[i];
+                          IT r = a % b;
+                          if (r != IT(0) && ((r < IT(0)) != (b < IT(0)))) r += b;
+                          zp[i] = r;
+                        }
+                      }
+                      return true;
+                    }
+                  };
+                  const bool intOk = (outDt == DataType::INT64) ? runIntOp(LongType{0}) : runIntOp(int32_t{0});
+                  if (intOk) {
+                    outArr->tickWriteHost();
+                    dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                    slot.bumpGeneration();
+                    return Status::OK;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // Inline CPU fast path for tiny dense C-order gather (e.g. Piper dp.flows spline bin lookups).
+      if (allowDirectCpuOps && outArr != nullptr && c0 == 'g' && slot.wiring.numOutputs == 1 &&
+          slot.wiring.numInputs == 2 && slot.ident.opName == "gather" &&
+          slot.args.numIArgs <= 1 && !outArr->isEmpty() && !outArr->isS() &&
+          outArr->buffer() != nullptr && outArr->lengthOf() <= 8192 &&
+          shape::strideDescendingCAscendingF(outArr->shapeInfo()) &&
+          (outArr->rankOf() <= 1 || outArr->ordering() == 'c')) {
+        NDArray* data = resolveSlotInput(0);
+        NDArray* idxArr = resolveSlotInput(1);
+        if (data != nullptr && idxArr != nullptr && !data->isEmpty() && !idxArr->isEmpty() &&
+            data->buffer() != nullptr && idxArr->buffer() != nullptr &&
+            data->dataBuffer() != outArr->dataBuffer() &&
+            idxArr->dataBuffer() != outArr->dataBuffer() &&
+            data->dataType() == outArr->dataType() &&
+            (idxArr->dataType() == DataType::INT64 || idxArr->dataType() == DataType::INT32) &&
+            shape::strideDescendingCAscendingF(data->shapeInfo()) &&
+            (data->rankOf() <= 1 || data->ordering() == 'c') &&
+            shape::strideDescendingCAscendingF(idxArr->shapeInfo()) &&
+            (idxArr->rankOf() <= 1 || idxArr->ordering() == 'c')) {
+          LongType axis = (slot.args.numIArgs == 1 && slot.args.iArgs != nullptr) ? slot.args.iArgs[0] : 0;
+          const int dataRank = data->rankOf();
+          if (axis < 0) axis += dataRank;
+          if (dataRank >= 1 && axis >= 0 && axis < dataRank &&
+              outArr->rankOf() == dataRank - 1 + idxArr->rankOf()) {
+            LongType outer = 1;
+            for (int d = 0; d < axis; ++d) outer *= data->sizeAt(d);
+            const LongType axisLen = data->sizeAt(static_cast<int>(axis));
+            LongType inner = 1;
+            for (int d = static_cast<int>(axis) + 1; d < dataRank; ++d) inner *= data->sizeAt(d);
+            const LongType numIdx = idxArr->lengthOf();
+            if (outer * numIdx * inner == outArr->lengthOf()) {
+              bool allInBounds = true;
+              if (idxArr->dataType() == DataType::INT64) {
+                const LongType* ip = idxArr->bufferAsT<LongType>();
+                for (LongType j = 0; j < numIdx; ++j) {
+                  if (ip[j] < 0 || ip[j] >= axisLen) { allInBounds = false; break; }
+                }
+              } else {
+                const int32_t* ip = idxArr->bufferAsT<int32_t>();
+                for (LongType j = 0; j < numIdx; ++j) {
+                  if (ip[j] < 0 || ip[j] >= axisLen) { allInBounds = false; break; }
+                }
+              }
+              if (allInBounds) {
+                const size_t elemBytes = data->sizeOfT();
+                const size_t innerBytes = static_cast<size_t>(inner) * elemBytes;
+                const size_t inOuterBytes = static_cast<size_t>(axisLen) * innerBytes;
+                const size_t outOuterBytes = static_cast<size_t>(numIdx) * innerBytes;
+                const auto* inBase = static_cast<const uint8_t*>(data->bufferWithOffset(0));
+                auto* outBase = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+                const bool idx64 = (idxArr->dataType() == DataType::INT64);
+                const LongType* ip64 = idx64 ? idxArr->bufferAsT<LongType>() : nullptr;
+                const int32_t* ip32 = idx64 ? nullptr : idxArr->bufferAsT<int32_t>();
+                for (LongType o = 0; o < outer; ++o) {
+                  const uint8_t* inSlice = inBase + static_cast<size_t>(o) * inOuterBytes;
+                  uint8_t* outSlice = outBase + static_cast<size_t>(o) * outOuterBytes;
+                  if (innerBytes == 4) {
+                    const auto* in32 = reinterpret_cast<const uint32_t*>(inSlice);
+                    auto* out32 = reinterpret_cast<uint32_t*>(outSlice);
+                    for (LongType j = 0; j < numIdx; ++j) {
+                      const LongType idx = idx64 ? ip64[j] : static_cast<LongType>(ip32[j]);
+                      out32[j] = in32[idx];
+                    }
+                  } else if (innerBytes == 8) {
+                    const auto* in64 = reinterpret_cast<const uint64_t*>(inSlice);
+                    auto* out64 = reinterpret_cast<uint64_t*>(outSlice);
+                    for (LongType j = 0; j < numIdx; ++j) {
+                      const LongType idx = idx64 ? ip64[j] : static_cast<LongType>(ip32[j]);
+                      out64[j] = in64[idx];
+                    }
+                  } else {
+                    for (LongType j = 0; j < numIdx; ++j) {
+                      const LongType idx = idx64 ? ip64[j] : static_cast<LongType>(ip32[j]);
+                      std::memcpy(outSlice + static_cast<size_t>(j) * innerBytes,
+                                  inSlice + static_cast<size_t>(idx) * innerBytes, innerBytes);
+                    }
+                  }
+                }
+                outArr->tickWriteHost();
+                dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+                slot.bumpGeneration();
+                return Status::OK;
+              }
+            }
+          }
+        }
+      }
 #if !defined(SD_TPU) && NOT_EXCLUDED(OP_onnx_multi_head_attention)
       if (allowDirectCpuOps && c0 == 'o' &&
           slot.wiring.numInputs >= 7 && slot.args.numIArgs >= 2 && slot.args.iArgs != nullptr &&

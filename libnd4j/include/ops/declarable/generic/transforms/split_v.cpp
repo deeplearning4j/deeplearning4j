@@ -24,7 +24,10 @@
 #if NOT_EXCLUDED(OP_split_v)
 
 #include <helpers/StringMovement.h>
+#include <helpers/shape.h>
 #include <ops/declarable/headers/parity_ops.h>
+
+#include <cstring>
 
 namespace sd {
 namespace ops {
@@ -94,13 +97,88 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
     return sd::Status::OK;
   }
 
+  const sd::LongType numChunks = sizes->lengthOf();
+  std::vector<sd::LongType> chunkSizes(static_cast<size_t>(numChunks));
+  for (sd::LongType e = 0; e < numChunks; e++) chunkSizes[static_cast<size_t>(e)] = sizes->e<sd::LongType>(e);
+
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+  // Fast path: dense C-order raw-byte split directly into dense C-order outputs.
+  // Eliminates per-chunk sub-array heap allocation, shapeInfo construction, and generic assign.
+  const bool inDenseC = shape::strideDescendingCAscendingF(input->shapeInfo()) &&
+                        (input->rankOf() <= 1 || input->ordering() == 'c');
+  if (inDenseC && input->buffer() != nullptr && numChunks > 0) {
+    bool allOutputsFast = true;
+    std::vector<NDArray*> inList = {input};
+    std::vector<NDArray*> outList;
+    outList.reserve(static_cast<size_t>(numChunks));
+    for (sd::LongType e = 0; e < numChunks; ++e) {
+      auto output = OUTPUT_VARIABLE(e);
+      REQUIRE_TRUE(output->dataType() == input->dataType(), 0,
+                   "SplitV: all outputs must have same data type as input");
+      if (chunkSizes[static_cast<size_t>(e)] == 0 || output->isEmpty() || output->lengthOf() == 0) continue;
+      const bool outDenseC = shape::strideDescendingCAscendingF(output->shapeInfo()) &&
+                             (output->rankOf() <= 1 || output->ordering() == 'c');
+      if (!outDenseC || output->buffer() == nullptr || output->dataBuffer() == input->dataBuffer()) {
+        allOutputsFast = false;
+        break;
+      }
+      outList.push_back(output);
+    }
+    if (allOutputsFast) {
+      if (outList.empty()) return sd::Status::OK;
+      sd::LongType outer = 1;
+      for (int d = 0; d < axis; ++d) outer *= input->sizeAt(d);
+      const sd::LongType axisLen = input->sizeAt(axis);
+      sd::LongType inner = 1;
+      for (int d = axis + 1; d < input->rankOf(); ++d) inner *= input->sizeAt(d);
+      const size_t elemBytes = input->sizeOfT();
+      const size_t innerBytes = static_cast<size_t>(inner) * elemBytes;
+      const size_t inOuterBytes = static_cast<size_t>(axisLen) * innerBytes;
+
+      NDArray::preparePrimaryUse(outList, inList);
+      const auto* inBase = static_cast<const uint8_t*>(input->bufferWithOffset(0));
+      if (outer == 1) {
+        sd::LongType pos = 0;
+        for (sd::LongType e = 0; e < numChunks; ++e) {
+          const sd::LongType c_size = chunkSizes[static_cast<size_t>(e)];
+          if (c_size > 0) {
+            auto output = OUTPUT_VARIABLE(e);
+            auto* outBase = static_cast<uint8_t*>(output->bufferWithOffset(0));
+            std::memcpy(outBase, inBase + static_cast<size_t>(pos) * innerBytes,
+                        static_cast<size_t>(c_size) * innerBytes);
+          }
+          pos += c_size;
+        }
+      } else {
+        sd::LongType pos = 0;
+        for (sd::LongType e = 0; e < numChunks; ++e) {
+          const sd::LongType c_size = chunkSizes[static_cast<size_t>(e)];
+          if (c_size > 0) {
+            auto output = OUTPUT_VARIABLE(e);
+            auto* outBase = static_cast<uint8_t*>(output->bufferWithOffset(0));
+            const size_t chunkBytes = static_cast<size_t>(c_size) * innerBytes;
+            const size_t posBytes = static_cast<size_t>(pos) * innerBytes;
+            for (sd::LongType o = 0; o < outer; ++o) {
+              std::memcpy(outBase + static_cast<size_t>(o) * chunkBytes,
+                          inBase + static_cast<size_t>(o) * inOuterBytes + posBytes, chunkBytes);
+            }
+          }
+          pos += c_size;
+        }
+      }
+      NDArray::registerPrimaryUse(outList, inList);
+      return sd::Status::OK;
+    }
+  }
+#endif
+
   std::vector<sd::LongType> axisVec = {axis};
 
   sd::LongType pos = 0;
   std::vector<sd::LongType> indices(2 * input->rankOf());
 
-  for (sd::LongType e = 0; e < sizes->lengthOf(); e++) {
-    sd::LongType c_size = sizes->e<sd::LongType>(e);
+  for (sd::LongType e = 0; e < numChunks; e++) {
+    sd::LongType c_size = chunkSizes[static_cast<size_t>(e)];
 
     for (int d = 0; d < input->rankOf(); d++) {
       if (d == axis)
