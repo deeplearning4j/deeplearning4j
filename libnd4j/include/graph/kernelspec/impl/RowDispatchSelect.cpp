@@ -14122,11 +14122,36 @@ void describeRuntimeState(RowDispatch& d) {
       appendRuntimeShapeTable(d);
   }
   // ADR-0194 dynamic-spatial CONVOLUTION: attach a SHAPE_TABLE holding input, weight,
-  // bias, and output extents/strides so batch and spatial lengths stay runtime values
-  // and one compiled SPIR-V pipeline serves all sequence/frame lengths.
+  // bias, and output extents/strides plus runtime convolution iArgs so batch, spatial
+  // lengths, kernel width, padding, and dilation (and 1D-lifted deconv2d strideW/padW)
+  // stay runtime values while preserving exact forward stride for tiled vs general paths.
   if (d.kind == RowProgramKind::CONVOLUTION && convolutionReadsExtentsFromShapeTable(d)) {
     const LongType outElems = d.slot.outputs[0].elements();
-    if (outElems > 0) appendRuntimeShapeTable(d, {outElems});
+    if (outElems > 0) {
+      const ConvolutionContract& c = d.convolution;
+      const bool isDeconv = c.expansion == ConvolutionExpansion::DECONV_GEMM_COL2IM;
+      const int r = static_cast<int>(c.rank);
+      if (!isDeconv && d.slot.iArgs.size() >= static_cast<size_t>(4 * r + 1)) {
+        bool nonNegPads = true;
+        for (int dim = 0; dim < r; ++dim) {
+          if (d.slot.iArgs[static_cast<size_t>(2 * r + dim)] < 0) {
+            nonNegPads = false;
+            break;
+          }
+        }
+        if (nonNegPads) {
+          d.shapeTableIArgs.clear();
+          d.shapeTableIArgs.reserve(static_cast<size_t>(2 * r));
+          for (int dim = 0; dim < r; ++dim) d.shapeTableIArgs.push_back(2 * r + dim);  // pad
+          for (int dim = 0; dim < r; ++dim) d.shapeTableIArgs.push_back(3 * r + dim);  // dilation
+        }
+      } else if (isDeconv && r == 2 && c.padMode == ConvPadMode::VALID && c.kernel[0] == 1 && c.stride[0] == 1 &&
+                 c.dilation[0] == 1 && c.padBefore[0] == 0 && c.dilation[1] == 1 && c.stride[1] >= 1 &&
+                 c.padBefore[1] >= 0 && d.slot.iArgs.size() >= 9u && d.slot.iArgs[3] >= 1 && d.slot.iArgs[5] >= 0) {
+        d.shapeTableIArgs = {3, 5};  // sW, pW for 1D-lifted deconv2d
+      }
+      appendRuntimeShapeTable(d, {outElems});
+    }
   }
   // ADR-0194 dynamic-extent SHAPE_OF, ARITHMETIC_SEQUENCE (range), FILL/SCALAR_FILL
   // (create/zeroslike/ones_as/fill), and single-pair CAST (cast/identity/assign).

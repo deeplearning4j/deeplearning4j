@@ -1943,11 +1943,24 @@ bool VulkanDeviceContext::initialize() {
 
 // ── destroy ────────────────────────────────────────────────────────────────
 
+extern void vulkanPipelineCacheBeginShutdown(VulkanPipelineCache* cache);
+extern bool vulkanPipelineCacheTeardownTimedOut(int deviceId);
+extern void vulkanPipelineCacheClearTeardownTimedOut(int deviceId);
+extern void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev);
+
 void VulkanDeviceContext::destroy() {
   if (device_ == VK_NULL_HANDLE) return;
   // Attribute the whole release path, including cache/retirement callbacks,
   // not only the final device-idle wait. Nested teardown scopes count once.
   VulkanTeardownWaitScope teardownScope;
+
+  // Signal shaderPipelineCache_ shutting-down BEFORE draining the queue so any
+  // concurrent acquire() aborts immediately at its next checkpoint instead of
+  // starting a new multi-second MLIR/driver compile during SIGTERM shutdown.
+  vulkanPipelineCacheClearTeardownTimedOut(deviceId_);
+  if (shaderPipelineCache_) {
+    vulkanPipelineCacheBeginShutdown(shaderPipelineCache_.get());
+  }
 
   // A still-pending deferred batch holds work that was logically enqueued:
   // put it on the queue so the idle wait below covers it.
@@ -1982,7 +1995,32 @@ void VulkanDeviceContext::destroy() {
     unresolvedFences_.clear();
   }
 
+  // Drain any pooled VulkanSegmentRecorder descriptor pools for this VkDevice.
+  vulkanSegmentRecorderDrainDescriptorPools(device_);
+
   shaderPipelineCache_.reset();
+
+  // If ~VulkanPipelineCache() timed out waiting for a live thread stuck inside
+  // MLIR lowering or vkCreateComputePipelines(), skip vkDestroyPipelineCache /
+  // vkDestroyDevice so we do not destroy the logical device out from under the
+  // compiling thread during process shutdown.
+  if (vulkanPipelineCacheTeardownTimedOut(deviceId_)) {
+    sd_printf("VulkanDeviceContext::destroy: skipping vkDestroyDevice for device=%d "
+              "because shader pipeline cache shutdown drain timed out.\n",
+              deviceId_);
+    timelineSemaphore_ = VK_NULL_HANDLE;
+    submissionTimeline_ = VK_NULL_HANDLE;
+    pipelineCache_ = VK_NULL_HANDLE;
+    {
+      std::lock_guard<std::mutex> descriptorLock(descriptorPoolMtx_);
+      descriptorPool_ = VK_NULL_HANDLE;
+    }
+    device_ = VK_NULL_HANDLE;
+    signalSemaphoreFn_ = nullptr;
+    waitSemaphoresFn_ = nullptr;
+    getSemaphoreCounterValueFn_ = nullptr;
+    return;
+  }
 
   if (timelineSemaphore_ != VK_NULL_HANDLE) {
     vkDestroySemaphore(device_, timelineSemaphore_, nullptr);

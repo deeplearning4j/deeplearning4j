@@ -5116,23 +5116,40 @@ class VulkanDynamicConvToSpirv final
 
     const size_t spAxis[2] = {isNCHW ? 2u : 1u, isNCHW ? 3u : 2u};
     const bool stageIsHalf = schedule.stageType() == DataType::HALF;
+    const bool hasForwardRuntimePadDil =
+        isForward && d.shapeTableIArgs.size() == static_cast<size_t>(2 * spatial);
+    const bool hasDeconv1dRuntimeSP =
+        isDeconv && spatial == 2 && d.shapeTableIArgs.size() == 2u &&
+        d.shapeTableIArgs[0] == 3 && d.shapeTableIArgs[1] == 5;
+    auto loadArgI32 = [&](size_t argOrdinal) -> mlir::Value {
+      const int32_t word = layout.argumentWord(argOrdinal);
+      return rewriter.create<mlir::memref::LoadOp>(loc, shapeTableMem, mlir::ValueRange{idxConst(word)});
+    };
+    mlir::Value strideI32[2];
+    mlir::Value dilI32[2];
     mlir::Value padBeforeI32[2];
     for (int dim = 0; dim < spatial; ++dim) {
+      const bool runtimeStrideDim = hasDeconv1dRuntimeSP && dim == 1;
+      const bool runtimePadDim = hasForwardRuntimePadDil || (hasDeconv1dRuntimeSP && dim == 1);
+      strideI32[dim] = runtimeStrideDim
+                           ? loadArgI32(0)
+                           : i32Const(static_cast<int32_t>(c.stride[dim]));
+      dilI32[dim] = hasForwardRuntimePadDil
+                        ? loadArgI32(static_cast<size_t>(spatial + dim))
+                        : i32Const(static_cast<int32_t>(c.dilation[dim]));
       if (c.padMode == kernelspec::ConvPadMode::SAME) {
         const mlir::Value kMinus1 = rewriter.create<mlir::arith::SubIOp>(loc, wExtI32[wTapAxis[dim]], i32Const(1));
         const mlir::Value effK = rewriter.create<mlir::arith::AddIOp>(
             loc,
-            c.dilation[dim] == 1
+            (!hasForwardRuntimePadDil && c.dilation[dim] == 1)
                 ? kMinus1
-                : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                      loc, kMinus1, i32Const(static_cast<int32_t>(c.dilation[dim])))),
+                : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kMinus1, dilI32[dim])),
             i32Const(1));
         if (isForward) {
           const mlir::Value yMinus1 = rewriter.create<mlir::arith::SubIOp>(loc, yExtI32[spAxis[dim]], i32Const(1));
-          const mlir::Value span = c.stride[dim] == 1
+          const mlir::Value span = (!runtimeStrideDim && c.stride[dim] == 1)
               ? yMinus1
-              : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                    loc, yMinus1, i32Const(static_cast<int32_t>(c.stride[dim]))));
+              : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, yMinus1, strideI32[dim]));
           const mlir::Value rawPad = rewriter.create<mlir::arith::SubIOp>(
               loc, rewriter.create<mlir::arith::AddIOp>(loc, span, effK), xExtI32[spAxis[dim]]);
           const mlir::Value pos =
@@ -5141,16 +5158,17 @@ class VulkanDynamicConvToSpirv final
           padBeforeI32[dim] = rewriter.create<mlir::arith::DivUIOp>(loc, clamped, i32Const(2));
         } else {
           const mlir::Value xMinus1 = rewriter.create<mlir::arith::SubIOp>(loc, xExtI32[spAxis[dim]], i32Const(1));
-          const mlir::Value span = c.stride[dim] == 1
+          const mlir::Value span = (!runtimeStrideDim && c.stride[dim] == 1)
               ? xMinus1
-              : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                    loc, xMinus1, i32Const(static_cast<int32_t>(c.stride[dim]))));
+              : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, xMinus1, strideI32[dim]));
           const mlir::Value rawPad = rewriter.create<mlir::arith::SubIOp>(
               loc, rewriter.create<mlir::arith::AddIOp>(loc, span, effK), yExtI32[spAxis[dim]]);
           padBeforeI32[dim] = rewriter.create<mlir::arith::DivSIOp>(loc, rawPad, i32Const(2));
         }
       } else {
-        padBeforeI32[dim] = i32Const(static_cast<int32_t>(c.padBefore[dim]));
+        padBeforeI32[dim] = runtimePadDim
+                                ? loadArgI32(hasDeconv1dRuntimeSP ? 1u : static_cast<size_t>(dim))
+                                : i32Const(static_cast<int32_t>(c.padBefore[dim]));
       }
     }
 
@@ -5169,10 +5187,18 @@ class VulkanDynamicConvToSpirv final
       rewriter.create<mlir::memref::StoreOp>(loc, narrow(v, yElemTy), yMem, mlir::ValueRange{addr});
     };
 
-    const bool useTiledConv1d = isForward && !isDepthwise && spatial == 1 && c.stride[0] == 1;
-    const bool useTiledDeconv1d = isDeconv && spatial == 2 && c.padMode == kernelspec::ConvPadMode::VALID &&
+    // Narrow-subgroup / register-constrained GPUs (e.g. Broadcom V3D 4.2 on Pi 4B,
+    // subgroupSize == 16, 64 physical registers) suffer multi-minute VIR register
+    // allocation and runtime TMU register spilling on 4-pixel tiled multi-branch
+    // conv/deconv shaders. Emit compact single-loop kernels for subgroupSize <= 16
+    // and keep 4-pixel tiling (with dynamic tail/boundary bounds) for >= 32-lane GPUs.
+    const bool narrowSubgroupGpu = d.slot.device.subgroupSize > 0 && d.slot.device.subgroupSize <= 16;
+    const bool is1DLiftedDeconv = isDeconv && spatial == 2 && c.padMode == kernelspec::ConvPadMode::VALID &&
                                   c.kernel[0] == 1 && c.stride[0] == 1 && c.dilation[0] == 1 && c.padBefore[0] == 0 &&
-                                  c.dilation[1] == 1 && c.stride[1] > 1 && c.padBefore[1] >= 0;
+                                  c.dilation[1] == 1 && (hasDeconv1dRuntimeSP || c.stride[1] > 1) && c.padBefore[1] >= 0;
+    const bool useTiledConv1d = !narrowSubgroupGpu && isForward && !isDepthwise && spatial == 1 && c.stride[0] == 1;
+    const bool useTiledDeconv1d = !narrowSubgroupGpu && is1DLiftedDeconv;
+    const bool useCompactDeconv1d = narrowSubgroupGpu && is1DLiftedDeconv;
 
     if (useTiledConv1d) {
       // Wave 6: 4-pixel spatial register-tiled 1D forward convolution.
@@ -5246,9 +5272,9 @@ class VulkanDynamicConvToSpirv final
       rewriter.setInsertionPointToStart(kwLoop.getBody());
       const mlir::Value kwIdx = kwLoop.getInductionVar();
       const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
-      const mlir::Value stepW = c.dilation[0] == 1
+      const mlir::Value stepW = (!hasForwardRuntimePadDil && c.dilation[0] == 1)
           ? kwI32
-          : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32, i32Const(static_cast<int32_t>(c.dilation[0]))));
+          : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32, dilI32[0]));
       const mlir::Value iw0I32 = rewriter.create<mlir::arith::AddIOp>(loc, baseW0I32, stepW);
       const mlir::Value iw3I32 = rewriter.create<mlir::arith::AddIOp>(loc, iw0I32, i32Const(3));
       const mlir::Value wTapBase = rewriter.create<mlir::arith::AddIOp>(
@@ -5387,9 +5413,9 @@ class VulkanDynamicConvToSpirv final
       {
         const mlir::Value kwIdxT = tailKwLoop.getInductionVar();
         const mlir::Value kwI32T = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdxT);
-        const mlir::Value stepWT = c.dilation[0] == 1
+        const mlir::Value stepWT = (!hasForwardRuntimePadDil && c.dilation[0] == 1)
             ? kwI32T
-            : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32T, i32Const(static_cast<int32_t>(c.dilation[0]))));
+            : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32T, dilI32[0]));
         const mlir::Value iwI32T = rewriter.create<mlir::arith::AddIOp>(loc, baseWPI32, stepWT);
         const mlir::Value okT = rewriter.create<mlir::arith::AndIOp>(
             loc,
@@ -5435,23 +5461,162 @@ class VulkanDynamicConvToSpirv final
       return mlir::success();
     }
 
-    if (useTiledDeconv1d) {
-      // Wave 6: 1D-lifted transposed convolution (kH=1, sH=1, pH=0, dW=1, sW>1, VALID).
-      // Collapses the trivial H=1 tap loop, replaces the kW-iteration DivUI/RemUI loop
-      // with direct stride-aligned descending taps (e.g. 2 taps instead of 16 for sW=8,
-      // 0 divisions inside loops), and tiles 4 same-phase output pixels per thread so each
-      // weight is loaded once and reused across 4 contiguous input pixels.
-      const int32_t sWVal = static_cast<int32_t>(c.stride[1]);
-      const mlir::Value sWI32 = i32Const(sWVal);
-      const mlir::Value sWIdx = idxConst(sWVal);
+    if (useCompactDeconv1d) {
+      // Wave 7: compact single-pixel 1D-lifted transposed convolution for narrow-subgroup /
+      // register-constrained GPUs (e.g. Broadcom V3D 4.2, subgroupSize == 16).
+      // Single descending stride-aligned tap loop (0 divisions inside loops, 0 inner branches,
+      // 1 accumulator, ~14 live registers) compiles in <0.2s in Mesa V3D VIR with 0 spills.
+      const mlir::Value sWI32 = strideI32[1];
       const mlir::Value oHI32 = yExtI32[spAxis[0]];
       const mlir::Value oWI32 = yExtI32[spAxis[1]];
       const mlir::Value inHI32 = xExtI32[spAxis[0]];
       const mlir::Value inWI32 = xExtI32[spAxis[1]];
       const mlir::Value kWI32 = wExtI32[wTapAxis[1]];
 
+      mlir::Value totalRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, yExtI32[0], yExtI32[cAxis]);
+      totalRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalRowsI32, oHI32);
+      totalRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalRowsI32, oWI32);
+      const mlir::Value totalRows = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, totalRowsI32);
+      const mlir::Value rowsPerGroup = idxConst(sched.rowsPerGroup);
+      const mlir::Value rowGroups = rewriter.create<mlir::arith::DivUIOp>(
+          loc,
+          rewriter.create<mlir::arith::AddIOp>(
+              loc, totalRows, rewriter.create<mlir::arith::SubIOp>(loc, rowsPerGroup, idxConst(1))),
+          rowsPerGroup);
+
+      auto groupLoop = rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, rowGroups, launch.getGridSize().x);
+      rewriter.setInsertionPointToStart(groupLoop.getBody());
+
+      const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
+          loc, rewriter.create<mlir::arith::MulIOp>(loc, groupLoop.getInductionVar(), rowsPerGroup),
+          launch.getThreadIds().x);
+      const mlir::Value rowValid =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, row, totalRows);
+      auto validIf = rewriter.create<mlir::scf::IfOp>(loc, rowValid, /*withElseRegion=*/false);
+      rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
+
+      mlir::Value remW = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, row);
+      const mlir::Value outWI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remW, oWI32);
+      remW = rewriter.create<mlir::arith::DivUIOp>(loc, remW, oWI32);
+      const mlir::Value outHI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remW, oHI32);
+      remW = rewriter.create<mlir::arith::DivUIOp>(loc, remW, oHI32);
+      const mlir::Value ocI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remW, yExtI32[cAxis]);
+      const mlir::Value bI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remW, yExtI32[cAxis]);
+
+      const mlir::Value batchIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, bI32);
+      const mlir::Value ocIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, ocI32);
+      const mlir::Value outHIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outHI32);
+      const mlir::Value outWIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outWI32);
+
+      const mlir::Value xHBase = rewriter.create<mlir::arith::AddIOp>(
+          loc,
+          rewriter.create<mlir::arith::AddIOp>(
+              loc, xOff, rewriter.create<mlir::arith::MulIOp>(loc, batchIdx, xStrIdx[0])),
+          rewriter.create<mlir::arith::MulIOp>(loc, outHIdx, xStrIdx[spAxis[0]]));
+      const mlir::Value wYBase = rewriter.create<mlir::arith::AddIOp>(
+          loc, wOff, rewriter.create<mlir::arith::MulIOp>(loc, ocIdx, wStrIdx[wInAxis]));
+      const mlir::Value yAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc,
+          rewriter.create<mlir::arith::AddIOp>(
+              loc,
+              rewriter.create<mlir::arith::AddIOp>(
+                  loc, yOff, rewriter.create<mlir::arith::MulIOp>(loc, batchIdx, yStrIdx[0])),
+              rewriter.create<mlir::arith::MulIOp>(loc, ocIdx, yStrIdx[cAxis])),
+          rewriter.create<mlir::arith::AddIOp>(
+              loc,
+              rewriter.create<mlir::arith::MulIOp>(loc, outHIdx, yStrIdx[spAxis[0]]),
+              rewriter.create<mlir::arith::MulIOp>(loc, outWIdx, yStrIdx[spAxis[1]])));
+      const mlir::Value bv = loadBias(ocIdx);
+      const mlir::Value xStrW = xStrIdx[spAxis[1]];
+
+      const mlir::Value sumPosI32 = rewriter.create<mlir::arith::AddIOp>(loc, outWI32, padBeforeI32[1]);
+      const mlir::Value remTapI32 = rewriter.create<mlir::arith::RemUIOp>(loc, sumPosI32, sWI32);
+      const mlir::Value qBaseI32 = rewriter.create<mlir::arith::DivUIOp>(loc, sumPosI32, sWI32);
+      const mlir::Value hasValidTap = rewriter.create<mlir::arith::AndIOp>(
+          loc,
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, remTapI32, kWI32),
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, outHI32, inHI32));
+      const mlir::Value kRemDiff = rewriter.create<mlir::arith::SubIOp>(
+          loc, rewriter.create<mlir::arith::SubIOp>(loc, kWI32, i32Const(1)), remTapI32);
+      const mlir::Value safeKRemDiff = rewriter.create<mlir::arith::SelectOp>(loc, hasValidTap, kRemDiff, i32Const(0));
+      const mlir::Value tKwMaxI32 = rewriter.create<mlir::arith::DivUIOp>(loc, safeKRemDiff, sWI32);
+      const mlir::Value tMaxLt =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, qBaseI32, tKwMaxI32);
+      const mlir::Value tMaxI32 = rewriter.create<mlir::arith::SelectOp>(loc, tMaxLt, qBaseI32, tKwMaxI32);
+      const mlir::Value tMinRaw = rewriter.create<mlir::arith::SubIOp>(
+          loc, rewriter.create<mlir::arith::AddIOp>(loc, qBaseI32, i32Const(1)), inWI32);
+      const mlir::Value tMinPos =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sgt, tMinRaw, i32Const(0));
+      const mlir::Value tMinI32 = rewriter.create<mlir::arith::SelectOp>(loc, tMinPos, tMinRaw, i32Const(0));
+      const mlir::Value hasAny = rewriter.create<mlir::arith::AndIOp>(
+          loc, hasValidTap,
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, tMaxI32, tMinI32));
+      const mlir::Value countI32 = rewriter.create<mlir::arith::SelectOp>(
+          loc, hasAny,
+          rewriter.create<mlir::arith::AddIOp>(loc, rewriter.create<mlir::arith::SubIOp>(loc, tMaxI32, tMinI32), i32Const(1)),
+          i32Const(0));
+      const mlir::Value countIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, countI32);
+
+      auto tapLoop = rewriter.create<mlir::scf::ForOp>(
+          loc, idxConst(0), countIdx, idxConst(1), mlir::ValueRange{f32Const(0.0f)});
+      rewriter.setInsertionPointToStart(tapLoop.getBody());
+      const mlir::Value stepI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, tapLoop.getInductionVar());
+      const mlir::Value tI32 = rewriter.create<mlir::arith::SubIOp>(loc, tMaxI32, stepI32);
+      const mlir::Value kwI32 = rewriter.create<mlir::arith::AddIOp>(
+          loc, remTapI32, rewriter.create<mlir::arith::MulIOp>(loc, tI32, sWI32));
+      const mlir::Value iwI32 = rewriter.create<mlir::arith::SubIOp>(loc, qBaseI32, tI32);
+      const mlir::Value kwIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, kwI32);
+      const mlir::Value iwIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, iwI32);
+      const mlir::Value xTapBase = rewriter.create<mlir::arith::AddIOp>(
+          loc, xHBase, rewriter.create<mlir::arith::MulIOp>(loc, iwIdx, xStrW));
+      const mlir::Value wTapBase = rewriter.create<mlir::arith::AddIOp>(
+          loc, wYBase, rewriter.create<mlir::arith::MulIOp>(loc, kwIdx, wStrIdx[wTapAxis[1]]));
+      auto xcLoop = rewriter.create<mlir::scf::ForOp>(
+          loc, idxConst(0), xChannelsIdx, idxConst(1), mlir::ValueRange{f32Const(0.0f)});
+      rewriter.setInsertionPointToStart(xcLoop.getBody());
+      const mlir::Value xc = xcLoop.getInductionVar();
+      const mlir::Value xAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, xTapBase, rewriter.create<mlir::arith::MulIOp>(loc, xc, xStrIdx[cAxis]));
+      const mlir::Value wAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, wTapBase, rewriter.create<mlir::arith::MulIOp>(loc, xc, wStrIdx[wOutAxis]));
+      const mlir::Value xv =
+          widen(rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr}), xElemTy);
+      const mlir::Value wv =
+          widen(rewriter.create<mlir::memref::LoadOp>(loc, wMem, mlir::ValueRange{wAddr}), wElemTy);
+      const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv);
+      const mlir::Value next = rewriter.create<mlir::arith::AddFOp>(exactLoc, xcLoop.getRegionIterArg(0), prod);
+      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+      rewriter.setInsertionPointAfter(xcLoop);
+      mlir::Value col = xcLoop.getResult(0);
+      if (stageIsHalf) col = widen(narrow(col, f16Ty), f16Ty);
+      const mlir::Value accNext = rewriter.create<mlir::arith::AddFOp>(exactLoc, tapLoop.getRegionIterArg(0), col);
+      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{accNext});
+      rewriter.setInsertionPointAfter(tapLoop);
+      finalizeAndStore(tapLoop.getResult(0), yAddr, bv);
+
+      rewriter.setInsertionPointToEnd(&body);
+      rewriter.create<mlir::gpu::TerminatorOp>(loc);
+      rewriter.eraseOp(op);
+      return mlir::success();
+    }
+
+    if (useTiledDeconv1d) {
+      // Wave 6+7: 1D-lifted transposed convolution (kH=1, sH=1, pH=0, dW=1, sW>1, VALID).
+      // Collapses the trivial H=1 tap loop, replaces the kW-iteration DivUI/RemUI loop
+      // with direct stride-aligned descending taps (0 divisions inside loops), and tiles
+      // 4 same-phase output pixels per thread on >=32-lane GPUs with dynamic tail bounds
+      // so driver NIR compilers never unroll the boundary/zero loops.
+      const mlir::Value sWI32 = strideI32[1];
+      const mlir::Value sWIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, sWI32);
+      const mlir::Value oHI32 = yExtI32[spAxis[0]];
+      const mlir::Value oWI32 = yExtI32[spAxis[1]];
+      const mlir::Value inHI32 = xExtI32[spAxis[0]];
+      const mlir::Value inWI32 = xExtI32[spAxis[1]];
+      const mlir::Value kWI32 = wExtI32[wTapAxis[1]];
+
+      const mlir::Value sWMinus1 = rewriter.create<mlir::arith::SubIOp>(loc, sWI32, i32Const(1));
       const mlir::Value qCountI32 = rewriter.create<mlir::arith::DivUIOp>(
-          loc, rewriter.create<mlir::arith::AddIOp>(loc, oWI32, i32Const(sWVal - 1)), sWI32);
+          loc, rewriter.create<mlir::arith::AddIOp>(loc, oWI32, sWMinus1), sWI32);
       const mlir::Value qTilesI32 = rewriter.create<mlir::arith::DivUIOp>(
           loc, rewriter.create<mlir::arith::AddIOp>(loc, qCountI32, i32Const(3)), i32Const(4));
       mlir::Value totalWorkI32 = rewriter.create<mlir::arith::MulIOp>(loc, yExtI32[0], yExtI32[cAxis]);
@@ -5520,7 +5685,7 @@ class VulkanDynamicConvToSpirv final
       const mlir::Value xStrW3 = rewriter.create<mlir::arith::AddIOp>(loc, xStrW2, xStrW);
       const mlir::Value yStepW = rewriter.create<mlir::arith::MulIOp>(loc, sWIdx, yStrIdx[spAxis[1]]);
 
-      const mlir::Value sumPos0I32 = c.padBefore[1] == 0
+      const mlir::Value sumPos0I32 = (!hasDeconv1dRuntimeSP && c.padBefore[1] == 0)
           ? outW0I32
           : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, outW0I32, padBeforeI32[1]));
       const mlir::Value remTapI32 = rewriter.create<mlir::arith::RemUIOp>(loc, sumPos0I32, sWI32);
@@ -5530,12 +5695,21 @@ class VulkanDynamicConvToSpirv final
           rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, remTapI32, kWI32),
           rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, outHI32, inHI32));
 
+      // Dynamic tile trip count (min(4, qCount - q0)) prevents driver NIR loop
+      // unrollers from cloning bndLoop/zeroLoop 4x into the shader body.
+      const mlir::Value remQRaw = rewriter.create<mlir::arith::SubIOp>(loc, qCountI32, q0I32);
+      const mlir::Value remQLt4 =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, remQRaw, i32Const(4));
+      const mlir::Value remQI32 = rewriter.create<mlir::arith::SelectOp>(loc, remQLt4, remQRaw, i32Const(4));
+      const mlir::Value remQIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, remQI32);
+
       auto validTapIf = rewriter.create<mlir::scf::IfOp>(loc, hasValidTap, /*withElseRegion=*/true);
       rewriter.setInsertionPointToStart(&validTapIf.getThenRegion().front());
       const mlir::Value tKwMaxI32 = rewriter.create<mlir::arith::DivUIOp>(
           loc, rewriter.create<mlir::arith::SubIOp>(loc, rewriter.create<mlir::arith::SubIOp>(loc, kWI32, i32Const(1)), remTapI32),
           sWI32);
-      const mlir::Value outW3I32 = rewriter.create<mlir::arith::AddIOp>(loc, outW0I32, i32Const(3 * sWVal));
+      const mlir::Value outW3I32 = rewriter.create<mlir::arith::AddIOp>(
+          loc, outW0I32, rewriter.create<mlir::arith::MulIOp>(loc, i32Const(3), sWI32));
       const mlir::Value qBase3I32 = rewriter.create<mlir::arith::AddIOp>(loc, qBase0I32, i32Const(3));
       const mlir::Value fastInterior = rewriter.create<mlir::arith::AndIOp>(
           loc,
@@ -5610,9 +5784,9 @@ class VulkanDynamicConvToSpirv final
         finalizeAndStore(tapLoopFast.getResult(p), addr, bv);
       }
 
-      // Boundary/tail pixels: stride-aligned scalar tap loop (0 inner divisions).
+      // Boundary/tail pixels: stride-aligned scalar tap loop (0 inner divisions, dynamic bound).
       rewriter.setInsertionPointToStart(&fastIf.getElseRegion().front());
-      auto bndLoop = rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), idxConst(4), idxConst(1));
+      auto bndLoop = rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), remQIdx, idxConst(1));
       rewriter.setInsertionPointToStart(bndLoop.getBody());
       {
         const mlir::Value pIdx = bndLoop.getInductionVar();
@@ -5681,7 +5855,7 @@ class VulkanDynamicConvToSpirv final
 
       // No valid tap for this phase/H: emit 0 (+ optional bias) for in-range outputs.
       rewriter.setInsertionPointToStart(&validTapIf.getElseRegion().front());
-      auto zeroLoop = rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), idxConst(4), idxConst(1));
+      auto zeroLoop = rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), remQIdx, idxConst(1));
       rewriter.setInsertionPointToStart(zeroLoop.getBody());
       {
         const mlir::Value pIdx = zeroLoop.getInductionVar();
@@ -5788,9 +5962,9 @@ class VulkanDynamicConvToSpirv final
       for (int dim = 0; dim < spatial; ++dim) {
         mlir::Value pos = outSpI32[dim];
         if (c.stride[dim] != 1) {
-          pos = rewriter.create<mlir::arith::MulIOp>(loc, pos, i32Const(static_cast<int32_t>(c.stride[dim])));
+          pos = rewriter.create<mlir::arith::MulIOp>(loc, pos, strideI32[dim]);
         }
-        if (c.padMode == kernelspec::ConvPadMode::SAME || c.padBefore[dim] != 0) {
+        if (hasForwardRuntimePadDil || c.padMode == kernelspec::ConvPadMode::SAME || c.padBefore[dim] != 0) {
           pos = rewriter.create<mlir::arith::SubIOp>(loc, pos, padBeforeI32[dim]);
         }
         baseSpI32[dim] = pos;
@@ -5830,10 +6004,9 @@ class VulkanDynamicConvToSpirv final
         rewriter.setInsertionPointToStart(kwLoop.getBody());
         const mlir::Value kwIdx = kwLoop.getInductionVar();
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
-        const mlir::Value stepW = c.dilation[0] == 1
+        const mlir::Value stepW = (!hasForwardRuntimePadDil && c.dilation[0] == 1)
                                       ? kwI32
-                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                                            loc, kwI32, i32Const(static_cast<int32_t>(c.dilation[0]))));
+                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32, dilI32[0]));
         const mlir::Value iwI32 = rewriter.create<mlir::arith::AddIOp>(loc, baseSpI32[0], stepW);
         const mlir::Value ge0 =
             rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwI32, i32Const(0));
@@ -5861,10 +6034,9 @@ class VulkanDynamicConvToSpirv final
         rewriter.setInsertionPointToStart(khLoop.getBody());
         const mlir::Value khIdx = khLoop.getInductionVar();
         const mlir::Value khI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, khIdx);
-        const mlir::Value stepH = c.dilation[0] == 1
+        const mlir::Value stepH = (!hasForwardRuntimePadDil && c.dilation[0] == 1)
                                       ? khI32
-                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                                            loc, khI32, i32Const(static_cast<int32_t>(c.dilation[0]))));
+                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, khI32, dilI32[0]));
         const mlir::Value ihI32 = rewriter.create<mlir::arith::AddIOp>(loc, baseSpI32[0], stepH);
         const mlir::Value hOk = rewriter.create<mlir::arith::AndIOp>(
             loc,
@@ -5882,10 +6054,9 @@ class VulkanDynamicConvToSpirv final
         rewriter.setInsertionPointToStart(kwLoop.getBody());
         const mlir::Value kwIdx = kwLoop.getInductionVar();
         const mlir::Value kwI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, kwIdx);
-        const mlir::Value stepW = c.dilation[1] == 1
+        const mlir::Value stepW = (!hasForwardRuntimePadDil && c.dilation[1] == 1)
                                       ? kwI32
-                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                                            loc, kwI32, i32Const(static_cast<int32_t>(c.dilation[1]))));
+                                      : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, kwI32, dilI32[1]));
         const mlir::Value iwI32 = rewriter.create<mlir::arith::AddIOp>(loc, baseSpI32[1], stepW);
         const mlir::Value wOk = rewriter.create<mlir::arith::AndIOp>(
             loc,
@@ -5923,23 +6094,22 @@ class VulkanDynamicConvToSpirv final
 
       auto solveBackwardTap = [&](int dim, mlir::Value tapI32, mlir::Value& outInCoordI32) -> mlir::Value {
         mlir::Value num = outSpI32[dim];
-        if (c.padMode == kernelspec::ConvPadMode::SAME || c.padBefore[dim] != 0) {
+        if ((hasDeconv1dRuntimeSP && dim == 1) || c.padMode == kernelspec::ConvPadMode::SAME || c.padBefore[dim] != 0) {
           num = rewriter.create<mlir::arith::AddIOp>(loc, num, padBeforeI32[dim]);
         }
-        const mlir::Value tapScaled = c.dilation[dim] == 1
+        const mlir::Value tapScaled = (c.dilation[dim] == 1)
                                           ? tapI32
-                                          : mlir::Value(rewriter.create<mlir::arith::MulIOp>(
-                                                loc, tapI32, i32Const(static_cast<int32_t>(c.dilation[dim]))));
+                                          : mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, tapI32, dilI32[dim]));
         num = rewriter.create<mlir::arith::SubIOp>(loc, num, tapScaled);
         const mlir::Value nonNeg =
             rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, num, i32Const(0));
         mlir::Value coord = num;
         mlir::Value aligned = nonNeg;
-        if (c.stride[dim] != 1) {
+        if ((hasDeconv1dRuntimeSP && dim == 1) || c.stride[dim] != 1) {
           const mlir::Value safeNum = rewriter.create<mlir::arith::SelectOp>(loc, nonNeg, num, i32Const(0));
-          const mlir::Value sConst = i32Const(static_cast<int32_t>(c.stride[dim]));
-          coord = rewriter.create<mlir::arith::DivUIOp>(loc, safeNum, sConst);
-          const mlir::Value rem = rewriter.create<mlir::arith::RemUIOp>(loc, safeNum, sConst);
+          const mlir::Value sVal = strideI32[dim];
+          coord = rewriter.create<mlir::arith::DivUIOp>(loc, safeNum, sVal);
+          const mlir::Value rem = rewriter.create<mlir::arith::RemUIOp>(loc, safeNum, sVal);
           const mlir::Value remZero =
               rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, rem, i32Const(0));
           aligned = rewriter.create<mlir::arith::AndIOp>(loc, nonNeg, remZero);
@@ -8258,7 +8428,8 @@ namespace {
 // v56 Wave 5b: dynamic SHAPE_TABLE SPIR-V lowerings for Gaussian random_normal/randomnormal, shape_of, range, fill/create, and single-pair cast.
 // v57 Wave 5b-fix: correctly-rounded IEEE-754 composeRoundedSqrt in VulkanDynamicRandomGaussianToSpirv for bit-exact parity.
 // v59 Wave 6: 4-pixel spatial register-tiled conv1d, stride-aligned 4-pixel same-phase deconv2d (0 inner divs), and runtime SAME padding in VulkanDynamicConvToSpirv.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v59";
+// v61 Wave 7: runtime SHAPE_TABLE forward pad/dilation & 1D-lifted deconv2d strideW/padW iArgs, dynamic bndLoop/zeroLoop bounds, and compact single-loop V3D (subgroupSize<=16) conv1d/deconv2d.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v61";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();

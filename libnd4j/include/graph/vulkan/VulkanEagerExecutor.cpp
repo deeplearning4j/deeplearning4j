@@ -33,14 +33,91 @@
 #include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace sd {
 namespace graph {
+
+extern void vulkanSetEagerCaptureHint(bool active);
+
+namespace {
+
+constexpr size_t kMaxPooledEagerHandlesPerDevice = 64u;
+
+struct EagerHandlePoolState {
+  std::mutex mutex;
+  std::unordered_map<int, std::vector<std::shared_ptr<VulkanReplayHandle>>> byDevice;
+  std::atomic<int> pooledCount{0};
+};
+
+EagerHandlePoolState& eagerHandlePool() {
+  static auto* state = new EagerHandlePoolState();
+  return *state;
+}
+
+std::shared_ptr<VulkanReplayHandle> acquireEagerReplayHandle(int deviceId) {
+  auto& pool = eagerHandlePool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  auto it = pool.byDevice.find(deviceId);
+  if (it != pool.byDevice.end()) {
+    auto& vec = it->second;
+    while (!vec.empty()) {
+      auto handle = std::move(vec.back());
+      vec.pop_back();
+      pool.pooledCount.fetch_sub(1, std::memory_order_acq_rel);
+      if (handle && !handle->isInvalidatedByTeardown() &&
+          handle->getState() != ReplayState::ERRORED) {
+        return handle;
+      }
+    }
+  }
+  return std::make_shared<VulkanReplayHandle>(deviceId);
+}
+
+void releaseEagerReplayHandle(int deviceId, std::shared_ptr<VulkanReplayHandle> handle) {
+  if (!handle) return;
+  handle->forgetRetiredReplay();
+  handle->setRecorder(std::unique_ptr<VulkanSegmentRecorder>{});
+  if (handle->isInvalidatedByTeardown() || handle->getState() == ReplayState::ERRORED) {
+    return;
+  }
+  auto& pool = eagerHandlePool();
+  std::lock_guard<std::mutex> lock(pool.mutex);
+  auto& vec = pool.byDevice[deviceId];
+  if (vec.size() < kMaxPooledEagerHandlesPerDevice) {
+    vec.push_back(std::move(handle));
+    pool.pooledCount.fetch_add(1, std::memory_order_release);
+  }
+}
+
+struct ScopedEagerCaptureHint {
+  ScopedEagerCaptureHint() { vulkanSetEagerCaptureHint(true); }
+  ~ScopedEagerCaptureHint() { vulkanSetEagerCaptureHint(false); }
+};
+
+}  // namespace
+
+int vulkanEagerPooledHandleCount() {
+  return eagerHandlePool().pooledCount.load(std::memory_order_acquire);
+}
+
+void vulkanEagerDrainHandlePool() {
+  std::unordered_map<int, std::vector<std::shared_ptr<VulkanReplayHandle>>> drained;
+  {
+    auto& pool = eagerHandlePool();
+    std::lock_guard<std::mutex> lock(pool.mutex);
+    drained.swap(pool.byDevice);
+    pool.pooledCount.store(0, std::memory_order_release);
+  }
+  drained.clear();
+}
+
 namespace {
 
 // Eager descriptor passes replayed by the calling thread (one per op call,
@@ -370,9 +447,11 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
 
   try {
     VulkanExecutionStreamGuard streamGuard(&stream);
-    // Shared so a successful replay can hand the handle (command pool,
-    // recorder descriptors, workspace) to the stream's completion path below.
-    auto handle = std::make_shared<VulkanReplayHandle>(stream.deviceId());
+    ScopedEagerCaptureHint eagerCaptureHint;
+    // Reuse an idle per-device handle (keeping its VkCommandPool + VkCommandBuffer
+    // warm instead of vkCreateCommandPool/vkDestroyCommandPool on every eager op).
+    const int replayDeviceId = stream.deviceId();
+    auto handle = acquireEagerReplayHandle(replayDeviceId);
     if (!handle->beginCapture(&stream)) {
       setError(errorMessage, "Vulkan eager command capture could not begin for " +
                                  opLabel + ": " +
@@ -499,9 +578,8 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     // by a destructor host wait, which flushed the open deferred step batch
     // and blocked once per eager op. When the stream has nothing in flight
     // the replay already completed and `handle` is released right here.
-    std::function<void()> release = [retired = handle]() mutable {
-      retired->forgetRetiredReplay();
-      retired.reset();
+    std::function<void()> release = [retired = handle, replayDeviceId]() mutable {
+      releaseEagerReplayHandle(replayDeviceId, std::move(retired));
     };
     (void)stream.releaseAfterQueuedWork(release);
     // ADR-0145: a host-actual runtime operand is validated from the host above,

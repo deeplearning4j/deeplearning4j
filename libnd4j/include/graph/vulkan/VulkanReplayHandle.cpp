@@ -70,14 +70,71 @@ const char* kTeardownInvalidatedReason =
     "recovery: the logical device it was recorded on no longer exists. The "
     "owning plan must be rebuilt (clear the plan cache and recompile).";
 
+thread_local bool tlsEagerSingleUseCapture = false;
+
+struct CachedTimestampCaps {
+  bool supported = false;
+  float timestampPeriodNs = 0.0f;
+};
+
+struct TimestampCapsCache {
+  std::mutex mutex;
+  std::unordered_map<uint64_t, CachedTimestampCaps> byKey;
+};
+
+TimestampCapsCache& timestampCapsCache() {
+  static auto* cache = new TimestampCapsCache();
+  return *cache;
+}
+
+CachedTimestampCaps queryTimestampCapsCached(VkPhysicalDevice phys, uint32_t queueFamily) {
+  const uint64_t key =
+      (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(phys)) * 11400714819323198485ull) ^
+      static_cast<uint64_t>(queueFamily);
+  auto& cache = timestampCapsCache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.byKey.find(key);
+    if (it != cache.byKey.end()) return it->second;
+  }
+  CachedTimestampCaps caps;
+  VkPhysicalDeviceProperties props = {};
+  vkGetPhysicalDeviceProperties(phys, &props);
+  uint32_t qfCount = 0;
+  vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, nullptr);
+  std::vector<VkQueueFamilyProperties> qfProps(qfCount);
+  if (qfCount > 0) vkGetPhysicalDeviceQueueFamilyProperties(phys, &qfCount, qfProps.data());
+  caps.supported =
+      props.limits.timestampPeriod > 0.0f &&
+      queueFamily < qfCount &&
+      qfProps[queueFamily].timestampValidBits > 0;
+  caps.timestampPeriodNs = props.limits.timestampPeriod;
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.byKey[key] = caps;
+  }
+  return caps;
+}
+
 }  // namespace
+
+void vulkanSetEagerCaptureHint(bool active) {
+  tlsEagerSingleUseCapture = active;
+}
+
+extern void vulkanEagerDrainHandlePool();
+extern int vulkanEagerPooledHandleCount();
 
 int VulkanReplayHandle::liveHandleCount() {
   std::lock_guard<std::recursive_mutex> guard(liveHandlesMutex());
-  return static_cast<int>(liveHandles().size());
+  const int total = static_cast<int>(liveHandles().size());
+  const int pooled = vulkanEagerPooledHandleCount();
+  return total > pooled ? (total - pooled) : 0;
 }
 
 int VulkanReplayHandle::invalidateAllForDeviceTeardown() {
+  // Release any idle pooled eager handles first so they don't keep devices/pools alive.
+  vulkanEagerDrainHandlePool();
   // Backend teardown: the replay-idle waits below (counted by the stream's
   // waitPending/waitSubmission) are teardown-attributed host waits, whoever
   // calls this (vulkanSuspend also holds its own scope; scopes nest).
@@ -441,19 +498,11 @@ bool VulkanReplayHandle::beginCapture(void* /*stream*/) {
   nextDispatchLabel_.clear();
   timestampReportedForCapture_ = false;
   timestampProfilingActive_ = false;
-  if (DSP_DIAG_ENABLED(TIMING) && physicalDevice_ != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
+  if (!tlsEagerSingleUseCapture && DSP_DIAG_ENABLED(TIMING) &&
+      physicalDevice_ != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE) {
     if (timestampQueryPool_ == VK_NULL_HANDLE) {
-      VkPhysicalDeviceProperties props = {};
-      vkGetPhysicalDeviceProperties(physicalDevice_, &props);
-      uint32_t qfCount = 0;
-      vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qfCount, nullptr);
-      std::vector<VkQueueFamilyProperties> qfProps(qfCount);
-      if (qfCount > 0) vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice_, &qfCount, qfProps.data());
-      const bool supported =
-          props.limits.timestampPeriod > 0.0f &&
-          computeQueueFamily_ < qfCount &&
-          qfProps[computeQueueFamily_].timestampValidBits > 0;
-      if (supported) {
+      const CachedTimestampCaps tsCaps = queryTimestampCapsCached(physicalDevice_, computeQueueFamily_);
+      if (tsCaps.supported) {
         constexpr uint32_t kMaxTimestampQueries = 4096;
         VkQueryPoolCreateInfo qpInfo = {};
         qpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -461,7 +510,7 @@ bool VulkanReplayHandle::beginCapture(void* /*stream*/) {
         qpInfo.queryCount = kMaxTimestampQueries;
         if (vkCreateQueryPool(device_, &qpInfo, nullptr, &timestampQueryPool_) == VK_SUCCESS) {
           timestampQueryCapacity_ = kMaxTimestampQueries;
-          timestampPeriodNs_ = props.limits.timestampPeriod;
+          timestampPeriodNs_ = tsCaps.timestampPeriodNs;
         }
       }
     }

@@ -74,6 +74,10 @@ public final class SameDiffGraphCache {
 
         String lower = modelPath.getFileName().toString().toLowerCase(Locale.ROOT);
         if (!lower.endsWith(".onnx")) {
+            if (optimizerEnabled && isSelfOptimizedGraphFresh(modelPath)) {
+                log.info("Loading already-optimized SameDiff graph from {} (meta sidecar fresh)", modelPath);
+                return SameDiff.load(modelPath.toFile(), true);
+            }
             if (optimizerEnabled && cacheFile != null && isOptimizedCacheFresh(modelPath, cacheFile, expectedMeta)) {
                 try {
                     log.info("Loading cached optimized SameDiff graph from {} (source: {})", cacheFile, modelPath);
@@ -198,6 +202,45 @@ public final class SameDiffGraphCache {
 
     private static Path metaFileFor(Path cacheFile) {
         return Path.of(cacheFile.toAbsolutePath().normalize() + ".meta");
+    }
+
+    /**
+     * Checks whether a non-ONNX model file (e.g. a pre-optimized {@code .opt.sdz}) already has an
+     * accompanying {@code .meta} sidecar produced by the current {@link GraphOptimizer#SCHEMA_VERSION},
+     * weight policy, variable-freezing setting, and {@link SameDiffSerializer#loadSemanticsVersion()}.
+     * When true, reloading it does not need a second FlatBuffer clone and constant-folding pass.
+     */
+    private static boolean isSelfOptimizedGraphFresh(Path modelPath) {
+        Path metaPath = metaFileFor(modelPath);
+        if (!Files.isRegularFile(metaPath)) {
+            return false;
+        }
+        try {
+            String actual = Files.readString(metaPath, StandardCharsets.UTF_8);
+            String expectedSchema = "schema=" + GraphOptimizer.SCHEMA_VERSION;
+            String expectedWeightPolicy = "weightPolicy=" + effectiveWeightPolicyTag();
+            String expectedFreeze = "freezeVariables=true";
+            String expectedLoadSemantics = "loadSemantics=" + SameDiffSerializer.loadSemanticsVersion();
+            boolean hasSchema = false;
+            boolean hasWeightPolicy = false;
+            boolean hasFreeze = false;
+            boolean hasLoadSemantics = false;
+            for (String rawLine : actual.split("\\R")) {
+                String line = rawLine.trim();
+                if (expectedSchema.equals(line)) {
+                    hasSchema = true;
+                } else if (expectedWeightPolicy.equals(line)) {
+                    hasWeightPolicy = true;
+                } else if (expectedFreeze.equals(line)) {
+                    hasFreeze = true;
+                } else if (expectedLoadSemantics.equals(line)) {
+                    hasLoadSemantics = true;
+                }
+            }
+            return hasSchema && hasWeightPolicy && hasFreeze && hasLoadSemantics;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     private static boolean isOptimizedCacheFresh(Path sourceModel, Path cacheFile, String expectedMeta) {

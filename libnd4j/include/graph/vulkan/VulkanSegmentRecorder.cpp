@@ -60,9 +60,11 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -71,7 +73,82 @@ namespace graph {
 
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
+
+constexpr size_t kMaxRecycledDescriptorPoolsPerDevice = 64u;
+
+struct DescriptorPoolCacheState {
+  std::mutex mutex;
+  std::unordered_map<VkDevice, std::vector<VkDescriptorPool>> freePools;
+  std::unordered_set<VkDescriptorPool> standardChunkPools;
+};
+
+DescriptorPoolCacheState& descriptorPoolCache() {
+  static auto* state = new DescriptorPoolCacheState();
+  return *state;
+}
+
+VkDescriptorPool popRecycledDescriptorPool(VkDevice dev) {
+  auto& cache = descriptorPoolCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto it = cache.freePools.find(dev);
+  if (it == cache.freePools.end() || it->second.empty()) return VK_NULL_HANDLE;
+  VkDescriptorPool pool = it->second.back();
+  it->second.pop_back();
+  return pool;
+}
+
+void registerStandardDescriptorPool(VkDescriptorPool pool) {
+  auto& cache = descriptorPoolCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  cache.standardChunkPools.insert(pool);
+}
+
+bool recycleOrDestroyDescriptorPool(VkDevice dev, VkDescriptorPool pool) {
+  if (pool == VK_NULL_HANDLE) return true;
+  bool isStandard = false;
+  {
+    auto& cache = descriptorPoolCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    isStandard = cache.standardChunkPools.find(pool) != cache.standardChunkPools.end();
+  }
+  if (isStandard && vkResetDescriptorPool(dev, pool, 0u) == VK_SUCCESS) {
+    auto& cache = descriptorPoolCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto& vec = cache.freePools[dev];
+    if (vec.size() < kMaxRecycledDescriptorPoolsPerDevice) {
+      vec.push_back(pool);
+      return true;
+    }
+    cache.standardChunkPools.erase(pool);
+  } else if (isStandard) {
+    auto& cache = descriptorPoolCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.standardChunkPools.erase(pool);
+  }
+  vkDestroyDescriptorPool(dev, pool, nullptr);
+  return false;
+}
 }  // namespace
+
+void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
+  if (dev == VK_NULL_HANDLE) return;
+  std::vector<VkDescriptorPool> toDestroy;
+  {
+    auto& cache = descriptorPoolCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.freePools.find(dev);
+    if (it != cache.freePools.end()) {
+      toDestroy = std::move(it->second);
+      cache.freePools.erase(it);
+    }
+    for (VkDescriptorPool pool : toDestroy) {
+      cache.standardChunkPools.erase(pool);
+    }
+  }
+  for (VkDescriptorPool pool : toDestroy) {
+    if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, nullptr);
+  }
+}
 
 // Immutable artifact metadata shared by the recorder and original-submission
 // callbacks. A discarded callback only drops a lease; no pending latch can
@@ -137,14 +214,14 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   // recorder-local descriptors and buffers.
   if (handle_->waitForReplayIdle() != VK_SUCCESS) return;
 
-  // Destroy the chunked descriptor pools. Each destruction also frees every
-  // cached and uncached descriptor set allocated from that pool.
+  // Return standard chunk descriptor pools to the per-device pool (resetting
+  // all allocated sets in ~100ns) and destroy any non-standard pools directly.
   descriptorSetCache_.clear();
   activeDescriptorPool_ = VK_NULL_HANDLE;
   activeDescriptorPoolSetsRemaining_ = 0u;
   activeDescriptorPoolDescriptorsRemaining_ = 0u;
   for (VkDescriptorPool pool : descriptorPools_) {
-    if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, nullptr);
+    if (pool != VK_NULL_HANDLE) (void)recycleOrDestroyDescriptorPool(dev, pool);
   }
   descriptorPools_.clear();
 
@@ -837,24 +914,35 @@ bool canonicalizeRuntimeExtentsCarrier(
       }
     };
 
-    // Canonicalize batch (axis 0), spatial axes, channel widths, and layout order:
-    // VulkanDynamicConvToSpirv reads batch, spatial extents, channel counts, kernel
-    // bounds, and all operand strides from SHAPE_TABLE, so one compiled SPIR-V binary
-    // serves every runtime sequence/frame length and channel width for a given
-    // (kernel, stride, dilation, pad, wFormat, bias) signature.
+    // Canonicalize batch (axis 0), spatial axes, channel widths, layout order,
+    // and (when shapeTableIArgs carries [stride, pad, dilation]) kernel widths,
+    // strides, paddings, and dilations: VulkanDynamicConvToSpirv reads all of
+    // these from SHAPE_TABLE, so one compiled SPIR-V binary serves every conv1d
+    // or deconv2d layer across all kernel/dilation/padding/channel/length shapes.
     const size_t cAxis = c.isNCHW ? 1u : (rank - 1u);
+    size_t wTapAxis[2] = {0, 0};
     size_t wInAxis = 0;
     size_t wOutAxis = 0;
     if (c.wFormat == 0) {
+      for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(dim);
       wInAxis = static_cast<size_t>(spatial);
       wOutAxis = static_cast<size_t>(spatial + 1);
     } else if (c.wFormat == 1) {
       wOutAxis = 0;
       wInAxis = 1;
+      for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(2 + dim);
     } else {
       wOutAxis = 0;
+      for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(1 + dim);
       wInAxis = static_cast<size_t>(spatial + 1);
     }
+    const bool hasForwardRuntimePadDil =
+        !isDeconv && dispatch.shapeTableIArgs.size() == static_cast<size_t>(2 * spatial) &&
+        candidate.iArgs.size() >= static_cast<size_t>(4 * spatial + 1);
+    const bool hasDeconv1dRuntimeSP =
+        isDeconv && spatial == 2 && dispatch.shapeTableIArgs.size() == 2u &&
+        dispatch.shapeTableIArgs[0] == 3 && dispatch.shapeTableIArgs[1] == 5 &&
+        candidate.iArgs.size() >= 9u;
     const LongType origXChannels = xOp.shape[cAxis];
     const LongType origYChannels = yOp.shape[cAxis];
     const bool canonicalizeChannels = !isDepthwise || (origXChannels > 0 && origXChannels == origYChannels);
@@ -879,28 +967,61 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
     for (int dim = 0; dim < spatial; ++dim) {
       const size_t axis = static_cast<size_t>(c.isNCHW ? (2 + dim) : (1 + dim));
-      const LongType effK = (c.kernel[dim] - 1) * c.dilation[dim] + 1;
+      LongType usedK = c.kernel[dim];
+      LongType usedS = c.stride[dim];
+      LongType usedPBefore = c.padBefore[dim];
+      LongType usedPAfter = c.padAfter[dim];
+      LongType usedD = c.dilation[dim];
+      if (hasForwardRuntimePadDil) {
+        usedK = (c.kernel[dim] == 1) ? 1 : 2;
+        usedD = 1;
+        wOp.shape[wTapAxis[dim]] = usedK;
+        if (candidate.iArgs[static_cast<size_t>(dim)] > 0) {
+          candidate.iArgs[static_cast<size_t>(dim)] = usedK;
+        }
+        if (c.padMode == kernelspec::ConvPadMode::VALID) {
+          usedPBefore = (c.padBefore[dim] > 0) ? 1 : 0;
+          usedPAfter = usedPBefore;
+          candidate.iArgs[static_cast<size_t>(2 * spatial + dim)] = usedPBefore;
+        } else if (candidate.iArgs[static_cast<size_t>(2 * spatial + dim)] > 0) {
+          candidate.iArgs[static_cast<size_t>(2 * spatial + dim)] = 1;
+        }
+        candidate.iArgs[static_cast<size_t>(3 * spatial + dim)] = usedD;
+      } else if (hasDeconv1dRuntimeSP && dim == 1) {
+        usedK = (c.kernel[1] == 1) ? 1 : 2;
+        usedS = 1;
+        usedPBefore = (c.padBefore[1] > 0) ? 1 : 0;
+        usedPAfter = usedPBefore;
+        wOp.shape[wTapAxis[1]] = usedK;
+        if (candidate.iArgs[1] > 0) {
+          candidate.iArgs[1] = usedK;
+        }
+        candidate.iArgs[3] = usedS;
+        candidate.iArgs[5] = usedPBefore;
+      }
+      const LongType effK = (usedK - 1) * usedD + 1;
       LongType canonIn = 2;
       LongType canonOut = 2;
       if (!isDeconv) {
         if (c.padMode == kernelspec::ConvPadMode::SAME) {
           canonOut = 2;
-          canonIn = 2 * c.stride[dim];
+          canonIn = 2 * usedS;
         } else {
-          const LongType totalPad = c.padBefore[dim] + c.padAfter[dim];
-          const LongType neededIn = (2 - 1) * c.stride[dim] + effK - totalPad;
+          const LongType totalPad = usedPBefore + usedPAfter;
+          const LongType neededIn = (2 - 1) * usedS + effK - totalPad;
           canonIn = neededIn > 2 ? neededIn : 2;
           const LongType num = canonIn + totalPad - effK;
           if (num < 0) return false;
-          canonOut = num / c.stride[dim] + 1;
+          canonOut = num / usedS + 1;
           if (canonOut < 1) return false;
         }
       } else {
-        canonIn = 2;
         if (c.padMode == kernelspec::ConvPadMode::SAME) {
-          canonOut = 2 * c.stride[dim];
+          canonIn = 2;
+          canonOut = 2 * usedS;
         } else {
-          const LongType neededOut = (canonIn - 1) * c.stride[dim] + effK - 2 * c.padBefore[dim];
+          canonIn = 2 + 2 * usedPBefore;
+          const LongType neededOut = (canonIn - 1) * usedS + effK - 2 * usedPBefore;
           canonOut = neededOut > 2 ? neededOut : 2;
         }
       }
@@ -946,14 +1067,38 @@ bool canonicalizeRuntimeExtentsCarrier(
     const kernelspec::ConvolutionContract& origC = dispatch.convolution;
     const kernelspec::ConvolutionContract& checkC = checkDispatch.convolution;
     if (!checkC.supported() || checkC.expansion != origC.expansion || checkC.rank != origC.rank ||
-        checkC.isNCHW != origC.isNCHW || checkC.wFormat != origC.wFormat || checkC.padMode != origC.padMode) {
+        checkC.isNCHW != origC.isNCHW || checkC.wFormat != origC.wFormat || checkC.padMode != origC.padMode ||
+        checkDispatch.shapeTableIArgs != dispatch.shapeTableIArgs) {
       return false;
     }
-    for (int dim = 0; dim < static_cast<int>(origC.rank); ++dim) {
-      if (checkC.kernel[dim] != origC.kernel[dim] || checkC.stride[dim] != origC.stride[dim] ||
-          checkC.dilation[dim] != origC.dilation[dim] ||
-          (origC.padMode != kernelspec::ConvPadMode::SAME && checkC.padBefore[dim] != origC.padBefore[dim])) {
-        return false;
+    const int spatialRank = static_cast<int>(origC.rank);
+    const bool isDeconv = origC.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM;
+    const bool hasForwardRuntimePadDil =
+        !isDeconv && dispatch.shapeTableIArgs.size() == static_cast<size_t>(2 * spatialRank);
+    const bool hasDeconv1dRuntimeSP =
+        isDeconv && spatialRank == 2 && dispatch.shapeTableIArgs.size() == 2u &&
+        dispatch.shapeTableIArgs[0] == 3 && dispatch.shapeTableIArgs[1] == 5;
+    for (int dim = 0; dim < spatialRank; ++dim) {
+      if (hasForwardRuntimePadDil) {
+        if ((checkC.kernel[dim] == 1) != (origC.kernel[dim] == 1) ||
+            checkC.stride[dim] != origC.stride[dim] ||
+            (origC.padMode == kernelspec::ConvPadMode::VALID &&
+             ((checkC.padBefore[dim] > 0) != (origC.padBefore[dim] > 0)))) {
+          return false;
+        }
+      } else if (hasDeconv1dRuntimeSP && dim == 1) {
+        if ((checkC.kernel[1] == 1) != (origC.kernel[1] == 1) ||
+            checkC.dilation[1] != origC.dilation[1] ||
+            checkC.stride[1] < 1 ||
+            ((checkC.padBefore[1] > 0) != (origC.padBefore[1] > 0))) {
+          return false;
+        }
+      } else {
+        if (checkC.kernel[dim] != origC.kernel[dim] || checkC.stride[dim] != origC.stride[dim] ||
+            checkC.dilation[dim] != origC.dilation[dim] ||
+            (origC.padMode != kernelspec::ConvPadMode::SAME && checkC.padBefore[dim] != origC.padBefore[dim])) {
+          return false;
+        }
       }
     }
     const kernelspec::ConvolutionSchedule origSched = kernelspec::dispatchConvolutionSchedule(dispatch, 0);
@@ -1539,23 +1684,27 @@ VkDescriptorSet VulkanSegmentRecorder::allocateDescriptorSetFromChunks(
     const uint32_t chunkSets = kDescriptorPoolChunkSets;
     const uint32_t chunkDescriptors =
         (descriptorCount > kDescriptorPoolChunkDescriptors) ? descriptorCount : kDescriptorPoolChunkDescriptors;
+    const bool standardChunk = (chunkDescriptors == kDescriptorPoolChunkDescriptors);
 
-    VkDescriptorPoolSize poolSize = {};
-    poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = chunkDescriptors;
+    VkDescriptorPool newPool = standardChunk ? popRecycledDescriptorPool(dev) : VK_NULL_HANDLE;
+    if (newPool == VK_NULL_HANDLE) {
+      VkDescriptorPoolSize poolSize = {};
+      poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+      poolSize.descriptorCount = chunkDescriptors;
 
-    VkDescriptorPoolCreateInfo poolInfo = {};
-    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    poolInfo.maxSets = chunkSets;
-    poolInfo.poolSizeCount = 1u;
-    poolInfo.pPoolSizes = &poolSize;
+      VkDescriptorPoolCreateInfo poolInfo = {};
+      poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+      poolInfo.maxSets = chunkSets;
+      poolInfo.poolSizeCount = 1u;
+      poolInfo.pPoolSizes = &poolSize;
 
-    VkDescriptorPool newPool = VK_NULL_HANDLE;
-    const VkResult poolResult = vkCreateDescriptorPool(dev, &poolInfo, nullptr, &newPool);
-    if (poolResult != VK_SUCCESS) {
-      lastRecordFailureReason_ = "vkCreateDescriptorPool failed (result=" +
-                                 std::to_string(static_cast<int>(poolResult)) + ")";
-      return VK_NULL_HANDLE;
+      const VkResult poolResult = vkCreateDescriptorPool(dev, &poolInfo, nullptr, &newPool);
+      if (poolResult != VK_SUCCESS) {
+        lastRecordFailureReason_ = "vkCreateDescriptorPool failed (result=" +
+                                   std::to_string(static_cast<int>(poolResult)) + ")";
+        return VK_NULL_HANDLE;
+      }
+      if (standardChunk) registerStandardDescriptorPool(newPool);
     }
     descriptorPools_.push_back(newPool);
     activeDescriptorPool_ = newPool;

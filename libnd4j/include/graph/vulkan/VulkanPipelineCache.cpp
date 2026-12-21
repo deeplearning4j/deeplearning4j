@@ -359,6 +359,53 @@ bool isPipelineCacheShuttingDown(const VulkanPipelineCache* cache) {
   return it == reg.states.end() || it->second.shuttingDown;
 }
 
+struct PipelineCacheTeardownTimeoutRegistry {
+  std::mutex mutex;
+  std::unordered_set<int> timedOutDevices;
+};
+
+PipelineCacheTeardownTimeoutRegistry& teardownTimeoutRegistry() {
+  static auto* reg = new PipelineCacheTeardownTimeoutRegistry();
+  return *reg;
+}
+
+int shutdownDrainTimeoutMs() {
+  if (const char* env = std::getenv("ND4J_VULKAN_SHUTDOWN_TIMEOUT_MS")) {
+    char* end = nullptr;
+    const long parsed = std::strtol(env, &end, 10);
+    if (end != env && parsed >= 0 && parsed <= 60000) {
+      return static_cast<int>(parsed);
+    }
+  }
+  return 3000;
+}
+
+}  // namespace
+
+void vulkanPipelineCacheBeginShutdown(VulkanPipelineCache* cache) {
+  if (cache == nullptr) return;
+  auto& life = pipelineCacheLifecycle();
+  std::lock_guard<std::mutex> lifeLock(life.mutex);
+  auto it = life.states.find(cache);
+  if (it != life.states.end()) {
+    it->second.shuttingDown = true;
+  }
+}
+
+bool vulkanPipelineCacheTeardownTimedOut(int deviceId) {
+  auto& reg = teardownTimeoutRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  return reg.timedOutDevices.find(deviceId) != reg.timedOutDevices.end();
+}
+
+void vulkanPipelineCacheClearTeardownTimedOut(int deviceId) {
+  auto& reg = teardownTimeoutRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  reg.timedOutDevices.erase(deviceId);
+}
+
+namespace {
+
 }  // namespace
 
 std::string VulkanPipelineCache::deviceTagOf(VkPhysicalDevice physicalDevice) {
@@ -404,22 +451,46 @@ VulkanPipelineCache::~VulkanPipelineCache() {
   // Gate new acquire() calls and drain any in-flight unlocked MLIR lowering or
   // vkCreateComputePipelines() calls before destroying pipelines or returning
   // to VulkanDeviceContext::destroy() (which calls vkDestroyDevice).
+  // Bound the wait so SIGTERM / JVM shutdown hooks cannot deadlock forever on
+  // a thread stuck inside MLIR lowering or Vulkan driver compilation.
+  bool timedOut = false;
+  size_t remainingAcquires = 0;
   {
     auto& life = pipelineCacheLifecycle();
     std::unique_lock<std::mutex> lifeLock(life.mutex);
     auto it = life.states.find(this);
     if (it != life.states.end()) {
       it->second.shuttingDown = true;
-      life.cv.wait(lifeLock, [&]() {
-        auto cur = life.states.find(this);
-        return cur == life.states.end() || cur->second.activeAcquires == 0;
-      });
-      life.states.erase(this);
+      const int timeoutMs = shutdownDrainTimeoutMs();
+      const bool drained = life.cv.wait_for(
+          lifeLock, std::chrono::milliseconds(timeoutMs), [&]() {
+            auto cur = life.states.find(this);
+            return cur == life.states.end() || cur->second.activeAcquires == 0;
+          });
+      auto cur = life.states.find(this);
+      if (drained || cur == life.states.end() || cur->second.activeAcquires == 0) {
+        if (cur != life.states.end()) life.states.erase(cur);
+      } else {
+        timedOut = true;
+        remainingAcquires = cur->second.activeAcquires;
+      }
     }
   }
   {
     std::lock_guard<std::mutex> guard(registryMutex_);
     instances_.erase(this);
+  }
+  if (timedOut) {
+    {
+      auto& reg = teardownTimeoutRegistry();
+      std::lock_guard<std::mutex> lock(reg.mutex);
+      reg.timedOutDevices.insert(deviceId_);
+    }
+    sd_printf("VulkanPipelineCache::~VulkanPipelineCache: timed out waiting for %zu "
+              "in-flight acquire(s) on device=%d during shutdown; skipping pipeline/device "
+              "destruction so process teardown completes cleanly.\n",
+              remainingAcquires, deviceId_);
+    return;
   }
 
   // The owning device context proves its device work complete (and has torn
