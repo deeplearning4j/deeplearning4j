@@ -29,7 +29,9 @@
 #include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <list>
@@ -38,14 +40,24 @@
 #include <vector>
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #include "mkldnnUtils.h"
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#include <dnnl_threadpool.hpp>
+#endif
 #include "onednnDenseRecurrencePrimitives.h"
 
 using namespace dnnl;
 
 namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
 namespace ops {
 namespace platforms {
 
@@ -530,6 +542,692 @@ static bool lstmBufferAliasesInputs(NDArray* out, NDArray* x, NDArray* Wx, NDArr
          (hI != nullptr && hI->dataBuffer() == db) || (cI != nullptr && cI->dataBuffer() == db);
 }
 
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+class OneDnnLstmSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
+ public:
+  int get_num_threads() const override { return 1; }
+  bool get_in_parallel() const override { return true; }
+  uint64_t get_flags() const override { return 0; }
+  void parallel_for(int n, const std::function<void(int, int)>& fn) override {
+    for (int i = 0; i < n; ++i) fn(i, n);
+  }
+};
+#endif
+
+static bool classifyDirectLstmWeight2D(NDArray* W, int dirDim, sd::LongType dimIn, sd::LongType nOut,
+                                       bool& outTrans, sd::LongType& outDirStride) {
+  if (W == nullptr || dimIn <= 0 || nOut <= 0 || W->lengthOf() <= 0 || W->hasPaddedBuffer()) return false;
+  const sd::LongType fourOut = 4 * nOut;
+  const sd::LongType* str = W->stridesOf();
+  sd::LongType s0 = 0;
+  sd::LongType s1 = 0;
+  if (dirDim == 1) {
+    if (W->rankOf() != 2 || W->sizeAt(0) != dimIn || W->sizeAt(1) != fourOut) return false;
+    outDirStride = 0;
+    s0 = str[0];
+    s1 = str[1];
+  } else {
+    if (W->rankOf() != 3 || W->sizeAt(0) != dirDim || W->sizeAt(1) != dimIn || W->sizeAt(2) != fourOut) return false;
+    outDirStride = str[0];
+    s0 = str[1];
+    s1 = str[2];
+  }
+  if (s1 == 1 && (dimIn == 1 || s0 == fourOut)) {
+    outTrans = false;
+    return true;
+  }
+  if (s0 == 1 && (fourOut == 1 || s1 == dimIn)) {
+    outTrans = true;
+    return true;
+  }
+  return false;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool lstmDirectHasAvx2Fma_() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return supported;
+}
+
+static __attribute__((target("avx2,fma"))) inline float lstmAvx2Hsum_(__m256 v) {
+  const __m128 lo = _mm256_castps256_ps128(v);
+  const __m128 hi = _mm256_extractf128_ps(v, 1);
+  __m128 s = _mm_add_ps(lo, hi);
+  s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+  s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+  return _mm_cvtss_f32(s);
+}
+
+static __attribute__((target("avx2,fma"))) void lstmGemvTransRangeAvx2_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType rBegin, sd::LongType rEnd) {
+  sd::LongType r = rBegin;
+  for (; r + 4 <= rEnd; r += 4) {
+    const float* w0 = w + (r + 0) * K;
+    const float* w1 = w + (r + 1) * K;
+    const float* w2 = w + (r + 2) * K;
+    const float* w3 = w + (r + 3) * K;
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 vx = _mm256_loadu_ps(x + k);
+      a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w0 + k), a0);
+      a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w1 + k), a1);
+      a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w2 + k), a2);
+      a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(w3 + k), a3);
+    }
+    float s0 = lstmAvx2Hsum_(a0), s1 = lstmAvx2Hsum_(a1), s2 = lstmAvx2Hsum_(a2), s3 = lstmAvx2Hsum_(a3);
+    for (; k < K; ++k) {
+      const float xk = x[k];
+      s0 += xk * w0[k];
+      s1 += xk * w1[k];
+      s2 += xk * w2[k];
+      s3 += xk * w3[k];
+    }
+    y[r + 0] = s0;
+    y[r + 1] = s1;
+    y[r + 2] = s2;
+    y[r + 3] = s3;
+  }
+  for (; r < rEnd; ++r) {
+    const float* wr = w + r * K;
+    __m256 acc = _mm256_setzero_ps();
+    sd::LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + k), _mm256_loadu_ps(wr + k), acc);
+    }
+    float sum = lstmAvx2Hsum_(acc);
+    for (; k < K; ++k) sum += x[k] * wr[k];
+    y[r] = sum;
+  }
+}
+
+static __attribute__((target("avx2,fma"))) void lstmGemvNoTransRangeAvx2_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType N, sd::LongType cBegin, sd::LongType cEnd) {
+  std::memset(y + cBegin, 0, static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+  for (sd::LongType k = 0; k < K; ++k) {
+    const float xk = x[k];
+    const __m256 vx = _mm256_set1_ps(xk);
+    const float* wk = w + k * N;
+    sd::LongType c = cBegin;
+    for (; c + 8 <= cEnd; c += 8) {
+      _mm256_storeu_ps(y + c, _mm256_fmadd_ps(vx, _mm256_loadu_ps(wk + c), _mm256_loadu_ps(y + c)));
+    }
+    for (; c < cEnd; ++c) y[c] += xk * wk[c];
+  }
+}
+#elif defined(__aarch64__)
+static void lstmGemvTransRangeNeon_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType rBegin, sd::LongType rEnd) {
+  sd::LongType r = rBegin;
+  for (; r + 4 <= rEnd; r += 4) {
+    const float* w0 = w + (r + 0) * K;
+    const float* w1 = w + (r + 1) * K;
+    const float* w2 = w + (r + 2) * K;
+    const float* w3 = w + (r + 3) * K;
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    sd::LongType k = 0;
+    for (; k + 4 <= K; k += 4) {
+      const float32x4_t vx = vld1q_f32(x + k);
+      a0 = vfmaq_f32(a0, vx, vld1q_f32(w0 + k));
+      a1 = vfmaq_f32(a1, vx, vld1q_f32(w1 + k));
+      a2 = vfmaq_f32(a2, vx, vld1q_f32(w2 + k));
+      a3 = vfmaq_f32(a3, vx, vld1q_f32(w3 + k));
+    }
+    float s0 = vaddvq_f32(a0), s1 = vaddvq_f32(a1), s2 = vaddvq_f32(a2), s3 = vaddvq_f32(a3);
+    for (; k < K; ++k) {
+      const float xk = x[k];
+      s0 += xk * w0[k];
+      s1 += xk * w1[k];
+      s2 += xk * w2[k];
+      s3 += xk * w3[k];
+    }
+    y[r + 0] = s0;
+    y[r + 1] = s1;
+    y[r + 2] = s2;
+    y[r + 3] = s3;
+  }
+  for (; r < rEnd; ++r) {
+    const float* wr = w + r * K;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    sd::LongType k = 0;
+    for (; k + 4 <= K; k += 4) acc = vfmaq_f32(acc, vld1q_f32(x + k), vld1q_f32(wr + k));
+    float sum = vaddvq_f32(acc);
+    for (; k < K; ++k) sum += x[k] * wr[k];
+    y[r] = sum;
+  }
+}
+
+static void lstmGemvNoTransRangeNeon_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType N, sd::LongType cBegin, sd::LongType cEnd) {
+  std::memset(y + cBegin, 0, static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+  for (sd::LongType k = 0; k < K; ++k) {
+    const float xk = x[k];
+    const float32x4_t vx = vdupq_n_f32(xk);
+    const float* wk = w + k * N;
+    sd::LongType c = cBegin;
+    for (; c + 4 <= cEnd; c += 4) {
+      vst1q_f32(y + c, vfmaq_f32(vld1q_f32(y + c), vx, vld1q_f32(wk + c)));
+    }
+    for (; c < cEnd; ++c) y[c] += xk * wk[c];
+  }
+}
+#endif
+
+static void lstmGemvTransRangePortable_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType rBegin, sd::LongType rEnd) {
+  for (sd::LongType r = rBegin; r < rEnd; ++r) {
+    const float* wr = w + r * K;
+    float sum = 0.0f;
+    for (sd::LongType k = 0; k < K; ++k) sum += x[k] * wr[k];
+    y[r] = sum;
+  }
+}
+
+static void lstmGemvNoTransRangePortable_(
+    const float* __restrict x, const float* __restrict w, float* __restrict y,
+    sd::LongType K, sd::LongType N, sd::LongType cBegin, sd::LongType cEnd) {
+  std::memset(y + cBegin, 0, static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+  for (sd::LongType k = 0; k < K; ++k) {
+    const float xk = x[k];
+    const float* wk = w + k * N;
+    for (sd::LongType c = cBegin; c < cEnd; ++c) y[c] += xk * wk[c];
+  }
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2,fma"))) inline __m256 lstmAvx2ExpF32_(__m256 x) {
+  const __m256 lo = _mm256_set1_ps(-88.3762626647949f);
+  const __m256 hi = _mm256_set1_ps(88.3762626647949f);
+  x = _mm256_max_ps(_mm256_min_ps(x, hi), lo);
+  const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+  const __m256 ln2Hi = _mm256_set1_ps(0.693359375f);
+  const __m256 ln2Lo = _mm256_set1_ps(-2.12194440e-4f);
+  const __m256 z = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fnmadd_ps(z, ln2Hi, x);
+  r = _mm256_fnmadd_ps(z, ln2Lo, r);
+  __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+  p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+  p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+  const __m256i emm0 = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(z), _mm256_set1_epi32(127)), 23);
+  return _mm256_mul_ps(p, _mm256_castsi256_ps(emm0));
+}
+
+static __attribute__((target("avx2,fma"))) inline __m256 lstmAvx2SigmoidF32_(__m256 x) {
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 negX = _mm256_xor_ps(x, _mm256_set1_ps(-0.0f));
+  return _mm256_div_ps(one, _mm256_add_ps(one, lstmAvx2ExpF32_(negX)));
+}
+
+static __attribute__((target("avx2,fma"))) inline __m256 lstmAvx2TanhF32_(__m256 x) {
+  const __m256 signMask = _mm256_set1_ps(-0.0f);
+  const __m256 signBit = _mm256_and_ps(x, signMask);
+  const __m256 ax = _mm256_andnot_ps(signMask, x);
+  const __m256 one = _mm256_set1_ps(1.0f);
+  // For |x| >= 10, tanh(|x|) == 1.0f in FP32.
+  const __m256 e = lstmAvx2ExpF32_(_mm256_mul_ps(ax, _mm256_set1_ps(-2.0f)));
+  const __m256 magLarge = _mm256_div_ps(_mm256_sub_ps(one, e), _mm256_add_ps(one, e));
+  // For small |x| < 0.0625, avoid cancellation in 1 - e via x * (1 - x^2*(1/3 - 2/15*x^2)).
+  const __m256 x2 = _mm256_mul_ps(ax, ax);
+  const __m256 poly = _mm256_fnmadd_ps(x2, _mm256_set1_ps(0.1333333333f), _mm256_set1_ps(0.3333333333f));
+  const __m256 magSmall = _mm256_mul_ps(ax, _mm256_fnmadd_ps(x2, poly, one));
+  const __m256 isSmall = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
+  const __m256 mag = _mm256_blendv_ps(magLarge, magSmall, isSmall);
+  return _mm256_or_ps(mag, signBit);
+}
+
+static __attribute__((target("avx2,fma"))) void lstmUpdateGatesAvx2_(
+    const float* __restrict giRow, const float* __restrict gfRow, const float* __restrict gcRow,
+    const float* __restrict goRow, const float* __restrict riRow, const float* __restrict rfRow,
+    const float* __restrict rcRow, const float* __restrict roRow, float* __restrict cCur, float* __restrict hCur,
+    float* __restrict hOutRow, sd::LongType nOut, bool skipRec, bool accumulateOut) {
+  sd::LongType j = 0;
+  for (; j + 8 <= nOut; j += 8) {
+    __m256 gi = _mm256_loadu_ps(giRow + j);
+    __m256 gf = _mm256_loadu_ps(gfRow + j);
+    __m256 gc = _mm256_loadu_ps(gcRow + j);
+    __m256 go = _mm256_loadu_ps(goRow + j);
+    if (!skipRec) {
+      gi = _mm256_add_ps(gi, _mm256_loadu_ps(riRow + j));
+      gf = _mm256_add_ps(gf, _mm256_loadu_ps(rfRow + j));
+      gc = _mm256_add_ps(gc, _mm256_loadu_ps(rcRow + j));
+      go = _mm256_add_ps(go, _mm256_loadu_ps(roRow + j));
+    }
+    const __m256 it = lstmAvx2SigmoidF32_(gi);
+    const __m256 ft = lstmAvx2SigmoidF32_(gf);
+    const __m256 ct = lstmAvx2TanhF32_(gc);
+    const __m256 ot = lstmAvx2SigmoidF32_(go);
+    const __m256 cn = _mm256_fmadd_ps(it, ct, _mm256_mul_ps(ft, _mm256_loadu_ps(cCur + j)));
+    const __m256 hn = _mm256_mul_ps(ot, lstmAvx2TanhF32_(cn));
+    _mm256_storeu_ps(cCur + j, cn);
+    _mm256_storeu_ps(hCur + j, hn);
+    if (accumulateOut) {
+      _mm256_storeu_ps(hOutRow + j, _mm256_add_ps(_mm256_loadu_ps(hOutRow + j), hn));
+    } else {
+      _mm256_storeu_ps(hOutRow + j, hn);
+    }
+  }
+  for (; j < nOut; ++j) {
+    const float gi = skipRec ? giRow[j] : (giRow[j] + riRow[j]);
+    const float gf = skipRec ? gfRow[j] : (gfRow[j] + rfRow[j]);
+    const float gc = skipRec ? gcRow[j] : (gcRow[j] + rcRow[j]);
+    const float go = skipRec ? goRow[j] : (goRow[j] + roRow[j]);
+    const float it = 1.0f / (1.0f + std::exp(-gi));
+    const float ft = 1.0f / (1.0f + std::exp(-gf));
+    const float ct = std::tanh(gc);
+    const float ot = 1.0f / (1.0f + std::exp(-go));
+    const float cn = ft * cCur[j] + it * ct;
+    const float hn = ot * std::tanh(cn);
+    cCur[j] = cn;
+    hCur[j] = hn;
+    if (accumulateOut) hOutRow[j] += hn;
+    else hOutRow[j] = hn;
+  }
+}
+#elif defined(__aarch64__)
+static inline float32x4_t lstmNeonExpF32_(float32x4_t x) {
+  x = vmaxq_f32(vminq_f32(x, vdupq_n_f32(88.3762626647949f)), vdupq_n_f32(-88.3762626647949f));
+  const int32x4_t qi = vcvtnq_s32_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+  const float32x4_t qf = vcvtq_f32_s32(qi);
+  float32x4_t r = vfmsq_f32(x, qf, vdupq_n_f32(0.693359375f));
+  r = vfmsq_f32(r, qf, vdupq_n_f32(-2.12194440e-4f));
+  float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+  p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+  p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+  p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), p, vmulq_f32(r, r));
+  const int32x4_t emm0 = vshlq_n_s32(vaddq_s32(qi, vdupq_n_s32(127)), 23);
+  return vmulq_f32(p, vreinterpretq_f32_s32(emm0));
+}
+
+static inline float32x4_t lstmNeonSigmoidF32_(float32x4_t x) {
+  const float32x4_t one = vdupq_n_f32(1.0f);
+  return vdivq_f32(one, vaddq_f32(one, lstmNeonExpF32_(vnegq_f32(x))));
+}
+
+static inline float32x4_t lstmNeonTanhF32_(float32x4_t x) {
+  const uint32x4_t signMask = vdupq_n_u32(0x80000000U);
+  const uint32x4_t signBit = vandq_u32(vreinterpretq_u32_f32(x), signMask);
+  const float32x4_t ax = vabsq_f32(x);
+  const float32x4_t one = vdupq_n_f32(1.0f);
+  const float32x4_t e = lstmNeonExpF32_(vmulq_f32(ax, vdupq_n_f32(-2.0f)));
+  const float32x4_t magLarge = vdivq_f32(vsubq_f32(one, e), vaddq_f32(one, e));
+  const float32x4_t x2 = vmulq_f32(ax, ax);
+  const float32x4_t poly = vfmsq_f32(vdupq_n_f32(0.3333333333f), x2, vdupq_n_f32(0.1333333333f));
+  const float32x4_t magSmall = vmulq_f32(ax, vfmsq_f32(one, x2, poly));
+  const uint32x4_t isSmall = vcltq_f32(ax, vdupq_n_f32(0.0625f));
+  const float32x4_t mag = vbslq_f32(isSmall, magSmall, magLarge);
+  return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), signBit));
+}
+
+static void lstmUpdateGatesNeon_(
+    const float* __restrict giRow, const float* __restrict gfRow, const float* __restrict gcRow,
+    const float* __restrict goRow, const float* __restrict riRow, const float* __restrict rfRow,
+    const float* __restrict rcRow, const float* __restrict roRow, float* __restrict cCur, float* __restrict hCur,
+    float* __restrict hOutRow, sd::LongType nOut, bool skipRec, bool accumulateOut) {
+  sd::LongType j = 0;
+  for (; j + 4 <= nOut; j += 4) {
+    float32x4_t gi = vld1q_f32(giRow + j);
+    float32x4_t gf = vld1q_f32(gfRow + j);
+    float32x4_t gc = vld1q_f32(gcRow + j);
+    float32x4_t go = vld1q_f32(goRow + j);
+    if (!skipRec) {
+      gi = vaddq_f32(gi, vld1q_f32(riRow + j));
+      gf = vaddq_f32(gf, vld1q_f32(rfRow + j));
+      gc = vaddq_f32(gc, vld1q_f32(rcRow + j));
+      go = vaddq_f32(go, vld1q_f32(roRow + j));
+    }
+    const float32x4_t it = lstmNeonSigmoidF32_(gi);
+    const float32x4_t ft = lstmNeonSigmoidF32_(gf);
+    const float32x4_t ct = lstmNeonTanhF32_(gc);
+    const float32x4_t ot = lstmNeonSigmoidF32_(go);
+    const float32x4_t cn = vfmaq_f32(vmulq_f32(ft, vld1q_f32(cCur + j)), it, ct);
+    const float32x4_t hn = vmulq_f32(ot, lstmNeonTanhF32_(cn));
+    vst1q_f32(cCur + j, cn);
+    vst1q_f32(hCur + j, hn);
+    if (accumulateOut) vst1q_f32(hOutRow + j, vaddq_f32(vld1q_f32(hOutRow + j), hn));
+    else vst1q_f32(hOutRow + j, hn);
+  }
+  for (; j < nOut; ++j) {
+    const float gi = skipRec ? giRow[j] : (giRow[j] + riRow[j]);
+    const float gf = skipRec ? gfRow[j] : (gfRow[j] + rfRow[j]);
+    const float gc = skipRec ? gcRow[j] : (gcRow[j] + rcRow[j]);
+    const float go = skipRec ? goRow[j] : (goRow[j] + roRow[j]);
+    const float it = 1.0f / (1.0f + std::exp(-gi));
+    const float ft = 1.0f / (1.0f + std::exp(-gf));
+    const float ct = std::tanh(gc);
+    const float ot = 1.0f / (1.0f + std::exp(-go));
+    const float cn = ft * cCur[j] + it * ct;
+    const float hn = ot * std::tanh(cn);
+    cCur[j] = cn;
+    hCur[j] = hn;
+    if (accumulateOut) hOutRow[j] += hn;
+    else hOutRow[j] = hn;
+  }
+}
+#endif
+
+// Direct zero-reorder FP32 bS=1 LSTM fast path.
+// Eliminates per-sentence-length oneDNN primitive builds (300-400us) and weight reorders
+// (150-350us) on dynamic TTS sequence lengths by computing all sL input projections in ONE
+// spin-pool SGEMM and running recurrent h@Wr steps directly on row-major or ONNX-transposed
+// col-major Wr via 4-row unrolled AVX2+FMA / NEON+FMA GEMV on the decode spin pool.
+static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
+                                  int directionMode, NDArray* h, NDArray* hL, NDArray* cL, bool diagLstm) {
+  if (x == nullptr || Wx == nullptr || Wr == nullptr || h == nullptr) return false;
+  if (directionMode < 0 || directionMode > 3) return false;
+  if (x->dataType() != DataType::FLOAT32 || Wx->dataType() != DataType::FLOAT32 ||
+      Wr->dataType() != DataType::FLOAT32 || h->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if ((b != nullptr && b->dataType() != DataType::FLOAT32) ||
+      (hI != nullptr && hI->dataType() != DataType::FLOAT32) ||
+      (cI != nullptr && cI->dataType() != DataType::FLOAT32) ||
+      (hL != nullptr && hL->dataType() != DataType::FLOAT32) ||
+      (cL != nullptr && cL->dataType() != DataType::FLOAT32)) {
+    return false;
+  }
+  const sd::LongType sL = x->sizeAt(0);
+  const sd::LongType bS = x->sizeAt(1);
+  const sd::LongType nIn = x->sizeAt(-1);
+  const sd::LongType nOut = Wx->sizeAt(-1) / 4;
+  if (bS != 1 || sL <= 0 || nIn <= 0 || nOut <= 0) return false;
+  if (!lstmIsDenseC(x) || !lstmIsDenseC(h) ||
+      (b != nullptr && !lstmIsDenseC(b)) ||
+      (hI != nullptr && !lstmIsDenseC(hI)) ||
+      (cI != nullptr && !lstmIsDenseC(cI)) ||
+      (hL != nullptr && !lstmIsDenseC(hL)) ||
+      (cL != nullptr && !lstmIsDenseC(cL))) {
+    return false;
+  }
+  if (lstmBufferAliasesInputs(h, x, Wx, Wr, b, hI, cI) ||
+      lstmBufferAliasesInputs(hL, x, Wx, Wr, b, hI, cI) ||
+      lstmBufferAliasesInputs(cL, x, Wx, Wr, b, hI, cI)) {
+    return false;
+  }
+  if ((hL != nullptr && hL->dataBuffer() == h->dataBuffer()) ||
+      (cL != nullptr && cL->dataBuffer() == h->dataBuffer()) ||
+      (hL != nullptr && cL != nullptr && hL->dataBuffer() == cL->dataBuffer())) {
+    return false;
+  }
+
+  const int dirDim = (directionMode < 2) ? 1 : 2;
+  bool wxTrans = false;
+  bool wrTrans = false;
+  sd::LongType wxDirStride = 0;
+  sd::LongType wrDirStride = 0;
+  if (!classifyDirectLstmWeight2D(Wx, dirDim, nIn, nOut, wxTrans, wxDirStride) ||
+      !classifyDirectLstmWeight2D(Wr, dirDim, nOut, nOut, wrTrans, wrDirStride)) {
+    return false;
+  }
+
+  const auto t0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const sd::LongType fourOut = 4 * nOut;
+  const float* xPtr = static_cast<const float*>(x->buffer());
+  const float* wxBase = static_cast<const float*>(Wx->buffer());
+  const float* wrBase = static_cast<const float*>(Wr->buffer());
+  const float* bBase = b != nullptr ? static_cast<const float*>(b->buffer()) : nullptr;
+  const float* hIBase = hI != nullptr ? static_cast<const float*>(hI->buffer()) : nullptr;
+  const float* cIBase = cI != nullptr ? static_cast<const float*>(cI->buffer()) : nullptr;
+  float* hBase = static_cast<float*>(h->buffer());
+  float* hLBase = hL != nullptr ? static_cast<float*>(hL->buffer()) : nullptr;
+  float* cLBase = cL != nullptr ? static_cast<float*>(cL->buffer()) : nullptr;
+
+  static thread_local std::vector<float> s_gates;
+  static thread_local std::vector<float> s_rec;
+  static thread_local std::vector<float> s_hCur;
+  static thread_local std::vector<float> s_cCur;
+  const size_t gatesNeed = static_cast<size_t>(sL) * static_cast<size_t>(fourOut);
+  if (s_gates.size() < gatesNeed) s_gates.resize(gatesNeed);
+  if (s_rec.size() < static_cast<size_t>(fourOut)) s_rec.resize(static_cast<size_t>(fourOut));
+  if (s_hCur.size() < static_cast<size_t>(nOut)) s_hCur.resize(static_cast<size_t>(nOut));
+  if (s_cCur.size() < static_cast<size_t>(nOut)) s_cCur.resize(static_cast<size_t>(nOut));
+  float* gatesPtr = s_gates.data();
+  float* recPtr = s_rec.data();
+  float* hCur = s_hCur.data();
+  float* cCur = s_cCur.data();
+
+  const int maxThreads = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+  const char transWxChar = wxTrans ? 'T' : 'N';
+  const dnnl_dim_t ldWx = static_cast<dnnl_dim_t>(wxTrans ? nIn : fourOut);
+  double wxUs = 0.0;
+  double recUs = 0.0;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  const bool useAvx2Fma = lstmDirectHasAvx2Fma_();
+#endif
+
+  for (int d = 0; d < dirDim; ++d) {
+    const bool reverse = (directionMode == 1) || (directionMode >= 2 && d == 1);
+    const float* wxPtr = wxBase + static_cast<sd::LongType>(d) * wxDirStride;
+    const float* wrPtr = wrBase + static_cast<sd::LongType>(d) * wrDirStride;
+    const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
+
+    const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // Step 1: Batched input projection gates[sL, 4*nOut] = X[sL, nIn] @ Wx_d[nIn, 4*nOut]
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+    {
+      static OneDnnLstmSingleThreadPool s_singlePool;
+      const sd::LongType wxOps = sL * fourOut * nIn;
+      const int wxTasks = (wxOps >= 65536 && fourOut >= 64)
+                              ? std::max(1, std::min(maxThreads, static_cast<int>(fourOut / 32)))
+                              : 1;
+      std::atomic<bool> failed{false};
+      auto runWxSlice = [&](sd::LongType gBegin, sd::LongType gEnd) {
+        const sd::LongType gLen = gEnd - gBegin;
+        if (gLen <= 0) return;
+        const float* wxSlice = wxTrans ? (wxPtr + gBegin * nIn) : (wxPtr + gBegin);
+        const dnnl::status st = dnnl::threadpool_interop::sgemm(
+            'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(gLen),
+            static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxSlice, ldWx, 0.0f,
+            gatesPtr + gBegin, static_cast<dnnl_dim_t>(fourOut), &s_singlePool);
+        if (st != dnnl::status::success) failed.store(true, std::memory_order_relaxed);
+      };
+      bool ranPar = false;
+      if (wxTasks > 1) {
+        struct WxCtx {
+          decltype(runWxSlice)* fn;
+          sd::LongType fourOut;
+          int tasks;
+        } ctx{&runWxSlice, fourOut, wxTasks};
+        auto taskFn = [](int tid, void* raw) {
+          const auto* c = static_cast<const WxCtx*>(raw);
+          const sd::LongType g0 = (c->fourOut * tid) / c->tasks;
+          const sd::LongType g1 = (c->fourOut * (tid + 1)) / c->tasks;
+          if (g0 < g1) (*c->fn)(g0, g1);
+        };
+        ranPar = (wxOps >= 524288) ? sd::detail::tryRunCpuWideSpinTasks(wxTasks, taskFn, &ctx)
+                                   : sd::detail::tryRunCpuDecodeSpinTasks(std::min(wxTasks, 8), taskFn, &ctx);
+      }
+      if (!ranPar) runWxSlice(0, fourOut);
+      if (failed.load(std::memory_order_relaxed)) return false;
+    }
+#else
+    {
+      const dnnl::status st = dnnl::sgemm(
+          'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(fourOut),
+          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxPtr, ldWx, 0.0f, gatesPtr,
+          static_cast<dnnl_dim_t>(fourOut));
+      if (st != dnnl::status::success) return false;
+    }
+#endif
+    if (bPtr != nullptr) {
+      for (sd::LongType t = 0; t < sL; ++t) {
+        float* row = gatesPtr + t * fourOut;
+        PRAGMA_OMP_SIMD
+        for (sd::LongType g = 0; g < fourOut; ++g) row[g] += bPtr[g];
+      }
+    }
+    const auto tw1 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (diagLstm) wxUs += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
+
+    if (hIBase != nullptr) {
+      std::memcpy(hCur, hIBase + static_cast<sd::LongType>(d) * nOut, static_cast<size_t>(nOut) * sizeof(float));
+    } else {
+      std::memset(hCur, 0, static_cast<size_t>(nOut) * sizeof(float));
+    }
+    if (cIBase != nullptr) {
+      std::memcpy(cCur, cIBase + static_cast<sd::LongType>(d) * nOut, static_cast<size_t>(nOut) * sizeof(float));
+    } else {
+      std::memset(cCur, 0, static_cast<size_t>(nOut) * sizeof(float));
+    }
+
+    const sd::LongType recOps = fourOut * nOut;
+    const int recWorkers = (recOps >= 32768 && fourOut >= 64)
+                               ? std::max(1, std::min({maxThreads, 8, static_cast<int>(fourOut / 32)}))
+                               : 1;
+
+    struct RecCtx {
+      const float* hCur;
+      const float* wrPtr;
+      float* recPtr;
+      sd::LongType nOut;
+      sd::LongType fourOut;
+      int workers;
+      bool wrTrans;
+      bool useAvx2Fma;
+    };
+    auto recTaskFn = [](int tid, void* raw) {
+      const auto* c = static_cast<const RecCtx*>(raw);
+      const sd::LongType g0 = (c->fourOut * tid) / c->workers;
+      const sd::LongType g1 = (c->fourOut * (tid + 1)) / c->workers;
+      if (g0 >= g1) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if (c->useAvx2Fma) {
+        if (c->wrTrans) {
+          lstmGemvTransRangeAvx2_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
+        } else {
+          lstmGemvNoTransRangeAvx2_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
+        }
+        return;
+      }
+#elif defined(__aarch64__)
+      if (c->wrTrans) {
+        lstmGemvTransRangeNeon_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
+      } else {
+        lstmGemvNoTransRangeNeon_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
+      }
+      return;
+#endif
+      if (c->wrTrans) {
+        lstmGemvTransRangePortable_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
+      } else {
+        lstmGemvNoTransRangePortable_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
+      }
+    };
+
+    RecCtx rctx{hCur, wrPtr, recPtr, nOut, fourOut, recWorkers, wrTrans,
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+                useAvx2Fma
+#else
+                false
+#endif
+    };
+
+    for (sd::LongType step = 0; step < sL; ++step) {
+      const sd::LongType t = reverse ? (sL - 1 - step) : step;
+      const float* gRow = gatesPtr + t * fourOut;
+      const bool skipRec = (step == 0 && hIBase == nullptr);
+      if (!skipRec) {
+        bool ranPar = false;
+        if (recWorkers > 1) {
+          ranPar = sd::detail::tryRunCpuDecodeSpinTasks(recWorkers, recTaskFn, &rctx);
+        }
+        if (!ranPar) {
+          RecCtx sctx = rctx;
+          sctx.workers = 1;
+          recTaskFn(0, &sctx);
+        }
+      }
+      const float* giRow = gRow;
+      const float* gfRow = gRow + nOut;
+      const float* gcRow = gRow + 2 * nOut;
+      const float* goRow = gRow + 3 * nOut;
+      const float* riRow = recPtr;
+      const float* rfRow = recPtr + nOut;
+      const float* rcRow = recPtr + 2 * nOut;
+      const float* roRow = recPtr + 3 * nOut;
+      float* hOutRow = (directionMode == 3) ? (hBase + t * 2 * nOut + static_cast<sd::LongType>(d) * nOut)
+                                            : (hBase + t * nOut);
+      const bool accumulateOut = (directionMode == 2 && d == 1);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if (useAvx2Fma) {
+        lstmUpdateGatesAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut,
+                             skipRec, accumulateOut);
+        continue;
+      }
+#elif defined(__aarch64__)
+      lstmUpdateGatesNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut, skipRec,
+                           accumulateOut);
+      continue;
+#endif
+      if (skipRec) {
+        for (sd::LongType j = 0; j < nOut; ++j) {
+          const float it = 1.0f / (1.0f + std::exp(-giRow[j]));
+          const float ft = 1.0f / (1.0f + std::exp(-gfRow[j]));
+          const float ctCand = std::tanh(gcRow[j]);
+          const float ot = 1.0f / (1.0f + std::exp(-goRow[j]));
+          const float cn = ft * cCur[j] + it * ctCand;
+          const float hn = ot * std::tanh(cn);
+          cCur[j] = cn;
+          hCur[j] = hn;
+          if (accumulateOut) hOutRow[j] += hn;
+          else hOutRow[j] = hn;
+        }
+      } else {
+        for (sd::LongType j = 0; j < nOut; ++j) {
+          const float it = 1.0f / (1.0f + std::exp(-(giRow[j] + riRow[j])));
+          const float ft = 1.0f / (1.0f + std::exp(-(gfRow[j] + rfRow[j])));
+          const float ctCand = std::tanh(gcRow[j] + rcRow[j]);
+          const float ot = 1.0f / (1.0f + std::exp(-(goRow[j] + roRow[j])));
+          const float cn = ft * cCur[j] + it * ctCand;
+          const float hn = ot * std::tanh(cn);
+          cCur[j] = cn;
+          hCur[j] = hn;
+          if (accumulateOut) hOutRow[j] += hn;
+          else hOutRow[j] = hn;
+        }
+      }
+    }
+    const auto tw2 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (diagLstm) recUs += std::chrono::duration<double, std::micro>(tw2 - tw1).count();
+
+    if (hLBase != nullptr) {
+      std::memcpy(hLBase + static_cast<sd::LongType>(d) * nOut, hCur, static_cast<size_t>(nOut) * sizeof(float));
+    }
+    if (cLBase != nullptr) {
+      std::memcpy(cLBase + static_cast<sd::LongType>(d) * nOut, cCur, static_cast<size_t>(nOut) * sizeof(float));
+    }
+  }
+
+  if (diagLstm) {
+    const auto tEnd = std::chrono::steady_clock::now();
+    const double totalUs = std::chrono::duration<double, std::micro>(tEnd - t0).count();
+    DSP_DIAG(TIMING,
+             "onednn_lstm_detail sL=%lld bS=%lld nIn=%lld nOut=%lld dir=%d impl=direct_f32_b1 trans=(%d,%d) "
+             "total_us=%.1f (wx=%.1f rec=%.1f)",
+             static_cast<long long>(sL), static_cast<long long>(bS), static_cast<long long>(nIn),
+             static_cast<long long>(nOut), directionMode, wxTrans ? 1 : 0, wrTrans ? 1 : 0, totalUs, wxUs, recUs);
+  }
+  return true;
+}
+
 }  // namespace
 
 static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
@@ -549,6 +1247,12 @@ static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, ND
   // directionMode:  0 = forward, 1 = backward, 2 = bidirectional sum, 3 = bidirectional concat
 
   const int directionMode = static_cast<int>(params[1]);
+  const bool diagLstmEarly =
+      sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_TIMING) &&
+      sd::graph::DspDiagnostics::getInstance().getLevel() >= sd::graph::DSP_LEVEL_FULL;
+  if (tryRunDirectF32LstmB1(x, Wx, Wr, b, hI, cI, directionMode, h, hL, cL, diagLstmEarly)) {
+    return;
+  }
 
   const int sL = x->sizeAt(0);
   const int bS = x->sizeAt(1);

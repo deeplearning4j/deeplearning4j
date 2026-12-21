@@ -84,6 +84,20 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
     }
 
     /**
+     * Precision-preserving subset of {@link QuantizationOptimizations} containing only
+     * {@link RemoveRedundantCasts}, safe for {@code GraphOptimizer.defaultCorrectnessOptimizations()}
+     * and FP32-preserved inference caches without casting weights to FP16/BF16/INT8.
+     */
+    public static BaseOptimizerSet precisionPreservingOptimizations() {
+        return new BaseOptimizerSet() {
+            @Override
+            public List<Optimizer> getOptimizers() {
+                return Collections.<Optimizer>singletonList(new RemoveRedundantCasts());
+            }
+        };
+    }
+
+    /**
      * Applies the configured inference weight storage policy to eligible dense FP32
      * constants and variables.
      *
