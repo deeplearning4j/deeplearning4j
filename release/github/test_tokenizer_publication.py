@@ -1,5 +1,6 @@
 """Synthetic-only receipt, JAR and Sonatype metadata contracts; no Maven/network."""
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -841,6 +842,90 @@ class PublicationTests(unittest.TestCase):
         with patch.object(pub, "fetch", side_effect=lambda url: fetch(url) if url.endswith(".xml") else b"wrong"):
             with self.assertRaisesRegex(ValueError, "remote artifact hash/size"):
                 pub.verify(self.output, **PROVENANCE, remote=True)
+
+    def test_deploy_carries_forward_advertised_mobile_classifiers_with_sha1(self):
+        self.do_merge()
+        mobile_payloads = {
+            "android-arm64": b"PK\x03\x04android-tokenizer-jar",
+            "ios-arm64": b"PK\x03\x04ios-tokenizer-jar",
+        }
+        mobile_sha1 = {k: hashlib.sha1(v).hexdigest().encode("ascii") for k, v in mobile_payloads.items()}
+
+        def fetch(url):
+            if url.endswith("maven-metadata.xml"):
+                a = url.split("/")[-3]
+                if a == "tokenizers-native":
+                    return metadata(a, [
+                        ("", "pom"), ("", "jar"),
+                        *((h, "jar") for h in pub.HOSTS),
+                        ("sources", "jar"), ("javadoc", "jar"),
+                        ("android-arm64", "jar"), ("ios-arm64", "jar"),
+                    ])
+                return self.fetch_metadata(url)
+            for classifier, payload in mobile_payloads.items():
+                if url.endswith(f"-{classifier}.jar.sha1"):
+                    return mobile_sha1[classifier]
+                if url.endswith(f"-{classifier}.jar"):
+                    return payload
+            raise AssertionError("unexpected fetch url: " + url)
+
+        captured = []
+        def run(command, **kwargs):
+            captured.append(command)
+
+        with patch.object(pub, "fetch", side_effect=fetch), patch.object(pub.subprocess, "run", side_effect=run):
+            pub.deploy(self.output, pub.VERSION)
+
+        self.assertEqual(len(captured), 6)
+        native_cmd = captured[-1]
+        classifiers = next(a.split("=", 1)[1].split(",") for a in native_cmd if a.startswith("-Dclassifiers="))
+        self.assertEqual(set(classifiers), set((*pub.HOSTS, "sources", "javadoc", "android-arm64", "ios-arm64")))
+        pub.verify(self.output, **PROVENANCE)  # retained payload untouched (no mobile jars written into self.output)
+
+    def test_deploy_rejects_corrupt_carried_mobile_classifier_before_upload(self):
+        self.do_merge()
+
+        def fetch(url):
+            if url.endswith("maven-metadata.xml"):
+                a = url.split("/")[-3]
+                if a == "tokenizers-native":
+                    return metadata(a, [
+                        ("", "pom"), ("", "jar"),
+                        *((h, "jar") for h in pub.HOSTS),
+                        ("sources", "jar"), ("javadoc", "jar"),
+                        ("android-arm64", "jar"),
+                    ])
+                return self.fetch_metadata(url)
+            if url.endswith("-android-arm64.jar.sha1"):
+                return b"0" * 40
+            if url.endswith("-android-arm64.jar"):
+                return b"corrupt"
+            raise AssertionError("unexpected fetch url: " + url)
+
+        with patch.object(pub, "fetch", side_effect=fetch), patch.object(pub.subprocess, "run") as run:
+            with self.assertRaisesRegex(ValueError, "SHA-1 mismatch"):
+                pub.deploy(self.output, pub.VERSION)
+            run.assert_not_called()
+
+    def test_remote_verify_accepts_carried_mobile_classifiers_on_tokenizers_native(self):
+        self.do_merge()
+
+        def fetch(url):
+            if url.endswith("maven-metadata.xml"):
+                a = url.split("/")[-3]
+                if a == "tokenizers-native":
+                    return metadata(a, [
+                        ("", "pom"), ("", "jar"),
+                        *((h, "jar") for h in pub.HOSTS),
+                        ("sources", "jar"), ("javadoc", "jar"),
+                        ("android-arm64", "jar"), ("ios-arm64", "jar"),
+                    ])
+                return self.fetch_metadata(url)
+            relative = url[len(pub.URL):].replace(STAMP, pub.VERSION)
+            return (self.output / relative).read_bytes()
+
+        with patch.object(pub, "fetch", side_effect=fetch):
+            pub.verify(self.output, **PROVENANCE, remote=True)
 
     def test_no_overwrite_output(self):
         self.output.mkdir()

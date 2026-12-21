@@ -35,6 +35,12 @@ GROUP_PATH = Path("org/eclipse/deeplearning4j")
 ARTIFACTS = ("libtokenizers", "tokenizers-native-preset", "tokenizers-native")
 PARENTS = ("deeplearning4j", "nd4j", "nd4j-tokenizers")  # deployment order
 HOSTS = ("linux-x86_64", "linux-arm64", "windows-x86_64", "macosx-arm64")
+# Cross-workflow mobile native classifiers published by build-mobile-{android,ios}-sdx.yml
+# under the same GAV; carried forward (SHA-1 verified) so desktop tokenizer-only publishes
+# preserve mobile classifiers while still failing closed on any unknown remote attachment.
+CARRY_FORWARD_CLASSIFIERS = {
+    "tokenizers-native": frozenset(("android-arm64", "ios-arm64")),
+}
 CANONICAL = "linux-x86_64"
 VERSION = "1.0.0-SNAPSHOT"
 RECEIPT = "tokenizer-receipt.json"
@@ -656,7 +662,7 @@ def verify(repository, commit, run_id, run_attempt, version=VERSION, *, remote=F
             "invalid host receipt attestations")
     validate_files(repository, files, HOSTS, version)
     if remote:
-        metadata = preflight(repository, version)
+        metadata = preflight(repository, version, allow_carry_forward=True)
         for record in receipt["files"]:
             path = Path(record["path"])
             artifact = path.parent.parent.name
@@ -728,8 +734,13 @@ def fetch(url):
         raise RuntimeError("snapshot request failed") from None
 
 
-def preflight(repository, version):
-    """Check required AND all remote-advertised identities for every touched GAV first."""
+def preflight(repository, version, *, carry_forward_dir=None, allow_carry_forward=False):
+    """Check required AND all remote-advertised identities for every touched GAV first.
+
+    When carry_forward_dir is set, advertised mobile classifiers in CARRY_FORWARD_CLASSIFIERS
+    that are absent locally are fetched from the snapshot repository, verified against their
+    published SHA-1 checksum, and staged into carry_forward_dir before any upload starts.
+    """
     result = {}
     for artifact in (*PARENTS, *ARTIFACTS):
         directory = repository / pom_path(artifact, version).parent
@@ -738,14 +749,40 @@ def preflight(repository, version):
         required.add(("", "pom"))
         if artifact in ARTIFACTS:
             required.add(("", "jar"))
+        remote_dir = URL + pom_path(artifact, version).parent.as_posix()
         try:
-            data = fetch(URL + pom_path(artifact, version).parent.as_posix() + "/maven-metadata.xml")
+            data = fetch(remote_dir + "/maven-metadata.xml")
         except FileNotFoundError:
             advertised = {}
         else:
             advertised = snapshot_entries(data, artifact, version)
-        require(required | set(advertised) <= local,
-                "incomplete snapshot classifiers for " + artifact + "; retain every advertised attachment")
+        missing = (required | set(advertised)) - local
+        if carry_forward_dir is not None or allow_carry_forward:
+            allowed_carry = CARRY_FORWARD_CLASSIFIERS.get(artifact, frozenset())
+            carry_candidates = sorted(
+                item for item in missing
+                if item[1] == "jar" and item[0] in allowed_carry and item in advertised
+            )
+            unexplained = missing - set(carry_candidates)
+            require(not unexplained,
+                    "incomplete snapshot classifiers for " + artifact + "; retain every advertised attachment")
+            if carry_forward_dir is not None:
+                for classifier, extension in carry_candidates:
+                    value = advertised[(classifier, extension)]
+                    remote_name = f"{artifact}-{value}-{classifier}.{extension}"
+                    sha1_raw = fetch(f"{remote_dir}/{remote_name}.sha1")
+                    expected_tokens = sha1_raw.decode("ascii", errors="strict").split()
+                    require(expected_tokens and re.fullmatch(r"[0-9a-fA-F]{40}", expected_tokens[0]),
+                            "invalid remote SHA-1 checksum for carried attachment: " + artifact + ":" + classifier)
+                    payload = fetch(f"{remote_dir}/{remote_name}")
+                    require(hashlib.sha1(payload).hexdigest() == expected_tokens[0].lower(),
+                            "carried snapshot classifier SHA-1 mismatch: " + artifact + ":" + classifier)
+                    target = carry_forward_dir / artifact_path(artifact, classifier, version)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(payload)
+        else:
+            require(not missing,
+                    "incomplete snapshot classifiers for " + artifact + "; retain every advertised attachment")
         result[artifact] = advertised
     return result
 
@@ -784,7 +821,7 @@ def deploy(repository, version, *, maven="mvn"):
         frozen = Path(temporary) / "repository"
         shutil.copytree(repository, frozen)
         verify(frozen, receipt["commit"], receipt["runId"], receipt["runAttempt"], version)
-        preflight(frozen, version)
+        preflight(frozen, version, carry_forward_dir=frozen)
         for command in deploy_commands(frozen, version, maven):
             # Use external Maven settings. No credentials or full command are logged here.
             subprocess.run(command, check=True, cwd=temporary)
