@@ -31,6 +31,11 @@
 
 #include <algorithm>
 #include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #if NOT_EXCLUDED(OP_depthwise_conv2d) || NOT_EXCLUDED(OP_sconv2d)
 namespace sd {
 namespace detail {
@@ -40,6 +45,185 @@ bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 namespace ops {
 
 namespace {
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool depthwiseHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void depthwise1dInteriorS1Avx2F32_(
+    const float* inRow, const float* wCh, float* outRow,
+    LongType owInteriorStart, LongType owInteriorEnd,
+    LongType kW, LongType pW, LongType dW, LongType wTapStride, float biasVal) {
+  const LongType len = owInteriorEnd - owInteriorStart;
+  float* dst = outRow + owInteriorStart;
+  const float* srcBase = inRow + (owInteriorStart - pW);
+  const __m256 vBias = _mm256_set1_ps(biasVal);
+  if (kW == 3) {
+    const float w0 = wCh[0];
+    const float w1 = wCh[wTapStride];
+    const float w2 = wCh[2 * wTapStride];
+    const __m256 vw0 = _mm256_set1_ps(w0);
+    const __m256 vw1 = _mm256_set1_ps(w1);
+    const __m256 vw2 = _mm256_set1_ps(w2);
+    const float* s0 = srcBase;
+    const float* s1 = srcBase + dW;
+    const float* s2 = srcBase + 2 * dW;
+    LongType j = 0;
+    for (; j + 8 <= len; j += 8) {
+      __m256 acc = _mm256_add_ps(vBias, _mm256_mul_ps(_mm256_loadu_ps(s0 + j), vw0));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s1 + j), vw1));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s2 + j), vw2));
+      _mm256_storeu_ps(dst + j, acc);
+    }
+    for (; j < len; ++j) {
+      float acc = biasVal + s0[j] * w0;
+      acc += s1[j] * w1;
+      acc += s2[j] * w2;
+      dst[j] = acc;
+    }
+    return;
+  }
+  if (kW == 5) {
+    const float w0 = wCh[0], w1 = wCh[wTapStride], w2 = wCh[2 * wTapStride], w3 = wCh[3 * wTapStride], w4 = wCh[4 * wTapStride];
+    const __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1), vw2 = _mm256_set1_ps(w2),
+                 vw3 = _mm256_set1_ps(w3), vw4 = _mm256_set1_ps(w4);
+    const float* s0 = srcBase;
+    const float* s1 = srcBase + dW;
+    const float* s2 = srcBase + 2 * dW;
+    const float* s3 = srcBase + 3 * dW;
+    const float* s4 = srcBase + 4 * dW;
+    LongType j = 0;
+    for (; j + 8 <= len; j += 8) {
+      __m256 acc = _mm256_add_ps(vBias, _mm256_mul_ps(_mm256_loadu_ps(s0 + j), vw0));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s1 + j), vw1));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s2 + j), vw2));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s3 + j), vw3));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(s4 + j), vw4));
+      _mm256_storeu_ps(dst + j, acc);
+    }
+    for (; j < len; ++j) {
+      float acc = biasVal + s0[j] * w0;
+      acc += s1[j] * w1;
+      acc += s2[j] * w2;
+      acc += s3[j] * w3;
+      acc += s4[j] * w4;
+      dst[j] = acc;
+    }
+    return;
+  }
+  if (kW == 7) {
+    const float w0 = wCh[0], w1 = wCh[wTapStride], w2 = wCh[2 * wTapStride], w3 = wCh[3 * wTapStride],
+                w4 = wCh[4 * wTapStride], w5 = wCh[5 * wTapStride], w6 = wCh[6 * wTapStride];
+    const __m256 vw0 = _mm256_set1_ps(w0), vw1 = _mm256_set1_ps(w1), vw2 = _mm256_set1_ps(w2),
+                 vw3 = _mm256_set1_ps(w3), vw4 = _mm256_set1_ps(w4), vw5 = _mm256_set1_ps(w5),
+                 vw6 = _mm256_set1_ps(w6);
+    LongType j = 0;
+    for (; j + 8 <= len; j += 8) {
+      __m256 acc = _mm256_add_ps(vBias, _mm256_mul_ps(_mm256_loadu_ps(srcBase + j), vw0));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + dW + j), vw1));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + 2 * dW + j), vw2));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + 3 * dW + j), vw3));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + 4 * dW + j), vw4));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + 5 * dW + j), vw5));
+      acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(srcBase + 6 * dW + j), vw6));
+      _mm256_storeu_ps(dst + j, acc);
+    }
+    for (; j < len; ++j) {
+      float acc = biasVal + srcBase[j] * w0;
+      acc += srcBase[dW + j] * w1;
+      acc += srcBase[2 * dW + j] * w2;
+      acc += srcBase[3 * dW + j] * w3;
+      acc += srcBase[4 * dW + j] * w4;
+      acc += srcBase[5 * dW + j] * w5;
+      acc += srcBase[6 * dW + j] * w6;
+      dst[j] = acc;
+    }
+    return;
+  }
+  LongType j0 = 0;
+  for (; j0 + 8 <= len; j0 += 8) _mm256_storeu_ps(dst + j0, vBias);
+  for (; j0 < len; ++j0) dst[j0] = biasVal;
+  for (LongType kw = 0; kw < kW; ++kw) {
+    const float wv = wCh[kw * wTapStride];
+    const __m256 vwv = _mm256_set1_ps(wv);
+    const float* src = srcBase + kw * dW;
+    LongType j = 0;
+    for (; j + 8 <= len; j += 8) {
+      _mm256_storeu_ps(dst + j, _mm256_add_ps(_mm256_loadu_ps(dst + j), _mm256_mul_ps(_mm256_loadu_ps(src + j), vwv)));
+    }
+    for (; j < len; ++j) dst[j] += src[j] * wv;
+  }
+}
+#elif defined(__aarch64__)
+static void depthwise1dInteriorS1NeonF32_(
+    const float* inRow, const float* wCh, float* outRow,
+    LongType owInteriorStart, LongType owInteriorEnd,
+    LongType kW, LongType pW, LongType dW, LongType wTapStride, float biasVal) {
+  const LongType len = owInteriorEnd - owInteriorStart;
+  float* dst = outRow + owInteriorStart;
+  const float* srcBase = inRow + (owInteriorStart - pW);
+  const float32x4_t vBias = vdupq_n_f32(biasVal);
+  if (kW == 3) {
+    const float w0 = wCh[0], w1 = wCh[wTapStride], w2 = wCh[2 * wTapStride];
+    const float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1), vw2 = vdupq_n_f32(w2);
+    const float* s0 = srcBase;
+    const float* s1 = srcBase + dW;
+    const float* s2 = srcBase + 2 * dW;
+    LongType j = 0;
+    for (; j + 4 <= len; j += 4) {
+      float32x4_t acc = vaddq_f32(vBias, vmulq_f32(vld1q_f32(s0 + j), vw0));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(s1 + j), vw1));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(s2 + j), vw2));
+      vst1q_f32(dst + j, acc);
+    }
+    for (; j < len; ++j) {
+      float acc = biasVal + s0[j] * w0;
+      acc += s1[j] * w1;
+      acc += s2[j] * w2;
+      dst[j] = acc;
+    }
+    return;
+  }
+  if (kW == 5) {
+    const float w0 = wCh[0], w1 = wCh[wTapStride], w2 = wCh[2 * wTapStride], w3 = wCh[3 * wTapStride], w4 = wCh[4 * wTapStride];
+    const float32x4_t vw0 = vdupq_n_f32(w0), vw1 = vdupq_n_f32(w1), vw2 = vdupq_n_f32(w2),
+                      vw3 = vdupq_n_f32(w3), vw4 = vdupq_n_f32(w4);
+    LongType j = 0;
+    for (; j + 4 <= len; j += 4) {
+      float32x4_t acc = vaddq_f32(vBias, vmulq_f32(vld1q_f32(srcBase + j), vw0));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srcBase + dW + j), vw1));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srcBase + 2 * dW + j), vw2));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srcBase + 3 * dW + j), vw3));
+      acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(srcBase + 4 * dW + j), vw4));
+      vst1q_f32(dst + j, acc);
+    }
+    for (; j < len; ++j) {
+      float acc = biasVal + srcBase[j] * w0;
+      acc += srcBase[dW + j] * w1;
+      acc += srcBase[2 * dW + j] * w2;
+      acc += srcBase[3 * dW + j] * w3;
+      acc += srcBase[4 * dW + j] * w4;
+      dst[j] = acc;
+    }
+    return;
+  }
+  LongType j0 = 0;
+  for (; j0 + 4 <= len; j0 += 4) vst1q_f32(dst + j0, vBias);
+  for (; j0 < len; ++j0) dst[j0] = biasVal;
+  for (LongType kw = 0; kw < kW; ++kw) {
+    const float wv = wCh[kw * wTapStride];
+    const float32x4_t vwv = vdupq_n_f32(wv);
+    const float* src = srcBase + kw * dW;
+    LongType j = 0;
+    for (; j + 4 <= len; j += 4) {
+      vst1q_f32(dst + j, vaddq_f32(vld1q_f32(dst + j), vmulq_f32(vld1q_f32(src + j), vwv)));
+    }
+    for (; j < len; ++j) dst[j] += src[j] * wv;
+  }
+}
+#endif
 
 inline bool depthwiseIsDenseC_(NDArray* arr) {
   return arr != nullptr && arr->ordering() == 'c' && shape::isDenseRowMajor(arr->shapeInfo());
@@ -151,19 +335,36 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
 
         for (LongType ow = 0; ow < owInteriorStart; ++ow) evalBoundary(ow);
         if (owInteriorStart < owInteriorEnd) {
-          // Initialize interior output with bias then accumulate per tap so inner loop over ow vectorizes cleanly.
-          for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
           if (sW == 1) {
-            for (LongType kw = 0; kw < kW; ++kw) {
-              const T wv = wCh[kw * wTapStride];
-              const T* src = inRow + (owInteriorStart - pW + kw * dW);
-              T* dst = outRow + owInteriorStart;
-              const LongType len = owInteriorEnd - owInteriorStart;
-              for (LongType j = 0; j < len; ++j) {
-                dst[j] += src[j] * wv;
+            bool ranSimd = false;
+            if constexpr (std::is_same<T, float>::value) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+              if (depthwiseHasAvx2_()) {
+                depthwise1dInteriorS1Avx2F32_(inRow, wCh, outRow, owInteriorStart, owInteriorEnd,
+                                              kW, pW, dW, wTapStride, biasVal);
+                ranSimd = true;
+              }
+#elif defined(__aarch64__)
+              depthwise1dInteriorS1NeonF32_(inRow, wCh, outRow, owInteriorStart, owInteriorEnd,
+                                            kW, pW, dW, wTapStride, biasVal);
+              ranSimd = true;
+#endif
+            }
+            if (!ranSimd) {
+              // Initialize interior output with bias then accumulate per tap so inner loop over ow vectorizes cleanly.
+              for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
+              for (LongType kw = 0; kw < kW; ++kw) {
+                const T wv = wCh[kw * wTapStride];
+                const T* src = inRow + (owInteriorStart - pW + kw * dW);
+                T* dst = outRow + owInteriorStart;
+                const LongType len = owInteriorEnd - owInteriorStart;
+                for (LongType j = 0; j < len; ++j) {
+                  dst[j] += src[j] * wv;
+                }
               }
             }
           } else {
+            for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
             for (LongType kw = 0; kw < kW; ++kw) {
               const T wv = wCh[kw * wTapStride];
               const LongType offset = kw * dW - pW;
@@ -375,6 +576,47 @@ void ConvolutionUtils::depthwiseConv2d(sd::graph::Context& block, NDArray* input
       (block, input, weights, bias, output, kH, kW, sH, sW, pH, pW, dH, dW, paddingMode, isNCHW, wFormat),
       SD_COMMON_TYPES);
 }
+
+namespace helpers {
+SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
+    NDArray* input, NDArray* weights, NDArray* bias, NDArray* output,
+    LongType kH, LongType kW, LongType sH, LongType sW,
+    LongType pH, LongType pW, LongType dH, LongType dW,
+    int paddingMode, int isNCHW, int wFormat) {
+  if (!isNCHW || sd::Environment::getInstance().isDebug() || wFormat < 0 || wFormat > 2 ||
+      paddingMode < 0 || paddingMode > 2 || input == nullptr || weights == nullptr || output == nullptr ||
+      input->dataType() != DataType::FLOAT32 || weights->dataType() != DataType::FLOAT32 ||
+      output->dataType() != DataType::FLOAT32 ||
+      (bias != nullptr && bias->dataType() != DataType::FLOAT32)) {
+    return false;
+  }
+  const LongType bS = input->sizeAt(0);
+  const LongType iC = input->sizeAt(1);
+  const LongType iH = input->sizeAt(2);
+  const LongType iW = input->sizeAt(3);
+  const LongType oC = output->sizeAt(1);
+  const LongType oH = output->sizeAt(2);
+  const LongType oW = output->sizeAt(3);
+  if (iC <= 0 || oC <= 0 || (oC % iC) != 0) return false;
+  const LongType mC = oC / iC;
+  if (paddingMode == 1 || paddingMode == 2) {
+    const LongType eKH = (kH - 1) * dH + 1;
+    const LongType eKW = (kW - 1) * dW + 1;
+    const LongType totalPadH = std::max<LongType>(0, (oH - 1) * sH + eKH - iH);
+    const LongType totalPadW = std::max<LongType>(0, (oW - 1) * sW + eKW - iW);
+    if (paddingMode == 1) {
+      pH = totalPadH / 2;
+      pW = totalPadW / 2;
+    } else {
+      pH = (kH - 1) * dH;
+      pW = (kW - 1) * dW;
+    }
+  }
+  return depthwiseConv2dCpuDirectNchw_<float>(
+      input, weights, bias, output, bS, iC, iH, iW, mC, oC, oH, oW,
+      kH, kW, sH, sW, pH, pW, dH, dW, wFormat);
+}
+}  // namespace helpers
 
 }  // namespace ops
 }  // namespace sd

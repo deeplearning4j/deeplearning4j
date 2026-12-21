@@ -26,11 +26,122 @@
 #include <helpers/StringMovement.h>
 #include <helpers/shape.h>
 #include <ops/declarable/headers/parity_ops.h>
+#include <system/Environment.h>
 
+#include <algorithm>
 #include <cstring>
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+#endif
 
 namespace sd {
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
+int cpuWideSpinPoolMaxThreads();
+}  // namespace detail
+#endif
 namespace ops {
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static bool splitVHasAvx2_() {
+  static const bool supported = __builtin_cpu_supports("avx2");
+  return supported;
+}
+
+static __attribute__((target("avx2"))) void splitVTranspose2dSliceAvx2F32_(
+    const float* tBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  sd::LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    sd::LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* tp = tBase + c * tColStride + r;
+      __m256 r0 = _mm256_loadu_ps(tp + 0 * tColStride);
+      __m256 r1 = _mm256_loadu_ps(tp + 1 * tColStride);
+      __m256 r2 = _mm256_loadu_ps(tp + 2 * tColStride);
+      __m256 r3 = _mm256_loadu_ps(tp + 3 * tColStride);
+      __m256 r4 = _mm256_loadu_ps(tp + 4 * tColStride);
+      __m256 r5 = _mm256_loadu_ps(tp + 5 * tColStride);
+      __m256 r6 = _mm256_loadu_ps(tp + 6 * tColStride);
+      __m256 r7 = _mm256_loadu_ps(tp + 7 * tColStride);
+      __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      float* zp = zBase + r * cols + c;
+      _mm256_storeu_ps(zp + 0 * cols, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(zp + 1 * cols, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(zp + 2 * cols, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(zp + 3 * cols, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(zp + 4 * cols, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(zp + 5 * cols, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(zp + 6 * cols, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(zp + 7 * cols, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 8; ++k) zBase[(r + k) * cols + c] = tp[k];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) zp[c] = tBase[c * tColStride + r];
+  }
+}
+#elif defined(__aarch64__)
+static void splitVTranspose2dSliceNeonF32_(
+    const float* tBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  sd::LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    sd::LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* tp = tBase + c * tColStride + r;
+      float32x4_t r0 = vld1q_f32(tp + 0 * tColStride);
+      float32x4_t r1 = vld1q_f32(tp + 1 * tColStride);
+      float32x4_t r2 = vld1q_f32(tp + 2 * tColStride);
+      float32x4_t r3 = vld1q_f32(tp + 3 * tColStride);
+      float32x4x2_t a01 = vtrnq_f32(r0, r1);
+      float32x4x2_t a23 = vtrnq_f32(r2, r3);
+      float* zp = zBase + r * cols + c;
+      vst1q_f32(zp + 0 * cols, vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0])));
+      vst1q_f32(zp + 1 * cols, vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1])));
+      vst1q_f32(zp + 2 * cols, vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0])));
+      vst1q_f32(zp + 3 * cols, vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1])));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 4; ++k) zBase[(r + k) * cols + c] = tp[k];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) zp[c] = tBase[c * tColStride + r];
+  }
+}
+#endif
+}  // namespace
+#endif
 CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
   auto input = INPUT_VARIABLE(0);
   auto sizes = INPUT_VARIABLE(1);
@@ -170,6 +281,124 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
       return sd::Status::OK;
     }
   }
+
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
+  // Fast AVX2 8x8 / NEON 4x4 register-tiled transpose-split when input is a 2D-inner transposed FP32
+  // view [..., rows, cols] with strides (..., 1, tColStride) split along axis == rank - 2 into dense C
+  // outputs (e.g. Piper enc_p slot=3988 & dp.flows slot=1267 permute(0,2,1) -> split_v along channels).
+  if (!inDenseC && input->dataType() == DataType::FLOAT32 && !input->hasPaddedBuffer() &&
+      input->buffer() != nullptr && numChunks > 0 && input->rankOf() >= 2 && axis == input->rankOf() - 2) {
+    const int rank = input->rankOf();
+    const sd::LongType* inStride = input->stridesOf();
+    const sd::LongType rowsTotal = input->sizeAt(rank - 2);
+    const sd::LongType cols = input->sizeAt(rank - 1);
+    const sd::LongType tColStride = inStride[rank - 1];
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    const bool simdOk = splitVHasAvx2_();
+#else
+    const bool simdOk = true;
+#endif
+    if (simdOk && rowsTotal >= 8 && cols >= 8 && inStride[rank - 2] == 1 && tColStride >= rowsTotal) {
+      bool allOutDense = true;
+      std::vector<NDArray*> inList = {input};
+      std::vector<NDArray*> outList;
+      outList.reserve(static_cast<size_t>(numChunks));
+      for (sd::LongType e = 0; e < numChunks; ++e) {
+        auto output = OUTPUT_VARIABLE(e);
+        REQUIRE_TRUE(output->dataType() == input->dataType(), 0,
+                     "SplitV: all outputs must have same data type as input");
+        if (chunkSizes[static_cast<size_t>(e)] == 0 || output->isEmpty() || output->lengthOf() == 0) continue;
+        const bool outDenseC = shape::strideDescendingCAscendingF(output->shapeInfo()) &&
+                               (output->rankOf() <= 1 || output->ordering() == 'c');
+        if (!outDenseC || output->buffer() == nullptr || output->dataBuffer() == input->dataBuffer()) {
+          allOutDense = false;
+          break;
+        }
+        outList.push_back(output);
+      }
+      if (allOutDense) {
+        if (outList.empty()) return sd::Status::OK;
+        sd::LongType outer = 1;
+        for (int d = 0; d < rank - 2; ++d) outer *= input->sizeAt(d);
+        NDArray::preparePrimaryUse(outList, inList);
+        const auto* inBase = static_cast<const float*>(input->bufferWithOffset(0));
+        auto runTransposeSlice = [&](const float* tS, float* zS, sd::LongType r0, sd::LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          splitVTranspose2dSliceAvx2F32_(tS, zS, r0, r1, cols, tColStride);
+#else
+          splitVTranspose2dSliceNeonF32_(tS, zS, r0, r1, cols, tColStride);
+#endif
+        };
+        if (outer == 1) {
+          sd::LongType pos = 0;
+          for (sd::LongType e = 0; e < numChunks; ++e) {
+            const sd::LongType cSize = chunkSizes[static_cast<size_t>(e)];
+            if (cSize > 0) {
+              auto output = OUTPUT_VARIABLE(e);
+              auto* outBase = static_cast<float*>(output->bufferWithOffset(0));
+              const float* chunkIn = inBase + pos;
+              const sd::LongType chunkElems = cSize * cols;
+              const sd::LongType rowBlocks = (cSize + 7) / 8;
+              const int maxEnv = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+              const int maxW = std::min(maxEnv, sd::detail::cpuWideSpinPoolMaxThreads());
+              const int nW = (chunkElems >= 16384 && rowBlocks >= 2)
+                                 ? static_cast<int>(std::min<sd::LongType>({rowBlocks, static_cast<sd::LongType>(maxW),
+                                                                            std::max<sd::LongType>(1, chunkElems / 8192)}))
+                                 : 1;
+              bool ranSpin = false;
+              if (nW >= 2) {
+                struct SplitTransCtx {
+                  decltype(&runTransposeSlice) fn;
+                  const float* tS;
+                  float* zS;
+                  sd::LongType cSize;
+                  int workers;
+                } sctx{&runTransposeSlice, chunkIn, outBase, cSize, nW};
+                auto taskFn = +[](int tid, void* raw) {
+                  auto* c = static_cast<SplitTransCtx*>(raw);
+                  const sd::LongType blk = (c->cSize + 7) / 8;
+                  const sd::LongType b0 = (static_cast<sd::LongType>(tid) * blk) / c->workers;
+                  const sd::LongType b1 = (static_cast<sd::LongType>(tid + 1) * blk) / c->workers;
+                  const sd::LongType r0 = std::min<sd::LongType>(c->cSize, b0 * 8);
+                  const sd::LongType r1 = std::min<sd::LongType>(c->cSize, b1 * 8);
+                  if (r0 < r1) (*c->fn)(c->tS, c->zS, r0, r1);
+                };
+                ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                              ? sd::detail::tryRunCpuDecodeSpinTasks(nW, taskFn, &sctx)
+                              : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                 sd::detail::tryRunCpuWideSpinTasks(nW, taskFn, &sctx));
+              }
+              if (!ranSpin) runTransposeSlice(chunkIn, outBase, 0, cSize);
+            }
+            pos += cSize;
+          }
+        } else {
+          const int batchRank = rank - 2;
+          const sd::LongType* inDims = shape::shapeOf(input->shapeInfo());
+          sd::LongType coords[SD_MAX_RANK];
+          sd::LongType pos = 0;
+          for (sd::LongType e = 0; e < numChunks; ++e) {
+            const sd::LongType cSize = chunkSizes[static_cast<size_t>(e)];
+            if (cSize > 0) {
+              auto output = OUTPUT_VARIABLE(e);
+              auto* outBase = static_cast<float*>(output->bufferWithOffset(0));
+              const sd::LongType outSliceElems = cSize * cols;
+              for (sd::LongType o = 0; o < outer; ++o) {
+                INDEX2COORDS(o, batchRank, inDims, coords);
+                sd::LongType inOff = pos;
+                for (int d = 0; d < batchRank; ++d) inOff += coords[d] * inStride[d];
+                runTransposeSlice(inBase + inOff, outBase + o * outSliceElems, 0, cSize);
+              }
+            }
+            pos += cSize;
+          }
+        }
+        NDArray::registerPrimaryUse(outList, inList);
+        return sd::Status::OK;
+      }
+    }
+  }
+#endif
 #endif
 
   std::vector<sd::LongType> axisVec = {axis};

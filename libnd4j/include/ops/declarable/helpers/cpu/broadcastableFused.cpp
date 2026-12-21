@@ -2166,6 +2166,490 @@ void fusedDivideContiguous(NDArray& x, NDArray& y, NDArray& z) {
   BUILD_SINGLE_SELECTOR(x.dataType(), divideContiguous_, (xBuf, yBuf, zBuf, len), SD_COMMON_TYPES);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+template <StridedBinOp_ Op, bool SwapXY>
+static __attribute__((target("avx2"))) void transpose2d1DLastSliceAvx2F32_(
+    const float* tBase, const float* yBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyScalar = [](float tv, float yv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + yv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * yv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (yv - tv) : (tv - yv);
+    else return SwapXY ? (yv / tv) : (tv / yv);
+  };
+  sd::LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    sd::LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* tp = tBase + c * tColStride + r;
+      __m256 r0 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 0 * tColStride), _mm256_set1_ps(yBase[c + 0]));
+      __m256 r1 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 1 * tColStride), _mm256_set1_ps(yBase[c + 1]));
+      __m256 r2 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 2 * tColStride), _mm256_set1_ps(yBase[c + 2]));
+      __m256 r3 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 3 * tColStride), _mm256_set1_ps(yBase[c + 3]));
+      __m256 r4 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 4 * tColStride), _mm256_set1_ps(yBase[c + 4]));
+      __m256 r5 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 5 * tColStride), _mm256_set1_ps(yBase[c + 5]));
+      __m256 r6 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 6 * tColStride), _mm256_set1_ps(yBase[c + 6]));
+      __m256 r7 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 7 * tColStride), _mm256_set1_ps(yBase[c + 7]));
+      __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      float* zp = zBase + r * cols + c;
+      _mm256_storeu_ps(zp + 0 * cols, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(zp + 1 * cols, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(zp + 2 * cols, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(zp + 3 * cols, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(zp + 4 * cols, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(zp + 5 * cols, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(zp + 6 * cols, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(zp + 7 * cols, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      const float yv = yBase[c];
+      for (sd::LongType k = 0; k < 8; ++k) {
+        zBase[(r + k) * cols + c] = applyScalar(tp[k], yv);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], yBase[c]);
+    }
+  }
+}
+
+template <StridedBinOp_ Op, bool SwapXY>
+static __attribute__((target("avx2"))) void transpose2dScalarSliceAvx2F32_(
+    const float* tBase, float sv, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyScalar = [](float tv, float yv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + yv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * yv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (yv - tv) : (tv - yv);
+    else return SwapXY ? (yv / tv) : (tv / yv);
+  };
+  const __m256 vSv = _mm256_set1_ps(sv);
+  sd::LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    sd::LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* tp = tBase + c * tColStride + r;
+      __m256 r0 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 0 * tColStride), vSv);
+      __m256 r1 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 1 * tColStride), vSv);
+      __m256 r2 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 2 * tColStride), vSv);
+      __m256 r3 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 3 * tColStride), vSv);
+      __m256 r4 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 4 * tColStride), vSv);
+      __m256 r5 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 5 * tColStride), vSv);
+      __m256 r6 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 6 * tColStride), vSv);
+      __m256 r7 = transpose2dApplyVecAvx2F32_<Op, SwapXY>(_mm256_loadu_ps(tp + 7 * tColStride), vSv);
+      __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      float* zp = zBase + r * cols + c;
+      _mm256_storeu_ps(zp + 0 * cols, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(zp + 1 * cols, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(zp + 2 * cols, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(zp + 3 * cols, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(zp + 4 * cols, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(zp + 5 * cols, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(zp + 6 * cols, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(zp + 7 * cols, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 8; ++k) {
+        zBase[(r + k) * cols + c] = applyScalar(tp[k], sv);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], sv);
+    }
+  }
+}
+#elif defined(__aarch64__)
+template <StridedBinOp_ Op, bool SwapXY>
+static void transpose2d1DLastSliceNeonF32_(
+    const float* tBase, const float* yBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyVec = [](float32x4_t tv, float32x4_t yv) -> float32x4_t {
+    if constexpr (Op == StridedBinOp_::ADD) return vaddq_f32(tv, yv);
+    else if constexpr (Op == StridedBinOp_::MUL) return vmulq_f32(tv, yv);
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? vsubq_f32(yv, tv) : vsubq_f32(tv, yv);
+    else return SwapXY ? vdivq_f32(yv, tv) : vdivq_f32(tv, yv);
+  };
+  auto applyScalar = [](float tv, float yv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + yv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * yv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (yv - tv) : (tv - yv);
+    else return SwapXY ? (yv / tv) : (tv / yv);
+  };
+  sd::LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    sd::LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* tp = tBase + c * tColStride + r;
+      float32x4_t r0 = applyVec(vld1q_f32(tp + 0 * tColStride), vdupq_n_f32(yBase[c + 0]));
+      float32x4_t r1 = applyVec(vld1q_f32(tp + 1 * tColStride), vdupq_n_f32(yBase[c + 1]));
+      float32x4_t r2 = applyVec(vld1q_f32(tp + 2 * tColStride), vdupq_n_f32(yBase[c + 2]));
+      float32x4_t r3 = applyVec(vld1q_f32(tp + 3 * tColStride), vdupq_n_f32(yBase[c + 3]));
+      float32x4x2_t a01 = vtrnq_f32(r0, r1);
+      float32x4x2_t a23 = vtrnq_f32(r2, r3);
+      float* zp = zBase + r * cols + c;
+      vst1q_f32(zp + 0 * cols, vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0])));
+      vst1q_f32(zp + 1 * cols, vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1])));
+      vst1q_f32(zp + 2 * cols, vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0])));
+      vst1q_f32(zp + 3 * cols, vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1])));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      const float yv = yBase[c];
+      for (sd::LongType k = 0; k < 4; ++k) {
+        zBase[(r + k) * cols + c] = applyScalar(tp[k], yv);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], yBase[c]);
+    }
+  }
+}
+
+template <StridedBinOp_ Op, bool SwapXY>
+static void transpose2dScalarSliceNeonF32_(
+    const float* tBase, float sv, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyVec = [](float32x4_t tv, float32x4_t yv) -> float32x4_t {
+    if constexpr (Op == StridedBinOp_::ADD) return vaddq_f32(tv, yv);
+    else if constexpr (Op == StridedBinOp_::MUL) return vmulq_f32(tv, yv);
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? vsubq_f32(yv, tv) : vsubq_f32(tv, yv);
+    else return SwapXY ? vdivq_f32(yv, tv) : vdivq_f32(tv, yv);
+  };
+  auto applyScalar = [](float tv, float yv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + yv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * yv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (yv - tv) : (tv - yv);
+    else return SwapXY ? (yv / tv) : (tv / yv);
+  };
+  const float32x4_t vSv = vdupq_n_f32(sv);
+  sd::LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    sd::LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* tp = tBase + c * tColStride + r;
+      float32x4_t r0 = applyVec(vld1q_f32(tp + 0 * tColStride), vSv);
+      float32x4_t r1 = applyVec(vld1q_f32(tp + 1 * tColStride), vSv);
+      float32x4_t r2 = applyVec(vld1q_f32(tp + 2 * tColStride), vSv);
+      float32x4_t r3 = applyVec(vld1q_f32(tp + 3 * tColStride), vSv);
+      float32x4x2_t a01 = vtrnq_f32(r0, r1);
+      float32x4x2_t a23 = vtrnq_f32(r2, r3);
+      float* zp = zBase + r * cols + c;
+      vst1q_f32(zp + 0 * cols, vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0])));
+      vst1q_f32(zp + 1 * cols, vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1])));
+      vst1q_f32(zp + 2 * cols, vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0])));
+      vst1q_f32(zp + 3 * cols, vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1])));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 4; ++k) {
+        zBase[(r + k) * cols + c] = applyScalar(tp[k], sv);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], sv);
+    }
+  }
+}
+#endif
+
+template <typename T, StridedBinOp_ Op>
+static void binary1DLastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  const auto* xShapeInfo = x.shapeInfo();
+  const int rank = shape::rank(xShapeInfo);
+  const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType lastDim = y.lengthOf();
+  const sd::LongType totalElems = z.lengthOf();
+  if (rank <= 0 || lastDim <= 0 || totalElems <= 0 || (totalElems % lastDim) != 0) return;
+  const T* xBase = reinterpret_cast<const T*>(x.buffer());
+  const T* yBase = reinterpret_cast<const T*>(y.buffer());
+  T* zBase = reinterpret_cast<T*>(z.buffer());
+  if (xBase == nullptr || yBase == nullptr || zBase == nullptr) return;
+
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
+  // Fast AVX2 8x8 / NEON 4x4 register-tiled transpose + 1D-last broadcast when x is a 2D-inner
+  // transposed view [..., rows, cols] with strides (..., 1, tColStride) and y is dense [..., cols]
+  // (e.g. Piper dp.flows permute(0,2,1) -> multiply(x, x_mask[1,1,256])).
+  if constexpr (std::is_same<T, float>::value) {
+    if (rank >= 2 && xBase != zBase && yBase != zBase) {
+      const sd::LongType rows2d = xShape[rank - 2];
+      const sd::LongType cols2d = xShape[rank - 1];
+      if (cols2d == lastDim && rows2d >= 8 && cols2d >= 8 &&
+          xStride[rank - 2] == 1 && xStride[rank - 1] >= rows2d) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        const bool simdOk = bfHasAvx2_();
+#else
+        const bool simdOk = true;
+#endif
+        if (simdOk) {
+          const sd::LongType sliceElems = rows2d * cols2d;
+          const sd::LongType numSlices = totalElems / sliceElems;
+          const int batchRank = rank - 2;
+          const sd::LongType tColStride = xStride[rank - 1];
+          auto runSlice = [&](const float* tS, float* zS, sd::LongType r0, sd::LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            transpose2d1DLastSliceAvx2F32_<Op, false>(tS, yBase, zS, r0, r1, cols2d, tColStride);
+#else
+            transpose2d1DLastSliceNeonF32_<Op, false>(tS, yBase, zS, r0, r1, cols2d, tColStride);
+#endif
+          };
+          if (numSlices == 1) {
+            const sd::LongType rowBlocks = (rows2d + 7) / 8;
+            const int nW = (totalElems >= 16384 && rowBlocks >= 2)
+                               ? static_cast<int>(std::min<sd::LongType>(rowBlocks, bfPhysicalThreads_(totalElems, 8192)))
+                               : 1;
+            bool ranSpin = false;
+            if (nW >= 2) {
+              struct Trans1DCtx {
+                decltype(&runSlice) fn;
+                const float* tS;
+                float* zS;
+                sd::LongType rows2d;
+                int workers;
+              } tctx{&runSlice, xBase, zBase, rows2d, nW};
+              auto taskFn = +[](int tid, void* raw) {
+                auto* c = static_cast<Trans1DCtx*>(raw);
+                const sd::LongType blk = (c->rows2d + 7) / 8;
+                const sd::LongType b0 = (static_cast<sd::LongType>(tid) * blk) / c->workers;
+                const sd::LongType b1 = (static_cast<sd::LongType>(tid + 1) * blk) / c->workers;
+                const sd::LongType r0 = std::min<sd::LongType>(c->rows2d, b0 * 8);
+                const sd::LongType r1 = std::min<sd::LongType>(c->rows2d, b1 * 8);
+                if (r0 < r1) (*c->fn)(c->tS, c->zS, r0, r1);
+              };
+              ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                            ? sd::detail::tryRunCpuDecodeSpinTasks(nW, taskFn, &tctx)
+                            : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                               sd::detail::tryRunCpuWideSpinTasks(nW, taskFn, &tctx));
+            }
+            if (!ranSpin) runSlice(xBase, zBase, 0, rows2d);
+            return;
+          }
+          sd::LongType coords[SD_MAX_RANK];
+          for (sd::LongType sl = 0; sl < numSlices; ++sl) {
+            INDEX2COORDS(sl, batchRank, xShape, coords);
+            sd::LongType tOff = 0;
+            for (int d = 0; d < batchRank; ++d) tOff += coords[d] * xStride[d];
+            runSlice(xBase + tOff, zBase + sl * sliceElems, 0, rows2d);
+          }
+          return;
+        }
+      }
+    }
+  }
+#endif
+
+  const sd::LongType numRows = totalElems / lastDim;
+  const int outerRank = rank - 1;
+  const sd::LongType xInnerStride = xStride[rank - 1];
+  for (sd::LongType row = 0; row < numRows; ++row) {
+    sd::LongType xOff = 0;
+    if (outerRank > 0) {
+      sd::LongType rem = row;
+      for (int d = outerRank - 1; d >= 0; --d) {
+        const sd::LongType dim = xShape[d];
+        const sd::LongType coord = (dim > 1) ? (rem % dim) : 0;
+        rem = (dim > 1) ? (rem / dim) : rem;
+        xOff += coord * xStride[d];
+      }
+    }
+    const T* xr = xBase + xOff;
+    T* zr = zBase + row * lastDim;
+    if (xInnerStride == 1) {
+      for (sd::LongType i = 0; i < lastDim; ++i) {
+        if constexpr (Op == StridedBinOp_::ADD) zr[i] = xr[i] + yBase[i];
+        else if constexpr (Op == StridedBinOp_::SUB) zr[i] = xr[i] - yBase[i];
+        else if constexpr (Op == StridedBinOp_::MUL) zr[i] = xr[i] * yBase[i];
+        else zr[i] = sd::math::sd_quotient<T>(xr[i], yBase[i]);
+      }
+    } else {
+      for (sd::LongType i = 0; i < lastDim; ++i) {
+        const T xv = xr[i * xInnerStride];
+        if constexpr (Op == StridedBinOp_::ADD) zr[i] = xv + yBase[i];
+        else if constexpr (Op == StridedBinOp_::SUB) zr[i] = xv - yBase[i];
+        else if constexpr (Op == StridedBinOp_::MUL) zr[i] = xv * yBase[i];
+        else zr[i] = sd::math::sd_quotient<T>(xv, yBase[i]);
+      }
+    }
+  }
+}
+
+template <typename T>
+static void add1DLastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  binary1DLastStrided_<T, StridedBinOp_::ADD>(x, y, z);
+}
+template <typename T>
+static void sub1DLastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  binary1DLastStrided_<T, StridedBinOp_::SUB>(x, y, z);
+}
+template <typename T>
+static void mul1DLastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  binary1DLastStrided_<T, StridedBinOp_::MUL>(x, y, z);
+}
+template <typename T>
+static void div1DLastStrided_(NDArray& x, NDArray& y, NDArray& z) {
+  binary1DLastStrided_<T, StridedBinOp_::DIV>(x, y, z);
+}
+
+template <StridedBinOp_ Op, bool SwapXY>
+static void scalarStridedF32Impl_(NDArray& x, float sv, NDArray& z) {
+  const auto* xShapeInfo = x.shapeInfo();
+  const int rank = shape::rank(xShapeInfo);
+  const sd::LongType* xShape = shape::shapeOf(xShapeInfo);
+  const sd::LongType* xStride = shape::stride(xShapeInfo);
+  const sd::LongType totalElems = z.lengthOf();
+  const float* xBase = reinterpret_cast<const float*>(x.buffer());
+  float* zBase = reinterpret_cast<float*>(z.buffer());
+  if (rank <= 0 || totalElems <= 0 || xBase == nullptr || zBase == nullptr) return;
+
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
+  if (rank >= 2 && xBase != zBase) {
+    const sd::LongType rows2d = xShape[rank - 2];
+    const sd::LongType cols2d = xShape[rank - 1];
+    if (rows2d >= 8 && cols2d >= 8 && xStride[rank - 2] == 1 && xStride[rank - 1] >= rows2d) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      const bool simdOk = bfHasAvx2_();
+#else
+      const bool simdOk = true;
+#endif
+      if (simdOk) {
+        const sd::LongType sliceElems = rows2d * cols2d;
+        const sd::LongType numSlices = totalElems / sliceElems;
+        const int batchRank = rank - 2;
+        const sd::LongType tColStride = xStride[rank - 1];
+        auto runSlice = [&](const float* tS, float* zS, sd::LongType r0, sd::LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          transpose2dScalarSliceAvx2F32_<Op, SwapXY>(tS, sv, zS, r0, r1, cols2d, tColStride);
+#else
+          transpose2dScalarSliceNeonF32_<Op, SwapXY>(tS, sv, zS, r0, r1, cols2d, tColStride);
+#endif
+        };
+        if (numSlices == 1) {
+          const sd::LongType rowBlocks = (rows2d + 7) / 8;
+          const int nW = (totalElems >= 16384 && rowBlocks >= 2)
+                             ? static_cast<int>(std::min<sd::LongType>(rowBlocks, bfPhysicalThreads_(totalElems, 8192)))
+                             : 1;
+          bool ranSpin = false;
+          if (nW >= 2) {
+            struct TransScCtx {
+              decltype(&runSlice) fn;
+              const float* tS;
+              float* zS;
+              sd::LongType rows2d;
+              int workers;
+            } tctx{&runSlice, xBase, zBase, rows2d, nW};
+            auto taskFn = +[](int tid, void* raw) {
+              auto* c = static_cast<TransScCtx*>(raw);
+              const sd::LongType blk = (c->rows2d + 7) / 8;
+              const sd::LongType b0 = (static_cast<sd::LongType>(tid) * blk) / c->workers;
+              const sd::LongType b1 = (static_cast<sd::LongType>(tid + 1) * blk) / c->workers;
+              const sd::LongType r0 = std::min<sd::LongType>(c->rows2d, b0 * 8);
+              const sd::LongType r1 = std::min<sd::LongType>(c->rows2d, b1 * 8);
+              if (r0 < r1) (*c->fn)(c->tS, c->zS, r0, r1);
+            };
+            ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                          ? sd::detail::tryRunCpuDecodeSpinTasks(nW, taskFn, &tctx)
+                          : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                             sd::detail::tryRunCpuWideSpinTasks(nW, taskFn, &tctx));
+          }
+          if (!ranSpin) runSlice(xBase, zBase, 0, rows2d);
+          return;
+        }
+        sd::LongType coords[SD_MAX_RANK];
+        for (sd::LongType sl = 0; sl < numSlices; ++sl) {
+          INDEX2COORDS(sl, batchRank, xShape, coords);
+          sd::LongType tOff = 0;
+          for (int d = 0; d < batchRank; ++d) tOff += coords[d] * xStride[d];
+          runSlice(xBase + tOff, zBase + sl * sliceElems, 0, rows2d);
+        }
+        return;
+      }
+    }
+  }
+#endif
+
+  const sd::LongType lastDim = xShape[rank - 1];
+  const sd::LongType numRows = totalElems / lastDim;
+  const int outerRank = rank - 1;
+  const sd::LongType xInnerStride = xStride[rank - 1];
+  for (sd::LongType row = 0; row < numRows; ++row) {
+    sd::LongType xOff = 0;
+    if (outerRank > 0) {
+      sd::LongType rem = row;
+      for (int d = outerRank - 1; d >= 0; --d) {
+        const sd::LongType dim = xShape[d];
+        const sd::LongType coord = (dim > 1) ? (rem % dim) : 0;
+        rem = (dim > 1) ? (rem / dim) : rem;
+        xOff += coord * xStride[d];
+      }
+    }
+    const float* xr = xBase + xOff;
+    float* zr = zBase + row * lastDim;
+    for (sd::LongType i = 0; i < lastDim; ++i) {
+      const float xv = xr[i * xInnerStride];
+      if constexpr (Op == StridedBinOp_::ADD) zr[i] = xv + sv;
+      else if constexpr (Op == StridedBinOp_::MUL) zr[i] = xv * sv;
+      else if constexpr (Op == StridedBinOp_::SUB) zr[i] = SwapXY ? (sv - xv) : (xv - sv);
+      else zr[i] = SwapXY ? (sv / xv) : (xv / sv);
+    }
+  }
+}
+
+SD_LIB_HIDDEN void fusedScalarStridedF32(NDArray& x, float scalar, NDArray& z, int opCode, bool swapXY) {
+  if (opCode == 0) scalarStridedF32Impl_<StridedBinOp_::ADD, false>(x, scalar, z);
+  else if (opCode == 2) scalarStridedF32Impl_<StridedBinOp_::MUL, false>(x, scalar, z);
+  else if (opCode == 1) {
+    if (swapXY) scalarStridedF32Impl_<StridedBinOp_::SUB, true>(x, scalar, z);
+    else scalarStridedF32Impl_<StridedBinOp_::SUB, false>(x, scalar, z);
+  } else {
+    if (swapXY) scalarStridedF32Impl_<StridedBinOp_::DIV, true>(x, scalar, z);
+    else scalarStridedF32Impl_<StridedBinOp_::DIV, false>(x, scalar, z);
+  }
+}
+
 void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
   const sd::LongType lastDim = y.lengthOf();
   // Guard lastDim before the division to avoid UB (divide-by-zero) on empty arrays.
@@ -2175,6 +2659,10 @@ void fusedAdd1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), add1DLastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), add1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
@@ -2186,6 +2674,10 @@ void fusedSubtract1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), sub1DLastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), subtract1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
@@ -2198,6 +2690,10 @@ void fusedMultiply1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), mul1DLastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), multiply1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
@@ -2209,6 +2705,10 @@ void fusedDivide1DLast(NDArray& x, NDArray& y, NDArray& z) {
   void* yBuf = y.buffer();
   void* zBuf = z.buffer();
   if (xBuf == nullptr || yBuf == nullptr || zBuf == nullptr || numRows == 0) return;
+  if (!shape::isDenseRowMajor(x.shapeInfo())) {
+    BUILD_SINGLE_SELECTOR(x.dataType(), div1DLastStrided_, (x, y, z), SD_COMMON_TYPES);
+    return;
+  }
   BUILD_SINGLE_SELECTOR(x.dataType(), divide1DLast_, (xBuf, yBuf, zBuf, numRows, lastDim), SD_COMMON_TYPES);
 }
 
