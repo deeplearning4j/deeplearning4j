@@ -1520,6 +1520,7 @@ SD_KERNEL void gdnChunkIntraKernel(
     typename simdOps::AggregateType<T>::type* __restrict__ MU0,
     typename simdOps::AggregateType<T>::type* __restrict__ Qeff,
     typename simdOps::AggregateType<T>::type* __restrict__ lcgOut,
+    const LongType* __restrict__ actualLen,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType nC,
     LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
@@ -1535,7 +1536,11 @@ SD_KERNEL void gdnChunkIntraKernel(
     const int b   = bh / (int)H;
     const int h   = bh % (int)H;
     const int t0  = c * GDN_CHUNK;
-    const int tt  = (int)min((LongType)GDN_CHUNK, L - (LongType)t0);  // valid tokens in this chunk
+    const LongType effL = (actualLen != nullptr)
+        ? max(static_cast<LongType>(0), min(L, *actualLen))
+        : L;
+    if (static_cast<LongType>(t0) >= effL) return;
+    const int tt  = (int)min((LongType)GDN_CHUNK, effL - (LongType)t0);  // active tokens in this chunk
     const int tid = threadIdx.x;  // 0..255
 
     extern __shared__ char smem_raw[];
@@ -1795,17 +1800,20 @@ SD_KERNEL void gdnChunkIntraKernel(
 // ---------------------------------------------------------------------------
 template<typename T>
 SD_KERNEL void gdnChunkScanKernel(
-    const T*     __restrict__ k,        // [B,L,H,Dk]
+    const T*     __restrict__ q,        // [B,L,H_qk,Dk] (for padded tail readout t >= effL)
+    const T*     __restrict__ k,        // [B,L,H_qk,Dk]
     const typename simdOps::AggregateType<T>::type* __restrict__ Kt,
     const typename simdOps::AggregateType<T>::type* __restrict__ U0,
     const typename simdOps::AggregateType<T>::type* __restrict__ MU0,
     const typename simdOps::AggregateType<T>::type* __restrict__ Qeff,
     const typename simdOps::AggregateType<T>::type* __restrict__ lcgIn,
+    const LongType* __restrict__ actualLen,
     const typename simdOps::AggregateType<T>::type* __restrict__ stateIn,
     typename simdOps::AggregateType<T>::type* __restrict__ stateOut,
     T*           __restrict__ y,        // [B,L,H,Dv]
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType nC, LongType qkGroup,
+    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType yS0, LongType yS1, LongType yS2, LongType yS3)
 {
@@ -1816,6 +1824,9 @@ SD_KERNEL void gdnChunkScanKernel(
     const int h   = bh % (int)H;
     const int dv0 = blk * GDN_DV_BLK;
     const int tid = threadIdx.x;  // 0..255
+    const LongType effL = (actualLen != nullptr)
+        ? max(static_cast<LongType>(0), min(L, *actualLen))
+        : L;
 
     // State slice in shared memory: [DV_BLK][Dk+4] for this (b,h,dv_block)
     // +4 pad to avoid bank conflicts in Dk=64/128 accesses
@@ -1840,85 +1851,108 @@ SD_KERNEL void gdnChunkScanKernel(
 
     for (int c = 0; c < (int)nC; ++c) {
         const int t0 = c * GDN_CHUNK;
-        const int tt = (int)min((LongType)GDN_CHUNK, L - (LongType)t0);
+        const int tv = (int)min((LongType)GDN_CHUNK, L - (LongType)t0);
+        const int tt = (int)max((LongType)0, min((LongType)tv, effL - (LongType)t0));
         const LongType chunk_off = ((LongType)b * H + h) * nC * GDN_CHUNK + (LongType)c * GDN_CHUNK;
         const LongType io_off   = (((LongType)b * H + h) * nC + c) * (LongType)GDN_CHUNK;
 
-        // Load lcg and r for this chunk
-        if (tid < GDN_CHUNK)
-            lcg_s[tid] = lcgIn[chunk_off + tid];
-        __syncthreads();
+        if (tt > 0) {
+            // Load lcg and r for this chunk
+            if (tid < GDN_CHUNK)
+                lcg_s[tid] = lcgIn[chunk_off + tid];
+            __syncthreads();
 
-        const AccT lcgLast = lcg_s[GDN_CHUNK - 1];
-        if (tid < GDN_CHUNK)
-            r_s[tid] = reproducible::exp<AccT>(
-                reproducible::subtract<AccT>(lcgLast, lcg_s[tid]));
-        __syncthreads();
+            const AccT lcgLast = lcg_s[GDN_CHUNK - 1];
+            if (tid < GDN_CHUNK)
+                r_s[tid] = reproducible::exp<AccT>(
+                    reproducible::subtract<AccT>(lcgLast, lcg_s[tid]));
+            __syncthreads();
 
-        // ---- U[i,dv] = U0[i,dv] - Kt[i,:].S[dv,:] ;  y[i,dv] = MU0[i,dv] + Qeff[i,:].S[dv,:] ----
-        // Thread coverage: C * DV_BLK outputs = 64*32 = 2048; 256 threads -> 8 each
-        for (int p = tid; p < GDN_CHUNK * GDN_DV_BLK; p += 256) {
-            const int i  = p / GDN_DV_BLK;
-            const int dv = p % GDN_DV_BLK;
+            // ---- U[i,dv] = U0[i,dv] - Kt[i,:].S[dv,:] ;  y[i,dv] = MU0[i,dv] + Qeff[i,:].S[dv,:] ----
+            // Thread coverage: C * DV_BLK outputs = 64*32 = 2048; 256 threads -> 8 each
+            for (int p = tid; p < GDN_CHUNK * GDN_DV_BLK; p += 256) {
+                const int i  = p / GDN_DV_BLK;
+                const int dv = p % GDN_DV_BLK;
 
-            // dot products with state row S_s[dv][:]
-            AccT accU = static_cast<AccT>(0);
-            AccT accY = static_cast<AccT>(0);
-            for (LongType dk = 0; dk < Dk; ++dk) {
-                const AccT stateValue = S_s[dv * (128 + 4) + dk];
-                accU = reproducible::add<AccT>(
-                    accU, reproducible::multiply<AccT>(
-                        Kt[io_off * Dk + (LongType)i * Dk + dk], stateValue));
-                accY = reproducible::add<AccT>(
-                    accY, reproducible::multiply<AccT>(
-                        Qeff[io_off * Dk + (LongType)i * Dk + dk], stateValue));
-            }
-            const AccT u0v = U0[io_off * Dv + (LongType)i * Dv + (dv0 + dv)];
-            const AccT mu0v = MU0[io_off * Dv + (LongType)i * Dv + (dv0 + dv)];
-
-            U_s[i * (GDN_DV_BLK + 4) + dv] =
-                reproducible::subtract<AccT>(u0v, accU);
-
-            if (i < tt) {
-                const AccT outputValue = reproducible::add<AccT>(mu0v, accY);
-                const LongType yidx = (LongType)b * yS0 + (LongType)(t0 + i) * yS1
-                                     + (LongType)h * yS2 + (LongType)(dv0 + dv) * yS3;
-                y[yidx] = static_cast<T>(outputValue);
-            }
-        }
-        __syncthreads();
-
-        // ---- S[dv,dk] = exp(lcg_last)*S[dv,dk] + sum_i r[i]*U[i,dv]*k[i,dk] ----
-        // Stage k tokens into kst_s [C][Dk+4] in 64-wide d-tiles
-        const AccT gateScale = reproducible::exp<AccT>(lcgLast);
-
-        for (LongType dt = 0; dt < Dk; dt += 64) {
-            const LongType tile_w = min((LongType)64, Dk - dt);
-            for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
-                const int i  = p / 64;
-                const int dd = p % 64;
-                AccT keyValue = static_cast<AccT>(0);
-                if (i < tt && (LongType)dd < tile_w) {
-                    const LongType kidx = (LongType)b * kS0 + (LongType)(t0 + i) * kS1
-                                         + (LongType)(h / qkGroup) * kS2 + (dt + dd) * kS3;
-                    keyValue = static_cast<AccT>(k[kidx]);
+                // dot products with state row S_s[dv][:]
+                AccT accU = static_cast<AccT>(0);
+                AccT accY = static_cast<AccT>(0);
+                for (LongType dk = 0; dk < Dk; ++dk) {
+                    const AccT stateValue = S_s[dv * (128 + 4) + dk];
+                    accU = reproducible::add<AccT>(
+                        accU, reproducible::multiply<AccT>(
+                            Kt[io_off * Dk + (LongType)i * Dk + dk], stateValue));
+                    accY = reproducible::add<AccT>(
+                        accY, reproducible::multiply<AccT>(
+                            Qeff[io_off * Dk + (LongType)i * Dk + dk], stateValue));
                 }
-                kst_s[i * (128 + 4) + dd] = keyValue;
+                const AccT u0v = U0[io_off * Dv + (LongType)i * Dv + (dv0 + dv)];
+                const AccT mu0v = MU0[io_off * Dv + (LongType)i * Dv + (dv0 + dv)];
+
+                U_s[i * (GDN_DV_BLK + 4) + dv] =
+                    reproducible::subtract<AccT>(u0v, accU);
+
+                if (i < tt) {
+                    const AccT outputValue = reproducible::add<AccT>(mu0v, accY);
+                    const LongType yidx = (LongType)b * yS0 + (LongType)(t0 + i) * yS1
+                                         + (LongType)h * yS2 + (LongType)(dv0 + dv) * yS3;
+                    y[yidx] = static_cast<T>(outputValue);
+                }
             }
             __syncthreads();
 
-            for (int p = tid; p < GDN_DV_BLK * 64; p += 256) {
-                const int dv = p / 64;
-                const int dd = p % 64;
-                AccT acc = reproducible::multiply<AccT>(
-                    gateScale, S_s[dv * (128 + 4) + (dt + dd)]);
-                for (int i = 0; i < tt; ++i) {
-                    acc = reproducible::add<AccT>(
-                        acc, reproducible::multiply<AccT>(
-                            r_s[i], reproducible::multiply<AccT>(
-                                U_s[i * (GDN_DV_BLK + 4) + dv], kst_s[i * (128 + 4) + dd])));
+            // ---- S[dv,dk] = exp(lcg_last)*S[dv,dk] + sum_i r[i]*U[i,dv]*k[i,dk] ----
+            // Stage k tokens into kst_s [C][Dk+4] in 64-wide d-tiles
+            const AccT gateScale = reproducible::exp<AccT>(lcgLast);
+
+            for (LongType dt = 0; dt < Dk; dt += 64) {
+                const LongType tile_w = min((LongType)64, Dk - dt);
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p / 64;
+                    const int dd = p % 64;
+                    AccT keyValue = static_cast<AccT>(0);
+                    if (i < tt && (LongType)dd < tile_w) {
+                        const LongType kidx = (LongType)b * kS0 + (LongType)(t0 + i) * kS1
+                                             + (LongType)(h / qkGroup) * kS2 + (dt + dd) * kS3;
+                        keyValue = static_cast<AccT>(k[kidx]);
+                    }
+                    kst_s[i * (128 + 4) + dd] = keyValue;
                 }
-                S_s[dv * (128 + 4) + (dt + dd)] = acc;
+                __syncthreads();
+
+                for (int p = tid; p < GDN_DV_BLK * 64; p += 256) {
+                    const int dv = p / 64;
+                    const int dd = p % 64;
+                    AccT acc = reproducible::multiply<AccT>(
+                        gateScale, S_s[dv * (128 + 4) + (dt + dd)]);
+                    for (int i = 0; i < tt; ++i) {
+                        acc = reproducible::add<AccT>(
+                            acc, reproducible::multiply<AccT>(
+                                r_s[i], reproducible::multiply<AccT>(
+                                    U_s[i * (GDN_DV_BLK + 4) + dv], kst_s[i * (128 + 4) + dd])));
+                    }
+                    S_s[dv * (128 + 4) + (dt + dd)] = acc;
+                }
+                __syncthreads();
+            }
+        }
+
+        // Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L)
+        if (tt < tv) {
+            for (int p = tid; p < (tv - tt) * GDN_DV_BLK; p += 256) {
+                const int i  = tt + p / GDN_DV_BLK;
+                const int dv = p % GDN_DV_BLK;
+                AccT accY = static_cast<AccT>(0);
+                for (LongType dk = 0; dk < Dk; ++dk) {
+                    const LongType qidx = (LongType)b * qS0 + (LongType)(t0 + i) * qS1
+                                         + (LongType)(h / qkGroup) * qS2 + dk * qS3;
+                    accY = reproducible::add<AccT>(
+                        accY, reproducible::multiply<AccT>(
+                            static_cast<AccT>(q[qidx]), S_s[dv * (128 + 4) + dk]));
+                }
+                const LongType yidx = (LongType)b * yS0 + (LongType)(t0 + i) * yS1
+                                     + (LongType)h * yS2 + (LongType)(dv0 + dv) * yS3;
+                y[yidx] = static_cast<T>(accY);
             }
             __syncthreads();
         }
@@ -2045,6 +2079,7 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     float* __restrict__ MU0,
     float* __restrict__ Qeff,
     float* __restrict__ lcgOut,
+    const LongType* __restrict__ actualLen,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType nC,
     LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
@@ -2060,7 +2095,11 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     const int b   = bh / static_cast<int>(H);
     const int h   = bh % static_cast<int>(H);
     const int t0  = c * GDN_CHUNK;
-    const int tt  = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+    const LongType effL = (actualLen != nullptr)
+        ? max(static_cast<LongType>(0), min(L, *actualLen))
+        : L;
+    if (static_cast<LongType>(t0) >= effL) return;
+    const int tt  = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), effL - static_cast<LongType>(t0)));
     const int tid = threadIdx.x;  // 0..255
     const int warpId = tid >> 5;  // 0..7
     const int lane   = tid & 31;  // 0..31
@@ -2534,18 +2573,21 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
 
 template <typename T>
 SD_KERNEL void gdnChunkScanMmaKernel(
+    const T* __restrict__ q,
     const T* __restrict__ k,
     const float* __restrict__ Kt,
     const float* __restrict__ U0,
     const float* __restrict__ MU0,
     const float* __restrict__ Qeff,
     const float* __restrict__ lcgIn,
+    const LongType* __restrict__ actualLen,
     const float* __restrict__ stateIn,
     float* __restrict__ stateOut,
     T* __restrict__ y,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType nC,
     LongType qkGroup,
+    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
     LongType yS0, LongType yS1, LongType yS2, LongType yS3)
 {
@@ -2561,6 +2603,9 @@ SD_KERNEL void gdnChunkScanMmaKernel(
     const int lane   = tid & 31;  // 0..31
     const int g      = lane >> 2; // 0..7
     const int t      = lane & 3;  // 0..3
+    const LongType effL = (actualLen != nullptr)
+        ? max(static_cast<LongType>(0), min(L, *actualLen))
+        : L;
 
     // 4x2 warp layout for U and y ([64, 32])
     const int wm42 = warpId >> 1;  // 0..3 (16 rows of i)
@@ -2587,32 +2632,35 @@ SD_KERNEL void gdnChunkScanMmaKernel(
     }
     __syncthreads();
 
+    const T* q_bh = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(h / qkGroup) * qS2;
     const T* k_bh = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(h / qkGroup) * kS2;
     T* y_bh       = y + static_cast<LongType>(b) * yS0 + static_cast<LongType>(h) * yS2;
+    const int iBase  = wm42 * 16;
+    const int dvBase = wn42 * 16;
 
     for (int c = 0; c < static_cast<int>(nC); ++c) {
         const int t0 = c * GDN_CHUNK;
-        const int tt = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+        const int tv = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+        const int tt = static_cast<int>(max(static_cast<LongType>(0), min(static_cast<LongType>(tv), effL - static_cast<LongType>(t0))));
         const LongType chunk_off = (static_cast<LongType>(b) * H + h) * nC * GDN_CHUNK
                                  + static_cast<LongType>(c) * GDN_CHUNK;
         const LongType io_off = ((static_cast<LongType>(b) * H + h) * nC + c) * static_cast<LongType>(GDN_CHUNK);
 
-        if (tid < GDN_CHUNK) {
-            lcg_s[tid] = lcgIn[chunk_off + tid];
-        }
-        __syncthreads();
+        if (tt > 0) {
+            if (tid < GDN_CHUNK) {
+                lcg_s[tid] = lcgIn[chunk_off + tid];
+            }
+            __syncthreads();
 
-        const float lcgLast = lcg_s[GDN_CHUNK - 1];
-        const float gateScale = expf(lcgLast);
-        if (tid < GDN_CHUNK) {
-            r_s[tid] = expf(lcgLast - lcg_s[tid]);
-        }
-        __syncthreads();
+            const float lcgLast = lcg_s[GDN_CHUNK - 1];
+            const float gateScale = expf(lcgLast);
+            if (tid < GDN_CHUNK) {
+                r_s[tid] = expf(lcgLast - lcg_s[tid]);
+            }
+            __syncthreads();
 
-        // ---- B1: U_scaled[i, dv] = r[i] * (U0[i, dv] - Kt[i, :] . S[dv, :]) ----
-        float accU[2][4] = {};
-        const int iBase = wm42 * 16;
-        const int dvBase = wn42 * 16;
+            // ---- B1: U_scaled[i, dv] = r[i] * (U0[i, dv] - Kt[i, :] . S[dv, :]) ----
+            float accU[2][4] = {};
         for (LongType dt = 0; dt < Dk; dt += 64) {
             const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
             if (tw == 64 && (Dk & 3) == 0) {
@@ -2780,6 +2828,57 @@ SD_KERNEL void gdnChunkScanMmaKernel(
             }
             __syncthreads();
         }
+        }  // end if (tt > 0)
+
+        // ---- B4: Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L) ----
+        if (tt < tv) {
+            float accPad[2][4] = {};
+            for (LongType dt = 0; dt < Dk; dt += 64) {
+                const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p >> 6;
+                    const int dd = p & 63;
+                    float qv = 0.0f;
+                    if (i >= tt && i < tv && dd < tw) {
+                        qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                    }
+                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = qv;
+                }
+                __syncthreads();
+
+                for (int kk = 0; kk < tw; kk += 8) {
+                    const GdnFragA af = gdnPackFragA<kDual>(
+                        tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)],
+                        tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)],
+                        tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)],
+                        tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int dv = dvBase + nt * 8 + g;
+                        gdnMmaAccum<kDual>(accPad[nt], af,
+                                           S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                           S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                    }
+                }
+                __syncthreads();
+            }
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+                const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                     dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int row = rows[e];
+                    const int dv  = dvs[e];
+                    if (row >= tt && row < tv) {
+                        y_bh[static_cast<LongType>(t0 + row) * yS1 + static_cast<LongType>(dv0 + dv) * yS3] =
+                            static_cast<T>(accPad[nt][e]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
     }
 
     // Write final recurrent state slice back to stateOut
@@ -2801,6 +2900,7 @@ static void launchGatedDeltaRuleChunked(
     const T* betaArr, const T* gateArr,
     const T* dtBias, LongType dtBiasS0,
     const T* ssmA, LongType ssmAS0,
+    const LongType* actualLenDevice,
     typename simdOps::AggregateType<T>::type* workingStateIn,
     typename simdOps::AggregateType<T>::type* workingStateOut,
     T* out,
@@ -2857,7 +2957,7 @@ static void launchGatedDeltaRuleChunked(
             }
             gdnChunkIntraMmaKernel<T><<<gridA, intraDims.y, launchSmemAMma, stream>>>(
                 q, k, v, betaArr, gateArr, dtBias, dtBiasS0, ssmA, ssmAS0,
-                d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+                d_Kt, d_U0, d_MU0, d_Qeff, d_lcg, actualLenDevice,
                 B, L, H, Dk, Dv, nC,
                 qkGroup, qS0, qS1, qS2, qS3,
                 kS0, kS1, kS2, kS3,
@@ -2879,9 +2979,10 @@ static void launchGatedDeltaRuleChunked(
                 THROW_EXCEPTION("gdnChunkScanMmaKernel shared-memory opt-in failed");
             }
             gdnChunkScanMmaKernel<T><<<gridB, scanDims.y, launchSmemBMma, stream>>>(
-                k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+                q, k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg, actualLenDevice,
                 workingStateIn, workingStateOut, out,
                 B, L, H, Dk, Dv, nC, qkGroup,
+                qS0, qS1, qS2, qS3,
                 kS0, kS1, kS2, kS3,
                 oS0, oS1, oS2, oS3);
             DebugHelper::checkGlobalErrorCode("gdnChunkScanMmaKernel failed");
@@ -2901,7 +3002,7 @@ static void launchGatedDeltaRuleChunked(
     }
     gdnChunkIntraKernel<T><<<gridA, intraDims.y, launchSmemA, stream>>>(
         q, k, v, betaArr, gateArr, dtBias, dtBiasS0, ssmA, ssmAS0,
-        d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+        d_Kt, d_U0, d_MU0, d_Qeff, d_lcg, actualLenDevice,
         B, L, H, Dk, Dv, nC,
         qkGroup, qS0, qS1, qS2, qS3,
         kS0, kS1, kS2, kS3,
@@ -2926,9 +3027,10 @@ static void launchGatedDeltaRuleChunked(
         THROW_EXCEPTION("gdnChunkScanKernel shared-memory opt-in failed");
     }
     gdnChunkScanKernel<T><<<gridB, scanDims.y, launchSmemB, stream>>>(
-        k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+        q, k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg, actualLenDevice,
         workingStateIn, workingStateOut, out,
         B, L, H, Dk, Dv, nC, qkGroup,
+        qS0, qS1, qS2, qS3,
         kS0, kS1, kS2, kS3,
         oS0, oS1, oS2, oS3);
     DebugHelper::checkGlobalErrorCode("gdnChunkScanKernel failed");
@@ -3066,7 +3168,7 @@ static void gatedDeltaRuleFromArrays(
     cudaDeviceGetAttribute(
         &maxSharedMemory, cudaDevAttrMaxSharedMemoryPerBlockOptin, deviceId);
     const bool useChunked = (L >= GDN_CHUNK)
-        && (actualLen == nullptr)
+        && (prefixOut == nullptr)
         && (D_v % GDN_DV_BLK == 0)
         && (D_k <= 128)
         && (chunkIntraSharedMemory <= static_cast<size_t>(maxSharedMemory))
@@ -3240,6 +3342,7 @@ static void gatedDeltaRuleFromArrays(
             reinterpret_cast<const T*>(beta->specialBuffer()),
             reinterpret_cast<const T*>(gate->specialBuffer()),
             dtBiasDevice, dtBiasS0, ssmADevice, ssmAS0,
+            actualLen != nullptr ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
             workingState, workingStateOut,
             reinterpret_cast<T*>(output->specialBuffer()),
             B, L, H, D_k, D_v,

@@ -458,6 +458,84 @@ public class TestGdnChunkedPrefill {
         );
     }
 
+    /**
+     * Parity test for chunked GDN prefill with device-side actualLen masking (L >= 64, prefixOut == null):
+     * verifies full length (actualLen == L), partial boundary + padded tail chunks (actualLen < L),
+     * short active prefix inside padded chunk (actualLen < 64), and zero active length (actualLen == 0)
+     * across FLOAT and BFLOAT16, including exact frozen-state readout on padded rows [actualLen .. L-1].
+     */
+    @ParameterizedTest(name = "Chunked actualLen {0} L={1} active={2}")
+    @MethodSource("chunkedActualLenParams")
+    public void testChunkedPrefillWithActualLenMasking(DataType dtype, int L, int activeLen, long seed) {
+        Nd4j.getRandom().setSeed(seed);
+        int B = 1, H = 6, Hqk = 2, Dk = 128, Dv = 128;
+        INDArray q    = Nd4j.randn(DataType.FLOAT, B, L, Hqk, Dk).muli(0.02f).castTo(dtype);
+        INDArray k    = Nd4j.randn(DataType.FLOAT, B, L, Hqk, Dk).muli(0.02f).castTo(dtype);
+        INDArray v    = Nd4j.randn(DataType.FLOAT, B, L, H, Dv).muli(0.05f).castTo(dtype);
+        INDArray beta = Nd4j.rand(DataType.FLOAT, B, L, H).subi(0.5f).castTo(dtype);
+        INDArray gate = Nd4j.randn(DataType.FLOAT, B, L, H).muli(0.3f).subi(0.5f).castTo(dtype);
+        INDArray st   = Nd4j.randn(DataType.FLOAT, B, H, Dk, Dv).muli(0.01f).castTo(dtype);
+        INDArray aLen = Nd4j.scalar(DataType.INT64, (long) activeLen);
+
+        INDArray[] actual = Nd4j.exec(new GatedDeltaRule(q, k, v, beta, gate, st, aLen));
+        assertFalse(actual[0].isNaN().any(), "chunked actualLen output contains NaN");
+        assertFalse(actual[1].isNaN().any(), "chunked actualLen state contains NaN");
+
+        // Reference: sequential path forced by slicing into 32-token pieces (< 64) with per-piece actualLen
+        int slice = 32;
+        INDArray refState = st.dup();
+        int pieces = (L + slice - 1) / slice;
+        INDArray[] refOuts = new INDArray[pieces];
+        for (int i = 0; i < pieces; ++i) {
+            int t0 = i * slice;
+            int t1 = Math.min(L, t0 + slice);
+            int pieceActive = Math.max(0, Math.min(t1 - t0, activeLen - t0));
+            INDArray qi = q.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray ki = k.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray vi = v.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray bi = beta.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray gi = gate.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray[] ri = Nd4j.exec(new GatedDeltaRule(qi, ki, vi, bi, gi, refState,
+                    Nd4j.scalar(DataType.INT64, (long) pieceActive)));
+            refOuts[i] = ri[0];
+            refState = ri[1];
+        }
+        INDArray refOut = Nd4j.concat(1, refOuts);
+
+        double outRelErr = relErr(actual[0].castTo(DataType.FLOAT), refOut.castTo(DataType.FLOAT));
+        double stRelErr  = relErr(actual[1].castTo(DataType.FLOAT), refState.castTo(DataType.FLOAT));
+        double tol = (dtype == DataType.FLOAT) ? 1e-4 : 1.5e-2;
+        System.out.printf("[actualLen %s L=%d active=%d] output relErr=%.2e state relErr=%.2e (tol=%.1e)%n",
+                dtype, L, activeLen, outRelErr, stRelErr, tol);
+
+        assertEquals(0.0, outRelErr, tol, dtype + " chunked actualLen output relErr=" + outRelErr);
+        assertEquals(0.0, stRelErr, tol, dtype + " chunked actualLen state relErr=" + stRelErr);
+    }
+
+    static Stream<Arguments> chunkedActualLenParams() {
+        return Stream.of(
+                Arguments.of(DataType.FLOAT,    256, 256, 202611L),
+                Arguments.of(DataType.FLOAT,    256, 150, 202612L),
+                Arguments.of(DataType.FLOAT,    128,  35, 202613L),
+                Arguments.of(DataType.FLOAT,    128,   0, 202614L),
+                Arguments.of(DataType.BFLOAT16, 256, 150, 202615L),
+                Arguments.of(DataType.BFLOAT16, 128,  35, 202616L)
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Helper
     // -------------------------------------------------------------------------

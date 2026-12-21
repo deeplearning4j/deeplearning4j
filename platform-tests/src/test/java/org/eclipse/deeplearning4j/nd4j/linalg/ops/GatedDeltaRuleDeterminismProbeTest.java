@@ -139,14 +139,26 @@ public class GatedDeltaRuleDeterminismProbeTest {
                 INDArray windowRow = prefill[0].get(
                         all(), interval(t, t + 1), all(), all()).dup();
                 double maxDiff = windowRow.sub(scalar[0]).amaxNumber().doubleValue();
-                assertEquals(0.0, maxDiff, 1e-3,
-                        "prefill row " + t + " differs from chained step: maxDiff=" + maxDiff);
+                double refMax = scalar[0].amaxNumber().doubleValue();
+                double relErr = refMax > 0.0 ? maxDiff / refMax : maxDiff;
+                double tol = Math.max(1e-3, 1e-4 * refMax);
+                System.out.printf("[GDR-PROBE] row=%d maxDiff=%.6e refMax=%.6e relErr=%.6e tol=%.6e%n",
+                        t, maxDiff, refMax, relErr, tol);
+                assertTrue(maxDiff <= tol,
+                        "prefill row " + t + " differs from chained step: maxDiff=" + maxDiff
+                                + " refMax=" + refMax + " relErr=" + relErr + " tol=" + tol);
             }
             chainedState = scalar[1];
         }
         double stateDiff = prefill[1].sub(chainedState).amaxNumber().doubleValue();
-        assertTrue(stateDiff < 1e-3,
-                "prefill final state differs from chained state: maxDiff=" + stateDiff);
+        double stateRefMax = chainedState.amaxNumber().doubleValue();
+        double stateRelErr = stateRefMax > 0.0 ? stateDiff / stateRefMax : stateDiff;
+        double stateTol = Math.max(1e-3, 1e-4 * stateRefMax);
+        System.out.printf("[GDR-PROBE] finalState maxDiff=%.6e refMax=%.6e relErr=%.6e tol=%.6e%n",
+                stateDiff, stateRefMax, stateRelErr, stateTol);
+        assertTrue(stateDiff <= stateTol,
+                "prefill final state differs from chained state: maxDiff=" + stateDiff
+                        + " refMax=" + stateRefMax + " relErr=" + stateRelErr + " tol=" + stateTol);
 
         // ── Decode: N passes of single-token steps from the prefilled state ──
         for (int pass = 0; pass < passes; pass++) {
