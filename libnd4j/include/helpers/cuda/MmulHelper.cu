@@ -1280,6 +1280,113 @@ bool MmulHelper::ltMatmulScaled(LaunchContext* context, const void* x, const voi
   return ltLaunchDeviceAlpha(*ltHandle, launch, entry, alphaDevice, betaDeviceZero, w, x, z, *context->getCudaStream());
 }
 
+bool MmulHelper::ltMatmulNvfp4(LaunchContext* context, const void* xFp4, const void* wFp4, void* z,
+                               const void* xScaleSwizzled, const void* wScaleSwizzled,
+                               LongType rows, LongType columns, LongType depth, DataType outputType,
+                               const float* alphaDevice, const float* betaDeviceZero,
+                               void* workspace, size_t workspaceBytes) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  if (zluda::isZludaRuntimeAvailable() || alphaDevice == nullptr || betaDeviceZero == nullptr) return false;
+  const int deviceId = AffinityManager::currentDeviceId();
+  if (ltDeviceSmMajor(deviceId) < 10) return false;
+  cudaDataType outputCudaType;
+  if (!sdToCudaDataType(outputType, outputCudaType)) return false;
+  auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
+  if (ltHandlePtr == nullptr) return false;
+  auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
+
+  LtMatmulDescriptors launch;
+  cublasStatus_t status = cublasLtMatmulDescCreate(&launch.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    const cublasLtPointerMode_t ptrMode = CUBLASLT_POINTER_MODE_DEVICE;
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptrMode,
+                                            sizeof(ptrMode));
+  }
+  const cublasOperation_t transposeW = CUBLAS_OP_T;
+  const cublasOperation_t noTranspose = CUBLAS_OP_N;
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW,
+                                            sizeof(transposeW));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
+                                            sizeof(noTranspose));
+  const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode,
+                                            sizeof(scaleMode));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode,
+                                            sizeof(scaleMode));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wScaleSwizzled,
+                                            sizeof(wScaleSwizzled));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xScaleSwizzled,
+                                            sizeof(xScaleSwizzled));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.a, CUDA_R_4F_E2M1, depth, columns, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.b, CUDA_R_4F_E2M1, depth, rows, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.c, outputCudaType, columns, rows, columns);
+  launch.status = status;
+  launch.valid = (status == CUBLAS_STATUS_SUCCESS);
+  if (!launch.valid) {
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulNvfp4 descriptor failed: status=%d rows=%lld columns=%lld depth=%lld out=%d",
+             static_cast<int>(status), static_cast<long long>(rows), static_cast<long long>(columns),
+             static_cast<long long>(depth), static_cast<int>(outputCudaType));
+    return false;
+  }
+
+  LtMatmulCacheKey key;
+  key.deviceId = deviceId;
+  key.M = static_cast<int>(rows);
+  key.N = static_cast<int>(columns);
+  key.K = static_cast<int>(depth);
+  key.aType = CUDA_R_4F_E2M1;
+  key.bType = CUDA_R_4F_E2M1;
+  key.cType = outputCudaType;
+  key.transA = CUBLAS_OP_T;
+  key.transB = CUBLAS_OP_N;
+  key.epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+  key.workspaceSizeHint = workspaceBytes;
+  key.graphCaptureEnabled = 0;
+  key.scaledOperands = 2;  // distinct from FP8 per-tensor scaledOperands=1
+  key.deterministic = 1;
+  key.ldc = 0;
+  key.alphaMode = 1;
+
+  LtMatmulAlgoCacheEntry entry;
+  bool selected = ltSelectAlgorithm(*ltHandle, key, launch, workspaceBytes, kLtReductionSchemes, entry);
+  if (!selected && kLtReductionSchemes != CUBLASLT_REDUCTION_SCHEME_MASK) {
+    key.deterministic = 0;
+    selected = ltSelectAlgorithm(*ltHandle, key, launch, workspaceBytes, CUBLASLT_REDUCTION_SCHEME_MASK, entry);
+  }
+  if (!selected) return false;
+  if (entry.workspaceSize > workspaceBytes) {
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulNvfp4 algo workspace %zu > avail %zu", entry.workspaceSize, workspaceBytes);
+    return false;
+  }
+  void* ws = (entry.workspaceSize > 0 && workspace != nullptr) ? workspace : nullptr;
+  const size_t wsBytes = ws != nullptr ? workspaceBytes : 0;
+  const cublasStatus_t runStatus = cublasLtMatmul(
+      *ltHandle, launch.operation, alphaDevice, wFp4, launch.a, xFp4, launch.b, betaDeviceZero, z, launch.c, z,
+      launch.c, &entry.algo, ws, wsBytes, *context->getCudaStream());
+  if (runStatus != CUBLAS_STATUS_SUCCESS) {
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulNvfp4 launch failed: status=%d rows=%lld columns=%lld depth=%lld",
+             static_cast<int>(runStatus), static_cast<long long>(rows), static_cast<long long>(columns),
+             static_cast<long long>(depth));
+    return false;
+  }
+  return true;
+#else
+  (void)context; (void)xFp4; (void)wFp4; (void)z; (void)xScaleSwizzled; (void)wScaleSwizzled;
+  (void)rows; (void)columns; (void)depth; (void)outputType; (void)alphaDevice; (void)betaDeviceZero;
+  (void)workspace; (void)workspaceBytes;
+  return false;
+#endif
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // MXK x KxN = MxN              -> actual sequence of axes doesn't matter
 template <typename T1, typename T2, typename T3>

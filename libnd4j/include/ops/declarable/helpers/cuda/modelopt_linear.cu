@@ -1624,6 +1624,294 @@ static bool modelOptLinearFusedPrefill(LaunchContext* context, NDArray* x, NDArr
   return false;
 }
 
+// ─── Wave 28: Blackwell sm_100+ native cuBLASLt NVFP4 (W4A4) prefill ─────────
+// Dynamically quantizes dense BF16/HALF prefill activations X [M, K] to NVFP4
+// (CUDA_R_4F_E2M1 + swizzled 128x4 VEC16_UE4M3 block scales), swizzles the
+// weight block scales W_scale [N, K/16] into cuBLASLt's 128x4 VEC16_UE4M3 tile
+// layout, and dispatches one cuBLASLt FP4 block-scaled Tensor Core GEMM with
+// device-side FP32 alpha = xGlobalScale * wGlobalScale.
+// All temporaries plus up to 32 MiB of cuBLASLt workspace live inside the
+// existing capture-safe per-(device, stream) prefill scratch slab (zero extra
+// VRAM). Controlled by ND4J_MODELOPT_NVFP4_PREFILL_W4A4:
+//   unset / auto : enabled on sm_100+ (Blackwell) for prefill rows >= 512
+//   "0" / "off"  : disabled (always use exact W4A16 BF16/FP16 path)
+//   "1" / "on"   : enabled on sm_100+ for rows >= 16 (allows unit/micro-bench)
+static int modelOptNvfp4PrefillW4a4Mode() {
+  static const int mode = []() -> int {
+    const char* env = std::getenv("ND4J_MODELOPT_NVFP4_PREFILL_W4A4");
+    if (env == nullptr || env[0] == '\0') return 2;  // auto: sm_100+ & rows >= 512
+    if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+        (env[0] == 'o' && env[1] == 'f')) {
+      return 0;
+    }
+    return 1;  // explicit enable: sm_100+ & rows >= 16
+  }();
+  return mode;
+}
+
+static SD_DEVICE SD_INLINE LongType moNvfp4Swizzle128x4Offset(LongType row, LongType sfCol, LongType paddedKBlocks) {
+  const LongType kTiles = paddedKBlocks >> 2;
+  const LongType tileIdx = (row >> 7) * kTiles + (sfCol >> 2);
+  return (tileIdx << 9) + ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (sfCol & 3);
+}
+
+template <typename X>
+SD_KERNEL static void modelOptQuantizeXToNvfp4AmaxKernel(const X* __restrict__ x, LongType totalVecs,
+                                                         uint32_t* __restrict__ amaxBitsOut) {
+  static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
+  const auto* xVec = reinterpret_cast<const uint4*>(x);
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  float localMax = 0.0f;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalVecs; idx += stride) {
+    const uint4 raw = xVec[idx];
+    alignas(16) X vals[8];
+    *reinterpret_cast<uint4*>(vals) = raw;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float a = fabsf(static_cast<float>(vals[i]));
+      if (isfinite(a) && a > localMax) localMax = a;
+    }
+  }
+  const unsigned int mask = 0xFFFFFFFFu;
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_down_sync(mask, localMax, offset);
+    if (other > localMax) localMax = other;
+  }
+  __shared__ float warpMax[32];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int numWarps = static_cast<int>(blockDim.x + 31) >> 5;
+  if (lane == 0) warpMax[warp] = localMax;
+  __syncthreads();
+  if (warp == 0) {
+    float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other = __shfl_down_sync(mask, bMax, offset);
+      if (other > bMax) bMax = other;
+    }
+    if (lane == 0 && bMax > 0.0f) {
+      atomicMax(amaxBitsOut, __float_as_uint(bMax));
+    }
+  }
+}
+
+template <typename X>
+SD_KERNEL static void modelOptQuantizeXToNvfp4BlockKernel(const X* __restrict__ x, const uint32_t* __restrict__ amaxBits,
+                                                          const float* __restrict__ wGlobalScalePtr,
+                                                          uint8_t* __restrict__ xFp4Out,
+                                                          uint8_t* __restrict__ xScaleSwizzledOut,
+                                                          float* __restrict__ alphaBetaOut, LongType rows,
+                                                          LongType paddedRows, LongType kBlocks,
+                                                          LongType paddedKBlocks) {
+  static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
+  const float xAmax = __uint_as_float(*amaxBits);
+  const float xGlobalScale = (xAmax > 0.0f && isfinite(xAmax)) ? (xAmax / (448.0f * 6.0f)) : 1.0f;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    const float wGlobalScale = modelOptScaleChecked(wGlobalScalePtr != nullptr ? *wGlobalScalePtr : 1.0f);
+    alphaBetaOut[0] = reproducible::multiply<float>(xGlobalScale, wGlobalScale);
+    alphaBetaOut[1] = 0.0f;
+  }
+
+  const float blockDenom = 6.0f * xGlobalScale;
+  const LongType totalPaddedBlocks = paddedRows * paddedKBlocks;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const auto* xVec = reinterpret_cast<const uint4*>(x);
+  auto* fp4Vec = reinterpret_cast<uint2*>(xFp4Out);
+
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalPaddedBlocks;
+       idx += stride) {
+    const LongType r = idx / paddedKBlocks;
+    const LongType b = idx % paddedKBlocks;
+    const LongType swzOff = moNvfp4Swizzle128x4Offset(r, b, paddedKBlocks);
+    if (r >= rows || b >= kBlocks) {
+      xScaleSwizzledOut[swzOff] = 0u;
+      continue;
+    }
+
+    const LongType blockLinear = r * kBlocks + b;
+    const uint4 raw0 = xVec[blockLinear * 2];
+    const uint4 raw1 = xVec[blockLinear * 2 + 1];
+    alignas(16) X hvals[16];
+    *reinterpret_cast<uint4*>(hvals) = raw0;
+    *reinterpret_cast<uint4*>(hvals + 8) = raw1;
+
+    float fvals[16];
+    float bMax = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const float v = static_cast<float>(hvals[i]);
+      fvals[i] = v;
+      const float a = fabsf(v);
+      if (isfinite(a) && a > bMax) bMax = a;
+    }
+
+    if (bMax == 0.0f) {
+      xScaleSwizzledOut[swzOff] = 0u;
+      fp4Vec[blockLinear] = make_uint2(0u, 0u);
+      continue;
+    }
+
+    const float bsIdeal = __fdiv_rn(bMax, blockDenom);
+    const uint8_t sCode = modelOptEncodeE4m3Pos(bsIdeal);
+    xScaleSwizzledOut[swzOff] = sCode;
+    const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
+
+    uint32_t loWord = 0u;
+    uint32_t hiWord = 0u;
+    if (denom > 0.0f) {
+      const float invDenom = __frcp_rn(denom);
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float v = fvals[i];
+        const uint8_t mag = modelOptEncodeE2m1Pos(fabsf(v) * invDenom);
+        const uint8_t neg = (mag != 0u && v < 0.0f) ? 8u : 0u;
+        loWord |= static_cast<uint32_t>(mag | neg) << (i * 4);
+      }
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const float v = fvals[8 + i];
+        const uint8_t mag = modelOptEncodeE2m1Pos(fabsf(v) * invDenom);
+        const uint8_t neg = (mag != 0u && v < 0.0f) ? 8u : 0u;
+        hiWord |= static_cast<uint32_t>(mag | neg) << (i * 4);
+      }
+    }
+    fp4Vec[blockLinear] = make_uint2(loWord, hiWord);
+  }
+}
+
+SD_KERNEL static void modelOptSwizzleWScale128x4Kernel(const ModelOptNvfp4::ScaleStorage* __restrict__ wScale,
+                                                       uint8_t* __restrict__ wScaleSwizzledOut, LongType columns,
+                                                       LongType paddedColumns, LongType kBlocks,
+                                                       LongType paddedKBlocks) {
+  const LongType totalPaddedBlocks = paddedColumns * paddedKBlocks;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const auto* rawScale = reinterpret_cast<const uint8_t*>(wScale);
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalPaddedBlocks;
+       idx += stride) {
+    const LongType n = idx / paddedKBlocks;
+    const LongType b = idx % paddedKBlocks;
+    const LongType swzOff = moNvfp4Swizzle128x4Offset(n, b, paddedKBlocks);
+    if (n >= columns || b >= kBlocks) {
+      wScaleSwizzledOut[swzOff] = 0u;
+      continue;
+    }
+    const LongType srcIdx = n * kBlocks + b;
+    (void)modelOptScaleChecked(static_cast<float>(wScale[srcIdx]));
+    wScaleSwizzledOut[swzOff] = rawScale[srcIdx];
+  }
+}
+
+template <typename X>
+static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                        NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop,
+                                        bool capturing) {
+  const LongType depth = x->sizeAt(-1);
+  const LongType rows = x->lengthOf() / depth;
+  const LongType columns = w->sizeAt(0);
+  if (rows <= 0 || columns <= 0 || depth <= 0) return false;
+  if ((depth % 32) != 0 || (columns % 16) != 0) return false;
+  if ((columns * static_cast<LongType>(z->sizeOfT())) % kModelOptLtAlignment != 0) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(w->shapeInfo()) ||
+      !shape::isDenseRowMajor(z->shapeInfo())) {
+    return false;
+  }
+  if (scale->ordering() != 'c' || scale->ews() != 1) return false;
+  if (reinterpret_cast<uintptr_t>(x->specialBuffer()) % kModelOptLtAlignment != 0 ||
+      reinterpret_cast<uintptr_t>(w->specialBuffer()) % kModelOptLtAlignment != 0 ||
+      reinterpret_cast<uintptr_t>(z->specialBuffer()) % kModelOptLtAlignment != 0) {
+    return false;
+  }
+
+  auto* stream = context->getCudaStream();
+  const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
+  if (slab.ptr == nullptr || slab.bytes <= 4096) return false;
+
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  const LongType paddedRows = ((rows + 127) / 128) * 128;
+  const LongType paddedColumns = ((columns + 127) / 128) * 128;
+  const LongType kBlocks = depth / ModelOptNvfp4::kBlockLength;
+  const LongType paddedKBlocks = ((kBlocks + 3) / 4) * 4;
+
+  const size_t xFp4Bytes = align256(static_cast<size_t>(rows) * static_cast<size_t>(depth / 2));
+  const size_t xScaleBytes = align256(static_cast<size_t>(paddedRows) * static_cast<size_t>(paddedKBlocks));
+  const size_t wScaleBytes = align256(static_cast<size_t>(paddedColumns) * static_cast<size_t>(paddedKBlocks));
+  constexpr size_t kHeaderBytes = 512ULL;  // 256B amaxBits + 256B alphaBeta
+  constexpr size_t kMinLtWsBytes = 4ULL * 1024ULL * 1024ULL;
+  constexpr size_t kMaxLtWsBytes = 32ULL * 1024ULL * 1024ULL;
+  const size_t usableBytes = slab.bytes - 256ULL;  // preserve trailing zeroed 16B
+  const size_t dataBytes = kHeaderBytes + xFp4Bytes + xScaleBytes + wScaleBytes;
+  if (dataBytes + kMinLtWsBytes > usableBytes) return false;
+  const size_t availWsBytes = (usableBytes - dataBytes) & ~static_cast<size_t>(255);
+  const size_t ltWorkspaceBytes = availWsBytes < kMaxLtWsBytes ? availWsBytes : kMaxLtWsBytes;
+
+  auto* base = static_cast<char*>(slab.ptr);
+  auto* amaxBitsPtr = reinterpret_cast<uint32_t*>(base);
+  auto* alphaBetaPtr = reinterpret_cast<float*>(base + 256ULL);
+  auto* xFp4Ptr = reinterpret_cast<uint8_t*>(base + kHeaderBytes);
+  auto* xScaleSwizzledPtr = reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes);
+  auto* wScaleSwizzledPtr = reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes + xScaleBytes);
+  void* ltWorkspacePtr = base + dataBytes;
+
+  if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+
+  const unsigned int threads = 256;
+  const unsigned int maxBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 8;
+  const auto* xPtr = static_cast<const X*>(x->specialBuffer());
+  const auto* wScalePtr = static_cast<const ModelOptNvfp4::ScaleStorage*>(scale->specialBuffer());
+  const auto* wGlobalScalePtr =
+      secondScale != nullptr ? static_cast<const float*>(secondScale->specialBuffer()) : nullptr;
+
+  const LongType totalXVecs = (rows * depth) / 8;
+  const LongType amaxNeeded = (totalXVecs + threads - 1) / threads;
+  const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
+  modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
+
+  const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
+  const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
+  const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
+  modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
+      xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
+      paddedKBlocks);
+
+  const LongType totalPaddedWBlocks = paddedColumns * paddedKBlocks;
+  const LongType wsNeeded = (totalPaddedWBlocks + threads - 1) / threads;
+  const unsigned int wsBlocks = wsNeeded < maxBlocks ? static_cast<unsigned int>(wsNeeded) : maxBlocks;
+  modelOptSwizzleWScale128x4Kernel<<<wsBlocks, threads, 0, *stream>>>(
+      wScalePtr, wScaleSwizzledPtr, columns, paddedColumns, kBlocks, paddedKBlocks);
+
+  return MmulHelper::ltMatmulNvfp4(context, xFp4Ptr, w->specialBuffer(), z->specialBuffer(), xScaleSwizzledPtr,
+                                   wScaleSwizzledPtr, rows, columns, depth, z->dataType(), alphaBetaPtr,
+                                   alphaBetaPtr + 1, ltWorkspacePtr, ltWorkspaceBytes);
+}
+
+template <typename Format>
+static bool modelOptLinearNvfp4Lt(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                  NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop, bool capturing) {
+  if constexpr (!std::is_same<Format, ModelOptNvfp4>::value) {
+    return false;
+  } else {
+    if (prop.major < 10) return false;
+    if (zluda::isZludaRuntimeAvailable()) return false;
+    const int mode = modelOptNvfp4PrefillW4a4Mode();
+    if (mode == 0) return false;
+    const LongType depth = x->sizeAt(-1);
+    const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
+    const LongType minRows = mode == 1 ? 16 : 512;
+    if (rows < minRows) return false;
+    const DataType zType = z->dataType();
+    if (zType != DataType::BFLOAT16 && zType != DataType::HALF && zType != DataType::FLOAT32) return false;
+    if (x->dataType() == DataType::BFLOAT16) {
+      return modelOptLinearNvfp4LtTyped_<bfloat16>(context, x, w, scale, secondScale, z, prop, capturing);
+    }
+    if (x->dataType() == DataType::HALF) {
+      return modelOptLinearNvfp4LtTyped_<float16>(context, x, w, scale, secondScale, z, prop, capturing);
+    }
+    return false;
+  }
+}
+
 // The tensor-core routes each format tries ahead of the native kernels.
 template <typename Format>
 struct ModelOptTensorCores;
@@ -1713,17 +2001,21 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   const LongType depth = x->sizeAt(-1);
   const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
   const bool allowTensorCores = !BlasHelper::delegationOff();
+  bool nvfp4Lt = false;
   bool fusedPrefill = false;
   bool dequantLt = false;
   if constexpr (Route::kDequantLtPrefill) {
     if (allowTensorCores && rows > Route::kWeightOnlyRows) {
-      fusedPrefill = modelOptLinearFusedPrefill<Format>(context, x, w, scale, secondScale, z, prop);
-      if (!fusedPrefill) {
+      nvfp4Lt = modelOptLinearNvfp4Lt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
+      if (!nvfp4Lt) {
+        fusedPrefill = modelOptLinearFusedPrefill<Format>(context, x, w, scale, secondScale, z, prop);
+      }
+      if (!nvfp4Lt && !fusedPrefill) {
         dequantLt = modelOptLinearDequantLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
       }
     }
   }
-  const bool weightOnly = !fusedPrefill && !dequantLt && allowTensorCores &&
+  const bool weightOnly = !nvfp4Lt && !fusedPrefill && !dequantLt && allowTensorCores &&
                           (Route::kDequantLtPrefill || rows <= Route::kWeightOnlyRows) &&
                           WeightOnlyGemm::isAdmitted(Route::kWeightOnly, x, w, scale, z);
   bool scaledGemm = false;
@@ -1747,12 +2039,13 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
     }
   }
   DSP_DIAG(BACKEND, "ModelOpt %s linear path=%s rows=%lld columns=%lld depth=%lld", Format::kName,
-           fusedPrefill ? "fused-prefill-mma"
-                        : dequantLt ? "dequant-cublaslt"
-                                    : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
+           nvfp4Lt ? "nvfp4-cublaslt"
+                   : fusedPrefill ? "fused-prefill-mma"
+                                  : dequantLt ? "dequant-cublaslt"
+                                              : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
            static_cast<long long>(rows), static_cast<long long>(w->sizeAt(0)), static_cast<long long>(depth));
-  if (fusedPrefill || dequantLt) {
-    // Already launched via fused prefill MMA or dequant-cublaslt above.
+  if (nvfp4Lt || fusedPrefill || dequantLt) {
+    // Already launched via native NVFP4 cuBLASLt, fused prefill MMA, or dequant-cublaslt above.
   } else if (weightOnly) {
     WeightOnlyGemm::run(context, Route::kWeightOnly, x, w, scale, secondScale, z);
   } else if (!scaledGemm) {

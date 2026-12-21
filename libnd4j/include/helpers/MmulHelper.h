@@ -325,6 +325,20 @@ class SD_LIB_EXPORT MmulHelper {
                              LongType ldc = 0,
                              const float* alphaDevice = nullptr,
                              const float* betaDeviceZero = nullptr);
+
+  /**
+   * Blackwell (sm_100+) native NVFP4 block-scaled GEMM through cuBLASLt:
+   *   z[rows, columns] = alphaDevice * (xFp4, xScaleSwizzled) . (wFp4, wScaleSwizzled)^T
+   * xFp4 [rows, depth/2] and wFp4 [columns, depth/2] are packed CUDA_R_4F_E2M1 (row-major).
+   * xScaleSwizzled and wScaleSwizzled are 128x4 swizzled CUDA_R_8F_UE4M3 (VEC16_UE4M3).
+   * alphaDevice and betaDeviceZero are device FP32 scalars. workspace is caller-provided
+   * (capture-safe). Returns false without launching when unavailable or unsupported.
+   */
+  static bool ltMatmulNvfp4(LaunchContext* context, const void* xFp4, const void* wFp4, void* z,
+                            const void* xScaleSwizzled, const void* wScaleSwizzled,
+                            LongType rows, LongType columns, LongType depth,
+                            DataType outputType, const float* alphaDevice, const float* betaDeviceZero,
+                            void* workspace, size_t workspaceBytes);
 #endif
 
 #ifndef __JAVACPP_HACK__
