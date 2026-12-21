@@ -1796,9 +1796,14 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
 // zero-copy weight views + direct dnnl_sgemm: eliminates per-T primitive_desc JIT builds
 // on dynamic TTS lengths and ncw <-> nCw8c activation reorders with zero im2col copy.
 // (kW > 1 stays on oneDNN's jit_avx2_conv which avoids the kW-fold im2col traffic.)
+#if defined(__aarch64__)
+constexpr LongType kConv1dMicroMR = 8;
+#endif
+
 // Thread-local length-independent packed weight cache for 1D stride-1 FP32 NCW
 // convolution taps: packs arbitrary strided [oC, iC, kW] weights into [kW, oC, iC]
-// contiguous [oC, iC] row-major tap matrices once per layer across all dynamic W.
+// contiguous [oC, iC] row-major tap matrices (or [kW, ceil(oC/MR), iC, MR] SIMD
+// micro-panels for zero-pack Path 3 SGEMM) once per layer across all dynamic W.
 class OneDnnConv1dTapWeightCache {
  public:
   static constexpr size_t kMaxBytes = 384ULL * 1024ULL * 1024ULL;
@@ -1809,10 +1814,12 @@ class OneDnnConv1dTapWeightCache {
     LongType iC = 0, oC = 0, kW = 0;
     LongType sOc = 0, sIc = 0, sKw = 0;
     size_t userBytes = 0;
+    size_t microBytes = 0;
     uint64_t userHash = 0;
     uint64_t contentGen = 0;
     bool isConstant = false;
     std::vector<float> packed;
+    std::vector<float> packedMicro;
   };
 
   static void packTaps(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
@@ -1833,6 +1840,31 @@ class OneDnnConv1dTapWeightCache {
     }
   }
 
+#if defined(__aarch64__)
+  static void packTapsMicro(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
+                            LongType sKw, std::vector<float>& dst) {
+    const LongType nPanels = (oC + kConv1dMicroMR - 1) / kConv1dMicroMR;
+    const size_t panelElems = static_cast<size_t>(iC) * static_cast<size_t>(kConv1dMicroMR);
+    const size_t tapElems = static_cast<size_t>(nPanels) * panelElems;
+    dst.assign(static_cast<size_t>(kW) * tapElems, 0.0f);
+    float* out = dst.data();
+    for (LongType k = 0; k < kW; ++k) {
+      float* tapOut = out + static_cast<size_t>(k) * tapElems;
+      for (LongType p = 0; p < nPanels; ++p) {
+        const LongType ocBase = p * kConv1dMicroMR;
+        const LongType mr = std::min<LongType>(kConv1dMicroMR, oC - ocBase);
+        float* pOut = tapOut + static_cast<size_t>(p) * panelElems;
+        for (LongType ic = 0; ic < iC; ++ic) {
+          float* kOut = pOut + static_cast<size_t>(ic) * kConv1dMicroMR;
+          for (LongType r = 0; r < mr; ++r) {
+            kOut[r] = src[(ocBase + r) * sOc + ic * sIc + k * sKw];
+          }
+        }
+      }
+    }
+  }
+#endif
+
   const float* getOrPack(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                          LongType sOc, LongType sIc, LongType sKw) {
     const size_t userBytes =
@@ -1849,13 +1881,21 @@ class OneDnnConv1dTapWeightCache {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
           if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
-              it->userBytes == userBytes) {
+              it->userBytes == userBytes && !it->packed.empty()) {
             it->isConstant = true;
             return it->packed.data();
           }
           const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
-          if (it->userBytes != userBytes || it->userHash != userHash) {
+          if (it->packed.empty() || it->userBytes != userBytes || it->userHash != userHash) {
+            const size_t oldSz = it->packed.size() * sizeof(float);
             packTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packed);
+            const size_t newSz = it->packed.size() * sizeof(float);
+            _totalBytes = _totalBytes - oldSz + newSz;
+            if (it->userBytes != userBytes || it->userHash != userHash) {
+              _totalBytes -= it->microBytes;
+              it->packedMicro.clear();
+              it->microBytes = 0;
+            }
             it->userBytes = userBytes;
             it->userHash = userHash;
           }
@@ -1871,17 +1911,73 @@ class OneDnnConv1dTapWeightCache {
     while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, userHash, contentGen, isConst,
-                          std::move(packed)});
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, 0u, userHash, contentGen, isConst,
+                          std::move(packed), {}});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += userBytes;
     return _lru.front().packed.data();
   }
 
+#if defined(__aarch64__)
+  const float* getOrPackMicro(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
+                              LongType sOc, LongType sIc, LongType sKw) {
+    const size_t userBytes =
+        static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration()))));
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
+    auto mapIt = _byPtr.find(wPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
+              it->userBytes == userBytes && !it->packedMicro.empty()) {
+            it->isConstant = true;
+            return it->packedMicro.data();
+          }
+          const uint64_t userHash = isConst ? it->userHash : oneDnnConvFastHash64(wPtr, userBytes);
+          const bool hashChanged = (!isConst && (it->userBytes != userBytes || it->userHash != userHash));
+          if (it->packedMicro.empty() || hashChanged) {
+            if (hashChanged && !it->packed.empty()) {
+              _totalBytes -= it->packed.size() * sizeof(float);
+              it->packed.clear();
+            }
+            _totalBytes -= it->microBytes;
+            packTapsMicro(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packedMicro);
+            it->microBytes = it->packedMicro.size() * sizeof(float);
+            _totalBytes += it->microBytes;
+            it->userBytes = userBytes;
+            if (!isConst) it->userHash = userHash;
+          }
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
+          return it->packedMicro.data();
+        }
+      }
+    }
+    const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
+    std::vector<float> packedMicro;
+    packTapsMicro(wPtr, iC, oC, kW, sOc, sIc, sKw, packedMicro);
+    const size_t microBytes = packedMicro.size() * sizeof(float);
+    while (!_lru.empty() && (_totalBytes + microBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, microBytes, userHash, contentGen, isConst, {},
+                          std::move(packedMicro)});
+    _byPtr[wPtr].push_back(_lru.begin());
+    _totalBytes += microBytes;
+    return _lru.front().packedMicro.data();
+  }
+#endif
+
  private:
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
-    _totalBytes -= lastIt->userBytes;
+    _totalBytes -= (lastIt->packed.size() * sizeof(float) + lastIt->microBytes);
     auto mapIt = _byPtr.find(lastIt->wPtr);
     if (mapIt != _byPtr.end()) {
       auto& vec = mapIt->second;
@@ -1906,6 +2002,31 @@ OneDnnConv1dTapWeightCache& oneDnnConv1dTapWeightCache() {
   static thread_local OneDnnConv1dTapWeightCache cache;
   return cache;
 }
+
+#if defined(__aarch64__)
+static void conv1dPackedASgemmNeon_(LongType M, LongType N, LongType K, const float* __restrict packedTapA,
+                                    LongType panelStart, LongType panelCount, const float* __restrict B, LongType ldb,
+                                    float beta, float* __restrict C, LongType ldc) {
+  constexpr LongType kKC = 256;
+  alignas(64) float bStrip[kKC * 12];
+  const size_t panelStride = static_cast<size_t>(K) * 8u;
+  for (LongType pc = 0; pc < K; pc += kKC) {
+    const LongType kc = std::min<LongType>(kKC, K - pc);
+    const float curBeta = (pc == 0) ? beta : 1.0f;
+    for (LongType j = 0; j < N; j += 12) {
+      const LongType nr = std::min<LongType>(12, N - j);
+      sd::detail::arm64_sgemm::packBMicro12(B + pc * ldb + j, ldb, kc, nr, /*transB=*/false, bStrip);
+      for (LongType p = 0; p < panelCount; ++p) {
+        const LongType row0 = p * 8;
+        const LongType mr = std::min<LongType>(8, M - row0);
+        const float* ap =
+            packedTapA + static_cast<size_t>(panelStart + p) * panelStride + static_cast<size_t>(pc) * 8u;
+        sd::detail::arm64_sgemm::microKernel8x12(kc, ap, bStrip, C + row0 * ldc + j, ldc, mr, nr, 1.0f, curBeta);
+      }
+    }
+  }
+}
+#endif
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 template <bool HasBias, bool HasRes1, bool HasRes2, bool HasRes3, int ScaleMode, bool HasLeaky>
@@ -3046,10 +3167,23 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   const bool isTapRowMajor = (iC == 1 || sIc == 1) && (oC == 1 || sOc == iC) && (kW == 1 || sKw == tapStride);
   const bool isTapColMajor = (oC == 1 || sOc == 1) && (iC == 1 || sIc == oC) && (kW == 1 || sKw == tapStride);
 
+#if defined(__aarch64__)
+  const bool usePackedMicroA = oneDnnConvIsDenseContiguousOrPermuted(w) && (oC >= 32) && (iC >= 32);
+  const LongType nMicroPanels = (oC + kConv1dMicroMR - 1) / kConv1dMicroMR;
+  const size_t microTapStride =
+      static_cast<size_t>(nMicroPanels) * static_cast<size_t>(iC) * static_cast<size_t>(kConv1dMicroMR);
+  const float* wMicroPtr = nullptr;
+#endif
+
   char transA = 'N';
   dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
   const float* wPtrA = nullptr;
   std::vector<float> transientPackedW;
+#if defined(__aarch64__)
+  if (usePackedMicroA) {
+    wMicroPtr = oneDnnConv1dTapWeightCache().getOrPackMicro(wRaw, w->dataBuffer(), iC, oC, kW, sOc, sIc, sKw);
+  } else
+#endif
   if (isTapRowMajor) {
     transA = 'N';
     lda = static_cast<dnnl_dim_t>(iC);
@@ -3154,14 +3288,25 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             const LongType len = cEnd - cBegin;
             if (len <= 0) continue;
             const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
-            const float* wTap = wPtrA + k * tapStride;
-            const float* wSlice = (transA == 'N') ? (wTap + ocBegin * iC) : (wTap + ocBegin);
             const float* inSlice = applyInputLeakyRelu ? (tileInBase + ((cBegin + shift) - inTileLo))
                                                        : (inBatch + (cBegin + shift));
-            if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', ocLen, len, iC, 1.0f, wSlice, lda, inSlice,
-                                                      tileInStride, beta, cPanel + (cBegin - t0), tw)) {
-              failed.store(true, std::memory_order_relaxed);
-              return;
+#if defined(__aarch64__)
+            if (usePackedMicroA) {
+              const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
+              const LongType pStart = ocBegin / kConv1dMicroMR;
+              const LongType pCnt = (ocLen + kConv1dMicroMR - 1) / kConv1dMicroMR;
+              conv1dPackedASgemmNeon_(ocLen, len, iC, wTapMicro, pStart, pCnt, inSlice, tileInStride, beta,
+                                      cPanel + (cBegin - t0), tw);
+            } else
+#endif
+            {
+              const float* wTap = wPtrA + k * tapStride;
+              const float* wSlice = (transA == 'N') ? (wTap + ocBegin * iC) : (wTap + ocBegin);
+              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', ocLen, len, iC, 1.0f, wSlice, lda, inSlice,
+                                                        tileInStride, beta, cPanel + (cBegin - t0), tw)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
             }
           }
           scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, t0, tw,
@@ -3173,12 +3318,31 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           struct OcChunkCtx {
             decltype(runOcChunk)* fn;
             LongType oC;
+#if defined(__aarch64__)
+            LongType nPanels;
+            bool alignPanels;
+#endif
             int nTasks;
-          } ctx{&runOcChunk, oC, nOcTasks};
+          } ctx{&runOcChunk, oC,
+#if defined(__aarch64__)
+                nMicroPanels, usePackedMicroA,
+#endif
+                nOcTasks};
           auto taskFn = [](int tid, void* vctx) {
             auto* c = static_cast<OcChunkCtx*>(vctx);
-            const LongType cb = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
-            const LongType ce = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+            LongType cb = 0, ce = 0;
+#if defined(__aarch64__)
+            if (c->alignPanels) {
+              const LongType p0 = (static_cast<LongType>(tid) * c->nPanels) / c->nTasks;
+              const LongType p1 = (static_cast<LongType>(tid + 1) * c->nPanels) / c->nTasks;
+              cb = std::min(c->oC, p0 * kConv1dMicroMR);
+              ce = std::min(c->oC, p1 * kConv1dMicroMR);
+            } else
+#endif
+            {
+              cb = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+              ce = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+            }
             if (cb < ce) (*(c->fn))(cb, ce);
           };
           ranPar = sd::detail::tryRunCpuWideSpinTasks(nOcTasks, taskFn, &ctx);
@@ -3248,13 +3412,22 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             const LongType len = cEnd - cBegin;
             if (len <= 0) continue;
             const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
-            const float* wTap = wPtrA + k * tapStride;
             const float* inSlice = applyInputLeakyRelu ? (tileInBase + ((cBegin + shift) - inTileLo))
                                                        : (inBatch + (cBegin + shift));
-            if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
-                                                      tileInStride, beta, cPanel + (cBegin - t0), tw)) {
-              failed.store(true, std::memory_order_relaxed);
-              return;
+#if defined(__aarch64__)
+            if (usePackedMicroA) {
+              const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
+              conv1dPackedASgemmNeon_(oC, len, iC, wTapMicro, 0, nMicroPanels, inSlice, tileInStride, beta,
+                                      cPanel + (cBegin - t0), tw);
+            } else
+#endif
+            {
+              const float* wTap = wPtrA + k * tapStride;
+              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
+                                                        tileInStride, beta, cPanel + (cBegin - t0), tw)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
             }
           }
           scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw,
@@ -3287,14 +3460,22 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             const LongType len = cEnd - cBegin;
             if (len <= 0) continue;
             const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
-            const float* wTap = wPtrA + k * tapStride;
             const float* inSlice = applyInputLeakyRelu ? (tileInBase + ((cBegin + shift) - inTileLo))
                                                        : (inBatch + (cBegin + shift));
             float* outSlice = outBatch + cBegin;
-            if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
-                                                      tileInStride, beta, outSlice, oW)) {
-              failed.store(true, std::memory_order_relaxed);
-              return;
+#if defined(__aarch64__)
+            if (usePackedMicroA) {
+              const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
+              conv1dPackedASgemmNeon_(oC, len, iC, wTapMicro, 0, nMicroPanels, inSlice, tileInStride, beta, outSlice, oW);
+            } else
+#endif
+            {
+              const float* wTap = wPtrA + k * tapStride;
+              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
+                                                        tileInStride, beta, outSlice, oW)) {
+                failed.store(true, std::memory_order_relaxed);
+                return;
+              }
             }
           }
           if (fullTap0) {

@@ -1635,6 +1635,234 @@ static void sbsZeroBytes(void* dst, size_t nbytes) {
   std::memset(dst, 0, nbytes);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void sbsTranspose2dSliceAvx2F32_(
+    const float* tBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  sd::LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    sd::LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* tp = tBase + c * tColStride + r;
+      __m256 r0 = _mm256_loadu_ps(tp + 0 * tColStride);
+      __m256 r1 = _mm256_loadu_ps(tp + 1 * tColStride);
+      __m256 r2 = _mm256_loadu_ps(tp + 2 * tColStride);
+      __m256 r3 = _mm256_loadu_ps(tp + 3 * tColStride);
+      __m256 r4 = _mm256_loadu_ps(tp + 4 * tColStride);
+      __m256 r5 = _mm256_loadu_ps(tp + 5 * tColStride);
+      __m256 r6 = _mm256_loadu_ps(tp + 6 * tColStride);
+      __m256 r7 = _mm256_loadu_ps(tp + 7 * tColStride);
+      __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      float* zp = zBase + r * cols + c;
+      _mm256_storeu_ps(zp + 0 * cols, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(zp + 1 * cols, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(zp + 2 * cols, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(zp + 3 * cols, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(zp + 4 * cols, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(zp + 5 * cols, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(zp + 6 * cols, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(zp + 7 * cols, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 8; ++k) zBase[(r + k) * cols + c] = tp[k];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) zp[c] = tBase[c * tColStride + r];
+  }
+}
+#elif defined(__aarch64__)
+static void sbsTranspose2dSliceNeonF32_(
+    const float* tBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  sd::LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    sd::LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* tp = tBase + c * tColStride + r;
+      float32x4_t r0 = vld1q_f32(tp + 0 * tColStride);
+      float32x4_t r1 = vld1q_f32(tp + 1 * tColStride);
+      float32x4_t r2 = vld1q_f32(tp + 2 * tColStride);
+      float32x4_t r3 = vld1q_f32(tp + 3 * tColStride);
+      float32x4x2_t a01 = vtrnq_f32(r0, r1);
+      float32x4x2_t a23 = vtrnq_f32(r2, r3);
+      float* zp = zBase + r * cols + c;
+      vst1q_f32(zp + 0 * cols, vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0])));
+      vst1q_f32(zp + 1 * cols, vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1])));
+      vst1q_f32(zp + 2 * cols, vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0])));
+      vst1q_f32(zp + 3 * cols, vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1])));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 4; ++k) zBase[(r + k) * cols + c] = tp[k];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) zp[c] = tBase[c * tColStride + r];
+  }
+}
+#endif
+
+static void sbsTranspose2dSliceF32(
+    const float* tBase, float* zBase,
+    sd::LongType rows, sd::LongType cols, sd::LongType tColStride) {
+  if (rows <= 0 || cols <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto runRows = [&](sd::LongType r0, sd::LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2 && (r1 - r0) >= 8 && cols >= 8) {
+      sbsTranspose2dSliceAvx2F32_(tBase, zBase, r0, r1, cols, tColStride);
+      return;
+    }
+#elif defined(__aarch64__)
+    if ((r1 - r0) >= 4 && cols >= 4) {
+      sbsTranspose2dSliceNeonF32_(tBase, zBase, r0, r1, cols, tColStride);
+      return;
+    }
+#endif
+    for (sd::LongType r = r0; r < r1; ++r) {
+      float* zp = zBase + r * cols;
+      for (sd::LongType c = 0; c < cols; ++c) zp[c] = tBase[c * tColStride + r];
+    }
+  };
+  const sd::LongType elems = rows * cols;
+  if (rows >= 16 && elems >= 16384) {
+    const bool useWide = (elems >= 65536);
+    const int maxT = std::max(1, useWide ? sd::detail::cpuWideSpinPoolMaxThreads()
+                                         : sd::detail::cpuDecodeSpinPoolMaxThreads());
+    const sd::LongType rowBlocks = (rows + 7) / 8;
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, std::min<sd::LongType>(rowBlocks, elems / 8192)));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRows)* fn;
+        sd::LongType rows;
+        int nTasks;
+      } ctx{&runRows, rows, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType r0 = ((static_cast<sd::LongType>(tid) * c->rows) / c->nTasks) & ~sd::LongType(7);
+        const sd::LongType r1 =
+            (tid + 1 == c->nTasks)
+                ? c->rows
+                : (((static_cast<sd::LongType>(tid + 1) * c->rows) / c->nTasks) & ~sd::LongType(7));
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      if (useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)
+                  : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, task, &ctx)) {
+        return;
+      }
+    }
+  }
+  runRows(0, rows);
+}
+
+static void sbsCopyStridedToDenseF32(sd::NDArray* src, float* dst) {
+  const int rank = src->rankOf();
+  const sd::LongType* dims = shape::shapeOf(src->shapeInfo());
+  const sd::LongType* strides = shape::stride(src->shapeInfo());
+  const auto* base = static_cast<const float*>(src->bufferWithOffset(0));
+  if (rank <= 0) {
+    dst[0] = base[0];
+    return;
+  }
+  const sd::LongType lastDim = dims[rank - 1];
+  const sd::LongType lastStride = strides[rank - 1];
+  if (rank >= 2 && strides[rank - 2] == 1 && lastStride >= dims[rank - 2]) {
+    const sd::LongType rows = dims[rank - 2];
+    const sd::LongType cols = lastDim;
+    const sd::LongType sliceElems = rows * cols;
+    sd::LongType outer = 1;
+    for (int d = 0; d < rank - 2; ++d) outer *= dims[d];
+    if (outer == 1) {
+      sbsTranspose2dSliceF32(base, dst, rows, cols, lastStride);
+      return;
+    }
+    sd::LongType coords[SD_MAX_RANK] = {};
+    for (sd::LongType o = 0; o < outer; ++o) {
+      sd::LongType off = 0;
+      for (int d = 0; d < rank - 2; ++d) off += coords[d] * strides[d];
+      sbsTranspose2dSliceF32(base + off, dst + o * sliceElems, rows, cols, lastStride);
+      for (int d = rank - 3; d >= 0; --d) {
+        if (++coords[d] < dims[d]) break;
+        coords[d] = 0;
+      }
+    }
+    return;
+  }
+  sd::LongType numRows = 1;
+  for (int d = 0; d < rank - 1; ++d) numRows *= dims[d];
+  auto copyRowRange = [&](sd::LongType r0, sd::LongType r1) {
+    sd::LongType coords[SD_MAX_RANK] = {};
+    sd::LongType tmp = r0;
+    for (int d = rank - 2; d >= 0; --d) {
+      coords[d] = tmp % dims[d];
+      tmp /= dims[d];
+    }
+    for (sd::LongType r = r0; r < r1; ++r) {
+      sd::LongType rowOff = 0;
+      for (int d = 0; d < rank - 1; ++d) rowOff += coords[d] * strides[d];
+      const float* sp = base + rowOff;
+      float* dp = dst + r * lastDim;
+      if (lastStride == 1) {
+        std::memcpy(dp, sp, static_cast<size_t>(lastDim) * sizeof(float));
+      } else {
+        for (sd::LongType j = 0; j < lastDim; ++j) dp[j] = sp[j * lastStride];
+      }
+      for (int d = rank - 2; d >= 0; --d) {
+        if (++coords[d] < dims[d]) break;
+        coords[d] = 0;
+      }
+    }
+  };
+  const sd::LongType totalElems = numRows * lastDim;
+  if (numRows >= 8 && totalElems >= 16384) {
+    const bool useWide = (totalElems >= 65536);
+    const int maxT = std::max(1, useWide ? sd::detail::cpuWideSpinPoolMaxThreads()
+                                         : sd::detail::cpuDecodeSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, std::min<sd::LongType>(numRows, totalElems / 8192)));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(copyRowRange)* fn;
+        sd::LongType numRows;
+        int nTasks;
+      } ctx{&copyRowRange, numRows, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->numRows) / c->nTasks;
+        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->nTasks;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      if (useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)
+                  : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, task, &ctx)) {
+        return;
+      }
+    }
+  }
+  copyRowRange(0, numRows);
+}
+
 enum class SbsCmpOp : uint8_t { EQ = 0, NE = 1, GT = 2, LT = 3, GE = 4, LE = 5 };
 
 static inline bool sbsCmpScalarF32(float a, float b, SbsCmpOp op) {
@@ -3579,6 +3807,108 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
                 return true;
               }
             }
+            // Fast inline single-axis negative-stride strided_slice (e.g. Piper VITS Flow Flip:
+            // reverses [1, 192, T] along axis 1 with step=-1 -> ~8 us vs 273 us generic strided_slice).
+            if (!valid && ellipsisMask == 0 && shrinkAxisMask == 0 && newAxisMask == 0 &&
+                !in0->hasPaddedBuffer() && in0->dataBuffer()->primary() != nullptr &&
+                (xRank == 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo())) {
+              int negAxis = -1;
+              bool canFlip = true;
+              LongType flipB = 0, flipE = -1;
+              for (int d = 0; d < xRank; ++d) {
+                const LongType dim = inDims[d];
+                if (dim <= 0) { canFlip = false; break; }
+                const int specIdx = (d < nB) ? d : -1;
+                const LongType step = (specIdx >= 0) ? sStack[specIdx] : 1;
+                if (step == 1) {
+                  LongType b = (specIdx >= 0 && !(beginMask & (1LL << specIdx))) ? bStack[specIdx] : 0;
+                  LongType e = (specIdx >= 0 && !(endMask & (1LL << specIdx))) ? eStack[specIdx] : dim;
+                  if (b < 0) b += dim;
+                  if (e < 0) e += dim;
+                  if (b < 0) b = 0;
+                  else if (b > dim) b = dim;
+                  if (e < 0) e = 0;
+                  else if (e > dim) e = dim;
+                  if (b != 0 || e != dim) { canFlip = false; break; }
+                } else if (step == -1 && negAxis == -1) {
+                  negAxis = d;
+                  LongType b = (beginMask & (1LL << specIdx)) ? (dim - 1) : bStack[specIdx];
+                  LongType e = (endMask & (1LL << specIdx)) ? -1 : eStack[specIdx];
+                  if (!(beginMask & (1LL << specIdx))) {
+                    if (b < 0) b += dim;
+                    if (b < -1) b = -1;
+                    else if (b > dim - 1) b = dim - 1;
+                  }
+                  if (!(endMask & (1LL << specIdx))) {
+                    if (e < 0) e += dim;
+                    if (e < -1) e = -1;
+                    else if (e > dim - 1) e = dim - 1;
+                  }
+                  if (b <= e || b < 0 || b >= dim || e < -1 || e >= dim) { canFlip = false; break; }
+                  flipB = b;
+                  flipE = e;
+                } else {
+                  canFlip = false;
+                  break;
+                }
+              }
+              if (canFlip && negAxis >= 0) {
+                const LongType outAxisLen = flipB - flipE;
+                LongType flipOutDims[SD_MAX_RANK];
+                for (int d = 0; d < xRank; ++d) flipOutDims[d] = (d == negAxis) ? outAxisLen : inDims[d];
+                const LongType* flipOutShape =
+                    ConstantShapeHelper::getInstance().createShapeInfo(dt, 'c', xRank, flipOutDims);
+                NDArray* outArr = acquireOwnedMetaOutput(flipOutShape, dt);
+                const size_t elemSz = in0->sizeOfT();
+                if (outArr != nullptr && elemSz > 0 && outArr->dataBuffer() != nullptr &&
+                    outArr->dataBuffer() != in0->dataBuffer()) {
+                  LongType outer = 1, inner = 1;
+                  for (int d = 0; d < negAxis; ++d) outer *= inDims[d];
+                  for (int d = negAxis + 1; d < xRank; ++d) inner *= inDims[d];
+                  const LongType inAxisLen = inDims[negAxis];
+                  const size_t sliceBytes = static_cast<size_t>(inner) * elemSz;
+                  const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
+                  auto* dstBase = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+                  const LongType totalSlices = outer * outAxisLen;
+                  const size_t totalOutBytes = static_cast<size_t>(totalSlices) * sliceBytes;
+                  auto copyRange = [&](LongType s0, LongType s1) {
+                    for (LongType idx = s0; idx < s1; ++idx) {
+                      const LongType o = idx / outAxisLen;
+                      const LongType k = idx % outAxisLen;
+                      const LongType srcK = flipB - k;
+                      const uint8_t* sp = srcBase + static_cast<size_t>(o * inAxisLen + srcK) * sliceBytes;
+                      uint8_t* dp = dstBase + static_cast<size_t>(idx) * sliceBytes;
+                      std::memcpy(dp, sp, sliceBytes);
+                    }
+                  };
+                  bool ranPar = false;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
+                  if (totalSlices >= 16 && totalOutBytes >= 65536u) {
+                    const int envMax = std::max(1, Environment::getInstance().maxMasterThreads());
+                    const int cap = std::min(envMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+                    const int nTasks = static_cast<int>(std::min<LongType>(
+                        {totalSlices, static_cast<LongType>(cap),
+                         std::max<LongType>(2, static_cast<LongType>(totalOutBytes / 65536u))}));
+                    if (nTasks > 1) {
+                      struct FlipCtx { decltype(copyRange)* fn; LongType total; int nTasks; } fctx{&copyRange, totalSlices, nTasks};
+                      auto ffn = [](int tid, void* raw) {
+                        const auto* c = static_cast<const FlipCtx*>(raw);
+                        const LongType a = (c->total * tid) / c->nTasks;
+                        const LongType b = (c->total * (tid + 1)) / c->nTasks;
+                        if (b > a) (*(c->fn))(a, b);
+                      };
+                      ranPar = sd::detail::tryRunCpuDecodeSpinTasks(nTasks, ffn, &fctx);
+                    }
+                  }
+#endif
+                  if (!ranPar) copyRange(0, totalSlices);
+                  outArr->tickWriteHost();
+                  dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                  slot.bumpGeneration();
+                  return true;
+                }
+              }
+            }
           }
         }
       } else if (c0 == 'e' && slot.ident.opName == "expand_dims" &&
@@ -3629,8 +3959,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           }
         }
       } else if (c0 == 's' && slot.ident.opName == "squeeze" &&
-                 in0->ordering() == 'c' && shape::isDenseRowMajor(in0->shapeInfo()) &&
-                 in0->rankOf() >= 1 && in0->lengthOf() > 1) {
+                 !in0->hasPaddedBuffer() && in0->rankOf() >= 1 && in0->lengthOf() > 1) {
         const int inRank = in0->rankOf();
         uint32_t dropMask = 0;
         bool axesOk = true;
@@ -3661,14 +3990,28 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
         }
         if (axesOk) {
           LongType outDims[SD_MAX_RANK];
+          LongType outStrides[SD_MAX_RANK];
           int outRank = 0;
           for (int d = 0; d < inRank; ++d) {
             if (in0->sizeAt(d) == 1 && (dropMask & (1u << d)) != 0) continue;
-            outDims[outRank++] = in0->sizeAt(d);
+            outDims[outRank] = in0->sizeAt(d);
+            outStrides[outRank] = in0->strideAt(d);
+            ++outRank;
           }
           if (outRank >= 1) {
-            if (installViewOutput(in0, in0Src, outRank, outDims, nullptr, 'c',
-                                  /*denseC=*/true, 0)) {
+            bool outIsDenseC = (in0->ordering() == 'c');
+            if (outIsDenseC) {
+              LongType expected = 1;
+              for (int d = outRank - 1; d >= 0; --d) {
+                if (outDims[d] > 1 && outStrides[d] != expected) {
+                  outIsDenseC = false;
+                  break;
+                }
+                expected *= outDims[d];
+              }
+            }
+            if (installViewOutput(in0, in0Src, outRank, outDims, outIsDenseC ? nullptr : outStrides,
+                                  outIsDenseC ? 'c' : in0->ordering(), /*denseC=*/outIsDenseC, 0)) {
               return true;
             }
           }
@@ -3971,7 +4314,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
       if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
         contextPool[targetSlotIdx]->setOutputArray(0, fresh);
       }
-      if (updateOwnershipNow && slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
+      if (slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
         resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
         auto& info = slotOwnership[outSi];
         info.deviceId = fresh->dataBuffer()->deviceId();
@@ -5015,12 +5358,18 @@ static bool tryExecuteCpuInlineSplitSlot(
     return false;
   }
   const int xRank = in0->rankOf();
-  if (xRank < 1 || xRank > SD_MAX_RANK || (xRank > 1 && in0->ordering() != 'c') ||
-      !shape::isDenseRowMajor(in0->shapeInfo())) {
+  if (xRank < 1 || xRank > SD_MAX_RANK) {
     return false;
   }
   if (axis < 0) axis += xRank;
   if (axis < 0 || axis >= xRank) return false;
+  const bool inDenseC = (xRank <= 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo());
+  const bool inTranspose2dF32 =
+      (!inDenseC && in0->dataType() == DataType::FLOAT32 && xRank >= 2 && axis == xRank - 2 &&
+       in0->stridesOf()[xRank - 2] == 1 && in0->stridesOf()[xRank - 1] >= in0->sizeAt(xRank - 2));
+  if (!inDenseC && !inTranspose2dF32) {
+    return false;
+  }
   const LongType axisLen = in0->sizeAt(axis);
   if (axisLen <= 0) return false;
 
@@ -5176,7 +5525,28 @@ static bool tryExecuteCpuInlineSplitSlot(
   const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
   const size_t totalBytes = static_cast<size_t>(outer) * rowSrcBytes;
 
-  if (outer == 1) {
+  if (inTranspose2dF32) {
+    const LongType cols = baseDims[xRank - 1];
+    const LongType* inStride = in0->stridesOf();
+    const LongType tColStride = inStride[xRank - 1];
+    const auto* fSrcBase = static_cast<const float*>(in0->bufferWithOffset(0));
+    LongType coords[SD_MAX_RANK] = {};
+    for (LongType o = 0; o < outer; ++o) {
+      LongType outerOff = 0;
+      for (int d = 0; d < axis; ++d) outerOff += coords[d] * inStride[d];
+      LongType pos = 0;
+      for (int e = 0; e < numSplits; ++e) {
+        const LongType rows = chunkSizes[e];
+        auto* fDst = reinterpret_cast<float*>(dstPtrs[e]) + o * rows * cols;
+        sbsTranspose2dSliceF32(fSrcBase + outerOff + pos, fDst, rows, cols, tColStride);
+        pos += rows;
+      }
+      for (int d = axis - 1; d >= 0; --d) {
+        if (++coords[d] < baseDims[d]) break;
+        coords[d] = 0;
+      }
+    }
+  } else if (outer == 1) {
     if (totalBytes >= 262144u) {
       for (int e = 0; e < numSplits; ++e) {
         const size_t cb = chunkBytes[e];
@@ -5682,22 +6052,37 @@ static bool tryExecuteCpuInlineElemFastSlot(
       }
       return false;
     }
+    auto prepareUnaryF32Input = [&](NDArray* in0, NDArray*& outArr, const float*& xPtr, float*& zPtr) -> bool {
+      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
+          in0->dataBuffer() == nullptr || in0->dataBuffer()->primary() == nullptr ||
+          in0->hasPaddedBuffer() || in0->rankOf() < 0 || in0->rankOf() > SD_MAX_RANK) {
+        return false;
+      }
+      const bool denseC = shape::isDenseRowMajor(in0->shapeInfo());
+      if (!denseC && in0->ordering() != 'c') return false;
+      outArr = acquireDenseF32OutputLike(in0);
+      if (outArr == nullptr) return false;
+      zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+      if (denseC) {
+        xPtr = static_cast<const float*>(in0->bufferWithOffset(0));
+        return true;
+      }
+      if (outArr->dataBuffer() == in0->dataBuffer()) return false;
+      sbsCopyStridedToDenseF32(in0, zPtr);
+      xPtr = zPtr;
+      return true;
+    };
     if (c0 == 'l' && slot.ident.opName == "leakyrelu" &&
         (slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr))) {
       NDArray* in0 = resolveInput(0);
-      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
-          in0->dataBuffer() == nullptr || in0->dataBuffer()->primary() == nullptr ||
-          !shape::isDenseRowMajor(in0->shapeInfo())) {
-        return false;
-      }
-      NDArray* outArr = acquireDenseF32OutputLike(in0);
-      if (outArr == nullptr) return false;
+      NDArray* outArr = nullptr;
+      const float* xPtr = nullptr;
+      float* zPtr = nullptr;
+      if (!prepareUnaryF32Input(in0, outArr, xPtr, zPtr)) return false;
       const float alpha = (slot.args.numTArgs >= 1 && slot.args.tArgs != nullptr)
                               ? static_cast<float>(slot.args.tArgs[0])
                               : 0.01f;
-      sbsRunLeakyReluF32(static_cast<const float*>(in0->bufferWithOffset(0)),
-                         static_cast<float*>(outArr->bufferWithOffset(0)),
-                         alpha, in0->lengthOf());
+      sbsRunLeakyReluF32(xPtr, zPtr, alpha, in0->lengthOf());
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
       slot.bumpGeneration();
@@ -5705,16 +6090,11 @@ static bool tryExecuteCpuInlineElemFastSlot(
     }
     if (c0 == 's' && slot.ident.opName == "sin" && slot.args.numTArgs == 0) {
       NDArray* in0 = resolveInput(0);
-      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
-          in0->dataBuffer() == nullptr || in0->dataBuffer()->primary() == nullptr ||
-          !shape::isDenseRowMajor(in0->shapeInfo())) {
-        return false;
-      }
-      NDArray* outArr = acquireDenseF32OutputLike(in0);
-      if (outArr == nullptr) return false;
-      sbsRunSinF32(static_cast<const float*>(in0->bufferWithOffset(0)),
-                   static_cast<float*>(outArr->bufferWithOffset(0)),
-                   in0->lengthOf());
+      NDArray* outArr = nullptr;
+      const float* xPtr = nullptr;
+      float* zPtr = nullptr;
+      if (!prepareUnaryF32Input(in0, outArr, xPtr, zPtr)) return false;
+      sbsRunSinF32(xPtr, zPtr, in0->lengthOf());
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
       slot.bumpGeneration();
@@ -5731,15 +6111,10 @@ static bool tryExecuteCpuInlineElemFastSlot(
       const bool isPreciseGelu = (c0 == 'p' && slot.ident.opName == "precise_gelu");
       if (isTanh || isSigmoid || isExp || isNeg || isSqrt || isRsqrt || isSquare || isPreciseGelu) {
         NDArray* in0 = resolveInput(0);
-        if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
-            in0->dataBuffer() == nullptr || in0->dataBuffer()->primary() == nullptr ||
-            !shape::isDenseRowMajor(in0->shapeInfo())) {
-          return false;
-        }
-        NDArray* outArr = acquireDenseF32OutputLike(in0);
-        if (outArr == nullptr) return false;
-        const auto* xPtr = static_cast<const float*>(in0->bufferWithOffset(0));
-        auto* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+        NDArray* outArr = nullptr;
+        const float* xPtr = nullptr;
+        float* zPtr = nullptr;
+        if (!prepareUnaryF32Input(in0, outArr, xPtr, zPtr)) return false;
         const LongType len = in0->lengthOf();
         if (isTanh) sd::ops::helpers::fusedUnaryTanhF32(xPtr, zPtr, len);
         else if (isSigmoid) sd::ops::helpers::fusedUnarySigmoidF32(xPtr, zPtr, len);
@@ -15100,8 +15475,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     NDArray* xArr = planSourceArray(xSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
     if (xArr == nullptr || xArr->isEmpty() || xArr->dataType() != DataType::FLOAT32 ||
         xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
-        xArr->rankOf() < 2 || !shape::isDenseRowMajor(xArr->shapeInfo())) {
+        xArr->hasPaddedBuffer() || xArr->rankOf() < 2) {
       return false;
+    }
+    const bool xIsDenseC = shape::isDenseRowMajor(xArr->shapeInfo());
+    if (!xIsDenseC) {
+      // Allow clean strided/permuted FP32 views (e.g. Kokoro seg=[1622-1676] slot=1633..1640
+      // after lstmLayer->stack->permute) up to 256K elements by staging into an L2-hot scratch buffer.
+      if (xArr->lengthOf() > 262144 || xArr->rankOf() > SD_MAX_RANK) return false;
+      const LongType* xSt = xArr->stridesOf();
+      for (int d = 0; d < xArr->rankOf(); ++d) {
+        if (xSt[d] < 0) return false;
+      }
     }
     bool meanKeepDims = false;
     bool varKeepDims = false;
@@ -15353,7 +15738,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     } else {
       const LongType* wantOutShape = xArr->shapeInfo();
-      if (ArrayOptions::isView(wantOutShape)) {
+      if (!xIsDenseC || ArrayOptions::isView(wantOutShape)) {
         LongType xDims[SD_MAX_RANK];
         const int xr = xArr->rankOf();
         for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
@@ -15387,10 +15772,59 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
 
+    static thread_local std::vector<float> s_normDenseX;
+    const float* xDataPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+    if (!xIsDenseC) {
+      if (s_normDenseX.size() < static_cast<size_t>(totalElems)) {
+        s_normDenseX.resize(static_cast<size_t>(totalElems));
+      }
+      float* dstX = s_normDenseX.data();
+      const int xr = xArr->rankOf();
+      const LongType* xDims = shape::shapeOf(xArr->shapeInfo());
+      const LongType* xSt = shape::stride(xArr->shapeInfo());
+      const LongType colStride = xSt[xr - 1];
+      const bool isSimple2dTranspose =
+          ((xr == 2 && xSt[0] == 1 && colStride == numRows) ||
+           (xr == 3 && xDims[0] == 1 && xSt[1] == 1 && colStride == numRows));
+      if (isSimple2dTranspose) {
+        // 8x8 cache-blocked transpose [rowLen, numRows] -> [numRows, rowLen] (~3 us for [512, 63]).
+        for (LongType j0 = 0; j0 < rowLen; j0 += 8) {
+          const LongType j1 = std::min<LongType>(rowLen, j0 + 8);
+          for (LongType r0 = 0; r0 < numRows; r0 += 8) {
+            const LongType r1 = std::min<LongType>(numRows, r0 + 8);
+            for (LongType j = j0; j < j1; ++j) {
+              const float* sCol = xDataPtr + j * colStride;
+              for (LongType r = r0; r < r1; ++r) {
+                dstX[r * rowLen + j] = sCol[r];
+              }
+            }
+          }
+        }
+      } else {
+        LongType coords[SD_MAX_RANK] = {};
+        for (LongType r = 0; r < numRows; ++r) {
+          LongType rowOff = 0;
+          for (int d = 0; d < xr - 1; ++d) rowOff += coords[d] * xSt[d];
+          float* dstRow = dstX + r * rowLen;
+          if (colStride == 1) {
+            std::memcpy(dstRow, xDataPtr + rowOff, static_cast<size_t>(rowLen) * sizeof(float));
+          } else {
+            const float* srcRow = xDataPtr + rowOff;
+            for (LongType j = 0; j < rowLen; ++j) dstRow[j] = srcRow[j * colStride];
+          }
+          for (int d = xr - 2; d >= 0; --d) {
+            if (++coords[d] < xDims[d]) break;
+            coords[d] = 0;
+          }
+        }
+      }
+      xDataPtr = dstX;
+    }
+
     static constexpr float kNormBareOne = 1.0f;
     static constexpr float kNormBareZero = 0.0f;
     runSbsFusedNormEpilogueF32(
-        static_cast<const float*>(xArr->buffer()),
+        xDataPtr,
         (meanWritable && meanLiveOutside) ? static_cast<float*>(meanArr->buffer()) : nullptr,
         (varWritable && varLiveOutside) ? static_cast<float*>(varArr->buffer()) : nullptr,
         (stdWritable && stdLiveOutside) ? static_cast<float*>(stdArr->buffer()) : nullptr,
