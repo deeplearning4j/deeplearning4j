@@ -71,6 +71,14 @@
 namespace sd {
 namespace graph {
 
+SD_LIB_HIDDEN bool planVulkanDynamicLstm(const kernelspec::RowDispatch& d,
+                                         const kernelspec::KernelStages& stages,
+                                         size_t stageIndex,
+                                         const kernelspec::DeviceProfile& device,
+                                         int64_t& outGridX,
+                                         int64_t& outBlockSize,
+                                         bool& outParallelDirs);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 
@@ -660,7 +668,15 @@ bool canonicalizeRuntimeExtentsCarrier(
     std::vector<std::string>& outTypes) {
   if (!allBackingNarrow || stageIndex >= stages.stages.size()) return false;
   const kernelspec::KernelStage& stage = stages.stages[stageIndex];
-  if (stage.rowExtents.empty() || !stage.scratch.empty()) return false;
+  int64_t lstmGridX = 0;
+  int64_t lstmBlockSize = 0;
+  bool lstmParallelDirs = false;
+  const bool eligibleLstm =
+      !(dispatch.kind == kernelspec::RowProgramKind::DENSE_RECURRENCE &&
+        dispatch.denseRecurrence.seqLenIsConstantSource) &&
+      planVulkanDynamicLstm(dispatch, stages, stageIndex, dispatch.slot.device,
+                            lstmGridX, lstmBlockSize, lstmParallelDirs);
+  if (!eligibleLstm && (stage.rowExtents.empty() || !stage.scratch.empty())) return false;
   if (kernel.shapeTableInput < 0 ||
       static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size()) {
     return false;
@@ -730,7 +746,7 @@ bool canonicalizeRuntimeExtentsCarrier(
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
       eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast ||
-      eligiblePad || eligibleSplit || eligibleMatmul;
+      eligiblePad || eligibleSplit || eligibleMatmul || eligibleLstm;
   if (!eligibleKind) return false;
 
   auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
@@ -870,6 +886,85 @@ bool canonicalizeRuntimeExtentsCarrier(
       if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
         input.values.clear();
       }
+    }
+  } else if (eligibleLstm) {
+    const kernelspec::DenseRecurrenceContract& c = dispatch.denseRecurrence;
+    const int xIdx = kernelspec::dispatchInputOf(dispatch, c.xSrc);
+    const int wxIdx = kernelspec::dispatchInputOf(dispatch, c.wxSrc);
+    const int whIdx = kernelspec::dispatchInputOf(dispatch, c.whSrc);
+    const int bIdx = kernelspec::dispatchInputOf(dispatch, c.bSrc);
+    const int wpIdx = kernelspec::dispatchInputOf(dispatch, c.wpSrc);
+    const int hIIdx = kernelspec::dispatchInputOf(dispatch, c.hISrc);
+    const int cIIdx = kernelspec::dispatchInputOf(dispatch, c.cISrc);
+    const int slIdx = kernelspec::dispatchInputOf(dispatch, c.seqLenMaskSrc);
+    const int hSeqIdx = kernelspec::dispatchOutputOf(dispatch, c.outSlot);
+    const int hLastIdx = c.hasLastH ? kernelspec::dispatchOutputOf(dispatch, c.lastHSlot) : -1;
+    const int cLastIdx = c.hasLastC ? kernelspec::dispatchOutputOf(dispatch, c.lastCSlot) : -1;
+    const bool bidirectional = c.direction != kernelspec::DenseRecurrenceDirection::FORWARD &&
+                               c.direction != kernelspec::DenseRecurrenceDirection::BACKWARD;
+    const bool hasScratch = !stage.scratch.empty();
+    const LongType cT = 2;
+    const LongType cB = 2;
+    const LongType cIn = hasScratch ? 16 : 2;
+    const LongType cH = hasScratch ? 16 : 2;
+    auto setDenseShape = [](kernelspec::SlotOperand& op, const std::vector<LongType>& shape) {
+      op.shape = shape;
+      op.order = 'c';
+      const size_t r = shape.size();
+      op.strides.assign(r, 1);
+      LongType stride = 1;
+      for (size_t d = r; d-- > 0;) {
+        op.strides[d] = stride;
+        stride *= shape[d] > 0 ? shape[d] : 1;
+      }
+      op.values.clear();
+      op.valuesKnown = false;
+      op.valuesKeyed = false;
+    };
+    auto seqShape = [&](LongType feat) -> std::vector<LongType> {
+      if (c.dataFormat == kernelspec::DenseRecurrenceDataFormat::NTS) return {cB, cT, feat};
+      if (c.dataFormat == kernelspec::DenseRecurrenceDataFormat::NST) return {cB, feat, cT};
+      return {cT, cB, feat};
+    };
+    auto stateShape = [&]() -> std::vector<LongType> {
+      return bidirectional ? std::vector<LongType>{2, cB, cH} : std::vector<LongType>{cB, cH};
+    };
+    setDenseShape(candidate.inputs[static_cast<size_t>(xIdx)], seqShape(cIn));
+    setDenseShape(candidate.inputs[static_cast<size_t>(wxIdx)],
+                  bidirectional ? std::vector<LongType>{2, cIn, 4 * cH} : std::vector<LongType>{cIn, 4 * cH});
+    setDenseShape(candidate.inputs[static_cast<size_t>(whIdx)],
+                  bidirectional ? std::vector<LongType>{2, cH, 4 * cH} : std::vector<LongType>{cH, 4 * cH});
+    if (bIdx >= 0) {
+      setDenseShape(candidate.inputs[static_cast<size_t>(bIdx)],
+                    bidirectional ? std::vector<LongType>{2, 4 * cH} : std::vector<LongType>{4 * cH});
+    }
+    if (wpIdx >= 0) {
+      setDenseShape(candidate.inputs[static_cast<size_t>(wpIdx)],
+                    bidirectional ? std::vector<LongType>{2, 3 * cH} : std::vector<LongType>{3 * cH});
+    }
+    if (hIIdx >= 0) {
+      setDenseShape(candidate.inputs[static_cast<size_t>(hIIdx)], stateShape());
+    }
+    if (cIIdx >= 0) {
+      setDenseShape(candidate.inputs[static_cast<size_t>(cIIdx)], stateShape());
+    }
+    if (slIdx >= 0) {
+      setDenseShape(candidate.inputs[static_cast<size_t>(slIdx)], {cB});
+    }
+    if (hSeqIdx >= 0) {
+      if (c.direction == kernelspec::DenseRecurrenceDirection::BIDIRECTIONAL_EXTRA_DIM) {
+        setDenseShape(candidate.outputs[static_cast<size_t>(hSeqIdx)], {cT, 2, cB, cH});
+      } else if (c.direction == kernelspec::DenseRecurrenceDirection::BIDIRECTIONAL_CONCAT) {
+        setDenseShape(candidate.outputs[static_cast<size_t>(hSeqIdx)], seqShape(2 * cH));
+      } else {
+        setDenseShape(candidate.outputs[static_cast<size_t>(hSeqIdx)], seqShape(cH));
+      }
+    }
+    if (hLastIdx >= 0) {
+      setDenseShape(candidate.outputs[static_cast<size_t>(hLastIdx)], stateShape());
+    }
+    if (cLastIdx >= 0) {
+      setDenseShape(candidate.outputs[static_cast<size_t>(cLastIdx)], stateShape());
     }
   } else if (eligibleConv) {
     const kernelspec::ConvolutionContract& c = dispatch.convolution;
@@ -1209,6 +1304,31 @@ bool canonicalizeRuntimeExtentsCarrier(
       }
     }
   }
+  if (eligibleLstm) {
+    const kernelspec::DenseRecurrenceContract& origC = dispatch.denseRecurrence;
+    const kernelspec::DenseRecurrenceContract& checkC = checkDispatch.denseRecurrence;
+    if (!checkC.supported() || !checkC.program.ok() ||
+        checkC.program.kind != origC.program.kind ||
+        checkC.direction != origC.direction || checkC.dataFormat != origC.dataFormat ||
+        checkC.gateAct != origC.gateAct || checkC.cellAct != origC.cellAct || checkC.outAct != origC.outAct ||
+        checkC.gateAlpha != origC.gateAlpha || checkC.gateBeta != origC.gateBeta ||
+        checkC.cellAlpha != origC.cellAlpha || checkC.cellBeta != origC.cellBeta ||
+        checkC.outAlpha != origC.outAlpha || checkC.outBeta != origC.outBeta ||
+        checkC.clipValue != origC.clipValue ||
+        checkC.program.hasPeephole != origC.program.hasPeephole ||
+        checkC.program.hasCellClip != origC.program.hasCellClip ||
+        checkC.program.outputType != origC.program.outputType ||
+        checkC.xSrc != origC.xSrc || checkC.wxSrc != origC.wxSrc || checkC.whSrc != origC.whSrc ||
+        checkC.bSrc != origC.bSrc || checkC.wpSrc != origC.wpSrc ||
+        checkC.hISrc != origC.hISrc || checkC.cISrc != origC.cISrc ||
+        checkC.seqLenMaskSrc != origC.seqLenMaskSrc ||
+        checkC.seqLenIsConstantSource != origC.seqLenIsConstantSource ||
+        checkC.outSlot != origC.outSlot || checkC.hasLastH != origC.hasLastH ||
+        checkC.lastHSlot != origC.lastHSlot || checkC.hasLastC != origC.hasLastC ||
+        checkC.lastCSlot != origC.lastCSlot) {
+      return false;
+    }
+  }
   for (size_t r = 0; r < dispatch.runtimeState.size(); ++r) {
     if (checkDispatch.runtimeState[r].type != dispatch.runtimeState[r].type ||
         checkDispatch.runtimeState[r].shape != dispatch.runtimeState[r].shape) {
@@ -1218,7 +1338,10 @@ bool canonicalizeRuntimeExtentsCarrier(
   const kernelspec::KernelStages checkStages = kernelspec::dispatchStages(checkDispatch, traits);
   if (!checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
   const kernelspec::KernelStage& checkStage = checkStages.stages[stageIndex];
-  if (checkStage.lanes != stage.lanes || !checkStage.scratch.empty() ||
+  const bool scratchMatches = eligibleLstm
+      ? (checkStage.scratch.size() == stage.scratch.size())
+      : checkStage.scratch.empty();
+  if (checkStage.lanes != stage.lanes || !scratchMatches ||
       !sameRowExtents(checkStage.rowExtents, stage.rowExtents)) {
     return false;
   }
@@ -1229,6 +1352,13 @@ bool canonicalizeRuntimeExtentsCarrier(
     const size_t xPos = outTypes[a].find('x');
     if (xPos != std::string::npos) {
       outTypes[a] = "2" + outTypes[a].substr(xPos);
+    }
+  }
+  if (eligibleLstm && !stage.scratch.empty() && outTypes.size() >= 2u) {
+    const size_t scratchArgIdx = outTypes.size() - 2u;
+    const size_t xPos = outTypes[scratchArgIdx].find('x');
+    if (xPos != std::string::npos) {
+      outTypes[scratchArgIdx] = "2" + outTypes[scratchArgIdx].substr(xPos);
     }
   }
   outSlot = std::move(candidate);
@@ -2653,6 +2783,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     } else if (planVulkanFusedRope(dispatch, stages, s, device, ropePlan)) {
       schedule.gridX = ropePlan.gridX;
       schedule.blockSize = ropePlan.blockSize;
+    } else {
+      int64_t lstmGridX = 0;
+      int64_t lstmBlockSize = 0;
+      bool lstmParallelDirs = false;
+      if (planVulkanDynamicLstm(dispatch, stages, s, device, lstmGridX, lstmBlockSize, lstmParallelDirs)) {
+        schedule.gridX = lstmGridX;
+        schedule.blockSize = lstmBlockSize;
+      }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))
       return fail("stage " + std::to_string(s) + " has no launchable grid (" + std::to_string(stage.rows) + " rows)");

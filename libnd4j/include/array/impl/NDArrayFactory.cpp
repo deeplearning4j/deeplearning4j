@@ -230,7 +230,23 @@ template <typename T>
 NDArray* NDArrayFactory::create(DataType type, const T scalar, LaunchContext* context) {
   if (type == DataTypeUtils::fromT<T>()) return NDArrayFactory::create(scalar, context);
 
+  // Avoid `new NDArray(type, context)` + `p(0, scalar)`: the scalar NDArray
+  // constructor invokes `setToZeroBuffers()` (marking device/special current on
+  // GPU backends), which then forces `p(0, scalar)`'s `preparePrimaryUse(..., true)`
+  // to run a full D2H copy + stream synchronize just to overwrite all bytes of a
+  // brand-new scalar. Allocate a 1-element primary buffer directly like create(T).
+  if (!DataTypeUtils::isS(type) && DataTypeUtils::sizeOfElement(type) > 0) {
+    LaunchContext* ctx = context != nullptr ? context : LaunchContext::defaultContext();
+    DataBuffer* buffer = new DataBuffer(DataTypeUtils::sizeOfElement(type), type, ctx->getWorkspace(), true);
+    auto shapeInfo = ConstantShapeHelper::getInstance().scalarShapeInfo(type);
+    NDArray* res = wrapOwned(buffer, shapeInfo, ctx);
+    res->tickWriteHost();
+    res->p(0, scalar);
+    return res;
+  }
+
   NDArray *res = new NDArray(type, context);
+  res->tickWriteHost();
   res->p(0, scalar);
   res->syncToDevice();
 

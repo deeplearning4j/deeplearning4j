@@ -14181,6 +14181,103 @@ void describeRuntimeState(RowDispatch& d) {
   if (d.kind == RowProgramKind::MATMUL && matmulReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
+  // ADR-0194 Wave 9: dynamic-extent Vulkan workgroup-parallel lstmLayer.
+  if (d.kind == RowProgramKind::DENSE_RECURRENCE && !d.slot.device.hostMemory &&
+      d.slot.device.mapExtentsFromShapeTable && d.denseRecurrence.supported() &&
+      d.denseRecurrence.program.ok() &&
+      d.denseRecurrence.program.kind == DenseRecurrenceOpKind::LSTM_LAYER &&
+      d.denseRecurrence.program.numGates == 4 &&
+      d.denseRecurrence.program.accumulatorType == DataType::FLOAT32) {
+    const DenseRecurrenceContract& c = d.denseRecurrence;
+    const int xIdx = dispatchInputOf(d, c.xSrc);
+    const int wxIdx = dispatchInputOf(d, c.wxSrc);
+    const int whIdx = dispatchInputOf(d, c.whSrc);
+    const int bIdx = dispatchInputOf(d, c.bSrc);
+    const int wpIdx = dispatchInputOf(d, c.wpSrc);
+    const int hIIdx = dispatchInputOf(d, c.hISrc);
+    const int cIIdx = dispatchInputOf(d, c.cISrc);
+    const int slIdx = dispatchInputOf(d, c.seqLenMaskSrc);
+    const int hSeqIdx = dispatchOutputOf(d, c.outSlot);
+    const int hLastIdx = c.hasLastH ? dispatchOutputOf(d, c.lastHSlot) : -1;
+    const int cLastIdx = c.hasLastC ? dispatchOutputOf(d, c.lastCSlot) : -1;
+    const int cSeqIdx = c.hasCellOutput ? dispatchOutputOf(d, c.cellOutputSlot) : -1;
+    auto isSupportedFloat = [&](const SlotOperand& op) {
+      if (op.empty() || op.quantFormat != QuantFormat::NONE) return false;
+      if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
+      return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+    };
+    const bool bidirectional = c.direction != DenseRecurrenceDirection::FORWARD &&
+                               c.direction != DenseRecurrenceDirection::BACKWARD;
+    const size_t dirRank = bidirectional ? 1u : 0u;
+    bool ok = xIdx >= 0 && wxIdx >= 0 && whIdx >= 0 && cSeqIdx < 0 &&
+              static_cast<size_t>(xIdx) < d.slot.inputs.size() &&
+              static_cast<size_t>(wxIdx) < d.slot.inputs.size() &&
+              static_cast<size_t>(whIdx) < d.slot.inputs.size() &&
+              (hSeqIdx >= 0 || hLastIdx >= 0 || cLastIdx >= 0);
+    if (ok) {
+      const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(xIdx)];
+      const SlotOperand& wxOp = d.slot.inputs[static_cast<size_t>(wxIdx)];
+      const SlotOperand& whOp = d.slot.inputs[static_cast<size_t>(whIdx)];
+      ok = isSupportedFloat(xOp) && isSupportedFloat(wxOp) && isSupportedFloat(whOp) &&
+           xOp.shape.size() == 3u && wxOp.shape.size() == (2u + dirRank) &&
+           whOp.shape.size() == (2u + dirRank);
+    }
+    if (ok && bIdx >= 0) {
+      ok = static_cast<size_t>(bIdx) < d.slot.inputs.size() &&
+           isSupportedFloat(d.slot.inputs[static_cast<size_t>(bIdx)]) &&
+           d.slot.inputs[static_cast<size_t>(bIdx)].shape.size() == (1u + dirRank);
+    }
+    if (ok && wpIdx >= 0) {
+      ok = static_cast<size_t>(wpIdx) < d.slot.inputs.size() &&
+           isSupportedFloat(d.slot.inputs[static_cast<size_t>(wpIdx)]) &&
+           d.slot.inputs[static_cast<size_t>(wpIdx)].shape.size() == (1u + dirRank);
+    }
+    if (ok && hIIdx >= 0) {
+      ok = static_cast<size_t>(hIIdx) < d.slot.inputs.size() &&
+           isSupportedFloat(d.slot.inputs[static_cast<size_t>(hIIdx)]) &&
+           d.slot.inputs[static_cast<size_t>(hIIdx)].shape.size() == (2u + dirRank);
+    }
+    if (ok && cIIdx >= 0) {
+      ok = static_cast<size_t>(cIIdx) < d.slot.inputs.size() &&
+           isSupportedFloat(d.slot.inputs[static_cast<size_t>(cIIdx)]) &&
+           d.slot.inputs[static_cast<size_t>(cIIdx)].shape.size() == (2u + dirRank);
+    }
+    if (ok && slIdx >= 0) {
+      if (static_cast<size_t>(slIdx) >= d.slot.inputs.size()) {
+        ok = false;
+      } else {
+        const SlotOperand& slOp = d.slot.inputs[static_cast<size_t>(slIdx)];
+        const bool slTypeOk = slOp.type == DataType::INT32 ||
+                              (slOp.type == DataType::INT64 && d.slot.device.int64) ||
+                              slOp.type == DataType::FLOAT32 ||
+                              (slOp.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+        ok = !slOp.empty() && slOp.quantFormat == QuantFormat::NONE && slOp.shape.size() == 1u && slTypeOk;
+      }
+    }
+    if (ok && hSeqIdx >= 0) {
+      const size_t expectedRank = c.direction == DenseRecurrenceDirection::BIDIRECTIONAL_EXTRA_DIM ? 4u : 3u;
+      ok = static_cast<size_t>(hSeqIdx) < d.slot.outputs.size() &&
+           isSupportedFloat(d.slot.outputs[static_cast<size_t>(hSeqIdx)]) &&
+           d.slot.outputs[static_cast<size_t>(hSeqIdx)].shape.size() == expectedRank;
+    }
+    if (ok && hLastIdx >= 0) {
+      ok = static_cast<size_t>(hLastIdx) < d.slot.outputs.size() &&
+           isSupportedFloat(d.slot.outputs[static_cast<size_t>(hLastIdx)]) &&
+           d.slot.outputs[static_cast<size_t>(hLastIdx)].shape.size() == (2u + dirRank);
+    }
+    if (ok && cLastIdx >= 0) {
+      ok = static_cast<size_t>(cLastIdx) < d.slot.outputs.size() &&
+           isSupportedFloat(d.slot.outputs[static_cast<size_t>(cLastIdx)]) &&
+           d.slot.outputs[static_cast<size_t>(cLastIdx)].shape.size() == (2u + dirRank);
+    }
+    if (ok && d.denseRecurrence.program.outputType != DataType::FLOAT32 &&
+        d.denseRecurrence.program.outputType != DataType::HALF) {
+      ok = false;
+    }
+    if (ok) {
+      appendRuntimeShapeTable(d);
+    }
+  }
   // A composite whose row-call parts read SCALAR_INTEGRAL values carries them in its own SHAPE_TABLE
   // (describeRowGraphNodes hoisted them; ruling a6ef380a), staged by every lane as any dispatch's table is.
   // A composite with a single RNG row-call part likewise hoists its GENERATOR operand onto the composite.
