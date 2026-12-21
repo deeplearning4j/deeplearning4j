@@ -2398,7 +2398,7 @@ SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongT
 }
 
 template <typename Fn>
-static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn) {
+static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn, LongType wideThreshold = 131072) {
   if (length <= 0) return;
 #if defined(__aarch64__)
   constexpr LongType kInlineThreshold = 4096;
@@ -2429,7 +2429,7 @@ static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn) {
     const LongType en = st + base + (taskId < rem ? 1 : 0);
     if (st < en) (*c->fn)(st, en);
   };
-  const bool useDecode = (length <= 131072);
+  const bool useDecode = (length <= wideThreshold);
   const int cap = useDecode ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
                             : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
   const LongType chunkDiv = useDecode ? 2048 : 4096;
@@ -2521,7 +2521,11 @@ SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len) 
 
 SD_LIB_HIDDEN void fusedGatedTanhSigmoidF32(const float* a, const float* b, float* z, LongType len) {
   if (len <= 0) return;
-  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+  // Gated tanh*sigmoid computes 2 transcendentals per element (tanh + sigmoid), so switch to the
+  // wide spin pool at 32K elements (64K transcendentals) to saturate all cores on Piper WaveNet flows.
+  fusedUnaryRunTranscendentalSpin_(
+      len,
+      [&](LongType start, LongType stop) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     if (stop - start >= 8 && fusedChainHasAvx2_()) {
       fusedGatedTanhSigmoidRangeAvx2F32_(a, b, z, start, stop);
@@ -2550,7 +2554,8 @@ SD_LIB_HIDDEN void fusedGatedTanhSigmoidF32(const float* a, const float* b, floa
     for (LongType i = start; i < stop; ++i) {
       z[i] = sd::math::sd_tanh<float, float>(a[i]) * sd::math::sd_sigmoid<float, float>(b[i]);
     }
-  });
+  },
+      /*wideThreshold=*/32768);
 }
 
 SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len) {

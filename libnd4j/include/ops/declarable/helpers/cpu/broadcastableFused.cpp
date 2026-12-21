@@ -1081,7 +1081,7 @@ static void bfDispatchContig_(const T* x, const T* y, T* z, sd::LongType len,
 #if defined(__aarch64__)
   constexpr sd::LongType kInlineThreshold = 32768;
 #else
-  constexpr sd::LongType kInlineThreshold = 4096;
+  constexpr sd::LongType kInlineThreshold = 16384;
 #endif
   if (len <= kInlineThreshold) {
     rangeFn(x, y, z, 0, len);
@@ -3126,10 +3126,10 @@ static void binaryBroadcastGeneralImpl_(const void* vx, const void* vy, void* vz
     }
   };
 
-  if (numRows <= 1 || totalElems <= 8192) {
+  if (numRows <= 1 || totalElems <= 32768) {
     runRowRange(0, numRows);
   } else {
-    const sd::LongType minRows = std::max<sd::LongType>(1, 4096 / std::max<sd::LongType>(1, innerLen));
+    const sd::LongType minRows = std::max<sd::LongType>(1, 16384 / std::max<sd::LongType>(1, innerLen));
     const int nW = static_cast<int>(bfPhysicalThreads_(numRows, minRows));
     bool ranSpin = false;
     if (nW >= 2) {

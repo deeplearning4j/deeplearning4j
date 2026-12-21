@@ -103,6 +103,8 @@ namespace sd {
 namespace detail {
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
 }  // namespace detail
 namespace ops {
 namespace helpers {
@@ -3468,7 +3470,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
     if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
       contextPool[targetSlotIdx]->setOutputArray(0, fresh);
     }
-    if (updateOwnershipNow && slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
+    if (slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
       resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
       auto& info = slotOwnership[outSi];
       info.deviceId = fresh->dataBuffer()->deviceId();
@@ -3866,7 +3868,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
   }
 
   // 2) Tiny owned metadata & zero-fill creation ops (works when outArr != nullptr or == nullptr)
-  if (((c0 == 's' || c0 == 'g' || c0 == 'c' || c0 == 'z') && slot.wiring.numInputs >= 1) ||
+  if (((c0 == 's' || c0 == 'g' || c0 == 'c' || c0 == 'z' || c0 == 'p') && slot.wiring.numInputs >= 1) ||
       (c0 == 'r' && (slot.ident.opName == "range" || slot.ident.opName == "rank"))) {
     auto isZeroBitNumericDt = [](DataType dt) -> bool {
       switch (dt) {
@@ -4365,6 +4367,332 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             for (int k = 0; k < slot.wiring.numInputs; ++k) {
               std::memcpy(dstBase + static_cast<size_t>(k) * sliceBytes,
                           inPtrs[k]->bufferWithOffset(0), sliceBytes);
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations[outSi] = currentDirtyGeneration;
+            slot.bumpGeneration();
+            return true;
+          }
+        }
+      }
+    } else if (c0 == 'p' && slot.ident.opName == "pad" &&
+               (slot.wiring.numInputs == 2 || slot.wiring.numInputs == 3) &&
+               slot.args.numIArgs >= 1 && slot.args.iArgs != nullptr && slot.args.numDArgs == 0) {
+      // Fast inline CPU pad (CONSTANT / REFLECT / SYMMETRIC): eliminates Context/ShapeList/
+      // calculateOutputShape/padValue allocations on Kokoro & Piper conv1d padding (~1.3-1.5 ms).
+      const LongType mode = slot.args.iArgs[0];
+      NDArray* in0 = resolveInput(0);
+      NDArray* padArr = resolveInput(1);
+      if ((mode == 0 || mode == 1 || mode == 2) &&
+          in0 != nullptr && !in0->isEmpty() && in0->lengthOf() > 0 && in0->rankOf() >= 1 &&
+          in0->rankOf() <= SD_MAX_RANK && !in0->hasPaddedBuffer() &&
+          in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+          !DataTypeUtils::isS(in0->dataType()) &&
+          (in0->rankOf() == 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo()) &&
+          padArr != nullptr && !padArr->isEmpty() && !padArr->hasPaddedBuffer() &&
+          padArr->dataBuffer() != nullptr && padArr->dataBuffer()->primary() != nullptr &&
+          padArr->rankOf() == 2 && padArr->sizeAt(0) == in0->rankOf() && padArr->sizeAt(1) == 2 &&
+          (padArr->dataType() == DataType::INT64 || padArr->dataType() == DataType::INT32) &&
+          padArr->ordering() == 'c' && shape::isDenseRowMajor(padArr->shapeInfo())) {
+        const int rank = in0->rankOf();
+        const DataType dt = in0->dataType();
+        const size_t elemSz = in0->sizeOfT();
+        LongType padBefore[SD_MAX_RANK];
+        LongType padAfter[SD_MAX_RANK];
+        LongType inDims[SD_MAX_RANK];
+        LongType outDims[SD_MAX_RANK];
+        bool dimsOk = (elemSz > 0);
+        int paddedAxisCount = 0;
+        int singlePadAxis = rank - 1;
+        LongType totalOutElems = 1;
+        for (int d = 0; d < rank && dimsOk; ++d) {
+          inDims[d] = in0->sizeAt(d);
+          if (padArr->dataType() == DataType::INT64) {
+            const auto* pp = static_cast<const int64_t*>(padArr->bufferWithOffset(0));
+            padBefore[d] = static_cast<LongType>(pp[d * 2 + 0]);
+            padAfter[d] = static_cast<LongType>(pp[d * 2 + 1]);
+          } else {
+            const auto* pp = static_cast<const int32_t*>(padArr->bufferWithOffset(0));
+            padBefore[d] = static_cast<LongType>(pp[d * 2 + 0]);
+            padAfter[d] = static_cast<LongType>(pp[d * 2 + 1]);
+          }
+          if (padBefore[d] < 0 || padAfter[d] < 0) { dimsOk = false; break; }
+          if (mode == 1 && (padBefore[d] > inDims[d] - 1 || padAfter[d] > inDims[d] - 1)) { dimsOk = false; break; }
+          if (mode == 2 && (padBefore[d] > inDims[d] || padAfter[d] > inDims[d])) { dimsOk = false; break; }
+          if (padBefore[d] != 0 || padAfter[d] != 0) {
+            ++paddedAxisCount;
+            singlePadAxis = d;
+          }
+          outDims[d] = inDims[d] + padBefore[d] + padAfter[d];
+          if (outDims[d] <= 0 || totalOutElems > (std::numeric_limits<LongType>::max() / outDims[d])) {
+            dimsOk = false; break;
+          }
+          totalOutElems *= outDims[d];
+        }
+        bool padValOk = true;
+        bool isZeroPadVal = true;
+        uint64_t padBits = 0;
+        if (dimsOk && mode == 0) {
+          if (slot.wiring.numInputs == 3) {
+            NDArray* pvArr = resolveInput(2);
+            if (pvArr == nullptr || pvArr->isEmpty() || pvArr->lengthOf() < 1 ||
+                pvArr->dataType() != dt || pvArr->dataBuffer() == nullptr ||
+                pvArr->dataBuffer()->primary() == nullptr || elemSz > sizeof(padBits)) {
+              padValOk = false;
+            } else {
+              std::memcpy(&padBits, pvArr->bufferWithOffset(0), elemSz);
+              isZeroPadVal = (padBits == 0u);
+            }
+          } else if (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) {
+            const double tv = slot.args.tArgs[0];
+            if (dt == DataType::FLOAT32) {
+              const float fv = static_cast<float>(tv);
+              std::memcpy(&padBits, &fv, sizeof(fv));
+              isZeroPadVal = (padBits == 0u);
+            } else if (dt == DataType::INT64) {
+              const int64_t iv = static_cast<int64_t>(tv);
+              std::memcpy(&padBits, &iv, sizeof(iv));
+              isZeroPadVal = (padBits == 0u);
+            } else if (dt == DataType::INT32) {
+              const int32_t iv = static_cast<int32_t>(tv);
+              std::memcpy(&padBits, &iv, sizeof(iv));
+              isZeroPadVal = (padBits == 0u);
+            } else if (dt == DataType::DOUBLE) {
+              std::memcpy(&padBits, &tv, sizeof(tv));
+              isZeroPadVal = (padBits == 0u);
+            } else if (tv == 0.0 && !std::signbit(tv) && isZeroBitNumericDt(dt)) {
+              isZeroPadVal = true;
+            } else {
+              padValOk = false;
+            }
+          } else {
+            isZeroPadVal = isZeroBitNumericDt(dt);
+            if (!isZeroPadVal) padValOk = false;
+          }
+        }
+        const bool canRunSingleAxis =
+            dimsOk && padValOk && paddedAxisCount <= 1 &&
+            (mode != 0 || isZeroPadVal || elemSz == 1 || elemSz == 2 || elemSz == 4 || elemSz == 8);
+        const bool canRunMultiAxisZero =
+            dimsOk && padValOk && paddedAxisCount > 1 && mode == 0 && isZeroPadVal;
+        if (canRunSingleAxis || canRunMultiAxisZero) {
+          const LongType* outShape = nullptr;
+          if (!slot.shapeCache.cachedOutputShapes.empty()) {
+            const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+            if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                ArrayOptions::dataType(cached) == dt && shape::rank(cached) == rank &&
+                shape::order(cached) == 'c' && shape::isDenseRowMajor(cached)) {
+              bool match = true;
+              const LongType* cDims = shape::shapeOf(cached);
+              for (int d = 0; d < rank; ++d) {
+                if (cDims[d] != outDims[d]) { match = false; break; }
+              }
+              if (match) outShape = cached;
+            }
+          }
+          if (outShape == nullptr) {
+            outShape = ConstantShapeHelper::getInstance().createShapeInfo(dt, 'c', rank, outDims);
+          }
+          NDArray* outArr = acquireOwnedMetaOutput(outShape, dt);
+          if (outArr != nullptr && outArr->dataBuffer() != nullptr &&
+              outArr->dataBuffer() != in0->dataBuffer() &&
+              outArr->dataBuffer() != padArr->dataBuffer()) {
+            const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
+            auto* dstBase = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+            const size_t totalOutBytes = static_cast<size_t>(totalOutElems) * elemSz;
+            if (canRunSingleAxis) {
+              if (paddedAxisCount == 0) {
+                std::memcpy(dstBase, srcBase, totalOutBytes);
+              } else {
+                // General single-axis pad (covers [1,C,T] last-axis pad AND 4D [1,C,T,1] /
+                // NHWC [1,1,T,C] conv2d/depthwise_conv2d pads without O(C*T) odometer overhead).
+                LongType outer = 1;
+                for (int d = 0; d < singlePadAxis; ++d) outer *= inDims[d];
+                const LongType inW = inDims[singlePadAxis];
+                const LongType outW = outDims[singlePadAxis];
+                const LongType pL = padBefore[singlePadAxis];
+                const LongType pR = padAfter[singlePadAxis];
+                LongType inner = 1;
+                for (int d = singlePadAxis + 1; d < rank; ++d) inner *= inDims[d];
+                const size_t unitBytes = static_cast<size_t>(inner) * elemSz;
+                const size_t inRowBytes = static_cast<size_t>(inW) * unitBytes;
+                const size_t outRowBytes = static_cast<size_t>(outW) * unitBytes;
+                const size_t leftBytes = static_cast<size_t>(pL) * unitBytes;
+                const size_t rightBytes = static_cast<size_t>(pR) * unitBytes;
+                const LongType leftElems = pL * inner;
+                const LongType rightElems = pR * inner;
+                uint32_t v32 = 0;
+                if (elemSz == 4 && !isZeroPadVal) std::memcpy(&v32, &padBits, 4);
+                const bool fastZeroInsert2x32 =
+                    (mode == 0 && isZeroPadVal && elemSz == 4 && inW == 1 && inner == 1 && pL == 0 && pR == 1);
+                const bool fastSingleElem32 =
+                    (mode == 0 && elemSz == 4 && inW == 1 && inner == 1 && outW <= 16);
+                const bool fastSmallBorder32 =
+                    (mode == 0 && elemSz == 4 && leftElems <= 16 && rightElems <= 16);
+                auto fillConstElems = [&](uint8_t* ptr, LongType cnt) {
+                  if (cnt <= 0) return;
+                  if (elemSz == 4 && cnt <= 16) {
+                    auto* p32 = reinterpret_cast<uint32_t*>(ptr);
+                    for (LongType i = 0; i < cnt; ++i) p32[i] = v32;
+                  } else if (isZeroPadVal) {
+                    std::memset(ptr, 0, static_cast<size_t>(cnt) * elemSz);
+                  } else if (elemSz == 4) {
+                    auto* p32 = reinterpret_cast<uint32_t*>(ptr);
+                    for (LongType i = 0; i < cnt; ++i) p32[i] = v32;
+                  } else if (elemSz == 8) {
+                    auto* p64 = reinterpret_cast<uint64_t*>(ptr);
+                    for (LongType i = 0; i < cnt; ++i) p64[i] = padBits;
+                  } else if (elemSz == 2) {
+                    uint16_t v16 = 0;
+                    std::memcpy(&v16, &padBits, 2);
+                    auto* p16 = reinterpret_cast<uint16_t*>(ptr);
+                    for (LongType i = 0; i < cnt; ++i) p16[i] = v16;
+                  } else {
+                    std::memset(ptr, static_cast<int>(padBits & 0xFFu), static_cast<size_t>(cnt));
+                  }
+                };
+                auto padRows = [&](LongType r0, LongType r1) {
+                  if (fastZeroInsert2x32) {
+                    const auto* s32 = reinterpret_cast<const uint32_t*>(srcBase);
+                    auto* d32 = reinterpret_cast<uint32_t*>(dstBase);
+                    PRAGMA_OMP_SIMD
+                    for (LongType r = r0; r < r1; ++r) {
+                      d32[r * 2] = s32[r];
+                      d32[r * 2 + 1] = 0u;
+                    }
+                    return;
+                  }
+                  if (fastSingleElem32) {
+                    const auto* s32 = reinterpret_cast<const uint32_t*>(srcBase);
+                    auto* d32 = reinterpret_cast<uint32_t*>(dstBase);
+                    for (LongType r = r0; r < r1; ++r) {
+                      uint32_t* dr = d32 + r * outW;
+                      for (LongType i = 0; i < pL; ++i) dr[i] = v32;
+                      dr[pL] = s32[r];
+                      for (LongType i = 0; i < pR; ++i) dr[pL + 1 + i] = v32;
+                    }
+                    return;
+                  }
+                  if (fastSmallBorder32) {
+                    const LongType inRowElems = inW * inner;
+                    const LongType outRowElems = outW * inner;
+                    const auto* s32 = reinterpret_cast<const uint32_t*>(srcBase);
+                    auto* d32 = reinterpret_cast<uint32_t*>(dstBase);
+                    for (LongType r = r0; r < r1; ++r) {
+                      uint32_t* dr = d32 + r * outRowElems;
+                      const uint32_t* sr = s32 + r * inRowElems;
+                      for (LongType i = 0; i < leftElems; ++i) dr[i] = v32;
+                      std::memcpy(dr + leftElems, sr, inRowBytes);
+                      for (LongType i = 0; i < rightElems; ++i) dr[leftElems + inRowElems + i] = v32;
+                    }
+                    return;
+                  }
+                  for (LongType r = r0; r < r1; ++r) {
+                    const uint8_t* sRow = srcBase + static_cast<size_t>(r) * inRowBytes;
+                    uint8_t* dRow = dstBase + static_cast<size_t>(r) * outRowBytes;
+                    if (mode == 0) {
+                      if (leftBytes > 0) fillConstElems(dRow, leftElems);
+                      std::memcpy(dRow + leftBytes, sRow, inRowBytes);
+                      if (rightBytes > 0) fillConstElems(dRow + leftBytes + inRowBytes, rightElems);
+                    } else {
+                      const LongType edgeOff = (mode == 1) ? 1 : 0;  // REFLECT excludes edge, SYMMETRIC includes edge
+                      for (LongType k = 0; k < pL; ++k) {
+                        const LongType srcIdx = (pL - 1 - k) + edgeOff;
+                        std::memcpy(dRow + static_cast<size_t>(k) * unitBytes,
+                                    sRow + static_cast<size_t>(srcIdx) * unitBytes, unitBytes);
+                      }
+                      std::memcpy(dRow + leftBytes, sRow, inRowBytes);
+                      for (LongType k = 0; k < pR; ++k) {
+                        const LongType srcIdx = (inW - 1 - edgeOff) - k;
+                        std::memcpy(dRow + leftBytes + inRowBytes + static_cast<size_t>(k) * unitBytes,
+                                    sRow + static_cast<size_t>(srcIdx) * unitBytes, unitBytes);
+                      }
+                    }
+                  }
+                };
+                bool ranPar = false;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
+                if (outer >= 2 && totalOutBytes >= 32768u) {
+                  const int envMax = std::max(1, Environment::getInstance().maxMasterThreads());
+                  if (totalOutBytes <= 524288u) {
+                    const int cap = std::min(envMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+                    const int nTasks = static_cast<int>(std::min<LongType>(
+                        {outer, static_cast<LongType>(cap),
+                         std::max<LongType>(2, static_cast<LongType>(totalOutBytes / 32768u))}));
+                    if (nTasks > 1) {
+                      struct PadCtx { decltype(padRows)* fn; LongType outer; int nTasks; } pctx{&padRows, outer, nTasks};
+                      auto pfn = [](int tid, void* raw) {
+                        const auto* c = static_cast<const PadCtx*>(raw);
+                        const LongType o0 = (c->outer * tid) / c->nTasks;
+                        const LongType o1 = (c->outer * (tid + 1)) / c->nTasks;
+                        if (o1 > o0) (*(c->fn))(o0, o1);
+                      };
+                      ranPar = sd::detail::tryRunCpuDecodeSpinTasks(nTasks, pfn, &pctx);
+                    }
+                  } else {
+                    const int cap = std::min(envMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+                    const int nTasks = static_cast<int>(std::min<LongType>(
+                        {outer, static_cast<LongType>(cap),
+                         std::max<LongType>(2, static_cast<LongType>(totalOutBytes / 65536u))}));
+                    if (nTasks > 1) {
+                      struct PadCtx { decltype(padRows)* fn; LongType outer; int nTasks; } pctx{&padRows, outer, nTasks};
+                      auto pfn = [](int tid, void* raw) {
+                        const auto* c = static_cast<const PadCtx*>(raw);
+                        const LongType o0 = (c->outer * tid) / c->nTasks;
+                        const LongType o1 = (c->outer * (tid + 1)) / c->nTasks;
+                        if (o1 > o0) (*(c->fn))(o0, o1);
+                      };
+                      ranPar = sd::detail::tryRunCpuWideSpinTasks(nTasks, pfn, &pctx);
+                    }
+                  }
+                }
+#endif
+                if (!ranPar) padRows(0, outer);
+              }
+            } else {
+              // Multi-axis CONSTANT zero-pad: coalesce trailing unpadded dims into contiguous copy unit.
+              sbsZeroBytes(dstBase, totalOutBytes);
+              int lastPadAxis = rank - 1;
+              while (lastPadAxis > 0 && padBefore[lastPadAxis] == 0 && padAfter[lastPadAxis] == 0) {
+                --lastPadAxis;
+              }
+              LongType copyElems = inDims[lastPadAxis];
+              for (int d = lastPadAxis + 1; d < rank; ++d) copyElems *= inDims[d];
+              const size_t copyBytes = static_cast<size_t>(copyElems) * elemSz;
+              LongType outStrides[SD_MAX_RANK];
+              outStrides[rank - 1] = 1;
+              for (int d = rank - 2; d >= 0; --d) outStrides[d] = outStrides[d + 1] * outDims[d + 1];
+              const LongType outerRows = in0->lengthOf() / copyElems;
+              LongType coords[SD_MAX_RANK] = {};
+              const LongType baseOff = padBefore[lastPadAxis] * outStrides[lastPadAxis];
+              if (copyBytes == 4) {
+                const auto* s32 = reinterpret_cast<const uint32_t*>(srcBase);
+                auto* d32 = reinterpret_cast<uint32_t*>(dstBase);
+                for (LongType r = 0; r < outerRows; ++r) {
+                  LongType dstElemOff = baseOff;
+                  for (int d = 0; d < lastPadAxis; ++d) {
+                    dstElemOff += (coords[d] + padBefore[d]) * outStrides[d];
+                  }
+                  d32[dstElemOff] = s32[r];
+                  for (int d = lastPadAxis - 1; d >= 0; --d) {
+                    if (++coords[d] < inDims[d]) break;
+                    coords[d] = 0;
+                  }
+                }
+              } else {
+                for (LongType r = 0; r < outerRows; ++r) {
+                  LongType dstElemOff = baseOff;
+                  for (int d = 0; d < lastPadAxis; ++d) {
+                    dstElemOff += (coords[d] + padBefore[d]) * outStrides[d];
+                  }
+                  std::memcpy(dstBase + static_cast<size_t>(dstElemOff) * elemSz,
+                              srcBase + static_cast<size_t>(r) * copyBytes, copyBytes);
+                  for (int d = lastPadAxis - 1; d >= 0; --d) {
+                    if (++coords[d] < inDims[d]) break;
+                    coords[d] = 0;
+                  }
+                }
+              }
             }
             outArr->tickWriteHost();
             dirtySlotGenerations[outSi] = currentDirtyGeneration;
@@ -5273,6 +5601,67 @@ static bool tryExecuteCpuInlineElemFastSlot(
 
   // Unary dense contiguous FP32 ops: leakyrelu, sin
   if (slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 && slot.args.numDArgs == 0) {
+    if (((c0 == 'n' && slot.ident.opName == "not") || (c0 == 'b' && slot.ident.opName == "boolean_not")) &&
+        (slot.args.numTArgs == 0 ||
+         (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr && slot.args.tArgs[0] == 0.0))) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 != nullptr && !in0->isEmpty() && in0->dataType() == DataType::BOOL &&
+          !in0->hasPaddedBuffer() && in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+          shape::isDenseRowMajor(in0->shapeInfo())) {
+        const int rank = in0->rankOf();
+        if (rank >= 0 && rank <= SD_MAX_RANK) {
+          LongType dims[SD_MAX_RANK];
+          for (int d = 0; d < rank; ++d) dims[d] = in0->sizeAt(d);
+          NDArray* outArr = outputSlots[outSi];
+          if (outArr != nullptr) {
+            const bool ownWritable =
+                !outArr->isView() &&
+                (slotOwnership == nullptr ||
+                 slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+                 slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+            if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::BOOL ||
+                outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+                !outArr->isSameShape(in0) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+              outArr = nullptr;
+            }
+          } else {
+            const LongType* wantShape =
+                (rank == 0) ? ConstantShapeHelper::getInstance().scalarShapeInfo(DataType::BOOL)
+                            : ConstantShapeHelper::getInstance().createShapeInfo(DataType::BOOL, 'c', rank, dims);
+            if (wantShape != nullptr) {
+              outArr = takeFromCpuSbsReusePool(wantShape, DataType::BOOL, false);
+              if (outArr == nullptr) {
+                outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+              }
+              plan->writeOutputSlot(outSi, outArr, "cpu-inline-elem-fast");
+              if (slot.shapeCache.cachedOutputShapes.empty()) slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+              else slot.shapeCache.cachedOutputShapes[0] = wantShape;
+              if (contextPool != nullptr && contextPool[slotIdx] != nullptr) contextPool[slotIdx]->setOutputArray(0, outArr);
+              if (slotOwnership != nullptr && outArr->dataBuffer() != nullptr) {
+                resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+                auto& info = slotOwnership[outSi];
+                info.deviceId = outArr->dataBuffer()->deviceId();
+                info.ownership = BufferOwnership::SLOT_OWNED;
+                info.parentSlotIdx = -1;
+                info.dataBuffer = outArr->dataBuffer();
+              }
+            }
+          }
+          if (outArr != nullptr && outArr->dataBuffer() != in0->dataBuffer()) {
+            const auto* xp = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
+            auto* zp = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+            const LongType len = in0->lengthOf();
+            PRAGMA_OMP_SIMD
+            for (LongType i = 0; i < len; ++i) zp[i] = (xp[i] == 0u) ? 1u : 0u;
+            outArr->tickWriteHost();
+            dirtySlotGenerations[outSi] = currentDirtyGeneration;
+            slot.bumpGeneration();
+            return true;
+          }
+        }
+      }
+      return false;
+    }
     if (c0 == 'r' && slot.ident.opName == "relu" &&
         (slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr && slot.args.tArgs[0] == 0.0))) {
       NDArray* in0 = resolveInput(0);
@@ -6303,6 +6692,160 @@ static bool tryExecuteCpuInlineElemFastSlot(
           if (dt == DataType::FLOAT32) runReduceSum.template operator()<float>();
           else if (dt == DataType::INT64) runReduceSum.template operator()<int64_t>();
           else runReduceSum.template operator()<int32_t>();
+          outArr->tickWriteHost();
+          dirtySlotGenerations[outSi] = currentDirtyGeneration;
+          slot.bumpGeneration();
+          return true;
+        }
+      }
+    }
+  }
+
+  // Inline CPU dense cumsum / cumprod (FLOAT32 / INT64 / INT32; full-array or single-axis):
+  // exact left-to-right (or reverse) prefix scan matching cumsum.cpp / cumprod.cpp without
+  // Context/ShapeList/TadPack overhead (Kokoro seg=[1570-1597] cumsum & Piper DP cumprod).
+  if (c0 == 'c' && (slot.ident.opName == "cumsum" || slot.ident.opName == "cumprod") &&
+      (slot.wiring.numInputs == 1 || slot.wiring.numInputs == 2) &&
+      slot.args.numDArgs == 0 && slot.args.numTArgs == 0 &&
+      slot.args.numIArgs >= 2 && slot.args.iArgs != nullptr) {
+    const bool isSum = (slot.ident.opName == "cumsum");
+    const bool exclusive = (slot.args.iArgs[0] == 1);
+    const bool reverse = (slot.args.iArgs[1] == 1);
+    NDArray* in0 = resolveInput(0);
+    if (in0 != nullptr && !in0->isEmpty() && in0->lengthOf() > 0 && in0->rankOf() >= 1 &&
+        in0->rankOf() <= SD_MAX_RANK && !in0->hasPaddedBuffer() &&
+        in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+        (in0->dataType() == DataType::FLOAT32 || in0->dataType() == DataType::INT64 ||
+         in0->dataType() == DataType::INT32) &&
+        (in0->rankOf() == 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo())) {
+      const int inRank = in0->rankOf();
+      bool axesOk = false;
+      bool fullScan = false;
+      int singleAxis = -1;
+      if (slot.wiring.numInputs == 1 && slot.args.numIArgs == 2) {
+        fullScan = true;
+        axesOk = true;
+      } else if (slot.wiring.numInputs == 1 && slot.args.numIArgs == 3) {
+        LongType ax = slot.args.iArgs[2];
+        if (ax < 0) ax += inRank;
+        if (ax >= 0 && ax < inRank) { singleAxis = static_cast<int>(ax); axesOk = true; }
+      } else if (slot.wiring.numInputs == 2) {
+        NDArray* axArr = resolveInput(1);
+        if (axArr != nullptr && !axArr->isEmpty() && axArr->lengthOf() == 1 &&
+            !axArr->hasPaddedBuffer() && axArr->dataBuffer() != nullptr &&
+            axArr->dataBuffer()->primary() != nullptr &&
+            (axArr->dataType() == DataType::INT64 || axArr->dataType() == DataType::INT32)) {
+          LongType ax = (axArr->dataType() == DataType::INT64)
+                            ? *static_cast<const int64_t*>(axArr->bufferWithOffset(0))
+                            : static_cast<LongType>(*static_cast<const int32_t*>(axArr->bufferWithOffset(0)));
+          if (ax < 0) ax += inRank;
+          if (ax >= 0 && ax < inRank) { singleAxis = static_cast<int>(ax); axesOk = true; }
+        }
+      }
+      if (axesOk) {
+        const DataType dt = in0->dataType();
+        NDArray* outArr = (dt == DataType::FLOAT32) ? acquireDenseF32OutputLike(in0)
+                                                    : acquireDenseIntOutputLike(in0, dt);
+        if (outArr != nullptr && outArr->dataBuffer() != nullptr &&
+            outArr->dataBuffer()->primary() != nullptr && outArr->dataBuffer() != in0->dataBuffer()) {
+          auto runPrefix = [&]<typename T>() {
+            const T* xPtr = static_cast<const T*>(in0->bufferWithOffset(0));
+            T* zPtr = static_cast<T*>(outArr->bufferWithOffset(0));
+            const T ident = isSum ? static_cast<T>(0) : static_cast<T>(1);
+            auto scanContig = [&](const T* src, T* dst, LongType len) {
+              T acc = ident;
+              if (!reverse) {
+                for (LongType i = 0; i < len; ++i) {
+                  if (exclusive) {
+                    dst[i] = acc;
+                    acc = isSum ? (acc + src[i]) : (acc * src[i]);
+                  } else {
+                    acc = isSum ? (acc + src[i]) : (acc * src[i]);
+                    dst[i] = acc;
+                  }
+                }
+              } else {
+                for (LongType i = len - 1; i >= 0; --i) {
+                  if (exclusive) {
+                    dst[i] = acc;
+                    acc = isSum ? (acc + src[i]) : (acc * src[i]);
+                  } else {
+                    acc = isSum ? (acc + src[i]) : (acc * src[i]);
+                    dst[i] = acc;
+                  }
+                }
+              }
+            };
+            if (fullScan || (inRank == 1 && singleAxis == 0)) {
+              scanContig(xPtr, zPtr, in0->lengthOf());
+            } else if (singleAxis == inRank - 1) {
+              const LongType rowLen = in0->sizeAt(inRank - 1);
+              const LongType numRows = in0->lengthOf() / rowLen;
+              for (LongType r = 0; r < numRows; ++r) {
+                scanContig(xPtr + r * rowLen, zPtr + r * rowLen, rowLen);
+              }
+            } else {
+              LongType outer = 1;
+              for (int d = 0; d < singleAxis; ++d) outer *= in0->sizeAt(d);
+              const LongType axisLen = in0->sizeAt(singleAxis);
+              LongType inner = 1;
+              for (int d = singleAxis + 1; d < inRank; ++d) inner *= in0->sizeAt(d);
+              for (LongType o = 0; o < outer; ++o) {
+                const T* sBase = xPtr + o * axisLen * inner;
+                T* dBase = zPtr + o * axisLen * inner;
+                if (!reverse) {
+                  if (exclusive) {
+                    for (LongType j = 0; j < inner; ++j) dBase[j] = ident;
+                    for (LongType k = 1; k < axisLen; ++k) {
+                      const T* prevD = dBase + (k - 1) * inner;
+                      const T* prevS = sBase + (k - 1) * inner;
+                      T* curD = dBase + k * inner;
+                      for (LongType j = 0; j < inner; ++j) {
+                        curD[j] = isSum ? (prevD[j] + prevS[j]) : (prevD[j] * prevS[j]);
+                      }
+                    }
+                  } else {
+                    std::memcpy(dBase, sBase, static_cast<size_t>(inner) * sizeof(T));
+                    for (LongType k = 1; k < axisLen; ++k) {
+                      const T* prevD = dBase + (k - 1) * inner;
+                      const T* curS = sBase + k * inner;
+                      T* curD = dBase + k * inner;
+                      for (LongType j = 0; j < inner; ++j) {
+                        curD[j] = isSum ? (prevD[j] + curS[j]) : (prevD[j] * curS[j]);
+                      }
+                    }
+                  }
+                } else {
+                  if (exclusive) {
+                    T* lastD = dBase + (axisLen - 1) * inner;
+                    for (LongType j = 0; j < inner; ++j) lastD[j] = ident;
+                    for (LongType k = axisLen - 2; k >= 0; --k) {
+                      const T* nextD = dBase + (k + 1) * inner;
+                      const T* nextS = sBase + (k + 1) * inner;
+                      T* curD = dBase + k * inner;
+                      for (LongType j = 0; j < inner; ++j) {
+                        curD[j] = isSum ? (nextD[j] + nextS[j]) : (nextD[j] * nextS[j]);
+                      }
+                    }
+                  } else {
+                    std::memcpy(dBase + (axisLen - 1) * inner, sBase + (axisLen - 1) * inner,
+                                static_cast<size_t>(inner) * sizeof(T));
+                    for (LongType k = axisLen - 2; k >= 0; --k) {
+                      const T* nextD = dBase + (k + 1) * inner;
+                      const T* curS = sBase + k * inner;
+                      T* curD = dBase + k * inner;
+                      for (LongType j = 0; j < inner; ++j) {
+                        curD[j] = isSum ? (nextD[j] + curS[j]) : (nextD[j] * curS[j]);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          };
+          if (dt == DataType::FLOAT32) runPrefix.template operator()<float>();
+          else if (dt == DataType::INT64) runPrefix.template operator()<int64_t>();
+          else runPrefix.template operator()<int32_t>();
           outArr->tickWriteHost();
           dirtySlotGenerations[outSi] = currentDirtyGeneration;
           slot.bumpGeneration();
@@ -9795,7 +10338,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
             slot.hasDynamicOutputSize() &&
             (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
              slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy" ||
-             slot.ident.opName == "range" || slot.ident.opName == "gather");
+             slot.ident.opName == "range" || slot.ident.opName == "gather" ||
+             slot.ident.opName == "pad");
         const bool slotMetaBase =
             allowMetadataBypass && (!slot.hasDynamicOutputSize() || replayDynViewOp || slot.ident.opName == "split_v") &&
             !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
@@ -11654,7 +12198,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         slot.hasDynamicOutputSize() &&
         (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
          slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy" ||
-         slot.ident.opName == "range" || slot.ident.opName == "gather");
+         slot.ident.opName == "range" || slot.ident.opName == "gather" ||
+         slot.ident.opName == "pad");
     const bool cpuInlineMultiEligible =
         (noGraphCompileInline ||
          planLifecycle_.isInFrozenOrReplayState() ||
