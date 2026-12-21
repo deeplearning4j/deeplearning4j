@@ -737,7 +737,8 @@ SD_KERNEL static void modelOptDequantNvfp4StripKernel(const ModelOptNvfp4::Stora
     const uint2 packed = reinterpret_cast<const uint2*>(w + n * (depth / Format::kWeightsPerStorage))[block];
     alignas(16) X lo[8];
     alignas(16) X hi[8];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
     #pragma unroll
     for (int b = 0; b < 4; ++b) {
       const uint16_t bx = static_cast<uint16_t>((packed.x >> (b * 8)) & 0xFFu);
@@ -1051,28 +1052,26 @@ static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray*
 // the K-loop (amortized across 4 M-tiles per warp = 1 weight dequant per mma.m16n8k16), and accumulating
 // in FP32 with exact ADR 0122 arithmetic. Zero scratch slab, zero dynamic allocation, capture-safe.
 
-// Wave 26A measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
+// Wave 26 measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
 //   - ModelOptFp8WeightOnly: fused-prefill-mma beats dequant-cublaslt by +16.5% (4090) and +30.7% (GB10, -112.6 ms/chunk),
 //     so it is enabled by default on sm_80+.
-//   - ModelOptNvfp4: on Blackwell (sm_100+), hardware cvt.rn.f16x2.e2m1x2 + cvt.rn.f16x2.e4m3x2 + half2 block scaling +
-//     epilogue globalScale eliminates the software SHFL LUT and FP32 K-loop scaling, so NVFP4 fused-prefill-mma is enabled
-//     by default on prop.major >= 10 (override via ND4J_MODELOPT_FUSED_PREFILL=0|fp8|all|nvfp4).
+//   - ModelOptNvfp4: plain sm_121 targets without the 'a'/'f' suffix do not expose PTX cvt.rn.f16x2.e2m1x2, so NVFP4
+//     defaults to dequant-cublaslt (opt-in via ND4J_MODELOPT_FUSED_PREFILL=all|nvfp4; override off via =0|fp8).
 template <typename Format>
 static bool modelOptFusedPrefillEnabledFor(const cudaDeviceProp& prop) {
+  (void)prop;
   static const int mode = []() {
     const char* env = std::getenv("ND4J_MODELOPT_FUSED_PREFILL");
-    if (env == nullptr || env[0] == '\0') return -1;  // -1 = auto (FP8-WO on sm_80+, NVFP4 on sm_100+)
-    if (env[0] == '0' && env[1] == '\0') return 0;    // 0 = disabled
-    if (std::strcmp(env, "fp8") == 0) return 1;       // 1 = FP8-WO only
+    if (env == nullptr || env[0] == '\0') return 1;  // 1 = FP8-WO only (default)
+    if (env[0] == '0' && env[1] == '\0') return 0;   // 0 = disabled
+    if (std::strcmp(env, "fp8") == 0) return 1;      // 1 = FP8-WO only
     if (std::strcmp(env, "all") == 0 || std::strcmp(env, "nvfp4") == 0) return 2;  // 2 = FP8-WO + NVFP4
-    return -1;
+    return 1;
   }();
   if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
-    if (mode == 2) return true;
-    if (mode == 0 || mode == 1) return false;
-    return prop.major >= 10;
+    return mode == 2;
   }
-  return mode != 0;
+  return mode >= 1;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1169,7 +1168,8 @@ static SD_DEVICE SD_INLINE void moValidateE4m3BlockScale4(uint32_t sc4) {
 }
 
 static SD_DEVICE SD_INLINE float2 moE2m1PairToFloat2(uint8_t packedByte, float rE2m1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
   (void)rE2m1;
   uint32_t h2 = 0u;
   const uint16_t tmp = static_cast<uint16_t>(packedByte);
@@ -1254,7 +1254,8 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
   float rE2m1 = 0.0f;
   if constexpr (kIsNvfp4) {
     globalScale = modelOptScaleChecked(secondScale != nullptr ? *secondScale : 1.0f);
-#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080)
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+      (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__)))
     static constexpr float kE2m1Tbl[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
