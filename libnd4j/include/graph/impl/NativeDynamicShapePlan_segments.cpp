@@ -132,7 +132,7 @@ static bool sbsReadScalarFloat(sd::NDArray* arr, float& outVal) {
 
 static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongType numRows, sd::LongType rowLen,
                                  SbsNormParamMode& mode) {
-  if (arr == nullptr || arr->dataType() != sd::DataType::FLOAT32 || !shape::isDenseRowMajor(arr->shapeInfo())) {
+  if (arr == nullptr || arr->dataType() != sd::DataType::FLOAT32) {
     return false;
   }
   const sd::LongType len = arr->lengthOf();
@@ -140,12 +140,37 @@ static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongTy
     mode = SbsNormParamMode::SCALAR;
     return true;
   }
-  if (len == numRows && arr->rankOf() == xArr->rankOf() && arr->sizeAt(-1) == 1) {
-    for (int d = 0; d < xArr->rankOf() - 1; ++d) {
-      if (arr->sizeAt(d) != xArr->sizeAt(d)) return false;
+  // Check that non-singleton dimensions are tightly packed in C order (stride 1 at the
+  // rightmost dim with size > 1), which accepts both 'c' and 'f' [1, C, 1] tensors while
+  // rejecting arbitrary non-contiguous strided views.
+  auto isPackedC = [](sd::NDArray* a) -> bool {
+    if (shape::isDenseRowMajor(a->shapeInfo())) return true;
+    const int r = a->rankOf();
+    sd::LongType expectedStride = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      const sd::LongType sz = a->sizeAt(d);
+      if (sz <= 1) continue;
+      if (a->strideAt(d) != expectedStride) return false;
+      expectedStride *= sz;
     }
-    mode = SbsNormParamMode::PER_ROW;
     return true;
+  };
+  if (!isPackedC(arr)) {
+    return false;
+  }
+  if (len == numRows && arr->rankOf() >= 2 && arr->rankOf() <= xArr->rankOf() && arr->sizeAt(-1) == 1) {
+    const int shift = xArr->rankOf() - arr->rankOf();
+    bool leadingMatch = true;
+    for (int d = 0; d < shift; ++d) {
+      if (xArr->sizeAt(d) != 1) { leadingMatch = false; break; }
+    }
+    for (int d = 0; leadingMatch && d < arr->rankOf() - 1; ++d) {
+      if (arr->sizeAt(d) != xArr->sizeAt(shift + d)) leadingMatch = false;
+    }
+    if (leadingMatch) {
+      mode = SbsNormParamMode::PER_ROW;
+      return true;
+    }
   }
   if (len == rowLen && (arr->rankOf() == 1 || arr->sizeAt(-1) == rowLen)) {
     mode = SbsNormParamMode::PER_COL;
@@ -771,7 +796,10 @@ struct CpuSbsReusePool {
   }
 
   NDArray* take(const LongType* wantShape, DataType dt, bool zeroMemory) {
-    if (wantShape == nullptr) return nullptr;
+    // Never install a shapeInfo carrying ARRAY_IS_VIEW onto an owning pooled NDArray:
+    // NDArray::~NDArray() skips `delete _buffer` when ArrayOptions::isView(_shapeInfo) is set,
+    // which would permanently leak the pooled DataBuffer.
+    if (wantShape == nullptr || ArrayOptions::isView(wantShape)) return nullptr;
     const LongType wantLen = shape::length(wantShape);
     if (wantLen <= 0) return nullptr;
     const size_t elemSize = DataTypeUtils::sizeOf(dt);
@@ -6970,9 +6998,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     } else {
       LongType outDims[3] = {bS, oC, oW};
+      // Always obtain a clean non-view dense C-order shapeInfo: resArr can be a view (e.g.
+      // squeeze after deconv2d) whose shapeInfo carries ARRAY_IS_VIEW; copying it onto an
+      // owning output NDArray makes ~NDArray() skip `delete _buffer` and leak multi-MB buffers.
       const LongType* wantShape =
-          postIsAdd ? resArr->shapeInfo()
-                    : ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', 3, outDims);
+          ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', 3, outDims);
       if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
         outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
       }
@@ -7025,7 +7055,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                                 graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                                 getGraphBackendCandidates().empty();
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
-        maxAllowedSlots < 9 || sMean < seg.def.startSlot || sMean + 8 > seg.def.endSlot ||
+        maxAllowedSlots < 8 || sMean < seg.def.startSlot || sMean + 7 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -7034,19 +7064,27 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
     if (slots_[sMean].ident.opName != "reduce_mean" ||
-        slots_[sMean + 1].ident.opName != "subtract" ||
-        slots_[sMean + 3].ident.opName != "reduce_mean" ||
-        slots_[sMean + 5].ident.opName != "sqrt") {
+        slots_[sMean + 1].ident.opName != "subtract") {
+      return false;
+    }
+    const bool hasMeanSquare = (slots_[sMean + 2].ident.opName == "mean_square");
+    const int baseLen = hasMeanSquare ? 8 : 9;
+    if (maxAllowedSlots < baseLen || sMean + baseLen - 1 > seg.def.endSlot) {
       return false;
     }
     const int sSub = sMean + 1;
-    const int sSq = sMean + 2;
-    const int sVar = sMean + 3;
-    const int sEps = sMean + 4;
-    const int sSqrt = sMean + 5;
-    const int sDiv = sMean + 6;
-    const int sScale = sMean + 7;
-    const int sShift = sMean + 8;
+    const int sSq = hasMeanSquare ? -1 : (sMean + 2);
+    const int sVar = hasMeanSquare ? (sMean + 2) : (sMean + 3);
+    const int sEps = sVar + 1;
+    const int sSqrt = sVar + 2;
+    const int sDiv = sVar + 3;
+    const int sScale = sVar + 4;
+    const int sShift = sVar + 5;
+
+    if ((!hasMeanSquare && slots_[sVar].ident.opName != "reduce_mean") ||
+        slots_[sSqrt].ident.opName != "sqrt") {
+      return false;
+    }
 
     const bool isDivOp = (slots_[sDiv].ident.opName == "divide" || slots_[sDiv].ident.opName == "realdiv");
     if (!isDivOp || slots_[sScale].ident.opName != "multiply" || slots_[sShift].ident.opName != "add") {
@@ -7078,6 +7116,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
     auto matchSquare = [&](const NativeSlot& sl, int inSlot, int& outInternalUses) -> bool {
       const auto& w = sl.wiring;
+      if (sl.ident.opName == "square" && w.numInputs == 1 && w.inputSourceIndices[0] == inSlot) {
+        outInternalUses = 1;
+        return true;
+      }
       if (sl.ident.opName == "multiply" && w.numInputs == 2 &&
           w.inputSourceIndices[0] == inSlot && w.inputSourceIndices[1] == inSlot) {
         outInternalUses = 2;
@@ -7124,7 +7166,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
     const auto& wMean = slots_[sMean].wiring;
     const auto& wSub = slots_[sSub].wiring;
-    const auto& wSq = slots_[sSq].wiring;
     const auto& wVar = slots_[sVar].wiring;
     const auto& wEps = slots_[sEps].wiring;
     const auto& wSqrt = slots_[sSqrt].wiring;
@@ -7140,7 +7181,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const int xSrc = wMean.inputSourceIndices[0];
     const int meanOut = wMean.outputSlotIndices[0];
     const int diffOut = wSub.outputSlotIndices[0];
-    const int sqOut = wSq.outputSlotIndices[0];
+    const int sqOut = hasMeanSquare ? -1 : slots_[sSq].wiring.outputSlotIndices[0];
     const int varOut = wVar.outputSlotIndices[0];
     const int varEpsOut = wEps.outputSlotIndices[0];
     const int stdOut = wSqrt.outputSlotIndices[0];
@@ -7150,11 +7191,15 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
     int diffSqUses = 0;
     if (wSub.inputSourceIndices[0] != xSrc || wSub.inputSourceIndices[1] != meanOut ||
-        !matchSquare(slots_[sSq], diffOut, diffSqUses) ||
-        wVar.inputSourceIndices[0] != sqOut ||
         wSqrt.inputSourceIndices[0] != varEpsOut ||
         wDiv.inputSourceIndices[0] != diffOut || wDiv.inputSourceIndices[1] != stdOut) {
       return false;
+    }
+    if (hasMeanSquare) {
+      if (wVar.numInputs != 1 || wVar.inputSourceIndices[0] != diffOut) return false;
+      diffSqUses = 1;
+    } else {
+      if (!matchSquare(slots_[sSq], diffOut, diffSqUses) || wVar.inputSourceIndices[0] != sqOut) return false;
     }
 
     float epsVal = 0.0f;
@@ -7216,10 +7261,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // diffOut must ONLY be used by sSq (diffSqUses) + sDiv (1).
-    // sqOut, varEpsOut, normOut, t1Out must be single-use dead intermediates.
+    // diffOut must ONLY be used by sSq/mean_square (diffSqUses) + sDiv (1).
+    // sqOut (when present), varEpsOut, normOut, t1Out must be single-use dead intermediates.
     if (tlNormUse.useCount[static_cast<size_t>(diffOut)] != static_cast<uint32_t>(diffSqUses + 1) ||
-        tlNormUse.useCount[static_cast<size_t>(sqOut)] != 1 ||
+        (!hasMeanSquare && tlNormUse.useCount[static_cast<size_t>(sqOut)] != 1) ||
         tlNormUse.useCount[static_cast<size_t>(varEpsOut)] != 1 ||
         tlNormUse.useCount[static_cast<size_t>(normOut)] != 1 ||
         tlNormUse.useCount[static_cast<size_t>(t1Out)] != 1) {
@@ -7233,8 +7278,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     bool meanKeepDims = false;
     bool varKeepDims = false;
-    if (!isLastAxisReduceMean(slots_[sMean], xArr->rankOf(), meanKeepDims) || !meanKeepDims ||
-        !isLastAxisReduceMean(slots_[sVar], xArr->rankOf(), varKeepDims)) {
+    if (!isLastAxisReduceMean(slots_[sMean], xArr->rankOf(), meanKeepDims) || !meanKeepDims) {
+      return false;
+    }
+    if (hasMeanSquare) {
+      varKeepDims = (slots_[sVar].args.numIArgs == 0 || slots_[sVar].args.iArgs == nullptr ||
+                     slots_[sVar].args.iArgs[0] != 0);
+    } else if (!isLastAxisReduceMean(slots_[sVar], xArr->rankOf(), varKeepDims)) {
       return false;
     }
     const LongType rowLen = xArr->sizeAt(-1);
@@ -7251,9 +7301,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
 
-    // Try longest epilogue first: Snake1D (14 slots) -> LeakyReLU (10 slots) -> Affine (9 slots)
+    // Try longest epilogue first: Snake1D (baseLen+5 slots) -> LeakyReLU (baseLen+1 slots) -> Affine (baseLen slots)
     SbsNormEpilogueKind epKind = SbsNormEpilogueKind::AFFINE;
-    int consumed = 9;
+    int consumed = baseLen;
     int finalOutSlot = yOut;
     float leakyAlpha = 0.01f;
     NDArray* alphaArr = nullptr;
@@ -7262,12 +7312,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     SbsNormParamMode invAlphaMode = SbsNormParamMode::SCALAR;
     bool snakeDiv = false;
 
-    if (maxAllowedSlots >= 14 && sMean + 13 <= seg.def.endSlot && tlNormUse.useCount[static_cast<size_t>(yOut)] == 2) {
-      const int sMulA = sMean + 9;
-      const int sSin = sMean + 10;
-      const int sSinSq = sMean + 11;
-      const int sTerm = sMean + 12;
-      const int sAddF = sMean + 13;
+    if (maxAllowedSlots >= baseLen + 5 && sMean + baseLen + 4 <= seg.def.endSlot &&
+        tlNormUse.useCount[static_cast<size_t>(yOut)] == 2) {
+      const int sMulA = sMean + baseLen;
+      const int sSin = sMean + baseLen + 1;
+      const int sSinSq = sMean + baseLen + 2;
+      const int sTerm = sMean + baseLen + 3;
+      const int sAddF = sMean + baseLen + 4;
       const bool termIsMul = (slots_[sTerm].ident.opName == "multiply");
       const bool termIsDiv = (slots_[sTerm].ident.opName == "divide" || slots_[sTerm].ident.opName == "realdiv");
       if (slots_[sMulA].ident.opName == "multiply" && slots_[sSin].ident.opName == "sin" &&
@@ -7312,7 +7363,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               if (sbsClassifyNormParam(aCand, xArr, numRows, rowLen, aMode) &&
                   sbsClassifyNormParam(iaCand, xArr, numRows, rowLen, iaMode)) {
                 epKind = SbsNormEpilogueKind::AFFINE_SNAKE1D;
-                consumed = 14;
+                consumed = baseLen + 5;
                 finalOutSlot = wAddF.outputSlotIndices[0];
                 alphaArr = aCand;
                 invAlphaArr = iaCand;
@@ -7324,15 +7375,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
-    } else if (maxAllowedSlots >= 10 && sMean + 9 <= seg.def.endSlot && tlNormUse.useCount[static_cast<size_t>(yOut)] == 1 &&
-               slots_[sMean + 9].ident.opName == "leakyrelu" && slotEligible(sMean + 9)) {
-      const auto& wAct = slots_[sMean + 9].wiring;
+    } else if (maxAllowedSlots >= baseLen + 1 && sMean + baseLen <= seg.def.endSlot &&
+               tlNormUse.useCount[static_cast<size_t>(yOut)] == 1 &&
+               slots_[sMean + baseLen].ident.opName == "leakyrelu" && slotEligible(sMean + baseLen)) {
+      const auto& wAct = slots_[sMean + baseLen].wiring;
       if (wAct.numInputs == 1 && wAct.inputSourceIndices[0] == yOut) {
-        if (slots_[sMean + 9].args.numTArgs >= 1 && slots_[sMean + 9].args.tArgs != nullptr) {
-          leakyAlpha = static_cast<float>(slots_[sMean + 9].args.tArgs[0]);
+        if (slots_[sMean + baseLen].args.numTArgs >= 1 && slots_[sMean + baseLen].args.tArgs != nullptr) {
+          leakyAlpha = static_cast<float>(slots_[sMean + baseLen].args.tArgs[0]);
         }
         epKind = SbsNormEpilogueKind::AFFINE_LEAKY_RELU;
-        consumed = 10;
+        consumed = baseLen + 1;
         finalOutSlot = wAct.outputSlotIndices[0];
       }
     }
@@ -7419,11 +7471,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         return false;
       }
     } else {
+      const LongType* wantOutShape = xArr->shapeInfo();
+      if (ArrayOptions::isView(wantOutShape)) {
+        LongType xDims[SD_MAX_RANK];
+        const int xr = xArr->rankOf();
+        for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
+        wantOutShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xr, xDims);
+      }
       if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
-        finalOutArr = cpuSbsReusePoolGuard.pool()->take(xArr->shapeInfo(), DataType::FLOAT32, false);
+        finalOutArr = cpuSbsReusePoolGuard.pool()->take(wantOutShape, DataType::FLOAT32, false);
       }
       if (finalOutArr == nullptr) {
-        finalOutArr = new NDArray(const_cast<LongType*>(xArr->shapeInfo()), /*initialize=*/false, LaunchContext::defaultContext(), false);
+        finalOutArr = new NDArray(const_cast<LongType*>(wantOutShape), /*initialize=*/false, LaunchContext::defaultContext(), false);
       }
       writeOutputSlot(finalOutSlot, finalOutArr, "sbs-fused-norm-epilogue");
       if (slotOwnership_ != nullptr && finalOutArr->dataBuffer() != nullptr) {
@@ -7613,7 +7672,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               break;
             }
           }
-          if (call->commands != nullptr && myCmdIdx + 8 < call->commands->size()) {
+          if (call->commands != nullptr && myCmdIdx + 7 < call->commands->size()) {
             int maxContig = 1;
             const size_t cap = std::min<size_t>(14, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < cap; ++k) {
@@ -7624,10 +7683,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
               ++maxContig;
             }
-            if (maxContig >= 9) {
+            if (maxContig >= 8) {
               int consumedNorm = 0;
               const char* normTag = "fused:norm_affine";
-              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 9) {
+              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 8) {
                 const int endSlot = command.slotIndex + consumedNorm - 1;
                 call->skipUntilSlot = endSlot;
                 if (opSanityEnabled(plan->diagnosticExecuteCount())) {
@@ -8145,11 +8204,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     // ── Fused CPU InstanceNorm/LayerNorm + Affine [+ LeakyReLU | Snake1D] (exec >= 0 SBS / capture) ─
-    if (stepIdx + 8 <= seg.def.endSlot) {
+    if (stepIdx + 7 <= seg.def.endSlot) {
       int consumedNorm = 0;
       const char* sbsFusedNormTag = "fused:norm_affine";
       if (tryRunSbsFusedNormEpilogue(stepIdx, seg.def.endSlot - stepIdx + 1, &consumedNorm, &sbsFusedNormTag) &&
-          consumedNorm >= 9) {
+          consumedNorm >= 8) {
         for (int k = 0; k < consumedNorm; ++k) {
           if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
             DSP_DIAG(EXECUTE,

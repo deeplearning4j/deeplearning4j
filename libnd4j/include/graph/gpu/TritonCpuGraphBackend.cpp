@@ -503,16 +503,36 @@ bool readScalarFloat(NDArray* arr, float& outVal) {
 }
 
 bool classifyNormParam(NDArray* arr, NDArray* xArr, LongType numRows, LongType rowLen, NormParamMode& mode) {
-  if (arr == nullptr || arr->dataType() != DataType::FLOAT32 || !tritonCpuIsDenseC(arr)) return false;
+  if (arr == nullptr || arr->dataType() != DataType::FLOAT32) return false;
   const LongType len = arr->lengthOf();
   if (len == 1) {
     mode = NormParamMode::SCALAR;
     return true;
   }
-  if (len == numRows && arr->rankOf() == xArr->rankOf() && arr->sizeAt(-1) == 1) {
+  auto isPackedC = [](NDArray* a) -> bool {
+    if (tritonCpuIsDenseC(a)) return true;
+    const int r = a->rankOf();
+    LongType expStride = 1;
+    for (int d = r - 1; d >= 0; --d) {
+      const LongType sz = a->sizeAt(d);
+      if (sz <= 1) continue;
+      if (a->strideAt(d) != expStride) return false;
+      expStride *= sz;
+    }
+    return true;
+  };
+  if (!isPackedC(arr)) return false;
+  if (len == numRows && arr->rankOf() >= 2 && arr->rankOf() <= xArr->rankOf() && arr->sizeAt(-1) == 1) {
+    const int shift = xArr->rankOf() - arr->rankOf();
     bool leadMatch = true;
-    for (int d = 0; d < xArr->rankOf() - 1; ++d) {
-      if (arr->sizeAt(d) != xArr->sizeAt(d)) {
+    for (int d = 0; d < shift; ++d) {
+      if (xArr->sizeAt(d) != 1) {
+        leadMatch = false;
+        break;
+      }
+    }
+    for (int d = 0; leadMatch && d < arr->rankOf() - 1; ++d) {
+      if (arr->sizeAt(d) != xArr->sizeAt(shift + d)) {
         leadMatch = false;
         break;
       }
@@ -533,6 +553,10 @@ bool matchSquareSlot(const NativeSlot& sl, int inSlot, NDArray** externalInputs,
                      NDArray** outputSlots, int totalOutputSlots, int& outInternalUses) {
   const auto& w = sl.wiring;
   if (w.numOutputs != 1 || w.inputSourceIndices == nullptr || w.outputSlotIndices == nullptr) return false;
+  if (sl.ident.opName == "square" && w.numInputs == 1 && w.inputSourceIndices[0] == inSlot) {
+    outInternalUses = 1;
+    return true;
+  }
   if (sl.ident.opName == "multiply" && w.numInputs == 2 &&
       w.inputSourceIndices[0] == inSlot && w.inputSourceIndices[1] == inSlot) {
     outInternalUses = 2;
@@ -3206,28 +3230,60 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 
     // L1-resident fused InstanceNorm / LayerNorm statistics pass:
     //   reduce_mean(x, axis=-1, keepDims=true) ->
-    //   subtract(x, mean) + multiply(diff, diff) ->
-    //   reduce_mean(sq, axis=-1)
+    //   subtract(x, mean) + [multiply/square/Pow(diff, diff) -> reduce_mean | mean_square(diff)]
     // Eliminates writing/reading the dead squared-diff buffer and avoids
     // reading x twice from DRAM (~60% DRAM traffic reduction per AdaIN block).
-    if (step.native && nativeExecutor_ != nullptr && stepIdx + 2 < compiledSeg->schedule.size() &&
+    if (step.native && nativeExecutor_ != nullptr && stepIdx + 1 < compiledSeg->schedule.size() &&
         slots != nullptr && outputSlots != nullptr) {
       const ScheduleStep& st1 = compiledSeg->schedule[stepIdx + 1];
-      const ScheduleStep& st2 = compiledSeg->schedule[stepIdx + 2];
       const int sMean = step.last;
       const int sSub = st1.first;
-      const int sMul = st1.last;
-      const int sVar = st2.first;
-      int diffInternalUses = 0;
-      if (st2.native && sSub + 1 == sMul &&
-          !isSlotFrozenValid(sMean) && !isSlotFrozenValid(sSub) &&
-          !isSlotFrozenValid(sMul) && !isSlotFrozenValid(sVar) &&
-          slots[sMean].ident.opName == "reduce_mean" &&
+      bool hasMeanSquare = false;
+      bool meanSqMergedInSt1 = false;
+      int sMul = -1;
+      int sVar = -1;
+      size_t varStepIdx = stepIdx + 2;
+      bool headLayoutOk = false;
+
+      if (slots[sMean].ident.opName == "reduce_mean" &&
           slots[sSub].ident.opName == "subtract" &&
-          slots[sVar].ident.opName == "reduce_mean") {
+          !isSlotFrozenValid(sMean) && !isSlotFrozenValid(sSub)) {
+        if (st1.first + 1 == st1.last && slots[st1.last].ident.opName == "mean_square" &&
+            !isSlotFrozenValid(st1.last)) {
+          hasMeanSquare = true;
+          meanSqMergedInSt1 = true;
+          sVar = st1.last;
+          varStepIdx = stepIdx + 1;
+          headLayoutOk = true;
+        } else if (stepIdx + 2 < compiledSeg->schedule.size()) {
+          const ScheduleStep& st2Cand = compiledSeg->schedule[stepIdx + 2];
+          if (st1.first == st1.last && slots[st2Cand.first].ident.opName == "mean_square" &&
+              !isSlotFrozenValid(st2Cand.first)) {
+            hasMeanSquare = true;
+            meanSqMergedInSt1 = false;
+            sVar = st2Cand.first;
+            varStepIdx = stepIdx + 2;
+            headLayoutOk = true;
+          } else if (st2Cand.native && st1.first + 1 == st1.last &&
+                     slots[st2Cand.first].ident.opName == "reduce_mean" &&
+                     !isSlotFrozenValid(st1.last) && !isSlotFrozenValid(st2Cand.first)) {
+            hasMeanSquare = false;
+            meanSqMergedInSt1 = false;
+            sMul = st1.last;
+            sVar = st2Cand.first;
+            varStepIdx = stepIdx + 2;
+            headLayoutOk = true;
+          }
+        }
+      }
+
+      int diffInternalUses = 0;
+      if (headLayoutOk) {
+        const ScheduleStep& varStep = compiledSeg->schedule[varStepIdx];
+        const size_t baseExtraSteps = varStepIdx - stepIdx;
+        const size_t fullExtraSteps = baseExtraSteps + 2;
         const auto& wMean = slots[sMean].wiring;
         const auto& wSub = slots[sSub].wiring;
-        const auto& wMul = slots[sMul].wiring;
         const auto& wVar = slots[sVar].wiring;
         if (wMean.numInputs >= 1 && wMean.numOutputs == 1 && wMean.inputSourceIndices != nullptr &&
             wMean.outputSlotIndices != nullptr &&
@@ -3239,19 +3295,32 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           const int meanOut = wMean.outputSlotIndices[0];
           const int diffOut = wSub.outputSlotIndices[0];
           const int varOut = wVar.outputSlotIndices[0];
+          bool sqAndVarWired = false;
+          int sqOut = -1;
           if (meanOut >= 0 && meanOut < totalOutputSlots &&
               diffOut >= 0 && diffOut < totalOutputSlots &&
               varOut >= 0 && varOut < totalOutputSlots &&
-              wSub.inputSourceIndices[0] == xSrc && wSub.inputSourceIndices[1] == meanOut &&
-              matchSquareSlot(slots[sMul], diffOut, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-                              diffInternalUses)) {
-            const int sqOut = wMul.outputSlotIndices[0];
-            if (sqOut >= 0 && sqOut < totalOutputSlots &&
-                meanOut != diffOut && meanOut != sqOut && meanOut != varOut &&
-                diffOut != sqOut && diffOut != varOut && sqOut != varOut &&
-                wVar.inputSourceIndices[0] == sqOut) {
+              meanOut != diffOut && meanOut != varOut && diffOut != varOut &&
+              wSub.inputSourceIndices[0] == xSrc && wSub.inputSourceIndices[1] == meanOut) {
+            if (hasMeanSquare) {
+              if (wVar.numInputs == 1 && wVar.inputSourceIndices[0] == diffOut) {
+                diffInternalUses = 1;
+                sqAndVarWired = true;
+              }
+            } else if (matchSquareSlot(slots[sMul], diffOut, externalInputs, numExternalInputs, outputSlots,
+                                       totalOutputSlots, diffInternalUses)) {
+              sqOut = slots[sMul].wiring.outputSlotIndices[0];
+              if (sqOut >= 0 && sqOut < totalOutputSlots &&
+                  meanOut != sqOut && diffOut != sqOut && sqOut != varOut &&
+                  wVar.inputSourceIndices[0] == sqOut) {
+                sqAndVarWired = true;
+              }
+            }
+          }
+          if (sqAndVarWired) {
+            {
               ensurePlanSlotUseCount();
-              if (planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
+              if (hasMeanSquare || planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
                 // Run any preceding native slots in `step` once before reading xArr.
                 if (step.first < sMean) {
                   const Status prefixSt = runNativeRange(step.first, sMean - 1);
@@ -3264,16 +3333,25 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                 bool meanKeepDims = false;
                 bool varKeepDims = false;
                 bool fusedOk = false;
-                size_t extraStepsConsumed = 2;
+                size_t extraStepsConsumed = baseExtraSteps;
+                bool varOpOk = false;
                 if (xArr != nullptr && meanArr != nullptr && varArr != nullptr &&
                     xArr->dataType() == DataType::FLOAT32 && meanArr->dataType() == DataType::FLOAT32 &&
                     varArr->dataType() == DataType::FLOAT32 && xArr->rankOf() >= 2 &&
                     tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(meanArr) && tritonCpuIsDenseC(varArr) &&
                     isSingleLastAxisReduceMean(slots[sMean], xArr->rankOf(), externalInputs, numExternalInputs,
                                                outputSlots, totalOutputSlots, meanKeepDims) &&
-                    meanKeepDims &&
-                    isSingleLastAxisReduceMean(slots[sVar], xArr->rankOf(), externalInputs, numExternalInputs,
-                                               outputSlots, totalOutputSlots, varKeepDims)) {
+                    meanKeepDims) {
+                  if (hasMeanSquare) {
+                    varKeepDims = (slots[sVar].args.numIArgs == 0 || slots[sVar].args.iArgs == nullptr ||
+                                   slots[sVar].args.iArgs[0] != 0);
+                    varOpOk = true;
+                  } else {
+                    varOpOk = isSingleLastAxisReduceMean(slots[sVar], xArr->rankOf(), externalInputs,
+                                                         numExternalInputs, outputSlots, totalOutputSlots, varKeepDims);
+                  }
+                }
+                if (varOpOk) {
                   const LongType rowLen = xArr->sizeAt(-1);
                   const LongType totalElems = xArr->lengthOf();
                   const LongType numRows = rowLen > 0 ? (totalElems / rowLen) : 0;
@@ -3287,12 +3365,12 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                       (!varKeepDims || (varArr->rankOf() == xArr->rankOf() && varArr->sizeAt(-1) == 1)) &&
                       xDb != mDb && xDb != vDb && mDb != vDb;
 
-                  // Try full 5-step L1-resident fusion through st3 (add+sqrt) and st4 (divide+affine[+leakyrelu|+snake1d]),
+                  // Try full L1-resident fusion through st3 (add+sqrt) and st4 (divide+affine[+leakyrelu|+snake1d]),
                   // eliminating diffOut DRAM write+read completely when diffOut is dead outside st1/st4.
-                  if (baseGeomOk && sVar == st2.last && stepIdx + 4 < compiledSeg->schedule.size() &&
+                  if (baseGeomOk && sVar == varStep.last && varStepIdx + 2 < compiledSeg->schedule.size() &&
                       planSlotUseCount[static_cast<size_t>(diffOut)] == diffInternalUses + 1) {
-                    const ScheduleStep& st3 = compiledSeg->schedule[stepIdx + 3];
-                    const ScheduleStep& st4 = compiledSeg->schedule[stepIdx + 4];
+                    const ScheduleStep& st3 = compiledSeg->schedule[varStepIdx + 1];
+                    const ScheduleStep& st4 = compiledSeg->schedule[varStepIdx + 2];
                     const int sEps = st3.first;
                     const int sSqrt = st3.last;
                     const int st4Len = st4.last - st4.first + 1;
@@ -3534,7 +3612,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                       topSteps.push_back({label, sMean, st4.last, us});
                                     }
                                     fusedOk = true;
-                                    extraStepsConsumed = 4;
+                                    extraStepsConsumed = fullExtraSteps;
                                   }
                                 }
                               }
@@ -3567,13 +3645,13 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                         topSteps.push_back({label, sMean, sVar, us});
                       }
                       fusedOk = true;
-                      extraStepsConsumed = 2;
+                      extraStepsConsumed = baseExtraSteps;
                     }
                   }
                 }
                 if (fusedOk) {
-                  if (extraStepsConsumed == 2 && sVar < st2.last) {
-                    const Status suffixSt = runNativeRange(sVar + 1, st2.last);
+                  if (extraStepsConsumed == baseExtraSteps && varStep.native && sVar < varStep.last) {
+                    const Status suffixSt = runNativeRange(sVar + 1, varStep.last);
                     if (suffixSt != Status::OK) return suffixSt;
                   }
                   const int endConsumedSlot = compiledSeg->schedule[stepIdx + extraStepsConsumed].last;

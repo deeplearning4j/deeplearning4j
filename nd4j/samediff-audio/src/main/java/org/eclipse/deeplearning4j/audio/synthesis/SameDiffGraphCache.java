@@ -14,7 +14,9 @@
 package org.eclipse.deeplearning4j.audio.synthesis;
 
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.autodiff.samediff.serde.SameDiffSerializer;
@@ -29,6 +31,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
@@ -150,6 +153,20 @@ public final class SameDiffGraphCache {
                 ? requiredOutputs
                 : (original.outputs() != null ? original.outputs() : Collections.emptyList());
         int opsBefore = original.getOps().size();
+        // Inference-only audio synthesis graphs (Piper VITS/HiFi-GAN, Kokoro ISTFTNet) never train
+        // their ONNX initializers. Freezing VARIABLE weights to CONSTANT before GraphOptimizer lets
+        // ConstantFunctionOptimizations pre-fold static WeightNorm subgraphs (Pow->ReduceSum->Sqrt->Div->Mul)
+        // and ONNX LSTM gate split/concat/permute weight prep at import time, marking all resulting
+        // conv1d/matmul weights constant (wConst=1) for weight-cache hits and skipping per-step mutation checks.
+        List<SDVariable> varsToFreeze = new ArrayList<>();
+        for (SDVariable v : original.variables()) {
+            if (v.getVariableType() == VariableType.VARIABLE && v.getArr() != null) {
+                varsToFreeze.add(v);
+            }
+        }
+        if (!varsToFreeze.isEmpty()) {
+            original.convertToConstants(varsToFreeze, false);
+        }
         // Audio/TTS synthesis models (Piper VITS/HiFi-GAN, Kokoro ISTFTNet) must preserve FP32
         // weights by default: silent FP16 downcasting degrades vocoder precision and forces CPU
         // conv1d/deconv2d off oneDNN and fused epilogue fast paths onto slow mixed-dtype fallbacks.
@@ -160,8 +177,8 @@ public final class SameDiffGraphCache {
         SameDiff optimized = GraphOptimizer.optimize(original, outputs, passes);
         if (optimized != original) {
             int opsAfter = optimized.getOps().size();
-            log.info("GraphOptimizer ({}, weightPolicy={}) finished: {} -> {} ops",
-                    GraphOptimizer.SCHEMA_VERSION, effectiveWeightPolicyTag(), opsBefore, opsAfter);
+            log.info("GraphOptimizer ({}, weightPolicy={}, frozenVars={}) finished: {} -> {} ops",
+                    GraphOptimizer.SCHEMA_VERSION, effectiveWeightPolicyTag(), varsToFreeze.size(), opsBefore, opsAfter);
             original.close();
         }
         return optimized;
@@ -172,6 +189,7 @@ public final class SameDiffGraphCache {
         long mtime = Files.getLastModifiedTime(sourceModel).toMillis();
         return "schema=" + GraphOptimizer.SCHEMA_VERSION
                 + "\nweightPolicy=" + effectiveWeightPolicyTag()
+                + "\nfreezeVariables=true"
                 + "\nimportSemantics=" + OnnxFrameworkImporter.IMPORT_SEMANTICS_VERSION
                 + "\nloadSemantics=" + SameDiffSerializer.loadSemanticsVersion()
                 + "\nsourceSize=" + size

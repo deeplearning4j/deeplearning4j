@@ -2324,26 +2324,34 @@ public class DynamicShapePlanCompiler {
             }
         }
 
-        PriorityQueue<Integer> readyCap = new PriorityQueue<>();
+        // LIFO consumer-locality stack for capturable ops: when an op u finishes and unblocks
+        // direct consumer(s) v (e.g. reduce_mean -> subtract -> mean_square -> add -> sqrt ->
+        // divide -> multiply -> add -> Snake1D -> conv1d), pushing v on top of readyCap keeps
+        // producer-consumer chains contiguous (even after GraphOptimizer rewrites append new ops
+        // at higher indices) and finishes one parallel branch (e.g. HiFi-GAN/ISTFTNet ResBlock)
+        // before starting sibling branches — preserving fusion patterns and L2/L3 cache locality.
+        Deque<Integer> readyCap = new ArrayDeque<>();
         PriorityQueue<Integer> readyNonCap = new PriorityQueue<>();
+        for (int i = n - 1; i >= 0; i--) {
+            if (inDegree[i] == 0 && capturable[i]) {
+                readyCap.push(i);
+            }
+        }
         for (int i = 0; i < n; i++) {
-            if (inDegree[i] == 0) {
-                if (capturable[i]) {
-                    readyCap.add(i);
-                } else {
-                    readyNonCap.add(i);
-                }
+            if (inDegree[i] == 0 && !capturable[i]) {
+                readyNonCap.add(i);
             }
         }
 
         int[] order = new int[n];
         int emitted = 0;
         boolean modeCapturable = !readyCap.isEmpty();
+        List<Integer> newlyReadyCap = new ArrayList<>(4);
         while (!readyCap.isEmpty() || !readyNonCap.isEmpty()) {
             int u;
             if (modeCapturable) {
                 if (!readyCap.isEmpty()) {
-                    u = readyCap.poll();
+                    u = readyCap.pop();
                 } else {
                     modeCapturable = false;
                     u = readyNonCap.poll();
@@ -2353,17 +2361,26 @@ public class DynamicShapePlanCompiler {
                     u = readyNonCap.poll();
                 } else {
                     modeCapturable = true;
-                    u = readyCap.poll();
+                    u = readyCap.pop();
                 }
             }
             order[emitted++] = u;
+            newlyReadyCap.clear();
             for (int v : adj[u]) {
                 if (--inDegree[v] == 0) {
                     if (capturable[v]) {
-                        readyCap.add(v);
+                        newlyReadyCap.add(v);
                     } else {
                         readyNonCap.add(v);
                     }
+                }
+            }
+            if (newlyReadyCap.size() == 1) {
+                readyCap.push(newlyReadyCap.get(0));
+            } else if (newlyReadyCap.size() > 1) {
+                Collections.sort(newlyReadyCap);
+                for (int k = newlyReadyCap.size() - 1; k >= 0; k--) {
+                    readyCap.push(newlyReadyCap.get(k));
                 }
             }
         }

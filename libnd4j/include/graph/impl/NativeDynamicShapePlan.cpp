@@ -7872,6 +7872,63 @@ void NativeDynamicShapePlan::rebindExternalInputAliases(NDArray** externalInputs
 // slot descriptor keys values under (RowDispatchDescribe.cpp kMaxDescribedValues).
 static constexpr LongType kMaxKeyedExternalValues = LongType{1} << 16;
 
+// Single-pass typed extraction of host-current array elements into double vector.
+// Replaces per-element arr->e<double>(j) (~0.23 us/elem across hundreds of constant
+// weight tensors -> ~380 ms on every new-shape plan) with a tight typed loop (~1 ns/elem).
+static void copyExternalValuesAsDouble_(NDArray* arr, std::vector<double>& out, LongType length) {
+  out.resize(static_cast<size_t>(length));
+  if (length <= 0) return;
+  double* dst = out.data();
+  if (shape::isDenseRowMajor(arr->shapeInfo())) {
+    const void* buf = arr->buffer();
+    switch (arr->dataType()) {
+      case DataType::FLOAT32: {
+        const auto* src = static_cast<const float*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::DOUBLE: {
+        const auto* src = static_cast<const double*>(buf);
+        std::memcpy(dst, src, static_cast<size_t>(length) * sizeof(double));
+        return;
+      }
+      case DataType::INT64: {
+        const auto* src = static_cast<const int64_t*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::INT32: {
+        const auto* src = static_cast<const int32_t*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::INT16: {
+        const auto* src = static_cast<const int16_t*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::INT8: {
+        const auto* src = static_cast<const int8_t*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::UINT8: {
+        const auto* src = static_cast<const uint8_t*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = static_cast<double>(src[j]);
+        return;
+      }
+      case DataType::BOOL: {
+        const auto* src = static_cast<const bool*>(buf);
+        for (LongType j = 0; j < length; ++j) dst[j] = src[j] ? 1.0 : 0.0;
+        return;
+      }
+      default:
+        break;
+    }
+  }
+  for (LongType j = 0; j < length; ++j) dst[j] = arr->e<double>(j);
+}
+
 void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int numExternalInputs) {
   const int count = (externalInputs != nullptr && numExternalInputs > 0) ? numExternalInputs : 0;
 
@@ -7937,6 +7994,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     if (allIdentical) {
       lastExternalInputs_ = lastExternalInputsCopy_.data();
       lastNumExternalInputs_ = count;
+      const bool noGraphCompile = !runtimeCompilationAllowed_ ||
+                                  graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+                                  getGraphBackendCandidates().empty();
       for (int e : snap->refreshValueIndices) {
         ExternalInputRecord& record = lastExternalInputRecords_[e];
         NDArray* arr = externalInputs[e];
@@ -7949,21 +8009,22 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           record.valuesRecorded = false;
           record.valuesSource = nullptr;
           record.valuesOffset = 0;
-          const bool isEmptyArr = arr != nullptr && (arr->isEmpty() || arr->lengthOf() == 0);
-          const bool keyable = keyedExternalInputs_[e] != 0 && arr != nullptr &&
-                               (isEmptyArr || arr->dataBuffer() != nullptr) &&
-                               arr->lengthOf() <= kMaxKeyedExternalValues && !DataTypeUtils::isS(arr->dataType());
-          const bool hostConsumed = keyable && !isEmptyArr && keyedExternalInputs_[e] == 2;
-          if (hostConsumed) NDArray::preparePrimaryUse({}, {arr});
-          if (keyable && (isEmptyArr || hostConsumed || kernelspec::hostCurrentValues(arr))) {
-            const LongType length = isEmptyArr ? 0 : arr->lengthOf();
-            record.values.resize(static_cast<size_t>(length));
-            for (LongType j = 0; j < length; j++) record.values[static_cast<size_t>(j)] = arr->e<double>(j);
-            record.valuesRecorded = true;
-            record.valuesSource = source;
-            record.valuesOffset = offset;
+          if (!(keyedExternalInputs_[e] == 1 && noGraphCompile)) {
+            const bool isEmptyArr = arr != nullptr && (arr->isEmpty() || arr->lengthOf() == 0);
+            const bool keyable = keyedExternalInputs_[e] != 0 && arr != nullptr &&
+                                 (isEmptyArr || arr->dataBuffer() != nullptr) &&
+                                 arr->lengthOf() <= kMaxKeyedExternalValues && !DataTypeUtils::isS(arr->dataType());
+            const bool hostConsumed = keyable && !isEmptyArr && keyedExternalInputs_[e] == 2;
+            if (hostConsumed) NDArray::preparePrimaryUse({}, {arr});
+            if (keyable && (isEmptyArr || hostConsumed || kernelspec::hostCurrentValues(arr))) {
+              const LongType length = isEmptyArr ? 0 : arr->lengthOf();
+              copyExternalValuesAsDouble_(arr, record.values, length);
+              record.valuesRecorded = true;
+              record.valuesSource = source;
+              record.valuesOffset = offset;
+            }
+            if (hostConsumed) NDArray::registerPrimaryUse({}, {arr});
           }
-          if (hostConsumed) NDArray::registerPrimaryUse({}, {arr});
         }
         if (record.valuesRecorded) {
           lastExternalInputValuePtrs_[e] = record.values.data();
@@ -8062,6 +8123,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
   }
   lastExternalInputValuePtrs_.assign(count, nullptr);
   lastExternalInputValueCounts_.assign(count, -1);
+  const bool noGraphCompile = !runtimeCompilationAllowed_ ||
+                              graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+                              getGraphBackendCandidates().empty();
   for (int e = 0; e < count; e++) {
     ExternalInputRecord& record = lastExternalInputRecords_[e];
     NDArray* arr = externalInputs[e];
@@ -8074,27 +8138,28 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       record.valuesRecorded = false;
       record.valuesSource = nullptr;
       record.valuesOffset = 0;
-      // Keyed, small, non-string arrays only: the same bound a slot descriptor keys values
-      // under. An external shape control (2) is host-consumed by definition (shape functions
-      // read its values), so it declares a host read through the tick system: prepare moves
-      // the values only when the host side is stale, register records the read. This runs at
-      // execute entry, never inside a capture. A constant source (1) is keyed only when its
-      // host side is already current.
-      const bool isEmptyArr = arr != nullptr && (arr->isEmpty() || arr->lengthOf() == 0);
-      const bool keyable = keyedExternalInputs_[e] != 0 && arr != nullptr &&
-                           (isEmptyArr || arr->dataBuffer() != nullptr) &&
-                           arr->lengthOf() <= kMaxKeyedExternalValues && !DataTypeUtils::isS(arr->dataType());
-      const bool hostConsumed = keyable && !isEmptyArr && keyedExternalInputs_[e] == 2;
-      if (hostConsumed) NDArray::preparePrimaryUse({}, {arr});
-      if (keyable && (isEmptyArr || hostConsumed || kernelspec::hostCurrentValues(arr))) {
-        const LongType length = isEmptyArr ? 0 : arr->lengthOf();
-        record.values.resize(static_cast<size_t>(length));
-        for (LongType j = 0; j < length; j++) record.values[static_cast<size_t>(j)] = arr->e<double>(j);
-        record.valuesRecorded = true;
-        record.valuesSource = source;
-        record.valuesOffset = offset;
+      if (!(keyedExternalInputs_[e] == 1 && noGraphCompile)) {
+        // Keyed, small, non-string arrays only: the same bound a slot descriptor keys values
+        // under. An external shape control (2) is host-consumed by definition (shape functions
+        // read its values), so it declares a host read through the tick system: prepare moves
+        // the values only when the host side is stale, register records the read. This runs at
+        // execute entry, never inside a capture. A constant source (1) is keyed only when its
+        // host side is already current and a graph compilation backend can consume it.
+        const bool isEmptyArr = arr != nullptr && (arr->isEmpty() || arr->lengthOf() == 0);
+        const bool keyable = keyedExternalInputs_[e] != 0 && arr != nullptr &&
+                             (isEmptyArr || arr->dataBuffer() != nullptr) &&
+                             arr->lengthOf() <= kMaxKeyedExternalValues && !DataTypeUtils::isS(arr->dataType());
+        const bool hostConsumed = keyable && !isEmptyArr && keyedExternalInputs_[e] == 2;
+        if (hostConsumed) NDArray::preparePrimaryUse({}, {arr});
+        if (keyable && (isEmptyArr || hostConsumed || kernelspec::hostCurrentValues(arr))) {
+          const LongType length = isEmptyArr ? 0 : arr->lengthOf();
+          copyExternalValuesAsDouble_(arr, record.values, length);
+          record.valuesRecorded = true;
+          record.valuesSource = source;
+          record.valuesOffset = offset;
+        }
+        if (hostConsumed) NDArray::registerPrimaryUse({}, {arr});
       }
-      if (hostConsumed) NDArray::registerPrimaryUse({}, {arr});
     }
     if (record.valuesRecorded) {
       lastExternalInputValuePtrs_[e] = record.values.data();

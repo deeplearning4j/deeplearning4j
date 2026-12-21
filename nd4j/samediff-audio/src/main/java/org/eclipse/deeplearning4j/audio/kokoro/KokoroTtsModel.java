@@ -580,7 +580,7 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
     public static final class Builder {
         private Path modelPath;
         private Path graphCachePath;
-        private boolean optimizeGraph = false;
+        private boolean optimizeGraph = true;
         private SameDiff graph;
         private Path voicesPath;
         private KokoroVoicePack voicePack;

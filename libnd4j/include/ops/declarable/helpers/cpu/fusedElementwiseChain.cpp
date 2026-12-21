@@ -135,10 +135,51 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
     case FUSED_TANH:
+    case FUSED_SIN:
       return true;
     default:
       return false;
   }
+}
+
+// Fast 8-wide AVX2 binary32 sin(x) using Cody-Waite range reduction (matching TritonCpuGraphBackend /
+// NativeDynamicShapePlan_segments). Falls back to std::sin per lane for |x| > 8192 or NaN/Inf.
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainSin8F32Avx2_(__m256 x) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  const __m256 vLimit = _mm256_set1_ps(8192.0f);
+  const int slowMask = _mm256_movemask_ps(_mm256_cmp_ps(absX, vLimit, _CMP_NLE_UQ));
+  if (__builtin_expect(slowMask != 0, 0)) {
+    alignas(32) float inArr[8];
+    alignas(32) float outArr[8];
+    _mm256_store_ps(inArr, x);
+    for (int k = 0; k < 8; ++k) outArr[k] = std::sin(inArr[k]);
+    return _mm256_load_ps(outArr);
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256i q = _mm256_cvtps_epi32(y);
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(y, dp1));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp2));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp3));
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
+  sp = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(sp, r2), r), r);
+  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
+  cp = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(cp, r2), r2),
+                     _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)));
+  const __m256i qAnd1 = _mm256_and_si256(q, _mm256_set1_epi32(1));
+  const __m256 useCos = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qAnd1, _mm256_set1_epi32(1)));
+  __m256 res = _mm256_blendv_ps(sp, cp, useCos);
+  const __m256 signBit = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30));
+  return _mm256_xor_ps(res, signBit);
 }
 
 // 0-ULP bit-exact 8-wide AVX2 binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA).
@@ -365,6 +406,10 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = fusedChainTanh8F32Avx2_(v0);
           v1 = fusedChainTanh8F32Avx2_(v1);
           break;
+        case FUSED_SIN:
+          v0 = fusedChainSin8F32Avx2_(v0);
+          v1 = fusedChainSin8F32Avx2_(v1);
+          break;
         default:
           break;
       }
@@ -403,6 +448,7 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           break;
         }
         case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
+        case FUSED_SIN:         v = fusedChainSin8F32Avx2_(v); break;
         default: break;
       }
     }
@@ -441,10 +487,43 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_RELU6:
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
+    case FUSED_SIN:
       return true;
     default:
       return false;
   }
+}
+
+static SD_INLINE float32x4_t fusedChainSin4F32Neon_(float32x4_t x) {
+  const float32x4_t absX = vabsq_f32(x);
+  const uint32x4_t slowCmp = vcgtq_f32(absX, vdupq_n_f32(8192.0f));
+  const uint32x4_t nanCmp = vmvnq_u32(vceqq_f32(x, x));
+  const uint32x4_t slowAny = vorrq_u32(slowCmp, nanCmp);
+  if (__builtin_expect(vmaxvq_u32(slowAny) != 0, 0)) {
+    alignas(16) float inArr[4];
+    alignas(16) float outArr[4];
+    vst1q_f32(inArr, x);
+    for (int k = 0; k < 4; ++k) outArr[k] = std::sin(inArr[k]);
+    return vld1q_f32(outArr);
+  }
+  const float32x4_t y = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(0.636619772367581343075535f)));
+  const int32x4_t q = vcvtq_s32_f32(y);
+  float32x4_t r = vfmsq_f32(x, y, vdupq_n_f32(1.5703125f));
+  r = vfmsq_f32(r, y, vdupq_n_f32(4.837512969970703125e-4f));
+  r = vfmsq_f32(r, y, vdupq_n_f32(7.549789948768648e-8f));
+  const float32x4_t r2 = vmulq_f32(r, r);
+  float32x4_t sp = vdupq_n_f32(-1.9515295891e-4f);
+  sp = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), sp, r2);
+  sp = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), sp, r2);
+  sp = vfmaq_f32(r, vmulq_f32(sp, r2), r);
+  float32x4_t cp = vdupq_n_f32(2.443315711809948e-5f);
+  cp = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), cp, r2);
+  cp = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), cp, r2);
+  cp = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.5f), r2), vmulq_f32(cp, r2), r2);
+  const uint32x4_t useCos = vtstq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(1u));
+  float32x4_t res = vbslq_f32(useCos, cp, sp);
+  const uint32x4_t signBit = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(2u)), 30);
+  return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(res), signBit));
 }
 
 static void fusedChainLinearRangeNeonF32_(
@@ -562,6 +641,10 @@ static void fusedChainLinearRangeNeonF32_(
           v1 = vbslq_f32(vcgtq_f32(v1, vClipHigh), vClipHigh, r1);
           break;
         }
+        case FUSED_SIN:
+          v0 = fusedChainSin4F32Neon_(v0);
+          v1 = fusedChainSin4F32Neon_(v1);
+          break;
         default:
           break;
       }
@@ -599,6 +682,7 @@ static void fusedChainLinearRangeNeonF32_(
           v = vbslq_f32(vcgtq_f32(v, vClipHigh), vClipHigh, r);
           break;
         }
+        case FUSED_SIN:         v = fusedChainSin4F32Neon_(v); break;
         default: break;
       }
     }
@@ -724,6 +808,181 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
       }
     });
     return;
+  }
+
+  // Row-broadcast fast path (e.g. Kokoro/Piper Snake1D [1, C, T] with [1, C, 1] alpha/invAlpha):
+  // when input & output are dense C-order [..., rowLen] and every non-scalar secondary is either
+  // same-shape dense C or tightly-packed row-broadcast [..., 1] with length == numRows, each row
+  // reduces to a contiguous linear AVX2/NEON/portable pass with per-row scalar secondaries —
+  // avoiding per-element INDEX2COORDS + fusedChainBroadcastOffset (~25-30x faster).
+  if (rank >= 2 && isFusedChainDenseC(input) && isFusedChainDenseC(output)) {
+    const LongType rowLen = zShape[rank - 1];
+    const LongType numRows = rowLen > 0 ? (length / rowLen) : 0;
+    if (rowLen >= 1 && numRows >= 1 && numRows * rowLen == length) {
+      bool rowBroadcastOk = true;
+      bool secondaryRowBcast[FUSED_CHAIN_MAX_OPS] = {};
+      bool secondaryFullSame[FUSED_CHAIN_MAX_OPS] = {};
+      for (int m = 0; m < numOps; ++m) {
+        if (secondary[m] == nullptr || secondaryScalar[m]) continue;
+        NDArray* operand = secondaryInputs[m];
+        if (operand->isSameShape(output) && isFusedChainDenseC(operand)) {
+          secondaryFullSame[m] = true;
+          continue;
+        }
+        // Check tightly-packed C order on non-singleton dims & right-aligned [..., numRows, 1].
+        const int oRank = operand->rankOf();
+        bool packedC = isFusedChainDenseC(operand);
+        if (!packedC) {
+          packedC = true;
+          LongType expStride = 1;
+          for (int d = oRank - 1; d >= 0; --d) {
+            const LongType sz = operand->sizeAt(d);
+            if (sz <= 1) continue;
+            if (operand->strideAt(d) != expStride) { packedC = false; break; }
+            expStride *= sz;
+          }
+        }
+        if (packedC && operand->lengthOf() == numRows && oRank >= 2 && oRank <= rank && operand->sizeAt(-1) == 1) {
+          const int shift = rank - oRank;
+          bool leadMatch = true;
+          for (int d = 0; d < shift; ++d) {
+            if (zShape[d] != 1) { leadMatch = false; break; }
+          }
+          for (int d = 0; leadMatch && d < oRank - 1; ++d) {
+            if (operand->sizeAt(d) != zShape[shift + d]) leadMatch = false;
+          }
+          if (leadMatch) {
+            secondaryRowBcast[m] = true;
+            continue;
+          }
+        }
+        rowBroadcastOk = false;
+        break;
+      }
+      if (rowBroadcastOk) {
+        auto runRows = [&](LongType rStart, LongType rStop) {
+          const T* rowSec[FUSED_CHAIN_MAX_OPS];
+          bool rowSecScalar[FUSED_CHAIN_MAX_OPS];
+          bool rowSecIsConst[FUSED_CHAIN_MAX_OPS];
+          T rowSecConstVal[FUSED_CHAIN_MAX_OPS];
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          bool useAvx2 = false;
+          if constexpr (std::is_same<T, float>::value) {
+            if (rowLen >= 8 && fusedChainHasAvx2_()) {
+              useAvx2 = true;
+              for (int m = 0; m < numOps; ++m) {
+                if (!fusedChainOpSupportedAvx2F32_(codes[m])) { useAvx2 = false; break; }
+              }
+            }
+          }
+#elif defined(__aarch64__)
+          bool useNeon = false;
+          if constexpr (std::is_same<T, float>::value) {
+            if (rowLen >= 4) {
+              useNeon = true;
+              for (int m = 0; m < numOps; ++m) {
+                if (!fusedChainOpSupportedNeonF32_(codes[m])) { useNeon = false; break; }
+              }
+            }
+          }
+#endif
+          for (LongType r = rStart; r < rStop; ++r) {
+            const LongType rowOff = r * rowLen;
+            for (int m = 0; m < numOps; ++m) {
+              if (secondaryRowBcast[m]) {
+                rowSec[m] = nullptr;
+                rowSecScalar[m] = false;
+                rowSecIsConst[m] = true;
+                rowSecConstVal[m] = secondary[m][r];
+              } else if (secondaryFullSame[m]) {
+                rowSec[m] = secondary[m] + rowOff;
+                rowSecScalar[m] = false;
+                rowSecIsConst[m] = false;
+                rowSecConstVal[m] = static_cast<T>(0);
+              } else {
+                rowSec[m] = secondary[m];
+                rowSecScalar[m] = secondaryScalar[m];
+                rowSecIsConst[m] = secondaryIsConst[m];
+                rowSecConstVal[m] = secondaryConstVal[m];
+              }
+            }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            if constexpr (std::is_same<T, float>::value) {
+              if (useAvx2) {
+                fusedChainLinearRangeAvx2F32_(x + rowOff, z + rowOff, codes, numOps, rowSec, rowSecScalar,
+                                              rowSecIsConst, rowSecConstVal, clipLow, clipHigh, 0, rowLen);
+                continue;
+              }
+            }
+#elif defined(__aarch64__)
+            if constexpr (std::is_same<T, float>::value) {
+              if (useNeon) {
+                fusedChainLinearRangeNeonF32_(x + rowOff, z + rowOff, codes, numOps, rowSec, rowSecScalar,
+                                              rowSecIsConst, rowSecConstVal, clipLow, clipHigh, 0, rowLen);
+                continue;
+              }
+            }
+#endif
+            const T* xRow = x + rowOff;
+            T* zRow = z + rowOff;
+            for (LongType j = 0; j < rowLen; ++j) {
+              T value = xRow[j];
+              for (int m = 0; m < numOps; ++m) {
+                T operand = static_cast<T>(0);
+                if (rowSec[m] != nullptr) {
+                  operand = rowSecScalar[m] ? rowSec[m][0] : rowSec[m][j];
+                } else if (rowSecIsConst[m]) {
+                  operand = rowSecConstVal[m];
+                }
+                value = fusedChainStep<T>(codes[m], value, operand, clipLow, clipHigh);
+              }
+              zRow[j] = value;
+            }
+          }
+        };
+        if (length <= 16384 || numRows <= 1) {
+          runRows(0, numRows);
+        } else {
+          const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+          int physMax = std::min(16, envMax);
+#if defined(__aarch64__)
+          static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+          if (kSmallArmCluster) physMax = std::min(physMax, 2);
+#endif
+          const int cap = (length <= 131072)
+                              ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
+                              : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+          const int workers = static_cast<int>(std::min<LongType>(
+              {numRows, static_cast<LongType>(cap), std::max<LongType>(2, length / 16384)}));
+          using FnT = decltype(runRows);
+          struct RowSpinCtx {
+            FnT* fn;
+            LongType total;
+            int workers;
+          };
+          auto spinFn = +[](int taskId, void* raw) {
+            const auto* c = static_cast<const RowSpinCtx*>(raw);
+            const LongType base = c->total / c->workers;
+            const LongType rem = c->total % c->workers;
+            const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+            const LongType en = st + base + (taskId < rem ? 1 : 0);
+            if (st < en) (*c->fn)(st, en);
+          };
+          bool ranSpin = false;
+          if (workers > 1) {
+            RowSpinCtx ctx{&runRows, numRows, workers};
+            ranSpin = (length <= 131072)
+                          ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                          : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+          }
+          if (!ranSpin) {
+            auto work = PRAGMA_THREADS_FOR { runRows(start, stop); };
+            samediff::Threads::parallel_for(work, 0, numRows, 1, std::min<LongType>(numRows, physMax));
+          }
+        }
+        return;
+      }
+    }
   }
 
   fusedChainRunSpinOrParallel_(length, [&](LongType start, LongType stop) {
