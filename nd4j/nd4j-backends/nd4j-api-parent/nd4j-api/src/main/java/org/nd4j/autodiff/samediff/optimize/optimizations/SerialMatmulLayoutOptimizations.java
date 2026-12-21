@@ -90,26 +90,12 @@ public class SerialMatmulLayoutOptimizations extends BaseOptimizerSet {
             if (stored == null || stored.rank() != 2) return false;
 
             INDArray kn = OptimizationUtils.markConstant(stored.transpose().dup('c'));
-            constantArrays.removeArray(weightName);
+            List<INDArray> removed = new ArrayList<>(constantArrays.removeAllCopies(weightName));
             constantArrays.setArray(weightName, kn);
-            if (stored != kn && !stored.wasClosed()) {
-                boolean stillReferenced = false;
-                for (String n : constantArrays.arrayNames()) {
-                    INDArray live = constantArrays.getArray(n);
-                    if (live == stored || (live != null && live.data() != null && live.data() == stored.data())) {
-                        stillReferenced = true;
-                        break;
-                    }
-                }
-                if (!stillReferenced) {
-                    try {
-                        stored.setCloseable(true);
-                        stored.close();
-                    } catch (Exception ignored) {
-                        // best-effort release of superseded weight copy
-                    }
-                }
+            if (stored != kn) {
+                removed.add(stored);
             }
+            OptimizationUtils.releaseIfUnreferenced(sd, removed);
             weight.getVariable().setShape(kn.shape());
 
             List<String> consumers = new ArrayList<>(viewUsers);

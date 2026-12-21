@@ -31,6 +31,8 @@ import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.debug.OptimizationDebugger;
 import org.nd4j.autodiff.samediff.optimize.optimizations.*;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge;
+import org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch;
 
 import java.util.*;
 import java.util.stream.Collectors;
@@ -148,6 +150,37 @@ public class GraphOptimizer {
     }
 
     public static SameDiff optimize(SameDiff graph, List<String> requiredOutputs, List<OptimizerSet> optimizations, OptimizationDebugger debugger){
+        return optimizeInternal(graph, requiredOutputs, optimizations, debugger, false);
+    }
+
+    /**
+     * Optimize {@code graph} in place without cloning its weight buffers via {@link SameDiff#dup()}.
+     *
+     * <p>Use this when the caller owns {@code graph} exclusively and will discard the pre-optimization
+     * structure immediately (e.g. model staging conversion or inference pipeline load). Avoiding
+     * {@code dup()} keeps peak native memory near 1x model size instead of 2x, which is required
+     * for large dense models (e.g. 30B+ BF16) on unified-memory / host-limited machines.</p>
+     *
+     * <p>Applies the exact same passes, guards, validation, and output preservation as
+     * {@link #optimize(SameDiff, List, List, OptimizationDebugger)} and returns {@code graph}.</p>
+     */
+    public static SameDiff optimizeInPlace(SameDiff graph, String... requiredOutputs) {
+        return optimizeInPlace(graph, Arrays.asList(requiredOutputs));
+    }
+
+    public static SameDiff optimizeInPlace(SameDiff graph, List<String> requiredOutputs) {
+        return optimizeInPlace(graph, requiredOutputs, defaultOptimizations());
+    }
+
+    public static SameDiff optimizeInPlace(SameDiff graph, List<String> requiredOutputs, List<OptimizerSet> optimizations) {
+        return optimizeInPlace(graph, requiredOutputs, optimizations, null);
+    }
+
+    public static SameDiff optimizeInPlace(SameDiff graph, List<String> requiredOutputs, List<OptimizerSet> optimizations, OptimizationDebugger debugger) {
+        return optimizeInternal(graph, requiredOutputs, optimizations, debugger, true);
+    }
+
+    private static SameDiff optimizeInternal(SameDiff graph, List<String> requiredOutputs, List<OptimizerSet> optimizations, OptimizationDebugger debugger, boolean inPlace) {
         long startTime = System.currentTimeMillis();
 
         // Control-flow graphs (ifCond/loop Switch/Merge frames, e.g. ONNX If-merged
@@ -156,9 +189,8 @@ public class GraphOptimizer {
         // that Switch ops still reference, producing a graph that fails validation
         // with dozens of missing-variable errors. Until the passes are frame-aware,
         // be honest about the contract: return the graph unoptimized.
-        for (org.nd4j.autodiff.samediff.internal.SameDiffOp op : graph.getOps().values()) {
-            if (op.getOp() instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch
-                    || op.getOp() instanceof org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge) {
+        for (SameDiffOp op : graph.getOps().values()) {
+            if (op.getOp() instanceof Switch || op.getOp() instanceof Merge) {
                 log.warn("Graph contains control-flow frames (op '{}' is {}): optimizer passes are "
                                 + "not control-flow-aware and would corrupt Switch/Merge wiring — "
                                 + "returning the graph UNOPTIMIZED.",
@@ -178,7 +210,7 @@ public class GraphOptimizer {
         // about whether the guard is actually necessary.
         boolean allowPacked = Boolean.getBoolean("nd4j.optimizer.allowPackedGraphs");
         if (!allowPacked) {
-            for (org.nd4j.autodiff.samediff.internal.SameDiffOp op : graph.getOps().values()) {
+            for (SameDiffOp op : graph.getOps().values()) {
                 if (op.getOp() != null && isRuntimeQuantizedPackedOp(op.getOp().opName())) {
                     log.warn("Graph contains runtime-quantized ops (op '{}' is {}): "
                                     + "optimizer passes do not understand packed quantized weights and "
@@ -189,13 +221,31 @@ public class GraphOptimizer {
             }
         }
 
-        // Use full dup() - shallowClone shares DifferentialFunction objects which corrupts the original
-        SameDiff sd = graph.dup();
+        // Snapshot pre-optimization counts and outputs before any in-place mutation.
+        int totalVarsBefore = graph.getVariables().size();
+        int opsBefore = graph.getOps().size();
+        int constBefore = 0;
+        int varBefore = 0;
+        int arrBefore = 0;
+        for (SDVariable v : graph.variables()) {
+            switch (v.getVariableType()) {
+                case VARIABLE: varBefore++; break;
+                case CONSTANT: constBefore++; break;
+                case ARRAY: arrBefore++; break;
+                case PLACEHOLDER: break;
+            }
+        }
+        List<String> originalOutputs = graph.outputs() != null ? new ArrayList<>(graph.outputs()) : Collections.emptyList();
+
+        // Non-in-place callers keep their input graph intact via full dup() (shallowClone shares
+        // DifferentialFunction objects which corrupts the original). In-place callers own the graph
+        // exclusively and mutate it directly so peak native weight memory stays near 1x model size.
+        SameDiff sd = inPlace ? graph : graph.dup();
 
         // dup() via SDNB round-trip may not preserve graph-level outputs.
         // Restore them so fusion optimizers can detect which variables are outputs.
-        if ((sd.outputs() == null || sd.outputs().isEmpty()) && graph.outputs() != null && !graph.outputs().isEmpty()) {
-            List<String> validOutputs = graph.outputs().stream()
+        if (!inPlace && (sd.outputs() == null || sd.outputs().isEmpty()) && !originalOutputs.isEmpty()) {
+            List<String> validOutputs = originalOutputs.stream()
                     .filter(sd::hasVariable)
                     .collect(Collectors.toList());
             if (!validOutputs.isEmpty()) {
@@ -390,19 +440,10 @@ public class GraphOptimizer {
 
         long elapsed = System.currentTimeMillis() - startTime;
 
-        // Count variable types for logging
-        int constBefore = 0, constAfter = 0;
-        int varBefore = 0, varAfter = 0;
-        int arrBefore = 0, arrAfter = 0;
-
-        for (SDVariable v : graph.variables()) {
-            switch (v.getVariableType()) {
-                case VARIABLE: varBefore++; break;
-                case CONSTANT: constBefore++; break;
-                case ARRAY: arrBefore++; break;
-                case PLACEHOLDER: break;
-            }
-        }
+        // Count variable types for logging (before counts were snapshotted prior to mutation)
+        int constAfter = 0;
+        int varAfter = 0;
+        int arrAfter = 0;
 
         for (SDVariable v : sd.variables()) {
             switch (v.getVariableType()) {
@@ -414,11 +455,11 @@ public class GraphOptimizer {
         }
 
         log.info("Optimization completed in {}ms, {} optimizations applied", elapsed, totalApplied);
-        log.info("Total variables: {} before, {} after", graph.getVariables().size(), sd.getVariables().size());
+        log.info("Total variables: {} before, {} after", totalVarsBefore, sd.getVariables().size());
         log.info("Constant variables: {} before, {} after", constBefore, constAfter);
         log.info("Array type variables: {} before, {} after", arrBefore, arrAfter);
         log.info("Variable type variables: {} before, {} after", varBefore, varAfter);
-        log.info("Ops: {} before, {} after", graph.getOps().size(), sd.getOps().size());
+        log.info("Ops: {} before, {} after", opsBefore, sd.getOps().size());
 
         // Validate the optimized graph: every op's inputs must reference existing variables
         List<String> validationErrors = validateGraph(sd);
@@ -446,11 +487,17 @@ public class GraphOptimizer {
             if (!surviving.isEmpty()) {
                 sd.setOutputs(surviving);
             }
-        } else if (graph.outputs() != null && !graph.outputs().isEmpty()) {
-            List<String> surviving = filterSurvivingOutputs(sd, graph.outputs());
+        } else if (!originalOutputs.isEmpty()) {
+            List<String> surviving = filterSurvivingOutputs(sd, originalOutputs);
             if (!surviving.isEmpty()) {
                 sd.setOutputs(surviving);
             }
+        }
+
+        // In-place mutation rewrote ops/variables on sd; invalidate any pre-existing sessions
+        // or compiled plans bound to the pre-optimization topology.
+        if (inPlace && (totalApplied > 0 || dceRemoved > 0)) {
+            sd.clearDynamicShapePlanCache();
         }
 
         return sd;

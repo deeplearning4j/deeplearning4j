@@ -27,13 +27,17 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
+import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 @Slf4j
 public class OptimizationUtils {
@@ -202,6 +206,80 @@ public class OptimizationUtils {
             Nd4j.getDeallocatorService().releasePendingConstant(arr);
         }
         return arr;
+    }
+
+    /**
+     * Best-effort close of arrays removed or superseded during graph optimization, skipping any
+     * array or backing {@link DataBuffer} still referenced by
+     * {@code sd}'s constant or variable holders. Uses {@link ArrayHolder#peekAllCopies(String)}
+     * so inspecting live references never triggers lazy cross-device replication.
+     */
+    public static void releaseIfUnreferenced(SameDiff sd, Collection<INDArray> candidates) {
+        if (sd == null || candidates == null || candidates.isEmpty()) {
+            return;
+        }
+        Set<INDArray> retainedArrays = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<Object> retainedBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (ArrayHolder holder : new ArrayHolder[]{sd.getConstantArrays(), sd.getVariablesArrays()}) {
+            if (holder == null) {
+                continue;
+            }
+            for (String n : holder.arrayNames()) {
+                for (INDArray live : holder.peekAllCopies(n)) {
+                    if (live != null) {
+                        retainedArrays.add(live);
+                        if (live.data() != null) {
+                            retainedBuffers.add(live.data());
+                        }
+                    }
+                }
+            }
+        }
+        Set<INDArray> closed = Collections.newSetFromMap(new IdentityHashMap<>());
+        Set<DataBuffer> closedBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
+        for (INDArray oldArr : candidates) {
+            if (oldArr == null || !closed.add(oldArr) || retainedArrays.contains(oldArr)) {
+                continue;
+            }
+            DataBuffer data = null;
+            try {
+                data = oldArr.data();
+            } catch (Exception ignored) {
+                // ignore broken view
+            }
+            if (data != null && retainedBuffers.contains(data)) {
+                continue;
+            }
+            if (!oldArr.wasClosed()) {
+                try {
+                    if (data != null) {
+                        data.setConstant(false);
+                    }
+                    DataBuffer shapeInfo = oldArr.shapeInfoDataBuffer();
+                    if (shapeInfo != null) {
+                        shapeInfo.setConstant(false);
+                    }
+                    oldArr.setCloseable(true);
+                    if (oldArr.closeable()) {
+                        oldArr.close();
+                        if (oldArr.wasClosed() && data != null) {
+                            closedBuffers.add(data);
+                            continue;
+                        }
+                    }
+                } catch (Exception e) {
+                    log.debug("Could not close superseded optimizer weight array: {}", e.getMessage());
+                }
+            }
+            if (data != null && !data.wasClosed() && closedBuffers.add(data)) {
+                try {
+                    data.setConstant(false);
+                    data.close();
+                } catch (Exception e) {
+                    log.debug("Could not close superseded optimizer weight buffer: {}", e.getMessage());
+                }
+            }
+        }
     }
 
 }

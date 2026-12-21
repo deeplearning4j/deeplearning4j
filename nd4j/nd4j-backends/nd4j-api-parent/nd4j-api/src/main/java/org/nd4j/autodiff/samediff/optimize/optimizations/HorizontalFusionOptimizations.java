@@ -422,21 +422,16 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                     VariableType wType = wVar.getVariable().getVariableType();
                     INDArray oldWeight = rw.array;
                     OptimizationUtils.removeVariable(sd, helper, wName);
+                    List<INDArray> removed = new ArrayList<>();
                     if (wType == VariableType.CONSTANT && constantArrays != null) {
-                        constantArrays.removeArray(wName);
+                        removed.addAll(constantArrays.removeAllCopies(wName));
                     } else if (wType == VariableType.VARIABLE && variablesArrays != null) {
-                        variablesArrays.removeArray(wName);
+                        removed.addAll(variablesArrays.removeAllCopies(wName));
                     }
-                    if (oldWeight != null && !oldWeight.wasClosed()
-                            && !isArrayReferenced(constantArrays, oldWeight)
-                            && !isArrayReferenced(variablesArrays, oldWeight)) {
-                        try {
-                            oldWeight.setCloseable(true);
-                            oldWeight.close();
-                        } catch (Exception ignored) {
-                            // best-effort release of superseded weight copy
-                        }
+                    if (oldWeight != null) {
+                        removed.add(oldWeight);
                     }
+                    OptimizationUtils.releaseIfUnreferenced(sd, removed);
                 }
 
                 // Rename slice to original output name so downstream name-based lookups work

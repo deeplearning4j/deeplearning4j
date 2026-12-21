@@ -404,7 +404,7 @@ public class SameDiffOptimizationCache {
         List<String> outputs = sd.outputs() != null ? new ArrayList<>(sd.outputs()) : new ArrayList<>();
         SameDiff optimized = null;
         try {
-            optimized = GraphOptimizer.optimize(sd, outputs);
+            optimized = GraphOptimizer.optimizeInPlace(sd, outputs);
         } finally {
             // Nothing else reclaims the superseded graph: model weights are constant buffers
             // that the deallocator skips, so a plain close() would leave it resident as a second

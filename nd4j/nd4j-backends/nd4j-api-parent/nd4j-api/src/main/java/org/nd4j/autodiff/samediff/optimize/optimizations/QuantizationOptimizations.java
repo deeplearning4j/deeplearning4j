@@ -628,40 +628,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
         }
 
         private static void releaseReplacedArrays(SameDiff sd, List<INDArray> replaced) {
-            if (replaced.isEmpty()) {
-                return;
-            }
-            Set<INDArray> retainedArrays = Collections.newSetFromMap(new IdentityHashMap<>());
-            Set<Object> retainedBuffers = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (ArrayHolder holder : new ArrayHolder[]{sd.getConstantArrays(), sd.getVariablesArrays()}) {
-                if (holder == null) continue;
-                for (String n : holder.arrayNames()) {
-                    INDArray live = holder.getArray(n);
-                    if (live != null) {
-                        retainedArrays.add(live);
-                        if (live.data() != null) {
-                            retainedBuffers.add(live.data());
-                        }
-                    }
-                }
-            }
-            Set<INDArray> closed = Collections.newSetFromMap(new IdentityHashMap<>());
-            for (INDArray oldArr : replaced) {
-                if (oldArr == null || !closed.add(oldArr) || retainedArrays.contains(oldArr)) {
-                    continue;
-                }
-                if (oldArr.data() != null && retainedBuffers.contains(oldArr.data())) {
-                    continue;
-                }
-                if (!oldArr.wasClosed()) {
-                    try {
-                        oldArr.setCloseable(true);
-                        oldArr.close();
-                    } catch (Exception e) {
-                        log.debug("Could not close superseded FP32 weight array: {}", e.getMessage());
-                    }
-                }
-            }
+            OptimizationUtils.releaseIfUnreferenced(sd, replaced);
         }
 
     }
@@ -1800,11 +1767,13 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
             if (wVar.getInputsForOp() != null && !wVar.getInputsForOp().isEmpty()) return;
             VariableType vt = wVar.getVariable().getVariableType();
             OptimizationUtils.removeVariable(sd, helper, wName);
+            List<INDArray> removed = Collections.emptyList();
             if (vt == VariableType.CONSTANT && constantArrays != null) {
-                constantArrays.removeArray(wName);
+                removed = constantArrays.removeAllCopies(wName);
             } else if (vt == VariableType.VARIABLE && variablesArrays != null) {
-                variablesArrays.removeArray(wName);
+                removed = variablesArrays.removeAllCopies(wName);
             }
+            OptimizationUtils.releaseIfUnreferenced(sd, removed);
         }
     }
 

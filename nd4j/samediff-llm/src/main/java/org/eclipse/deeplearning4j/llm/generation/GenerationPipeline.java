@@ -889,7 +889,9 @@ public class GenerationPipeline implements AutoCloseable {
                     ? new ArrayList<>(decoder.outputs()) : new ArrayList<>();
             SameDiff originalDecoder = decoder;
             boolean ownsOriginalDecoder = ownsDecoder;
-            SameDiff optimizedDecoder = GraphOptimizer.optimize(decoder, outputs);
+            SameDiff optimizedDecoder = ownsOriginalDecoder
+                    ? GraphOptimizer.optimizeInPlace(decoder, outputs)
+                    : GraphOptimizer.optimize(decoder, outputs);
             if (optimizedDecoder != originalDecoder) {
                 if (ownsOriginalDecoder) {
                     try {
