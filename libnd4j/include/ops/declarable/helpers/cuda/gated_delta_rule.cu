@@ -1934,6 +1934,819 @@ SD_KERNEL void gdnChunkScanKernel(
 }
 
 // ---------------------------------------------------------------------------
+// sm_80+ TF32 Tensor Core MMA Chunked Prefill Kernels (BF16 / FP16 storage)
+// ---------------------------------------------------------------------------
+// Both bfloat16 (7-bit mantissa, 8-bit exp) and float16 (10-bit mantissa, 5-bit exp)
+// convert losslessly into TF32 (10-bit mantissa, 8-bit exp), while FP32 WY
+// intermediates retain full 8-bit exponent + 10-bit mantissa for Tensor Core
+// mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 with full FP32 accumulation
+// and full FP32 recurrent state S + exact FP32 block-16 triangular inversion.
+// Shared memory stays under 48 KB in both kernels (2 concurrent blocks/SM on
+// Ampere/Ada/Blackwell) and eliminates all global-memory re-reads of K, V, U0,
+// Kt, and Qeff inside inner loops.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static SD_DEVICE __forceinline__ uint32_t gdnToTf32(float v) {
+    uint32_t out;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(v));
+    return out;
+}
+
+static SD_DEVICE __forceinline__ void gdnMmaM16N8K8Tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    float c0, float c1, float c2, float c3) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+#endif
+
+static constexpr int GDN_MMA_MAT_STRIDE = 65;   // 64 + 1 padding (bank-conflict-free)
+static constexpr int GDN_MMA_TILE_STRIDE = 33;  // 32 + 1 padding (bank-conflict-free)
+static constexpr int GDN_MMA_S_STRIDE = 132;    // 128 + 4 padding (bank-conflict-free)
+static constexpr int GDN_MMA_U_STRIDE = 36;     // 32 + 4 padding (bank-conflict-free)
+static constexpr int GDN_MMA_K64_STRIDE = 68;   // 64 + 4 padding (bank-conflict-free)
+
+template <typename T>
+SD_KERNEL void gdnChunkIntraMmaKernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const T* __restrict__ v,
+    const T* __restrict__ betaArr,
+    const T* __restrict__ gateArr,
+    const T* __restrict__ dtBias,
+    LongType dtBiasS0,
+    const T* __restrict__ ssmA,
+    LongType ssmAS0,
+    float* __restrict__ Kt,
+    float* __restrict__ U0,
+    float* __restrict__ MU0,
+    float* __restrict__ Qeff,
+    float* __restrict__ lcgOut,
+    LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
+    LongType nC,
+    LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType kS0, LongType kS1, LongType kS2, LongType kS3,
+    LongType vS0, LongType vS1, LongType vS2, LongType vS3,
+    LongType bS0, LongType bS1, LongType bS2,
+    LongType gS0, LongType gS1, LongType gS2)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int c   = blockIdx.x;
+    const int bh  = blockIdx.y;
+    const int b   = bh / static_cast<int>(H);
+    const int h   = bh % static_cast<int>(H);
+    const int t0  = c * GDN_CHUNK;
+    const int tt  = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+    const int tid = threadIdx.x;  // 0..255
+    const int warpId = tid >> 5;  // 0..7
+    const int lane   = tid & 31;  // 0..31
+    const int g      = lane >> 2; // 0..7
+    const int t      = lane & 3;  // 0..3
+    const int wm     = warpId >> 1;  // 0..3 (16 rows per warp)
+    const int wn     = warpId & 1;   // 0..1 (32 cols per warp for 64x64, 16 cols for 64x32)
+
+    extern __shared__ char smem_raw[];
+    float* lcg_s = reinterpret_cast<float*>(smem_raw);                    // [64]
+    float* bet_s = lcg_s + GDN_CHUNK;                                     // [64]
+    float* eg_s  = bet_s + GDN_CHUNK;                                     // [64]
+    float* bg_s  = eg_s  + GDN_CHUNK;                                     // [64]
+    float* As    = bg_s  + GDN_CHUNK;                                     // [64 * 65]
+    float* Ms    = As    + GDN_CHUNK * GDN_MMA_MAT_STRIDE;                // [64 * 65]
+    float* buf0  = Ms    + GDN_CHUNK * GDN_MMA_MAT_STRIDE;                // [64 * 33]
+
+    // ---- Step 0: cumulative log-gate lcg, beta, exp(lcg), beta*exp(lcg) ----
+    if (tid == 0) {
+        float acc = 0.0f;
+        for (int i = 0; i < GDN_CHUNK; ++i) {
+            float gi = (i < tt)
+                ? gatedDeltaLoadGate<T, float>(
+                      gateArr, b * gS0 + static_cast<LongType>(t0 + i) * gS1 + h * gS2,
+                      dtBias, dtBiasS0, ssmA, ssmAS0, static_cast<LongType>(h))
+                : 0.0f;
+            acc = reproducible::add<float>(acc, gi);
+            lcg_s[i] = acc;
+        }
+    }
+    if (tid == 32) {
+        for (int i = 0; i < GDN_CHUNK; ++i) {
+            bet_s[i] = (i < tt)
+                ? gatedDeltaLoadBeta<T, float>(
+                      betaArr, b * bS0 + static_cast<LongType>(t0 + i) * bS1 + h * bS2, ssmA != nullptr)
+                : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    if (tid < GDN_CHUNK) {
+        const float eg = expf(lcg_s[tid]);
+        eg_s[tid] = eg;
+        bg_s[tid] = bet_s[tid] * eg;
+        const LongType chunk_off = (static_cast<LongType>(b) * H + h) * nC * GDN_CHUNK
+                                 + static_cast<LongType>(c) * GDN_CHUNK;
+        lcgOut[chunk_off + tid] = lcg_s[tid];
+    }
+    __syncthreads();
+
+    const T* k_bh = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(h / qkGroup) * kS2;
+    const T* q_bh = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(h / qkGroup) * qS2;
+    const T* v_bh = v + static_cast<LongType>(b) * vS0 + static_cast<LongType>(h) * vS2;
+
+    // ---- Step 1: A = K @ K^T and M = Q @ K^T via TF32 MMA (4x2 warp grid over 64x64) ----
+    // Alias K/Q 64x32 staging tiles into As and Ms while accumulators live in registers.
+    float* kst = As;
+    float* qst = Ms;
+    const int iBase = wm * 16;
+    const int jBase = wn * 32;
+    float accA[4][4] = {};
+    float accM[4][4] = {};
+
+    for (LongType dt = 0; dt < Dk; dt += 32) {
+        const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
+        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+            const int r  = p >> 5;
+            const int cc = p & 31;
+            float kv = 0.0f;
+            float qv = 0.0f;
+            if (r < tt && cc < tw) {
+                const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
+                const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
+                kv = static_cast<float>(k_bh[kidx]);
+                qv = static_cast<float>(q_bh[qidx]);
+            }
+            kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
+            qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
+        }
+        __syncthreads();
+
+        if (jBase <= iBase + 15) {
+            for (int kk = 0; kk < tw; kk += 8) {
+                const uint32_t ka0 = gdnToTf32(kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)]);
+                const uint32_t ka1 = gdnToTf32(kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)]);
+                const uint32_t ka2 = gdnToTf32(kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                const uint32_t ka3 = gdnToTf32(kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+
+                const uint32_t qa0 = gdnToTf32(qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)]);
+                const uint32_t qa1 = gdnToTf32(qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)]);
+                const uint32_t qa2 = gdnToTf32(qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                const uint32_t qa3 = gdnToTf32(qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int jb = jBase + nt * 8;
+                    if (jb <= iBase + 15) {
+                        const uint32_t b0 = gdnToTf32(kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)]);
+                        const uint32_t b1 = gdnToTf32(kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                        gdnMmaM16N8K8Tf32(accA[nt][0], accA[nt][1], accA[nt][2], accA[nt][3],
+                                          ka0, ka1, ka2, ka3, b0, b1,
+                                          accA[nt][0], accA[nt][1], accA[nt][2], accA[nt][3]);
+                        gdnMmaM16N8K8Tf32(accM[nt][0], accM[nt][1], accM[nt][2], accM[nt][3],
+                                          qa0, qa1, qa2, qa3, b0, b1,
+                                          accM[nt][0], accM[nt][1], accM[nt][2], accM[nt][3]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write scaled A (strict lower triangular) into As and M (lower triangular) into Ms.
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+        const int cols[4] = {jBase + nt * 8 + t * 2, jBase + nt * 8 + t * 2 + 1,
+                             jBase + nt * 8 + t * 2, jBase + nt * 8 + t * 2 + 1};
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const int row = rows[e];
+            const int col = cols[e];
+            float aOut = 0.0f;
+            float mOut = 0.0f;
+            if (col <= row && row < tt) {
+                const float decay = expf(lcg_s[row] - lcg_s[col]);
+                mOut = accM[nt][e] * decay;
+                if (col < row) {
+                    aOut = bet_s[row] * decay * accA[nt][e];
+                }
+            }
+            As[row * GDN_MMA_MAT_STRIDE + col] = aOut;
+            Ms[row * GDN_MMA_MAT_STRIDE + col] = mOut;
+        }
+    }
+    __syncthreads();
+
+    // ---- Step 2: Exact FP32 4-stage block-16 triangular inverse X = (I + A)^{-1} ----
+    // Stage 1: Invert the four 16x16 diagonal blocks D_0..D_3 in parallel (zero __syncthreads).
+    if (warpId < 4) {
+        const int base = warpId * 16;
+        for (int r = 0; r < 16; ++r) {
+            float x = 0.0f;
+            if (lane < 16) {
+                x = (lane == r) ? 1.0f : 0.0f;
+                if (lane < r) {
+                    for (int kk = lane; kk < r; ++kk) {
+                        x = fmaf(-As[(base + r) * GDN_MMA_MAT_STRIDE + (base + kk)],
+                                 As[(base + kk) * GDN_MMA_MAT_STRIDE + (base + lane)], x);
+                    }
+                }
+            }
+            __syncwarp();
+            if (lane < 16) {
+                As[(base + r) * GDN_MMA_MAT_STRIDE + (base + lane)] = x;
+            }
+            __syncwarp();
+        }
+    }
+    __syncthreads();
+
+    // Stage 2: Sub-diagonal blocks X_{1,0}, X_{2,1}, X_{3,2} into buf0[0..2] (leaving A untouched in As).
+    if (warpId < 3) {
+        const int Rb = (warpId + 1) * 16;
+        const int Cb = warpId * 16;
+        float* slot = buf0 + warpId * 256;
+        for (int p = lane; p < 256; p += 32) {
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = cc; kk < 16; ++kk) {
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Cb + kk)],
+                         As[(Cb + kk) * GDN_MMA_MAT_STRIDE + (Cb + cc)], s);
+            }
+            slot[p] = s;
+        }
+        __syncwarp();
+        float outReg[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int p = lane + u * 32;
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = 0; kk <= r; ++kk) {
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)], slot[kk * 16 + cc], s);
+            }
+            outReg[u] = -s;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            slot[lane + u * 32] = outReg[u];
+        }
+    }
+    __syncthreads();
+
+    // Stage 3: Second sub-diagonal blocks X_{2,0} -> buf0[3], X_{3,1} -> buf0[4].
+    if (warpId < 2) {
+        const int Rb = (warpId + 2) * 16;
+        const int Mb = (warpId + 1) * 16;
+        const int Cb = warpId * 16;
+        const float* xPrev = buf0 + warpId * 256;  // X_{C+1, C}
+        float* slot = buf0 + (3 + warpId) * 256;
+        for (int p = lane; p < 256; p += 32) {
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = cc; kk < 16; ++kk) {
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Cb + kk)],
+                         As[(Cb + kk) * GDN_MMA_MAT_STRIDE + (Cb + cc)], s);
+            }
+            for (int kk = 0; kk < 16; ++kk) {
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Mb + kk)],
+                         xPrev[kk * 16 + cc], s);
+            }
+            slot[p] = s;
+        }
+        __syncwarp();
+        float outReg[8];
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            const int p = lane + u * 32;
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = 0; kk <= r; ++kk) {
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)], slot[kk * 16 + cc], s);
+            }
+            outReg[u] = -s;
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            slot[lane + u * 32] = outReg[u];
+        }
+    }
+    __syncthreads();
+
+    // Stage 4: Bottom-left block X_{3,0} written straight into As[48..63, 0..15].
+    if (warpId == 0) {
+        const float* x10 = buf0 + 0 * 256;
+        const float* x20 = buf0 + 3 * 256;
+        float* slot = buf0 + 5 * 256;
+        for (int p = lane; p < 256; p += 32) {
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = cc; kk < 16; ++kk) {
+                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + kk],
+                         As[kk * GDN_MMA_MAT_STRIDE + cc], s);
+            }
+            for (int kk = 0; kk < 16; ++kk) {
+                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (16 + kk)], x10[kk * 16 + cc], s);
+            }
+            for (int kk = 0; kk < 16; ++kk) {
+                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (32 + kk)], x20[kk * 16 + cc], s);
+            }
+            slot[p] = s;
+        }
+        __syncwarp();
+        for (int p = lane; p < 256; p += 32) {
+            const int r = p >> 4;
+            const int cc = p & 15;
+            float s = 0.0f;
+            for (int kk = 0; kk <= r; ++kk) {
+                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (48 + kk)], slot[kk * 16 + cc], s);
+            }
+            As[(48 + r) * GDN_MMA_MAT_STRIDE + cc] = -s;
+        }
+    }
+    __syncthreads();
+
+    // Scatter X_{1,0}, X_{2,1}, X_{3,2}, X_{2,0}, X_{3,1} from buf0[0..4] into As in parallel.
+    {
+        static constexpr int kBlkR[5] = {16, 32, 48, 32, 48};
+        static constexpr int kBlkC[5] = { 0, 16, 32,  0, 16};
+        for (int idx = tid; idx < 5 * 256; idx += 256) {
+            const int bi = idx >> 8;
+            const int p  = idx & 255;
+            const int r  = p >> 4;
+            const int cc = p & 15;
+            As[(kBlkR[bi] + r) * GDN_MMA_MAT_STRIDE + (kBlkC[bi] + cc)] = buf0[idx];
+        }
+    }
+    __syncthreads();
+
+    const LongType base_off = (static_cast<LongType>(b) * H + h) * nC + c;
+    const LongType kt_base  = base_off * static_cast<LongType>(GDN_CHUNK) * Dk;
+    const LongType u0_base  = base_off * static_cast<LongType>(GDN_CHUNK) * Dv;
+    const int cBase32 = wn * 16;
+    const int kTriEnd = (wm + 1) * 16;  // Both X (As) and M (Ms) are lower-triangular
+
+    // ---- Step 3: Kt = X @ (bg * K) and Qeff = eg * Q - M @ Kt (32-col tiles, zero global re-reads) ----
+    for (LongType d0 = 0; d0 < Dk; d0 += 32) {
+        const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - d0));
+        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+            const int r  = p >> 5;
+            const int cc = p & 31;
+            float val = 0.0f;
+            if (r < tt && cc < tw) {
+                const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (d0 + cc) * kS3;
+                val = bg_s[r] * static_cast<float>(k_bh[kidx]);
+            }
+            buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+        }
+        __syncthreads();
+
+        // Kt_tile = As @ buf0
+        float accKt[2][4] = {};
+        for (int kk = 0; kk < kTriEnd; kk += 8) {
+            const uint32_t a0 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a1 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a2 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const uint32_t a3 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int col = cBase32 + nt * 8 + g;
+                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
+                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
+                gdnMmaM16N8K8Tf32(accKt[nt][0], accKt[nt][1], accKt[nt][2], accKt[nt][3],
+                                  a0, a1, a2, a3, b0, b1,
+                                  accKt[nt][0], accKt[nt][1], accKt[nt][2], accKt[nt][3]);
+            }
+        }
+        __syncthreads();
+
+        // Store Kt_tile both to global Kt and into buf0 for immediate Qeff = eg*Q - M @ Kt_tile.
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int r0 = iBase + g;
+            const int r1 = iBase + g + 8;
+            const int c0 = cBase32 + nt * 8 + t * 2;
+            const int c1 = c0 + 1;
+            buf0[r0 * GDN_MMA_TILE_STRIDE + c0] = accKt[nt][0];
+            buf0[r0 * GDN_MMA_TILE_STRIDE + c1] = accKt[nt][1];
+            buf0[r1 * GDN_MMA_TILE_STRIDE + c0] = accKt[nt][2];
+            buf0[r1 * GDN_MMA_TILE_STRIDE + c1] = accKt[nt][3];
+            if (d0 + c0 < Dk) {
+                Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
+                Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] = accKt[nt][2];
+            }
+            if (d0 + c1 < Dk) {
+                Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] = accKt[nt][1];
+                Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] = accKt[nt][3];
+            }
+        }
+        __syncthreads();
+
+        // MKt_tile = Ms @ buf0
+        float accQ[2][4] = {};
+        for (int kk = 0; kk < kTriEnd; kk += 8) {
+            const uint32_t a0 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a1 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a2 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const uint32_t a3 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int col = cBase32 + nt * 8 + g;
+                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
+                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
+                gdnMmaM16N8K8Tf32(accQ[nt][0], accQ[nt][1], accQ[nt][2], accQ[nt][3],
+                                  a0, a1, a2, a3, b0, b1,
+                                  accQ[nt][0], accQ[nt][1], accQ[nt][2], accQ[nt][3]);
+            }
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+            const int cols[4] = {cBase32 + nt * 8 + t * 2, cBase32 + nt * 8 + t * 2 + 1,
+                                 cBase32 + nt * 8 + t * 2, cBase32 + nt * 8 + t * 2 + 1};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = rows[e];
+                const int col = cols[e];
+                if (d0 + col < Dk) {
+                    float qg = 0.0f;
+                    if (row < tt) {
+                        const LongType qidx = static_cast<LongType>(t0 + row) * qS1 + (d0 + col) * qS3;
+                        qg = eg_s[row] * static_cast<float>(q_bh[qidx]);
+                    }
+                    Qeff[kt_base + static_cast<LongType>(row) * Dk + d0 + col] = qg - accQ[nt][e];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // ---- Step 4: U0 = X @ (beta * V) and MU0 = M @ U0 (32-col tiles, zero global re-reads) ----
+    for (LongType d0 = 0; d0 < Dv; d0 += 32) {
+        const int tw = static_cast<int>(min(static_cast<LongType>(32), Dv - d0));
+        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+            const int r  = p >> 5;
+            const int cc = p & 31;
+            float val = 0.0f;
+            if (r < tt && cc < tw) {
+                const LongType vidx = static_cast<LongType>(t0 + r) * vS1 + (d0 + cc) * vS3;
+                val = bet_s[r] * static_cast<float>(v_bh[vidx]);
+            }
+            buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+        }
+        __syncthreads();
+
+        float accU0[2][4] = {};
+        for (int kk = 0; kk < kTriEnd; kk += 8) {
+            const uint32_t a0 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a1 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a2 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const uint32_t a3 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int col = cBase32 + nt * 8 + g;
+                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
+                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
+                gdnMmaM16N8K8Tf32(accU0[nt][0], accU0[nt][1], accU0[nt][2], accU0[nt][3],
+                                  a0, a1, a2, a3, b0, b1,
+                                  accU0[nt][0], accU0[nt][1], accU0[nt][2], accU0[nt][3]);
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int r0 = iBase + g;
+            const int r1 = iBase + g + 8;
+            const int c0 = cBase32 + nt * 8 + t * 2;
+            const int c1 = c0 + 1;
+            buf0[r0 * GDN_MMA_TILE_STRIDE + c0] = accU0[nt][0];
+            buf0[r0 * GDN_MMA_TILE_STRIDE + c1] = accU0[nt][1];
+            buf0[r1 * GDN_MMA_TILE_STRIDE + c0] = accU0[nt][2];
+            buf0[r1 * GDN_MMA_TILE_STRIDE + c1] = accU0[nt][3];
+            if (d0 + c0 < Dv) {
+                U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c0] = accU0[nt][0];
+                U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c0] = accU0[nt][2];
+            }
+            if (d0 + c1 < Dv) {
+                U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c1] = accU0[nt][1];
+                U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c1] = accU0[nt][3];
+            }
+        }
+        __syncthreads();
+
+        float accMu[2][4] = {};
+        for (int kk = 0; kk < kTriEnd; kk += 8) {
+            const uint32_t a0 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a1 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
+            const uint32_t a2 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const uint32_t a3 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int col = cBase32 + nt * 8 + g;
+                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
+                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
+                gdnMmaM16N8K8Tf32(accMu[nt][0], accMu[nt][1], accMu[nt][2], accMu[nt][3],
+                                  a0, a1, a2, a3, b0, b1,
+                                  accMu[nt][0], accMu[nt][1], accMu[nt][2], accMu[nt][3]);
+            }
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int r0 = iBase + g;
+            const int r1 = iBase + g + 8;
+            const int c0 = cBase32 + nt * 8 + t * 2;
+            const int c1 = c0 + 1;
+            if (d0 + c0 < Dv) {
+                MU0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c0] = accMu[nt][0];
+                MU0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c0] = accMu[nt][2];
+            }
+            if (d0 + c1 < Dv) {
+                MU0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c1] = accMu[nt][1];
+                MU0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c1] = accMu[nt][3];
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+template <typename T>
+SD_KERNEL void gdnChunkScanMmaKernel(
+    const T* __restrict__ k,
+    const float* __restrict__ Kt,
+    const float* __restrict__ U0,
+    const float* __restrict__ MU0,
+    const float* __restrict__ Qeff,
+    const float* __restrict__ lcgIn,
+    const float* __restrict__ stateIn,
+    float* __restrict__ stateOut,
+    T* __restrict__ y,
+    LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
+    LongType nC,
+    LongType qkGroup,
+    LongType kS0, LongType kS1, LongType kS2, LongType kS3,
+    LongType yS0, LongType yS1, LongType yS2, LongType yS3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int dvBlk  = blockIdx.x;
+    const int bh     = blockIdx.y;
+    const int b      = bh / static_cast<int>(H);
+    const int h      = bh % static_cast<int>(H);
+    const int dv0    = dvBlk * GDN_DV_BLK;
+    const int tid    = threadIdx.x;
+    const int warpId = tid >> 5;  // 0..7
+    const int lane   = tid & 31;  // 0..31
+    const int g      = lane >> 2; // 0..7
+    const int t      = lane & 3;  // 0..3
+
+    // 4x2 warp layout for U and y ([64, 32])
+    const int wm42 = warpId >> 1;  // 0..3 (16 rows of i)
+    const int wn42 = warpId & 1;   // 0..1 (16 cols of dv)
+    // 2x4 warp layout for S update ([32, 64] per dt tile)
+    const int wm24 = warpId >> 2;  // 0..1 (16 rows of dv)
+    const int wn24 = warpId & 3;   // 0..3 (16 cols of dk)
+
+    extern __shared__ char smem_raw[];
+    float* S_s    = reinterpret_cast<float*>(smem_raw);             // [32 * 132]
+    float* U_s    = S_s    + GDN_DV_BLK * GDN_MMA_S_STRIDE;         // [64 * 36]
+    float* tile_s = U_s    + GDN_CHUNK * GDN_MMA_U_STRIDE;          // [64 * 68]
+    float* lcg_s  = tile_s + GDN_CHUNK * GDN_MMA_K64_STRIDE;        // [64]
+    float* r_s    = lcg_s  + GDN_CHUNK;                             // [64]
+
+    // Load initial recurrent state slice [32, Dk] into S_s
+    const LongType stateBase = (static_cast<LongType>(b) * H + h) * Dk * Dv;
+    for (int p = tid; p < GDN_DV_BLK * 128; p += 256) {
+        const int dv = p >> 7;
+        const int dk = p & 127;
+        S_s[dv * GDN_MMA_S_STRIDE + dk] = (dk < static_cast<int>(Dk))
+            ? stateIn[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)]
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const T* k_bh = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(h / qkGroup) * kS2;
+    T* y_bh       = y + static_cast<LongType>(b) * yS0 + static_cast<LongType>(h) * yS2;
+
+    for (int c = 0; c < static_cast<int>(nC); ++c) {
+        const int t0 = c * GDN_CHUNK;
+        const int tt = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+        const LongType chunk_off = (static_cast<LongType>(b) * H + h) * nC * GDN_CHUNK
+                                 + static_cast<LongType>(c) * GDN_CHUNK;
+        const LongType io_off = ((static_cast<LongType>(b) * H + h) * nC + c) * static_cast<LongType>(GDN_CHUNK);
+
+        if (tid < GDN_CHUNK) {
+            lcg_s[tid] = lcgIn[chunk_off + tid];
+        }
+        __syncthreads();
+
+        const float lcgLast = lcg_s[GDN_CHUNK - 1];
+        const float gateScale = expf(lcgLast);
+        if (tid < GDN_CHUNK) {
+            r_s[tid] = expf(lcgLast - lcg_s[tid]);
+        }
+        __syncthreads();
+
+        // ---- B1: U_scaled[i, dv] = r[i] * (U0[i, dv] - Kt[i, :] . S[dv, :]) ----
+        float accU[2][4] = {};
+        const int iBase = wm42 * 16;
+        const int dvBase = wn42 * 16;
+        for (LongType dt = 0; dt < Dk; dt += 64) {
+            const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
+            if (tw == 64 && (Dk & 3) == 0) {
+                for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
+                    const int i  = p4 >> 4;
+                    const int d4 = (p4 & 15) << 2;
+                    const float4 vec = *reinterpret_cast<const float4*>(
+                        Kt + io_off * Dk + static_cast<LongType>(i) * Dk + dt + d4);
+                    *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + d4) = vec;
+                }
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p >> 6;
+                    const int dd = p & 63;
+                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = (dd < tw)
+                        ? Kt[io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd]
+                        : 0.0f;
+                }
+            }
+            __syncthreads();
+
+            for (int kk = 0; kk < tw; kk += 8) {
+                const uint32_t a0 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)]);
+                const uint32_t a1 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)]);
+                const uint32_t a2 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                const uint32_t a3 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int dv = dvBase + nt * 8 + g;
+                    const uint32_t b0 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)]);
+                    const uint32_t b1 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                    gdnMmaM16N8K8Tf32(accU[nt][0], accU[nt][1], accU[nt][2], accU[nt][3],
+                                      a0, a1, a2, a3, b0, b1,
+                                      accU[nt][0], accU[nt][1], accU[nt][2], accU[nt][3]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+            const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                 dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = rows[e];
+                const int dv  = dvs[e];
+                if (row < tt) {
+                    const float u0v = U0[io_off * Dv + static_cast<LongType>(row) * Dv + (dv0 + dv)];
+                    U_s[row * GDN_MMA_U_STRIDE + dv] = r_s[row] * (u0v - accU[nt][e]);
+                } else {
+                    U_s[row * GDN_MMA_U_STRIDE + dv] = 0.0f;
+                }
+            }
+        }
+
+        // ---- B2: y[i, dv] = MU0[i, dv] + Qeff[i, :] . S[dv, :] ----
+        float accY[2][4] = {};
+        for (LongType dt = 0; dt < Dk; dt += 64) {
+            const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
+            if (tw == 64 && (Dk & 3) == 0) {
+                for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
+                    const int i  = p4 >> 4;
+                    const int d4 = (p4 & 15) << 2;
+                    const float4 vec = *reinterpret_cast<const float4*>(
+                        Qeff + io_off * Dk + static_cast<LongType>(i) * Dk + dt + d4);
+                    *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + d4) = vec;
+                }
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p >> 6;
+                    const int dd = p & 63;
+                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = (dd < tw)
+                        ? Qeff[io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd]
+                        : 0.0f;
+                }
+            }
+            __syncthreads();
+
+            for (int kk = 0; kk < tw; kk += 8) {
+                const uint32_t a0 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)]);
+                const uint32_t a1 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)]);
+                const uint32_t a2 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                const uint32_t a3 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int dv = dvBase + nt * 8 + g;
+                    const uint32_t b0 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)]);
+                    const uint32_t b1 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                    gdnMmaM16N8K8Tf32(accY[nt][0], accY[nt][1], accY[nt][2], accY[nt][3],
+                                      a0, a1, a2, a3, b0, b1,
+                                      accY[nt][0], accY[nt][1], accY[nt][2], accY[nt][3]);
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+            const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                 dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = rows[e];
+                const int dv  = dvs[e];
+                if (row < tt) {
+                    const float mu0v = MU0[io_off * Dv + static_cast<LongType>(row) * Dv + (dv0 + dv)];
+                    y_bh[static_cast<LongType>(t0 + row) * yS1 + static_cast<LongType>(dv0 + dv) * yS3] =
+                        static_cast<T>(mu0v + accY[nt][e]);
+                }
+            }
+        }
+        __syncthreads();
+
+        // ---- B3: S[dv, dk] = gateScale * S[dv, dk] + U_scaled^T @ K ----
+        const int dvSBase = wm24 * 16;
+        const int dkSBase = wn24 * 16;
+        for (LongType dt = 0; dt < Dk; dt += 64) {
+            const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
+            for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                const int i  = p >> 6;
+                const int dd = p & 63;
+                float kv = 0.0f;
+                if (i < tt && dd < tw) {
+                    kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + (dt + dd) * kS3]);
+                }
+                tile_s[i * GDN_MMA_K64_STRIDE + dd] = kv;
+            }
+            __syncthreads();
+
+            if (dkSBase < tw) {
+                float accS[2][4];
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int r0 = dvSBase + g;
+                    const int r1 = dvSBase + g + 8;
+                    const int d0 = static_cast<int>(dt) + dkSBase + nt * 8 + t * 2;
+                    accS[nt][0] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0];
+                    accS[nt][1] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1];
+                    accS[nt][2] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0];
+                    accS[nt][3] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1];
+                }
+                for (int kk = 0; kk < GDN_CHUNK; kk += 8) {
+                    const uint32_t a0 = gdnToTf32(U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g)]);
+                    const uint32_t a1 = gdnToTf32(U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
+                    const uint32_t a2 = gdnToTf32(U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g)]);
+                    const uint32_t a3 = gdnToTf32(U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int dd = dkSBase + nt * 8 + g;
+                        const uint32_t b0 = gdnToTf32(tile_s[(kk + t)     * GDN_MMA_K64_STRIDE + dd]);
+                        const uint32_t b1 = gdnToTf32(tile_s[(kk + t + 4) * GDN_MMA_K64_STRIDE + dd]);
+                        gdnMmaM16N8K8Tf32(accS[nt][0], accS[nt][1], accS[nt][2], accS[nt][3],
+                                          a0, a1, a2, a3, b0, b1,
+                                          accS[nt][0], accS[nt][1], accS[nt][2], accS[nt][3]);
+                    }
+                }
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int r0 = dvSBase + g;
+                    const int r1 = dvSBase + g + 8;
+                    const int d0 = static_cast<int>(dt) + dkSBase + nt * 8 + t * 2;
+                    S_s[r0 * GDN_MMA_S_STRIDE + d0]     = accS[nt][0];
+                    S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1] = accS[nt][1];
+                    S_s[r1 * GDN_MMA_S_STRIDE + d0]     = accS[nt][2];
+                    S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1] = accS[nt][3];
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Write final recurrent state slice back to stateOut
+    for (int p = tid; p < GDN_DV_BLK * static_cast<int>(Dk); p += 256) {
+        const int dv = p / static_cast<int>(Dk);
+        const int dk = p % static_cast<int>(Dk);
+        stateOut[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)] =
+            S_s[dv * GDN_MMA_S_STRIDE + dk];
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Host launcher for chunked path
 // ---------------------------------------------------------------------------
 template<typename T>
@@ -1970,13 +2783,68 @@ static void launchGatedDeltaRuleChunked(
     AccT* d_Qeff = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_k * sizeof(AccT)));
     AccT* d_lcg  = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_c * sizeof(AccT)));
 
+    dim3 gridA(nC, B * H, 1);
+    const dim3 intraDims = gatedDeltaNamedBlockDims("gdn_chunk", nC, 256, 256, 256);
+    const LongType numDvBlocks = (Dv + GDN_DV_BLK - 1) / GDN_DV_BLK;
+    dim3 gridB(numDvBlocks, B * H, 1);
+    const dim3 scanDims = gatedDeltaNamedBlockDims("gdn_chunk", numDvBlocks, 256, 256, 256);
+
+    if constexpr (std::is_same<T, bfloat16>::value || std::is_same<T, float16>::value) {
+        int deviceId = 0;
+        int ccMajor = 0;
+        if (cudaGetDevice(&deviceId) == cudaSuccess) {
+            (void)cudaDeviceGetAttribute(&ccMajor, cudaDevAttrComputeCapabilityMajor, deviceId);
+        }
+        if (ccMajor >= 8 && Dk > 0 && Dk <= 128 && (Dk % 16) == 0 && Dv > 0 && (Dv % GDN_DV_BLK) == 0) {
+            // Kernel A MMA smem: 4*64 + 2*(64*65) + 64*33 = 10,688 floats = 42,752 bytes (<48 KB)
+            const size_t smemAMma = (4 * GDN_CHUNK
+                                     + 2 * GDN_CHUNK * GDN_MMA_MAT_STRIDE
+                                     + GDN_CHUNK * GDN_MMA_TILE_STRIDE) * sizeof(float);
+            const size_t launchSmemAMma = std::max<size_t>(smemAMma, intraDims.z);
+            if (launchSmemAMma > 48ULL * 1024ULL &&
+                cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(launchSmemAMma)) != cudaSuccess) {
+                THROW_EXCEPTION("gdnChunkIntraMmaKernel shared-memory opt-in failed");
+            }
+            gdnChunkIntraMmaKernel<T><<<gridA, intraDims.y, launchSmemAMma, stream>>>(
+                q, k, v, betaArr, gateArr, dtBias, dtBiasS0, ssmA, ssmAS0,
+                d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+                B, L, H, Dk, Dv, nC,
+                qkGroup, qS0, qS1, qS2, qS3,
+                kS0, kS1, kS2, kS3,
+                vS0, vS1, vS2, vS3,
+                bS0, bS1, bS2,
+                gS0, gS1, gS2);
+            DebugHelper::checkGlobalErrorCode("gdnChunkIntraMmaKernel failed");
+
+            // Kernel B MMA smem: 32*132 + 64*36 + 64*68 + 2*64 = 11,008 floats = 44,032 bytes (<48 KB)
+            const size_t smemBMma = (static_cast<size_t>(GDN_DV_BLK) * GDN_MMA_S_STRIDE
+                                     + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_U_STRIDE
+                                     + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_K64_STRIDE
+                                     + 2 * GDN_CHUNK) * sizeof(float);
+            const size_t launchSmemBMma = std::max<size_t>(smemBMma, scanDims.z);
+            if (launchSmemBMma > 48ULL * 1024ULL &&
+                cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(launchSmemBMma)) != cudaSuccess) {
+                THROW_EXCEPTION("gdnChunkScanMmaKernel shared-memory opt-in failed");
+            }
+            gdnChunkScanMmaKernel<T><<<gridB, scanDims.y, launchSmemBMma, stream>>>(
+                k, d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
+                workingStateIn, workingStateOut, out,
+                B, L, H, Dk, Dv, nC, qkGroup,
+                kS0, kS1, kS2, kS3,
+                oS0, oS1, oS2, oS3);
+            DebugHelper::checkGlobalErrorCode("gdnChunkScanMmaKernel failed");
+            return;
+        }
+    }
+
     // Kernel A: (nC, B*H, 1) blocks, 256 threads each
     // Shared memory: 4*C + C*(C+1) + 2*C*36  (lcg,bet,eg,bg = 4C; As = C*(C+1); kst,qst = 2*C*36)
     const size_t smemA =
         (4 * GDN_CHUNK + GDN_CHUNK * (GDN_CHUNK + 1) + 2 * GDN_CHUNK * 36) * sizeof(AccT);
-    dim3 gridA(nC, B * H, 1);
-    // The kernel strides by the compile-time 256: the named block is validated to be exactly 256 (re-derived; the public entry validated it first).
-    const dim3 intraDims = gatedDeltaNamedBlockDims("gdn_chunk", nC, 256, 256, 256);
     const size_t launchSmemA = std::max<size_t>(smemA, intraDims.z);
     if (cudaFuncSetAttribute(gdnChunkIntraKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -2001,11 +2869,8 @@ static void launchGatedDeltaRuleChunked(
                           (LongType)GDN_CHUNK   * (GDN_DV_BLK + 4) +
                           2 * GDN_CHUNK +
                           (LongType)GDN_CHUNK   * (128 + 4)) * sizeof(AccT);
-    const LongType numDvBlocks = (Dv + GDN_DV_BLK - 1) / GDN_DV_BLK;
-    dim3 gridB(numDvBlocks, B * H, 1);
     // smemB (~60KB) exceeds the 48KB default dynamic shared-memory limit; launching
     // without this opt-in fails with cudaErrorInvalidValue on every architecture.
-    const dim3 scanDims = gatedDeltaNamedBlockDims("gdn_chunk", numDvBlocks, 256, 256, 256);
     const size_t launchSmemB = std::max<size_t>(smemB, scanDims.z);
     if (cudaFuncSetAttribute(gdnChunkScanKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,

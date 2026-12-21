@@ -367,6 +367,97 @@ public class TestGdnChunkedPrefill {
                 "Chunked + nonzero state final state parity: relErr=" + stRelErr);
     }
 
+    /**
+     * Parity tests for sm_80+ Tensor Core MMA chunked prefill on BFLOAT16 and HALF storage,
+     * covering full-chunk (T=64), non-chunk-multiple tail (T=127), multi-chunk grouped Q/K
+     * (Qwen3.8-27B geometry: H=12, H_qk=4, qkGroup=3, Dk=128, Dv=128, nonzero state), and
+     * bit-identical determinism across repeated runs.
+     */
+    @ParameterizedTest(name = "MMA chunked {0} T={1} H={2} Hqk={3} Dk={4} Dv={5}")
+    @MethodSource("lowPrecMmaParams")
+    public void testLowPrecisionChunkedMmaParityAndDeterminism(
+            DataType dtype, int T, int H, int Hqk, int Dk, int Dv, long seed) {
+        Nd4j.getRandom().setSeed(seed);
+        int B = 1;
+        INDArray qF    = Nd4j.randn(DataType.FLOAT, B, T, Hqk, Dk).muli(0.02f);
+        INDArray kF    = Nd4j.randn(DataType.FLOAT, B, T, Hqk, Dk).muli(0.02f);
+        INDArray vF    = Nd4j.randn(DataType.FLOAT, B, T, H, Dv).muli(0.05f);
+        INDArray betaF = Nd4j.rand(DataType.FLOAT, B, T, H).subi(0.5f);
+        INDArray gateF = Nd4j.randn(DataType.FLOAT, B, T, H).muli(0.3f).subi(0.5f);
+        INDArray stF   = Nd4j.randn(DataType.FLOAT, B, H, Dk, Dv).muli(0.01f);
+
+        INDArray q    = qF.castTo(dtype);
+        INDArray k    = kF.castTo(dtype);
+        INDArray v    = vF.castTo(dtype);
+        INDArray beta = betaF.castTo(dtype);
+        INDArray gate = gateF.castTo(dtype);
+        INDArray st   = stF.castTo(dtype);
+
+        INDArray[] run1 = Nd4j.exec(new GatedDeltaRule(q, k, v, beta, gate, st));
+        INDArray[] run2 = Nd4j.exec(new GatedDeltaRule(q, k, v, beta, gate, st));
+        assertFalse(run1[0].isNaN().any(), dtype + " chunked MMA output contains NaN");
+        assertFalse(run1[1].isNaN().any(), dtype + " chunked MMA state contains NaN");
+        // Bit-identical determinism across repeated invocations
+        assertArrayEquals(run1[0].castTo(DataType.FLOAT).data().asFloat(),
+                run2[0].castTo(DataType.FLOAT).data().asFloat(),
+                dtype + " chunked MMA output must be deterministic");
+        assertArrayEquals(run1[1].castTo(DataType.FLOAT).data().asFloat(),
+                run2[1].castTo(DataType.FLOAT).data().asFloat(),
+                dtype + " chunked MMA state must be deterministic");
+
+        // Reference: sequential path forced by slicing into 32-token pieces (< 64) on the exact same quantized inputs
+        int slice = 32;
+        INDArray refState = st.dup();
+        int pieces = (T + slice - 1) / slice;
+        INDArray[] refOuts = new INDArray[pieces];
+        for (int i = 0; i < pieces; ++i) {
+            int t0 = i * slice;
+            int t1 = Math.min(T, t0 + slice);
+            INDArray qi = q.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray ki = k.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray vi = v.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray bi = beta.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray gi = gate.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                    org.nd4j.linalg.indexing.NDArrayIndex.interval(t0, t1),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).dup();
+            INDArray[] ri = Nd4j.exec(new GatedDeltaRule(qi, ki, vi, bi, gi, refState));
+            refOuts[i] = ri[0];
+            refState = ri[1];
+        }
+        INDArray refOut = Nd4j.concat(1, refOuts);
+
+        double outRelErr = relErr(run1[0].castTo(DataType.FLOAT), refOut.castTo(DataType.FLOAT));
+        double stRelErr  = relErr(run1[1].castTo(DataType.FLOAT), refState.castTo(DataType.FLOAT));
+        double tol = (dtype == DataType.BFLOAT16) ? 1.5e-2 : 5e-3;
+        System.out.printf("[MMA %s T=%d H=%d Hqk=%d Dk=%d Dv=%d] output relErr=%.2e state relErr=%.2e (tol=%.1e)%n",
+                dtype, T, H, Hqk, Dk, Dv, outRelErr, stRelErr, tol);
+
+        assertEquals(0.0, outRelErr, tol, dtype + " chunked MMA output relErr=" + outRelErr);
+        assertEquals(0.0, stRelErr, tol, dtype + " chunked MMA state relErr=" + stRelErr);
+    }
+
+    static Stream<Arguments> lowPrecMmaParams() {
+        return Stream.of(
+                Arguments.of(DataType.BFLOAT16, 64,  2, 2, 64,  64,  202601L),
+                Arguments.of(DataType.BFLOAT16, 127, 6, 2, 128, 128, 202602L),
+                Arguments.of(DataType.BFLOAT16, 256, 12, 4, 128, 128, 202603L),
+                Arguments.of(DataType.HALF,     64,  2, 2, 64,  64,  202604L),
+                Arguments.of(DataType.HALF,     127, 6, 2, 128, 128, 202605L),
+                Arguments.of(DataType.HALF,     256, 12, 4, 128, 128, 202606L)
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Helper
     // -------------------------------------------------------------------------
