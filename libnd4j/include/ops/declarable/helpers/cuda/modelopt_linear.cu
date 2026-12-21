@@ -737,6 +737,27 @@ SD_KERNEL static void modelOptDequantNvfp4StripKernel(const ModelOptNvfp4::Stora
     const uint2 packed = reinterpret_cast<const uint2*>(w + n * (depth / Format::kWeightsPerStorage))[block];
     alignas(16) X lo[8];
     alignas(16) X hi[8];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const uint16_t bx = static_cast<uint16_t>((packed.x >> (b * 8)) & 0xFFu);
+      const uint16_t by = static_cast<uint16_t>((packed.y >> (b * 8)) & 0xFFu);
+      uint32_t hx = 0u, hy = 0u;
+      asm("{ .reg .b8 __t0, __t1; mov.b16 {__t0, __t1}, %1; cvt.rn.f16x2.e2m1x2 %0, __t0; }"
+          : "=r"(hx) : "h"(bx));
+      asm("{ .reg .b8 __t0, __t1; mov.b16 {__t0, __t1}, %1; cvt.rn.f16x2.e2m1x2 %0, __t0; }"
+          : "=r"(hy) : "h"(by));
+      __half2 h2x, h2y;
+      memcpy(&h2x, &hx, sizeof(__half2));
+      memcpy(&h2y, &hy, sizeof(__half2));
+      const float2 fx = __half22float2(h2x);
+      const float2 fy = __half22float2(h2y);
+      lo[b * 2]     = static_cast<X>(reproducible::multiply<float>(fx.x, effScale));
+      lo[b * 2 + 1] = static_cast<X>(reproducible::multiply<float>(fx.y, effScale));
+      hi[b * 2]     = static_cast<X>(reproducible::multiply<float>(fy.x, effScale));
+      hi[b * 2 + 1] = static_cast<X>(reproducible::multiply<float>(fy.y, effScale));
+    }
+#else
     #pragma unroll
     for (int e = 0; e < 8; ++e) {
       lo[e] = static_cast<X>(
@@ -744,6 +765,7 @@ SD_KERNEL static void modelOptDequantNvfp4StripKernel(const ModelOptNvfp4::Stora
       hi[e] = static_cast<X>(
           reproducible::multiply<float>(static_cast<float>(Format::Weight::unpack(packed.y, e)), effScale));
     }
+#endif
     dstVec[idx * 2] = *reinterpret_cast<const uint4*>(lo);
     dstVec[idx * 2 + 1] = *reinterpret_cast<const uint4*>(hi);
   }
@@ -1029,24 +1051,28 @@ static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray*
 // the K-loop (amortized across 4 M-tiles per warp = 1 weight dequant per mma.m16n8k16), and accumulating
 // in FP32 with exact ADR 0122 arithmetic. Zero scratch slab, zero dynamic allocation, capture-safe.
 
-// Wave 25b measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
-//   - ModelOptFp8WeightOnly: fused-prefill-mma beats dequant-cublaslt by +16.5% (4090) and +29.6% (GB10, -110 ms/chunk),
-//     so it is enabled by default.
-//   - ModelOptNvfp4: per-block FP32 dequant inside the K-loop trails cuBLASLt's native BF16 Tensor Core kernel by
-//     5% (4090) and 18.9% (GB10), so NVFP4 defaults to dequant-cublaslt (opt-in via ND4J_MODELOPT_FUSED_PREFILL=all).
+// Wave 26A measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
+//   - ModelOptFp8WeightOnly: fused-prefill-mma beats dequant-cublaslt by +16.5% (4090) and +30.7% (GB10, -112.6 ms/chunk),
+//     so it is enabled by default on sm_80+.
+//   - ModelOptNvfp4: on Blackwell (sm_100+), hardware cvt.rn.f16x2.e2m1x2 + cvt.rn.f16x2.e4m3x2 + half2 block scaling +
+//     epilogue globalScale eliminates the software SHFL LUT and FP32 K-loop scaling, so NVFP4 fused-prefill-mma is enabled
+//     by default on prop.major >= 10 (override via ND4J_MODELOPT_FUSED_PREFILL=0|fp8|all|nvfp4).
 template <typename Format>
-static bool modelOptFusedPrefillEnabledFor() {
+static bool modelOptFusedPrefillEnabledFor(const cudaDeviceProp& prop) {
   static const int mode = []() {
     const char* env = std::getenv("ND4J_MODELOPT_FUSED_PREFILL");
-    if (env == nullptr || env[0] == '\0') return 1;  // 1 = FP8-WO only (default)
-    if (env[0] == '0' && env[1] == '\0') return 0;   // 0 = disabled
+    if (env == nullptr || env[0] == '\0') return -1;  // -1 = auto (FP8-WO on sm_80+, NVFP4 on sm_100+)
+    if (env[0] == '0' && env[1] == '\0') return 0;    // 0 = disabled
+    if (std::strcmp(env, "fp8") == 0) return 1;       // 1 = FP8-WO only
     if (std::strcmp(env, "all") == 0 || std::strcmp(env, "nvfp4") == 0) return 2;  // 2 = FP8-WO + NVFP4
-    return 1;
+    return -1;
   }();
   if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
-    return mode == 2;
+    if (mode == 2) return true;
+    if (mode == 0 || mode == 1) return false;
+    return prop.major >= 10;
   }
-  return mode >= 1;
+  return mode != 0;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1131,6 +1157,36 @@ static SD_DEVICE SD_INLINE float moE4m3ByteToFloat(uint8_t rawByte) {
 #endif
 }
 
+static SD_DEVICE SD_INLINE void moValidateE4m3BlockScale4(uint32_t sc4) {
+  // Valid positive finite E4M3 byte satisfies 0x01 <= b <= 0x7E.
+  // Detect any negative/sign-bit (0x80..0xFF), zero (0x00), or NaN (0x7F) across 4 bytes in 4 ALU ops.
+  const uint32_t neg = sc4 & 0x80808080u;
+  const uint32_t zero = (sc4 - 0x01010101u) & (~sc4) & 0x80808080u;
+  const uint32_t nan = (sc4 + 0x01010101u) & 0x80808080u;
+  if ((neg | zero | nan) != 0u) {
+    modelOptScaleChecked(0.0f);
+  }
+}
+
+static SD_DEVICE SD_INLINE float2 moE2m1PairToFloat2(uint8_t packedByte, float rE2m1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  (void)rE2m1;
+  uint32_t h2 = 0u;
+  const uint16_t tmp = static_cast<uint16_t>(packedByte);
+  asm("{ .reg .b8 __t0, __t1;\n"
+      "  mov.b16 {__t0, __t1}, %1;\n"
+      "  cvt.rn.f16x2.e2m1x2 %0, __t0; }"
+      : "=r"(h2) : "h"(tmp));
+  __half2 hh;
+  memcpy(&hh, &h2, sizeof(__half2));
+  return __half22float2(hh);
+#else
+  return make_float2(
+      __shfl_sync(0xFFFFFFFFu, rE2m1, packedByte & 0xFu),
+      __shfl_sync(0xFFFFFFFFu, rE2m1, packedByte >> 4));
+#endif
+}
+
 template <typename X>
 static SD_DEVICE SD_INLINE void moMmaM16N8K16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   if constexpr (std::is_same<X, bfloat16>::value) {
@@ -1198,10 +1254,12 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
   float rE2m1 = 0.0f;
   if constexpr (kIsNvfp4) {
     globalScale = modelOptScaleChecked(secondScale != nullptr ? *secondScale : 1.0f);
+#if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080)
     static constexpr float kE2m1Tbl[16] = {
         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
     rE2m1 = kE2m1Tbl[lane & 15];
+#endif
   }
 
   const LongType mTiles = (rows + kMoFusedBM - 1) / kMoFusedBM;
@@ -1325,6 +1383,7 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
           scPacked[nt] = sScale[cur][warpN * 32 + nt * 8 + group];
+          moValidateE4m3BlockScale4(scPacked[nt]);
         }
       }
 
@@ -1345,16 +1404,15 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
           uint32_t b0, b1;
           if constexpr (kIsNvfp4) {
             const uint8_t sByte = static_cast<uint8_t>((scPacked[nt] >> (kStep * 8)) & 0xFFu);
-            const float effScale = reproducible::multiply<float>(
-                modelOptScaleChecked(moE4m3ByteToFloat(sByte)), globalScale);
+            const float effScale = reproducible::multiply<float>(moE4m3ByteToFloat(sByte), globalScale);
             const uint8_t p0 = sW[cur][nRow * kWRowStride + kStep * 8 + member];
             const uint8_t p1 = sW[cur][nRow * kWRowStride + kStep * 8 + member + 4];
-            const float w0 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p0 & 0xFu), effScale);
-            const float w1 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p0 >> 4), effScale);
-            const float w2 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p1 & 0xFu), effScale);
-            const float w3 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p1 >> 4), effScale);
-            b0 = moPackPairToMmaWord<X>(w0, w1);
-            b1 = moPackPairToMmaWord<X>(w2, w3);
+            const float2 f01 = moE2m1PairToFloat2(p0, rE2m1);
+            const float2 f23 = moE2m1PairToFloat2(p1, rE2m1);
+            b0 = moPackPairToMmaWord<X>(reproducible::multiply<float>(f01.x, effScale),
+                                        reproducible::multiply<float>(f01.y, effScale));
+            b1 = moPackPairToMmaWord<X>(reproducible::multiply<float>(f23.x, effScale),
+                                        reproducible::multiply<float>(f23.y, effScale));
           } else {
             const uint16_t raw0 = *reinterpret_cast<const uint16_t*>(&sW[cur][nRow * kWRowStride + kStep * 16 + member * 2]);
             const uint16_t raw1 = *reinterpret_cast<const uint16_t*>(&sW[cur][nRow * kWRowStride + kStep * 16 + member * 2 + 8]);
@@ -1413,7 +1471,7 @@ SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefill
 template <typename Format>
 static bool modelOptFusedPrefillEligible(NDArray* x, NDArray* w, NDArray* scale, NDArray* z,
                                          const cudaDeviceProp& prop) {
-  if (!modelOptFusedPrefillEnabledFor<Format>()) return false;
+  if (!modelOptFusedPrefillEnabledFor<Format>(prop)) return false;
   if (prop.major < 8 || sd::zluda::isZludaRuntimeAvailable()) return false;
   const DataType xType = x->dataType();
   if (xType != DataType::BFLOAT16 && xType != DataType::HALF) return false;
