@@ -67,16 +67,20 @@ static std::string getOpName(sd::LongType opHash) {
 }
 
 /**
- * Resolve op name directly from slot metadata.
+ * Case-insensitive op-name check without allocating a lowercase std::string copy.
  */
-static std::string getOpName(const NativeSlot& slot) {
+static bool opNameEquals(const NativeSlot& slot, const char* lowerTarget) {
     if (!slot.ident.opName.empty()) {
-        std::string name = slot.ident.opName;
-        std::transform(name.begin(), name.end(), name.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        return name;
+        const std::string& s = slot.ident.opName;
+        size_t i = 0;
+        for (; i < s.size() && lowerTarget[i] != '\0'; ++i) {
+            if (static_cast<char>(std::tolower(static_cast<unsigned char>(s[i]))) != lowerTarget[i]) {
+                return false;
+            }
+        }
+        return i == s.size() && lowerTarget[i] == '\0';
     }
-    return getOpName(slot.ident.opHash);
+    return getOpName(slot.ident.opHash) == lowerTarget;
 }
 
 /**
@@ -343,10 +347,67 @@ static int retainedOutputRank(const NativeSlot& slot, int output) {
     return info != nullptr ? static_cast<int>(shape::rank(info)) : -1;
 }
 
+// Fast O(1) lookup tables built once per detectFusions() call to eliminate O(N^2) slot scans.
+struct FusionGraphIndex {
+    std::vector<std::pair<int, int>> producerOfOutput;  // outputSlotIdx -> {slotIdx, outputOrdinal}
+    std::vector<std::vector<int>> consumersOfOutput;    // outputSlotIdx -> sorted ascending consumer slot indices
+};
+
+static FusionGraphIndex buildFusionGraphIndex(const NativeSlot* slots, int numSlots) {
+    FusionGraphIndex idx;
+    int maxOutSlot = -1;
+    for (int s = 0; s < numSlots; ++s) {
+        const auto& w = slots[s].wiring;
+        if (w.outputSlotIndices != nullptr) {
+            for (int o = 0; o < w.numOutputs; ++o) {
+                if (w.outputSlotIndices[o] > maxOutSlot) maxOutSlot = w.outputSlotIndices[o];
+            }
+        }
+        if (w.inputSourceIndices != nullptr) {
+            for (int k = 0; k < w.numInputs; ++k) {
+                if (w.inputSourceIndices[k] > maxOutSlot) maxOutSlot = w.inputSourceIndices[k];
+            }
+        }
+    }
+    if (maxOutSlot < 0) return idx;
+    const size_t tableSize = static_cast<size_t>(maxOutSlot) + 1;
+    idx.producerOfOutput.assign(tableSize, {-1, -1});
+    idx.consumersOfOutput.resize(tableSize);
+    for (int s = 0; s < numSlots; ++s) {
+        const auto& w = slots[s].wiring;
+        if (w.outputSlotIndices != nullptr) {
+            for (int o = 0; o < w.numOutputs; ++o) {
+                const int outIdx = w.outputSlotIndices[o];
+                if (outIdx >= 0 && idx.producerOfOutput[static_cast<size_t>(outIdx)].first < 0) {
+                    idx.producerOfOutput[static_cast<size_t>(outIdx)] = {s, o};
+                }
+            }
+        }
+        if (w.inputSourceIndices != nullptr) {
+            for (int k = 0; k < w.numInputs; ++k) {
+                const int srcIdx = w.inputSourceIndices[k];
+                if (srcIdx >= 0) {
+                    auto& vec = idx.consumersOfOutput[static_cast<size_t>(srcIdx)];
+                    if (vec.empty() || vec.back() != s) {
+                        vec.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+    return idx;
+}
+
 // Shape info of the value a raw inputSourceIndices entry reads, when the producing slot retained it
 // (nullptr: an external input, whose shape detectFusions does not receive, or nothing retained yet).
-static const LongType* sourceShapeInfo(const NativeSlot* slots, int numSlots, int sourceIdx) {
+static const LongType* sourceShapeInfo(const NativeSlot* slots, int numSlots, int sourceIdx,
+                                       const FusionGraphIndex* index = nullptr) {
     if (sourceIdx < 0) return nullptr;
+    if (index != nullptr) {
+        if (static_cast<size_t>(sourceIdx) >= index->producerOfOutput.size()) return nullptr;
+        const auto prod = index->producerOfOutput[static_cast<size_t>(sourceIdx)];
+        return prod.first >= 0 ? retainedOutputShapeInfo(slots[prod.first], prod.second) : nullptr;
+    }
     for (int s = 0; s < numSlots; s++) {
         for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
             if (slots[s].wiring.outputSlotIndices[o] == sourceIdx) return retainedOutputShapeInfo(slots[s], o);
@@ -359,10 +420,16 @@ static const LongType* sourceShapeInfo(const NativeSlot* slots, int numSlots, in
 // external input's captured rank, or the retained rank of the producing
 // slot's output.
 static int sourceRank(const NativeSlot* slots, int numSlots, int sourceIdx,
-                      const std::vector<int>& externalInputRanks) {
+                      const std::vector<int>& externalInputRanks,
+                      const FusionGraphIndex* index = nullptr) {
     if (sourceIdx < 0) {
         const int extIdx = -(sourceIdx + 1);
         return extIdx < static_cast<int>(externalInputRanks.size()) ? externalInputRanks[extIdx] : -1;
+    }
+    if (index != nullptr) {
+        if (static_cast<size_t>(sourceIdx) >= index->producerOfOutput.size()) return -1;
+        const auto prod = index->producerOfOutput[static_cast<size_t>(sourceIdx)];
+        return prod.first >= 0 ? retainedOutputRank(slots[prod.first], prod.second) : -1;
     }
     for (int s = 0; s < numSlots; s++) {
         for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
@@ -397,13 +464,13 @@ static int biasAddAxis(const NativeSlot& addSlot, int biasOperand, int rank) {
 // (kernelspec::convolutionChannelsFirst). False when either is unknown.
 static bool denseConvolutionSlot(const NativeSlot* slots, int numSlots, const NativeSlot& slot,
                                  const std::vector<int>& externalInputRanks, int& rank, int& channelAxis,
-                                 bool& ownBias) {
+                                 bool& ownBias, const FusionGraphIndex* index = nullptr) {
     const kernelspec::KernelSpec* row = kernelspec::metaOpRow(slot);
     if (!kernelspec::isDenseConvRow(row) || slot.wiring.numOutputs != 1) return false;
     const int dataInput = row->convolutionDataInput;
     if (dataInput < 0 || dataInput >= slot.wiring.numInputs) return false;
     rank = retainedOutputRank(slot, 0);
-    if (rank < 0) rank = sourceRank(slots, numSlots, slot.wiring.inputSourceIndices[dataInput], externalInputRanks);
+    if (rank < 0) rank = sourceRank(slots, numSlots, slot.wiring.inputSourceIndices[dataInput], externalInputRanks, index);
     const int spatialRank = row->convolutionSpatialRank > 0 ? row->convolutionSpatialRank : rank - 2;
     if (rank < 3 || spatialRank < 1 || spatialRank > kernelspec::kConvMaxSpatialDims) return false;
     const kernelspec::ConvolutionBindings bindings = kernelspec::describeConvolutionBindings(
@@ -423,6 +490,7 @@ struct ElementwiseShapeFacts {
     const NativeSlot* slots;
     int numSlots;
     const std::vector<int>* externalInputRanks;
+    const FusionGraphIndex* index = nullptr;
 };
 
 // Whether a slot's one output is laid out like the operands it reads, from retained shape facts only:
@@ -443,7 +511,7 @@ static bool outputHasInputShape(const NativeSlot& slot, const ElementwiseShapeFa
     int widestOperand = -1;
     bool everyRankKnown = true;
     for (int i = 0; i < numInputs; i++) {
-        const int rank = sourceRank(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[i], externalRanks);
+        const int rank = sourceRank(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[i], externalRanks, facts.index);
         if (rank < 0) {
             everyRankKnown = false;
         } else {
@@ -453,7 +521,7 @@ static bool outputHasInputShape(const NativeSlot& slot, const ElementwiseShapeFa
     if (widestOperand > outputRank || (everyRankKnown && widestOperand != outputRank)) return false;
     if (numInputs != 1) return true;
 
-    const LongType* operand = sourceShapeInfo(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[0]);
+    const LongType* operand = sourceShapeInfo(facts.slots, facts.numSlots, slot.wiring.inputSourceIndices[0], facts.index);
     if (operand == nullptr) return true;
     const LongType* outputExtents = shape::shapeOf(output);
     const LongType* operandExtents = shape::shapeOf(operand);
@@ -705,8 +773,13 @@ static bool isBiasedMmulSlot(const NativeSlot& slot) {
 }
 
 // The slot whose output `outputIdx` is (-1: an external input or unknown).
-static int producerSlotOf(const NativeSlot* slots, int numSlots, int outputIdx) {
+static int producerSlotOf(const NativeSlot* slots, int numSlots, int outputIdx,
+                          const FusionGraphIndex* index = nullptr) {
     if (outputIdx < 0) return -1;
+    if (index != nullptr) {
+        if (static_cast<size_t>(outputIdx) >= index->producerOfOutput.size()) return -1;
+        return index->producerOfOutput[static_cast<size_t>(outputIdx)].first;
+    }
     for (int s = 0; s < numSlots; s++) {
         for (int o = 0; o < slots[s].wiring.numOutputs; o++) {
             if (slots[s].wiring.outputSlotIndices[o] == outputIdx) return s;
@@ -718,11 +791,30 @@ static int producerSlotOf(const NativeSlot* slots, int numSlots, int outputIdx) 
 // The first slot after `after` that reads `outputIdx` (-1: none, or it is
 // already part of another fusion).
 static int nextConsumerSlot(const NativeSlot* slots, int numSlots, const std::vector<bool>& fused, int after,
-                            int outputIdx) {
+                            int outputIdx, const FusionGraphIndex* index = nullptr) {
+    if (index != nullptr) {
+        if (outputIdx < 0 || static_cast<size_t>(outputIdx) >= index->consumersOfOutput.size()) return -1;
+        const auto& consumers = index->consumersOfOutput[static_cast<size_t>(outputIdx)];
+        for (int s : consumers) {
+            if (s > after) return fused[s] ? -1 : s;
+        }
+        return -1;
+    }
     for (int s = after + 1; s < numSlots; s++) {
         for (int k = 0; k < slots[s].wiring.numInputs; k++) {
             if (slots[s].wiring.inputSourceIndices[k] == outputIdx) return fused[s] ? -1 : s;
         }
+    }
+    return -1;
+}
+
+// First unfused slot after `after` that reads `outputIdx` (-1: none).
+static int nextUnfusedConsumerSlot(const FusionGraphIndex& index, const std::vector<bool>& fused, int after,
+                                   int outputIdx) {
+    if (outputIdx < 0 || static_cast<size_t>(outputIdx) >= index.consumersOfOutput.size()) return -1;
+    const auto& consumers = index.consumersOfOutput[static_cast<size_t>(outputIdx)];
+    for (int s : consumers) {
+        if (s > after && !fused[s]) return s;
     }
     return -1;
 }
@@ -753,20 +845,21 @@ static int nextConsumerSlot(const NativeSlot* slots, int numSlots, const std::ve
 static void extendEpilogueChain(const NativeSlot* slots, int numSlots, const std::vector<bool>& fused,
                                 const std::unordered_map<int, int>& consumerCounts,
                                 const std::vector<int>& externalInputRanks, std::vector<int>& chain,
-                                std::vector<int>& roles, bool allowResidual = true) {
+                                std::vector<int>& roles, bool allowResidual = true,
+                                const FusionGraphIndex* index = nullptr) {
     const int producerIdx = chain.front();
     const DataType storage = retainedOutputType(slots[producerIdx], 0);
     // The residual admitted below is not rank-gated (see the function comment). The ranks serve
     // only the shape contract of an elementwise activation member (isElementwiseSlot), which a rank
     // not known yet cannot veto.
-    const ElementwiseShapeFacts facts{slots, numSlots, &externalInputRanks};
+    const ElementwiseShapeFacts facts{slots, numSlots, &externalInputRanks, index};
     bool activationSeen = false;
     bool residualSeen = false;
     for (int step = 0; step < 3; step++) {
         const int tailIdx = chain.back();
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, tailIdx)) return;
         const int tailOutput = slots[tailIdx].wiring.outputSlotIndices[0];
-        const int next = nextConsumerSlot(slots, numSlots, fused, tailIdx, tailOutput);
+        const int next = nextConsumerSlot(slots, numSlots, fused, tailIdx, tailOutput, index);
         if (next < 0 || slots[next].wiring.numOutputs != 1) return;
         const NativeSlot& slot = slots[next];
         // Membership is structural: with the producer's dtype still unknown, a
@@ -789,7 +882,7 @@ static void extendEpilogueChain(const NativeSlot* slots, int numSlots, const std
             const int operand = epilogueMemberOperand(slot, tailOutput);
             if (operand == INT_MIN) return;
             if (operand >= 0) {
-                const int source = producerSlotOf(slots, numSlots, operand);
+                const int source = producerSlotOf(slots, numSlots, operand, index);
                 if (source < 0 || source >= producerIdx) return;
             }
             chain.push_back(next);
@@ -829,8 +922,11 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
              Environment::getInstance().dspCastElimination() ? 1 : 0,
              Environment::getInstance().dspCastSinkMatmul() ? 1 : 0);
 
+    // Pre-compute O(1) producer/consumer lookup tables to avoid O(N^2) scans across passes.
+    const FusionGraphIndex graphIndex = buildFusionGraphIndex(slots, numSlots);
+
     // What an elementwise member's shape contract is judged from (isElementwiseSlot).
-    const ElementwiseShapeFacts shapeFacts{slots, numSlots, &externalInputRanks};
+    const ElementwiseShapeFacts shapeFacts{slots, numSlots, &externalInputRanks, &graphIndex};
 
     // Pre-compute consumer counts for O(1) "only consumed once" checks
     auto consumerCounts = buildConsumerCounts(slots, numSlots);
@@ -877,10 +973,11 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             if (!isLosslessFloatWidening(inputType, intermediateType)) continue;
             if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
             int outputIdx = slots[i].wiring.outputSlotIndices[0];
+            if (outputIdx < 0 || static_cast<size_t>(outputIdx) >= graphIndex.consumersOfOutput.size()) continue;
 
             // Find the consumer of this cast's output
-            for (int j = i + 1; j < numSlots; j++) {
-                if (fused[j]) continue;
+            for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outputIdx)]) {
+                if (j <= i || fused[j]) continue;
                 if (!slotHasTrait(slots[j], sd::ops::OP_TRAIT_CAST) || slots[j].isIdentityOp()) continue;
                 if (slots[j].wiring.numInputs != 1 || slots[j].wiring.numOutputs != 1) continue;
                 if (slots[j].args.numIArgs < 1) continue;
@@ -937,33 +1034,27 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             // Check ALL consumers of this cast's output — every one must be a matmul
             bool allConsumersAreMatmul = true;
             int consumerCount = 0;
-            for (int j = i + 1; j < numSlots; j++) {
-                if (fused[j]) continue;
-                bool consumesOutput = false;
-                for (int k = 0; k < slots[j].wiring.numInputs; k++) {
-                    if (slots[j].wiring.inputSourceIndices[k] == outputIdx) {
-                        consumesOutput = true;
+            if (outputIdx >= 0 && static_cast<size_t>(outputIdx) < graphIndex.consumersOfOutput.size()) {
+                for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outputIdx)]) {
+                    if (j <= i || fused[j]) continue;
+
+                    consumerCount++;
+                    if (!isDenseMmulSlot(slots[j])) {
+                        allConsumersAreMatmul = false;
                         break;
                     }
-                }
-                if (!consumesOutput) continue;
-
-                consumerCount++;
-                if (!isDenseMmulSlot(slots[j])) {
-                    allConsumersAreMatmul = false;
-                    break;
-                }
-                // Keep the other operand FLOAT32: sinking both operands would
-                // change matmul's inferred output dtype and rounding to HALF.
-                for (int k = 0; k < slots[j].wiring.numInputs; ++k) {
-                    if (slots[j].wiring.inputSourceIndices[k] == outputIdx) {
-                        if (sourceType(slots[j].wiring.inputSourceIndices[1 - k]) != FLOAT32 ||
-                            slots[j].wiring.inputSourceIndices[1 - k] == outputIdx) {
-                            allConsumersAreMatmul = false;
+                    // Keep the other operand FLOAT32: sinking both operands would
+                    // change matmul's inferred output dtype and rounding to HALF.
+                    for (int k = 0; k < slots[j].wiring.numInputs; ++k) {
+                        if (slots[j].wiring.inputSourceIndices[k] == outputIdx) {
+                            if (sourceType(slots[j].wiring.inputSourceIndices[1 - k]) != FLOAT32 ||
+                                slots[j].wiring.inputSourceIndices[1 - k] == outputIdx) {
+                                allConsumersAreMatmul = false;
+                            }
                         }
                     }
+                    if (!allConsumersAreMatmul) break;
                 }
-                if (!allConsumersAreMatmul) break;
             }
 
             if (consumerCount > 0 && allConsumersAreMatmul) {
@@ -1002,6 +1093,39 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     // claim the chain before pass 1 or pass 4 ever sees it; a matmul-fed add
     // with no activation, or any add with no matmul producer, is left
     // untouched here and still available to passes 1 and 4 exactly as before.
+    // Pre-resolve KernelSpec rows once per distinct (opHash, legacyOpType, legacyOpNum) key
+    // instead of calling resolveKernelSpec() up to 4x per slot across passes 5/5b/5c.
+    struct RowKey {
+        LongType opHash;
+        int legacyFamily;
+        int legacyOpNum;
+        bool operator==(const RowKey& o) const {
+            return opHash == o.opHash && legacyFamily == o.legacyFamily && legacyOpNum == o.legacyOpNum;
+        }
+    };
+    struct RowKeyHash {
+        size_t operator()(const RowKey& k) const {
+            size_t h = std::hash<LongType>{}(k.opHash);
+            h ^= std::hash<int>{}(k.legacyFamily) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            h ^= std::hash<int>{}(k.legacyOpNum) + 0x9e3779b9u + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    std::unordered_map<RowKey, const kernelspec::KernelSpec*, RowKeyHash> rowCache;
+    rowCache.reserve(128);
+    std::vector<const kernelspec::KernelSpec*> slotRows(static_cast<size_t>(numSlots), nullptr);
+    for (int s = 0; s < numSlots; ++s) {
+        const RowKey key{slots[s].ident.opHash, slots[s].legacy.legacyOpType, slots[s].legacy.legacyOpNum};
+        auto it = rowCache.find(key);
+        if (it != rowCache.end()) {
+            slotRows[static_cast<size_t>(s)] = it->second;
+        } else {
+            const kernelspec::KernelSpec* row = kernelspec::metaOpRow(slots[s]);
+            rowCache.emplace(key, row);
+            slotRows[static_cast<size_t>(s)] = row;
+        }
+    }
+
     // Pass 5: matmul -> add(bias) [-> add(residual)] [-> activation]
     // [-> add(residual)], and a GEMM that consumed its own bias (xw_plus_b,
     // isBiasedMmulSlot) -> [add(residual)] [-> activation] [-> add(residual)].
@@ -1011,8 +1135,15 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     DSP_DIAG(FUSION, "detectFusions: pass 5 — matmul+bias+activation pattern detection");
     for (int i = 0; i < numSlots; i++) {
         if (fused[i]) continue;
-        const bool dense = isDenseMmulSlot(slots[i]);
-        if (!dense && !isBiasedMmulSlot(slots[i])) continue;
+        const kernelspec::KernelSpec* rowI = slotRows[static_cast<size_t>(i)];
+        const bool dense = kernelspec::isDenseGemmRow(rowI) &&
+                           slots[i].wiring.numInputs == 2 && slots[i].wiring.numOutputs == 1 &&
+                           kernelspec::matmulArgumentsReason(
+                               slots[i].args, kernelspec::MatmulLaneCapabilities::EVALUATES_EPILOGUE).empty();
+        const bool biased = !dense && kernelspec::isBiasedGemmRow(rowI) &&
+                            slots[i].wiring.numOutputs == 1 &&
+                            slots[i].wiring.numInputs == rowI->numInputs;
+        if (!dense && !biased) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
 
@@ -1020,10 +1151,10 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         std::vector<int> roles;
         if (dense) {
             const int matmulOutputIdx = slots[i].wiring.outputSlotIndices[0];
-            const int j = nextConsumerSlot(slots, numSlots, fused, i, matmulOutputIdx);
+            const int j = nextConsumerSlot(slots, numSlots, fused, i, matmulOutputIdx, &graphIndex);
             // The bias member is a row whose body is exactly INPUT(0) + INPUT(1)
             // adding a rank-1 external input.
-            if (j < 0 || !kernelspec::isBiasAddRow(kernelspec::metaOpRow(slots[j])) ||
+            if (j < 0 || !kernelspec::isBiasAddRow(slotRows[static_cast<size_t>(j)]) ||
                 slots[j].wiring.numOutputs != 1)
                 continue;
             const int biasSrc = epilogueMemberOperand(slots[j], matmulOutputIdx);
@@ -1033,7 +1164,8 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             chain.push_back(j);
             roles.push_back(static_cast<int>(kernelspec::EpilogueMember::BIAS));
         }
-        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles);
+        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles,
+                            /*allowResidual=*/true, &graphIndex);
         if (chain.size() < 2) continue;
         candidates.push_back(producerEpilogueCandidate(FusionCandidate::MATMUL_BIAS_ACTIVATION, chain, roles));
         for (int idx : chain) fused[idx] = true;
@@ -1051,10 +1183,12 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     DSP_DIAG(FUSION, "detectFusions: pass 5b — convolution+bias+activation pattern detection");
     for (int i = 0; i < numSlots; i++) {
         if (fused[i]) continue;
+        if (!kernelspec::isDenseConvRow(slotRows[static_cast<size_t>(i)])) continue;
         int rank = -1;
         int channelAxis = -1;
         bool ownBias = false;
-        if (!denseConvolutionSlot(slots, numSlots, slots[i], externalInputRanks, rank, channelAxis, ownBias)) continue;
+        if (!denseConvolutionSlot(slots, numSlots, slots[i], externalInputRanks, rank, channelAxis, ownBias,
+                                  &graphIndex)) continue;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
 
         const int convOutputIdx = slots[i].wiring.outputSlotIndices[0];
@@ -1065,8 +1199,8 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             // must be a channel bias add to be the bias member; a residual add
             // or an activation may still follow the convolution directly
             // (extendEpilogueChain), anything else ends the chain.
-            const int j = nextConsumerSlot(slots, numSlots, fused, i, convOutputIdx);
-            if (j >= 0 && kernelspec::isBiasAddRow(kernelspec::metaOpRow(slots[j])) && slots[j].wiring.numOutputs == 1) {
+            const int j = nextConsumerSlot(slots, numSlots, fused, i, convOutputIdx, &graphIndex);
+            if (j >= 0 && kernelspec::isBiasAddRow(slotRows[static_cast<size_t>(j)]) && slots[j].wiring.numOutputs == 1) {
                 const int biasSrc = epilogueMemberOperand(slots[j], convOutputIdx);
                 const int extIdx = biasSrc != INT_MIN && biasSrc < 0 ? -(biasSrc + 1) : -1;
                 if (extIdx >= 0 && extIdx < static_cast<int>(externalInputRanks.size()) &&
@@ -1082,7 +1216,8 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
                 }
             }
         }
-        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles);
+        extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles,
+                            /*allowResidual=*/true, &graphIndex);
         if (chain.size() < 2) continue;
         candidates.push_back(producerEpilogueCandidate(FusionCandidate::CONVOLUTION_BIAS_ACTIVATION, chain, roles));
         for (int idx : chain) fused[idx] = true;
@@ -1101,14 +1236,14 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     DSP_DIAG(FUSION, "detectFusions: pass 5c — batchnorm+activation pattern detection");
     for (int i = 0; i < numSlots; i++) {
         if (fused[i]) continue;
-        if (!kernelspec::isDenseNormRow(kernelspec::metaOpRow(slots[i]))) continue;
+        if (!kernelspec::isDenseNormRow(slotRows[static_cast<size_t>(i)])) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
         if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
 
         std::vector<int> chain = {i};
         std::vector<int> roles;
         extendEpilogueChain(slots, numSlots, fused, consumerCounts, externalInputRanks, chain, roles,
-                            /*allowResidual=*/false);
+                            /*allowResidual=*/false, &graphIndex);
         if (chain.size() < 2) continue;
         candidates.push_back(producerEpilogueCandidate(FusionCandidate::NORM_ACTIVATION, chain, roles));
         for (int idx : chain) fused[idx] = true;
@@ -1130,17 +1265,7 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             int outputIdx = slots[current].wiring.outputSlotIndices[0];
 
             // Find the next slot that consumes this output
-            int nextSlot = -1;
-            for (int j = current + 1; j < numSlots; j++) {
-                if (fused[j]) continue;
-                for (int k = 0; k < slots[j].wiring.numInputs; k++) {
-                    if (slots[j].wiring.inputSourceIndices[k] == outputIdx) {
-                        nextSlot = j;
-                        break;
-                    }
-                }
-                if (nextSlot >= 0) break;
-            }
+            int nextSlot = nextUnfusedConsumerSlot(graphIndex, fused, current, outputIdx);
 
             if (nextSlot < 0) break;  // No consumer found
 
@@ -1185,19 +1310,19 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     for (int i = 0; i < numSlots - 1; i++) {
         if (fused[i]) continue;
 
-        std::string opName = getOpName(slots[i]);
-        if (opName != "add") continue;
+        if (!opNameEquals(slots[i], "add")) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
+        if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
 
         int outputIdx = slots[i].wiring.outputSlotIndices[0];
+        if (outputIdx < 0 || static_cast<size_t>(outputIdx) >= graphIndex.consumersOfOutput.size()) continue;
 
         // Find activation consuming this add's output
-        for (int j = i + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
+        for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outputIdx)]) {
+            if (j <= i || fused[j]) continue;
             if (!slotHasTrait(slots[j], sd::ops::OP_TRAIT_ACTIVATION)) continue;
             if (slots[j].wiring.numInputs != 1) continue;
             if (slots[j].wiring.inputSourceIndices[0] != outputIdx) continue;
-            if (!isOnlyConsumedOnce(consumerCounts, slots, numSlots, i)) continue;
 
             FusionCandidate candidate;
             candidate.startSlot = i;
@@ -1257,57 +1382,56 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
     DSP_DIAG(FUSION, "detectFusions: pass 8 — softmax compound pattern detection");
     for (int i = 0; i < numSlots - 4; i++) {
         if (fused[i]) continue;
-        std::string op0 = getOpName(slots[i]);
-        if (op0 != "reduce_max") continue;
+        if (!opNameEquals(slots[i], "reduce_max")) continue;
         if (slots[i].wiring.numOutputs != 1) continue;
 
         int out0 = slots[i].wiring.outputSlotIndices[0];
+        if (out0 < 0 || static_cast<size_t>(out0) >= graphIndex.consumersOfOutput.size()) continue;
         // Find sub consuming reduce_max output
         int subSlot = -1;
-        for (int j = i + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
-            std::string opJ = getOpName(slots[j]);
-            if (opJ != "subtract") continue;
-            for (int k = 0; k < slots[j].wiring.numInputs; k++) {
-                if (slots[j].wiring.inputSourceIndices[k] == out0) { subSlot = j; break; }
-            }
-            if (subSlot >= 0) break;
+        for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(out0)]) {
+            if (j <= i || fused[j]) continue;
+            if (!opNameEquals(slots[j], "subtract")) continue;
+            subSlot = j;
+            break;
         }
         if (subSlot < 0) continue;
 
         int outSub = slots[subSlot].wiring.outputSlotIndices[0];
+        if (outSub < 0 || static_cast<size_t>(outSub) >= graphIndex.consumersOfOutput.size()) continue;
         // Find exp consuming sub output
         int expSlot = -1;
-        for (int j = subSlot + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
-            std::string opJ = getOpName(slots[j]);
-            if (opJ != "exp") continue;
+        for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outSub)]) {
+            if (j <= subSlot || fused[j]) continue;
+            if (!opNameEquals(slots[j], "exp")) continue;
             if (slots[j].wiring.numInputs >= 1 && slots[j].wiring.inputSourceIndices[0] == outSub) {
-                expSlot = j; break;
+                expSlot = j;
+                break;
             }
         }
         if (expSlot < 0) continue;
 
         int outExp = slots[expSlot].wiring.outputSlotIndices[0];
+        if (outExp < 0 || static_cast<size_t>(outExp) >= graphIndex.consumersOfOutput.size()) continue;
         // Find reduce_sum consuming exp output
         int sumSlot = -1;
-        for (int j = expSlot + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
-            std::string opJ = getOpName(slots[j]);
-            if (opJ != "reduce_sum") continue;
+        for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outExp)]) {
+            if (j <= expSlot || fused[j]) continue;
+            if (!opNameEquals(slots[j], "reduce_sum")) continue;
             if (slots[j].wiring.numInputs >= 1 && slots[j].wiring.inputSourceIndices[0] == outExp) {
-                sumSlot = j; break;
+                sumSlot = j;
+                break;
             }
         }
         if (sumSlot < 0) continue;
 
         int outSum = slots[sumSlot].wiring.outputSlotIndices[0];
+        if (outSum < 0 || static_cast<size_t>(outSum) >= graphIndex.consumersOfOutput.size()) continue;
         // Find div consuming exp and sum outputs
         int divSlot = -1;
-        for (int j = sumSlot + 1; j < numSlots; j++) {
-            if (fused[j]) continue;
-            std::string opJ = getOpName(slots[j]);
-            if (opJ != "divide") continue;
+        for (int j : graphIndex.consumersOfOutput[static_cast<size_t>(outSum)]) {
+            if (j <= sumSlot || fused[j]) continue;
+            if (!opNameEquals(slots[j], "divide")) continue;
             bool hasExp = false, hasSum = false;
             for (int k = 0; k < slots[j].wiring.numInputs; k++) {
                 if (slots[j].wiring.inputSourceIndices[k] == outExp) hasExp = true;
