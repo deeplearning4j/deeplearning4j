@@ -648,16 +648,105 @@ static __attribute__((target("avx2,fma"))) void lstmGemvTransRangeAvx2_(
 static __attribute__((target("avx2,fma"))) void lstmGemvNoTransRangeAvx2_(
     const float* __restrict x, const float* __restrict w, float* __restrict y,
     sd::LongType K, sd::LongType N, sd::LongType cBegin, sd::LongType cEnd) {
-  std::memset(y + cBegin, 0, static_cast<size_t>(cEnd - cBegin) * sizeof(float));
-  for (sd::LongType k = 0; k < K; ++k) {
-    const float xk = x[k];
-    const __m256 vx = _mm256_set1_ps(xk);
-    const float* wk = w + k * N;
-    sd::LongType c = cBegin;
-    for (; c + 8 <= cEnd; c += 8) {
-      _mm256_storeu_ps(y + c, _mm256_fmadd_ps(vx, _mm256_loadu_ps(wk + c), _mm256_loadu_ps(y + c)));
+  sd::LongType c = cBegin;
+  for (; c + 64 <= cEnd; c += 64) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps();
+    __m256 a7 = _mm256_setzero_ps();
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      const __m256 vx = _mm256_set1_ps(x[k]);
+      a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 0), a0);
+      a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 8), a1);
+      a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 16), a2);
+      a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 24), a3);
+      a4 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 32), a4);
+      a5 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 40), a5);
+      a6 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 48), a6);
+      a7 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 56), a7);
     }
-    for (; c < cEnd; ++c) y[c] += xk * wk[c];
+    _mm256_storeu_ps(y + c + 0, a0);
+    _mm256_storeu_ps(y + c + 8, a1);
+    _mm256_storeu_ps(y + c + 16, a2);
+    _mm256_storeu_ps(y + c + 24, a3);
+    _mm256_storeu_ps(y + c + 32, a4);
+    _mm256_storeu_ps(y + c + 40, a5);
+    _mm256_storeu_ps(y + c + 48, a6);
+    _mm256_storeu_ps(y + c + 56, a7);
+  }
+  for (; c + 32 <= cEnd; c += 32) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      const __m256 vx = _mm256_set1_ps(x[k]);
+      a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 0), a0);
+      a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 8), a1);
+      a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 16), a2);
+      a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 24), a3);
+    }
+    _mm256_storeu_ps(y + c + 0, a0);
+    _mm256_storeu_ps(y + c + 8, a1);
+    _mm256_storeu_ps(y + c + 16, a2);
+    _mm256_storeu_ps(y + c + 24, a3);
+  }
+  for (; c + 8 <= cEnd; c += 8) {
+    __m256 a0 = _mm256_setzero_ps();
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      a0 = _mm256_fmadd_ps(_mm256_set1_ps(x[k]), _mm256_loadu_ps(wp), a0);
+    }
+    _mm256_storeu_ps(y + c, a0);
+  }
+  for (; c < cEnd; ++c) {
+    float acc = 0.0f;
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) acc += x[k] * (*wp);
+    y[c] = acc;
+  }
+}
+
+static __attribute__((target("avx2,fma"))) void lstmGemvPackedTiles64Avx2_(
+    const float* __restrict x, const float* __restrict wPacked, float* __restrict y,
+    sd::LongType K, sd::LongType tileBegin, sd::LongType tileEnd) {
+  const sd::LongType tileStride = K * 64;
+  for (sd::LongType t = tileBegin; t < tileEnd; ++t) {
+    __m256 a0 = _mm256_setzero_ps();
+    __m256 a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps();
+    __m256 a3 = _mm256_setzero_ps();
+    __m256 a4 = _mm256_setzero_ps();
+    __m256 a5 = _mm256_setzero_ps();
+    __m256 a6 = _mm256_setzero_ps();
+    __m256 a7 = _mm256_setzero_ps();
+    const float* wp = wPacked + t * tileStride;
+    for (sd::LongType k = 0; k < K; ++k, wp += 64) {
+      const __m256 vx = _mm256_set1_ps(x[k]);
+      a0 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 0), a0);
+      a1 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 8), a1);
+      a2 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 16), a2);
+      a3 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 24), a3);
+      a4 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 32), a4);
+      a5 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 40), a5);
+      a6 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 48), a6);
+      a7 = _mm256_fmadd_ps(vx, _mm256_loadu_ps(wp + 56), a7);
+    }
+    float* yt = y + t * 64;
+    _mm256_storeu_ps(yt + 0, a0);
+    _mm256_storeu_ps(yt + 8, a1);
+    _mm256_storeu_ps(yt + 16, a2);
+    _mm256_storeu_ps(yt + 24, a3);
+    _mm256_storeu_ps(yt + 32, a4);
+    _mm256_storeu_ps(yt + 40, a5);
+    _mm256_storeu_ps(yt + 48, a6);
+    _mm256_storeu_ps(yt + 56, a7);
   }
 }
 #elif defined(__aarch64__)
@@ -709,19 +798,122 @@ static void lstmGemvTransRangeNeon_(
 static void lstmGemvNoTransRangeNeon_(
     const float* __restrict x, const float* __restrict w, float* __restrict y,
     sd::LongType K, sd::LongType N, sd::LongType cBegin, sd::LongType cEnd) {
-  std::memset(y + cBegin, 0, static_cast<size_t>(cEnd - cBegin) * sizeof(float));
-  for (sd::LongType k = 0; k < K; ++k) {
-    const float xk = x[k];
-    const float32x4_t vx = vdupq_n_f32(xk);
-    const float* wk = w + k * N;
-    sd::LongType c = cBegin;
-    for (; c + 4 <= cEnd; c += 4) {
-      vst1q_f32(y + c, vfmaq_f32(vld1q_f32(y + c), vx, vld1q_f32(wk + c)));
+  sd::LongType c = cBegin;
+  for (; c + 32 <= cEnd; c += 32) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    float32x4_t a4 = vdupq_n_f32(0.0f);
+    float32x4_t a5 = vdupq_n_f32(0.0f);
+    float32x4_t a6 = vdupq_n_f32(0.0f);
+    float32x4_t a7 = vdupq_n_f32(0.0f);
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      const float32x4_t vx = vdupq_n_f32(x[k]);
+      a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
+      a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
+      a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
+      a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+      a4 = vfmaq_f32(a4, vx, vld1q_f32(wp + 16));
+      a5 = vfmaq_f32(a5, vx, vld1q_f32(wp + 20));
+      a6 = vfmaq_f32(a6, vx, vld1q_f32(wp + 24));
+      a7 = vfmaq_f32(a7, vx, vld1q_f32(wp + 28));
     }
-    for (; c < cEnd; ++c) y[c] += xk * wk[c];
+    vst1q_f32(y + c + 0, a0);
+    vst1q_f32(y + c + 4, a1);
+    vst1q_f32(y + c + 8, a2);
+    vst1q_f32(y + c + 12, a3);
+    vst1q_f32(y + c + 16, a4);
+    vst1q_f32(y + c + 20, a5);
+    vst1q_f32(y + c + 24, a6);
+    vst1q_f32(y + c + 28, a7);
+  }
+  for (; c + 16 <= cEnd; c += 16) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      const float32x4_t vx = vdupq_n_f32(x[k]);
+      a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
+      a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
+      a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
+      a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+    }
+    vst1q_f32(y + c + 0, a0);
+    vst1q_f32(y + c + 4, a1);
+    vst1q_f32(y + c + 8, a2);
+    vst1q_f32(y + c + 12, a3);
+  }
+  for (; c + 4 <= cEnd; c += 4) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) {
+      a0 = vfmaq_f32(a0, vdupq_n_f32(x[k]), vld1q_f32(wp));
+    }
+    vst1q_f32(y + c, a0);
+  }
+  for (; c < cEnd; ++c) {
+    float acc = 0.0f;
+    const float* wp = w + c;
+    for (sd::LongType k = 0; k < K; ++k, wp += N) acc += x[k] * (*wp);
+    y[c] = acc;
+  }
+}
+
+static void lstmGemvPackedTiles32Neon_(
+    const float* __restrict x, const float* __restrict wPacked, float* __restrict y,
+    sd::LongType K, sd::LongType tileBegin, sd::LongType tileEnd) {
+  const sd::LongType tileStride = K * 32;
+  for (sd::LongType t = tileBegin; t < tileEnd; ++t) {
+    float32x4_t a0 = vdupq_n_f32(0.0f);
+    float32x4_t a1 = vdupq_n_f32(0.0f);
+    float32x4_t a2 = vdupq_n_f32(0.0f);
+    float32x4_t a3 = vdupq_n_f32(0.0f);
+    float32x4_t a4 = vdupq_n_f32(0.0f);
+    float32x4_t a5 = vdupq_n_f32(0.0f);
+    float32x4_t a6 = vdupq_n_f32(0.0f);
+    float32x4_t a7 = vdupq_n_f32(0.0f);
+    const float* wp = wPacked + t * tileStride;
+    for (sd::LongType k = 0; k < K; ++k, wp += 32) {
+      const float32x4_t vx = vdupq_n_f32(x[k]);
+      a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
+      a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
+      a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
+      a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+      a4 = vfmaq_f32(a4, vx, vld1q_f32(wp + 16));
+      a5 = vfmaq_f32(a5, vx, vld1q_f32(wp + 20));
+      a6 = vfmaq_f32(a6, vx, vld1q_f32(wp + 24));
+      a7 = vfmaq_f32(a7, vx, vld1q_f32(wp + 28));
+    }
+    float* yt = y + t * 32;
+    vst1q_f32(yt + 0, a0);
+    vst1q_f32(yt + 4, a1);
+    vst1q_f32(yt + 8, a2);
+    vst1q_f32(yt + 12, a3);
+    vst1q_f32(yt + 16, a4);
+    vst1q_f32(yt + 20, a5);
+    vst1q_f32(yt + 24, a6);
+    vst1q_f32(yt + 28, a7);
   }
 }
 #endif
+
+static void lstmPackWrTiles_(
+    const float* __restrict w, float* __restrict wPacked,
+    sd::LongType K, sd::LongType N, sd::LongType tileBegin, sd::LongType tileEnd, sd::LongType tileC) {
+  const size_t rowBytes = static_cast<size_t>(tileC) * sizeof(float);
+  const sd::LongType tileStride = K * tileC;
+  for (sd::LongType t = tileBegin; t < tileEnd; ++t) {
+    float* dst = wPacked + t * tileStride;
+    const float* src = w + t * tileC;
+    for (sd::LongType k = 0; k < K; ++k, dst += tileC, src += N) {
+      std::memcpy(dst, src, rowBytes);
+    }
+  }
+}
 
 static void lstmGemvTransRangePortable_(
     const float* __restrict x, const float* __restrict w, float* __restrict y,
@@ -993,15 +1185,23 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   static thread_local std::vector<float> s_rec;
   static thread_local std::vector<float> s_hCur;
   static thread_local std::vector<float> s_cCur;
-  const size_t gatesNeed = static_cast<size_t>(sL) * static_cast<size_t>(fourOut);
+  static thread_local std::vector<float> s_wrPacked;
+  const size_t gatesDirStride = static_cast<size_t>(sL) * static_cast<size_t>(fourOut);
+  const size_t gatesNeed = static_cast<size_t>(dirDim) * gatesDirStride;
   if (s_gates.size() < gatesNeed) s_gates.resize(gatesNeed);
-  if (s_rec.size() < static_cast<size_t>(fourOut)) s_rec.resize(static_cast<size_t>(fourOut));
-  if (s_hCur.size() < static_cast<size_t>(nOut)) s_hCur.resize(static_cast<size_t>(nOut));
-  if (s_cCur.size() < static_cast<size_t>(nOut)) s_cCur.resize(static_cast<size_t>(nOut));
-  float* gatesPtr = s_gates.data();
-  float* recPtr = s_rec.data();
-  float* hCur = s_hCur.data();
-  float* cCur = s_cCur.data();
+  if (s_rec.size() < static_cast<size_t>(dirDim) * static_cast<size_t>(fourOut)) {
+    s_rec.resize(static_cast<size_t>(dirDim) * static_cast<size_t>(fourOut));
+  }
+  if (s_hCur.size() < static_cast<size_t>(dirDim) * static_cast<size_t>(nOut)) {
+    s_hCur.resize(static_cast<size_t>(dirDim) * static_cast<size_t>(nOut));
+  }
+  if (s_cCur.size() < static_cast<size_t>(dirDim) * static_cast<size_t>(nOut)) {
+    s_cCur.resize(static_cast<size_t>(dirDim) * static_cast<size_t>(nOut));
+  }
+  float* gatesBase = s_gates.data();
+  float* recBase = s_rec.data();
+  float* hCurBase = s_hCur.data();
+  float* cCurBase = s_cCur.data();
 
   const int maxThreads = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
   const char transWxChar = wxTrans ? 'T' : 'N';
@@ -1011,72 +1211,97 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   const bool useAvx2Fma = lstmDirectHasAvx2Fma_();
+  const sd::LongType tileC = useAvx2Fma ? 64 : 0;
+#elif defined(__aarch64__)
+  const sd::LongType tileC = 32;
+#else
+  const sd::LongType tileC = 0;
 #endif
 
-  for (int d = 0; d < dirDim; ++d) {
-    const bool reverse = (directionMode == 1) || (directionMode >= 2 && d == 1);
-    const float* wxPtr = wxBase + static_cast<sd::LongType>(d) * wxDirStride;
-    const float* wrPtr = wrBase + static_cast<sd::LongType>(d) * wrDirStride;
-    const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
-
+  // Step 1: Batched input projection + fused bias add across all directions in one parallel wave.
+  {
     const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    // Step 1: Batched input projection gates[sL, 4*nOut] = X[sL, nIn] @ Wx_d[nIn, 4*nOut]
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-    {
-      static OneDnnLstmSingleThreadPool s_singlePool;
-      const sd::LongType wxOps = sL * fourOut * nIn;
-      const int wxTasks = (wxOps >= 65536 && fourOut >= 64)
-                              ? std::max(1, std::min(maxThreads, static_cast<int>(fourOut / 32)))
-                              : 1;
-      std::atomic<bool> failed{false};
-      auto runWxSlice = [&](sd::LongType gBegin, sd::LongType gEnd) {
-        const sd::LongType gLen = gEnd - gBegin;
-        if (gLen <= 0) return;
-        const float* wxSlice = wxTrans ? (wxPtr + gBegin * nIn) : (wxPtr + gBegin);
-        const dnnl::status st = dnnl::threadpool_interop::sgemm(
-            'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(gLen),
-            static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxSlice, ldWx, 0.0f,
-            gatesPtr + gBegin, static_cast<dnnl_dim_t>(fourOut), &s_singlePool);
-        if (st != dnnl::status::success) failed.store(true, std::memory_order_relaxed);
-      };
-      bool ranPar = false;
-      if (wxTasks > 1) {
-        struct WxCtx {
-          decltype(runWxSlice)* fn;
-          sd::LongType fourOut;
-          int tasks;
-        } ctx{&runWxSlice, fourOut, wxTasks};
-        auto taskFn = [](int tid, void* raw) {
-          const auto* c = static_cast<const WxCtx*>(raw);
-          const sd::LongType g0 = (c->fourOut * tid) / c->tasks;
-          const sd::LongType g1 = (c->fourOut * (tid + 1)) / c->tasks;
-          if (g0 < g1) (*c->fn)(g0, g1);
-        };
-        ranPar = (wxOps >= 524288) ? sd::detail::tryRunCpuWideSpinTasks(wxTasks, taskFn, &ctx)
-                                   : sd::detail::tryRunCpuDecodeSpinTasks(std::min(wxTasks, 8), taskFn, &ctx);
+    static OneDnnLstmSingleThreadPool s_singlePool;
+    const sd::LongType wxOpsTotal = static_cast<sd::LongType>(dirDim) * sL * fourOut * nIn;
+    const int tasksPerDir = (wxOpsTotal >= 65536 && fourOut >= 64)
+                                ? std::max(1, std::min(std::max(1, maxThreads / dirDim), static_cast<int>(fourOut / 32)))
+                                : 1;
+    const int totalWxTasks = dirDim * tasksPerDir;
+    std::atomic<bool> failed{false};
+    auto runWxSlice = [&](int d, sd::LongType gBegin, sd::LongType gEnd) {
+      const sd::LongType gLen = gEnd - gBegin;
+      if (gLen <= 0) return;
+      const float* wxPtr = wxBase + static_cast<sd::LongType>(d) * wxDirStride;
+      const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
+      float* gatesDir = gatesBase + static_cast<size_t>(d) * gatesDirStride;
+      const float* wxSlice = wxTrans ? (wxPtr + gBegin * nIn) : (wxPtr + gBegin);
+      const dnnl::status st = dnnl::threadpool_interop::sgemm(
+          'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(gLen),
+          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxSlice, ldWx, 0.0f,
+          gatesDir + gBegin, static_cast<dnnl_dim_t>(fourOut), &s_singlePool);
+      if (st != dnnl::status::success) {
+        failed.store(true, std::memory_order_relaxed);
+        return;
       }
-      if (!ranPar) runWxSlice(0, fourOut);
-      if (failed.load(std::memory_order_relaxed)) return false;
+      if (bPtr != nullptr) {
+        const float* bSlice = bPtr + gBegin;
+        for (sd::LongType t = 0; t < sL; ++t) {
+          float* row = gatesDir + t * fourOut + gBegin;
+          PRAGMA_OMP_SIMD
+          for (sd::LongType g = 0; g < gLen; ++g) row[g] += bSlice[g];
+        }
+      }
+    };
+    bool ranPar = false;
+    if (totalWxTasks > 1 && wxOpsTotal >= 65536) {
+      struct WxCtx {
+        decltype(runWxSlice)* fn;
+        sd::LongType fourOut;
+        int tasksPerDir;
+      } ctx{&runWxSlice, fourOut, tasksPerDir};
+      auto taskFn = [](int tid, void* raw) {
+        const auto* c = static_cast<const WxCtx*>(raw);
+        const int d = tid / c->tasksPerDir;
+        const int lt = tid % c->tasksPerDir;
+        const sd::LongType g0 = (c->fourOut * lt) / c->tasksPerDir;
+        const sd::LongType g1 = (c->fourOut * (lt + 1)) / c->tasksPerDir;
+        if (g0 < g1) (*c->fn)(d, g0, g1);
+      };
+      ranPar = (wxOpsTotal >= 524288)
+                   ? sd::detail::tryRunCpuWideSpinTasks(totalWxTasks, taskFn, &ctx)
+                   : sd::detail::tryRunCpuDecodeSpinTasks(std::min(totalWxTasks, 8), taskFn, &ctx);
     }
+    if (!ranPar) {
+      for (int d = 0; d < dirDim; ++d) runWxSlice(d, 0, fourOut);
+    }
+    if (failed.load(std::memory_order_relaxed)) return false;
 #else
-    {
+    for (int d = 0; d < dirDim; ++d) {
+      const float* wxPtr = wxBase + static_cast<sd::LongType>(d) * wxDirStride;
+      const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
+      float* gatesDir = gatesBase + static_cast<size_t>(d) * gatesDirStride;
       const dnnl::status st = dnnl::sgemm(
           'N', transWxChar, static_cast<dnnl_dim_t>(sL), static_cast<dnnl_dim_t>(fourOut),
-          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxPtr, ldWx, 0.0f, gatesPtr,
+          static_cast<dnnl_dim_t>(nIn), 1.0f, xPtr, static_cast<dnnl_dim_t>(nIn), wxPtr, ldWx, 0.0f, gatesDir,
           static_cast<dnnl_dim_t>(fourOut));
       if (st != dnnl::status::success) return false;
-    }
-#endif
-    if (bPtr != nullptr) {
-      for (sd::LongType t = 0; t < sL; ++t) {
-        float* row = gatesPtr + t * fourOut;
-        PRAGMA_OMP_SIMD
-        for (sd::LongType g = 0; g < fourOut; ++g) row[g] += bPtr[g];
+      if (bPtr != nullptr) {
+        for (sd::LongType t = 0; t < sL; ++t) {
+          float* row = gatesDir + t * fourOut;
+          PRAGMA_OMP_SIMD
+          for (sd::LongType g = 0; g < fourOut; ++g) row[g] += bPtr[g];
+        }
       }
     }
+#endif
     const auto tw1 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (diagLstm) wxUs += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
+  }
 
+  for (int d = 0; d < dirDim; ++d) {
+    float* hCur = hCurBase + static_cast<sd::LongType>(d) * nOut;
+    float* cCur = cCurBase + static_cast<sd::LongType>(d) * nOut;
     if (hIBase != nullptr) {
       std::memcpy(hCur, hIBase + static_cast<sd::LongType>(d) * nOut, static_cast<size_t>(nOut) * sizeof(float));
     } else {
@@ -1087,127 +1312,266 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     } else {
       std::memset(cCur, 0, static_cast<size_t>(nOut) * sizeof(float));
     }
+  }
 
-    const sd::LongType recOps = fourOut * nOut;
-    const int recWorkers = (recOps >= 32768 && fourOut >= 64)
-                               ? std::max(1, std::min({maxThreads, 8, static_cast<int>(fourOut / 32)}))
-                               : 1;
+  // Step 2: Cache-tiled recurrent GEMV + gate updates.
+  // For non-transposed Wr[nOut, 4*nOut] with sL >= 4, pack Wr into contiguous [tile][nOut][tileC]
+  // panels once in parallel using the exact same worker-to-slice mapping as the recurrent GEMV,
+  // eliminating 4 KB L1d set-associative conflict aliasing (e.g. N=1024 floats = 4096 B) and
+  // keeping each worker's slice hot in its private L2 cache across all sL steps.
+  const auto tr0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const sd::LongType numTiles = (tileC > 0) ? (fourOut / tileC) : 0;
+  const sd::LongType packedCols = numTiles * tileC;
+  const bool usePackedWr =
+      (!wrTrans && tileC > 0 && numTiles > 0 && sL >= 4 && nOut * fourOut <= 2 * 1024 * 1024);
+  const size_t packedDirStride =
+      usePackedWr ? (static_cast<size_t>(numTiles) * static_cast<size_t>(nOut) * static_cast<size_t>(tileC)) : 0;
+  if (usePackedWr) {
+    const size_t packedNeed = static_cast<size_t>(dirDim) * packedDirStride;
+    if (s_wrPacked.size() < packedNeed) s_wrPacked.resize(packedNeed);
+  }
+  float* wrPackedBase = usePackedWr ? s_wrPacked.data() : nullptr;
 
-    struct RecCtx {
-      const float* hCur;
-      const float* wrPtr;
-      float* recPtr;
-      sd::LongType nOut;
-      sd::LongType fourOut;
-      int workers;
-      bool wrTrans;
-      bool useAvx2Fma;
-    };
-    auto recTaskFn = [](int tid, void* raw) {
-      const auto* c = static_cast<const RecCtx*>(raw);
-      const sd::LongType g0 = (c->fourOut * tid) / c->workers;
-      const sd::LongType g1 = (c->fourOut * (tid + 1)) / c->workers;
-      if (g0 >= g1) return;
+  auto runGateUpdateDir = [&](int d, sd::LongType step, bool skipRec) {
+    const bool reverse = (directionMode == 1) || (directionMode >= 2 && d == 1);
+    const sd::LongType t = reverse ? (sL - 1 - step) : step;
+    const float* gRow = gatesBase + static_cast<size_t>(d) * gatesDirStride + t * fourOut;
+    const float* recPtr = recBase + static_cast<sd::LongType>(d) * fourOut;
+    float* hCur = hCurBase + static_cast<sd::LongType>(d) * nOut;
+    float* cCur = cCurBase + static_cast<sd::LongType>(d) * nOut;
+    const float* giRow = gRow;
+    const float* gfRow = gRow + nOut;
+    const float* gcRow = gRow + 2 * nOut;
+    const float* goRow = gRow + 3 * nOut;
+    const float* riRow = recPtr;
+    const float* rfRow = recPtr + nOut;
+    const float* rcRow = recPtr + 2 * nOut;
+    const float* roRow = recPtr + 3 * nOut;
+    float* hOutRow = (directionMode == 3) ? (hBase + t * 2 * nOut + static_cast<sd::LongType>(d) * nOut)
+                                          : (hBase + t * nOut);
+    const bool accumulateOut = (directionMode == 2 && d == 1);
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      if (c->useAvx2Fma) {
-        if (c->wrTrans) {
-          lstmGemvTransRangeAvx2_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
-        } else {
-          lstmGemvNoTransRangeAvx2_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
-        }
-        return;
+    if (useAvx2Fma) {
+      lstmUpdateGatesAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut,
+                           skipRec, accumulateOut);
+      return;
+    }
+#elif defined(__aarch64__)
+    lstmUpdateGatesNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut, skipRec,
+                         accumulateOut);
+    return;
+#endif
+    if (skipRec) {
+      for (sd::LongType j = 0; j < nOut; ++j) {
+        const float it = 1.0f / (1.0f + std::exp(-giRow[j]));
+        const float ft = 1.0f / (1.0f + std::exp(-gfRow[j]));
+        const float ctCand = std::tanh(gcRow[j]);
+        const float ot = 1.0f / (1.0f + std::exp(-goRow[j]));
+        const float cn = ft * cCur[j] + it * ctCand;
+        const float hn = ot * std::tanh(cn);
+        cCur[j] = cn;
+        hCur[j] = hn;
+        if (accumulateOut) hOutRow[j] += hn;
+        else hOutRow[j] = hn;
+      }
+    } else {
+      for (sd::LongType j = 0; j < nOut; ++j) {
+        const float it = 1.0f / (1.0f + std::exp(-(giRow[j] + riRow[j])));
+        const float ft = 1.0f / (1.0f + std::exp(-(gfRow[j] + rfRow[j])));
+        const float ctCand = std::tanh(gcRow[j] + rcRow[j]);
+        const float ot = 1.0f / (1.0f + std::exp(-(goRow[j] + roRow[j])));
+        const float cn = ft * cCur[j] + it * ctCand;
+        const float hn = ot * std::tanh(cn);
+        cCur[j] = cn;
+        hCur[j] = hn;
+        if (accumulateOut) hOutRow[j] += hn;
+        else hOutRow[j] = hn;
+      }
+    }
+  };
+
+  struct RecWaveCtx {
+    const float* hCurBase;
+    const float* wrBase;
+    float* wrPackedBase;
+    float* recBase;
+    sd::LongType nOut;
+    sd::LongType fourOut;
+    sd::LongType wrDirStride;
+    size_t packedDirStride;
+    sd::LongType numTiles;
+    sd::LongType packedCols;
+    sd::LongType tileC;
+    int workersPerDir;
+    int dirOffset;
+    bool wrTrans;
+    bool usePackedWr;
+    bool useAvx2Fma;
+  };
+
+  auto packWaveFn = [](int tid, void* raw) {
+    const auto* c = static_cast<const RecWaveCtx*>(raw);
+    const int d = c->dirOffset + (tid / c->workersPerDir);
+    const int lt = tid % c->workersPerDir;
+    const sd::LongType t0 = (c->numTiles * lt) / c->workersPerDir;
+    const sd::LongType t1 = (c->numTiles * (lt + 1)) / c->workersPerDir;
+    if (t0 >= t1) return;
+    const float* wrDir = c->wrBase + static_cast<sd::LongType>(d) * c->wrDirStride;
+    float* wpDir = c->wrPackedBase + static_cast<size_t>(d) * c->packedDirStride;
+    lstmPackWrTiles_(wrDir, wpDir, c->nOut, c->fourOut, t0, t1, c->tileC);
+  };
+
+  auto recWaveFn = [](int tid, void* raw) {
+    const auto* c = static_cast<const RecWaveCtx*>(raw);
+    const int d = c->dirOffset + (tid / c->workersPerDir);
+    const int lt = tid % c->workersPerDir;
+    const float* hCur = c->hCurBase + static_cast<sd::LongType>(d) * c->nOut;
+    const float* wrDir = c->wrBase + static_cast<sd::LongType>(d) * c->wrDirStride;
+    float* recDir = c->recBase + static_cast<sd::LongType>(d) * c->fourOut;
+    if (c->usePackedWr) {
+      const sd::LongType t0 = (c->numTiles * lt) / c->workersPerDir;
+      const sd::LongType t1 = (c->numTiles * (lt + 1)) / c->workersPerDir;
+      const float* wpDir = c->wrPackedBase + static_cast<size_t>(d) * c->packedDirStride;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if (t0 < t1) lstmGemvPackedTiles64Avx2_(hCur, wpDir, recDir, c->nOut, t0, t1);
+      if (lt == c->workersPerDir - 1 && c->packedCols < c->fourOut) {
+        lstmGemvNoTransRangeAvx2_(hCur, wrDir, recDir, c->nOut, c->fourOut, c->packedCols, c->fourOut);
       }
 #elif defined(__aarch64__)
+      if (t0 < t1) lstmGemvPackedTiles32Neon_(hCur, wpDir, recDir, c->nOut, t0, t1);
+      if (lt == c->workersPerDir - 1 && c->packedCols < c->fourOut) {
+        lstmGemvNoTransRangeNeon_(hCur, wrDir, recDir, c->nOut, c->fourOut, c->packedCols, c->fourOut);
+      }
+#endif
+      return;
+    }
+    const sd::LongType g0 = (c->fourOut * lt) / c->workersPerDir;
+    const sd::LongType g1 = (c->fourOut * (lt + 1)) / c->workersPerDir;
+    if (g0 >= g1) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (c->useAvx2Fma) {
       if (c->wrTrans) {
-        lstmGemvTransRangeNeon_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
+        lstmGemvTransRangeAvx2_(hCur, wrDir, recDir, c->nOut, g0, g1);
       } else {
-        lstmGemvNoTransRangeNeon_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
+        lstmGemvNoTransRangeAvx2_(hCur, wrDir, recDir, c->nOut, c->fourOut, g0, g1);
       }
       return;
-#endif
-      if (c->wrTrans) {
-        lstmGemvTransRangePortable_(c->hCur, c->wrPtr, c->recPtr, c->nOut, g0, g1);
-      } else {
-        lstmGemvNoTransRangePortable_(c->hCur, c->wrPtr, c->recPtr, c->nOut, c->fourOut, g0, g1);
-      }
-    };
-
-    RecCtx rctx{hCur, wrPtr, recPtr, nOut, fourOut, recWorkers, wrTrans,
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-                useAvx2Fma
-#else
-                false
-#endif
-    };
-
-    for (sd::LongType step = 0; step < sL; ++step) {
-      const sd::LongType t = reverse ? (sL - 1 - step) : step;
-      const float* gRow = gatesPtr + t * fourOut;
-      const bool skipRec = (step == 0 && hIBase == nullptr);
-      if (!skipRec) {
-        bool ranPar = false;
-        if (recWorkers > 1) {
-          ranPar = sd::detail::tryRunCpuDecodeSpinTasks(recWorkers, recTaskFn, &rctx);
-        }
-        if (!ranPar) {
-          RecCtx sctx = rctx;
-          sctx.workers = 1;
-          recTaskFn(0, &sctx);
-        }
-      }
-      const float* giRow = gRow;
-      const float* gfRow = gRow + nOut;
-      const float* gcRow = gRow + 2 * nOut;
-      const float* goRow = gRow + 3 * nOut;
-      const float* riRow = recPtr;
-      const float* rfRow = recPtr + nOut;
-      const float* rcRow = recPtr + 2 * nOut;
-      const float* roRow = recPtr + 3 * nOut;
-      float* hOutRow = (directionMode == 3) ? (hBase + t * 2 * nOut + static_cast<sd::LongType>(d) * nOut)
-                                            : (hBase + t * nOut);
-      const bool accumulateOut = (directionMode == 2 && d == 1);
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-      if (useAvx2Fma) {
-        lstmUpdateGatesAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut,
-                             skipRec, accumulateOut);
-        continue;
-      }
+    }
 #elif defined(__aarch64__)
-      lstmUpdateGatesNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut, skipRec,
-                           accumulateOut);
-      continue;
+    if (c->wrTrans) {
+      lstmGemvTransRangeNeon_(hCur, wrDir, recDir, c->nOut, g0, g1);
+    } else {
+      lstmGemvNoTransRangeNeon_(hCur, wrDir, recDir, c->nOut, c->fourOut, g0, g1);
+    }
+    return;
 #endif
-      if (skipRec) {
-        for (sd::LongType j = 0; j < nOut; ++j) {
-          const float it = 1.0f / (1.0f + std::exp(-giRow[j]));
-          const float ft = 1.0f / (1.0f + std::exp(-gfRow[j]));
-          const float ctCand = std::tanh(gcRow[j]);
-          const float ot = 1.0f / (1.0f + std::exp(-goRow[j]));
-          const float cn = ft * cCur[j] + it * ctCand;
-          const float hn = ot * std::tanh(cn);
-          cCur[j] = cn;
-          hCur[j] = hn;
-          if (accumulateOut) hOutRow[j] += hn;
-          else hOutRow[j] = hn;
-        }
-      } else {
-        for (sd::LongType j = 0; j < nOut; ++j) {
-          const float it = 1.0f / (1.0f + std::exp(-(giRow[j] + riRow[j])));
-          const float ft = 1.0f / (1.0f + std::exp(-(gfRow[j] + rfRow[j])));
-          const float ctCand = std::tanh(gcRow[j] + rcRow[j]);
-          const float ot = 1.0f / (1.0f + std::exp(-(goRow[j] + roRow[j])));
-          const float cn = ft * cCur[j] + it * ctCand;
-          const float hn = ot * std::tanh(cn);
-          cCur[j] = cn;
-          hCur[j] = hn;
-          if (accumulateOut) hOutRow[j] += hn;
-          else hOutRow[j] = hn;
+    if (c->wrTrans) {
+      lstmGemvTransRangePortable_(hCur, wrDir, recDir, c->nOut, g0, g1);
+    } else {
+      lstmGemvNoTransRangePortable_(hCur, wrDir, recDir, c->nOut, c->fourOut, g0, g1);
+    }
+  };
+
+  const sd::LongType recOps = fourOut * nOut;
+  const int decodeCap = std::max(1, std::min(maxThreads, 8));
+  const int maxColsSplit = usePackedWr ? static_cast<int>(numTiles) : std::max(1, static_cast<int>(fourOut / 32));
+  const bool runBiParallel = (dirDim == 2 && directionMode == 3);
+
+  if (runBiParallel) {
+    // Run forward & backward directions concurrently in one spin-pool wave per step:
+    // halves spin-pool barrier launches and pins each worker to the same Wr slice in L2.
+    const int workersPerDir = (recOps >= 32768 && maxColsSplit >= 1 && decodeCap >= 2)
+                                  ? std::max(1, std::min({decodeCap / 2, 4, maxColsSplit}))
+                                  : 1;
+    const int totalWorkers = (recOps >= 16384 && decodeCap >= 2) ? (2 * workersPerDir) : 1;
+    RecWaveCtx rctx{hCurBase, wrBase, wrPackedBase, recBase, nOut, fourOut, wrDirStride, packedDirStride,
+                    numTiles, packedCols, tileC, workersPerDir, /*dirOffset=*/0, wrTrans, usePackedWr,
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+                    useAvx2Fma
+#else
+                    false
+#endif
+    };
+    if (usePackedWr) {
+      bool ranPack = false;
+      if (totalWorkers > 1) {
+        ranPack = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, packWaveFn, &rctx);
+      }
+      if (!ranPack) {
+        RecWaveCtx sctx = rctx;
+        sctx.workersPerDir = 1;
+        for (int d = 0; d < 2; ++d) {
+          sctx.dirOffset = d;
+          packWaveFn(0, &sctx);
         }
       }
     }
-    const auto tw2 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    if (diagLstm) recUs += std::chrono::duration<double, std::micro>(tw2 - tw1).count();
+    for (sd::LongType step = 0; step < sL; ++step) {
+      const bool skipRec = (step == 0 && hIBase == nullptr);
+      if (!skipRec) {
+        bool ranPar = false;
+        if (totalWorkers > 1) {
+          ranPar = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, recWaveFn, &rctx);
+        }
+        if (!ranPar) {
+          RecWaveCtx sctx = rctx;
+          sctx.workersPerDir = 1;
+          for (int d = 0; d < 2; ++d) {
+            sctx.dirOffset = d;
+            recWaveFn(0, &sctx);
+          }
+        }
+      }
+      runGateUpdateDir(0, step, skipRec);
+      runGateUpdateDir(1, step, skipRec);
+    }
+  } else {
+    const int workersPerDir = (recOps >= 32768 && maxColsSplit >= 2)
+                                  ? std::max(1, std::min({decodeCap, maxColsSplit}))
+                                  : 1;
+    for (int d = 0; d < dirDim; ++d) {
+      RecWaveCtx rctx{hCurBase, wrBase, wrPackedBase, recBase, nOut, fourOut, wrDirStride, packedDirStride,
+                      numTiles, packedCols, tileC, workersPerDir, /*dirOffset=*/d, wrTrans, usePackedWr,
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+                      useAvx2Fma
+#else
+                      false
+#endif
+      };
+      if (usePackedWr) {
+        bool ranPack = false;
+        if (workersPerDir > 1) {
+          ranPack = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, packWaveFn, &rctx);
+        }
+        if (!ranPack) {
+          RecWaveCtx sctx = rctx;
+          sctx.workersPerDir = 1;
+          packWaveFn(0, &sctx);
+        }
+      }
+      for (sd::LongType step = 0; step < sL; ++step) {
+        const bool skipRec = (step == 0 && hIBase == nullptr);
+        if (!skipRec) {
+          bool ranPar = false;
+          if (workersPerDir > 1) {
+            ranPar = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, recWaveFn, &rctx);
+          }
+          if (!ranPar) {
+            RecWaveCtx sctx = rctx;
+            sctx.workersPerDir = 1;
+            recWaveFn(0, &sctx);
+          }
+        }
+        runGateUpdateDir(d, step, skipRec);
+      }
+    }
+  }
+  const auto tr1 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  if (diagLstm) recUs += std::chrono::duration<double, std::micro>(tr1 - tr0).count();
 
+  for (int d = 0; d < dirDim; ++d) {
+    const float* hCur = hCurBase + static_cast<sd::LongType>(d) * nOut;
+    const float* cCur = cCurBase + static_cast<sd::LongType>(d) * nOut;
     if (hLBase != nullptr) {
       std::memcpy(hLBase + static_cast<sd::LongType>(d) * nOut, hCur, static_cast<size_t>(nOut) * sizeof(float));
     }
