@@ -28,6 +28,7 @@
 #include <graph/ModeContract.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspPhaseUtils.h>
+#include <graph/DspSegmentLifecycle.h>
 #include <graph/DspSlotWork.h>
 #include <graph/DspThreadState.h>
 #include <graph/DspDeviceDispatch.h>
@@ -1665,9 +1666,11 @@ static ViewCreateResult tryCreateViewForSlot(
 
   LongType absoluteOffset = input0->offset() + viewOffset;
   // Guard against closed/invalid DataBuffer (use-after-free: Java GC zeroed the memory,
-  // making _dataType = 0 = INHERIT). getNumElements() now returns 0 for closed/INHERIT
-  // buffers, but check isValid() here for an early-exit diagnostic.
-  if (!input0->dataBuffer()->isValid()) {
+  // making _dataType = 0 = INHERIT) and storageless metadata-only shape-prepass
+  // placeholders (primary == nullptr && special == nullptr on a non-empty array).
+  if (!input0->dataBuffer()->isValid() ||
+      (!input0->isEmpty() && input0->dataBuffer()->primary() == nullptr &&
+       input0->dataBuffer()->special() == nullptr)) {
     return VIEW_NOT_POSSIBLE;
   }
   // Any view-producing op may claim a subset view: reshape/permute/etc. never
@@ -2655,6 +2658,16 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   if (planLifecycle_.isSlotBySlot() || executeCount_ < 1 || frozenConstantDetectionDone_) return;
   frozenConstantDetectionDone_ = true;
 
+  std::vector<uint8_t> prevFrozenState(static_cast<size_t>(std::max(0, numSlots_)), 0);
+  if (slots_ != nullptr) {
+    for (int s = 0; s < numSlots_; s++) {
+      prevFrozenState[static_cast<size_t>(s)] =
+          static_cast<uint8_t>((slots_[s].frozenConstantSlot() ? 1u : 0u) |
+                               (slots_[s].deadFrozenIntermediate ? 2u : 0u));
+    }
+  }
+  bool unmaterializedSkipped = false;
+
   // dspFrozenConstantFolding() is read once per detection pass. Off, no slot is classified
   // FROZEN_CONSTANT: every segment keeps dispatching on every call, and a slot an earlier pass
   // sealed is unsealed by this pass's classification loop. The in-place protection pass at the end
@@ -3007,13 +3020,20 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
           break;
         }
         auto* db = arr->dataBuffer();
-        if (db == nullptr || db->isClosed()) {
+        const bool unmaterializedPlaceholder =
+            db != nullptr && !db->isClosed() && !arr->isEmpty() &&
+            db->primary() == nullptr && db->special() == nullptr;
+        if (db == nullptr || db->isClosed() || unmaterializedPlaceholder) {
           DSP_DIAG(SHAPE,
               "FREEZE_SKIP_INVALID_BUFFER: slot %d (%s) output[%d] (outputSlot=%d) has %s "
               "DataBuffer at freeze time (executeCount=%d). Slot will remain LIVE and "
               "re-execute each step.",
               s, sl.ident.opName.c_str(), o, si,
-              db == nullptr ? "null" : "closed", executeCount_);
+              db == nullptr ? "null" : (db->isClosed() ? "closed" : "unmaterialized"),
+              executeCount_);
+          if (unmaterializedPlaceholder) {
+            unmaterializedSkipped = true;
+          }
           outputsValid = false;
           break;
         }
@@ -3342,6 +3362,40 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       }
     }
     registerSealedFrozenConstantBuffers(this, sealedBuffers);
+  }
+
+  // Under backendShapeOnlyWarmup (e.g. Android NNAPI/ACL), detectFrozenConstants() runs
+  // at the end of Pass 0 before any slot has actually executed, so constant slots still
+  // hold storageless metadata-only placeholders. Leave frozenConstantDetectionDone_=false
+  // while executeCount_ <= 1 so Pass 1 materializes them and Pass 2 seals them cleanly.
+  if (unmaterializedSkipped && executeCount_ <= 1) {
+    frozenConstantDetectionDone_ = false;
+  }
+
+  // If frozen/dead-frozen classification changed after an EMULATED_REPLAY segment
+  // already captured a FunctionalReplayHandle (e.g. Pass 1 captured before Pass 2
+  // materialized and froze constants), invalidate that capture so the next call
+  // records a pointer snapshot consistent with the updated frozen-constant topology.
+  if (slots_ != nullptr) {
+    for (auto& seg : segments_) {
+      if (seg.def.selectedBackend != SelectedBackend::EMULATED_REPLAY ||
+          seg.exec.replayHandle == nullptr) {
+        continue;
+      }
+      bool segFrozenChanged = false;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
+        const uint8_t curState =
+            static_cast<uint8_t>((slots_[s].frozenConstantSlot() ? 1u : 0u) |
+                                 (slots_[s].deadFrozenIntermediate ? 2u : 0u));
+        if (curState != prevFrozenState[static_cast<size_t>(s)]) {
+          segFrozenChanged = true;
+          break;
+        }
+      }
+      if (segFrozenChanged) {
+        SegmentLifecycle::invalidateSegmentCaptures(this, seg, "frozen_constants_updated");
+      }
+    }
   }
 
   // ── Diagnostics ──────────────────────────────────────────────────────────
@@ -4762,14 +4816,17 @@ Status NativeDynamicShapePlan::executeSlot(
           NDArray* arr = outputSlots_[si];
           if (arr == nullptr || arr->dataBuffer() == nullptr) continue;
           void* currentPtr = arr->dataBuffer()->primary();
+          void* currentSpecial = arr->dataBuffer()->special();
           void* frozenPtr  = slot.frozenOutputPtrs[o];
-          if (frozenPtr != nullptr && currentPtr != frozenPtr) {
+          const bool unmaterialized =
+              !arr->isEmpty() && currentPtr == nullptr && currentSpecial == nullptr;
+          if (unmaterialized || (frozenPtr != nullptr && currentPtr != frozenPtr)) {
             DSP_DIAG(SHAPE,
                 "FROZEN_PTR_CHANGED: step=%d (%s) output[%d] (outputSlot=%d) "
-                "primary ptr changed: frozen=%p current=%p — re-executing slot to repopulate. "
+                "primary ptr changed: frozen=%p current=%p unmaterialized=%d — re-executing slot to repopulate. "
                 "execCount=%d",
                 stepIdx, slot.ident.opName.c_str(), o, si,
-                frozenPtr, currentPtr, executeCount_);
+                frozenPtr, currentPtr, unmaterialized ? 1 : 0, executeCount_);
             frozenPtrChanged = true;
             break;
           }

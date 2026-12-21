@@ -2191,6 +2191,7 @@ SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongT
   }
   return;
 #endif
+#if !defined(__aarch64__)
   const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
   constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
   for (LongType i = start; i < stop; ++i) {
@@ -2198,6 +2199,7 @@ SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongT
     const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
     z[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
   }
+#endif
 }
 
 template <typename Fn>

@@ -2700,6 +2700,20 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     NDArray boundOutput(staging.data(), 'c', stagingShape,
                         isStorageView(mapping) ? arr->dataType() : mapping.bindingDataType, arr->getContext(), false);
     boundOutput.tickWriteHost();
+    // Shape-only warmup publishes metadata-only placeholders (primary == nullptr).
+    // Materialize backing storage in-place before copyback so wrapper/DataBuffer
+    // identity survives for downstream views and aliases (matching AclGraphBackend).
+    if (!arr->isEmpty() && outputDataBuffer->primary() == nullptr &&
+        !arr->isView() && arr->offset() == 0) {
+      outputDataBuffer->allocatePrimary();
+    }
+    if (!arr->isEmpty() && outputDataBuffer->primary() == nullptr) {
+      return nnapiFailure(
+          startSlot, endSlot, executionDevice,
+          "NNAPI output target has no primary storage before copyback: output=" +
+              std::to_string(idx) + ", sourceSlot=" +
+              std::to_string(mapping.sourceIndex));
+    }
     arr->assign(&boundOutput);
     if (!outputDataBuffer->isValid()) {
       DSP_DIAG(EXECUTE,
