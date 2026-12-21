@@ -84,6 +84,9 @@ struct NnapiKernelExprContext {
   // One entry per NNAPI operation, NOT per framework slot: a semantic
   // program may expand to several ABI calls. Used by device support queries.
   std::vector<int>* operationSourceSlots = nullptr;
+  // Parallel to operationSourceSlots when provided: records each added NNAPI
+  // operation opcode for device-classification diagnostics.
+  std::vector<ANeuralNetworksOperationType>* operationTypes = nullptr;
   // Operand handles actually written by API operations. A forwarded input
   // or constant is not a legal NNAPI model output until it is materialized.
   std::unordered_set<uint32_t>* operationOutputOperands = nullptr;
@@ -106,6 +109,7 @@ struct NnapiKernelExprContext {
         static_cast<uint32_t>(outputs.size()), outputs.data());
     if (status == ANEURALNETWORKS_NO_ERROR) {
       if (operationSourceSlots != nullptr) operationSourceSlots->push_back(sourceSlot);
+      if (operationTypes != nullptr) operationTypes->push_back(operation);
       if (operationOutputOperands != nullptr)
         operationOutputOperands->insert(outputs.begin(), outputs.end());
     }
@@ -139,6 +143,14 @@ struct NnapiKernelExprValue {
   std::vector<LongType> shape;
   bool bound = true;
 };
+
+// Selected NNAPI accelerator device handle published by
+// NnapiGraphBackend::resolveRequiredAcceleratorDevice() so probeEmission can
+// run ANeuralNetworksModel_getSupportedOperationsForDevices against the same
+// pinned device compileSegment compiles for, without static-init recursion.
+void setNnapiSelectedAcceleratorDevice(const ANeuralNetworksDevice* device,
+                                       const std::string& deviceName);
+const ANeuralNetworksDevice* nnapiSelectedAcceleratorDevice(std::string* outDeviceName = nullptr);
 
 // Production entry: admission and emission use the same central resolved
 // dispatch, including family staging and metadata-selected vendor calls.

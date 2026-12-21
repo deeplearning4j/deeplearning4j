@@ -360,6 +360,7 @@ bool NnapiGraphBackend::resolveRequiredAcceleratorDevice() {
   uint32_t deviceCount = 0;
   int result = ANeuralNetworks_getDeviceCount(&deviceCount);
   if (result != ANEURALNETWORKS_NO_ERROR) {
+    setNnapiSelectedAcceleratorDevice(nullptr, "");
     DSP_DIAG(BACKEND,
              "NNAPI_DEVICE_SELECTION_FAILED required=%s getDeviceCount=%s (%d)",
              requirement, nnapiStatusName(result), result);
@@ -406,11 +407,13 @@ bool NnapiGraphBackend::resolveRequiredAcceleratorDevice() {
   }
 
   if (requiredDevice_ == nullptr) {
+    setNnapiSelectedAcceleratorDevice(nullptr, "");
     DSP_DIAG(BACKEND,
              "NNAPI_DEVICE_SELECTION_FAILED required=%s discovered=%u reason=no_eligible_device",
              requirement, deviceCount);
     return false;
   }
+  setNnapiSelectedAcceleratorDevice(requiredDevice_, selectedDeviceName_);
   DSP_DIAG(BACKEND,
            "NNAPI_DEVICE_SELECTED required=%s name=%s type=%d version=%s feature_level=%lld",
            requirement, selectedDeviceName_.c_str(), selectedDeviceType_, selectedDeviceVersion_.c_str(),
@@ -418,6 +421,7 @@ bool NnapiGraphBackend::resolveRequiredAcceleratorDevice() {
   populateNnapiDeviceProfile();
   return true;
 #else
+  setNnapiSelectedAcceleratorDevice(nullptr, "");
   DSP_DIAG(BACKEND,
            "NNAPI_DEVICE_SELECTION_FAILED reason=api_below_29: compilation cannot be pinned to one device");
   return false;
@@ -617,20 +621,15 @@ const char* NnapiGraphBackend::kernelLaneEngine() const {
 
 bool NnapiGraphBackend::addOperand(ANeuralNetworksModel* model, NDArray* arr,
                                     uint32_t& nextOperand,
-                                    std::vector<std::unique_ptr<NDArray>>& contiguousCopies,
                                     uint32_t* outIdx) {
+  if (arr == nullptr || outIdx == nullptr) return false;
   uint32_t idx = nextOperand++;
 
-  // NNAPI requires contiguous memory. If the array is a view or has
-  // non-trivial strides, dup() it into a contiguous copy.
-  NDArray* contiguous = arr;
-  if (!isDenseCOrder(arr)) {
-    auto copy = std::make_unique<NDArray>(arr->dup('c'));
-    contiguous = copy.get();
-    contiguousCopies.push_back(std::move(copy));
-  }
-
-  auto dt = contiguous->dataType();
+  // Metadata-only operand declaration: NNAPI only reads dtype and shape here,
+  // never the backing buffer (executeSegment stages non-contiguous live inputs).
+  // Avoiding arr->dup('c') keeps shape-only precompile safe on storageless
+  // metadata-only placeholders.
+  auto dt = arr->dataType();
   int32_t nnapiType = toNnapiOperandType(dt);
   if (nnapiType < 0) {
     if (!kernelspec::elementTypeInfo(dt).isFloat()) {
@@ -660,8 +659,8 @@ bool NnapiGraphBackend::addOperand(ANeuralNetworksModel* model, NDArray* arr,
     return false;
   }
 
-  auto shape = contiguous->shapeOf();
-  int rank = contiguous->rankOf();
+  auto shape = arr->shapeOf();
+  int rank = arr->rankOf();
 
   // Scalars: NNAPI doesn't support rank-0 tensors, represent as rank-1 with dim=1
   std::vector<uint32_t> dims;
@@ -711,9 +710,18 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
                                     int totalSlots,
                                     const int* requestedOutputSlotIndices,
                                     int numRequestedOutputs,
-                                    std::vector<int>& operationSourceSlots) {
+                                    std::vector<int>& operationSourceSlots,
+                                    std::vector<ANeuralNetworksOperationType>* operationTypes,
+                                    std::string* failureReason,
+                                    int* failureSlot) {
+  auto failBuild = [&](int slotIdx, const std::string& msg) -> bool {
+    if (failureReason != nullptr) *failureReason = msg;
+    if (failureSlot != nullptr) *failureSlot = slotIdx;
+    return false;
+  };
   uint32_t nextOperand = 0;
   operationSourceSlots.clear();
+  if (operationTypes != nullptr) operationTypes->clear();
   std::unordered_set<uint32_t> operationOutputOperands;
   kernelspec::ContentDigest256 programDigest;
   programDigest.mixString(nnapiDeviceProfile_.profileKey());
@@ -726,8 +734,6 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
   // record's bytes out from under a compiled model. One record per slot at
   // most, and a bounded segment is at most kMaxNnapiSegmentOps slots.
   compiled.q4kConstants.reserve(static_cast<size_t>(endSlot - startSlot + 1));
-  // Persistent storage for contiguous copies of non-contiguous arrays
-  std::vector<std::unique_ptr<NDArray>> contiguousCopies;
 
   // Persistent storage for NnapiKernelExprLane literal operands (ADR-0141
   // M1-M4): every ExprOp/token statement that adds a constant writes through
@@ -791,7 +797,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     if (!rangeRejection.empty()) {
       DSP_DIAG(COMPILE, "NnapiGraphBackend: range [%d-%d] admission rejected: %s", startSlot, endSlot,
                rangeRejection.c_str());
-      return false;
+      return failBuild(startSlot, "buildModel range admission rejected: " + rangeRejection);
     }
     // That admission also refuses a range holding one value at two storage types
     // (admitDispatchRange's storageRetypeEdgeRejection: this lane does not
@@ -963,7 +969,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
         NDArray* arr = resolveSourceArray(srcIdx);
         if (!arr) {
           DSP_DIAG(COMPILE, "NnapiGraphBackend: null input array for source %d at slot %d", srcIdx, i);
-          return false;
+          return failBuild(i, "buildModel null input array for source " + std::to_string(srcIdx));
         }
 
         const bool indexReadIds = indexReadIdSources.count(srcIdx) != 0 &&
@@ -986,7 +992,9 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
         const bool bf16Bytes = !indexReadIds && !storageView && arr->dataType() == DataType::BFLOAT16;
         if (!indexReadIds && !storageView && !bf16Bytes &&
             declineUnsupportedRealType(arr->dataType(), i, "input", srcIdx)) {
-          return false;
+          return failBuild(i, "buildModel unsupported real input dtype " +
+                                  DataTypeUtils::asString(arr->dataType()) +
+                                  " for source " + std::to_string(srcIdx));
         }
         // A view type NNAPI has no tensor for yields UNKNOWN, which the
         // operand declaration below rejects: the segment declines.
@@ -1007,13 +1015,14 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
             : (indexReadIds || storageView)
                 ? addOperandDescriptor(compiledDataType, dimensions.empty() ? std::vector<LongType>{1} : dimensions,
                                        &opIdx)
-                : addOperand(model, arr, nextOperand, contiguousCopies, &opIdx);
+                : addOperand(model, arr, nextOperand, &opIdx);
         if (!operandAdded) {
           DSP_DIAG(COMPILE,
                    "NnapiGraphBackend: unsupported input operand type for "
                    "source %d at slot %d",
                    srcIdx, i);
-          return false;
+          return failBuild(i, "buildModel addOperand failed for source " + std::to_string(srcIdx) +
+                                  " dtype=" + DataTypeUtils::asString(arr->dataType()));
         }
         sourceToOperand[srcIdx] = opIdx;
         if (storageView) viewedOperandSources.insert(srcIdx);
@@ -1046,6 +1055,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     ctx.floatPool = &laneFloatPool;
     ctx.boolPool = &laneBoolPool;
     ctx.operationSourceSlots = &operationSourceSlots;
+    ctx.operationTypes = operationTypes;
     ctx.operationOutputOperands = &operationOutputOperands;
     ctx.sourceSlot = i;
 
@@ -1079,7 +1089,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
                               arr->dataType() == DataType::INT32;
       laneInputs.push_back({operandIt->second, idsAsInt32 ? DataType::INT32 : arr->dataType(), std::move(shape)});
     }
-    if (!laneInputsOk) return false;
+    if (!laneInputsOk) return failBuild(i, "buildModel missing lane input for slot " + std::to_string(i));
 
     // Device-exact vendor-primitive selection precedes the ordinary lane
     // translation and comes from the central KernelSpec only: a row the
@@ -1128,6 +1138,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
         calibratedCtx.floatPool = &laneFloatPool;
         calibratedCtx.boolPool = &laneBoolPool;
         calibratedCtx.operationSourceSlots = &operationSourceSlots;
+        calibratedCtx.operationTypes = operationTypes;
         calibratedCtx.operationOutputOperands = &operationOutputOperands;
         calibratedCtx.sourceSlot = i;
         calibratedCtx.q4kConstants = &compiled.q4kConstants;
@@ -1138,7 +1149,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
           DSP_DIAG(COMPILE,
                    "NNAPI_CALIBRATED_EMIT_DECLINED seg[%d-%d] slot=%d reason=%s",
                    startSlot, endSlot, i, calibratedReason.c_str());
-          return false;
+          return failBuild(i, "buildModel calibrated Q4_K emit failed: " + calibratedReason);
         }
         if (calibratedOutputs.size() != static_cast<size_t>(slots[i].wiring.numOutputs)) {
           DSP_DIAG(COMPILE,
@@ -1187,7 +1198,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
         DSP_DIAG(COMPILE,
                  "NnapiGraphBackend: missing lane output %d for slot %d (%s)",
                  o, i, slots[i].ident.opName.c_str());
-        return false;
+        return failBuild(i, "buildModel missing lane output " + std::to_string(o));
       }
     }
 
@@ -1244,14 +1255,16 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     if (laneOutputOperands.empty()) {
       DSP_DIAG(COMPILE, "NnapiGraphBackend: slot %d (%s) is not emitted from its KernelSpec body: %s", i,
                slots[i].ident.opName.c_str(), laneReason.c_str());
-      return false;
+      return failBuild(i, "buildModel emitNnapiKernelDispatch failed: " + laneReason);
     }
 
     if (laneOutputOperands.size() != static_cast<size_t>(slots[i].wiring.numOutputs)) {
       DSP_DIAG(COMPILE,
                "NnapiGraphBackend: slot %d (%s) produced %zu operands for %d declared outputs", i,
                slots[i].ident.opName.c_str(), laneOutputOperands.size(), slots[i].wiring.numOutputs);
-      return false;
+      return failBuild(i, "buildModel output operand count mismatch: produced=" +
+                              std::to_string(laneOutputOperands.size()) +
+                              " declared=" + std::to_string(slots[i].wiring.numOutputs));
     }
     for (int o = 0; o < slots[i].wiring.numOutputs; o++) {
       const int outIdx = slots[i].wiring.outputSlotIndices[o];
@@ -1320,13 +1333,16 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
       NnapiKernelExprContext ctx;
       ctx.model = model;
       ctx.operationSourceSlots = &operationSourceSlots;
+      ctx.operationTypes = operationTypes;
       ctx.operationOutputOperands = &operationOutputOperands;
       ctx.sourceSlot = findProducerSlot(slots, endSlot + 1, mapping.sourceIndex);
-      if (ctx.sourceSlot < startSlot || ctx.sourceSlot > endSlot) return false;
+      if (ctx.sourceSlot < startSlot || ctx.sourceSlot > endSlot)
+        return failBuild(startSlot, "buildModel Phase 3 producer slot out of range");
       if (outputCode == ANEURALNETWORKS_TENSOR_BOOL8) {
         // RESHAPE has no TENSOR_BOOL8 signature; LOGICAL_AND(x, x) is the exact boolean identity.
         if (ctx.addOperation(ANEURALNETWORKS_LOGICAL_AND, {mapping.operand, mapping.operand}, {outputOperand}) !=
-            ANEURALNETWORKS_NO_ERROR) return false;
+            ANEURALNETWORKS_NO_ERROR)
+          return failBuild(ctx.sourceSlot, "buildModel Phase 3 BOOL8 LOGICAL_AND output publication failed");
         mapping.operand = outputOperand;
         publishedOutputOperands.insert(mapping.operand);
         continue;
@@ -1337,9 +1353,11 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
                                    {static_cast<LongType>(dimensions.size())}, 0.0f, 0, &shapeOperand) ||
           ANeuralNetworksModel_setOperandValue(model, shapeOperand, vectorStorage.back().data(),
                                                vectorStorage.back().size() * sizeof(int32_t)) !=
-              ANEURALNETWORKS_NO_ERROR) return false;
+              ANEURALNETWORKS_NO_ERROR)
+        return failBuild(ctx.sourceSlot, "buildModel Phase 3 RESHAPE shape operand failed");
       if (ctx.addOperation(ANEURALNETWORKS_RESHAPE, {mapping.operand, shapeOperand}, {outputOperand}) !=
-              ANEURALNETWORKS_NO_ERROR) return false;
+              ANEURALNETWORKS_NO_ERROR)
+        return failBuild(ctx.sourceSlot, "buildModel Phase 3 RESHAPE output publication failed");
       mapping.operand = outputOperand;
     }
     publishedOutputOperands.insert(mapping.operand);
@@ -1361,7 +1379,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
   if (modelOutputs.empty()) {
     DSP_DIAG(COMPILE, "NnapiGraphBackend: no external outputs found for segment [%d-%d]",
               startSlot, endSlot);
-    return false;
+    return failBuild(startSlot, "buildModel no external outputs found");
   }
 
   kernelspec::ContentDigest256 modelIoDigest;
@@ -1424,7 +1442,8 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     DSP_DIAG(COMPILE,
              "NnapiGraphBackend: identifyInputsAndOutputs failed: %s (%d)",
              nnapiStatusName(result), result);
-    return false;
+    return failBuild(startSlot, std::string("buildModel identifyInputsAndOutputs failed: ") +
+                                    nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
 
   // Do not relax FLOAT32 operands to FLOAT16 or convert unsupported BF16
@@ -1440,14 +1459,16 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     DSP_DIAG(COMPILE,
              "NnapiGraphBackend: relaxComputationFloat32toFloat16(false) failed: %s (%d)",
              nnapiStatusName(result), result);
-    return false;
+    return failBuild(startSlot, std::string("buildModel relaxComputationFloat32toFloat16(false) failed: ") +
+                                    nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
 #endif
   result = ANeuralNetworksModel_finish(model);
   if (result != ANEURALNETWORKS_NO_ERROR) {
     DSP_DIAG(COMPILE, "NnapiGraphBackend: model finish failed: %s (%d)",
              nnapiStatusName(result), result);
-    return false;
+    return failBuild(startSlot, std::string("buildModel ANeuralNetworksModel_finish failed: ") +
+                                    nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
   // NNAPI exposes an opaque model/compilation, not an exportable binary ID.
   // Keep a distinct live model-instance receipt; the deterministic model/driver
@@ -1499,9 +1520,23 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
   // Every decline below returns before this build publishes its own audit; the
   // previous segment's must not be reported as this one's.
   lastCompilationAudit_.clear();
+  auto failCompile = [&](int failingSlot, const std::string& reason) -> bool {
+    CompilationAuditEntry entry;
+    entry.slotIndex = failingSlot;
+    if (slots != nullptr && failingSlot >= 0 && (totalSlots <= 0 || failingSlot < totalSlots)) {
+      entry.opName = slots[failingSlot].ident.opName;
+    }
+    entry.wasCompiled = false;
+    entry.isNativeHandled = false;
+    entry.reason = reason;
+    lastCompilationAudit_.set({std::move(entry)});
+    return false;
+  };
   if (slots == nullptr || startSlot < 0 || endSlot < startSlot || (totalSlots > 0 && endSlot >= totalSlots)) {
     DSP_DIAG(COMPILE, "NNAPI compile rejected invalid slot range [%d-%d] total=%d", startSlot, endSlot, totalSlots);
-    return false;
+    return failCompile(startSlot >= 0 ? startSlot : 0,
+                       "NNAPI compile rejected invalid slot range [" + std::to_string(startSlot) + "-" +
+                           std::to_string(endSlot) + "] total=" + std::to_string(totalSlots));
   }
   DSP_DIAG(COMPILE, "NNAPI_PHASE compile_admission_begin seg[%d-%d] source_slots=%d shapeKey=%lld",
             startSlot, endSlot, endSlot - startSlot + 1,
@@ -1511,7 +1546,8 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
     DSP_DIAG(COMPILE,
              "NnapiGraphBackend: compile admission rejected seg[%d-%d]: %d ops exceeds bounded limit %d; explicit replay",
              startSlot, endSlot, segmentOps, kMaxNnapiSegmentOps);
-    return false;
+    return failCompile(startSlot, "NNAPI compile segment size " + std::to_string(segmentOps) +
+                                      " exceeds bounded limit " + std::to_string(kMaxNnapiSegmentOps));
   }
   const std::string currentCompilationIdentity = compilationIdentity(nnapiDeviceProfile_, slots,
       startSlot, endSlot, totalSlots, outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
@@ -1608,7 +1644,8 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
   if (result != ANEURALNETWORKS_NO_ERROR || !model) {
     DSP_DIAG(COMPILE, "NnapiGraphBackend: failed to create model: %s (%d)",
              nnapiStatusName(result), result);
-    return false;
+    return failCompile(startSlot, std::string("ANeuralNetworksModel_create failed: ") +
+                                      nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
 
   auto compiled = std::make_shared<CompiledModel>();
@@ -1641,12 +1678,17 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
   // Build the model graph
   DSP_DIAG(COMPILE, "NNAPI_PHASE model_build_begin seg[%d-%d]", startSlot, endSlot);
   std::vector<int> operationSourceSlots;
+  std::vector<ANeuralNetworksOperationType> operationTypes;
+  std::string buildFailureReason;
+  int buildFailureSlot = startSlot;
   if (!buildModel(model, *compiled, slots, startSlot, endSlot,
                   externalInputs, numExternalInputs,
                   outputSlots, totalOutputSlots, totalSlots,
                   requestedOutputSlotIndices, numRequestedOutputs,
-                  operationSourceSlots)) {
-    return false;
+                  operationSourceSlots, &operationTypes,
+                  &buildFailureReason, &buildFailureSlot)) {
+    return failCompile(buildFailureSlot,
+                       buildFailureReason.empty() ? "NNAPI buildModel returned false" : buildFailureReason);
   }
   DSP_DIAG(COMPILE, "NNAPI_PHASE model_build_done seg[%d-%d] inputs=%d outputs=%d",
             startSlot, endSlot,
@@ -1666,7 +1708,10 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
              "NNAPI_DEVICE_COMPILE_REJECTED seg[%d-%d] required=%s reason=device_not_selected",
              startSlot, endSlot,
              requiredDeviceName_.empty() ? "first-accelerator-else-gpu" : requiredDeviceName_.c_str());
-    return false;
+    return failCompile(startSlot, "NNAPI required device not selected (" +
+                                      (requiredDeviceName_.empty() ? std::string("first-accelerator-else-gpu")
+                                                                   : requiredDeviceName_) +
+                                      ")");
   }
 
   const ANeuralNetworksDevice* devices[] = {requiredDevice_};
@@ -1675,7 +1720,7 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
     DSP_DIAG(COMPILE,
              "NNAPI_DEVICE_CLASSIFICATION_FAILED seg[%d-%d] reason=no_emitted_operations",
              startSlot, endSlot);
-    return false;
+    return failCompile(startSlot, "NNAPI model emitted 0 operations");
   }
   bool* supportedOperations = new bool[static_cast<size_t>(operationCount)]();
   result = ANeuralNetworksModel_getSupportedOperationsForDevices(
@@ -1686,16 +1731,27 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
              "NNAPI_DEVICE_CLASSIFICATION_FAILED seg[%d-%d] device=%s status=%s (%d)",
              startSlot, endSlot, selectedDeviceName_.c_str(),
              nnapiStatusName(result), result);
-    return false;
+    return failCompile(startSlot, "NNAPI getSupportedOperationsForDevices failed on device '" +
+                                      selectedDeviceName_ + "': " + nnapiStatusName(result) + " (" +
+                                      std::to_string(result) + ")");
   }
 
   int supportedCount = 0;
+  int firstUnsupportedSlot = startSlot;
+  std::vector<int32_t> unsupportedOpcodes;
   for (int operationIndex = 0; operationIndex < operationCount; ++operationIndex) {
     if (supportedOperations[operationIndex]) {
       ++supportedCount;
       continue;
     }
     const int slotIndex = operationSourceSlots[static_cast<size_t>(operationIndex)];
+    if (supportedCount == operationIndex) firstUnsupportedSlot = slotIndex;
+    if (static_cast<size_t>(operationIndex) < operationTypes.size()) {
+      const int32_t code = static_cast<int32_t>(operationTypes[static_cast<size_t>(operationIndex)]);
+      if (std::find(unsupportedOpcodes.begin(), unsupportedOpcodes.end(), code) == unsupportedOpcodes.end()) {
+        unsupportedOpcodes.push_back(code);
+      }
+    }
     DSP_DIAG(COMPILE,
              "NNAPI_DEVICE_UNSUPPORTED_OPERATION device=%s slot=%d op=%s",
              selectedDeviceName_.c_str(), slotIndex,
@@ -1707,20 +1763,31 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
            supportedCount, operationCount);
   delete[] supportedOperations;
   if (supportedCount != operationCount) {
-    return false;
+    std::string opcodes;
+    for (size_t k = 0; k < unsupportedOpcodes.size(); ++k) {
+      if (k != 0) opcodes += ',';
+      opcodes += std::to_string(unsupportedOpcodes[k]);
+    }
+    return failCompile(firstUnsupportedSlot,
+                       "NNAPI device '" + selectedDeviceName_ + "' supported " +
+                           std::to_string(supportedCount) + "/" + std::to_string(operationCount) +
+                           " ops [rejected_opcodes=" + opcodes + "]");
   }
 
   result = ANeuralNetworksCompilation_createForDevices(model, devices, 1, &compilation);
 #else
   DSP_DIAG(COMPILE, "NNAPI_DEVICE_COMPILE_REJECTED seg[%d-%d] reason=api_below_29", startSlot, endSlot);
-  return false;
+  return failCompile(startSlot, "NNAPI device compilation requires Android API >= 29");
 #endif
   if (result != ANEURALNETWORKS_NO_ERROR || !compilation) {
     DSP_DIAG(COMPILE,
              "NnapiGraphBackend: failed to create compilation for device '%s': %s (%d)",
              selectedDeviceName_.empty() ? "nnapi-default" : selectedDeviceName_.c_str(),
              nnapiStatusName(result), result);
-    return false;
+    return failCompile(startSlot, "NNAPI createForDevices failed on device '" +
+                                      (selectedDeviceName_.empty() ? std::string("nnapi-default")
+                                                                   : selectedDeviceName_) +
+                                      "': " + nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
   compiled->compilation = compilation;
 
@@ -1728,7 +1795,8 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
   if (result != ANEURALNETWORKS_NO_ERROR) {
     DSP_DIAG(COMPILE, "NNAPI compilation preference rejected preference=%d status=%s (%d)",
              compiled->compilationPreference, nnapiStatusName(result), result);
-    return false;
+    return failCompile(startSlot, "NNAPI setPreference(" + std::to_string(compiled->compilationPreference) +
+                                      ") failed: " + nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
 
   ReplayCacheEntry persistentCacheEntry;
@@ -1841,7 +1909,10 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
     DSP_DIAG(COMPILE,
              "NnapiGraphBackend: compilation finish failed: %s (%d)",
              nnapiStatusName(result), result);
-    return false;
+    return failCompile(startSlot, "NNAPI compilation finish failed on device '" +
+                                      (selectedDeviceName_.empty() ? std::string("nnapi-default")
+                                                                   : selectedDeviceName_) +
+                                      "': " + nnapiStatusName(result) + " (" + std::to_string(result) + ")");
   }
 
   compiled->valid = true;
@@ -1871,6 +1942,7 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
       compiled->compilationAudit.begin(), compiled->compilationAudit.end(),
       [](const CompilationAuditEntry& entry) { return entry.wasCompiled; });
   if (!completeAudit) {
+    lastCompilationAudit_.set(compiled->compilationAudit);
     DSP_DIAG(COMPILE,
              "NNAPI_COMPILATION_AUDIT_REJECTED device=%s seg[%d-%d] "
              "reason=uncovered_source_slot",
@@ -1908,7 +1980,7 @@ bool NnapiGraphBackend::compileSegmentImpl(const GraphBackendRequest* request,
              startSlot, endSlot,
              static_cast<unsigned long long>(cacheGenerationAtStart),
              static_cast<unsigned long long>(currentGeneration));
-    return false;
+    return failCompile(startSlot, "NNAPI artifact publication cancelled by concurrent cache invalidation");
   }
 
   if (persistentCacheConfigured) {

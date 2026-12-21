@@ -338,16 +338,17 @@ class NnapiGraphBackend : public GraphBackend {
                   int totalSlots,
                   const int* requestedOutputSlotIndices,
                   int numRequestedOutputs,
-                  std::vector<int>& operationSourceSlots);
+                  std::vector<int>& operationSourceSlots,
+                  std::vector<ANeuralNetworksOperationType>* operationTypes = nullptr,
+                  std::string* failureReason = nullptr,
+                  int* failureSlot = nullptr);
 
-  // Add an NDArray as an NNAPI operand, returning its operand index in
-  // *outIdx. If the array is non-contiguous, it will be dup()'d to a
-  // contiguous copy stored in contiguousCopies for lifetime management.
-  // Unsupported floating types (e.g. BFLOAT16) are promoted to FLOAT32.
-  // Unsupported non-floating types (e.g. INT64) fail the model build so the
-  // segment falls back instead of computing on silently converted values.
+  // Add an NDArray's tensor descriptor as an NNAPI operand, returning its
+  // operand index in *outIdx. Metadata-only: never reads or duplicates the
+  // array's backing storage (executeSegment handles live contiguity staging).
+  // Unsupported floating/non-floating types fail the model build cleanly so
+  // the segment is declined instead of computing on silently converted values.
   bool addOperand(ANeuralNetworksModel* model, NDArray* arr, uint32_t& nextOperand,
-                  std::vector<std::unique_ptr<NDArray>>& contiguousCopies,
                   uint32_t* outIdx);
 
   // The capability profile of the device resolveRequiredAcceleratorDevice()

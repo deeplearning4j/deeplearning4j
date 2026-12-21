@@ -199,6 +199,8 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -2578,6 +2580,36 @@ static bool nnapiPresentBf16Arguments(NnapiExprLane& lane) {
   return true;
 }
 
+namespace {
+
+struct NnapiSelectedDeviceState {
+  std::mutex mutex;
+  const ANeuralNetworksDevice* device = nullptr;
+  std::string name;
+};
+
+NnapiSelectedDeviceState& selectedDeviceState() {
+  static NnapiSelectedDeviceState state;
+  return state;
+}
+
+}  // namespace
+
+void setNnapiSelectedAcceleratorDevice(const ANeuralNetworksDevice* device,
+                                       const std::string& deviceName) {
+  auto& state = selectedDeviceState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  state.device = device;
+  state.name = deviceName;
+}
+
+const ANeuralNetworksDevice* nnapiSelectedAcceleratorDevice(std::string* outDeviceName) {
+  auto& state = selectedDeviceState();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (outDeviceName != nullptr) *outDeviceName = state.name;
+  return state.device;
+}
+
 std::vector<uint32_t> emitNnapiKernelDispatch(const kernelspec::RowDispatch& dispatch,
                                              const NnapiKernelExprContext& ctx,
                                              const std::vector<NnapiKernelExprValue>& inputs,
@@ -2658,6 +2690,8 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
     // buildModel's Phase 3 / identifyInputsAndOutputs twins: the operands an API operation writes, and the
     // disposable model's declared inputs. Without identified inputs every declared input is an unwritten
     // TEMPORARY_VARIABLE and ANeuralNetworksModel_finish rejects the model with BAD_DATA.
+    std::vector<int> operationSourceSlots;
+    std::vector<ANeuralNetworksOperationType> operationTypes;
     std::unordered_set<uint32_t> operationOutputs;
     std::vector<uint32_t> probeInputs;
     NnapiKernelExprContext ctx;
@@ -2666,6 +2700,8 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
     ctx.int32Pool = &int32Pool;
     ctx.floatPool = &floatPool;
     ctx.boolPool = &boolPool;
+    ctx.operationSourceSlots = &operationSourceSlots;
+    ctx.operationTypes = &operationTypes;
     ctx.operationOutputOperands = &operationOutputs;
     ctx.sourceSlot = -1;
 
@@ -2781,6 +2817,55 @@ kernelspec::ProbeResult NnapiExprLane::probeEmission(const kernelspec::KernelLan
                                 ", outputs=" + std::to_string(probeOutputs.size()) + ")";
         THROW_EXCEPTION(msg.c_str());
       }
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+      // Mirror compileSegmentImpl's device-support classification against the
+      // pinned NNAPI accelerator device (e.g. google-edgetpu) without invoking
+      // compilation. An op rejected by the selected device's NNAPI HAL driver
+      // is a hardware/driver capability limit, so probeEmission returns
+      // RouteVerdict::libraryLimit instead of admitting a segment that
+      // compileSegmentImpl would inevitably reject on getSupportedOperationsForDevices.
+      std::string selectedDeviceName;
+      const ANeuralNetworksDevice* selectedDevice = nnapiSelectedAcceleratorDevice(&selectedDeviceName);
+      if (selectedDevice != nullptr && !operationSourceSlots.empty()) {
+        const size_t opCount = operationSourceSlots.size();
+        std::unique_ptr<bool[]> supported(new bool[opCount]());
+        const ANeuralNetworksDevice* devices[] = {selectedDevice};
+        const int supportStatus = ANeuralNetworksModel_getSupportedOperationsForDevices(
+            model, devices, 1, supported.get());
+        if (supportStatus != ANEURALNETWORKS_NO_ERROR) {
+          throw NnapiLibraryLimit(
+              "NNAPI_DEVICE_CLASSIFICATION",
+              "NNAPI probe: getSupportedOperationsForDevices failed on device '" +
+                  (selectedDeviceName.empty() ? std::string("nnapi-selected") : selectedDeviceName) +
+                  "' (status=" + std::to_string(supportStatus) + ", ops=" + std::to_string(opCount) + ")");
+        }
+        size_t unsupportedCount = 0;
+        std::vector<int32_t> rejectedOpcodes;
+        for (size_t opIdx = 0; opIdx < opCount; ++opIdx) {
+          if (supported[opIdx]) continue;
+          ++unsupportedCount;
+          if (opIdx < operationTypes.size()) {
+            const int32_t code = static_cast<int32_t>(operationTypes[opIdx]);
+            if (std::find(rejectedOpcodes.begin(), rejectedOpcodes.end(), code) == rejectedOpcodes.end()) {
+              rejectedOpcodes.push_back(code);
+            }
+          }
+        }
+        if (unsupportedCount > 0) {
+          std::string opcodes;
+          for (size_t k = 0; k < rejectedOpcodes.size(); ++k) {
+            if (k != 0) opcodes += ',';
+            opcodes += std::to_string(rejectedOpcodes[k]);
+          }
+          throw NnapiLibraryLimit(
+              "NNAPI_DEVICE_UNSUPPORTED_OP",
+              "NNAPI device '" +
+                  (selectedDeviceName.empty() ? std::string("nnapi-selected") : selectedDeviceName) +
+                  "' rejected " + std::to_string(unsupportedCount) + "/" + std::to_string(opCount) +
+                  " emitted op(s) [opcodes=" + opcodes + "]");
+        }
+      }
+#endif
     }
   } catch (const NnapiLibraryLimit& e) {
     // Hard NNAPI NDK ABI ceiling (rank-4 limit or unsupported op/dtype tuple), not a lane defect.
