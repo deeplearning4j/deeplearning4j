@@ -221,7 +221,7 @@ static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongTy
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 template <bool ReturnSquare>
-__attribute__((noinline, cold, target("avx2,fma"))) static __m256 sbsAvx2SinSlowF32_(__m256 x) {
+__attribute__((noinline, target("avx2,fma"))) static __m256 sbsAvx2SinSlowF32_(__m256 x) {
   const __m256 vSignMask = _mm256_set1_ps(-0.0f);
   const __m256 absX = _mm256_andnot_ps(vSignMask, x);
   const int hugeOrNan = _mm256_movemask_ps(_mm256_cmp_ps(absX, _mm256_set1_ps(1.0e7f), _CMP_NLE_UQ));
@@ -2006,10 +2006,12 @@ struct CpuExecReclaimState {
   int execCount = -1;
   bool initialized = false;
   std::unordered_set<DataBuffer*> pinnedBuffers;
-  std::vector<int> liveDynamicSlots;
   std::vector<int> expiredDynamicSlots;
   std::vector<int> pendingPostSegmentExpire;
-  std::vector<uint8_t> slotDynState;  // 0=untracked, 1=live, 2=expired, 3=post_seg_expire
+  std::vector<uint8_t> slotDynState;  // 0=untracked, 1=live, 2=expired, 3=post_seg_expire, 4=waiting_on_live_buf
+  std::vector<DataBuffer*> slotTrackedBuf;
+  std::unordered_map<DataBuffer*, int> liveBufRefCount;
+  std::unordered_map<DataBuffer*, std::vector<int>> waitingOnLiveBuf;
   size_t lastDeferredCount = 0;
   int lastReclaimSyncedStep = -1;
 
@@ -2018,12 +2020,58 @@ struct CpuExecReclaimState {
     execCount = -1;
     initialized = false;
     pinnedBuffers.clear();
-    liveDynamicSlots.clear();
     expiredDynamicSlots.clear();
     pendingPostSegmentExpire.clear();
     slotDynState.clear();
+    slotTrackedBuf.clear();
+    liveBufRefCount.clear();
+    waitingOnLiveBuf.clear();
     lastDeferredCount = 0;
     lastReclaimSyncedStep = -1;
+  }
+
+  inline bool isBufLive(DataBuffer* db) const {
+    if (db == nullptr) return false;
+    auto it = liveBufRefCount.find(db);
+    return it != liveBufRefCount.end() && it->second > 0;
+  }
+
+  inline void markSlotLive(int si, DataBuffer* db, bool isPostSeg) {
+    slotDynState[si] = isPostSeg ? 3 : 1;
+    slotTrackedBuf[si] = db;
+    if (db != nullptr) {
+      ++liveBufRefCount[db];
+    }
+  }
+
+  inline void unmarkSlotLive(int si) {
+    DataBuffer* oldDb = slotTrackedBuf[si];
+    if (oldDb == nullptr) return;
+    slotTrackedBuf[si] = nullptr;
+    auto it = liveBufRefCount.find(oldDb);
+    if (it != liveBufRefCount.end()) {
+      if (--(it->second) <= 0) {
+        liveBufRefCount.erase(it);
+        auto wit = waitingOnLiveBuf.find(oldDb);
+        if (wit != waitingOnLiveBuf.end()) {
+          for (int wsi : wit->second) {
+            if (wsi >= 0 && wsi < static_cast<int>(slotDynState.size()) && slotDynState[wsi] == 4) {
+              slotDynState[wsi] = 2;
+              expiredDynamicSlots.push_back(wsi);
+            }
+          }
+          waitingOnLiveBuf.erase(wit);
+        }
+      }
+    }
+  }
+
+  inline void markSlotExpired(int si) {
+    if (slotTrackedBuf[si] != nullptr) {
+      unmarkSlotLive(si);
+    }
+    slotDynState[si] = 2;
+    expiredDynamicSlots.push_back(si);
   }
 };
 
@@ -2083,78 +2131,39 @@ void retireCpuExpiredSlotsImpl(
   }
   if (execState.expiredDynamicSlots.empty()) return;
 
-  thread_local std::vector<DataBuffer*> liveDynamicBuffers;
   thread_local std::vector<int> retireSlots;
   thread_local std::vector<NDArray*> retiringVec;
   thread_local std::vector<NDArray*> borrowers;
   thread_local std::vector<NDArray*> owners;
-  liveDynamicBuffers.clear();
   retireSlots.clear();
   retiringVec.clear();
   borrowers.clear();
   owners.clear();
 
-  // Compact liveDynamicSlots (typically ~10-40 live activation tensors)
-  for (size_t idx = 0; idx < execState.liveDynamicSlots.size();) {
-    const int si = execState.liveDynamicSlots[idx];
-    NDArray* arr = outputSlots[si];
-    if (arr == nullptr || execState.slotDynState[si] != 1) {
-      if (arr == nullptr && execState.slotDynState[si] == 1) {
-        execState.slotDynState[si] = 0;
-      }
-      execState.liveDynamicSlots[idx] = execState.liveDynamicSlots.back();
-      execState.liveDynamicSlots.pop_back();
-      continue;
-    }
-    if (arr->dataBuffer() != nullptr) {
-      liveDynamicBuffers.push_back(arr->dataBuffer());
-    }
-    ++idx;
-  }
-  // Pending post-segment slots remain live until commitPointerSnapshot finishes.
-  for (int psi : execState.pendingPostSegmentExpire) {
-    NDArray* arr = outputSlots[psi];
-    if (arr != nullptr && arr->dataBuffer() != nullptr) {
-      liveDynamicBuffers.push_back(arr->dataBuffer());
-    }
-  }
-  const bool sortLive = liveDynamicBuffers.size() > 16;
-  if (sortLive) std::sort(liveDynamicBuffers.begin(), liveDynamicBuffers.end());
-  auto isLiveDynBuf = [&](DataBuffer* db) -> bool {
-    if (sortLive) {
-      return std::binary_search(liveDynamicBuffers.begin(), liveDynamicBuffers.end(), db);
-    }
-    for (DataBuffer* ldb : liveDynamicBuffers) {
-      if (ldb == db) return true;
-    }
-    return false;
-  };
-
-  for (size_t idx = 0; idx < execState.expiredDynamicSlots.size();) {
-    const int si = execState.expiredDynamicSlots[idx];
+  // O(1)-amortized retirement: drain expiredDynamicSlots in one pass. Any expired slot whose
+  // DataBuffer* is still held by a live or post-segment-pending dynamic slot moves into
+  // waitingOnLiveBuf[db] (state 4) and is woken strictly when liveBufRefCount[db] drops to 0.
+  for (int si : execState.expiredDynamicSlots) {
+    if (execState.slotDynState[si] != 2) continue;
     NDArray* arr = outputSlots[si];
     if (arr == nullptr) {
       execState.slotDynState[si] = 0;
-      execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
-      execState.expiredDynamicSlots.pop_back();
       continue;
     }
     DataBuffer* db = arr->dataBuffer();
     if (db == nullptr || protectedWeightBuffers.count(db) != 0 || execState.pinnedBuffers.count(db) != 0) {
       execState.slotDynState[si] = 0;
-      execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
-      execState.expiredDynamicSlots.pop_back();
       continue;
     }
-    if (isLiveDynBuf(db)) {
-      ++idx;
+    if (execState.isBufLive(db)) {
+      execState.slotDynState[si] = 4;
+      execState.waitingOnLiveBuf[db].push_back(si);
       continue;
     }
     retireSlots.push_back(si);
     execState.slotDynState[si] = 0;
-    execState.expiredDynamicSlots[idx] = execState.expiredDynamicSlots.back();
-    execState.expiredDynamicSlots.pop_back();
   }
+  execState.expiredDynamicSlots.clear();
 
   if (retireSlots.empty()) return;
 
@@ -8907,7 +8916,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         if (arr != nullptr && arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
       }
       execState.slotDynState.assign(totalOutputSlots_, 0);
-      execState.liveDynamicSlots.reserve(64);
+      execState.slotTrackedBuf.assign(totalOutputSlots_, nullptr);
+      execState.liveBufRefCount.reserve(256);
+      execState.waitingOnLiveBuf.reserve(64);
       execState.expiredDynamicSlots.reserve(32);
       execState.pendingPostSegmentExpire.reserve(32);
       for (int si = 0; si < totalOutputSlots_; ++si) {
@@ -8915,8 +8926,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         if (arr == nullptr) continue;
         const int lu = cache.cpuLastUse[si];
         if (lu >= 0 && lu < numSlots_) {
-          execState.slotDynState[si] = 1;
-          execState.liveDynamicSlots.push_back(si);
+          execState.markSlotLive(si, arr->dataBuffer(), /*isPostSeg=*/false);
         } else if (arr->dataBuffer() != nullptr) {
           execState.pinnedBuffers.insert(arr->dataBuffer());
         }
@@ -10280,13 +10290,26 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (si < 0 || si >= totalOutputSlots_ || outputSlots_[si] == nullptr) return;
       if (deferCrossSegToPostCommit && cache.slotProducer[si] >= 0 &&
           cache.slotProducer[si] < seg.def.startSlot) {
-        if (execState.slotDynState[si] != 3) {
-          execState.slotDynState[si] = 3;
+        const uint8_t st = execState.slotDynState[si];
+        if (st != 3) {
+          DataBuffer* curDb = outputSlots_[si]->dataBuffer();
+          if (st == 1) {
+            if (execState.slotTrackedBuf[si] != curDb) {
+              execState.unmarkSlotLive(si);
+              execState.markSlotLive(si, curDb, /*isPostSeg=*/true);
+            } else {
+              execState.slotDynState[si] = 3;
+            }
+          } else {
+            execState.markSlotLive(si, curDb, /*isPostSeg=*/true);
+          }
           execState.pendingPostSegmentExpire.push_back(si);
         }
-      } else if (execState.slotDynState[si] != 2 && execState.slotDynState[si] != 3) {
-        execState.slotDynState[si] = 2;
-        execState.expiredDynamicSlots.push_back(si);
+      } else {
+        const uint8_t st = execState.slotDynState[si];
+        if (st != 2 && st != 3 && st != 4) {
+          execState.markSlotExpired(si);
+        }
       }
     };
     for (int ps = execState.lastReclaimSyncedStep + 1; ps <= cappedStep; ++ps) {
@@ -10296,14 +10319,23 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         if (arr == nullptr) return;
         const int lu = cache.cpuLastUse[si];
         if (lu < 0 || lu >= numSlots_) {
+          if (execState.slotTrackedBuf[si] != nullptr) {
+            execState.unmarkSlotLive(si);
+            execState.slotDynState[si] = 0;
+          }
           if (arr->dataBuffer() != nullptr) execState.pinnedBuffers.insert(arr->dataBuffer());
           return;
         }
         if (lu <= cappedStep) {
           enqueueExpiring(si);
-        } else if (execState.slotDynState[si] == 0) {
-          execState.slotDynState[si] = 1;
-          execState.liveDynamicSlots.push_back(si);
+        } else {
+          DataBuffer* curDb = arr->dataBuffer();
+          if (execState.slotDynState[si] == 0) {
+            execState.markSlotLive(si, curDb, /*isPostSeg=*/false);
+          } else if (execState.slotDynState[si] == 1 && execState.slotTrackedBuf[si] != curDb) {
+            execState.unmarkSlotLive(si);
+            execState.markSlotLive(si, curDb, /*isPostSeg=*/false);
+          }
         }
       };
       const auto& psSlot = slots_[ps];
@@ -10381,9 +10413,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (!startIsConv && !startIsLeaky && !startIsAdd) return false;
 
     // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
-    // (GEM_SLOT_BY_SLOT, or builds/modes with no resolvable graph backend candidate).
+    // (GEM_SLOT_BY_SLOT, or jitMode=off with no resolvable graph backend candidate).
     const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-                                getGraphBackendCandidates().empty();
+                                (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
     if (executeCount_ == 0 && !noGraphCompile) {
       return false;
     }
@@ -10985,7 +11017,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   auto tryRunSbsFusedNormEpilogue = [&](int sMean, int maxAllowedSlots, int* outConsumedSlots, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
     const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-                                getGraphBackendCandidates().empty();
+                                (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
         maxAllowedSlots < 5 || sMean < seg.def.startSlot || sMean + 4 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
@@ -11326,8 +11358,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
     const bool hasMeanSquare = (slots_[sMean + 2].ident.opName == "mean_square");
-    const int baseLen = hasMeanSquare ? 8 : 9;
-    if (maxAllowedSlots < baseLen || sMean + baseLen - 1 > seg.def.endSlot) {
+    const int bareLen = hasMeanSquare ? 6 : 7;
+    if (maxAllowedSlots < bareLen || sMean + bareLen - 1 > seg.def.endSlot) {
       return false;
     }
     const int sSub = sMean + 1;
@@ -11336,8 +11368,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const int sEps = sVar + 1;
     const int sSqrt = sVar + 2;
     const int sDiv = sVar + 3;
-    const int sScale = sVar + 4;
-    const int sShift = sVar + 5;
 
     if ((!hasMeanSquare && slots_[sVar].ident.opName != "reduce_mean") ||
         slots_[sSqrt].ident.opName != "sqrt") {
@@ -11345,12 +11375,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     const bool isDivOp = (slots_[sDiv].ident.opName == "divide" || slots_[sDiv].ident.opName == "realdiv");
-    if (!isDivOp || slots_[sScale].ident.opName != "multiply" || slots_[sShift].ident.opName != "add") {
+    if (!isDivOp) {
       return false;
     }
 
     if (slots_[sMean].fusedChain.isFusedChainTail) return false;
-    for (int s = sMean; s <= sShift; ++s) {
+    for (int s = sMean; s <= sDiv; ++s) {
       if (!slotEligible(s)) return false;
     }
 
@@ -11381,11 +11411,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const auto& wEps = slots_[sEps].wiring;
     const auto& wSqrt = slots_[sSqrt].wiring;
     const auto& wDiv = slots_[sDiv].wiring;
-    const auto& wScale = slots_[sScale].wiring;
-    const auto& wShift = slots_[sShift].wiring;
 
     if (wMean.numInputs < 1 || wSub.numInputs != 2 || wVar.numInputs < 1 ||
-        wSqrt.numInputs != 1 || wDiv.numInputs != 2 || wScale.numInputs != 2 || wShift.numInputs != 2) {
+        wSqrt.numInputs != 1 || wDiv.numInputs != 2) {
       return false;
     }
 
@@ -11397,8 +11425,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const int varEpsOut = wEps.outputSlotIndices[0];
     const int stdOut = wSqrt.outputSlotIndices[0];
     const int normOut = wDiv.outputSlotIndices[0];
-    const int t1Out = wScale.outputSlotIndices[0];
-    const int yOut = wShift.outputSlotIndices[0];
 
     int diffSqUses = 0;
     if (wSub.inputSourceIndices[0] != xSrc || wSub.inputSourceIndices[1] != meanOut ||
@@ -11431,23 +11457,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     if (!epsOk) return false;
 
-    int gammaSrc = -1;
-    if (wScale.inputSourceIndices[0] == normOut) gammaSrc = wScale.inputSourceIndices[1];
-    else if (wScale.inputSourceIndices[1] == normOut) gammaSrc = wScale.inputSourceIndices[0];
-    int betaSrc = -1;
-    if (wShift.inputSourceIndices[0] == t1Out) betaSrc = wShift.inputSourceIndices[1];
-    else if (wShift.inputSourceIndices[1] == t1Out) betaSrc = wShift.inputSourceIndices[0];
-    if (gammaSrc == -1 || betaSrc == -1) return false;
-
     ensureNormUseCount();
 
     // diffOut must ONLY be used by sSq/mean_square (diffSqUses) + sDiv (1).
-    // sqOut (when present), varEpsOut, normOut, t1Out must be single-use dead intermediates.
+    // sqOut (when present) and varEpsOut must be single-use dead intermediates.
     if (tlNormUse.useCount[static_cast<size_t>(diffOut)] != static_cast<uint32_t>(diffSqUses + 1) ||
         (!hasMeanSquare && tlNormUse.useCount[static_cast<size_t>(sqOut)] != 1) ||
-        tlNormUse.useCount[static_cast<size_t>(varEpsOut)] != 1 ||
-        tlNormUse.useCount[static_cast<size_t>(normOut)] != 1 ||
-        tlNormUse.useCount[static_cast<size_t>(t1Out)] != 1) {
+        tlNormUse.useCount[static_cast<size_t>(varEpsOut)] != 1) {
       return false;
     }
 
@@ -11473,16 +11489,52 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (rowLen <= 0 || totalElems <= 0 || (totalElems % rowLen) != 0) return false;
     const LongType numRows = totalElems / rowLen;
 
-    NDArray* gammaArr = planSourceArray(gammaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
-    NDArray* betaArr = planSourceArray(betaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+    // Optional affine tail: mul(normOut, gamma) -> add(t1Out, beta) when normOut is single-use.
+    // When absent (or CSE-shared across parallel MRF ResBlocks with useCount > 1), fuse bare InstanceNorm directly.
+    bool hasAffineTail = false;
+    int baseLen = bareLen;
+    int yOut = normOut;
+    NDArray* gammaArr = nullptr;
+    NDArray* betaArr = nullptr;
     SbsNormParamMode gammaMode = SbsNormParamMode::SCALAR;
     SbsNormParamMode betaMode = SbsNormParamMode::SCALAR;
-    if (!sbsClassifyNormParam(gammaArr, xArr, numRows, rowLen, gammaMode) ||
-        !sbsClassifyNormParam(betaArr, xArr, numRows, rowLen, betaMode)) {
-      return false;
+    if (maxAllowedSlots >= bareLen + 2 && sMean + bareLen + 1 <= seg.def.endSlot &&
+        tlNormUse.useCount[static_cast<size_t>(normOut)] == 1) {
+      const int sScale = sVar + 4;
+      const int sShift = sVar + 5;
+      if (slots_[sScale].ident.opName == "multiply" && slots_[sShift].ident.opName == "add" &&
+          slotEligible(sScale) && slotEligible(sShift)) {
+        const auto& wScale = slots_[sScale].wiring;
+        const auto& wShift = slots_[sShift].wiring;
+        if (wScale.numInputs == 2 && wShift.numInputs == 2) {
+          const int t1Out = wScale.outputSlotIndices[0];
+          int gammaSrc = -1;
+          if (wScale.inputSourceIndices[0] == normOut) gammaSrc = wScale.inputSourceIndices[1];
+          else if (wScale.inputSourceIndices[1] == normOut) gammaSrc = wScale.inputSourceIndices[0];
+          int betaSrc = -1;
+          if (wShift.inputSourceIndices[0] == t1Out) betaSrc = wShift.inputSourceIndices[1];
+          else if (wShift.inputSourceIndices[1] == t1Out) betaSrc = wShift.inputSourceIndices[0];
+          if (gammaSrc != -1 && betaSrc != -1 && tlNormUse.useCount[static_cast<size_t>(t1Out)] == 1) {
+            NDArray* gCand = planSourceArray(gammaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+            NDArray* bCand = planSourceArray(betaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+            SbsNormParamMode gMode = SbsNormParamMode::SCALAR;
+            SbsNormParamMode bMode = SbsNormParamMode::SCALAR;
+            if (sbsClassifyNormParam(gCand, xArr, numRows, rowLen, gMode) &&
+                sbsClassifyNormParam(bCand, xArr, numRows, rowLen, bMode)) {
+              hasAffineTail = true;
+              baseLen = bareLen + 2;
+              yOut = wShift.outputSlotIndices[0];
+              gammaArr = gCand;
+              betaArr = bCand;
+              gammaMode = gMode;
+              betaMode = bMode;
+            }
+          }
+        }
+      }
     }
 
-    // Try longest epilogue first: Snake1D (baseLen+5 slots) -> LeakyReLU (baseLen+1 slots) -> Affine (baseLen slots)
+    // Try longest epilogue first: Snake1D (baseLen+5 slots) -> LeakyReLU (baseLen+1 slots) -> Affine / Bare
     SbsNormEpilogueKind epKind = SbsNormEpilogueKind::AFFINE;
     int consumed = baseLen;
     int finalOutSlot = yOut;
@@ -11493,7 +11545,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     SbsNormParamMode invAlphaMode = SbsNormParamMode::SCALAR;
     bool snakeDiv = false;
 
-    if (maxAllowedSlots >= baseLen + 5 && sMean + baseLen + 4 <= seg.def.endSlot &&
+    if (hasAffineTail && maxAllowedSlots >= baseLen + 5 && sMean + baseLen + 4 <= seg.def.endSlot &&
         tlNormUse.useCount[static_cast<size_t>(yOut)] == 2) {
       const int sMulA = sMean + baseLen;
       const int sSin = sMean + baseLen + 1;
@@ -11556,7 +11608,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
-    } else if (maxAllowedSlots >= baseLen + 1 && sMean + baseLen <= seg.def.endSlot &&
+    } else if (hasAffineTail && maxAllowedSlots >= baseLen + 1 && sMean + baseLen <= seg.def.endSlot &&
                tlNormUse.useCount[static_cast<size_t>(yOut)] == 1 &&
                slots_[sMean + baseLen].ident.opName == "leakyrelu" && slotEligible(sMean + baseLen)) {
       const auto& wAct = slots_[sMean + baseLen].wiring;
@@ -11573,6 +11625,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     // Boundary guard: no FusionPass chain may start inside [sMean..sMean+consumed-1] and spill past it.
     if (sMean + consumed <= seg.def.endSlot && slots_[sMean + consumed].fusedChain.isFusedChainTail) {
       return false;
+    }
+
+    // When dynamic reclamation is inactive (e.g. REPLAYING phase of a replay-audited plan),
+    // do not skip intermediate slots whose outputSlots_ entry is still null (e.g. reclaimed on
+    // warmup exec=0/1 before replay began); letting one pass execute populates them so
+    // replay slot-visibility invariants hold, and subsequent replay passes fuse normally.
+    if (!reclaimCpuIntermediates) {
+      for (int s = sMean; s < sMean + consumed; ++s) {
+        const int osi = slots_[s].wiring.outputSlotIndices[0];
+        if (osi != finalOutSlot && osi >= 0 && osi < totalOutputSlots_ && outputSlots_[osi] == nullptr) {
+          return false;
+        }
+      }
     }
 
     const bool meanLiveOutside = (tlNormUse.useCount[static_cast<size_t>(meanOut)] > 1);
@@ -11681,7 +11746,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
     const DataBuffer* fDb = finalOutArr->dataBuffer();
-    if (fDb == nullptr || fDb == xArr->dataBuffer() || fDb == gammaArr->dataBuffer() || fDb == betaArr->dataBuffer() ||
+    if (fDb == nullptr || fDb == xArr->dataBuffer() ||
+        (gammaArr != nullptr && fDb == gammaArr->dataBuffer()) ||
+        (betaArr != nullptr && fDb == betaArr->dataBuffer()) ||
         (alphaArr != nullptr && fDb == alphaArr->dataBuffer()) ||
         (invAlphaArr != nullptr && fDb == invAlphaArr->dataBuffer()) ||
         (meanWritable && fDb == meanArr->dataBuffer()) ||
@@ -11690,14 +11757,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
 
+    static constexpr float kNormBareOne = 1.0f;
+    static constexpr float kNormBareZero = 0.0f;
     runSbsFusedNormEpilogueF32(
         static_cast<const float*>(xArr->buffer()),
         (meanWritable && meanLiveOutside) ? static_cast<float*>(meanArr->buffer()) : nullptr,
         (varWritable && varLiveOutside) ? static_cast<float*>(varArr->buffer()) : nullptr,
         (stdWritable && stdLiveOutside) ? static_cast<float*>(stdArr->buffer()) : nullptr,
         static_cast<float*>(finalOutArr->buffer()),
-        static_cast<const float*>(gammaArr->buffer()), gammaMode,
-        static_cast<const float*>(betaArr->buffer()), betaMode,
+        gammaArr != nullptr ? static_cast<const float*>(gammaArr->buffer()) : &kNormBareOne, gammaMode,
+        betaArr != nullptr ? static_cast<const float*>(betaArr->buffer()) : &kNormBareZero, betaMode,
         alphaArr != nullptr ? static_cast<const float*>(alphaArr->buffer()) : nullptr, alphaMode,
         invAlphaArr != nullptr ? static_cast<const float*>(invAlphaArr->buffer()) : nullptr, invAlphaMode,
         snakeDiv, epsVal, leakyAlpha, epKind, numRows, rowLen);
@@ -11721,8 +11790,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outLabel != nullptr) {
       *outLabel = (epKind == SbsNormEpilogueKind::AFFINE_SNAKE1D)
                       ? "fused:instancenorm_snake1d"
-                      : (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU ? "fused:instancenorm_leakyrelu"
-                                                                          : "fused:norm_affine");
+                      : (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU
+                             ? "fused:instancenorm_leakyrelu"
+                             : (hasAffineTail ? "fused:norm_affine" : "fused:instancenorm_bare"));
     }
     return true;
 #else
@@ -14262,8 +14332,7 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
       !tlCpuExecReclaimState.pendingPostSegmentExpire.empty()) {
     for (int psi : tlCpuExecReclaimState.pendingPostSegmentExpire) {
       if (psi >= 0 && psi < totalOutputSlots_ && tlCpuExecReclaimState.slotDynState[psi] == 3) {
-        tlCpuExecReclaimState.slotDynState[psi] = 2;
-        tlCpuExecReclaimState.expiredDynamicSlots.push_back(psi);
+        tlCpuExecReclaimState.markSlotExpired(psi);
       }
     }
     tlCpuExecReclaimState.pendingPostSegmentExpire.clear();

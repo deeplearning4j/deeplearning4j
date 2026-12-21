@@ -984,13 +984,13 @@ static __attribute__((target("avx2,fma"))) inline __m256 lstmAvx2TanhF32_(__m256
   return _mm256_or_ps(mag, signBit);
 }
 
-static __attribute__((target("avx2,fma"))) void lstmUpdateGatesAvx2_(
+static __attribute__((target("avx2,fma"))) void lstmUpdateGatesRangeAvx2_(
     const float* __restrict giRow, const float* __restrict gfRow, const float* __restrict gcRow,
     const float* __restrict goRow, const float* __restrict riRow, const float* __restrict rfRow,
     const float* __restrict rcRow, const float* __restrict roRow, float* __restrict cCur, float* __restrict hCur,
-    float* __restrict hOutRow, sd::LongType nOut, bool skipRec, bool accumulateOut) {
-  sd::LongType j = 0;
-  for (; j + 8 <= nOut; j += 8) {
+    float* __restrict hOutRow, sd::LongType jBegin, sd::LongType jEnd, bool skipRec, bool accumulateOut) {
+  sd::LongType j = jBegin;
+  for (; j + 8 <= jEnd; j += 8) {
     __m256 gi = _mm256_loadu_ps(giRow + j);
     __m256 gf = _mm256_loadu_ps(gfRow + j);
     __m256 gc = _mm256_loadu_ps(gcRow + j);
@@ -1015,7 +1015,7 @@ static __attribute__((target("avx2,fma"))) void lstmUpdateGatesAvx2_(
       _mm256_storeu_ps(hOutRow + j, hn);
     }
   }
-  for (; j < nOut; ++j) {
+  for (; j < jEnd; ++j) {
     const float gi = skipRec ? giRow[j] : (giRow[j] + riRow[j]);
     const float gf = skipRec ? gfRow[j] : (gfRow[j] + rfRow[j]);
     const float gc = skipRec ? gcRow[j] : (gcRow[j] + rcRow[j]);
@@ -1070,13 +1070,13 @@ static inline float32x4_t lstmNeonTanhF32_(float32x4_t x) {
   return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), signBit));
 }
 
-static void lstmUpdateGatesNeon_(
+static void lstmUpdateGatesRangeNeon_(
     const float* __restrict giRow, const float* __restrict gfRow, const float* __restrict gcRow,
     const float* __restrict goRow, const float* __restrict riRow, const float* __restrict rfRow,
     const float* __restrict rcRow, const float* __restrict roRow, float* __restrict cCur, float* __restrict hCur,
-    float* __restrict hOutRow, sd::LongType nOut, bool skipRec, bool accumulateOut) {
-  sd::LongType j = 0;
-  for (; j + 4 <= nOut; j += 4) {
+    float* __restrict hOutRow, sd::LongType jBegin, sd::LongType jEnd, bool skipRec, bool accumulateOut) {
+  sd::LongType j = jBegin;
+  for (; j + 4 <= jEnd; j += 4) {
     float32x4_t gi = vld1q_f32(giRow + j);
     float32x4_t gf = vld1q_f32(gfRow + j);
     float32x4_t gc = vld1q_f32(gcRow + j);
@@ -1098,7 +1098,7 @@ static void lstmUpdateGatesNeon_(
     if (accumulateOut) vst1q_f32(hOutRow + j, vaddq_f32(vld1q_f32(hOutRow + j), hn));
     else vst1q_f32(hOutRow + j, hn);
   }
-  for (; j < nOut; ++j) {
+  for (; j < jEnd; ++j) {
     const float gi = skipRec ? giRow[j] : (giRow[j] + riRow[j]);
     const float gf = skipRec ? gfRow[j] : (gfRow[j] + rfRow[j]);
     const float gc = skipRec ? gcRow[j] : (gcRow[j] + rcRow[j]);
@@ -1237,8 +1237,10 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   {
     const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const sd::LongType wxOpsTotal = static_cast<sd::LongType>(dirDim) * sL * fourOut * nIn;
+    const bool useWideWxPool = (wxOpsTotal >= 16777216);
+    const int wxPoolCap = useWideWxPool ? maxThreads : std::min(maxThreads, 8);
     const int tasksPerDir = (wxOpsTotal >= 65536 && fourOut >= 64)
-                                ? std::max(1, std::min(std::max(1, maxThreads / dirDim), static_cast<int>(fourOut / 32)))
+                                ? std::max(1, std::min(std::max(1, wxPoolCap / dirDim), static_cast<int>(fourOut / 32)))
                                 : 1;
     const int totalWxTasks = dirDim * tasksPerDir;
     std::atomic<bool> failed{false};
@@ -1278,9 +1280,9 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
         const sd::LongType g1 = (c->fourOut * (lt + 1)) / c->tasksPerDir;
         if (g0 < g1) (*c->fn)(d, g0, g1);
       };
-      ranPar = (wxOpsTotal >= 524288)
+      ranPar = useWideWxPool
                    ? sd::detail::tryRunCpuWideSpinTasks(totalWxTasks, taskFn, &ctx)
-                   : sd::detail::tryRunCpuDecodeSpinTasks(std::min(totalWxTasks, 8), taskFn, &ctx);
+                   : sd::detail::tryRunCpuDecodeSpinTasks(totalWxTasks, taskFn, &ctx);
     }
     if (!ranPar) {
       for (int d = 0; d < dirDim; ++d) runWxSlice(d, 0, fourOut);
@@ -1394,13 +1396,13 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     const bool accumulateOut = (directionMode == 2 && d == 1);
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     if (useAvx2Fma) {
-      lstmUpdateGatesAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut,
-                           skipRec, accumulateOut);
+      lstmUpdateGatesRangeAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, 0,
+                                nOut, skipRec, accumulateOut);
       return;
     }
 #elif defined(__aarch64__)
-    lstmUpdateGatesNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, nOut, skipRec,
-                         accumulateOut);
+    lstmUpdateGatesRangeNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, 0,
+                              nOut, skipRec, accumulateOut);
     return;
 #endif
     if (skipRec) {
