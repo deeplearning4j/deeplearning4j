@@ -829,7 +829,27 @@ static __attribute__((target("avx2"))) void oneDnnDeconv1dWriteInteriorR2Avx2_(
   LongType j = jBegin;
   const __m256 vZero = _mm256_setzero_ps();
   const __m256 vBias = _mm256_set1_ps(bVal);
-  if (sW == 4) {
+  auto storePair64 = [](float* dst, __m128 v, bool hiHalf) {
+    const __m128i vi = _mm_castps_si128(v);
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), hiHalf ? _mm_srli_si128(vi, 8) : vi);
+  };
+  if (sW == 2) {
+    for (; j + 8 <= jEnd; j += 8) {
+      __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
+                                _mm256_loadu_ps(colCh + 2 * tw + j - 1));
+      __m256 a1 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 1 * tw + j)),
+                                _mm256_loadu_ps(colCh + 3 * tw + j - 1));
+      if (fuseBias) {
+        a0 = _mm256_add_ps(a0, vBias);
+        a1 = _mm256_add_ps(a1, vBias);
+      }
+      const __m256 u0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 u1 = _mm256_unpackhi_ps(a0, a1);
+      float* dst = outRow + (iw0 + j) * 2 - pW;
+      _mm256_storeu_ps(dst + 0, _mm256_permute2f128_ps(u0, u1, 0x20));
+      _mm256_storeu_ps(dst + 8, _mm256_permute2f128_ps(u0, u1, 0x31));
+    }
+  } else if (sW == 4) {
     for (; j + 8 <= jEnd; j += 8) {
       __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
                                 _mm256_loadu_ps(colCh + 4 * tw + j - 1));
@@ -858,6 +878,60 @@ static __attribute__((target("avx2"))) void oneDnnDeconv1dWriteInteriorR2Avx2_(
       _mm256_storeu_ps(dst + 8, _mm256_permute2f128_ps(r2, r3, 0x20));
       _mm256_storeu_ps(dst + 16, _mm256_permute2f128_ps(r0, r1, 0x31));
       _mm256_storeu_ps(dst + 24, _mm256_permute2f128_ps(r2, r3, 0x31));
+    }
+  } else if (sW == 6) {
+    for (; j + 8 <= jEnd; j += 8) {
+      __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
+                                _mm256_loadu_ps(colCh + 6 * tw + j - 1));
+      __m256 a1 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 1 * tw + j)),
+                                _mm256_loadu_ps(colCh + 7 * tw + j - 1));
+      __m256 a2 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 2 * tw + j)),
+                                _mm256_loadu_ps(colCh + 8 * tw + j - 1));
+      __m256 a3 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 3 * tw + j)),
+                                _mm256_loadu_ps(colCh + 9 * tw + j - 1));
+      __m256 a4 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 4 * tw + j)),
+                                _mm256_loadu_ps(colCh + 10 * tw + j - 1));
+      __m256 a5 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 5 * tw + j)),
+                                _mm256_loadu_ps(colCh + 11 * tw + j - 1));
+      if (fuseBias) {
+        a0 = _mm256_add_ps(a0, vBias);
+        a1 = _mm256_add_ps(a1, vBias);
+        a2 = _mm256_add_ps(a2, vBias);
+        a3 = _mm256_add_ps(a3, vBias);
+        a4 = _mm256_add_ps(a4, vBias);
+        a5 = _mm256_add_ps(a5, vBias);
+      }
+      const __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 r0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 r1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 r2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 r3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 p0 = _mm256_unpacklo_ps(a4, a5);
+      const __m256 p1 = _mm256_unpackhi_ps(a4, a5);
+      const __m128 p0lo = _mm256_castps256_ps128(p0);
+      const __m128 p1lo = _mm256_castps256_ps128(p1);
+      const __m128 p0hi = _mm256_extractf128_ps(p0, 1);
+      const __m128 p1hi = _mm256_extractf128_ps(p1, 1);
+      float* dst = outRow + (iw0 + j) * 6 - pW;
+      _mm_storeu_ps(dst + 0, _mm256_castps256_ps128(r0));
+      storePair64(dst + 4, p0lo, false);
+      _mm_storeu_ps(dst + 6, _mm256_castps256_ps128(r1));
+      storePair64(dst + 10, p0lo, true);
+      _mm_storeu_ps(dst + 12, _mm256_castps256_ps128(r2));
+      storePair64(dst + 16, p1lo, false);
+      _mm_storeu_ps(dst + 18, _mm256_castps256_ps128(r3));
+      storePair64(dst + 22, p1lo, true);
+      _mm_storeu_ps(dst + 24, _mm256_extractf128_ps(r0, 1));
+      storePair64(dst + 28, p0hi, false);
+      _mm_storeu_ps(dst + 30, _mm256_extractf128_ps(r1, 1));
+      storePair64(dst + 34, p0hi, true);
+      _mm_storeu_ps(dst + 36, _mm256_extractf128_ps(r2, 1));
+      storePair64(dst + 40, p1hi, false);
+      _mm_storeu_ps(dst + 42, _mm256_extractf128_ps(r3, 1));
+      storePair64(dst + 46, p1hi, true);
     }
   } else if (sW == 8) {
     for (; j + 8 <= jEnd; j += 8) {
@@ -915,6 +989,83 @@ static __attribute__((target("avx2"))) void oneDnnDeconv1dWriteInteriorR2Avx2_(
       _mm256_storeu_ps(dst + 48, _mm256_permute2f128_ps(lr2, hr2, 0x31));
       _mm256_storeu_ps(dst + 56, _mm256_permute2f128_ps(lr3, hr3, 0x31));
     }
+  } else if (sW == 10) {
+    for (; j + 8 <= jEnd; j += 8) {
+      __m256 a0 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 0 * tw + j)),
+                                _mm256_loadu_ps(colCh + 10 * tw + j - 1));
+      __m256 a1 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 1 * tw + j)),
+                                _mm256_loadu_ps(colCh + 11 * tw + j - 1));
+      __m256 a2 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 2 * tw + j)),
+                                _mm256_loadu_ps(colCh + 12 * tw + j - 1));
+      __m256 a3 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 3 * tw + j)),
+                                _mm256_loadu_ps(colCh + 13 * tw + j - 1));
+      __m256 a4 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 4 * tw + j)),
+                                _mm256_loadu_ps(colCh + 14 * tw + j - 1));
+      __m256 a5 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 5 * tw + j)),
+                                _mm256_loadu_ps(colCh + 15 * tw + j - 1));
+      __m256 a6 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 6 * tw + j)),
+                                _mm256_loadu_ps(colCh + 16 * tw + j - 1));
+      __m256 a7 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 7 * tw + j)),
+                                _mm256_loadu_ps(colCh + 17 * tw + j - 1));
+      __m256 a8 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 8 * tw + j)),
+                                _mm256_loadu_ps(colCh + 18 * tw + j - 1));
+      __m256 a9 = _mm256_add_ps(_mm256_add_ps(vZero, _mm256_loadu_ps(colCh + 9 * tw + j)),
+                                _mm256_loadu_ps(colCh + 19 * tw + j - 1));
+      if (fuseBias) {
+        a0 = _mm256_add_ps(a0, vBias);
+        a1 = _mm256_add_ps(a1, vBias);
+        a2 = _mm256_add_ps(a2, vBias);
+        a3 = _mm256_add_ps(a3, vBias);
+        a4 = _mm256_add_ps(a4, vBias);
+        a5 = _mm256_add_ps(a5, vBias);
+        a6 = _mm256_add_ps(a6, vBias);
+        a7 = _mm256_add_ps(a7, vBias);
+        a8 = _mm256_add_ps(a8, vBias);
+        a9 = _mm256_add_ps(a9, vBias);
+      }
+      const __m256 lt0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 lt1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 lt2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 lt3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 lr0 = _mm256_shuffle_ps(lt0, lt2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 lr1 = _mm256_shuffle_ps(lt0, lt2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 lr2 = _mm256_shuffle_ps(lt1, lt3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 lr3 = _mm256_shuffle_ps(lt1, lt3, _MM_SHUFFLE(3, 2, 3, 2));
+
+      const __m256 ht0 = _mm256_unpacklo_ps(a4, a5);
+      const __m256 ht1 = _mm256_unpackhi_ps(a4, a5);
+      const __m256 ht2 = _mm256_unpacklo_ps(a6, a7);
+      const __m256 ht3 = _mm256_unpackhi_ps(a6, a7);
+      const __m256 hr0 = _mm256_shuffle_ps(ht0, ht2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 hr1 = _mm256_shuffle_ps(ht0, ht2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 hr2 = _mm256_shuffle_ps(ht1, ht3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 hr3 = _mm256_shuffle_ps(ht1, ht3, _MM_SHUFFLE(3, 2, 3, 2));
+
+      const __m256 p0 = _mm256_unpacklo_ps(a8, a9);
+      const __m256 p1 = _mm256_unpackhi_ps(a8, a9);
+      const __m128 p0lo = _mm256_castps256_ps128(p0);
+      const __m128 p1lo = _mm256_castps256_ps128(p1);
+      const __m128 p0hi = _mm256_extractf128_ps(p0, 1);
+      const __m128 p1hi = _mm256_extractf128_ps(p1, 1);
+
+      float* dst = outRow + (iw0 + j) * 10 - pW;
+      _mm256_storeu_ps(dst + 0, _mm256_permute2f128_ps(lr0, hr0, 0x20));
+      storePair64(dst + 8, p0lo, false);
+      _mm256_storeu_ps(dst + 10, _mm256_permute2f128_ps(lr1, hr1, 0x20));
+      storePair64(dst + 18, p0lo, true);
+      _mm256_storeu_ps(dst + 20, _mm256_permute2f128_ps(lr2, hr2, 0x20));
+      storePair64(dst + 28, p1lo, false);
+      _mm256_storeu_ps(dst + 30, _mm256_permute2f128_ps(lr3, hr3, 0x20));
+      storePair64(dst + 38, p1lo, true);
+      _mm256_storeu_ps(dst + 40, _mm256_permute2f128_ps(lr0, hr0, 0x31));
+      storePair64(dst + 48, p0hi, false);
+      _mm256_storeu_ps(dst + 50, _mm256_permute2f128_ps(lr1, hr1, 0x31));
+      storePair64(dst + 58, p0hi, true);
+      _mm256_storeu_ps(dst + 60, _mm256_permute2f128_ps(lr2, hr2, 0x31));
+      storePair64(dst + 68, p1hi, false);
+      _mm256_storeu_ps(dst + 70, _mm256_permute2f128_ps(lr3, hr3, 0x31));
+      storePair64(dst + 78, p1hi, true);
+    }
   }
   for (; j < jEnd; ++j) {
     float* dst = outRow + (iw0 + j) * sW - pW;
@@ -935,14 +1086,14 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
                                                  LongType iw0, LongType sW, LongType pW, LongType jBegin, LongType jEnd,
                                                  bool fuseBias, float bVal) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-  if ((sW == 4 || sW == 8) && (jEnd - jBegin) >= 8 && oneDnnConvCpuHasAvx2()) {
+  if ((sW == 2 || sW == 4 || sW == 6 || sW == 8 || sW == 10) && (jEnd - jBegin) >= 8 && oneDnnConvCpuHasAvx2()) {
     oneDnnDeconv1dWriteInteriorR2Avx2_(outRow, colCh, tw, iw0, sW, pW, jBegin, jEnd, fuseBias, bVal);
     return;
   }
 #endif
   LongType j = jBegin;
 #if defined(__aarch64__)
-  if (sW == 4 || sW == 8) {
+  if (sW == 2 || sW == 4 || sW == 6 || sW == 8 || sW == 10) {
     const float32x4_t vZero = vdupq_n_f32(0.0f);
     const float32x4_t vBias = vdupq_n_f32(bVal);
     auto transpose4x4 = [](float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t r3,
@@ -956,7 +1107,18 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
       c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
       c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
     };
-    if (sW == 4) {
+    if (sW == 2) {
+      for (; j + 4 <= jEnd; j += 4) {
+        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 2 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 3 * tw + j - 1));
+        if (fuseBias) {
+          a0 = vaddq_f32(a0, vBias);
+          a1 = vaddq_f32(a1, vBias);
+        }
+        float32x4x2_t pair = {{a0, a1}};
+        vst2q_f32(outRow + (iw0 + j) * 2 - pW, pair);
+      }
+    } else if (sW == 4) {
       for (; j + 4 <= jEnd; j += 4) {
         float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 4 * tw + j - 1));
         float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 5 * tw + j - 1));
@@ -976,7 +1138,37 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
         vst1q_f32(dst + 8, o2);
         vst1q_f32(dst + 12, o3);
       }
-    } else {
+    } else if (sW == 6) {
+      for (; j + 4 <= jEnd; j += 4) {
+        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 6 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 7 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 8 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 9 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
+        if (fuseBias) {
+          a0 = vaddq_f32(a0, vBias);
+          a1 = vaddq_f32(a1, vBias);
+          a2 = vaddq_f32(a2, vBias);
+          a3 = vaddq_f32(a3, vBias);
+          a4 = vaddq_f32(a4, vBias);
+          a5 = vaddq_f32(a5, vBias);
+        }
+        float32x4_t o0, o1, o2, o3;
+        transpose4x4(a0, a1, a2, a3, o0, o1, o2, o3);
+        const float32x4_t p0 = vzip1q_f32(a4, a5);
+        const float32x4_t p1 = vzip2q_f32(a4, a5);
+        float* dst = outRow + (iw0 + j) * 6 - pW;
+        vst1q_f32(dst + 0, o0);
+        vst1_f32(dst + 4, vget_low_f32(p0));
+        vst1q_f32(dst + 6, o1);
+        vst1_f32(dst + 10, vget_high_f32(p0));
+        vst1q_f32(dst + 12, o2);
+        vst1_f32(dst + 16, vget_low_f32(p1));
+        vst1q_f32(dst + 18, o3);
+        vst1_f32(dst + 22, vget_high_f32(p1));
+      }
+    } else if (sW == 8) {
       for (; j + 4 <= jEnd; j += 4) {
         float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 8 * tw + j - 1));
         float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 9 * tw + j - 1));
@@ -1008,6 +1200,49 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
         vst1q_f32(dst + 20, hi2);
         vst1q_f32(dst + 24, lo3);
         vst1q_f32(dst + 28, hi3);
+      }
+    } else {
+      for (; j + 4 <= jEnd; j += 4) {
+        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 12 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 13 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 14 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 15 * tw + j - 1));
+        float32x4_t a6 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 6 * tw + j)), vld1q_f32(colCh + 16 * tw + j - 1));
+        float32x4_t a7 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 7 * tw + j)), vld1q_f32(colCh + 17 * tw + j - 1));
+        float32x4_t a8 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 8 * tw + j)), vld1q_f32(colCh + 18 * tw + j - 1));
+        float32x4_t a9 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 9 * tw + j)), vld1q_f32(colCh + 19 * tw + j - 1));
+        if (fuseBias) {
+          a0 = vaddq_f32(a0, vBias);
+          a1 = vaddq_f32(a1, vBias);
+          a2 = vaddq_f32(a2, vBias);
+          a3 = vaddq_f32(a3, vBias);
+          a4 = vaddq_f32(a4, vBias);
+          a5 = vaddq_f32(a5, vBias);
+          a6 = vaddq_f32(a6, vBias);
+          a7 = vaddq_f32(a7, vBias);
+          a8 = vaddq_f32(a8, vBias);
+          a9 = vaddq_f32(a9, vBias);
+        }
+        float32x4_t lo0, lo1, lo2, lo3, hi0, hi1, hi2, hi3;
+        transpose4x4(a0, a1, a2, a3, lo0, lo1, lo2, lo3);
+        transpose4x4(a4, a5, a6, a7, hi0, hi1, hi2, hi3);
+        const float32x4_t p0 = vzip1q_f32(a8, a9);
+        const float32x4_t p1 = vzip2q_f32(a8, a9);
+        float* dst = outRow + (iw0 + j) * 10 - pW;
+        vst1q_f32(dst + 0, lo0);
+        vst1q_f32(dst + 4, hi0);
+        vst1_f32(dst + 8, vget_low_f32(p0));
+        vst1q_f32(dst + 10, lo1);
+        vst1q_f32(dst + 14, hi1);
+        vst1_f32(dst + 18, vget_high_f32(p0));
+        vst1q_f32(dst + 20, lo2);
+        vst1q_f32(dst + 24, hi2);
+        vst1_f32(dst + 28, vget_low_f32(p1));
+        vst1q_f32(dst + 30, lo3);
+        vst1q_f32(dst + 34, hi3);
+        vst1_f32(dst + 38, vget_high_f32(p1));
       }
     }
   }

@@ -75,6 +75,7 @@
 #endif
 #endif
 #include <helpers/MmulHelper.h>
+#include <helpers/reshapeCopy.h>
 #include <helpers/ShapeUtils.h>
 #include <system/Environment.h>
 #include <memory>
@@ -193,17 +194,59 @@ static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongTy
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-__attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinF32(__m256 x) {
+template <bool ReturnSquare>
+__attribute__((noinline, cold, target("avx2,fma"))) static __m256 sbsAvx2SinSlowF32_(__m256 x) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  const int hugeOrNan = _mm256_movemask_ps(_mm256_cmp_ps(absX, _mm256_set1_ps(1.0e7f), _CMP_NLE_UQ));
+  if (__builtin_expect(hugeOrNan != 0, 0)) {
+    alignas(32) float inArr[8];
+    alignas(32) float outArr[8];
+    _mm256_store_ps(inArr, x);
+    for (int k = 0; k < 8; ++k) {
+      const float sv = std::sin(inArr[k]);
+      outArr[k] = ReturnSquare ? (sv * sv) : sv;
+    }
+    return _mm256_load_ps(outArr);
+  }
+  const __m256d xLo = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+  const __m256d xHi = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+  const __m256d v2OverPiD = _mm256_set1_pd(0.636619772367581343075535053490057448);
+  const __m256d yLo = _mm256_round_pd(_mm256_mul_pd(xLo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d yHi = _mm256_round_pd(_mm256_mul_pd(xHi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d pi2HiD = _mm256_set1_pd(1.570796326734125614166259765625);
+  const __m256d pi2LoD = _mm256_set1_pd(6.07710050650619224932e-11);
+  const __m256d rLo = _mm256_fnmadd_pd(yLo, pi2LoD, _mm256_fnmadd_pd(yLo, pi2HiD, xLo));
+  const __m256d rHi = _mm256_fnmadd_pd(yHi, pi2LoD, _mm256_fnmadd_pd(yHi, pi2HiD, xHi));
+  const __m256 r = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(rLo)), _mm256_cvtpd_ps(rHi), 1);
+  const __m256i q = _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(yLo)), _mm256_cvtpd_epi32(yHi), 1);
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
+  sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.6666654611e-1f));
+  const __m256 sinR = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), sp, r);
+  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
+  cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(4.166664568298827e-2f));
+  const __m256 r4 = _mm256_mul_ps(r2, r2);
+  const __m256 cosR = _mm256_fmadd_ps(r4, cp, _mm256_fnmadd_ps(_mm256_set1_ps(0.5f), r2, _mm256_set1_ps(1.0f)));
+  const __m256i oddMask = _mm256_slli_epi32(q, 31);
+  const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(oddMask));
+  if constexpr (ReturnSquare) {
+    return _mm256_mul_ps(res, res);
+  }
+  const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
+  return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+template <bool ReturnSquare>
+__attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinCoreF32(__m256 x) {
   const __m256 vSignMask = _mm256_set1_ps(-0.0f);
   const __m256 absX = _mm256_andnot_ps(vSignMask, x);
   const __m256 vLimit = _mm256_set1_ps(8192.0f);
   const int slowMask = _mm256_movemask_ps(_mm256_cmp_ps(absX, vLimit, _CMP_NLE_UQ));
   if (__builtin_expect(slowMask != 0, 0)) {
-    alignas(32) float inArr[8];
-    alignas(32) float outArr[8];
-    _mm256_store_ps(inArr, x);
-    for (int k = 0; k < 8; ++k) outArr[k] = std::sin(inArr[k]);
-    return _mm256_load_ps(outArr);
+    return sbsAvx2SinSlowF32_<ReturnSquare>(x);
   }
   const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
   const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -226,8 +269,19 @@ __attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinF32(__m256 x)
   const __m256 cosR = _mm256_fmadd_ps(r4, cp, _mm256_fnmadd_ps(_mm256_set1_ps(0.5f), r2, _mm256_set1_ps(1.0f)));
   const __m256i oddMask = _mm256_slli_epi32(q, 31);
   const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(oddMask));
+  if constexpr (ReturnSquare) {
+    return _mm256_mul_ps(res, res);
+  }
   const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
   return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+__attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinF32(__m256 x) {
+  return sbsAvx2SinCoreF32<false>(x);
+}
+
+__attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinSqF32(__m256 x) {
+  return sbsAvx2SinCoreF32<true>(x);
 }
 
 __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
@@ -310,8 +364,8 @@ __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
       for (; j + 8 <= rowLen; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
         const __m256 y = _mm256_fmadd_ps(d, vScale, vBias);
-        const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-        const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
+        const __m256 s2 = sbsAvx2SinSqF32(_mm256_mul_ps(y, vAlpha));
+        const __m256 out = _mm256_fmadd_ps(s2, vInvAlpha, y);
         _mm256_storeu_ps(outr + j, out);
       }
       for (; j < rowLen; ++j) {
@@ -385,25 +439,45 @@ __attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
   }
 }
 #elif defined(__aarch64__)
-static inline float32x4_t sbsNeonSinF32(float32x4_t x) {
+template <bool ReturnSquare>
+static inline float32x4_t sbsNeonSinCoreF32(float32x4_t x) {
   const float32x4_t vAbs = vabsq_f32(x);
   const uint32x4_t vBad = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(8192.0f)), vmvnq_u32(vceqq_f32(x, x)));
-  if (vmaxvq_u32(vBad) != 0) {
-    alignas(16) float in[4], out[4];
-    vst1q_f32(in, x);
-    for (int i = 0; i < 4; ++i) out[i] = std::sin(in[i]);
-    return vld1q_f32(out);
+  int32x4_t qInt;
+  float32x4_t r;
+  if (__builtin_expect(vmaxvq_u32(vBad) != 0, 0)) {
+    const uint32x4_t vBadBig = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(1.0e7f)), vmvnq_u32(vceqq_f32(x, x)));
+    if (__builtin_expect(vmaxvq_u32(vBadBig) != 0, 0)) {
+      alignas(16) float in[4], out[4];
+      vst1q_f32(in, x);
+      for (int i = 0; i < 4; ++i) {
+        const float sv = std::sin(in[i]);
+        out[i] = ReturnSquare ? (sv * sv) : sv;
+      }
+      return vld1q_f32(out);
+    }
+    const float64x2_t xLo = vcvt_f64_f32(vget_low_f32(vAbs));
+    const float64x2_t xHi = vcvt_f64_f32(vget_high_f32(vAbs));
+    const float64x2_t vInvPi2D = vdupq_n_f64(0.636619772367581343075535053490057448);
+    const float64x2_t yLo = vrndnq_f64(vmulq_f64(xLo, vInvPi2D));
+    const float64x2_t yHi = vrndnq_f64(vmulq_f64(xHi, vInvPi2D));
+    const float64x2_t pi2HiD = vdupq_n_f64(1.570796326734125614166259765625);
+    const float64x2_t pi2LoD = vdupq_n_f64(6.07710050650619224932e-11);
+    const float64x2_t rLo = vfmsq_f64(vfmsq_f64(xLo, yLo, pi2HiD), yLo, pi2LoD);
+    const float64x2_t rHi = vfmsq_f64(vfmsq_f64(xHi, yHi, pi2HiD), yHi, pi2LoD);
+    r = vcombine_f32(vcvt_f32_f64(rLo), vcvt_f32_f64(rHi));
+    qInt = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(yLo)), vmovn_s64(vcvtnq_s64_f64(yHi)));
+  } else {
+    const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
+    const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
+    const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
+    qInt = vcvtnq_s32_f32(vmulq_f32(vAbs, vInvPi2));
+    const float32x4_t qf = vcvtq_f32_s32(qInt);
+    r = vfmsq_f32(vAbs, qf, vPi2Hi);
+    r = vfmsq_f32(r, qf, vPi2Lo);
+    r = vfmsq_f32(r, qf, vPi2Lo2);
   }
-  const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
-  const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
-  const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
-  const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
-  const float32x4_t vSign = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000U)));
-  const int32x4_t qInt = vcvtnq_s32_f32(vmulq_f32(vAbs, vInvPi2));
-  const float32x4_t qf = vcvtq_f32_s32(qInt);
-  float32x4_t r = vfmsq_f32(vAbs, qf, vPi2Hi);
-  r = vfmsq_f32(r, qf, vPi2Lo);
-  r = vfmsq_f32(r, qf, vPi2Lo2);
   const float32x4_t r2 = vmulq_f32(r, r);
   float32x4_t ps = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), r2, vdupq_n_f32(-1.9515295891e-4f));
   ps = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), r2, ps);
@@ -413,8 +487,20 @@ static inline float32x4_t sbsNeonSinF32(float32x4_t x) {
   const float32x4_t cosPoly = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), r2, vdupq_n_f32(0.5f)), vmulq_f32(r2, r2), pc);
   const uint32x4_t useCos = vtstq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(1U));
   const float32x4_t mag = vbslq_f32(useCos, cosPoly, sinPoly);
+  if constexpr (ReturnSquare) {
+    return vmulq_f32(mag, mag);
+  }
+  const float32x4_t vSign = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000U)));
   const uint32x4_t negMask = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(2U)), 30);
   return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag), veorq_u32(vreinterpretq_u32_f32(vSign), negMask)));
+}
+
+static inline float32x4_t sbsNeonSinF32(float32x4_t x) {
+  return sbsNeonSinCoreF32<false>(x);
+}
+
+static inline float32x4_t sbsNeonSinSqF32(float32x4_t x) {
+  return sbsNeonSinCoreF32<true>(x);
 }
 
 static void sbsFusedNormEpilogueRowsNeon(
@@ -507,10 +593,18 @@ static void sbsFusedNormEpilogueRowsNeon(
                                     : ((invAlphaMode == SbsNormParamMode::SCALAR) ? invAlpha[0] : invAlpha[r]);
         const float32x4_t vAlpha = vdupq_n_f32(a);
         const float32x4_t vInvAlpha = vdupq_n_f32(invA);
+        for (; j + 8 <= rowLen; j += 8) {
+          const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
+          const float32x4_t s2_0 = sbsNeonSinSqF32(vmulq_f32(y0, vAlpha));
+          const float32x4_t s2_1 = sbsNeonSinSqF32(vmulq_f32(y1, vAlpha));
+          vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
+          vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
+        }
         for (; j + 4 <= rowLen; j += 4) {
           const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
-          const float32x4_t s = sbsNeonSinF32(vmulq_f32(y, vAlpha));
-          vst1q_f32(outr + j, vfmaq_f32(y, vmulq_f32(s, s), vInvAlpha));
+          const float32x4_t s2 = sbsNeonSinSqF32(vmulq_f32(y, vAlpha));
+          vst1q_f32(outr + j, vfmaq_f32(y, s2, vInvAlpha));
         }
         for (; j < rowLen; ++j) {
           const float y = xr[j] * scale + bias;
@@ -726,8 +820,8 @@ __attribute__((target("avx2,fma"))) static void sbsFusedAffineSnake1dRowsAvx2(
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 xv = _mm256_loadu_ps(xr + j);
           const __m256 y = _mm256_fmadd_ps(xv, vG, vB);
-          const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-          const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
+          const __m256 s2 = sbsAvx2SinSqF32(_mm256_mul_ps(y, vAlpha));
+          const __m256 out = _mm256_fmadd_ps(s2, vInvAlpha, y);
           _mm256_storeu_ps(outr + j, out);
         }
         for (; j < rowLen; ++j) {
@@ -738,8 +832,8 @@ __attribute__((target("avx2,fma"))) static void sbsFusedAffineSnake1dRowsAvx2(
       } else {
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 y = _mm256_loadu_ps(xr + j);
-          const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-          const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
+          const __m256 s2 = sbsAvx2SinSqF32(_mm256_mul_ps(y, vAlpha));
+          const __m256 out = _mm256_fmadd_ps(s2, vInvAlpha, y);
           _mm256_storeu_ps(outr + j, out);
         }
         for (; j < rowLen; ++j) {
@@ -815,11 +909,23 @@ static void sbsFusedAffineSnake1dRowsNeon(
       const float32x4_t vAlpha = vdupq_n_f32(a);
       const float32x4_t vInvAlpha = vdupq_n_f32(invA);
       sd::LongType j = 0;
+      for (; j + 8 <= rowLen; j += 8) {
+        float32x4_t y0 = vld1q_f32(xr + j);
+        float32x4_t y1 = vld1q_f32(xr + j + 4);
+        if (hasAffine) {
+          y0 = vfmaq_f32(vB, y0, vG);
+          y1 = vfmaq_f32(vB, y1, vG);
+        }
+        const float32x4_t s2_0 = sbsNeonSinSqF32(vmulq_f32(y0, vAlpha));
+        const float32x4_t s2_1 = sbsNeonSinSqF32(vmulq_f32(y1, vAlpha));
+        vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
+        vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
+      }
       for (; j + 4 <= rowLen; j += 4) {
         float32x4_t y = vld1q_f32(xr + j);
-        if (hasAffine) y = vaddq_f32(vmulq_f32(y, vG), vB);
-        const float32x4_t s = sbsNeonSinF32(vmulq_f32(y, vAlpha));
-        vst1q_f32(outr + j, vaddq_f32(y, vmulq_f32(vmulq_f32(s, s), vInvAlpha)));
+        if (hasAffine) y = vfmaq_f32(vB, y, vG);
+        const float32x4_t s2 = sbsNeonSinSqF32(vmulq_f32(y, vAlpha));
+        vst1q_f32(outr + j, vfmaq_f32(y, s2, vInvAlpha));
       }
       for (; j < rowLen; ++j) {
         const float y = hasAffine ? (xr[j] * g + b) : xr[j];
@@ -1016,6 +1122,12 @@ static void sbsLeakyReluRangeNeon(
 
 static void sbsSinRangeNeon(const float* x, float* z, sd::LongType start, sd::LongType stop) {
   sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    const float32x4_t r0 = sbsNeonSinF32(vld1q_f32(x + i));
+    const float32x4_t r1 = sbsNeonSinF32(vld1q_f32(x + i + 4));
+    vst1q_f32(z + i, r0);
+    vst1q_f32(z + i + 4, r1);
+  }
   for (; i + 4 <= stop; i += 4) {
     vst1q_f32(z + i, sbsNeonSinF32(vld1q_f32(x + i)));
   }
@@ -2320,7 +2432,6 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           }
         }
       } else if (c0 == 'r' && (slot.ident.opName == "reshape_no_copy" || slot.ident.opName == "reshape") &&
-                 in0->ordering() == 'c' && shape::isDenseRowMajor(in0->shapeInfo()) &&
                  in0->rankOf() >= 1 && in0->lengthOf() > 1 &&
                  (slot.args.numBArgs == 0 || (slot.args.bArgs != nullptr && !slot.args.bArgs[0]))) {
         LongType reqDims[SD_MAX_RANK];
@@ -2369,10 +2480,95 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             }
           }
           if (validDims) {
-            if (installViewOutput(in0, in0Src, outRank, reqDims, nullptr, 'c',
-                                  /*denseC=*/true, 0)) {
-              return true;
+            if (in0->ordering() == 'c' && shape::isDenseRowMajor(in0->shapeInfo())) {
+              if (installViewOutput(in0, in0Src, outRank, reqDims, nullptr, 'c',
+                                    /*denseC=*/true, 0)) {
+                return true;
+              }
             }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+            else if (!in0->isS() && !in0->hasPaddedBuffer() &&
+                     in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr) {
+              // Non-dense C-order reshape copy (e.g. Piper 6x encoder attention permute -> reshape_no_copy):
+              // reuse dense C output from CpuSbsReusePool + SIMD tiled transpose copy directly,
+              // bypassing Context/calculateOutputShape/DelegatedOp allocation overhead.
+              const DataType outDt = in0->dataType();
+              NDArray* outArr = outputSlots[outSi];
+              bool ready = false;
+              if (outArr != nullptr) {
+                const bool ownWritable =
+                    !outArr->isView() &&
+                    outArr->dataBuffer() != nullptr && outArr->dataBuffer()->primary() != nullptr &&
+                    outArr->dataBuffer() != in0->dataBuffer() &&
+                    outArr->dataType() == outDt && outArr->ordering() == 'c' &&
+                    outArr->rankOf() == outRank && shape::isDenseRowMajor(outArr->shapeInfo()) &&
+                    (slotOwnership == nullptr ||
+                     slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+                     slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+                if (ownWritable) {
+                  const LongType* exDims = shape::shapeOf(outArr->shapeInfo());
+                  ready = true;
+                  for (int d = 0; d < outRank; ++d) {
+                    if (exDims[d] != reqDims[d]) { ready = false; break; }
+                  }
+                }
+              } else {
+                const LongType* wantShape = nullptr;
+                if (!slot.shapeCache.cachedOutputShapes.empty()) {
+                  const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+                  if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                      ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
+                      shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
+                    const LongType* cDims = shape::shapeOf(cached);
+                    bool match = true;
+                    for (int d = 0; d < outRank; ++d) {
+                      if (cDims[d] != reqDims[d]) { match = false; break; }
+                    }
+                    if (match) wantShape = cached;
+                  }
+                }
+                if (wantShape == nullptr) {
+                  wantShape = ConstantShapeHelper::getInstance().createShapeInfo(outDt, 'c', outRank, reqDims);
+                }
+                if (wantShape != nullptr) {
+                  outArr = takeFromCpuSbsReusePool(wantShape, outDt, false);
+                  if (outArr == nullptr) {
+                    outArr = new NDArray(const_cast<LongType*>(wantShape), outDt, true,
+                                         LaunchContext::defaultContext(), false);
+                  }
+                  if (outArr != nullptr && outArr->dataBuffer() != nullptr &&
+                      outArr->dataBuffer()->primary() != nullptr &&
+                      outArr->dataBuffer() != in0->dataBuffer()) {
+                    plan->writeOutputSlot(outSi, outArr, "normal-alloc-output");
+                    if (slot.shapeCache.cachedOutputShapes.empty()) {
+                      slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+                    } else {
+                      slot.shapeCache.cachedOutputShapes[0] = wantShape;
+                    }
+                    if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
+                      contextPool[targetSlotIdx]->setOutputArray(0, outArr);
+                    }
+                    if (updateOwnershipNow && slotOwnership != nullptr) {
+                      resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+                      auto& info = slotOwnership[outSi];
+                      info.deviceId = outArr->dataBuffer()->deviceId();
+                      info.ownership = BufferOwnership::SLOT_OWNED;
+                      info.parentSlotIdx = -1;
+                      info.dataBuffer = outArr->dataBuffer();
+                    }
+                    ready = true;
+                  }
+                }
+              }
+              if (ready) {
+                sd::ops::helpers::writeReshapedElements(in0, outArr, 'c');
+                outArr->tickWriteHost();
+                dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                slot.bumpGeneration();
+                return true;
+              }
+            }
+#endif
           }
         }
       }
@@ -3082,7 +3278,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
           !x->hasPaddedBuffer() && !w->hasPaddedBuffer() && !b->hasPaddedBuffer()) {
         const LongType wK = bTrans ? w->sizeAt(1) : w->sizeAt(0);
         const LongType N = bTrans ? w->sizeAt(0) : w->sizeAt(1);
-        const bool biasOk = (b->rankOf() == 1 && b->sizeAt(0) == N && (N <= 1 || b->strideAt(0) == 1));
+        const bool biasOk = (b->lengthOf() == N && shape::isDenseRowMajor(b->shapeInfo()));
         const int xRank = x->rankOf();
         const bool isRank2 = (xRank == 2 && x->sizeAt(0) >= 1 && x->sizeAt(1) == wK);
         const bool isRank3 = (xRank == 3 && x->sizeAt(0) >= 1 && x->sizeAt(1) >= 1 && x->sizeAt(2) == wK);
@@ -3115,6 +3311,48 @@ static bool tryExecuteCpuInlineElemFastSlot(
     }
   }
 #endif
+  if (DSP_DIAG_ENABLED(TIMING) && slotIdx >= 439 &&
+      (slot.ident.opName == "xw_plus_b" || slot.ident.opName == "sin" || slot.ident.opName == "add")) {
+    static std::atomic<int> missLogCount{0};
+    if (missLogCount.load(std::memory_order_relaxed) < 32) {
+      NDArray* in0 = (slot.wiring.numInputs >= 1) ? resolveInput(0) : nullptr;
+      NDArray* in1 = (slot.wiring.numInputs >= 2) ? resolveInput(1) : nullptr;
+      NDArray* in2 = (slot.wiring.numInputs >= 3) ? resolveInput(2) : nullptr;
+      NDArray* outCur = outputSlots[outSi];
+      const bool outPrimOk = (outCur == nullptr || (outCur->dataBuffer() != nullptr && outCur->dataBuffer()->primary() != nullptr));
+      const LongType l0 = (in0 != nullptr) ? in0->lengthOf() : -1;
+      const LongType l1 = (in1 != nullptr) ? in1->lengthOf() : -1;
+      if (outPrimOk &&
+          (slot.ident.opName == "xw_plus_b" ||
+           (slot.ident.opName == "sin" && l0 >= 4096) ||
+           (slot.ident.opName == "add" && (l0 >= 16384 || l1 >= 16384 || (slotIdx >= 508 && slotIdx <= 601))))) {
+        if (missLogCount.fetch_add(1, std::memory_order_relaxed) < 32) {
+          const int ownVal = (slotOwnership != nullptr) ? static_cast<int>(slotOwnership[outSi].ownership) : -1;
+          const LongType ia0 = (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr) ? slot.args.iArgs[0] : -99;
+          const LongType ia1 = (slot.args.numIArgs > 1 && slot.args.iArgs != nullptr) ? slot.args.iArgs[1] : -99;
+          const LongType ia2 = (slot.args.numIArgs > 2 && slot.args.iArgs != nullptr) ? slot.args.iArgs[2] : -99;
+          DSP_DIAG(TIMING,
+                   "cpu_inline_elem_miss slot=%d op=%s inN=%d i=(%lld,%lld,%lld) tN=%d "
+                   "dt=(%d,%d,%d) rank=(%d,%d,%d) len=(%lld,%lld) dense=(%d,%d) outNull=%d outView=%d own=%d",
+                   slotIdx, slot.ident.opName.c_str(), slot.wiring.numInputs,
+                   static_cast<long long>(ia0), static_cast<long long>(ia1), static_cast<long long>(ia2),
+                   slot.args.numTArgs,
+                   in0 != nullptr ? static_cast<int>(in0->dataType()) : -1,
+                   in1 != nullptr ? static_cast<int>(in1->dataType()) : -1,
+                   in2 != nullptr ? static_cast<int>(in2->dataType()) : -1,
+                   in0 != nullptr ? in0->rankOf() : -1,
+                   in1 != nullptr ? in1->rankOf() : -1,
+                   in2 != nullptr ? in2->rankOf() : -1,
+                   static_cast<long long>(l0), static_cast<long long>(l1),
+                   (in0 != nullptr && !in0->isEmpty() && shape::isDenseRowMajor(in0->shapeInfo())) ? 1 : 0,
+                   (in1 != nullptr && !in1->isEmpty() && shape::isDenseRowMajor(in1->shapeInfo())) ? 1 : 0,
+                   outCur == nullptr ? 1 : 0,
+                   (outCur != nullptr && outCur->isView()) ? 1 : 0,
+                   ownVal);
+        }
+      }
+    }
+  }
   return false;
 }
 #endif
