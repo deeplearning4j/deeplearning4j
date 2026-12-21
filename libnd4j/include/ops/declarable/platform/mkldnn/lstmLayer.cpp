@@ -1237,7 +1237,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   {
     const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const sd::LongType wxOpsTotal = static_cast<sd::LongType>(dirDim) * sL * fourOut * nIn;
-    const bool useWideWxPool = (wxOpsTotal >= 16777216);
+    const bool useWideWxPool = (wxOpsTotal >= 4194304);
     const int wxPoolCap = useWideWxPool ? maxThreads : std::min(maxThreads, 8);
     const int tasksPerDir = (wxOpsTotal >= 65536 && fourOut >= 64)
                                 ? std::max(1, std::min(std::max(1, wxPoolCap / dirDim), static_cast<int>(fourOut / 32)))
@@ -1323,7 +1323,10 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   float* wrPackedBase = nullptr;
   bool needPackWr = false;
   if (usePackedWr) {
-    const bool wrIsConst = (Wr->dataBuffer() != nullptr && Wr->dataBuffer()->isConstant);
+    const bool wrIsConst =
+        (Wr->dataBuffer() != nullptr &&
+         (Wr->dataBuffer()->isConstant ||
+          sd::graph::isSealedFrozenConstantBuffer(Wr->dataBuffer(), Wr->dataBuffer()->contentGeneration())));
     if (wrIsConst) {
       struct LstmPackedWrCacheKey_ {
         const float* ptr;
