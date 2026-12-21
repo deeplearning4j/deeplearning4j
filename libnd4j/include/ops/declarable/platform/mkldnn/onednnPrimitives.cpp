@@ -3197,16 +3197,16 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
 
               const LongType totalMacs = totalBatch * M * N * K;
               const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
-              const bool useWidePool = (totalMacs >= 33554432LL);
+              const bool useWidePool = (totalMacs >= 4194304LL);
               const int poolCap =
                   useWidePool ? std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()))
                               : std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
               const int maxWorkers = (totalMacs < 32768LL) ? 1 : poolCap;
 
               LongType mTile = M;
-              if (maxWorkers > 1 && totalBatch < maxWorkers && M >= 64) {
+              if (maxWorkers > 1 && totalBatch < maxWorkers && M >= 32) {
                 const LongType wantMTiles = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
-                mTile = std::max<LongType>(32, (M + wantMTiles - 1) / wantMTiles);
+                mTile = std::max<LongType>(16, (M + wantMTiles - 1) / wantMTiles);
               }
               const LongType mTiles = (M + mTile - 1) / mTile;
               const LongType totalTasks = totalBatch * mTiles;

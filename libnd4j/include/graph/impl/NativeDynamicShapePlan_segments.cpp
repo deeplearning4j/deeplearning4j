@@ -1096,105 +1096,131 @@ static void sbsRunSinF32(const float* x, float* z, sd::LongType len) {
 enum class SbsAdd3ScaleMode : uint8_t { NONE = 0, MUL = 1, DIV = 2 };
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-__attribute__((target("avx2"))) static void sbsAdd3RangeAvx2(
+template <SbsAdd3ScaleMode Mode, bool ApplyLeaky>
+static SD_INLINE __attribute__((target("avx2"))) __m256 sbsAdd3FinishAvx2(
+    __m256 s, __m256 vScale, __m256 vZero, __m256 vAlpha) {
+  if constexpr (Mode == SbsAdd3ScaleMode::MUL) {
+    s = _mm256_mul_ps(s, vScale);
+  } else if constexpr (Mode == SbsAdd3ScaleMode::DIV) {
+    s = _mm256_div_ps(s, vScale);
+  }
+  if constexpr (ApplyLeaky) {
+    s = _mm256_blendv_ps(s, _mm256_mul_ps(s, vAlpha), _mm256_cmp_ps(s, vZero, _CMP_LT_OQ));
+  }
+  return s;
+}
+
+template <SbsAdd3ScaleMode Mode, bool ApplyLeaky>
+__attribute__((target("avx2"))) static void sbsAdd3RangeAvx2Kernel(
     const float* a, const float* b, const float* c, float* z,
-    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale) {
+    sd::LongType start, sd::LongType stop, float scale, float leakyAlpha) {
+  const __m256 vScale = _mm256_set1_ps(scale);
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vAlpha = _mm256_set1_ps(leakyAlpha);
   sd::LongType i = start;
-  if (scaleMode == SbsAdd3ScaleMode::NONE) {
-    for (; i + 32 <= stop; i += 32) {
-      const __m256 s0 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i));
-      const __m256 s1 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8));
-      const __m256 s2 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16));
-      const __m256 s3 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24));
-      _mm256_storeu_ps(z + i, s0);
-      _mm256_storeu_ps(z + i + 8, s1);
-      _mm256_storeu_ps(z + i + 16, s2);
-      _mm256_storeu_ps(z + i + 24, s3);
-    }
-    for (; i + 8 <= stop; i += 8) {
-      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)));
-    }
-    for (; i < stop; ++i) z[i] = (a[i] + b[i]) + c[i];
-  } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
-    const __m256 vScale = _mm256_set1_ps(scale);
-    for (; i + 32 <= stop; i += 32) {
-      const __m256 s0 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale);
-      const __m256 s1 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8)), vScale);
-      const __m256 s2 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16)), vScale);
-      const __m256 s3 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24)), vScale);
-      _mm256_storeu_ps(z + i, s0);
-      _mm256_storeu_ps(z + i + 8, s1);
-      _mm256_storeu_ps(z + i + 16, s2);
-      _mm256_storeu_ps(z + i + 24, s3);
-    }
-    for (; i + 8 <= stop; i += 8) {
-      _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale));
-    }
-    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+  for (; i + 32 <= stop; i += 32) {
+    const __m256 s0 = sbsAdd3FinishAvx2<Mode, ApplyLeaky>(
+        _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)),
+        vScale, vZero, vAlpha);
+    const __m256 s1 = sbsAdd3FinishAvx2<Mode, ApplyLeaky>(
+        _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8)),
+        vScale, vZero, vAlpha);
+    const __m256 s2 = sbsAdd3FinishAvx2<Mode, ApplyLeaky>(
+        _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16)),
+        vScale, vZero, vAlpha);
+    const __m256 s3 = sbsAdd3FinishAvx2<Mode, ApplyLeaky>(
+        _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24)),
+        vScale, vZero, vAlpha);
+    _mm256_storeu_ps(z + i, s0);
+    _mm256_storeu_ps(z + i + 8, s1);
+    _mm256_storeu_ps(z + i + 16, s2);
+    _mm256_storeu_ps(z + i + 24, s3);
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, sbsAdd3FinishAvx2<Mode, ApplyLeaky>(
+        _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)),
+        vScale, vZero, vAlpha));
+  }
+  for (; i < stop; ++i) {
+    float v = (a[i] + b[i]) + c[i];
+    if constexpr (Mode == SbsAdd3ScaleMode::MUL) v *= scale;
+    else if constexpr (Mode == SbsAdd3ScaleMode::DIV) v /= scale;
+    if constexpr (ApplyLeaky) v = (v < 0.0f) ? (v * leakyAlpha) : v;
+    z[i] = v;
+  }
+}
+
+static void sbsAdd3RangeAvx2(
+    const float* a, const float* b, const float* c, float* z,
+    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale,
+    bool applyLeakyRelu, float leakyAlpha) {
+  if (!applyLeakyRelu) {
+    if (scaleMode == SbsAdd3ScaleMode::NONE) sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::NONE, false>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else if (scaleMode == SbsAdd3ScaleMode::MUL) sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::MUL, false>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::DIV, false>(a, b, c, z, start, stop, scale, leakyAlpha);
   } else {
-    const __m256 vScale = _mm256_set1_ps(scale);
-    for (; i + 32 <= stop; i += 32) {
-      const __m256 s0 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale);
-      const __m256 s1 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8)), vScale);
-      const __m256 s2 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16)), vScale);
-      const __m256 s3 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24)), vScale);
-      _mm256_storeu_ps(z + i, s0);
-      _mm256_storeu_ps(z + i + 8, s1);
-      _mm256_storeu_ps(z + i + 16, s2);
-      _mm256_storeu_ps(z + i + 24, s3);
-    }
-    for (; i + 8 <= stop; i += 8) {
-      _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale));
-    }
-    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+    if (scaleMode == SbsAdd3ScaleMode::NONE) sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::NONE, true>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else if (scaleMode == SbsAdd3ScaleMode::MUL) sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::MUL, true>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else sbsAdd3RangeAvx2Kernel<SbsAdd3ScaleMode::DIV, true>(a, b, c, z, start, stop, scale, leakyAlpha);
   }
 }
 #elif defined(__aarch64__)
+template <SbsAdd3ScaleMode Mode, bool ApplyLeaky>
+static void sbsAdd3RangeNeonKernel(
+    const float* a, const float* b, const float* c, float* z,
+    sd::LongType start, sd::LongType stop, float scale, float leakyAlpha) {
+  const float32x4_t vScale = vdupq_n_f32(scale);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vAlpha = vdupq_n_f32(leakyAlpha);
+  auto finishVec = [&](float32x4_t s) -> float32x4_t {
+    if constexpr (Mode == SbsAdd3ScaleMode::MUL) {
+      s = vmulq_f32(s, vScale);
+    } else if constexpr (Mode == SbsAdd3ScaleMode::DIV) {
+      s = vdivq_f32(s, vScale);
+    }
+    if constexpr (ApplyLeaky) {
+      s = vbslq_f32(vcltq_f32(s, vZero), vmulq_f32(s, vAlpha), s);
+    }
+    return s;
+  };
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    vst1q_f32(z + i, finishVec(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i))));
+    vst1q_f32(z + i + 4, finishVec(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4))));
+    vst1q_f32(z + i + 8, finishVec(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8))));
+    vst1q_f32(z + i + 12, finishVec(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12))));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, finishVec(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i))));
+  }
+  for (; i < stop; ++i) {
+    float v = (a[i] + b[i]) + c[i];
+    if constexpr (Mode == SbsAdd3ScaleMode::MUL) v *= scale;
+    else if constexpr (Mode == SbsAdd3ScaleMode::DIV) v /= scale;
+    if constexpr (ApplyLeaky) v = (v < 0.0f) ? (v * leakyAlpha) : v;
+    z[i] = v;
+  }
+}
+
 static void sbsAdd3RangeNeon(
     const float* a, const float* b, const float* c, float* z,
-    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale) {
-  sd::LongType i = start;
-  if (scaleMode == SbsAdd3ScaleMode::NONE) {
-    for (; i + 16 <= stop; i += 16) {
-      vst1q_f32(z + i, vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)));
-      vst1q_f32(z + i + 4, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)));
-      vst1q_f32(z + i + 8, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)));
-      vst1q_f32(z + i + 12, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)));
-    }
-    for (; i + 4 <= stop; i += 4) {
-      vst1q_f32(z + i, vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)));
-    }
-    for (; i < stop; ++i) z[i] = (a[i] + b[i]) + c[i];
-  } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
-    const float32x4_t vScale = vdupq_n_f32(scale);
-    for (; i + 16 <= stop; i += 16) {
-      vst1q_f32(z + i, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
-      vst1q_f32(z + i + 4, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)), vScale));
-      vst1q_f32(z + i + 8, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)), vScale));
-      vst1q_f32(z + i + 12, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)), vScale));
-    }
-    for (; i + 4 <= stop; i += 4) {
-      vst1q_f32(z + i, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
-    }
-    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale,
+    bool applyLeakyRelu, float leakyAlpha) {
+  if (!applyLeakyRelu) {
+    if (scaleMode == SbsAdd3ScaleMode::NONE) sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::NONE, false>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else if (scaleMode == SbsAdd3ScaleMode::MUL) sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::MUL, false>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::DIV, false>(a, b, c, z, start, stop, scale, leakyAlpha);
   } else {
-    const float32x4_t vScale = vdupq_n_f32(scale);
-    for (; i + 16 <= stop; i += 16) {
-      vst1q_f32(z + i, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
-      vst1q_f32(z + i + 4, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)), vScale));
-      vst1q_f32(z + i + 8, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)), vScale));
-      vst1q_f32(z + i + 12, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)), vScale));
-    }
-    for (; i + 4 <= stop; i += 4) {
-      vst1q_f32(z + i, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
-    }
-    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+    if (scaleMode == SbsAdd3ScaleMode::NONE) sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::NONE, true>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else if (scaleMode == SbsAdd3ScaleMode::MUL) sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::MUL, true>(a, b, c, z, start, stop, scale, leakyAlpha);
+    else sbsAdd3RangeNeonKernel<SbsAdd3ScaleMode::DIV, true>(a, b, c, z, start, stop, scale, leakyAlpha);
   }
 }
 #endif
 
 static void sbsRunAdd3F32(const float* a, const float* b, const float* c, float* z,
-                          sd::LongType len, SbsAdd3ScaleMode scaleMode, float scale) {
+                          sd::LongType len, SbsAdd3ScaleMode scaleMode, float scale,
+                          bool applyLeakyRelu = false, float leakyAlpha = 0.0f) {
   if (len <= 0) return;
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   static const bool useAvx2 = __builtin_cpu_supports("avx2");
@@ -1204,22 +1230,44 @@ static void sbsRunAdd3F32(const float* a, const float* b, const float* c, float*
   auto runRange = [&](sd::LongType s, sd::LongType e) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     if (useAvx2) {
-      sbsAdd3RangeAvx2(a, b, c, z, s, e, scaleMode, scale);
+      sbsAdd3RangeAvx2(a, b, c, z, s, e, scaleMode, scale, applyLeakyRelu, leakyAlpha);
       return;
     }
 #elif defined(__aarch64__)
-    sbsAdd3RangeNeon(a, b, c, z, s, e, scaleMode, scale);
+    sbsAdd3RangeNeon(a, b, c, z, s, e, scaleMode, scale, applyLeakyRelu, leakyAlpha);
     return;
 #endif
-    if (scaleMode == SbsAdd3ScaleMode::NONE) {
-      PRAGMA_OMP_SIMD
-      for (sd::LongType i = s; i < e; ++i) z[i] = (a[i] + b[i]) + c[i];
-    } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
-      PRAGMA_OMP_SIMD
-      for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+    if (!applyLeakyRelu) {
+      if (scaleMode == SbsAdd3ScaleMode::NONE) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = (a[i] + b[i]) + c[i];
+      } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+      } else {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+      }
     } else {
-      PRAGMA_OMP_SIMD
-      for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+      if (scaleMode == SbsAdd3ScaleMode::NONE) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) {
+          float v = (a[i] + b[i]) + c[i];
+          z[i] = (v < 0.0f) ? (v * leakyAlpha) : v;
+        }
+      } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) {
+          float v = ((a[i] + b[i]) + c[i]) * scale;
+          z[i] = (v < 0.0f) ? (v * leakyAlpha) : v;
+        }
+      } else {
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) {
+          float v = ((a[i] + b[i]) + c[i]) / scale;
+          z[i] = (v < 0.0f) ? (v * leakyAlpha) : v;
+        }
+      }
     }
   };
   if (len >= 65536) {
@@ -6960,26 +7008,26 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   // Dynamic intermediate reclamation nulls outputSlots_[si] and deletes or
-  // LIFO-pools uncolored buffers after last use. That churns buffer addresses
-  // on every execution, preventing SHAPES_FROZEN -> REPLAYING convergence for
-  // EMULATED_REPLAY segments (whose pointer-stability gate checks
-  // computeSegmentInputAddrKeyPortable + !needsArgRefresh()) and breaking
-  // REPLAYING slot visibility. Once a replay-capable plan freezes shapes
-  // (SHAPES_FROZEN or REPLAYING), DspBufferColorMap handles static intermediate
-  // reuse with fixed addresses; restrict dynamic reclamation to unfrozen
-  // (SLOT_BY_SLOT) passes or explicitly non-replaying modes.
+  // LIFO-pools uncolored buffers after last use. For capturable EMULATED_REPLAY
+  // segments once a replay-capable plan freezes shapes (SHAPES_FROZEN or REPLAYING),
+  // cross-segment input/output addresses MUST stay stable so
+  // computeSegmentInputAddrKeyPortable + !needsArgRefresh() converge to REPLAYING
+  // and REPLAYING segment outputs stay visible. Rather than disabling reclamation
+  // globally (which leaks 550+ MB on dynamic non-capturable vocoder segments like
+  // Piper), pin cross-segment inputs/outputs of capturable EMULATED_REPLAY segments
+  // in CpuReclaimPlanCache while still reclaiming strictly-internal uncolored
+  // intermediates and all non-capturable dynamic segment intermediates.
   const bool planTargetsReplay =
       graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
       graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
-  const bool allowReclaimForCurrentPhase =
-      !planTargetsReplay || !planLifecycle_.isInFrozenOrReplayState();
+  const bool pinEmulatedCrossSegForReplay =
+      runtimeCompilationAllowed_ && planTargetsReplay && planLifecycle_.isInFrozenOrReplayState();
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
-      allowReclaimForCurrentPhase &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        !runtimeCompilationAllowed_ ||
        (executeCount_ == 0 && getGraphBackendCandidates().empty()) ||
-       (executeCount_ >= 1 &&
+       (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed || !seg.def.isCapturable)));
   bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
@@ -7036,17 +7084,26 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       cache.slotProducer.assign(totalOutputSlots_, -1);
       cache.slotCtxUserOffsets.assign(static_cast<size_t>(totalOutputSlots_) + 1, 0);
       // When runtime compilation / replay is enabled (non-SLOT_BY_SLOT modes), keep fused-chain
-      // head/tail outputs pinned across warmup so REPLAYING introspection never observes null
-      // outputs on slots bypassed by executeFusedChain. Under jitMode=off or GEM_SLOT_BY_SLOT
-      // (which never enter REPLAYING), recycle dead fused-chain outputs into CpuSbsReusePool
-      // to avoid 160+ MB of mmap page-fault churn across vocoder blocks.
+      // head/tail outputs in capturable segments pinned across warmup so REPLAYING introspection
+      // never observes null outputs on slots bypassed by executeFusedChain. For non-capturable
+      // dynamic segments (e.g. Piper vocoder) or GEM_SLOT_BY_SLOT, recycle dead fused-chain
+      // outputs into CpuSbsReusePool to avoid 160+ MB of mmap page-fault churn.
+      std::vector<uint8_t> slotInCapturableSeg(static_cast<size_t>(numSlots_), 0);
+      for (const auto& otherSeg : segments_) {
+        if (!otherSeg.def.isCapturable) continue;
+        const int sEnd = std::min(otherSeg.def.endSlot, numSlots_ - 1);
+        for (int s = std::max(0, otherSeg.def.startSlot); s <= sEnd; ++s) {
+          slotInCapturableSeg[static_cast<size_t>(s)] = 1;
+        }
+      }
       const bool pinFusedChainForReplay =
+          runtimeCompilationAllowed_ &&
           graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
           graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
       for (int s = 0; s < numSlots_; ++s) {
         const auto& candidate = slots_[s];
         const int lastUse = (candidate.frozenConstantSlot() ||
-                             (pinFusedChainForReplay &&
+                             (pinFusedChainForReplay && slotInCapturableSeg[static_cast<size_t>(s)] &&
                               (candidate.fusedChain.isFusedChainHead ||
                                candidate.fusedChain.isFusedChainTail)))
                                 ? numSlots_
@@ -7068,19 +7125,43 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
       // Preserve inputs and outputs of compiled GRAPH_BACKEND segments (OpenVINO/oneDNN).
-      // EMULATED_REPLAY cross-segment inputs are held live only until that consuming
-      // segment finishes commitPointerSnapshot, then reclaimed into the plan-wide pool.
+      // Once a replay-capable plan freezes shapes (SHAPES_FROZEN / REPLAYING), also pin
+      // cross-segment inputs and cross-segment outputs of capturable EMULATED_REPLAY segments
+      // so computeSegmentInputAddrKeyPortable and pointer snapshots stay fixed and converge
+      // cleanly to REPLAYING without blocking strictly-internal or dynamic-segment reclamation.
       for (const auto& otherSeg : segments_) {
-        if (otherSeg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) continue;
-        for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
-          const auto& c = slots_[s];
-          for (int o = 0; o < c.wiring.numOutputs; ++o) {
-            const int si = c.wiring.outputSlotIndices[o];
-            if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+        if (otherSeg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) {
+          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+            const auto& c = slots_[s];
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
           }
-          for (int i = 0; i < c.wiring.numInputs; ++i) {
-            const int si = c.wiring.inputSourceIndices[i];
-            if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+        } else if (pinEmulatedCrossSegForReplay &&
+                   otherSeg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY &&
+                   otherSeg.def.isCapturable) {
+          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+            const auto& c = slots_[s];
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_ && cache.cpuLastUse[si] > otherSeg.def.endSlot) {
+                cache.cpuLastUse[si] = numSlots_;
+              }
+            }
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) {
+                const int prod = cache.slotProducer[si];
+                if (prod < otherSeg.def.startSlot || prod > otherSeg.def.endSlot) {
+                  cache.cpuLastUse[si] = numSlots_;
+                }
+              }
+            }
           }
         }
       }
@@ -7745,8 +7826,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             } else if (serialDArgOk && matmulArith == 0 && x->dataType() == DataType::FLOAT32 &&
                        outArr->dataType() == DataType::FLOAT32 &&
                        xRank == 4 && yRank == 4 && zRank == 4 &&
-                       x->sizeAt(0) == y->sizeAt(0) && x->sizeAt(0) == outArr->sizeAt(0) &&
-                       x->sizeAt(1) == y->sizeAt(1) && x->sizeAt(1) == outArr->sizeAt(1) &&
+                       (x->sizeAt(0) == y->sizeAt(0) || x->sizeAt(0) == 1 || y->sizeAt(0) == 1) &&
+                       outArr->sizeAt(0) == std::max(x->sizeAt(0), y->sizeAt(0)) &&
+                       (x->sizeAt(1) == y->sizeAt(1) || x->sizeAt(1) == 1 || y->sizeAt(1) == 1) &&
+                       outArr->sizeAt(1) == std::max(x->sizeAt(1), y->sizeAt(1)) &&
                        x->sizeAt(2) >= 1 && outArr->sizeAt(2) == x->sizeAt(2)) {
               const LongType K = x->sizeAt(3);
               const LongType yK = transY ? y->sizeAt(3) : y->sizeAt(2);
@@ -8376,10 +8459,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
 
-    auto slotFusableBase = [&](int idx) -> bool {
+    auto slotFusableAllowInternalChain = [&](int idx) -> bool {
       const NativeSlot& sl = slots_[idx];
       if (sl.frozenConstantSlot() ||
-          sl.fusedChain.isFusedChainHead || sl.fusedChain.isFusedChainTail ||
           sl.needsPrezero() || sl.hasDynamicOutputSize() ||
           sl.flags.ltEpilogueType != 0 || sl.cf.controlFlowType != CF_NONE) {
         return false;
@@ -8391,7 +8473,20 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
              sl.wiring.numOutputs == 1;
     };
 
-    if (!slotFusableBase(sStart) || !slotFusableBase(sStart + 1)) return false;
+    auto slotFusableBase = [&](int idx) -> bool {
+      if (!slotFusableAllowInternalChain(idx)) return false;
+      const NativeSlot& sl = slots_[idx];
+      return !sl.fusedChain.isFusedChainHead && !sl.fusedChain.isFusedChainTail;
+    };
+
+    if (startIsAdd) {
+      if (slots_[sStart].fusedChain.isFusedChainTail ||
+          !slotFusableAllowInternalChain(sStart) || !slotFusableAllowInternalChain(sStart + 1)) {
+        return false;
+      }
+    } else {
+      if (!slotFusableBase(sStart) || !slotFusableBase(sStart + 1)) return false;
+    }
 
     struct SbsSlotUseCache {
       const NativeDynamicShapePlan* planPtr = nullptr;
@@ -8430,7 +8525,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // ── Pattern A: add(a, b) -> add(s1, c) [-> multiply|divide(s2, scalar)] ──
+    // ── Pattern A: add(a, b) -> add(s1, c) [-> multiply|divide(s2, scalar)] [-> leakyrelu] ──
     if (startIsAdd) {
       NativeSlot& s0 = slots_[sStart];
       NativeSlot& s1 = slots_[sStart + 1];
@@ -8472,7 +8567,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       float scaleVal = 1.0f;
       NDArray* scaleArr = nullptr;
       if (maxContig >= 3 && sStart + 2 <= seg.def.endSlot &&
-          tlUseCache.useCount[static_cast<size_t>(s1Out)] == 1 && slotFusableBase(sStart + 2)) {
+          tlUseCache.useCount[static_cast<size_t>(s1Out)] == 1 && slotFusableAllowInternalChain(sStart + 2)) {
         NativeSlot& s2 = slots_[sStart + 2];
         const bool isMul = (s2.ident.opName == "multiply");
         const bool isDiv = (s2.ident.opName == "divide");
@@ -8502,6 +8597,33 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
 
+      bool applyLeaky = false;
+      float leakyAlpha = 0.01f;
+      if (maxContig >= consumed + 1 && sStart + consumed <= seg.def.endSlot &&
+          tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
+          slotFusableAllowInternalChain(sStart + consumed)) {
+        NativeSlot& sAct = slots_[sStart + consumed];
+        if (sAct.ident.opName == "leakyrelu" && sAct.wiring.numInputs == 1 &&
+            sAct.wiring.inputSourceIndices[0] == finalOutSi &&
+            sAct.args.numIArgs == 0 && sAct.args.numDArgs == 0 &&
+            (sAct.args.numTArgs == 0 || (sAct.args.numTArgs == 1 && sAct.args.tArgs != nullptr))) {
+          const int actOut = sAct.wiring.outputSlotIndices[0];
+          if (actOut >= 0 && actOut < totalOutputSlots_ && actOut != s0Out && actOut != s1Out && actOut != finalOutSi) {
+            if (sAct.args.numTArgs >= 1 && sAct.args.tArgs != nullptr) {
+              leakyAlpha = static_cast<float>(sAct.args.tArgs[0]);
+            }
+            applyLeaky = true;
+            finalOutSi = actOut;
+            ++consumed;
+          }
+        }
+      }
+
+      // Boundary guard: no FusionPass chain may start inside [sStart..sStart+consumed-1] and spill past it.
+      if (sStart + consumed <= seg.def.endSlot && slots_[sStart + consumed].fusedChain.isFusedChainTail) {
+        return false;
+      }
+
       NDArray* outArr = outputSlots_[finalOutSi];
       if (outArr != nullptr) {
         const bool ownWritable =
@@ -8526,7 +8648,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         if (outArr == nullptr) {
           outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
         }
-        writeOutputSlot(finalOutSi, outArr, consumed == 3 ? "sbs-fused-add3-scale" : "sbs-fused-add3");
+        const char* allocTag = applyLeaky
+                                   ? (scaleMode != SbsAdd3ScaleMode::NONE ? "sbs-fused-add3-scale-leakyrelu"
+                                                                          : "sbs-fused-add3-leakyrelu")
+                                   : (scaleMode != SbsAdd3ScaleMode::NONE ? "sbs-fused-add3-scale" : "sbs-fused-add3");
+        writeOutputSlot(finalOutSi, outArr, allocTag);
         if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
           resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSi);
           auto& info = slotOwnership_[finalOutSi];
@@ -8546,12 +8672,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                     static_cast<const float*>(bArr->bufferWithOffset(0)),
                     static_cast<const float*>(cArr->bufferWithOffset(0)),
                     static_cast<float*>(outArr->bufferWithOffset(0)),
-                    aArr->lengthOf(), scaleMode, scaleVal);
+                    aArr->lengthOf(), scaleMode, scaleVal, applyLeaky, leakyAlpha);
       outArr->tickWriteHost();
       dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
       for (int k = 0; k < consumed; ++k) slots_[sStart + k].bumpGeneration();
       if (outConsumed != nullptr) *outConsumed = consumed;
-      if (outLabel != nullptr) *outLabel = (consumed == 3) ? "fused:add3_scale" : "fused:add3";
+      if (outLabel != nullptr) {
+        if (applyLeaky) {
+          *outLabel = (scaleMode != SbsAdd3ScaleMode::NONE) ? "fused:add3_scale_leakyrelu" : "fused:add3_leakyrelu";
+        } else {
+          *outLabel = (scaleMode != SbsAdd3ScaleMode::NONE) ? "fused:add3_scale" : "fused:add3";
+        }
+      }
       return true;
     }
 
@@ -11944,7 +12076,7 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   // CROSS_SEGMENT_INPUT and SEGMENT_OUTPUT bindings for this EMULATED_REPLAY segment,
   // retire any cross-segment inputs whose global last use fell within this segment
   // straight into the plan-wide CpuSbsReusePool for immediate reuse by the next segment.
-  if (!planLifecycle_.isInFrozenOrReplayState() &&
+  if ((!runtimeCompilationAllowed_ || !planLifecycle_.isInFrozenOrReplayState()) &&
       tlCpuExecReclaimState.initialized &&
       tlCpuExecReclaimState.planPtr == this &&
       tlCpuExecReclaimState.execCount == executeCount_ &&
