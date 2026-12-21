@@ -27,14 +27,16 @@ namespace ops {
 namespace platforms {
 
 #if defined(HAVE_ONEDNN) && HAVE_ONEDNN
-// Executes an FP32 NCW stride-1 1D convolution with an optional elementwise residual
-// addition and/or LeakyReLU activation (z = act(conv1d(x, w, bias) + residual)) inside
-// the L1/L2-hot tile epilogue, eliminating intermediate conv output DRAM write+read passes
-// when convOut is dead outside the following add/leakyrelu. Returns false if the call does
-// not satisfy the fast-path preconditions so the caller can fall back cleanly.
+// Executes an FP32 NCW stride-1 1D convolution with an optional input LeakyReLU prologue
+// and/or optional elementwise residual addition and/or output LeakyReLU activation
+// (z = act_out(conv1d(act_in(x), w, bias) + residual)) inside L1/L2-hot tiles, eliminating
+// intermediate input-leakyrelu / conv-output DRAM write+read passes when those intermediates
+// are dead outside the fused group. Returns false if the call does not satisfy the fast-path
+// preconditions so the caller can fall back cleanly.
 bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                            LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
-                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha);
+                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                           bool applyInputLeakyRelu = false, float inputLeakyAlpha = 0.0f);
 
 inline bool tryRunOneDnnFast1dConvWithResidualF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                                   LongType kW, LongType sW, LongType pW, LongType dW,
@@ -44,7 +46,8 @@ inline bool tryRunOneDnnFast1dConvWithResidualF32(NDArray* x, NDArray* w, NDArra
 }
 #else
 inline bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, LongType, LongType,
-                                                  LongType, LongType, bool, int, bool, float) {
+                                                  LongType, LongType, bool, int, bool, float, bool = false,
+                                                  float = 0.0f) {
   return false;
 }
 

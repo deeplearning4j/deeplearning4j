@@ -1093,6 +1093,156 @@ static void sbsRunSinF32(const float* x, float* z, sd::LongType len) {
   runRange(0, len);
 }
 
+enum class SbsAdd3ScaleMode : uint8_t { NONE = 0, MUL = 1, DIV = 2 };
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) static void sbsAdd3RangeAvx2(
+    const float* a, const float* b, const float* c, float* z,
+    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale) {
+  sd::LongType i = start;
+  if (scaleMode == SbsAdd3ScaleMode::NONE) {
+    for (; i + 32 <= stop; i += 32) {
+      const __m256 s0 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i));
+      const __m256 s1 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8));
+      const __m256 s2 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16));
+      const __m256 s3 = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24));
+      _mm256_storeu_ps(z + i, s0);
+      _mm256_storeu_ps(z + i + 8, s1);
+      _mm256_storeu_ps(z + i + 16, s2);
+      _mm256_storeu_ps(z + i + 24, s3);
+    }
+    for (; i + 8 <= stop; i += 8) {
+      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)));
+    }
+    for (; i < stop; ++i) z[i] = (a[i] + b[i]) + c[i];
+  } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
+    const __m256 vScale = _mm256_set1_ps(scale);
+    for (; i + 32 <= stop; i += 32) {
+      const __m256 s0 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale);
+      const __m256 s1 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8)), vScale);
+      const __m256 s2 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16)), vScale);
+      const __m256 s3 = _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24)), vScale);
+      _mm256_storeu_ps(z + i, s0);
+      _mm256_storeu_ps(z + i + 8, s1);
+      _mm256_storeu_ps(z + i + 16, s2);
+      _mm256_storeu_ps(z + i + 24, s3);
+    }
+    for (; i + 8 <= stop; i += 8) {
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale));
+    }
+    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+  } else {
+    const __m256 vScale = _mm256_set1_ps(scale);
+    for (; i + 32 <= stop; i += 32) {
+      const __m256 s0 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale);
+      const __m256 s1 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)), _mm256_loadu_ps(c + i + 8)), vScale);
+      const __m256 s2 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)), _mm256_loadu_ps(c + i + 16)), vScale);
+      const __m256 s3 = _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)), _mm256_loadu_ps(c + i + 24)), vScale);
+      _mm256_storeu_ps(z + i, s0);
+      _mm256_storeu_ps(z + i + 8, s1);
+      _mm256_storeu_ps(z + i + 16, s2);
+      _mm256_storeu_ps(z + i + 24, s3);
+    }
+    for (; i + 8 <= stop; i += 8) {
+      _mm256_storeu_ps(z + i, _mm256_div_ps(_mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)), _mm256_loadu_ps(c + i)), vScale));
+    }
+    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+  }
+}
+#elif defined(__aarch64__)
+static void sbsAdd3RangeNeon(
+    const float* a, const float* b, const float* c, float* z,
+    sd::LongType start, sd::LongType stop, SbsAdd3ScaleMode scaleMode, float scale) {
+  sd::LongType i = start;
+  if (scaleMode == SbsAdd3ScaleMode::NONE) {
+    for (; i + 16 <= stop; i += 16) {
+      vst1q_f32(z + i, vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)));
+      vst1q_f32(z + i + 4, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)));
+      vst1q_f32(z + i + 8, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)));
+      vst1q_f32(z + i + 12, vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)));
+    }
+    for (; i < stop; ++i) z[i] = (a[i] + b[i]) + c[i];
+  } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
+    const float32x4_t vScale = vdupq_n_f32(scale);
+    for (; i + 16 <= stop; i += 16) {
+      vst1q_f32(z + i, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
+      vst1q_f32(z + i + 4, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)), vScale));
+      vst1q_f32(z + i + 8, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)), vScale));
+      vst1q_f32(z + i + 12, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)), vScale));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, vmulq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
+    }
+    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+  } else {
+    const float32x4_t vScale = vdupq_n_f32(scale);
+    for (; i + 16 <= stop; i += 16) {
+      vst1q_f32(z + i, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
+      vst1q_f32(z + i + 4, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)), vld1q_f32(c + i + 4)), vScale));
+      vst1q_f32(z + i + 8, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)), vld1q_f32(c + i + 8)), vScale));
+      vst1q_f32(z + i + 12, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)), vld1q_f32(c + i + 12)), vScale));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, vdivq_f32(vaddq_f32(vaddq_f32(vld1q_f32(a + i), vld1q_f32(b + i)), vld1q_f32(c + i)), vScale));
+    }
+    for (; i < stop; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+  }
+}
+#endif
+
+static void sbsRunAdd3F32(const float* a, const float* b, const float* c, float* z,
+                          sd::LongType len, SbsAdd3ScaleMode scaleMode, float scale) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      sbsAdd3RangeAvx2(a, b, c, z, s, e, scaleMode, scale);
+      return;
+    }
+#elif defined(__aarch64__)
+    sbsAdd3RangeNeon(a, b, c, z, s, e, scaleMode, scale);
+    return;
+#endif
+    if (scaleMode == SbsAdd3ScaleMode::NONE) {
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = s; i < e; ++i) z[i] = (a[i] + b[i]) + c[i];
+    } else if (scaleMode == SbsAdd3ScaleMode::MUL) {
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) * scale;
+    } else {
+      PRAGMA_OMP_SIMD
+      for (sd::LongType i = s; i < e; ++i) z[i] = ((a[i] + b[i]) + c[i]) / scale;
+    }
+  };
+  if (len >= 65536) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 32768));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* ct = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * ct->len) / ct->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * ct->len) / ct->nTasks;
+        if (s < e) (*ct->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
 enum class SbsScalarBinOp : uint8_t { ADD = 0, SUB = 1, MUL = 2, DIV = 3, RSUB = 4, RDIV = 5 };
 
 static void sbsRunScalarBinOpF32(const float* x, float scalar, float* z, sd::LongType len, SbsScalarBinOp op) {
@@ -2321,7 +2471,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
       const float alpha = (slot.args.numTArgs >= 1 && slot.args.tArgs != nullptr)
                               ? static_cast<float>(slot.args.tArgs[0])
                               : 0.01f;
-      sbsRunLeakyReluF32(static_cast<const float*>(in0->buffer()), static_cast<float*>(outArr->buffer()),
+      sbsRunLeakyReluF32(static_cast<const float*>(in0->bufferWithOffset(0)),
+                         static_cast<float*>(outArr->bufferWithOffset(0)),
                          alpha, in0->lengthOf());
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
@@ -2336,7 +2487,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
       }
       NDArray* outArr = acquireDenseF32OutputLike(in0);
       if (outArr == nullptr) return false;
-      sbsRunSinF32(static_cast<const float*>(in0->buffer()), static_cast<float*>(outArr->buffer()),
+      sbsRunSinF32(static_cast<const float*>(in0->bufferWithOffset(0)),
+                   static_cast<float*>(outArr->bufferWithOffset(0)),
                    in0->lengthOf());
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
@@ -2377,12 +2529,12 @@ static bool tryExecuteCpuInlineElemFastSlot(
     if (y->lengthOf() == 1 && y->rankOf() <= x->rankOf()) {
       NDArray* outArr = acquireDenseF32OutputLike(x);
       if (outArr == nullptr) return false;
-      const float sv = *static_cast<const float*>(y->buffer());
+      const float sv = *static_cast<const float*>(y->bufferWithOffset(0));
       const SbsScalarBinOp op = isAdd ? SbsScalarBinOp::ADD
                                       : (isMul ? SbsScalarBinOp::MUL
                                                : (isSub ? SbsScalarBinOp::SUB : SbsScalarBinOp::DIV));
-      sbsRunScalarBinOpF32(static_cast<const float*>(x->buffer()), sv,
-                           static_cast<float*>(outArr->buffer()), x->lengthOf(), op);
+      sbsRunScalarBinOpF32(static_cast<const float*>(x->bufferWithOffset(0)), sv,
+                           static_cast<float*>(outArr->bufferWithOffset(0)), x->lengthOf(), op);
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
       slot.bumpGeneration();
@@ -2391,12 +2543,12 @@ static bool tryExecuteCpuInlineElemFastSlot(
     if (x->lengthOf() == 1 && x->rankOf() <= y->rankOf()) {
       NDArray* outArr = acquireDenseF32OutputLike(y);
       if (outArr == nullptr) return false;
-      const float sv = *static_cast<const float*>(x->buffer());
+      const float sv = *static_cast<const float*>(x->bufferWithOffset(0));
       const SbsScalarBinOp op = isAdd ? SbsScalarBinOp::ADD
                                       : (isMul ? SbsScalarBinOp::MUL
                                                : (isSub ? SbsScalarBinOp::RSUB : SbsScalarBinOp::RDIV));
-      sbsRunScalarBinOpF32(static_cast<const float*>(y->buffer()), sv,
-                           static_cast<float*>(outArr->buffer()), y->lengthOf(), op);
+      sbsRunScalarBinOpF32(static_cast<const float*>(y->bufferWithOffset(0)), sv,
+                           static_cast<float*>(outArr->bufferWithOffset(0)), y->lengthOf(), op);
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
       slot.bumpGeneration();
@@ -8175,17 +8327,17 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   double sbsTotalUs = 0.0;
   if (sbsProfileTiming) sbsTopSteps.reserve(static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1));
 
-  // ── Fused CPU conv1d + epilogue (add / leakyrelu / add+leakyrelu) in SBS & FunctionalReplay ─
-  // Mirrors TritonCpuGraphBackend's fused:conv1d_add / fused:conv1d_leakyrelu / fused:conv1d_add_leakyrelu
-  // so jitMode=off / EMULATED_REPLAY (e.g. Piper HiFi-GAN & Kokoro vocoders on x86_64 and
-  // ARM64 Pi 4B) eliminates dead conv1d & residual-add output DRAM write+read passes inside the
-  // L1/L2-hot fast_conv1d_s1_sgemm / fast_pointwise_sgemm tile epilogue.
-  auto tryRunSbsFusedConv1dEpilogue = [&](int sConv, int maxContig, int* outConsumed, const char** outLabel) -> bool {
+  // ── Fused CPU conv1d prologue/epilogue & MRF add3 in SBS & FunctionalReplay ──
+  // Handles:
+  //   1. conv1d -> (add | leakyrelu) [-> leakyrelu]
+  //   2. leakyrelu -> conv1d [-> add [-> leakyrelu]]  (L1/L2-hot input prologue in fast_conv1d_s1_sgemm)
+  //   3. add(a, b) -> add(s1, c) [-> multiply|divide(s2, scalar)] (single-pass AVX2/NEON MRF 3-way sum)
+  // Eliminates multi-MB intermediate DRAM write+read passes & pool churn on x86_64 and ARM64 Pi 4B.
+  auto tryRunSbsFusedConv1dEpilogue = [&](int sStart, int maxContig, int* outConsumed, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
     defined(HAVE_ONEDNN) && HAVE_ONEDNN
-    const int sPost = sConv + 1;
     if (hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ || maxContig < 2 ||
-        sConv < seg.def.startSlot || sPost > seg.def.endSlot ||
+        sStart < seg.def.startSlot || sStart + 1 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -8193,40 +8345,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         sd::kernelspec::anyEpilogueOffered()) {
       return false;
     }
-    NativeSlot& convSlot = slots_[sConv];
-    NativeSlot& postSlot = slots_[sPost];
-    const bool postIsAdd = (postSlot.ident.opName == "add");
-    const bool postIsLeaky = (postSlot.ident.opName == "leakyrelu");
-    if (convSlot.frozenConstantSlot() || postSlot.frozenConstantSlot() ||
-        convSlot.fusedChain.isFusedChainHead || convSlot.fusedChain.isFusedChainTail ||
-        postSlot.fusedChain.isFusedChainHead || postSlot.fusedChain.isFusedChainTail ||
-        convSlot.needsPrezero() || postSlot.needsPrezero() ||
-        convSlot.hasDynamicOutputSize() || postSlot.hasDynamicOutputSize() ||
-        convSlot.flags.ltEpilogueType != 0 || postSlot.flags.ltEpilogueType != 0 ||
-        convSlot.cf.controlFlowType != CF_NONE || postSlot.cf.controlFlowType != CF_NONE ||
-        convSlot.ident.opName != "conv1d" || (!postIsAdd && !postIsLeaky)) {
-      return false;
-    }
-    if ((contextPool_[sConv] != nullptr && contextPool_[sConv]->engine() != samediff::ENGINE_ANY) ||
-        (contextPool_[sPost] != nullptr && contextPool_[sPost]->engine() != samediff::ENGINE_ANY)) {
-      return false;
-    }
-    const auto& wConv = convSlot.wiring;
-    const auto& wPost = postSlot.wiring;
-    const auto& aConv = convSlot.args;
-    if ((wConv.numInputs != 2 && wConv.numInputs != 3) || wConv.numOutputs != 1 ||
-        wConv.inputSourceIndices == nullptr || wConv.outputSlotIndices == nullptr ||
-        wPost.numOutputs != 1 ||
-        wPost.inputSourceIndices == nullptr || wPost.outputSlotIndices == nullptr ||
-        aConv.numIArgs < 5 || aConv.iArgs == nullptr) {
-      return false;
-    }
-    const int convOut = wConv.outputSlotIndices[0];
-    const int postOut = wPost.outputSlotIndices[0];
-    if (convOut < 0 || convOut >= totalOutputSlots_ || postOut < 0 || postOut >= totalOutputSlots_ ||
-        convOut == postOut) {
-      return false;
-    }
+    const std::string& firstOp = slots_[sStart].ident.opName;
+    const bool startIsConv = (firstOp == "conv1d");
+    const bool startIsLeaky = (firstOp == "leakyrelu");
+    const bool startIsAdd = (firstOp == "add");
+    if (!startIsConv && !startIsLeaky && !startIsAdd) return false;
+
     // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
     // (jitMode=off, GEM_SLOT_BY_SLOT, or CPU/ARM64 builds without a graph backend candidate).
     const bool noGraphCompile = !runtimeCompilationAllowed_ ||
@@ -8235,30 +8359,23 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (executeCount_ == 0 && !noGraphCompile) {
       return false;
     }
-    int resSrc = 0;
-    float leakyAlpha = 0.01f;
-    bool applyLeaky = postIsLeaky;
-    if (postIsAdd) {
-      if (wPost.numInputs != 2) return false;
-      const int a0 = wPost.inputSourceIndices[0];
-      const int a1 = wPost.inputSourceIndices[1];
-      if (a0 == convOut && a1 != convOut) {
-        resSrc = a1;
-      } else if (a1 == convOut && a0 != convOut) {
-        resSrc = a0;
-      } else {
+
+    auto slotFusableBase = [&](int idx) -> bool {
+      const NativeSlot& sl = slots_[idx];
+      if (sl.frozenConstantSlot() ||
+          sl.fusedChain.isFusedChainHead || sl.fusedChain.isFusedChainTail ||
+          sl.needsPrezero() || sl.hasDynamicOutputSize() ||
+          sl.flags.ltEpilogueType != 0 || sl.cf.controlFlowType != CF_NONE) {
         return false;
       }
-    } else {
-      if (wPost.numInputs != 1 || wPost.inputSourceIndices[0] != convOut) return false;
-      if (postSlot.args.numTArgs >= 1 && postSlot.args.tArgs != nullptr) {
-        leakyAlpha = static_cast<float>(postSlot.args.tArgs[0]);
+      if (contextPool_[idx] != nullptr && contextPool_[idx]->engine() != samediff::ENGINE_ANY) {
+        return false;
       }
-    }
-    const LongType paddingMode = aConv.iArgs[4];
-    const bool isNCW = (aConv.numIArgs > 5 ? aConv.iArgs[5] : 1) == 0;
-    const int wFormat = static_cast<int>(aConv.numIArgs > 6 ? aConv.iArgs[6] : 0);
-    if (paddingMode != 0 || !isNCW || wFormat < 0 || wFormat > 2) return false;
+      return sl.wiring.inputSourceIndices != nullptr && sl.wiring.outputSlotIndices != nullptr &&
+             sl.wiring.numOutputs == 1;
+    };
+
+    if (!slotFusableBase(sStart) || !slotFusableBase(sStart + 1)) return false;
 
     struct SbsSlotUseCache {
       const NativeDynamicShapePlan* planPtr = nullptr;
@@ -8296,36 +8413,250 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
     }
-    if (tlUseCache.useCount[static_cast<size_t>(convOut)] != 1) return false;
 
-    // Optional 3rd slot: conv1d -> add -> leakyrelu (HiFi-GAN ResBlock2 dilation0 -> dilation1).
-    int consumed = 2;
-    int finalOutSi = postOut;
-    if (postIsAdd && maxContig >= 3 && sConv + 2 <= seg.def.endSlot &&
-        tlUseCache.useCount[static_cast<size_t>(postOut)] == 1) {
-      NativeSlot& leakySlot = slots_[sConv + 2];
-      if (!leakySlot.frozenConstantSlot() &&
-          !leakySlot.fusedChain.isFusedChainHead && !leakySlot.fusedChain.isFusedChainTail &&
-          !leakySlot.needsPrezero() && !leakySlot.hasDynamicOutputSize() &&
-          leakySlot.flags.ltEpilogueType == 0 && leakySlot.cf.controlFlowType == CF_NONE &&
-          leakySlot.ident.opName == "leakyrelu" &&
-          (contextPool_[sConv + 2] == nullptr || contextPool_[sConv + 2]->engine() == samediff::ENGINE_ANY) &&
-          leakySlot.wiring.numInputs == 1 && leakySlot.wiring.numOutputs == 1 &&
-          leakySlot.wiring.inputSourceIndices != nullptr && leakySlot.wiring.outputSlotIndices != nullptr &&
-          leakySlot.wiring.inputSourceIndices[0] == postOut) {
+    // ── Pattern A: add(a, b) -> add(s1, c) [-> multiply|divide(s2, scalar)] ──
+    if (startIsAdd) {
+      NativeSlot& s0 = slots_[sStart];
+      NativeSlot& s1 = slots_[sStart + 1];
+      if (s1.ident.opName != "add" ||
+          s0.wiring.numInputs != 2 || s1.wiring.numInputs != 2 ||
+          s0.args.numIArgs != 0 || s0.args.numTArgs != 0 || s0.args.numDArgs != 0 ||
+          s1.args.numIArgs != 0 || s1.args.numTArgs != 0 || s1.args.numDArgs != 0) {
+        return false;
+      }
+      const int s0Out = s0.wiring.outputSlotIndices[0];
+      const int s1Out = s1.wiring.outputSlotIndices[0];
+      if (s0Out < 0 || s0Out >= totalOutputSlots_ || s1Out < 0 || s1Out >= totalOutputSlots_ ||
+          s0Out == s1Out || tlUseCache.useCount[static_cast<size_t>(s0Out)] != 1) {
+        return false;
+      }
+      int cSrc = 0;
+      if (s1.wiring.inputSourceIndices[0] == s0Out && s1.wiring.inputSourceIndices[1] != s0Out) {
+        cSrc = s1.wiring.inputSourceIndices[1];
+      } else if (s1.wiring.inputSourceIndices[1] == s0Out && s1.wiring.inputSourceIndices[0] != s0Out) {
+        cSrc = s1.wiring.inputSourceIndices[0];
+      } else {
+        return false;
+      }
+      NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* cArr = planSourceArray(cSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (aArr == nullptr || bArr == nullptr || cArr == nullptr ||
+          aArr->isEmpty() || bArr->isEmpty() || cArr->isEmpty() ||
+          aArr->dataType() != DataType::FLOAT32 || bArr->dataType() != DataType::FLOAT32 ||
+          cArr->dataType() != DataType::FLOAT32 ||
+          !shape::isDenseRowMajor(aArr->shapeInfo()) || !shape::isDenseRowMajor(bArr->shapeInfo()) ||
+          !shape::isDenseRowMajor(cArr->shapeInfo()) ||
+          !aArr->isSameShape(bArr) || !aArr->isSameShape(cArr)) {
+        return false;
+      }
+      int consumed = 2;
+      int finalOutSi = s1Out;
+      SbsAdd3ScaleMode scaleMode = SbsAdd3ScaleMode::NONE;
+      float scaleVal = 1.0f;
+      NDArray* scaleArr = nullptr;
+      if (maxContig >= 3 && sStart + 2 <= seg.def.endSlot &&
+          tlUseCache.useCount[static_cast<size_t>(s1Out)] == 1 && slotFusableBase(sStart + 2)) {
+        NativeSlot& s2 = slots_[sStart + 2];
+        const bool isMul = (s2.ident.opName == "multiply");
+        const bool isDiv = (s2.ident.opName == "divide");
+        if ((isMul || isDiv) && s2.wiring.numInputs == 2 &&
+            s2.args.numIArgs == 0 && s2.args.numTArgs == 0 && s2.args.numDArgs == 0) {
+          int scSrc = 0;
+          bool scValid = false;
+          if (s2.wiring.inputSourceIndices[0] == s1Out && s2.wiring.inputSourceIndices[1] != s1Out) {
+            scSrc = s2.wiring.inputSourceIndices[1];
+            scValid = true;
+          } else if (isMul && s2.wiring.inputSourceIndices[1] == s1Out && s2.wiring.inputSourceIndices[0] != s1Out) {
+            scSrc = s2.wiring.inputSourceIndices[0];
+            scValid = true;
+          }
+          const int s2Out = s2.wiring.outputSlotIndices[0];
+          if (scValid && s2Out >= 0 && s2Out < totalOutputSlots_ && s2Out != s0Out && s2Out != s1Out) {
+            NDArray* candScale = planSourceArray(scSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+            if (candScale != nullptr && !candScale->isEmpty() && candScale->dataType() == DataType::FLOAT32 &&
+                candScale->lengthOf() == 1 && candScale->rankOf() <= aArr->rankOf()) {
+              scaleArr = candScale;
+              scaleVal = *static_cast<const float*>(scaleArr->bufferWithOffset(0));
+              scaleMode = isMul ? SbsAdd3ScaleMode::MUL : SbsAdd3ScaleMode::DIV;
+              finalOutSi = s2Out;
+              consumed = 3;
+            }
+          }
+        }
+      }
+
+      NDArray* outArr = outputSlots_[finalOutSi];
+      if (outArr != nullptr) {
+        const bool ownWritable =
+            !outArr->isView() &&
+            (slotOwnership_ == nullptr ||
+             slotOwnership_[finalOutSi].ownership == BufferOwnership::SLOT_OWNED ||
+             slotOwnership_[finalOutSi].ownership == BufferOwnership::WORKSPACE);
+        if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+            !outArr->isSameShape(aArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const int rank = aArr->rankOf();
+        if (rank < 0 || rank > SD_MAX_RANK) return false;
+        LongType outDims[SD_MAX_RANK];
+        for (int d = 0; d < rank; ++d) outDims[d] = aArr->sizeAt(d);
+        const LongType* wantShape =
+            ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, outDims);
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (outArr == nullptr) {
+          outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(finalOutSi, outArr, consumed == 3 ? "sbs-fused-add3-scale" : "sbs-fused-add3");
+        if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSi);
+          auto& info = slotOwnership_[finalOutSi];
+          info.deviceId = outArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = outArr->dataBuffer();
+        }
+      }
+      if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
+          aArr->dataBuffer() == outArr->dataBuffer() || bArr->dataBuffer() == outArr->dataBuffer() ||
+          cArr->dataBuffer() == outArr->dataBuffer() ||
+          (scaleArr != nullptr && scaleArr->dataBuffer() == outArr->dataBuffer())) {
+        return false;
+      }
+      sbsRunAdd3F32(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                    static_cast<const float*>(bArr->bufferWithOffset(0)),
+                    static_cast<const float*>(cArr->bufferWithOffset(0)),
+                    static_cast<float*>(outArr->bufferWithOffset(0)),
+                    aArr->lengthOf(), scaleMode, scaleVal);
+      outArr->tickWriteHost();
+      dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
+      for (int k = 0; k < consumed; ++k) slots_[sStart + k].bumpGeneration();
+      if (outConsumed != nullptr) *outConsumed = consumed;
+      if (outLabel != nullptr) *outLabel = (consumed == 3) ? "fused:add3_scale" : "fused:add3";
+      return true;
+    }
+
+    // ── Pattern B/C: [leakyrelu ->] conv1d [-> add | leakyrelu] [-> leakyrelu] ──
+    const bool hasPreLeaky = startIsLeaky;
+    const int sConv = hasPreLeaky ? (sStart + 1) : sStart;
+    float inputLeakyAlpha = 0.01f;
+    int xSrc = 0;
+    int preLeakyOut = -1;
+    if (hasPreLeaky) {
+      NativeSlot& preSlot = slots_[sStart];
+      if (preSlot.wiring.numInputs != 1 || preSlot.args.numIArgs != 0 || preSlot.args.numDArgs != 0 ||
+          (preSlot.args.numTArgs != 0 && (preSlot.args.numTArgs != 1 || preSlot.args.tArgs == nullptr))) {
+        return false;
+      }
+      preLeakyOut = preSlot.wiring.outputSlotIndices[0];
+      if (preLeakyOut < 0 || preLeakyOut >= totalOutputSlots_ ||
+          tlUseCache.useCount[static_cast<size_t>(preLeakyOut)] != 1) {
+        return false;
+      }
+      if (preSlot.args.numTArgs >= 1 && preSlot.args.tArgs != nullptr) {
+        inputLeakyAlpha = static_cast<float>(preSlot.args.tArgs[0]);
+      }
+      xSrc = preSlot.wiring.inputSourceIndices[0];
+    }
+
+    NativeSlot& convSlot = slots_[sConv];
+    if (convSlot.ident.opName != "conv1d") return false;
+    const auto& wConv = convSlot.wiring;
+    const auto& aConv = convSlot.args;
+    if ((wConv.numInputs != 2 && wConv.numInputs != 3) || aConv.numIArgs < 5 || aConv.iArgs == nullptr) {
+      return false;
+    }
+    const int convOut = wConv.outputSlotIndices[0];
+    if (convOut < 0 || convOut >= totalOutputSlots_) return false;
+    if (hasPreLeaky) {
+      if (convOut == preLeakyOut || wConv.inputSourceIndices[0] != preLeakyOut ||
+          wConv.inputSourceIndices[1] == preLeakyOut ||
+          (wConv.numInputs == 3 && wConv.inputSourceIndices[2] == preLeakyOut)) {
+        return false;
+      }
+    } else {
+      xSrc = wConv.inputSourceIndices[0];
+    }
+
+    const LongType paddingMode = aConv.iArgs[4];
+    const bool isNCW = (aConv.numIArgs > 5 ? aConv.iArgs[5] : 1) == 0;
+    const int wFormat = static_cast<int>(aConv.numIArgs > 6 ? aConv.iArgs[6] : 0);
+    if (paddingMode != 0 || !isNCW || wFormat < 0 || wFormat > 2) return false;
+
+    int consumed = hasPreLeaky ? 2 : 1;
+    int finalOutSi = convOut;
+    bool postIsAdd = false;
+    bool applyLeaky = false;
+    float leakyAlpha = 0.01f;
+    int resSrc = 0;
+
+    // Try attaching post-conv epilogue (add | leakyrelu) when convOut has single consumer at sConv + 1.
+    const int sPost = sConv + 1;
+    const int postOffset = sPost - sStart;
+    if (postOffset < maxContig && sPost <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(convOut)] == 1 && slotFusableBase(sPost)) {
+      NativeSlot& postSlot = slots_[sPost];
+      const bool candAdd = (postSlot.ident.opName == "add");
+      const bool candLeaky = (postSlot.ident.opName == "leakyrelu");
+      const int postOut = postSlot.wiring.outputSlotIndices[0];
+      if ((candAdd || candLeaky) && postOut >= 0 && postOut < totalOutputSlots_ &&
+          postOut != convOut && postOut != preLeakyOut) {
+        if (candAdd && postSlot.wiring.numInputs == 2 &&
+            postSlot.args.numIArgs == 0 && postSlot.args.numTArgs == 0 && postSlot.args.numDArgs == 0) {
+          const int a0 = postSlot.wiring.inputSourceIndices[0];
+          const int a1 = postSlot.wiring.inputSourceIndices[1];
+          if (a0 == convOut && a1 != convOut) {
+            resSrc = a1;
+            postIsAdd = true;
+            finalOutSi = postOut;
+            consumed = postOffset + 1;
+          } else if (a1 == convOut && a0 != convOut) {
+            resSrc = a0;
+            postIsAdd = true;
+            finalOutSi = postOut;
+            consumed = postOffset + 1;
+          }
+        } else if (candLeaky && postSlot.wiring.numInputs == 1 &&
+                   postSlot.wiring.inputSourceIndices[0] == convOut &&
+                   postSlot.args.numIArgs == 0 && postSlot.args.numDArgs == 0) {
+          if (postSlot.args.numTArgs >= 1 && postSlot.args.tArgs != nullptr) {
+            leakyAlpha = static_cast<float>(postSlot.args.tArgs[0]);
+          }
+          applyLeaky = true;
+          finalOutSi = postOut;
+          consumed = postOffset + 1;
+        }
+      }
+    }
+
+    if (consumed < 2) return false;
+
+    // Optional post-add leakyrelu: [leakyrelu ->] conv1d -> add -> leakyrelu
+    const int sPostLeaky = sConv + 2;
+    const int postLeakyOffset = sPostLeaky - sStart;
+    if (postIsAdd && postLeakyOffset < maxContig && sPostLeaky <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 && slotFusableBase(sPostLeaky)) {
+      NativeSlot& leakySlot = slots_[sPostLeaky];
+      if (leakySlot.ident.opName == "leakyrelu" && leakySlot.wiring.numInputs == 1 &&
+          leakySlot.wiring.inputSourceIndices[0] == finalOutSi &&
+          leakySlot.args.numIArgs == 0 && leakySlot.args.numDArgs == 0) {
         const int leakyOut = leakySlot.wiring.outputSlotIndices[0];
-        if (leakyOut >= 0 && leakyOut < totalOutputSlots_ && leakyOut != convOut && leakyOut != postOut) {
+        if (leakyOut >= 0 && leakyOut < totalOutputSlots_ &&
+            leakyOut != convOut && leakyOut != finalOutSi && leakyOut != preLeakyOut) {
           applyLeaky = true;
           if (leakySlot.args.numTArgs >= 1 && leakySlot.args.tArgs != nullptr) {
             leakyAlpha = static_cast<float>(leakySlot.args.tArgs[0]);
           }
           finalOutSi = leakyOut;
-          consumed = 3;
+          consumed = postLeakyOffset + 1;
         }
       }
     }
 
-    NDArray* xArr = planSourceArray(wConv.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+    NDArray* xArr = planSourceArray(xSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
     NDArray* wArr = planSourceArray(wConv.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
     NDArray* bArr = (wConv.numInputs == 3)
                         ? planSourceArray(wConv.inputSourceIndices[2], externalArrays, numExt, outputSlots_, totalOutputSlots_)
@@ -8347,10 +8678,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const LongType dW = aConv.iArgs[3];
     if (kW <= 0 || sW != 1 || pW < 0 || dW <= 0) return false;
     const LongType bS = xArr->sizeAt(0);
+    const LongType iC = xArr->sizeAt(1);
     const LongType oC = (wFormat == 0) ? wArr->sizeAt(2) : wArr->sizeAt(0);
     const LongType kEff = (kW - 1) * dW + 1;
     const LongType oW = (xArr->sizeAt(2) + 2 * pW - kEff) / sW + 1;
     if (oW <= 0) return false;
+    if (hasPreLeaky) {
+      // Pre-check Paths 2 & 3 eligibility before allocating outputSlots_[finalOutSi].
+      if (kW < 2 || kW > 15 || oW < 512 || iC > 512 || oC > 512 || (kW - 1) * dW > 512 ||
+          xArr->hasPaddedBuffer() || !shape::isDenseRowMajor(xArr->shapeInfo())) {
+        return false;
+      }
+    }
     if (postIsAdd) {
       if (resArr == nullptr || resArr->isEmpty() || resArr->dataType() != DataType::FLOAT32 ||
           resArr->rankOf() != 3 || !shape::isDenseRowMajor(resArr->shapeInfo()) ||
@@ -8385,8 +8724,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
       }
       writeOutputSlot(finalOutSi, outArr,
-                      consumed == 3 ? "sbs-fused-conv1d-add-leakyrelu"
-                                    : (postIsAdd ? "sbs-fused-conv1d-add" : "sbs-fused-conv1d-leakyrelu"));
+                      hasPreLeaky ? "sbs-fused-leaky-conv1d"
+                                  : (consumed == 3 ? "sbs-fused-conv1d-add-leakyrelu"
+                                                   : (postIsAdd ? "sbs-fused-conv1d-add" : "sbs-fused-conv1d-leakyrelu")));
       if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
         resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSi);
         auto& info = slotOwnership_[finalOutSi];
@@ -8404,21 +8744,26 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     const bool ok = sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
         xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
-        /*applyLeakyRelu=*/applyLeaky, leakyAlpha);
+        /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha);
     if (!ok) return false;
     outArr->tickWriteHost();
     dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
-    convSlot.bumpGeneration();
-    postSlot.bumpGeneration();
-    if (consumed == 3) slots_[sConv + 2].bumpGeneration();
+    for (int k = 0; k < consumed; ++k) slots_[sStart + k].bumpGeneration();
     if (outConsumed != nullptr) *outConsumed = consumed;
     if (outLabel != nullptr) {
-      *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
-                                  : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
+      if (hasPreLeaky) {
+        *outLabel = (postIsAdd && applyLeaky)
+                        ? "fused:leakyrelu_conv1d_add_leakyrelu"
+                        : (postIsAdd ? "fused:leakyrelu_conv1d_add"
+                                     : (applyLeaky ? "fused:leakyrelu_conv1d_leakyrelu" : "fused:leakyrelu_conv1d"));
+      } else {
+        *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
+                                    : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
+      }
     }
     return true;
 #else
-    (void)sConv;
+    (void)sStart;
     (void)maxContig;
     (void)outConsumed;
     (void)outLabel;
@@ -9346,7 +9691,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
           if (call->commands != nullptr && myCmdIdx + 1 < call->commands->size()) {
             int maxConvContig = 1;
-            const size_t convCap = std::min<size_t>(3, call->commands->size() - myCmdIdx);
+            const size_t convCap = std::min<size_t>(4, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < convCap; ++k) {
               const auto& c = (*call->commands)[myCmdIdx + k];
               if (c.type != FunctionalReplayCommandType::EXECUTE_SLOT ||
@@ -9890,7 +10235,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumedConv = 0;
     const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
     if (maxConvAvail >= 2 &&
-        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 3), &consumedConv, &sbsFusedConvTag) &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 4), &consumedConv, &sbsFusedConvTag) &&
         consumedConv >= 2) {
       for (int k = 0; k < consumedConv; ++k) {
         if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {

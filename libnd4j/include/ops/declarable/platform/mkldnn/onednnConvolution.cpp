@@ -1937,11 +1937,83 @@ bool tryRunOneDnnFast1dConvF32(const WindowRegion& region, NDArray* x, NDArray* 
 //   (eliminates 350-400 us weight hashing + ncw<->nwc reorders + TBB wakeup on Kokoro decoder & Piper WaveNet).
 // - Small-channel wide dilated (iC <= 64, oC <= 64, kW >= 3, oW >= 2048): L2-tiled contiguous im2col +
 //   single beta=0 SGEMM per tile (eliminates 64-page L1 dTLB thrashing & kW-fold C read-modify-writes on Piper).
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void applyInputLeakyReluSliceAvx2F32(
+    const float* src, float* dst, LongType len, float alpha) {
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vAlpha = _mm256_set1_ps(alpha);
+  LongType j = 0;
+  for (; j + 32 <= len; j += 32) {
+    const __m256 x0 = _mm256_loadu_ps(src + j);
+    const __m256 x1 = _mm256_loadu_ps(src + j + 8);
+    const __m256 x2 = _mm256_loadu_ps(src + j + 16);
+    const __m256 x3 = _mm256_loadu_ps(src + j + 24);
+    _mm256_storeu_ps(dst + j, _mm256_blendv_ps(x0, _mm256_mul_ps(x0, vAlpha), _mm256_cmp_ps(x0, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(dst + j + 8, _mm256_blendv_ps(x1, _mm256_mul_ps(x1, vAlpha), _mm256_cmp_ps(x1, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(dst + j + 16, _mm256_blendv_ps(x2, _mm256_mul_ps(x2, vAlpha), _mm256_cmp_ps(x2, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(dst + j + 24, _mm256_blendv_ps(x3, _mm256_mul_ps(x3, vAlpha), _mm256_cmp_ps(x3, vZero, _CMP_LT_OQ)));
+  }
+  for (; j + 8 <= len; j += 8) {
+    const __m256 xv = _mm256_loadu_ps(src + j);
+    _mm256_storeu_ps(dst + j, _mm256_blendv_ps(xv, _mm256_mul_ps(xv, vAlpha), _mm256_cmp_ps(xv, vZero, _CMP_LT_OQ)));
+  }
+  for (; j < len; ++j) {
+    const float v = src[j];
+    dst[j] = (v < 0.0f) ? (v * alpha) : v;
+  }
+}
+#elif defined(__aarch64__)
+static inline void applyInputLeakyReluSliceNeonF32(
+    const float* src, float* dst, LongType len, float alpha) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vAlpha = vdupq_n_f32(alpha);
+  LongType j = 0;
+  for (; j + 16 <= len; j += 16) {
+    const float32x4_t x0 = vld1q_f32(src + j);
+    const float32x4_t x1 = vld1q_f32(src + j + 4);
+    const float32x4_t x2 = vld1q_f32(src + j + 8);
+    const float32x4_t x3 = vld1q_f32(src + j + 12);
+    vst1q_f32(dst + j, vbslq_f32(vcltq_f32(x0, vZero), vmulq_f32(x0, vAlpha), x0));
+    vst1q_f32(dst + j + 4, vbslq_f32(vcltq_f32(x1, vZero), vmulq_f32(x1, vAlpha), x1));
+    vst1q_f32(dst + j + 8, vbslq_f32(vcltq_f32(x2, vZero), vmulq_f32(x2, vAlpha), x2));
+    vst1q_f32(dst + j + 12, vbslq_f32(vcltq_f32(x3, vZero), vmulq_f32(x3, vAlpha), x3));
+  }
+  for (; j + 4 <= len; j += 4) {
+    const float32x4_t xv = vld1q_f32(src + j);
+    vst1q_f32(dst + j, vbslq_f32(vcltq_f32(xv, vZero), vmulq_f32(xv, vAlpha), xv));
+  }
+  for (; j < len; ++j) {
+    const float v = src[j];
+    dst[j] = (v < 0.0f) ? (v * alpha) : v;
+  }
+}
+#endif
+
+static inline void applyInputLeakyReluSliceF32(const float* src, float* dst, LongType len, float alpha) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+  if (useAvx2) {
+    applyInputLeakyReluSliceAvx2F32(src, dst, len, alpha);
+    return;
+  }
+#elif defined(__aarch64__)
+  applyInputLeakyReluSliceNeonF32(src, dst, len, alpha);
+  return;
+#endif
+  PRAGMA_OMP_SIMD
+  for (LongType j = 0; j < len; ++j) {
+    const float v = src[j];
+    dst[j] = (v < 0.0f) ? (v * alpha) : v;
+  }
+}
+
 // - Wide high-channel (oW >= 512): L2-tiled kW-tap SGEMM across oW.
-// All 3 paths fuse bias + optional residual add directly inside the L1/L2-hot tile epilogue.
+// All 3 paths fuse bias + optional residual add directly inside the L1/L2-hot tile epilogue;
+// Paths 2 & 3 also support an optional L1/L2-hot input LeakyReLU prologue.
 bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                      LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
-                                     int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f) {
+                                     int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f,
+                                     bool applyInputLeakyRelu = false, float inputLeakyAlpha = 0.0f) {
   if (!channelsFirst || weightLayout < 0 || weightLayout > 2) return false;
   if (x == nullptr || w == nullptr || z == nullptr) return false;
   if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
@@ -2006,18 +2078,23 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   // and k=3 s=2 iC=1 oC=1): route exclusively through zero-pack im2col + single SGEMM when
   // weights are contiguous [oC, iC, kW] and im2col fits within 4 MB, eliminating all brg_conv_fwd
   // JIT builds and ncw<->nwc reorders.
+  if (applyInputLeakyRelu && (sW != 1 || xDenseNwcView || (kW - 1) * dW > 512)) {
+    return false;
+  }
   const bool stridedIm2ColPath =
-      (sW > 1) && isContigOcIcKw && im2colBytes <= 4ULL * 1024ULL * 1024ULL && oW <= 4096;
+      !applyInputLeakyRelu && (sW > 1) && isContigOcIcKw && im2colBytes <= 4ULL * 1024ULL * 1024ULL && oW <= 4096;
   const bool preferZeroPackChannelParallel =
-      stridedIm2ColPath ||
-      ((sW == 1) && isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
-       im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
-       (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64));
+      !applyInputLeakyRelu &&
+      (stridedIm2ColPath ||
+       ((sW == 1) && isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
+        im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
+        (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64)));
   const bool widePath =
       (sW == 1 && !xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
   const bool channelParallelPath =
-      preferZeroPackChannelParallel ||
-      (sW == 1 && !xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
+      !applyInputLeakyRelu &&
+      (preferZeroPackChannelParallel ||
+       (sW == 1 && !xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL));
   if (!widePath && !channelParallelPath) return false;
 
   const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
@@ -2281,17 +2358,29 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       auto runIm2ColRange = [&](LongType wBegin, LongType wEnd) {
         static thread_local std::vector<float> s_bPanel;
         static thread_local std::vector<float> s_cPanel;
+        static thread_local std::vector<float> s_inLeakyRow;
         const size_t bNeed = static_cast<size_t>(Kfull) * static_cast<size_t>(tileW);
         const size_t cNeed = static_cast<size_t>(oC) * static_cast<size_t>(tileW);
         if (s_bPanel.size() < bNeed) s_bPanel.resize(bNeed);
         if (s_cPanel.size() < cNeed) s_cPanel.resize(cNeed);
         float* bPanel = s_bPanel.data();
         float* cPanel = s_cPanel.data();
+        const LongType maxSpan = (kW - 1) * dW;
 
         for (LongType t0 = wBegin; t0 < wEnd; t0 += tileW) {
           const LongType tw = std::min<LongType>(tileW, wEnd - t0);
+          const LongType inTileLo = applyInputLeakyRelu ? std::max<LongType>(0, t0 - pW) : 0;
+          const LongType inTileHi = applyInputLeakyRelu ? std::min<LongType>(iW, t0 + tw + maxSpan - pW) : 0;
+          const LongType inTileLen = applyInputLeakyRelu ? std::max<LongType>(0, inTileHi - inTileLo) : 0;
+          if (applyInputLeakyRelu && s_inLeakyRow.size() < static_cast<size_t>(inTileLen)) {
+            s_inLeakyRow.resize(static_cast<size_t>(inTileLen));
+          }
+          float* leakyRow = applyInputLeakyRelu ? s_inLeakyRow.data() : nullptr;
           for (LongType ic = 0; ic < iC; ++ic) {
             const float* inRow = inBatch + ic * iW;
+            if (applyInputLeakyRelu && inTileLen > 0) {
+              applyInputLeakyReluSliceF32(inRow + inTileLo, leakyRow, inTileLen, inputLeakyAlpha);
+            }
             for (LongType k = 0; k < kW; ++k) {
               float* dstRow = bPanel + (ic * kW + k) * tw;
               const LongType shift = k * dW - pW;
@@ -2304,7 +2393,10 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
                 const LongType len = cEnd - cBegin;
                 const LongType trail = (t0 + tw) - cEnd;
                 if (lead > 0) std::memset(dstRow, 0, static_cast<size_t>(lead) * sizeof(float));
-                std::memcpy(dstRow + lead, inRow + (cBegin + shift), static_cast<size_t>(len) * sizeof(float));
+                const float* srcPtr = applyInputLeakyRelu
+                                          ? (leakyRow + ((cBegin + shift) - inTileLo))
+                                          : (inRow + (cBegin + shift));
+                std::memcpy(dstRow + lead, srcPtr, static_cast<size_t>(len) * sizeof(float));
                 if (trail > 0) std::memset(dstRow + lead + len, 0, static_cast<size_t>(trail) * sizeof(float));
               }
             }
@@ -2437,8 +2529,26 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     std::atomic<bool> failed{false};
 
     auto runRange = [&](LongType wBegin, LongType wEnd) {
+      static thread_local std::vector<float> s_inLeakyTile;
+      const LongType maxSpan = (kW - 1) * dW;
       for (LongType t0 = wBegin; t0 < wEnd; t0 += subTileW) {
         const LongType tw = std::min<LongType>(subTileW, wEnd - t0);
+        const LongType inTileLo = applyInputLeakyRelu ? std::max<LongType>(0, t0 - pW) : 0;
+        const LongType inTileHi = applyInputLeakyRelu ? std::min<LongType>(iW, t0 + tw + maxSpan - pW) : 0;
+        const LongType inTileLen = applyInputLeakyRelu ? std::max<LongType>(0, inTileHi - inTileLo) : 0;
+        const float* tileInBase = inBatch;
+        LongType tileInStride = iW;
+        if (applyInputLeakyRelu && inTileLen > 0) {
+          const size_t need = static_cast<size_t>(iC) * static_cast<size_t>(inTileLen);
+          if (s_inLeakyTile.size() < need) s_inLeakyTile.resize(need);
+          float* dstTile = s_inLeakyTile.data();
+          for (LongType ic = 0; ic < iC; ++ic) {
+            applyInputLeakyReluSliceF32(inBatch + ic * iW + inTileLo, dstTile + ic * inTileLen, inTileLen,
+                                        inputLeakyAlpha);
+          }
+          tileInBase = dstTile;
+          tileInStride = inTileLen;
+        }
         const LongType shift0 = -pW;
         const LongType k0Begin = std::max<LongType>(t0, -shift0);
         const LongType k0End = std::min<LongType>(t0 + tw, iW - shift0);
@@ -2471,12 +2581,13 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           if (len <= 0) continue;
           const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
           const float* wTap = wPtrA + k * tapStride;
-          const float* inSlice = inBatch + (cBegin + shift);
+          const float* inSlice = applyInputLeakyRelu ? (tileInBase + ((cBegin + shift) - inTileLo))
+                                                     : (inBatch + (cBegin + shift));
           float* outSlice = outBatch + cBegin;
           const dnnl::status st = dnnl::threadpool_interop::sgemm(
               transA, 'N', static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(len), static_cast<dnnl_dim_t>(iC),
-              1.0f, wTap, lda, inSlice, static_cast<dnnl_dim_t>(iW), beta, outSlice, static_cast<dnnl_dim_t>(oW),
-              &s_singlePool);
+              1.0f, wTap, lda, inSlice, static_cast<dnnl_dim_t>(tileInStride), beta, outSlice,
+              static_cast<dnnl_dim_t>(oW), &s_singlePool);
           if (st != dnnl::status::success) {
             failed.store(true, std::memory_order_relaxed);
             return;
@@ -3381,14 +3492,16 @@ void appendOneDnnConvolutionOps(std::vector<kernelspec::DelegatedOp>& ops) {
 
 bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                            LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
-                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha) {
+                                           int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                           bool applyInputLeakyRelu, float inputLeakyAlpha) {
   if (kW == 1) {
+    if (applyInputLeakyRelu) return false;
     return tryRunOneDnnFast1dConvPointwiseF32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
                                                   applyLeakyRelu, leakyReluAlpha);
   }
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   return tryRunOneDnnFast1dConvS1F32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
-                                         applyLeakyRelu, leakyReluAlpha);
+                                         applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha);
 #else
   (void)x;
   (void)w;
@@ -3402,6 +3515,8 @@ bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias
   (void)weightLayout;
   (void)applyLeakyRelu;
   (void)leakyReluAlpha;
+  (void)applyInputLeakyRelu;
+  (void)inputLeakyAlpha;
   return false;
 #endif
 }
