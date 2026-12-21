@@ -2403,6 +2403,20 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   int getNumRequestedOutputs() const { return numRequestedOutputs_; }
 
   /**
+   * Peek the live output-slot NDArray for a requested output index without executing the plan.
+   * Returns nullptr if the plan has not populated that slot yet or the index is out of range.
+   */
+  NDArray* getRequestedOutputArray(int reqIdx) const {
+    if (outputSlots_ == nullptr || requestedOutputSlotIndices_ == nullptr ||
+        reqIdx < 0 || reqIdx >= numRequestedOutputs_) {
+      return nullptr;
+    }
+    const int slotIdx = requestedOutputSlotIndices_[reqIdx];
+    if (slotIdx < 0 || slotIdx >= totalOutputSlots_) return nullptr;
+    return outputSlots_[slotIdx];
+  }
+
+  /**
    * Resolve the output-vector arity for a NativeOps execution adapter.
    *
    * A zero bound-output count is the runtime-allocation contract used by

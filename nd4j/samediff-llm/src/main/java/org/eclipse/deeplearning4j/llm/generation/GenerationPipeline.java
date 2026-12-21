@@ -1333,6 +1333,8 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Default tokens per retained-KV decode chunk during incremental streaming. */
     public static final int DEFAULT_STREAM_CHUNK_TOKENS = 16;
+    /** Default tokens per streaming chunk when speculative decoding is active (~0.8-1.0s cadence). */
+    public static final int DEFAULT_SPECULATIVE_STREAM_CHUNK_TOKENS = 32;
     /** System property overriding the streaming decode chunk size. */
     public static final String STREAM_CHUNK_TOKENS_PROP = "samediff.llm.streamChunkTokens";
 
@@ -1426,7 +1428,6 @@ public class GenerationPipeline implements AutoCloseable {
             int maxNewTokens,
             Consumer<String> tokenCallback,
             BooleanSupplier isCancelled) {
-        int chunkTokens = resolvedStreamChunkTokens(maxNewTokens);
         long startedAt = System.currentTimeMillis();
         String previousDecoded = "";
         try (GenerationSession session = startSessionFromTokenIds(promptTokenIds, maxNewTokens)) {
@@ -1435,8 +1436,13 @@ public class GenerationPipeline implements AutoCloseable {
                         session, promptTokenIds.length, 0L, startedAt,
                         GenerationResult.FinishReason.CANCELLED);
             }
-            int firstBudget = Math.min(chunkTokens, session.getRemainingCapacity());
-            GenerationResult first = session.generate(firstBudget);
+            int activeSpecK = effectiveStreamSpeculativeK(session.state);
+            int chunkTokens = resolvedStreamChunkTokens(maxNewTokens, activeSpecK);
+            int rem = session.getRemainingCapacity();
+            boolean firstSoftStop = activeSpecK > 0 && rem > chunkTokens + activeSpecK;
+            int firstBudget = firstSoftStop ? (chunkTokens + activeSpecK)
+                    : (activeSpecK > 0 && rem <= chunkTokens + activeSpecK ? rem : Math.min(chunkTokens, rem));
+            GenerationResult first = session.generateChunk(firstBudget, firstSoftStop);
             GenerationResult last = first;
             long firstTokenLatencyMs = first.getFirstTokenLatencyMs();
             previousDecoded = emitIncrementalDelta(session, previousDecoded, tokenCallback);
@@ -1445,8 +1451,11 @@ public class GenerationPipeline implements AutoCloseable {
                     && !session.isEosReached()
                     && session.getRemainingCapacity() > 0
                     && !isStreamCancelled(session, isCancelled)) {
-                int nextBudget = Math.min(chunkTokens, session.getRemainingCapacity());
-                last = session.continueGeneration(nextBudget);
+                int nextRem = session.getRemainingCapacity();
+                boolean nextSoftStop = activeSpecK > 0 && nextRem > chunkTokens + activeSpecK;
+                int nextBudget = nextSoftStop ? (chunkTokens + activeSpecK)
+                        : (activeSpecK > 0 && nextRem <= chunkTokens + activeSpecK ? nextRem : Math.min(chunkTokens, nextRem));
+                last = session.continueChunk(nextBudget, nextSoftStop);
                 previousDecoded = emitIncrementalDelta(session, previousDecoded, tokenCallback);
             }
 
@@ -1517,8 +1526,25 @@ public class GenerationPipeline implements AutoCloseable {
                 .build();
     }
 
-    private static int resolvedStreamChunkTokens(int maxNewTokens) {
-        int configured = DEFAULT_STREAM_CHUNK_TOKENS;
+    private int effectiveStreamSpeculativeK(InGraphKvState state) {
+        if (state == null || state.terminalResult != null || config == null) {
+            return 0;
+        }
+        DecodePolicy policy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
+        if (policy.kind != DecodePolicyKind.SPECULATIVE) {
+            return 0;
+        }
+        int configuredK = config.getMaxSpeculativeTokens();
+        if (configuredK <= 0) {
+            return 0;
+        }
+        int adaptive = adaptiveSpecK < 0 ? configuredK : adaptiveSpecK;
+        int resolved = state.forcedSpecDepth != null ? state.forcedSpecDepth : adaptive;
+        return Math.max(0, Math.min(configuredK, resolved));
+    }
+
+    static int resolvedStreamChunkTokens(int maxNewTokens, int activeSpecK) {
+        int configured = activeSpecK > 0 ? DEFAULT_SPECULATIVE_STREAM_CHUNK_TOKENS : DEFAULT_STREAM_CHUNK_TOKENS;
         String raw = System.getProperty(STREAM_CHUNK_TOKENS_PROP);
         if (raw != null && !raw.isBlank()) {
             try {
@@ -5812,6 +5838,12 @@ public class GenerationPipeline implements AutoCloseable {
      */
     private GenerationResult runInGraphNativeDecode(InGraphKvState state, int maxNewTokens,
                                                     boolean isContinuation, long startTime) {
+        return runInGraphNativeDecode(state, maxNewTokens, isContinuation, startTime, false);
+    }
+
+    private GenerationResult runInGraphNativeDecode(InGraphKvState state, int maxNewTokens,
+                                                    boolean isContinuation, long startTime,
+                                                    boolean softChunkStop) {
         int remainingTokens = isContinuation ? maxNewTokens : (maxNewTokens - 2);
         // Every native decode producer stops at the KV capacity. A continuation is clamped by
         // decodeInSession; a session's FIRST call carries the caller's request, which may exceed
@@ -5823,10 +5855,9 @@ public class GenerationPipeline implements AutoCloseable {
         long traceLastReserved = -1;
 
         // ── Stage-1 handoff record: actual values this call will encode into the native op ──
-        // Bounded diagnostic at the common static-KV handoff; both the one-shot
-        // (generateSimpleWithInGraphKvCache) and session (decodeInSession) arms execute this
-        // method, so ONE record here describes the executed handoff for both.
-        {
+        // Gated behind DEBUG because counting visible mask columns and reading decodeActualSequenceLength
+        // issue synchronous GPU reductions/D2H readbacks on every streaming chunk boundary.
+        if (log.isDebugEnabled()) {
             DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
             int recConfiguredK = config != null ? config.getMaxSpeculativeTokens() : 0;
             int recAdaptive = adaptiveSpecK < 0 ? recConfiguredK : adaptiveSpecK;
@@ -5853,7 +5884,7 @@ public class GenerationPipeline implements AutoCloseable {
                 }
                 maskVisibility = sb.toString();
             }
-            log.info("[MTP-HANDOFF] caller={} continuation={} budget={} remaining={} genOffset={} soFar={} "
+            log.debug("[MTP-HANDOFF] caller={} continuation={} budget={} remaining={} genOffset={} soFar={} "
                             + "lastTok={} cachePos={} prefillLen={} maxKvLen={} "
                             + "strategy={} configuredK={} adaptiveK={} forcedK={} effectiveK={} speculator={} "
                             + "windowW={} activeWindow={} "
@@ -6335,6 +6366,9 @@ public class GenerationPipeline implements AutoCloseable {
 
                 attachRecurrentCommitFlag(op, state);
                 attachKvQuantFormat(op, state);
+                if (softChunkStop && op.getSpeculativeK() > 0) {
+                    op.withSoftChunkStop(true);
+                }
                 INDArray[] results = Nd4j.getExecutioner().exec(op);
                 INDArray nativeTokenIds = results[0];
                 INDArray nativeTokenCount = results[1];
@@ -6903,6 +6937,12 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Device-guarded native decode step for a session (with capacity clamp for continuation). */
     GenerationResult decodeInSession(InGraphKvState state, int maxNewTokens, boolean isContinuation) {
+        return decodeInSession(state, maxNewTokens, isContinuation, false);
+    }
+
+    /** Device-guarded native decode step for a session with optional streaming soft-stop boundary. */
+    GenerationResult decodeInSession(InGraphKvState state, int maxNewTokens,
+                                     boolean isContinuation, boolean softChunkStop) {
         int restoreDevice = switchToDecoderDevice("session-decode");
         try {
             if (isContinuation) {
@@ -6916,9 +6956,13 @@ public class GenerationPipeline implements AutoCloseable {
                             .sessionId(state.sessionId)
                             .build();
                 }
-                maxNewTokens = Math.min(maxNewTokens, available);
+                if (maxNewTokens > available) {
+                    maxNewTokens = available;
+                    softChunkStop = false;
+                }
             }
-            return runInGraphNativeDecode(state, maxNewTokens, isContinuation, System.currentTimeMillis());
+            return runInGraphNativeDecode(state, maxNewTokens, isContinuation,
+                    System.currentTimeMillis(), softChunkStop);
         } finally {
             restoreDevice(restoreDevice, "session-decode");
         }
@@ -7143,6 +7187,10 @@ public class GenerationPipeline implements AutoCloseable {
          * (equivalent to {@link #continueGeneration(int)}).
          */
         public GenerationResult generate(int maxNewTokens) {
+            return generateChunk(maxNewTokens, false);
+        }
+
+        GenerationResult generateChunk(int maxNewTokens, boolean softChunkStop) {
             checkThread();
             requireOpen();
             if (!firstGenerateDone) {
@@ -7151,9 +7199,9 @@ public class GenerationPipeline implements AutoCloseable {
                     state.eosReached = true;
                     return state.terminalResult;   // prefill produced EOS / no plan handle
                 }
-                return pipeline.decodeInSession(state, maxNewTokens, false);
+                return pipeline.decodeInSession(state, maxNewTokens, false, softChunkStop);
             }
-            return continueGeneration(maxNewTokens);
+            return continueChunk(maxNewTokens, softChunkStop);
         }
 
         /**
@@ -7162,6 +7210,10 @@ public class GenerationPipeline implements AutoCloseable {
          * reconstruct a single-shot sequence). Throws if the session has reached EOS.
          */
         public GenerationResult continueGeneration(int maxNewTokens) {
+            return continueChunk(maxNewTokens, false);
+        }
+
+        GenerationResult continueChunk(int maxNewTokens, boolean softChunkStop) {
             checkThread();
             requireOpen();
             if (!firstGenerateDone) {
@@ -7170,7 +7222,7 @@ public class GenerationPipeline implements AutoCloseable {
             if (state.eosReached) {
                 throw new IllegalStateException("Session reached EOS/stop; cannot continue past end-of-sequence.");
             }
-            return pipeline.decodeInSession(state, maxNewTokens, true);
+            return pipeline.decodeInSession(state, maxNewTokens, true, softChunkStop);
         }
 
         /**

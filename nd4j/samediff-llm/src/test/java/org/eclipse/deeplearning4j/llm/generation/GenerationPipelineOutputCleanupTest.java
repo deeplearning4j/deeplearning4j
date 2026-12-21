@@ -103,4 +103,27 @@ class GenerationPipelineOutputCleanupTest {
         assertTrue(prefix.closed.get());
         assertTrue(kv.closed.get());
     }
+
+    @Test
+    void resolvedStreamChunkTokensUsesSpeculativeDefaultAndRespectsOverride() {
+        String prev = System.getProperty(GenerationPipeline.STREAM_CHUNK_TOKENS_PROP);
+        try {
+            System.clearProperty(GenerationPipeline.STREAM_CHUNK_TOKENS_PROP);
+            assertEquals(GenerationPipeline.DEFAULT_STREAM_CHUNK_TOKENS,
+                    GenerationPipeline.resolvedStreamChunkTokens(192, 0));
+            assertEquals(GenerationPipeline.DEFAULT_SPECULATIVE_STREAM_CHUNK_TOKENS,
+                    GenerationPipeline.resolvedStreamChunkTokens(192, 4));
+            assertEquals(12, GenerationPipeline.resolvedStreamChunkTokens(12, 4));
+
+            System.setProperty(GenerationPipeline.STREAM_CHUNK_TOKENS_PROP, "20");
+            assertEquals(20, GenerationPipeline.resolvedStreamChunkTokens(192, 4));
+            assertEquals(20, GenerationPipeline.resolvedStreamChunkTokens(192, 0));
+        } finally {
+            if (prev == null) {
+                System.clearProperty(GenerationPipeline.STREAM_CHUNK_TOKENS_PROP);
+            } else {
+                System.setProperty(GenerationPipeline.STREAM_CHUNK_TOKENS_PROP, prev);
+            }
+        }
+    }
 }

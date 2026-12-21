@@ -38,13 +38,19 @@ struct Step {
  *  In particular, the step index is NOT the emitted-token count: speculative
  *  commits may emit several tokens, but scalar RNG/history advance per step.
  */
+inline int effectiveStopTokens(const AutoregressiveDecodeConfig* config, int maxNewTokens) {
+  return (config != nullptr && config->softStopTokens > 0 && config->softStopTokens < maxNewTokens)
+      ? config->softStopTokens : maxNewTokens;
+}
+
 template <typename BackendStep, typename AfterStep>
 inline void runDecodeLoop(AutoregressiveDecodeConfig* config, int maxNewTokens,
                           int& tokensGenerated, BackendStep&& backendStep, AfterStep&& afterStep) {
+  const int stopTokens = effectiveStopTokens(config, maxNewTokens);
   for (int step = 0; step < maxNewTokens; ++step) {
     // Poll only at a complete commit boundary, including the capacity boundary.
     if (config->cancelCallback != nullptr && config->cancelCallback(config->callbackUserData)) break;
-    if (tokensGenerated >= maxNewTokens) break;
+    if (tokensGenerated >= stopTokens) break;
     const Step state{step, tokensGenerated, Clock::now()};
     const bool more = backendStep(state);
     afterStep();

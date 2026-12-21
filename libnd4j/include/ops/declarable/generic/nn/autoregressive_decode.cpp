@@ -350,6 +350,10 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   // speculativeK=0 (default) leaves Phase 1 path completely unchanged.
   decodeConfig.speculativeK = speculativeK_arg;
   decodeConfig.speculatorType = speculatorType_arg;
+  const bool hasSoftChunkStop = (optionalMask & 32768) != 0;
+  decodeConfig.softStopTokens = (hasSoftChunkStop && decodeConfig.speculativeK > 0 &&
+                                 maxNewTokens > decodeConfig.speculativeK)
+      ? (maxNewTokens - decodeConfig.speculativeK) : 0;
   decodeConfig.actualSequenceLengthExtIdx = actualSequenceLengthExtIdx_arg;
   decodeConfig.nativeRepetitionLoopMaxPeriod = nativeRepetitionLoopMaxPeriod;
   decodeConfig.nativeRepetitionLoopMaxRepeats = nativeRepetitionLoopMaxRepeats;

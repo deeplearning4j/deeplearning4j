@@ -285,6 +285,10 @@ struct AutoregressiveDecodeConfig {
     // Select stays disabled until the integrated build passes repeated
     // exact-length 250-token equality.
     int mtpPrefixSelectMode = 0;
+    // Soft streaming chunk boundary (optionalMask bit 15 / 32768): when > 0 and < maxNewTokens,
+    // runDecodeLoop exits cleanly once tokensGenerated >= softStopTokens while proposalLimit still
+    // uses the hard ceiling maxNewTokens, avoiding tail-clamped speculative steps at chunk flushes.
+    int softStopTokens = 0;
     // Layer counts for the verification graph's recurrent companions.
     int mtpPrefixGdnLayerCount = 0;
     int mtpPrefixConvLayerCount = 0;

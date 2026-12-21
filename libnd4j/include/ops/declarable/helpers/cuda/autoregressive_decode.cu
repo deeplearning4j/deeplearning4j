@@ -5035,6 +5035,7 @@ void autoregressiveDecode(
     // step and stops the loop when either trips, so neither check is repeated
     // here. tokensBeforeStep/stepStart come from the loop's own Step snapshot,
     // taken before this step mutates tokensGenerated.
+    const int callStopTokens = decode::effectiveStopTokens(config, maxNewTokens);
     decode::runDecodeLoop(config, maxNewTokens, tokensGenerated, [&](const decode::Step& loopStep) {
         const int step = loopStep.index;
         const int tokensBeforeStep = loopStep.tokensBefore;
@@ -5400,6 +5401,24 @@ void autoregressiveDecode(
             // snapshot is genuinely pre-verify.
             // With SELECT admitted for every row of this window, the commit selects
             // a checkpoint and never reruns, so the rerun-only snapshots are skipped.
+            // On a frozen REPLAYING plan (continuation chunks / warm turns), the prefix
+            // output slots already hold their fixed GPU buffers before Step 0 runs;
+            // seed any null planOutputs entries so Step 0 admits SELECT without allocating
+            // and copying ~154 MB of unused recurrent snapshots.
+            if (config->mtpPrefixSelectMode == 2 && plan->getPlanPhase() == graph::PlanPhase::REPLAYING) {
+                for (int s = 0; s < config->mtpPrefixGdnLayerCount; ++s) {
+                    const int sIdx = config->mtpPrefixGdnOutputIndices[s];
+                    if (sIdx >= 0 && sIdx < numPlanOutputs && planOutputs[sIdx] == nullptr) {
+                        planOutputs[sIdx] = plan->getRequestedOutputArray(sIdx);
+                    }
+                }
+                for (int s = 0; s < config->mtpPrefixConvLayerCount; ++s) {
+                    const int sIdx = config->mtpPrefixConvOutputIndices[s];
+                    if (sIdx >= 0 && sIdx < numPlanOutputs && planOutputs[sIdx] == nullptr) {
+                        planOutputs[sIdx] = plan->getRequestedOutputArray(sIdx);
+                    }
+                }
+            }
             selectAdmittedPreVerify = config->mtpPrefixSelectMode == 2
                 && admitPrefixSelect(1 + proposedCount, false);
             if (!selectAdmittedPreVerify) {
@@ -7276,7 +7295,7 @@ void autoregressiveDecode(
             // scratch mask: hide every unconsumed KV row, including accepted EOS.
             // Row zero now exposes exactly the committed prefix; publish it to
             // every window row without changing the nonterminal verifier mask.
-            if ((shouldStop || tokensGenerated == maxNewTokens) && useWindowSubstrate) {
+            if ((shouldStop || tokensGenerated >= callStopTokens) && useWindowSubstrate) {
                 if (seamSlot != nullptr) {
                     seamSlot->terminalNormalizeRan = true;
                     seamSlot->exitPath = (shouldStop ? "terminal-stop" : "terminal-budget");
@@ -7666,7 +7685,7 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse({attentionMask}, {attentionMask});
         }
 
-        const bool preSyncNextStepUpdated = (tokensGenerated < maxNewTokens);
+        const bool preSyncNextStepUpdated = (tokensGenerated < callStopTokens);
         bool preSyncEmbedUpdated = false;
         bool didCausalOrReformat = false;
         {
@@ -7792,7 +7811,7 @@ void autoregressiveDecode(
         // this step is the terminal publication, so the window mask must expose
         // only the committed prefix - the proposing path's terminal rule. A
         // budget of one never proposes, so it always terminates here.
-        if (useWindowSubstrate && tokensGenerated == maxNewTokens) {
+        if (useWindowSubstrate && tokensGenerated >= callStopTokens) {
             publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
         }
 
@@ -7837,7 +7856,7 @@ void autoregressiveDecode(
             (config->embeddingsExtIdx < 0 || preSyncEmbedUpdated) &&
             !tokenSamplePolicyReadsHistory(stepSampleConfig) &&
             (scalarNoEarlyStop || !didCausalOrReformat) &&
-            (tokensGenerated < maxNewTokens) &&
+            (tokensGenerated < callStopTokens) &&
             (step + 1 < maxNewTokens);
 
         // When recurrent state commit is deferred past tokenReady.event on a pipelined

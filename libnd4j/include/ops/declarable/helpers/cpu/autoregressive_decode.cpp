@@ -1956,6 +1956,7 @@ void autoregressiveDecode(
                    : generatedTokenIds->e<LongType>(position - draftFirstPosition_cpu - 1);
     };
 
+    const int callStopTokens = decode::effectiveStopTokens(config, maxNewTokens);
     decode::runDecodeLoop(config, maxNewTokens, tokensGenerated, [&](const decode::Step& loopStep) {
         const int step = loopStep.index;
         // A commit belongs to one step; the next step's admission decides fresh.
@@ -2237,6 +2238,20 @@ void autoregressiveDecode(
             // rerun nor a SELECT commit fires (the state commit happens inline), so no
             // snapshot is consumed either way and the ext inputs already hold the
             // authoritative committed state.
+            if (config->mtpPrefixSelectMode == 2 && plan->getPlanPhase() == graph::PlanPhase::REPLAYING) {
+                for (int s = 0; s < config->mtpPrefixGdnLayerCount; ++s) {
+                    const int sIdx = config->mtpPrefixGdnOutputIndices[s];
+                    if (sIdx >= 0 && sIdx < numPlanOutputs && planOutputs[sIdx] == nullptr) {
+                        planOutputs[sIdx] = plan->getRequestedOutputArray(sIdx);
+                    }
+                }
+                for (int s = 0; s < config->mtpPrefixConvLayerCount; ++s) {
+                    const int sIdx = config->mtpPrefixConvOutputIndices[s];
+                    if (sIdx >= 0 && sIdx < numPlanOutputs && planOutputs[sIdx] == nullptr) {
+                        planOutputs[sIdx] = plan->getRequestedOutputArray(sIdx);
+                    }
+                }
+            }
             selectAdmittedPreVerify_cpu = config->mtpPrefixSelectMode == 2
                 && decode::admitPrefixSelect(config, extInputs, numExtInputs, planOutputs,
                        numPlanOutputs, 1 + proposedCount_cpu, selectPrefixSrc_cpu,
@@ -3396,7 +3411,7 @@ void autoregressiveDecode(
                 if (causalMask != nullptr)
                     specHostMaskWrites.push_back(causalMask);
                 const bool terminalWindowMask =
-                    (shouldStop || tokensGenerated == maxNewTokens) && useWindowSubstrate;
+                    (shouldStop || tokensGenerated >= callStopTokens) && useWindowSubstrate;
                 if (terminalWindowMask && config->windowGridMask != nullptr)
                     specHostMaskWrites.push_back(config->windowGridMask);
                 NDArray::preparePrimaryUse(specHostMaskWrites, {}, true);
@@ -3769,7 +3784,7 @@ void autoregressiveDecode(
         // The token budget is exhausted: this continuation is the terminal
         // publication, so the window mask must expose only the committed prefix
         // (the proposing path's terminal rule; a budget of one never proposes).
-        const bool budgetTerminal = useWindowSubstrate && tokensGenerated == maxNewTokens;
+        const bool budgetTerminal = useWindowSubstrate && tokensGenerated >= callStopTokens;
         if (budgetTerminal) hostMaskWrites.push_back(config->windowGridMask);
         NDArray::preparePrimaryUse(hostMaskWrites, {}, true);
         // 0/1 unmask skipped when the attention mask aliases the additive causal

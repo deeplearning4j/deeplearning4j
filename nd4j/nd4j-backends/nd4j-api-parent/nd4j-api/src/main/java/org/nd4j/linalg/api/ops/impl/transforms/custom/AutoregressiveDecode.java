@@ -127,6 +127,12 @@ public class AutoregressiveDecode extends DynamicCustomOp {
      */
     private static final int KV_QUANT_FORMAT_MASK_SHIFT = 12;
     private static final long KV_QUANT_FORMAT_MASK = 3L << KV_QUANT_FORMAT_MASK_SHIFT;
+    /**
+     * optionalMask bit 15 (32768): non-final streaming chunk soft-stop boundary for speculative
+     * decoding. Stops cleanly once {@code tokensGenerated >= maxNewTokens - speculativeK} so every
+     * speculative step in the chunk runs at full depth {@code speculativeK} without tail-clamping.
+     */
+    public static final long SOFT_CHUNK_STOP_MASK = 32768L;
 
     public static final int DECODE_STRATEGY_AUTO = 0;
     public static final int DECODE_STRATEGY_GREEDY = 1;
@@ -823,6 +829,20 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         iArguments.set(4, newMask);
         this.optionalInputMask = (int) newMask;
         this.kvQuantFormat = nativeFormat;
+        return this;
+    }
+
+    /**
+     * Mark this native decode call as a non-final speculative streaming chunk (optionalMask bit 15 / 32768).
+     * When enabled with {@code speculativeK > 0} and {@code maxNewTokens > speculativeK}, the native loop
+     * exits cleanly once {@code tokensGenerated >= maxNewTokens - speculativeK}, avoiding tail-clamped
+     * speculative steps while never exceeding {@code maxNewTokens}.
+     */
+    public AutoregressiveDecode withSoftChunkStop(boolean enabled) {
+        long prevMask = iArguments.get(4);
+        long newMask = enabled ? (prevMask | SOFT_CHUNK_STOP_MASK) : (prevMask & ~SOFT_CHUNK_STOP_MASK);
+        iArguments.set(4, newMask);
+        this.optionalInputMask = (int) newMask;
         return this;
     }
 
