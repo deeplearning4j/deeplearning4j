@@ -24,23 +24,32 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.ArrayHolder;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
 import org.nd4j.autodiff.samediff.optimize.Optimizer;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseReduceOp;
+import org.nd4j.linalg.api.ops.BaseScalarOp;
 import org.nd4j.linalg.api.ops.impl.reduce.same.Max;
 import org.nd4j.linalg.api.ops.impl.reduce.same.Sum;
+import org.nd4j.linalg.api.ops.impl.scalar.ScalarAdd;
+import org.nd4j.linalg.api.ops.impl.scalar.ScalarMultiplication;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.DivOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.SubOp;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Exp;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.PreciseGELU;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Swish;
 import org.nd4j.linalg.api.ops.impl.transforms.strict.Sigmoid;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.Tanh;
 
+import java.util.ArrayList;
 import java.util.List;
 
 /**
@@ -438,6 +447,321 @@ public class ActivationFusionOptimizations extends BaseOptimizerSet {
                 log.warn("Failed to fuse softmax pattern: {}", e.getMessage());
                 return false;
             }
+        }
+
+        private SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = helper != null ? helper.getVariable(varName) : sd.getVariables().get(varName);
+            if (v == null) return null;
+            String opName = v.getOutputOfOp();
+            if (opName == null) return null;
+            return sd.getOps().get(opName);
+        }
+
+        private boolean hasOnlyConsumer(SameDiff sd, OptimizationHelper helper, String varName, String expectedConsumerOp) {
+            Variable v = helper != null ? helper.getVariable(varName) : sd.getVariables().get(varName);
+            if (v == null) return false;
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1 && expectedConsumerOp.equals(users.get(0));
+        }
+    }
+
+    /**
+     * Fuses decomposed tanh-approximation GELU (PyTorch / HuggingFace NewGELUActivation, ALBERT, GPT-2):
+     *   0.5 * x * (1.0 + tanh(sqrt(2/pi) * (x + 0.044715 * pow(x, 3.0))))
+     * across all 3 outer multiplication parenthesizations:
+     *   1. (0.5 * x) * (1 + tanh(...))
+     *   2. 0.5 * (x * (1 + tanh(...)))
+     *   3. x * (0.5 * (1 + tanh(...)))
+     * into {@link PreciseGELU} ({@code precise_gelu}, opNum 55), which matches the exact tanh-GELU
+     * formula and unlocks single-pass execution plus oneDNN/cuBLASLt {@code BIAS_GELU_TANH} epilogue fusion.
+     */
+    public static class FuseTanhGeluPattern implements Optimizer {
+        private static final double SQRT_2_OVER_PI = Math.sqrt(2.0 / Math.PI);
+        private static final double GELU_CUBIC_COEFF = 0.044715;
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            DifferentialFunction rootFunc = op.getOp();
+            if (!(rootFunc instanceof MulOp) && !(rootFunc instanceof ScalarMultiplication)) {
+                return false;
+            }
+            List<String> rootOutputs = op.getOutputsOfOp();
+            if (rootOutputs == null || rootOutputs.isEmpty()) {
+                return false;
+            }
+            String rootOutVar = rootOutputs.get(0);
+
+            String matchedX = null;
+            List<SameDiffOp> opsToRemove = new ArrayList<>(8);
+            List<String> varsToRemove = new ArrayList<>(8);
+
+            // Form 1: (0.5 * x) * (1 + tanh(...))
+            if (rootFunc instanceof MulOp) {
+                List<String> inputs = op.getInputsToOp();
+                if (inputs != null && inputs.size() == 2) {
+                    for (int i = 0; i < 2 && matchedX == null; i++) {
+                        String halfXVar = inputs.get(i);
+                        String onePlusTanhVar = inputs.get(1 - i);
+                        String xVar = matchMulByConst(sd, helper, constantArrays, halfXVar, 0.5, 1e-6);
+                        if (xVar == null) continue;
+                        if (!hasOnlyConsumer(sd, helper, onePlusTanhVar, op.getName())) continue;
+                        opsToRemove.clear();
+                        varsToRemove.clear();
+                        if (matchOnePlusTanh(sd, helper, constantArrays, onePlusTanhVar, xVar, opsToRemove, varsToRemove)) {
+                            SameDiffOp halfXOp = producerOp(sd, helper, halfXVar);
+                            if (halfXOp != null && hasOnlyConsumer(sd, helper, halfXVar, op.getName())) {
+                                opsToRemove.add(halfXOp);
+                                varsToRemove.add(halfXVar);
+                            }
+                            matchedX = xVar;
+                        }
+                    }
+                }
+            }
+
+            // Form 2: 0.5 * (x * (1 + tanh(...)))
+            if (matchedX == null) {
+                String innerMulVar = matchOpMulByConst(sd, constantArrays, op, 0.5, 1e-6);
+                if (innerMulVar != null && hasOnlyConsumer(sd, helper, innerMulVar, op.getName())) {
+                    SameDiffOp innerMulOp = producerOp(sd, helper, innerMulVar);
+                    if (innerMulOp != null && innerMulOp.getOp() instanceof MulOp) {
+                        List<String> innerInputs = innerMulOp.getInputsToOp();
+                        if (innerInputs != null && innerInputs.size() == 2) {
+                            for (int i = 0; i < 2 && matchedX == null; i++) {
+                                String xVar = innerInputs.get(i);
+                                String onePlusTanhVar = innerInputs.get(1 - i);
+                                if (!hasOnlyConsumer(sd, helper, onePlusTanhVar, innerMulOp.getName())) continue;
+                                opsToRemove.clear();
+                                varsToRemove.clear();
+                                if (matchOnePlusTanh(sd, helper, constantArrays, onePlusTanhVar, xVar, opsToRemove, varsToRemove)) {
+                                    opsToRemove.add(innerMulOp);
+                                    varsToRemove.add(innerMulVar);
+                                    matchedX = xVar;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Form 3: x * (0.5 * (1 + tanh(...)))
+            if (matchedX == null && rootFunc instanceof MulOp) {
+                List<String> inputs = op.getInputsToOp();
+                if (inputs != null && inputs.size() == 2) {
+                    for (int i = 0; i < 2 && matchedX == null; i++) {
+                        String xVar = inputs.get(i);
+                        String scaledVar = inputs.get(1 - i);
+                        if (!hasOnlyConsumer(sd, helper, scaledVar, op.getName())) continue;
+                        SameDiffOp scaledOp = producerOp(sd, helper, scaledVar);
+                        if (scaledOp == null) continue;
+                        String onePlusTanhVar = matchOpMulByConst(sd, constantArrays, scaledOp, 0.5, 1e-6);
+                        if (onePlusTanhVar == null || !hasOnlyConsumer(sd, helper, onePlusTanhVar, scaledOp.getName())) {
+                            continue;
+                        }
+                        opsToRemove.clear();
+                        varsToRemove.clear();
+                        if (matchOnePlusTanh(sd, helper, constantArrays, onePlusTanhVar, xVar, opsToRemove, varsToRemove)) {
+                            opsToRemove.add(scaledOp);
+                            varsToRemove.add(scaledVar);
+                            matchedX = xVar;
+                        }
+                    }
+                }
+            }
+
+            if (matchedX == null) {
+                return false;
+            }
+
+            log.info("Fusing decomposed tanh-GELU -> precise_gelu({})", matchedX);
+
+            try {
+                SDVariable x = sd.getVariable(matchedX);
+                if (x == null) {
+                    return false;
+                }
+
+                SDVariable fused = new PreciseGELU(sd, x).outputVariable();
+                String fusedName = fused.name();
+
+                OptimizationUtils.replaceOpInputsWith(sd, helper, rootOutVar, fusedName);
+
+                List<String> graphOutputs = sd.outputs();
+                boolean wasOutput = graphOutputs != null && graphOutputs.remove(rootOutVar);
+
+                OptimizationUtils.removeOp(sd, helper, op.getName());
+                for (SameDiffOp deadOp : opsToRemove) {
+                    OptimizationUtils.removeOp(sd, helper, deadOp.getName());
+                }
+
+                OptimizationUtils.removeVariable(sd, helper, rootOutVar);
+                for (String deadVar : varsToRemove) {
+                    OptimizationUtils.removeVariable(sd, helper, deadVar);
+                }
+
+                if (!fusedName.equals(rootOutVar)) {
+                    sd.renameVariable(fusedName, rootOutVar);
+                }
+                if (wasOutput) {
+                    graphOutputs.add(rootOutVar);
+                }
+
+                return true;
+            } catch (Exception e) {
+                log.warn("Failed to fuse tanh-GELU pattern: {}", e.getMessage());
+                return false;
+            }
+        }
+
+        private boolean matchOnePlusTanh(SameDiff sd, OptimizationHelper helper, ArrayHolder constantArrays,
+                                         String onePlusTanhVar, String expectedX,
+                                         List<SameDiffOp> opsToRemove, List<String> varsToRemove) {
+            SameDiffOp add1Op = producerOp(sd, helper, onePlusTanhVar);
+            if (add1Op == null) return false;
+            String tanhVar = matchOpAddByConst(sd, constantArrays, add1Op, 1.0, 1e-6);
+            if (tanhVar == null || !hasOnlyConsumer(sd, helper, tanhVar, add1Op.getName())) return false;
+
+            SameDiffOp tanhOp = producerOp(sd, helper, tanhVar);
+            if (tanhOp == null || !(tanhOp.getOp() instanceof Tanh)) return false;
+            List<String> tanhInputs = tanhOp.getInputsToOp();
+            if (tanhInputs == null || tanhInputs.size() != 1) return false;
+            String mul2Var = tanhInputs.get(0);
+            if (!hasOnlyConsumer(sd, helper, mul2Var, tanhOp.getName())) return false;
+
+            SameDiffOp mul2Op = producerOp(sd, helper, mul2Var);
+            if (mul2Op == null) return false;
+            String add0Var = matchOpMulByConst(sd, constantArrays, mul2Op, SQRT_2_OVER_PI, 1e-4);
+            if (add0Var == null || !hasOnlyConsumer(sd, helper, add0Var, mul2Op.getName())) return false;
+
+            SameDiffOp add0Op = producerOp(sd, helper, add0Var);
+            if (add0Op == null || !(add0Op.getOp() instanceof AddOp)) return false;
+            List<String> add0Inputs = add0Op.getInputsToOp();
+            if (add0Inputs == null || add0Inputs.size() != 2) return false;
+            String mul1Var;
+            if (expectedX.equals(add0Inputs.get(0))) {
+                mul1Var = add0Inputs.get(1);
+            } else if (expectedX.equals(add0Inputs.get(1))) {
+                mul1Var = add0Inputs.get(0);
+            } else {
+                return false;
+            }
+            if (!hasOnlyConsumer(sd, helper, mul1Var, add0Op.getName())) return false;
+
+            SameDiffOp mul1Op = producerOp(sd, helper, mul1Var);
+            if (mul1Op == null) return false;
+            String pow3Var = matchOpMulByConst(sd, constantArrays, mul1Op, GELU_CUBIC_COEFF, 1e-5);
+            if (pow3Var == null || !hasOnlyConsumer(sd, helper, pow3Var, mul1Op.getName())) return false;
+
+            SameDiffOp pow3Op = producerOp(sd, helper, pow3Var);
+            if (pow3Op == null || !isPowCubeOf(sd, constantArrays, pow3Op, expectedX)) return false;
+
+            opsToRemove.add(add1Op);
+            opsToRemove.add(tanhOp);
+            opsToRemove.add(mul2Op);
+            opsToRemove.add(add0Op);
+            opsToRemove.add(mul1Op);
+            opsToRemove.add(pow3Op);
+
+            varsToRemove.add(onePlusTanhVar);
+            varsToRemove.add(tanhVar);
+            varsToRemove.add(mul2Var);
+            varsToRemove.add(add0Var);
+            varsToRemove.add(mul1Var);
+            varsToRemove.add(pow3Var);
+            return true;
+        }
+
+        private boolean isPowCubeOf(SameDiff sd, ArrayHolder constantArrays, SameDiffOp powOp, String expectedX) {
+            DifferentialFunction fn = powOp.getOp();
+            if (fn == null || fn.opName() == null) return false;
+            String name = fn.opName().toLowerCase();
+            if (!"pow".equals(name) && !"pow_pairwise".equals(name)) {
+                return false;
+            }
+            List<String> inputs = powOp.getInputsToOp();
+            if (inputs == null) return false;
+            if (fn instanceof BaseScalarOp && inputs.size() == 1) {
+                if (!expectedX.equals(inputs.get(0))) return false;
+                INDArray sc = ((BaseScalarOp) fn).scalar();
+                return sc != null && !sc.isEmpty() && Math.abs(sc.getDouble(0) - 3.0) <= 1e-6;
+            }
+            if (inputs.size() == 2) {
+                if (!expectedX.equals(inputs.get(0))) return false;
+                Double exp = scalarValue(sd, constantArrays, inputs.get(1));
+                return exp != null && Math.abs(exp - 3.0) <= 1e-6;
+            }
+            return false;
+        }
+
+        private String matchMulByConst(SameDiff sd, OptimizationHelper helper, ArrayHolder constantArrays,
+                                       String varName, double target, double tol) {
+            SameDiffOp p = producerOp(sd, helper, varName);
+            return p != null ? matchOpMulByConst(sd, constantArrays, p, target, tol) : null;
+        }
+
+        private String matchOpMulByConst(SameDiff sd, ArrayHolder constantArrays, SameDiffOp op,
+                                         double target, double tol) {
+            DifferentialFunction fn = op.getOp();
+            List<String> inputs = op.getInputsToOp();
+            if (inputs == null) return null;
+            if (fn instanceof ScalarMultiplication && inputs.size() == 1) {
+                INDArray sc = ((ScalarMultiplication) fn).scalar();
+                if (sc != null && !sc.isEmpty() && Math.abs(sc.getDouble(0) - target) <= tol) {
+                    return inputs.get(0);
+                }
+                return null;
+            }
+            if (fn instanceof MulOp && inputs.size() == 2) {
+                Double v0 = scalarValue(sd, constantArrays, inputs.get(0));
+                if (v0 != null && Math.abs(v0 - target) <= tol) {
+                    return inputs.get(1);
+                }
+                Double v1 = scalarValue(sd, constantArrays, inputs.get(1));
+                if (v1 != null && Math.abs(v1 - target) <= tol) {
+                    return inputs.get(0);
+                }
+            }
+            return null;
+        }
+
+        private String matchOpAddByConst(SameDiff sd, ArrayHolder constantArrays, SameDiffOp op,
+                                         double target, double tol) {
+            DifferentialFunction fn = op.getOp();
+            List<String> inputs = op.getInputsToOp();
+            if (inputs == null) return null;
+            if (fn instanceof ScalarAdd && inputs.size() == 1) {
+                INDArray sc = ((ScalarAdd) fn).scalar();
+                if (sc != null && !sc.isEmpty() && Math.abs(sc.getDouble(0) - target) <= tol) {
+                    return inputs.get(0);
+                }
+                return null;
+            }
+            if (fn instanceof AddOp && inputs.size() == 2) {
+                Double v0 = scalarValue(sd, constantArrays, inputs.get(0));
+                if (v0 != null && Math.abs(v0 - target) <= tol) {
+                    return inputs.get(1);
+                }
+                Double v1 = scalarValue(sd, constantArrays, inputs.get(1));
+                if (v1 != null && Math.abs(v1 - target) <= tol) {
+                    return inputs.get(0);
+                }
+            }
+            return null;
+        }
+
+        private Double scalarValue(SameDiff sd, ArrayHolder constantArrays, String varName) {
+            INDArray arr = constantArrays != null ? constantArrays.getArray(varName) : null;
+            if (arr == null) {
+                SDVariable sdv = sd.getVariable(varName);
+                if (sdv != null && sdv.getVariableType() == VariableType.CONSTANT) {
+                    arr = sdv.getArr();
+                }
+            }
+            if (arr == null || arr.isEmpty() || arr.length() != 1) {
+                return null;
+            }
+            return arr.getDouble(0);
         }
 
         private SameDiffOp producerOp(SameDiff sd, OptimizationHelper helper, String varName) {

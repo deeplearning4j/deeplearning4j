@@ -727,7 +727,12 @@ void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(GraphSegment& seg)
 
 // ── Plan resource cleanup: reset replayHandles on CPU ───────────────────────
 
+void beginCpuPlanExecutionReusePool();
+void endCpuPlanExecutionReusePool();
+void clearCpuPlanExecutionReusePool();
+
 void NativeDynamicShapePlan::platformFreePlanResources() {
+  clearCpuPlanExecutionReusePool();
   for (auto& seg : segments_) {
     seg.exec.replayHandle.reset();
     SegmentLifecycle::resetForResourceRelease(seg.exec);
@@ -770,9 +775,6 @@ void NativeDynamicShapePlan::platformMaybeSplitIfEnabled() {
 }
 
 // ── Additional platform dispatch stubs (extracted from NativeDynamicShapePlan.cpp) ──
-
-void beginCpuPlanExecutionReusePool();
-void endCpuPlanExecutionReusePool();
 
 void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, int execCount) {
   beginCpuPlanExecutionReusePool();

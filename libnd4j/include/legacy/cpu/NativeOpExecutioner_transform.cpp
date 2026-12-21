@@ -493,6 +493,8 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
     case sd::transform::Erf:
     case sd::transform::ATan:
     case sd::transform::SoftSign:
+    case sd::transform::GELU:
+    case sd::transform::PreciseGELU:
       break;
     default:
       return false;
@@ -561,6 +563,12 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
           case sd::transform::SoftSign:
             for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = sd::math::sd_softsign<float, float>(xRow[i * xInnerStride]);
             break;
+          case sd::transform::GELU:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = simdOps::GELU<float>::op(xRow[i * xInnerStride], nullptr);
+            break;
+          case sd::transform::PreciseGELU:
+            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = simdOps::PreciseGELU<float>::op(xRow[i * xInnerStride], nullptr);
+            break;
           default:
             break;
         }
@@ -623,6 +631,12 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
         break;
       case sd::transform::SoftSign:
         for (sd::LongType i = s; i < e; ++i) z[i] = sd::math::sd_softsign<float, float>(x[i]);
+        break;
+      case sd::transform::GELU:
+        for (sd::LongType i = s; i < e; ++i) z[i] = simdOps::GELU<float>::op(x[i], nullptr);
+        break;
+      case sd::transform::PreciseGELU:
+        for (sd::LongType i = s; i < e; ++i) z[i] = simdOps::PreciseGELU<float>::op(x[i], nullptr);
         break;
       default:
         break;

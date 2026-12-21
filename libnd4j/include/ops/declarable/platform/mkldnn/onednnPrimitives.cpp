@@ -204,6 +204,75 @@ static bool tryRunFastSquareF32_(NDArray* x, NDArray* z) {
   return true;
 }
 
+// 0-ULP bit-exact single-pass FLOAT32 PreciseGELU (tanh-approximation GELU) over the CPU spin pool.
+// Avoids oneDNN eltwise_gelu_tanh + geluTanhFixup (which runs oneDNN and then forks OpenMP to
+// recompute every negative element ~50% of the tensor via scalar simdOps::PreciseGELU).
+static bool tryRunFastPreciseGeluF32_(NDArray* x, NDArray* z) {
+  if (x == nullptr || z == nullptr) return false;
+  if (x->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) return false;
+  if (x->hasPaddedBuffer() || z->hasPaddedBuffer()) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(z->shapeInfo())) return false;
+  const LongType n = z->lengthOf();
+  if (n <= 0 || x->lengthOf() != n) return false;
+  const auto* xPtr = static_cast<const float*>(x->buffer());
+  auto* zPtr = static_cast<float*>(z->buffer());
+  if (xPtr != zPtr) {
+    const auto xs = reinterpret_cast<uintptr_t>(xPtr);
+    const auto zs = reinterpret_cast<uintptr_t>(zPtr);
+    const uintptr_t bytes = static_cast<uintptr_t>(n) * sizeof(float);
+    if (!((xs + bytes <= zs) || (zs + bytes <= xs))) return false;
+  }
+  const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
+  constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
+  auto runRange = [&](LongType s, LongType e) {
+    for (LongType i = s; i < e; ++i) {
+      const float d1 = xPtr[i];
+      const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
+      zPtr[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
+    }
+  };
+  if (n <= 2048) {
+    runRange(0, n);
+    return true;
+  }
+  const LongType envMax =
+      std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+  LongType physMax = std::min<LongType>(16, envMax);
+#if defined(__aarch64__)
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmCluster) physMax = std::min<LongType>(physMax, 4);
+#endif
+  using FnT = decltype(runRange);
+  struct SpinCtx {
+    FnT* fn;
+    LongType n;
+    int numTasks;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->n / c->numTasks;
+    const LongType rem = c->n % c->numTasks;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  const bool useWide = (n >= 16384);
+  const int cap = useWide
+                      ? static_cast<int>(std::min<LongType>(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads())))
+                      : static_cast<int>(std::min<LongType>(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads())));
+  const int numTasks = static_cast<int>(std::min<LongType>({n, static_cast<LongType>(cap), std::max<LongType>(2, n / 1536)}));
+  if (numTasks > 1) {
+    SpinCtx ctx{&runRange, n, numTasks};
+    const bool ran = useWide
+                         ? sd::detail::tryRunCpuWideSpinTasks(numTasks, spinFn, &ctx)
+                         : sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx);
+    if (ran) return true;
+  }
+  auto work = PRAGMA_THREADS_FOR { runRange(start, stop); };
+  samediff::Threads::parallel_tad(work, 0, n, 1, std::min<LongType>(n, physMax));
+  return true;
+}
+
 using kernelspec::EpilogueActivation;
 using kernelspec::EpilogueAdmission;
 using kernelspec::EpilogueClampNaN;
@@ -474,6 +543,9 @@ void mishFixup(NDArray& x, NDArray& z, Vendor vendor) {
 // everywhere else, NaN included.
 template <typename T, typename Vendor>
 void geluTanhFixup(NDArray& x, NDArray& z, Vendor vendor) {
+  if constexpr (std::is_same<T, float>::value) {
+    if (tryRunFastPreciseGeluF32_(&x, &z)) return;
+  }
   fixupEdgesAliasSafe<T>(
       x, z, [](T v) { return oneDnnTrusted(static_cast<float>(v), 0.f, kOneDnnTrustedUnbounded); },
       [](T v) -> T { return simdOps::PreciseGELU<T>::op(v, nullptr); }, vendor);
@@ -987,6 +1059,9 @@ class OneDnnEltwisePrimitive final : public kernelspec::StatefulVendorPrimitive 
       const kernelspec::OfferedActivationRegion& region = offeredActivation(call, state);
       if (!region.ok()) throw std::runtime_error("oneDNN ELEMENTWISE run: " + region.reason);
       const EpilogueDescriptor& offered = region.offered;
+      if (offered.activation == EpilogueActivation::GELU_TANH && tryRunFastPreciseGeluF32_(x, z)) {
+        return Status::OK;
+      }
       const onednnUtils::OnednnEltwiseAlgorithm algorithm =
           onednnUtils::onednnActivationAlgorithm(offered, "ONEDNN ELEMENTWISE");
       EltwiseForwardArtifact& artifact = _forward.getOrBuild(call, [&]() {

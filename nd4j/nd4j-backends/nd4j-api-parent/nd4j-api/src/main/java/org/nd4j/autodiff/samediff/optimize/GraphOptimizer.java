@@ -51,7 +51,7 @@ public class GraphOptimizer {
      */
     // Non-compile-time-constant (String.valueOf) so downstream modules like samediff-vlm
     // read the live value from nd4j-api instead of inlining a stale literal at compile time.
-    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v11-const64m-pad-deconv-var-bias-layernorm-cast-elim");
+    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v12-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu");
 
     /**
      * Maximum number of optimization iterations. Can be overridden via system property.

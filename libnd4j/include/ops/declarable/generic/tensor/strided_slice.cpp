@@ -825,6 +825,92 @@ DECLARE_SHAPE_FN(strided_slice) {
 
   int x_rank = shape::rank(inShape);
 
+  // Zero-heap-allocation stack fast path for the common simple axis slice (ellipsis=new_axis=shrink=0,
+  // positive strides, non-empty non-string output). Eliminates ~7 std::vector heap allocations +
+  // _preprocess_strided_slice + calcStridedSliceSubArrShapeInfoAndOffset per call (e.g. 147 style slices
+  // in Kokoro, 179 slices in Piper).
+  auto retDtypeFast = block.numD() > 0 ? block.getDArguments()->at(0) : ArrayOptions::dataType(inShape);
+  if (ellipsis_mask == 0 && new_axis_mask == 0 && shrink_axis_mask == 0 && x_rank > 0 && x_rank <= SD_MAX_RANK &&
+      !DataTypeUtils::isS(retDtypeFast) && !DataTypeUtils::isS(ArrayOptions::dataType(inShape))) {
+    auto readStackInts = [](NDArray* arr, LongType* dst, int maxN, int& outN) -> bool {
+      if (arr == nullptr || arr->isEmpty()) return false;
+      const LongType len = arr->lengthOf();
+      if (len <= 0 || len > maxN) return false;
+      const auto dt = arr->dataType();
+      if (dt != DataType::INT64 && dt != DataType::INT32) return false;
+      arr->syncToHost();
+      if (!shape::isDenseRowMajor(arr->shapeInfo()) || arr->buffer() == nullptr) return false;
+      if (dt == DataType::INT64) {
+        const auto* p = static_cast<const int64_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      } else {
+        const auto* p = static_cast<const int32_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      }
+      outN = static_cast<int>(len);
+      return true;
+    };
+    LongType bStack[SD_MAX_RANK], eStack[SD_MAX_RANK], sStack[SD_MAX_RANK];
+    int nB = 0, nE = 0, nS = 0;
+    bool fastReadOk = false;
+    const int dimValuesFast = static_cast<int>(block.getIArguments()->size()) - 5;
+    if (block.width() > 3) {
+      fastReadOk = readStackInts(INPUT_VARIABLE(1), bStack, SD_MAX_RANK, nB) &&
+                   readStackInts(INPUT_VARIABLE(2), eStack, SD_MAX_RANK, nE) &&
+                   readStackInts(INPUT_VARIABLE(3), sStack, SD_MAX_RANK, nS) &&
+                   nB == nE && nB == nS && nB <= x_rank;
+    } else if (block.width() == 1 && dimValuesFast > 0 && (dimValuesFast % 3) == 0) {
+      const int elems = dimValuesFast / 3;
+      if (elems > 0 && elems <= x_rank) {
+        const auto& iArgs = *block.getIArguments();
+        for (int i = 0; i < elems; ++i) {
+          bStack[i] = iArgs[5 + i];
+          eStack[i] = iArgs[5 + elems + i];
+          sStack[i] = iArgs[5 + elems * 2 + i];
+        }
+        nB = nE = nS = elems;
+        fastReadOk = true;
+      }
+    }
+    if (fastReadOk) {
+      const LongType* inDims = shape::shapeOf(inShape);
+      const LongType* inStrides = shape::stride(inShape);
+      LongType outDims[SD_MAX_RANK], outStrides[SD_MAX_RANK];
+      LongType viewOffset = 0;
+      bool validFast = true;
+      for (int d = 0; d < x_rank; ++d) {
+        const LongType dim = inDims[d];
+        if (dim <= 0) { validFast = false; break; }
+        const LongType step = (d < nS) ? sStack[d] : 1;
+        if (step <= 0) { validFast = false; break; }
+        LongType b = (d < nB && !(begin_mask & (1 << d))) ? bStack[d] : 0;
+        LongType e = (d < nE && !(end_mask & (1 << d))) ? eStack[d] : dim;
+        if (b < 0) b += dim;
+        if (e < 0) e += dim;
+        if (b < 0) b = 0;
+        else if (b > dim) b = dim;
+        if (e < 0) e = 0;
+        else if (e > dim) e = dim;
+        if (e <= b) { validFast = false; break; }
+        outDims[d] = (e - b + step - 1) / step;
+        outStrides[d] = inStrides[d] * step;
+        viewOffset += b * inStrides[d];
+      }
+      if (validFast) {
+        LongType candidateShapeInfo[SD_MAX_SHAPEINFOLENGTH] = {};
+        candidateShapeInfo[0] = x_rank;
+        shape::setShape(candidateShapeInfo, outDims);
+        shape::setStride(candidateShapeInfo, outStrides);
+        shape::setOrder(candidateShapeInfo, shape::order(inShape));
+        ArrayOptions::resetFlags(candidateShapeInfo);
+        if (viewOffset == 0) ArrayOptions::togglePropertyBit(candidateShapeInfo, ARRAY_COPY_OFFSET_INPUT_0);
+        ArrayOptions::setDataType(candidateShapeInfo, retDtypeFast);
+        auto viewShape = ConstantShapeHelper::getInstance().createFromExisting(candidateShapeInfo);
+        return SHAPELIST(viewShape);
+      }
+    }
+  }
+
   int dim_values = block.getIArguments()->size() - 5;
   int delta = dim_values % 3;
   int elements = dim_values / 3;
@@ -1122,8 +1208,83 @@ static LongType stridedSliceViewOffset(const sd::graph::NativeSlot& slot, NDArra
   const int new_axis_mask = static_cast<int>(slot.args.iArgs[3]);
   const int shrink_axis_mask = static_cast<int>(slot.args.iArgs[4]);
 
-  std::vector<LongType> begin, end, strides;
   const int dim_values = slot.args.numIArgs - 5;
+  const int inRank = input0->rankOf();
+
+  // Zero-heap-allocation stack fast path matching DECLARE_SHAPE_FN(strided_slice) for simple positive-stride slices.
+  if (ellipsis_mask == 0 && new_axis_mask == 0 && shrink_axis_mask == 0 && inRank > 0 && inRank <= SD_MAX_RANK) {
+    auto readStackInts = [](NDArray* arr, LongType* dst, int maxN, int& outN) -> bool {
+      if (arr == nullptr || arr->isEmpty()) return false;
+      const LongType len = arr->lengthOf();
+      if (len <= 0 || len > maxN) return false;
+      const auto dt = arr->dataType();
+      if (dt != DataType::INT64 && dt != DataType::INT32) return false;
+      arr->syncToHost();
+      if (!shape::isDenseRowMajor(arr->shapeInfo()) || arr->buffer() == nullptr) return false;
+      if (dt == DataType::INT64) {
+        const auto* p = static_cast<const int64_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      } else {
+        const auto* p = static_cast<const int32_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      }
+      outN = static_cast<int>(len);
+      return true;
+    };
+    LongType bStack[SD_MAX_RANK], eStack[SD_MAX_RANK], sStack[SD_MAX_RANK];
+    int nB = 0, nE = 0, nS = 0;
+    bool fastReadOk = false;
+    if (dim_values > 0 && (dim_values % 3) == 0) {
+      const int elems = dim_values / 3;
+      if (elems > 0 && elems <= inRank) {
+        for (int i = 0; i < elems; ++i) {
+          bStack[i] = slot.args.iArgs[5 + i];
+          eStack[i] = slot.args.iArgs[5 + elems + i];
+          sStack[i] = slot.args.iArgs[5 + elems * 2 + i];
+        }
+        nB = nE = nS = elems;
+        fastReadOk = true;
+      }
+    } else if (dim_values == 0 && numInputs > 2 && inputs != nullptr && inputs[1] != nullptr && inputs[2] != nullptr) {
+      if (readStackInts(inputs[1], bStack, SD_MAX_RANK, nB) &&
+          readStackInts(inputs[2], eStack, SD_MAX_RANK, nE) && nB == nE && nB <= inRank) {
+        if (numInputs > 3 && inputs[3] != nullptr) {
+          fastReadOk = readStackInts(inputs[3], sStack, SD_MAX_RANK, nS) && nS == nB;
+        } else {
+          for (int i = 0; i < nB; ++i) sStack[i] = 1;
+          nS = nB;
+          fastReadOk = true;
+        }
+      }
+    }
+    if (fastReadOk) {
+      const LongType* inDims = shape::shapeOf(input0->shapeInfo());
+      const LongType* inStrides = shape::stride(input0->shapeInfo());
+      LongType subOffset = 0;
+      bool validFast = true;
+      for (int d = 0; d < inRank; ++d) {
+        const LongType dim = inDims[d];
+        if (dim <= 0) { validFast = false; break; }
+        const LongType step = (d < nS) ? sStack[d] : 1;
+        if (step <= 0) { validFast = false; break; }
+        LongType b = (d < nB && !(begin_mask & (1 << d))) ? bStack[d] : 0;
+        LongType e = (d < nE && !(end_mask & (1 << d))) ? eStack[d] : dim;
+        if (b < 0) b += dim;
+        if (e < 0) e += dim;
+        if (b < 0) b = 0;
+        else if (b > dim) b = dim;
+        if (e < 0) e = 0;
+        else if (e > dim) e = dim;
+        if (e <= b) { validFast = false; break; }
+        subOffset += b * inStrides[d];
+      }
+      if (validFast) {
+        return subOffset;
+      }
+    }
+  }
+
+  std::vector<LongType> begin, end, strides;
 
   if (dim_values > 0) {
     // Statically-evaluated form: begin/end/strides packed as iArgs[5..].

@@ -108,6 +108,134 @@ static void fusedChainRunSpinOrParallel_(LongType length, Fn&& fn) {
   auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
   samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
 }
+
+static SD_INLINE bool fusedChainHasTranscendental_(const int* codes, int numOps) {
+  for (int m = 0; m < numOps; ++m) {
+    switch (codes[m]) {
+      case FUSED_ERF:
+      case FUSED_ERFC:
+      case FUSED_SIN:
+      case FUSED_COS:
+      case FUSED_EXP:
+      case FUSED_LOG:
+      case FUSED_LOG1P:
+      case FUSED_TANH:
+      case FUSED_SIGMOID:
+      case FUSED_GELU:
+      case FUSED_SWISH:
+      case FUSED_SILU:
+      case FUSED_MISH:
+      case FUSED_ELU:
+      case FUSED_SELU:
+      case FUSED_SOFTPLUS:
+      case FUSED_ATAN2:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+template <typename Fn>
+static void fusedChainRunRowRange_(LongType numRows, LongType totalElems, bool hasTranscendental, Fn&& runRows) {
+  const LongType inlineThresh = hasTranscendental ? 4096 : 16384;
+  if (totalElems <= inlineThresh || numRows <= 1) {
+    runRows(0, numRows);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  int physMax = std::min(16, envMax);
+#if defined(__aarch64__)
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  if (kSmallArmCluster) physMax = std::min(physMax, 2);
+#endif
+  const bool useWide = (totalElems > 131072) || (hasTranscendental && totalElems >= 16384);
+  const int cap = useWide
+                      ? std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()))
+                      : std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()));
+  const LongType minElemsPerWorker = hasTranscendental ? 2048 : 16384;
+  const int workers = static_cast<int>(std::min<LongType>(
+      {numRows, static_cast<LongType>(cap), std::max<LongType>(2, totalElems / minElemsPerWorker)}));
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct RowSpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const RowSpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  bool ranSpin = false;
+  if (workers > 1) {
+    RowSpinCtx ctx{&runRows, numRows, workers};
+    ranSpin = useWide
+                  ? sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx)
+                  : sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx);
+  }
+  if (!ranSpin) {
+    auto work = PRAGMA_THREADS_FOR { runRows(start, stop); };
+    samediff::Threads::parallel_for(work, 0, numRows, 1, std::min<LongType>(numRows, physMax));
+  }
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static SD_INLINE __attribute__((target("avx2"))) void fusedChainTranspose8x8LoadAvx2F32_(
+    const float* src, LongType colStride, float dst[8][8]) {
+  const __m256 r0 = _mm256_loadu_ps(src + 0 * colStride);
+  const __m256 r1 = _mm256_loadu_ps(src + 1 * colStride);
+  const __m256 r2 = _mm256_loadu_ps(src + 2 * colStride);
+  const __m256 r3 = _mm256_loadu_ps(src + 3 * colStride);
+  const __m256 r4 = _mm256_loadu_ps(src + 4 * colStride);
+  const __m256 r5 = _mm256_loadu_ps(src + 5 * colStride);
+  const __m256 r6 = _mm256_loadu_ps(src + 6 * colStride);
+  const __m256 r7 = _mm256_loadu_ps(src + 7 * colStride);
+  const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+  const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+  const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+  const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+  const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+  const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+  const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+  const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+  const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+  _mm256_store_ps(dst[0], _mm256_permute2f128_ps(s0, s4, 0x20));
+  _mm256_store_ps(dst[1], _mm256_permute2f128_ps(s1, s5, 0x20));
+  _mm256_store_ps(dst[2], _mm256_permute2f128_ps(s2, s6, 0x20));
+  _mm256_store_ps(dst[3], _mm256_permute2f128_ps(s3, s7, 0x20));
+  _mm256_store_ps(dst[4], _mm256_permute2f128_ps(s0, s4, 0x31));
+  _mm256_store_ps(dst[5], _mm256_permute2f128_ps(s1, s5, 0x31));
+  _mm256_store_ps(dst[6], _mm256_permute2f128_ps(s2, s6, 0x31));
+  _mm256_store_ps(dst[7], _mm256_permute2f128_ps(s3, s7, 0x31));
+}
+#elif defined(__aarch64__)
+static SD_INLINE void fusedChainTranspose4x4LoadNeonF32_(const float* src, LongType colStride, float dst[4][4]) {
+  const float32x4_t r0 = vld1q_f32(src + 0 * colStride);
+  const float32x4_t r1 = vld1q_f32(src + 1 * colStride);
+  const float32x4_t r2 = vld1q_f32(src + 2 * colStride);
+  const float32x4_t r3 = vld1q_f32(src + 3 * colStride);
+  const float32x4_t t0 = vtrn1q_f32(r0, r1);
+  const float32x4_t t1 = vtrn2q_f32(r0, r1);
+  const float32x4_t t2 = vtrn1q_f32(r2, r3);
+  const float32x4_t t3 = vtrn2q_f32(r2, r3);
+  vst1q_f32(dst[0], vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+  vst1q_f32(dst[1], vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+  vst1q_f32(dst[2], vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+  vst1q_f32(dst[3], vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+}
+#endif
 }  // namespace
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -135,51 +263,10 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
     case FUSED_TANH:
-    case FUSED_SIN:
       return true;
     default:
       return false;
   }
-}
-
-// Fast 8-wide AVX2 binary32 sin(x) using Cody-Waite range reduction (matching TritonCpuGraphBackend /
-// NativeDynamicShapePlan_segments). Falls back to std::sin per lane for |x| > 8192 or NaN/Inf.
-static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainSin8F32Avx2_(__m256 x) {
-  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
-  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
-  const __m256 vLimit = _mm256_set1_ps(8192.0f);
-  const int slowMask = _mm256_movemask_ps(_mm256_cmp_ps(absX, vLimit, _CMP_NLE_UQ));
-  if (__builtin_expect(slowMask != 0, 0)) {
-    alignas(32) float inArr[8];
-    alignas(32) float outArr[8];
-    _mm256_store_ps(inArr, x);
-    for (int k = 0; k < 8; ++k) outArr[k] = std::sin(inArr[k]);
-    return _mm256_load_ps(outArr);
-  }
-  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
-  const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-  const __m256i q = _mm256_cvtps_epi32(y);
-  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
-  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
-  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
-  __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(y, dp1));
-  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp2));
-  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp3));
-  const __m256 r2 = _mm256_mul_ps(r, r);
-  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
-  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
-  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
-  sp = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(sp, r2), r), r);
-  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
-  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
-  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
-  cp = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(cp, r2), r2),
-                     _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)));
-  const __m256i qAnd1 = _mm256_and_si256(q, _mm256_set1_epi32(1));
-  const __m256 useCos = _mm256_castsi256_ps(_mm256_cmpeq_epi32(qAnd1, _mm256_set1_epi32(1)));
-  __m256 res = _mm256_blendv_ps(sp, cp, useCos);
-  const __m256 signBit = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30));
-  return _mm256_xor_ps(res, signBit);
 }
 
 // 0-ULP bit-exact 8-wide AVX2 binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA).
@@ -406,10 +493,6 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = fusedChainTanh8F32Avx2_(v0);
           v1 = fusedChainTanh8F32Avx2_(v1);
           break;
-        case FUSED_SIN:
-          v0 = fusedChainSin8F32Avx2_(v0);
-          v1 = fusedChainSin8F32Avx2_(v1);
-          break;
         default:
           break;
       }
@@ -448,7 +531,6 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           break;
         }
         case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
-        case FUSED_SIN:         v = fusedChainSin8F32Avx2_(v); break;
         default: break;
       }
     }
@@ -487,43 +569,10 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_RELU6:
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
-    case FUSED_SIN:
       return true;
     default:
       return false;
   }
-}
-
-static SD_INLINE float32x4_t fusedChainSin4F32Neon_(float32x4_t x) {
-  const float32x4_t absX = vabsq_f32(x);
-  const uint32x4_t slowCmp = vcgtq_f32(absX, vdupq_n_f32(8192.0f));
-  const uint32x4_t nanCmp = vmvnq_u32(vceqq_f32(x, x));
-  const uint32x4_t slowAny = vorrq_u32(slowCmp, nanCmp);
-  if (__builtin_expect(vmaxvq_u32(slowAny) != 0, 0)) {
-    alignas(16) float inArr[4];
-    alignas(16) float outArr[4];
-    vst1q_f32(inArr, x);
-    for (int k = 0; k < 4; ++k) outArr[k] = std::sin(inArr[k]);
-    return vld1q_f32(outArr);
-  }
-  const float32x4_t y = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(0.636619772367581343075535f)));
-  const int32x4_t q = vcvtq_s32_f32(y);
-  float32x4_t r = vfmsq_f32(x, y, vdupq_n_f32(1.5703125f));
-  r = vfmsq_f32(r, y, vdupq_n_f32(4.837512969970703125e-4f));
-  r = vfmsq_f32(r, y, vdupq_n_f32(7.549789948768648e-8f));
-  const float32x4_t r2 = vmulq_f32(r, r);
-  float32x4_t sp = vdupq_n_f32(-1.9515295891e-4f);
-  sp = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), sp, r2);
-  sp = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), sp, r2);
-  sp = vfmaq_f32(r, vmulq_f32(sp, r2), r);
-  float32x4_t cp = vdupq_n_f32(2.443315711809948e-5f);
-  cp = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), cp, r2);
-  cp = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), cp, r2);
-  cp = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.5f), r2), vmulq_f32(cp, r2), r2);
-  const uint32x4_t useCos = vtstq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(1u));
-  float32x4_t res = vbslq_f32(useCos, cp, sp);
-  const uint32x4_t signBit = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q), vdupq_n_u32(2u)), 30);
-  return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(res), signBit));
 }
 
 static void fusedChainLinearRangeNeonF32_(
@@ -641,10 +690,6 @@ static void fusedChainLinearRangeNeonF32_(
           v1 = vbslq_f32(vcgtq_f32(v1, vClipHigh), vClipHigh, r1);
           break;
         }
-        case FUSED_SIN:
-          v0 = fusedChainSin4F32Neon_(v0);
-          v1 = fusedChainSin4F32Neon_(v1);
-          break;
         default:
           break;
       }
@@ -682,7 +727,6 @@ static void fusedChainLinearRangeNeonF32_(
           v = vbslq_f32(vcgtq_f32(v, vClipHigh), vClipHigh, r);
           break;
         }
-        case FUSED_SIN:         v = fusedChainSin4F32Neon_(v); break;
         default: break;
       }
     }
@@ -810,17 +854,20 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
     return;
   }
 
-  // Row-broadcast fast path (e.g. Kokoro/Piper Snake1D [1, C, T] with [1, C, 1] alpha/invAlpha):
-  // when input & output are dense C-order [..., rowLen] and every non-scalar secondary is either
-  // same-shape dense C or tightly-packed row-broadcast [..., 1] with length == numRows, each row
-  // reduces to a contiguous linear AVX2/NEON/portable pass with per-row scalar secondaries —
-  // avoiding per-element INDEX2COORDS + fusedChainBroadcastOffset (~25-30x faster).
+  const bool hasTranscendental = fusedChainHasTranscendental_(codes, numOps);
+
+  // Row/outer-broadcast fast path (e.g. Kokoro/Piper Snake1D [1, C, T] with [1, C, 1] alpha/invAlpha
+  // and Piper mask broadcast [1, 1, T]): when input & output are dense C-order [..., rowLen] and every
+  // non-scalar secondary is same-shape dense C, tightly-packed row-broadcast [..., numRows, 1], or
+  // tightly-packed outer-broadcast [1, ..., 1, rowLen], each row reduces to a contiguous linear
+  // AVX2/NEON/portable pass — avoiding per-element INDEX2COORDS + fusedChainBroadcastOffset.
   if (rank >= 2 && isFusedChainDenseC(input) && isFusedChainDenseC(output)) {
     const LongType rowLen = zShape[rank - 1];
     const LongType numRows = rowLen > 0 ? (length / rowLen) : 0;
     if (rowLen >= 1 && numRows >= 1 && numRows * rowLen == length) {
       bool rowBroadcastOk = true;
       bool secondaryRowBcast[FUSED_CHAIN_MAX_OPS] = {};
+      bool secondaryOuterBcast[FUSED_CHAIN_MAX_OPS] = {};
       bool secondaryFullSame[FUSED_CHAIN_MAX_OPS] = {};
       for (int m = 0; m < numOps; ++m) {
         if (secondary[m] == nullptr || secondaryScalar[m]) continue;
@@ -829,7 +876,6 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
           secondaryFullSame[m] = true;
           continue;
         }
-        // Check tightly-packed C order on non-singleton dims & right-aligned [..., numRows, 1].
         const int oRank = operand->rankOf();
         bool packedC = isFusedChainDenseC(operand);
         if (!packedC) {
@@ -842,7 +888,8 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
             expStride *= sz;
           }
         }
-        if (packedC && operand->lengthOf() == numRows && oRank >= 2 && oRank <= rank && operand->sizeAt(-1) == 1) {
+        if (packedC && operand->lengthOf() == numRows && oRank >= 2 && oRank <= rank && operand->sizeAt(-1) == 1 &&
+            operand->dataBuffer() != output->dataBuffer()) {
           const int shift = rank - oRank;
           bool leadMatch = true;
           for (int d = 0; d < shift; ++d) {
@@ -855,6 +902,11 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
             secondaryRowBcast[m] = true;
             continue;
           }
+        }
+        if (packedC && operand->lengthOf() == rowLen && oRank >= 1 && oRank <= rank && operand->sizeAt(-1) == rowLen &&
+            operand->dataBuffer() != output->dataBuffer()) {
+          secondaryOuterBcast[m] = true;
+          continue;
         }
         rowBroadcastOk = false;
         break;
@@ -894,6 +946,11 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
                 rowSecScalar[m] = false;
                 rowSecIsConst[m] = true;
                 rowSecConstVal[m] = secondary[m][r];
+              } else if (secondaryOuterBcast[m]) {
+                rowSec[m] = secondary[m];
+                rowSecScalar[m] = false;
+                rowSecIsConst[m] = false;
+                rowSecConstVal[m] = static_cast<T>(0);
               } else if (secondaryFullSame[m]) {
                 rowSec[m] = secondary[m] + rowOff;
                 rowSecScalar[m] = false;
@@ -940,46 +997,413 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
             }
           }
         };
-        if (length <= 16384 || numRows <= 1) {
-          runRows(0, numRows);
-        } else {
-          const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
-          int physMax = std::min(16, envMax);
-#if defined(__aarch64__)
-          static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
-          if (kSmallArmCluster) physMax = std::min(physMax, 2);
-#endif
-          const int cap = (length <= 131072)
-                              ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
-                              : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
-          const int workers = static_cast<int>(std::min<LongType>(
-              {numRows, static_cast<LongType>(cap), std::max<LongType>(2, length / 16384)}));
-          using FnT = decltype(runRows);
-          struct RowSpinCtx {
-            FnT* fn;
-            LongType total;
-            int workers;
-          };
-          auto spinFn = +[](int taskId, void* raw) {
-            const auto* c = static_cast<const RowSpinCtx*>(raw);
-            const LongType base = c->total / c->workers;
-            const LongType rem = c->total % c->workers;
-            const LongType st = taskId * base + (taskId < rem ? taskId : rem);
-            const LongType en = st + base + (taskId < rem ? 1 : 0);
-            if (st < en) (*c->fn)(st, en);
-          };
-          bool ranSpin = false;
-          if (workers > 1) {
-            RowSpinCtx ctx{&runRows, numRows, workers};
-            ranSpin = (length <= 131072)
-                          ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
-                          : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+        fusedChainRunRowRange_(numRows, length, hasTranscendental, runRows);
+        return;
+      }
+    }
+  }
+
+  // Strided-operand fast path (e.g. Piper DDSConv permute(0,2,1) [1, 192, 256] views feeding GELU/mask chains):
+  // when output is dense C-order [..., numRows, rowLen], input is same-shape (non-aliasing with output),
+  // either input or at least one same-shape secondary is strided, and every non-scalar secondary is same-shape
+  // (dense C or matching the single strided layout refStrides), row-broadcast [..., numRows, 1], or outer-broadcast
+  // [1, ..., 1, rowLen], avoid per-element INDEX2COORDS/COORDS2INDEX.
+  // When refStrides is a transposed 2D matrix (refRowStride == 1 && refInnerStride > 1), use 8x8 AVX2 / 4x4 NEON
+  // L1-tiled contiguous transpose loads so both SIMD and exact scalar transcendental ops avoid strided cache misses.
+  const bool xIsDenseC = isFusedChainDenseC(input);
+  if (rank >= 2 && isFusedChainDenseC(output) &&
+      input->isSameShape(output) && input->dataBuffer() != output->dataBuffer()) {
+    const LongType rowLen = zShape[rank - 1];
+    const LongType numRows = rowLen > 0 ? (length / rowLen) : 0;
+    if (rowLen >= 1 && numRows >= 1 && numRows * rowLen == length) {
+      enum SecKind : uint8_t { SEC_NONE = 0, SEC_FULL_DENSE, SEC_SAME_STRIDE, SEC_ROW_BCAST, SEC_OUTER_BCAST };
+      SecKind secKind[FUSED_CHAIN_MAX_OPS] = {};
+      const LongType* refStrides = xIsDenseC ? nullptr : xStrides;
+      bool stridedFastOk = true;
+      for (int m = 0; m < numOps; ++m) {
+        if (secondary[m] == nullptr || secondaryScalar[m]) continue;
+        NDArray* operand = secondaryInputs[m];
+        if (operand->dataBuffer() == output->dataBuffer()) {
+          stridedFastOk = false;
+          break;
+        }
+        if (operand->isSameShape(output)) {
+          if (isFusedChainDenseC(operand)) {
+            secKind[m] = SEC_FULL_DENSE;
+            continue;
           }
-          if (!ranSpin) {
-            auto work = PRAGMA_THREADS_FOR { runRows(start, stop); };
-            samediff::Threads::parallel_for(work, 0, numRows, 1, std::min<LongType>(numRows, physMax));
+          if (refStrides == nullptr) {
+            refStrides = secondaryStrides[m];
+            secKind[m] = SEC_SAME_STRIDE;
+            continue;
+          }
+          bool sameStrides = true;
+          for (int d = 0; d < rank; ++d) {
+            if (secondaryStrides[m][d] != refStrides[d]) { sameStrides = false; break; }
+          }
+          if (sameStrides) {
+            secKind[m] = SEC_SAME_STRIDE;
+            continue;
           }
         }
+        const int oRank = operand->rankOf();
+        bool packedC = isFusedChainDenseC(operand);
+        if (!packedC) {
+          packedC = true;
+          LongType expStride = 1;
+          for (int d = oRank - 1; d >= 0; --d) {
+            const LongType sz = operand->sizeAt(d);
+            if (sz <= 1) continue;
+            if (operand->strideAt(d) != expStride) { packedC = false; break; }
+            expStride *= sz;
+          }
+        }
+        if (packedC && operand->lengthOf() == numRows && oRank >= 2 && oRank <= rank && operand->sizeAt(-1) == 1) {
+          const int shift = rank - oRank;
+          bool leadMatch = true;
+          for (int d = 0; d < shift; ++d) {
+            if (zShape[d] != 1) { leadMatch = false; break; }
+          }
+          for (int d = 0; leadMatch && d < oRank - 1; ++d) {
+            if (operand->sizeAt(d) != zShape[shift + d]) leadMatch = false;
+          }
+          if (leadMatch) {
+            secKind[m] = SEC_ROW_BCAST;
+            continue;
+          }
+        }
+        if (packedC && operand->lengthOf() == rowLen && oRank >= 1 && oRank <= rank && operand->sizeAt(-1) == rowLen) {
+          secKind[m] = SEC_OUTER_BCAST;
+          continue;
+        }
+        stridedFastOk = false;
+        break;
+      }
+
+      if (stridedFastOk && refStrides != nullptr) {
+        const LongType refInnerStride = refStrides[rank - 1];
+        const LongType refRowStride = refStrides[rank - 2];
+        bool leadingOnes = true;
+        for (int d = 0; d < rank - 2; ++d) {
+          if (zShape[d] != 1) { leadingOnes = false; break; }
+        }
+        // Transposed 2D matrix sub-case: strided(r, c) == ptr[r + c * refInnerStride].
+        if constexpr (std::is_same<T, float>::value) {
+          if (leadingOnes && refRowStride == 1 && refInnerStride > 1 && numRows >= 8 && rowLen >= 8) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            const bool hasAvx2 = fusedChainHasAvx2_();
+            if (hasAvx2) {
+              bool allAvx2 = true;
+              for (int m = 0; m < numOps; ++m) {
+                if (!fusedChainOpSupportedAvx2F32_(codes[m])) { allAvx2 = false; break; }
+              }
+              const LongType numStrips = (numRows + 7) / 8;
+              auto runStrips = [&](LongType sStart, LongType sStop) {
+                alignas(32) float xTile[8][8];
+                alignas(32) float sTile[FUSED_CHAIN_MAX_OPS][8][8];
+                const float* rowSec[FUSED_CHAIN_MAX_OPS];
+                bool rowSecScalar[FUSED_CHAIN_MAX_OPS];
+                bool rowSecIsConst[FUSED_CHAIN_MAX_OPS];
+                float rowSecConstVal[FUSED_CHAIN_MAX_OPS];
+                for (LongType st = sStart; st < sStop; ++st) {
+                  const LongType r0 = st * 8;
+                  const LongType rEnd = std::min(r0 + 8, numRows);
+                  if (rEnd - r0 == 8) {
+                    LongType c = 0;
+                    for (; c + 8 <= rowLen; c += 8) {
+                      if (!xIsDenseC) {
+                        fusedChainTranspose8x8LoadAvx2F32_(x + r0 + c * refInnerStride, refInnerStride, xTile);
+                      }
+                      for (int m = 0; m < numOps; ++m) {
+                        if (secKind[m] == SEC_SAME_STRIDE) {
+                          fusedChainTranspose8x8LoadAvx2F32_(secondary[m] + r0 + c * refInnerStride, refInnerStride,
+                                                             sTile[m]);
+                        }
+                      }
+                      for (int kr = 0; kr < 8; ++kr) {
+                        const LongType r = r0 + kr;
+                        const LongType zOff = r * rowLen + c;
+                        const float* xSrc = xIsDenseC ? (x + zOff) : xTile[kr];
+                        for (int m = 0; m < numOps; ++m) {
+                          switch (secKind[m]) {
+                            case SEC_FULL_DENSE:
+                              rowSec[m] = secondary[m] + zOff;
+                              rowSecScalar[m] = false;
+                              rowSecIsConst[m] = false;
+                              rowSecConstVal[m] = 0.0f;
+                              break;
+                            case SEC_SAME_STRIDE:
+                              rowSec[m] = sTile[m][kr];
+                              rowSecScalar[m] = false;
+                              rowSecIsConst[m] = false;
+                              rowSecConstVal[m] = 0.0f;
+                              break;
+                            case SEC_ROW_BCAST:
+                              rowSec[m] = nullptr;
+                              rowSecScalar[m] = false;
+                              rowSecIsConst[m] = true;
+                              rowSecConstVal[m] = secondary[m][r];
+                              break;
+                            case SEC_OUTER_BCAST:
+                              rowSec[m] = secondary[m] + c;
+                              rowSecScalar[m] = false;
+                              rowSecIsConst[m] = false;
+                              rowSecConstVal[m] = 0.0f;
+                              break;
+                            default:
+                              rowSec[m] = secondary[m];
+                              rowSecScalar[m] = secondaryScalar[m];
+                              rowSecIsConst[m] = secondaryIsConst[m];
+                              rowSecConstVal[m] = secondaryConstVal[m];
+                              break;
+                          }
+                        }
+                        if (allAvx2) {
+                          fusedChainLinearRangeAvx2F32_(xSrc, z + zOff, codes, numOps, rowSec, rowSecScalar,
+                                                        rowSecIsConst, rowSecConstVal, clipLow, clipHigh, 0, 8);
+                        } else {
+                          float* zDst = z + zOff;
+                          for (int kc = 0; kc < 8; ++kc) {
+                            float value = xSrc[kc];
+                            for (int m = 0; m < numOps; ++m) {
+                              float operand = 0.0f;
+                              if (rowSec[m] != nullptr) {
+                                operand = rowSecScalar[m] ? rowSec[m][0] : rowSec[m][kc];
+                              } else if (rowSecIsConst[m]) {
+                                operand = rowSecConstVal[m];
+                              }
+                              value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                            }
+                            zDst[kc] = value;
+                          }
+                        }
+                      }
+                    }
+                    // Tail columns for full 8-row strip
+                    for (LongType r = r0; r < rEnd; ++r) {
+                      float* zRow = z + r * rowLen;
+                      for (LongType j = c; j < rowLen; ++j) {
+                        const LongType stridedOff = r + j * refInnerStride;
+                        float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
+                        for (int m = 0; m < numOps; ++m) {
+                          float operand = 0.0f;
+                          switch (secKind[m]) {
+                            case SEC_FULL_DENSE: operand = secondary[m][r * rowLen + j]; break;
+                            case SEC_SAME_STRIDE: operand = secondary[m][stridedOff]; break;
+                            case SEC_ROW_BCAST: operand = secondary[m][r]; break;
+                            case SEC_OUTER_BCAST: operand = secondary[m][j]; break;
+                            default:
+                              if (secondary[m] != nullptr) operand = secondary[m][0];
+                              else if (secondaryIsConst[m]) operand = secondaryConstVal[m];
+                              break;
+                          }
+                          value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                        }
+                        zRow[j] = value;
+                      }
+                    }
+                  } else {
+                    for (LongType r = r0; r < rEnd; ++r) {
+                      float* zRow = z + r * rowLen;
+                      for (LongType j = 0; j < rowLen; ++j) {
+                        const LongType stridedOff = r + j * refInnerStride;
+                        float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
+                        for (int m = 0; m < numOps; ++m) {
+                          float operand = 0.0f;
+                          switch (secKind[m]) {
+                            case SEC_FULL_DENSE: operand = secondary[m][r * rowLen + j]; break;
+                            case SEC_SAME_STRIDE: operand = secondary[m][stridedOff]; break;
+                            case SEC_ROW_BCAST: operand = secondary[m][r]; break;
+                            case SEC_OUTER_BCAST: operand = secondary[m][j]; break;
+                            default:
+                              if (secondary[m] != nullptr) operand = secondary[m][0];
+                              else if (secondaryIsConst[m]) operand = secondaryConstVal[m];
+                              break;
+                          }
+                          value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                        }
+                        zRow[j] = value;
+                      }
+                    }
+                  }
+                }
+              };
+              fusedChainRunRowRange_(numStrips, length, hasTranscendental, runStrips);
+              return;
+            }
+#elif defined(__aarch64__)
+            bool allNeon = true;
+            for (int m = 0; m < numOps; ++m) {
+              if (!fusedChainOpSupportedNeonF32_(codes[m])) { allNeon = false; break; }
+            }
+            const LongType numStrips = (numRows + 3) / 4;
+            auto runStrips = [&](LongType sStart, LongType sStop) {
+              alignas(16) float xTile[4][4];
+              alignas(16) float sTile[FUSED_CHAIN_MAX_OPS][4][4];
+              const float* rowSec[FUSED_CHAIN_MAX_OPS];
+              bool rowSecScalar[FUSED_CHAIN_MAX_OPS];
+              bool rowSecIsConst[FUSED_CHAIN_MAX_OPS];
+              float rowSecConstVal[FUSED_CHAIN_MAX_OPS];
+              for (LongType st = sStart; st < sStop; ++st) {
+                const LongType r0 = st * 4;
+                const LongType rEnd = std::min(r0 + 4, numRows);
+                if (rEnd - r0 == 4) {
+                  LongType c = 0;
+                  for (; c + 4 <= rowLen; c += 4) {
+                    if (!xIsDenseC) {
+                      fusedChainTranspose4x4LoadNeonF32_(x + r0 + c * refInnerStride, refInnerStride, xTile);
+                    }
+                    for (int m = 0; m < numOps; ++m) {
+                      if (secKind[m] == SEC_SAME_STRIDE) {
+                        fusedChainTranspose4x4LoadNeonF32_(secondary[m] + r0 + c * refInnerStride, refInnerStride,
+                                                           sTile[m]);
+                      }
+                    }
+                    for (int kr = 0; kr < 4; ++kr) {
+                      const LongType r = r0 + kr;
+                      const LongType zOff = r * rowLen + c;
+                      const float* xSrc = xIsDenseC ? (x + zOff) : xTile[kr];
+                      for (int m = 0; m < numOps; ++m) {
+                        switch (secKind[m]) {
+                          case SEC_FULL_DENSE:
+                            rowSec[m] = secondary[m] + zOff;
+                            rowSecScalar[m] = false;
+                            rowSecIsConst[m] = false;
+                            rowSecConstVal[m] = 0.0f;
+                            break;
+                          case SEC_SAME_STRIDE:
+                            rowSec[m] = sTile[m][kr];
+                            rowSecScalar[m] = false;
+                            rowSecIsConst[m] = false;
+                            rowSecConstVal[m] = 0.0f;
+                            break;
+                          case SEC_ROW_BCAST:
+                            rowSec[m] = nullptr;
+                            rowSecScalar[m] = false;
+                            rowSecIsConst[m] = true;
+                            rowSecConstVal[m] = secondary[m][r];
+                            break;
+                          case SEC_OUTER_BCAST:
+                            rowSec[m] = secondary[m] + c;
+                            rowSecScalar[m] = false;
+                            rowSecIsConst[m] = false;
+                            rowSecConstVal[m] = 0.0f;
+                            break;
+                          default:
+                            rowSec[m] = secondary[m];
+                            rowSecScalar[m] = secondaryScalar[m];
+                            rowSecIsConst[m] = secondaryIsConst[m];
+                            rowSecConstVal[m] = secondaryConstVal[m];
+                            break;
+                        }
+                      }
+                      if (allNeon) {
+                        fusedChainLinearRangeNeonF32_(xSrc, z + zOff, codes, numOps, rowSec, rowSecScalar,
+                                                      rowSecIsConst, rowSecConstVal, clipLow, clipHigh, 0, 4);
+                      } else {
+                        float* zDst = z + zOff;
+                        for (int kc = 0; kc < 4; ++kc) {
+                          float value = xSrc[kc];
+                          for (int m = 0; m < numOps; ++m) {
+                            float operand = 0.0f;
+                            if (rowSec[m] != nullptr) {
+                              operand = rowSecScalar[m] ? rowSec[m][0] : rowSec[m][kc];
+                            } else if (rowSecIsConst[m]) {
+                              operand = rowSecConstVal[m];
+                            }
+                            value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                          }
+                          zDst[kc] = value;
+                        }
+                      }
+                    }
+                  }
+                  for (LongType r = r0; r < rEnd; ++r) {
+                    float* zRow = z + r * rowLen;
+                    for (LongType j = c; j < rowLen; ++j) {
+                      const LongType stridedOff = r + j * refInnerStride;
+                      float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
+                      for (int m = 0; m < numOps; ++m) {
+                        float operand = 0.0f;
+                        switch (secKind[m]) {
+                          case SEC_FULL_DENSE: operand = secondary[m][r * rowLen + j]; break;
+                          case SEC_SAME_STRIDE: operand = secondary[m][stridedOff]; break;
+                          case SEC_ROW_BCAST: operand = secondary[m][r]; break;
+                          case SEC_OUTER_BCAST: operand = secondary[m][j]; break;
+                          default:
+                            if (secondary[m] != nullptr) operand = secondary[m][0];
+                            else if (secondaryIsConst[m]) operand = secondaryConstVal[m];
+                            break;
+                        }
+                        value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                      }
+                      zRow[j] = value;
+                    }
+                  }
+                } else {
+                  for (LongType r = r0; r < rEnd; ++r) {
+                    float* zRow = z + r * rowLen;
+                    for (LongType j = 0; j < rowLen; ++j) {
+                      const LongType stridedOff = r + j * refInnerStride;
+                      float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
+                      for (int m = 0; m < numOps; ++m) {
+                        float operand = 0.0f;
+                        switch (secKind[m]) {
+                          case SEC_FULL_DENSE: operand = secondary[m][r * rowLen + j]; break;
+                          case SEC_SAME_STRIDE: operand = secondary[m][stridedOff]; break;
+                          case SEC_ROW_BCAST: operand = secondary[m][r]; break;
+                          case SEC_OUTER_BCAST: operand = secondary[m][j]; break;
+                          default:
+                            if (secondary[m] != nullptr) operand = secondary[m][0];
+                            else if (secondaryIsConst[m]) operand = secondaryConstVal[m];
+                            break;
+                        }
+                        value = fusedChainStep<float>(codes[m], value, operand, clipLow, clipHigh);
+                      }
+                      zRow[j] = value;
+                    }
+                  }
+                }
+              }
+            };
+            fusedChainRunRowRange_(numStrips, length, hasTranscendental, runStrips);
+            return;
+#endif
+          }
+        }
+
+        // General strided-row fast path: compute refRowOff once per row (0 INDEX2COORDS in inner loop).
+        const int outerRank = rank - 1;
+        auto runStridedRows = [&](LongType rStart, LongType rStop) {
+          LongType coords[SD_MAX_RANK] = {};
+          for (LongType r = rStart; r < rStop; ++r) {
+            INDEX2COORDS(r, outerRank, zShape, coords);
+            LongType refRowOff = 0;
+            for (int d = 0; d < outerRank; ++d) refRowOff += coords[d] * refStrides[d];
+            const T* xRow = xIsDenseC ? (x + r * rowLen) : (x + refRowOff);
+            T* zRow = z + r * rowLen;
+            for (LongType j = 0; j < rowLen; ++j) {
+              const LongType refOffJ = j * refInnerStride;
+              T value = xIsDenseC ? xRow[j] : xRow[refOffJ];
+              for (int m = 0; m < numOps; ++m) {
+                T operand = static_cast<T>(0);
+                switch (secKind[m]) {
+                  case SEC_FULL_DENSE: operand = secondary[m][r * rowLen + j]; break;
+                  case SEC_SAME_STRIDE: operand = secondary[m][refRowOff + refOffJ]; break;
+                  case SEC_ROW_BCAST: operand = secondary[m][r]; break;
+                  case SEC_OUTER_BCAST: operand = secondary[m][j]; break;
+                  default:
+                    if (secondary[m] != nullptr) operand = secondary[m][0];
+                    else if (secondaryIsConst[m]) operand = secondaryConstVal[m];
+                    break;
+                }
+                value = fusedChainStep<T>(codes[m], value, operand, clipLow, clipHigh);
+              }
+              zRow[j] = value;
+            }
+          }
+        };
+        fusedChainRunRowRange_(numRows, length, hasTranscendental, runStridedRows);
         return;
       }
     }

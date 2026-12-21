@@ -688,6 +688,261 @@ static void runSbsFusedNormEpilogueF32(
                                    0, numRows, rowLen);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) static void sbsFusedAffineSnake1dRowsAvx2(
+    const float* x, float* finalOut,
+    const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
+    const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
+    bool hasAffine, bool snakeDiv, sd::LongType rowBegin, sd::LongType rowEnd, sd::LongType rowLen) {
+  const bool perColAny =
+      (hasAffine && (gammaMode == SbsNormParamMode::PER_COL || betaMode == SbsNormParamMode::PER_COL)) ||
+      alphaMode == SbsNormParamMode::PER_COL || invAlphaMode == SbsNormParamMode::PER_COL;
+  for (sd::LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* outr = finalOut + r * rowLen;
+    if (!perColAny) {
+      const float g = hasAffine ? ((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]) : 1.0f;
+      const float b = hasAffine ? ((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]) : 0.0f;
+      const float a = (alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0];
+      const float iaRaw = (invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0];
+      const float invA = snakeDiv ? (1.0f / iaRaw) : iaRaw;
+      const __m256 vG = _mm256_set1_ps(g);
+      const __m256 vB = _mm256_set1_ps(b);
+      const __m256 vAlpha = _mm256_set1_ps(a);
+      const __m256 vInvAlpha = _mm256_set1_ps(invA);
+      sd::LongType j = 0;
+      if (hasAffine) {
+        for (; j + 8 <= rowLen; j += 8) {
+          const __m256 xv = _mm256_loadu_ps(xr + j);
+          const __m256 y = _mm256_add_ps(_mm256_mul_ps(xv, vG), vB);
+          const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
+          const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+          _mm256_storeu_ps(outr + j, out);
+        }
+        for (; j < rowLen; ++j) {
+          const float y = xr[j] * g + b;
+          const float s = std::sin(y * a);
+          outr[j] = y + (s * s) * invA;
+        }
+      } else {
+        for (; j + 8 <= rowLen; j += 8) {
+          const __m256 y = _mm256_loadu_ps(xr + j);
+          const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
+          const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+          _mm256_storeu_ps(outr + j, out);
+        }
+        for (; j < rowLen; ++j) {
+          const float y = xr[j];
+          const float s = std::sin(y * a);
+          outr[j] = y + (s * s) * invA;
+        }
+      }
+    } else {
+      const __m256 vZero = _mm256_setzero_ps();
+      const __m256 vGConst = (!hasAffine || gammaMode == SbsNormParamMode::PER_COL) ? vZero
+                             : _mm256_set1_ps((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+      const __m256 vBConst = (!hasAffine || betaMode == SbsNormParamMode::PER_COL) ? vZero
+                             : _mm256_set1_ps((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]);
+      const __m256 vAConst = (alphaMode == SbsNormParamMode::PER_COL) ? vZero
+                             : _mm256_set1_ps((alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+      const __m256 vIAConst = (invAlphaMode == SbsNormParamMode::PER_COL) ? vZero
+                              : _mm256_set1_ps((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+      sd::LongType j = 0;
+      for (; j + 8 <= rowLen; j += 8) {
+        __m256 y = _mm256_loadu_ps(xr + j);
+        if (hasAffine) {
+          const __m256 vg = (gammaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(gamma + j) : vGConst;
+          const __m256 vb = (betaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(beta + j) : vBConst;
+          y = _mm256_add_ps(_mm256_mul_ps(y, vg), vb);
+        }
+        const __m256 va = (alphaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(alpha + j) : vAConst;
+        const __m256 via = (invAlphaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(invAlpha + j) : vIAConst;
+        const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, va));
+        const __m256 s2 = _mm256_mul_ps(s, s);
+        const __m256 term = snakeDiv ? _mm256_div_ps(s2, via) : _mm256_mul_ps(s2, via);
+        _mm256_storeu_ps(outr + j, _mm256_add_ps(y, term));
+      }
+      for (; j < rowLen; ++j) {
+        float y = xr[j];
+        if (hasAffine) {
+          const float g = (gammaMode == SbsNormParamMode::PER_COL) ? gamma[j]
+                          : ((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+          const float b = (betaMode == SbsNormParamMode::PER_COL) ? beta[j]
+                          : ((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]);
+          y = y * g + b;
+        }
+        const float a = (alphaMode == SbsNormParamMode::PER_COL) ? alpha[j]
+                        : ((alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+        const float ia = (invAlphaMode == SbsNormParamMode::PER_COL) ? invAlpha[j]
+                         : ((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+        const float s = std::sin(y * a);
+        outr[j] = y + (snakeDiv ? ((s * s) / ia) : ((s * s) * ia));
+      }
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void sbsFusedAffineSnake1dRowsNeon(
+    const float* x, float* finalOut,
+    const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
+    const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
+    bool hasAffine, bool snakeDiv, sd::LongType rowBegin, sd::LongType rowEnd, sd::LongType rowLen) {
+  const bool perColAny =
+      (hasAffine && (gammaMode == SbsNormParamMode::PER_COL || betaMode == SbsNormParamMode::PER_COL)) ||
+      alphaMode == SbsNormParamMode::PER_COL || invAlphaMode == SbsNormParamMode::PER_COL;
+  for (sd::LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* outr = finalOut + r * rowLen;
+    if (!perColAny) {
+      const float g = hasAffine ? ((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]) : 1.0f;
+      const float b = hasAffine ? ((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]) : 0.0f;
+      const float a = (alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0];
+      const float iaRaw = (invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0];
+      const float invA = snakeDiv ? (1.0f / iaRaw) : iaRaw;
+      const float32x4_t vG = vdupq_n_f32(g);
+      const float32x4_t vB = vdupq_n_f32(b);
+      const float32x4_t vAlpha = vdupq_n_f32(a);
+      const float32x4_t vInvAlpha = vdupq_n_f32(invA);
+      sd::LongType j = 0;
+      for (; j + 4 <= rowLen; j += 4) {
+        float32x4_t y = vld1q_f32(xr + j);
+        if (hasAffine) y = vaddq_f32(vmulq_f32(y, vG), vB);
+        const float32x4_t s = sbsNeonSinF32(vmulq_f32(y, vAlpha));
+        vst1q_f32(outr + j, vaddq_f32(y, vmulq_f32(vmulq_f32(s, s), vInvAlpha)));
+      }
+      for (; j < rowLen; ++j) {
+        const float y = hasAffine ? (xr[j] * g + b) : xr[j];
+        const float s = std::sin(y * a);
+        outr[j] = y + (s * s) * invA;
+      }
+    } else {
+      for (sd::LongType j = 0; j < rowLen; ++j) {
+        float y = xr[j];
+        if (hasAffine) {
+          const float g = (gammaMode == SbsNormParamMode::PER_COL) ? gamma[j]
+                          : ((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+          const float b = (betaMode == SbsNormParamMode::PER_COL) ? beta[j]
+                          : ((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]);
+          y = y * g + b;
+        }
+        const float a = (alphaMode == SbsNormParamMode::PER_COL) ? alpha[j]
+                        : ((alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+        const float ia = (invAlphaMode == SbsNormParamMode::PER_COL) ? invAlpha[j]
+                         : ((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+        const float s = std::sin(y * a);
+        outr[j] = y + (snakeDiv ? ((s * s) / ia) : ((s * s) * ia));
+      }
+    }
+  }
+}
+#endif
+
+static void sbsFusedAffineSnake1dRowsPortable(
+    const float* x, float* finalOut,
+    const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
+    const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
+    bool hasAffine, bool snakeDiv, sd::LongType rowBegin, sd::LongType rowEnd, sd::LongType rowLen) {
+  for (sd::LongType r = rowBegin; r < rowEnd; ++r) {
+    const float* xr = x + r * rowLen;
+    float* outr = finalOut + r * rowLen;
+    for (sd::LongType j = 0; j < rowLen; ++j) {
+      float y = xr[j];
+      if (hasAffine) {
+        const float g = (gammaMode == SbsNormParamMode::PER_COL) ? gamma[j]
+                        : ((gammaMode == SbsNormParamMode::PER_ROW) ? gamma[r] : gamma[0]);
+        const float b = (betaMode == SbsNormParamMode::PER_COL) ? beta[j]
+                        : ((betaMode == SbsNormParamMode::PER_ROW) ? beta[r] : beta[0]);
+        y = y * g + b;
+      }
+      const float a = (alphaMode == SbsNormParamMode::PER_COL) ? alpha[j]
+                      : ((alphaMode == SbsNormParamMode::PER_ROW) ? alpha[r] : alpha[0]);
+      const float ia = (invAlphaMode == SbsNormParamMode::PER_COL) ? invAlpha[j]
+                       : ((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
+      const float s = std::sin(y * a);
+      outr[j] = y + (snakeDiv ? ((s * s) / ia) : ((s * s) * ia));
+    }
+  }
+}
+
+static void runSbsFusedAffineSnake1dF32(
+    const float* x, float* finalOut,
+    const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
+    const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
+    bool hasAffine, bool snakeDiv, sd::LongType numRows, sd::LongType rowLen) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  const sd::LongType totalElems = numRows * rowLen;
+  if (numRows >= 2 && totalElems >= 16384) {
+    const int maxThreads = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(
+        static_cast<sd::LongType>(maxThreads),
+        std::min<sd::LongType>(numRows, std::max<sd::LongType>(1, totalElems / 8192))));
+    if (nTasks >= 2) {
+      struct TaskCtx {
+        const float* x;
+        float* finalOut;
+        const float* gamma;
+        SbsNormParamMode gammaMode;
+        const float* beta;
+        SbsNormParamMode betaMode;
+        const float* alpha;
+        SbsNormParamMode alphaMode;
+        const float* invAlpha;
+        SbsNormParamMode invAlphaMode;
+        bool hasAffine;
+        bool snakeDiv;
+        sd::LongType numRows;
+        sd::LongType rowLen;
+        int nTasks;
+        bool useAvx2;
+      } ctx{x, finalOut, gamma, gammaMode, beta, betaMode, alpha, alphaMode, invAlpha, invAlphaMode,
+            hasAffine, snakeDiv, numRows, rowLen, nTasks, useAvx2};
+      auto fn = [](int tid, void* vctx) {
+        const auto* c = static_cast<const TaskCtx*>(vctx);
+        const sd::LongType r0 = (c->numRows * tid) / c->nTasks;
+        const sd::LongType r1 = (c->numRows * (tid + 1)) / c->nTasks;
+        if (r0 >= r1) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (c->useAvx2) {
+          sbsFusedAffineSnake1dRowsAvx2(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                        c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                        c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+          return;
+        }
+#elif defined(__aarch64__)
+        sbsFusedAffineSnake1dRowsNeon(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                      c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                      c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+        return;
+#endif
+        sbsFusedAffineSnake1dRowsPortable(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
+                                          c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
+                                          c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) return;
+    }
+  }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    sbsFusedAffineSnake1dRowsAvx2(x, finalOut, gamma, gammaMode, beta, betaMode,
+                                  alpha, alphaMode, invAlpha, invAlphaMode,
+                                  hasAffine, snakeDiv, 0, numRows, rowLen);
+    return;
+  }
+#elif defined(__aarch64__)
+  sbsFusedAffineSnake1dRowsNeon(x, finalOut, gamma, gammaMode, beta, betaMode,
+                                alpha, alphaMode, invAlpha, invAlphaMode,
+                                hasAffine, snakeDiv, 0, numRows, rowLen);
+  return;
+#endif
+  sbsFusedAffineSnake1dRowsPortable(x, finalOut, gamma, gammaMode, beta, betaMode,
+                                    alpha, alphaMode, invAlpha, invAlphaMode,
+                                    hasAffine, snakeDiv, 0, numRows, rowLen);
+}
+
 }  // namespace
 #endif
 
@@ -1109,13 +1364,16 @@ void retireCpuExpiredSlotsImpl(
 
 void beginCpuPlanExecutionReusePool() {
   if (tlCpuPlanPoolDepth++ == 0) {
-    tlCpuPlanReusePool.clear();
+    // Keep warm physical pages pooled across consecutive plan executions on this thread
+    // (bounded by CpuSbsReusePool::kMaxBytes = 64 MB) to eliminate ~15k mmap/munmap
+    // zero-page faults per dynamic-length TTS sentence. Cleared on plan teardown via
+    // clearCpuPlanExecutionReusePool().
     tlCpuPlanReusePool.hits = 0;
     tlCpuPlanReusePool.misses = 0;
     tlCpuPlanReusePool.puts = 0;
     tlCpuPlanReusePool.evictions = 0;
-    tlCpuPlanReusePool.maxCount = 0;
-    tlCpuPlanReusePool.maxBytes = 0;
+    tlCpuPlanReusePool.maxCount = tlCpuPlanReusePool.arrays.size();
+    tlCpuPlanReusePool.maxBytes = tlCpuPlanReusePool.totalBytes;
     tlCpuSbsReusePool = &tlCpuPlanReusePool;
     tlCpuExecReclaimState.reset();
   }
@@ -1133,6 +1391,12 @@ void endCpuPlanExecutionReusePool() {
                static_cast<double>(tlCpuPlanReusePool.maxBytes) / (1024.0 * 1024.0));
     }
     tlCpuSbsReusePool = nullptr;
+    tlCpuExecReclaimState.reset();
+  }
+}
+
+void clearCpuPlanExecutionReusePool() {
+  if (tlCpuPlanPoolDepth == 0) {
     tlCpuPlanReusePool.clear();
     tlCpuExecReclaimState.reset();
   }
@@ -7055,7 +7319,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                                 graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                                 getGraphBackendCandidates().empty();
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
-        maxAllowedSlots < 8 || sMean < seg.def.startSlot || sMean + 7 > seg.def.endSlot ||
+        maxAllowedSlots < 5 || sMean < seg.def.startSlot || sMean + 4 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -7063,39 +7327,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         sd::kernelspec::anyEpilogueOffered()) {
       return false;
     }
-    if (slots_[sMean].ident.opName != "reduce_mean" ||
-        slots_[sMean + 1].ident.opName != "subtract") {
-      return false;
-    }
-    const bool hasMeanSquare = (slots_[sMean + 2].ident.opName == "mean_square");
-    const int baseLen = hasMeanSquare ? 8 : 9;
-    if (maxAllowedSlots < baseLen || sMean + baseLen - 1 > seg.def.endSlot) {
-      return false;
-    }
-    const int sSub = sMean + 1;
-    const int sSq = hasMeanSquare ? -1 : (sMean + 2);
-    const int sVar = hasMeanSquare ? (sMean + 2) : (sMean + 3);
-    const int sEps = sVar + 1;
-    const int sSqrt = sVar + 2;
-    const int sDiv = sVar + 3;
-    const int sScale = sVar + 4;
-    const int sShift = sVar + 5;
-
-    if ((!hasMeanSquare && slots_[sVar].ident.opName != "reduce_mean") ||
-        slots_[sSqrt].ident.opName != "sqrt") {
-      return false;
-    }
-
-    const bool isDivOp = (slots_[sDiv].ident.opName == "divide" || slots_[sDiv].ident.opName == "realdiv");
-    if (!isDivOp || slots_[sScale].ident.opName != "multiply" || slots_[sShift].ident.opName != "add") {
-      return false;
-    }
 
     auto slotEligible = [&](int s) -> bool {
       if (s < seg.def.startSlot || s > seg.def.endSlot) return false;
       const NativeSlot& sl = slots_[s];
       // Do NOT reject internal FusionPass chains (e.g. add->sqrt or divide->multiply->add)
-      // inside the matched norm block; boundary checks below verify no chain crosses [sMean..end].
+      // inside the matched norm/snake block; boundary checks below verify no chain crosses [sMean..end].
       if (sl.frozenConstantSlot() || sl.needsPrezero() || sl.hasDynamicOutputSize() ||
           sl.flags.ltEpilogueType != 0 || sl.cf.controlFlowType != CF_NONE) {
         return false;
@@ -7108,11 +7345,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (outIdx < 0 || outIdx >= totalOutputSlots_) return false;
       return true;
     };
-
-    if (slots_[sMean].fusedChain.isFusedChainTail) return false;
-    for (int s = sMean; s <= sShift; ++s) {
-      if (!slotEligible(s)) return false;
-    }
 
     auto matchSquare = [&](const NativeSlot& sl, int inSlot, int& outInternalUses) -> bool {
       const auto& w = sl.wiring;
@@ -7142,6 +7374,314 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
       return false;
     };
+
+    struct SbsNormUseCache {
+      const NativeDynamicShapePlan* planPtr = nullptr;
+      const NativeSlot* slotsPtr = nullptr;
+      int numSlots = 0;
+      int totalOutputSlots = 0;
+      const int* reqPtr = nullptr;
+      int numReq = 0;
+      std::vector<uint32_t> useCount;
+    };
+    static thread_local SbsNormUseCache tlNormUse;
+    auto ensureNormUseCount = [&]() {
+      if (tlNormUse.planPtr != this || tlNormUse.slotsPtr != slots_ ||
+          tlNormUse.numSlots != numSlots_ || tlNormUse.totalOutputSlots != totalOutputSlots_ ||
+          tlNormUse.reqPtr != requestedOutputSlotIndices_ || tlNormUse.numReq != numRequestedOutputs_) {
+        tlNormUse.planPtr = this;
+        tlNormUse.slotsPtr = slots_;
+        tlNormUse.numSlots = numSlots_;
+        tlNormUse.totalOutputSlots = totalOutputSlots_;
+        tlNormUse.reqPtr = requestedOutputSlotIndices_;
+        tlNormUse.numReq = numRequestedOutputs_;
+        tlNormUse.useCount.assign(static_cast<size_t>(totalOutputSlots_), 0);
+        for (int s = 0; s < numSlots_; ++s) {
+          const auto& sw = slots_[s].wiring;
+          for (int i = 0; i < sw.numInputs; ++i) {
+            const int src = sw.inputSourceIndices[i];
+            if (src >= 0 && src < totalOutputSlots_) ++tlNormUse.useCount[static_cast<size_t>(src)];
+          }
+        }
+        for (int i = 0; i < numRequestedOutputs_; ++i) {
+          const int rsi = requestedOutputSlotIndices_[i];
+          if (rsi >= 0 && rsi < totalOutputSlots_) ++tlNormUse.useCount[static_cast<size_t>(rsi)];
+        }
+      }
+    };
+
+    // Standalone [Affine +] Snake1D fusion (e.g. Kokoro CSE-shared InstanceNorm feeding 3 parallel ResBlocks):
+    //   7-slot fused:affine_snake1d: mul(x, gamma) -> add(beta) -> mul(alpha) -> sin -> square -> div/mul(invAlpha) -> add(y)
+    //   5-slot fused:snake1d:        mul(y, alpha) -> sin -> square -> div/mul(invAlpha) -> add(y)
+    if (slots_[sMean].ident.opName == "multiply") {
+      if (slots_[sMean].fusedChain.isFusedChainTail) return false;
+      bool matchedAffineSnake = false;
+      bool hasAffine = false;
+      int consumed = 0;
+      int finalOutSlot = -1;
+      int xSrc = -1;
+      int gammaSrc = -1;
+      int betaSrc = -1;
+      int alphaSrc = -1;
+      int invAlphaSrc = -1;
+      bool snakeDiv = false;
+
+      // Try 7-slot affine + Snake1D first
+      if (maxAllowedSlots >= 7 && sMean + 6 <= seg.def.endSlot &&
+          slots_[sMean + 1].ident.opName == "add" &&
+          slots_[sMean + 2].ident.opName == "multiply" &&
+          slots_[sMean + 3].ident.opName == "sin" &&
+          (slots_[sMean + 5].ident.opName == "divide" || slots_[sMean + 5].ident.opName == "realdiv" ||
+           slots_[sMean + 5].ident.opName == "multiply") &&
+          slots_[sMean + 6].ident.opName == "add" &&
+          (sMean + 7 > seg.def.endSlot || !slots_[sMean + 7].fusedChain.isFusedChainTail)) {
+        bool allElig = true;
+        for (int k = 0; k < 7; ++k) {
+          if (!slotEligible(sMean + k)) { allElig = false; break; }
+        }
+        if (allElig) {
+          const auto& wMulG = slots_[sMean].wiring;
+          const auto& wAddB = slots_[sMean + 1].wiring;
+          const auto& wMulA = slots_[sMean + 2].wiring;
+          const auto& wSin = slots_[sMean + 3].wiring;
+          const auto& wTerm = slots_[sMean + 5].wiring;
+          const auto& wAddF = slots_[sMean + 6].wiring;
+          if (wMulG.numInputs == 2 && wAddB.numInputs == 2 && wMulA.numInputs == 2 &&
+              wSin.numInputs == 1 && wTerm.numInputs == 2 && wAddF.numInputs == 2) {
+            const int t1Out = wMulG.outputSlotIndices[0];
+            const int yOut = wAddB.outputSlotIndices[0];
+            const int ayOut = wMulA.outputSlotIndices[0];
+            const int sOut = wSin.outputSlotIndices[0];
+            const int s2Out = slots_[sMean + 4].wiring.outputSlotIndices[0];
+            const int termOut = wTerm.outputSlotIndices[0];
+            int bSrc = -1;
+            if (wAddB.inputSourceIndices[0] == t1Out) bSrc = wAddB.inputSourceIndices[1];
+            else if (wAddB.inputSourceIndices[1] == t1Out) bSrc = wAddB.inputSourceIndices[0];
+            int aSrc = -1;
+            if (wMulA.inputSourceIndices[0] == yOut) aSrc = wMulA.inputSourceIndices[1];
+            else if (wMulA.inputSourceIndices[1] == yOut) aSrc = wMulA.inputSourceIndices[0];
+            int sInternalUses = 0;
+            const bool termIsMul = (slots_[sMean + 5].ident.opName == "multiply");
+            int iaSrc = -1;
+            if (termIsMul) {
+              if (wTerm.inputSourceIndices[0] == s2Out) iaSrc = wTerm.inputSourceIndices[1];
+              else if (wTerm.inputSourceIndices[1] == s2Out) iaSrc = wTerm.inputSourceIndices[0];
+            } else if (wTerm.inputSourceIndices[0] == s2Out) {
+              iaSrc = wTerm.inputSourceIndices[1];
+            }
+            const bool finalAddOk =
+                (wAddF.inputSourceIndices[0] == yOut && wAddF.inputSourceIndices[1] == termOut) ||
+                (wAddF.inputSourceIndices[1] == yOut && wAddF.inputSourceIndices[0] == termOut);
+            if (bSrc != -1 && aSrc != -1 && iaSrc != -1 && finalAddOk &&
+                wSin.inputSourceIndices[0] == ayOut &&
+                matchSquare(slots_[sMean + 4], sOut, sInternalUses)) {
+              ensureNormUseCount();
+              if (tlNormUse.useCount[static_cast<size_t>(t1Out)] == 1 &&
+                  tlNormUse.useCount[static_cast<size_t>(yOut)] == 2 &&
+                  tlNormUse.useCount[static_cast<size_t>(ayOut)] == 1 &&
+                  tlNormUse.useCount[static_cast<size_t>(sOut)] == static_cast<uint32_t>(sInternalUses) &&
+                  tlNormUse.useCount[static_cast<size_t>(s2Out)] == 1 &&
+                  tlNormUse.useCount[static_cast<size_t>(termOut)] == 1) {
+                NDArray* a0 = planSourceArray(wMulG.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+                NDArray* a1 = planSourceArray(wMulG.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+                if (a0 != nullptr && a1 != nullptr) {
+                  if (a0->lengthOf() >= a1->lengthOf()) {
+                    xSrc = wMulG.inputSourceIndices[0];
+                    gammaSrc = wMulG.inputSourceIndices[1];
+                  } else {
+                    xSrc = wMulG.inputSourceIndices[1];
+                    gammaSrc = wMulG.inputSourceIndices[0];
+                  }
+                  betaSrc = bSrc;
+                  alphaSrc = aSrc;
+                  invAlphaSrc = iaSrc;
+                  snakeDiv = !termIsMul;
+                  hasAffine = true;
+                  consumed = 7;
+                  finalOutSlot = wAddF.outputSlotIndices[0];
+                  matchedAffineSnake = true;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Fallback: 5-slot standalone Snake1D
+      if (!matchedAffineSnake && maxAllowedSlots >= 5 && sMean + 4 <= seg.def.endSlot &&
+          slots_[sMean + 1].ident.opName == "sin" &&
+          (slots_[sMean + 3].ident.opName == "divide" || slots_[sMean + 3].ident.opName == "realdiv" ||
+           slots_[sMean + 3].ident.opName == "multiply") &&
+          slots_[sMean + 4].ident.opName == "add" &&
+          (sMean + 5 > seg.def.endSlot || !slots_[sMean + 5].fusedChain.isFusedChainTail)) {
+        bool allElig = true;
+        for (int k = 0; k < 5; ++k) {
+          if (!slotEligible(sMean + k)) { allElig = false; break; }
+        }
+        if (allElig) {
+          const auto& wMulA = slots_[sMean].wiring;
+          const auto& wSin = slots_[sMean + 1].wiring;
+          const auto& wTerm = slots_[sMean + 3].wiring;
+          const auto& wAddF = slots_[sMean + 4].wiring;
+          if (wMulA.numInputs == 2 && wSin.numInputs == 1 && wTerm.numInputs == 2 && wAddF.numInputs == 2) {
+            const int ayOut = wMulA.outputSlotIndices[0];
+            const int sOut = wSin.outputSlotIndices[0];
+            const int s2Out = slots_[sMean + 2].wiring.outputSlotIndices[0];
+            const int termOut = wTerm.outputSlotIndices[0];
+            int yCand = -1;
+            if (wAddF.inputSourceIndices[0] == termOut) yCand = wAddF.inputSourceIndices[1];
+            else if (wAddF.inputSourceIndices[1] == termOut) yCand = wAddF.inputSourceIndices[0];
+            int aSrc = -1;
+            if (yCand != -1) {
+              if (wMulA.inputSourceIndices[0] == yCand) aSrc = wMulA.inputSourceIndices[1];
+              else if (wMulA.inputSourceIndices[1] == yCand) aSrc = wMulA.inputSourceIndices[0];
+            }
+            int sInternalUses = 0;
+            const bool termIsMul = (slots_[sMean + 3].ident.opName == "multiply");
+            int iaSrc = -1;
+            if (termIsMul) {
+              if (wTerm.inputSourceIndices[0] == s2Out) iaSrc = wTerm.inputSourceIndices[1];
+              else if (wTerm.inputSourceIndices[1] == s2Out) iaSrc = wTerm.inputSourceIndices[0];
+            } else if (wTerm.inputSourceIndices[0] == s2Out) {
+              iaSrc = wTerm.inputSourceIndices[1];
+            }
+            if (yCand != -1 && aSrc != -1 && iaSrc != -1 && wSin.inputSourceIndices[0] == ayOut &&
+                matchSquare(slots_[sMean + 2], sOut, sInternalUses)) {
+              ensureNormUseCount();
+              if (tlNormUse.useCount[static_cast<size_t>(ayOut)] == 1 &&
+                  tlNormUse.useCount[static_cast<size_t>(sOut)] == static_cast<uint32_t>(sInternalUses) &&
+                  tlNormUse.useCount[static_cast<size_t>(s2Out)] == 1 &&
+                  tlNormUse.useCount[static_cast<size_t>(termOut)] == 1) {
+                xSrc = yCand;
+                alphaSrc = aSrc;
+                invAlphaSrc = iaSrc;
+                snakeDiv = !termIsMul;
+                hasAffine = false;
+                consumed = 5;
+                finalOutSlot = wAddF.outputSlotIndices[0];
+                matchedAffineSnake = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (!matchedAffineSnake) return false;
+
+      NDArray* xArr = planSourceArray(xSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (xArr == nullptr || xArr->isEmpty() || xArr->dataType() != DataType::FLOAT32 ||
+          xArr->rankOf() < 2 || !shape::isDenseRowMajor(xArr->shapeInfo())) {
+        return false;
+      }
+      const LongType rowLen = xArr->sizeAt(-1);
+      const LongType totalElems = xArr->lengthOf();
+      if (rowLen <= 0 || totalElems <= 0 || (totalElems % rowLen) != 0) return false;
+      const LongType numRows = totalElems / rowLen;
+
+      NDArray* gammaArr = hasAffine ? planSourceArray(gammaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_) : nullptr;
+      NDArray* betaArr = hasAffine ? planSourceArray(betaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_) : nullptr;
+      NDArray* alphaArr = planSourceArray(alphaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* invAlphaArr = planSourceArray(invAlphaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      SbsNormParamMode gammaMode = SbsNormParamMode::SCALAR;
+      SbsNormParamMode betaMode = SbsNormParamMode::SCALAR;
+      SbsNormParamMode alphaMode = SbsNormParamMode::SCALAR;
+      SbsNormParamMode invAlphaMode = SbsNormParamMode::SCALAR;
+      if (hasAffine && (!sbsClassifyNormParam(gammaArr, xArr, numRows, rowLen, gammaMode) ||
+                        !sbsClassifyNormParam(betaArr, xArr, numRows, rowLen, betaMode))) {
+        return false;
+      }
+      if (!sbsClassifyNormParam(alphaArr, xArr, numRows, rowLen, alphaMode) ||
+          !sbsClassifyNormParam(invAlphaArr, xArr, numRows, rowLen, invAlphaMode)) {
+        return false;
+      }
+
+      NDArray* finalOutArr = outputSlots_[finalOutSlot];
+      if (finalOutArr != nullptr) {
+        if (finalOutArr->dataType() != DataType::FLOAT32 || !finalOutArr->isSameShape(xArr) ||
+            !shape::isDenseRowMajor(finalOutArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const LongType* wantOutShape = xArr->shapeInfo();
+        if (ArrayOptions::isView(wantOutShape)) {
+          LongType xDims[SD_MAX_RANK];
+          const int xr = xArr->rankOf();
+          for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
+          wantOutShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xr, xDims);
+        }
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          finalOutArr = cpuSbsReusePoolGuard.pool()->take(wantOutShape, DataType::FLOAT32, false);
+        }
+        if (finalOutArr == nullptr) {
+          finalOutArr = new NDArray(const_cast<LongType*>(wantOutShape), /*initialize=*/false, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(finalOutSlot, finalOutArr, "sbs-fused-affine-snake1d");
+        if (slotOwnership_ != nullptr && finalOutArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSlot);
+          auto& info = slotOwnership_[finalOutSlot];
+          info.deviceId = finalOutArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = finalOutArr->dataBuffer();
+        }
+      }
+      const DataBuffer* fDb = finalOutArr->dataBuffer();
+      if (fDb == nullptr || fDb == xArr->dataBuffer() ||
+          (gammaArr != nullptr && fDb == gammaArr->dataBuffer()) ||
+          (betaArr != nullptr && fDb == betaArr->dataBuffer()) ||
+          fDb == alphaArr->dataBuffer() || fDb == invAlphaArr->dataBuffer()) {
+        return false;
+      }
+
+      runSbsFusedAffineSnake1dF32(
+          static_cast<const float*>(xArr->buffer()),
+          static_cast<float*>(finalOutArr->buffer()),
+          gammaArr != nullptr ? static_cast<const float*>(gammaArr->buffer()) : nullptr, gammaMode,
+          betaArr != nullptr ? static_cast<const float*>(betaArr->buffer()) : nullptr, betaMode,
+          static_cast<const float*>(alphaArr->buffer()), alphaMode,
+          static_cast<const float*>(invAlphaArr->buffer()), invAlphaMode,
+          hasAffine, snakeDiv, numRows, rowLen);
+
+      finalOutArr->tickWriteHost();
+      dirtySlotGenerations_[finalOutSlot] = currentDirtyGeneration_;
+      if (outConsumedSlots != nullptr) *outConsumedSlots = consumed;
+      if (outLabel != nullptr) *outLabel = hasAffine ? "fused:affine_snake1d" : "fused:snake1d";
+      return true;
+    }
+
+    if (maxAllowedSlots < 8 || sMean + 7 > seg.def.endSlot ||
+        slots_[sMean].ident.opName != "reduce_mean" ||
+        slots_[sMean + 1].ident.opName != "subtract") {
+      return false;
+    }
+    const bool hasMeanSquare = (slots_[sMean + 2].ident.opName == "mean_square");
+    const int baseLen = hasMeanSquare ? 8 : 9;
+    if (maxAllowedSlots < baseLen || sMean + baseLen - 1 > seg.def.endSlot) {
+      return false;
+    }
+    const int sSub = sMean + 1;
+    const int sSq = hasMeanSquare ? -1 : (sMean + 2);
+    const int sVar = hasMeanSquare ? (sMean + 2) : (sMean + 3);
+    const int sEps = sVar + 1;
+    const int sSqrt = sVar + 2;
+    const int sDiv = sVar + 3;
+    const int sScale = sVar + 4;
+    const int sShift = sVar + 5;
+
+    if ((!hasMeanSquare && slots_[sVar].ident.opName != "reduce_mean") ||
+        slots_[sSqrt].ident.opName != "sqrt") {
+      return false;
+    }
+
+    const bool isDivOp = (slots_[sDiv].ident.opName == "divide" || slots_[sDiv].ident.opName == "realdiv");
+    if (!isDivOp || slots_[sScale].ident.opName != "multiply" || slots_[sShift].ident.opName != "add") {
+      return false;
+    }
+
+    if (slots_[sMean].fusedChain.isFusedChainTail) return false;
+    for (int s = sMean; s <= sShift; ++s) {
+      if (!slotEligible(s)) return false;
+    }
 
     auto isLastAxisReduceMean = [&](const NativeSlot& sl, int xRank, bool& outKeepDims) -> bool {
       if (sl.ident.opName != "reduce_mean" || sl.wiring.numInputs < 1 || sl.wiring.numInputs > 2) return false;
@@ -7228,38 +7768,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     else if (wShift.inputSourceIndices[1] == t1Out) betaSrc = wShift.inputSourceIndices[0];
     if (gammaSrc == -1 || betaSrc == -1) return false;
 
-    struct SbsNormUseCache {
-      const NativeDynamicShapePlan* planPtr = nullptr;
-      const NativeSlot* slotsPtr = nullptr;
-      int numSlots = 0;
-      int totalOutputSlots = 0;
-      const int* reqPtr = nullptr;
-      int numReq = 0;
-      std::vector<uint32_t> useCount;
-    };
-    static thread_local SbsNormUseCache tlNormUse;
-    if (tlNormUse.planPtr != this || tlNormUse.slotsPtr != slots_ ||
-        tlNormUse.numSlots != numSlots_ || tlNormUse.totalOutputSlots != totalOutputSlots_ ||
-        tlNormUse.reqPtr != requestedOutputSlotIndices_ || tlNormUse.numReq != numRequestedOutputs_) {
-      tlNormUse.planPtr = this;
-      tlNormUse.slotsPtr = slots_;
-      tlNormUse.numSlots = numSlots_;
-      tlNormUse.totalOutputSlots = totalOutputSlots_;
-      tlNormUse.reqPtr = requestedOutputSlotIndices_;
-      tlNormUse.numReq = numRequestedOutputs_;
-      tlNormUse.useCount.assign(static_cast<size_t>(totalOutputSlots_), 0);
-      for (int s = 0; s < numSlots_; ++s) {
-        const auto& sw = slots_[s].wiring;
-        for (int i = 0; i < sw.numInputs; ++i) {
-          const int src = sw.inputSourceIndices[i];
-          if (src >= 0 && src < totalOutputSlots_) ++tlNormUse.useCount[static_cast<size_t>(src)];
-        }
-      }
-      for (int i = 0; i < numRequestedOutputs_; ++i) {
-        const int rsi = requestedOutputSlotIndices_[i];
-        if (rsi >= 0 && rsi < totalOutputSlots_) ++tlNormUse.useCount[static_cast<size_t>(rsi)];
-      }
-    }
+    ensureNormUseCount();
 
     // diffOut must ONLY be used by sSq/mean_square (diffSqUses) + sDiv (1).
     // sqOut (when present), varEpsOut, normOut, t1Out must be single-use dead intermediates.
@@ -7672,7 +8181,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               break;
             }
           }
-          if (call->commands != nullptr && myCmdIdx + 7 < call->commands->size()) {
+          if (call->commands != nullptr && myCmdIdx + 4 < call->commands->size()) {
             int maxContig = 1;
             const size_t cap = std::min<size_t>(14, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < cap; ++k) {
@@ -7683,10 +8192,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
               ++maxContig;
             }
-            if (maxContig >= 8) {
+            if (maxContig >= 5) {
               int consumedNorm = 0;
               const char* normTag = "fused:norm_affine";
-              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 8) {
+              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 5) {
                 const int endSlot = command.slotIndex + consumedNorm - 1;
                 call->skipUntilSlot = endSlot;
                 if (opSanityEnabled(plan->diagnosticExecuteCount())) {
@@ -8203,12 +8712,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // ── Fused CPU InstanceNorm/LayerNorm + Affine [+ LeakyReLU | Snake1D] (exec >= 0 SBS / capture) ─
-    if (stepIdx + 7 <= seg.def.endSlot) {
+    // ── Fused CPU InstanceNorm/LayerNorm/Affine + [LeakyReLU | Snake1D] (exec >= 0 SBS / capture) ─
+    if (stepIdx + 4 <= seg.def.endSlot) {
       int consumedNorm = 0;
       const char* sbsFusedNormTag = "fused:norm_affine";
       if (tryRunSbsFusedNormEpilogue(stepIdx, seg.def.endSlot - stepIdx + 1, &consumedNorm, &sbsFusedNormTag) &&
-          consumedNorm >= 8) {
+          consumedNorm >= 5) {
         for (int k = 0; k < consumedNorm; ++k) {
           if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
             DSP_DIAG(EXECUTE,
