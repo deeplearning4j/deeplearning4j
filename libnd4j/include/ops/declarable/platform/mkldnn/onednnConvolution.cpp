@@ -1261,7 +1261,10 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
   }
 }
 
-bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
+static void applyInputLeakyReluSliceF32(const float* src, float* dst, LongType len, float alpha);
+
+bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z,
+                                 NDArray* leakyZ = nullptr, float leakyAlpha = 0.01f) {
   if (!region.channelsFirst) return false;
   if (region.spatial != 1 && region.spatial != 2) return false;
   if (region.spatial == 2) {
@@ -1292,6 +1295,14 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   if (bS < 1 || iC < 1 || oC < 1) return false;
   if (x->lengthOf() != bS * iC * iW || w->lengthOf() != iC * oC * kW || z->lengthOf() != bS * oC * oW) return false;
   if (bias != nullptr && bias->lengthOf() != oC) return false;
+  if (leakyZ != nullptr) {
+    if (leakyZ->dataType() != DataType::FLOAT32 || !oneDnnConvIsDenseC(leakyZ) ||
+        leakyZ->lengthOf() != bS * oC * oW || leakyZ->buffer() == z->buffer() ||
+        leakyZ->buffer() == x->buffer() || leakyZ->buffer() == w->buffer() ||
+        (bias != nullptr && leakyZ->buffer() == bias->buffer())) {
+      return false;
+    }
+  }
 
   // Resolve weight axis indices and strides (handles both dense wFormat 0/1/2 AND
   // permuted views such as ONNX ConvTranspose_weightsPerm = permute([iC,oC,1,kW], {2,3,1,0})).
@@ -1325,6 +1336,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
   const float* biasPtr = bias != nullptr ? static_cast<const float*>(bias->bufferWithOffset(0)) : nullptr;
   float* outBase = static_cast<float*>(z->bufferWithOffset(0));
+  float* leakyOutBase = leakyZ != nullptr ? static_cast<float*>(leakyZ->bufferWithOffset(0)) : nullptr;
   const bool fuseBias = (biasPtr != nullptr);
 
   const LongType colRows = oC * kW;
@@ -1394,6 +1406,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
       for (LongType b = 0; b < bS; ++b) {
         const float* inBatch = inBase + b * inBatchStride;
         float* outBatch = outBase + b * outBatchStride;
+        float* leakyOutBatch = leakyOutBase != nullptr ? (leakyOutBase + b * outBatchStride) : nullptr;
         std::atomic<bool> failed{false};
 
         auto runSubRange = [&](LongType ocBegin, LongType ocEnd, LongType qBegin, LongType qEnd) {
@@ -1457,6 +1470,8 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
               }
             };
 
+            const LongType oTileLo = std::max<LongType>(0, q0 * sW - pW);
+            const LongType oTileHi = std::min<LongType>(oW, (q0 + tqCur) * sW - pW);
             for (LongType ocLocal = 0; ocLocal < ocLen; ++ocLocal) {
               const LongType oc = ocBegin + ocLocal;
               float* outRow = outBatch + oc * oW;
@@ -1464,45 +1479,49 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
               const float bVal = fuseBias ? biasPtr[oc] : 0.0f;
               if (!hasInt) {
                 writeBoundaryQ(outRow, colCh, bVal, q0, q0 + tqCur);
-                continue;
-              }
-              if (q0 < qIntBegin) writeBoundaryQ(outRow, colCh, bVal, q0, qIntBegin);
-              const LongType jStart = qIntBegin - iwStart;
-              const LongType jStop = qIntEnd - iwStart;
-              if (R == 1) {
-                for (LongType j = jStart; j < jStop; ++j) {
-                  float* dst = outRow + (iwStart + j) * sW - pW;
-                  if (fuseBias) {
-                    for (LongType r = 0; r < sW; ++r) dst[r] = (0.0f + colCh[r * iwLen + j]) + bVal;
-                  } else {
-                    for (LongType r = 0; r < sW; ++r) dst[r] = 0.0f + colCh[r * iwLen + j];
-                  }
-                }
-              } else if (R == 2) {
-                oneDnnDeconv1dWriteInteriorR2(outRow, colCh, iwLen, iwStart, sW, pW, jStart, jStop, fuseBias, bVal);
-              } else if (R == 4) {
-                for (LongType j = jStart; j < jStop; ++j) {
-                  float* dst = outRow + (iwStart + j) * sW - pW;
-                  for (LongType r = 0; r < sW; ++r) {
-                    float acc = (((0.0f + colCh[r * iwLen + j]) + colCh[(r + sW) * iwLen + (j - 1)]) +
-                                 colCh[(r + 2 * sW) * iwLen + (j - 2)]) +
-                                colCh[(r + 3 * sW) * iwLen + (j - 3)];
-                    if (fuseBias) acc += bVal;
-                    dst[r] = acc;
-                  }
-                }
               } else {
-                for (LongType j = jStart; j < jStop; ++j) {
-                  float* dst = outRow + (iwStart + j) * sW - pW;
-                  for (LongType r = 0; r < sW; ++r) {
-                    float acc = 0.0f;
-                    for (LongType t = 0; t < R; ++t) acc += colCh[(r + t * sW) * iwLen + (j - t)];
-                    if (fuseBias) acc += bVal;
-                    dst[r] = acc;
+                if (q0 < qIntBegin) writeBoundaryQ(outRow, colCh, bVal, q0, qIntBegin);
+                const LongType jStart = qIntBegin - iwStart;
+                const LongType jStop = qIntEnd - iwStart;
+                if (R == 1) {
+                  for (LongType j = jStart; j < jStop; ++j) {
+                    float* dst = outRow + (iwStart + j) * sW - pW;
+                    if (fuseBias) {
+                      for (LongType r = 0; r < sW; ++r) dst[r] = (0.0f + colCh[r * iwLen + j]) + bVal;
+                    } else {
+                      for (LongType r = 0; r < sW; ++r) dst[r] = 0.0f + colCh[r * iwLen + j];
+                    }
+                  }
+                } else if (R == 2) {
+                  oneDnnDeconv1dWriteInteriorR2(outRow, colCh, iwLen, iwStart, sW, pW, jStart, jStop, fuseBias, bVal);
+                } else if (R == 4) {
+                  for (LongType j = jStart; j < jStop; ++j) {
+                    float* dst = outRow + (iwStart + j) * sW - pW;
+                    for (LongType r = 0; r < sW; ++r) {
+                      float acc = (((0.0f + colCh[r * iwLen + j]) + colCh[(r + sW) * iwLen + (j - 1)]) +
+                                   colCh[(r + 2 * sW) * iwLen + (j - 2)]) +
+                                  colCh[(r + 3 * sW) * iwLen + (j - 3)];
+                      if (fuseBias) acc += bVal;
+                      dst[r] = acc;
+                    }
+                  }
+                } else {
+                  for (LongType j = jStart; j < jStop; ++j) {
+                    float* dst = outRow + (iwStart + j) * sW - pW;
+                    for (LongType r = 0; r < sW; ++r) {
+                      float acc = 0.0f;
+                      for (LongType t = 0; t < R; ++t) acc += colCh[(r + t * sW) * iwLen + (j - t)];
+                      if (fuseBias) acc += bVal;
+                      dst[r] = acc;
+                    }
                   }
                 }
+                if (qIntEnd < q0 + tqCur) writeBoundaryQ(outRow, colCh, bVal, qIntEnd, q0 + tqCur);
               }
-              if (qIntEnd < q0 + tqCur) writeBoundaryQ(outRow, colCh, bVal, qIntEnd, q0 + tqCur);
+              if (leakyOutBatch != nullptr && oTileLo < oTileHi) {
+                applyInputLeakyReluSliceF32(outRow + oTileLo, leakyOutBatch + oc * oW + oTileLo, oTileHi - oTileLo,
+                                            leakyAlpha);
+              }
             }
           }
         };
@@ -1539,6 +1558,8 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     }
   }
 #endif
+
+  if (leakyZ != nullptr) return false;
 
   constexpr size_t kTargetColBytes = 4ULL * 1024ULL * 1024ULL;
   const size_t colRowBytes = static_cast<size_t>(colRows) * sizeof(float);
@@ -2482,7 +2503,7 @@ static inline void applyInputLeakyReluSliceNeonF32(
 }
 #endif
 
-static inline void applyInputLeakyReluSliceF32(const float* src, float* dst, LongType len, float alpha) {
+static void applyInputLeakyReluSliceF32(const float* src, float* dst, LongType len, float alpha) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   static const bool useAvx2 = __builtin_cpu_supports("avx2");
   if (useAvx2) {
@@ -2932,28 +2953,45 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             s_inLeakyRow.resize(static_cast<size_t>(inTileLen));
           }
           float* leakyRow = applyInputLeakyRelu ? s_inLeakyRow.data() : nullptr;
-          for (LongType ic = 0; ic < iC; ++ic) {
-            const float* inRow = inBatch + ic * iW;
-            if (applyInputLeakyRelu && inTileLen > 0) {
-              applyInputLeakyReluSliceF32(inRow + inTileLo, leakyRow, inTileLen, inputLeakyAlpha);
+          const bool interiorTile = (t0 >= pW) && (t0 + tw + maxSpan - pW <= iW);
+          const size_t twBytes = static_cast<size_t>(tw) * sizeof(float);
+          if (interiorTile) {
+            for (LongType ic = 0; ic < iC; ++ic) {
+              const float* inRow = inBatch + ic * iW;
+              const float* baseSrc = inRow + (t0 - pW);
+              if (applyInputLeakyRelu && inTileLen > 0) {
+                applyInputLeakyReluSliceF32(inRow + inTileLo, leakyRow, inTileLen, inputLeakyAlpha);
+                baseSrc = leakyRow + ((t0 - pW) - inTileLo);
+              }
+              float* dstIc = bPanel + (ic * kW) * tw;
+              for (LongType k = 0; k < kW; ++k) {
+                std::memcpy(dstIc + k * tw, baseSrc + k * dW, twBytes);
+              }
             }
-            for (LongType k = 0; k < kW; ++k) {
-              float* dstRow = bPanel + (ic * kW + k) * tw;
-              const LongType shift = k * dW - pW;
-              const LongType cBegin = std::max<LongType>(t0, -shift);
-              const LongType cEnd = std::min<LongType>(t0 + tw, iW - shift);
-              if (cBegin >= cEnd) {
-                std::memset(dstRow, 0, static_cast<size_t>(tw) * sizeof(float));
-              } else {
-                const LongType lead = cBegin - t0;
-                const LongType len = cEnd - cBegin;
-                const LongType trail = (t0 + tw) - cEnd;
-                if (lead > 0) std::memset(dstRow, 0, static_cast<size_t>(lead) * sizeof(float));
-                const float* srcPtr = applyInputLeakyRelu
-                                          ? (leakyRow + ((cBegin + shift) - inTileLo))
-                                          : (inRow + (cBegin + shift));
-                std::memcpy(dstRow + lead, srcPtr, static_cast<size_t>(len) * sizeof(float));
-                if (trail > 0) std::memset(dstRow + lead + len, 0, static_cast<size_t>(trail) * sizeof(float));
+          } else {
+            for (LongType ic = 0; ic < iC; ++ic) {
+              const float* inRow = inBatch + ic * iW;
+              if (applyInputLeakyRelu && inTileLen > 0) {
+                applyInputLeakyReluSliceF32(inRow + inTileLo, leakyRow, inTileLen, inputLeakyAlpha);
+              }
+              for (LongType k = 0; k < kW; ++k) {
+                float* dstRow = bPanel + (ic * kW + k) * tw;
+                const LongType shift = k * dW - pW;
+                const LongType cBegin = std::max<LongType>(t0, -shift);
+                const LongType cEnd = std::min<LongType>(t0 + tw, iW - shift);
+                if (cBegin >= cEnd) {
+                  std::memset(dstRow, 0, twBytes);
+                } else {
+                  const LongType lead = cBegin - t0;
+                  const LongType len = cEnd - cBegin;
+                  const LongType trail = (t0 + tw) - cEnd;
+                  if (lead > 0) std::memset(dstRow, 0, static_cast<size_t>(lead) * sizeof(float));
+                  const float* srcPtr = applyInputLeakyRelu
+                                            ? (leakyRow + ((cBegin + shift) - inTileLo))
+                                            : (inRow + (cBegin + shift));
+                  std::memcpy(dstRow + lead, srcPtr, static_cast<size_t>(len) * sizeof(float));
+                  if (trail > 0) std::memset(dstRow + lead + len, 0, static_cast<size_t>(trail) * sizeof(float));
+                }
               }
             }
           }
@@ -4214,6 +4252,24 @@ bool tryRunOneDnnFast1dConvWithEpilogueF32(NDArray* x, NDArray* w, NDArray* bias
   return tryRunOneDnnFast1dConvWithPostScaleF32(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
                                                 applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha,
                                                 0, 1.0f);
+}
+
+bool tryRunOneDnnFast1dDeconvWithLeakyOutF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z,
+                                             NDArray* leakyZ, float leakyAlpha,
+                                             LongType kW, LongType sW, LongType pW, LongType dW,
+                                             LongType iW, LongType oW, int weightLayout) {
+  WindowRegion region{};
+  region.spatial = 2;
+  region.channelsFirst = true;
+  region.weightLayout = weightLayout;
+  region.spatialInput = {1, iW};
+  region.spatialOutput = {1, oW};
+  region.kernel = {1, kW};
+  region.strides = {1, sW};
+  region.padsBegin = {0, pW};
+  region.padsEnd = {0, pW};
+  region.dilations = {1, dW};
+  return tryRunOneDnnFast1dDeconvF32(region, x, w, bias, z, leakyZ, leakyAlpha);
 }
 
 }  // namespace platforms

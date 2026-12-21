@@ -143,9 +143,16 @@ bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray*
                                                int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
                                                bool applyInputLeakyRelu, float inputLeakyAlpha,
                                                int postScaleMode, float postScaleVal);
+bool tryRunOneDnnFast1dDeconvWithLeakyOutF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z,
+                                             NDArray* leakyZ, float leakyAlpha,
+                                             LongType kW, LongType sW, LongType pW, LongType dW,
+                                             LongType iW, LongType oW, int weightLayout);
 }  // namespace platforms
 #endif
 }  // namespace ops
+namespace detail {
+SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB);
+}  // namespace detail
 }  // namespace sd
 
 namespace {
@@ -3576,7 +3583,144 @@ static bool tryExecuteCpuInlineElemFastSlot(
         return true;
       }
     }
+    if (slot.args.numTArgs == 2 && slot.args.tArgs != nullptr &&
+        (c0 == 'C' || c0 == 'c') &&
+        (slot.ident.opName == "ClipByValue" || slot.ident.opName == "clipbyvalue")) {
+      NDArray* in0 = resolveInput(0);
+      const double loD = slot.args.tArgs[0];
+      const double hiD = slot.args.tArgs[1];
+      if (in0 != nullptr && !in0->isEmpty() && loD <= hiD &&
+          in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+          shape::isDenseRowMajor(in0->shapeInfo())) {
+        const DataType dt = in0->dataType();
+        if (dt == DataType::FLOAT32) {
+          NDArray* outArr = acquireDenseF32OutputLike(in0);
+          if (outArr != nullptr) {
+            const float lo = static_cast<float>(loD);
+            const float hi = static_cast<float>(hiD);
+            const auto* xp = static_cast<const float*>(in0->bufferWithOffset(0));
+            auto* zp = static_cast<float*>(outArr->bufferWithOffset(0));
+            const LongType len = in0->lengthOf();
+            for (LongType i = 0; i < len; ++i) {
+              const float v = xp[i];
+              zp[i] = std::isnan(v) ? v : (v < lo ? lo : (v > hi ? hi : v));
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations[outSi] = currentDirtyGeneration;
+            slot.bumpGeneration();
+            return true;
+          }
+        } else if (dt == DataType::INT64 || dt == DataType::INT32) {
+          NDArray* outArr = acquireDenseIntOutputLike(in0, dt);
+          if (outArr != nullptr) {
+            const LongType len = in0->lengthOf();
+            if (dt == DataType::INT64) {
+              const auto lo = static_cast<int64_t>(loD);
+              const auto hi = static_cast<int64_t>(hiD);
+              const auto* xp = static_cast<const int64_t*>(in0->bufferWithOffset(0));
+              auto* zp = static_cast<int64_t*>(outArr->bufferWithOffset(0));
+              for (LongType i = 0; i < len; ++i) {
+                const int64_t v = xp[i];
+                zp[i] = v < lo ? lo : (v > hi ? hi : v);
+              }
+            } else {
+              const auto lo = static_cast<int32_t>(loD);
+              const auto hi = static_cast<int32_t>(hiD);
+              const auto* xp = static_cast<const int32_t*>(in0->bufferWithOffset(0));
+              auto* zp = static_cast<int32_t*>(outArr->bufferWithOffset(0));
+              for (LongType i = 0; i < len; ++i) {
+                const int32_t v = xp[i];
+                zp[i] = v < lo ? lo : (v > hi ? hi : v);
+              }
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations[outSi] = currentDirtyGeneration;
+            slot.bumpGeneration();
+            return true;
+          }
+        }
+      }
+    }
     return false;
+  }
+
+  // ONNX 3-input ClipByValue(x, minTensor, maxTensor) inline CPU fast path (Kokoro & Piper duration clamping)
+  if (slot.wiring.numInputs == 3 && slot.args.numIArgs == 0 && slot.args.numDArgs == 0 &&
+      (c0 == 'C' || c0 == 'c') &&
+      (slot.ident.opName == "ClipByValue" || slot.ident.opName == "clipbyvalue")) {
+    NDArray* in0 = resolveInput(0);
+    NDArray* loArr = resolveInput(1);
+    NDArray* hiArr = resolveInput(2);
+    if (in0 != nullptr && loArr != nullptr && hiArr != nullptr &&
+        !in0->isEmpty() && !loArr->isEmpty() && !hiArr->isEmpty() &&
+        in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+        loArr->dataBuffer() != nullptr && loArr->dataBuffer()->primary() != nullptr &&
+        hiArr->dataBuffer() != nullptr && hiArr->dataBuffer()->primary() != nullptr &&
+        loArr->lengthOf() >= 1 && hiArr->lengthOf() >= 1 &&
+        shape::isDenseRowMajor(in0->shapeInfo())) {
+      const DataType dt = in0->dataType();
+      if (dt == DataType::FLOAT32 && loArr->dataType() == DataType::FLOAT32 && hiArr->dataType() == DataType::FLOAT32) {
+        const float lo = *static_cast<const float*>(loArr->bufferWithOffset(0));
+        const float hi = *static_cast<const float*>(hiArr->bufferWithOffset(0));
+        if (lo <= hi) {
+          NDArray* outArr = acquireDenseF32OutputLike(in0);
+          if (outArr != nullptr) {
+            const auto* xp = static_cast<const float*>(in0->bufferWithOffset(0));
+            auto* zp = static_cast<float*>(outArr->bufferWithOffset(0));
+            const LongType len = in0->lengthOf();
+            for (LongType i = 0; i < len; ++i) {
+              const float v = xp[i];
+              zp[i] = std::isnan(v) ? v : (v < lo ? lo : (v > hi ? hi : v));
+            }
+            outArr->tickWriteHost();
+            dirtySlotGenerations[outSi] = currentDirtyGeneration;
+            slot.bumpGeneration();
+            return true;
+          }
+        }
+      } else if ((dt == DataType::INT64 || dt == DataType::INT32) &&
+                 loArr->dataType() == dt && hiArr->dataType() == dt) {
+        if (dt == DataType::INT64) {
+          const int64_t lo = *static_cast<const int64_t*>(loArr->bufferWithOffset(0));
+          const int64_t hi = *static_cast<const int64_t*>(hiArr->bufferWithOffset(0));
+          if (lo <= hi) {
+            NDArray* outArr = acquireDenseIntOutputLike(in0, dt);
+            if (outArr != nullptr) {
+              const auto* xp = static_cast<const int64_t*>(in0->bufferWithOffset(0));
+              auto* zp = static_cast<int64_t*>(outArr->bufferWithOffset(0));
+              const LongType len = in0->lengthOf();
+              for (LongType i = 0; i < len; ++i) {
+                const int64_t v = xp[i];
+                zp[i] = v < lo ? lo : (v > hi ? hi : v);
+              }
+              outArr->tickWriteHost();
+              dirtySlotGenerations[outSi] = currentDirtyGeneration;
+              slot.bumpGeneration();
+              return true;
+            }
+          }
+        } else {
+          const int32_t lo = *static_cast<const int32_t*>(loArr->bufferWithOffset(0));
+          const int32_t hi = *static_cast<const int32_t*>(hiArr->bufferWithOffset(0));
+          if (lo <= hi) {
+            NDArray* outArr = acquireDenseIntOutputLike(in0, dt);
+            if (outArr != nullptr) {
+              const auto* xp = static_cast<const int32_t*>(in0->bufferWithOffset(0));
+              auto* zp = static_cast<int32_t*>(outArr->bufferWithOffset(0));
+              const LongType len = in0->lengthOf();
+              for (LongType i = 0; i < len; ++i) {
+                const int32_t v = xp[i];
+                zp[i] = v < lo ? lo : (v > hi ? hi : v);
+              }
+              outArr->tickWriteHost();
+              dirtySlotGenerations[outSi] = currentDirtyGeneration;
+              slot.bumpGeneration();
+              return true;
+            }
+          }
+        }
+      }
+    }
   }
 
   auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims,
@@ -4005,17 +4149,19 @@ static bool tryExecuteCpuInlineElemFastSlot(
           if (outArr != nullptr && outArr->dataBuffer() != nullptr && outArr->dataBuffer()->primary() != nullptr &&
               x->dataBuffer() != outArr->dataBuffer() && w->dataBuffer() != outArr->dataBuffer() &&
               b->dataBuffer() != outArr->dataBuffer()) {
-            MmulHelper::matmul(x, w, outArr, false, bTrans, 1.0, 0.0);
-            const LongType totalRows = outArr->lengthOf() / N;
-            if (totalRows == 1) {
-              float* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
-              const float* bPtr = static_cast<const float*>(b->bufferWithOffset(0));
-              PRAGMA_OMP_SIMD
-              for (LongType j = 0; j < N; ++j) {
-                zPtr[j] += bPtr[j];
+            if (!sd::detail::tryRunCpuSpinMatmulBiasF32(x, w, b, outArr, bTrans)) {
+              MmulHelper::matmul(x, w, outArr, false, bTrans, 1.0, 0.0);
+              const LongType totalRows = outArr->lengthOf() / N;
+              if (totalRows == 1) {
+                float* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+                const float* bPtr = static_cast<const float*>(b->bufferWithOffset(0));
+                PRAGMA_OMP_SIMD
+                for (LongType j = 0; j < N; ++j) {
+                  zPtr[j] += bPtr[j];
+                }
+              } else {
+                sd::ops::helpers::fusedAdd1DLast(*outArr, *b, *outArr);
               }
-            } else {
-              sd::ops::helpers::fusedAdd1DLast(*outArr, *b, *outArr);
             }
             outArr->tickWriteHost();
             dirtySlotGenerations[outSi] = currentDirtyGeneration;
@@ -9685,8 +9831,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
             }
             if (dimsOk) {
-              MmulHelper::matmul(x, w, outArr, false, bTrans, 1.0, 0.0);
-              sd::ops::helpers::fusedAdd1DLast(*outArr, *b, *outArr);
+              if (!sd::detail::tryRunCpuSpinMatmulBiasF32(x, w, b, outArr, bTrans)) {
+                MmulHelper::matmul(x, w, outArr, false, bTrans, 1.0, 0.0);
+                sd::ops::helpers::fusedAdd1DLast(*outArr, *b, *outArr);
+              }
               outArr->tickWriteHost();
               dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
               slot.bumpGeneration();
@@ -10463,7 +10611,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsConv = (firstOp == "conv1d");
     const bool startIsLeaky = (firstOp == "leakyrelu");
     const bool startIsAdd = (firstOp == "add");
-    if (!startIsConv && !startIsLeaky && !startIsAdd) return false;
+    const bool startIsDeconv = (firstOp == "deconv2d");
+    if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv) return false;
 
     // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
     // (GEM_SLOT_BY_SLOT, or jitMode=off with no resolvable graph backend candidate).
@@ -10540,6 +10689,211 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           ++tlUseCache.useCount[static_cast<size_t>(rsi)];
         }
       }
+    }
+
+    // ── Pattern D: deconv2d(1D NCHW) -> squeeze(axis=2) [-> leakyrelu] ──
+    // Eliminates Piper HiFi-GAN's 3x 4D deconv intermediate buffers, 3x squeeze ops, and 3x 15 MB DRAM
+    // reads in standalone leakyrelu by emitting both squeezed and leakyrelu outputs L1-hot per tile.
+    if (startIsDeconv) {
+      NativeSlot& sDec = slots_[sStart];
+      NativeSlot& sSq = slots_[sStart + 1];
+      if ((sDec.wiring.numInputs != 2 && sDec.wiring.numInputs != 3) ||
+          sDec.args.numIArgs < 9 || sDec.args.iArgs == nullptr ||
+          sDec.args.numTArgs != 0 || sDec.args.numDArgs != 0 ||
+          sSq.ident.opName != "squeeze" || (sSq.wiring.numInputs != 1 && sSq.wiring.numInputs != 2) ||
+          sSq.args.numTArgs != 0 || sSq.args.numDArgs != 0) {
+        return false;
+      }
+      const int decOutSi = sDec.wiring.outputSlotIndices[0];
+      const int sqOutSi = sSq.wiring.outputSlotIndices[0];
+      if (decOutSi < 0 || decOutSi >= totalOutputSlots_ || sqOutSi < 0 || sqOutSi >= totalOutputSlots_ ||
+          decOutSi == sqOutSi || sSq.wiring.inputSourceIndices[0] != decOutSi ||
+          tlUseCache.useCount[static_cast<size_t>(decOutSi)] != 1) {
+        return false;
+      }
+      // Verify squeeze removes only axis 2 (height==1) of the 4D NCHW deconv2d output [bS, oC, 1, oW] -> [bS, oC, oW].
+      bool sqAxis2Only = false;
+      if (sSq.args.numIArgs == 1 && sSq.args.iArgs != nullptr) {
+        const LongType a = sSq.args.iArgs[0];
+        sqAxis2Only = (a == 2 || a == -2);
+      } else if (sSq.args.numIArgs == 0 && sSq.wiring.numInputs == 2) {
+        NDArray* axArr = planSourceArray(sSq.wiring.inputSourceIndices[1], externalArrays, numExt, outputSlots_,
+                                         totalOutputSlots_);
+        if (axArr != nullptr && axArr->lengthOf() == 1 &&
+            axArr->dataBuffer() != nullptr && axArr->dataBuffer()->primary() != nullptr) {
+          LongType a = 0;
+          if (axArr->dataType() == DataType::INT64) a = *static_cast<const int64_t*>(axArr->bufferWithOffset(0));
+          else if (axArr->dataType() == DataType::INT32) a = *static_cast<const int32_t*>(axArr->bufferWithOffset(0));
+          else a = -999;
+          sqAxis2Only = (a == 2 || a == -2);
+        }
+      }
+      if (!sqAxis2Only) return false;
+
+      const LongType sH = sDec.args.iArgs[2];
+      const LongType sW = sDec.args.iArgs[3];
+      const LongType pH = sDec.args.iArgs[4];
+      const LongType pW = sDec.args.iArgs[5];
+      const LongType dH = sDec.args.iArgs[6];
+      const LongType dW = sDec.args.iArgs[7];
+      const LongType isSameMode = sDec.args.iArgs[8];
+      const bool isNCHW = (sDec.args.numIArgs > 9 ? (sDec.args.iArgs[9] == 0) : true);
+      const int wFormat = static_cast<int>(sDec.args.numIArgs > 10 ? sDec.args.iArgs[10] : 0);
+      if (!isNCHW || isSameMode != 0 || sH != 1 || pH != 0 || dH != 1 || dW != 1 || sW <= 1 || pW < 0 ||
+          wFormat < 0 || wFormat > 2) {
+        return false;
+      }
+
+      NDArray* xArr = planSourceArray(sDec.wiring.inputSourceIndices[0], externalArrays, numExt, outputSlots_,
+                                      totalOutputSlots_);
+      NDArray* wArr = planSourceArray(sDec.wiring.inputSourceIndices[1], externalArrays, numExt, outputSlots_,
+                                      totalOutputSlots_);
+      NDArray* bArr = (sDec.wiring.numInputs == 3)
+                          ? planSourceArray(sDec.wiring.inputSourceIndices[2], externalArrays, numExt, outputSlots_,
+                                            totalOutputSlots_)
+                          : nullptr;
+      if (xArr == nullptr || wArr == nullptr || xArr->isEmpty() || wArr->isEmpty() ||
+          xArr->dataType() != DataType::FLOAT32 || wArr->dataType() != DataType::FLOAT32 ||
+          xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
+          wArr->dataBuffer() == nullptr || wArr->dataBuffer()->primary() == nullptr ||
+          xArr->hasPaddedBuffer() || wArr->hasPaddedBuffer() ||
+          xArr->rankOf() != 4 || wArr->rankOf() != 4 || !shape::isDenseRowMajor(xArr->shapeInfo()) ||
+          (bArr != nullptr && (bArr->isEmpty() || bArr->dataType() != DataType::FLOAT32 ||
+                               bArr->dataBuffer() == nullptr || bArr->dataBuffer()->primary() == nullptr ||
+                               bArr->hasPaddedBuffer() || !shape::isDenseRowMajor(bArr->shapeInfo())))) {
+        return false;
+      }
+      const int axKh = (wFormat == 0) ? 0 : (wFormat == 1 ? 2 : 1);
+      const int axKw = (wFormat == 0) ? 1 : (wFormat == 1 ? 3 : 2);
+      const int axOc = (wFormat == 0) ? 2 : (wFormat == 1 ? 1 : 3);
+      const int axIc = (wFormat == 0) ? 3 : 0;
+      const LongType kH = sDec.args.iArgs[0] > 0 ? sDec.args.iArgs[0] : wArr->sizeAt(axKh);
+      const LongType kW = sDec.args.iArgs[1] > 0 ? sDec.args.iArgs[1] : wArr->sizeAt(axKw);
+      const LongType bS = xArr->sizeAt(0);
+      const LongType iC = xArr->sizeAt(1);
+      const LongType iH = xArr->sizeAt(2);
+      const LongType iW = xArr->sizeAt(3);
+      const LongType oC = wArr->sizeAt(axOc);
+      if (kH != 1 || iH != 1 || kW < sW || (kW % sW) != 0 || bS < 1 || iC < 1 || iW < 1 || oC < 1 ||
+          wArr->sizeAt(axIc) != iC || wArr->sizeAt(axKh) != 1 || wArr->sizeAt(axKw) != kW ||
+          (bArr != nullptr && bArr->lengthOf() != oC)) {
+        return false;
+      }
+      const LongType oW = sW * (iW - 1) + kW - 2 * pW;
+      if (oW < 1) return false;
+
+      // Optional trailing leakyrelu(squeezeOut) — dual-output fusion when squeezeOut has external consumers too.
+      bool hasLeaky = false;
+      int leakyOutSi = -1;
+      float leakyAlpha = 0.01f;
+      if (maxContig >= 3 && sStart + 2 <= seg.def.endSlot && slotFusableBase(sStart + 2) &&
+          slots_[sStart + 2].ident.opName == "leakyrelu" &&
+          slots_[sStart + 2].wiring.numInputs == 1 &&
+          slots_[sStart + 2].wiring.inputSourceIndices[0] == sqOutSi &&
+          slots_[sStart + 2].args.numIArgs == 0 && slots_[sStart + 2].args.numDArgs == 0 &&
+          (slots_[sStart + 2].args.numTArgs == 0 ||
+           (slots_[sStart + 2].args.numTArgs == 1 && slots_[sStart + 2].args.tArgs != nullptr))) {
+        const int candLeakyOut = slots_[sStart + 2].wiring.outputSlotIndices[0];
+        if (candLeakyOut >= 0 && candLeakyOut < totalOutputSlots_ &&
+            candLeakyOut != sqOutSi && candLeakyOut != decOutSi) {
+          hasLeaky = true;
+          leakyOutSi = candLeakyOut;
+          if (slots_[sStart + 2].args.numTArgs >= 1 && slots_[sStart + 2].args.tArgs != nullptr) {
+            leakyAlpha = static_cast<float>(slots_[sStart + 2].args.tArgs[0]);
+          }
+        }
+      }
+
+      LongType outDims3[3] = {bS, oC, oW};
+      auto acquireOut3D = [&](int targetSi, const char* tag) -> NDArray* {
+        NDArray* arr = outputSlots_[targetSi];
+        if (arr != nullptr) {
+          const bool ownWritable =
+              !arr->isView() &&
+              (slotOwnership_ == nullptr ||
+               slotOwnership_[targetSi].ownership == BufferOwnership::SLOT_OWNED ||
+               slotOwnership_[targetSi].ownership == BufferOwnership::WORKSPACE);
+          if (!ownWritable || arr->isEmpty() || arr->dataType() != DataType::FLOAT32 ||
+              arr->dataBuffer() == nullptr || arr->dataBuffer()->primary() == nullptr ||
+              arr->rankOf() != 3 || !shape::isDenseRowMajor(arr->shapeInfo()) ||
+              arr->sizeAt(0) != bS || arr->sizeAt(1) != oC || arr->sizeAt(2) != oW) {
+            return nullptr;
+          }
+          return arr;
+        }
+        const LongType* wantShape =
+            ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', 3, outDims3);
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          arr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (arr == nullptr) {
+          arr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(targetSi, arr, tag);
+        if (slotOwnership_ != nullptr && arr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, targetSi);
+          auto& info = slotOwnership_[targetSi];
+          info.deviceId = arr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = arr->dataBuffer();
+        }
+        return arr;
+      };
+
+      auto canAcquireOut3D = [&](int targetSi) -> bool {
+        NDArray* arr = outputSlots_[targetSi];
+        if (arr == nullptr) return true;
+        const bool ownWritable =
+            !arr->isView() &&
+            (slotOwnership_ == nullptr ||
+             slotOwnership_[targetSi].ownership == BufferOwnership::SLOT_OWNED ||
+             slotOwnership_[targetSi].ownership == BufferOwnership::WORKSPACE);
+        return ownWritable && !arr->isEmpty() && arr->dataType() == DataType::FLOAT32 &&
+               arr->dataBuffer() != nullptr && arr->dataBuffer()->primary() != nullptr &&
+               arr->rankOf() == 3 && shape::isDenseRowMajor(arr->shapeInfo()) &&
+               arr->sizeAt(0) == bS && arr->sizeAt(1) == oC && arr->sizeAt(2) == oW &&
+               arr->dataBuffer() != xArr->dataBuffer() && arr->dataBuffer() != wArr->dataBuffer() &&
+               (bArr == nullptr || arr->dataBuffer() != bArr->dataBuffer());
+      };
+      if (!canAcquireOut3D(sqOutSi) || (hasLeaky && !canAcquireOut3D(leakyOutSi))) {
+        return false;
+      }
+
+      NDArray* sqOutArr = acquireOut3D(sqOutSi, "sbs-fused-deconv2d-squeeze");
+      if (sqOutArr == nullptr || sqOutArr->dataBuffer() == nullptr ||
+          sqOutArr->dataBuffer() == xArr->dataBuffer() || sqOutArr->dataBuffer() == wArr->dataBuffer() ||
+          (bArr != nullptr && sqOutArr->dataBuffer() == bArr->dataBuffer())) {
+        return false;
+      }
+      NDArray* leakyOutArr = nullptr;
+      if (hasLeaky) {
+        leakyOutArr = acquireOut3D(leakyOutSi, "sbs-fused-deconv2d-squeeze-leakyrelu");
+        if (leakyOutArr == nullptr || leakyOutArr->dataBuffer() == nullptr ||
+            leakyOutArr->dataBuffer() == sqOutArr->dataBuffer() ||
+            leakyOutArr->dataBuffer() == xArr->dataBuffer() || leakyOutArr->dataBuffer() == wArr->dataBuffer() ||
+            (bArr != nullptr && leakyOutArr->dataBuffer() == bArr->dataBuffer())) {
+          return false;
+        }
+      }
+
+      if (!sd::ops::platforms::tryRunOneDnnFast1dDeconvWithLeakyOutF32(
+              xArr, wArr, bArr, sqOutArr, leakyOutArr, leakyAlpha, kW, sW, pW, dW, iW, oW, wFormat)) {
+        return false;
+      }
+      sqOutArr->tickWriteHost();
+      dirtySlotGenerations_[sqOutSi] = currentDirtyGeneration_;
+      if (hasLeaky && leakyOutArr != nullptr) {
+        leakyOutArr->tickWriteHost();
+        dirtySlotGenerations_[leakyOutSi] = currentDirtyGeneration_;
+      }
+      const int consumed = hasLeaky ? 3 : 2;
+      for (int k = 0; k < consumed; ++k) slots_[sStart + k].bumpGeneration();
+      if (outConsumed != nullptr) *outConsumed = consumed;
+      if (outLabel != nullptr) {
+        *outLabel = hasLeaky ? "fused:deconv2d_squeeze_leakyrelu" : "fused:deconv2d_squeeze";
+      }
+      return true;
     }
 
     // ── Pattern A: add(a, b) -> add(s1, c) [-> multiply|divide(s2, scalar)] [-> leakyrelu] ──

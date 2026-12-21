@@ -3109,6 +3109,234 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
   }
 }
 
+namespace detail {
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+static __attribute__((target("avx2"))) void mmulAddBiasTileAvx2F32_(
+    float* __restrict cTile, LongType ldc, const float* __restrict bTile, LongType mLen, LongType nLen) {
+  for (LongType i = 0; i < mLen; ++i) {
+    float* __restrict row = cTile + i * ldc;
+    LongType j = 0;
+    for (; j + 16 <= nLen; j += 16) {
+      _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(bTile + j)));
+      _mm256_storeu_ps(row + j + 8, _mm256_add_ps(_mm256_loadu_ps(row + j + 8), _mm256_loadu_ps(bTile + j + 8)));
+    }
+    for (; j + 8 <= nLen; j += 8) {
+      _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(bTile + j)));
+    }
+    for (; j < nLen; ++j) row[j] += bTile[j];
+  }
+}
+#endif
+
+static void mmulAddBiasTileF32_(
+    float* __restrict cTile, LongType ldc, const float* __restrict bTile, LongType mLen, LongType nLen) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+  static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+  if (hasAvx2) {
+    mmulAddBiasTileAvx2F32_(cTile, ldc, bTile, mLen, nLen);
+    return;
+  }
+#endif
+  for (LongType i = 0; i < mLen; ++i) {
+    float* __restrict row = cTile + i * ldc;
+    PRAGMA_OMP_SIMD
+    for (LongType j = 0; j < nLen; ++j) row[j] += bTile[j];
+  }
+}
+
+// Zero-allocation fused FP32 xw_plus_b (x @ w + bias) on CPU spin pools:
+// - M == 1 (rank 2 [1, K] or rank 3 [1, 1, K]): routes through MmulM1SpinPool_ + inline AVX2/NEON bias add.
+// - M >= 2 (rank 2 [M, K] or rank 3 [B, S, K]): fuses bias add into each worker's L1-hot (mTile x nTile)
+//   SGEMM output tile right after fastSingleThreadSgemmF32, eliminating evalShapeForMatmul heap allocations
+//   and separate fusedAdd1DLast passes (72x ALBERT + 73x AdaIN projections in Kokoro).
+SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB) {
+#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+  if (sd::graph::dspHasDeviceMemory() || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) {
+    return false;
+  }
+  if (x == nullptr || w == nullptr || bias == nullptr || z == nullptr) return false;
+  if (x->isEmpty() || w->isEmpty() || bias->isEmpty() || z->isEmpty()) return false;
+  if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 ||
+      bias->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  if (x->hasPaddedBuffer() || w->hasPaddedBuffer() || bias->hasPaddedBuffer() || z->hasPaddedBuffer()) {
+    return false;
+  }
+  if (x->dataBuffer() == z->dataBuffer() || w->dataBuffer() == z->dataBuffer() ||
+      bias->dataBuffer() == z->dataBuffer()) {
+    return false;
+  }
+  const int xRank = x->rankOf();
+  if ((xRank != 2 && xRank != 3) || w->rankOf() != 2 || z->rankOf() != xRank) return false;
+
+  const LongType K = transB ? w->sizeAt(1) : w->sizeAt(0);
+  const LongType N = transB ? w->sizeAt(0) : w->sizeAt(1);
+  if (K < 1 || N < 1 || bias->lengthOf() != N || !shape::isDenseRowMajor(bias->shapeInfo())) return false;
+  if (!shape::isDenseRowMajor(z->shapeInfo())) return false;
+
+  LongType M = 0;
+  LongType lda = 0;
+  char effTransA = 'N';
+  if (xRank == 2) {
+    M = x->sizeAt(0);
+    if (M < 1 || x->sizeAt(1) != K || z->sizeAt(0) != M || z->sizeAt(1) != N) return false;
+    const LongType* aS = x->stridesOf();
+    const bool aRowMaj = (K <= 1 || aS[1] == 1) && (M <= 1 || aS[0] >= K);
+    const bool aColMaj = !aRowMaj && (M <= 1 || aS[0] == 1) && (K <= 1 || aS[1] >= M);
+    if (!aRowMaj && !aColMaj) return false;
+    effTransA = aRowMaj ? 'N' : 'T';
+    lda = aRowMaj ? (M > 1 ? aS[0] : K) : (K > 1 ? aS[1] : M);
+  } else {
+    const LongType B = x->sizeAt(0);
+    const LongType S = x->sizeAt(1);
+    if (B < 1 || S < 1 || x->sizeAt(2) != K || z->sizeAt(0) != B || z->sizeAt(1) != S || z->sizeAt(2) != N) {
+      return false;
+    }
+    const LongType* aS = x->stridesOf();
+    if (K > 1 && aS[2] != 1) return false;
+    if (B > 1 && aS[0] != S * (S > 1 ? aS[1] : K)) return false;
+    M = B * S;
+    if (M > 1 && S > 1 && aS[1] < K) return false;
+    effTransA = 'N';
+    lda = (S > 1) ? aS[1] : K;
+  }
+
+  const float* biasPtr = bias->bufferAsT<float>();
+  float* zPtr = z->bufferAsT<float>();
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && !defined(__CUDACC__)
+  if (M == 1) {
+    const LongType aKStride = (xRank == 2) ? x->strideAt(1) : x->strideAt(2);
+    const LongType cNStride = (xRank == 2) ? z->strideAt(1) : z->strideAt(2);
+    if (tryCpuM1SpinGemvF32_(x, w, z, transB, K, N, aKStride, cNStride)) {
+      mmulAddBiasTileF32_(zPtr, N, biasPtr, 1, N);
+      return true;
+    }
+  }
+#endif
+
+  const LongType* bS = w->stridesOf();
+  const LongType bStrideK = transB ? bS[1] : bS[0];
+  const LongType bStrideN = transB ? bS[0] : bS[1];
+  const bool bRowMaj = (N <= 1 || bStrideN == 1) && (K <= 1 || bStrideK >= N);
+  const bool bColMaj = !bRowMaj && (K <= 1 || bStrideK == 1) && (N <= 1 || bStrideN >= K);
+  if (!bRowMaj && !bColMaj) return false;
+
+  const char effTransB = bRowMaj ? 'N' : 'T';
+  const LongType ldb = bRowMaj ? (K > 1 ? bStrideK : N) : (N > 1 ? bStrideN : K);
+  const LongType ldc = N;
+
+  const float* xPtr = x->bufferAsT<float>();
+  const float* yPtr = w->bufferAsT<float>();
+  const LongType totalMacs = M * N * K;
+  const bool logTiming = DSP_DIAG_ENABLED(TIMING) && totalMacs >= 1000000LL;
+  const auto t0 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+  const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
+  const bool useWidePool = (totalMacs >= 4194304LL);
+  const int poolCap =
+      useWidePool ? std::min(physMax, std::max(1, cpuWideSpinPoolMaxThreads()))
+                  : std::min(physMax, std::max(1, cpuDecodeSpinPoolMaxThreads()));
+  const int maxWorkers = (totalMacs < 32768LL) ? 1 : poolCap;
+
+  LongType mTile = M;
+  LongType nTile = N;
+  if (maxWorkers > 1) {
+    const LongType want = static_cast<LongType>(maxWorkers);
+    const LongType maxMTiles = (M >= 32) ? std::min<LongType>(want, M / 16) : 1;
+    const LongType maxNTiles = (N >= 64) ? std::min<LongType>(want, N / 32) : 1;
+    if (maxNTiles >= maxMTiles && maxNTiles > 1 && M < want * 16) {
+      const LongType nTilesWant = std::min<LongType>(want, maxNTiles);
+      nTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+      const LongType actualNTiles = (N + nTile - 1) / nTile;
+      const LongType remWant = (want + actualNTiles - 1) / actualNTiles;
+      if (remWant > 1 && M >= 32) {
+        mTile = std::max<LongType>(16, (M + remWant - 1) / remWant);
+      }
+    } else if (maxMTiles > 1) {
+      const LongType mTilesWant = std::min<LongType>(want, maxMTiles);
+      mTile = std::max<LongType>(16, (M + mTilesWant - 1) / mTilesWant);
+      const LongType actualMTiles = (M + mTile - 1) / mTile;
+      const LongType remWant = (want + actualMTiles - 1) / actualMTiles;
+      if (remWant > 1 && N >= 64) {
+        nTile = std::max<LongType>(32, (N + remWant - 1) / remWant);
+      }
+    }
+  }
+  const LongType mTiles = (M + mTile - 1) / mTile;
+  const LongType nTiles = (N + nTile - 1) / nTile;
+  const LongType totalTasks = mTiles * nTiles;
+  std::atomic<bool> anyFailed{false};
+
+  auto runTaskRange = [&](LongType tStart, LongType tStop) {
+    for (LongType t = tStart; t < tStop; ++t) {
+      const LongType mt = t / nTiles;
+      const LongType nt = t - mt * nTiles;
+      const LongType m0 = mt * mTile;
+      const LongType mLen = std::min(mTile, M - m0);
+      const LongType n0 = nt * nTile;
+      const LongType nLen = std::min(nTile, N - n0);
+      const float* aTile = xPtr + (effTransA == 'N' ? m0 * lda : m0);
+      const float* bTile = yPtr + (effTransB == 'N' ? n0 : n0 * ldb);
+      float* cTile = zPtr + m0 * ldc + n0;
+      if (!fastSingleThreadSgemmF32(effTransA, effTransB, mLen, nLen, K, 1.0f, aTile, lda, bTile, ldb,
+                                    0.0f, cTile, ldc)) {
+        anyFailed.store(true, std::memory_order_relaxed);
+        return;
+      }
+      mmulAddBiasTileF32_(cTile, ldc, biasPtr + n0, mLen, nLen);
+    }
+  };
+
+  if (maxWorkers <= 1 || totalTasks <= 1) {
+    runTaskRange(0, totalTasks);
+  } else {
+    const int numWorkers = static_cast<int>(std::min<LongType>(totalTasks, maxWorkers));
+    struct SpinCtx {
+      decltype(runTaskRange)* fn;
+      LongType total;
+      int workers;
+    } sctx{&runTaskRange, totalTasks, numWorkers};
+    auto spinFn = [](int tid, void* raw) {
+      auto* c = static_cast<SpinCtx*>(raw);
+      const LongType s = (c->total * tid) / c->workers;
+      const LongType e = (c->total * (tid + 1)) / c->workers;
+      if (s < e) (*c->fn)(s, e);
+    };
+    const bool ran = useWidePool ? tryRunCpuWideSpinTasks(numWorkers, spinFn, &sctx)
+                                 : tryRunCpuDecodeSpinTasks(numWorkers, spinFn, &sctx);
+    if (!ran) {
+      auto work = PRAGMA_THREADS_FOR { runTaskRange(start, stop); };
+      samediff::Threads::parallel_for(work, 0, totalTasks, 1, numWorkers);
+    }
+  }
+  if (anyFailed.load(std::memory_order_relaxed)) return false;
+
+  if (logTiming) {
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    DSP_DIAG(TIMING,
+             "mmul_matmul_detail path=spin_sgemm_bias trans=(%c,%c) B=1 M=%lld N=%lld K=%lld "
+             "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d total_us=%.1f",
+             effTransA, effTransB, static_cast<long long>(M), static_cast<long long>(N),
+             static_cast<long long>(K), static_cast<long long>(lda), static_cast<long long>(ldb),
+             static_cast<long long>(ldc), static_cast<long long>(mTile), static_cast<long long>(totalTasks),
+             useWidePool ? 1 : 0, us);
+  }
+  return true;
+#else
+  (void)x;
+  (void)w;
+  (void)bias;
+  (void)z;
+  (void)transB;
+  return false;
+#endif
+}
+
+}  // namespace detail
+
 }  // namespace sd
 
 #endif
