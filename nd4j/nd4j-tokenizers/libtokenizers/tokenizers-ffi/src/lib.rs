@@ -22,6 +22,7 @@
 //! This crate provides C-compatible functions that wrap the tokenizers library,
 //! allowing it to be called from C/C++/Java via JNI.
 
+use std::borrow::Cow;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
@@ -106,6 +107,141 @@ fn validate_chat_messages(messages: &JsonValue) -> Result<(), String> {
     Ok(())
 }
 
+/// Rewrites Hugging Face `transformers`'s `{% generation %}` / `{% endgeneration %}` assistant-mask
+/// block markers (used by Meta Muse Glimmer 1.5, Llama 4, Gemma 3, SmolLM3, etc.) into standard
+/// Jinja `{% if true %}` / `{% endif %}` blocks so MiniJinja compiles them while preserving exact
+/// whitespace-control modifiers (`-`, `+`), line numbers, and block-nesting validation.
+/// Comments (`{# ... #}`), expressions (`{{ ... }}`), string literals, and `{% raw %}...{% endraw %}`
+/// sections are left untouched.
+fn rewrite_hugging_face_generation_tags(template: &str) -> Cow<'_, str> {
+    if !template.contains("generation") {
+        return Cow::Borrowed(template);
+    }
+
+    let bytes = template.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + 16);
+    let mut i = 0;
+    let mut last_copied = 0;
+    let mut in_raw = false;
+    let mut changed = false;
+
+    while i + 1 < len {
+        if bytes[i] == b'{' && bytes[i + 1] == b'#' {
+            // Comment: copy through matching `#}`
+            let mut j = i + 2;
+            while j + 1 < len && !(bytes[j] == b'#' && bytes[j + 1] == b'}') {
+                j += 1;
+            }
+            i = if j + 1 < len { j + 2 } else { len };
+            continue;
+        }
+        if !in_raw && bytes[i] == b'{' && bytes[i + 1] == b'{' {
+            // Expression: advance past matching `}}`, ignoring quoted strings
+            let mut j = i + 2;
+            let mut quote: u8 = 0;
+            while j < len {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    j += 1;
+                } else if b == b'\'' || b == b'"' {
+                    quote = b;
+                    j += 1;
+                } else if b == b'}' && j + 1 < len && bytes[j + 1] == b'}' {
+                    j += 2;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if bytes[i] == b'{' && bytes[i + 1] == b'%' {
+            let mut j = i + 2;
+            let mut quote: u8 = 0;
+            while j < len {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == b'\\' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if b == quote {
+                        quote = 0;
+                    }
+                    j += 1;
+                } else if b == b'\'' || b == b'"' {
+                    quote = b;
+                    j += 1;
+                } else if b == b'%' && j + 1 < len && bytes[j + 1] == b'}' {
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            if j + 1 >= len {
+                break;
+            }
+            let inner = &template[i + 2..j];
+            let (lead, rest) = if let Some(r) = inner.strip_prefix('-') {
+                ("-", r)
+            } else if let Some(r) = inner.strip_prefix('+') {
+                ("+", r)
+            } else {
+                ("", inner)
+            };
+            let (body_raw, trail) = if let Some(r) = rest.strip_suffix('-') {
+                (r, "-")
+            } else if let Some(r) = rest.strip_suffix('+') {
+                (r, "+")
+            } else {
+                (rest, "")
+            };
+            let body = body_raw.trim();
+
+            if in_raw {
+                if body == "endraw" {
+                    in_raw = false;
+                }
+            } else if body == "raw" {
+                in_raw = true;
+            } else if body == "generation" || body == "endgeneration" {
+                out.push_str(&template[last_copied..i]);
+                out.push_str("{%");
+                out.push_str(lead);
+                out.push(' ');
+                if body == "generation" {
+                    out.push_str("if true");
+                } else {
+                    out.push_str("endif");
+                }
+                out.push(' ');
+                out.push_str(trail);
+                out.push_str("%}");
+                last_copied = j + 2;
+                changed = true;
+            }
+            i = j + 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if !changed {
+        return Cow::Borrowed(template);
+    }
+    out.push_str(&template[last_copied..]);
+    Cow::Owned(out)
+}
+
 fn render_chat_template_context(
     context_json: &str,
     tokenizer_config_json: &str,
@@ -169,8 +305,9 @@ fn render_chat_template_context(
             Err(MiniJinjaError::new(ErrorKind::InvalidOperation, message))
         },
     );
+    let normalized_template = rewrite_hugging_face_generation_tags(&template);
     let compiled = environment
-        .template_from_str(&template)
+        .template_from_str(&normalized_template)
         .map_err(|error| format!("chat_template could not be compiled: {:#}", error))?;
     compiled
         .render(JsonValue::Object(context))
@@ -920,7 +1057,71 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(rendered, "true|true|after");
+        assert_eq!(rendered, "True|True|after");
+    }
+
+    #[test]
+    fn renders_muse_glimmer_1_5_chat_template_with_tools_and_generation_tags() {
+        let template = include_str!("../tests/fixtures/muse_glimmer_1_5_chat_template.jinja");
+        let context = r#"{
+            "messages": [
+                {"role":"system","content":"Be concise."},
+                {"role":"user","content":"What is the weather in Tokyo?"},
+                {
+                    "role":"assistant",
+                    "reasoning_content":"Need weather lookup.",
+                    "content":null,
+                    "tool_calls":[
+                        {"id":"call_1","type":"function","function":{"name":"get_weather","arguments":{"city":"Tokyo","metric":true}}}
+                    ]
+                },
+                {"role":"tool","tool_call_id":"call_1","content":"{\"temp_c\":22}"},
+                {"role":"assistant","content":"It is 22C in Tokyo."},
+                {"role":"user","content":"Thanks!"}
+            ],
+            "tools": [
+                {
+                    "type":"function",
+                    "function":{
+                        "name":"get_weather",
+                        "description":"Look up weather for a city",
+                        "parameters":{
+                            "type":"object",
+                            "properties":{"city":{"type":"string"},"metric":{"type":"boolean"}},
+                            "required":["city"]
+                        }
+                    }
+                }
+            ],
+            "add_generation_prompt": true
+        }"#;
+        let tokenizer_config = serde_json::json!({
+            "bos_token": "<|begin_of_text|>",
+            "chat_template": template
+        })
+        .to_string();
+
+        let rendered = render_chat_template_context(context, &tokenizer_config, "2026-12-21")
+            .expect("Muse Glimmer 1.5 chat_template.jinja must compile and render");
+
+        assert!(rendered.starts_with("<|begin_of_text|><|start|>system<|message|>"));
+        assert!(rendered.contains("Meta Superintelligence Labs"));
+        assert!(rendered.contains("get_weather"));
+        assert!(rendered.contains("<|start|>assistant to=self<|message|>Need weather lookup.<|eom|>"));
+        assert!(rendered.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
+        assert!(rendered.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n{\"temp_c\":22}\n</tool_output><|eot|>"));
+        assert!(rendered.contains("<|start|>assistant to=user<|message|>It is 22C in Tokyo.<|eot|>"));
+        assert!(rendered.ends_with("<|start|>user<|message|>Thanks!<|eot|><|start|>assistant"));
+    }
+
+    #[test]
+    fn rewrites_generation_tags_without_touching_comments_or_raw_blocks() {
+        let input = "{# {% generation %} #}{% raw %}{% generation %}{% endraw %}{%- generation %}A{%- endgeneration %}";
+        let rewritten = super::rewrite_hugging_face_generation_tags(input);
+        assert_eq!(
+            rewritten,
+            "{# {% generation %} #}{% raw %}{% generation %}{% endraw %}{%- if true %}A{%- endif %}"
+        );
     }
 
     #[test]
