@@ -727,4 +727,16 @@ public interface DataBuffer extends Serializable, AutoCloseable, Deallocatable {
     default HybridDataBuffer asHybrid() {
         return null;
     }
+
+    /**
+     * Evict the redundant host primary allocation after the device copy is up-to-date.
+     * Used during streaming model loading on unified-memory and GPU backends to prevent
+     * holding two full copies of multi-tens-of-GB weights simultaneously. Any rare
+     * subsequent host read transparently re-materializes the host copy from device.
+     *
+     * @return true if a host primary copy was evicted, false if unsupported or skipped
+     */
+    default boolean evictHostCopyAfterDeviceSync() {
+        return false;
+    }
 }

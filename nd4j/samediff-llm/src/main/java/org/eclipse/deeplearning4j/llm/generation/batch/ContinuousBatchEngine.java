@@ -1343,38 +1343,74 @@ public class ContinuousBatchEngine implements AutoCloseable {
         this.kvDtype = resolvedKvDtype;
         this.layerCaches = new PagedKVCache[numLayers];
         this.hostOffloaders = new KVCacheHostOffloader[numLayers];
-        for (int layer = 0; layer < numLayers; layer++) {
-            this.layerCaches[layer] = new PagedKVCache(
-                    config.getMaxStreams(),
-                    config.getMaxContextLength(),
-                    numKvHeads,
-                    headDim,
-                    config.getBlockSize(),
-                    resolvedKvDtype,
-                    config.getPoolHeadroomFactor(),
-                    config.getActiveKvQuantFormat());
-            this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
-            if (config.getKvCacheQuantFormat() != null) {
-                this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
+        ExecutorService createdAsyncExecutor = null;
+        ContinuousBatchScheduler createdScheduler = null;
+        try {
+            for (int layer = 0; layer < numLayers; layer++) {
+                this.layerCaches[layer] = new PagedKVCache(
+                        config.getMaxStreams(),
+                        config.getMaxContextLength(),
+                        numKvHeads,
+                        headDim,
+                        config.getBlockSize(),
+                        resolvedKvDtype,
+                        config.getPoolHeadroomFactor(),
+                        config.getActiveKvQuantFormat());
+                this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
+                if (config.getKvCacheQuantFormat() != null) {
+                    this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
+                }
             }
+            if (config.isEnableNgramSpeculation()) {
+                this.speculativeProposer = new NgramBatchProposer(
+                        Math.max(1, config.getSpeculativeNgramSize()));
+            }
+            if (this.backend instanceof PagedSameDiffStepBackend) {
+                ((PagedSameDiffStepBackend) this.backend).setAdapterRegistry(this.adapterRegistry);
+            }
+            createdAsyncExecutor = config.isEnableAsyncDetokenization()
+                    ? Executors.newSingleThreadExecutor(r -> {
+                        Thread t = new Thread(r, "continuous-batch-detok");
+                        t.setDaemon(true);
+                        return t;
+                    })
+                    : null;
+            createdScheduler = new ContinuousBatchScheduler(config.getMaxStreams(), config.getMaxQueueDepth());
+            // Layer 0 cache is attached to scheduler for reference; finishAndCleanup frees all layers cleanly.
+            createdScheduler.setKvCache(this.layerCaches[0]);
+        } catch (Throwable t) {
+            // Release all already-allocated layer KV pools before propagating OOM/init failure;
+            // under org.nd4j.noarraygc=true, unclosed pools stay pinned on GPU indefinitely.
+            if (createdAsyncExecutor != null) {
+                createdAsyncExecutor.shutdownNow();
+            }
+            if (this.speculativeProposer != null) {
+                try {
+                    this.speculativeProposer.close();
+                } catch (Exception ignored) {
+                }
+                this.speculativeProposer = null;
+            }
+            for (int layer = 0; layer < this.layerCaches.length; layer++) {
+                if (this.layerCaches[layer] != null) {
+                    try {
+                        this.layerCaches[layer].close();
+                    } catch (Exception ignored) {
+                    }
+                    this.layerCaches[layer] = null;
+                }
+                if (this.hostOffloaders[layer] != null) {
+                    try {
+                        this.hostOffloaders[layer].close();
+                    } catch (Exception ignored) {
+                    }
+                    this.hostOffloaders[layer] = null;
+                }
+            }
+            throw t;
         }
-        if (config.isEnableNgramSpeculation()) {
-            this.speculativeProposer = new NgramBatchProposer(
-                    Math.max(1, config.getSpeculativeNgramSize()));
-        }
-        if (this.backend instanceof PagedSameDiffStepBackend) {
-            ((PagedSameDiffStepBackend) this.backend).setAdapterRegistry(this.adapterRegistry);
-        }
-        this.asyncCallbackExecutor = config.isEnableAsyncDetokenization()
-                ? Executors.newSingleThreadExecutor(r -> {
-                    Thread t = new Thread(r, "continuous-batch-detok");
-                    t.setDaemon(true);
-                    return t;
-                })
-                : null;
-        this.scheduler = new ContinuousBatchScheduler(config.getMaxStreams(), config.getMaxQueueDepth());
-        // Layer 0 cache is attached to scheduler for reference; finishAndCleanup frees all layers cleanly.
-        this.scheduler.setKvCache(this.layerCaches[0]);
+        this.asyncCallbackExecutor = createdAsyncExecutor;
+        this.scheduler = createdScheduler;
     }
 
     /** Submit a text prompt request to the continuous batching queue. */

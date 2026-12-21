@@ -324,10 +324,26 @@ public class PagedKVCache implements AutoCloseable {
                     KVCacheQuantize.rowCodeBytes(activeQuantFormat.getNativeCode(), headDim));
             this.keyBlockPool = null;
             this.valueBlockPool = null;
-            this.quantizedKeyPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
-            this.quantizedValuePool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
-            this.quantizedKeyScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
-            this.quantizedValueScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
+            INDArray qKeyPool = null;
+            INDArray qValPool = null;
+            INDArray qKeyScales = null;
+            INDArray qValScales = null;
+            try {
+                qKeyPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+                qValPool = Nd4j.zeros(DataType.INT8, numBlocks, blockSize, numKvHeads, activeRowCodeBytes);
+                qKeyScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
+                qValScales = Nd4j.zeros(DataType.FLOAT, numBlocks, blockSize, numKvHeads);
+            } catch (Throwable t) {
+                closeQuietly(qValScales);
+                closeQuietly(qKeyScales);
+                closeQuietly(qValPool);
+                closeQuietly(qKeyPool);
+                throw t;
+            }
+            this.quantizedKeyPool = qKeyPool;
+            this.quantizedValuePool = qValPool;
+            this.quantizedKeyScales = qKeyScales;
+            this.quantizedValueScales = qValScales;
             log.info("PagedKVCache[ACTIVE-QUANT={}]: {} blocks of {}×{}×{} (codeBytes={}), active={} KB vs unquantized={} KB ({}x compression)",
                     activeQuantFormat, numBlocks, blockSize, numKvHeads, headDim, activeRowCodeBytes,
                     getActiveKvMemoryBytes() / 1024L, getUnquantizedKvMemoryBytes() / 1024L,
@@ -342,9 +358,19 @@ public class PagedKVCache implements AutoCloseable {
                     numBlocks, blockSize, numKvHeads, headDim,
                     blockSize * numKvHeads * headDim,
                     2L * numBlocks * blockSize * numKvHeads * headDim * dataType.width() / (1024 * 1024));
-            // Allocate block pools
-            this.keyBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
-            this.valueBlockPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+            // Allocate block pools; release partial allocation on OOM so noarraygc JVMs do not leak VRAM.
+            INDArray kPool = null;
+            INDArray vPool = null;
+            try {
+                kPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+                vPool = Nd4j.zeros(dataType, numBlocks, blockSize, numKvHeads, headDim);
+            } catch (Throwable t) {
+                closeQuietly(vPool);
+                closeQuietly(kPool);
+                throw t;
+            }
+            this.keyBlockPool = kPool;
+            this.valueBlockPool = vPool;
         }
 
         // Initialize free list (all blocks free)
@@ -2049,6 +2075,15 @@ public class PagedKVCache implements AutoCloseable {
         } finally {
             for (INDArray a : kd) if (a != null && !a.wasClosed()) a.close();
             for (INDArray a : vd) if (a != null && !a.wasClosed()) a.close();
+        }
+    }
+
+    private static void closeQuietly(INDArray array) {
+        if (array != null && !array.wasClosed()) {
+            try {
+                array.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 

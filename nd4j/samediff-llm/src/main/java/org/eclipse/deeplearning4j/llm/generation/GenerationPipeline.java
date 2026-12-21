@@ -367,8 +367,23 @@ public class GenerationPipeline implements AutoCloseable {
                         decoder,
                         ioConfig != null ? ioConfig.getInputIdsName() : "input_ids",
                         ioConfig != null ? ioConfig.getLogitsOutputName() : "lm_logits");
+        DataType resolvedKvDtype = DataType.FLOAT;
+        if (decoder != null && ioConfig != null && ioConfig.getKvCachePrefix() != null) {
+            String prefix = ioConfig.getKvCachePrefix();
+            for (SDVariable v : decoder.variables()) {
+                if (v != null && v.name() != null && v.name().startsWith(prefix)
+                        && v.dataType() != null && v.dataType().isFPType()) {
+                    resolvedKvDtype = v.dataType();
+                    break;
+                }
+            }
+        }
+        if (resolvedKvDtype == DataType.FLOAT && embeddingTable != null
+                && embeddingTable.dataType() != null && embeddingTable.dataType().isFPType()) {
+            resolvedKvDtype = embeddingTable.dataType();
+        }
         return createContinuousBatchEngine(
-                batchConfig, stepBackend, numLayers, numKvHeads, headDim, DataType.FLOAT);
+                batchConfig, stepBackend, numLayers, numKvHeads, headDim, resolvedKvDtype);
     }
 
     /** Declared model context window length in tokens (0 if unknown). */

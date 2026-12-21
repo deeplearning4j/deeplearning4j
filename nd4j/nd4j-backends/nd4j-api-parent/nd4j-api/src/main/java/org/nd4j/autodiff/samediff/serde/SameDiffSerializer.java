@@ -249,6 +249,32 @@ public class SameDiffSerializer {
         }
     }
 
+    private static final long STREAM_EVICT_PRIMARY_MIN_BYTES = 256L * 1024L;
+    private static final long STREAM_EVICT_BATCH_BYTES = 512L * 1024L * 1024L;
+
+    private static boolean shouldEvictPrimaryDuringLoad() {
+        if ("1".equals(System.getenv("ND4J_DSP_KEEP_WEIGHT_PRIMARY"))) {
+            return false;
+        }
+        if (Nd4j.getEnvironment().isCPU()) {
+            return false;
+        }
+        String backendName = Nd4j.getBackend() != null ? Nd4j.getBackend().getClass().getName().toLowerCase() : "";
+        return backendName.contains("cuda") || backendName.contains("jcublas");
+    }
+
+    private static final class SyncEntry {
+        final DataBuffer buffer;
+        final long lengthBytes;
+        final boolean evictable;
+
+        SyncEntry(DataBuffer buffer, long lengthBytes, boolean evictable) {
+            this.buffer = buffer;
+            this.lengthBytes = lengthBytes;
+            this.evictable = evictable;
+        }
+    }
+
     private static final class PendingAppendedEntry {
         final String name;
         final INDArray resultArr;
@@ -257,9 +283,10 @@ public class SameDiffSerializer {
         final long lengthBytes;
         final boolean isString;
         final ByteOrder payloadByteOrder;
+        final boolean evictable;
 
         PendingAppendedEntry(String name, INDArray resultArr, DataBuffer targetBuffer, DataType dtype,
-                             long lengthBytes, boolean isString, ByteOrder payloadByteOrder) {
+                             long lengthBytes, boolean isString, ByteOrder payloadByteOrder, boolean evictable) {
             this.name = name;
             this.resultArr = resultArr;
             this.targetBuffer = targetBuffer;
@@ -267,6 +294,7 @@ public class SameDiffSerializer {
             this.lengthBytes = lengthBytes;
             this.isString = isString;
             this.payloadByteOrder = payloadByteOrder;
+            this.evictable = evictable;
         }
     }
 
@@ -2466,8 +2494,12 @@ public class SameDiffSerializer {
         Map<String, FlatVariable> flatVarMap = buildFlatVariableMap(fg);
         final boolean legacyLayout = storesOrderingInByteOrder(fg);
 
-        // OPTIMIZATION: Track buffers for batch GPU sync at end
-        List<DataBuffer> buffersToSync = new ArrayList<>();
+        // OPTIMIZATION: Track buffers for streaming batch GPU sync (and host-primary eviction on CUDA
+        // so loading multi-tens-of-GB models never holds 2x weight memory on unified-memory systems).
+        final boolean evictPrimaryDuringLoad = shouldEvictPrimaryDuringLoad();
+        List<SyncEntry> buffersToSync = new ArrayList<>();
+        long[] syncTotals = new long[4]; // [syncedCount, evictedCount, evictedBytes, syncTimeMs]
+        long pendingBatchBytes = 0L;
 
         long totalManifestBytes = 0L;
         for (Pair<Long, Long> span : manifest.values()) {
@@ -2718,8 +2750,16 @@ public class SameDiffSerializer {
                         }
                     }
                 }
+                boolean evictable = !mapped && !isString && targetBuffer != null && !resultArr.isView()
+                        && resultArr.offset() == 0 && !targetBuffer.isAttached();
                 pendingEntries.add(new PendingAppendedEntry(
-                        name, resultArr, targetBuffer, dtype, lengthBytes, isString, payloadByteOrder));
+                        name, resultArr, targetBuffer, dtype, lengthBytes, isString, payloadByteOrder, evictable));
+                pendingBatchBytes += lengthBytes;
+                if (evictPrimaryDuringLoad && pendingBatchBytes >= STREAM_EVICT_BATCH_BYTES) {
+                    drainParallelPreadBatch(targetSD, preadFutures, pendingEntries, buffersToSync);
+                    flushBuffersToSpecial(buffersToSync, true, syncTotals);
+                    pendingBatchBytes = 0L;
+                }
                 continue;
             }
             if (lengthBytes > 0 && !mapped && !isString) {
@@ -2844,60 +2884,29 @@ public class SameDiffSerializer {
                 log.debug("Skipping data reading for empty array '{}'", name);
             }
 
+            boolean evictable = !mapped && !isString && targetBuffer != null && !resultArr.isView()
+                    && resultArr.offset() == 0 && !targetBuffer.isAttached();
             finalizeLoadedAppendedEntry(targetSD, buffersToSync, name, resultArr, targetBuffer,
-                    dtype, lengthBytes, isString, payloadByteOrder);
+                    dtype, lengthBytes, isString, payloadByteOrder, evictable);
+            pendingBatchBytes += lengthBytes;
+            if (evictPrimaryDuringLoad && pendingBatchBytes >= STREAM_EVICT_BATCH_BYTES) {
+                flushBuffersToSpecial(buffersToSync, true, syncTotals);
+                pendingBatchBytes = 0L;
+            }
 
         } // End loop through manifest entries
 
-        if (useParallelPread) {
-            IOException firstError = null;
-            for (Future<Void> f : preadFutures) {
-                try {
-                    f.get();
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    if (firstError == null) {
-                        firstError = new IOException("Interrupted during parallel pread of appended array data", ie);
-                    }
-                } catch (ExecutionException ee) {
-                    Throwable cause = ee.getCause();
-                    if (firstError == null) {
-                        firstError = (cause instanceof IOException)
-                                ? (IOException) cause
-                                : new IOException("Failed during parallel pread of appended array data", cause);
-                    }
-                }
-            }
-            if (firstError != null) {
-                for (Future<Void> f : preadFutures) {
-                    f.cancel(true);
-                }
-                throw firstError;
-            }
-            for (PendingAppendedEntry pending : pendingEntries) {
-                finalizeLoadedAppendedEntry(targetSD, buffersToSync, pending.name, pending.resultArr,
-                        pending.targetBuffer, pending.dtype, pending.lengthBytes, pending.isString,
-                        pending.payloadByteOrder);
-            }
+        if (useParallelPread && !pendingEntries.isEmpty()) {
+            drainParallelPreadBatch(targetSD, preadFutures, pendingEntries, buffersToSync);
         }
 
-        // OPTIMIZATION: Batch GPU synchronization - sync all buffers to device at once
-        // This is more efficient than per-array sync because:
-        // 1. It allows the driver to optimize memory transfers
-        // 2. It can potentially batch multiple small transfers
-        // 3. On multi-GPU systems, it allows better scheduling
+        // Flush any remaining synced buffers for this shard.
         if (!buffersToSync.isEmpty()) {
-            log.info("Batch syncing {} buffers to GPU device...", buffersToSync.size());
-            long syncStartTime = System.currentTimeMillis();
-            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
-            for (DataBuffer buffer : buffersToSync) {
-                OpaqueDataBuffer opaqueBuffer = buffer.opaqueBuffer();
-                if (opaqueBuffer != null) {
-                    nativeOps.dbSyncToSpecial(opaqueBuffer);
-                }
-            }
-            long syncTime = System.currentTimeMillis() - syncStartTime;
-            log.info("Batch GPU sync completed in {} ms for {} buffers", syncTime, buffersToSync.size());
+            flushBuffersToSpecial(buffersToSync, evictPrimaryDuringLoad, syncTotals);
+        }
+        if (syncTotals[0] > 0) {
+            log.info("Batch GPU sync completed in {} ms for {} buffers (evicted {} host primary copies, {} MB)",
+                    syncTotals[3], syncTotals[0], syncTotals[1], syncTotals[2] / (1024L * 1024L));
         }
 
         long totalLoadTime = System.currentTimeMillis() - totalLoadStartTime;
@@ -2905,16 +2914,82 @@ public class SameDiffSerializer {
                 manifest.size(), totalLoadTime, manifest.size() > 0 ? totalLoadTime / manifest.size() : 0);
     }
 
+    private static void drainParallelPreadBatch(
+            SameDiff targetSD,
+            List<Future<Void>> preadFutures,
+            List<PendingAppendedEntry> pendingEntries,
+            List<SyncEntry> buffersToSync) throws IOException {
+        IOException firstError = null;
+        for (Future<Void> f : preadFutures) {
+            try {
+                f.get();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                if (firstError == null) {
+                    firstError = new IOException("Interrupted during parallel pread of appended array data", ie);
+                }
+            } catch (ExecutionException ee) {
+                Throwable cause = ee.getCause();
+                if (firstError == null) {
+                    firstError = (cause instanceof IOException)
+                            ? (IOException) cause
+                            : new IOException("Failed during parallel pread of appended array data", cause);
+                }
+            }
+        }
+        if (firstError != null) {
+            for (Future<Void> f : preadFutures) {
+                f.cancel(true);
+            }
+            throw firstError;
+        }
+        preadFutures.clear();
+        for (PendingAppendedEntry pending : pendingEntries) {
+            finalizeLoadedAppendedEntry(targetSD, buffersToSync, pending.name, pending.resultArr,
+                    pending.targetBuffer, pending.dtype, pending.lengthBytes, pending.isString,
+                    pending.payloadByteOrder, pending.evictable);
+        }
+        pendingEntries.clear();
+    }
+
+    private static void flushBuffersToSpecial(
+            List<SyncEntry> buffersToSync,
+            boolean evictPrimary,
+            long[] syncTotals) {
+        if (buffersToSync.isEmpty()) {
+            return;
+        }
+        long syncStartTime = System.currentTimeMillis();
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        for (SyncEntry entry : buffersToSync) {
+            DataBuffer buffer = entry.buffer;
+            OpaqueDataBuffer opaqueBuffer = buffer.opaqueBuffer();
+            if (opaqueBuffer != null) {
+                nativeOps.dbSyncToSpecial(opaqueBuffer);
+                syncTotals[0]++;
+                if (evictPrimary && entry.evictable && entry.lengthBytes >= STREAM_EVICT_PRIMARY_MIN_BYTES) {
+                    if (buffer.evictHostCopyAfterDeviceSync()) {
+                        syncTotals[1]++;
+                        syncTotals[2] += entry.lengthBytes;
+                    }
+                }
+            }
+        }
+        syncTotals[3] += (System.currentTimeMillis() - syncStartTime);
+        buffersToSync.clear();
+    }
+
     private static void finalizeLoadedAppendedEntry(
             SameDiff targetSD,
-            List<DataBuffer> buffersToSync,
+            List<SyncEntry> buffersToSync,
             String name,
             INDArray resultArr,
             DataBuffer targetBuffer,
             DataType dtype,
             long lengthBytes,
             boolean isString,
-            ByteOrder payloadByteOrder) throws IOException {
+            ByteOrder payloadByteOrder,
+            boolean evictable) throws IOException {
         // A payload stored in the other byte order has each element's bytes reversed into this host's order.
         // A mapped load writes its private copy-on-write mapping, never the file. String storage was decoded in
         // its stored byte order by stringArrayFromStorage.
@@ -2924,13 +2999,13 @@ public class SameDiffSerializer {
                     lengthBytes, dtype.width());
         }
 
-        // OPTIMIZATION: Mark host buffer as written but DEFER sync to end for batch processing.
+        // OPTIMIZATION: Mark host buffer as written but DEFER sync to end of batch.
         if (lengthBytes > 0 && targetBuffer != null) {
             OpaqueDataBuffer opaqueBuffer = targetBuffer.opaqueBuffer();
             if (opaqueBuffer != null) {
                 NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
                 nativeOps.dbTickHostWrite(opaqueBuffer);
-                buffersToSync.add(targetBuffer);
+                buffersToSync.add(new SyncEntry(targetBuffer, lengthBytes, evictable));
             }
         }
 

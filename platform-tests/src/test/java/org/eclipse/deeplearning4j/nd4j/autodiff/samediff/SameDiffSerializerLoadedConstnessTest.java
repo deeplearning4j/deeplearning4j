@@ -95,6 +95,21 @@ public class SameDiffSerializerLoadedConstnessTest extends BaseNd4jTestWithBacke
             assertEquals(VariableType.CONSTANT, loaded.getVariable("cBig").getVariableType(),
                     "Loading must not change the variable type of an appended constant");
 
+            // Execute on GPU BEFORE any host readback so evicted-primary tensors run directly from device memory.
+            INDArray sampleIn = Nd4j.rand(DataType.FLOAT, 1, 1024).castTo(DataType.HALF);
+            INDArray expectedOut = sd.outputSingle(Collections.singletonMap("in", sampleIn), "out");
+            INDArray actualOut = loaded.outputSingle(Collections.singletonMap("in", sampleIn), "out");
+            assertEquals(expectedOut, actualOut,
+                    "Loaded graph execution must match original graph after host-primary eviction");
+
+            // Now verify transparent host readback re-materializes exact GPU bytes.
+            INDArray loadedConst = loaded.getArrForVarName("cBig");
+            float[] expectedFloats = bigConst.data().asFloat();
+            float[] actualFloats = loadedConst.data().asFloat();
+            assertEquals(expectedFloats.length, actualFloats.length);
+            assertEquals(expectedFloats[0], actualFloats[0], 0.0f);
+            assertEquals(expectedFloats[expectedFloats.length - 1], actualFloats[actualFloats.length - 1], 0.0f);
+
             assertLoadedImmutable(loaded, "wBig", bigHalf);
             assertLoadedImmutable(loaded, "wSmall", smallHalf);
             assertLoadedImmutable(loaded, "cBig", bigConst);

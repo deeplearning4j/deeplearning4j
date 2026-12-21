@@ -224,10 +224,11 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         if (length() == 0)
             return;
 
-        // java side might be unaware of native-side buffer allocation
-        if (this.indexer == null || this.pointer == null || this.pointer.address() == 0) {
+        // java side might be unaware of native-side buffer allocation or host-primary eviction
+        Pointer nativeHost = allocationPoint.getHostPointer();
+        if (this.indexer == null || this.pointer == null || this.pointer.address() == 0 || nativeHost == null) {
             initHostPointerAndIndexer();
-        } else if (allocationPoint.getHostPointer() != null && allocationPoint.getHostPointer().address() != this.pointer.address()) {
+        } else if (nativeHost.address() != this.pointer.address()) {
             initHostPointerAndIndexer();
         }
     }
@@ -302,6 +303,25 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         return !released.get() && !isConstant();
     }
 
+    @Override
+    public boolean evictHostCopyAfterDeviceSync() {
+        if (released.get() || ptrDataBuffer == null || isAttached() || length() == 0
+                || (underlyingLength() > 0 && underlyingLength() != length())
+                || ptrDataBuffer.numElements() != length()) {
+            return false;
+        }
+        Pointer special = allocationPoint.getDevicePointer();
+        if (special == null || special.isNull() || !allocationPoint.isActualOnDeviceSide()) {
+            return false;
+        }
+        val nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        nativeOps.dbSetPrimaryBuffer(ptrDataBuffer, null, length());
+        nativeOps.dbTickDeviceWrite(ptrDataBuffer);
+        this.pointer = null;
+        this.indexer = null;
+        return true;
+    }
+
     protected void initHostPointerAndIndexer() {
         if (length() == 0)
             return;
@@ -309,8 +329,15 @@ public abstract class BaseCudaDataBuffer extends BaseDataBuffer implements JCuda
         if (allocationPoint.getHostPointer() == null) {
             val location = allocationPoint.getAllocationStatus();
             if (parentWorkspace == null) {
-                // let cpp allocate primary buffer; a fresh primary is not current there until written or refreshed
-                NativeOpsHolder.getInstance().getDeviceNativeOps().dbAllocatePrimaryBuffer(ptrDataBuffer);
+                if (allocationPoint.getDevicePointer() != null && allocationPoint.isActualOnDeviceSide()) {
+                    // Host copy was evicted while device copy is authoritative (e.g. streaming SDZ
+                    // load or DSP frozen-weight primary eviction). Force-sync D2H so constant buffers
+                    // bypass the isConstant skip in DataBuffer::syncToPrimary and materialize valid bytes.
+                    NativeOpsHolder.getInstance().getDeviceNativeOps().dbForceSyncToPrimary(ptrDataBuffer);
+                } else {
+                    // let cpp allocate primary buffer; a fresh primary is not current there until written or refreshed
+                    NativeOpsHolder.getInstance().getDeviceNativeOps().dbAllocatePrimaryBuffer(ptrDataBuffer);
+                }
             } else {
                 val ptr = parentWorkspace.alloc(this.length * this.elementSize, MemoryKind.HOST, this.dataType(), false);
                 ptrDataBuffer.setPrimaryBuffer(ptr, this.length);
