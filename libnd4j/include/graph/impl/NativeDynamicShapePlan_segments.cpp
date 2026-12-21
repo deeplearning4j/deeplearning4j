@@ -7614,7 +7614,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         !slot.fusedChain.isFusedChainTail &&
         slot.flags.ltEpilogueType == 0 &&
         slot.cf.controlFlowType == CF_NONE &&
-        syncOverrideDepth_ <= 0 &&
         slot.wiring.numOutputs == 1 &&
         !sd::coverage::ledgerEnabled() &&
         !graph::OpTimingTracker::getInstance().isEnabled();
@@ -7623,7 +7622,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
             protectedWeightBuffers_, dirtySlotGenerations_, currentDirtyGeneration_,
             externalArrays, numExt, targetSlotIdx,
-            /*updateOwnershipNow=*/(executeCount_ >= 2))) {
+            /*updateOwnershipNow=*/(executeCount_ >= 2 ||
+                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())))) {
       return Status::OK;
     }
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)

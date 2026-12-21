@@ -92,6 +92,9 @@ bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 int cpuWideSpinPoolMaxThreads();
 }  // namespace detail
 namespace ops {
+namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongType start, LongType stop);
+}  // namespace helpers
 namespace platforms {
 
 namespace {
@@ -223,14 +226,8 @@ static bool tryRunFastPreciseGeluF32_(NDArray* x, NDArray* z) {
     const uintptr_t bytes = static_cast<uintptr_t>(n) * sizeof(float);
     if (!((xs + bytes <= zs) || (zs + bytes <= xs))) return false;
   }
-  const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
-  constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
   auto runRange = [&](LongType s, LongType e) {
-    for (LongType i = s; i < e; ++i) {
-      const float d1 = xPtr[i];
-      const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
-      zPtr[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
-    }
+    sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(xPtr, zPtr, s, e);
   };
   if (n <= 2048) {
     runRange(0, n);

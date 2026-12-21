@@ -46,6 +46,7 @@ namespace helpers {
 SD_LIB_HIDDEN void fusedUnaryTanhRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
 SD_LIB_HIDDEN void fusedUnarySigmoidRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
 SD_LIB_HIDDEN void fusedUnaryExpRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, sd::LongType start, sd::LongType stop);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
@@ -577,7 +578,8 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
             for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = simdOps::GELU<float>::op(xRow[i * xInnerStride], nullptr);
             break;
           case sd::transform::PreciseGELU:
-            for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = simdOps::PreciseGELU<float>::op(xRow[i * xInnerStride], nullptr);
+            if (xInnerStride == 1) sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(xRow, zRow, 0, innerLen);
+            else for (sd::LongType i = 0; i < innerLen; ++i) zRow[i] = simdOps::PreciseGELU<float>::op(xRow[i * xInnerStride], nullptr);
             break;
           default:
             break;
@@ -646,7 +648,7 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
         for (sd::LongType i = s; i < e; ++i) z[i] = simdOps::GELU<float>::op(x[i], nullptr);
         break;
       case sd::transform::PreciseGELU:
-        for (sd::LongType i = s; i < e; ++i) z[i] = simdOps::PreciseGELU<float>::op(x[i], nullptr);
+        sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(x, z, s, e);
         break;
       default:
         break;

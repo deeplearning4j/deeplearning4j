@@ -2064,7 +2064,95 @@ static __attribute__((target("avx2"))) void fusedUnaryNegRangeAvx2F32_(const flo
   }
   for (; i < stop; ++i) z[i] = -x[i];
 }
+
+// 0-ULP bit-exact 8-wide AVX2 binary32 PreciseGELU matching simdOps::PreciseGELU (ops.h:1088):
+//   cube(x) = float(double(x) * double(x) * double(x)) == powf(x, 3.0f) for all 2^32 binary32 values
+//   result  = (x * 0.5f) * (1.0f + tanh(sqrt(2/pi) * (x + 0.044715f * cube(x))))  (no FMA)
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainPreciseGelu8F32Avx2_(
+    __m256 x, __m256 vHalf, __m256 vOne, __m256 vSp, __m256 vCubic) {
+  const __m256d dLo = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+  const __m256d dHi = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+  const __m128 cLo = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(dLo, dLo), dLo));
+  const __m128 cHi = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_mul_pd(dHi, dHi), dHi));
+  const __m256 cube = _mm256_insertf128_ps(_mm256_castps128_ps256(cLo), cHi, 1);
+  const __m256 xp = _mm256_add_ps(x, _mm256_mul_ps(vCubic, cube));
+  const __m256 t = fusedChainTanh8F32Avx2_(_mm256_mul_ps(vSp, xp));
+  return _mm256_mul_ps(_mm256_mul_ps(x, vHalf), _mm256_add_ps(vOne, t));
+}
+
+static __attribute__((target("avx2"))) void fusedUnaryPreciseGeluRangeAvx2F32_(const float* x, float* z,
+                                                                               LongType start, LongType stop) {
+  const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
+  constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vSp = _mm256_set1_ps(sp);
+  const __m256 vCubic = _mm256_set1_ps(kCubic);
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, fusedChainPreciseGelu8F32Avx2_(_mm256_loadu_ps(x + i), vHalf, vOne, vSp, vCubic));
+    _mm256_storeu_ps(z + i + 8, fusedChainPreciseGelu8F32Avx2_(_mm256_loadu_ps(x + i + 8), vHalf, vOne, vSp, vCubic));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, fusedChainPreciseGelu8F32Avx2_(_mm256_loadu_ps(x + i), vHalf, vOne, vSp, vCubic));
+  }
+  for (; i < stop; ++i) {
+    const float d1 = x[i];
+    const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
+    z[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
+  }
+}
+#elif defined(__aarch64__)
+static SD_INLINE float32x4_t fusedChainPreciseGelu4F32Neon_(
+    float32x4_t x, float32x4_t vHalf, float32x4_t vOne, float32x4_t vSp, float32x4_t vCubic) {
+  const float64x2_t dLo = vcvt_f64_f32(vget_low_f32(x));
+  const float64x2_t dHi = vcvt_f64_f32(vget_high_f32(x));
+  const float32x2_t cLo = vcvt_f32_f64(vmulq_f64(vmulq_f64(dLo, dLo), dLo));
+  const float32x2_t cHi = vcvt_f32_f64(vmulq_f64(vmulq_f64(dHi, dHi), dHi));
+  const float32x4_t cube = vcombine_f32(cLo, cHi);
+  const float32x4_t xp = vaddq_f32(x, vmulq_f32(vCubic, cube));
+  const float32x4_t t = fusedChainTanh4F32Neon_(vmulq_f32(vSp, xp));
+  return vmulq_f32(vmulq_f32(x, vHalf), vaddq_f32(vOne, t));
+}
 #endif
+
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongType start, LongType stop) {
+  if (start >= stop) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (stop - start >= 8 && fusedChainHasAvx2_()) {
+    fusedUnaryPreciseGeluRangeAvx2F32_(x, z, start, stop);
+    return;
+  }
+#elif defined(__aarch64__)
+  const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
+  constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
+  const float32x4_t vHalf = vdupq_n_f32(0.5f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vSp = vdupq_n_f32(sp);
+  const float32x4_t vCubic = vdupq_n_f32(kCubic);
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    vst1q_f32(z + i, fusedChainPreciseGelu4F32Neon_(vld1q_f32(x + i), vHalf, vOne, vSp, vCubic));
+    vst1q_f32(z + i + 4, fusedChainPreciseGelu4F32Neon_(vld1q_f32(x + i + 4), vHalf, vOne, vSp, vCubic));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, fusedChainPreciseGelu4F32Neon_(vld1q_f32(x + i), vHalf, vOne, vSp, vCubic));
+  }
+  for (; i < stop; ++i) {
+    const float d1 = x[i];
+    const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
+    z[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
+  }
+  return;
+#endif
+  const float sp = sd::math::sd_sqrt<float, float>(2.0f / static_cast<float>(sd::math::kernel::kPi));
+  constexpr float kCubic = static_cast<float>(sd::math::kernel::kTanhGeluCubic);
+  for (LongType i = start; i < stop; ++i) {
+    const float d1 = x[i];
+    const float xpVal = d1 + kCubic * sd::math::sd_pow<float, float, float>(d1, 3.0f);
+    z[i] = (d1 / 2.0f) * (1.0f + sd::math::sd_tanh<float, float>(sp * xpVal));
+  }
+}
 
 template <typename Fn>
 static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn) {
