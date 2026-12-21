@@ -1934,13 +1934,14 @@ SD_KERNEL void gdnChunkScanKernel(
 }
 
 // ---------------------------------------------------------------------------
-// sm_80+ TF32 Tensor Core MMA Chunked Prefill Kernels (BF16 / FP16 storage)
+// sm_80+ TF32 / Dual-TF32 Tensor Core MMA Chunked Prefill Kernels (FP32 / BF16 / FP16)
 // ---------------------------------------------------------------------------
-// Both bfloat16 (7-bit mantissa, 8-bit exp) and float16 (10-bit mantissa, 5-bit exp)
-// convert losslessly into TF32 (10-bit mantissa, 8-bit exp), while FP32 WY
-// intermediates retain full 8-bit exponent + 10-bit mantissa for Tensor Core
-// mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 with full FP32 accumulation
-// and full FP32 recurrent state S + exact FP32 block-16 triangular inversion.
+// - BF16/FP16 storage: single-pass TF32 (10-bit mantissa, 8-bit exp; lossless
+//   input conversion) with full FP32 accumulation & full FP32 recurrent state S.
+// - FP32 storage (used by Qwen3.8-27B / Qwen3.5 GDN layers): Dual-TF32 3-MMA
+//   emulation (x = x_hi + x_lo, A@B = A_hi@B_hi + A_hi@B_lo + A_lo@B_hi),
+//   delivering ~20-bit mantissa (~1e-6 relErr, 100x tighter than 1e-4 parity)
+//   at Tensor Core throughput with full FP32 state S & exact FP32 block-16 (I+A)^{-1}.
 // Shared memory stays under 48 KB in both kernels (2 concurrent blocks/SM on
 // Ampere/Ada/Blackwell) and eliminates all global-memory re-reads of K, V, U0,
 // Kt, and Qeff inside inner loops.
@@ -1949,6 +1950,11 @@ static SD_DEVICE __forceinline__ uint32_t gdnToTf32(float v) {
     uint32_t out;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(out) : "f"(v));
     return out;
+}
+
+static SD_DEVICE __forceinline__ void gdnSplitTf32(float v, uint32_t& hi, uint32_t& lo) {
+    hi = gdnToTf32(v);
+    lo = gdnToTf32(v - __uint_as_float(hi));
 }
 
 static SD_DEVICE __forceinline__ void gdnMmaM16N8K8Tf32(
@@ -1966,6 +1972,54 @@ static SD_DEVICE __forceinline__ void gdnMmaM16N8K8Tf32(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
           "r"(b0), "r"(b1),
           "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+}
+
+struct GdnFragA {
+    uint32_t hi[4];
+    uint32_t lo[4];
+};
+
+template <bool kDual>
+static SD_DEVICE __forceinline__ GdnFragA gdnPackFragA(float v0, float v1, float v2, float v3) {
+    GdnFragA f;
+    if constexpr (kDual) {
+        gdnSplitTf32(v0, f.hi[0], f.lo[0]);
+        gdnSplitTf32(v1, f.hi[1], f.lo[1]);
+        gdnSplitTf32(v2, f.hi[2], f.lo[2]);
+        gdnSplitTf32(v3, f.hi[3], f.lo[3]);
+    } else {
+        f.hi[0] = gdnToTf32(v0);
+        f.hi[1] = gdnToTf32(v1);
+        f.hi[2] = gdnToTf32(v2);
+        f.hi[3] = gdnToTf32(v3);
+        f.lo[0] = f.lo[1] = f.lo[2] = f.lo[3] = 0u;
+    }
+    return f;
+}
+
+template <bool kDual>
+static SD_DEVICE __forceinline__ void gdnMmaAccum(
+    float (&acc)[4], const GdnFragA& a, float fb0, float fb1) {
+    if constexpr (kDual) {
+        uint32_t b0_hi, b0_lo, b1_hi, b1_lo;
+        gdnSplitTf32(fb0, b0_hi, b0_lo);
+        gdnSplitTf32(fb1, b1_hi, b1_lo);
+        gdnMmaM16N8K8Tf32(acc[0], acc[1], acc[2], acc[3],
+                          a.hi[0], a.hi[1], a.hi[2], a.hi[3], b0_hi, b1_hi,
+                          acc[0], acc[1], acc[2], acc[3]);
+        gdnMmaM16N8K8Tf32(acc[0], acc[1], acc[2], acc[3],
+                          a.hi[0], a.hi[1], a.hi[2], a.hi[3], b0_lo, b1_lo,
+                          acc[0], acc[1], acc[2], acc[3]);
+        gdnMmaM16N8K8Tf32(acc[0], acc[1], acc[2], acc[3],
+                          a.lo[0], a.lo[1], a.lo[2], a.lo[3], b0_hi, b1_hi,
+                          acc[0], acc[1], acc[2], acc[3]);
+    } else {
+        const uint32_t b0 = gdnToTf32(fb0);
+        const uint32_t b1 = gdnToTf32(fb1);
+        gdnMmaM16N8K8Tf32(acc[0], acc[1], acc[2], acc[3],
+                          a.hi[0], a.hi[1], a.hi[2], a.hi[3], b0, b1,
+                          acc[0], acc[1], acc[2], acc[3]);
+    }
 }
 #endif
 
@@ -2000,6 +2054,7 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     LongType gS0, LongType gS1, LongType gS2)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kDual = std::is_same<T, float>::value;
     const int c   = blockIdx.x;
     const int bh  = blockIdx.y;
     const int b   = bh / static_cast<int>(H);
@@ -2089,28 +2144,25 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
 
         if (jBase <= iBase + 15) {
             for (int kk = 0; kk < tw; kk += 8) {
-                const uint32_t ka0 = gdnToTf32(kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)]);
-                const uint32_t ka1 = gdnToTf32(kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)]);
-                const uint32_t ka2 = gdnToTf32(kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                const uint32_t ka3 = gdnToTf32(kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-
-                const uint32_t qa0 = gdnToTf32(qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)]);
-                const uint32_t qa1 = gdnToTf32(qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)]);
-                const uint32_t qa2 = gdnToTf32(qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                const uint32_t qa3 = gdnToTf32(qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                const GdnFragA ka = gdnPackFragA<kDual>(
+                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                const GdnFragA qa = gdnPackFragA<kDual>(
+                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
 
                 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     const int jb = jBase + nt * 8;
                     if (jb <= iBase + 15) {
-                        const uint32_t b0 = gdnToTf32(kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)]);
-                        const uint32_t b1 = gdnToTf32(kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                        gdnMmaM16N8K8Tf32(accA[nt][0], accA[nt][1], accA[nt][2], accA[nt][3],
-                                          ka0, ka1, ka2, ka3, b0, b1,
-                                          accA[nt][0], accA[nt][1], accA[nt][2], accA[nt][3]);
-                        gdnMmaM16N8K8Tf32(accM[nt][0], accM[nt][1], accM[nt][2], accM[nt][3],
-                                          qa0, qa1, qa2, qa3, b0, b1,
-                                          accM[nt][0], accM[nt][1], accM[nt][2], accM[nt][3]);
+                        const float fb0 = kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)];
+                        const float fb1 = kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)];
+                        gdnMmaAccum<kDual>(accA[nt], ka, fb0, fb1);
+                        gdnMmaAccum<kDual>(accM[nt], qa, fb0, fb1);
                     }
                 }
             }
@@ -2317,18 +2369,17 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
         // Kt_tile = As @ buf0
         float accKt[2][4] = {};
         for (int kk = 0; kk < kTriEnd; kk += 8) {
-            const uint32_t a0 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a1 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a2 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
-            const uint32_t a3 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const GdnFragA af = gdnPackFragA<kDual>(
+                As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)],
+                As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)],
+                As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)],
+                As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int col = cBase32 + nt * 8 + g;
-                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
-                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
-                gdnMmaM16N8K8Tf32(accKt[nt][0], accKt[nt][1], accKt[nt][2], accKt[nt][3],
-                                  a0, a1, a2, a3, b0, b1,
-                                  accKt[nt][0], accKt[nt][1], accKt[nt][2], accKt[nt][3]);
+                gdnMmaAccum<kDual>(accKt[nt], af,
+                                   buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col],
+                                   buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
         __syncthreads();
@@ -2358,18 +2409,17 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
         // MKt_tile = Ms @ buf0
         float accQ[2][4] = {};
         for (int kk = 0; kk < kTriEnd; kk += 8) {
-            const uint32_t a0 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a1 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a2 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
-            const uint32_t a3 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const GdnFragA mf = gdnPackFragA<kDual>(
+                Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)],
+                Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)],
+                Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)],
+                Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int col = cBase32 + nt * 8 + g;
-                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
-                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
-                gdnMmaM16N8K8Tf32(accQ[nt][0], accQ[nt][1], accQ[nt][2], accQ[nt][3],
-                                  a0, a1, a2, a3, b0, b1,
-                                  accQ[nt][0], accQ[nt][1], accQ[nt][2], accQ[nt][3]);
+                gdnMmaAccum<kDual>(accQ[nt], mf,
+                                   buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col],
+                                   buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
         #pragma unroll
@@ -2411,18 +2461,17 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
 
         float accU0[2][4] = {};
         for (int kk = 0; kk < kTriEnd; kk += 8) {
-            const uint32_t a0 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a1 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a2 = gdnToTf32(As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
-            const uint32_t a3 = gdnToTf32(As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const GdnFragA af = gdnPackFragA<kDual>(
+                As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)],
+                As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)],
+                As[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)],
+                As[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int col = cBase32 + nt * 8 + g;
-                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
-                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
-                gdnMmaM16N8K8Tf32(accU0[nt][0], accU0[nt][1], accU0[nt][2], accU0[nt][3],
-                                  a0, a1, a2, a3, b0, b1,
-                                  accU0[nt][0], accU0[nt][1], accU0[nt][2], accU0[nt][3]);
+                gdnMmaAccum<kDual>(accU0[nt], af,
+                                   buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col],
+                                   buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
         __syncthreads();
@@ -2450,18 +2499,17 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
 
         float accMu[2][4] = {};
         for (int kk = 0; kk < kTriEnd; kk += 8) {
-            const uint32_t a0 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a1 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)]);
-            const uint32_t a2 = gdnToTf32(Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
-            const uint32_t a3 = gdnToTf32(Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
+            const GdnFragA mf = gdnPackFragA<kDual>(
+                Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t)],
+                Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t)],
+                Ms[(iBase + g)     * GDN_MMA_MAT_STRIDE + (kk + t + 4)],
+                Ms[(iBase + g + 8) * GDN_MMA_MAT_STRIDE + (kk + t + 4)]);
             #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int col = cBase32 + nt * 8 + g;
-                const uint32_t b0 = gdnToTf32(buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col]);
-                const uint32_t b1 = gdnToTf32(buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
-                gdnMmaM16N8K8Tf32(accMu[nt][0], accMu[nt][1], accMu[nt][2], accMu[nt][3],
-                                  a0, a1, a2, a3, b0, b1,
-                                  accMu[nt][0], accMu[nt][1], accMu[nt][2], accMu[nt][3]);
+                gdnMmaAccum<kDual>(accMu[nt], mf,
+                                   buf0[(kk + t)     * GDN_MMA_TILE_STRIDE + col],
+                                   buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
         #pragma unroll
@@ -2502,6 +2550,7 @@ SD_KERNEL void gdnChunkScanMmaKernel(
     LongType yS0, LongType yS1, LongType yS2, LongType yS3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr bool kDual = std::is_same<T, float>::value;
     const int dvBlk  = blockIdx.x;
     const int bh     = blockIdx.y;
     const int b      = bh / static_cast<int>(H);
@@ -2586,18 +2635,17 @@ SD_KERNEL void gdnChunkScanMmaKernel(
             __syncthreads();
 
             for (int kk = 0; kk < tw; kk += 8) {
-                const uint32_t a0 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)]);
-                const uint32_t a1 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)]);
-                const uint32_t a2 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
-                const uint32_t a3 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                const GdnFragA af = gdnPackFragA<kDual>(
+                    tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)],
+                    tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)],
+                    tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)],
+                    tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
                 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int dv = dvBase + nt * 8 + g;
-                    const uint32_t b0 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)]);
-                    const uint32_t b1 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
-                    gdnMmaM16N8K8Tf32(accU[nt][0], accU[nt][1], accU[nt][2], accU[nt][3],
-                                      a0, a1, a2, a3, b0, b1,
-                                      accU[nt][0], accU[nt][1], accU[nt][2], accU[nt][3]);
+                    gdnMmaAccum<kDual>(accU[nt], af,
+                                       S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                       S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
                 }
             }
             __syncthreads();
@@ -2644,18 +2692,17 @@ SD_KERNEL void gdnChunkScanMmaKernel(
             __syncthreads();
 
             for (int kk = 0; kk < tw; kk += 8) {
-                const uint32_t a0 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)]);
-                const uint32_t a1 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)]);
-                const uint32_t a2 = gdnToTf32(tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
-                const uint32_t a3 = gdnToTf32(tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                const GdnFragA af = gdnPackFragA<kDual>(
+                    tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)],
+                    tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)],
+                    tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)],
+                    tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
                 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt) {
                     const int dv = dvBase + nt * 8 + g;
-                    const uint32_t b0 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)]);
-                    const uint32_t b1 = gdnToTf32(S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
-                    gdnMmaM16N8K8Tf32(accY[nt][0], accY[nt][1], accY[nt][2], accY[nt][3],
-                                      a0, a1, a2, a3, b0, b1,
-                                      accY[nt][0], accY[nt][1], accY[nt][2], accY[nt][3]);
+                    gdnMmaAccum<kDual>(accY[nt], af,
+                                       S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                       S_s[dv * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
                 }
             }
             __syncthreads();
@@ -2707,18 +2754,17 @@ SD_KERNEL void gdnChunkScanMmaKernel(
                     accS[nt][3] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1];
                 }
                 for (int kk = 0; kk < GDN_CHUNK; kk += 8) {
-                    const uint32_t a0 = gdnToTf32(U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g)]);
-                    const uint32_t a1 = gdnToTf32(U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
-                    const uint32_t a2 = gdnToTf32(U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g)]);
-                    const uint32_t a3 = gdnToTf32(U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
+                    const GdnFragA af = gdnPackFragA<kDual>(
+                        U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g)],
+                        U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g + 8)],
+                        U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g)],
+                        U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
                     #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
                         const int dd = dkSBase + nt * 8 + g;
-                        const uint32_t b0 = gdnToTf32(tile_s[(kk + t)     * GDN_MMA_K64_STRIDE + dd]);
-                        const uint32_t b1 = gdnToTf32(tile_s[(kk + t + 4) * GDN_MMA_K64_STRIDE + dd]);
-                        gdnMmaM16N8K8Tf32(accS[nt][0], accS[nt][1], accS[nt][2], accS[nt][3],
-                                          a0, a1, a2, a3, b0, b1,
-                                          accS[nt][0], accS[nt][1], accS[nt][2], accS[nt][3]);
+                        gdnMmaAccum<kDual>(accS[nt], af,
+                                           tile_s[(kk + t)     * GDN_MMA_K64_STRIDE + dd],
+                                           tile_s[(kk + t + 4) * GDN_MMA_K64_STRIDE + dd]);
                     }
                 }
                 #pragma unroll
@@ -2789,7 +2835,9 @@ static void launchGatedDeltaRuleChunked(
     dim3 gridB(numDvBlocks, B * H, 1);
     const dim3 scanDims = gatedDeltaNamedBlockDims("gdn_chunk", numDvBlocks, 256, 256, 256);
 
-    if constexpr (std::is_same<T, bfloat16>::value || std::is_same<T, float16>::value) {
+    if constexpr (std::is_same<T, float>::value ||
+                  std::is_same<T, bfloat16>::value ||
+                  std::is_same<T, float16>::value) {
         int deviceId = 0;
         int ccMajor = 0;
         if (cudaGetDevice(&deviceId) == cudaSuccess) {
