@@ -3269,6 +3269,101 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
       return true;
     }
   }
+#elif defined(__aarch64__) && !defined(__CUDACC__)
+  // ARM64 NEON M==1 GEMV + fused bias + post-activation (e.g. Kokoro 73x AdaIN projections on Pi 4B).
+  if (M == 1 && (K == 1 || ((xRank == 2) ? x->strideAt(1) : x->strideAt(2)) == 1)) {
+    const LongType* bS = w->stridesOf();
+    const LongType bStrideK = transB ? bS[1] : bS[0];
+    const LongType bStrideN = transB ? bS[0] : bS[1];
+    const bool bNContig = (N <= 1 || bStrideN == 1) && (K <= 1 || bStrideK >= N);
+    const bool bKContig = !bNContig && (K <= 1 || bStrideK == 1) && (N <= 1 || bStrideN >= K);
+    const LongType totalMacs = N * K;
+    if ((bNContig || bKContig) && totalMacs <= 131072LL) {
+      const float* xPtr = x->bufferAsT<float>();
+      const float* yPtr = w->bufferAsT<float>();
+      if (bNContig) {
+        const LongType ldb = (K > 1) ? bStrideK : N;
+        LongType n = 0;
+        for (; n + 16 <= N; n += 16) {
+          float32x4_t a0 = vld1q_f32(biasPtr + n + 0);
+          float32x4_t a1 = vld1q_f32(biasPtr + n + 4);
+          float32x4_t a2 = vld1q_f32(biasPtr + n + 8);
+          float32x4_t a3 = vld1q_f32(biasPtr + n + 12);
+          const float* wp = yPtr + n;
+          for (LongType k = 0; k < K; ++k, wp += ldb) {
+            const float32x4_t vx = vdupq_n_f32(xPtr[k]);
+            a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
+            a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
+            a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
+            a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+          }
+          vst1q_f32(zPtr + n + 0, a0);
+          vst1q_f32(zPtr + n + 4, a1);
+          vst1q_f32(zPtr + n + 8, a2);
+          vst1q_f32(zPtr + n + 12, a3);
+        }
+        for (; n + 4 <= N; n += 4) {
+          float32x4_t a0 = vld1q_f32(biasPtr + n);
+          const float* wp = yPtr + n;
+          for (LongType k = 0; k < K; ++k, wp += ldb) {
+            a0 = vfmaq_f32(a0, vdupq_n_f32(xPtr[k]), vld1q_f32(wp));
+          }
+          vst1q_f32(zPtr + n, a0);
+        }
+        for (; n < N; ++n) {
+          float acc = biasPtr[n];
+          const float* wp = yPtr + n;
+          for (LongType k = 0; k < K; ++k, wp += ldb) acc += xPtr[k] * (*wp);
+          zPtr[n] = acc;
+        }
+      } else {
+        const LongType ldb = (N > 1) ? bStrideN : K;
+        LongType n = 0;
+        for (; n + 4 <= N; n += 4) {
+          const float* w0 = yPtr + (n + 0) * ldb;
+          const float* w1 = yPtr + (n + 1) * ldb;
+          const float* w2 = yPtr + (n + 2) * ldb;
+          const float* w3 = yPtr + (n + 3) * ldb;
+          float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+          float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+          LongType k = 0;
+          for (; k + 4 <= K; k += 4) {
+            const float32x4_t vx = vld1q_f32(xPtr + k);
+            a0 = vfmaq_f32(a0, vx, vld1q_f32(w0 + k));
+            a1 = vfmaq_f32(a1, vx, vld1q_f32(w1 + k));
+            a2 = vfmaq_f32(a2, vx, vld1q_f32(w2 + k));
+            a3 = vfmaq_f32(a3, vx, vld1q_f32(w3 + k));
+          }
+          float s0 = vaddvq_f32(a0) + biasPtr[n + 0];
+          float s1 = vaddvq_f32(a1) + biasPtr[n + 1];
+          float s2 = vaddvq_f32(a2) + biasPtr[n + 2];
+          float s3 = vaddvq_f32(a3) + biasPtr[n + 3];
+          for (; k < K; ++k) {
+            const float xk = xPtr[k];
+            s0 += xk * w0[k];
+            s1 += xk * w1[k];
+            s2 += xk * w2[k];
+            s3 += xk * w3[k];
+          }
+          zPtr[n + 0] = s0;
+          zPtr[n + 1] = s1;
+          zPtr[n + 2] = s2;
+          zPtr[n + 3] = s3;
+        }
+        for (; n < N; ++n) {
+          const float* wr = yPtr + n * ldb;
+          float32x4_t acc = vdupq_n_f32(0.0f);
+          LongType k = 0;
+          for (; k + 4 <= K; k += 4) acc = vfmaq_f32(acc, vld1q_f32(xPtr + k), vld1q_f32(wr + k));
+          float s = vaddvq_f32(acc) + biasPtr[n];
+          for (; k < K; ++k) s += xPtr[k] * wr[k];
+          zPtr[n] = s;
+        }
+      }
+      if (postAct != 0) mmulApplyPostActTileF32_(zPtr, N, 1, N, postAct);
+      return true;
+    }
+  }
 #endif
 
   const LongType* bS = w->stridesOf();

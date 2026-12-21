@@ -2376,6 +2376,47 @@ kernelspec::VendorPrimitive& oneDnnLstmLayerPrimitive() {
   return primitive;
 }
 
+SD_LIB_HIDDEN bool tryRunCpuDirectF32LstmB1(
+    NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
+    int directionMode, NDArray* h, NDArray* hL, NDArray* cL, int dataFormat) {
+  if (x == nullptr || Wx == nullptr || Wr == nullptr || h == nullptr) return false;
+  if (dataFormat != 0 && dataFormat != 1) return false;
+  if (directionMode < 0 || directionMode > 3) return false;
+  if (x->rankOf() != 3 || x->dataType() != DataType::FLOAT32 || Wx->dataType() != DataType::FLOAT32 ||
+      Wr->dataType() != DataType::FLOAT32 || h->dataType() != DataType::FLOAT32) {
+    return false;
+  }
+  const sd::LongType sL = x->sizeAt(dataFormat);
+  const sd::LongType bS = (dataFormat == 0) ? x->sizeAt(1) : x->sizeAt(0);
+  const sd::LongType nIn = x->sizeAt(2);
+  if (bS != 1 || sL <= 0 || nIn <= 0) return false;
+  auto isDenseC = [](NDArray* arr) -> bool {
+    return arr != nullptr && !arr->isEmpty() && !arr->hasPaddedBuffer() &&
+           arr->dataBuffer() != nullptr && arr->dataBuffer()->primary() != nullptr &&
+           (arr->rankOf() <= 1 || arr->ordering() == 'c') &&
+           shape::isDenseRowMajor(arr->shapeInfo());
+  };
+  if (!isDenseC(h) || (hL != nullptr && !isDenseC(hL)) || (cL != nullptr && !isDenseC(cL))) return false;
+  NDArray* xOwnedDirect = nullptr;
+  NDArray* xDirect = x;
+  const bool xDirectTrans2D = !isDenseC(xDirect) && xDirect->rankOf() == 3 && !xDirect->hasPaddedBuffer() &&
+                              xDirect->dataBuffer() != nullptr && xDirect->dataBuffer()->primary() != nullptr &&
+                              (sL == 1 || xDirect->strideAt(dataFormat == 1 ? 1 : 0) == 1) &&
+                              (nIn == 1 || xDirect->strideAt(2) == sL);
+  if (!isDenseC(xDirect) && !xDirectTrans2D) {
+    std::vector<sd::LongType> xShp(xDirect->shapeOf(), xDirect->shapeOf() + xDirect->rankOf());
+    xOwnedDirect = new NDArray('c', xShp, DataType::FLOAT32, xDirect->getContext());
+    sd::ops::helpers::writeReshapedElements(xDirect, xOwnedDirect, 'c');
+    xDirect = xOwnedDirect;
+  }
+  const bool diagLstmDirect =
+      sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_TIMING) &&
+      sd::graph::DspDiagnostics::getInstance().getLevel() >= sd::graph::DSP_LEVEL_FULL;
+  const bool ran = tryRunDirectF32LstmB1(
+      xDirect, Wx, Wr, b, hI, cI, directionMode, h, hL, cL, diagLstmDirect, dataFormat);
+  delete xOwnedDirect;
+  return ran;
+}
 }  // namespace platforms
 }  // namespace ops
 }  // namespace sd
