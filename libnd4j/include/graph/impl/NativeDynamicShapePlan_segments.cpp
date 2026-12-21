@@ -982,6 +982,7 @@ static void sbsFusedNormEpilogueRowsNeon(
         }
       }
     } else {
+      const float32x4_t vMean = vdupq_n_f32(mean);
       const float32x4_t vInvStd = vdupq_n_f32(invStd);
       const float gRow = (gammaMode == SbsNormParamMode::SCALAR) ? gamma[0] : (gammaMode == SbsNormParamMode::PER_ROW ? gamma[r] : 0.0f);
       const float bRow = (betaMode == SbsNormParamMode::SCALAR) ? beta[0] : (betaMode == SbsNormParamMode::PER_ROW ? beta[r] : 0.0f);

@@ -16884,14 +16884,16 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // Memory budget splitting is needed only for modes that use graph capture
   // without JIT compilation (CUDA_GRAPHS). JIT modes handle islands internally.
   const ModeContract modeContract = ModeContract::forMode(graphExecutionMode_);
-  // Capability partitioning splits where lane admission changes. Only a mode
-  // that must compile every capturable range also takes a slot no candidate
-  // admits out of capture. Elsewhere (AUTO, PORTABLE_REPLAY, where an
-  // AUTO-resolvable lane such as MLX contributes the partitioning) the
-  // unadmitted range stays capturable and runs on the native replay lane, as
-  // it does when no candidate partitions at all.
+  // Capability partitioning splits where lane admission changes. Only a strict
+  // compilation mode that rejects fallback (!allowsFallback) takes a slot no
+  // candidate admits out of capture. Modes that allow fallback onto the replay
+  // lane (AUTO, PORTABLE_REPLAY, and GEM_ARM_HYBRID where unadmitted segments
+  // are placed on EMULATED_REPLAY functional replay) keep unadmitted capturable
+  // ranges capturable so cross-segment buffer pinning and plan-phase REPLAYING
+  // convergence include them.
   const bool unadmittedSlotsLeaveCapture =
-      capabilityPartitioning && modeContract.requiresCompilation;
+      capabilityPartitioning && modeContract.requiresCompilation &&
+      !modeContract.allowsFallback;
   // ADR-0167 "native (slot region)": a rule routing a slot to native is an
   // explicit choice, not a capability absence. The modes above keep such a slot
   // capturable because a native replay lane captures it; a lane that lowers

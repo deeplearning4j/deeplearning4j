@@ -1554,13 +1554,20 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
       const auto& segments = plan->getSegments();
       int directSegs = 0;
       int replaySegs = 0;
+      int capturableSegs = 0;
+      int frozenSegs = 0;
       int unsealedSegs = 0;
       int needsRefreshSegs = 0;
       int failedSegs = 0;
       std::string firstBlocker;
+      std::string firstNonCapturable;
       for (size_t si = 0; si < segments.size(); ++si) {
         const auto& seg = segments[si];
-        if (seg.def.allFrozenConstants) continue;
+        if (seg.def.allFrozenConstants) {
+          ++frozenSegs;
+          continue;
+        }
+        if (seg.def.isCapturable) ++capturableSegs;
         if (seg.exec.compilationFailed) ++failedSegs;
         if (seg.exec.outcome == sd::graph::SegmentExecOutcome::DIRECT_COMPILED) {
           ++directSegs;
@@ -1575,24 +1582,31 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
             seg.exec.needsArgRefresh();
         if (unsealed) ++unsealedSegs;
         if (staleEmulated) ++needsRefreshSegs;
+        auto describeSeg = [&]() {
+          return "seg#" + std::to_string(si) + "[" +
+                 std::to_string(seg.def.startSlot) + ".." +
+                 std::to_string(seg.def.endSlot) + "] backend=" +
+                 std::to_string(static_cast<int>(seg.def.selectedBackend)) +
+                 " capturable=" + std::to_string(seg.def.isCapturable ? 1 : 0) +
+                 " phase=" + seg.exec.displayPhaseName() + " outcome=" +
+                 std::to_string(static_cast<int>(seg.exec.outcome)) +
+                 " needsRefresh=" + std::to_string(seg.exec.needsArgRefresh() ? 1 : 0) +
+                 " execCount=" + std::to_string(seg.exec.executionCount) +
+                 " compiledBy=" +
+                 (seg.exec.compiledByBackend.empty() ? "<none>"
+                                                     : seg.exec.compiledByBackend);
+        };
         if (firstBlocker.empty() && (unsealed || staleEmulated)) {
-          firstBlocker =
-              "seg#" + std::to_string(si) + "[" +
-              std::to_string(seg.def.startSlot) + ".." +
-              std::to_string(seg.def.endSlot) + "] backend=" +
-              std::to_string(static_cast<int>(seg.def.selectedBackend)) +
-              " phase=" + seg.exec.displayPhaseName() + " outcome=" +
-              std::to_string(static_cast<int>(seg.exec.outcome)) +
-              " needsRefresh=" + std::to_string(seg.exec.needsArgRefresh() ? 1 : 0) +
-              " execCount=" + std::to_string(seg.exec.executionCount) +
-              " compiledBy=" +
-              (seg.exec.compiledByBackend.empty() ? "<none>"
-                                                  : seg.exec.compiledByBackend);
+          firstBlocker = describeSeg();
+        } else if (firstNonCapturable.empty() && !seg.def.isCapturable) {
+          firstNonCapturable = describeSeg();
         }
       }
       diag = " [pointersStable=" +
              std::to_string(plan->arePointersStable() ? 1 : 0) +
              " segs=" + std::to_string(segments.size()) +
+             " capturable=" + std::to_string(capturableSegs) +
+             " frozen=" + std::to_string(frozenSegs) +
              " direct=" + std::to_string(directSegs) +
              " replay=" + std::to_string(replaySegs) +
              " unsealed=" + std::to_string(unsealedSegs) +
@@ -1600,6 +1614,8 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
              " failed=" + std::to_string(failedSegs);
       if (!firstBlocker.empty()) {
         diag += " firstBlocker=" + firstBlocker;
+      } else if (capturableSegs == 0 && !firstNonCapturable.empty()) {
+        diag += " firstNonCapturable=" + firstNonCapturable;
       }
       diag += "]";
     }
