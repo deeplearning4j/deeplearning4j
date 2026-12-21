@@ -74,6 +74,7 @@
 #include <dnnl.hpp>
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
+#include <ops/declarable/platform/mkldnn/OneDnnFastSgemm.h>
 #endif
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
@@ -2600,17 +2601,6 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
             const LongType ldb = bRowMaj ? (K > 1 ? bStrideK : N) : (N > 1 ? bStrideN : K);
             const LongType ldc = (M > 1 ? cS[zRank - 2] : N);
 
-            class MmulOneDnnSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
-             public:
-              int get_num_threads() const override { return 1; }
-              bool get_in_parallel() const override { return true; }
-              uint64_t get_flags() const override { return 0; }
-              void parallel_for(int n, const std::function<void(int, int)>& fn) override {
-                for (int i = 0; i < n; ++i) fn(i, n);
-              }
-            };
-            static MmulOneDnnSingleThreadPool s_singlePool;
-
             const float* xPtr = x->bufferAsT<float>();
             const float* yPtr = y->bufferAsT<float>();
             float* zPtr = z->bufferAsT<float>();
@@ -2655,11 +2645,8 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
                 const float* aTile = xPtr + aOff + (effTransA == 'N' ? m0 * lda : m0);
                 const float* bTile = yPtr + bOff;
                 float* cTile = zPtr + cOff + m0 * ldc;
-                const dnnl::status st = dnnl::threadpool_interop::sgemm(
-                    effTransA, effTransB, static_cast<dnnl_dim_t>(mLen), static_cast<dnnl_dim_t>(N),
-                    static_cast<dnnl_dim_t>(K), alphaF, aTile, static_cast<dnnl_dim_t>(lda), bTile,
-                    static_cast<dnnl_dim_t>(ldb), betaF, cTile, static_cast<dnnl_dim_t>(ldc), &s_singlePool);
-                if (st != dnnl::status::success) {
+                if (!detail::fastSingleThreadSgemmF32(effTransA, effTransB, mLen, N, K, alphaF, aTile, lda, bTile, ldb,
+                                                      betaF, cTile, ldc)) {
                   anyFailed.store(true, std::memory_order_relaxed);
                   return;
                 }

@@ -15,6 +15,12 @@
 #include <utility>
 #include <vector>
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
 namespace sd {
 namespace detail {
@@ -88,9 +94,99 @@ void writeStringsInFOrder(NDArray* input, NDArray* output) {
   NDArray::registerPrimaryUse({output}, {input});
 }
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void transpose2dStrip4B_Avx2_(
+    const float* srcBase, float* dstBase, LongType rows, LongType cols, LongType colStride,
+    LongType rStart, LongType rStop) {
+  LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* s = srcBase + r + c * colStride;
+      const __m256 r0 = _mm256_loadu_ps(s + 0 * colStride);
+      const __m256 r1 = _mm256_loadu_ps(s + 1 * colStride);
+      const __m256 r2 = _mm256_loadu_ps(s + 2 * colStride);
+      const __m256 r3 = _mm256_loadu_ps(s + 3 * colStride);
+      const __m256 r4 = _mm256_loadu_ps(s + 4 * colStride);
+      const __m256 r5 = _mm256_loadu_ps(s + 5 * colStride);
+      const __m256 r6 = _mm256_loadu_ps(s + 6 * colStride);
+      const __m256 r7 = _mm256_loadu_ps(s + 7 * colStride);
+      const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      float* d = dstBase + r * cols + c;
+      _mm256_storeu_ps(d + 0 * cols, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(d + 1 * cols, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(d + 2 * cols, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(d + 3 * cols, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(d + 4 * cols, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(d + 5 * cols, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(d + 6 * cols, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(d + 7 * cols, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (LongType rr = r; rr < r + 8; ++rr) {
+      float* dRow = dstBase + rr * cols;
+      for (LongType j = c; j < cols; ++j) dRow[j] = srcBase[rr + j * colStride];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* dRow = dstBase + r * cols;
+    for (LongType j = 0; j < cols; ++j) dRow[j] = srcBase[r + j * colStride];
+  }
+  (void)rows;
+}
+#elif defined(__aarch64__)
+static void transpose2dStrip4B_Neon_(
+    const float* srcBase, float* dstBase, LongType rows, LongType cols, LongType colStride,
+    LongType rStart, LongType rStop) {
+  LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* s = srcBase + r + c * colStride;
+      const float32x4_t r0 = vld1q_f32(s + 0 * colStride);
+      const float32x4_t r1 = vld1q_f32(s + 1 * colStride);
+      const float32x4_t r2 = vld1q_f32(s + 2 * colStride);
+      const float32x4_t r3 = vld1q_f32(s + 3 * colStride);
+      const float32x4_t t0 = vtrn1q_f32(r0, r1);
+      const float32x4_t t1 = vtrn2q_f32(r0, r1);
+      const float32x4_t t2 = vtrn1q_f32(r2, r3);
+      const float32x4_t t3 = vtrn2q_f32(r2, r3);
+      float* d = dstBase + r * cols + c;
+      vst1q_f32(d + 0 * cols, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+      vst1q_f32(d + 1 * cols, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+      vst1q_f32(d + 2 * cols, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+      vst1q_f32(d + 3 * cols, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+    }
+    for (LongType rr = r; rr < r + 4; ++rr) {
+      float* dRow = dstBase + rr * cols;
+      for (LongType j = c; j < cols; ++j) dRow[j] = srcBase[rr + j * colStride];
+    }
+  }
+  for (; r < rStop; ++r) {
+    float* dRow = dstBase + r * cols;
+    for (LongType j = 0; j < cols; ++j) dRow[j] = srcBase[r + j * colStride];
+  }
+  (void)rows;
+}
+#endif
+
 // Fast 0-ULP bit-exact CPU copy for logical C-order reshape/materialization from a strided view
-// with a contiguous trailing suffix (e.g. permuted Vision pixel-shuffle views with inner dim 768)
-// into a dense C-order numeric output: replaces per-element coordinate arithmetic with row memcpy.
+// with either a contiguous trailing suffix OR a batched 2D transposed inner matrix (e.g. attention
+// permute([B, H, T, D], [0, 1, 3, 2]) -> reshape_no_copy([B, H*D, T])) into a dense C-order output.
 bool tryFastCpuStripCopyC_(NDArray* input, NDArray* output) {
   if (input->isS() || output->isS() || input->dataType() != output->dataType()) return false;
   if (output->ordering() != 'c' || !shape::strideDescendingCAscendingF(output->shapeInfo())) return false;
@@ -104,6 +200,112 @@ bool tryFastCpuStripCopyC_(NDArray* input, NDArray* output) {
   const auto* inBytes = reinterpret_cast<const uint8_t*>(input->bufferWithOffset(0));
   auto* outBytes = reinterpret_cast<uint8_t*>(output->bufferWithOffset(0));
   if (inBytes == nullptr || outBytes == nullptr || inBytes == outBytes) return false;
+
+  // Batched 2D transposed inner matrix fast path (e.g. [..., rows, cols] with stride[rank-2]==1 && stride[rank-1]>1):
+  // replaces scalar INDEX2COORDS/COORDS2INDEX assign() with 8x8 AVX2 / 4x4 NEON tiled transpose.
+  if (elemBytes == sizeof(float) && inRank >= 2) {
+    const LongType rows = input->sizeAt(inRank - 2);
+    const LongType cols = input->sizeAt(inRank - 1);
+    const LongType rowStride = input->strideAt(inRank - 2);
+    const LongType colStride = input->strideAt(inRank - 1);
+    if (rows >= 8 && cols >= 8 && rowStride == 1 && colStride > 1) {
+      LongType batchShape[12];
+      LongType batchSrcStrides[12];
+      int batchRank = 0;
+      LongType totalBatches = 1;
+      bool stridesOk = true;
+      for (int d = 0; d < inRank - 2; ++d) {
+        const LongType sz = input->sizeAt(d);
+        if (sz > 1) {
+          const LongType st = input->strideAt(d);
+          if (st < 0) { stridesOk = false; break; }
+          batchShape[batchRank] = sz;
+          batchSrcStrides[batchRank] = st;
+          ++batchRank;
+          totalBatches *= sz;
+        }
+      }
+      if (stridesOk && totalBatches * rows * cols == totalElems) {
+        NDArray::preparePrimaryUse({output}, {input});
+        const auto* srcF = reinterpret_cast<const float*>(inBytes);
+        auto* dstF = reinterpret_cast<float*>(outBytes);
+        const LongType matElems = rows * cols;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        static const bool useAvx2 = __builtin_cpu_supports("avx2");
+        const LongType stripH = useAvx2 ? 8 : 4;
+#else
+        const LongType stripH = 4;
+#endif
+        const LongType stripsPerBatch = (rows + stripH - 1) / stripH;
+        const LongType totalStrips = totalBatches * stripsPerBatch;
+        auto runStripRange = [&](LongType sBegin, LongType sEnd) {
+          for (LongType idx = sBegin; idx < sEnd; ++idx) {
+            const LongType b = idx / stripsPerBatch;
+            const LongType st = idx - b * stripsPerBatch;
+            const LongType r0 = st * stripH;
+            const LongType r1 = std::min(r0 + stripH, rows);
+            LongType srcBatchOff = 0;
+            if (batchRank == 1) {
+              srcBatchOff = b * batchSrcStrides[0];
+            } else if (batchRank > 1) {
+              LongType rem = b;
+              for (int d = batchRank - 1; d >= 0; --d) {
+                const LongType c = rem % batchShape[d];
+                rem /= batchShape[d];
+                srcBatchOff += c * batchSrcStrides[d];
+              }
+            }
+            const float* sb = srcF + srcBatchOff;
+            float* db = dstF + b * matElems;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            if (useAvx2) {
+              transpose2dStrip4B_Avx2_(sb, db, rows, cols, colStride, r0, r1);
+              continue;
+            }
+#elif defined(__aarch64__)
+            transpose2dStrip4B_Neon_(sb, db, rows, cols, colStride, r0, r1);
+            continue;
+#endif
+            for (LongType r = r0; r < r1; ++r) {
+              float* dRow = db + r * cols;
+              for (LongType j = 0; j < cols; ++j) dRow[j] = sb[r + j * colStride];
+            }
+          }
+        };
+        const size_t totalBytes = static_cast<size_t>(totalElems) * sizeof(float);
+        if (totalBytes <= 32768 || totalStrips <= 1) {
+          runStripRange(0, totalStrips);
+        } else {
+          const LongType maxThreads = std::min<LongType>(
+              16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+          const LongType cap = (totalBytes <= 1048576) ? std::min<LongType>(8, maxThreads) : maxThreads;
+          const LongType workers = std::min<LongType>({cap, totalStrips, std::max<LongType>(2, totalElems / 4096)});
+          bool ranSpin = false;
+          if (workers > 1) {
+            struct TrCtx {
+              decltype(&runStripRange) fn;
+              LongType total;
+              int workers;
+            } ctx{&runStripRange, totalStrips, static_cast<int>(workers)};
+            auto spinFn = +[](int tid, void* raw) {
+              const auto* c = static_cast<const TrCtx*>(raw);
+              const LongType base = c->total / c->workers;
+              const LongType rem = c->total % c->workers;
+              const LongType st = tid * base + (tid < rem ? tid : rem);
+              const LongType en = st + base + (tid < rem ? 1 : 0);
+              if (st < en) (*c->fn)(st, en);
+            };
+            ranSpin = (totalBytes <= 1048576)
+                          ? sd::detail::tryRunCpuDecodeSpinTasks(static_cast<int>(workers), spinFn, &ctx)
+                          : sd::detail::tryRunCpuWideSpinTasks(static_cast<int>(workers), spinFn, &ctx);
+          }
+          if (!ranSpin) runStripRange(0, totalStrips);
+        }
+        NDArray::registerPrimaryUse({output}, {input});
+        return true;
+      }
+    }
+  }
 
   // Find longest contiguous trailing suffix of input (stride[d] == expected).
   LongType innerElems = 1;
