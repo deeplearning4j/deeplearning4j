@@ -106,6 +106,7 @@ namespace ops {
 namespace helpers {
 SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedGatedTanhSigmoidF32(const float* a, const float* b, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnaryPreciseGeluF32(const float* x, float* z, LongType len);
@@ -234,19 +235,24 @@ static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongTy
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 template <bool ReturnSquare>
-__attribute__((noinline, target("avx2,fma"))) static __m256 sbsAvx2SinSlowF32_(__m256 x) {
+__attribute__((noinline, target("avx2,fma"))) static __m256 sbsAvx2SinHugeF32_(__m256 x) {
+  alignas(32) float inArr[8];
+  alignas(32) float outArr[8];
+  _mm256_store_ps(inArr, x);
+  for (int k = 0; k < 8; ++k) {
+    const float sv = std::sin(inArr[k]);
+    outArr[k] = ReturnSquare ? (sv * sv) : sv;
+  }
+  return _mm256_load_ps(outArr);
+}
+
+template <bool ReturnSquare>
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 sbsAvx2SinSlowF32_(__m256 x) {
   const __m256 vSignMask = _mm256_set1_ps(-0.0f);
   const __m256 absX = _mm256_andnot_ps(vSignMask, x);
   const int hugeOrNan = _mm256_movemask_ps(_mm256_cmp_ps(absX, _mm256_set1_ps(1.0e7f), _CMP_NLE_UQ));
   if (__builtin_expect(hugeOrNan != 0, 0)) {
-    alignas(32) float inArr[8];
-    alignas(32) float outArr[8];
-    _mm256_store_ps(inArr, x);
-    for (int k = 0; k < 8; ++k) {
-      const float sv = std::sin(inArr[k]);
-      outArr[k] = ReturnSquare ? (sv * sv) : sv;
-    }
-    return _mm256_load_ps(outArr);
+    return sbsAvx2SinHugeF32_<ReturnSquare>(x);
   }
   const __m256d xLo = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
   const __m256d xHi = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
@@ -276,6 +282,79 @@ __attribute__((noinline, target("avx2,fma"))) static __m256 sbsAvx2SinSlowF32_(_
   }
   const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
   return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+template <bool ReturnSquare>
+__attribute__((always_inline, target("avx2,fma"))) static inline void sbsAvx2SinLarge2x8F32_(
+    __m256 x0, __m256 x1, __m256& out0, __m256& out1) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 vHuge = _mm256_set1_ps(1.0e7f);
+  const __m256 vBad = _mm256_or_ps(_mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x0), vHuge, _CMP_NLE_UQ),
+                                   _mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x1), vHuge, _CMP_NLE_UQ));
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    out0 = sbsAvx2SinSlowF32_<ReturnSquare>(x0);
+    out1 = sbsAvx2SinSlowF32_<ReturnSquare>(x1);
+    return;
+  }
+  const __m256d v2OverPiD = _mm256_set1_pd(0.636619772367581343075535053490057448);
+  const __m256d pi2HiD = _mm256_set1_pd(1.570796326734125614166259765625);
+  const __m256d pi2LoD = _mm256_set1_pd(6.07710050650619224932e-11);
+
+  const __m256d x0Lo = _mm256_cvtps_pd(_mm256_castps256_ps128(x0));
+  const __m256d x0Hi = _mm256_cvtps_pd(_mm256_extractf128_ps(x0, 1));
+  const __m256d x1Lo = _mm256_cvtps_pd(_mm256_castps256_ps128(x1));
+  const __m256d x1Hi = _mm256_cvtps_pd(_mm256_extractf128_ps(x1, 1));
+
+  const __m256d y0Lo = _mm256_round_pd(_mm256_mul_pd(x0Lo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y0Hi = _mm256_round_pd(_mm256_mul_pd(x0Hi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y1Lo = _mm256_round_pd(_mm256_mul_pd(x1Lo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y1Hi = _mm256_round_pd(_mm256_mul_pd(x1Hi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+
+  const __m256d r0Lo = _mm256_fnmadd_pd(y0Lo, pi2LoD, _mm256_fnmadd_pd(y0Lo, pi2HiD, x0Lo));
+  const __m256d r0Hi = _mm256_fnmadd_pd(y0Hi, pi2LoD, _mm256_fnmadd_pd(y0Hi, pi2HiD, x0Hi));
+  const __m256d r1Lo = _mm256_fnmadd_pd(y1Lo, pi2LoD, _mm256_fnmadd_pd(y1Lo, pi2HiD, x1Lo));
+  const __m256d r1Hi = _mm256_fnmadd_pd(y1Hi, pi2LoD, _mm256_fnmadd_pd(y1Hi, pi2HiD, x1Hi));
+
+  const __m256 r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(r0Lo)), _mm256_cvtpd_ps(r0Hi), 1);
+  const __m256 r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(r1Lo)), _mm256_cvtpd_ps(r1Hi), 1);
+  const __m256i q0 =
+      _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(y0Lo)), _mm256_cvtpd_epi32(y0Hi), 1);
+  const __m256i q1 =
+      _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(y1Lo)), _mm256_cvtpd_epi32(y1Hi), 1);
+
+  const __m256 r2_0 = _mm256_mul_ps(r0, r0);
+  const __m256 r2_1 = _mm256_mul_ps(r1, r1);
+  const __m256 r4_0 = _mm256_mul_ps(r2_0, r2_0);
+  const __m256 r4_1 = _mm256_mul_ps(r2_1, r2_1);
+
+  const __m256 sc1 = _mm256_set1_ps(-1.6666654611e-1f);
+  const __m256 sc2 = _mm256_set1_ps(8.3321608736e-3f);
+  const __m256 sc3 = _mm256_set1_ps(-1.9515295891e-4f);
+  const __m256 sp0 = _mm256_fmadd_ps(r4_0, sc3, _mm256_fmadd_ps(r2_0, sc2, sc1));
+  const __m256 sp1 = _mm256_fmadd_ps(r4_1, sc3, _mm256_fmadd_ps(r2_1, sc2, sc1));
+  const __m256 sinR0 = _mm256_fmadd_ps(_mm256_mul_ps(r0, r2_0), sp0, r0);
+  const __m256 sinR1 = _mm256_fmadd_ps(_mm256_mul_ps(r1, r2_1), sp1, r1);
+
+  const __m256 cc1 = _mm256_set1_ps(4.166664568298827e-2f);
+  const __m256 cc2 = _mm256_set1_ps(-1.388731625493765e-3f);
+  const __m256 cc3 = _mm256_set1_ps(2.443315711809948e-5f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 cp0 = _mm256_fmadd_ps(r4_0, cc3, _mm256_fmadd_ps(r2_0, cc2, cc1));
+  const __m256 cp1 = _mm256_fmadd_ps(r4_1, cc3, _mm256_fmadd_ps(r2_1, cc2, cc1));
+  const __m256 cosR0 = _mm256_fmadd_ps(r4_0, cp0, _mm256_fnmadd_ps(vHalf, r2_0, vOne));
+  const __m256 cosR1 = _mm256_fmadd_ps(r4_1, cp1, _mm256_fnmadd_ps(vHalf, r2_1, vOne));
+
+  const __m256 res0 = _mm256_blendv_ps(sinR0, cosR0, _mm256_castsi256_ps(_mm256_slli_epi32(q0, 31)));
+  const __m256 res1 = _mm256_blendv_ps(sinR1, cosR1, _mm256_castsi256_ps(_mm256_slli_epi32(q1, 31)));
+  if constexpr (ReturnSquare) {
+    out0 = _mm256_mul_ps(res0, res0);
+    out1 = _mm256_mul_ps(res1, res1);
+    return;
+  }
+  const __m256i vTwo = _mm256_set1_epi32(2);
+  out0 = _mm256_xor_ps(res0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q0, vTwo), 30)));
+  out1 = _mm256_xor_ps(res1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q1, vTwo), 30)));
 }
 
 template <bool ReturnSquare>
@@ -333,8 +412,7 @@ __attribute__((always_inline, target("avx2,fma"))) static inline void sbsAvx2Sin
   const __m256 vBad = _mm256_or_ps(_mm256_cmp_ps(absX0, vLimit, _CMP_NLE_UQ),
                                    _mm256_cmp_ps(absX1, vLimit, _CMP_NLE_UQ));
   if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
-    out0 = sbsAvx2SinCoreF32<ReturnSquare>(x0);
-    out1 = sbsAvx2SinCoreF32<ReturnSquare>(x1);
+    sbsAvx2SinLarge2x8F32_<ReturnSquare>(x0, x1, out0, out1);
     return;
   }
   const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
@@ -1499,6 +1577,271 @@ static void sbsRunSinF32(const float* x, float* z, sd::LongType len) {
   if (len >= 8192) {
     const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
     const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 4096));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+static void sbsZeroBytes(void* dst, size_t nbytes) {
+  if (dst == nullptr || nbytes == 0) return;
+  if (nbytes >= 262144) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<size_t>(static_cast<size_t>(maxT), nbytes / 131072));
+    if (nTasks >= 2) {
+      struct Ctx {
+        uint8_t* base;
+        size_t nbytes;
+        int nTasks;
+      } ctx{static_cast<uint8_t*>(dst), nbytes, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const size_t s = (tid == 0) ? 0 : (((static_cast<size_t>(tid) * c->nbytes) / c->nTasks) & ~size_t(63));
+        const size_t e = (tid + 1 == c->nTasks)
+                             ? c->nbytes
+                             : (((static_cast<size_t>(tid + 1) * c->nbytes) / c->nTasks) & ~size_t(63));
+        if (s < e) std::memset(c->base + s, 0, e - s);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  std::memset(dst, 0, nbytes);
+}
+
+enum class SbsCmpOp : uint8_t { EQ = 0, NE = 1, GT = 2, LT = 3, GE = 4, LE = 5 };
+
+static inline bool sbsCmpScalarF32(float a, float b, SbsCmpOp op) {
+  switch (op) {
+    case SbsCmpOp::EQ: return a == b;
+    case SbsCmpOp::NE: return a != b;
+    case SbsCmpOp::GT: return a > b;
+    case SbsCmpOp::LT: return a < b;
+    case SbsCmpOp::GE: return a >= b;
+    case SbsCmpOp::LE: return a <= b;
+  }
+  return false;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static const uint64_t* sbsCmpMask8ToBytesTable() {
+  static const struct Table {
+    uint64_t lut[256];
+    Table() {
+      for (uint32_t m = 0; m < 256; ++m) {
+        uint64_t v = 0;
+        for (uint32_t k = 0; k < 8; ++k) {
+          if ((m >> k) & 1u) v |= (uint64_t(1) << (k * 8u));
+        }
+        lut[m] = v;
+      }
+    }
+  } kTable;
+  return kTable.lut;
+}
+
+template <int CmpImm, int Mode>
+__attribute__((target("avx2"))) static void sbsCmpRangeF32Avx2Impl_(
+    const float* a, const float* b, float scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop, SbsCmpOp op) {
+  const uint64_t* lut = sbsCmpMask8ToBytesTable();
+  const __m256 vScalar = _mm256_set1_ps(scalarVal);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    __m256 lhs0, rhs0, lhs1, rhs1;
+    if constexpr (Mode == 0) {
+      lhs0 = _mm256_loadu_ps(a + i);
+      rhs0 = _mm256_loadu_ps(b + i);
+      lhs1 = _mm256_loadu_ps(a + i + 8);
+      rhs1 = _mm256_loadu_ps(b + i + 8);
+    } else if constexpr (Mode == 1) {
+      lhs0 = _mm256_loadu_ps(a + i);
+      rhs0 = vScalar;
+      lhs1 = _mm256_loadu_ps(a + i + 8);
+      rhs1 = vScalar;
+    } else {
+      lhs0 = vScalar;
+      rhs0 = _mm256_loadu_ps(b + i);
+      lhs1 = vScalar;
+      rhs1 = _mm256_loadu_ps(b + i + 8);
+    }
+    const int m0 = _mm256_movemask_ps(_mm256_cmp_ps(lhs0, rhs0, CmpImm));
+    const int m1 = _mm256_movemask_ps(_mm256_cmp_ps(lhs1, rhs1, CmpImm));
+    std::memcpy(z + i, &lut[m0], 8);
+    std::memcpy(z + i + 8, &lut[m1], 8);
+  }
+  for (; i + 8 <= stop; i += 8) {
+    __m256 lhs0, rhs0;
+    if constexpr (Mode == 0) {
+      lhs0 = _mm256_loadu_ps(a + i);
+      rhs0 = _mm256_loadu_ps(b + i);
+    } else if constexpr (Mode == 1) {
+      lhs0 = _mm256_loadu_ps(a + i);
+      rhs0 = vScalar;
+    } else {
+      lhs0 = vScalar;
+      rhs0 = _mm256_loadu_ps(b + i);
+    }
+    const int m0 = _mm256_movemask_ps(_mm256_cmp_ps(lhs0, rhs0, CmpImm));
+    std::memcpy(z + i, &lut[m0], 8);
+  }
+  for (; i < stop; ++i) {
+    const float lv = (Mode == 2) ? scalarVal : a[i];
+    const float rv = (Mode == 1) ? scalarVal : b[i];
+    z[i] = static_cast<uint8_t>(sbsCmpScalarF32(lv, rv, op));
+  }
+}
+
+template <int Mode>
+static void sbsCmpRangeF32Avx2Dispatch_(
+    const float* a, const float* b, float scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop, SbsCmpOp op) {
+  switch (op) {
+    case SbsCmpOp::EQ: sbsCmpRangeF32Avx2Impl_<_CMP_EQ_OQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+    case SbsCmpOp::NE: sbsCmpRangeF32Avx2Impl_<_CMP_NEQ_UQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+    case SbsCmpOp::GT: sbsCmpRangeF32Avx2Impl_<_CMP_GT_OQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+    case SbsCmpOp::LT: sbsCmpRangeF32Avx2Impl_<_CMP_LT_OQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+    case SbsCmpOp::GE: sbsCmpRangeF32Avx2Impl_<_CMP_GE_OQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+    case SbsCmpOp::LE: sbsCmpRangeF32Avx2Impl_<_CMP_LE_OQ, Mode>(a, b, scalarVal, z, start, stop, op); break;
+  }
+}
+#elif defined(__aarch64__)
+template <SbsCmpOp Op, int Mode>
+static void sbsCmpRangeF32NeonImpl_(
+    const float* a, const float* b, float scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop) {
+  const float32x4_t vScalar = vdupq_n_f32(scalarVal);
+  const uint8x8_t vOne = vdup_n_u8(1);
+  auto cmpVec = [](float32x4_t l, float32x4_t r) -> uint32x4_t {
+    if constexpr (Op == SbsCmpOp::EQ) return vceqq_f32(l, r);
+    else if constexpr (Op == SbsCmpOp::NE) return vmvnq_u32(vceqq_f32(l, r));
+    else if constexpr (Op == SbsCmpOp::GT) return vcgtq_f32(l, r);
+    else if constexpr (Op == SbsCmpOp::LT) return vcltq_f32(l, r);
+    else if constexpr (Op == SbsCmpOp::GE) return vcgeq_f32(l, r);
+    else return vcleq_f32(l, r);
+  };
+  sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    float32x4_t lhs0, rhs0, lhs1, rhs1;
+    if constexpr (Mode == 0) {
+      lhs0 = vld1q_f32(a + i); rhs0 = vld1q_f32(b + i);
+      lhs1 = vld1q_f32(a + i + 4); rhs1 = vld1q_f32(b + i + 4);
+    } else if constexpr (Mode == 1) {
+      lhs0 = vld1q_f32(a + i); rhs0 = vScalar;
+      lhs1 = vld1q_f32(a + i + 4); rhs1 = vScalar;
+    } else {
+      lhs0 = vScalar; rhs0 = vld1q_f32(b + i);
+      lhs1 = vScalar; rhs1 = vld1q_f32(b + i + 4);
+    }
+    const uint16x8_t m16 = vcombine_u16(vmovn_u32(cmpVec(lhs0, rhs0)), vmovn_u32(cmpVec(lhs1, rhs1)));
+    vst1_u8(z + i, vand_u8(vmovn_u16(m16), vOne));
+  }
+  for (; i < stop; ++i) {
+    const float lv = (Mode == 2) ? scalarVal : a[i];
+    const float rv = (Mode == 1) ? scalarVal : b[i];
+    z[i] = static_cast<uint8_t>(sbsCmpScalarF32(lv, rv, Op));
+  }
+}
+
+template <int Mode>
+static void sbsCmpRangeF32NeonDispatch_(
+    const float* a, const float* b, float scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop, SbsCmpOp op) {
+  switch (op) {
+    case SbsCmpOp::EQ: sbsCmpRangeF32NeonImpl_<SbsCmpOp::EQ, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsCmpOp::NE: sbsCmpRangeF32NeonImpl_<SbsCmpOp::NE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsCmpOp::GT: sbsCmpRangeF32NeonImpl_<SbsCmpOp::GT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsCmpOp::LT: sbsCmpRangeF32NeonImpl_<SbsCmpOp::LT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsCmpOp::GE: sbsCmpRangeF32NeonImpl_<SbsCmpOp::GE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsCmpOp::LE: sbsCmpRangeF32NeonImpl_<SbsCmpOp::LE, Mode>(a, b, scalarVal, z, start, stop); break;
+  }
+}
+#endif
+
+static void sbsRunCompareF32(const float* a, const float* b, float scalarVal, uint8_t* z,
+                             sd::LongType len, SbsCmpOp op, int mode) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2 && (e - s) >= 8) {
+      if (mode == 0) sbsCmpRangeF32Avx2Dispatch_<0>(a, b, scalarVal, z, s, e, op);
+      else if (mode == 1) sbsCmpRangeF32Avx2Dispatch_<1>(a, b, scalarVal, z, s, e, op);
+      else sbsCmpRangeF32Avx2Dispatch_<2>(a, b, scalarVal, z, s, e, op);
+      return;
+    }
+#elif defined(__aarch64__)
+    if ((e - s) >= 8) {
+      if (mode == 0) sbsCmpRangeF32NeonDispatch_<0>(a, b, scalarVal, z, s, e, op);
+      else if (mode == 1) sbsCmpRangeF32NeonDispatch_<1>(a, b, scalarVal, z, s, e, op);
+      else sbsCmpRangeF32NeonDispatch_<2>(a, b, scalarVal, z, s, e, op);
+      return;
+    }
+#endif
+    for (sd::LongType i = s; i < e; ++i) {
+      const float lv = (mode == 2) ? scalarVal : a[i];
+      const float rv = (mode == 1) ? scalarVal : b[i];
+      z[i] = static_cast<uint8_t>(sbsCmpScalarF32(lv, rv, op));
+    }
+  };
+  if (len >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+template <typename T>
+static void sbsRunCompareInt(const T* a, const T* b, T scalarVal, uint8_t* z,
+                             sd::LongType len, SbsCmpOp op, int mode) {
+  if (len <= 0) return;
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+    auto exec = [&](auto cmpFn) {
+      if (mode == 0) {
+        for (sd::LongType i = s; i < e; ++i) z[i] = static_cast<uint8_t>(cmpFn(a[i], b[i]));
+      } else if (mode == 1) {
+        for (sd::LongType i = s; i < e; ++i) z[i] = static_cast<uint8_t>(cmpFn(a[i], scalarVal));
+      } else {
+        for (sd::LongType i = s; i < e; ++i) z[i] = static_cast<uint8_t>(cmpFn(scalarVal, b[i]));
+      }
+    };
+    switch (op) {
+      case SbsCmpOp::EQ: exec([](T l, T r) { return l == r; }); break;
+      case SbsCmpOp::NE: exec([](T l, T r) { return l != r; }); break;
+      case SbsCmpOp::GT: exec([](T l, T r) { return l > r; }); break;
+      case SbsCmpOp::LT: exec([](T l, T r) { return l < r; }); break;
+      case SbsCmpOp::GE: exec([](T l, T r) { return l >= r; }); break;
+      case SbsCmpOp::LE: exec([](T l, T r) { return l <= r; }); break;
+    }
+  };
+  if (len >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
     if (nTasks >= 2) {
       struct Ctx {
         decltype(runRange)* fn;
@@ -3023,7 +3366,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
         for (int d = 0; d < outRank; ++d) {
           if (exDims[d] != outDims[d]) return false;
         }
-        if (zeroMem) std::memset(existing->bufferWithOffset(0), 0, wantBytes);
+        if (zeroMem) sbsZeroBytes(existing->bufferWithOffset(0), wantBytes);
         existing->tickWriteHost();
         dirtySlotGenerations[outSi] = currentDirtyGeneration;
         slot.bumpGeneration();
@@ -3052,10 +3395,18 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
 
       NDArray* fresh = nullptr;
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
-      fresh = takeFromCpuSbsReusePool(wantShape, outDt, zeroMem);
+      fresh = takeFromCpuSbsReusePool(wantShape, outDt, false);
+      if (fresh != nullptr && zeroMem) {
+        sbsZeroBytes(fresh->bufferWithOffset(0), wantBytes);
+      }
 #endif
       if (fresh == nullptr) {
-        fresh = new NDArray(const_cast<LongType*>(wantShape), outDt, true, LaunchContext::defaultContext(), zeroMem);
+        if (zeroMem && wantBytes >= 262144) {
+          fresh = new NDArray(const_cast<LongType*>(wantShape), outDt, true, LaunchContext::defaultContext(), false);
+          sbsZeroBytes(fresh->bufferWithOffset(0), wantBytes);
+        } else {
+          fresh = new NDArray(const_cast<LongType*>(wantShape), outDt, true, LaunchContext::defaultContext(), zeroMem);
+        }
       }
       plan->writeOutputSlot(outSi, fresh, "normal-alloc-output");
       if (slot.shapeCache.cachedOutputShapes.empty()) {
@@ -3097,12 +3448,15 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
                (slot.ident.opName == "zeroslike" || slot.ident.opName == "zeros_as" ||
                 slot.ident.opName == "zeros_like") &&
                slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
-               slot.args.numBArgs == 0 && slot.args.numDArgs == 0) {
+               slot.args.numBArgs == 0 &&
+               (slot.args.numDArgs == 0 || (slot.args.numDArgs == 1 && slot.args.dArgs != nullptr))) {
       NDArray* in0 = resolveInput(0);
       if (in0 != nullptr && !in0->isEmpty() && in0->ordering() == 'c' &&
           in0->rankOf() >= 1 && in0->rankOf() <= SD_MAX_RANK) {
+        const DataType outDt =
+            (slot.args.numDArgs == 1 && slot.args.dArgs != nullptr) ? slot.args.dArgs[0] : in0->dataType();
         const LongType* inDims = shape::shapeOf(in0->shapeInfo());
-        if (runInlineDenseCreateOrZero(in0->rankOf(), inDims, in0->dataType(), /*zeroMem=*/true)) {
+        if (runInlineDenseCreateOrZero(in0->rankOf(), inDims, outDt, /*zeroMem=*/true)) {
           return true;
         }
       }
@@ -3411,8 +3765,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
-  if (c0 != 'a' && c0 != 'c' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' && c0 != 'e' &&
-      c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'x') {
+  if (c0 != 'a' && c0 != 'c' && c0 != 'C' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' &&
+      c0 != 'e' && c0 != 'g' && c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'x') {
     return false;
   }
 
@@ -3656,7 +4010,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
         in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
         loArr->dataBuffer() != nullptr && loArr->dataBuffer()->primary() != nullptr &&
         hiArr->dataBuffer() != nullptr && hiArr->dataBuffer()->primary() != nullptr &&
-        loArr->lengthOf() >= 1 && hiArr->lengthOf() >= 1 &&
+        loArr->lengthOf() == 1 && hiArr->lengthOf() == 1 &&
         shape::isDenseRowMajor(in0->shapeInfo())) {
       const DataType dt = in0->dataType();
       if (dt == DataType::FLOAT32 && loArr->dataType() == DataType::FLOAT32 && hiArr->dataType() == DataType::FLOAT32) {
@@ -4040,6 +4394,66 @@ static bool tryExecuteCpuInlineElemFastSlot(
             dirtySlotGenerations[outSi] = currentDirtyGeneration;
             slot.bumpGeneration();
             return true;
+          }
+        }
+      }
+    } else if (c0 == 'e' || c0 == 'n' || c0 == 'g' || c0 == 'l') {
+      SbsCmpOp cmpOp = SbsCmpOp::EQ;
+      bool matchedCmp = false;
+      if (c0 == 'n' && slot.ident.opName == "not_equals") { cmpOp = SbsCmpOp::NE; matchedCmp = true; }
+      else if (c0 == 'e' && slot.ident.opName == "equals") { cmpOp = SbsCmpOp::EQ; matchedCmp = true; }
+      else if (c0 == 'g' && slot.ident.opName == "greater") { cmpOp = SbsCmpOp::GT; matchedCmp = true; }
+      else if (c0 == 'l' && slot.ident.opName == "less") { cmpOp = SbsCmpOp::LT; matchedCmp = true; }
+      else if (c0 == 'g' && slot.ident.opName == "greater_equal") { cmpOp = SbsCmpOp::GE; matchedCmp = true; }
+      else if (c0 == 'l' && slot.ident.opName == "less_equal") { cmpOp = SbsCmpOp::LE; matchedCmp = true; }
+      if (matchedCmp) {
+        NDArray* x = resolveInput(0);
+        NDArray* y = resolveInput(1);
+        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+            x->dataBuffer() != nullptr && x->dataBuffer()->primary() != nullptr &&
+            y->dataBuffer() != nullptr && y->dataBuffer()->primary() != nullptr &&
+            !x->hasPaddedBuffer() && !y->hasPaddedBuffer() &&
+            x->dataType() == y->dataType() &&
+            (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::INT64 ||
+             x->dataType() == DataType::INT32) &&
+            shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())) {
+          const bool sameShape = x->isSameShape(y);
+          const bool yScalar = !sameShape && y->lengthOf() == 1 && y->rankOf() <= x->rankOf();
+          const bool xScalar = !sameShape && !yScalar && x->lengthOf() == 1 && x->rankOf() <= y->rankOf();
+          if (sameShape || yScalar || xScalar) {
+            NDArray* shapeRef = xScalar ? y : x;
+            const int outRank = shapeRef->rankOf();
+            if (outRank >= 1 && outRank <= SD_MAX_RANK) {
+              LongType outDims[SD_MAX_RANK];
+              for (int d = 0; d < outRank; ++d) outDims[d] = shapeRef->sizeAt(d);
+              NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims, DataType::BOOL);
+              if (outArr != nullptr) {
+                const int mode = sameShape ? 0 : (yScalar ? 1 : 2);
+                const LongType len = shapeRef->lengthOf();
+                auto* zp = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+                const DataType dt = x->dataType();
+                if (dt == DataType::FLOAT32) {
+                  const auto* xp = static_cast<const float*>(x->bufferWithOffset(0));
+                  const auto* yp = static_cast<const float*>(y->bufferWithOffset(0));
+                  const float sv = (mode == 1) ? yp[0] : ((mode == 2) ? xp[0] : 0.0f);
+                  sbsRunCompareF32(xp, yp, sv, zp, len, cmpOp, mode);
+                } else if (dt == DataType::INT64) {
+                  const auto* xp = static_cast<const int64_t*>(x->bufferWithOffset(0));
+                  const auto* yp = static_cast<const int64_t*>(y->bufferWithOffset(0));
+                  const int64_t sv = (mode == 1) ? yp[0] : ((mode == 2) ? xp[0] : 0);
+                  sbsRunCompareInt<int64_t>(xp, yp, sv, zp, len, cmpOp, mode);
+                } else {
+                  const auto* xp = static_cast<const int32_t*>(x->bufferWithOffset(0));
+                  const auto* yp = static_cast<const int32_t*>(y->bufferWithOffset(0));
+                  const int32_t sv = (mode == 1) ? yp[0] : ((mode == 2) ? xp[0] : 0);
+                  sbsRunCompareInt<int32_t>(xp, yp, sv, zp, len, cmpOp, mode);
+                }
+                outArr->tickWriteHost();
+                dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                slot.bumpGeneration();
+                return true;
+              }
+            }
           }
         }
       }
@@ -10612,7 +11026,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsLeaky = (firstOp == "leakyrelu");
     const bool startIsAdd = (firstOp == "add");
     const bool startIsDeconv = (firstOp == "deconv2d");
-    if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv) return false;
+    const bool startIsTanh = (firstOp == "tanh");
+    const bool startIsSigmoid = (firstOp == "sigmoid");
+    if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv && !startIsTanh && !startIsSigmoid) {
+      return false;
+    }
 
     // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
     // (GEM_SLOT_BY_SLOT, or jitMode=off with no resolvable graph backend candidate).
@@ -10689,6 +11107,120 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           ++tlUseCache.useCount[static_cast<size_t>(rsi)];
         }
       }
+    }
+
+    // ── Pattern E: tanh(a) -> sigmoid(b) -> multiply(t, s) (or sigmoid -> tanh -> multiply) ──
+    // Fuses Piper's 16x WaveNet flow gated activations into a single AVX2/NEON transcendental pass,
+    // eliminating 32 intermediate buffers, 32 thread barriers, and 3x memory traffic.
+    if (startIsTanh || startIsSigmoid) {
+      if (maxContig < 3 || sStart + 2 > seg.def.endSlot ||
+          !slotFusableBase(sStart) || !slotFusableBase(sStart + 1) || !slotFusableBase(sStart + 2)) {
+        return false;
+      }
+      NativeSlot& s0 = slots_[sStart];
+      NativeSlot& s1 = slots_[sStart + 1];
+      NativeSlot& s2 = slots_[sStart + 2];
+      const bool secondMatches = startIsTanh ? (s1.ident.opName == "sigmoid") : (s1.ident.opName == "tanh");
+      if (!secondMatches || s2.ident.opName != "multiply" ||
+          s0.wiring.numInputs != 1 || s1.wiring.numInputs != 1 || s2.wiring.numInputs != 2 ||
+          s0.args.numIArgs != 0 || s0.args.numTArgs != 0 || s0.args.numDArgs != 0 ||
+          s1.args.numIArgs != 0 || s1.args.numTArgs != 0 || s1.args.numDArgs != 0 ||
+          s2.args.numIArgs != 0 || s2.args.numTArgs != 0 || s2.args.numDArgs != 0) {
+        return false;
+      }
+      const int s0Out = s0.wiring.outputSlotIndices[0];
+      const int s1Out = s1.wiring.outputSlotIndices[0];
+      const int s2Out = s2.wiring.outputSlotIndices[0];
+      if (s0Out < 0 || s0Out >= totalOutputSlots_ || s1Out < 0 || s1Out >= totalOutputSlots_ ||
+          s2Out < 0 || s2Out >= totalOutputSlots_ ||
+          s0Out == s1Out || s0Out == s2Out || s1Out == s2Out ||
+          tlUseCache.useCount[static_cast<size_t>(s0Out)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(s1Out)] != 1 ||
+          s1.wiring.inputSourceIndices[0] == s0Out) {
+        return false;
+      }
+      const int m0 = s2.wiring.inputSourceIndices[0];
+      const int m1 = s2.wiring.inputSourceIndices[1];
+      if (!((m0 == s0Out && m1 == s1Out) || (m0 == s1Out && m1 == s0Out))) {
+        return false;
+      }
+      if (sStart + 3 <= seg.def.endSlot && slots_[sStart + 3].fusedChain.isFusedChainTail) {
+        return false;
+      }
+      const int tanhSrc = startIsTanh ? s0.wiring.inputSourceIndices[0] : s1.wiring.inputSourceIndices[0];
+      const int sigSrc = startIsTanh ? s1.wiring.inputSourceIndices[0] : s0.wiring.inputSourceIndices[0];
+      NDArray* tanhArr = planSourceArray(tanhSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* sigArr = planSourceArray(sigSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (tanhArr == nullptr || sigArr == nullptr || tanhArr->isEmpty() || sigArr->isEmpty() ||
+          tanhArr->dataType() != DataType::FLOAT32 || sigArr->dataType() != DataType::FLOAT32 ||
+          tanhArr->dataBuffer() == nullptr || tanhArr->dataBuffer()->primary() == nullptr ||
+          sigArr->dataBuffer() == nullptr || sigArr->dataBuffer()->primary() == nullptr ||
+          tanhArr->hasPaddedBuffer() || sigArr->hasPaddedBuffer() ||
+          !tanhArr->isSameShape(sigArr) ||
+          !shape::isDenseRowMajor(tanhArr->shapeInfo()) || !shape::isDenseRowMajor(sigArr->shapeInfo())) {
+        return false;
+      }
+
+      NDArray* outArr = outputSlots_[s2Out];
+      if (outArr != nullptr) {
+        const bool ownWritable =
+            !outArr->isView() &&
+            (slotOwnership_ == nullptr ||
+             slotOwnership_[s2Out].ownership == BufferOwnership::SLOT_OWNED ||
+             slotOwnership_[s2Out].ownership == BufferOwnership::WORKSPACE);
+        if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+            outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+            !outArr->isSameShape(tanhArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const int rank = tanhArr->rankOf();
+        if (rank < 0 || rank > SD_MAX_RANK) return false;
+        LongType outDims[SD_MAX_RANK];
+        for (int d = 0; d < rank; ++d) outDims[d] = tanhArr->sizeAt(d);
+        const LongType* wantShape =
+            ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, outDims);
+        if (wantShape == nullptr) return false;
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (outArr == nullptr) {
+          outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(s2Out, outArr, "sbs-fused-gated-tanh-sigmoid");
+        if (s2.shapeCache.cachedOutputShapes.empty()) {
+          s2.shapeCache.cachedOutputShapes.push_back(wantShape);
+        } else {
+          s2.shapeCache.cachedOutputShapes[0] = wantShape;
+        }
+        if (contextPool_[sStart + 2] != nullptr) {
+          contextPool_[sStart + 2]->setOutputArray(0, outArr);
+        }
+        if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, s2Out);
+          auto& info = slotOwnership_[s2Out];
+          info.deviceId = outArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = outArr->dataBuffer();
+        }
+      }
+      if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
+          outArr->dataBuffer() == tanhArr->dataBuffer() || outArr->dataBuffer() == sigArr->dataBuffer()) {
+        return false;
+      }
+
+      sd::ops::helpers::fusedGatedTanhSigmoidF32(
+          static_cast<const float*>(tanhArr->bufferWithOffset(0)),
+          static_cast<const float*>(sigArr->bufferWithOffset(0)),
+          static_cast<float*>(outArr->bufferWithOffset(0)),
+          tanhArr->lengthOf());
+      outArr->tickWriteHost();
+      dirtySlotGenerations_[s2Out] = currentDirtyGeneration_;
+      for (int k = 0; k < 3; ++k) slots_[sStart + k].bumpGeneration();
+      if (outConsumed != nullptr) *outConsumed = 3;
+      if (outLabel != nullptr) *outLabel = "fused:gated_tanh_sigmoid";
+      return true;
     }
 
     // ── Pattern D: deconv2d(1D NCHW) -> squeeze(axis=2) [-> leakyrelu] ──

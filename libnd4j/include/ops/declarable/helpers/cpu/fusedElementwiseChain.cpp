@@ -2138,6 +2138,27 @@ static __attribute__((target("avx2"))) void fusedUnarySigmoidRangeAvx2F32_(const
   for (; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
 }
 
+static __attribute__((target("avx2"))) void fusedGatedTanhSigmoidRangeAvx2F32_(
+    const float* a, const float* b, float* z, LongType start, LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    const __m256 t0 = fusedChainTanh8F32Avx2_(_mm256_loadu_ps(a + i));
+    const __m256 s0 = fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(b + i));
+    const __m256 t1 = fusedChainTanh8F32Avx2_(_mm256_loadu_ps(a + i + 8));
+    const __m256 s1 = fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(b + i + 8));
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(t0, s0));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(t1, s1));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m256 t0 = fusedChainTanh8F32Avx2_(_mm256_loadu_ps(a + i));
+    const __m256 s0 = fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(b + i));
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(t0, s0));
+  }
+  for (; i < stop; ++i) {
+    z[i] = sd::math::sd_tanh<float, float>(a[i]) * sd::math::sd_sigmoid<float, float>(b[i]);
+  }
+}
+
 static __attribute__((target("avx2"))) void fusedUnaryExpRangeAvx2F32_(const float* x, float* z, LongType start,
                                                                        LongType stop) {
   LongType i = start;
@@ -2421,6 +2442,40 @@ SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len) 
   if (len <= 0) return;
   fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
     fusedUnarySigmoidRangeF32(x, z, start, stop);
+  });
+}
+
+SD_LIB_HIDDEN void fusedGatedTanhSigmoidF32(const float* a, const float* b, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedGatedTanhSigmoidRangeAvx2F32_(a, b, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      const float32x4_t t0 = fusedChainTanh4F32Neon_(vld1q_f32(a + i));
+      const float32x4_t s0 = fusedChainSigmoid4F32Neon_(vld1q_f32(b + i));
+      const float32x4_t t1 = fusedChainTanh4F32Neon_(vld1q_f32(a + i + 4));
+      const float32x4_t s1 = fusedChainSigmoid4F32Neon_(vld1q_f32(b + i + 4));
+      vst1q_f32(z + i, vmulq_f32(t0, s0));
+      vst1q_f32(z + i + 4, vmulq_f32(t1, s1));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      const float32x4_t t0 = fusedChainTanh4F32Neon_(vld1q_f32(a + i));
+      const float32x4_t s0 = fusedChainSigmoid4F32Neon_(vld1q_f32(b + i));
+      vst1q_f32(z + i, vmulq_f32(t0, s0));
+    }
+    for (; i < stop; ++i) {
+      z[i] = sd::math::sd_tanh<float, float>(a[i]) * sd::math::sd_sigmoid<float, float>(b[i]);
+    }
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) {
+      z[i] = sd::math::sd_tanh<float, float>(a[i]) * sd::math::sd_sigmoid<float, float>(b[i]);
+    }
   });
 }
 
