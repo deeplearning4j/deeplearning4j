@@ -180,7 +180,7 @@ static bool sbsClassifyNormParam(sd::NDArray* arr, sd::NDArray* xArr, sd::LongTy
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-__attribute__((target("avx2"))) static inline __m256 sbsAvx2SinF32(__m256 x) {
+__attribute__((target("avx2,fma"))) static inline __m256 sbsAvx2SinF32(__m256 x) {
   const __m256 vSignMask = _mm256_set1_ps(-0.0f);
   const __m256 absX = _mm256_andnot_ps(vSignMask, x);
   const __m256 vLimit = _mm256_set1_ps(8192.0f);
@@ -198,27 +198,26 @@ __attribute__((target("avx2"))) static inline __m256 sbsAvx2SinF32(__m256 x) {
   const __m256 dp1 = _mm256_set1_ps(1.5703125f);
   const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
   const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
-  __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(y, dp1));
-  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp2));
-  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp3));
+  __m256 r = _mm256_fnmadd_ps(y, dp1, x);
+  r = _mm256_fnmadd_ps(y, dp2, r);
+  r = _mm256_fnmadd_ps(y, dp3, r);
   const __m256 r2 = _mm256_mul_ps(r, r);
   __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
-  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
-  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
-  const __m256 sinR = _mm256_add_ps(r, _mm256_mul_ps(_mm256_mul_ps(r, r2), sp));
+  sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.6666654611e-1f));
+  const __m256 sinR = _mm256_fmadd_ps(_mm256_mul_ps(r, r2), sp, r);
   __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
-  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
-  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
+  cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(4.166664568298827e-2f));
   const __m256 r4 = _mm256_mul_ps(r2, r2);
-  const __m256 cosR = _mm256_add_ps(_mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)),
-                                    _mm256_mul_ps(r4, cp));
+  const __m256 cosR = _mm256_fmadd_ps(r4, cp, _mm256_fnmadd_ps(_mm256_set1_ps(0.5f), r2, _mm256_set1_ps(1.0f)));
   const __m256i oddMask = _mm256_slli_epi32(q, 31);
   const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(oddMask));
   const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
   return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
 }
 
-__attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
+__attribute__((target("avx2,fma"))) static void sbsFusedNormEpilogueRowsAvx2(
     const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
@@ -258,15 +257,15 @@ __attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
       const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 8), vMean);
       const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 16), vMean);
       const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xr + j + 24), vMean);
-      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d0, d0));
-      q1 = _mm256_add_ps(q1, _mm256_mul_ps(d1, d1));
-      q2 = _mm256_add_ps(q2, _mm256_mul_ps(d2, d2));
-      q3 = _mm256_add_ps(q3, _mm256_mul_ps(d3, d3));
+      q0 = _mm256_fmadd_ps(d0, d0, q0);
+      q1 = _mm256_fmadd_ps(d1, d1, q1);
+      q2 = _mm256_fmadd_ps(d2, d2, q2);
+      q3 = _mm256_fmadd_ps(d3, d3, q3);
     }
     q0 = _mm256_add_ps(_mm256_add_ps(q0, q1), _mm256_add_ps(q2, q3));
     for (; j + 8 <= rowLen; j += 8) {
       const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
-      q0 = _mm256_add_ps(q0, _mm256_mul_ps(d, d));
+      q0 = _mm256_fmadd_ps(d, d, q0);
     }
     _mm256_store_ps(tmp, q0);
     double sumSq = static_cast<double>(tmp[0]) + static_cast<double>(tmp[1]) + static_cast<double>(tmp[2]) +
@@ -297,9 +296,9 @@ __attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
       j = 0;
       for (; j + 8 <= rowLen; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
-        const __m256 y = _mm256_add_ps(_mm256_mul_ps(d, vScale), vBias);
+        const __m256 y = _mm256_fmadd_ps(d, vScale, vBias);
         const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-        const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+        const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
         _mm256_storeu_ps(outr + j, out);
       }
       for (; j < rowLen; ++j) {
@@ -316,7 +315,7 @@ __attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
       j = 0;
       for (; j + 8 <= rowLen; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xr + j), vMean);
-        const __m256 y = _mm256_add_ps(_mm256_mul_ps(d, vScale), vBias);
+        const __m256 y = _mm256_fmadd_ps(d, vScale, vBias);
         const __m256 mask = _mm256_cmp_ps(y, vZero, _CMP_LT_OQ);
         _mm256_storeu_ps(outr + j, _mm256_blendv_ps(y, _mm256_mul_ps(y, vLeaky), mask));
       }
@@ -336,7 +335,7 @@ __attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
         const __m256 norm = _mm256_mul_ps(d, vInvStd);
         const __m256 vg = (gammaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(gamma + j) : vGConst;
         const __m256 vb = (betaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(beta + j) : vBConst;
-        __m256 y = _mm256_add_ps(_mm256_mul_ps(norm, vg), vb);
+        __m256 y = _mm256_fmadd_ps(norm, vg, vb);
         if (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU) {
           const __m256 mask = _mm256_cmp_ps(y, vZero, _CMP_LT_OQ);
           y = _mm256_blendv_ps(y, _mm256_mul_ps(y, vLeaky), mask);
@@ -347,8 +346,7 @@ __attribute__((target("avx2"))) static void sbsFusedNormEpilogueRowsAvx2(
                              : _mm256_set1_ps((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
           const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, va));
           const __m256 s2 = _mm256_mul_ps(s, s);
-          const __m256 term = snakeDiv ? _mm256_div_ps(s2, via) : _mm256_mul_ps(s2, via);
-          y = _mm256_add_ps(y, term);
+          y = snakeDiv ? _mm256_add_ps(y, _mm256_div_ps(s2, via)) : _mm256_fmadd_ps(s2, via, y);
         }
         _mm256_storeu_ps(outr + j, y);
       }
@@ -607,7 +605,7 @@ static void runSbsFusedNormEpilogueF32(
     bool snakeDiv, float eps, float leakyAlpha, SbsNormEpilogueKind epKind,
     sd::LongType numRows, sd::LongType rowLen) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+  static const bool useAvx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
   constexpr bool useAvx2 = false;
 #endif
@@ -689,7 +687,7 @@ static void runSbsFusedNormEpilogueF32(
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-__attribute__((target("avx2"))) static void sbsFusedAffineSnake1dRowsAvx2(
+__attribute__((target("avx2,fma"))) static void sbsFusedAffineSnake1dRowsAvx2(
     const float* x, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
@@ -714,9 +712,9 @@ __attribute__((target("avx2"))) static void sbsFusedAffineSnake1dRowsAvx2(
       if (hasAffine) {
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 xv = _mm256_loadu_ps(xr + j);
-          const __m256 y = _mm256_add_ps(_mm256_mul_ps(xv, vG), vB);
+          const __m256 y = _mm256_fmadd_ps(xv, vG, vB);
           const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-          const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+          const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
           _mm256_storeu_ps(outr + j, out);
         }
         for (; j < rowLen; ++j) {
@@ -728,7 +726,7 @@ __attribute__((target("avx2"))) static void sbsFusedAffineSnake1dRowsAvx2(
         for (; j + 8 <= rowLen; j += 8) {
           const __m256 y = _mm256_loadu_ps(xr + j);
           const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, vAlpha));
-          const __m256 out = _mm256_add_ps(y, _mm256_mul_ps(_mm256_mul_ps(s, s), vInvAlpha));
+          const __m256 out = _mm256_fmadd_ps(_mm256_mul_ps(s, s), vInvAlpha, y);
           _mm256_storeu_ps(outr + j, out);
         }
         for (; j < rowLen; ++j) {
@@ -753,14 +751,14 @@ __attribute__((target("avx2"))) static void sbsFusedAffineSnake1dRowsAvx2(
         if (hasAffine) {
           const __m256 vg = (gammaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(gamma + j) : vGConst;
           const __m256 vb = (betaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(beta + j) : vBConst;
-          y = _mm256_add_ps(_mm256_mul_ps(y, vg), vb);
+          y = _mm256_fmadd_ps(y, vg, vb);
         }
         const __m256 va = (alphaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(alpha + j) : vAConst;
         const __m256 via = (invAlphaMode == SbsNormParamMode::PER_COL) ? _mm256_loadu_ps(invAlpha + j) : vIAConst;
         const __m256 s = sbsAvx2SinF32(_mm256_mul_ps(y, va));
         const __m256 s2 = _mm256_mul_ps(s, s);
-        const __m256 term = snakeDiv ? _mm256_div_ps(s2, via) : _mm256_mul_ps(s2, via);
-        _mm256_storeu_ps(outr + j, _mm256_add_ps(y, term));
+        const __m256 out = snakeDiv ? _mm256_add_ps(y, _mm256_div_ps(s2, via)) : _mm256_fmadd_ps(s2, via, y);
+        _mm256_storeu_ps(outr + j, out);
       }
       for (; j < rowLen; ++j) {
         float y = xr[j];
@@ -870,7 +868,7 @@ static void runSbsFusedAffineSnake1dF32(
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
     bool hasAffine, bool snakeDiv, sd::LongType numRows, sd::LongType rowLen) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+  static const bool useAvx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
   constexpr bool useAvx2 = false;
 #endif
@@ -943,6 +941,211 @@ static void runSbsFusedAffineSnake1dF32(
                                     hasAffine, snakeDiv, 0, numRows, rowLen);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) static void sbsLeakyReluRangeAvx2(
+    const float* x, float* z, float alpha, sd::LongType start, sd::LongType stop) {
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vAlpha = _mm256_set1_ps(alpha);
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    const __m256 x0 = _mm256_loadu_ps(x + i);
+    const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+    const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+    const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(x0, _mm256_mul_ps(x0, vAlpha), _mm256_cmp_ps(x0, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(x1, _mm256_mul_ps(x1, vAlpha), _mm256_cmp_ps(x1, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(z + i + 16, _mm256_blendv_ps(x2, _mm256_mul_ps(x2, vAlpha), _mm256_cmp_ps(x2, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(z + i + 24, _mm256_blendv_ps(x3, _mm256_mul_ps(x3, vAlpha), _mm256_cmp_ps(x3, vZero, _CMP_LT_OQ)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m256 xv = _mm256_loadu_ps(x + i);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(xv, _mm256_mul_ps(xv, vAlpha), _mm256_cmp_ps(xv, vZero, _CMP_LT_OQ)));
+  }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = (v < 0.0f) ? (v * alpha) : v;
+  }
+}
+
+__attribute__((target("avx2,fma"))) static void sbsSinRangeAvx2Fma(
+    const float* x, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, sbsAvx2SinF32(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = std::sin(x[i]);
+}
+#elif defined(__aarch64__)
+static void sbsLeakyReluRangeNeon(
+    const float* x, float* z, float alpha, sd::LongType start, sd::LongType stop) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vAlpha = vdupq_n_f32(alpha);
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    const float32x4_t x0 = vld1q_f32(x + i);
+    const float32x4_t x1 = vld1q_f32(x + i + 4);
+    const float32x4_t x2 = vld1q_f32(x + i + 8);
+    const float32x4_t x3 = vld1q_f32(x + i + 12);
+    vst1q_f32(z + i, vbslq_f32(vcltq_f32(x0, vZero), vmulq_f32(x0, vAlpha), x0));
+    vst1q_f32(z + i + 4, vbslq_f32(vcltq_f32(x1, vZero), vmulq_f32(x1, vAlpha), x1));
+    vst1q_f32(z + i + 8, vbslq_f32(vcltq_f32(x2, vZero), vmulq_f32(x2, vAlpha), x2));
+    vst1q_f32(z + i + 12, vbslq_f32(vcltq_f32(x3, vZero), vmulq_f32(x3, vAlpha), x3));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    const float32x4_t xv = vld1q_f32(x + i);
+    vst1q_f32(z + i, vbslq_f32(vcltq_f32(xv, vZero), vmulq_f32(xv, vAlpha), xv));
+  }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = (v < 0.0f) ? (v * alpha) : v;
+  }
+}
+
+static void sbsSinRangeNeon(const float* x, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 4 <= stop; i += 4) {
+    vst1q_f32(z + i, sbsNeonSinF32(vld1q_f32(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = std::sin(x[i]);
+}
+#endif
+
+static void sbsRunLeakyReluF32(const float* x, float* z, float alpha, sd::LongType len) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      sbsLeakyReluRangeAvx2(x, z, alpha, s, e);
+      return;
+    }
+#elif defined(__aarch64__)
+    sbsLeakyReluRangeNeon(x, z, alpha, s, e);
+    return;
+#endif
+    for (sd::LongType i = s; i < e; ++i) {
+      const float v = x[i];
+      z[i] = (v < 0.0f) ? (v * alpha) : v;
+    }
+  };
+  if (len >= 65536) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 32768));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+static void sbsRunSinF32(const float* x, float* z, sd::LongType len) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      sbsSinRangeAvx2Fma(x, z, s, e);
+      return;
+    }
+#elif defined(__aarch64__)
+    sbsSinRangeNeon(x, z, s, e);
+    return;
+#endif
+    for (sd::LongType i = s; i < e; ++i) z[i] = std::sin(x[i]);
+  };
+  if (len >= 8192) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 4096));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+enum class SbsScalarBinOp : uint8_t { ADD = 0, SUB = 1, MUL = 2, DIV = 3, RSUB = 4, RDIV = 5 };
+
+static void sbsRunScalarBinOpF32(const float* x, float scalar, float* z, sd::LongType len, SbsScalarBinOp op) {
+  if (len <= 0) return;
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+    switch (op) {
+      case SbsScalarBinOp::ADD:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = x[i] + scalar;
+        break;
+      case SbsScalarBinOp::SUB:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = x[i] - scalar;
+        break;
+      case SbsScalarBinOp::MUL:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = x[i] * scalar;
+        break;
+      case SbsScalarBinOp::DIV:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = x[i] / scalar;
+        break;
+      case SbsScalarBinOp::RSUB:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = scalar - x[i];
+        break;
+      case SbsScalarBinOp::RDIV:
+        PRAGMA_OMP_SIMD
+        for (sd::LongType i = s; i < e; ++i) z[i] = scalar / x[i];
+        break;
+    }
+  };
+  if (len >= 65536) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 32768));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
 }  // namespace
 #endif
 
@@ -1013,7 +1216,11 @@ namespace {
 struct CpuSbsReusePool {
   static constexpr size_t kMinBytes = 16ULL * 1024ULL;
   static constexpr size_t kMaxArrays = 256;
+#if defined(__aarch64__)
   static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
+#else
+  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
+#endif
   std::vector<NDArray*> arrays;
   size_t totalBytes = 0;
   size_t hits = 0;
@@ -2023,6 +2230,196 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
   }
   return false;
 }
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
+static bool tryExecuteCpuInlineElemFastSlot(
+    NativeDynamicShapePlan* plan,
+    NativeSlot* slots,
+    NDArray** outputSlots,
+    int totalOutputSlots,
+    SlotBufferInfo* slotOwnership,
+    sd::graph::Context** contextPool,
+    std::vector<uint32_t>& dirtySlotGenerations,
+    uint32_t currentDirtyGeneration,
+    NDArray** externalArrays,
+    int numExt,
+    int slotIdx) {
+  NativeSlot& slot = slots[slotIdx];
+  if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr ||
+      slot.wiring.inputSourceIndices == nullptr || slot.ident.opName.empty()) {
+    return false;
+  }
+  if (contextPool != nullptr && contextPool[slotIdx] != nullptr &&
+      contextPool[slotIdx]->engine() != samediff::ENGINE_ANY) {
+    return false;
+  }
+  const int outSi = slot.wiring.outputSlotIndices[0];
+  if (outSi < 0 || outSi >= totalOutputSlots) return false;
+  const char c0 = slot.ident.opName[0];
+  if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l') return false;
+
+  auto resolveInput = [&](int inputOrdinal) -> NDArray* {
+    const int src = slot.wiring.inputSourceIndices[inputOrdinal];
+    return (src < 0)
+               ? ((-(src + 1) < numExt) ? externalArrays[-(src + 1)] : nullptr)
+               : ((src < totalOutputSlots) ? outputSlots[src] : nullptr);
+  };
+
+  auto acquireDenseF32OutputLike = [&](NDArray* shapeRef) -> NDArray* {
+    if (shapeRef == nullptr || shapeRef->isEmpty() || shapeRef->dataType() != DataType::FLOAT32 ||
+        !shape::isDenseRowMajor(shapeRef->shapeInfo())) {
+      return nullptr;
+    }
+    NDArray* existing = outputSlots[outSi];
+    if (existing != nullptr) {
+      const bool ownWritable =
+          !existing->isView() &&
+          (slotOwnership == nullptr ||
+           slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+      if (ownWritable && !existing->isEmpty() && existing->dataType() == DataType::FLOAT32 &&
+          existing->isSameShape(shapeRef) && shape::isDenseRowMajor(existing->shapeInfo())) {
+        return existing;
+      }
+      return nullptr;
+    }
+    const LongType* wantShape = shapeRef->shapeInfo();
+    if (ArrayOptions::isView(wantShape) || shapeRef->offset() != 0) {
+      LongType dims[SD_MAX_RANK];
+      const int rank = shapeRef->rankOf();
+      if (rank < 0 || rank > SD_MAX_RANK) return nullptr;
+      for (int d = 0; d < rank; ++d) dims[d] = shapeRef->sizeAt(d);
+      wantShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, dims);
+    }
+    NDArray* fresh = takeFromCpuSbsReusePool(wantShape, DataType::FLOAT32, false);
+    if (fresh == nullptr) {
+      fresh = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+    }
+    plan->writeOutputSlot(outSi, fresh, "cpu-inline-elem-fast");
+    if (slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
+      resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+      auto& info = slotOwnership[outSi];
+      info.deviceId = fresh->dataBuffer()->deviceId();
+      info.ownership = BufferOwnership::SLOT_OWNED;
+      info.parentSlotIdx = -1;
+      info.dataBuffer = fresh->dataBuffer();
+    }
+    return fresh;
+  };
+
+  // Unary dense contiguous FP32 ops: leakyrelu, sin
+  if (slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 && slot.args.numDArgs == 0) {
+    if (c0 == 'l' && slot.ident.opName == "leakyrelu" &&
+        (slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr))) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
+          !shape::isDenseRowMajor(in0->shapeInfo())) {
+        return false;
+      }
+      NDArray* outArr = acquireDenseF32OutputLike(in0);
+      if (outArr == nullptr) return false;
+      const float alpha = (slot.args.numTArgs >= 1 && slot.args.tArgs != nullptr)
+                              ? static_cast<float>(slot.args.tArgs[0])
+                              : 0.01f;
+      sbsRunLeakyReluF32(static_cast<const float*>(in0->buffer()), static_cast<float*>(outArr->buffer()),
+                         alpha, in0->lengthOf());
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    if (c0 == 's' && slot.ident.opName == "sin" && slot.args.numTArgs == 0) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
+          !shape::isDenseRowMajor(in0->shapeInfo())) {
+        return false;
+      }
+      NDArray* outArr = acquireDenseF32OutputLike(in0);
+      if (outArr == nullptr) return false;
+      sbsRunSinF32(static_cast<const float*>(in0->buffer()), static_cast<float*>(outArr->buffer()),
+                   in0->lengthOf());
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    return false;
+  }
+
+  // Binary dense contiguous FP32 ops: add, multiply, subtract, divide
+  if (slot.wiring.numInputs == 2 && slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
+      slot.args.numDArgs == 0) {
+    const bool isAdd = (c0 == 'a' && slot.ident.opName == "add");
+    const bool isMul = (c0 == 'm' && slot.ident.opName == "multiply");
+    const bool isSub = (c0 == 's' && slot.ident.opName == "subtract");
+    const bool isDiv = (c0 == 'd' && slot.ident.opName == "divide");
+    if (!isAdd && !isMul && !isSub && !isDiv) return false;
+    NDArray* x = resolveInput(0);
+    NDArray* y = resolveInput(1);
+    if (x == nullptr || y == nullptr || x->isEmpty() || y->isEmpty() ||
+        x->dataType() != DataType::FLOAT32 || y->dataType() != DataType::FLOAT32 ||
+        !shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(y->shapeInfo())) {
+      return false;
+    }
+    if (x->isSameShape(y)) {
+      NDArray* outArr = acquireDenseF32OutputLike(x);
+      if (outArr == nullptr) return false;
+      if (isAdd) sd::ops::helpers::fusedAddContiguous(*x, *y, *outArr);
+      else if (isMul) sd::ops::helpers::fusedMultiplyContiguous(*x, *y, *outArr);
+      else if (isSub) sd::ops::helpers::fusedSubtractContiguous(*x, *y, *outArr);
+      else sd::ops::helpers::fusedDivideContiguous(*x, *y, *outArr);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    // Scalar broadcast (rank-0 or all-1 shape of length 1)
+    if (y->lengthOf() == 1 && y->rankOf() <= x->rankOf()) {
+      NDArray* outArr = acquireDenseF32OutputLike(x);
+      if (outArr == nullptr) return false;
+      const float sv = *static_cast<const float*>(y->buffer());
+      const SbsScalarBinOp op = isAdd ? SbsScalarBinOp::ADD
+                                      : (isMul ? SbsScalarBinOp::MUL
+                                               : (isSub ? SbsScalarBinOp::SUB : SbsScalarBinOp::DIV));
+      sbsRunScalarBinOpF32(static_cast<const float*>(x->buffer()), sv,
+                           static_cast<float*>(outArr->buffer()), x->lengthOf(), op);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    if (x->lengthOf() == 1 && x->rankOf() <= y->rankOf()) {
+      NDArray* outArr = acquireDenseF32OutputLike(y);
+      if (outArr == nullptr) return false;
+      const float sv = *static_cast<const float*>(x->buffer());
+      const SbsScalarBinOp op = isAdd ? SbsScalarBinOp::ADD
+                                      : (isMul ? SbsScalarBinOp::MUL
+                                               : (isSub ? SbsScalarBinOp::RSUB : SbsScalarBinOp::RDIV));
+      sbsRunScalarBinOpF32(static_cast<const float*>(y->buffer()), sv,
+                           static_cast<float*>(outArr->buffer()), y->lengthOf(), op);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    // 1D-last broadcast: y has length == x.sizeAt(-1) and all leading dims of y are 1
+    if (x->rankOf() >= 2 && y->rankOf() >= 1 && y->rankOf() <= x->rankOf() &&
+        y->lengthOf() == x->sizeAt(-1) && y->sizeAt(-1) == x->sizeAt(-1)) {
+      NDArray* outArr = acquireDenseF32OutputLike(x);
+      if (outArr == nullptr) return false;
+      if (isAdd) sd::ops::helpers::fusedAdd1DLast(*x, *y, *outArr);
+      else if (isMul) sd::ops::helpers::fusedMultiply1DLast(*x, *y, *outArr);
+      else if (isSub) sd::ops::helpers::fusedSubtract1DLast(*x, *y, *outArr);
+      else sd::ops::helpers::fusedDivide1DLast(*x, *y, *outArr);
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+  }
+  return false;
+}
+#endif
 #endif
 
 #ifdef SD_CUDA
@@ -5119,6 +5516,14 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                   externalArrays, numExt, s, /*updateOwnershipNow=*/true)) {
             continue;
           }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
+          if (allowDirectCpuDecodeOps && slot.wiring.numOutputs == 1 &&
+              tryExecuteCpuInlineElemFastSlot(
+                  this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
+                  dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, s)) {
+            continue;
+          }
+#endif
 #endif
           if (outArr != nullptr && slot.wiring.numOutputs == 1) {
 #if !defined(SD_TPU) && NOT_EXCLUDED(OP_matmul)
@@ -6846,6 +7251,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             /*updateOwnershipNow=*/(executeCount_ >= 2))) {
       return Status::OK;
     }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
+    if (cpuInlineViewMetaEligible &&
+        !sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() &&
+        !sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) &&
+        !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::EAGER_HELPER) &&
+        !sd::kernelspec::anyEpilogueOffered() &&
+        tryExecuteCpuInlineElemFastSlot(
+            this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
+            dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, targetSlotIdx)) {
+      return Status::OK;
+    }
+#endif
     const bool cpuDirectEligible =
         executeCount_ >= 2 &&
         seg.exec.executionCount >= 2 &&
@@ -7758,16 +8175,17 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   double sbsTotalUs = 0.0;
   if (sbsProfileTiming) sbsTopSteps.reserve(static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1));
 
-  // ── Fused CPU conv1d + epilogue (residual add OR LeakyReLU) in SBS & FunctionalReplay ─
-  // Mirrors TritonCpuGraphBackend's fused:conv1d_add / fused:conv1d_leakyrelu so
-  // jitMode=off / EMULATED_REPLAY (e.g. Piper HiFi-GAN & Kokoro vocoders on x86_64 and
-  // ARM64 Pi 4B) eliminates dead conv1d output DRAM write+read passes inside the L1/L2-hot
-  // fast_conv1d_s1_sgemm / fast_pointwise_sgemm tile epilogue.
-  auto tryRunSbsFusedConv1dEpilogue = [&](int sConv, int sPost, const char** outLabel) -> bool {
+  // ── Fused CPU conv1d + epilogue (add / leakyrelu / add+leakyrelu) in SBS & FunctionalReplay ─
+  // Mirrors TritonCpuGraphBackend's fused:conv1d_add / fused:conv1d_leakyrelu / fused:conv1d_add_leakyrelu
+  // so jitMode=off / EMULATED_REPLAY (e.g. Piper HiFi-GAN & Kokoro vocoders on x86_64 and
+  // ARM64 Pi 4B) eliminates dead conv1d & residual-add output DRAM write+read passes inside the
+  // L1/L2-hot fast_conv1d_s1_sgemm / fast_pointwise_sgemm tile epilogue.
+  auto tryRunSbsFusedConv1dEpilogue = [&](int sConv, int maxContig, int* outConsumed, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
     defined(HAVE_ONEDNN) && HAVE_ONEDNN
-    if (hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
-        sConv < seg.def.startSlot || sPost != sConv + 1 || sPost > seg.def.endSlot ||
+    const int sPost = sConv + 1;
+    if (hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ || maxContig < 2 ||
+        sConv < seg.def.startSlot || sPost > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -7819,6 +8237,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     int resSrc = 0;
     float leakyAlpha = 0.01f;
+    bool applyLeaky = postIsLeaky;
     if (postIsAdd) {
       if (wPost.numInputs != 2) return false;
       const int a0 = wPost.inputSourceIndices[0];
@@ -7879,6 +8298,33 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     if (tlUseCache.useCount[static_cast<size_t>(convOut)] != 1) return false;
 
+    // Optional 3rd slot: conv1d -> add -> leakyrelu (HiFi-GAN ResBlock2 dilation0 -> dilation1).
+    int consumed = 2;
+    int finalOutSi = postOut;
+    if (postIsAdd && maxContig >= 3 && sConv + 2 <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(postOut)] == 1) {
+      NativeSlot& leakySlot = slots_[sConv + 2];
+      if (!leakySlot.frozenConstantSlot() &&
+          !leakySlot.fusedChain.isFusedChainHead && !leakySlot.fusedChain.isFusedChainTail &&
+          !leakySlot.needsPrezero() && !leakySlot.hasDynamicOutputSize() &&
+          leakySlot.flags.ltEpilogueType == 0 && leakySlot.cf.controlFlowType == CF_NONE &&
+          leakySlot.ident.opName == "leakyrelu" &&
+          (contextPool_[sConv + 2] == nullptr || contextPool_[sConv + 2]->engine() == samediff::ENGINE_ANY) &&
+          leakySlot.wiring.numInputs == 1 && leakySlot.wiring.numOutputs == 1 &&
+          leakySlot.wiring.inputSourceIndices != nullptr && leakySlot.wiring.outputSlotIndices != nullptr &&
+          leakySlot.wiring.inputSourceIndices[0] == postOut) {
+        const int leakyOut = leakySlot.wiring.outputSlotIndices[0];
+        if (leakyOut >= 0 && leakyOut < totalOutputSlots_ && leakyOut != convOut && leakyOut != postOut) {
+          applyLeaky = true;
+          if (leakySlot.args.numTArgs >= 1 && leakySlot.args.tArgs != nullptr) {
+            leakyAlpha = static_cast<float>(leakySlot.args.tArgs[0]);
+          }
+          finalOutSi = leakyOut;
+          consumed = 3;
+        }
+      }
+    }
+
     NDArray* xArr = planSourceArray(wConv.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
     NDArray* wArr = planSourceArray(wConv.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
     NDArray* bArr = (wConv.numInputs == 3)
@@ -7913,13 +8359,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    NDArray* outArr = outputSlots_[postOut];
+    NDArray* outArr = outputSlots_[finalOutSi];
     if (outArr != nullptr) {
       const bool ownWritable =
           !outArr->isView() &&
           (slotOwnership_ == nullptr ||
-           slotOwnership_[postOut].ownership == BufferOwnership::SLOT_OWNED ||
-           slotOwnership_[postOut].ownership == BufferOwnership::WORKSPACE);
+           slotOwnership_[finalOutSi].ownership == BufferOwnership::SLOT_OWNED ||
+           slotOwnership_[finalOutSi].ownership == BufferOwnership::WORKSPACE);
       if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
           outArr->rankOf() != 3 || outArr->sizeAt(0) != bS || outArr->sizeAt(1) != oC ||
           outArr->sizeAt(2) != oW || !shape::isDenseRowMajor(outArr->shapeInfo())) {
@@ -7938,10 +8384,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (outArr == nullptr) {
         outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
       }
-      writeOutputSlot(postOut, outArr, postIsAdd ? "sbs-fused-conv1d-add" : "sbs-fused-conv1d-leakyrelu");
+      writeOutputSlot(finalOutSi, outArr,
+                      consumed == 3 ? "sbs-fused-conv1d-add-leakyrelu"
+                                    : (postIsAdd ? "sbs-fused-conv1d-add" : "sbs-fused-conv1d-leakyrelu"));
       if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
-        resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, postOut);
-        auto& info = slotOwnership_[postOut];
+        resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSi);
+        auto& info = slotOwnership_[finalOutSi];
         info.deviceId = outArr->dataBuffer()->deviceId();
         info.ownership = BufferOwnership::SLOT_OWNED;
         info.parentSlotIdx = -1;
@@ -7956,19 +8404,23 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     const bool ok = sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
         xArr, wArr, bArr, resArr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
-        /*applyLeakyRelu=*/postIsLeaky, leakyAlpha);
+        /*applyLeakyRelu=*/applyLeaky, leakyAlpha);
     if (!ok) return false;
     outArr->tickWriteHost();
-    dirtySlotGenerations_[postOut] = currentDirtyGeneration_;
+    dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
     convSlot.bumpGeneration();
     postSlot.bumpGeneration();
+    if (consumed == 3) slots_[sConv + 2].bumpGeneration();
+    if (outConsumed != nullptr) *outConsumed = consumed;
     if (outLabel != nullptr) {
-      *outLabel = postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu";
+      *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
+                                  : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
     }
     return true;
 #else
     (void)sConv;
-    (void)sPost;
+    (void)maxContig;
+    (void)outConsumed;
     (void)outLabel;
     return false;
 #endif
@@ -8893,22 +9345,35 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             }
           }
           if (call->commands != nullptr && myCmdIdx + 1 < call->commands->size()) {
-            const auto& nextCmd = (*call->commands)[myCmdIdx + 1];
+            int maxConvContig = 1;
+            const size_t convCap = std::min<size_t>(3, call->commands->size() - myCmdIdx);
+            for (size_t k = 1; k < convCap; ++k) {
+              const auto& c = (*call->commands)[myCmdIdx + k];
+              if (c.type != FunctionalReplayCommandType::EXECUTE_SLOT ||
+                  c.slotIndex != command.slotIndex + static_cast<int>(k)) {
+                break;
+              }
+              ++maxConvContig;
+            }
+            int consumedConv = 0;
             const char* fusedTag = "fused:conv1d_add";
-            if (nextCmd.type == FunctionalReplayCommandType::EXECUTE_SLOT &&
-                nextCmd.slotIndex == command.slotIndex + 1 &&
-                (*call->tryFusedConvEp)(command.slotIndex, nextCmd.slotIndex, &fusedTag)) {
-              call->skipUntilSlot = nextCmd.slotIndex;
+            if (maxConvContig >= 2 &&
+                (*call->tryFusedConvEp)(command.slotIndex, maxConvContig, &consumedConv, &fusedTag) &&
+                consumedConv >= 2) {
+              const int endSlot = command.slotIndex + consumedConv - 1;
+              call->skipUntilSlot = endSlot;
               if (opSanityEnabled(plan->diagnosticExecuteCount())) {
                 recordSlotOpSanity(
                     "FUNCTIONAL_REPLAY_FUSED_CONV_EP", call->segment->def.startSlot,
-                    nextCmd.slotIndex, plan->slots_, plan->outputSlots_,
+                    endSlot, plan->slots_, plan->outputSlots_,
                     plan->totalOutputSlots_, plan->diagnosticExecuteCount(),
                     call->captureActive);
               }
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
               if (call->reclaimAfterStep != nullptr) {
-                (*call->reclaimAfterStep)(nextCmd.slotIndex);
+                for (int s = command.slotIndex; s <= endSlot; ++s) {
+                  (*call->reclaimAfterStep)(s);
+                }
               }
 #endif
               if (call->profileTiming) {
@@ -9420,25 +9885,32 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // ── Fused CPU conv1d + epilogue (add / leakyrelu) (exec >= 0 live SBS / capture) ─
+    // ── Fused CPU conv1d + epilogue (add / leakyrelu / add+leakyrelu) (exec >= 0 live SBS / capture) ─
     const char* sbsFusedConvTag = "fused:conv1d_add";
-    if (stepIdx + 1 <= seg.def.endSlot && tryRunSbsFusedConv1dEpilogue(stepIdx, stepIdx + 1, &sbsFusedConvTag)) {
-      if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx) ||
-          !recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + 1)) {
-        DSP_DIAG(EXECUTE,
-                 "FUNCTIONAL_CAPTURE: failed to record fused conv1d epilogue slots %d-%d",
-                 stepIdx, stepIdx + 1);
-        return Status::BAD_GRAPH;
+    int consumedConv = 0;
+    const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
+    if (maxConvAvail >= 2 &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 3), &consumedConv, &sbsFusedConvTag) &&
+        consumedConv >= 2) {
+      for (int k = 0; k < consumedConv; ++k) {
+        if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
+          DSP_DIAG(EXECUTE,
+                   "FUNCTIONAL_CAPTURE: failed to record fused conv1d epilogue slots %d-%d",
+                   stepIdx, stepIdx + consumedConv - 1);
+          return Status::BAD_GRAPH;
+        }
       }
       if (opSanityEnabled(diagnosticExecuteCount())) {
         recordSlotOpSanity(
-            "SLOT_BY_SLOT_FUSED_CONV_EP", seg.def.startSlot, stepIdx + 1,
+            "SLOT_BY_SLOT_FUSED_CONV_EP", seg.def.startSlot, stepIdx + consumedConv - 1,
             slots_, outputSlots_, totalOutputSlots_, diagnosticExecuteCount(),
             streamIsCapturing);
       }
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
       if (reclaimCpuIntermediates) {
-        reclaimCpuIntermediatesAfterStep(stepIdx + 1);
+        for (int k = 0; k < consumedConv; ++k) {
+          reclaimCpuIntermediatesAfterStep(stepIdx + k);
+        }
       }
 #endif
       if (sbsProfileTiming) {
@@ -9452,7 +9924,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         ++agg.count;
         sbsTopSteps.push_back({fusedLabel, stepIdx, us});
       }
-      stepIdx += 2;
+      stepIdx += consumedConv;
       continue;
     }
 
