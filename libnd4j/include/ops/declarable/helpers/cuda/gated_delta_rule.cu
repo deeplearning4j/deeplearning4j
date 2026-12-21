@@ -38,8 +38,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
+#include <vector>
 
 namespace sd {
 namespace ops {
@@ -2892,6 +2895,99 @@ SD_KERNEL void gdnChunkScanMmaKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Persistent per-(device, stream) scratch slab for chunked GDN prefill.
+//
+// All chunked intermediates (workingState, workingStateOut, optional Q/K norm
+// buffers, Kt, U0, MU0, Qeff, lcg) are strictly ephemeral within a single
+// gatedDeltaRule call and strictly serialized along `stream`. Sharing one
+// persistent slab across every GDN layer in a captured CUDA graph avoids
+// bump-allocating ~230 MB x 48 layers = ~11 GB from tl_captureWorkspace and
+// works even on warm DSP disk-cache hits where the first call is already inside
+// stream capture (via cudaStreamCaptureModeRelaxed around cudaMalloc).
+// ---------------------------------------------------------------------------
+struct GdnChunkScratchKey {
+    int deviceId;
+    uintptr_t streamId;
+    bool operator==(const GdnChunkScratchKey& o) const {
+        return deviceId == o.deviceId && streamId == o.streamId;
+    }
+};
+
+struct GdnChunkScratchKeyHash {
+    size_t operator()(const GdnChunkScratchKey& k) const {
+        size_t h = std::hash<int>{}(k.deviceId);
+        h ^= std::hash<uintptr_t>{}(k.streamId) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        return h;
+    }
+};
+
+struct GdnChunkScratchSlot {
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    bool usedInCapture = false;
+    std::vector<void*> pinnedCaptureSlabs;
+};
+
+static inline size_t gdnAlign256(size_t n) {
+    return (n + 255ULL) & ~255ULL;
+}
+
+static void* acquireGdnChunkScratch(int deviceId, cudaStream_t stream, size_t neededBytes, bool capturing) {
+    if (neededBytes == 0) return nullptr;
+    const size_t alignedBytes = gdnAlign256(neededBytes);
+    const GdnChunkScratchKey key{deviceId, reinterpret_cast<uintptr_t>(stream)};
+    static std::mutex lock;
+    static std::unordered_map<GdnChunkScratchKey, GdnChunkScratchSlot, GdnChunkScratchKeyHash> slabs;
+    std::lock_guard<std::mutex> guard(lock);
+    auto& slot = slabs[key];
+    if (slot.ptr != nullptr && slot.bytes >= alignedBytes) {
+        if (capturing) slot.usedInCapture = true;
+        return slot.ptr;
+    }
+
+    cudaStreamCaptureMode prevMode = cudaStreamCaptureModeGlobal;
+    bool exchanged = false;
+    if (capturing) {
+        cudaStreamCaptureMode relaxed = cudaStreamCaptureModeRelaxed;
+        if (cudaThreadExchangeStreamCaptureMode(&relaxed) == cudaSuccess) {
+            prevMode = relaxed;
+            exchanged = true;
+        }
+    }
+
+    void* newPtr = nullptr;
+    cudaError_t err = cudaMalloc(&newPtr, alignedBytes);
+    if (err != cudaSuccess || newPtr == nullptr) {
+        if (err != cudaSuccess) {
+            DebugHelper::clearExpectedCudaErrorNoexcept(err, "acquireGdnChunkScratch");
+        }
+        newPtr = nullptr;
+    }
+
+    if (exchanged) {
+        cudaStreamCaptureMode restore = prevMode;
+        (void)cudaThreadExchangeStreamCaptureMode(&restore);
+    }
+    if (newPtr == nullptr) {
+        return nullptr;
+    }
+
+    if (slot.ptr != nullptr) {
+        if (slot.usedInCapture || capturing) {
+            // Never free a slab whose device address may be baked into an active CUDA graph.
+            slot.pinnedCaptureSlabs.push_back(slot.ptr);
+        } else {
+            (void)cudaStreamSynchronize(stream);
+            (void)cudaFree(slot.ptr);
+        }
+    }
+    slot.ptr = newPtr;
+    slot.bytes = alignedBytes;
+    slot.usedInCapture = capturing;
+    return slot.ptr;
+}
+
+// ---------------------------------------------------------------------------
 // Host launcher for chunked path
 // ---------------------------------------------------------------------------
 template<typename T>
@@ -2903,6 +2999,11 @@ static void launchGatedDeltaRuleChunked(
     const LongType* actualLenDevice,
     typename simdOps::AggregateType<T>::type* workingStateIn,
     typename simdOps::AggregateType<T>::type* workingStateOut,
+    typename simdOps::AggregateType<T>::type* d_Kt,
+    typename simdOps::AggregateType<T>::type* d_U0,
+    typename simdOps::AggregateType<T>::type* d_MU0,
+    typename simdOps::AggregateType<T>::type* d_Qeff,
+    typename simdOps::AggregateType<T>::type* d_lcg,
     T* out,
     LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
     LongType qkGroup, LongType qS0, LongType qS1, LongType qS2, LongType qS3,
@@ -2911,23 +3012,10 @@ static void launchGatedDeltaRuleChunked(
     LongType bS0, LongType bS1, LongType bS2,
     LongType gS0, LongType gS1, LongType gS2,
     LongType oS0, LongType oS1, LongType oS2, LongType oS3,
-    cudaStream_t stream,
-    PointersManager& manager)
+    cudaStream_t stream)
 {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType nC = (L + GDN_CHUNK - 1) / GDN_CHUNK;
-
-    // Intermediate scratch: stream-ordered allocations on the launch stream (capture workspace
-    // under capture), released when the caller's manager leaves scope.
-    const LongType scratch_elems_k = B * H * nC * GDN_CHUNK * Dk;
-    const LongType scratch_elems_v = B * H * nC * GDN_CHUNK * Dv;
-    const LongType scratch_elems_c = B * H * nC * GDN_CHUNK;  // lcg
-
-    AccT* d_Kt   = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_k * sizeof(AccT)));
-    AccT* d_U0   = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_v * sizeof(AccT)));
-    AccT* d_MU0  = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_v * sizeof(AccT)));
-    AccT* d_Qeff = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_k * sizeof(AccT)));
-    AccT* d_lcg  = reinterpret_cast<AccT*>(manager.allocateDevMem(scratch_elems_c * sizeof(AccT)));
 
     dim3 gridA(nC, B * H, 1);
     const dim3 intraDims = gatedDeltaNamedBlockDims("gdn_chunk", nC, 256, 256, 256);
@@ -3152,11 +3240,10 @@ static void gatedDeltaRuleFromArrays(
     // separately-populated scratch would stomp that correct result with the
     // pre-call snapshot. See the corresponding note at the end of the
     // sequential branch.
-    PointersManager manager(context, "gatedDeltaRule");
-
-    // The chunked (WY) prefill needs global scratch for its inter-kernel
-    // quantities and a promoted working state; the sequential path keeps the
-    // state in shared memory and allocates nothing (graph-capture safe).
+    // The chunked (WY) prefill uses a single persistent per-(device, stream)
+    // scratch slab shared across all GDN layers in a captured CUDA graph
+    // (0 bytes of tl_captureWorkspace); the sequential path keeps the state in
+    // shared memory and allocates nothing.
     const size_t chunkIntraSharedMemory =
         (4 * GDN_CHUNK + GDN_CHUNK * (GDN_CHUNK + 1) + 2 * GDN_CHUNK * 36) * sizeof(AccT);
     const size_t chunkScanSharedMemory =
@@ -3258,17 +3345,61 @@ static void gatedDeltaRuleFromArrays(
         gdrTraceLastStream = (void*)*stream;
     }
 
+    void* chunkSlab = nullptr;
+    size_t stateRegionBytes = 0;
+    size_t qkNormRegionBytes = 0;
+    size_t ktRegionBytes = 0;
+    size_t u0RegionBytes = 0;
+    size_t mu0RegionBytes = 0;
+    size_t qeffRegionBytes = 0;
+    size_t lcgRegionBytes = 0;
     if (useChunked) {
-        // This branch owns its own recurrent-state scratch end to end (allocate,
-        // seed from stateIn or zero, hand to the chunked launch, store back
-        // through the same commit-flag-aware target as the sequential kernel,
-        // then free) — see the manager comment above for why the sequential
-        // path below needs none of this.
-        AccT* workingState = reinterpret_cast<AccT*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(stateBytes, deviceId, *stream));
-        if (workingState == nullptr) {
-            THROW_EXCEPTION("gatedDeltaRule: recurrent state allocation failed");
+        const LongType nC = (L + GDN_CHUNK - 1) / GDN_CHUNK;
+        stateRegionBytes = gdnAlign256(stateBytes);
+        if (qkNormEps >= 0.0) {
+            const LongType H_qk = Q->sizeAt(2);
+            qkNormRegionBytes = gdnAlign256(static_cast<size_t>(B * L * H_qk * D_k) * sizeof(T));
         }
+        ktRegionBytes   = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_k) * sizeof(AccT));
+        u0RegionBytes   = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_v) * sizeof(AccT));
+        mu0RegionBytes  = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_v) * sizeof(AccT));
+        qeffRegionBytes = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_k) * sizeof(AccT));
+        lcgRegionBytes  = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK) * sizeof(AccT));
+        const size_t totalSlabBytes =
+            2ULL * stateRegionBytes + 2ULL * qkNormRegionBytes
+            + ktRegionBytes + u0RegionBytes + mu0RegionBytes + qeffRegionBytes + lcgRegionBytes;
+        chunkSlab = acquireGdnChunkScratch(
+            deviceId, *stream, totalSlabBytes, DebugHelper::streamIsBeingCaptured(stream));
+    }
+
+    if (useChunked && chunkSlab != nullptr) {
+        // Slice all strictly ephemeral chunked intermediates out of the single
+        // persistent per-(device, stream) slab (256-byte aligned, zero capture
+        // workspace consumption across all layers in a merged CUDA graph).
+        char* slabCursor = static_cast<char*>(chunkSlab);
+        AccT* workingState = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += stateRegionBytes;
+        AccT* workingStateOut = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += stateRegionBytes;
+
+        T* qNormBuf = nullptr;
+        T* kNormBuf = nullptr;
+        if (qkNormEps >= 0.0) {
+            qNormBuf = reinterpret_cast<T*>(slabCursor);
+            slabCursor += qkNormRegionBytes;
+            kNormBuf = reinterpret_cast<T*>(slabCursor);
+            slabCursor += qkNormRegionBytes;
+        }
+        AccT* d_Kt = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += ktRegionBytes;
+        AccT* d_U0 = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += u0RegionBytes;
+        AccT* d_MU0 = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += mu0RegionBytes;
+        AccT* d_Qeff = reinterpret_cast<AccT*>(slabCursor);
+        slabCursor += qeffRegionBytes;
+        AccT* d_lcg = reinterpret_cast<AccT*>(slabCursor);
+
         // The state seed and the state store share one named geometry over stateElems (validated by the public entry).
         const dim3 stateCopyDims = gdnStateCopyDims(stateElems);
         if (stateIn != nullptr) {
@@ -3283,37 +3414,16 @@ static void gatedDeltaRuleFromArrays(
                 THROW_EXCEPTION(msg.c_str());
             }
         }
-        AccT* workingStateOut = reinterpret_cast<AccT*>(
-            sd::memory::CudaMemoryPool::getInstance().allocate(
-                stateElems * sizeof(AccT), deviceId, *stream));
 
         const T* qChunkPtr = reinterpret_cast<const T*>(Q->specialBuffer());
         const T* kChunkPtr = reinterpret_cast<const T*>(K->specialBuffer());
         LongType qChunkS0 = Q->strideAt(0), qChunkS1 = Q->strideAt(1), qChunkS2 = Q->strideAt(2), qChunkS3 = Q->strideAt(3);
         LongType kChunkS0 = K->strideAt(0), kChunkS1 = K->strideAt(1), kChunkS2 = K->strideAt(2), kChunkS3 = K->strideAt(3);
-        T* qNormBuf = nullptr;
-        T* kNormBuf = nullptr;
         if (qkNormEps >= 0.0) {
             const LongType H_qk = Q->sizeAt(2);
             const LongType qkRows = B * L * H_qk;
-            const size_t qkBytes = static_cast<size_t>(qkRows * D_k) * sizeof(T);
-            qNormBuf = reinterpret_cast<T*>(
-                sd::memory::CudaMemoryPool::getInstance().allocate(qkBytes, deviceId, *stream));
-            kNormBuf = reinterpret_cast<T*>(
-                sd::memory::CudaMemoryPool::getInstance().allocate(qkBytes, deviceId, *stream));
-            if (qNormBuf == nullptr || kNormBuf == nullptr) {
-                if (qNormBuf != nullptr) sd::memory::CudaMemoryPool::getInstance().free(qNormBuf, deviceId, *stream);
-                if (kNormBuf != nullptr) sd::memory::CudaMemoryPool::getInstance().free(kNormBuf, deviceId, *stream);
-                sd::memory::CudaMemoryPool::getInstance().free(workingStateOut, deviceId, *stream);
-                sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
-                THROW_EXCEPTION("gatedDeltaRule: Q/K norm scratch allocation failed");
-            }
             const dim3 normDims = getGridStrideLaunchDims("gdn_state_copy", qkRows * 32);
             if (normDims.y < 32 || (normDims.y % 32) != 0) {
-                sd::memory::CudaMemoryPool::getInstance().free(kNormBuf, deviceId, *stream);
-                sd::memory::CudaMemoryPool::getInstance().free(qNormBuf, deviceId, *stream);
-                sd::memory::CudaMemoryPool::getInstance().free(workingStateOut, deviceId, *stream);
-                sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
                 THROW_EXCEPTION("gdn_state_copy: block must be a multiple of 32 for Q/K norm");
             }
             gdnNormalizeQkPairKernel<T><<<normDims.x, normDims.y, normDims.z, *stream>>>(
@@ -3344,6 +3454,7 @@ static void gatedDeltaRuleFromArrays(
             dtBiasDevice, dtBiasS0, ssmADevice, ssmAS0,
             actualLen != nullptr ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
             workingState, workingStateOut,
+            d_Kt, d_U0, d_MU0, d_Qeff, d_lcg,
             reinterpret_cast<T*>(output->specialBuffer()),
             B, L, H, D_k, D_v,
             qkGroup, qChunkS0, qChunkS1, qChunkS2, qChunkS3,
@@ -3352,10 +3463,7 @@ static void gatedDeltaRuleFromArrays(
             beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
             gate->strideAt(0), gate->strideAt(1), gate->strideAt(2),
             output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-            *stream, manager);
-
-        if (kNormBuf != nullptr) sd::memory::CudaMemoryPool::getInstance().free(kNormBuf, deviceId, *stream);
-        if (qNormBuf != nullptr) sd::memory::CudaMemoryPool::getInstance().free(qNormBuf, deviceId, *stream);
+            *stream);
 
         // storeStateKernel (not a plain convertStateKernel copy): the chunked
         // path's final store must honor the same in-place commit rule as the
@@ -3365,9 +3473,6 @@ static void gatedDeltaRuleFromArrays(
         storeStateKernel<AccT, T><<<stateCopyDims.x, stateCopyDims.y, stateCopyDims.z, *stream>>>(
             workingStateOut, stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
             reinterpret_cast<T*>(stateOut->specialBuffer()), commitFlagDevice, stateElems);
-
-        sd::memory::CudaMemoryPool::getInstance().free(workingStateOut, deviceId, *stream);
-        sd::memory::CudaMemoryPool::getInstance().free(workingState, deviceId, *stream);
     } else {
         launchGatedDeltaRule<T>(
             reinterpret_cast<const T*>(Q->specialBuffer()),

@@ -24,11 +24,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
+import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -534,6 +540,121 @@ public class TestGdnChunkedPrefill {
                 Arguments.of(DataType.BFLOAT16, 256, 150, 202615L),
                 Arguments.of(DataType.BFLOAT16, 128,  35, 202616L)
         );
+    }
+
+    /**
+     * Regression test for CUDA graph capture + replay across multiple stacked chunked GDN prefill
+     * layers with actualLen masking (Qwen3.8-27B geometry: H=48, H_qk=16, Dk=128, Dv=128, L=512).
+     * 6 layers x ~58 MB = ~348 MB would exhaust tl_captureWorkspace if chunked scratch were
+     * bump-allocated per layer; all layers must share the persistent per-(device, stream) slab
+     * and replay accurately when actualLen changes dynamically on the captured graph.
+     */
+    @Test
+    public void testMultiLayerChunkedPrefillDspCaptureAndReplayWithActualLen() {
+        boolean prevDsp = InferenceSession.isDynamicShapePlanEnabled();
+        String prevProp = System.getProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+        System.setProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, "true");
+        InferenceSession.setDynamicShapePlanEnabled(true);
+
+        final int layers = 6;
+        final int B = 1, L = 512, H = 48, Hqk = 16, Dk = 128, Dv = 128;
+        final int partialActive = 300;
+        Nd4j.getRandom().setSeed(202623L);
+        INDArray q = Nd4j.randn(DataType.FLOAT, B, L, Hqk, Dk).muli(0.02f);
+        INDArray k = Nd4j.randn(DataType.FLOAT, B, L, Hqk, Dk).muli(0.02f);
+        INDArray v = Nd4j.randn(DataType.FLOAT, B, L, H, Dv).muli(0.05f);
+        INDArray beta = Nd4j.rand(DataType.FLOAT, B, L, H).muli(0.5f);
+        INDArray gate = Nd4j.randn(DataType.FLOAT, B, L, H).muli(0.2f).subi(0.4f);
+        INDArray stateIn = Nd4j.randn(DataType.FLOAT, B, H, Dk, Dv).muli(0.01f);
+
+        // Eager reference for both full (L=512) and partial (active=300) stacked 6-layer execution.
+        INDArray refFullV = v.dup();
+        INDArray refFullState = stateIn.dup();
+        INDArray refPartV = v.dup();
+        INDArray refPartState = stateIn.dup();
+        INDArray fullLenRef = Nd4j.scalar(DataType.INT64, (long) L);
+        INDArray partLenRef = Nd4j.scalar(DataType.INT64, (long) partialActive);
+        for (int i = 0; i < layers; i++) {
+            INDArray[] rf = Nd4j.exec(new GatedDeltaRule(q, k, refFullV, beta, gate, refFullState, fullLenRef));
+            refFullV = rf[0];
+            refFullState = rf[1];
+            INDArray[] rp = Nd4j.exec(new GatedDeltaRule(q, k, refPartV, beta, gate, refPartState, partLenRef));
+            refPartV = rp[0];
+            refPartState = rp[1];
+        }
+
+        SameDiff sd = SameDiff.create();
+        try {
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            SDVariable qVar = sd.placeHolder("q", DataType.FLOAT, B, L, Hqk, Dk);
+            SDVariable kVar = sd.placeHolder("k", DataType.FLOAT, B, L, Hqk, Dk);
+            SDVariable vVar = sd.placeHolder("v", DataType.FLOAT, B, L, H, Dv);
+            SDVariable betaVar = sd.placeHolder("beta", DataType.FLOAT, B, L, H);
+            SDVariable gateVar = sd.placeHolder("gate", DataType.FLOAT, B, L, H);
+            SDVariable stateVar = sd.placeHolder("state_in", DataType.FLOAT, B, H, Dk, Dv);
+            SDVariable lenVar = sd.placeHolder("actual_len", DataType.INT64);
+
+            SDVariable curV = vVar;
+            SDVariable curState = stateVar;
+            for (int i = 0; i < layers; i++) {
+                SDVariable[] out = new GatedDeltaRule(
+                        sd, qVar, kVar, curV, betaVar, gateVar, curState, lenVar).outputVariables();
+                curV = out[0];
+                curState = out[1];
+            }
+            sd.updateVariableNameAndReference(curV, "gdr_stack_out");
+            sd.updateVariableNameAndReference(curState, "gdr_stack_state");
+            sd.setOutputs("gdr_stack_out", "gdr_stack_state");
+
+            INDArray actualLen = Nd4j.scalar(DataType.INT64, (long) L);
+            Map<String, INDArray> inputs = new LinkedHashMap<>();
+            inputs.put("q", q);
+            inputs.put("k", k);
+            inputs.put("v", v);
+            inputs.put("beta", beta);
+            inputs.put("gate", gate);
+            inputs.put("state_in", stateIn);
+            inputs.put("actual_len", actualLen);
+
+            // Exec 1: warmup + freeze shapes
+            Map<String, INDArray> r1 = sd.output(inputs, "gdr_stack_out", "gdr_stack_state");
+            InferenceSession session = sd.getOrCreateSession();
+            assertNotNull(session.getDynamicShapePlanExecutor());
+            session.getDynamicShapePlanExecutor().setShapesFrozen(true);
+
+            // Exec 2 + 3: CUDA graph capture & replay at full length (actualLen = 512)
+            Map<String, INDArray> r2 = sd.output(inputs, "gdr_stack_out", "gdr_stack_state");
+            Map<String, INDArray> r3 = sd.output(inputs, "gdr_stack_out", "gdr_stack_state");
+            assertFalse(r3.get("gdr_stack_out").isNaN().any(), "DSP captured full output contains NaN");
+            assertFalse(r3.get("gdr_stack_state").isNaN().any(), "DSP captured full state contains NaN");
+            double fullOutErr = relErr(r3.get("gdr_stack_out"), refFullV);
+            double fullStErr = relErr(r3.get("gdr_stack_state"), refFullState);
+            System.out.printf("[DSP 6xGDN L=%d full=%d] outRelErr=%.2e stRelErr=%.2e%n",
+                    L, L, fullOutErr, fullStErr);
+            assertEquals(0.0, fullOutErr, 1e-4, "DSP 6xGDN full output relErr=" + fullOutErr);
+            assertEquals(0.0, fullStErr, 1e-4, "DSP 6xGDN full state relErr=" + fullStErr);
+
+            // Exec 4: Replay the SAME captured CUDA graph with dynamically updated actualLen = 300
+            actualLen.assign(partialActive);
+            Map<String, INDArray> r4 = sd.output(inputs, "gdr_stack_out", "gdr_stack_state");
+            assertFalse(r4.get("gdr_stack_out").isNaN().any(), "DSP captured partial output contains NaN");
+            assertFalse(r4.get("gdr_stack_state").isNaN().any(), "DSP captured partial state contains NaN");
+            double partOutErr = relErr(r4.get("gdr_stack_out"), refPartV);
+            double partStErr = relErr(r4.get("gdr_stack_state"), refPartState);
+            System.out.printf("[DSP 6xGDN L=%d active=%d] outRelErr=%.2e stRelErr=%.2e%n",
+                    L, partialActive, partOutErr, partStErr);
+            assertEquals(0.0, partOutErr, 1e-4, "DSP 6xGDN partial output relErr=" + partOutErr);
+            assertEquals(0.0, partStErr, 1e-4, "DSP 6xGDN partial state relErr=" + partStErr);
+        } finally {
+            sd.close();
+            InferenceSession.setDynamicShapePlanEnabled(prevDsp);
+            if (prevProp == null) {
+                System.clearProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+            } else {
+                System.setProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, prevProp);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
