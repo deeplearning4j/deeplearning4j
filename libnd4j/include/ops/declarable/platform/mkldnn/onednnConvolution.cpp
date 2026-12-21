@@ -1944,8 +1944,13 @@ static __attribute__((target("avx2"))) void conv1dEpilogueRowAvx2F32_(
       v1 = _mm256_div_ps(v1, vScale);
     }
     if constexpr (HasLeaky) {
-      v0 = _mm256_blendv_ps(v0, _mm256_mul_ps(v0, vAlpha), _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ));
-      v1 = _mm256_blendv_ps(v1, _mm256_mul_ps(v1, vAlpha), _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ));
+      if (leakyAlpha == 0.0f) {
+        v0 = _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ));
+        v1 = _mm256_blendv_ps(v1, vZero, _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ));
+      } else {
+        v0 = _mm256_blendv_ps(v0, _mm256_mul_ps(v0, vAlpha), _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ));
+        v1 = _mm256_blendv_ps(v1, _mm256_mul_ps(v1, vAlpha), _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ));
+      }
     }
     _mm256_storeu_ps(dst + j, v0);
     _mm256_storeu_ps(dst + j + 8, v1);
@@ -1959,7 +1964,9 @@ static __attribute__((target("avx2"))) void conv1dEpilogueRowAvx2F32_(
     if constexpr (ScaleMode == 1) v = _mm256_mul_ps(v, vScale);
     else if constexpr (ScaleMode == 2) v = _mm256_div_ps(v, vScale);
     if constexpr (HasLeaky) {
-      v = _mm256_blendv_ps(v, _mm256_mul_ps(v, vAlpha), _mm256_cmp_ps(v, vZero, _CMP_LT_OQ));
+      v = (leakyAlpha == 0.0f)
+              ? _mm256_blendv_ps(v, vZero, _mm256_cmp_ps(v, vZero, _CMP_LT_OQ))
+              : _mm256_blendv_ps(v, _mm256_mul_ps(v, vAlpha), _mm256_cmp_ps(v, vZero, _CMP_LT_OQ));
     }
     _mm256_storeu_ps(dst + j, v);
   }
@@ -1972,7 +1979,7 @@ static __attribute__((target("avx2"))) void conv1dEpilogueRowAvx2F32_(
     if constexpr (ScaleMode == 1) v *= scaleVal;
     else if constexpr (ScaleMode == 2) v /= scaleVal;
     if constexpr (HasLeaky) {
-      if (v < 0.0f) v *= leakyAlpha;
+      if (v < 0.0f) v = (leakyAlpha == 0.0f) ? 0.0f : (v * leakyAlpha);
     }
     dst[j] = v;
   }
@@ -2014,8 +2021,13 @@ static inline void conv1dEpilogueRowNeonF32_(
       v1 = vdivq_f32(v1, vScale);
     }
     if constexpr (HasLeaky) {
-      v0 = vbslq_f32(vcltq_f32(v0, vZero), vmulq_f32(v0, vAlpha), v0);
-      v1 = vbslq_f32(vcltq_f32(v1, vZero), vmulq_f32(v1, vAlpha), v1);
+      if (leakyAlpha == 0.0f) {
+        v0 = vbslq_f32(vcltq_f32(v0, vZero), vZero, v0);
+        v1 = vbslq_f32(vcltq_f32(v1, vZero), vZero, v1);
+      } else {
+        v0 = vbslq_f32(vcltq_f32(v0, vZero), vmulq_f32(v0, vAlpha), v0);
+        v1 = vbslq_f32(vcltq_f32(v1, vZero), vmulq_f32(v1, vAlpha), v1);
+      }
     }
     vst1q_f32(dst + j, v0);
     vst1q_f32(dst + j + 4, v1);
@@ -2029,7 +2041,8 @@ static inline void conv1dEpilogueRowNeonF32_(
     if constexpr (ScaleMode == 1) v = vmulq_f32(v, vScale);
     else if constexpr (ScaleMode == 2) v = vdivq_f32(v, vScale);
     if constexpr (HasLeaky) {
-      v = vbslq_f32(vcltq_f32(v, vZero), vmulq_f32(v, vAlpha), v);
+      v = (leakyAlpha == 0.0f) ? vbslq_f32(vcltq_f32(v, vZero), vZero, v)
+                               : vbslq_f32(vcltq_f32(v, vZero), vmulq_f32(v, vAlpha), v);
     }
     vst1q_f32(dst + j, v);
   }
@@ -2042,7 +2055,7 @@ static inline void conv1dEpilogueRowNeonF32_(
     if constexpr (ScaleMode == 1) v *= scaleVal;
     else if constexpr (ScaleMode == 2) v /= scaleVal;
     if constexpr (HasLeaky) {
-      if (v < 0.0f) v *= leakyAlpha;
+      if (v < 0.0f) v = (leakyAlpha == 0.0f) ? 0.0f : (v * leakyAlpha);
     }
     dst[j] = v;
   }
@@ -2085,7 +2098,7 @@ static inline void conv1dEpilogueTileSpecF32_(const float* srcPanel, LongType sr
       if constexpr (ScaleMode == 1) v *= scaleVal;
       else if constexpr (ScaleMode == 2) v /= scaleVal;
       if constexpr (HasLeaky) {
-        if (v < 0.0f) v *= leakyAlpha;
+        if (v < 0.0f) v = (leakyAlpha == 0.0f) ? 0.0f : (v * leakyAlpha);
       }
       dstRow[j] = v;
     }
@@ -2202,7 +2215,7 @@ static void conv1dEpilogueTileDispatchF32_(const float* srcPanel, LongType srcRo
       if (r3 != nullptr) v += r3[j];
       if (postScaleMode == 1) v *= postScaleVal;
       else if (postScaleMode == 2) v /= postScaleVal;
-      if (applyLeakyRelu && v < 0.0f) v *= leakyAlpha;
+      if (applyLeakyRelu && v < 0.0f) v = (leakyAlpha == 0.0f) ? 0.0f : (v * leakyAlpha);
       dstRow[j] = v;
     }
   }

@@ -3109,6 +3109,12 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
   }
 }
 
+namespace ops {
+namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongType start, LongType stop);
+}  // namespace helpers
+}  // namespace ops
+
 namespace detail {
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
@@ -3125,6 +3131,28 @@ static __attribute__((target("avx2"))) void mmulAddBiasTileAvx2F32_(
       _mm256_storeu_ps(row + j, _mm256_add_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(bTile + j)));
     }
     for (; j < nLen; ++j) row[j] += bTile[j];
+  }
+}
+
+static __attribute__((target("avx2"))) void mmulReluTileAvx2F32_(
+    float* __restrict cTile, LongType ldc, LongType mLen, LongType nLen) {
+  const __m256 vZero = _mm256_setzero_ps();
+  for (LongType i = 0; i < mLen; ++i) {
+    float* __restrict row = cTile + i * ldc;
+    LongType j = 0;
+    for (; j + 16 <= nLen; j += 16) {
+      __m256 v0 = _mm256_loadu_ps(row + j);
+      __m256 v1 = _mm256_loadu_ps(row + j + 8);
+      _mm256_storeu_ps(row + j, _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ)));
+      _mm256_storeu_ps(row + j + 8, _mm256_blendv_ps(v1, vZero, _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ)));
+    }
+    for (; j + 8 <= nLen; j += 8) {
+      __m256 v0 = _mm256_loadu_ps(row + j);
+      _mm256_storeu_ps(row + j, _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ)));
+    }
+    for (; j < nLen; ++j) {
+      if (row[j] < 0.0f) row[j] = 0.0f;
+    }
   }
 }
 #endif
@@ -3145,12 +3173,37 @@ static void mmulAddBiasTileF32_(
   }
 }
 
-// Zero-allocation fused FP32 xw_plus_b (x @ w + bias) on CPU spin pools:
-// - M == 1 (rank 2 [1, K] or rank 3 [1, 1, K]): routes through MmulM1SpinPool_ + inline AVX2/NEON bias add.
-// - M >= 2 (rank 2 [M, K] or rank 3 [B, S, K]): fuses bias add into each worker's L1-hot (mTile x nTile)
-//   SGEMM output tile right after fastSingleThreadSgemmF32, eliminating evalShapeForMatmul heap allocations
-//   and separate fusedAdd1DLast passes (72x ALBERT + 73x AdaIN projections in Kokoro).
-SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB) {
+static void mmulApplyPostActTileF32_(
+    float* __restrict cTile, LongType ldc, LongType mLen, LongType nLen, int postAct) {
+  if (postAct == 1) {
+    for (LongType i = 0; i < mLen; ++i) {
+      float* row = cTile + i * ldc;
+      sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(row, row, 0, nLen);
+    }
+  } else if (postAct == 2) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+    static const bool hasAvx2 = __builtin_cpu_supports("avx2");
+    if (hasAvx2) {
+      mmulReluTileAvx2F32_(cTile, ldc, mLen, nLen);
+      return;
+    }
+#endif
+    for (LongType i = 0; i < mLen; ++i) {
+      float* __restrict row = cTile + i * ldc;
+      for (LongType j = 0; j < nLen; ++j) {
+        if (row[j] < 0.0f) row[j] = 0.0f;
+      }
+    }
+  }
+}
+
+// Zero-allocation fused FP32 xw_plus_b (x @ w + bias [+ precise_gelu | relu]) on CPU spin pools:
+// - M == 1 (rank 2 [1, K] or rank 3 [1, 1, K]): routes through MmulM1SpinPool_ + inline AVX2/NEON bias + act.
+// - M >= 2 (rank 2 [M, K] or rank 3 [B, S, K]): fuses bias + optional activation into each worker's L1-hot
+//   (mTile x nTile) SGEMM output tile right after fastSingleThreadSgemmF32, eliminating evalShapeForMatmul
+//   heap allocations and separate bias/activation passes (72x ALBERT + 73x AdaIN projections in Kokoro).
+SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
+    NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB, int postAct) {
 #if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
   if (sd::graph::dspHasDeviceMemory() || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) {
     return false;
@@ -3212,6 +3265,7 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* b
     const LongType cNStride = (xRank == 2) ? z->strideAt(1) : z->strideAt(2);
     if (tryCpuM1SpinGemvF32_(x, w, z, transB, K, N, aKStride, cNStride)) {
       mmulAddBiasTileF32_(zPtr, N, biasPtr, 1, N);
+      if (postAct != 0) mmulApplyPostActTileF32_(zPtr, N, 1, N, postAct);
       return true;
     }
   }
@@ -3287,6 +3341,7 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* b
         return;
       }
       mmulAddBiasTileF32_(cTile, ldc, biasPtr + n0, mLen, nLen);
+      if (postAct != 0) mmulApplyPostActTileF32_(cTile, ldc, mLen, nLen, postAct);
     }
   };
 
@@ -3317,8 +3372,9 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* b
   if (logTiming) {
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     DSP_DIAG(TIMING,
-             "mmul_matmul_detail path=spin_sgemm_bias trans=(%c,%c) B=1 M=%lld N=%lld K=%lld "
+             "mmul_matmul_detail path=%s trans=(%c,%c) B=1 M=%lld N=%lld K=%lld "
              "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d total_us=%.1f",
+             postAct == 1 ? "spin_sgemm_bias_gelu" : (postAct == 2 ? "spin_sgemm_bias_relu" : "spin_sgemm_bias"),
              effTransA, effTransB, static_cast<long long>(M), static_cast<long long>(N),
              static_cast<long long>(K), static_cast<long long>(lda), static_cast<long long>(ldb),
              static_cast<long long>(ldc), static_cast<long long>(mTile), static_cast<long long>(totalTasks),
@@ -3331,8 +3387,13 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* b
   (void)bias;
   (void)z;
   (void)transB;
+  (void)postAct;
   return false;
 #endif
+}
+
+SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB) {
+  return tryRunCpuSpinMatmulBiasActF32(x, w, bias, z, transB, 0);
 }
 
 }  // namespace detail

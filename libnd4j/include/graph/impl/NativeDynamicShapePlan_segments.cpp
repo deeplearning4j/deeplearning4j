@@ -153,6 +153,7 @@ bool tryRunOneDnnFast1dDeconvWithLeakyOutF32(NDArray* x, NDArray* w, NDArray* bi
 }  // namespace ops
 namespace detail {
 SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB);
+SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB, int postAct);
 }  // namespace detail
 }  // namespace sd
 
@@ -2172,6 +2173,231 @@ static void sbsRunCompareOrBoolBroadcastRows(
   runRows(0, numRows);
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2"))) static void sbsReluRangeAvx2F32_(
+    const float* x, float* z, sd::LongType start, sd::LongType stop) {
+  const __m256 vZero = _mm256_setzero_ps();
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ)));
+    _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(v1, vZero, _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ)));
+  }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = (v < 0.0f) ? 0.0f : v;
+  }
+}
+
+__attribute__((target("avx2"))) static void sbsCastBoolToF32Avx2_(
+    const uint8_t* x, float* z, sd::LongType start, sd::LongType stop) {
+  const __m256i vZeroI = _mm256_setzero_si256();
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(x + i));
+    const __m256i i32 = _mm256_cvtepu8_epi32(b8);
+    const __m256i isZero = _mm256_cmpeq_epi32(i32, vZeroI);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(vOne, vZero, _mm256_castsi256_ps(isZero)));
+  }
+  for (; i < stop; ++i) z[i] = (x[i] != 0) ? 1.0f : 0.0f;
+}
+
+__attribute__((target("avx2"))) static void sbsCastI32ToF32Avx2_(
+    const int32_t* x, float* z, sd::LongType start, sd::LongType stop) {
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i))));
+    _mm256_storeu_ps(z + i + 8, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i + 8))));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_cvtepi32_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + i))));
+  }
+  for (; i < stop; ++i) z[i] = static_cast<float>(x[i]);
+}
+
+template <bool XScalar, bool YScalar>
+__attribute__((target("avx2"))) static void sbsWhereF32Avx2_(
+    const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z,
+    sd::LongType start, sd::LongType stop) {
+  const __m256i vZeroI = _mm256_setzero_si256();
+  const __m256 vXS = _mm256_set1_ps(xS);
+  const __m256 vYS = _mm256_set1_ps(yS);
+  sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cond + i));
+    const __m256i isFalse = _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(b8), vZeroI);
+    const __m256 xv = XScalar ? vXS : _mm256_loadu_ps(x + i);
+    const __m256 yv = YScalar ? vYS : _mm256_loadu_ps(y + i);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(xv, yv, _mm256_castsi256_ps(isFalse)));
+  }
+  for (; i < stop; ++i) {
+    z[i] = (cond[i] != 0) ? (XScalar ? xS : x[i]) : (YScalar ? yS : y[i]);
+  }
+}
+#elif defined(__aarch64__)
+static void sbsReluRangeNeonF32_(const float* x, float* z, sd::LongType start, sd::LongType stop) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  sd::LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    const float32x4_t v1 = vld1q_f32(x + i + 4);
+    vst1q_f32(z + i, vbslq_f32(vcltq_f32(v0, vZero), vZero, v0));
+    vst1q_f32(z + i + 4, vbslq_f32(vcltq_f32(v1, vZero), vZero, v1));
+  }
+  for (; i + 4 <= stop; i += 4) {
+    const float32x4_t v0 = vld1q_f32(x + i);
+    vst1q_f32(z + i, vbslq_f32(vcltq_f32(v0, vZero), vZero, v0));
+  }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = (v < 0.0f) ? 0.0f : v;
+  }
+}
+#endif
+
+static void sbsRunReluF32(const float* x, float* z, sd::LongType len) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      sbsReluRangeAvx2F32_(x, z, s, e);
+      return;
+    }
+#elif defined(__aarch64__)
+    sbsReluRangeNeonF32_(x, z, s, e);
+    return;
+#endif
+    for (sd::LongType i = s; i < e; ++i) {
+      const float v = x[i];
+      z[i] = (v < 0.0f) ? 0.0f : v;
+    }
+  };
+  if (len >= 65536) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 32768));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+static void sbsRunWhereF32(const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z,
+                           sd::LongType len, bool xScalar, bool yScalar) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#endif
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2 && (e - s) >= 8) {
+      if (!xScalar && !yScalar) sbsWhereF32Avx2_<false, false>(cond, x, y, xS, yS, z, s, e);
+      else if (xScalar && !yScalar) sbsWhereF32Avx2_<true, false>(cond, x, y, xS, yS, z, s, e);
+      else if (!xScalar && yScalar) sbsWhereF32Avx2_<false, true>(cond, x, y, xS, yS, z, s, e);
+      else sbsWhereF32Avx2_<true, true>(cond, x, y, xS, yS, z, s, e);
+      return;
+    }
+#endif
+    for (sd::LongType i = s; i < e; ++i) {
+      z[i] = (cond[i] != 0) ? (xScalar ? xS : x[i]) : (yScalar ? yS : y[i]);
+    }
+  };
+  if (len >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+template <typename SrcT, typename DstT>
+static void sbsRunCastDense(const void* src, void* dst, sd::LongType len) {
+  if (len <= 0) return;
+  const auto* sp = static_cast<const SrcT*>(src);
+  auto* dp = static_cast<DstT*>(dst);
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+    if constexpr (std::is_same<SrcT, DstT>::value) {
+      std::memcpy(dp + s, sp + s, static_cast<size_t>(e - s) * sizeof(DstT));
+      return;
+    }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if constexpr (std::is_same<SrcT, uint8_t>::value && std::is_same<DstT, float>::value) {
+      static const bool useAvx2 = __builtin_cpu_supports("avx2");
+      if (useAvx2 && (e - s) >= 8) {
+        sbsCastBoolToF32Avx2_(sp, dp, s, e);
+        return;
+      }
+    } else if constexpr (std::is_same<SrcT, int32_t>::value && std::is_same<DstT, float>::value) {
+      static const bool useAvx2 = __builtin_cpu_supports("avx2");
+      if (useAvx2 && (e - s) >= 8) {
+        sbsCastI32ToF32Avx2_(sp, dp, s, e);
+        return;
+      }
+    }
+#endif
+    if constexpr (std::is_same<DstT, uint8_t>::value) {
+      for (sd::LongType i = s; i < e; ++i) dp[i] = (sp[i] != static_cast<SrcT>(0)) ? 1u : 0u;
+    } else if constexpr (std::is_same<SrcT, uint8_t>::value) {
+      for (sd::LongType i = s; i < e; ++i) dp[i] = (sp[i] != 0u) ? static_cast<DstT>(1) : static_cast<DstT>(0);
+    } else {
+      for (sd::LongType i = s; i < e; ++i) dp[i] = static_cast<DstT>(sp[i]);
+    }
+  };
+  if (len >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
 enum class SbsAdd3ScaleMode : uint8_t { NONE = 0, MUL = 1, DIV = 2 };
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -4078,7 +4304,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
   if (c0 != 'a' && c0 != 'b' && c0 != 'c' && c0 != 'C' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' &&
-      c0 != 't' && c0 != 'e' && c0 != 'g' && c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'x') {
+      c0 != 't' && c0 != 'e' && c0 != 'g' && c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'w' && c0 != 'W' &&
+      c0 != 'x') {
     return false;
   }
 
@@ -4176,6 +4403,25 @@ static bool tryExecuteCpuInlineElemFastSlot(
 
   // Unary dense contiguous FP32 ops: leakyrelu, sin
   if (slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 && slot.args.numDArgs == 0) {
+    if (c0 == 'r' && slot.ident.opName == "relu" &&
+        (slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr && slot.args.tArgs[0] == 0.0))) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 != nullptr && !in0->isEmpty() && in0->dataType() == DataType::FLOAT32 &&
+          in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+          shape::isDenseRowMajor(in0->shapeInfo())) {
+        NDArray* outArr = acquireDenseF32OutputLike(in0);
+        if (outArr != nullptr) {
+          sbsRunReluF32(static_cast<const float*>(in0->bufferWithOffset(0)),
+                        static_cast<float*>(outArr->bufferWithOffset(0)),
+                        in0->lengthOf());
+          outArr->tickWriteHost();
+          dirtySlotGenerations[outSi] = currentDirtyGeneration;
+          slot.bumpGeneration();
+          return true;
+        }
+      }
+      return false;
+    }
     if (c0 == 'l' && slot.ident.opName == "leakyrelu" &&
         (slot.args.numTArgs == 0 || (slot.args.numTArgs == 1 && slot.args.tArgs != nullptr))) {
       NDArray* in0 = resolveInput(0);
@@ -4307,7 +4553,6 @@ static bool tryExecuteCpuInlineElemFastSlot(
         }
       }
     }
-    return false;
   }
 
   // ONNX 3-input ClipByValue(x, minTensor, maxTensor) inline CPU fast path (Kokoro & Piper duration clamping)
@@ -4450,6 +4695,176 @@ static bool tryExecuteCpuInlineElemFastSlot(
     }
     return outArr;
   };
+
+  // Inline dense CPU cast fast path (Kokoro ALBERT & Piper mask/index casts: BOOL/INT32/INT64 <-> FLOAT32/INT32/INT64/BOOL)
+  if (c0 == 'c' && slot.ident.opName == "cast" && slot.wiring.numInputs == 1 && slot.args.numTArgs == 0 &&
+      slot.args.numIArgs <= 1 && slot.args.numDArgs <= 1 && (slot.args.numIArgs + slot.args.numDArgs) >= 1) {
+    DataType targetDt = DataType::INHERIT;
+    bool targetOk = true;
+    if (slot.args.numIArgs == 1) {
+      if (slot.args.iArgs == nullptr || slot.args.iArgs[0] < 0 || slot.args.iArgs[0] > 255) {
+        targetOk = false;
+      } else {
+        targetDt = DataTypeUtils::fromInt(static_cast<int>(slot.args.iArgs[0]));
+      }
+    }
+    if (targetOk && slot.args.numDArgs == 1) {
+      if (slot.args.dArgs == nullptr) {
+        targetOk = false;
+      } else if (slot.args.numIArgs == 1 && targetDt != slot.args.dArgs[0]) {
+        targetOk = false;
+      } else {
+        targetDt = slot.args.dArgs[0];
+      }
+    }
+    NDArray* in0 = targetOk ? resolveInput(0) : nullptr;
+    auto isSimpleCastDt = [](DataType d) -> bool {
+      return d == DataType::FLOAT32 || d == DataType::INT64 || d == DataType::INT32 || d == DataType::BOOL;
+    };
+    if (in0 != nullptr && !in0->isEmpty() && !in0->hasPaddedBuffer() &&
+        in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+        isSimpleCastDt(in0->dataType()) && isSimpleCastDt(targetDt) &&
+        (in0->dataType() != DataType::FLOAT32 || targetDt == DataType::FLOAT32 || targetDt == DataType::BOOL) &&
+        shape::isDenseRowMajor(in0->shapeInfo()) &&
+        in0->rankOf() >= 1 && in0->rankOf() <= SD_MAX_RANK) {
+      const int outRank = in0->rankOf();
+      LongType outDims[SD_MAX_RANK];
+      for (int d = 0; d < outRank; ++d) outDims[d] = in0->sizeAt(d);
+      NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims, targetDt);
+      if (outArr != nullptr && outArr->dataBuffer() != in0->dataBuffer()) {
+        const void* sp = in0->bufferWithOffset(0);
+        void* dp = outArr->bufferWithOffset(0);
+        const LongType len = in0->lengthOf();
+        const DataType srcDt = in0->dataType();
+        if (srcDt == DataType::BOOL) {
+          if (targetDt == DataType::FLOAT32) sbsRunCastDense<uint8_t, float>(sp, dp, len);
+          else if (targetDt == DataType::INT64) sbsRunCastDense<uint8_t, int64_t>(sp, dp, len);
+          else if (targetDt == DataType::INT32) sbsRunCastDense<uint8_t, int32_t>(sp, dp, len);
+          else sbsRunCastDense<uint8_t, uint8_t>(sp, dp, len);
+        } else if (srcDt == DataType::INT64) {
+          if (targetDt == DataType::FLOAT32) sbsRunCastDense<int64_t, float>(sp, dp, len);
+          else if (targetDt == DataType::INT64) sbsRunCastDense<int64_t, int64_t>(sp, dp, len);
+          else if (targetDt == DataType::INT32) sbsRunCastDense<int64_t, int32_t>(sp, dp, len);
+          else sbsRunCastDense<int64_t, uint8_t>(sp, dp, len);
+        } else if (srcDt == DataType::INT32) {
+          if (targetDt == DataType::FLOAT32) sbsRunCastDense<int32_t, float>(sp, dp, len);
+          else if (targetDt == DataType::INT64) sbsRunCastDense<int32_t, int64_t>(sp, dp, len);
+          else if (targetDt == DataType::INT32) sbsRunCastDense<int32_t, int32_t>(sp, dp, len);
+          else sbsRunCastDense<int32_t, uint8_t>(sp, dp, len);
+        } else {
+          if (targetDt == DataType::FLOAT32) sbsRunCastDense<float, float>(sp, dp, len);
+          else sbsRunCastDense<float, uint8_t>(sp, dp, len);
+        }
+        outArr->tickWriteHost();
+        dirtySlotGenerations[outSi] = currentDirtyGeneration;
+        slot.bumpGeneration();
+        return true;
+      }
+    }
+  }
+
+  // Inline scalar comparison ops: lessthan_scalar, greaterthan_scalar
+  if ((c0 == 'l' || c0 == 'g') && slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 &&
+      slot.args.numDArgs == 0 && slot.args.numTArgs == 1 && slot.args.tArgs != nullptr &&
+      (slot.ident.opName == "lessthan_scalar" || slot.ident.opName == "greaterthan_scalar")) {
+    NDArray* in0 = resolveInput(0);
+    if (in0 != nullptr && !in0->isEmpty() && !in0->hasPaddedBuffer() &&
+        in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
+        shape::isDenseRowMajor(in0->shapeInfo()) &&
+        in0->rankOf() >= 1 && in0->rankOf() <= SD_MAX_RANK) {
+      const DataType dt = in0->dataType();
+      const double svD = slot.args.tArgs[0];
+      const bool intExact =
+          std::isfinite(svD) && std::trunc(svD) == svD && svD >= -2147483648.0 && svD <= 2147483647.0;
+      if (dt == DataType::FLOAT32 || ((dt == DataType::INT64 || dt == DataType::INT32) && intExact)) {
+        const int outRank = in0->rankOf();
+        LongType outDims[SD_MAX_RANK];
+        for (int d = 0; d < outRank; ++d) outDims[d] = in0->sizeAt(d);
+        NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims, DataType::BOOL);
+        if (outArr != nullptr) {
+          const SbsCmpOp cmpOp = (c0 == 'l') ? SbsCmpOp::LT : SbsCmpOp::GT;
+          auto* zp = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
+          const LongType len = in0->lengthOf();
+          if (dt == DataType::FLOAT32) {
+            sbsRunCompareF32(static_cast<const float*>(in0->bufferWithOffset(0)), nullptr,
+                             static_cast<float>(svD), zp, len, cmpOp, /*mode=*/1);
+          } else if (dt == DataType::INT64) {
+            sbsRunCompareInt<int64_t>(static_cast<const int64_t*>(in0->bufferWithOffset(0)), nullptr,
+                                      static_cast<int64_t>(svD), zp, len, cmpOp, /*mode=*/1);
+          } else {
+            sbsRunCompareInt<int32_t>(static_cast<const int32_t*>(in0->bufferWithOffset(0)), nullptr,
+                                      static_cast<int32_t>(svD), zp, len, cmpOp, /*mode=*/1);
+          }
+          outArr->tickWriteHost();
+          dirtySlotGenerations[outSi] = currentDirtyGeneration;
+          slot.bumpGeneration();
+          return true;
+        }
+      }
+    }
+  }
+
+  // Inline 3-input Where(cond_bool, x, y) fast path (Kokoro STFT phase unwrapping & mask select)
+  if ((c0 == 'W' || c0 == 'w') && slot.wiring.numInputs == 3 && slot.args.numIArgs == 0 &&
+      slot.args.numTArgs == 0 && slot.args.numDArgs == 0 &&
+      (slot.ident.opName == "Where" || slot.ident.opName == "where")) {
+    NDArray* cond = resolveInput(0);
+    NDArray* x = resolveInput(1);
+    NDArray* y = resolveInput(2);
+    if (cond != nullptr && x != nullptr && y != nullptr &&
+        !cond->isEmpty() && !x->isEmpty() && !y->isEmpty() &&
+        !cond->hasPaddedBuffer() && !x->hasPaddedBuffer() && !y->hasPaddedBuffer() &&
+        cond->dataBuffer() != nullptr && cond->dataBuffer()->primary() != nullptr &&
+        x->dataBuffer() != nullptr && x->dataBuffer()->primary() != nullptr &&
+        y->dataBuffer() != nullptr && y->dataBuffer()->primary() != nullptr &&
+        cond->dataType() == DataType::BOOL && x->dataType() == y->dataType() &&
+        (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::INT64 || x->dataType() == DataType::INT32) &&
+        shape::isDenseRowMajor(cond->shapeInfo()) &&
+        shape::isDenseRowMajor(x->shapeInfo()) &&
+        shape::isDenseRowMajor(y->shapeInfo()) &&
+        cond->rankOf() >= 1 && cond->rankOf() <= SD_MAX_RANK) {
+      const bool xSame = cond->isSameShape(x);
+      const bool xScalar = !xSame && x->lengthOf() == 1 && x->rankOf() <= cond->rankOf();
+      const bool ySame = cond->isSameShape(y);
+      const bool yScalar = !ySame && y->lengthOf() == 1 && y->rankOf() <= cond->rankOf();
+      if ((xSame || xScalar) && (ySame || yScalar)) {
+        const DataType dt = x->dataType();
+        const int outRank = cond->rankOf();
+        LongType outDims[SD_MAX_RANK];
+        for (int d = 0; d < outRank; ++d) outDims[d] = cond->sizeAt(d);
+        NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims, dt);
+        if (outArr != nullptr && outArr->dataBuffer() != cond->dataBuffer() &&
+            outArr->dataBuffer() != x->dataBuffer() && outArr->dataBuffer() != y->dataBuffer()) {
+          const auto* cp = static_cast<const uint8_t*>(cond->bufferWithOffset(0));
+          const LongType len = cond->lengthOf();
+          if (dt == DataType::FLOAT32) {
+            const auto* xp = static_cast<const float*>(x->bufferWithOffset(0));
+            const auto* yp = static_cast<const float*>(y->bufferWithOffset(0));
+            auto* zp = static_cast<float*>(outArr->bufferWithOffset(0));
+            sbsRunWhereF32(cp, xp, yp, xScalar ? xp[0] : 0.0f, yScalar ? yp[0] : 0.0f, zp, len, xScalar, yScalar);
+          } else if (dt == DataType::INT64) {
+            const auto* xp = static_cast<const int64_t*>(x->bufferWithOffset(0));
+            const auto* yp = static_cast<const int64_t*>(y->bufferWithOffset(0));
+            auto* zp = static_cast<int64_t*>(outArr->bufferWithOffset(0));
+            const int64_t xs = xScalar ? xp[0] : 0;
+            const int64_t ys = yScalar ? yp[0] : 0;
+            for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+          } else {
+            const auto* xp = static_cast<const int32_t*>(x->bufferWithOffset(0));
+            const auto* yp = static_cast<const int32_t*>(y->bufferWithOffset(0));
+            auto* zp = static_cast<int32_t*>(outArr->bufferWithOffset(0));
+            const int32_t xs = xScalar ? xp[0] : 0;
+            const int32_t ys = yScalar ? yp[0] : 0;
+            for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+          }
+          outArr->tickWriteHost();
+          dirtySlotGenerations[outSi] = currentDirtyGeneration;
+          slot.bumpGeneration();
+          return true;
+        }
+      }
+    }
+  }
 
   // Binary dense / inner-contiguous FP32 (and dense INT64/INT32) ops: add, multiply, subtract, divide
   if (slot.wiring.numInputs == 2 && slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
@@ -11405,7 +11820,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsDeconv = (firstOp == "deconv2d");
     const bool startIsTanh = (firstOp == "tanh");
     const bool startIsSigmoid = (firstOp == "sigmoid");
-    if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv && !startIsTanh && !startIsSigmoid) {
+    const bool startIsXwPlusB = (firstOp == "xw_plus_b");
+    if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv &&
+        !startIsTanh && !startIsSigmoid && !startIsXwPlusB) {
       return false;
     }
 
@@ -11442,7 +11859,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           !slotFusableAllowInternalChain(sStart) || !slotFusableAllowInternalChain(sStart + 1)) {
         return false;
       }
-    } else {
+    } else if (!startIsXwPlusB) {
       if (!slotFusableBase(sStart) || slots_[sStart + 1].fusedChain.isFusedChainTail ||
           !slotFusableAllowInternalChain(sStart + 1)) {
         return false;
@@ -11599,6 +12016,172 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (outLabel != nullptr) *outLabel = "fused:gated_tanh_sigmoid";
       return true;
     }
+
+#if NOT_EXCLUDED(OP_xw_plus_b)
+    // ── Pattern F: xw_plus_b -> precise_gelu | relu ──
+    // Fuses Kokoro ALBERT's 12x FFN linear -> precise_gelu layers (and generic linear -> relu)
+    // by applying activation L1-hot per SGEMM output tile inside MmulHelper's spin pool.
+    if (startIsXwPlusB) {
+      NativeSlot& sXw = slots_[sStart];
+      NativeSlot& sAct = slots_[sStart + 1];
+      const bool actIsPreciseGelu =
+          (sAct.ident.opName == "precise_gelu" && sAct.wiring.numInputs == 1 &&
+           sAct.args.numIArgs == 0 && sAct.args.numTArgs == 0 && sAct.args.numDArgs == 0);
+      const bool actIsRelu =
+          (sAct.ident.opName == "relu" && sAct.wiring.numInputs == 1 &&
+           sAct.args.numIArgs == 0 && sAct.args.numDArgs == 0 &&
+           (sAct.args.numTArgs == 0 ||
+            (sAct.args.numTArgs == 1 && sAct.args.tArgs != nullptr && sAct.args.tArgs[0] == 0.0)));
+      if (!actIsPreciseGelu && !actIsRelu) return false;
+      if (sXw.wiring.numInputs != 3 || sXw.args.numTArgs != 0 || sXw.args.numDArgs != 0) return false;
+      const bool aTrans = (sXw.args.numIArgs > 0 && sXw.args.iArgs != nullptr && sXw.args.iArgs[0] != 0);
+      const bool bTrans = (sXw.args.numIArgs > 1 && sXw.args.iArgs != nullptr && sXw.args.iArgs[1] != 0);
+      const bool cTrans = (sXw.args.numIArgs > 2 && sXw.args.iArgs != nullptr && sXw.args.iArgs[2] != 0);
+      if (aTrans || cTrans) return false;
+      auto slotFusableForXwAct = [&](int idx) -> bool {
+        const NativeSlot& sl = slots_[idx];
+        if (sl.frozenConstantSlot() || sl.needsPrezero() || sl.hasDynamicOutputSize() ||
+            sl.cf.controlFlowType != CF_NONE || sl.flags.ltEpilogue.activationPending != 0) {
+          return false;
+        }
+        if (sl.flags.ltEpilogueType != 0) {
+          const auto epAct = static_cast<kernelspec::EpilogueActivation>(sl.flags.ltEpilogue.activation);
+          const bool epOkAct =
+              (epAct == kernelspec::EpilogueActivation::NONE ||
+               epAct == kernelspec::EpilogueActivation::GELU_TANH ||
+               epAct == kernelspec::EpilogueActivation::GELU_ERF ||
+               epAct == kernelspec::EpilogueActivation::RELU);
+          const bool isBiasedMatmulChain =
+              (sl.flags.ltEpilogue.producer == static_cast<uint8_t>(kernelspec::EpilogueProducer::BIASED_MATMUL));
+          if (!isBiasedMatmulChain || !epOkAct) return false;
+        }
+        if (contextPool_[idx] != nullptr && contextPool_[idx]->engine() != samediff::ENGINE_ANY) {
+          return false;
+        }
+        return sl.wiring.inputSourceIndices != nullptr && sl.wiring.outputSlotIndices != nullptr &&
+               sl.wiring.numOutputs == 1;
+      };
+      if (sXw.fusedChain.isFusedChainTail || sAct.fusedChain.isFusedChainTail ||
+          !slotFusableForXwAct(sStart) || !slotFusableForXwAct(sStart + 1)) {
+        return false;
+      }
+      // Boundary guard: never split a FusionPass chain mid-chain.
+      if (sStart + 2 <= seg.def.endSlot && slots_[sStart + 2].fusedChain.isFusedChainTail) {
+        return false;
+      }
+      const int xwOut = sXw.wiring.outputSlotIndices[0];
+      const int actOut = sAct.wiring.outputSlotIndices[0];
+      if (xwOut < 0 || xwOut >= totalOutputSlots_ || actOut < 0 || actOut >= totalOutputSlots_ ||
+          xwOut == actOut || tlUseCache.useCount[static_cast<size_t>(xwOut)] != 1 ||
+          sAct.wiring.inputSourceIndices[0] != xwOut) {
+        return false;
+      }
+      NDArray* xArr =
+          planSourceArray(sXw.wiring.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* wArr =
+          planSourceArray(sXw.wiring.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* bArr =
+          planSourceArray(sXw.wiring.inputSourceIndices[2], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (xArr == nullptr || wArr == nullptr || bArr == nullptr ||
+          xArr->isEmpty() || wArr->isEmpty() || bArr->isEmpty() ||
+          xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
+          wArr->dataBuffer() == nullptr || wArr->dataBuffer()->primary() == nullptr ||
+          bArr->dataBuffer() == nullptr || bArr->dataBuffer()->primary() == nullptr ||
+          xArr->dataType() != DataType::FLOAT32 || wArr->dataType() != DataType::FLOAT32 ||
+          bArr->dataType() != DataType::FLOAT32 || wArr->rankOf() != 2 ||
+          xArr->hasPaddedBuffer() || wArr->hasPaddedBuffer() || bArr->hasPaddedBuffer()) {
+        return false;
+      }
+      const LongType wK = bTrans ? wArr->sizeAt(1) : wArr->sizeAt(0);
+      const LongType N = bTrans ? wArr->sizeAt(0) : wArr->sizeAt(1);
+      if (wK <= 0 || N <= 0 || bArr->lengthOf() != N || !shape::isDenseRowMajor(bArr->shapeInfo())) {
+        return false;
+      }
+      const int xRank = xArr->rankOf();
+      const bool isRank2 = (xRank == 2 && xArr->sizeAt(0) >= 1 && xArr->sizeAt(1) == wK);
+      const bool isRank3 = (xRank == 3 && xArr->sizeAt(0) >= 1 && xArr->sizeAt(1) >= 1 && xArr->sizeAt(2) == wK);
+      if (!isRank2 && !isRank3) return false;
+      LongType outDims[3] = {xArr->sizeAt(0), isRank2 ? N : xArr->sizeAt(1), N};
+      NDArray* outArr = outputSlots_[actOut];
+      bool reuseExisting =
+          (outArr != nullptr && outArr->dataType() == DataType::FLOAT32 && outArr->rankOf() == xRank &&
+           !outArr->isEmpty() && outArr->dataBuffer() != nullptr && outArr->dataBuffer()->primary() != nullptr &&
+           !outArr->hasPaddedBuffer() && shape::isDenseRowMajor(outArr->shapeInfo()) &&
+           outArr->dataBuffer() != xArr->dataBuffer() && outArr->dataBuffer() != wArr->dataBuffer() &&
+           outArr->dataBuffer() != bArr->dataBuffer());
+      if (reuseExisting) {
+        for (int d = 0; d < xRank; ++d) {
+          if (outArr->sizeAt(d) != outDims[d]) {
+            reuseExisting = false;
+            break;
+          }
+        }
+      }
+      bool newlyCreated = false;
+      const LongType* wantShape = nullptr;
+      if (!reuseExisting) {
+        wantShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xRank, outDims);
+        if (wantShape == nullptr) return false;
+        outArr = nullptr;
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (outArr == nullptr) {
+          outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        newlyCreated = true;
+      }
+      if (outArr == nullptr || outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+          outArr->dataBuffer() == xArr->dataBuffer() || outArr->dataBuffer() == wArr->dataBuffer() ||
+          outArr->dataBuffer() == bArr->dataBuffer()) {
+        if (newlyCreated && outArr != nullptr) {
+          if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+            cpuSbsReusePoolGuard.pool()->put(outArr);
+          } else {
+            delete outArr;
+          }
+        }
+        return false;
+      }
+      const int postAct = actIsPreciseGelu ? 1 : 2;
+      if (!sd::detail::tryRunCpuSpinMatmulBiasActF32(xArr, wArr, bArr, outArr, bTrans, postAct)) {
+        if (newlyCreated) {
+          if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+            cpuSbsReusePoolGuard.pool()->put(outArr);
+          } else {
+            delete outArr;
+          }
+        }
+        return false;
+      }
+      if (newlyCreated) {
+        writeOutputSlot(actOut, outArr, "sbs-fused-xw-plus-b-act");
+        if (sAct.shapeCache.cachedOutputShapes.empty()) {
+          sAct.shapeCache.cachedOutputShapes.push_back(wantShape);
+        } else {
+          sAct.shapeCache.cachedOutputShapes[0] = wantShape;
+        }
+        if (contextPool_[sStart + 1] != nullptr) {
+          contextPool_[sStart + 1]->setOutputArray(0, outArr);
+        }
+        if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, actOut);
+          auto& info = slotOwnership_[actOut];
+          info.deviceId = outArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = outArr->dataBuffer();
+        }
+      }
+      outArr->tickWriteHost();
+      dirtySlotGenerations_[actOut] = currentDirtyGeneration_;
+      slots_[sStart].bumpGeneration();
+      slots_[sStart + 1].bumpGeneration();
+      if (outConsumed != nullptr) *outConsumed = 2;
+      if (outLabel != nullptr) *outLabel = actIsPreciseGelu ? "fused:xw_plus_b_precise_gelu" : "fused:xw_plus_b_relu";
+      return true;
+    }
+#endif
 
     // ── Pattern D: deconv2d(1D NCHW) -> squeeze(axis=2) [-> leakyrelu] ──
     // Eliminates Piper HiFi-GAN's 3x 4D deconv intermediate buffers, 3x squeeze ops, and 3x 15 MB DRAM
@@ -12023,12 +12606,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     float postScaleVal = 1.0f;
     NDArray* postScaleArr = nullptr;
     bool applyLeaky = false;
+    bool postIsRelu = false;
     float leakyAlpha = 0.01f;
     int resSrc = 0;
     int res2Src = 0;
     int res3Src = 0;
 
-    // Try attaching post-conv epilogue (add | leakyrelu) when convOut has single consumer at sConv + 1.
+    // Try attaching post-conv epilogue (add | leakyrelu | relu) when convOut has single consumer at sConv + 1.
     // Allows FusionPass-headed add -> multiply/divide(scalar) chains (e.g. Kokoro AdainResBlk1d
     // conv1d -> add -> div(sqrt(2)) and HiFi-GAN MRF conv1d -> add -> add -> div(3.0)), enforced by the
     // chain boundary guard below so a FusionPass chain is never split mid-chain.
@@ -12040,8 +12624,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       NativeSlot& postSlot = slots_[sPost];
       const bool candAdd = (postSlot.ident.opName == "add");
       const bool candLeaky = (postSlot.ident.opName == "leakyrelu");
+      const bool candRelu =
+          (postSlot.ident.opName == "relu" &&
+           (postSlot.args.numTArgs == 0 ||
+            (postSlot.args.numTArgs == 1 && postSlot.args.tArgs != nullptr && postSlot.args.tArgs[0] == 0.0)));
       const int postOut = postSlot.wiring.outputSlotIndices[0];
-      if ((candAdd || candLeaky) && postOut >= 0 && postOut < totalOutputSlots_ &&
+      if ((candAdd || candLeaky || candRelu) && postOut >= 0 && postOut < totalOutputSlots_ &&
           postOut != convOut && postOut != preLeakyOut) {
         if (candAdd && postSlot.wiring.numInputs == 2 &&
             postSlot.args.numIArgs == 0 && postSlot.args.numTArgs == 0 && postSlot.args.numDArgs == 0) {
@@ -12058,10 +12646,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             finalOutSi = postOut;
             consumed = postOffset + 1;
           }
-        } else if (candLeaky && postSlot.wiring.numInputs == 1 &&
+        } else if ((candLeaky || candRelu) && postSlot.wiring.numInputs == 1 &&
                    postSlot.wiring.inputSourceIndices[0] == convOut &&
                    postSlot.args.numIArgs == 0 && postSlot.args.numDArgs == 0) {
-          if (postSlot.args.numTArgs >= 1 && postSlot.args.tArgs != nullptr) {
+          if (candRelu) {
+            leakyAlpha = 0.0f;
+            postIsRelu = true;
+          } else if (postSlot.args.numTArgs >= 1 && postSlot.args.tArgs != nullptr) {
             leakyAlpha = static_cast<float>(postSlot.args.tArgs[0]);
           }
           applyLeaky = true;
@@ -12173,21 +12764,29 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // Optional post-add[2|3][-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> add [-> add]] [-> mul|div(scalar)] -> leakyrelu
+    // Optional post-add[2|3][-scale] leakyrelu|relu: [leakyrelu ->] conv1d -> add [-> add [-> add]] [-> mul|div(scalar)] -> leakyrelu|relu
     const int sPostLeaky = sConv + 2 + (postIsAdd2 ? 1 : 0) + (postIsAdd3 ? 1 : 0) + (postScaleMode != 0 ? 1 : 0);
     const int postLeakyOffset = sPostLeaky - sStart;
     if (postIsAdd && postLeakyOffset < maxContig && sPostLeaky <= seg.def.endSlot &&
         tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
         slotFusableAllowInternalChain(sPostLeaky)) {
       NativeSlot& leakySlot = slots_[sPostLeaky];
-      if (leakySlot.ident.opName == "leakyrelu" && leakySlot.wiring.numInputs == 1 &&
+      const bool postActIsLeaky = (leakySlot.ident.opName == "leakyrelu");
+      const bool postActIsRelu =
+          (leakySlot.ident.opName == "relu" &&
+           (leakySlot.args.numTArgs == 0 ||
+            (leakySlot.args.numTArgs == 1 && leakySlot.args.tArgs != nullptr && leakySlot.args.tArgs[0] == 0.0)));
+      if ((postActIsLeaky || postActIsRelu) && leakySlot.wiring.numInputs == 1 &&
           leakySlot.wiring.inputSourceIndices[0] == finalOutSi &&
           leakySlot.args.numIArgs == 0 && leakySlot.args.numDArgs == 0) {
         const int leakyOut = leakySlot.wiring.outputSlotIndices[0];
         if (leakyOut >= 0 && leakyOut < totalOutputSlots_ &&
             leakyOut != convOut && leakyOut != finalOutSi && leakyOut != preLeakyOut) {
           applyLeaky = true;
-          if (leakySlot.args.numTArgs >= 1 && leakySlot.args.tArgs != nullptr) {
+          if (postActIsRelu) {
+            leakyAlpha = 0.0f;
+            postIsRelu = true;
+          } else if (leakySlot.args.numTArgs >= 1 && leakySlot.args.tArgs != nullptr) {
             leakyAlpha = static_cast<float>(leakySlot.args.tArgs[0]);
           }
           finalOutSi = leakyOut;
@@ -12365,8 +12964,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         } else if (postScaleMode != 0) {
           *outLabel = applyLeaky ? "fused:conv1d_add_scale_leakyrelu" : "fused:conv1d_add_scale";
         } else {
-          *outLabel = (consumed == 3) ? "fused:conv1d_add_leakyrelu"
-                                      : (postIsAdd ? "fused:conv1d_add" : "fused:conv1d_leakyrelu");
+          *outLabel = (consumed == 3)
+                          ? (postIsRelu ? "fused:conv1d_add_relu" : "fused:conv1d_add_leakyrelu")
+                          : (postIsAdd ? "fused:conv1d_add"
+                                       : (postIsRelu ? "fused:conv1d_relu" : "fused:conv1d_leakyrelu"));
         }
       }
     }
