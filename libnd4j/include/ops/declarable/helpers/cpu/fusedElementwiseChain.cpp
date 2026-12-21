@@ -2065,6 +2065,52 @@ static __attribute__((target("avx2"))) void fusedUnaryNegRangeAvx2F32_(const flo
   for (; i < stop; ++i) z[i] = -x[i];
 }
 
+static __attribute__((target("avx2"))) void fusedUnarySqrtRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                        LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, _mm256_sqrt_ps(_mm256_loadu_ps(x + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_sqrt_ps(_mm256_loadu_ps(x + i + 8)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_sqrt_ps(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = std::sqrt(x[i]);
+}
+
+static __attribute__((target("avx2"))) void fusedUnaryRsqrtRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                         LongType stop) {
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, _mm256_div_ps(vOne, _mm256_sqrt_ps(_mm256_loadu_ps(x + i))));
+    _mm256_storeu_ps(z + i + 8, _mm256_div_ps(vOne, _mm256_sqrt_ps(_mm256_loadu_ps(x + i + 8))));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_div_ps(vOne, _mm256_sqrt_ps(_mm256_loadu_ps(x + i))));
+  }
+  for (; i < stop; ++i) z[i] = 1.0f / std::sqrt(x[i]);
+}
+
+static __attribute__((target("avx2"))) void fusedUnarySquareRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                          LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    const __m256 v0 = _mm256_loadu_ps(x + i);
+    const __m256 v1 = _mm256_loadu_ps(x + i + 8);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(v0, v0));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(v1, v1));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m256 v = _mm256_loadu_ps(x + i);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(v, v));
+  }
+  for (; i < stop; ++i) {
+    const float v = x[i];
+    z[i] = v * v;
+  }
+}
+
 // 0-ULP bit-exact 8-wide AVX2 binary32 PreciseGELU matching simdOps::PreciseGELU (ops.h:1088):
 //   cube(x) = float(double(x) * double(x) * double(x)) == powf(x, 3.0f) for all 2^32 binary32 values
 //   result  = (x * 0.5f) * (1.0f + tanh(sqrt(2/pi) * (x + 0.044715f * cube(x))))  (no FMA)
@@ -2302,6 +2348,91 @@ SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len) {
     return;
 #endif
     for (LongType i = start; i < stop; ++i) z[i] = -x[i];
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+    fusedUnaryPreciseGeluRangeF32(x, z, start, stop);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnarySqrtF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedChainRunSpinOrParallel_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnarySqrtRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, vsqrtq_f32(vld1q_f32(x + i)));
+      vst1q_f32(z + i + 4, vsqrtq_f32(vld1q_f32(x + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vsqrtq_f32(vld1q_f32(x + i)));
+    for (; i < stop; ++i) z[i] = std::sqrt(x[i]);
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = std::sqrt(x[i]);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnaryRsqrtF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedChainRunSpinOrParallel_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnaryRsqrtRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    const float32x4_t vOne = vdupq_n_f32(1.0f);
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, vdivq_f32(vOne, vsqrtq_f32(vld1q_f32(x + i))));
+      vst1q_f32(z + i + 4, vdivq_f32(vOne, vsqrtq_f32(vld1q_f32(x + i + 4))));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vdivq_f32(vOne, vsqrtq_f32(vld1q_f32(x + i))));
+    for (; i < stop; ++i) z[i] = 1.0f / std::sqrt(x[i]);
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = 1.0f / std::sqrt(x[i]);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnarySquareF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedChainRunSpinOrParallel_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnarySquareRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      const float32x4_t v0 = vld1q_f32(x + i);
+      const float32x4_t v1 = vld1q_f32(x + i + 4);
+      vst1q_f32(z + i, vmulq_f32(v0, v0));
+      vst1q_f32(z + i + 4, vmulq_f32(v1, v1));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      const float32x4_t v = vld1q_f32(x + i);
+      vst1q_f32(z + i, vmulq_f32(v, v));
+    }
+    for (; i < stop; ++i) {
+      const float v = x[i];
+      z[i] = v * v;
+    }
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) {
+      const float v = x[i];
+      z[i] = v * v;
+    }
   });
 }
 

@@ -107,6 +107,10 @@ SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len);
 SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySqrtF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryRsqrtF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySquareF32(const float* x, float* z, LongType len);
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
@@ -1428,6 +1432,8 @@ struct CpuSbsReusePool {
   static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
 #endif
   std::vector<NDArray*> arrays;
+  std::vector<uint64_t> lastUseSeqs;
+  uint64_t putSeq = 0;
   size_t totalBytes = 0;
   size_t hits = 0;
   size_t misses = 0;
@@ -1444,15 +1450,29 @@ struct CpuSbsReusePool {
       const size_t bytes = arr->dataBuffer()->getLenInBytes();
       if (bytes >= kMinBytes && bytes <= kMaxBytes) {
         while (!arrays.empty() && (arrays.size() >= kMaxArrays || totalBytes + bytes > kMaxBytes)) {
-          NDArray* oldest = arrays.front();
-          if (oldest != nullptr && oldest->dataBuffer() != nullptr && oldest->dataBuffer()->isValid()) {
-            totalBytes -= oldest->dataBuffer()->getLenInBytes();
+          // Evict true LRU entry via O(1) swap-with-back instead of arrays.front()
+          // (take() swaps back into matchIdx, so index 0 is not oldest).
+          size_t lruIdx = 0;
+          uint64_t minSeq = lastUseSeqs[0];
+          for (size_t i = 1; i < lastUseSeqs.size(); ++i) {
+            if (lastUseSeqs[i] < minSeq) {
+              minSeq = lastUseSeqs[i];
+              lruIdx = i;
+            }
           }
-          delete oldest;
-          arrays.erase(arrays.begin());
+          NDArray* victim = arrays[lruIdx];
+          if (victim != nullptr && victim->dataBuffer() != nullptr && victim->dataBuffer()->isValid()) {
+            totalBytes -= victim->dataBuffer()->getLenInBytes();
+          }
+          delete victim;
+          arrays[lruIdx] = arrays.back();
+          arrays.pop_back();
+          lastUseSeqs[lruIdx] = lastUseSeqs.back();
+          lastUseSeqs.pop_back();
           ++evictions;
         }
         arrays.push_back(arr);
+        lastUseSeqs.push_back(++putSeq);
         totalBytes += bytes;
         ++puts;
         if (arrays.size() > maxCount) maxCount = arrays.size();
@@ -1479,14 +1499,23 @@ struct CpuSbsReusePool {
       return nullptr;
     }
     // Pass 1 (LIFO): exact shapeInfo match first (hottest cache lines, zero metadata mutation),
-    // else exact byte-size match, else best-fit within 2x capacity so variable-length audio/TTS
-    // stages reuse pooled storage without mmap/munmap page-fault churn.
+    // else exact byte-size match, else best-fit within 2x capacity.
+    // For large audio/vocoder tensors (>= 512 KB), if no <= 2x buffer is available, allow a
+    // secondary best-fit up to max(8x, 32 MB) so shorter/medium TTS sentences reuse already-warm
+    // multi-MB buffers instead of mmap-ing a separate set and munmap-evicting the large set.
     size_t matchIdx = arrays.size();
     bool exactShape = false;
     bool exactBytes = false;
     size_t bestFitIdx = arrays.size();
     size_t bestFitBytes = 0;
+    size_t largeFallbackIdx = arrays.size();
+    size_t largeFallbackBytes = 0;
     const size_t maxFitBytes = wantBytes <= (SIZE_MAX / 2) ? (wantBytes * 2) : SIZE_MAX;
+    const bool allowLargeFallback = (wantBytes >= 512ULL * 1024ULL);
+    const size_t maxLargeFallbackBytes =
+        allowLargeFallback
+            ? std::max<size_t>(wantBytes <= (SIZE_MAX / 8) ? (wantBytes * 8) : SIZE_MAX, 32ULL * 1024ULL * 1024ULL)
+            : 0;
     for (size_t idx = arrays.size(); idx > 0; --idx) {
       NDArray* cand = arrays[idx - 1];
       if (cand == nullptr || cand->dataType() != dt) continue;
@@ -1506,16 +1535,23 @@ struct CpuSbsReusePool {
                  (bestFitIdx == arrays.size() || candBytes < bestFitBytes)) {
         bestFitIdx = idx - 1;
         bestFitBytes = candBytes;
+      } else if (!exactBytes && allowLargeFallback && candBytes <= maxLargeFallbackBytes &&
+                 (largeFallbackIdx == arrays.size() || candBytes < largeFallbackBytes)) {
+        largeFallbackIdx = idx - 1;
+        largeFallbackBytes = candBytes;
       }
     }
-    if (matchIdx == arrays.size() && bestFitIdx < arrays.size()) {
-      matchIdx = bestFitIdx;
+    if (matchIdx == arrays.size()) {
+      if (bestFitIdx < arrays.size()) matchIdx = bestFitIdx;
+      else if (largeFallbackIdx < arrays.size()) matchIdx = largeFallbackIdx;
     }
     if (matchIdx < arrays.size()) {
       NDArray* cand = arrays[matchIdx];
       totalBytes -= cand->dataBuffer()->getLenInBytes();
       arrays[matchIdx] = arrays.back();
       arrays.pop_back();
+      lastUseSeqs[matchIdx] = lastUseSeqs.back();
+      lastUseSeqs.pop_back();
       if (!exactShape) {
         cand->setShapeInfo(const_cast<LongType*>(wantShape));
       }
@@ -1532,6 +1568,7 @@ struct CpuSbsReusePool {
   void clear() {
     for (NDArray* arr : arrays) delete arr;
     arrays.clear();
+    lastUseSeqs.clear();
     totalBytes = 0;
   }
 
@@ -1956,27 +1993,54 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
     }
 
     const LongType* viewShapeInfo = nullptr;
-    if (denseC) {
-      viewShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dt, 'c', vRank, const_cast<LongType*>(vDims), -1);
-    } else {
-      LongType cand[SD_MAX_SHAPEINFOLENGTH] = {};
-      cand[0] = vRank;
-      shape::setShape(cand, const_cast<LongType*>(vDims));
-      shape::setStride(cand, const_cast<LongType*>(vStrides));
-      shape::setOrder(cand, order);
-      ArrayOptions::resetFlags(cand);
-      if (relOffset == 0) ArrayOptions::togglePropertyBit(cand, ARRAY_COPY_OFFSET_INPUT_0);
-      ArrayOptions::setDataType(cand, dt);
-      viewShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(cand);
+    // Lock-free fast path: if this slot's cached view shapeInfo already matches the exact
+    // rank, dtype, order, flags, dims, and strides, reuse it directly and avoid two
+    // ConstantShapeHelper mutex lookups per view op (e.g. Kokoro's 147x strided_slice).
+    if (!slot.shapeCache.cachedOutputShapes.empty()) {
+      const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+      if (cached != nullptr && ArrayOptions::isView(cached) &&
+          ArrayOptions::dataType(cached) == dt && shape::order(cached) == order &&
+          shape::rank(cached) == vRank) {
+        const bool copyOffsetMatch =
+            denseC ? !ArrayOptions::hasPropertyBitSet(cached, ARRAY_COPY_OFFSET_INPUT_0)
+                   : ((relOffset == 0) == ArrayOptions::hasPropertyBitSet(cached, ARRAY_COPY_OFFSET_INPUT_0));
+        if (copyOffsetMatch && (!denseC || shape::isDenseRowMajor(cached))) {
+          const LongType* cDims = shape::shapeOf(cached);
+          const LongType* cStrides = shape::stride(cached);
+          bool cachedMatch = true;
+          for (int d = 0; d < vRank; ++d) {
+            if (cDims[d] != vDims[d] || (!denseC && cStrides[d] != vStrides[d])) {
+              cachedMatch = false;
+              break;
+            }
+          }
+          if (cachedMatch) viewShapeInfo = cached;
+        }
+      }
     }
-    if (viewShapeInfo == nullptr) return false;
-    // Mark the interned descriptor with ARRAY_IS_VIEW so newView->isView() is true
-    // (NDArray's borrowed-DataBuffer constructor does not set ARRAY_IS_VIEW itself;
-    // without it, fast ownership tracking classifies views as SLOT_OWNED).
-    auto* viewShapeBuf = ConstantShapeHelper::getInstance().bufferForShapeInfoWithView(
-        const_cast<LongType*>(viewShapeInfo));
-    if (viewShapeBuf == nullptr || viewShapeBuf->primary() == nullptr) return false;
-    viewShapeInfo = viewShapeBuf->primary();
+    if (viewShapeInfo == nullptr) {
+      if (denseC) {
+        viewShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(dt, 'c', vRank, const_cast<LongType*>(vDims), -1);
+      } else {
+        LongType cand[SD_MAX_SHAPEINFOLENGTH] = {};
+        cand[0] = vRank;
+        shape::setShape(cand, const_cast<LongType*>(vDims));
+        shape::setStride(cand, const_cast<LongType*>(vStrides));
+        shape::setOrder(cand, order);
+        ArrayOptions::resetFlags(cand);
+        if (relOffset == 0) ArrayOptions::togglePropertyBit(cand, ARRAY_COPY_OFFSET_INPUT_0);
+        ArrayOptions::setDataType(cand, dt);
+        viewShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(cand);
+      }
+      if (viewShapeInfo == nullptr) return false;
+      // Mark the interned descriptor with ARRAY_IS_VIEW so newView->isView() is true
+      // (NDArray's borrowed-DataBuffer constructor does not set ARRAY_IS_VIEW itself;
+      // without it, fast ownership tracking classifies views as SLOT_OWNED).
+      auto* viewShapeBuf = ConstantShapeHelper::getInstance().bufferForShapeInfoWithView(
+          const_cast<LongType*>(viewShapeInfo));
+      if (viewShapeBuf == nullptr || viewShapeBuf->primary() == nullptr) return false;
+      viewShapeInfo = viewShapeBuf->primary();
+    }
 
     NDArray* newView = new NDArray(in0->dataBuffer(), const_cast<LongType*>(viewShapeInfo),
                                    LaunchContext::defaultContext(), absOffset);
@@ -2313,9 +2377,141 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
     }
   }
 
-  // 2) Tiny owned metadata ops (works both when outArr != nullptr and when outArr == nullptr)
-  if ((c0 == 's' || c0 == 'g') && slot.wiring.numInputs >= 1) {
-    if (c0 == 's' && slot.ident.opName == "shape_of" && slot.wiring.numInputs == 1) {
+  // 2) Tiny owned metadata & zero-fill creation ops (works when outArr != nullptr or == nullptr)
+  if ((c0 == 's' || c0 == 'g' || c0 == 'c' || c0 == 'z') && slot.wiring.numInputs >= 1) {
+    auto isZeroBitNumericDt = [](DataType dt) -> bool {
+      switch (dt) {
+        case DataType::FLOAT32:
+        case DataType::DOUBLE:
+        case DataType::HALF:
+        case DataType::BFLOAT16:
+        case DataType::INT8:
+        case DataType::UINT8:
+        case DataType::INT16:
+        case DataType::UINT16:
+        case DataType::INT32:
+        case DataType::UINT32:
+        case DataType::INT64:
+        case DataType::UINT64:
+        case DataType::BOOL:
+          return true;
+        default:
+          return false;
+      }
+    };
+    auto runInlineDenseCreateOrZero = [&](int outRank, const LongType* outDims, DataType outDt,
+                                          bool zeroMem) -> bool {
+      if (outRank < 1 || outRank > SD_MAX_RANK || !isZeroBitNumericDt(outDt)) return false;
+      const size_t elemSz = DataTypeUtils::sizeOf(outDt);
+      if (elemSz == 0) return false;
+      LongType totalElems = 1;
+      for (int d = 0; d < outRank; ++d) {
+        if (outDims[d] <= 0) return false;
+        if (totalElems > (std::numeric_limits<LongType>::max() / outDims[d])) return false;
+        totalElems *= outDims[d];
+      }
+      if (static_cast<uint64_t>(totalElems) > (SIZE_MAX / elemSz)) return false;
+      const size_t wantBytes = static_cast<size_t>(totalElems) * elemSz;
+
+      NDArray* existing = outputSlots[outSi];
+      if (existing != nullptr) {
+        if (existing->isView() || existing->dataBuffer() == nullptr || existing->buffer() == nullptr ||
+            existing->dataType() != outDt || existing->ordering() != 'c' ||
+            existing->rankOf() != outRank || !shape::isDenseRowMajor(existing->shapeInfo())) {
+          return false;
+        }
+        if (slotOwnership != nullptr) {
+          const auto own = slotOwnership[outSi].ownership;
+          if (own != BufferOwnership::SLOT_OWNED && own != BufferOwnership::WORKSPACE) return false;
+        }
+        const LongType* exDims = shape::shapeOf(existing->shapeInfo());
+        for (int d = 0; d < outRank; ++d) {
+          if (exDims[d] != outDims[d]) return false;
+        }
+        if (zeroMem) std::memset(existing->bufferWithOffset(0), 0, wantBytes);
+        existing->tickWriteHost();
+        dirtySlotGenerations[outSi] = currentDirtyGeneration;
+        slot.bumpGeneration();
+        return true;
+      }
+
+      const LongType* wantShape = nullptr;
+      if (!slot.shapeCache.cachedOutputShapes.empty()) {
+        const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+        if (cached != nullptr && !ArrayOptions::isView(cached) &&
+            ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
+            shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
+          const LongType* cDims = shape::shapeOf(cached);
+          bool match = true;
+          for (int d = 0; d < outRank; ++d) {
+            if (cDims[d] != outDims[d]) { match = false; break; }
+          }
+          if (match) wantShape = cached;
+        }
+      }
+      if (wantShape == nullptr) {
+        wantShape = ConstantShapeHelper::getInstance().createShapeInfo(outDt, 'c', outRank,
+                                                                       const_cast<LongType*>(outDims));
+      }
+      if (wantShape == nullptr) return false;
+
+      NDArray* fresh = nullptr;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+      fresh = takeFromCpuSbsReusePool(wantShape, outDt, zeroMem);
+#endif
+      if (fresh == nullptr) {
+        fresh = new NDArray(const_cast<LongType*>(wantShape), outDt, true, LaunchContext::defaultContext(), zeroMem);
+      }
+      plan->writeOutputSlot(outSi, fresh, "normal-alloc-output");
+      if (slot.shapeCache.cachedOutputShapes.empty()) {
+        slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+      } else {
+        slot.shapeCache.cachedOutputShapes[0] = wantShape;
+      }
+      if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
+        contextPool[targetSlotIdx]->setOutputArray(0, fresh);
+      }
+      if (updateOwnershipNow && slotOwnership != nullptr && fresh->dataBuffer() != nullptr) {
+        resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+        auto& info = slotOwnership[outSi];
+        info.deviceId = fresh->dataBuffer()->deviceId();
+        info.ownership = BufferOwnership::SLOT_OWNED;
+        info.parentSlotIdx = -1;
+        info.dataBuffer = fresh->dataBuffer();
+      }
+      fresh->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    };
+
+    if (c0 == 'c' && slot.ident.opName == "create" && slot.wiring.numInputs == 1 &&
+        slot.args.numIArgs >= 2 && slot.args.iArgs != nullptr) {
+      const char order = static_cast<char>(slot.args.iArgs[0]);
+      const DataType outDt = DataTypeUtils::fromInt(static_cast<int>(slot.args.iArgs[1]));
+      const bool initZero = (slot.args.numBArgs > 0 && slot.args.bArgs != nullptr) ? slot.args.bArgs[0] : true;
+      if (order == 'c') {
+        LongType dims[SD_MAX_RANK];
+        int outRank = 0;
+        if (readSmallIntVec(resolveInput(0), dims, SD_MAX_RANK, outRank) &&
+            runInlineDenseCreateOrZero(outRank, dims, outDt, initZero)) {
+          return true;
+        }
+      }
+    } else if (c0 == 'z' &&
+               (slot.ident.opName == "zeroslike" || slot.ident.opName == "zeros_as" ||
+                slot.ident.opName == "zeros_like") &&
+               slot.wiring.numInputs == 1 && slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
+               slot.args.numBArgs == 0 && slot.args.numDArgs == 0) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 != nullptr && !in0->isEmpty() && in0->ordering() == 'c' &&
+          in0->rankOf() >= 1 && in0->rankOf() <= SD_MAX_RANK) {
+        const LongType* inDims = shape::shapeOf(in0->shapeInfo());
+        if (runInlineDenseCreateOrZero(in0->rankOf(), inDims, in0->dataType(), /*zeroMem=*/true)) {
+          return true;
+        }
+      }
+    } else if (c0 == 's' && slot.ident.opName == "shape_of" && slot.wiring.numInputs == 1) {
       NDArray* in0 = resolveInput(0);
       if (in0 != nullptr && in0->rankOf() > 0) {
         DataType outDt = DataType::INT64;
@@ -2469,7 +2665,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
-  if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' && c0 != 'e' && c0 != 'n') {
+  if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' && c0 != 'e' && c0 != 'n' &&
+      c0 != 'p' && c0 != 'r') {
     return false;
   }
 
@@ -2560,29 +2757,39 @@ static bool tryExecuteCpuInlineElemFastSlot(
       slot.bumpGeneration();
       return true;
     }
-    if (slot.args.numTArgs == 0 &&
-        ((c0 == 't' && slot.ident.opName == "tanh") ||
-         (c0 == 's' && slot.ident.opName == "sigmoid") ||
-         (c0 == 'e' && slot.ident.opName == "exp") ||
-         (c0 == 'n' && slot.ident.opName == "neg"))) {
-      NDArray* in0 = resolveInput(0);
-      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
-          !shape::isDenseRowMajor(in0->shapeInfo())) {
-        return false;
+    if (slot.args.numTArgs == 0) {
+      const bool isTanh = (c0 == 't' && slot.ident.opName == "tanh");
+      const bool isSigmoid = (c0 == 's' && slot.ident.opName == "sigmoid");
+      const bool isExp = (c0 == 'e' && slot.ident.opName == "exp");
+      const bool isNeg = (c0 == 'n' && slot.ident.opName == "neg");
+      const bool isSqrt = (c0 == 's' && slot.ident.opName == "sqrt");
+      const bool isRsqrt = (c0 == 'r' && slot.ident.opName == "rsqrt");
+      const bool isSquare = (c0 == 's' && slot.ident.opName == "square");
+      const bool isPreciseGelu = (c0 == 'p' && slot.ident.opName == "precise_gelu");
+      if (isTanh || isSigmoid || isExp || isNeg || isSqrt || isRsqrt || isSquare || isPreciseGelu) {
+        NDArray* in0 = resolveInput(0);
+        if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
+            !shape::isDenseRowMajor(in0->shapeInfo())) {
+          return false;
+        }
+        NDArray* outArr = acquireDenseF32OutputLike(in0);
+        if (outArr == nullptr) return false;
+        const auto* xPtr = static_cast<const float*>(in0->bufferWithOffset(0));
+        auto* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+        const LongType len = in0->lengthOf();
+        if (isTanh) sd::ops::helpers::fusedUnaryTanhF32(xPtr, zPtr, len);
+        else if (isSigmoid) sd::ops::helpers::fusedUnarySigmoidF32(xPtr, zPtr, len);
+        else if (isExp) sd::ops::helpers::fusedUnaryExpF32(xPtr, zPtr, len);
+        else if (isNeg) sd::ops::helpers::fusedUnaryNegF32(xPtr, zPtr, len);
+        else if (isSqrt) sd::ops::helpers::fusedUnarySqrtF32(xPtr, zPtr, len);
+        else if (isRsqrt) sd::ops::helpers::fusedUnaryRsqrtF32(xPtr, zPtr, len);
+        else if (isSquare) sd::ops::helpers::fusedUnarySquareF32(xPtr, zPtr, len);
+        else sd::ops::helpers::fusedUnaryPreciseGeluF32(xPtr, zPtr, len);
+        outArr->tickWriteHost();
+        dirtySlotGenerations[outSi] = currentDirtyGeneration;
+        slot.bumpGeneration();
+        return true;
       }
-      NDArray* outArr = acquireDenseF32OutputLike(in0);
-      if (outArr == nullptr) return false;
-      const auto* xPtr = static_cast<const float*>(in0->bufferWithOffset(0));
-      auto* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
-      const LongType len = in0->lengthOf();
-      if (c0 == 't') sd::ops::helpers::fusedUnaryTanhF32(xPtr, zPtr, len);
-      else if (c0 == 's') sd::ops::helpers::fusedUnarySigmoidF32(xPtr, zPtr, len);
-      else if (c0 == 'e') sd::ops::helpers::fusedUnaryExpF32(xPtr, zPtr, len);
-      else sd::ops::helpers::fusedUnaryNegF32(xPtr, zPtr, len);
-      outArr->tickWriteHost();
-      dirtySlotGenerations[outSi] = currentDirtyGeneration;
-      slot.bumpGeneration();
-      return true;
     }
     return false;
   }
