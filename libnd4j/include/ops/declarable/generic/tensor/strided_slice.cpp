@@ -606,6 +606,193 @@ CUSTOM_OP_IMPL(strided_slice, 1, 1, false, 0, 5) {
   int new_axis_mask = INT_ARG(3);
   int shrink_axis_mask = INT_ARG(4);
 
+  // Zero-heap-allocation CPU stack fast path for simple positive unit-stride axis slices
+  // (ellipsis=new_axis=shrink=0, all strides==1, non-string, same dtype). Eliminates 7 std::vector
+  // heap allocations, _preprocess_strided_slice, subArrShapeInfo ALLOCATE, and generic execTransformAny
+  // fallback on non-contiguous row-slices (e.g. Piper WaveNet 64+ slices, Kokoro 147 slices).
+  const int xRankFast = x->rankOf();
+  if (Environment::getInstance().isCPU() && ellipsis_mask == 0 && new_axis_mask == 0 && shrink_axis_mask == 0 &&
+      !x->isS() && !z->isS() && !x->isEmpty() && x->dataType() == z->dataType() &&
+      xRankFast > 0 && xRankFast <= SD_MAX_RANK && z->rankOf() == xRankFast &&
+      x->buffer() != nullptr && z->buffer() != nullptr) {
+    auto readStackIntsExec = [](NDArray* arr, LongType* dst, int maxN, int& outN) -> bool {
+      if (arr == nullptr || arr->isEmpty()) return false;
+      const LongType len = arr->lengthOf();
+      if (len <= 0 || len > maxN) return false;
+      const auto dt = arr->dataType();
+      if (dt != DataType::INT64 && dt != DataType::INT32) return false;
+      arr->syncToHost();
+      if (!shape::isDenseRowMajor(arr->shapeInfo()) || arr->buffer() == nullptr) return false;
+      if (dt == DataType::INT64) {
+        const auto* p = static_cast<const int64_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      } else {
+        const auto* p = static_cast<const int32_t*>(arr->buffer());
+        for (LongType i = 0; i < len; ++i) dst[i] = static_cast<LongType>(p[i]);
+      }
+      outN = static_cast<int>(len);
+      return true;
+    };
+    LongType bStack[SD_MAX_RANK], eStack[SD_MAX_RANK], sStack[SD_MAX_RANK];
+    int nB = 0, nE = 0, nS = 0;
+    bool fastReadOk = false;
+    const int dimValuesFast = static_cast<int>(block.getIArguments()->size()) - 5;
+    if (block.getIArguments()->size() > 5) {
+      if (dimValuesFast > 0 && (dimValuesFast % 3) == 0) {
+        const int elems = dimValuesFast / 3;
+        if (elems > 0 && elems <= xRankFast) {
+          const auto& iArgs = *block.getIArguments();
+          for (int i = 0; i < elems; ++i) {
+            bStack[i] = iArgs[5 + i];
+            eStack[i] = iArgs[5 + elems + i];
+            sStack[i] = iArgs[5 + elems * 2 + i];
+          }
+          nB = nE = nS = elems;
+          fastReadOk = true;
+        }
+      }
+    } else if (block.width() > 1) {
+      if (readStackIntsExec(INPUT_VARIABLE(1), bStack, SD_MAX_RANK, nB) &&
+          readStackIntsExec(INPUT_VARIABLE(2), eStack, SD_MAX_RANK, nE) &&
+          nB == nE && nB <= xRankFast) {
+        if (block.width() > 3) {
+          fastReadOk = readStackIntsExec(INPUT_VARIABLE(3), sStack, SD_MAX_RANK, nS) && nS == nB;
+        } else {
+          for (int i = 0; i < nB; ++i) sStack[i] = 1;
+          nS = nB;
+          fastReadOk = true;
+        }
+      }
+    }
+    if (fastReadOk) {
+      const LongType* xDims = x->shapeOf();
+      const LongType* xStrides = x->stridesOf();
+      const LongType* zDims = z->shapeOf();
+      const LongType* zStrides = z->stridesOf();
+      LongType startOffset = 0;
+      bool validFast = true;
+      for (int d = 0; d < xRankFast; ++d) {
+        const LongType dim = xDims[d];
+        if (dim <= 0) { validFast = false; break; }
+        const LongType step = (d < nS) ? sStack[d] : 1;
+        if (step != 1) { validFast = false; break; }
+        LongType b = (d < nB && !(begin_mask & (1 << d))) ? bStack[d] : 0;
+        LongType e = (d < nE && !(end_mask & (1 << d))) ? eStack[d] : dim;
+        if (b < 0) b += dim;
+        if (e < 0) e += dim;
+        if (b < 0) b = 0;
+        else if (b > dim) b = dim;
+        if (e < 0) e = 0;
+        else if (e > dim) e = dim;
+        if (e <= b || (e - b) != zDims[d]) { validFast = false; break; }
+        startOffset += b * xStrides[d];
+      }
+      if (validFast) {
+        auto* xBuffer = x->dataBuffer();
+        auto* zBuffer = z->dataBuffer();
+        const bool sharesStorage = xBuffer == zBuffer ||
+                                   (xBuffer->primary() != nullptr && xBuffer->primary() == zBuffer->primary()) ||
+                                   (xBuffer->special() != nullptr && xBuffer->special() == zBuffer->special());
+        if (sharesStorage) {
+          const bool exactView = z->offset() == x->offset() + startOffset;
+          REQUIRE_TRUE(exactView, 0,
+                       "STRIDED_SLICE op: output shares the input's storage at offset %lld, but the slice starts at "
+                       "offset %lld",
+                       static_cast<long long>(z->offset()), static_cast<long long>(x->offset() + startOffset));
+          return Status::OK;
+        }
+        // Collapse the largest contiguous C-order suffix across both x and z into a single memcpy chunk.
+        LongType innerElems = 1;
+        int splitDim = xRankFast;
+        for (int d = xRankFast - 1; d >= 0; --d) {
+          if (zDims[d] == 1) {
+            splitDim = d;
+            continue;
+          }
+          if (xStrides[d] == innerElems && zStrides[d] == innerElems) {
+            innerElems *= zDims[d];
+            splitDim = d;
+          } else {
+            break;
+          }
+        }
+        bool outerStridesOk = true;
+        for (int d = 0; d < splitDim; ++d) {
+          if (zDims[d] > 1 && (xStrides[d] < 0 || zStrides[d] < 0)) {
+            outerStridesOk = false;
+            break;
+          }
+        }
+        if (outerStridesOk) {
+          x->syncToHost();
+          const size_t elemBytes = x->sizeOfT();
+          const size_t chunkBytes = static_cast<size_t>(innerElems) * elemBytes;
+          const auto* srcBase = static_cast<const uint8_t*>(x->bufferWithOffset(startOffset));
+          auto* dstBase = static_cast<uint8_t*>(z->bufferWithOffset(0));
+          if (splitDim == 0) {
+            std::memcpy(dstBase, srcBase, chunkBytes);
+          } else {
+            LongType oDims[SD_MAX_RANK];
+            size_t oXStrideBytes[SD_MAX_RANK];
+            size_t oZStrideBytes[SD_MAX_RANK];
+            int nOuter = 0;
+            for (int d = 0; d < splitDim; ++d) {
+              if (zDims[d] > 1) {
+                oDims[nOuter] = zDims[d];
+                oXStrideBytes[nOuter] = static_cast<size_t>(xStrides[d]) * elemBytes;
+                oZStrideBytes[nOuter] = static_cast<size_t>(zStrides[d]) * elemBytes;
+                ++nOuter;
+              }
+            }
+            if (nOuter == 0) {
+              std::memcpy(dstBase, srcBase, chunkBytes);
+            } else if (nOuter == 1) {
+              const LongType count0 = oDims[0];
+              const size_t xs0 = oXStrideBytes[0];
+              const size_t zs0 = oZStrideBytes[0];
+              const uint8_t* sp = srcBase;
+              uint8_t* dp = dstBase;
+              for (LongType i = 0; i < count0; ++i, sp += xs0, dp += zs0) {
+                std::memcpy(dp, sp, chunkBytes);
+              }
+            } else if (nOuter == 2) {
+              const LongType count0 = oDims[0];
+              const LongType count1 = oDims[1];
+              const size_t xs0 = oXStrideBytes[0], xs1 = oXStrideBytes[1];
+              const size_t zs0 = oZStrideBytes[0], zs1 = oZStrideBytes[1];
+              for (LongType i0 = 0; i0 < count0; ++i0) {
+                const uint8_t* sp = srcBase + static_cast<size_t>(i0) * xs0;
+                uint8_t* dp = dstBase + static_cast<size_t>(i0) * zs0;
+                for (LongType i1 = 0; i1 < count1; ++i1, sp += xs1, dp += zs1) {
+                  std::memcpy(dp, sp, chunkBytes);
+                }
+              }
+            } else {
+              LongType coords[SD_MAX_RANK] = {};
+              LongType totalOuter = 1;
+              for (int k = 0; k < nOuter; ++k) totalOuter *= oDims[k];
+              for (LongType it = 0; it < totalOuter; ++it) {
+                size_t xOffBytes = 0;
+                size_t zOffBytes = 0;
+                for (int k = 0; k < nOuter; ++k) {
+                  xOffBytes += static_cast<size_t>(coords[k]) * oXStrideBytes[k];
+                  zOffBytes += static_cast<size_t>(coords[k]) * oZStrideBytes[k];
+                }
+                std::memcpy(dstBase + zOffBytes, srcBase + xOffBytes, chunkBytes);
+                for (int k = nOuter - 1; k >= 0; --k) {
+                  if (++coords[k] < oDims[k]) break;
+                  coords[k] = 0;
+                }
+              }
+            }
+          }
+          z->tickWriteHost();
+          return Status::OK;
+        }
+      }
+    }
+  }
+
   int dim_values = 0;
   int delta = 0;
   int elements = 0;

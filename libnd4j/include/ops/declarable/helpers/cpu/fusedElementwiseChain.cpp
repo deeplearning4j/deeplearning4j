@@ -285,7 +285,9 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_RELU6:
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
+    case FUSED_EXP:
     case FUSED_TANH:
+    case FUSED_SIGMOID:
       return true;
     default:
       return false;
@@ -344,6 +346,25 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainExp8F32Avx2_(_
   res = _mm256_blendv_ps(res, _mm256_castsi256_ps(infBits), _mm256_castsi256_ps(isOverflow));
   res = _mm256_blendv_ps(res, x, _mm256_castsi256_ps(isNan));
   return res;
+}
+
+// 0-ULP bit-exact 8-wide AVX2 sd_exp<float, float>(x): clamps to [-88, 88] preserving NaN,
+// then evaluates ADR-0196 composeExpF32 (no FMA).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainClampedExp8F32Avx2_(__m256 x) {
+  const __m256 vMax = _mm256_set1_ps(88.0f);
+  const __m256 vMin = _mm256_set1_ps(-88.0f);
+  __m256 xc = _mm256_blendv_ps(x, vMax, _mm256_cmp_ps(x, vMax, _CMP_GT_OQ));
+  xc = _mm256_blendv_ps(xc, vMin, _mm256_cmp_ps(xc, vMin, _CMP_LT_OQ));
+  return fusedChainExp8F32Avx2_(xc);
+}
+
+// 0-ULP bit-exact 8-wide AVX2 sd_sigmoid<float, float>(x) = 1.0f / (1.0f + sd_exp<float, float>(-x)).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainSigmoid8F32Avx2_(__m256 x) {
+  const __m256 vSignMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 negX = _mm256_xor_ps(x, vSignMask);
+  const __m256 e = fusedChainClampedExp8F32Avx2_(negX);
+  return _mm256_div_ps(vOne, _mm256_add_ps(vOne, e));
 }
 
 // 0-ULP bit-exact 8-wide AVX2 binary32 tanh(x) matching ADR-0196 composeTanhF32 (LogarithmCompositions.h:592).
@@ -512,9 +533,17 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v1 = _mm256_blendv_ps(r1, vClipHigh, _mm256_cmp_ps(v1, vClipHigh, _CMP_GT_OQ));
           break;
         }
+        case FUSED_EXP:
+          v0 = fusedChainClampedExp8F32Avx2_(v0);
+          v1 = fusedChainClampedExp8F32Avx2_(v1);
+          break;
         case FUSED_TANH:
           v0 = fusedChainTanh8F32Avx2_(v0);
           v1 = fusedChainTanh8F32Avx2_(v1);
+          break;
+        case FUSED_SIGMOID:
+          v0 = fusedChainSigmoid8F32Avx2_(v0);
+          v1 = fusedChainSigmoid8F32Avx2_(v1);
           break;
         default:
           break;
@@ -553,7 +582,9 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v = _mm256_blendv_ps(r, vClipHigh, _mm256_cmp_ps(v, vClipHigh, _CMP_GT_OQ));
           break;
         }
+        case FUSED_EXP:         v = fusedChainClampedExp8F32Avx2_(v); break;
         case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
+        case FUSED_SIGMOID:     v = fusedChainSigmoid8F32Avx2_(v); break;
         default: break;
       }
     }
@@ -600,7 +631,9 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainApplyOp8Avx2F3
       __m256 r = _mm256_blendv_ps(v, vClipLow, _mm256_cmp_ps(v, vClipLow, _CMP_LT_OQ));
       return _mm256_blendv_ps(r, vClipHigh, _mm256_cmp_ps(v, vClipHigh, _CMP_GT_OQ));
     }
+    case FUSED_EXP:         return fusedChainClampedExp8F32Avx2_(v);
     case FUSED_TANH:        return fusedChainTanh8F32Avx2_(v);
+    case FUSED_SIGMOID:     return fusedChainSigmoid8F32Avx2_(v);
     default:                return v;
   }
 }
@@ -763,10 +796,125 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_RELU6:
     case FUSED_LEAKY_RELU:
     case FUSED_CLIP:
+    case FUSED_EXP:
+    case FUSED_TANH:
+    case FUSED_SIGMOID:
       return true;
     default:
       return false;
   }
+}
+
+// 0-ULP bit-exact 4-wide ARM64 NEON binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA; compiled with -ffp-contract=off).
+static SD_INLINE float32x4_t fusedChainExp4F32Neon_(float32x4_t x) {
+  const uint32x4_t xb = vreinterpretq_u32_f32(x);
+  const uint32x4_t signMask = vdupq_n_u32(0x80000000u);
+  const uint32x4_t absMask = vdupq_n_u32(0x7fffffffu);
+  const uint32x4_t infBits = vdupq_n_u32(0x7f800000u);
+  const uint32x4_t absBits = vandq_u32(xb, absMask);
+  const uint32x4_t signBits = vandq_u32(xb, signMask);
+  const uint32x4_t isNan = vcgtq_u32(absBits, infBits);
+  const uint32x4_t isNeg = vceqq_u32(signBits, signMask);
+  const uint32x4_t isPos = vceqq_u32(signBits, vdupq_n_u32(0u));
+  const uint32x4_t isOverflow = vandq_u32(isPos, vcgtq_u32(absBits, vdupq_n_u32(0x42b17217u)));
+  const uint32x4_t isUnderflow = vandq_u32(isNeg, vcgtq_u32(absBits, vdupq_n_u32(0x42cff1b4u)));
+  const uint32x4_t isSpecial = vorrq_u32(isNan, vorrq_u32(isOverflow, isUnderflow));
+  const float32x4_t xc = vbslq_f32(isSpecial, vdupq_n_f32(0.0f), x);
+
+  const float32x4_t z = vmulq_f32(xc, vdupq_n_f32(static_cast<float>(1.44269504088896340736)));
+  const float32x4_t magic = vdupq_n_f32(12582912.0f);
+  const float32x4_t u = vaddq_f32(z, magic);
+  const int32x4_t ki = vsubq_s32(vreinterpretq_s32_f32(u), vdupq_n_s32(0x4b400000));
+  const float32x4_t kf = vsubq_f32(u, magic);
+
+  const float32x4_t ln2_0 = vreinterpretq_f32_u32(vdupq_n_u32(0x3f317000u));
+  const float32x4_t ln2_1 = vreinterpretq_f32_u32(vdupq_n_u32(0x3805fc00u));
+  const float32x4_t ln2_2 = vdupq_n_f32(static_cast<float>(1.820635998504146182e-9));
+  const float32x4_t r = vsubq_f32(
+      vsubq_f32(vsubq_f32(xc, vmulq_f32(kf, ln2_0)), vmulq_f32(kf, ln2_1)),
+      vmulq_f32(kf, ln2_2));
+
+  const float32x4_t r2 = vmulq_f32(r, r);
+  float32x4_t q = vdupq_n_f32(static_cast<float>(1.0 / 5040.0));
+  q = vaddq_f32(vmulq_f32(q, r), vdupq_n_f32(static_cast<float>(1.0 / 720.0)));
+  q = vaddq_f32(vmulq_f32(q, r), vdupq_n_f32(static_cast<float>(1.0 / 120.0)));
+  q = vaddq_f32(vmulq_f32(q, r), vdupq_n_f32(static_cast<float>(1.0 / 24.0)));
+  q = vaddq_f32(vmulq_f32(q, r), vdupq_n_f32(static_cast<float>(1.0 / 6.0)));
+  q = vaddq_f32(vmulq_f32(q, r), vdupq_n_f32(0.5f));
+  const float32x4_t p = vaddq_f32(vdupq_n_f32(1.0f), vaddq_f32(r, vmulq_f32(r2, q)));
+
+  const int32x4_t k1 = vshrq_n_s32(ki, 1);
+  const int32x4_t k2 = vsubq_s32(ki, k1);
+  const int32x4_t bias127 = vdupq_n_s32(127);
+  const float32x4_t s1 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(k1, bias127), 23));
+  const float32x4_t s2 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(k2, bias127), 23));
+  float32x4_t res = vmulq_f32(vmulq_f32(p, s1), s2);
+
+  res = vbslq_f32(isUnderflow, vdupq_n_f32(0.0f), res);
+  res = vbslq_f32(isOverflow, vreinterpretq_f32_u32(infBits), res);
+  res = vbslq_f32(isNan, x, res);
+  return res;
+}
+
+static SD_INLINE float32x4_t fusedChainClampedExp4F32Neon_(float32x4_t x) {
+  const float32x4_t vMax = vdupq_n_f32(88.0f);
+  const float32x4_t vMin = vdupq_n_f32(-88.0f);
+  float32x4_t xc = vbslq_f32(vcgtq_f32(x, vMax), vMax, x);
+  xc = vbslq_f32(vcltq_f32(xc, vMin), vMin, xc);
+  return fusedChainExp4F32Neon_(xc);
+}
+
+static SD_INLINE float32x4_t fusedChainSigmoid4F32Neon_(float32x4_t x) {
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t e = fusedChainClampedExp4F32Neon_(vnegq_f32(x));
+  return vdivq_f32(vOne, vaddq_f32(vOne, e));
+}
+
+// 0-ULP bit-exact 4-wide ARM64 NEON binary32 tanh(x) matching ADR-0196 composeTanhF32.
+static SD_INLINE float32x4_t fusedChainTanh4F32Neon_(float32x4_t x) {
+  const uint32x4_t xb = vreinterpretq_u32_f32(x);
+  const uint32x4_t signMask = vdupq_n_u32(0x80000000u);
+  const uint32x4_t absMask = vdupq_n_u32(0x7fffffffu);
+  const uint32x4_t signBits = vandq_u32(xb, signMask);
+  const uint32x4_t absBits = vandq_u32(xb, absMask);
+  const float32x4_t ax = vreinterpretq_f32_u32(absBits);
+
+  const uint32x4_t isNan = vcgtq_u32(absBits, vdupq_n_u32(0x7f800000u));
+  const uint32x4_t isTiny = vcltq_u32(absBits, vdupq_n_u32(0x39800000u));
+  const uint32x4_t isSmall = vcltq_u32(absBits, vdupq_n_u32(0x3f200000u));
+  const uint32x4_t isLarge = vcgtq_u32(absBits, vdupq_n_u32(0x41102cb3u));
+
+  float32x4_t tSmall = vdupq_n_f32(0.0f);
+  if (vmaxvq_u32(isSmall) != 0) {
+    const float32x4_t axSmall = vbslq_f32(isSmall, ax, vdupq_n_f32(0.0f));
+    const float32x4_t x2 = vmulq_f32(axSmall, axSmall);
+    float32x4_t poly = vdupq_n_f32(static_cast<float>(-443861162.0 / 1856156927625.0));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(6404582.0 / 10854718875.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(-929569.0 / 638512875.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(21844.0 / 6081075.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(-1382.0 / 155925.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(62.0 / 2835.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(-17.0 / 315.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(2.0 / 15.0)));
+    poly = vaddq_f32(vmulq_f32(poly, x2), vdupq_n_f32(static_cast<float>(-1.0 / 3.0)));
+    tSmall = vaddq_f32(axSmall, vmulq_f32(axSmall, vmulq_f32(x2, poly)));
+  }
+
+  const uint32x4_t isMid = vandq_u32(vcgtq_u32(absBits, vdupq_n_u32(0x3f1fffffu)),
+                                     vcltq_u32(absBits, vdupq_n_u32(0x41102cb4u)));
+  float32x4_t tMid = vdupq_n_f32(0.0f);
+  if (vmaxvq_u32(isMid) != 0) {
+    const float32x4_t vNeg2 = vdupq_n_f32(-2.0f);
+    const float32x4_t eArg = vbslq_f32(isMid, vmulq_f32(vNeg2, ax), vNeg2);
+    const float32x4_t e = fusedChainExp4F32Neon_(eArg);
+    const float32x4_t vOne = vdupq_n_f32(1.0f);
+    tMid = vsubq_f32(vOne, vdivq_f32(vaddq_f32(e, e), vaddq_f32(vOne, e)));
+  }
+
+  float32x4_t mag = vbslq_f32(isSmall, tSmall, vbslq_f32(isLarge, vdupq_n_f32(1.0f), tMid));
+  mag = vbslq_f32(isTiny, ax, mag);
+  const float32x4_t signedRes = vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(mag), signBits));
+  return vbslq_f32(isNan, x, signedRes);
 }
 
 static void fusedChainLinearRangeNeonF32_(
@@ -884,6 +1032,18 @@ static void fusedChainLinearRangeNeonF32_(
           v1 = vbslq_f32(vcgtq_f32(v1, vClipHigh), vClipHigh, r1);
           break;
         }
+        case FUSED_EXP:
+          v0 = fusedChainClampedExp4F32Neon_(v0);
+          v1 = fusedChainClampedExp4F32Neon_(v1);
+          break;
+        case FUSED_TANH:
+          v0 = fusedChainTanh4F32Neon_(v0);
+          v1 = fusedChainTanh4F32Neon_(v1);
+          break;
+        case FUSED_SIGMOID:
+          v0 = fusedChainSigmoid4F32Neon_(v0);
+          v1 = fusedChainSigmoid4F32Neon_(v1);
+          break;
         default:
           break;
       }
@@ -921,6 +1081,9 @@ static void fusedChainLinearRangeNeonF32_(
           v = vbslq_f32(vcgtq_f32(v, vClipHigh), vClipHigh, r);
           break;
         }
+        case FUSED_EXP:         v = fusedChainClampedExp4F32Neon_(v); break;
+        case FUSED_TANH:        v = fusedChainTanh4F32Neon_(v); break;
+        case FUSED_SIGMOID:     v = fusedChainSigmoid4F32Neon_(v); break;
         default: break;
       }
     }
@@ -967,6 +1130,9 @@ static SD_INLINE float32x4_t fusedChainApplyOp4NeonF32_(
       float32x4_t r = vbslq_f32(vcltq_f32(v, vClipLow), vClipLow, v);
       return vbslq_f32(vcgtq_f32(v, vClipHigh), vClipHigh, r);
     }
+    case FUSED_EXP:         return fusedChainClampedExp4F32Neon_(v);
+    case FUSED_TANH:        return fusedChainTanh4F32Neon_(v);
+    case FUSED_SIGMOID:     return fusedChainSigmoid4F32Neon_(v);
     default:                return v;
   }
 }
@@ -1843,6 +2009,197 @@ void fusedElementwiseChain(NDArray* input, NDArray* output, const FusedElemOp* o
                          secondaryConstants),
                         SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output}, reads);
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void fusedUnaryTanhRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                        LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, fusedChainTanh8F32Avx2_(_mm256_loadu_ps(x + i)));
+    _mm256_storeu_ps(z + i + 8, fusedChainTanh8F32Avx2_(_mm256_loadu_ps(x + i + 8)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, fusedChainTanh8F32Avx2_(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+}
+
+static __attribute__((target("avx2"))) void fusedUnarySigmoidRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                           LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(x + i)));
+    _mm256_storeu_ps(z + i + 8, fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(x + i + 8)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, fusedChainSigmoid8F32Avx2_(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+}
+
+static __attribute__((target("avx2"))) void fusedUnaryExpRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                       LongType stop) {
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, fusedChainClampedExp8F32Avx2_(_mm256_loadu_ps(x + i)));
+    _mm256_storeu_ps(z + i + 8, fusedChainClampedExp8F32Avx2_(_mm256_loadu_ps(x + i + 8)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, fusedChainClampedExp8F32Avx2_(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+}
+
+static __attribute__((target("avx2"))) void fusedUnaryNegRangeAvx2F32_(const float* x, float* z, LongType start,
+                                                                       LongType stop) {
+  const __m256 vSignMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    _mm256_storeu_ps(z + i, _mm256_xor_ps(_mm256_loadu_ps(x + i), vSignMask));
+    _mm256_storeu_ps(z + i + 8, _mm256_xor_ps(_mm256_loadu_ps(x + i + 8), vSignMask));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, _mm256_xor_ps(_mm256_loadu_ps(x + i), vSignMask));
+  }
+  for (; i < stop; ++i) z[i] = -x[i];
+}
+#endif
+
+template <typename Fn>
+static void fusedUnaryRunTranscendentalSpin_(LongType length, Fn&& fn) {
+  if (length <= 0) return;
+#if defined(__aarch64__)
+  constexpr LongType kInlineThreshold = 4096;
+#else
+  constexpr LongType kInlineThreshold = 2048;
+#endif
+  if (length <= kInlineThreshold) {
+    fn(0, length);
+    return;
+  }
+  const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+  int physMax = std::min(16, envMax);
+  if (physMax <= 1) {
+    fn(0, length);
+    return;
+  }
+  using FnT = typename std::remove_reference<Fn>::type;
+  struct SpinCtx {
+    FnT* fn;
+    LongType total;
+    int workers;
+  };
+  auto spinFn = +[](int taskId, void* raw) {
+    const auto* c = static_cast<const SpinCtx*>(raw);
+    const LongType base = c->total / c->workers;
+    const LongType rem = c->total % c->workers;
+    const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+    const LongType en = st + base + (taskId < rem ? 1 : 0);
+    if (st < en) (*c->fn)(st, en);
+  };
+  const bool useDecode = (length <= 131072);
+  const int cap = useDecode ? std::min(physMax, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
+                            : std::min(physMax, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+  const LongType chunkDiv = useDecode ? 2048 : 4096;
+  const int workers =
+      static_cast<int>(std::min<LongType>({length, static_cast<LongType>(cap), std::max<LongType>(2, length / chunkDiv)}));
+  if (workers > 1) {
+    SpinCtx ctx{&fn, length, workers};
+    const bool ranSpin = useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                                   : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+    if (ranSpin) return;
+  }
+  auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
+  samediff::Threads::parallel_for(work, 0, length, 1, std::min<LongType>(length, physMax));
+}
+
+SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnaryTanhRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
+      vst1q_f32(z + i + 4, fusedChainTanh4F32Neon_(vld1q_f32(x + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainTanh4F32Neon_(vld1q_f32(x + i)));
+    for (; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_tanh<float, float>(x[i]);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnarySigmoidRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
+      vst1q_f32(z + i + 4, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainSigmoid4F32Neon_(vld1q_f32(x + i)));
+    for (; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_sigmoid<float, float>(x[i]);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedUnaryRunTranscendentalSpin_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnaryExpRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
+      vst1q_f32(z + i + 4, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, fusedChainClampedExp4F32Neon_(vld1q_f32(x + i)));
+    for (; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = sd::math::sd_exp<float, float>(x[i]);
+  });
+}
+
+SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len) {
+  if (len <= 0) return;
+  fusedChainRunSpinOrParallel_(len, [&](LongType start, LongType stop) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (stop - start >= 8 && fusedChainHasAvx2_()) {
+      fusedUnaryNegRangeAvx2F32_(x, z, start, stop);
+      return;
+    }
+#elif defined(__aarch64__)
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      vst1q_f32(z + i, vnegq_f32(vld1q_f32(x + i)));
+      vst1q_f32(z + i + 4, vnegq_f32(vld1q_f32(x + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) vst1q_f32(z + i, vnegq_f32(vld1q_f32(x + i)));
+    for (; i < stop; ++i) z[i] = -x[i];
+    return;
+#endif
+    for (LongType i = start; i < stop; ++i) z[i] = -x[i];
+  });
 }
 
 }  // namespace helpers

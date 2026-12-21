@@ -144,6 +144,103 @@ inline int aliasSafeThreadCount(LongType length) {
 template <typename T, typename TrustedAt, typename NativeAt, typename Vendor>
 void fixupIndexed(LongType length, T* z, bool zAliasesOperand, TrustedAt trustedAt, NativeAt nativeAt,
                   Vendor vendor) {
+  if (length <= 0) {
+    vendor();
+    return;
+  }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  if (!zAliasesOperand) {
+    vendor();
+    if (length <= 16384) {
+      for (LongType i = 0; i < length; ++i) {
+        if (!trustedAt(i)) z[i] = nativeAt(i);
+      }
+      return;
+    }
+    const LongType envMax =
+        std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    const bool useDecode = (length <= 131072);
+    const LongType cap = useDecode ? std::min<LongType>(8, physMax) : physMax;
+    const LongType chunkDiv = useDecode ? 16384 : 32768;
+    const int workers = static_cast<int>(std::min<LongType>({length, cap, std::max<LongType>(2, length / chunkDiv)}));
+    if (workers > 1) {
+      struct RepairCtx {
+        T* z;
+        TrustedAt* trustedAt;
+        NativeAt* nativeAt;
+        LongType length;
+        int workers;
+      } ctx{z, &trustedAt, &nativeAt, length, workers};
+      auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const RepairCtx*>(raw);
+        const LongType base = c->length / c->workers;
+        const LongType rem = c->length % c->workers;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        for (LongType i = st; i < en; ++i) {
+          if (!(*c->trustedAt)(i)) c->z[i] = (*c->nativeAt)(i);
+        }
+      };
+      const bool ranSpin = useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                                     : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+      if (ranSpin) return;
+    }
+    auto repair = PRAGMA_THREADS_FOR {
+      for (auto i = start; i < stop; i++)
+        if (!trustedAt(i)) z[i] = nativeAt(i);
+    };
+    samediff::Threads::parallel_for(repair, 0, length, 1, std::min<LongType>(length, physMax));
+    return;
+  }
+  if (length <= 16384) {
+    std::vector<std::pair<LongType, T>> fixes;
+    for (LongType i = 0; i < length; ++i) {
+      if (!trustedAt(i)) fixes.emplace_back(i, nativeAt(i));
+    }
+    vendor();
+    for (const auto& kv : fixes) z[kv.first] = kv.second;
+    return;
+  }
+  {
+    const LongType envMax =
+        std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads()));
+    const LongType physMax = std::min<LongType>(16, envMax);
+    const bool useDecode = (length <= 131072);
+    const LongType cap = useDecode ? std::min<LongType>(8, physMax) : physMax;
+    const LongType chunkDiv = useDecode ? 16384 : 32768;
+    const int workers = static_cast<int>(std::min<LongType>({length, cap, std::max<LongType>(2, length / chunkDiv)}));
+    if (workers > 1) {
+      std::vector<std::vector<std::pair<LongType, T>>> perThread(static_cast<size_t>(workers));
+      struct CaptureCtx {
+        std::vector<std::vector<std::pair<LongType, T>>>* perThread;
+        TrustedAt* trustedAt;
+        NativeAt* nativeAt;
+        LongType length;
+        int workers;
+      } ctx{&perThread, &trustedAt, &nativeAt, length, workers};
+      auto spinFn = +[](int taskId, void* raw) {
+        const auto* c = static_cast<const CaptureCtx*>(raw);
+        auto& bucket = (*c->perThread)[static_cast<size_t>(taskId)];
+        const LongType base = c->length / c->workers;
+        const LongType rem = c->length % c->workers;
+        const LongType st = taskId * base + (taskId < rem ? taskId : rem);
+        const LongType en = st + base + (taskId < rem ? 1 : 0);
+        for (LongType i = st; i < en; ++i) {
+          if (!(*c->trustedAt)(i)) bucket.emplace_back(i, (*c->nativeAt)(i));
+        }
+      };
+      const bool ranSpin = useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
+                                     : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &ctx);
+      if (ranSpin) {
+        vendor();
+        for (auto& bucket : perThread)
+          for (auto& kv : bucket) z[kv.first] = kv.second;
+        return;
+      }
+    }
+  }
+#else
   if (!zAliasesOperand) {
     vendor();
     auto repair = PRAGMA_THREADS_FOR {
@@ -153,6 +250,7 @@ void fixupIndexed(LongType length, T* z, bool zAliasesOperand, TrustedAt trusted
     samediff::Threads::parallel_for(repair, 0, length);
     return;
   }
+#endif
   std::vector<std::vector<std::pair<LongType, T>>> perThread(aliasSafeThreadCount(length));
   auto capture = PRAGMA_THREADS_FOR {
     auto& bucket = perThread[thread_id];

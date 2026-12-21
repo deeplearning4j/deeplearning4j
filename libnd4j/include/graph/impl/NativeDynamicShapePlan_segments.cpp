@@ -101,6 +101,14 @@ namespace detail {
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 int cpuWideSpinPoolMaxThreads();
 }  // namespace detail
+namespace ops {
+namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len);
+}  // namespace helpers
+}  // namespace ops
 }  // namespace sd
 
 namespace {
@@ -2461,7 +2469,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
-  if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l') return false;
+  if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' && c0 != 'e' && c0 != 'n') {
+    return false;
+  }
 
   auto resolveInput = [&](int inputOrdinal) -> NDArray* {
     const int src = slot.wiring.inputSourceIndices[inputOrdinal];
@@ -2545,6 +2555,30 @@ static bool tryExecuteCpuInlineElemFastSlot(
       sbsRunSinF32(static_cast<const float*>(in0->bufferWithOffset(0)),
                    static_cast<float*>(outArr->bufferWithOffset(0)),
                    in0->lengthOf());
+      outArr->tickWriteHost();
+      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+      slot.bumpGeneration();
+      return true;
+    }
+    if (slot.args.numTArgs == 0 &&
+        ((c0 == 't' && slot.ident.opName == "tanh") ||
+         (c0 == 's' && slot.ident.opName == "sigmoid") ||
+         (c0 == 'e' && slot.ident.opName == "exp") ||
+         (c0 == 'n' && slot.ident.opName == "neg"))) {
+      NDArray* in0 = resolveInput(0);
+      if (in0 == nullptr || in0->isEmpty() || in0->dataType() != DataType::FLOAT32 ||
+          !shape::isDenseRowMajor(in0->shapeInfo())) {
+        return false;
+      }
+      NDArray* outArr = acquireDenseF32OutputLike(in0);
+      if (outArr == nullptr) return false;
+      const auto* xPtr = static_cast<const float*>(in0->bufferWithOffset(0));
+      auto* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+      const LongType len = in0->lengthOf();
+      if (c0 == 't') sd::ops::helpers::fusedUnaryTanhF32(xPtr, zPtr, len);
+      else if (c0 == 's') sd::ops::helpers::fusedUnarySigmoidF32(xPtr, zPtr, len);
+      else if (c0 == 'e') sd::ops::helpers::fusedUnaryExpF32(xPtr, zPtr, len);
+      else sd::ops::helpers::fusedUnaryNegF32(xPtr, zPtr, len);
       outArr->tickWriteHost();
       dirtySlotGenerations[outSi] = currentDirtyGeneration;
       slot.bumpGeneration();

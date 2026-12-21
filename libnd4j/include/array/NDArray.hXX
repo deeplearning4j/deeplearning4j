@@ -5504,10 +5504,46 @@ void NDArray::nullify() {
   // elements through its own shape/stride/offset.
   const bool ownsWholeBuffer = !isView() && getDataBuffer() != nullptr &&
                                static_cast<size_t>(lengthOf()) == getDataBuffer()->getNumElements();
-  if (!ownsWholeBuffer)
-    assign(baseAssign);
-  else
+  if (ownsWholeBuffer) {
     _buffer->setToZeroBuffers();
+    return;
+  }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  if (getDataBuffer() != nullptr && buffer() != nullptr) {
+    const LongType *si = shapeInfo();
+    const int r = shape::rank(si);
+    const LongType *sh = shape::shapeOf(si);
+    const LongType *st = shape::stride(si);
+    const char ord = shape::order(si);
+    bool contiguous = true;
+    LongType expected = 1;
+    if (ord == 'c') {
+      for (int d = r - 1; d >= 0; --d) {
+        if (sh[d] == 1) continue;
+        if (st[d] != expected) {
+          contiguous = false;
+          break;
+        }
+        expected *= sh[d];
+      }
+    } else {
+      for (int d = 0; d < r; ++d) {
+        if (sh[d] == 1) continue;
+        if (st[d] != expected) {
+          contiguous = false;
+          break;
+        }
+        expected *= sh[d];
+      }
+    }
+    if (contiguous) {
+      std::memset(bufferWithOffset(0), 0, static_cast<size_t>(lengthOf()) * sizeOfT());
+      tickWriteHost();
+      return;
+    }
+  }
+#endif
+  assign(baseAssign);
 }
 
 #endif  // SD_NDARRAY_UNIT_IS(1)
