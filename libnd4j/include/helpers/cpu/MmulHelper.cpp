@@ -1976,7 +1976,7 @@ static void mmulF32SmallMRun_(const float* aPtr, sd::LongType aRowStride,
     }
   };
 
-  if (totalMacs <= 8192LL || nVecs8 <= 1) {
+  if (totalMacs <= 32768LL || nVecs8 <= 1) {
     runColRange(0, N);
     return;
   }
@@ -1985,11 +1985,13 @@ static void mmulF32SmallMRun_(const float* aPtr, sd::LongType aRowStride,
   const int l3Max = std::min(envMax, topo.l3PhysicalCores);
   // Keep all small-M decode projections inside one L3/CCD domain (CCD 0 on multi-CCD Zen):
   // waking CCD 1 adds ~20us cross-CCD barrier + all-core boost clock drop for <3% peak bandwidth.
-  // Scale down thread count on small projections (e.g. 576x192 K/V) to avoid waking excess workers.
+  // Scale down thread count on small projections (e.g. 576x192 K/V, Kokoro 128x1024 AdaIN) to
+  // avoid waking excess workers, and dispatch through the zero-futex decode spin pool instead of
+  // futex-based parallel_tad (~0.3 us vs ~15-20 us wakeup per call).
   int capThreads = l3Max;
-  if (totalMacs <= 49152LL) {
+  if (totalMacs <= 65536LL) {
     capThreads = std::min(capThreads, 2);
-  } else if (totalMacs <= 163840LL) {
+  } else if (totalMacs <= 262144LL) {
     capThreads = std::min(capThreads, 4);
   }
   const sd::LongType numThreads = std::max<sd::LongType>(1, std::min<sd::LongType>(capThreads, nVecs8));
@@ -1999,6 +2001,26 @@ static void mmulF32SmallMRun_(const float* aPtr, sd::LongType aRowStride,
   }
   const sd::LongType baseVecs = nVecs8 / numThreads;
   const sd::LongType remVecs = nVecs8 % numThreads;
+  const int nW = static_cast<int>(numThreads);
+  struct SmallMSpinCtx {
+    decltype(&runColRange) fn;
+    sd::LongType baseVecs;
+    sd::LongType remVecs;
+    sd::LongType N;
+  } sctx{&runColRange, baseVecs, remVecs, N};
+  auto spinFn = +[](int tid, void* raw) {
+    const auto* c = static_cast<const SmallMSpinCtx*>(raw);
+    const sd::LongType v0 = tid * c->baseVecs + (tid < c->remVecs ? tid : c->remVecs);
+    const sd::LongType v1 = v0 + c->baseVecs + (tid < c->remVecs ? 1 : 0);
+    const sd::LongType c0 = v0 * 8;
+    const sd::LongType c1 = (v1 * 8 < c->N) ? (v1 * 8) : c->N;
+    if (c0 < c1) (*(c->fn))(c0, c1);
+  };
+  const bool ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                           ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &sctx)
+                           : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                              sd::detail::tryRunCpuWideSpinTasks(nW, spinFn, &sctx));
+  if (ranSpin) return;
   auto func = PRAGMA_THREADS_FOR {
     for (sd::LongType tid = start; tid < stop; tid += increment) {
       const sd::LongType v0 = tid * baseVecs + (tid < remVecs ? tid : remVecs);

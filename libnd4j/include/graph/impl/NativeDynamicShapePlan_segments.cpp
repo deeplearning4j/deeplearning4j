@@ -137,6 +137,12 @@ bool tryRunOneDnnFast1dConvWithPostAdd2ScaleF32(NDArray* x, NDArray* w, NDArray*
                                                int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
                                                bool applyInputLeakyRelu, float inputLeakyAlpha,
                                                int postScaleMode, float postScaleVal);
+bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual,
+                                               NDArray* residual2, NDArray* residual3, NDArray* z,
+                                               LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
+                                               int weightLayout, bool applyLeakyRelu, float leakyReluAlpha,
+                                               bool applyInputLeakyRelu, float inputLeakyAlpha,
+                                               int postScaleMode, float postScaleVal);
 }  // namespace platforms
 #endif
 }  // namespace ops
@@ -3573,6 +3579,68 @@ static bool tryExecuteCpuInlineElemFastSlot(
     return false;
   }
 
+  auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims,
+                                           DataType outDt = DataType::FLOAT32) -> NDArray* {
+    NDArray* outArr = outputSlots[outSi];
+    if (outArr != nullptr) {
+      const bool ownWritable =
+          !outArr->isView() &&
+          (slotOwnership == nullptr ||
+           slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+      if (!ownWritable || outArr->isEmpty() || outArr->dataType() != outDt ||
+          outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+          outArr->rankOf() != outRank || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+        return nullptr;
+      }
+      for (int d = 0; d < outRank; ++d) {
+        if (outArr->sizeAt(d) != outDims[d]) return nullptr;
+      }
+      return outArr;
+    }
+    const LongType* wantShape = nullptr;
+    if (!slot.shapeCache.cachedOutputShapes.empty()) {
+      const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+      if (cached != nullptr && !ArrayOptions::isView(cached) &&
+          ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
+          shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
+        const LongType* cDims = shape::shapeOf(cached);
+        bool match = true;
+        for (int d = 0; d < outRank; ++d) {
+          if (cDims[d] != outDims[d]) { match = false; break; }
+        }
+        if (match) wantShape = cached;
+      }
+    }
+    if (wantShape == nullptr) {
+      wantShape = ConstantShapeHelper::getInstance().createShapeInfo(
+          outDt, 'c', outRank, const_cast<LongType*>(outDims));
+    }
+    if (wantShape == nullptr) return nullptr;
+    outArr = takeFromCpuSbsReusePool(wantShape, outDt, false);
+    if (outArr == nullptr) {
+      outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+    }
+    plan->writeOutputSlot(outSi, outArr, "cpu-inline-elem-fast");
+    if (slot.shapeCache.cachedOutputShapes.empty()) {
+      slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+    } else {
+      slot.shapeCache.cachedOutputShapes[0] = wantShape;
+    }
+    if (contextPool != nullptr && contextPool[slotIdx] != nullptr) {
+      contextPool[slotIdx]->setOutputArray(0, outArr);
+    }
+    if (slotOwnership != nullptr && outArr->dataBuffer() != nullptr) {
+      resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+      auto& info = slotOwnership[outSi];
+      info.deviceId = outArr->dataBuffer()->deviceId();
+      info.ownership = BufferOwnership::SLOT_OWNED;
+      info.parentSlotIdx = -1;
+      info.dataBuffer = outArr->dataBuffer();
+    }
+    return outArr;
+  };
+
   // Binary dense / inner-contiguous FP32 (and dense INT64/INT32) ops: add, multiply, subtract, divide
   if (slot.wiring.numInputs == 2 && slot.args.numIArgs == 0 && slot.args.numTArgs == 0 &&
       slot.args.numDArgs == 0) {
@@ -3679,8 +3747,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
               slot.bumpGeneration();
               return true;
             }
-          } else if (xDense && yDense) {
-            // Trailing-1 row-scalar broadcast: x[..., N, D] op y[..., N, 1] (Piper dp.flows/enc_p & Kokoro AdaIN1d)
+          } else {
+            // Trailing-1 row-scalar broadcast: x[..., N, D] op y[..., N, 1] (dense OR strided x,
+            // e.g. Piper dp.flows/enc_p permute -> multiply & Kokoro AdaIN1d)
             auto matchesRowBroadcast = [](NDArray* full, NDArray* bcast) -> bool {
               const int fRank = full->rankOf();
               const int bRank = bcast->rankOf();
@@ -3699,7 +3768,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
               }
               return true;
             };
-            if (matchesRowBroadcast(x, y)) {
+            if (yDense && matchesRowBroadcast(x, y)) {
               NDArray* outArr = acquireDenseF32OutputLike(x);
               if (outArr != nullptr) {
                 if (isAdd) sd::ops::helpers::fusedAddRowBroadcast(*x, *y, *outArr);
@@ -3711,7 +3780,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
                 slot.bumpGeneration();
                 return true;
               }
-            } else if ((isAdd || isMul) && matchesRowBroadcast(y, x)) {
+            } else if (xDense && (isAdd || isMul) && matchesRowBroadcast(y, x)) {
               NDArray* outArr = acquireDenseF32OutputLike(y);
               if (outArr != nullptr) {
                 if (isAdd) sd::ops::helpers::fusedAddRowBroadcast(*y, *x, *outArr);
@@ -3720,6 +3789,54 @@ static bool tryExecuteCpuInlineElemFastSlot(
                 dirtySlotGenerations[outSi] = currentDirtyGeneration;
                 slot.bumpGeneration();
                 return true;
+              }
+            } else {
+              // General right-aligned NumPy broadcast (e.g. Piper dp.flows/enc_p multi-axis or
+              // permuted mask multiply [B,C,T]*[B,1,T], outer-product [...,M,1]*[...,1,N]):
+              // runs AVX2/NEON zero-futex spin-pool broadcast directly with pooled output.
+              const int xRank = x->rankOf();
+              const int yRank = y->rankOf();
+              const int outRank = std::max(xRank, yRank);
+              if (outRank >= 1 && outRank <= SD_MAX_RANK) {
+                LongType outDims[SD_MAX_RANK];
+                bool bcastOk = true;
+                const int xPad = outRank - xRank;
+                const int yPad = outRank - yRank;
+                for (int d = 0; d < outRank; ++d) {
+                  const LongType xd = (d < xPad) ? 1 : x->sizeAt(d - xPad);
+                  const LongType yd = (d < yPad) ? 1 : y->sizeAt(d - yPad);
+                  if (xd == yd) {
+                    outDims[d] = xd;
+                  } else if (xd == 1) {
+                    outDims[d] = yd;
+                  } else if (yd == 1) {
+                    outDims[d] = xd;
+                  } else {
+                    bcastOk = false;
+                    break;
+                  }
+                  if (outDims[d] <= 0) {
+                    bcastOk = false;
+                    break;
+                  }
+                }
+                if (bcastOk) {
+                  NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims);
+                  if (outArr != nullptr &&
+                      x->dataBuffer() != outArr->dataBuffer() && y->dataBuffer() != outArr->dataBuffer()) {
+                    const bool ok =
+                        isAdd ? sd::ops::helpers::tryFusedAddBroadcastGeneral(*x, *y, *outArr)
+                              : (isMul ? sd::ops::helpers::tryFusedMultiplyBroadcastGeneral(*x, *y, *outArr)
+                                       : (isSub ? sd::ops::helpers::tryFusedSubtractBroadcastGeneral(*x, *y, *outArr)
+                                                : sd::ops::helpers::tryFusedDivideBroadcastGeneral(*x, *y, *outArr)));
+                    if (ok) {
+                      outArr->tickWriteHost();
+                      dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                      slot.bumpGeneration();
+                      return true;
+                    }
+                  }
+                }
               }
             }
           }
@@ -3784,70 +3901,6 @@ static bool tryExecuteCpuInlineElemFastSlot(
       }
     }
   }
-
-#if NOT_EXCLUDED(OP_matmul) || NOT_EXCLUDED(OP_xw_plus_b) || NOT_EXCLUDED(OP_conv1d) || NOT_EXCLUDED(OP_depthwise_conv2d) || NOT_EXCLUDED(OP_concat)
-  auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims,
-                                           DataType outDt = DataType::FLOAT32) -> NDArray* {
-    NDArray* outArr = outputSlots[outSi];
-    if (outArr != nullptr) {
-      const bool ownWritable =
-          !outArr->isView() &&
-          (slotOwnership == nullptr ||
-           slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
-           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
-      if (!ownWritable || outArr->isEmpty() || outArr->dataType() != outDt ||
-          outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
-          outArr->rankOf() != outRank || !shape::isDenseRowMajor(outArr->shapeInfo())) {
-        return nullptr;
-      }
-      for (int d = 0; d < outRank; ++d) {
-        if (outArr->sizeAt(d) != outDims[d]) return nullptr;
-      }
-      return outArr;
-    }
-    const LongType* wantShape = nullptr;
-    if (!slot.shapeCache.cachedOutputShapes.empty()) {
-      const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
-      if (cached != nullptr && !ArrayOptions::isView(cached) &&
-          ArrayOptions::dataType(cached) == outDt && shape::order(cached) == 'c' &&
-          shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
-        const LongType* cDims = shape::shapeOf(cached);
-        bool match = true;
-        for (int d = 0; d < outRank; ++d) {
-          if (cDims[d] != outDims[d]) { match = false; break; }
-        }
-        if (match) wantShape = cached;
-      }
-    }
-    if (wantShape == nullptr) {
-      wantShape = ConstantShapeHelper::getInstance().createShapeInfo(
-          outDt, 'c', outRank, const_cast<LongType*>(outDims));
-    }
-    if (wantShape == nullptr) return nullptr;
-    outArr = takeFromCpuSbsReusePool(wantShape, outDt, false);
-    if (outArr == nullptr) {
-      outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
-    }
-    plan->writeOutputSlot(outSi, outArr, "cpu-inline-elem-fast");
-    if (slot.shapeCache.cachedOutputShapes.empty()) {
-      slot.shapeCache.cachedOutputShapes.push_back(wantShape);
-    } else {
-      slot.shapeCache.cachedOutputShapes[0] = wantShape;
-    }
-    if (contextPool != nullptr && contextPool[slotIdx] != nullptr) {
-      contextPool[slotIdx]->setOutputArray(0, outArr);
-    }
-    if (slotOwnership != nullptr && outArr->dataBuffer() != nullptr) {
-      resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
-      auto& info = slotOwnership[outSi];
-      info.deviceId = outArr->dataBuffer()->deviceId();
-      info.ownership = BufferOwnership::SLOT_OWNED;
-      info.parentSlotIdx = -1;
-      info.dataBuffer = outArr->dataBuffer();
-    }
-    return outArr;
-  };
-#endif
 
 #if NOT_EXCLUDED(OP_matmul)
   // Direct CPU FP32 2D/3D/4D matmul fast path (e.g. Piper 24x encoder attention matmuls):
@@ -10702,6 +10755,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int finalOutSi = convOut;
     bool postIsAdd = false;
     bool postIsAdd2 = false;
+    bool postIsAdd3 = false;
     int postScaleMode = 0;  // 0=none, 1=mul, 2=div
     float postScaleVal = 1.0f;
     NDArray* postScaleArr = nullptr;
@@ -10709,6 +10763,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     float leakyAlpha = 0.01f;
     int resSrc = 0;
     int res2Src = 0;
+    int res3Src = 0;
 
     // Try attaching post-conv epilogue (add | leakyrelu) when convOut has single consumer at sConv + 1.
     // Allows FusionPass-headed add -> multiply/divide(scalar) chains (e.g. Kokoro AdainResBlk1d
@@ -10786,8 +10841,39 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // Optional post-add[2] scalar multiply/divide: [leakyrelu ->] conv1d -> add [-> add] -> multiply|divide(scalar)
-    const int sPostScale = sConv + (postIsAdd2 ? 3 : 2);
+    // Optional 3rd post-add: [leakyrelu ->] conv1d -> add(res1) -> add(res2) -> add(res3)
+    // Targets Piper HiFi-GAN vocoder MRF branch 2 (leakyrelu -> conv1d -> add(res) -> add(b0) -> add(b1)),
+    // eliminating the remaining 3x 15 MB DRAM round-trip adds (slot=4348 etc.)!
+    const int sPost3 = sConv + 3;
+    const int post3Offset = sPost3 - sStart;
+    if (postIsAdd2 && post3Offset < maxContig && sPost3 <= seg.def.endSlot &&
+        tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
+        slotFusableAllowInternalChain(sPost3)) {
+      NativeSlot& add3Slot = slots_[sPost3];
+      if (add3Slot.ident.opName == "add" && add3Slot.wiring.numInputs == 2 &&
+          add3Slot.args.numIArgs == 0 && add3Slot.args.numTArgs == 0 && add3Slot.args.numDArgs == 0) {
+        const int c0 = add3Slot.wiring.inputSourceIndices[0];
+        const int c1 = add3Slot.wiring.inputSourceIndices[1];
+        const int add3Out = add3Slot.wiring.outputSlotIndices[0];
+        if (add3Out >= 0 && add3Out < totalOutputSlots_ &&
+            add3Out != convOut && add3Out != finalOutSi && add3Out != preLeakyOut) {
+          if (c0 == finalOutSi && c1 != finalOutSi && c1 != convOut) {
+            res3Src = c1;
+            postIsAdd3 = true;
+            finalOutSi = add3Out;
+            consumed = post3Offset + 1;
+          } else if (c1 == finalOutSi && c0 != finalOutSi && c0 != convOut) {
+            res3Src = c0;
+            postIsAdd3 = true;
+            finalOutSi = add3Out;
+            consumed = post3Offset + 1;
+          }
+        }
+      }
+    }
+
+    // Optional post-add[2|3] scalar multiply/divide: [leakyrelu ->] conv1d -> add [-> add [-> add]] -> multiply|divide(scalar)
+    const int sPostScale = sConv + (postIsAdd3 ? 4 : (postIsAdd2 ? 3 : 2));
     const int postScaleOffset = sPostScale - sStart;
     if (postIsAdd && postScaleOffset < maxContig && sPostScale <= seg.def.endSlot &&
         tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
@@ -10824,8 +10910,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     }
 
-    // Optional post-add[2][-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> add] [-> mul|div(scalar)] -> leakyrelu
-    const int sPostLeaky = sConv + 2 + (postIsAdd2 ? 1 : 0) + (postScaleMode != 0 ? 1 : 0);
+    // Optional post-add[2|3][-scale] leakyrelu: [leakyrelu ->] conv1d -> add [-> add [-> add]] [-> mul|div(scalar)] -> leakyrelu
+    const int sPostLeaky = sConv + 2 + (postIsAdd2 ? 1 : 0) + (postIsAdd3 ? 1 : 0) + (postScaleMode != 0 ? 1 : 0);
     const int postLeakyOffset = sPostLeaky - sStart;
     if (postIsAdd && postLeakyOffset < maxContig && sPostLeaky <= seg.def.endSlot &&
         tlUseCache.useCount[static_cast<size_t>(finalOutSi)] == 1 &&
@@ -10908,6 +10994,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         return false;
       }
     }
+    NDArray* res3Arr = nullptr;
+    if (postIsAdd3) {
+      res3Arr = planSourceArray(res3Src, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (res3Arr == nullptr || res3Arr->isEmpty() || res3Arr->dataType() != DataType::FLOAT32 ||
+          res3Arr->dataBuffer() == nullptr || res3Arr->dataBuffer()->primary() == nullptr ||
+          res3Arr->rankOf() != 3 || !shape::isDenseRowMajor(res3Arr->shapeInfo()) ||
+          res3Arr->sizeAt(0) != bS || res3Arr->sizeAt(1) != oC || res3Arr->sizeAt(2) != oW) {
+        return false;
+      }
+    }
 
     NDArray* outArr = outputSlots_[finalOutSi];
     if (outArr != nullptr) {
@@ -10952,14 +11048,15 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         xArr->dataBuffer() == outArr->dataBuffer() || wArr->dataBuffer() == outArr->dataBuffer() ||
         (resArr != nullptr && resArr->dataBuffer() == outArr->dataBuffer()) ||
         (res2Arr != nullptr && res2Arr->dataBuffer() == outArr->dataBuffer()) ||
+        (res3Arr != nullptr && res3Arr->dataBuffer() == outArr->dataBuffer()) ||
         (bArr != nullptr && bArr->dataBuffer() == outArr->dataBuffer()) ||
         (postScaleArr != nullptr && postScaleArr->dataBuffer() == outArr->dataBuffer())) {
       return false;
     }
     const bool ok =
-        (postIsAdd2 || postScaleMode != 0)
-            ? sd::ops::platforms::tryRunOneDnnFast1dConvWithPostAdd2ScaleF32(
-                  xArr, wArr, bArr, resArr, res2Arr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
+        (postIsAdd3 || postIsAdd2 || postScaleMode != 0)
+            ? sd::ops::platforms::tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(
+                  xArr, wArr, bArr, resArr, res2Arr, res3Arr, outArr, kW, sW, pW, dW, /*channelsFirst=*/true, wFormat,
                   /*applyLeakyRelu=*/applyLeaky, leakyAlpha, hasPreLeaky, inputLeakyAlpha,
                   postScaleMode, postScaleVal)
             : sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
@@ -10972,7 +11069,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (outConsumed != nullptr) *outConsumed = consumed;
     if (outLabel != nullptr) {
       if (hasPreLeaky) {
-        if (postIsAdd2) {
+        if (postIsAdd3) {
+          *outLabel = (postScaleMode != 0)
+                          ? (applyLeaky ? "fused:leakyrelu_conv1d_add3_scale_leakyrelu"
+                                        : "fused:leakyrelu_conv1d_add3_scale")
+                          : (applyLeaky ? "fused:leakyrelu_conv1d_add3_leakyrelu"
+                                        : "fused:leakyrelu_conv1d_add3");
+        } else if (postIsAdd2) {
           *outLabel = (postScaleMode != 0)
                           ? (applyLeaky ? "fused:leakyrelu_conv1d_add2_scale_leakyrelu"
                                         : "fused:leakyrelu_conv1d_add2_scale")
@@ -10988,7 +11091,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                                        : (applyLeaky ? "fused:leakyrelu_conv1d_leakyrelu" : "fused:leakyrelu_conv1d"));
         }
       } else {
-        if (postIsAdd2) {
+        if (postIsAdd3) {
+          *outLabel = (postScaleMode != 0)
+                          ? (applyLeaky ? "fused:conv1d_add3_scale_leakyrelu" : "fused:conv1d_add3_scale")
+                          : (applyLeaky ? "fused:conv1d_add3_leakyrelu" : "fused:conv1d_add3");
+        } else if (postIsAdd2) {
           *outLabel = (postScaleMode != 0)
                           ? (applyLeaky ? "fused:conv1d_add2_scale_leakyrelu" : "fused:conv1d_add2_scale")
                           : (applyLeaky ? "fused:conv1d_add2_leakyrelu" : "fused:conv1d_add2");
@@ -11976,7 +12083,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
           if (call->commands != nullptr && myCmdIdx + 1 < call->commands->size()) {
             int maxConvContig = 1;
-            const size_t convCap = std::min<size_t>(4, call->commands->size() - myCmdIdx);
+            const size_t convCap = std::min<size_t>(7, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < convCap; ++k) {
               const auto& c = (*call->commands)[myCmdIdx + k];
               if (c.type != FunctionalReplayCommandType::EXECUTE_SLOT ||
@@ -12525,7 +12632,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumedConv = 0;
     const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
     if (maxConvAvail >= 2 &&
-        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 6), &consumedConv, &sbsFusedConvTag) &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 7), &consumedConv, &sbsFusedConvTag) &&
         consumedConv >= 2) {
       for (int k = 0; k < consumedConv; ++k) {
         if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
