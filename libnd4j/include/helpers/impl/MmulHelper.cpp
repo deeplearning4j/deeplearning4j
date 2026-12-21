@@ -685,6 +685,146 @@ void MmulHelper::manualBatchedGemm(NDArray* A, NDArray* B, NDArray* C,
         }
       });
     }
+  } else if ((aRank == 3 || aRank == 4) && aRank == B->rankOf() && aRank == C->rankOf() &&
+             xType == B->dataType() && xType == C->dataType() &&
+             (xType == DataType::FLOAT32 || xType == DataType::DOUBLE) &&
+             A->buffer() != nullptr && B->buffer() != nullptr && C->buffer() != nullptr &&
+             A->buffer() != C->buffer() && B->buffer() != C->buffer() &&
+             A->sizeAt(0) == B->sizeAt(0) && A->sizeAt(0) == C->sizeAt(0) &&
+             (aRank == 3 || (A->sizeAt(1) == B->sizeAt(1) && A->sizeAt(1) == C->sizeAt(1))) &&
+             A->sizeAt(-2) == M && A->sizeAt(-1) == K &&
+             B->sizeAt(-2) == K && B->sizeAt(-1) == N &&
+             C->sizeAt(-2) == M && C->sizeAt(-1) == N &&
+             (K == 1 || A->strideAt(-1) == 1) && (N == 1 || C->strideAt(-1) == 1) &&
+             ((N == 1 || B->strideAt(-1) == 1) || (K == 1 || B->strideAt(-2) == 1)) &&
+             M > 0 && K > 0 && N > 0 && totalBatchSize > 0) {
+    // Zero-alloc strided 3D/4D batched GEMM fast path (e.g. attention permute(0,2,1,3) V and
+    // permute(0,2,3,1) K^T views in Kokoro ALBERT and Piper encoder): eliminates per-head subarray
+    // allocations and dup('c') copies while preserving the slice fallback's exact alpha rounding.
+    const LongType d1 = (aRank == 4) ? A->sizeAt(1) : 1;
+    const LongType aS0 = A->strideAt(0);
+    const LongType aS1 = (aRank == 4) ? A->strideAt(1) : 0;
+    const LongType lda = A->strideAt(-2);
+    const LongType bS0 = B->strideAt(0);
+    const LongType bS1 = (aRank == 4) ? B->strideAt(1) : 0;
+    const LongType bRowStride = B->strideAt(-2);
+    const LongType bColStride = B->strideAt(-1);
+    const bool bRowUnit = (N == 1 || bColStride == 1);
+    const LongType cS0 = C->strideAt(0);
+    const LongType cS1 = (aRank == 4) ? C->strideAt(1) : 0;
+    const LongType ldc = C->strideAt(-2);
+    const LongType totalRows = totalBatchSize * M;
+    const LongType totalWorkOps = totalRows * static_cast<LongType>(K) * static_cast<LongType>(N);
+
+    auto dispatchStridedRows = [&](auto&& runRange) {
+      if (totalRows <= 1 || totalWorkOps < 16384) {
+        if (totalRows > 0) runRange(0, totalRows);
+        return;
+      }
+      const LongType physMax = std::min<LongType>(
+          16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+      const bool useWide = totalWorkOps > 262144;
+      const int nW = static_cast<int>(std::min<LongType>(
+          totalRows, useWide ? std::min<LongType>(physMax, detail::cpuWideSpinPoolMaxThreads())
+                             : std::min<LongType>(8, physMax)));
+      if (nW >= 2) {
+        using FnT = typename std::remove_reference<decltype(runRange)>::type;
+        struct StridedSpinCtx {
+          FnT* fn;
+          LongType total;
+          int workers;
+        } ctx{&runRange, totalRows, nW};
+        auto spinFn = +[](int taskId, void* raw) {
+          auto* c = static_cast<StridedSpinCtx*>(raw);
+          const LongType s0 = (static_cast<LongType>(taskId) * c->total) / c->workers;
+          const LongType s1 = (static_cast<LongType>(taskId + 1) * c->total) / c->workers;
+          if (s0 < s1) (*c->fn)(s0, s1);
+        };
+        const bool ran = useWide ? detail::tryRunCpuWideSpinTasks(nW, spinFn, &ctx)
+                                 : detail::tryRunCpuDecodeSpinTasks(nW, spinFn, &ctx);
+        if (ran) return;
+      }
+      auto func = PRAGMA_THREADS_FOR { runRange(static_cast<LongType>(start), static_cast<LongType>(stop)); };
+      samediff::Threads::parallel_tad(func, 0, totalRows, 1, std::min<LongType>(totalRows, physMax));
+    };
+
+    auto runStridedTyped = [&](auto tag) {
+      using T = decltype(tag);
+      const T* aPtr = A->bufferAsT<T>();
+      const T* bPtr = B->bufferAsT<T>();
+      T* cPtr = C->bufferAsT<T>();
+      const T alphaT = static_cast<T>(alpha);
+      const T betaT = static_cast<T>(beta);
+      const bool alphaIsOne = (alpha == 1.0);
+      const bool betaPresent = (beta != 0.0);
+
+      dispatchStridedRows([&](LongType start, LongType stop) {
+        std::vector<T> tmpRow;
+        if (!alphaIsOne && betaPresent && bRowUnit) tmpRow.resize(static_cast<size_t>(N));
+        for (LongType rowIdx = start; rowIdx < stop; ++rowIdx) {
+          const LongType bIdx = rowIdx / M;
+          const LongType m = rowIdx % M;
+          const LongType b0 = (aRank == 4) ? (bIdx / d1) : bIdx;
+          const LongType b1 = (aRank == 4) ? (bIdx % d1) : 0;
+          const T* aRow = aPtr + b0 * aS0 + b1 * aS1 + m * lda;
+          const T* bBase = bPtr + b0 * bS0 + b1 * bS1;
+          T* cRow = cPtr + b0 * cS0 + b1 * cS1 + m * ldc;
+
+          if (bRowUnit) {
+            if (!alphaIsOne && betaPresent) {
+              T* acc = tmpRow.data();
+              PRAGMA_OMP_SIMD
+              for (int n = 0; n < N; ++n) acc[n] = static_cast<T>(0);
+              for (int k = 0; k < K; ++k) {
+                const T aVal = aRow[k];
+                const T* bRow = bBase + k * bRowStride;
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < N; ++n) acc[n] += aVal * bRow[n];
+              }
+              PRAGMA_OMP_SIMD
+              for (int n = 0; n < N; ++n) cRow[n] = alphaT * acc[n] + betaT * cRow[n];
+            } else {
+              if (betaPresent) {
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < N; ++n) cRow[n] *= betaT;
+              } else {
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < N; ++n) cRow[n] = static_cast<T>(0);
+              }
+              for (int k = 0; k < K; ++k) {
+                const T aVal = aRow[k];
+                const T* bRow = bBase + k * bRowStride;
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < N; ++n) cRow[n] += aVal * bRow[n];
+              }
+              if (!alphaIsOne) {
+                PRAGMA_OMP_SIMD
+                for (int n = 0; n < N; ++n) cRow[n] *= alphaT;
+              }
+            }
+          } else {
+            // B has unit stride along K (e.g. permute(0, 2, 3, 1) K^T view): dot product per column n.
+            for (int n = 0; n < N; ++n) {
+              const T* bCol = bBase + n * bColStride;
+              T sum = static_cast<T>(0);
+              PRAGMA_OMP_SIMD
+              for (int k = 0; k < K; ++k) sum += aRow[k] * bCol[k];
+              if (betaPresent) {
+                cRow[n] = alphaT * sum + betaT * cRow[n];
+              } else {
+                cRow[n] = alphaIsOne ? sum : (alphaT * sum);
+              }
+            }
+          }
+        }
+      });
+    };
+
+    if (xType == DataType::FLOAT32) {
+      runStridedTyped(float{});
+    } else {
+      runStridedTyped(double{});
+    }
   } else {
     // Generic slice-based fallback for non-contiguous or unsupported types
     const LongType outerBatchSize = A->sizeAt(0);

@@ -5618,6 +5618,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               const LongType yK = transY ? y->sizeAt(1) : y->sizeAt(0);
               const LongType N = transY ? y->sizeAt(0) : y->sizeAt(1);
               dimsOk = (K > 0 && N > 0 && K == yK && outArr->sizeAt(1) == N);
+            } else if (serialDArgOk && matmulArith == 0 && x->dataType() == DataType::FLOAT32 &&
+                       outArr->dataType() == DataType::FLOAT32 &&
+                       xRank == 4 && yRank == 4 && zRank == 4 &&
+                       x->sizeAt(0) == y->sizeAt(0) && x->sizeAt(0) == outArr->sizeAt(0) &&
+                       x->sizeAt(1) == y->sizeAt(1) && x->sizeAt(1) == outArr->sizeAt(1) &&
+                       x->sizeAt(2) >= 1 && outArr->sizeAt(2) == x->sizeAt(2)) {
+              const LongType K = x->sizeAt(3);
+              const LongType yK = transY ? y->sizeAt(3) : y->sizeAt(2);
+              const LongType N = transY ? y->sizeAt(2) : y->sizeAt(3);
+              dimsOk = (K > 0 && N > 0 && K == yK && outArr->sizeAt(3) == N);
             }
             if (dimsOk) {
 #if !defined(SD_VULKAN)

@@ -35,6 +35,7 @@
 #include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <helpers/MKLDNNStream.h>
 #include <helpers/shape.h>
+#include <ops/declarable/helpers/broadcastableFused.h>
 #include <ops/declarable/platform/VendorNativeFixup.h>
 
 #include <algorithm>
@@ -731,6 +732,28 @@ class OneDnnBinaryArithmeticPrimitive final : public kernelspec::StatefulVendorP
     // reverse-broadcast SUB/DIV (where operand swapping is not legal).
     if (tryRunFastBinaryF32_(region.op, a, b, region.placements.a, region.alignedShape0, region.placements.b,
                              region.alignedShape1, z)) {
+      return Status::OK;
+    }
+    // General row-wise SIMD broadcast fallback for outer-product ([...,M,1] op [...,1,N]),
+    // strided views, and multi-axis broadcasts before falling through to dnnl::binary JIT builds.
+    bool ranGeneral = false;
+    switch (region.op) {
+      case kernelspec::ExprOp::ADD:
+        ranGeneral = sd::ops::helpers::tryFusedAddBroadcastGeneral(*a, *b, *z);
+        break;
+      case kernelspec::ExprOp::SUB:
+        ranGeneral = sd::ops::helpers::tryFusedSubtractBroadcastGeneral(*a, *b, *z);
+        break;
+      case kernelspec::ExprOp::MUL:
+        ranGeneral = sd::ops::helpers::tryFusedMultiplyBroadcastGeneral(*a, *b, *z);
+        break;
+      case kernelspec::ExprOp::DIV:
+        ranGeneral = sd::ops::helpers::tryFusedDivideBroadcastGeneral(*a, *b, *z);
+        break;
+      default:
+        break;
+    }
+    if (ranGeneral) {
       return Status::OK;
     }
     // oneDNN 3.8.1's x64 JIT (jit_uni_binary_t) only broadcasts SRC_1, never SRC_0:

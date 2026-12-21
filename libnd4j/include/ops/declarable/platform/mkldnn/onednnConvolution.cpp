@@ -1947,7 +1947,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
   const LongType iW = x->sizeAt(2);
   const LongType oW = z->sizeAt(2);
-  if (sW != 1 || kW < 2 || kW > 15 || dW < 1 || pW < 0 || iW < 1 || oW < 8) return false;
+  if (sW < 1 || kW < 2 || kW > 15 || dW < 1 || pW < 0 || iW < 1 || oW < 8) return false;
   if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
     return false;
   }
@@ -2002,13 +2002,22 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   // all wide-pool threads in Path 3 (oW / 64 < maxThreads) with contiguous [oC,iC,kW] weights
   // and <= 4 MB im2col scratch (e.g. Piper WaveNet Flow oW=526 on 16-core x86_64: 16T vs 8T).
   // On 4-core Pi 4B (maxThreads=4), maxThreads*64=256 < 512 so oW>=512 stays on zero-im2col Path 3.
+  // Strided downsampling conv1d (sW > 1, e.g. Kokoro's k=12 s=6 iC=22 oC=256 oW=1260..1620
+  // and k=3 s=2 iC=1 oC=1): route exclusively through zero-pack im2col + single SGEMM when
+  // weights are contiguous [oC, iC, kW] and im2col fits within 4 MB, eliminating all brg_conv_fwd
+  // JIT builds and ncw<->nwc reorders.
+  const bool stridedIm2ColPath =
+      (sW > 1) && isContigOcIcKw && im2colBytes <= 4ULL * 1024ULL * 1024ULL && oW <= 4096;
   const bool preferZeroPackChannelParallel =
-      isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
-      im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
-      (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64);
-  const bool widePath = (!xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
+      stridedIm2ColPath ||
+      ((sW == 1) && isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
+       im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
+       (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64));
+  const bool widePath =
+      (sW == 1 && !xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
   const bool channelParallelPath =
-      preferZeroPackChannelParallel || (!xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
+      preferZeroPackChannelParallel ||
+      (sW == 1 && !xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL);
   if (!widePath && !channelParallelPath) return false;
 
   const float* wRaw = static_cast<const float*>(w->bufferWithOffset(0));
@@ -2046,19 +2055,27 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             for (LongType k = 0; k < kW; ++k) {
               float* dstRow = bIm2Col + (ic * kW + k) * oW;
               const LongType shift = k * dW - pW;
-              const LongType cBegin = std::max<LongType>(0, -shift);
-              const LongType cEnd = std::min<LongType>(oW, iW - shift);
+              const LongType cBegin =
+                  (sW == 1) ? std::max<LongType>(0, -shift) : (shift >= 0 ? 0 : ((-shift + sW - 1) / sW));
+              const LongType cEnd =
+                  (sW == 1)
+                      ? std::min<LongType>(oW, iW - shift)
+                      : ((iW - 1 - shift < 0) ? 0 : std::min<LongType>(oW, (iW - 1 - shift) / sW + 1));
               if (cBegin >= cEnd) {
                 std::memset(dstRow, 0, static_cast<size_t>(oW) * sizeof(float));
               } else {
                 if (cBegin > 0) std::memset(dstRow, 0, static_cast<size_t>(cBegin) * sizeof(float));
-                if (!xDenseNwcView) {
+                if (!xDenseNwcView && sW == 1) {
                   std::memcpy(dstRow + cBegin, inRow + (cBegin + shift),
                               static_cast<size_t>(cEnd - cBegin) * sizeof(float));
+                } else if (!xDenseNwcView) {
+                  for (LongType c = cBegin; c < cEnd; ++c) {
+                    dstRow[c] = inRow[c * sW + shift];
+                  }
                 } else {
                   const float* nwcCol = inBatch + ic;
                   for (LongType c = cBegin; c < cEnd; ++c) {
-                    dstRow[c] = nwcCol[(c + shift) * iC];
+                    dstRow[c] = nwcCol[(c * sW + shift) * iC];
                   }
                 }
                 if (cEnd < oW) std::memset(dstRow + cEnd, 0, static_cast<size_t>(oW - cEnd) * sizeof(float));

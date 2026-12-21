@@ -60,7 +60,7 @@ static void tfRunSpinOrParallelDo_(sd::LongType zLen, bool allowParallelism, Fn&
     return;
   }
   struct SpinCtx {
-    Fn* fn;
+    typename std::remove_reference<Fn>::type* fn;
     int numTasks;
   };
   auto spinFn = +[](int taskId, void* raw) {
@@ -517,7 +517,7 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
     if (x == z) return false;
     const sd::LongType numRows = len / innerLen;
     const int outerRank = rank - 1;
-    tfRunSpinOrParallelDo_(numRows, true, [&](sd::LongType tid, sd::LongType nT) {
+    auto runRowRange = [&](sd::LongType tid, sd::LongType nT) {
       const sd::LongType r0 = (tid * numRows) / nT;
       const sd::LongType r1 = ((tid + 1) * numRows) / nT;
       sd::LongType coords[SD_MAX_RANK];
@@ -565,7 +565,12 @@ static bool tryRunFastTransformStrictF32_(int opNum, const void* hX, const sd::L
             break;
         }
       }
-    });
+    };
+    if (numRows <= 1 || len <= 1024) {
+      runRowRange(0, 1);
+    } else {
+      tfRunSpinOrParallelDo_(len, true, runRowRange);
+    }
     return true;
   }
 
