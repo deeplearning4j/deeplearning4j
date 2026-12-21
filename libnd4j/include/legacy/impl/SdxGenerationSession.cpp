@@ -1547,11 +1547,67 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
     const int32_t finalPhase = session->hasExecutionReport
                                    ? session->lastExecutionReport.plan_phase
                                    : -1;
+    std::string diag;
+    const auto* plan =
+        sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+    if (plan != nullptr) {
+      const auto& segments = plan->getSegments();
+      int directSegs = 0;
+      int replaySegs = 0;
+      int unsealedSegs = 0;
+      int needsRefreshSegs = 0;
+      int failedSegs = 0;
+      std::string firstBlocker;
+      for (size_t si = 0; si < segments.size(); ++si) {
+        const auto& seg = segments[si];
+        if (seg.def.allFrozenConstants) continue;
+        if (seg.exec.compilationFailed) ++failedSegs;
+        if (seg.exec.outcome == sd::graph::SegmentExecOutcome::DIRECT_COMPILED) {
+          ++directSegs;
+        } else if (seg.exec.outcome == sd::graph::SegmentExecOutcome::GRAPH_REPLAY) {
+          ++replaySegs;
+        }
+        const bool blocks = seg.def.isCapturable && !seg.exec.compilationFailed;
+        const bool unsealed = blocks && !seg.exec.segPhase.isSealed();
+        const bool staleEmulated =
+            blocks &&
+            seg.def.selectedBackend == sd::graph::SelectedBackend::EMULATED_REPLAY &&
+            seg.exec.needsArgRefresh();
+        if (unsealed) ++unsealedSegs;
+        if (staleEmulated) ++needsRefreshSegs;
+        if (firstBlocker.empty() && (unsealed || staleEmulated)) {
+          firstBlocker =
+              "seg#" + std::to_string(si) + "[" +
+              std::to_string(seg.def.startSlot) + ".." +
+              std::to_string(seg.def.endSlot) + "] backend=" +
+              std::to_string(static_cast<int>(seg.def.selectedBackend)) +
+              " phase=" + seg.exec.displayPhaseName() + " outcome=" +
+              std::to_string(static_cast<int>(seg.exec.outcome)) +
+              " needsRefresh=" + std::to_string(seg.exec.needsArgRefresh() ? 1 : 0) +
+              " execCount=" + std::to_string(seg.exec.executionCount) +
+              " compiledBy=" +
+              (seg.exec.compiledByBackend.empty() ? "<none>"
+                                                  : seg.exec.compiledByBackend);
+        }
+      }
+      diag = " [pointersStable=" +
+             std::to_string(plan->arePointersStable() ? 1 : 0) +
+             " segs=" + std::to_string(segments.size()) +
+             " direct=" + std::to_string(directSegs) +
+             " replay=" + std::to_string(replaySegs) +
+             " unsealed=" + std::to_string(unsealedSegs) +
+             " needsRefresh=" + std::to_string(needsRefreshSegs) +
+             " failed=" + std::to_string(failedSegs);
+      if (!firstBlocker.empty()) {
+        diag += " firstBlocker=" + firstBlocker;
+      }
+      diag += "]";
+    }
     return fail(
         session, SDX_STATUS_EXECUTION_FAILED,
         "fixed generation plan did not reach REPLAYING during session load after " +
             std::to_string(convergencePasses) + " convergence passes (phase=" +
-            std::to_string(finalPhase) + ")");
+            std::to_string(finalPhase) + ")" + diag);
   }
 
   session->dummyEmbedding =

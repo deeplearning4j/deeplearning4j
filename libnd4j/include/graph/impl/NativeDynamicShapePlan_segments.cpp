@@ -6959,12 +6959,27 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // segment entry can clobber buffers still visible through earlier views.
 
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  // Dynamic intermediate reclamation nulls outputSlots_[si] and deletes or
+  // LIFO-pools uncolored buffers after last use. That churns buffer addresses
+  // on every execution, preventing SHAPES_FROZEN -> REPLAYING convergence for
+  // EMULATED_REPLAY segments (whose pointer-stability gate checks
+  // computeSegmentInputAddrKeyPortable + !needsArgRefresh()) and breaking
+  // REPLAYING slot visibility. Once a replay-capable plan freezes shapes
+  // (SHAPES_FROZEN or REPLAYING), DspBufferColorMap handles static intermediate
+  // reuse with fixed addresses; restrict dynamic reclamation to unfrozen
+  // (SLOT_BY_SLOT) passes or explicitly non-replaying modes.
+  const bool planTargetsReplay =
+      graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
+  const bool allowReclaimForCurrentPhase =
+      !planTargetsReplay || !planLifecycle_.isInFrozenOrReplayState();
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
+      allowReclaimForCurrentPhase &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        !runtimeCompilationAllowed_ ||
        (executeCount_ == 0 && getGraphBackendCandidates().empty()) ||
-       (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
+       (executeCount_ >= 1 &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed || !seg.def.isCapturable)));
   bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
@@ -7026,7 +7041,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // (which never enter REPLAYING), recycle dead fused-chain outputs into CpuSbsReusePool
       // to avoid 160+ MB of mmap page-fault churn across vocoder blocks.
       const bool pinFusedChainForReplay =
-          runtimeCompilationAllowed_ && graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT;
+          graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+          graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
       for (int s = 0; s < numSlots_; ++s) {
         const auto& candidate = slots_[s];
         const int lastUse = (candidate.frozenConstantSlot() ||
@@ -11928,7 +11944,8 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   // CROSS_SEGMENT_INPUT and SEGMENT_OUTPUT bindings for this EMULATED_REPLAY segment,
   // retire any cross-segment inputs whose global last use fell within this segment
   // straight into the plan-wide CpuSbsReusePool for immediate reuse by the next segment.
-  if (tlCpuExecReclaimState.initialized &&
+  if (!planLifecycle_.isInFrozenOrReplayState() &&
+      tlCpuExecReclaimState.initialized &&
       tlCpuExecReclaimState.planPtr == this &&
       tlCpuExecReclaimState.execCount == executeCount_ &&
       tlCpuReclaimPlanCache.planPtr == this &&
