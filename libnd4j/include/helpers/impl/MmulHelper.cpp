@@ -2547,7 +2547,7 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
       const LongType K = transX ? x->sizeAt(xRank - 2) : x->sizeAt(xRank - 1);
       const LongType yK = transY ? y->sizeAt(yRank - 1) : y->sizeAt(yRank - 2);
       const LongType yN = transY ? y->sizeAt(yRank - 2) : y->sizeAt(yRank - 1);
-      if (M >= 1 && N >= 1 && K >= 8 && xM == M && yK == K && yN == N) {
+      if (M >= 1 && N >= 1 && K >= 1 && xM == M && yK == K && yN == N) {
         const LongType* aS = x->stridesOf();
         const LongType* bS = y->stridesOf();
         const LongType* cS = z->stridesOf();
@@ -2594,7 +2594,7 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
           if (batchOk && totalBatch >= 1 &&
               static_cast<double>(totalBatch) * static_cast<double>(M) * static_cast<double>(N) *
                       static_cast<double>(K) >=
-                  65536.0) {
+                  16384.0) {
             const char effTransA = aRowMaj ? 'N' : 'T';
             const char effTransB = bRowMaj ? 'N' : 'T';
             const LongType lda = aRowMaj ? (M > 1 ? aStrideM : K) : (K > 1 ? aStrideK : M);
@@ -2618,20 +2618,45 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
             const int maxWorkers = (totalMacs < 32768LL) ? 1 : poolCap;
 
             LongType mTile = M;
-            if (maxWorkers > 1 && totalBatch < maxWorkers && M >= 32) {
-              const LongType wantMTiles = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
-              mTile = std::max<LongType>(16, (M + wantMTiles - 1) / wantMTiles);
+            LongType nTile = N;
+            if (maxWorkers > 1 && totalBatch < maxWorkers) {
+              const LongType wantPerBatch = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
+              const LongType maxMTiles = (M >= 32) ? std::min<LongType>(wantPerBatch, M / 16) : 1;
+              const LongType maxNTiles = (N >= 64) ? std::min<LongType>(wantPerBatch, N / 32) : 1;
+              if (maxNTiles >= maxMTiles && maxNTiles > 1 && M < wantPerBatch * 16) {
+                const LongType nTilesWant = std::min<LongType>(wantPerBatch, maxNTiles);
+                nTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+                const LongType actualNTiles = (N + nTile - 1) / nTile;
+                const LongType remWant = (wantPerBatch + actualNTiles - 1) / actualNTiles;
+                if (remWant > 1 && M >= 32) {
+                  mTile = std::max<LongType>(16, (M + remWant - 1) / remWant);
+                }
+              } else if (maxMTiles > 1) {
+                const LongType mTilesWant = std::min<LongType>(wantPerBatch, maxMTiles);
+                mTile = std::max<LongType>(16, (M + mTilesWant - 1) / mTilesWant);
+                const LongType actualMTiles = (M + mTile - 1) / mTile;
+                const LongType remWant = (wantPerBatch + actualMTiles - 1) / actualMTiles;
+                if (remWant > 1 && N >= 64) {
+                  nTile = std::max<LongType>(32, (N + remWant - 1) / remWant);
+                }
+              }
             }
             const LongType mTiles = (M + mTile - 1) / mTile;
-            const LongType totalTasks = totalBatch * mTiles;
+            const LongType nTiles = (N + nTile - 1) / nTile;
+            const LongType mnTiles = mTiles * nTiles;
+            const LongType totalTasks = totalBatch * mnTiles;
             std::atomic<bool> anyFailed{false};
 
             auto runTaskRange = [&](LongType tStart, LongType tStop) {
               for (LongType t = tStart; t < tStop; ++t) {
-                const LongType b = t / mTiles;
-                const LongType mt = t - b * mTiles;
+                const LongType b = t / mnTiles;
+                const LongType mn = t - b * mnTiles;
+                const LongType mt = mn / nTiles;
+                const LongType nt = mn - mt * nTiles;
                 const LongType m0 = mt * mTile;
                 const LongType mLen = std::min(mTile, M - m0);
+                const LongType n0 = nt * nTile;
+                const LongType nLen = std::min(nTile, N - n0);
                 LongType rem = b;
                 LongType aOff = 0;
                 LongType bOff = 0;
@@ -2645,9 +2670,9 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
                   cOff += coord * cBatchStride[d];
                 }
                 const float* aTile = xPtr + aOff + (effTransA == 'N' ? m0 * lda : m0);
-                const float* bTile = yPtr + bOff;
-                float* cTile = zPtr + cOff + m0 * ldc;
-                if (!detail::fastSingleThreadSgemmF32(effTransA, effTransB, mLen, N, K, alphaF, aTile, lda, bTile, ldb,
+                const float* bTile = yPtr + bOff + (effTransB == 'N' ? n0 : n0 * ldb);
+                float* cTile = zPtr + cOff + m0 * ldc + n0;
+                if (!detail::fastSingleThreadSgemmF32(effTransA, effTransB, mLen, nLen, K, alphaF, aTile, lda, bTile, ldb,
                                                       betaF, cTile, ldc)) {
                   anyFailed.store(true, std::memory_order_relaxed);
                   return;

@@ -3344,11 +3344,11 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
         return Status::OK;
       }
 #if defined(DNNL_CPU_THREADING_RUNTIME) && DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-      // Zero-futex spin-pool SGEMM fast path for rank >= 3 FP32 batched matmuls (e.g. multi-head
-      // attention Q*K^T and P*V in Piper/Kokoro/transformers). For rank >= 3, yDense2D is false so
-      // dnnl::matmul gets zero weight-packing benefit yet wakes the 32-thread oneDNN ThreadPool via
-      // futexes on every call (1-16 ms spikes on small 2-head [1,2,256,256]x[1,2,256,96] batches).
-      if (zRank >= 3 && xRank >= 2 && yRank >= 2 && xRank <= zRank && yRank <= zRank &&
+      // Zero-futex 2D-tiled (mTiles, nTiles) spin-pool SGEMM fast path for rank >= 2 FP32 matmuls
+      // and plain-bias xw_plus_b (2D ALBERT/LLM linear layers + 3D/4D batched multi-head attention).
+      // Eliminates 32-thread oneDNN ThreadPool futex wakeups and weight-hash cache overhead on medium
+      // GEMMs (e.g. Kokoro 72x ALBERT M=15..81, N=768/2048 xw_plus_b and Piper 4D attention).
+      if (zRank >= 2 && xRank >= 2 && yRank >= 2 && xRank <= zRank && yRank <= zRank &&
           !x->hasPaddedBuffer() && !y->hasPaddedBuffer() && !z->hasPaddedBuffer()) {
         const LongType M = z->sizeAt(zRank - 2);
         const LongType N = z->sizeAt(zRank - 1);
@@ -3417,20 +3417,45 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
               const int maxWorkers = (totalMacs < 32768LL) ? 1 : poolCap;
 
               LongType mTile = M;
-              if (maxWorkers > 1 && totalBatch < maxWorkers && M >= 32) {
-                const LongType wantMTiles = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
-                mTile = std::max<LongType>(16, (M + wantMTiles - 1) / wantMTiles);
+              LongType nTile = N;
+              if (maxWorkers > 1 && totalBatch < maxWorkers) {
+                const LongType wantPerBatch = (static_cast<LongType>(maxWorkers) + totalBatch - 1) / totalBatch;
+                const LongType maxMTiles = (M >= 32) ? std::min<LongType>(wantPerBatch, M / 16) : 1;
+                const LongType maxNTiles = (N >= 64) ? std::min<LongType>(wantPerBatch, N / 32) : 1;
+                if (maxNTiles >= maxMTiles && maxNTiles > 1 && M < wantPerBatch * 16) {
+                  const LongType nTilesWant = std::min<LongType>(wantPerBatch, maxNTiles);
+                  nTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+                  const LongType actualNTiles = (N + nTile - 1) / nTile;
+                  const LongType remWant = (wantPerBatch + actualNTiles - 1) / actualNTiles;
+                  if (remWant > 1 && M >= 32) {
+                    mTile = std::max<LongType>(16, (M + remWant - 1) / remWant);
+                  }
+                } else if (maxMTiles > 1) {
+                  const LongType mTilesWant = std::min<LongType>(wantPerBatch, maxMTiles);
+                  mTile = std::max<LongType>(16, (M + mTilesWant - 1) / mTilesWant);
+                  const LongType actualMTiles = (M + mTile - 1) / mTile;
+                  const LongType remWant = (wantPerBatch + actualMTiles - 1) / actualMTiles;
+                  if (remWant > 1 && N >= 64) {
+                    nTile = std::max<LongType>(32, (N + remWant - 1) / remWant);
+                  }
+                }
               }
               const LongType mTiles = (M + mTile - 1) / mTile;
-              const LongType totalTasks = totalBatch * mTiles;
+              const LongType nTiles = (N + nTile - 1) / nTile;
+              const LongType mnTiles = mTiles * nTiles;
+              const LongType totalTasks = totalBatch * mnTiles;
               std::atomic<bool> anyFailed{false};
 
               auto runTaskRange = [&](LongType tStart, LongType tStop) {
                 for (LongType t = tStart; t < tStop; ++t) {
-                  const LongType b = t / mTiles;
-                  const LongType mt = t - b * mTiles;
+                  const LongType b = t / mnTiles;
+                  const LongType mn = t - b * mnTiles;
+                  const LongType mt = mn / nTiles;
+                  const LongType nt = mn - mt * nTiles;
                   const LongType m0 = mt * mTile;
                   const LongType mLen = std::min(mTile, M - m0);
+                  const LongType n0 = nt * nTile;
+                  const LongType nLen = std::min(nTile, N - n0);
                   LongType rem = b;
                   LongType aOff = 0;
                   LongType bOff = 0;
@@ -3444,16 +3469,16 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
                     cOff += coord * cBatchStride[d];
                   }
                   const float* aTile = xPtr + aOff + (transA == 'N' ? m0 * lda : m0);
-                  const float* bTile = yPtr + bOff;
-                  float* cTile = zPtr + cOff + m0 * ldc;
-                  if (!sd::detail::fastSingleThreadSgemmF32(transA, transB, mLen, N, K, 1.0f, aTile, lda, bTile, ldb,
+                  const float* bTile = yPtr + bOff + (transB == 'N' ? n0 : n0 * ldb);
+                  float* cTile = zPtr + cOff + m0 * ldc + n0;
+                  if (!sd::detail::fastSingleThreadSgemmF32(transA, transB, mLen, nLen, K, 1.0f, aTile, lda, bTile, ldb,
                                                             0.0f, cTile, ldc)) {
                     anyFailed.store(true, std::memory_order_relaxed);
                     return;
                   }
                   if (bPtr != nullptr) {
                     for (LongType r = 0; r < mLen; ++r) {
-                      addBiasRowF32(cTile + r * ldc, bPtr, N);
+                      addBiasRowF32(cTile + r * ldc, bPtr + n0, nLen);
                     }
                   }
                 }

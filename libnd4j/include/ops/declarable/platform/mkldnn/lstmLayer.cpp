@@ -26,6 +26,7 @@
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <graph/kernelspec/RecurrentLayerContract.h>
+#include <helpers/reshapeCopy.h>
 #include <ops/declarable/OpRegistrator.h>
 
 #include <algorithm>
@@ -1121,7 +1122,8 @@ static void lstmUpdateGatesNeon_(
 // spin-pool SGEMM and running recurrent h@Wr steps directly on row-major or ONNX-transposed
 // col-major Wr via 4-row unrolled AVX2+FMA / NEON+FMA GEMV on the decode spin pool.
 static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
-                                  int directionMode, NDArray* h, NDArray* hL, NDArray* cL, bool diagLstm) {
+                                  int directionMode, NDArray* h, NDArray* hL, NDArray* cL, bool diagLstm,
+                                  int dataFormat = 0) {
   if (x == nullptr || Wx == nullptr || Wr == nullptr || h == nullptr) return false;
   if (directionMode < 0 || directionMode > 3) return false;
   if (x->dataType() != DataType::FLOAT32 || Wx->dataType() != DataType::FLOAT32 ||
@@ -1135,8 +1137,8 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
       (cL != nullptr && cL->dataType() != DataType::FLOAT32)) {
     return false;
   }
-  const sd::LongType sL = x->sizeAt(0);
-  const sd::LongType bS = x->sizeAt(1);
+  const sd::LongType sL = (dataFormat == 1) ? x->sizeAt(1) : x->sizeAt(0);
+  const sd::LongType bS = (dataFormat == 1) ? x->sizeAt(0) : x->sizeAt(1);
   const sd::LongType nIn = x->sizeAt(-1);
   const sd::LongType nOut = Wx->sizeAt(-1) / 4;
   if (bS != 1 || sL <= 0 || nIn <= 0 || nOut <= 0) return false;
@@ -2195,6 +2197,33 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
                             .c_str());
     }
 
+    // Zero-overhead bS==1 FP32 direct entry: for bS==1, [1, sL, C] (dataFormat==1) and [sL, 1, C]
+    // (dataFormat==0) have the exact same contiguous linear byte layout, so skipping x/h permutes,
+    // b/hI/cI/hL/cL 5D reshapes, and scalar assign() (using AVX2/NEON tiled writeReshapedElements
+    // when x is a permuted [1, sL, C] view from conv1d) eliminates 150-350 us/call on Kokoro's 12 LSTMs.
+    if (bS == 1 && (dataFormat == 0 || dataFormat == 1) && cellClip == 0.0 &&
+        x->dataType() == DataType::FLOAT32 && Wx->dataType() == DataType::FLOAT32 &&
+        Wr->dataType() == DataType::FLOAT32 && h->dataType() == DataType::FLOAT32 &&
+        lstmIsDenseC(h) && (hL == nullptr || lstmIsDenseC(hL)) && (cL == nullptr || lstmIsDenseC(cL))) {
+      NDArray* xOwnedDirect = nullptr;
+      NDArray* xDirect = const_cast<NDArray*>(x);
+      if (!lstmIsDenseC(xDirect)) {
+        std::vector<sd::LongType> xShp(xDirect->shapeOf(), xDirect->shapeOf() + xDirect->rankOf());
+        xOwnedDirect = new NDArray('c', xShp, DataType::FLOAT32, xDirect->getContext());
+        sd::ops::helpers::writeReshapedElements(xDirect, xOwnedDirect, 'c');
+        xDirect = xOwnedDirect;
+      }
+      const bool diagLstmDirect =
+          sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_TIMING) &&
+          sd::graph::DspDiagnostics::getInstance().getLevel() >= sd::graph::DSP_LEVEL_FULL;
+      const bool ranDirect =
+          tryRunDirectF32LstmB1(xDirect, Wx, Wr, b, hI, cI, directionMode, h, hL, cL, diagLstmDirect, dataFormat);
+      delete xOwnedDirect;
+      if (ranDirect) {
+        return Status::OK;
+      }
+    }
+
     std::vector<double> params = {static_cast<double>(dataFormat), static_cast<double>(directionMode),
                                  static_cast<double>(cellClip)};
 
@@ -2221,7 +2250,7 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
       if (src == nullptr || lstmIsDenseC(src)) return src;
       std::vector<sd::LongType> shp(src->shapeOf(), src->shapeOf() + src->rankOf());
       owned = new NDArray('c', shp, src->dataType(), src->getContext());
-      owned->assign(src);
+      sd::ops::helpers::writeReshapedElements(src, owned, 'c');
       return owned;
     };
     auto stageOutputC = [&](NDArray* dst, NDArray*& owned) -> NDArray* {
