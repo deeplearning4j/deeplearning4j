@@ -179,12 +179,22 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
     sd::LongType paddingOffsetCoords[SD_MAX_RANK] = {};
     sd::LongType* ptrPaddingCoords = (sd::LongType*)&paddingOffsetCoords;
     bool all_paddings_zero = true;
+    int numPaddedAxes = 0;
+    int singlePadAxis = -1;
+    sd::LongType singleP0 = 0;
+    sd::LongType singleP1 = 0;
     for (int j = 0; j < rank; j++) {
       auto p0 = paddings.e<sd::LongType>(j, 0);
       auto p1 = paddings.e<sd::LongType>(j, 1);
       paddingOffsetCoords[j] = p0;
 
-      all_paddings_zero = all_paddings_zero && (p0 == 0) && (p1 == 0);
+      if (p0 != 0 || p1 != 0) {
+        all_paddings_zero = false;
+        ++numPaddedAxes;
+        singlePadAxis = j;
+        singleP0 = p0;
+        singleP1 = p1;
+      }
     }
 
     // Zero-padding dense C-order fast path: pure contiguous copy.
@@ -197,6 +207,59 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
         });
       }
       return;
+    }
+
+    // Single-axis dense C-order CONSTANT pad fast path: writes each output element ONCE
+    // (fills left/right pad borders and memcpys the contiguous core in one spin-pool pass),
+    // eliminating output.assign(padVal, true)'s full-buffer OpenMP double write on 1D audio conv
+    // and relative-position pads (Piper dp.flows/enc_p, Kokoro HiFi-GAN/iSTFTNet).
+    if (!all_paddings_zero && numPaddedAxes == 1 && singlePadAxis >= 0 && singleP0 >= 0 && singleP1 >= 0 &&
+        padDenseC_(input.shapeInfo()) && padDenseC_(output.shapeInfo()) && x != z) {
+      sd::LongType innerElems = 1;
+      for (int d = singlePadAxis + 1; d < rank; ++d) innerElems *= xShapes[d];
+      const sd::LongType inSpan = xShapes[singlePadAxis] * innerElems;
+      const sd::LongType outSpan = zShape[singlePadAxis] * innerElems;
+      const sd::LongType leftElems = singleP0 * innerElems;
+      const sd::LongType rightElems = singleP1 * innerElems;
+      const sd::LongType inLen = input.lengthOf();
+      const sd::LongType outerCount = (outSpan > 0) ? (zLen / outSpan) : 0;
+      if (outSpan > 0 && leftElems + inSpan + rightElems == outSpan &&
+          outerCount * inSpan == inLen && outerCount * outSpan == zLen) {
+        if (outerCount == 1 && zLen > 16384) {
+          if (leftElems > 0) {
+            padRunSpinOrParallel_(leftElems, static_cast<size_t>(leftElems) * sizeof(T),
+                                  [=](sd::LongType start, sd::LongType stop) {
+                                    std::fill_n(z + start, stop - start, padVal);
+                                  });
+          }
+          if (inSpan > 0) {
+            padRunSpinOrParallel_(inSpan, static_cast<size_t>(inSpan) * sizeof(T) * 2,
+                                  [=](sd::LongType start, sd::LongType stop) {
+                                    std::memcpy(z + leftElems + start, x + start,
+                                                static_cast<size_t>(stop - start) * sizeof(T));
+                                  });
+          }
+          if (rightElems > 0) {
+            T* zRight = z + leftElems + inSpan;
+            padRunSpinOrParallel_(rightElems, static_cast<size_t>(rightElems) * sizeof(T),
+                                  [=](sd::LongType start, sd::LongType stop) {
+                                    std::fill_n(zRight + start, stop - start, padVal);
+                                  });
+          }
+          return;
+        }
+        const size_t inSpanBytes = static_cast<size_t>(inSpan) * sizeof(T);
+        padRunSpinOrParallel_(outerCount, zTotalBytes, [=](sd::LongType start, sd::LongType stop) {
+          for (sd::LongType r = start; r < stop; ++r) {
+            T* zr = z + r * outSpan;
+            const T* xr = x + r * inSpan;
+            if (leftElems > 0) std::fill_n(zr, leftElems, padVal);
+            if (inSpan > 0) std::memcpy(zr + leftElems, xr, inSpanBytes);
+            if (rightElems > 0) std::fill_n(zr + leftElems + inSpan, rightElems, padVal);
+          }
+        });
+        return;
+      }
     }
 
     sd::LongType paddingOffset;

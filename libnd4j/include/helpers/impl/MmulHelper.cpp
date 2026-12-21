@@ -2608,6 +2608,8 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
             const float betaF = static_cast<float>(beta);
 
             const LongType totalMacs = totalBatch * M * N * K;
+            const bool logTiming = DSP_DIAG_ENABLED(TIMING) && totalMacs >= 1000000LL;
+            const auto t0 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
             const bool useWidePool = (totalMacs >= 4194304LL);
             const int poolCap =
@@ -2677,6 +2679,18 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
             }
 
             if (!anyFailed.load(std::memory_order_relaxed)) {
+              if (logTiming) {
+                const double us = std::chrono::duration<double, std::micro>(
+                                      std::chrono::steady_clock::now() - t0)
+                                      .count();
+                DSP_DIAG(TIMING,
+                         "mmul_matmul_detail path=spin_sgemm trans=(%c,%c) B=%lld M=%lld N=%lld K=%lld "
+                         "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d total_us=%.1f",
+                         effTransA, effTransB, static_cast<long long>(totalBatch), static_cast<long long>(M),
+                         static_cast<long long>(N), static_cast<long long>(K), static_cast<long long>(lda),
+                         static_cast<long long>(ldb), static_cast<long long>(ldc), static_cast<long long>(mTile),
+                         static_cast<long long>(totalTasks), useWidePool ? 1 : 0, us);
+              }
               if (realFinalResult != nullptr && realFinalResult != z &&
                   (realFinalResult->getDataBuffer() != z->getDataBuffer() ||
                    realFinalResult->offset() != z->offset() ||

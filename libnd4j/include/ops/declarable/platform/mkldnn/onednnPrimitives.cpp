@@ -29,6 +29,7 @@
 #include "onednnPrimitives.h"
 
 #include <array/DataTypeUtils.h>
+#include <graph/DspDiagnostics.h>
 #include <graph/FrozenConstantBufferRegistry.h>
 #include <graph/cpu/CpuIslandSupplier.h>
 #include <graph/kernelspec/BatchnormAffineTerms.h>
@@ -59,6 +60,7 @@
 #endif
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -93,6 +95,7 @@ int cpuWideSpinPoolMaxThreads();
 }  // namespace detail
 namespace ops {
 namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryExpRangeF32(const float* x, float* z, LongType start, LongType stop);
 SD_LIB_HIDDEN void fusedUnaryPreciseGeluRangeF32(const float* x, float* z, LongType start, LongType stop);
 }  // namespace helpers
 namespace platforms {
@@ -2172,6 +2175,222 @@ void runSoftmaxBackward(SoftmaxBackwardArtifact& artifact, NDArray* s, NDArray* 
   stream.wait();
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) bool fastSoftmaxRowPrepAvx2F32_(
+    const float* xRow, float* zRow, LongType length, float negDom, float& outMax, bool& outAnyBelow) {
+  __m256 vMax = _mm256_set1_ps(-std::numeric_limits<float>::infinity());
+  __m256 vNanAcc = _mm256_setzero_ps();
+  LongType j = 0;
+  for (; j + 8 <= length; j += 8) {
+    const __m256 v = _mm256_loadu_ps(xRow + j);
+    vNanAcc = _mm256_or_ps(vNanAcc, _mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+    vMax = _mm256_max_ps(vMax, v);
+  }
+  if (_mm256_movemask_ps(vNanAcc) != 0) return false;
+  alignas(32) float maxBuf[8];
+  _mm256_store_ps(maxBuf, vMax);
+  float maxVal = maxBuf[0];
+  for (int k = 1; k < 8; ++k) {
+    if (maxBuf[k] > maxVal) maxVal = maxBuf[k];
+  }
+  for (; j < length; ++j) {
+    const float v = xRow[j];
+    if (v != v) return false;
+    if (v > maxVal) maxVal = v;
+  }
+  if (!std::isfinite(maxVal)) return false;
+  outMax = maxVal;
+
+  const __m256 vMaxSplat = _mm256_set1_ps(maxVal);
+  const __m256 vNegDom = _mm256_set1_ps(negDom);
+  __m256 vBelowAcc = _mm256_setzero_ps();
+  j = 0;
+  for (; j + 8 <= length; j += 8) {
+    const __m256 shift = _mm256_sub_ps(_mm256_loadu_ps(xRow + j), vMaxSplat);
+    vBelowAcc = _mm256_or_ps(vBelowAcc, _mm256_cmp_ps(shift, vNegDom, _CMP_LT_OQ));
+    _mm256_storeu_ps(zRow + j, shift);
+  }
+  bool anyBelow = (_mm256_movemask_ps(vBelowAcc) != 0);
+  for (; j < length; ++j) {
+    const float shift = xRow[j] - maxVal;
+    if (shift < negDom) anyBelow = true;
+    zRow[j] = shift;
+  }
+  outAnyBelow = anyBelow;
+  return true;
+}
+
+static __attribute__((target("avx2"))) void fastSoftmaxRowMaskZeroAvx2F32_(
+    const float* xRow, float* zRow, LongType length, float maxVal, float negDom) {
+  const __m256 vMax = _mm256_set1_ps(maxVal);
+  const __m256 vNegDom = _mm256_set1_ps(negDom);
+  const __m256 vZero = _mm256_setzero_ps();
+  LongType j = 0;
+  for (; j + 8 <= length; j += 8) {
+    const __m256 shift = _mm256_sub_ps(_mm256_loadu_ps(xRow + j), vMax);
+    const __m256 mask = _mm256_cmp_ps(shift, vNegDom, _CMP_LT_OQ);
+    const __m256 cur = _mm256_loadu_ps(zRow + j);
+    _mm256_storeu_ps(zRow + j, _mm256_blendv_ps(cur, vZero, mask));
+  }
+  for (; j < length; ++j) {
+    if ((xRow[j] - maxVal) < negDom) zRow[j] = 0.0f;
+  }
+}
+
+static __attribute__((target("avx2"))) void fastSoftmaxRowDivAvx2F32_(
+    float* zRow, LongType length, float sum) {
+  const __m256 vSum = _mm256_set1_ps(sum);
+  LongType j = 0;
+  for (; j + 16 <= length; j += 16) {
+    _mm256_storeu_ps(zRow + j, _mm256_div_ps(_mm256_loadu_ps(zRow + j), vSum));
+    _mm256_storeu_ps(zRow + j + 8, _mm256_div_ps(_mm256_loadu_ps(zRow + j + 8), vSum));
+  }
+  for (; j + 8 <= length; j += 8) {
+    _mm256_storeu_ps(zRow + j, _mm256_div_ps(_mm256_loadu_ps(zRow + j), vSum));
+  }
+  for (; j < length; ++j) zRow[j] /= sum;
+}
+#endif
+
+static void fastSoftmaxRowF32_(const float* xRow, float* zRow, LongType length,
+                               const kernelspec::ReduceBlock& block, bool useAvx2) {
+  const float negDom = static_cast<float>(-kernelspec::kSoftmaxExpDomain);
+  float maxVal = -std::numeric_limits<float>::infinity();
+  bool anyBelow = false;
+  bool fastOk = false;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fastOk = fastSoftmaxRowPrepAvx2F32_(xRow, zRow, length, negDom, maxVal, anyBelow);
+  } else
+#endif
+  {
+    (void)useAvx2;
+    bool hasNan = false;
+    for (LongType j = 0; j < length; ++j) {
+      const float v = xRow[j];
+      if (v != v) { hasNan = true; break; }
+      if (v > maxVal) maxVal = v;
+    }
+    if (!hasNan && std::isfinite(maxVal)) {
+      for (LongType j = 0; j < length; ++j) {
+        const float shift = xRow[j] - maxVal;
+        if (shift < negDom) anyBelow = true;
+        zRow[j] = shift;
+      }
+      fastOk = true;
+    }
+  }
+  if (!fastOk) {
+    sd::ops::helpers::softmaxnumerics::boundedRow(xRow, 1, zRow, 1, length, false);
+    return;
+  }
+
+  sd::ops::helpers::fusedUnaryExpRangeF32(zRow, zRow, 0, length);
+
+  if (anyBelow) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      fastSoftmaxRowMaskZeroAvx2F32_(xRow, zRow, length, maxVal, negDom);
+    } else
+#endif
+    {
+      for (LongType j = 0; j < length; ++j) {
+        if ((xRow[j] - maxVal) < negDom) zRow[j] = 0.0f;
+      }
+    }
+  }
+
+  auto add = [](float a, float b) { return a + b; };
+  float sum = sd::ops::helpers::rowBlockFold<float>(
+      length, block, 0.0f, [zRow](LongType j) { return zRow[j]; }, add, add);
+  const float sumFloor = static_cast<float>(kernelspec::kRowSoftmaxSumFloor);
+  if (sum < sumFloor) sum = sumFloor;
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fastSoftmaxRowDivAvx2F32_(zRow, length, sum);
+    return;
+  }
+#elif defined(__aarch64__)
+  const float32x4_t vSum = vdupq_n_f32(sum);
+  LongType j = 0;
+  for (; j + 8 <= length; j += 8) {
+    vst1q_f32(zRow + j, vdivq_f32(vld1q_f32(zRow + j), vSum));
+    vst1q_f32(zRow + j + 4, vdivq_f32(vld1q_f32(zRow + j + 4), vSum));
+  }
+  for (; j + 4 <= length; j += 4) {
+    vst1q_f32(zRow + j, vdivq_f32(vld1q_f32(zRow + j), vSum));
+  }
+  for (; j < length; ++j) zRow[j] /= sum;
+  return;
+#endif
+  for (LongType j = 0; j < length; ++j) zRow[j] /= sum;
+}
+
+static bool tryRunFastSoftmaxLastAxisF32_(NDArray* x, NDArray* z, LongType axis) {
+  if (x == nullptr || z == nullptr || x->isEmpty() || z->isEmpty()) return false;
+  if (x->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) return false;
+  const int rank = x->rankOf();
+  if (rank <= 0 || axis != rank - 1) return false;
+  if (x->dataBuffer() == z->dataBuffer()) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(z->shapeInfo())) return false;
+  const LongType length = x->sizeAt(rank - 1);
+  if (length <= 0) return false;
+  const LongType totalElems = x->lengthOf();
+  const LongType numRows = totalElems / length;
+  if (numRows <= 0) return false;
+
+  const float* xBase = x->bufferAsT<float>();
+  float* zBase = z->bufferAsT<float>();
+  const kernelspec::ReduceBlock block = kernelspec::resolveReduceBlock(kernelspec::softmaxRowBlock(), length);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  const bool useAvx2 = primHasAvx2_();
+#else
+  const bool useAvx2 = false;
+#endif
+
+  auto runRows = [&](LongType rStart, LongType rStop) {
+    for (LongType r = rStart; r < rStop; ++r) {
+      fastSoftmaxRowF32_(xBase + r * length, zBase + r * length, length, block, useAvx2);
+    }
+  };
+
+  if (numRows <= 1 || totalElems <= 2048) {
+    runRows(0, numRows);
+    return true;
+  }
+
+  const LongType envMax = std::max<LongType>(1, static_cast<LongType>(Environment::getInstance().maxMasterThreads()));
+  const LongType physMax = std::min<LongType>(16, envMax);
+  const bool useDecode = (totalElems <= 65536);
+  const LongType cap = useDecode ? std::min<LongType>(physMax, std::max<LongType>(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
+                                 : std::min<LongType>(physMax, std::max<LongType>(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+  const int workers = static_cast<int>(std::min<LongType>({numRows, cap, std::max<LongType>(2, totalElems / 2048)}));
+  bool ranSpin = false;
+  if (workers > 1) {
+    struct SmCtx {
+      decltype(runRows)* fn;
+      LongType total;
+      int workers;
+    } sctx{&runRows, numRows, workers};
+    auto spinFn = +[](int tid, void* raw) {
+      const auto* c = static_cast<const SmCtx*>(raw);
+      const LongType base = c->total / c->workers;
+      const LongType rem = c->total % c->workers;
+      const LongType st = tid * base + (tid < rem ? tid : rem);
+      const LongType en = st + base + (tid < rem ? 1 : 0);
+      if (st < en) (*c->fn)(st, en);
+    };
+    ranSpin = useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &sctx)
+                        : sd::detail::tryRunCpuWideSpinTasks(workers, spinFn, &sctx);
+  }
+  if (!ranSpin) {
+    auto parallelBody = PRAGMA_THREADS_FOR { runRows(start, stop); };
+    samediff::Threads::parallel_tad(parallelBody, 0, numRows, 1, std::min<LongType>(numRows, physMax));
+  }
+  return true;
+}
+
 class OneDnnSoftmaxPrimitive final : public kernelspec::StatefulVendorPrimitive {
  public:
   const char* name() const override { return "oneDNN softmax"; }
@@ -2206,6 +2425,9 @@ class OneDnnSoftmaxPrimitive final : public kernelspec::StatefulVendorPrimitive 
       runSoftmaxBackward(artifact, inputs[2], inputs[1], outputs[0]);
     } else {
       const bool logarithmic = region.kind == Kind::LOG_SOFTMAX;
+      if (!logarithmic && tryRunFastSoftmaxLastAxisF32_(inputs[0], outputs[0], region.axes[0])) {
+        return Status::OK;
+      }
       const auto vendor = [&]() {
         SoftmaxForwardArtifact& artifact = _forward.getOrBuild(
             call, [&]() { return buildSoftmax(inputs[0], outputs[0], region.axes[0], logarithmic); });
@@ -3185,6 +3407,8 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
               const float* bPtr = plainFp32BiasOnly ? epilogue.bias->bufferAsT<float>() : nullptr;
 
               const LongType totalMacs = totalBatch * M * N * K;
+              const bool logTiming = DSP_DIAG_ENABLED(TIMING) && totalMacs >= 1000000LL;
+              const auto t0 = logTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
               const int physMax = std::max(1, Environment::getInstance().maxMasterThreads());
               const bool useWidePool = (totalMacs >= 4194304LL);
               const int poolCap =
@@ -3259,6 +3483,18 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
               }
 
               if (!anyFailed.load(std::memory_order_relaxed)) {
+                if (logTiming) {
+                  const double us = std::chrono::duration<double, std::micro>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+                  DSP_DIAG(TIMING,
+                           "onednn_matmul_detail path=spin_sgemm trans=(%c,%c) B=%lld M=%lld N=%lld K=%lld "
+                           "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d bias=%d total_us=%.1f",
+                           transA, transB, static_cast<long long>(totalBatch), static_cast<long long>(M),
+                           static_cast<long long>(N), static_cast<long long>(K), static_cast<long long>(lda),
+                           static_cast<long long>(ldb), static_cast<long long>(ldc), static_cast<long long>(mTile),
+                           static_cast<long long>(totalTasks), useWidePool ? 1 : 0, plainFp32BiasOnly ? 1 : 0, us);
+                }
                 if (plainFp32BiasOnly) applied = epilogue.members;
                 return Status::OK;
               }
@@ -3268,6 +3504,8 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       }
 #endif
     }
+    const bool logDnnlMatmul = DSP_DIAG_ENABLED(TIMING);
+    const auto tDnnl0 = logDnnlMatmul ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto engine = onednnUtils::getEngine(LaunchContext::defaultContext()->engine());
     const bool yDense = matmulIsDenseC(y);
     const bool yDense2D = yDense && y->rankOf() == 2;
@@ -3429,6 +3667,20 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
           .execute(stream, aliasScratch, artifact.zUserMem);
     }
     stream.wait();
+    if (logDnnlMatmul) {
+      const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tDnnl0).count();
+      if (us >= 80.0) {
+        const LongType zM = (z->rankOf() >= 2) ? z->sizeAt(-2) : 1;
+        const LongType zN = (z->rankOf() >= 1) ? z->sizeAt(-1) : 1;
+        const LongType xK = (x->rankOf() >= 1) ? x->sizeAt(-1) : 1;
+        DSP_DIAG(TIMING,
+                 "onednn_matmul_detail path=dnnl_matmul xRank=%d yRank=%d zRank=%d M=%lld N=%lld K=%lld "
+                 "needR=(%d,%d,%d) ep=%d total_us=%.1f",
+                 x->rankOf(), y->rankOf(), z->rankOf(), static_cast<long long>(zM), static_cast<long long>(zN),
+                 static_cast<long long>(xK), artifact.needSrcReorder ? 1 : 0, artifact.needWeightsReorder ? 1 : 0,
+                 artifact.needDstReorder ? 1 : 0, epilogue.members, us);
+      }
+    }
 
     if (epilogue.members > 0 && epilogue.applied.activation != EpilogueActivation::NONE)
       runActivation(call, epilogue, z);
