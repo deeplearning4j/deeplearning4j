@@ -311,6 +311,18 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Pure BFLOAT16 Multi-Q Split-KV Tensor Core decode seqQ=1 & seqQ=5 D=256 (Qwen3.8 exact verify & draft)")
+    public void pureBf16MultiQSplitDecodeDim256(Nd4jBackend backend) {
+        // Exercises fusedGQADecodeMultiQMmaSplitKernel across seqQ=1 (MTP draft/scalar, totalQ=6)
+        // and seqQ=5 (MTP K=4 verify, totalQ=30) with long KV (2048 -> multi-split).
+        runDirectSameDtype(DataType.BFLOAT16, 1, 1, 2048, 24, 4, 256, true, 4.0e-2, 4731L, "pure_bf16_d256_seq1_kv2048");
+        runDirectSameDtype(DataType.BFLOAT16, 1, 5, 2048, 24, 4, 256, true, 4.0e-2, 4732L, "pure_bf16_d256_seq5_kv2048");
+        runDirectSameDtype(DataType.BFLOAT16, 1, 5, 512, 24, 4, 256, false, 4.0e-2, 4733L, "pure_bf16_d256_seq5_noncausal");
+        runDirectSameDtype(DataType.HALF, 1, 5, 2048, 24, 4, 128, true, 1.5e-2, 4734L, "pure_half_d128_seq5_kv2048");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("In-place windowed OnnxMultiHeadAttention chunked prefill with BFLOAT16 KV cache D=256")
     public void inPlaceBf16KvChunkedPrefillDim256(Nd4jBackend backend) {
         final int batch = 1;
