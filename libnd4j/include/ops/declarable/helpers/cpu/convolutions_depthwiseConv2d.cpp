@@ -225,6 +225,151 @@ static void depthwise1dInteriorS1NeonF32_(
 }
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void depthwise1dNhwcDenseRowAvx2F32_(
+    const float* inBatch, const float* wPtr, const float* bPtr, float* outRow,
+    LongType iW, LongType iC, LongType ow, LongType kW, LongType sW, LongType pW, LongType dW) {
+  const LongType iw0 = ow * sW - pW;
+  LongType ic = 0;
+  for (; ic + 8 <= iC; ic += 8) {
+    __m256 acc = bPtr != nullptr ? _mm256_loadu_ps(bPtr + ic) : _mm256_setzero_ps();
+    for (LongType kw = 0; kw < kW; ++kw) {
+      const LongType iw = iw0 + kw * dW;
+      if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(inBatch + iw * iC + ic),
+                                               _mm256_loadu_ps(wPtr + kw * iC + ic)));
+      }
+    }
+    _mm256_storeu_ps(outRow + ic, acc);
+  }
+  for (; ic < iC; ++ic) {
+    float acc = bPtr != nullptr ? bPtr[ic] : 0.0f;
+    for (LongType kw = 0; kw < kW; ++kw) {
+      const LongType iw = iw0 + kw * dW;
+      if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+        acc += inBatch[iw * iC + ic] * wPtr[kw * iC + ic];
+      }
+    }
+    outRow[ic] = acc;
+  }
+}
+
+static __attribute__((target("avx2"))) void depthwise1dNhwcFromNcwTile8x8Avx2F32_(
+    const float* inBatch, const float* wPtr, const float* bPtr, float* outBatch,
+    LongType iW, LongType iC, LongType ow0, LongType kW, LongType pW, LongType dW) {
+  LongType ic = 0;
+  for (; ic + 8 <= iC; ic += 8) {
+    __m256 r[8];
+    for (int k = 0; k < 8; ++k) {
+      const LongType c = ic + k;
+      const float* inRow = inBatch + c * iW + (ow0 - pW);
+      __m256 acc = bPtr != nullptr ? _mm256_set1_ps(bPtr[c]) : _mm256_setzero_ps();
+      for (LongType kw = 0; kw < kW; ++kw) {
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(inRow + kw * dW),
+                                               _mm256_set1_ps(wPtr[kw * iC + c])));
+      }
+      r[k] = acc;
+    }
+    __m256 t0 = _mm256_unpacklo_ps(r[0], r[1]);
+    __m256 t1 = _mm256_unpackhi_ps(r[0], r[1]);
+    __m256 t2 = _mm256_unpacklo_ps(r[2], r[3]);
+    __m256 t3 = _mm256_unpackhi_ps(r[2], r[3]);
+    __m256 t4 = _mm256_unpacklo_ps(r[4], r[5]);
+    __m256 t5 = _mm256_unpackhi_ps(r[4], r[5]);
+    __m256 t6 = _mm256_unpacklo_ps(r[6], r[7]);
+    __m256 t7 = _mm256_unpackhi_ps(r[6], r[7]);
+    __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+    __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+    __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+    float* zp = outBatch + ow0 * iC + ic;
+    _mm256_storeu_ps(zp + 0 * iC, _mm256_permute2f128_ps(s0, s4, 0x20));
+    _mm256_storeu_ps(zp + 1 * iC, _mm256_permute2f128_ps(s1, s5, 0x20));
+    _mm256_storeu_ps(zp + 2 * iC, _mm256_permute2f128_ps(s2, s6, 0x20));
+    _mm256_storeu_ps(zp + 3 * iC, _mm256_permute2f128_ps(s3, s7, 0x20));
+    _mm256_storeu_ps(zp + 4 * iC, _mm256_permute2f128_ps(s0, s4, 0x31));
+    _mm256_storeu_ps(zp + 5 * iC, _mm256_permute2f128_ps(s1, s5, 0x31));
+    _mm256_storeu_ps(zp + 6 * iC, _mm256_permute2f128_ps(s2, s6, 0x31));
+    _mm256_storeu_ps(zp + 7 * iC, _mm256_permute2f128_ps(s3, s7, 0x31));
+  }
+  for (; ic < iC; ++ic) {
+    const float* inRow = inBatch + ic * iW + (ow0 - pW);
+    const float bv = bPtr != nullptr ? bPtr[ic] : 0.0f;
+    for (int t = 0; t < 8; ++t) {
+      float acc = bv;
+      for (LongType kw = 0; kw < kW; ++kw) acc += inRow[t + kw * dW] * wPtr[kw * iC + ic];
+      outBatch[(ow0 + t) * iC + ic] = acc;
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void depthwise1dNhwcDenseRowNeonF32_(
+    const float* inBatch, const float* wPtr, const float* bPtr, float* outRow,
+    LongType iW, LongType iC, LongType ow, LongType kW, LongType sW, LongType pW, LongType dW) {
+  const LongType iw0 = ow * sW - pW;
+  LongType ic = 0;
+  for (; ic + 4 <= iC; ic += 4) {
+    float32x4_t acc = bPtr != nullptr ? vld1q_f32(bPtr + ic) : vdupq_n_f32(0.0f);
+    for (LongType kw = 0; kw < kW; ++kw) {
+      const LongType iw = iw0 + kw * dW;
+      if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(inBatch + iw * iC + ic),
+                                       vld1q_f32(wPtr + kw * iC + ic)));
+      }
+    }
+    vst1q_f32(outRow + ic, acc);
+  }
+  for (; ic < iC; ++ic) {
+    float acc = bPtr != nullptr ? bPtr[ic] : 0.0f;
+    for (LongType kw = 0; kw < kW; ++kw) {
+      const LongType iw = iw0 + kw * dW;
+      if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+        acc += inBatch[iw * iC + ic] * wPtr[kw * iC + ic];
+      }
+    }
+    outRow[ic] = acc;
+  }
+}
+
+static void depthwise1dNhwcFromNcwTile4x4NeonF32_(
+    const float* inBatch, const float* wPtr, const float* bPtr, float* outBatch,
+    LongType iW, LongType iC, LongType ow0, LongType kW, LongType pW, LongType dW) {
+  LongType ic = 0;
+  for (; ic + 4 <= iC; ic += 4) {
+    float32x4_t r[4];
+    for (int k = 0; k < 4; ++k) {
+      const LongType c = ic + k;
+      const float* inRow = inBatch + c * iW + (ow0 - pW);
+      float32x4_t acc = bPtr != nullptr ? vdupq_n_f32(bPtr[c]) : vdupq_n_f32(0.0f);
+      for (LongType kw = 0; kw < kW; ++kw) {
+        acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(inRow + kw * dW), vdupq_n_f32(wPtr[kw * iC + c])));
+      }
+      r[k] = acc;
+    }
+    float32x4x2_t a01 = vtrnq_f32(r[0], r[1]);
+    float32x4x2_t a23 = vtrnq_f32(r[2], r[3]);
+    float* zp = outBatch + ow0 * iC + ic;
+    vst1q_f32(zp + 0 * iC, vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0])));
+    vst1q_f32(zp + 1 * iC, vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1])));
+    vst1q_f32(zp + 2 * iC, vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0])));
+    vst1q_f32(zp + 3 * iC, vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1])));
+  }
+  for (; ic < iC; ++ic) {
+    const float* inRow = inBatch + ic * iW + (ow0 - pW);
+    const float bv = bPtr != nullptr ? bPtr[ic] : 0.0f;
+    for (int t = 0; t < 4; ++t) {
+      float acc = bv;
+      for (LongType kw = 0; kw < kW; ++kw) acc += inRow[t + kw * dW] * wPtr[kw * iC + ic];
+      outBatch[(ow0 + t) * iC + ic] = acc;
+    }
+  }
+}
+#endif
+
 inline bool depthwiseIsDenseC_(NDArray* arr) {
   return arr != nullptr && arr->ordering() == 'c' && shape::isDenseRowMajor(arr->shapeInfo());
 }
@@ -269,6 +414,143 @@ void depthwiseRunSpinOrParallel_(LongType totalTasks, LongType totalWork, Fn&& f
     fn(start, stop);
   };
   samediff::Threads::parallel_for(ompFunc, 0, totalTasks, 1);
+}
+
+// Direct zero-alloc NHWC 1D depthwise conv2d FP32 fast path (e.g. Piper's 18+ DDSConv depthwise_conv2d ops
+// from ONNX Conv.kt: [bS, 1, iW, iC] NHWC dense OR NCW-permuted NHWC view with wFormat==0, mC==1).
+bool depthwiseConv2dCpuDirectNhwc1dF32_(NDArray* input, NDArray* weights, NDArray* bias, NDArray* output,
+                                        LongType bS, LongType iC, LongType iH, LongType iW,
+                                        LongType mC, LongType oC, LongType oH, LongType oW,
+                                        LongType kH, LongType kW, LongType sH, LongType sW,
+                                        LongType pH, LongType pW, LongType dH, LongType dW,
+                                        int wFormat) {
+  if (wFormat != 0 || mC != 1 || oC != iC || kH != 1 || iH != 1 || oH != 1 || pH != 0 || sH != 1) {
+    return false;
+  }
+  if (input == nullptr || weights == nullptr || output == nullptr ||
+      input->hasPaddedBuffer() || weights->hasPaddedBuffer() || output->hasPaddedBuffer()) {
+    return false;
+  }
+  if (!depthwiseIsDenseC_(weights) || !depthwiseIsDenseC_(output)) return false;
+  if (bias != nullptr && (!depthwiseIsDenseC_(bias) || bias->lengthOf() != oC)) return false;
+
+  const bool xDenseNhwc = depthwiseIsDenseC_(input);
+  const LongType* xSt = input->stridesOf();
+  const bool xNcwView = !xDenseNhwc && (iW == 1 || xSt[2] == 1) && (iC == 1 || xSt[3] == iW) &&
+                        (bS == 1 || xSt[0] == iC * iW);
+  if (!xDenseNhwc && !xNcwView) return false;
+
+  const float* inPtr = input->bufferAsT<float>();
+  const float* wPtr = weights->bufferAsT<float>();
+  const float* bPtr = bias != nullptr ? bias->bufferAsT<float>() : nullptr;
+  float* outPtr = output->bufferAsT<float>();
+  if (inPtr == nullptr || wPtr == nullptr || outPtr == nullptr) return false;
+
+  const LongType totalWork = bS * oW * iC * kW;
+  if (xDenseNhwc) {
+    const LongType totalRows = bS * oW;
+    depthwiseRunSpinOrParallel_(totalRows, totalWork, [&](LongType rowStart, LongType rowEnd) {
+      for (LongType r = rowStart; r < rowEnd; ++r) {
+        const LongType b = r / oW;
+        const LongType ow = r - b * oW;
+        const float* inBatch = inPtr + b * iW * iC;
+        float* outRow = outPtr + r * iC;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (depthwiseHasAvx2_()) {
+          depthwise1dNhwcDenseRowAvx2F32_(inBatch, wPtr, bPtr, outRow, iW, iC, ow, kW, sW, pW, dW);
+          continue;
+        }
+#elif defined(__aarch64__)
+        depthwise1dNhwcDenseRowNeonF32_(inBatch, wPtr, bPtr, outRow, iW, iC, ow, kW, sW, pW, dW);
+        continue;
+#endif
+        const LongType iw0 = ow * sW - pW;
+        for (LongType ic = 0; ic < iC; ++ic) {
+          float acc = bPtr != nullptr ? bPtr[ic] : 0.0f;
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const LongType iw = iw0 + kw * dW;
+            if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+              acc += inBatch[iw * iC + ic] * wPtr[kw * iC + ic];
+            }
+          }
+          outRow[ic] = acc;
+        }
+      }
+    });
+    return true;
+  }
+
+  // NCW-permuted NHWC view [bS, 1, iW, iC] with strides [iC*iW, *, 1, iW].
+  const LongType maxSpan = (kW - 1) * dW;
+  LongType owInteriorStart = (pW > 0) ? ((pW + sW - 1) / sW) : 0;
+  if (owInteriorStart > oW) owInteriorStart = oW;
+  LongType owInteriorEnd = 0;
+  if (iW > maxSpan) {
+    const LongType maxIw0 = iW - 1 - maxSpan;
+    owInteriorEnd = (maxIw0 + pW >= 0) ? ((maxIw0 + pW) / sW + 1) : 0;
+    if (owInteriorEnd > oW) owInteriorEnd = oW;
+  }
+  if (owInteriorEnd < owInteriorStart) owInteriorEnd = owInteriorStart;
+
+  auto runBatchRange = [&](LongType b, LongType owStart, LongType owEnd) {
+    const float* inBatch = inPtr + b * iC * iW;
+    float* outBatch = outPtr + b * oW * iC;
+    LongType ow = owStart;
+    auto evalScalarOw = [&](LongType pos) {
+      const LongType iw0 = pos * sW - pW;
+      float* outRow = outBatch + pos * iC;
+      for (LongType ic = 0; ic < iC; ++ic) {
+        const float* inRow = inBatch + ic * iW;
+        float acc = bPtr != nullptr ? bPtr[ic] : 0.0f;
+        for (LongType kw = 0; kw < kW; ++kw) {
+          const LongType iw = iw0 + kw * dW;
+          if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+            acc += inRow[iw] * wPtr[kw * iC + ic];
+          }
+        }
+        outRow[ic] = acc;
+      }
+    };
+    while (ow < owEnd && ow < owInteriorStart) {
+      evalScalarOw(ow++);
+    }
+    const LongType vecEnd = std::min(owEnd, owInteriorEnd);
+    if (sW == 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      if (depthwiseHasAvx2_()) {
+        for (; ow + 8 <= vecEnd; ow += 8) {
+          depthwise1dNhwcFromNcwTile8x8Avx2F32_(inBatch, wPtr, bPtr, outBatch, iW, iC, ow, kW, pW, dW);
+        }
+      }
+#elif defined(__aarch64__)
+      for (; ow + 4 <= vecEnd; ow += 4) {
+        depthwise1dNhwcFromNcwTile4x4NeonF32_(inBatch, wPtr, bPtr, outBatch, iW, iC, ow, kW, pW, dW);
+      }
+#endif
+    }
+    while (ow < owEnd) {
+      evalScalarOw(ow++);
+    }
+  };
+
+#if defined(__aarch64__)
+  constexpr LongType kTileW = 4;
+#else
+  constexpr LongType kTileW = 8;
+#endif
+  if (bS == 1) {
+    const LongType totalTiles = (oW + kTileW - 1) / kTileW;
+    depthwiseRunSpinOrParallel_(totalTiles, totalWork, [&](LongType tStart, LongType tEnd) {
+      const LongType ow0 = std::min(oW, tStart * kTileW);
+      const LongType ow1 = std::min(oW, tEnd * kTileW);
+      if (ow0 < ow1) runBatchRange(0, ow0, ow1);
+    });
+  } else {
+    depthwiseRunSpinOrParallel_(bS, totalWork, [&](LongType bStart, LongType bEnd) {
+      for (LongType b = bStart; b < bEnd; ++b) runBatchRange(b, 0, oW);
+    });
+  }
+  return true;
 }
 
 template <typename T>
@@ -459,6 +741,34 @@ static void depthwiseConv2d_(sd::graph::Context& block, NDArray* input, NDArray*
                                              indIiH, indWiC, indWmC, indWkH, indOoH);
   mC = weights->sizeAt(indWmC);  // channels multiplier
 
+  // Direct zero-alloc NHWC 1D depthwise conv2d FP32 fast path (before allocating input->permute / 6D columns).
+  if (!isNCHW && !sd::Environment::getInstance().isDebug() &&
+      input->dataType() == DataType::FLOAT32 && weights->dataType() == DataType::FLOAT32 &&
+      output->dataType() == DataType::FLOAT32 &&
+      (bias == nullptr || bias->dataType() == DataType::FLOAT32) &&
+      kH == 1 && iH == 1 && oH == 1 && sH == 1 && mC == 1 && wFormat == 0) {
+    LongType effPH = pH, effPW = pW;
+    if (paddingMode == 1 || paddingMode == 2) {
+      const LongType eKH = (kH - 1) * dH + 1;
+      const LongType eKW = (kW - 1) * dW + 1;
+      const LongType totalPadH = std::max<LongType>(0, (oH - 1) * sH + eKH - iH);
+      const LongType totalPadW = std::max<LongType>(0, (oW - 1) * sW + eKW - iW);
+      if (paddingMode == 1) {
+        effPH = totalPadH / 2;
+        effPW = totalPadW / 2;
+      } else {
+        effPH = (kH - 1) * dH;
+        effPW = (kW - 1) * dW;
+      }
+    }
+    if (effPH == 0 &&
+        depthwiseConv2dCpuDirectNhwc1dF32_(input, weights, bias, output,
+                                           bS, iC, iH, iW, mC, oC, oH, oW,
+                                           kH, kW, sH, sW, effPH, effPW, dH, dW, wFormat)) {
+      return;
+    }
+  }
+
   std::vector<std::vector<sd::LongType>> modifColumns = {
       {1, 0, 4, 5, 2, 3},
       {iC, bS * oH * oW, kH * kW}};  // [bS,iC,kH,kW,oH,oW] -> [iC,bS,oH,oW,kH,kW] -> [iC,bS*oH*oW,kH*kW]
@@ -583,7 +893,7 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
     LongType kH, LongType kW, LongType sH, LongType sW,
     LongType pH, LongType pW, LongType dH, LongType dW,
     int paddingMode, int isNCHW, int wFormat) {
-  if (!isNCHW || sd::Environment::getInstance().isDebug() || wFormat < 0 || wFormat > 2 ||
+  if (sd::Environment::getInstance().isDebug() || wFormat < 0 || wFormat > 2 ||
       paddingMode < 0 || paddingMode > 2 || input == nullptr || weights == nullptr || output == nullptr ||
       input->dataType() != DataType::FLOAT32 || weights->dataType() != DataType::FLOAT32 ||
       output->dataType() != DataType::FLOAT32 ||
@@ -591,12 +901,12 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
     return false;
   }
   const LongType bS = input->sizeAt(0);
-  const LongType iC = input->sizeAt(1);
-  const LongType iH = input->sizeAt(2);
-  const LongType iW = input->sizeAt(3);
-  const LongType oC = output->sizeAt(1);
-  const LongType oH = output->sizeAt(2);
-  const LongType oW = output->sizeAt(3);
+  const LongType iC = isNCHW ? input->sizeAt(1) : input->sizeAt(3);
+  const LongType iH = isNCHW ? input->sizeAt(2) : input->sizeAt(1);
+  const LongType iW = isNCHW ? input->sizeAt(3) : input->sizeAt(2);
+  const LongType oC = isNCHW ? output->sizeAt(1) : output->sizeAt(3);
+  const LongType oH = isNCHW ? output->sizeAt(2) : output->sizeAt(1);
+  const LongType oW = isNCHW ? output->sizeAt(3) : output->sizeAt(2);
   if (iC <= 0 || oC <= 0 || (oC % iC) != 0) return false;
   const LongType mC = oC / iC;
   if (paddingMode == 1 || paddingMode == 2) {
@@ -611,6 +921,11 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
       pH = (kH - 1) * dH;
       pW = (kW - 1) * dW;
     }
+  }
+  if (!isNCHW) {
+    return depthwiseConv2dCpuDirectNhwc1dF32_(
+        input, weights, bias, output, bS, iC, iH, iW, mC, oC, oH, oW,
+        kH, kW, sH, sW, pH, pW, dH, dW, wFormat);
   }
   return depthwiseConv2dCpuDirectNchw_<float>(
       input, weights, bias, output, bS, iC, iH, iW, mC, oC, oH, oW,

@@ -399,6 +399,130 @@ CUSTOM_OP_IMPL(split_v, 2, -1, false, 0, -2) {
     }
   }
 #endif
+
+  // Fast row-memcpy split for non-dense views whose trailing dims after `axis` are contiguous C-order
+  // (including negative-stride channel flips like Piper slot=3987 strided_slice(-1) -> slot=3988 split_v).
+  if (!inDenseC && input->buffer() != nullptr && !input->hasPaddedBuffer() &&
+      !input->isS() && numChunks > 0 && axis >= 0 && axis < input->rankOf()) {
+    const int rank = input->rankOf();
+    const sd::LongType* inDims = shape::shapeOf(input->shapeInfo());
+    const sd::LongType* inStride = input->stridesOf();
+    sd::LongType inner = 1;
+    bool innerContig = true;
+    for (int d = rank - 1; d > axis; --d) {
+      if (inDims[d] > 1 && inStride[d] != inner) {
+        innerContig = false;
+        break;
+      }
+      inner *= inDims[d];
+    }
+    if (innerContig && inner > 0) {
+      bool allOutDense = true;
+      std::vector<NDArray*> inList = {input};
+      std::vector<NDArray*> outList;
+      outList.reserve(static_cast<size_t>(numChunks));
+      for (sd::LongType e = 0; e < numChunks; ++e) {
+        auto output = OUTPUT_VARIABLE(e);
+        REQUIRE_TRUE(output->dataType() == input->dataType(), 0,
+                     "SplitV: all outputs must have same data type as input");
+        if (chunkSizes[static_cast<size_t>(e)] == 0 || output->isEmpty() || output->lengthOf() == 0) continue;
+        const bool outDenseC = shape::strideDescendingCAscendingF(output->shapeInfo()) &&
+                               (output->rankOf() <= 1 || output->ordering() == 'c');
+        if (!outDenseC || output->buffer() == nullptr || output->dataBuffer() == input->dataBuffer()) {
+          allOutDense = false;
+          break;
+        }
+        outList.push_back(output);
+      }
+      if (allOutDense) {
+        if (outList.empty()) return sd::Status::OK;
+        sd::LongType outer = 1;
+        for (int d = 0; d < axis; ++d) outer *= inDims[d];
+        const size_t elemBytes = input->sizeOfT();
+        const size_t innerBytes = static_cast<size_t>(inner) * elemBytes;
+        const std::ptrdiff_t axisStepBytes =
+            static_cast<std::ptrdiff_t>(inStride[axis]) * static_cast<std::ptrdiff_t>(elemBytes);
+        NDArray::preparePrimaryUse(outList, inList);
+        const auto* inBase = static_cast<const uint8_t*>(input->bufferWithOffset(0));
+        if (outer == 1) {
+          sd::LongType pos = 0;
+          for (sd::LongType e = 0; e < numChunks; ++e) {
+            const sd::LongType cSize = chunkSizes[static_cast<size_t>(e)];
+            if (cSize > 0) {
+              auto output = OUTPUT_VARIABLE(e);
+              auto* outBase = static_cast<uint8_t*>(output->bufferWithOffset(0));
+              const size_t totalBytes = static_cast<size_t>(cSize) * innerBytes;
+              const int maxEnv = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+              const int maxW = std::min(maxEnv, sd::detail::cpuWideSpinPoolMaxThreads());
+              const int nW = (totalBytes >= 65536 && cSize >= 16)
+                                 ? static_cast<int>(std::min<sd::LongType>(
+                                       {cSize / 8, static_cast<sd::LongType>(maxW),
+                                        static_cast<sd::LongType>(totalBytes / 32768)}))
+                                 : 1;
+              bool ranSpin = false;
+              if (nW >= 2) {
+                struct SplitRowCtx {
+                  const uint8_t* inBase;
+                  uint8_t* outBase;
+                  sd::LongType pos;
+                  sd::LongType cSize;
+                  size_t innerBytes;
+                  std::ptrdiff_t axisStepBytes;
+                  int workers;
+                } rctx{inBase, outBase, pos, cSize, innerBytes, axisStepBytes, nW};
+                auto taskFn = +[](int tid, void* raw) {
+                  const auto* c = static_cast<const SplitRowCtx*>(raw);
+                  const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->cSize) / c->workers;
+                  const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->cSize) / c->workers;
+                  for (sd::LongType r = r0; r < r1; ++r) {
+                    std::memcpy(c->outBase + static_cast<size_t>(r) * c->innerBytes,
+                                c->inBase + static_cast<std::ptrdiff_t>(c->pos + r) * c->axisStepBytes,
+                                c->innerBytes);
+                  }
+                };
+                ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                              ? sd::detail::tryRunCpuDecodeSpinTasks(nW, taskFn, &rctx)
+                              : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                                 sd::detail::tryRunCpuWideSpinTasks(nW, taskFn, &rctx));
+              }
+              if (!ranSpin) {
+                for (sd::LongType r = 0; r < cSize; ++r) {
+                  std::memcpy(outBase + static_cast<size_t>(r) * innerBytes,
+                              inBase + static_cast<std::ptrdiff_t>(pos + r) * axisStepBytes, innerBytes);
+                }
+              }
+            }
+            pos += cSize;
+          }
+        } else {
+          sd::LongType coords[SD_MAX_RANK];
+          sd::LongType pos = 0;
+          for (sd::LongType e = 0; e < numChunks; ++e) {
+            const sd::LongType cSize = chunkSizes[static_cast<size_t>(e)];
+            if (cSize > 0) {
+              auto output = OUTPUT_VARIABLE(e);
+              auto* outBase = static_cast<uint8_t*>(output->bufferWithOffset(0));
+              const size_t chunkSliceBytes = static_cast<size_t>(cSize) * innerBytes;
+              for (sd::LongType o = 0; o < outer; ++o) {
+                INDEX2COORDS(o, axis, inDims, coords);
+                std::ptrdiff_t outerOffElems = 0;
+                for (int d = 0; d < axis; ++d) outerOffElems += static_cast<std::ptrdiff_t>(coords[d] * inStride[d]);
+                const uint8_t* inSlice = inBase + outerOffElems * static_cast<std::ptrdiff_t>(elemBytes);
+                uint8_t* outSlice = outBase + static_cast<size_t>(o) * chunkSliceBytes;
+                for (sd::LongType r = 0; r < cSize; ++r) {
+                  std::memcpy(outSlice + static_cast<size_t>(r) * innerBytes,
+                              inSlice + static_cast<std::ptrdiff_t>(pos + r) * axisStepBytes, innerBytes);
+                }
+              }
+            }
+            pos += cSize;
+          }
+        }
+        NDArray::registerPrimaryUse(outList, inList);
+        return sd::Status::OK;
+      }
+    }
+  }
 #endif
 
   std::vector<sd::LongType> axisVec = {axis};

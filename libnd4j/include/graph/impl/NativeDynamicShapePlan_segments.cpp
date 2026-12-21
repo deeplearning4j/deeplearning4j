@@ -1999,6 +1999,11 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
   if (slot.wiring.numOutputs != 1 || slot.ident.opName.empty() || slot.isInPlaceFused()) {
     return false;
   }
+  if (slot.hasDynamicOutputSize() &&
+      slot.ident.opName != "strided_slice" && slot.ident.opName != "create" &&
+      slot.ident.opName != "reshape" && slot.ident.opName != "reshape_no_copy") {
+    return false;
+  }
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
 
@@ -3610,9 +3615,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
 #endif
 
 #if NOT_EXCLUDED(OP_depthwise_conv2d)
-  // Standalone CPU FP32 NCHW depthwise_conv2d fast path (Piper 18+ DDSConv depthwise convs):
-  // bypasses Context/ShapeList/ALLOCATE/KernelSelection (+50-70 us/call) and invokes our direct
-  // AVX2/NEON spin-pool NCHW depthwise kernel with CpuSbsReusePool output.
+  // Standalone CPU FP32 NCHW & NHWC-1D depthwise_conv2d fast path (Kokoro NCHW + Piper 18+ DDSConv
+  // NHWC 1D depthwise convs): bypasses Context/ShapeList/ALLOCATE/KernelSelection (+50-70 us/call)
+  // and invokes our direct AVX2/NEON spin-pool depthwise kernel with CpuSbsReusePool output.
   if (c0 == 'd' && (slot.wiring.numInputs == 2 || slot.wiring.numInputs == 3) &&
       slot.args.numIArgs >= 9 && slot.args.iArgs != nullptr &&
       slot.args.numTArgs == 0 && slot.args.numDArgs == 0 &&
@@ -3620,7 +3625,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
     const int paddingMode = static_cast<int>(slot.args.iArgs[8]);
     const int isNCHW = (slot.args.numIArgs > 9) ? (slot.args.iArgs[9] == 0 ? 1 : 0) : 1;
     const int wFormat = (slot.args.numIArgs > 10) ? static_cast<int>(slot.args.iArgs[10]) : 0;
-    if (isNCHW && paddingMode >= 0 && paddingMode <= 2 && wFormat >= 0 && wFormat <= 2) {
+    if (paddingMode >= 0 && paddingMode <= 2 && wFormat >= 0 && wFormat <= 2 &&
+        (isNCHW || wFormat == 0)) {
       NDArray* x = resolveInput(0);
       NDArray* w = resolveInput(1);
       NDArray* b = (slot.wiring.numInputs == 3) ? resolveInput(2) : nullptr;
@@ -3630,8 +3636,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
           x->dataType() == DataType::FLOAT32 && w->dataType() == DataType::FLOAT32 &&
           !x->hasPaddedBuffer() && !w->hasPaddedBuffer() &&
           x->rankOf() == 4 && w->rankOf() == 4 &&
-          x->ordering() == 'c' && w->ordering() == 'c' &&
-          shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(w->shapeInfo()) &&
+          w->ordering() == 'c' && shape::isDenseRowMajor(w->shapeInfo()) &&
           (b == nullptr || (!b->isEmpty() && b->dataType() == DataType::FLOAT32 &&
                             b->dataBuffer() != nullptr && b->dataBuffer()->primary() != nullptr &&
                             !b->hasPaddedBuffer() && b->ordering() == 'c' && shape::isDenseRowMajor(b->shapeInfo())))) {
@@ -3650,12 +3655,18 @@ static bool tryExecuteCpuInlineElemFastSlot(
         const LongType dH = slot.args.iArgs[6];
         const LongType dW = slot.args.iArgs[7];
         const LongType bS = x->sizeAt(0);
-        const LongType iC = x->sizeAt(1);
-        const LongType iH = x->sizeAt(2);
-        const LongType iW = x->sizeAt(3);
+        const LongType iC = isNCHW ? x->sizeAt(1) : x->sizeAt(3);
+        const LongType iH = isNCHW ? x->sizeAt(2) : x->sizeAt(1);
+        const LongType iW = isNCHW ? x->sizeAt(3) : x->sizeAt(2);
         const LongType mC = w->sizeAt(mcAxis);
         const LongType oC = iC * mC;
-        if (kH > 0 && kW > 0 && sH >= 1 && sW >= 1 && dH >= 1 && dW >= 1 &&
+        const bool xDenseC = (x->ordering() == 'c' && shape::isDenseRowMajor(x->shapeInfo()));
+        const bool xLayoutOk =
+            isNCHW ? xDenseC
+                   : (kH == 1 && iH == 1 && sH == 1 && mC == 1 &&
+                      (xDenseC || ((iW == 1 || x->strideAt(2) == 1) && (iC == 1 || x->strideAt(3) == iW) &&
+                                   (bS == 1 || x->strideAt(0) == iC * iW))));
+        if (xLayoutOk && kH > 0 && kW > 0 && sH >= 1 && sW >= 1 && dH >= 1 && dW >= 1 &&
             bS >= 1 && iC >= 1 && iH >= 1 && iW >= 1 && mC >= 1 &&
             w->sizeAt(khAxis) == kH && w->sizeAt(kwAxis) == kW && w->sizeAt(icAxis) == iC &&
             (b == nullptr || (b->rankOf() <= 2 && b->lengthOf() == oC))) {
@@ -3674,8 +3685,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
             oW = (iW + sW - 1) / sW;
             geomOk = (oH > 0 && oW > 0);
           }
-          if (geomOk) {
-            const LongType outDims[4] = {bS, oC, oH, oW};
+          if (geomOk && (isNCHW || (oH == 1 && (paddingMode != 0 || pH == 0)))) {
+            const LongType outDims[4] = {bS, isNCHW ? oC : oH, isNCHW ? oH : oW, isNCHW ? oW : oC};
             NDArray* outArr = acquireDenseF32OutputWithDims(4, outDims);
             if (outArr != nullptr && outArr->dataBuffer() != nullptr && outArr->dataBuffer()->primary() != nullptr &&
                 x->dataBuffer() != outArr->dataBuffer() && w->dataBuffer() != outArr->dataBuffer() &&
@@ -8594,14 +8605,17 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool noGraphCompileInline =
         graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
         (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
-    const bool cpuInlineCommonEligible =
+    const bool cpuInlineDynViewOp =
+        slot.hasDynamicOutputSize() &&
+        (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
+         slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy");
+    const bool cpuInlineBaseEligible =
         (noGraphCompileInline ||
          planLifecycle_.isInFrozenOrReplayState() ||
          executeCount_ >= 1) &&
         !streamIsCapturing &&
         !shapeOnlyMode_ &&
         !hasControlFlow_ &&
-        !slot.hasDynamicOutputSize() &&
         !slot.frozenConstantSlot() &&
         !slot.isListOp() &&
         !slot.isIdentityOp() &&
@@ -8612,8 +8626,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         slot.wiring.numOutputs == 1 &&
         !sd::coverage::ledgerEnabled() &&
         !graph::OpTimingTracker::getInstance().isEnabled();
+    const bool cpuInlineCommonEligible = cpuInlineBaseEligible && !slot.hasDynamicOutputSize();
     const bool cpuInlineViewMetaEligible =
-        cpuInlineCommonEligible && slot.flags.ltEpilogueType == 0;
+        cpuInlineBaseEligible && (!slot.hasDynamicOutputSize() || cpuInlineDynViewOp) &&
+        slot.flags.ltEpilogueType == 0;
     if (cpuInlineViewMetaEligible &&
         tryExecuteCpuInlineViewOrMetaSlot(
             this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,

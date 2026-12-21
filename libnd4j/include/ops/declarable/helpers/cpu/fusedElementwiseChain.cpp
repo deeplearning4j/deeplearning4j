@@ -288,6 +288,10 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_EXP:
     case FUSED_TANH:
     case FUSED_SIGMOID:
+    case FUSED_GELU:
+    case FUSED_SILU:
+    case FUSED_SWISH:
+    case FUSED_RSQRT:
       return true;
     default:
       return false;
@@ -545,6 +549,24 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = fusedChainSigmoid8F32Avx2_(v0);
           v1 = fusedChainSigmoid8F32Avx2_(v1);
           break;
+        case FUSED_GELU: {
+          const __m256 vScale = _mm256_set1_ps(sd::math::kernel::kFastGeluScaleF32);
+          v0 = _mm256_mul_ps(v0, fusedChainSigmoid8F32Avx2_(_mm256_mul_ps(vScale, v0)));
+          v1 = _mm256_mul_ps(v1, fusedChainSigmoid8F32Avx2_(_mm256_mul_ps(vScale, v1)));
+          break;
+        }
+        case FUSED_SILU:
+          v0 = _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v0), v0);
+          v1 = _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v1), v1);
+          break;
+        case FUSED_SWISH:
+          v0 = _mm256_mul_ps(v0, fusedChainSigmoid8F32Avx2_(v0));
+          v1 = _mm256_mul_ps(v1, fusedChainSigmoid8F32Avx2_(v1));
+          break;
+        case FUSED_RSQRT:
+          v0 = _mm256_div_ps(vOne, _mm256_sqrt_ps(v0));
+          v1 = _mm256_div_ps(vOne, _mm256_sqrt_ps(v1));
+          break;
         default:
           break;
       }
@@ -585,6 +607,12 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         case FUSED_EXP:         v = fusedChainClampedExp8F32Avx2_(v); break;
         case FUSED_TANH:        v = fusedChainTanh8F32Avx2_(v); break;
         case FUSED_SIGMOID:     v = fusedChainSigmoid8F32Avx2_(v); break;
+        case FUSED_GELU:
+          v = _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(_mm256_mul_ps(_mm256_set1_ps(sd::math::kernel::kFastGeluScaleF32), v)));
+          break;
+        case FUSED_SILU:        v = _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v), v); break;
+        case FUSED_SWISH:       v = _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(v)); break;
+        case FUSED_RSQRT:       v = _mm256_div_ps(vOne, _mm256_sqrt_ps(v)); break;
         default: break;
       }
     }
@@ -634,6 +662,10 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainApplyOp8Avx2F3
     case FUSED_EXP:         return fusedChainClampedExp8F32Avx2_(v);
     case FUSED_TANH:        return fusedChainTanh8F32Avx2_(v);
     case FUSED_SIGMOID:     return fusedChainSigmoid8F32Avx2_(v);
+    case FUSED_GELU:        return _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(_mm256_mul_ps(_mm256_set1_ps(sd::math::kernel::kFastGeluScaleF32), v)));
+    case FUSED_SILU:        return _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v), v);
+    case FUSED_SWISH:       return _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(v));
+    case FUSED_RSQRT:       return _mm256_div_ps(vOne, _mm256_sqrt_ps(v));
     default:                return v;
   }
 }
@@ -799,6 +831,10 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_EXP:
     case FUSED_TANH:
     case FUSED_SIGMOID:
+    case FUSED_GELU:
+    case FUSED_SILU:
+    case FUSED_SWISH:
+    case FUSED_RSQRT:
       return true;
     default:
       return false;
@@ -1044,6 +1080,24 @@ static void fusedChainLinearRangeNeonF32_(
           v0 = fusedChainSigmoid4F32Neon_(v0);
           v1 = fusedChainSigmoid4F32Neon_(v1);
           break;
+        case FUSED_GELU: {
+          const float32x4_t vScale = vdupq_n_f32(sd::math::kernel::kFastGeluScaleF32);
+          v0 = vmulq_f32(v0, fusedChainSigmoid4F32Neon_(vmulq_f32(vScale, v0)));
+          v1 = vmulq_f32(v1, fusedChainSigmoid4F32Neon_(vmulq_f32(vScale, v1)));
+          break;
+        }
+        case FUSED_SILU:
+          v0 = vmulq_f32(fusedChainSigmoid4F32Neon_(v0), v0);
+          v1 = vmulq_f32(fusedChainSigmoid4F32Neon_(v1), v1);
+          break;
+        case FUSED_SWISH:
+          v0 = vmulq_f32(v0, fusedChainSigmoid4F32Neon_(v0));
+          v1 = vmulq_f32(v1, fusedChainSigmoid4F32Neon_(v1));
+          break;
+        case FUSED_RSQRT:
+          v0 = vdivq_f32(vOne, vsqrtq_f32(v0));
+          v1 = vdivq_f32(vOne, vsqrtq_f32(v1));
+          break;
         default:
           break;
       }
@@ -1084,6 +1138,12 @@ static void fusedChainLinearRangeNeonF32_(
         case FUSED_EXP:         v = fusedChainClampedExp4F32Neon_(v); break;
         case FUSED_TANH:        v = fusedChainTanh4F32Neon_(v); break;
         case FUSED_SIGMOID:     v = fusedChainSigmoid4F32Neon_(v); break;
+        case FUSED_GELU:
+          v = vmulq_f32(v, fusedChainSigmoid4F32Neon_(vmulq_f32(vdupq_n_f32(sd::math::kernel::kFastGeluScaleF32), v)));
+          break;
+        case FUSED_SILU:        v = vmulq_f32(fusedChainSigmoid4F32Neon_(v), v); break;
+        case FUSED_SWISH:       v = vmulq_f32(v, fusedChainSigmoid4F32Neon_(v)); break;
+        case FUSED_RSQRT:       v = vdivq_f32(vOne, vsqrtq_f32(v)); break;
         default: break;
       }
     }
@@ -1133,6 +1193,10 @@ static SD_INLINE float32x4_t fusedChainApplyOp4NeonF32_(
     case FUSED_EXP:         return fusedChainClampedExp4F32Neon_(v);
     case FUSED_TANH:        return fusedChainTanh4F32Neon_(v);
     case FUSED_SIGMOID:     return fusedChainSigmoid4F32Neon_(v);
+    case FUSED_GELU:        return vmulq_f32(v, fusedChainSigmoid4F32Neon_(vmulq_f32(vdupq_n_f32(sd::math::kernel::kFastGeluScaleF32), v)));
+    case FUSED_SILU:        return vmulq_f32(fusedChainSigmoid4F32Neon_(v), v);
+    case FUSED_SWISH:       return vmulq_f32(v, fusedChainSigmoid4F32Neon_(v));
+    case FUSED_RSQRT:       return vdivq_f32(vOne, vsqrtq_f32(v));
     default:                return v;
   }
 }

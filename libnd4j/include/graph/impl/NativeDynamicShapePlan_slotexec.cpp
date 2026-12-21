@@ -191,6 +191,12 @@ bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
          opName == "reduce_mean" || opName == "reduce_max" || opName == "erf" || opName == "neg" ||
          opName == "dot_product_attention_v2" || opName == "causal_conv1d" ||
          opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
+         opName == "split_v" || opName == "randomnormal" || opName == "zeroslike" ||
+         opName == "floordiv" || opName == "floormod" || opName == "less" || opName == "greater" ||
+         opName == "less_equal" || opName == "greater_equal" || opName == "not_equals" ||
+         opName == "not" || opName == "boolean_and" || opName == "sin" || opName == "cos" ||
+         opName == "sqrt" || opName == "rsqrt" || opName == "square" || opName == "atan" ||
+         opName == "precise_gelu" ||
          opName == "reshape" || opName == "reduce_sum" || opName == "add_scalar" ||
          opName == "mul_scalar" || opName == "sqrt" || opName == "softplus" || opName == "size_at" ||
          opName == "stft" || opName == "sin" || opName == "cos" || opName == "image_resize" ||
@@ -4976,20 +4982,6 @@ Status NativeDynamicShapePlan::executeSlot(
     // 3. Chain outputs are dense C-order in the chain value's shape and dtype.
     //    The chain value may be a strided view whose strides do not describe a
     //    fresh buffer of its length.
-    std::vector<LongType> outputDims(primaryInput->shapeOf(), primaryInput->shapeOf() + primaryInput->rankOf());
-    const bool outputEmpty = primaryInput->isEmpty();
-    LongType* outputShapeInfo =
-        outputEmpty
-            ? ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(primaryInput->dataType(), outputDims)
-            : ConstantShapeHelper::getInstance().createShapeInfo(primaryInput->dataType(), 'c', outputDims);
-    auto matchesChainOutput = [&](NDArray* array) {
-      return array->isEmpty() == outputEmpty && shape::shapeEquals(array->shapeInfo(), outputShapeInfo) &&
-             array->dataType() == primaryInput->dataType() &&
-             (outputEmpty || (array->ordering() == shape::order(outputShapeInfo) &&
-                              shape::strideEquals(array->shapeInfo(), outputShapeInfo)));
-    };
-
-    // 4. Allocate/reuse output for the LAST chain slot
     const int lastSlotIdx = slot.fusedChain.fusedChainSlots[chainLength - 1];
     const int lastOutputSlotIdx = slots_[lastSlotIdx].wiring.outputSlotIndices[0];
     if (lastOutputSlotIdx < 0 || lastOutputSlotIdx >= totalOutputSlots_) {
@@ -5001,6 +4993,54 @@ Status NativeDynamicShapePlan::executeSlot(
               std::to_string(stepIdx) + ")");
       return Status::BAD_INPUT;
     }
+    const bool outputEmpty = primaryInput->isEmpty();
+    const DataType primaryDt = primaryInput->dataType();
+    const int primaryRank = primaryInput->rankOf();
+    const LongType* primaryShape = primaryInput->shapeOf();
+    LongType* outputShapeInfo = nullptr;
+    if (!outputEmpty) {
+      if (shape::isDenseRowMajor(primaryInput->shapeInfo()) && primaryInput->ordering() == 'c' &&
+          !ArrayOptions::isView(primaryInput->shapeInfo())) {
+        outputShapeInfo = const_cast<LongType*>(primaryInput->shapeInfo());
+      } else if (!slots_[lastSlotIdx].shapeCache.cachedOutputShapes.empty()) {
+        const LongType* cached = slots_[lastSlotIdx].shapeCache.cachedOutputShapes[0];
+        if (cached != nullptr && !ArrayOptions::isView(cached) &&
+            !shape::isEmpty(const_cast<LongType*>(cached)) &&
+            ArrayOptions::dataType(cached) == primaryDt && shape::order(cached) == 'c' &&
+            shape::rank(cached) == primaryRank && shape::isDenseRowMajor(cached)) {
+          const LongType* cDims = shape::shapeOf(cached);
+          bool dimsMatch = true;
+          for (int d = 0; d < primaryRank; ++d) {
+            if (cDims[d] != primaryShape[d]) { dimsMatch = false; break; }
+          }
+          if (dimsMatch) outputShapeInfo = const_cast<LongType*>(cached);
+        }
+      }
+    }
+    if (outputShapeInfo == nullptr) {
+      if (outputEmpty) {
+        std::vector<LongType> emptyDims(primaryShape, primaryShape + primaryRank);
+        outputShapeInfo = ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(primaryDt, emptyDims);
+      } else {
+        outputShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(
+            primaryDt, 'c', primaryRank, const_cast<LongType*>(primaryShape));
+      }
+    }
+    if (outputShapeInfo != nullptr) {
+      if (slots_[lastSlotIdx].shapeCache.cachedOutputShapes.empty()) {
+        slots_[lastSlotIdx].shapeCache.cachedOutputShapes.push_back(outputShapeInfo);
+      } else {
+        slots_[lastSlotIdx].shapeCache.cachedOutputShapes[0] = outputShapeInfo;
+      }
+    }
+    auto matchesChainOutput = [&](NDArray* array) {
+      return array->isEmpty() == outputEmpty && shape::shapeEquals(array->shapeInfo(), outputShapeInfo) &&
+             array->dataType() == primaryDt &&
+             (outputEmpty || (array->ordering() == shape::order(outputShapeInfo) &&
+                              shape::strideEquals(array->shapeInfo(), outputShapeInfo)));
+    };
+
+    // 4. Allocate/reuse output for the LAST chain slot
 
     NDArray* output = outputSlots_[lastOutputSlotIdx];
     if (output != nullptr && !output->isEmpty()) {
@@ -5069,7 +5109,11 @@ Status NativeDynamicShapePlan::executeSlot(
       const bool firstPassColorFused = executeCount_ == 0 &&
           (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()) &&
           !tl_graphExecutionActive && !dspGetReplayActive() &&
-          colorMap_.warmupEligible(lastOutputSlotIdx);
+          colorMap_.warmupEligible(lastOutputSlotIdx)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+          && !isCpuSbsReusePoolActive()
+#endif
+          ;
       const int allocDeviceFused = firstPassColorFused ? dspGetCurrentDevice() : -1;
       void* allocStreamFused = firstPassColorFused ? dspGetExecutionStream() : nullptr;
       if (firstPassColorFused && allocStreamFused == nullptr) allocStreamFused = dspStreamPtrToValue(stream);
@@ -5108,6 +5152,14 @@ Status NativeDynamicShapePlan::executeSlot(
                  (void*)secondaryInputs[ci], (long long)primaryInput->lengthOf());
       }
     }
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+    // Pure CPU fusedElementwiseChain executes directly without compiling a per-call program,
+    // so operandSourceTypes is ignored; avoid per-call constantSourceAdmissionReason graph walks.
+    LaunchContext* lc = LaunchContext::defaultContext();
+    sd::ops::helpers::fusedElementwiseChain(
+        primaryInput, output, fusedOps, chainLength, secondaryInputs, clipMin, clipMax, lc,
+        secondaryIsConstant, secondaryConstants, nullptr);
+#else
     // Each operand's class as this plan states it everywhere else (the check
     // describeSlot keys a recorded segment's values by, and platformExecuteSlot
     // lends a slot-by-slot op): shared by every execution, or runtime data. The
@@ -5137,6 +5189,7 @@ Status NativeDynamicShapePlan::executeSlot(
     sd::ops::helpers::fusedElementwiseChain(
         primaryInput, output, fusedOps, chainLength, secondaryInputs, clipMin, clipMax, lc,
         secondaryIsConstant, secondaryConstants, operandSources);
+#endif
 
 
     // 6. Register result at all chain slots' output indices
