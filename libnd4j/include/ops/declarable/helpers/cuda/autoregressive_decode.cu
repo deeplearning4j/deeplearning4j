@@ -5478,11 +5478,17 @@ void autoregressiveDecode(
             }
         }
         if (proposedCount > 0) p0.targetVerificationForwards++;
-        // A scalar step whose replay applies each op exactly once commits the GDN
-        // states in place (the ops write their state inputs); anything else keeps the
-        // stateOut + copy commit. Committed-state sampling (diagnostics) keeps the copy.
+        // A scalar step (or a speculative SELECT step whose partial accepts overwrite
+        // stateIn from prefixOut[consumed-1]) whose replay applies each op exactly once
+        // commits the GDN states in place (the ops write their state inputs); full-accept
+        // speculative steps then skip the 151 MB GDN stateOut->stateIn copy completely.
+        // Non-SELECT speculative steps and committed-state diagnostics keep the copy.
+        const bool selectCanCommitInPlace = selectAdmittedPreVerify
+            && config->actualSequenceLengthExtIdx >= 0
+            && config->actualSequenceLengthExtIdx < numExtInputs
+            && extInputs[config->actualSequenceLengthExtIdx] != nullptr;
         const bool inPlaceRecurrentCommit = recurrentCommitFlag != nullptr
-            && !(useSpeculative && proposedCount > 0)
+            && (!(useSpeculative && proposedCount > 0) || selectCanCommitInPlace)
             && pinnedCommittedStateSamples == nullptr
             && plan->steadyStateFastPathReady();
         if (inPlaceRecurrentCommit) setRecurrentCommitFlag(1);
