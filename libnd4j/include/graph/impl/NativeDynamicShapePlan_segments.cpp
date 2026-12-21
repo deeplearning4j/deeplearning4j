@@ -2666,7 +2666,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
   if (c0 != 'a' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' && c0 != 'e' && c0 != 'n' &&
-      c0 != 'p' && c0 != 'r') {
+      c0 != 'p' && c0 != 'r' && c0 != 'x') {
     return false;
   }
 
@@ -2918,6 +2918,109 @@ static bool tryExecuteCpuInlineElemFastSlot(
       return true;
     }
   }
+
+#if NOT_EXCLUDED(OP_xw_plus_b)
+  // M=1 FP32 xw_plus_b fast path (e.g. Kokoro's 73 style AdaIN projections in seg=[131-291] & LLM decode):
+  // OneDnnMatmulPrimitive already delegates M=1 xw_plus_b to MmulHelper::matmul + 1-row bias add,
+  // so executing directly here skips Context/ShapeList/KernelSelection/ContractRegion dispatch while
+  // staying 0-ULP identical and supporting reclaimed (outputSlots[outSi] == nullptr) buffers via CpuSbsReusePool.
+  if (c0 == 'x' && slot.wiring.numInputs == 3 && slot.args.numDArgs == 0 && slot.args.numTArgs == 0 &&
+      slot.ident.opName == "xw_plus_b") {
+    const bool aTrans = (slot.args.numIArgs > 0 && slot.args.iArgs != nullptr && slot.args.iArgs[0] != 0);
+    const bool bTrans = (slot.args.numIArgs > 1 && slot.args.iArgs != nullptr && slot.args.iArgs[1] != 0);
+    const bool cTrans = (slot.args.numIArgs > 2 && slot.args.iArgs != nullptr && slot.args.iArgs[2] != 0);
+    if (!aTrans && !cTrans) {
+      NDArray* x = resolveInput(0);
+      NDArray* w = resolveInput(1);
+      NDArray* b = resolveInput(2);
+      if (x != nullptr && w != nullptr && b != nullptr &&
+          !x->isEmpty() && !w->isEmpty() && !b->isEmpty() &&
+          x->dataType() == DataType::FLOAT32 && w->dataType() == DataType::FLOAT32 &&
+          b->dataType() == DataType::FLOAT32 && w->rankOf() == 2) {
+        const LongType wK = bTrans ? w->sizeAt(1) : w->sizeAt(0);
+        const LongType N = bTrans ? w->sizeAt(0) : w->sizeAt(1);
+        const bool biasOk = (b->rankOf() == 1 && b->sizeAt(0) == N && (N <= 1 || b->strideAt(0) == 1));
+        const int xRank = x->rankOf();
+        const bool isM1Rank2 = (xRank == 2 && x->sizeAt(0) == 1 && x->sizeAt(1) == wK);
+        const bool isM1Rank3 = (xRank == 3 && x->sizeAt(0) == 1 && x->sizeAt(1) == 1 && x->sizeAt(2) == wK);
+        if (biasOk && wK > 0 && N > 0 && (isM1Rank2 || isM1Rank3)) {
+          const int outRank = xRank;
+          LongType outDims[3] = {1, isM1Rank2 ? N : 1, N};
+          NDArray* outArr = outputSlots[outSi];
+          if (outArr != nullptr) {
+            const bool ownWritable =
+                !outArr->isView() &&
+                (slotOwnership == nullptr ||
+                 slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+                 slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+            if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+                outArr->rankOf() != outRank || !shape::isDenseRowMajor(outArr->shapeInfo()) ||
+                outArr->sizeAt(0) != 1 || outArr->sizeAt(outRank - 1) != N ||
+                (outRank == 3 && outArr->sizeAt(1) != 1)) {
+              return false;
+            }
+          } else {
+            const LongType* wantShape = nullptr;
+            if (!slot.shapeCache.cachedOutputShapes.empty()) {
+              const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+              if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                  ArrayOptions::dataType(cached) == DataType::FLOAT32 && shape::order(cached) == 'c' &&
+                  shape::rank(cached) == outRank && shape::isDenseRowMajor(cached)) {
+                const LongType* cDims = shape::shapeOf(cached);
+                bool match = true;
+                for (int d = 0; d < outRank; ++d) {
+                  if (cDims[d] != outDims[d]) { match = false; break; }
+                }
+                if (match) wantShape = cached;
+              }
+            }
+            if (wantShape == nullptr) {
+              wantShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', outRank, outDims);
+            }
+            if (wantShape == nullptr) return false;
+            outArr = takeFromCpuSbsReusePool(wantShape, DataType::FLOAT32, false);
+            if (outArr == nullptr) {
+              outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+            }
+            plan->writeOutputSlot(outSi, outArr, "cpu-inline-elem-fast");
+            if (slot.shapeCache.cachedOutputShapes.empty()) {
+              slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+            } else {
+              slot.shapeCache.cachedOutputShapes[0] = wantShape;
+            }
+            if (contextPool != nullptr && contextPool[slotIdx] != nullptr) {
+              contextPool[slotIdx]->setOutputArray(0, outArr);
+            }
+            if (slotOwnership != nullptr && outArr->dataBuffer() != nullptr) {
+              resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+              auto& info = slotOwnership[outSi];
+              info.deviceId = outArr->dataBuffer()->deviceId();
+              info.ownership = BufferOwnership::SLOT_OWNED;
+              info.parentSlotIdx = -1;
+              info.dataBuffer = outArr->dataBuffer();
+            }
+          }
+          if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
+              x->dataBuffer() == outArr->dataBuffer() || w->dataBuffer() == outArr->dataBuffer() ||
+              b->dataBuffer() == outArr->dataBuffer()) {
+            return false;
+          }
+          MmulHelper::matmul(x, w, outArr, false, bTrans, 1.0, 0.0);
+          float* zPtr = static_cast<float*>(outArr->bufferWithOffset(0));
+          const float* bPtr = static_cast<const float*>(b->bufferWithOffset(0));
+          PRAGMA_OMP_SIMD
+          for (LongType j = 0; j < N; ++j) {
+            zPtr[j] += bPtr[j];
+          }
+          outArr->tickWriteHost();
+          dirtySlotGenerations[outSi] = currentDirtyGeneration;
+          slot.bumpGeneration();
+          return true;
+        }
+      }
+    }
+  }
+#endif
   return false;
 }
 #endif

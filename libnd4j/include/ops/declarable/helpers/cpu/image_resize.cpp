@@ -264,14 +264,6 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
   const auto inB = images->strideAt(0), inH = images->strideAt(1), inW = images->strideAt(2), inC = images->strideAt(3);
   const auto outB = output->strideAt(0), outH = output->strideAt(1), outW = output->strideAt(2), outC = output->strideAt(3);
 
-  // Precompute x source offsets once (eliminates batch * outHeight * outWidth redundant coordinate computations).
-  std::vector<sd::LongType> inXOffsets(static_cast<size_t>(outWidth));
-  for (sd::LongType x = 0; x < outWidth; ++x) {
-    inXOffsets[static_cast<size_t>(x)] =
-        resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
-  }
-  const sd::LongType* inXOffPtr = inXOffsets.data();
-
   const sd::LongType totalRows = batchSize * outHeight;
   const sd::LongType totalWork = totalRows * outWidth * channels;
   const bool unitChan = (inC == 1 && outC == 1);
@@ -282,8 +274,20 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
     Z* dstRow = target;
     imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
       if (unitChan) {
+        if constexpr (std::is_same<T, Z>::value) {
+          if (channels == 1 && outW == 1) {
+            for (sd::LongType x = xStart; x < xStop; ++x) {
+              const sd::LongType inXOff =
+                  resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+              dstRow[x] = srcRow[inXOff];
+            }
+            return;
+          }
+        }
         for (sd::LongType x = xStart; x < xStop; ++x) {
-          const T* srcPix = srcRow + inXOffPtr[x];
+          const sd::LongType inXOff =
+              resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+          const T* srcPix = srcRow + inXOff;
           Z* dstPix = dstRow + x * outW;
           if constexpr (std::is_same<T, Z>::value) {
             std::memcpy(dstPix, srcPix, static_cast<size_t>(channels) * sizeof(T));
@@ -293,7 +297,9 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
         }
       } else {
         for (sd::LongType x = xStart; x < xStop; ++x) {
-          const T* srcPix = srcRow + inXOffPtr[x];
+          const sd::LongType inXOff =
+              resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+          const T* srcPix = srcRow + inXOff;
           Z* dstPix = dstRow + x * outW;
           for (sd::LongType e = 0; e < channels; ++e) {
             dstPix[e * outC] = static_cast<Z>(srcPix[e * inC]);
@@ -303,6 +309,14 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
     });
     return;
   }
+
+  // Precompute x source offsets once for multi-row images (eliminates batch * outHeight redundant coord math).
+  std::vector<sd::LongType> inXOffsets(static_cast<size_t>(outWidth));
+  for (sd::LongType x = 0; x < outWidth; ++x) {
+    inXOffsets[static_cast<size_t>(x)] =
+        resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+  }
+  const sd::LongType* inXOffPtr = inXOffsets.data();
 
   imgResizeRunSpinOrParallel_(totalRows, totalWork, [=](sd::LongType start, sd::LongType stop) {
     for (sd::LongType row = start; row < stop; ++row) {
@@ -904,6 +918,79 @@ static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, ND
 
   // Return if the output is empty.
   if (output->lengthOf() == 0) return sd::Status::OK;
+
+  // Fused zero-allocation 1D horizontal triangle/bilinear upsampling/resampling
+  // (inputHeight == 1 && outHeight == 1 && kResizeBilinear && !antialias, e.g. Kokoro F0/audio upsampling):
+  // computes the <= 3 triangle span weights on stack inside the spin-pool parallel loop,
+  // eliminating computeSpans()'s multi-MB starts/weights NDArrays and single-threaded virtual loop.
+  if (inputHeight == 1 && outHeight == 1 && method == kResizeBilinear && !antialias &&
+      inputWidth > 0 && outWidth > 0) {
+    const C invScale = C(1) / columnScale;
+    const C minWeight = C(1000) * DataTypeUtils::min<C>();
+    const X* imagePtr = input->template bufferAsT<X>();
+    Z* outPtr = output->template bufferAsT<Z>();
+    const sd::LongType inB = input->strideAt(0);
+    const sd::LongType inW = input->strideAt(2);
+    const sd::LongType inC = input->strideAt(3);
+    const sd::LongType outB = output->strideAt(0);
+    const sd::LongType outW = output->strideAt(2);
+    const sd::LongType outC = output->strideAt(3);
+    const sd::LongType totalWork = batchSize * outWidth * channels * 4;
+    imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+      for (sd::LongType x = xStart; x < xStop; ++x) {
+        const C sampleFloat = (static_cast<C>(x) + C(0.5)) * invScale;
+        if (sampleFloat < C(0) || sampleFloat > static_cast<C>(inputWidth)) {
+          for (sd::LongType b = 0; b < batchSize; ++b) {
+            Z* outPix = outPtr + b * outB + x * outW;
+            for (sd::LongType c = 0; c < channels; ++c) outPix[c * outC] = static_cast<Z>(0);
+          }
+          continue;
+        }
+        sd::LongType spanStart = static_cast<sd::LongType>(math::sd_ceil<C, C>(sampleFloat - C(1.5)));
+        sd::LongType spanEnd = static_cast<sd::LongType>(math::sd_floor<C, C>(sampleFloat + C(0.5)));
+        if (spanStart < 0) spanStart = 0;
+        else if (spanStart > inputWidth - 1) spanStart = inputWidth - 1;
+        if (spanEnd < 0) spanEnd = 0;
+        else if (spanEnd > inputWidth - 1) spanEnd = inputWidth - 1;
+        spanEnd += 1;
+        const int spanLen = static_cast<int>(spanEnd - spanStart);
+        C w[3] = {C(0), C(0), C(0)};
+        C totalWeightSum = C(0);
+        for (int k = 0; k < spanLen; ++k) {
+          const C pos = math::sd_abs<C, C>(static_cast<C>(spanStart + k) + C(0.5) - sampleFloat);
+          const C wk = pos < C(1) ? (C(1) - pos) : C(0);
+          w[k] = wk;
+          totalWeightSum += wk;
+        }
+        if (math::sd_abs<C, C>(totalWeightSum) >= minWeight) {
+          const C invSum = C(1) / totalWeightSum;
+          for (int k = 0; k < spanLen; ++k) w[k] *= invSum;
+        } else {
+          for (int k = 0; k < spanLen; ++k) w[k] = C(0);
+        }
+        if (channels == 1) {
+          for (sd::LongType b = 0; b < batchSize; ++b) {
+            const X* inBase = imagePtr + b * inB + spanStart * inW;
+            C sum = C(0);
+            for (int k = 0; k < spanLen; ++k) sum += w[k] * static_cast<C>(inBase[k * inW]);
+            outPtr[b * outB + x * outW] = static_cast<Z>(sum);
+          }
+        } else {
+          for (sd::LongType b = 0; b < batchSize; ++b) {
+            const X* inBase = imagePtr + b * inB + spanStart * inW;
+            Z* outPix = outPtr + b * outB + x * outW;
+            for (sd::LongType c = 0; c < channels; ++c) {
+              C sum = C(0);
+              const X* pixel = inBase + c * inC;
+              for (int k = 0; k < spanLen; ++k) sum += w[k] * static_cast<C>(pixel[k * inW]);
+              outPix[c * outC] = static_cast<Z>(sum);
+            }
+          }
+        }
+      }
+    });
+    return sd::Status::OK;
+  }
 
   Spans colSpans;
 
