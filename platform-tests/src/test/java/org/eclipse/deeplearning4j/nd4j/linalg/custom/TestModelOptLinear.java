@@ -2203,8 +2203,8 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                     assertArrayEquals(new long[]{rows, n}, z.shape());
                     String label = "WO-FP8 prefill fused-alpha dt=" + dt + " perCh=" + perChannel + " floatOut=" + floatOut;
                     if (isCudaNonZluda) {
-                        assertTrue(diag.contains("path=dequant-cublaslt"),
-                                label + " did not take dequant-cublaslt: " + diag);
+                        assertTrue(diag.contains("path=fused-prefill-mma") || diag.contains("path=dequant-cublaslt"),
+                                label + " did not take fused-prefill-mma or dequant-cublaslt: " + diag);
                         assertFalse(diag.contains("cuBLASLt rejected"),
                                 label + " cuBLASLt rejected device-alpha descriptor: " + diag);
                         assertFalse(diag.contains("cuBLASLt selected no algorithm"),
@@ -2224,6 +2224,249 @@ public class TestModelOptLinear extends BaseNd4jTestWithBackends {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Wave 25A: Verify fused W4A16 (NVFP4) and W8A16 (FP8-WO) sm_80+ Tensor Core prefill GEMM across
+     * odd/non-tile-aligned row counts (37, 130), BF16/HALF/FLOAT32 outputs, per-tensor & per-channel FP8-WO,
+     * and SameDiff DSP CUDA graph capture/replay.
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWave25FusedPrefillMmaAndDspCapture(Nd4jBackend backend) {
+        Random rng = new Random(20261221L);
+        boolean isCudaSm80 = !Nd4j.getEnvironment().isCPU()
+                && backend.getClass().getName().toLowerCase(java.util.Locale.ROOT).contains("cublas")
+                && !Nd4j.getBackend().buildInfo().toLowerCase(java.util.Locale.ROOT).contains("zluda")
+                && Nd4j.getNativeOps().getDeviceMajor(Nd4j.getAffinityManager().getDeviceForCurrentThread()) >= 8;
+        boolean fusedEnabled = !"0".equals(System.getenv("ND4J_MODELOPT_FUSED_PREFILL"));
+
+        int[][] shapes = {{37, 192, 72}, {130, 256, 136}};
+        for (int[] shape : shapes) {
+            int rows = shape[0], k = shape[1], n = shape[2];
+            float[] xVals = new float[rows * k];
+            for (int i = 0; i < xVals.length; i++) xVals[i] = (rng.nextInt(257) - 128) / 128.0f;
+            byte[] nvBytes = new byte[n * (k / 2)];
+            for (int i = 0; i < nvBytes.length; i++) nvBytes[i] = (byte) rng.nextInt(256);
+            byte[] nvScales = new byte[n * (k / 16)];
+            for (int i = 0; i < nvScales.length; i++) nvScales[i] = (byte) (0x28 + rng.nextInt(24));
+            float global = 0.125f;
+
+            byte[] fp8Bytes = new byte[n * k];
+            for (int i = 0; i < fp8Bytes.length; i++) {
+                fp8Bytes[i] = (byte) ((0x20 + rng.nextInt(32)) | (rng.nextBoolean() ? 128 : 0));
+            }
+            float[] fp8ChScales = new float[n];
+            for (int i = 0; i < n; i++) fp8ChScales[i] = 0.04f + 0.01f * (i % 13);
+
+            try (INDArray wNv = raw(DataType.UBYTE, nvBytes, n, k / 2);
+                 INDArray sNv = raw(DataType.FLOAT8, nvScales, n, k / 16);
+                 INDArray gNv = scalar(global);
+                 INDArray wFp8 = raw(DataType.FLOAT8, fp8Bytes, n, k);
+                 INDArray sFp8Ch = Nd4j.create(fp8ChScales, new long[]{n, 1}, DataType.FLOAT)) {
+
+                for (DataType dt : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
+                    try (INDArray x = Nd4j.create(xVals, new long[]{rows, k}, DataType.FLOAT).castTo(dt)) {
+                        double[] xs = x.castTo(DataType.DOUBLE).data().asDouble();
+                        for (boolean floatOut : new boolean[]{false, true}) {
+                            DataType outDt = floatOut ? DataType.FLOAT : dt;
+                            double outEps = outDt == DataType.BFLOAT16 ? 0x1p-7 : outDt == DataType.HALF ? 0x1p-10 : 0.0;
+
+                            // 1. NVFP4 fused prefill
+                            String diagNv = "";
+                            INDArray zNv;
+                            if (isCudaSm80) {
+                                int prevLevel = Nd4j.getNativeOps().dspDiagGetLevel();
+                                try (DspDiagnostics.Scope scope = DspDiagnostics.scope(DspDiagnostics.BACKEND)) {
+                                    DspDiagnostics.clear();
+                                    DspDiagnostics.setLevel(Math.max(prevLevel, DspDiagnostics.LEVEL_DETAILED));
+                                    zNv = Nd4j.exec(new ModelOptNvfp4Linear(x, wNv, sNv, gNv, floatOut))[0];
+                                    diagNv = DspDiagnostics.getJsonReport();
+                                } finally {
+                                    DspDiagnostics.setLevel(prevLevel);
+                                }
+                                if (fusedEnabled) {
+                                    assertTrue(diagNv.contains("path=fused-prefill-mma"),
+                                            "NVFP4 prefill should take fused-prefill-mma: " + diagNv);
+                                }
+                            } else {
+                                zNv = Nd4j.exec(new ModelOptNvfp4Linear(x, wNv, sNv, gNv, floatOut))[0];
+                            }
+                            try {
+                                double[] got = zNv.castTo(DataType.DOUBLE).data().asDouble();
+                                for (int r = 0; r < rows; r += 5) {
+                                    for (int c = 0; c < n; c += 7) {
+                                        double sum = 0.0, mag = 0.0;
+                                        for (int kk = 0; kk < k; kk++) {
+                                            int b = nvBytes[c * (k / 2) + (kk / 2)] & 0xFF;
+                                            int nib = (kk & 1) == 0 ? (b & 0xF) : (b >>> 4);
+                                            double wVal = round(signedNibble(nib) * (decodeE4m3(nvScales[c * (k / 16) + (kk / 16)] & 0xFF) * global), dt);
+                                            double term = xs[r * k + kk] * wVal;
+                                            sum += term;
+                                            mag += Math.abs(term);
+                                        }
+                                        double tol = k * 0x1p-22 * mag + outEps * Math.abs(sum) + 1e-6;
+                                        assertEquals(sum, got[r * n + c], tol,
+                                                "NVFP4 fused prefill mismatch rows=" + rows + " dt=" + dt + " fp32=" + floatOut
+                                                        + " [" + r + "," + c + "]");
+                                    }
+                                }
+                            } finally {
+                                zNv.close();
+                            }
+
+                            // 2. FP8-WO per-channel fused prefill
+                            String diagFp8 = "";
+                            INDArray zFp8;
+                            if (isCudaSm80) {
+                                int prevLevel = Nd4j.getNativeOps().dspDiagGetLevel();
+                                try (DspDiagnostics.Scope scope = DspDiagnostics.scope(DspDiagnostics.BACKEND)) {
+                                    DspDiagnostics.clear();
+                                    DspDiagnostics.setLevel(Math.max(prevLevel, DspDiagnostics.LEVEL_DETAILED));
+                                    zFp8 = Nd4j.exec(new ModelOptFp8Linear(x, wFp8, sFp8Ch, floatOut))[0];
+                                    diagFp8 = DspDiagnostics.getJsonReport();
+                                } finally {
+                                    DspDiagnostics.setLevel(prevLevel);
+                                }
+                                if (fusedEnabled) {
+                                    assertTrue(diagFp8.contains("path=fused-prefill-mma"),
+                                            "FP8-WO prefill should take fused-prefill-mma: " + diagFp8);
+                                }
+                            } else {
+                                zFp8 = Nd4j.exec(new ModelOptFp8Linear(x, wFp8, sFp8Ch, floatOut))[0];
+                            }
+                            try {
+                                double[] got = zFp8.castTo(DataType.DOUBLE).data().asDouble();
+                                for (int r = 0; r < rows; r += 5) {
+                                    for (int c = 0; c < n; c += 7) {
+                                        double sum = 0.0, mag = 0.0;
+                                        for (int kk = 0; kk < k; kk++) {
+                                            double wVal = fp8Weight(DataType.FLOAT, fp8Bytes[c * k + kk] & 0xFF, fp8ChScales[c]);
+                                            double term = xs[r * k + kk] * wVal;
+                                            sum += term;
+                                            mag += Math.abs(term);
+                                        }
+                                        double tol = k * 0x1p-22 * mag + outEps * Math.abs(sum) + 1e-6;
+                                        assertEquals(sum, got[r * n + c], tol,
+                                                "FP8-WO fused prefill mismatch rows=" + rows + " dt=" + dt + " fp32=" + floatOut
+                                                        + " [" + r + "," + c + "]");
+                                    }
+                                }
+                            } finally {
+                                zFp8.close();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. SameDiff DSP CUDA graph capture & replay with both fused NVFP4 and FP8-WO prefill ops
+        if (isCudaSm80) {
+            int rows = 128, k = 256, n = 128;
+            byte[] nvBytes = new byte[n * (k / 2)];
+            byte[] nvScales = new byte[n * (k / 16)];
+            byte[] fp8Bytes = new byte[n * n];
+            Arrays.fill(nvScales, (byte) 0x38);
+            for (int i = 0; i < nvBytes.length; i++) nvBytes[i] = (byte) rng.nextInt(256);
+            for (int i = 0; i < fp8Bytes.length; i++) fp8Bytes[i] = (byte) ((0x24 + rng.nextInt(24)) | (rng.nextBoolean() ? 128 : 0));
+            try (INDArray x1 = Nd4j.randn(DataType.BFLOAT16, rows, k).muli(0.25);
+                 INDArray x2 = Nd4j.randn(DataType.BFLOAT16, rows, k).muli(0.25);
+                 INDArray wNv = raw(DataType.UBYTE, nvBytes, n, k / 2);
+                 INDArray sNv = raw(DataType.FLOAT8, nvScales, n, k / 16);
+                 INDArray gNv = scalar(0.125f);
+                 INDArray wFp8 = raw(DataType.FLOAT8, fp8Bytes, n, n);
+                 INDArray sFp8 = Nd4j.create(new float[]{0.25f}, new long[]{1, 1}, DataType.FLOAT);
+                 SameDiff sd = SameDiff.create()) {
+                SDVariable xVar = sd.placeHolder("x", DataType.BFLOAT16, rows, k);
+                SDVariable h = new ModelOptNvfp4Linear(sd, xVar, sd.constant("wNv", wNv),
+                        sd.constant("sNv", sNv), sd.constant("gNv", gNv), false).outputVariable();
+                SDVariable out = new ModelOptFp8Linear(sd, h, sd.constant("wFp8", wFp8),
+                        sd.constant("sFp8", sFp8), false).outputVariable();
+                String outName = out.name();
+                try (INDArray eager1 = Nd4j.exec(new ModelOptFp8Linear(
+                        Nd4j.exec(new ModelOptNvfp4Linear(x1, wNv, sNv, gNv, false))[0], wFp8, sFp8, false))[0];
+                     INDArray eager2 = Nd4j.exec(new ModelOptFp8Linear(
+                        Nd4j.exec(new ModelOptNvfp4Linear(x2, wNv, sNv, gNv, false))[0], wFp8, sFp8, false))[0]) {
+                    sd.setDspAutoCompileEnabled(true);
+                    sd.setDspNativeAutoCompileEnabled(true);
+                    for (int iter = 0; iter < 4; iter++) {
+                        INDArray inp = (iter % 2 == 0) ? x1 : x2;
+                        INDArray ref = (iter % 2 == 0) ? eager1 : eager2;
+                        try (INDArray got = sd.outputSingle(Collections.singletonMap("x", inp), outName)) {
+                            assertArrayEquals(ref.castTo(DataType.FLOAT).data().asFloat(),
+                                    got.castTo(DataType.FLOAT).data().asFloat(), 0.0f,
+                                    "DSP capture/replay must be bit-identical at iter=" + iter);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Wave 25A micro-benchmark on exact Qwen3.8-27B prefill shapes ([2048, 5120]x[17408, 5120]^T,
+     * [2048, 17408]x[5120, 17408]^T, [2048, 5120]x[6144, 5120]^T). Gated by -Dmodelopt.bench=true.
+     */
+    @EnabledIfSystemProperty(named = "modelopt.bench", matches = "true")
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void testWave25PrefillQwenShapesBench(Nd4jBackend backend) {
+        assumeTrue(!Nd4j.getEnvironment().isCPU(), "CUDA prefill benchmark");
+        Random rng = new Random(20261221L);
+        int[][] nvShapes = {{2048, 5120, 17408}, {2048, 17408, 5120}};
+        int[][] fp8Shapes = {{2048, 5120, 6144}, {2048, 5120, 5120}, {2048, 5120, 12288}};
+        String mode = "0".equals(System.getenv("ND4J_MODELOPT_FUSED_PREFILL")) ? "dequant-cublaslt" : "fused-prefill-mma";
+
+        for (int[] sh : nvShapes) {
+            int m = sh[0], k = sh[1], n = sh[2];
+            byte[] wb = new byte[n * (k / 2)];
+            byte[] sb = new byte[n * (k / 16)];
+            Arrays.fill(wb, (byte) 0x21);
+            Arrays.fill(sb, (byte) 0x38);
+            try (INDArray x = Nd4j.randn(DataType.BFLOAT16, m, k).muli(0.25);
+                 INDArray w = raw(DataType.UBYTE, wb, n, k / 2);
+                 INDArray s = raw(DataType.FLOAT8, sb, n, k / 16);
+                 INDArray g = scalar(0.125f);
+                 INDArray z = Nd4j.createUninitialized(DataType.BFLOAT16, new long[]{m, n}, 'c')) {
+                DynamicCustomOp op = new ModelOptNvfp4Linear(x, w, s, g, false);
+                op.addOutputArgument(z);
+                for (int i = 0; i < 3; i++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                long t0 = System.nanoTime();
+                int iters = 10;
+                for (int i = 0; i < iters; i++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                double ms = (System.nanoTime() - t0) / 1e6 / iters;
+                double tflops = (2.0 * m * k * n) / (ms * 1e9);
+                System.out.printf("[W25-BENCH] %s NVFP4 [%dx%d]x[%dx%d]^T: %.3f ms (%.2f TFLOPS)%n",
+                        mode, m, k, n, k, ms, tflops);
+            }
+        }
+        for (int[] sh : fp8Shapes) {
+            int m = sh[0], k = sh[1], n = sh[2];
+            byte[] wb = new byte[n * k];
+            Arrays.fill(wb, (byte) 0x38);
+            float[] sc = new float[n];
+            Arrays.fill(sc, 0.25f);
+            try (INDArray x = Nd4j.randn(DataType.BFLOAT16, m, k).muli(0.25);
+                 INDArray w = raw(DataType.FLOAT8, wb, n, k);
+                 INDArray s = Nd4j.create(sc, new long[]{n, 1}, DataType.FLOAT);
+                 INDArray z = Nd4j.createUninitialized(DataType.BFLOAT16, new long[]{m, n}, 'c')) {
+                DynamicCustomOp op = new ModelOptFp8Linear(x, w, s, false);
+                op.addOutputArgument(z);
+                for (int i = 0; i < 3; i++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                long t0 = System.nanoTime();
+                int iters = 10;
+                for (int i = 0; i < iters; i++) Nd4j.exec(op);
+                Nd4j.getExecutioner().commit();
+                double ms = (System.nanoTime() - t0) / 1e6 / iters;
+                double tflops = (2.0 * m * k * n) / (ms * 1e9);
+                System.out.printf("[W25-BENCH] %s FP8-WO [%dx%d]x[%dx%d]^T: %.3f ms (%.2f TFLOPS)%n",
+                        mode, m, k, n, k, ms, tflops);
             }
         }
     }

@@ -59,6 +59,18 @@ class SD_LIB_EXPORT modelopt_nvfp4_linear : public sd::ops::DeclarableCustomOp {
 };
 SD_BACKEND_OPS_INLINE_NAMESPACE_END
 REGISTER_H(modelopt_nvfp4_linear)
+
+/**
+ * Runtime ModelOpt FP8 (E4M3FN) weight-only to NVFP4 blockwise weight quantizer.
+ * Inputs:
+ *   0: fp8Weight   FLOAT8 [N, K] (K > 0, K % 16 == 0)
+ *   1: weightScale FLOAT32 per-tensor ([], [1], [1, 1]) or per-channel ([N], [N, 1])
+ * Outputs:
+ *   0: packed      UINT8  [N, K/2] (even k in low E2M1 nibble)
+ *   1: blockScales FLOAT8 [N, K/16] (UE4M3/E4M3 per-block scales)
+ *   2: globalScale FLOAT32 [] scalar (amax / (6 * 448))
+ */
+DECLARE_CUSTOM_OP(modelopt_fp8_to_nvfp4, 2, 3, false, 0, 0);
 #endif
 
 #if NOT_EXCLUDED(OP_modelopt_fp8_linear)

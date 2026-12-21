@@ -32,6 +32,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Random;
@@ -335,6 +336,80 @@ public class TestMtpDraftLmHeadQuantizer {
             assertEquals(refEncode.apply(v), MtpDraftLmHeadQuantizer.encodeE4m3(v),
                     "Random E4M3 mismatch at v=" + v);
         }
+    }
+
+    @Test
+    public void testNativeFp8ToNvfp4BitExactParityWithCpu() {
+        final int rows = 128;
+        final int cols = 256;
+        Random rng = new Random(2026122101L);
+        byte[] fp8Codes = new byte[rows * cols];
+        for (int i = 0; i < fp8Codes.length; i++) {
+            int mag = rng.nextInt(0x7F);
+            fp8Codes[i] = (byte) ((rng.nextBoolean() ? 0x80 : 0) | mag);
+        }
+        // Inject exact edge cases: +0.0 (0x00), -0.0 (0x80), tiny negative (0x81), all-zero block, subnormals
+        Arrays.fill(fp8Codes, 0, 16, (byte) 0x00);
+        Arrays.fill(fp8Codes, 16, 32, (byte) 0x80);
+        fp8Codes[32] = (byte) 0x80;
+        fp8Codes[33] = (byte) 0x81;
+        fp8Codes[34] = (byte) 0x01;
+        fp8Codes[35] = (byte) 0x7E;
+        fp8Codes[36] = (byte) 0xFE;
+
+        float[] chScales = new float[rows];
+        for (int r = 0; r < rows; r++) {
+            chScales[r] = 0.0005f + rng.nextFloat() * 0.05f;
+        }
+
+        try (INDArray wFp8 = createRawFp8(fp8Codes, rows, cols);
+             INDArray scaleTensor = Nd4j.create(new float[]{0.023f}, new long[]{1}, DataType.FLOAT);
+             INDArray scaleCh = Nd4j.create(chScales, new long[]{rows, 1}, DataType.FLOAT)) {
+
+            for (INDArray sc : new INDArray[]{scaleTensor, scaleCh}) {
+                MtpDraftLmHeadQuantizer.QuantizedResult cpu =
+                        MtpDraftLmHeadQuantizer.quantizeFp8WeightOnlyCpu(wFp8, sc);
+                INDArray natPacked = Nd4j.createUninitialized(DataType.UBYTE, new long[]{rows, cols / 2}, 'c');
+                INDArray natScales = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{rows, cols / 16}, 'c');
+                INDArray natGlobal = Nd4j.createUninitialized(DataType.FLOAT, new long[0], 'c');
+                try {
+                    Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("modelopt_fp8_to_nvfp4")
+                            .addInputs(wFp8, sc)
+                            .addOutputs(natPacked, natScales, natGlobal)
+                            .build());
+                    assertEquals(cpu.globalScale.getFloat(0), natGlobal.getFloat(0), 0.0f,
+                            "globalScale must be bit-identical (scaleLen=" + sc.length() + ")");
+                    assertArrayEquals(readRawBytes(cpu.blockScales), readRawBytes(natScales),
+                            "blockScales must be bit-identical (scaleLen=" + sc.length() + ")");
+                    assertArrayEquals(readRawBytes(cpu.packed), readRawBytes(natPacked),
+                            "packed NVFP4 nibbles must be bit-identical (scaleLen=" + sc.length() + ")");
+                } finally {
+                    cpu.packed.close();
+                    cpu.blockScales.close();
+                    cpu.globalScale.close();
+                    natPacked.close();
+                    natScales.close();
+                    natGlobal.close();
+                }
+            }
+
+            // Verify NaN rejection on native op
+            byte[] nanCodes = fp8Codes.clone();
+            nanCodes[77] = (byte) 0x7F;
+            try (INDArray wNan = createRawFp8(nanCodes, rows, cols)) {
+                assertThrows(IllegalArgumentException.class,
+                        () -> MtpDraftLmHeadQuantizer.quantizeFp8WeightOnly(wNan, scaleCh),
+                        "NaN FP8 weight must be rejected");
+            }
+        }
+    }
+
+    private static byte[] readRawBytes(INDArray arr) {
+        Nd4j.getAffinityManager().ensureLocation(arr, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+        int n = Math.toIntExact(arr.length());
+        byte[] out = new byte[n];
+        new org.bytedeco.javacpp.BytePointer(arr.data().pointer()).capacity(n).get(out, 0, n);
+        return out;
     }
 
     private static double cosine(float[] a, float[] b) {

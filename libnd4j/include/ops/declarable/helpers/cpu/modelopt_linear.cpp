@@ -9,8 +9,11 @@
 #include <types/saturating_cast.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace sd {
 namespace detail {
@@ -223,6 +226,122 @@ template void modelOptLinear<ModelOptFp8>(LaunchContext* context, NDArray* x, ND
                                           NDArray* secondScale, NDArray* z);
 template void modelOptLinear<ModelOptFp8WeightOnly>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                                     NDArray* secondScale, NDArray* z);
+
+void modelOptFp8ToNvfp4(LaunchContext*, NDArray* fp8Weight, NDArray* weightScale, NDArray* packed,
+                        NDArray* blockScales, NDArray* globalScale) {
+  NDArray::preparePrimaryUse({packed, blockScales, globalScale}, {fp8Weight, weightScale});
+  const LongType rows = fp8Weight->sizeAt(0);
+  const LongType cols = fp8Weight->sizeAt(1);
+  const LongType blocksPerRow = cols / ModelOptNvfp4::kBlockLength;
+  const LongType packedCols = cols / ModelOptNvfp4::kWeightsPerStorage;
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(weightScale->shapeInfo());
+
+  const auto* wBase = reinterpret_cast<const uint8_t*>(fp8Weight->buffer());
+  const auto* wStrides = fp8Weight->stridesOf();
+  const auto* sBase = weightScale->bufferAsT<float>();
+  auto* pBase = reinterpret_cast<uint8_t*>(packed->buffer());
+  const auto* pStrides = packed->stridesOf();
+  auto* bsBase = reinterpret_cast<uint8_t*>(blockScales->buffer());
+  const auto* bsStrides = blockScales->stridesOf();
+
+  // Validate weight scales.
+  const LongType scaleCount = scaleStride == 0 ? 1 : rows;
+  for (LongType i = 0; i < scaleCount; ++i) {
+    const float s = sBase[i * scaleStride];
+    if (!modelOptValidScale<float>(s)) {
+      throw std::invalid_argument("modelopt_fp8_to_nvfp4: non-positive or non-finite FP8 weight scale");
+    }
+  }
+
+  // Pass 1: parallel per-row amax scan (and NaN detection).
+  std::vector<float> rowAmax(static_cast<size_t>(rows), 0.0f);
+  std::atomic<bool> sawNan{false};
+  samediff::Threads::parallel_for(
+      [&](uint64_t, int64_t start, int64_t stop, int64_t) {
+        for (int64_t r = start; r < stop; ++r) {
+          if (sawNan.load(std::memory_order_relaxed)) return;
+          uint8_t maxCode = 0u;
+          const LongType rowOff = r * wStrides[0];
+          if (wStrides[1] == 1) {
+            const uint8_t* rowPtr = wBase + rowOff;
+            for (LongType c = 0; c < cols; ++c) {
+              const uint8_t mc = rowPtr[c] & 0x7Fu;
+              if (mc > maxCode) maxCode = mc;
+            }
+          } else {
+            for (LongType c = 0; c < cols; ++c) {
+              const uint8_t mc = wBase[rowOff + c * wStrides[1]] & 0x7Fu;
+              if (mc > maxCode) maxCode = mc;
+            }
+          }
+          if (maxCode == 0x7Fu) {
+            sawNan.store(true, std::memory_order_relaxed);
+            return;
+          }
+          rowAmax[static_cast<size_t>(r)] = modelOptDecodeE4m3Pos(maxCode) * sBase[r * scaleStride];
+        }
+      },
+      0, rows);
+
+  if (sawNan.load(std::memory_order_relaxed)) {
+    throw std::invalid_argument("modelopt_fp8_to_nvfp4: FP8 weight contains NaN");
+  }
+  float amax = 0.0f;
+  for (float rm : rowAmax) {
+    if (rm > amax) amax = rm;
+  }
+  if (!(amax > 0.0f) || !std::isfinite(amax)) {
+    throw std::invalid_argument("modelopt_fp8_to_nvfp4: requires finite nonzero weight");
+  }
+
+  const float global = amax / (6.0f * 448.0f);
+  const float blockDenom = 6.0f * global;
+  globalScale->bufferAsT<float>()[0] = global;
+
+  // Pass 2: parallel per-row 16-element blockwise quantization (bit-identical to MtpDraftLmHeadQuantizer).
+  samediff::Threads::parallel_for(
+      [&](uint64_t, int64_t start, int64_t stop, int64_t) {
+        for (int64_t r = start; r < stop; ++r) {
+          const float rowScale = sBase[r * scaleStride];
+          const LongType wRowOff = r * wStrides[0];
+          const LongType pRowOff = r * pStrides[0];
+          const LongType bsRowOff = r * bsStrides[0];
+          for (LongType b = 0; b < blocksPerRow; ++b) {
+            uint8_t blkBytes[16];
+            uint8_t blkMaxCode = 0u;
+            for (int i = 0; i < 16; ++i) {
+              const uint8_t raw = wBase[wRowOff + (b * 16 + i) * wStrides[1]];
+              blkBytes[i] = raw;
+              const uint8_t mc = raw & 0x7Fu;
+              if (mc > blkMaxCode) blkMaxCode = mc;
+            }
+            float bs = (modelOptDecodeE4m3Pos(blkMaxCode) * rowScale) / blockDenom;
+            if (bs == 0.0f) bs = 1.0f;
+            const uint8_t scaleCode = modelOptEncodeE4m3Pos(bs);
+            bsBase[bsRowOff + b * bsStrides[1]] = scaleCode;
+            const float denom = modelOptDecodeE4m3Pos(scaleCode) * global;
+            for (int i = 0; i < 16; i += 2) {
+              const uint8_t raw0 = blkBytes[i];
+              const uint8_t raw1 = blkBytes[i + 1];
+              const uint8_t mc0 = raw0 & 0x7Fu;
+              const uint8_t mc1 = raw1 & 0x7Fu;
+              const uint8_t mag0 = denom == 0.0f
+                                       ? (mc0 == 0u ? 0u : 7u)
+                                       : modelOptEncodeE2m1Pos((modelOptDecodeE4m3Pos(mc0) * rowScale) / denom);
+              const uint8_t mag1 = denom == 0.0f
+                                       ? (mc1 == 0u ? 0u : 7u)
+                                       : modelOptEncodeE2m1Pos((modelOptDecodeE4m3Pos(mc1) * rowScale) / denom);
+              const uint8_t c0 = mag0 | ((mc0 != 0u && (raw0 & 0x80u) != 0u) ? 8u : 0u);
+              const uint8_t c1 = mag1 | ((mc1 != 0u && (raw1 & 0x80u) != 0u) ? 8u : 0u);
+              pBase[pRowOff + (b * 8 + (i >> 1)) * pStrides[1]] = static_cast<uint8_t>(c0 | (c1 << 4));
+            }
+          }
+        }
+      },
+      0, rows);
+
+  NDArray::registerPrimaryUse({packed, blockScales, globalScale}, {fp8Weight, weightScale});
+}
 
 }  // namespace helpers
 }  // namespace ops

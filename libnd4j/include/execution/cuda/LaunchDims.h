@@ -1160,6 +1160,16 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen);
 #define BLOCK_SIZE_MODELOPT_FP8_QUANTIZE getEnvVariable("BLOCK_SIZE_MODELOPT_FP8_QUANTIZE", 256)
 #define SHARED_MEM_SIZE_MODELOPT_FP8_QUANTIZE getEnvVariable("SHARED_MEM_SIZE_MODELOPT_FP8_QUANTIZE", 0)
 
+// ModelOpt fused W4A16/W8A16 prefill Tensor Core GEMM (sm_80+): BLOCK fixed at 128 (2x2 warps).
+#define GRID_SIZE_MODELOPT_FUSED_PREFILL getEnvVariable("GRID_SIZE_MODELOPT_FUSED_PREFILL", 8192)
+#define BLOCK_SIZE_MODELOPT_FUSED_PREFILL getEnvVariable("BLOCK_SIZE_MODELOPT_FUSED_PREFILL", 128)
+#define SHARED_MEM_SIZE_MODELOPT_FUSED_PREFILL getEnvVariable("SHARED_MEM_SIZE_MODELOPT_FUSED_PREFILL", 0)
+
+// ModelOpt FP8-to-NVFP4 runtime weight quantizer: 2-pass grid-stride kernels (amax + 16-elem block pack).
+#define GRID_SIZE_MODELOPT_FP8_TO_NVFP4 getEnvVariable("GRID_SIZE_MODELOPT_FP8_TO_NVFP4", 1024)
+#define BLOCK_SIZE_MODELOPT_FP8_TO_NVFP4 getEnvVariable("BLOCK_SIZE_MODELOPT_FP8_TO_NVFP4", 256)
+#define SHARED_MEM_SIZE_MODELOPT_FP8_TO_NVFP4 getEnvVariable("SHARED_MEM_SIZE_MODELOPT_FP8_TO_NVFP4", 0)
+
 // Symmetric quantization onto a data type's grid: one element per thread (grid-stride).
 #define GRID_SIZE_SYMMETRIC_QUANTIZE getEnvVariable("GRID_SIZE_SYMMETRIC_QUANTIZE", 256)
 #define BLOCK_SIZE_SYMMETRIC_QUANTIZE getEnvVariable("BLOCK_SIZE_SYMMETRIC_QUANTIZE", 256)

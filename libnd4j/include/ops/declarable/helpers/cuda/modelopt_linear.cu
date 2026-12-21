@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
 #include <ops/declarable/helpers/modelopt_linear.h>
+#include <execution/ZludaRuntime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/DspVerifyUtils.h>
@@ -16,7 +17,10 @@
 #include <ops/op_types.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <types/saturating_cast.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <set>
@@ -1017,6 +1021,467 @@ static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray*
   return false;
 }
 
+// ─── Wave 25A: Fused W4A16 (NVFP4) / W8A16 (FP8-WO) sm_80+ Tensor Core Prefill GEMM ──
+//
+// Eliminates the separate dequant-strip kernel + DRAM write/read round-trip of modelOptLinearDequantLt
+// (~178 MB write + 178 MB read per NVFP4 MLP op; ~63 MB write + 63 MB read per FP8-WO op) by staging
+// compact quantized weights in shared memory via 2-stage cp.async.cg, dequantizing in registers inside
+// the K-loop (amortized across 4 M-tiles per warp = 1 weight dequant per mma.m16n8k16), and accumulating
+// in FP32 with exact ADR 0122 arithmetic. Zero scratch slab, zero dynamic allocation, capture-safe.
+
+static bool modelOptFusedPrefillEnabled() {
+  static const bool enabled = []() {
+    const char* env = std::getenv("ND4J_MODELOPT_FUSED_PREFILL");
+    if (env == nullptr || env[0] == '\0') return true;
+    return !(env[0] == '0' && env[1] == '\0');
+  }();
+  return enabled;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+static SD_DEVICE SD_INLINE uint32_t moSmemAddr(const void* ptr) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+static SD_DEVICE SD_INLINE void moCpAsyncCg16(void* dstSmem, const void* srcGlobal, int srcBytes) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+               :: "r"(moSmemAddr(dstSmem)), "l"(srcGlobal), "r"(srcBytes) : "memory");
+}
+
+static SD_DEVICE SD_INLINE void moCpAsyncCa4(void* dstSmem, const void* srcGlobal) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
+               :: "r"(moSmemAddr(dstSmem)), "l"(srcGlobal) : "memory");
+}
+
+static SD_DEVICE SD_INLINE void moCpAsyncCommit() {
+  asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template <int kPending>
+static SD_DEVICE SD_INLINE void moCpAsyncWait() {
+  asm volatile("cp.async.wait_group %0;" :: "n"(kPending) : "memory");
+}
+
+static SD_DEVICE SD_INLINE void moLdMatrixX4(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3,
+                                             uint32_t smemByteAddr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+               : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smemByteAddr));
+}
+
+template <typename X>
+static SD_DEVICE SD_INLINE uint32_t moPackPairToMmaWord(float f0, float f1) {
+  uint32_t word = 0u;
+  if constexpr (std::is_same<X, bfloat16>::value) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(f0, f1);
+    memcpy(&word, &v, sizeof(uint32_t));
+  } else {
+    const __half2 v = __floats2half2_rn(f0, f1);
+    memcpy(&word, &v, sizeof(uint32_t));
+  }
+  return word;
+}
+
+template <typename X>
+static SD_DEVICE SD_INLINE uint32_t moFp8PairToMmaWord(uint16_t rawPair) {
+#if __CUDA_ARCH__ >= 890
+  uint32_t h2 = 0u;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(rawPair));
+  if constexpr (std::is_same<X, float16>::value) {
+    return h2;
+  } else {
+    __half2 hh;
+    memcpy(&hh, &h2, sizeof(__half2));
+    const float2 ff = __half22float2(hh);
+    return moPackPairToMmaWord<bfloat16>(ff.x, ff.y);
+  }
+#else
+  float8_e4m3 raw[2];
+  memcpy(raw, &rawPair, sizeof(raw));
+  X out[2];
+  math::sd_convert_n<float8_e4m3, X, 2>(raw, out);
+  uint32_t word = 0u;
+  memcpy(&word, out, sizeof(uint32_t));
+  return word;
+#endif
+}
+
+static SD_DEVICE SD_INLINE float moE4m3ByteToFloat(uint8_t rawByte) {
+#if __CUDA_ARCH__ >= 890
+  uint32_t h2 = 0u;
+  const uint16_t pair = static_cast<uint16_t>(rawByte);
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(pair));
+  __half2 hh;
+  memcpy(&hh, &h2, sizeof(__half2));
+  return __low2float(hh);
+#else
+  float8_e4m3 code;
+  memcpy(&code, &rawByte, 1);
+  return static_cast<float>(code);
+#endif
+}
+
+template <typename X>
+static SD_DEVICE SD_INLINE void moMmaM16N8K16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  if constexpr (std::is_same<X, bfloat16>::value) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  } else {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  }
+}
+
+template <typename Z>
+static SD_DEVICE SD_INLINE void moStorePair(Z* __restrict__ rowPtr, LongType col0, LongType columns,
+                                            float v0, float v1) {
+  if (col0 + 1 < columns) {
+    if constexpr (std::is_same<Z, bfloat16>::value) {
+      const __nv_bfloat162 packed = __floats2bfloat162_rn(v0, v1);
+      *reinterpret_cast<uint32_t*>(rowPtr + col0) = *reinterpret_cast<const uint32_t*>(&packed);
+    } else if constexpr (std::is_same<Z, float16>::value) {
+      const __half2 packed = __floats2half2_rn(v0, v1);
+      *reinterpret_cast<uint32_t*>(rowPtr + col0) = *reinterpret_cast<const uint32_t*>(&packed);
+    } else {
+      *reinterpret_cast<float2*>(rowPtr + col0) = make_float2(v0, v1);
+    }
+  } else if (col0 < columns) {
+    rowPtr[col0] = static_cast<Z>(v0);
+  }
+}
+#endif  // __CUDA_ARCH__ >= 800
+
+static constexpr int kMoFusedBM = 128;
+static constexpr int kMoFusedBN = 64;
+static constexpr int kMoFusedBK = 64;
+static constexpr int kMoFusedThreads = 128;  // 2x2 warps: each warp computes 64x32 (4x4 m16n8k16 tiles)
+
+template <typename X, typename Z, typename Format>
+SD_KERNEL static __launch_bounds__(kMoFusedThreads, 2) void modelOptFusedPrefillMmaKernel(
+    const X* __restrict__ x, const typename Format::Storage* __restrict__ w,
+    const typename Format::ScaleStorage* __restrict__ scale, const typename Format::Scale* __restrict__ secondScale,
+    Z* __restrict__ z, LongType rows, LongType columns, LongType depth, LongType scaleStride) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr bool kIsNvfp4 = std::is_same<Format, ModelOptNvfp4>::value;
+  constexpr int kWRowStride = kIsNvfp4 ? 48 : 80;  // 16B-aligned padded strides (12 or 20 banks -> 0 conflicts)
+  constexpr int kWChunksPerRow = kIsNvfp4 ? 2 : 4;  // 32B (2x16B) for NVFP4; 64B (4x16B) for FP8-WO
+
+  __shared__ __align__(128) X sA[2][kMoFusedBM * kMoFusedBK];
+  __shared__ __align__(128) uint8_t sW[2][kMoFusedBN * kWRowStride];
+  __shared__ __align__(16) uint32_t sScale[2][kIsNvfp4 ? kMoFusedBN : 1];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int warpM = warp >> 1;  // 0..1 -> M rows [warpM*64 .. warpM*64+63]
+  const int warpN = warp & 1;   // 0..1 -> N cols [warpN*32 .. warpN*32+31]
+  const int group = lane >> 2;  // 0..7
+  const int member = lane & 3;  // 0..3
+
+  float globalScale = 1.0f;
+  float rE2m1 = 0.0f;
+  if constexpr (kIsNvfp4) {
+    globalScale = modelOptScaleChecked(secondScale != nullptr ? *secondScale : 1.0f);
+    static constexpr float kE2m1Tbl[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    rE2m1 = kE2m1Tbl[lane & 15];
+  }
+
+  const LongType mTiles = (rows + kMoFusedBM - 1) / kMoFusedBM;
+  const LongType nTiles = (columns + kMoFusedBN - 1) / kMoFusedBN;
+  const LongType totalTiles = mTiles * nTiles;
+  const LongType kTiles = depth / kMoFusedBK;
+  const LongType wRowElems = kIsNvfp4 ? (depth / 2) : depth;
+  const LongType scaleRowElems = depth / 16;
+
+  // L2-friendly 8-M-tile swizzle: 8x12 concurrent CTAs reuse X 12x and W 8x in L2.
+  constexpr LongType kGroupM = 8;
+  const LongType tilesPerGroup = kGroupM * nTiles;
+
+  for (LongType tileIdx = static_cast<LongType>(blockIdx.x); tileIdx < totalTiles;
+       tileIdx += static_cast<LongType>(gridDim.x)) {
+    const LongType groupIdx = tileIdx / tilesPerGroup;
+    const LongType firstTileM = groupIdx * kGroupM;
+    const LongType groupSizeM = (mTiles - firstTileM) < kGroupM ? (mTiles - firstTileM) : kGroupM;
+    const LongType inGroup = tileIdx - groupIdx * tilesPerGroup;
+    const LongType tileM = firstTileM + (inGroup % groupSizeM);
+    const LongType tileN = inGroup / groupSizeM;
+    const LongType blockM = tileM * kMoFusedBM;
+    const LongType blockN = tileN * kMoFusedBN;
+
+    float acc[4][4][4];
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+      #pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        acc[mt][nt][0] = 0.0f;
+        acc[mt][nt][1] = 0.0f;
+        acc[mt][nt][2] = 0.0f;
+        acc[mt][nt][3] = 0.0f;
+      }
+    }
+
+    // Issue stage 0 async load (kTile = 0).
+    {
+      const LongType kBase = 0;
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int cIdx = tid + i * kMoFusedThreads;
+        const int r = cIdx >> 3;
+        const int c16 = cIdx & 7;
+        const LongType gRow = blockM + r;
+        const bool valid = gRow < rows;
+        const void* src = valid ? static_cast<const void*>(x + gRow * depth + kBase + c16 * 8)
+                                : static_cast<const void*>(x);
+        moCpAsyncCg16(&sA[0][r * kMoFusedBK + (c16 ^ (r & 7)) * 8], src, valid ? 16 : 0);
+      }
+      #pragma unroll
+      for (int i = 0; i < kWChunksPerRow / 2; ++i) {
+        const int cIdx = tid + i * kMoFusedThreads;
+        const int r = kIsNvfp4 ? (cIdx >> 1) : (cIdx >> 2);
+        const int c16 = kIsNvfp4 ? (cIdx & 1) : (cIdx & 3);
+        const LongType gCol = blockN + r;
+        const bool valid = gCol < columns;
+        const void* src = valid ? static_cast<const void*>(w + gCol * wRowElems + (kIsNvfp4 ? (kBase >> 1) : kBase) + c16 * 16)
+                                : static_cast<const void*>(w);
+        moCpAsyncCg16(&sW[0][r * kWRowStride + c16 * 16], src, valid ? 16 : 0);
+      }
+      if constexpr (kIsNvfp4) {
+        if (tid < kMoFusedBN) {
+          const LongType gCol = blockN + tid;
+          if (gCol < columns) {
+            moCpAsyncCa4(&sScale[0][tid], scale + gCol * scaleRowElems + (kBase >> 4));
+          } else {
+            sScale[0][tid] = 0x38383838u;  // 4 x 1.0f valid E4M3 scales for padded rows
+          }
+        }
+      }
+      moCpAsyncCommit();
+    }
+
+    for (LongType kTile = 0; kTile < kTiles; ++kTile) {
+      const int cur = static_cast<int>(kTile & 1);
+      const int nxt = cur ^ 1;
+      if (kTile + 1 < kTiles) {
+        const LongType kBase = (kTile + 1) * kMoFusedBK;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int cIdx = tid + i * kMoFusedThreads;
+          const int r = cIdx >> 3;
+          const int c16 = cIdx & 7;
+          const LongType gRow = blockM + r;
+          const bool valid = gRow < rows;
+          const void* src = valid ? static_cast<const void*>(x + gRow * depth + kBase + c16 * 8)
+                                  : static_cast<const void*>(x);
+          moCpAsyncCg16(&sA[nxt][r * kMoFusedBK + (c16 ^ (r & 7)) * 8], src, valid ? 16 : 0);
+        }
+        #pragma unroll
+        for (int i = 0; i < kWChunksPerRow / 2; ++i) {
+          const int cIdx = tid + i * kMoFusedThreads;
+          const int r = kIsNvfp4 ? (cIdx >> 1) : (cIdx >> 2);
+          const int c16 = kIsNvfp4 ? (cIdx & 1) : (cIdx & 3);
+          const LongType gCol = blockN + r;
+          const bool valid = gCol < columns;
+          const void* src = valid ? static_cast<const void*>(w + gCol * wRowElems + (kIsNvfp4 ? (kBase >> 1) : kBase) + c16 * 16)
+                                  : static_cast<const void*>(w);
+          moCpAsyncCg16(&sW[nxt][r * kWRowStride + c16 * 16], src, valid ? 16 : 0);
+        }
+        if constexpr (kIsNvfp4) {
+          if (tid < kMoFusedBN) {
+            const LongType gCol = blockN + tid;
+            if (gCol < columns) {
+              moCpAsyncCa4(&sScale[nxt][tid], scale + gCol * scaleRowElems + (kBase >> 4));
+            } else {
+              sScale[nxt][tid] = 0x38383838u;
+            }
+          }
+        }
+        moCpAsyncCommit();
+        moCpAsyncWait<1>();
+      } else {
+        moCpAsyncWait<0>();
+      }
+      __syncthreads();
+
+      uint32_t scPacked[4];
+      if constexpr (kIsNvfp4) {
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          scPacked[nt] = sScale[cur][warpN * 32 + nt * 8 + group];
+        }
+      }
+
+      #pragma unroll
+      for (int kStep = 0; kStep < 4; ++kStep) {
+        uint32_t aFrag[4][4];
+        const int aC16 = kStep * 2 + (lane >> 4);
+        #pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+          const int aRow = warpM * 64 + mt * 16 + (lane & 15);
+          const uint32_t addr = moSmemAddr(&sA[cur][aRow * kMoFusedBK + (aC16 ^ (aRow & 7)) * 8]);
+          moLdMatrixX4(aFrag[mt][0], aFrag[mt][1], aFrag[mt][2], aFrag[mt][3], addr);
+        }
+
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+          const int nRow = warpN * 32 + nt * 8 + group;
+          uint32_t b0, b1;
+          if constexpr (kIsNvfp4) {
+            const uint8_t sByte = static_cast<uint8_t>((scPacked[nt] >> (kStep * 8)) & 0xFFu);
+            const float effScale = reproducible::multiply<float>(
+                modelOptScaleChecked(moE4m3ByteToFloat(sByte)), globalScale);
+            const uint8_t p0 = sW[cur][nRow * kWRowStride + kStep * 8 + member];
+            const uint8_t p1 = sW[cur][nRow * kWRowStride + kStep * 8 + member + 4];
+            const float w0 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p0 & 0xFu), effScale);
+            const float w1 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p0 >> 4), effScale);
+            const float w2 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p1 & 0xFu), effScale);
+            const float w3 = reproducible::multiply<float>(__shfl_sync(0xFFFFFFFFu, rE2m1, p1 >> 4), effScale);
+            b0 = moPackPairToMmaWord<X>(w0, w1);
+            b1 = moPackPairToMmaWord<X>(w2, w3);
+          } else {
+            const uint16_t raw0 = *reinterpret_cast<const uint16_t*>(&sW[cur][nRow * kWRowStride + kStep * 16 + member * 2]);
+            const uint16_t raw1 = *reinterpret_cast<const uint16_t*>(&sW[cur][nRow * kWRowStride + kStep * 16 + member * 2 + 8]);
+            b0 = moFp8PairToMmaWord<X>(raw0);
+            b1 = moFp8PairToMmaWord<X>(raw1);
+          }
+
+          #pragma unroll
+          for (int mt = 0; mt < 4; ++mt) {
+            moMmaM16N8K16<X>(acc[mt][nt], aFrag[mt], b0, b1);
+          }
+        }
+      }
+      __syncthreads();
+    }
+
+    // Epilogue: apply exact FP32 per-tensor/per-channel scale for FP8-WO and store vectorized pairs.
+    float chScale0[4];
+    float chScale1[4];
+    if constexpr (!kIsNvfp4) {
+      #pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const LongType col0 = blockN + warpN * 32 + nt * 8 + member * 2;
+        const LongType col1 = col0 + 1;
+        chScale0[nt] = col0 < columns ? modelOptScaleChecked(scale[col0 * scaleStride]) : 1.0f;
+        chScale1[nt] = col1 < columns ? modelOptScaleChecked(scale[col1 * scaleStride]) : 1.0f;
+      }
+    }
+
+    #pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+      const LongType row0 = blockM + warpM * 64 + mt * 16 + group;
+      const LongType row1 = row0 + 8;
+      #pragma unroll
+      for (int nt = 0; nt < 4; ++nt) {
+        const LongType col0 = blockN + warpN * 32 + nt * 8 + member * 2;
+        if (col0 >= columns) continue;
+        float v0 = acc[mt][nt][0];
+        float v1 = acc[mt][nt][1];
+        float v2 = acc[mt][nt][2];
+        float v3 = acc[mt][nt][3];
+        if constexpr (!kIsNvfp4) {
+          v0 = reproducible::multiply<float>(v0, chScale0[nt]);
+          v1 = reproducible::multiply<float>(v1, chScale1[nt]);
+          v2 = reproducible::multiply<float>(v2, chScale0[nt]);
+          v3 = reproducible::multiply<float>(v3, chScale1[nt]);
+        }
+        if (row0 < rows) moStorePair<Z>(z + row0 * columns, col0, columns, v0, v1);
+        if (row1 < rows) moStorePair<Z>(z + row1 * columns, col0, columns, v2, v3);
+      }
+    }
+  }
+#endif  // __CUDA_ARCH__ >= 800
+}
+
+template <typename Format>
+static bool modelOptFusedPrefillEligible(NDArray* x, NDArray* w, NDArray* scale, NDArray* z,
+                                         const cudaDeviceProp& prop) {
+  if (!modelOptFusedPrefillEnabled()) return false;
+  if (prop.major < 8 || sd::zluda::isZludaRuntimeAvailable()) return false;
+  const DataType xType = x->dataType();
+  if (xType != DataType::BFLOAT16 && xType != DataType::HALF) return false;
+  const DataType zType = z->dataType();
+  if (zType != DataType::BFLOAT16 && zType != DataType::HALF && zType != DataType::FLOAT32) return false;
+  const LongType depth = x->sizeAt(-1);
+  const LongType columns = w->sizeAt(0);
+  if (depth < kMoFusedBK || (depth % kMoFusedBK) != 0 || columns <= 0) return false;
+  if ((columns * static_cast<LongType>(z->sizeOfT())) % kModelOptLtAlignment != 0) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(w->shapeInfo()) ||
+      !shape::isDenseRowMajor(z->shapeInfo())) {
+    return false;
+  }
+  if (scale->lengthOf() > 1 && !shape::isDenseRowMajor(scale->shapeInfo())) return false;
+  if (reinterpret_cast<uintptr_t>(x->specialBuffer()) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(w->specialBuffer()) % 16 != 0 ||
+      reinterpret_cast<uintptr_t>(z->specialBuffer()) % 16 != 0) {
+    return false;
+  }
+  if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
+    if (reinterpret_cast<uintptr_t>(scale->specialBuffer()) % 4 != 0) return false;
+  }
+  return true;
+}
+
+template <typename X, typename Format>
+static bool modelOptLinearFusedPrefillTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                             NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop) {
+  const LongType depth = x->sizeAt(-1);
+  const LongType rows = x->lengthOf() / depth;
+  const LongType columns = w->sizeAt(0);
+  const dim3 dims = modelOptLaunchDims("modelopt_fused_prefill", prop);
+  if (dims.y != static_cast<unsigned int>(kMoFusedThreads)) {
+    throw std::invalid_argument("ModelOpt fused prefill: BLOCK_SIZE_MODELOPT_FUSED_PREFILL must be 128");
+  }
+  const LongType mTiles = (rows + kMoFusedBM - 1) / kMoFusedBM;
+  const LongType nTiles = (columns + kMoFusedBN - 1) / kMoFusedBN;
+  const LongType totalTiles = mTiles * nTiles;
+  if (totalTiles <= 0) return true;
+  const unsigned int blocks = totalTiles < static_cast<LongType>(dims.x) ? static_cast<unsigned int>(totalTiles) : dims.x;
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
+  auto* stream = context->getCudaStream();
+  const auto* xPtr = static_cast<const X*>(x->specialBuffer());
+  const auto* wPtr = static_cast<const typename Format::Storage*>(w->specialBuffer());
+  const auto* sPtr = static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer());
+  const auto* secPtr =
+      secondScale != nullptr ? static_cast<const typename Format::Scale*>(secondScale->specialBuffer()) : nullptr;
+
+  if (z->dataType() == DataType::BFLOAT16) {
+    modelOptFusedPrefillMmaKernel<X, bfloat16, Format><<<blocks, dims.y, 0, *stream>>>(
+        xPtr, wPtr, sPtr, secPtr, static_cast<bfloat16*>(z->specialBuffer()), rows, columns, depth, scaleStride);
+    return true;
+  }
+  if (z->dataType() == DataType::HALF) {
+    modelOptFusedPrefillMmaKernel<X, float16, Format><<<blocks, dims.y, 0, *stream>>>(
+        xPtr, wPtr, sPtr, secPtr, static_cast<float16*>(z->specialBuffer()), rows, columns, depth, scaleStride);
+    return true;
+  }
+  if (z->dataType() == DataType::FLOAT32) {
+    modelOptFusedPrefillMmaKernel<X, float, Format><<<blocks, dims.y, 0, *stream>>>(
+        xPtr, wPtr, sPtr, secPtr, static_cast<float*>(z->specialBuffer()), rows, columns, depth, scaleStride);
+    return true;
+  }
+  return false;
+}
+
+template <typename Format>
+static bool modelOptLinearFusedPrefill(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
+                                       NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop) {
+  if (!modelOptFusedPrefillEligible<Format>(x, w, scale, z, prop)) return false;
+  if (x->dataType() == DataType::BFLOAT16) {
+    return modelOptLinearFusedPrefillTyped_<bfloat16, Format>(context, x, w, scale, secondScale, z, prop);
+  }
+  if (x->dataType() == DataType::HALF) {
+    return modelOptLinearFusedPrefillTyped_<float16, Format>(context, x, w, scale, secondScale, z, prop);
+  }
+  return false;
+}
+
 // The tensor-core routes each format tries ahead of the native kernels.
 template <typename Format>
 struct ModelOptTensorCores;
@@ -1106,13 +1571,17 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   const LongType depth = x->sizeAt(-1);
   const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
   const bool allowTensorCores = !BlasHelper::delegationOff();
+  bool fusedPrefill = false;
   bool dequantLt = false;
   if constexpr (Route::kDequantLtPrefill) {
     if (allowTensorCores && rows > Route::kWeightOnlyRows) {
-      dequantLt = modelOptLinearDequantLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
+      fusedPrefill = modelOptLinearFusedPrefill<Format>(context, x, w, scale, secondScale, z, prop);
+      if (!fusedPrefill) {
+        dequantLt = modelOptLinearDequantLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
+      }
     }
   }
-  const bool weightOnly = !dequantLt && allowTensorCores &&
+  const bool weightOnly = !fusedPrefill && !dequantLt && allowTensorCores &&
                           (Route::kDequantLtPrefill || rows <= Route::kWeightOnlyRows) &&
                           WeightOnlyGemm::isAdmitted(Route::kWeightOnly, x, w, scale, z);
   bool scaledGemm = false;
@@ -1136,11 +1605,12 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
     }
   }
   DSP_DIAG(BACKEND, "ModelOpt %s linear path=%s rows=%lld columns=%lld depth=%lld", Format::kName,
-           dequantLt ? "dequant-cublaslt"
-                     : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
+           fusedPrefill ? "fused-prefill-mma"
+                        : dequantLt ? "dequant-cublaslt"
+                                    : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
            static_cast<long long>(rows), static_cast<long long>(w->sizeAt(0)), static_cast<long long>(depth));
-  if (dequantLt) {
-    // Already launched via modelOptLinearDequantLt above.
+  if (fusedPrefill || dequantLt) {
+    // Already launched via fused prefill MMA or dequant-cublaslt above.
   } else if (weightOnly) {
     WeightOnlyGemm::run(context, Route::kWeightOnly, x, w, scale, secondScale, z);
   } else if (!scaledGemm) {
@@ -1183,6 +1653,314 @@ template void modelOptLinear<ModelOptFp8>(LaunchContext* context, NDArray* x, ND
                                           NDArray* secondScale, NDArray* z);
 template void modelOptLinear<ModelOptFp8WeightOnly>(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                                     NDArray* secondScale, NDArray* z);
+
+// ─── Wave 25B: CUDA GPU modelopt_fp8_to_nvfp4 (2-pass coalesced quantizer) ──
+//
+// Pass 1: Scans FP8 E4M3FN [N, K] via uint4 (16B) coalesced loads, validates scales and NaN,
+//         reduces global amax via atomicMax on positive IEEE-754 float bits.
+// Pass 2: One thread per 16-element block (uint4 load -> uint2 store + 1-byte E4M3 blockScale),
+//         bit-identical to MtpDraftLmHeadQuantizer (including -0.0f/0x80 and tiny negative 0x81).
+
+static constexpr uint32_t kMoQuantErrScale = 1u;
+static constexpr uint32_t kMoQuantErrNan = 2u;
+
+static SD_DEVICE SD_INLINE uint8_t moMaxMagInU32(uint32_t w) {
+  const uint8_t m0 = static_cast<uint8_t>(w & 0x7Fu);
+  const uint8_t m1 = static_cast<uint8_t>((w >> 8) & 0x7Fu);
+  const uint8_t m2 = static_cast<uint8_t>((w >> 16) & 0x7Fu);
+  const uint8_t m3 = static_cast<uint8_t>((w >> 24) & 0x7Fu);
+  const uint8_t a = m0 > m1 ? m0 : m1;
+  const uint8_t b = m2 > m3 ? m2 : m3;
+  return a > b ? a : b;
+}
+
+static SD_DEVICE SD_INLINE uint32_t moPack4FromU32(uint32_t w, float rowScale, float denom) {
+  uint32_t out = 0u;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint8_t raw = static_cast<uint8_t>((w >> (i * 8)) & 0xFFu);
+    const uint8_t mc = raw & 0x7Fu;
+    uint8_t mag;
+    if (denom == 0.0f) {
+      mag = mc == 0u ? 0u : 7u;
+    } else {
+      const float q = __fdiv_rn(modelOptDecodeE4m3Pos(mc) * rowScale, denom);
+      mag = modelOptEncodeE2m1Pos(q);
+    }
+    const uint8_t neg = (mc != 0u && (raw & 0x80u) != 0u) ? 8u : 0u;
+    out |= static_cast<uint32_t>(mag | neg) << (i * 4);
+  }
+  return out;
+}
+
+// Pass 1 (dense C-order, 16-byte aligned W): one thread per 16-element block with uint4 loads.
+SD_KERNEL static void modelOptFp8AmaxDenseKernel(const uint8_t* __restrict__ w, const float* __restrict__ scale,
+                                                 LongType scaleStride, LongType rows, LongType blocksPerRow,
+                                                 uint32_t* __restrict__ amaxBitsOut, uint32_t* __restrict__ errOut) {
+  const LongType totalBlocks = rows * blocksPerRow;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const auto* wVec = reinterpret_cast<const uint4*>(w);
+
+  // Validate all scales cleanly across the grid.
+  const LongType scaleCount = scaleStride == 0 ? 1 : rows;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < scaleCount; i += stride) {
+    if (!modelOptValidScale<float>(scale[i * scaleStride])) {
+      atomicOr(errOut, kMoQuantErrScale);
+    }
+  }
+
+  float localMax = 0.0f;
+  uint32_t localNan = 0u;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalBlocks; idx += stride) {
+    const uint4 v = wVec[idx];
+    uint8_t mx = moMaxMagInU32(v.x);
+    const uint8_t m1 = moMaxMagInU32(v.y);
+    const uint8_t m2 = moMaxMagInU32(v.z);
+    const uint8_t m3 = moMaxMagInU32(v.w);
+    if (m1 > mx) mx = m1;
+    if (m2 > mx) mx = m2;
+    if (m3 > mx) mx = m3;
+    if (mx == 0x7Fu) {
+      localNan = 1u;
+    } else if (mx > 0u) {
+      const LongType row = idx / blocksPerRow;
+      const float s = scale[row * scaleStride];
+      if (modelOptValidScale<float>(s)) {
+        const float val = modelOptDecodeE4m3Pos(mx) * s;
+        if (val > localMax) localMax = val;
+      }
+    }
+  }
+  if (localNan) atomicOr(errOut, kMoQuantErrNan);
+
+  // Warp + block reduction on localMax (non-negative finite floats).
+  const unsigned int mask = 0xFFFFFFFFu;
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float other = __shfl_down_sync(mask, localMax, offset);
+    if (other > localMax) localMax = other;
+  }
+  __shared__ float warpMax[32];
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  const int numWarps = static_cast<int>(blockDim.x + 31) >> 5;
+  if (lane == 0) warpMax[warp] = localMax;
+  __syncthreads();
+  if (warp == 0) {
+    float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other = __shfl_down_sync(mask, bMax, offset);
+      if (other > bMax) bMax = other;
+    }
+    if (lane == 0 && bMax > 0.0f) {
+      atomicMax(amaxBitsOut, __float_as_uint(bMax));
+    }
+  }
+}
+
+// Pass 1 (general strided view fallback).
+SD_KERNEL static void modelOptFp8AmaxGeneralKernel(const uint8_t* __restrict__ w, LongType wS0, LongType wS1,
+                                                   const float* __restrict__ scale, LongType scaleStride,
+                                                   LongType rows, LongType cols, uint32_t* __restrict__ amaxBitsOut,
+                                                   uint32_t* __restrict__ errOut) {
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType scaleCount = scaleStride == 0 ? 1 : rows;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < scaleCount; i += stride) {
+    if (!modelOptValidScale<float>(scale[i * scaleStride])) atomicOr(errOut, kMoQuantErrScale);
+  }
+  float localMax = 0.0f;
+  uint32_t localNan = 0u;
+  for (LongType r = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; r < rows; r += stride) {
+    uint8_t mx = 0u;
+    const LongType rowOff = r * wS0;
+    for (LongType c = 0; c < cols; ++c) {
+      const uint8_t mc = w[rowOff + c * wS1] & 0x7Fu;
+      if (mc > mx) mx = mc;
+    }
+    if (mx == 0x7Fu) {
+      localNan = 1u;
+    } else if (mx > 0u) {
+      const float s = scale[r * scaleStride];
+      if (modelOptValidScale<float>(s)) {
+        const float val = modelOptDecodeE4m3Pos(mx) * s;
+        if (val > localMax) localMax = val;
+      }
+    }
+  }
+  if (localNan) atomicOr(errOut, kMoQuantErrNan);
+  if (localMax > 0.0f) atomicMax(amaxBitsOut, __float_as_uint(localMax));
+}
+
+// Pass 2 (dense C-order, 16B aligned W, 8B aligned packed): one thread per 16-element block.
+SD_KERNEL static void modelOptFp8ToNvfp4DenseKernel(const uint8_t* __restrict__ w, const float* __restrict__ scale,
+                                                    LongType scaleStride, uint8_t* __restrict__ packed,
+                                                    uint8_t* __restrict__ blockScales, float globalScale,
+                                                    LongType rows, LongType blocksPerRow) {
+  const LongType totalBlocks = rows * blocksPerRow;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const float blockDenom = 6.0f * globalScale;
+  const auto* wVec = reinterpret_cast<const uint4*>(w);
+  auto* pVec = reinterpret_cast<uint2*>(packed);
+
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalBlocks; idx += stride) {
+    const LongType row = idx / blocksPerRow;
+    const float rowScale = scale[row * scaleStride];
+    const uint4 v = wVec[idx];
+    uint8_t mx = moMaxMagInU32(v.x);
+    const uint8_t m1 = moMaxMagInU32(v.y);
+    const uint8_t m2 = moMaxMagInU32(v.z);
+    const uint8_t m3 = moMaxMagInU32(v.w);
+    if (m1 > mx) mx = m1;
+    if (m2 > mx) mx = m2;
+    if (m3 > mx) mx = m3;
+
+    float bs = __fdiv_rn(modelOptDecodeE4m3Pos(mx) * rowScale, blockDenom);
+    if (bs == 0.0f) bs = 1.0f;
+    const uint8_t scaleCode = modelOptEncodeE4m3Pos(bs);
+    blockScales[idx] = scaleCode;
+
+    const float denom = modelOptDecodeE4m3Pos(scaleCode) * globalScale;
+    const uint32_t q0 = moPack4FromU32(v.x, rowScale, denom);
+    const uint32_t q1 = moPack4FromU32(v.y, rowScale, denom);
+    const uint32_t q2 = moPack4FromU32(v.z, rowScale, denom);
+    const uint32_t q3 = moPack4FromU32(v.w, rowScale, denom);
+    pVec[idx] = make_uint2(q0 | (q1 << 16), q2 | (q3 << 16));
+  }
+}
+
+// Pass 2 (general strided view fallback).
+SD_KERNEL static void modelOptFp8ToNvfp4GeneralKernel(const uint8_t* __restrict__ w, LongType wS0, LongType wS1,
+                                                      const float* __restrict__ scale, LongType scaleStride,
+                                                      uint8_t* __restrict__ packed, LongType pS0, LongType pS1,
+                                                      uint8_t* __restrict__ blockScales, LongType bsS0, LongType bsS1,
+                                                      float globalScale, LongType rows, LongType blocksPerRow) {
+  const LongType totalBlocks = rows * blocksPerRow;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const float blockDenom = 6.0f * globalScale;
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalBlocks; idx += stride) {
+    const LongType r = idx / blocksPerRow;
+    const LongType b = idx % blocksPerRow;
+    const float rowScale = scale[r * scaleStride];
+    const LongType wRowOff = r * wS0;
+    uint8_t blkBytes[16];
+    uint8_t mx = 0u;
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t raw = w[wRowOff + (b * 16 + i) * wS1];
+      blkBytes[i] = raw;
+      const uint8_t mc = raw & 0x7Fu;
+      if (mc > mx) mx = mc;
+    }
+    float bs = __fdiv_rn(modelOptDecodeE4m3Pos(mx) * rowScale, blockDenom);
+    if (bs == 0.0f) bs = 1.0f;
+    const uint8_t scaleCode = modelOptEncodeE4m3Pos(bs);
+    blockScales[r * bsS0 + b * bsS1] = scaleCode;
+    const float denom = modelOptDecodeE4m3Pos(scaleCode) * globalScale;
+    const LongType pRowOff = r * pS0;
+    #pragma unroll
+    for (int i = 0; i < 16; i += 2) {
+      const uint8_t raw0 = blkBytes[i];
+      const uint8_t raw1 = blkBytes[i + 1];
+      const uint8_t mc0 = raw0 & 0x7Fu;
+      const uint8_t mc1 = raw1 & 0x7Fu;
+      const uint8_t mag0 = denom == 0.0f
+                               ? (mc0 == 0u ? 0u : 7u)
+                               : modelOptEncodeE2m1Pos(__fdiv_rn(modelOptDecodeE4m3Pos(mc0) * rowScale, denom));
+      const uint8_t mag1 = denom == 0.0f
+                               ? (mc1 == 0u ? 0u : 7u)
+                               : modelOptEncodeE2m1Pos(__fdiv_rn(modelOptDecodeE4m3Pos(mc1) * rowScale, denom));
+      const uint8_t c0 = mag0 | ((mc0 != 0u && (raw0 & 0x80u) != 0u) ? 8u : 0u);
+      const uint8_t c1 = mag1 | ((mc1 != 0u && (raw1 & 0x80u) != 0u) ? 8u : 0u);
+      packed[pRowOff + (b * 8 + (i >> 1)) * pS1] = static_cast<uint8_t>(c0 | (c1 << 4));
+    }
+  }
+}
+
+void modelOptFp8ToNvfp4(LaunchContext* context, NDArray* fp8Weight, NDArray* weightScale, NDArray* packed,
+                        NDArray* blockScales, NDArray* globalScale) {
+  auto* stream = context->getCudaStream();
+  const cudaDeviceProp& prop = modelOptDeviceProps(context);
+  const dim3 dims = modelOptLaunchDims("modelopt_fp8_to_nvfp4", prop);
+  const LongType rows = fp8Weight->sizeAt(0);
+  const LongType cols = fp8Weight->sizeAt(1);
+  const LongType blocksPerRow = cols / ModelOptNvfp4::kBlockLength;
+  const LongType totalBlocks = rows * blocksPerRow;
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(weightScale->shapeInfo());
+
+  NDArray::prepareSpecialUse({packed, blockScales, globalScale}, {fp8Weight, weightScale});
+
+  const auto* wPtr = reinterpret_cast<const uint8_t*>(fp8Weight->specialBuffer());
+  const auto* sPtr = static_cast<const float*>(weightScale->specialBuffer());
+  auto* pPtr = reinterpret_cast<uint8_t*>(packed->specialBuffer());
+  auto* bsPtr = reinterpret_cast<uint8_t*>(blockScales->specialBuffer());
+
+  const bool denseFast = shape::isDenseRowMajor(fp8Weight->shapeInfo()) &&
+                         shape::isDenseRowMajor(packed->shapeInfo()) &&
+                         shape::isDenseRowMajor(blockScales->shapeInfo()) &&
+                         (reinterpret_cast<uintptr_t>(wPtr) % alignof(uint4) == 0) &&
+                         (reinterpret_cast<uintptr_t>(pPtr) % alignof(uint2) == 0);
+
+  PointersManager pm(context, "modelOptFp8ToNvfp4");
+  uint32_t* devState = static_cast<uint32_t*>(pm.allocateDevMem(2 * sizeof(uint32_t)));
+  if (cudaMemsetAsync(devState, 0, 2 * sizeof(uint32_t), *stream) != cudaSuccess) {
+    THROW_EXCEPTION("modelopt_fp8_to_nvfp4: failed to zero reduction state");
+  }
+
+  const LongType neededBlocks = (totalBlocks + dims.y - 1) / dims.y;
+  const unsigned int launchBlocks =
+      neededBlocks < static_cast<LongType>(dims.x) ? static_cast<unsigned int>(neededBlocks) : dims.x;
+
+  if (denseFast) {
+    modelOptFp8AmaxDenseKernel<<<launchBlocks, dims.y, 0, *stream>>>(
+        wPtr, sPtr, scaleStride, rows, blocksPerRow, devState, devState + 1);
+  } else {
+    const auto* wStrides = fp8Weight->stridesOf();
+    const LongType neededRowBlocks = (rows + dims.y - 1) / dims.y;
+    const unsigned int rowLaunchBlocks =
+        neededRowBlocks < static_cast<LongType>(dims.x) ? static_cast<unsigned int>(neededRowBlocks) : dims.x;
+    modelOptFp8AmaxGeneralKernel<<<rowLaunchBlocks, dims.y, 0, *stream>>>(
+        wPtr, wStrides[0], wStrides[1], sPtr, scaleStride, rows, cols, devState, devState + 1);
+  }
+
+  uint32_t hostState[2] = {0u, 0u};
+  if (cudaMemcpyAsync(hostState, devState, 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, *stream) != cudaSuccess ||
+      cudaStreamSynchronize(*stream) != cudaSuccess) {
+    THROW_EXCEPTION("modelopt_fp8_to_nvfp4: failed to read back amax reduction state");
+  }
+  if (hostState[1] & kMoQuantErrScale) {
+    throw std::invalid_argument("modelopt_fp8_to_nvfp4: non-positive or non-finite FP8 weight scale");
+  }
+  if (hostState[1] & kMoQuantErrNan) {
+    throw std::invalid_argument("modelopt_fp8_to_nvfp4: FP8 weight contains NaN");
+  }
+  float amax = 0.0f;
+  memcpy(&amax, &hostState[0], sizeof(float));
+  if (!(amax > 0.0f) || !std::isfinite(amax)) {
+    throw std::invalid_argument("modelopt_fp8_to_nvfp4: requires finite nonzero weight");
+  }
+
+  const float global = amax / (6.0f * 448.0f);
+  if (cudaMemcpyAsync(globalScale->specialBuffer(), &global, sizeof(float), cudaMemcpyHostToDevice, *stream) !=
+      cudaSuccess) {
+    THROW_EXCEPTION("modelopt_fp8_to_nvfp4: failed to write globalScale");
+  }
+
+  if (denseFast) {
+    modelOptFp8ToNvfp4DenseKernel<<<launchBlocks, dims.y, 0, *stream>>>(
+        wPtr, sPtr, scaleStride, pPtr, bsPtr, global, rows, blocksPerRow);
+  } else {
+    const auto* wStrides = fp8Weight->stridesOf();
+    const auto* pStrides = packed->stridesOf();
+    const auto* bsStrides = blockScales->stridesOf();
+    modelOptFp8ToNvfp4GeneralKernel<<<launchBlocks, dims.y, 0, *stream>>>(
+        wPtr, wStrides[0], wStrides[1], sPtr, scaleStride, pPtr, pStrides[0], pStrides[1], bsPtr, bsStrides[0],
+        bsStrides[1], global, rows, blocksPerRow);
+  }
+
+  NDArray::registerSpecialUse({packed, blockScales, globalScale}, {fp8Weight, weightScale});
+  DebugHelper::checkGlobalErrorCode("modelopt_fp8_to_nvfp4 launch failed");
+}
 
 }  // namespace helpers
 }  // namespace ops

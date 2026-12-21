@@ -586,6 +586,16 @@ bool registerQTRows(std::string* err) {
                 .compositeAlternatives({&kModelOptNvfp4LinearNarrowGraph})
                 .registerSpec(&rowErr));
   }
+  // CUSTOM_OP_IMPL(modelopt_fp8_to_nvfp4, 2, 3, false, 0, 0): FP8 E4M3FN [2, 16] weight + FLOAT32 [1] scale ->
+  // UINT8 [2, 8] packed NVFP4, FLOAT8 [2, 1] block scales, FLOAT32 [] global scale. Body-less FUSED_LLM row.
+  require(KernelSpecBuilder("modelopt_fp8_to_nvfp4")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_COMMON_TYPES)
+              .inputs(2)
+              .sampleInputShapes({{2, 16}, {1}})
+              .sampleInputValues({{}, {1.0}})
+              .registerSpec(&rowErr));
 #endif
 
 #if NOT_EXCLUDED(OP_fp8_quantize)

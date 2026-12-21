@@ -12,6 +12,7 @@
 #include <ops/op_types.h>
 #include <types/saturating_cast.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
@@ -450,6 +451,57 @@ void modelOptCheckScaleTensor(NDArray* scale) {
 template <typename Format>
 SD_LIB_HIDDEN void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                   NDArray* secondScale, NDArray* z);
+
+// ─── Shared ModelOpt FP8 (E4M3FN) -> NVFP4 scalar quantizer math ────────────
+
+SD_HOST_DEVICE SD_INLINE float modelOptDecodeE4m3Pos(uint8_t magCode) {
+  const uint32_t exp = static_cast<uint32_t>(magCode) >> 3;
+  const uint32_t mant = static_cast<uint32_t>(magCode) & 7u;
+  if (exp == 0u) {
+    return static_cast<float>(mant) * (1.0f / 512.0f);
+  }
+  const uint32_t bits = ((exp + 120u) << 23) | (mant << 20);
+  float val = 0.0f;
+  memcpy(&val, &bits, sizeof(float));
+  return val;
+}
+
+// Branchless O(1) IEEE-754 rounding of non-negative value in [0, 464) to E4M3FN magnitude code [0..126],
+// ties to even code (bit-identical to MtpDraftLmHeadQuantizer.encodeE4m3).
+SD_HOST_DEVICE SD_INLINE uint8_t modelOptEncodeE4m3Pos(float value) {
+  if (value < 0.015625f) {
+    // Subnormal range [0, 2^-6): step is 2^-9, rintf rounds half-to-even (returns 0..8).
+#if defined(__CUDA_ARCH__)
+    return static_cast<uint8_t>(__float2int_rn(value * 512.0f));
+#else
+    return static_cast<uint8_t>(std::nearbyintf(value * 512.0f));
+#endif
+  }
+  uint32_t bits = 0u;
+  memcpy(&bits, &value, sizeof(uint32_t));
+  const uint32_t rounded = bits + 0x7FFFFu + ((bits >> 20) & 1u);
+  const uint32_t code = (rounded >> 20) - 960u;
+  return static_cast<uint8_t>(code > 126u ? 126u : code);
+}
+
+// Non-negative E2M1 magnitude code {0..7}, nearest with ties to even code
+// (bit-identical to MtpDraftLmHeadQuantizer.encodeE2m1Pos).
+SD_HOST_DEVICE SD_INLINE uint8_t modelOptEncodeE2m1Pos(float mag) {
+  if (mag < 1.75f) {
+    if (mag < 0.75f) return mag > 0.25f ? 1u : 0u;
+    if (mag < 1.25f) return 2u;
+    return mag > 1.25f ? 3u : 2u;
+  }
+  if (mag < 3.5f) {
+    if (mag < 2.5f) return 4u;
+    return mag > 2.5f ? 5u : 4u;
+  }
+  if (mag < 5.0f) return 6u;
+  return mag > 5.0f ? 7u : 6u;
+}
+
+SD_LIB_HIDDEN void modelOptFp8ToNvfp4(LaunchContext* context, NDArray* fp8Weight, NDArray* weightScale,
+                                      NDArray* packed, NDArray* blockScales, NDArray* globalScale);
 
 }  // namespace helpers
 }  // namespace ops

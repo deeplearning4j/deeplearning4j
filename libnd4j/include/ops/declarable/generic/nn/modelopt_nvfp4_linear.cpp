@@ -122,6 +122,81 @@ DECLARE_SHAPE_FN(modelopt_nvfp4_linear) {
   return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(dtype, 'c', dims));
 }
 
+CUSTOM_OP_IMPL(modelopt_fp8_to_nvfp4, 2, 3, false, 0, 0) {
+  using Format = helpers::ModelOptNvfp4;
+  REQUIRE_TRUE(block.width() == 2, 0, "modelopt_fp8_to_nvfp4: exactly two inputs required");
+  auto w = INPUT_VARIABLE(0);
+  auto scale = INPUT_VARIABLE(1);
+  auto packed = OUTPUT_VARIABLE(0);
+  auto blockScales = OUTPUT_VARIABLE(1);
+  auto globalScale = OUTPUT_VARIABLE(2);
+  REQUIRE_TRUE(block.numI() == 0 && block.numT() == 0 && block.numB() == 0 && block.numD() == 0, 0,
+               "modelopt_fp8_to_nvfp4: takes no scalar arguments");
+  REQUIRE_TRUE(w->rankOf() == 2 && w->dataType() == DataType::FLOAT8, 0,
+               "modelopt_fp8_to_nvfp4: input 0 must be rank-2 FLOAT8 [N, K]");
+  const LongType n = w->sizeAt(0);
+  const LongType k = w->sizeAt(1);
+  REQUIRE_TRUE(n > 0 && k > 0 && (k % Format::kBlockLength) == 0, 0,
+               "modelopt_fp8_to_nvfp4: requires N > 0, K > 0, K divisible by 16");
+  REQUIRE_TRUE(scale->dataType() == DataType::FLOAT32 &&
+                   helpers::modelOptFp8WeightOnlyScaleShapeValid(scale->shapeInfo(), n),
+               0, "modelopt_fp8_to_nvfp4: input 1 must be FLOAT32 per-tensor or per-channel [N] scale");
+  REQUIRE_TRUE(packed->rankOf() == 2 && packed->dataType() == DataType::UINT8 &&
+                   packed->sizeAt(0) == n && packed->sizeAt(1) == k / Format::kWeightsPerStorage,
+               0, "modelopt_fp8_to_nvfp4: output 0 must be UINT8 [N, K/2]");
+  REQUIRE_TRUE(blockScales->rankOf() == 2 && blockScales->dataType() == DataType::FLOAT8 &&
+                   blockScales->sizeAt(0) == n && blockScales->sizeAt(1) == k / Format::kBlockLength,
+               0, "modelopt_fp8_to_nvfp4: output 1 must be FLOAT8 [N, K/16]");
+  REQUIRE_TRUE(globalScale->rankOf() == 0 && globalScale->lengthOf() == 1 &&
+                   globalScale->dataType() == DataType::FLOAT32,
+               0, "modelopt_fp8_to_nvfp4: output 2 must be FLOAT32 scalar");
+  for (auto out : {packed, blockScales, globalScale}) {
+    for (auto in : {w, scale}) {
+      REQUIRE_TRUE(!modelOptNvfp4StorageAliases(out, in), 0,
+                   "modelopt_fp8_to_nvfp4: output must not alias an input");
+    }
+  }
+  REQUIRE_TRUE(!modelOptNvfp4StorageAliases(packed, blockScales) &&
+                   !modelOptNvfp4StorageAliases(packed, globalScale) &&
+                   !modelOptNvfp4StorageAliases(blockScales, globalScale),
+               0, "modelopt_fp8_to_nvfp4: outputs must not alias each other");
+  helpers::modelOptFp8ToNvfp4(block.launchContext(), w, scale, packed, blockScales, globalScale);
+  return Status::OK;
+}
+
+DECLARE_TYPES(modelopt_fp8_to_nvfp4) {
+  getOpDescriptor()
+      ->setAllowedInputTypes(0, {sd::DataType::FLOAT8})
+      ->setAllowedInputTypes(1, {sd::DataType::FLOAT32})
+      ->setAllowedOutputTypes(0, {sd::DataType::UINT8})
+      ->setAllowedOutputTypes(1, {sd::DataType::FLOAT8})
+      ->setAllowedOutputTypes(2, {sd::DataType::FLOAT32})
+      ->setShapeValueInputs({})
+      ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(modelopt_fp8_to_nvfp4) {
+  using Format = helpers::ModelOptNvfp4;
+  REQUIRE_TRUE(inputShape->size() == 2, 0, "modelopt_fp8_to_nvfp4: exactly two inputs required");
+  auto w = inputShape->at(0);
+  auto scale = inputShape->at(1);
+  REQUIRE_TRUE(ArrayOptions::dataType(w) == DataType::FLOAT8 && shape::rank(w) == 2, 0,
+               "modelopt_fp8_to_nvfp4: input 0 must be rank-2 FLOAT8 [N, K]");
+  const LongType n = shape::sizeAt(w, 0);
+  const LongType k = shape::sizeAt(w, 1);
+  REQUIRE_TRUE(n > 0 && k > 0 && (k % Format::kBlockLength) == 0, 0,
+               "modelopt_fp8_to_nvfp4: requires N > 0, K > 0, K divisible by 16");
+  REQUIRE_TRUE(ArrayOptions::dataType(scale) == DataType::FLOAT32 &&
+                   helpers::modelOptFp8WeightOnlyScaleShapeValid(scale, n),
+               0, "modelopt_fp8_to_nvfp4: input 1 must be FLOAT32 per-tensor or per-channel [N] scale");
+  auto packedShape = ConstantShapeHelper::getInstance().createShapeInfo(
+      DataType::UINT8, 'c', {n, k / Format::kWeightsPerStorage});
+  auto scaleShape = ConstantShapeHelper::getInstance().createShapeInfo(
+      DataType::FLOAT8, 'c', {n, k / Format::kBlockLength});
+  auto globalShape = ConstantShapeHelper::getInstance().scalarShapeInfo(DataType::FLOAT32);
+  return SHAPELIST(packedShape, scaleShape, globalShape);
+}
+
 }  // namespace ops
 }  // namespace sd
 #endif
