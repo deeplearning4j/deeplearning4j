@@ -1597,6 +1597,146 @@ static void divide1DLast_(const void* vx, const void* vy, void* vz, sd::LongType
 
 enum class StridedBinOp_ { ADD, SUB, MUL, DIV };
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+template <StridedBinOp_ Op, bool SwapXY>
+static inline __attribute__((always_inline, target("avx2"))) __m256 transpose2dApplyVecAvx2F32_(__m256 tv, __m256 dv) {
+  if constexpr (Op == StridedBinOp_::ADD) return _mm256_add_ps(tv, dv);
+  else if constexpr (Op == StridedBinOp_::MUL) return _mm256_mul_ps(tv, dv);
+  else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? _mm256_sub_ps(dv, tv) : _mm256_sub_ps(tv, dv);
+  else return SwapXY ? _mm256_div_ps(dv, tv) : _mm256_div_ps(tv, dv);
+}
+
+template <StridedBinOp_ Op, bool SwapXY>
+static __attribute__((target("avx2"))) void transpose2dBinOpSliceAvx2F32_(
+    const float* tBase, const float* dBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyScalar = [](float tv, float dv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + dv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * dv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (dv - tv) : (tv - dv);
+    else return SwapXY ? (dv / tv) : (tv / dv);
+  };
+  sd::LongType r = rStart;
+  for (; r + 8 <= rStop; r += 8) {
+    sd::LongType c = 0;
+    for (; c + 8 <= cols; c += 8) {
+      const float* tp = tBase + c * tColStride + r;
+      __m256 r0 = _mm256_loadu_ps(tp + 0 * tColStride);
+      __m256 r1 = _mm256_loadu_ps(tp + 1 * tColStride);
+      __m256 r2 = _mm256_loadu_ps(tp + 2 * tColStride);
+      __m256 r3 = _mm256_loadu_ps(tp + 3 * tColStride);
+      __m256 r4 = _mm256_loadu_ps(tp + 4 * tColStride);
+      __m256 r5 = _mm256_loadu_ps(tp + 5 * tColStride);
+      __m256 r6 = _mm256_loadu_ps(tp + 6 * tColStride);
+      __m256 r7 = _mm256_loadu_ps(tp + 7 * tColStride);
+      __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+      __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+      __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+      __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+      __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+      __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+      __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+      __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+      __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      __m256 q0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+      __m256 q1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+      __m256 q2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+      __m256 q3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+      __m256 q4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+      __m256 q5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+      __m256 q6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+      __m256 q7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+      const float* dp = dBase + r * cols + c;
+      float* zp = zBase + r * cols + c;
+      _mm256_storeu_ps(zp + 0 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q0, _mm256_loadu_ps(dp + 0 * cols)));
+      _mm256_storeu_ps(zp + 1 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q1, _mm256_loadu_ps(dp + 1 * cols)));
+      _mm256_storeu_ps(zp + 2 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q2, _mm256_loadu_ps(dp + 2 * cols)));
+      _mm256_storeu_ps(zp + 3 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q3, _mm256_loadu_ps(dp + 3 * cols)));
+      _mm256_storeu_ps(zp + 4 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q4, _mm256_loadu_ps(dp + 4 * cols)));
+      _mm256_storeu_ps(zp + 5 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q5, _mm256_loadu_ps(dp + 5 * cols)));
+      _mm256_storeu_ps(zp + 6 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q6, _mm256_loadu_ps(dp + 6 * cols)));
+      _mm256_storeu_ps(zp + 7 * cols, transpose2dApplyVecAvx2F32_<Op, SwapXY>(q7, _mm256_loadu_ps(dp + 7 * cols)));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 8; ++k) {
+        const sd::LongType idx = (r + k) * cols + c;
+        zBase[idx] = applyScalar(tp[k], dBase[idx]);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    const float* dp = dBase + r * cols;
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], dp[c]);
+    }
+  }
+}
+#elif defined(__aarch64__)
+template <StridedBinOp_ Op, bool SwapXY>
+static void transpose2dBinOpSliceNeonF32_(
+    const float* tBase, const float* dBase, float* zBase,
+    sd::LongType rStart, sd::LongType rStop, sd::LongType cols, sd::LongType tColStride) {
+  auto applyVec = [](float32x4_t tv, float32x4_t dv) -> float32x4_t {
+    if constexpr (Op == StridedBinOp_::ADD) return vaddq_f32(tv, dv);
+    else if constexpr (Op == StridedBinOp_::MUL) return vmulq_f32(tv, dv);
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? vsubq_f32(dv, tv) : vsubq_f32(tv, dv);
+    else return SwapXY ? vdivq_f32(dv, tv) : vdivq_f32(tv, dv);
+  };
+  auto applyScalar = [](float tv, float dv) -> float {
+    if constexpr (Op == StridedBinOp_::ADD) return tv + dv;
+    else if constexpr (Op == StridedBinOp_::MUL) return tv * dv;
+    else if constexpr (Op == StridedBinOp_::SUB) return SwapXY ? (dv - tv) : (tv - dv);
+    else return SwapXY ? (dv / tv) : (tv / dv);
+  };
+  sd::LongType r = rStart;
+  for (; r + 4 <= rStop; r += 4) {
+    sd::LongType c = 0;
+    for (; c + 4 <= cols; c += 4) {
+      const float* tp = tBase + c * tColStride + r;
+      float32x4_t r0 = vld1q_f32(tp + 0 * tColStride);
+      float32x4_t r1 = vld1q_f32(tp + 1 * tColStride);
+      float32x4_t r2 = vld1q_f32(tp + 2 * tColStride);
+      float32x4_t r3 = vld1q_f32(tp + 3 * tColStride);
+      float32x4x2_t a01 = vtrnq_f32(r0, r1);
+      float32x4x2_t a23 = vtrnq_f32(r2, r3);
+      float32x4_t q0 = vcombine_f32(vget_low_f32(a01.val[0]), vget_low_f32(a23.val[0]));
+      float32x4_t q1 = vcombine_f32(vget_low_f32(a01.val[1]), vget_low_f32(a23.val[1]));
+      float32x4_t q2 = vcombine_f32(vget_high_f32(a01.val[0]), vget_high_f32(a23.val[0]));
+      float32x4_t q3 = vcombine_f32(vget_high_f32(a01.val[1]), vget_high_f32(a23.val[1]));
+      const float* dp = dBase + r * cols + c;
+      float* zp = zBase + r * cols + c;
+      vst1q_f32(zp + 0 * cols, applyVec(q0, vld1q_f32(dp + 0 * cols)));
+      vst1q_f32(zp + 1 * cols, applyVec(q1, vld1q_f32(dp + 1 * cols)));
+      vst1q_f32(zp + 2 * cols, applyVec(q2, vld1q_f32(dp + 2 * cols)));
+      vst1q_f32(zp + 3 * cols, applyVec(q3, vld1q_f32(dp + 3 * cols)));
+    }
+    for (; c < cols; ++c) {
+      const float* tp = tBase + c * tColStride + r;
+      for (sd::LongType k = 0; k < 4; ++k) {
+        const sd::LongType idx = (r + k) * cols + c;
+        zBase[idx] = applyScalar(tp[k], dBase[idx]);
+      }
+    }
+  }
+  for (; r < rStop; ++r) {
+    const float* dp = dBase + r * cols;
+    float* zp = zBase + r * cols;
+    for (sd::LongType c = 0; c < cols; ++c) {
+      zp[c] = applyScalar(tBase[c * tColStride + r], dp[c]);
+    }
+  }
+}
+#endif
+
 template <typename T, StridedBinOp_ Op>
 static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
   const auto* xShapeInfo = x.shapeInfo();
@@ -1617,6 +1757,93 @@ static void binaryStridedInnerContig_(NDArray& x, NDArray& y, NDArray& z) {
   const T* yBase = reinterpret_cast<const T*>(y.buffer());
   T* zBase = reinterpret_cast<T*>(z.buffer());
   if (xBase == nullptr || yBase == nullptr || zBase == nullptr) return;
+
+#if ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))) || defined(__aarch64__)
+  // Fast AVX2 8x8 / NEON 4x4 register-tiled transpose + binary op when one operand is a 2D-inner
+  // transposed view [..., M, N] with strides (..., 1, tColStride) and the other is dense (..., N, 1)
+  // (e.g. Piper's 13 permute(0,2,1)->add residual connections on [1, 192, 256/452]).
+  if constexpr (std::is_same<T, float>::value) {
+    if (!unitInner && rank >= 2 && xBase != zBase && yBase != zBase) {
+      const sd::LongType rows2d = xShape[rank - 2];
+      const sd::LongType cols2d = innerLen;
+      const sd::LongType sliceElems = rows2d * cols2d;
+      const bool xTransposed2d =
+          rows2d >= 8 && cols2d >= 8 && xStride[rank - 2] == 1 && xInnerStride >= rows2d &&
+          yInnerStride == 1 && yStride[rank - 2] == cols2d;
+      const bool yTransposed2d =
+          !xTransposed2d && rows2d >= 8 && cols2d >= 8 && yStride[rank - 2] == 1 && yInnerStride >= rows2d &&
+          xInnerStride == 1 && xStride[rank - 2] == cols2d;
+      if (xTransposed2d || yTransposed2d) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        const bool simdOk = bfHasAvx2_();
+#else
+        const bool simdOk = true;
+#endif
+        if (simdOk) {
+          const sd::LongType numSlices = totalElems / sliceElems;
+          const int batchRank = rank - 2;
+          const sd::LongType tColStride = xTransposed2d ? xInnerStride : yInnerStride;
+          const sd::LongType* tStride = xTransposed2d ? xStride : yStride;
+          const sd::LongType* dStride = xTransposed2d ? yStride : xStride;
+          const float* tPtr = xTransposed2d ? xBase : yBase;
+          const float* dPtr = xTransposed2d ? yBase : xBase;
+          auto runSlice = [&](const float* tS, const float* dS, float* zS, sd::LongType r0, sd::LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            if (xTransposed2d) transpose2dBinOpSliceAvx2F32_<Op, false>(tS, dS, zS, r0, r1, cols2d, tColStride);
+            else transpose2dBinOpSliceAvx2F32_<Op, true>(tS, dS, zS, r0, r1, cols2d, tColStride);
+#else
+            if (xTransposed2d) transpose2dBinOpSliceNeonF32_<Op, false>(tS, dS, zS, r0, r1, cols2d, tColStride);
+            else transpose2dBinOpSliceNeonF32_<Op, true>(tS, dS, zS, r0, r1, cols2d, tColStride);
+#endif
+          };
+          if (numSlices == 1) {
+            const sd::LongType rowBlocks = (rows2d + 7) / 8;
+            const int nW = (totalElems >= 16384 && rowBlocks >= 2)
+                               ? static_cast<int>(std::min<sd::LongType>(rowBlocks, bfPhysicalThreads_(totalElems, 8192)))
+                               : 1;
+            bool ranSpin = false;
+            if (nW >= 2) {
+              struct TransBinCtx {
+                decltype(&runSlice) fn;
+                const float* tS;
+                const float* dS;
+                float* zS;
+                sd::LongType rows2d;
+                int workers;
+              } tctx{&runSlice, tPtr, dPtr, zBase, rows2d, nW};
+              auto taskFn = +[](int tid, void* raw) {
+                auto* c = static_cast<TransBinCtx*>(raw);
+                const sd::LongType blk = (c->rows2d + 7) / 8;
+                const sd::LongType b0 = (static_cast<sd::LongType>(tid) * blk) / c->workers;
+                const sd::LongType b1 = (static_cast<sd::LongType>(tid + 1) * blk) / c->workers;
+                const sd::LongType r0 = std::min<sd::LongType>(c->rows2d, b0 * 8);
+                const sd::LongType r1 = std::min<sd::LongType>(c->rows2d, b1 * 8);
+                if (r0 < r1) (*c->fn)(c->tS, c->dS, c->zS, r0, r1);
+              };
+              ranSpin = (nW <= sd::detail::cpuDecodeSpinPoolMaxThreads())
+                            ? sd::detail::tryRunCpuDecodeSpinTasks(nW, taskFn, &tctx)
+                            : (nW <= sd::detail::cpuWideSpinPoolMaxThreads() &&
+                               sd::detail::tryRunCpuWideSpinTasks(nW, taskFn, &tctx));
+            }
+            if (!ranSpin) runSlice(tPtr, dPtr, zBase, 0, rows2d);
+            return;
+          }
+          sd::LongType coords[SD_MAX_RANK];
+          for (sd::LongType sl = 0; sl < numSlices; ++sl) {
+            INDEX2COORDS(sl, batchRank, xShape, coords);
+            sd::LongType tOff = 0, dOff = 0;
+            for (int d = 0; d < batchRank; ++d) {
+              tOff += coords[d] * tStride[d];
+              dOff += coords[d] * dStride[d];
+            }
+            runSlice(tPtr + tOff, dPtr + dOff, zBase + sl * sliceElems, 0, rows2d);
+          }
+          return;
+        }
+      }
+    }
+  }
+#endif
 
   const bool useAvx2F32 =
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))

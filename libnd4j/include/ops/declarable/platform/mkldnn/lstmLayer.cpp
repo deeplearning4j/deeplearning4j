@@ -1328,11 +1328,62 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
       (!wrTrans && tileC > 0 && numTiles > 0 && sL >= 4 && nOut * fourOut <= 2 * 1024 * 1024);
   const size_t packedDirStride =
       usePackedWr ? (static_cast<size_t>(numTiles) * static_cast<size_t>(nOut) * static_cast<size_t>(tileC)) : 0;
+  const size_t packedNeed = static_cast<size_t>(dirDim) * packedDirStride;
+  float* wrPackedBase = nullptr;
+  bool needPackWr = false;
   if (usePackedWr) {
-    const size_t packedNeed = static_cast<size_t>(dirDim) * packedDirStride;
-    if (s_wrPacked.size() < packedNeed) s_wrPacked.resize(packedNeed);
+    const bool wrIsConst = (Wr->dataBuffer() != nullptr && Wr->dataBuffer()->isConstant);
+    if (wrIsConst) {
+      struct LstmPackedWrCacheKey_ {
+        const float* ptr;
+        const void* db;
+        int dirDim;
+        sd::LongType nOut;
+        sd::LongType fourOut;
+        sd::LongType tileC;
+        uint32_t fp0, fp1, fp2, fp3;
+        bool operator==(const LstmPackedWrCacheKey_& o) const {
+          return ptr == o.ptr && db == o.db && dirDim == o.dirDim && nOut == o.nOut && fourOut == o.fourOut &&
+                 tileC == o.tileC && fp0 == o.fp0 && fp1 == o.fp1 && fp2 == o.fp2 && fp3 == o.fp3;
+        }
+      };
+      struct LstmPackedWrCacheEntry_ {
+        LstmPackedWrCacheKey_ key;
+        std::vector<float> data;
+      };
+      auto bitsOf = [](float v) -> uint32_t {
+        uint32_t b = 0;
+        std::memcpy(&b, &v, sizeof(b));
+        return b;
+      };
+      const sd::LongType totalWrElems = static_cast<sd::LongType>(dirDim) * nOut * fourOut;
+      const LstmPackedWrCacheKey_ key{
+          wrBase, Wr->dataBuffer(), dirDim, nOut, fourOut, tileC,
+          bitsOf(wrBase[0]),
+          bitsOf(wrBase[totalWrElems / 3]),
+          bitsOf(wrBase[(2 * totalWrElems) / 3]),
+          bitsOf(wrBase[totalWrElems - 1])};
+      static thread_local std::vector<LstmPackedWrCacheEntry_> tlWrCache;
+      bool hit = false;
+      for (auto& e : tlWrCache) {
+        if (e.key == key && e.data.size() >= packedNeed) {
+          wrPackedBase = e.data.data();
+          hit = true;
+          break;
+        }
+      }
+      if (!hit) {
+        if (tlWrCache.size() >= 32) tlWrCache.erase(tlWrCache.begin());
+        tlWrCache.push_back(LstmPackedWrCacheEntry_{key, std::vector<float>(packedNeed)});
+        wrPackedBase = tlWrCache.back().data.data();
+        needPackWr = true;
+      }
+    } else {
+      if (s_wrPacked.size() < packedNeed) s_wrPacked.resize(packedNeed);
+      wrPackedBase = s_wrPacked.data();
+      needPackWr = true;
+    }
   }
-  float* wrPackedBase = usePackedWr ? s_wrPacked.data() : nullptr;
 
   auto runGateUpdateDir = [&](int d, sd::LongType step, bool skipRec) {
     const bool reverse = (directionMode == 1) || (directionMode >= 2 && d == 1);
@@ -1494,7 +1545,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
                     false
 #endif
     };
-    if (usePackedWr) {
+    if (needPackWr) {
       bool ranPack = false;
       if (totalWorkers > 1) {
         ranPack = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, packWaveFn, &rctx);
@@ -1540,7 +1591,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
                       false
 #endif
       };
-      if (usePackedWr) {
+      if (needPackWr) {
         bool ranPack = false;
         if (workersPerDir > 1) {
           ranPack = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, packWaveFn, &rctx);
