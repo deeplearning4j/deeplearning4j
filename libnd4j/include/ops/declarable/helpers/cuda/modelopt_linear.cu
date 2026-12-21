@@ -1912,6 +1912,306 @@ static bool modelOptLinearNvfp4Lt(LaunchContext* context, NDArray* x, NDArray* w
   }
 }
 
+// ─── Wave 29: Native cuBLASLt FP8 W8A8 (per-token + per-channel OUTER_VEC_32F) prefill ─
+// Dynamically quantizes dense BF16/HALF prefill activations X [M, K] per-token to
+// CUDA_R_8F_E4M3 in one fused kernel (one 256-thread block per row, hardware
+// cvt.rn.satfinite.e4m3x2.f32 on sm_89+) and dispatches one cuBLASLt FP8 Tensor Core
+// GEMM using CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F (zero weight-scale copy for
+// per-channel FP8-WO; broadcasts per-tensor scalar into scratch when scaleStride == 0).
+// All temporaries + up to 32 MiB cuBLASLt workspace reuse the existing capture-safe
+// prefill scratch slab (zero extra VRAM). Controlled by ND4J_MODELOPT_FP8_PREFILL_W8A8:
+//   unset / auto : enabled on sm_100+ (Blackwell) for prefill rows >= 512
+//   "0" / "off"  : disabled (always use exact W8A16 BF16/FP16 path)
+//   "1" / "on"   : enabled on sm_89+ for rows >= 16 (allows RTX 4090 / unit testing)
+static int modelOptFp8PrefillW8a8Mode() {
+  static const int mode = []() -> int {
+    const char* env = std::getenv("ND4J_MODELOPT_FP8_PREFILL_W8A8");
+    if (env == nullptr || env[0] == '\0') return 2;  // auto: sm_100+ & rows >= 512
+    if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+        (env[0] == 'o' && env[1] == 'f')) {
+      return 0;
+    }
+    return 1;  // explicit enable: sm_89+ & rows >= 16
+  }();
+  return mode;
+}
+
+static SD_DEVICE SD_INLINE uint16_t moFloat2ToE4m3x2(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t packed = 0u;
+  asm("{cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;}" : "=h"(packed) : "f"(lo), "f"(hi));
+  return packed;
+#else
+  auto cvt1 = [](float v) -> uint8_t {
+    if (!isfinite(v)) return 0u;
+    const float a = fabsf(v);
+    const uint8_t mag = modelOptEncodeE4m3Pos(a > 448.0f ? 448.0f : a);
+    return (mag != 0u && v < 0.0f) ? static_cast<uint8_t>(mag | 0x80u) : mag;
+  };
+  return static_cast<uint16_t>(cvt1(lo)) | (static_cast<uint16_t>(cvt1(hi)) << 8);
+#endif
+}
+
+template <typename X>
+SD_KERNEL static void modelOptQuantizeXToFp8PerTokenKernel(const X* __restrict__ x,
+                                                           const float* __restrict__ wScale, LongType scaleStride,
+                                                           LongType columns, float* __restrict__ wScaleBroadcastOut,
+                                                           uint8_t* __restrict__ xFp8Out,
+                                                           float* __restrict__ xRowScaleOut, LongType rows,
+                                                           LongType depth) {
+  static_assert(sizeof(X) == 2, "FP8 W8A8 prefill requires 2-byte BF16/HALF activations");
+  // Fused on-stream weight-scale validation (and scalar->vector broadcast for per-tensor FP8-WO).
+  const LongType globalTid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType globalStride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  if (scaleStride == 0) {
+    const float s = modelOptScaleChecked(wScale[0]);
+    if (wScaleBroadcastOut != nullptr) {
+      for (LongType c = globalTid; c < columns; c += globalStride) {
+        wScaleBroadcastOut[c] = s;
+      }
+    }
+  } else {
+    for (LongType c = globalTid; c < columns; c += globalStride) {
+      (void)modelOptScaleChecked(wScale[c * scaleStride]);
+    }
+  }
+
+  const LongType vecsPerRow = depth / 8;
+  const auto* xVec = reinterpret_cast<const uint4*>(x);
+  auto* fp8Vec = reinterpret_cast<uint2*>(xFp8Out);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int numWarps = static_cast<int>(blockDim.x + 31) >> 5;
+  __shared__ float warpMax[32];
+  __shared__ float sInvRowScale;
+
+  for (LongType r = static_cast<LongType>(blockIdx.x); r < rows; r += static_cast<LongType>(gridDim.x)) {
+    const LongType rowVecBase = r * vecsPerRow;
+    float localMax = 0.0f;
+    for (LongType i = tid; i < vecsPerRow; i += static_cast<int>(blockDim.x)) {
+      const uint4 raw = xVec[rowVecBase + i];
+      alignas(16) X hvals[8];
+      *reinterpret_cast<uint4*>(hvals) = raw;
+      #pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const float a = fabsf(static_cast<float>(hvals[k]));
+        if (isfinite(a) && a > localMax) localMax = a;
+      }
+    }
+
+    const unsigned int mask = 0xFFFFFFFFu;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+      const float other = __shfl_down_sync(mask, localMax, offset);
+      if (other > localMax) localMax = other;
+    }
+    if (lane == 0) warpMax[warp] = localMax;
+    __syncthreads();
+    if (warp == 0) {
+      float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+      #pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, bMax, offset);
+        if (other > bMax) bMax = other;
+      }
+      if (lane == 0) {
+        const float rowScale = (bMax > 0.0f && isfinite(bMax)) ? (bMax / 448.0f) : 1.0f;
+        xRowScaleOut[r] = rowScale;
+        sInvRowScale = (bMax > 0.0f && isfinite(bMax)) ? (448.0f / bMax) : 0.0f;
+      }
+    }
+    __syncthreads();
+
+    const float invScale = sInvRowScale;
+    for (LongType i = tid; i < vecsPerRow; i += static_cast<int>(blockDim.x)) {
+      const uint4 raw = xVec[rowVecBase + i];
+      alignas(16) X hvals[8];
+      *reinterpret_cast<uint4*>(hvals) = raw;
+      const uint16_t p0 = moFloat2ToE4m3x2(static_cast<float>(hvals[0]) * invScale,
+                                           static_cast<float>(hvals[1]) * invScale);
+      const uint16_t p1 = moFloat2ToE4m3x2(static_cast<float>(hvals[2]) * invScale,
+                                           static_cast<float>(hvals[3]) * invScale);
+      const uint16_t p2 = moFloat2ToE4m3x2(static_cast<float>(hvals[4]) * invScale,
+                                           static_cast<float>(hvals[5]) * invScale);
+      const uint16_t p3 = moFloat2ToE4m3x2(static_cast<float>(hvals[6]) * invScale,
+                                           static_cast<float>(hvals[7]) * invScale);
+      fp8Vec[rowVecBase + i] = make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                                          static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+    }
+    __syncthreads();
+  }
+}
+
+template <typename Z>
+SD_KERNEL static void modelOptApplyOuterScaleKernel(const float* __restrict__ fp32Strip,
+                                                    const float* __restrict__ xRowScale,
+                                                    const float* __restrict__ wColScale, Z* __restrict__ zOut,
+                                                    LongType outLd, LongType colStart, LongType rows,
+                                                    LongType stripCols) {
+  const LongType totalVec4 = (rows * stripCols) / 4;
+  const LongType vec4PerRow = stripCols / 4;
+  const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const auto* inVec = reinterpret_cast<const float4*>(fp32Strip);
+  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalVec4; idx += stride) {
+    const LongType r = idx / vec4PerRow;
+    const LongType c4 = (idx % vec4PerRow) * 4;
+    const float xs = xRowScale[r];
+    const float4 v = inVec[idx];
+    const float4 ws = *reinterpret_cast<const float4*>(wColScale + colStart + c4);
+    const LongType outOff = r * outLd + colStart + c4;
+    if constexpr (sizeof(Z) == 2) {
+      alignas(8) Z out4[4];
+      out4[0] = static_cast<Z>(v.x * xs * ws.x);
+      out4[1] = static_cast<Z>(v.y * xs * ws.y);
+      out4[2] = static_cast<Z>(v.z * xs * ws.z);
+      out4[3] = static_cast<Z>(v.w * xs * ws.w);
+      *reinterpret_cast<uint2*>(zOut + outOff) = *reinterpret_cast<const uint2*>(out4);
+    } else {
+      const float4 out4 = make_float4(v.x * xs * ws.x, v.y * xs * ws.y, v.z * xs * ws.z, v.w * xs * ws.w);
+      *reinterpret_cast<float4*>(zOut + outOff) = out4;
+    }
+  }
+}
+
+template <typename X>
+static bool modelOptLinearFp8W8a8LtTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* z,
+                                          const cudaDeviceProp& prop, bool capturing) {
+  const LongType depth = x->sizeAt(-1);
+  const LongType rows = x->lengthOf() / depth;
+  const LongType columns = w->sizeAt(0);
+  if (rows <= 0 || columns <= 0 || depth <= 0) return false;
+  if ((depth % kModelOptLtAlignment) != 0 || (columns % kModelOptLtAlignment) != 0) return false;
+  if ((columns * static_cast<LongType>(z->sizeOfT())) % kModelOptLtAlignment != 0) return false;
+  if (!shape::isDenseRowMajor(x->shapeInfo()) || !shape::isDenseRowMajor(w->shapeInfo()) ||
+      !shape::isDenseRowMajor(z->shapeInfo())) {
+    return false;
+  }
+  if (scale->ordering() != 'c' || scale->ews() != 1) return false;
+  if (reinterpret_cast<uintptr_t>(x->specialBuffer()) % kModelOptLtAlignment != 0 ||
+      reinterpret_cast<uintptr_t>(w->specialBuffer()) % kModelOptLtAlignment != 0 ||
+      reinterpret_cast<uintptr_t>(z->specialBuffer()) % kModelOptLtAlignment != 0) {
+    return false;
+  }
+  const LongType scaleStride = modelOptFp8ScaleChannelStride(scale->shapeInfo());
+  if (scaleStride != 0 && scaleStride != 1) return false;
+  if (scaleStride == 1 && (reinterpret_cast<uintptr_t>(scale->specialBuffer()) % kModelOptLtAlignment) != 0) {
+    return false;
+  }
+
+  auto* stream = context->getCudaStream();
+  const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
+  if (slab.ptr == nullptr || slab.bytes <= 4096) return false;
+
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  const size_t xFp8Bytes = align256(static_cast<size_t>(rows) * static_cast<size_t>(depth));
+  const size_t xRowScaleBytes = align256(static_cast<size_t>(rows) * sizeof(float));
+  const size_t wScaleBroadcastBytes =
+      scaleStride == 0 ? align256(static_cast<size_t>(columns) * sizeof(float)) : 0ULL;
+  constexpr size_t kMinLtWsBytes = 4ULL * 1024ULL * 1024ULL;
+  constexpr size_t kMaxLtWsBytes = 32ULL * 1024ULL * 1024ULL;
+  const size_t usableBytes = slab.bytes - 256ULL;
+  const size_t dataBytes = xFp8Bytes + xRowScaleBytes + wScaleBroadcastBytes;
+  if (dataBytes + kMinLtWsBytes > usableBytes) return false;
+  const size_t availWsBytes = (usableBytes - dataBytes) & ~static_cast<size_t>(255);
+  const size_t ltWorkspaceBytes = availWsBytes < kMaxLtWsBytes ? availWsBytes : kMaxLtWsBytes;
+
+  auto* base = static_cast<char*>(slab.ptr);
+  auto* xFp8Ptr = reinterpret_cast<uint8_t*>(base);
+  auto* xRowScalePtr = reinterpret_cast<float*>(base + xFp8Bytes);
+  auto* wScaleBroadcastPtr =
+      scaleStride == 0 ? reinterpret_cast<float*>(base + xFp8Bytes + xRowScaleBytes) : nullptr;
+  void* ltWorkspacePtr = base + dataBytes;
+
+  const auto* wScaleSrcPtr = static_cast<const float*>(scale->specialBuffer());
+  const float* wColScalePtr = scaleStride == 0 ? wScaleBroadcastPtr : wScaleSrcPtr;
+  const unsigned int threads = 256;
+  const unsigned int blocks = rows < 4096 ? static_cast<unsigned int>(rows) : 4096u;
+  modelOptQuantizeXToFp8PerTokenKernel<X><<<blocks, threads, 0, *stream>>>(
+      static_cast<const X*>(x->specialBuffer()), wScaleSrcPtr, scaleStride, columns, wScaleBroadcastPtr, xFp8Ptr,
+      xRowScalePtr, rows, depth);
+
+  // Tier 1 (Blackwell sm_100+): zero-epilogue OUTER_VEC_32F directly into z.
+  if (prop.major >= 10 &&
+      MmulHelper::ltMatmulFp8OuterVec(context, xFp8Ptr, w->specialBuffer(), z->specialBuffer(), xRowScalePtr,
+                                      wColScalePtr, rows, columns, depth, z->dataType(), ltWorkspacePtr,
+                                      ltWorkspaceBytes)) {
+    return true;
+  }
+
+  // Tier 2 (Universal sm_89+ fallback): standard FP8xFP8 -> FP32 cuBLASLt strip GEMM +
+  // coalesced outer-scale epilogue (xRowScale[r] * wColScale[c] -> z).
+  const size_t wsForTier2 = std::min(static_cast<size_t>(16ULL * 1024ULL * 1024ULL), ltWorkspaceBytes);
+  if (dataBytes + wsForTier2 + 4096ULL > usableBytes) return false;
+  const size_t fp32RegionBytes = (usableBytes - dataBytes - wsForTier2) & ~static_cast<size_t>(255);
+  const size_t bytesPerCol = static_cast<size_t>(rows) * sizeof(float);
+  LongType maxStripCols = static_cast<LongType>(fp32RegionBytes / bytesPerCol);
+  maxStripCols = (maxStripCols / kModelOptLtAlignment) * kModelOptLtAlignment;
+  if (maxStripCols < kModelOptLtAlignment) return false;
+  if (maxStripCols > columns) maxStripCols = columns;
+
+  auto* fp32StripPtr = reinterpret_cast<float*>(base + dataBytes + wsForTier2);
+  const auto* wBase = static_cast<const uint8_t*>(w->specialBuffer());
+  const unsigned int maxEpiBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 8;
+
+  for (LongType colStart = 0; colStart < columns; colStart += maxStripCols) {
+    const LongType stripCols = std::min(maxStripCols, columns - colStart);
+    const void* wStripPtr = wBase + static_cast<size_t>(colStart) * static_cast<size_t>(depth);
+    if (!MmulHelper::ltMatmulFp8RawFp32(context, xFp8Ptr, wStripPtr, fp32StripPtr, rows, stripCols, depth,
+                                        ltWorkspacePtr, wsForTier2)) {
+      if (colStart == 0) return false;
+      THROW_EXCEPTION("ModelOpt FP8-WO W8A8 Tier-2 cuBLASLt failed mid-strip");
+    }
+    const LongType totalVec4 = (rows * stripCols) / 4;
+    const LongType neededBlocks = (totalVec4 + threads - 1) / threads;
+    const unsigned int epiBlocks =
+        neededBlocks < maxEpiBlocks ? static_cast<unsigned int>(neededBlocks) : maxEpiBlocks;
+    if (z->dataType() == DataType::BFLOAT16) {
+      modelOptApplyOuterScaleKernel<bfloat16><<<epiBlocks, threads, 0, *stream>>>(
+          fp32StripPtr, xRowScalePtr, wColScalePtr, static_cast<bfloat16*>(z->specialBuffer()), columns, colStart,
+          rows, stripCols);
+    } else if (z->dataType() == DataType::HALF) {
+      modelOptApplyOuterScaleKernel<float16><<<epiBlocks, threads, 0, *stream>>>(
+          fp32StripPtr, xRowScalePtr, wColScalePtr, static_cast<float16*>(z->specialBuffer()), columns, colStart,
+          rows, stripCols);
+    } else if (z->dataType() == DataType::FLOAT32) {
+      modelOptApplyOuterScaleKernel<float><<<epiBlocks, threads, 0, *stream>>>(
+          fp32StripPtr, xRowScalePtr, wColScalePtr, static_cast<float*>(z->specialBuffer()), columns, colStart, rows,
+          stripCols);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename Format>
+static bool modelOptLinearFp8W8a8Lt(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* z,
+                                    const cudaDeviceProp& prop, bool capturing) {
+  if constexpr (!std::is_same<Format, ModelOptFp8WeightOnly>::value) {
+    return false;
+  } else {
+    if (zluda::isZludaRuntimeAvailable()) return false;
+    const int mode = modelOptFp8PrefillW8a8Mode();
+    if (mode == 0) return false;
+    if (mode == 2 && prop.major < 10) return false;
+    if (mode == 1 && (prop.major < 8 || (prop.major == 8 && prop.minor < 9))) return false;
+    const LongType depth = x->sizeAt(-1);
+    const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
+    const LongType minRows = mode == 1 ? 16 : 512;
+    if (rows < minRows) return false;
+    const DataType zType = z->dataType();
+    if (zType != DataType::BFLOAT16 && zType != DataType::HALF && zType != DataType::FLOAT32) return false;
+    if (x->dataType() == DataType::BFLOAT16) {
+      return modelOptLinearFp8W8a8LtTyped_<bfloat16>(context, x, w, scale, z, prop, capturing);
+    }
+    if (x->dataType() == DataType::HALF) {
+      return modelOptLinearFp8W8a8LtTyped_<float16>(context, x, w, scale, z, prop, capturing);
+    }
+    return false;
+  }
+}
+
 // The tensor-core routes each format tries ahead of the native kernels.
 template <typename Format>
 struct ModelOptTensorCores;
@@ -2002,20 +2302,24 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
   const bool allowTensorCores = !BlasHelper::delegationOff();
   bool nvfp4Lt = false;
+  bool fp8W8a8Lt = false;
   bool fusedPrefill = false;
   bool dequantLt = false;
   if constexpr (Route::kDequantLtPrefill) {
     if (allowTensorCores && rows > Route::kWeightOnlyRows) {
       nvfp4Lt = modelOptLinearNvfp4Lt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
       if (!nvfp4Lt) {
+        fp8W8a8Lt = modelOptLinearFp8W8a8Lt<Format>(context, x, w, scale, z, prop, capturing);
+      }
+      if (!nvfp4Lt && !fp8W8a8Lt) {
         fusedPrefill = modelOptLinearFusedPrefill<Format>(context, x, w, scale, secondScale, z, prop);
       }
-      if (!nvfp4Lt && !fusedPrefill) {
+      if (!nvfp4Lt && !fp8W8a8Lt && !fusedPrefill) {
         dequantLt = modelOptLinearDequantLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
       }
     }
   }
-  const bool weightOnly = !nvfp4Lt && !fusedPrefill && !dequantLt && allowTensorCores &&
+  const bool weightOnly = !nvfp4Lt && !fp8W8a8Lt && !fusedPrefill && !dequantLt && allowTensorCores &&
                           (Route::kDequantLtPrefill || rows <= Route::kWeightOnlyRows) &&
                           WeightOnlyGemm::isAdmitted(Route::kWeightOnly, x, w, scale, z);
   bool scaledGemm = false;
@@ -2040,12 +2344,14 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   }
   DSP_DIAG(BACKEND, "ModelOpt %s linear path=%s rows=%lld columns=%lld depth=%lld", Format::kName,
            nvfp4Lt ? "nvfp4-cublaslt"
-                   : fusedPrefill ? "fused-prefill-mma"
-                                  : dequantLt ? "dequant-cublaslt"
-                                              : weightOnly ? "weight-only-mma" : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
+                   : fp8W8a8Lt ? "fp8-w8a8-cublaslt"
+                               : fusedPrefill ? "fused-prefill-mma"
+                                              : dequantLt ? "dequant-cublaslt"
+                                                          : weightOnly ? "weight-only-mma"
+                                                                       : scaledGemm ? "cublaslt" : tiled ? "tiled" : "general",
            static_cast<long long>(rows), static_cast<long long>(w->sizeAt(0)), static_cast<long long>(depth));
-  if (nvfp4Lt || fusedPrefill || dequantLt) {
-    // Already launched via native NVFP4 cuBLASLt, fused prefill MMA, or dequant-cublaslt above.
+  if (nvfp4Lt || fp8W8a8Lt || fusedPrefill || dequantLt) {
+    // Already launched via native NVFP4/FP8-W8A8 cuBLASLt, fused prefill MMA, or dequant-cublaslt above.
   } else if (weightOnly) {
     WeightOnlyGemm::run(context, Route::kWeightOnly, x, w, scale, secondScale, z);
   } else if (!scaledGemm) {

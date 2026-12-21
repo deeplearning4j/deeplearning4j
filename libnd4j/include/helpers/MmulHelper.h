@@ -339,6 +339,29 @@ class SD_LIB_EXPORT MmulHelper {
                             LongType rows, LongType columns, LongType depth,
                             DataType outputType, const float* alphaDevice, const float* betaDeviceZero,
                             void* workspace, size_t workspaceBytes);
+
+  /**
+   * Native FP8 (E4M3FN) W8A8 GEMM with per-channel (W) + per-token (X) FP32 outer-vector
+   * scaling through cuBLASLt (CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F):
+   *   z[rows, columns] = diag(xRowScale) . (xFp8 . wFp8^T) . diag(wColScale)
+   * xFp8 [rows, depth] and wFp8 [columns, depth] are dense row-major CUDA_R_8F_E4M3.
+   * xRowScale [rows] and wColScale [columns] are device FP32 vectors. workspace is
+   * caller-provided (capture-safe). Returns false without launching when unavailable.
+   */
+  static bool ltMatmulFp8OuterVec(LaunchContext* context, const void* xFp8, const void* wFp8, void* z,
+                                  const float* xRowScale, const float* wColScale,
+                                  LongType rows, LongType columns, LongType depth,
+                                  DataType outputType, void* workspace, size_t workspaceBytes);
+
+  /**
+   * Unscaled native FP8 (E4M3FN) GEMM into FP32 output through cuBLASLt (works on all sm_89+):
+   *   zFp32[rows, columns] = xFp8[rows, depth] . wFp8[columns, depth]^T
+   * Used as the universal fallback when OUTER_VEC_32F is unavailable on the current GPU,
+   * followed by a fused per-token * per-channel FP32 scaling epilogue into the final output.
+   */
+  static bool ltMatmulFp8RawFp32(LaunchContext* context, const void* xFp8, const void* wFp8, float* zFp32,
+                                 LongType rows, LongType columns, LongType depth,
+                                 void* workspace, size_t workspaceBytes);
 #endif
 
 #ifndef __JAVACPP_HACK__
