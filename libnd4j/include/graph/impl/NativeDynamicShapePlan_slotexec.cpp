@@ -4827,12 +4827,20 @@ Status NativeDynamicShapePlan::executeSlot(
     if (chainLength > MAX_FUSED_CHAIN) {
       DSP_DIAG(EXECUTE, "fused chain at head step=%d has %d members; chain metadata holds at most %d",
                stepIdx, chainLength, MAX_FUSED_CHAIN);
+      recordPlanFailureIfMissing(
+          Status::BAD_INPUT,
+          "fused chain at head slot " + std::to_string(stepIdx) + " (" + slot.ident.opName +
+              ") has " + std::to_string(chainLength) + " members (max " + std::to_string(MAX_FUSED_CHAIN) + ")");
       return Status::BAD_INPUT;
     }
     for (int ci = 0; ci < chainLength; ci++) {
       const int chainSlotIdx = slot.fusedChain.fusedChainSlots[ci];
       if (chainSlotIdx < 0 || chainSlotIdx >= numSlots_ || slots_[chainSlotIdx].wiring.numOutputs < 1) {
         DSP_DIAG(EXECUTE, "invalid fused chain slot %d at member %d for head step=%d", chainSlotIdx, ci, stepIdx);
+        recordPlanFailureIfMissing(
+            Status::BAD_INPUT,
+            "invalid fused chain slot " + std::to_string(chainSlotIdx) + " at member " + std::to_string(ci) +
+                " for head slot " + std::to_string(stepIdx) + " (" + slot.ident.opName + ")");
         return Status::BAD_INPUT;
       }
     }
@@ -4857,6 +4865,10 @@ Status NativeDynamicShapePlan::executeSlot(
     if (primaryInput == nullptr) {
       DSP_DIAG_SLOT(EXECUTE, stepIdx, "NULL fused head input for slot %d (%s), primarySrcIdx=%d",
                 stepIdx, slot.ident.opName.c_str(), primarySrcIdx);
+      recordPlanFailureIfMissing(
+          Status::BAD_INPUT,
+          "NULL fused chain primary input for slot " + std::to_string(stepIdx) + " (" +
+              slot.ident.opName + "), primarySrcIdx=" + std::to_string(primarySrcIdx));
       return Status::BAD_INPUT;
     }
 
@@ -4925,6 +4937,11 @@ Status NativeDynamicShapePlan::executeSlot(
     const int lastOutputSlotIdx = slots_[lastSlotIdx].wiring.outputSlotIndices[0];
     if (lastOutputSlotIdx < 0 || lastOutputSlotIdx >= totalOutputSlots_) {
       DSP_DIAG(EXECUTE, "invalid output slot index for fused chain tail slot %d", lastSlotIdx);
+      recordPlanFailureIfMissing(
+          Status::BAD_INPUT,
+          "invalid output slot index " + std::to_string(lastOutputSlotIdx) +
+              " for fused chain tail slot " + std::to_string(lastSlotIdx) + " (head " +
+              std::to_string(stepIdx) + ")");
       return Status::BAD_INPUT;
     }
 

@@ -1962,6 +1962,13 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
       viewShapeInfo = ConstantShapeHelper::getInstance().createFromExisting(cand);
     }
     if (viewShapeInfo == nullptr) return false;
+    // Mark the interned descriptor with ARRAY_IS_VIEW so newView->isView() is true
+    // (NDArray's borrowed-DataBuffer constructor does not set ARRAY_IS_VIEW itself;
+    // without it, fast ownership tracking classifies views as SLOT_OWNED).
+    auto* viewShapeBuf = ConstantShapeHelper::getInstance().bufferForShapeInfoWithView(
+        const_cast<LongType*>(viewShapeInfo));
+    if (viewShapeBuf == nullptr || viewShapeBuf->primary() == nullptr) return false;
+    viewShapeInfo = viewShapeBuf->primary();
 
     NDArray* newView = new NDArray(in0->dataBuffer(), const_cast<LongType*>(viewShapeInfo),
                                    LaunchContext::defaultContext(), absOffset);
@@ -3248,6 +3255,7 @@ struct SegmentTopologyCacheEntry {
   // SOURCE_VARIABLE detection in executeSegmentEmulatedReplay(): avoids allocating
   // O(numExt) scratch vectors and sorting per-segment indices 182x per decode token.
   bool funcSnapshotWiringValid = false;
+  bool funcSnapshotFrozenDone = false;
   bool funcSnapshotHasVariableExt = false;
   std::vector<std::pair<int, int>> funcExtBindings;  // (externalIndex, sourceType)
   std::vector<int> funcCrossSegIndices;
@@ -7017,16 +7025,18 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // Piper), pin cross-segment inputs/outputs of capturable EMULATED_REPLAY segments
   // in CpuReclaimPlanCache while still reclaiming strictly-internal uncolored
   // intermediates and all non-capturable dynamic segment intermediates.
+  const bool hasActiveGraphBackends = !getGraphBackendCandidates().empty();
   const bool planTargetsReplay =
       graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
       graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
   const bool pinEmulatedCrossSegForReplay =
-      runtimeCompilationAllowed_ && planTargetsReplay && planLifecycle_.isInFrozenOrReplayState();
+      (runtimeCompilationAllowed_ || hasActiveGraphBackends) &&
+      planTargetsReplay && planLifecycle_.isInFrozenOrReplayState();
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
-       !runtimeCompilationAllowed_ ||
-       (executeCount_ == 0 && getGraphBackendCandidates().empty()) ||
+       (!runtimeCompilationAllowed_ && !hasActiveGraphBackends) ||
+       (executeCount_ == 0 && !hasActiveGraphBackends) ||
        (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed || !seg.def.isCapturable)));
@@ -7046,7 +7056,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
     const int planPhaseVal = static_cast<int>(planLifecycle_.phase);
     const int execModeKey =
-        (static_cast<int>(graphExecutionMode_) << 1) | (runtimeCompilationAllowed_ ? 1 : 0);
+        (static_cast<int>(graphExecutionMode_) << 2) |
+        (runtimeCompilationAllowed_ ? 2 : 0) |
+        (hasActiveGraphBackends ? 1 : 0);
     const bool isFirstExec = (executeCount_ == 0);
     auto& cache = tlCpuReclaimPlanCache;
     const GraphSegment* segDataPtr = segments_.empty() ? nullptr : segments_.data();
@@ -7097,7 +7109,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
       const bool pinFusedChainForReplay =
-          runtimeCompilationAllowed_ &&
+          (runtimeCompilationAllowed_ || hasActiveGraphBackends) &&
           graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
           graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY;
       for (int s = 0; s < numSlots_; ++s) {
@@ -7468,12 +7480,16 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   auto executeCpuSlotWithFastPaths = [&](int targetSlotIdx) -> Status {
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
     NativeSlot& slot = slots_[targetSlotIdx];
-    // In graph-compiled modes (jitMode=graph/auto), let exec=0 warmup run executeSlot() so
-    // shapeCache.valid, cachedInputShapes, and contextPool_ are fully populated before phaseFreeze().
-    // In jitMode=off (JitMode::NONE) / GEM_SLOT_BY_SLOT or once frozen/replaying/exec>=1, run inline directly.
+    // In graph-compiled modes (including backends like Android NNAPI that resolve
+    // even when runtimeCompilationAllowed_ is false), let exec=0 warmup run executeSlot()
+    // so shapeCache.valid, cachedInputShapes, cachedOutputShapes, and contextPool_ are
+    // fully populated before phaseFreeze(). In pure no-backend / GEM_SLOT_BY_SLOT modes
+    // or once frozen/replaying/exec>=1, run inline directly.
+    const bool noGraphCompileInline =
+        graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
     const bool cpuInlineViewMetaEligible =
-        (!runtimeCompilationAllowed_ ||
-         graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+        (noGraphCompileInline ||
          planLifecycle_.isInFrozenOrReplayState() ||
          executeCount_ >= 1) &&
         !streamIsCapturing &&
@@ -8451,9 +8467,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (!startIsConv && !startIsLeaky && !startIsAdd) return false;
 
     // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
-    // (jitMode=off, GEM_SLOT_BY_SLOT, or CPU/ARM64 builds without a graph backend candidate).
-    const bool noGraphCompile = !runtimeCompilationAllowed_ ||
-                                graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+    // (GEM_SLOT_BY_SLOT, or builds/modes with no resolvable graph backend candidate).
+    const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                                 getGraphBackendCandidates().empty();
     if (executeCount_ == 0 && !noGraphCompile) {
       return false;
@@ -8925,8 +8940,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // ARM64 Pi 4B builds fuse all 9..14 AdaIN ops into a single L1-resident AVX2/NEON pass.
   auto tryRunSbsFusedNormEpilogue = [&](int sMean, int maxAllowedSlots, int* outConsumedSlots, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
-    const bool noGraphCompile = !runtimeCompilationAllowed_ ||
-                                graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+    const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                                 getGraphBackendCandidates().empty();
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
         maxAllowedSlots < 5 || sMean < seg.def.startSlot || sMean + 4 > seg.def.endSlot ||
@@ -11086,14 +11100,16 @@ Status buildFunctionalReplayPointerSnapshot(
     std::vector<FunctionalReplayPointerBinding>* bindings,
     SegmentTopologyCacheEntry* topoCache = nullptr,
     const int* requestedOutputs = nullptr,
-    int numRequestedOutputs = 0) {
+    int numRequestedOutputs = 0,
+    bool frozenConstDone = false) {
   if (bindings == nullptr || slots == nullptr || numSlots < 0 ||
       numExt < 0 || totalOutputSlots < 0) {
     return Status::BAD_INPUT;
   }
 
   bindings->clear();
-  if (topoCache != nullptr && topoCache->funcSnapshotWiringValid) {
+  if (topoCache != nullptr && topoCache->funcSnapshotWiringValid &&
+      topoCache->funcSnapshotFrozenDone == frozenConstDone) {
     bindings->reserve(topoCache->funcExtBindings.size() +
                       topoCache->funcCrossSegIndices.size() +
                       topoCache->funcProducedOutputIndices.size());
@@ -11124,6 +11140,7 @@ Status buildFunctionalReplayPointerSnapshot(
 
   std::vector<int> externalIndices;
   std::vector<int> externalTypes(static_cast<size_t>(numExt), -1);
+  std::vector<int> segInternalProduced;
   std::vector<int> allProducedOutputIndices;
   std::vector<int> crossSegmentIndices;
 
@@ -11137,10 +11154,19 @@ Status buildFunctionalReplayPointerSnapshot(
       if (outputIndex < 0 || outputIndex >= totalOutputSlots) {
         return Status::BAD_GRAPH;
       }
-      allProducedOutputIndices.push_back(outputIndex);
+      segInternalProduced.push_back(outputIndex);
+      // Dead frozen-constant intermediates have their outputSlots_ explicitly
+      // released and nulled by detectFrozenConstants(); nothing live reads them.
+      if (!slot.deadFrozenIntermediate) {
+        allProducedOutputIndices.push_back(outputIndex);
+      }
     }
   }
 
+  std::sort(segInternalProduced.begin(), segInternalProduced.end());
+  segInternalProduced.erase(
+      std::unique(segInternalProduced.begin(), segInternalProduced.end()),
+      segInternalProduced.end());
   std::sort(allProducedOutputIndices.begin(), allProducedOutputIndices.end());
   allProducedOutputIndices.erase(
       std::unique(allProducedOutputIndices.begin(), allProducedOutputIndices.end()),
@@ -11149,6 +11175,9 @@ Status buildFunctionalReplayPointerSnapshot(
   for (int slotIndex = seg.def.startSlot;
        slotIndex <= seg.def.endSlot; slotIndex++) {
     const NativeSlot& slot = slots[slotIndex];
+    // Frozen constant slots never execute during replay and never read their inputs
+    // (which may themselves be freed deadFrozenIntermediate slots with null outputSlots_).
+    if (slot.frozenConstantSlot()) continue;
     for (int input = 0; input < slot.wiring.numInputs; input++) {
       int sourceIndex = slot.wiring.inputSourceIndices[input];
       if (sourceIndex < 0) {
@@ -11172,16 +11201,16 @@ Status buildFunctionalReplayPointerSnapshot(
       }
 
       if (sourceIndex >= totalOutputSlots) return Status::BAD_GRAPH;
-      if (!std::binary_search(allProducedOutputIndices.begin(),
-                              allProducedOutputIndices.end(), sourceIndex)) {
+      if (!std::binary_search(segInternalProduced.begin(),
+                              segInternalProduced.end(), sourceIndex)) {
         crossSegmentIndices.push_back(sourceIndex);
       }
     }
   }
 
-  // Only true boundary outputs (requested graph outputs or outputs consumed outside
-  // [startSlot..endSlot]) are SEGMENT_OUTPUT bindings. Strictly segment-internal
-  // intermediates may be reclaimed/pooled mid-segment on CPU.
+  // Only true boundary outputs (requested graph outputs or outputs consumed by a
+  // live slot outside [startSlot..endSlot]) are SEGMENT_OUTPUT bindings. Strictly
+  // segment-internal intermediates may be reclaimed/pooled mid-segment on CPU.
   std::vector<int> producedOutputIndices;
   if (requestedOutputs != nullptr || numRequestedOutputs > 0) {
     std::vector<uint8_t> leavesSegment(static_cast<size_t>(totalOutputSlots), 0);
@@ -11194,6 +11223,7 @@ Status buildFunctionalReplayPointerSnapshot(
     for (int s = 0; s < numSlots; ++s) {
       if (s >= seg.def.startSlot && s <= seg.def.endSlot) continue;
       const NativeSlot& outside = slots[s];
+      if (outside.frozenConstantSlot()) continue;
       for (int i = 0; i < outside.wiring.numInputs; ++i) {
         const int src = outside.wiring.inputSourceIndices[i];
         if (src >= 0 && src < totalOutputSlots) {
@@ -11229,6 +11259,7 @@ Status buildFunctionalReplayPointerSnapshot(
     topoCache->funcSnapshotHasVariableExt = anyVar;
     topoCache->funcCrossSegIndices = crossSegmentIndices;
     topoCache->funcProducedOutputIndices = producedOutputIndices;
+    topoCache->funcSnapshotFrozenDone = frozenConstDone;
     topoCache->funcSnapshotWiringValid = true;
   }
 
@@ -11253,6 +11284,56 @@ Status buildFunctionalReplayPointerSnapshot(
         SOURCE_OP_OUTPUT, false, array));
   }
   return Status::OK;
+}
+
+std::string describeFunctionalPointerSnapshotFailure(
+    const GraphSegment& seg, const char* phase, Status status,
+    const std::vector<FunctionalReplayPointerBinding>& bindings,
+    const NativeSlot* slots, int numSlots) {
+  std::string detail = "functional replay pointer " + std::string(phase) +
+      " failed for seg[" + std::to_string(seg.def.startSlot) + "-" +
+      std::to_string(seg.def.endSlot) + "] status=" + statusName_seg(status) +
+      " (" + std::to_string(static_cast<int>(status)) + ") bindings=" +
+      std::to_string(bindings.size());
+  for (const auto& b : bindings) {
+    const bool hasLiveIdentity =
+        b.array != nullptr && b.shapeInfo != nullptr &&
+        (b.empty || (b.dataBuffer != nullptr &&
+                     (b.primaryBuffer != nullptr || b.specialBuffer != nullptr)));
+    if (b.live && hasLiveIdentity) continue;
+    const char* roleName =
+        b.role == FunctionalReplayPointerRole::EXTERNAL_INPUT ? "EXTERNAL_INPUT"
+        : (b.role == FunctionalReplayPointerRole::CROSS_SEGMENT_INPUT ? "CROSS_SEGMENT_INPUT"
+                                                                      : "SEGMENT_OUTPUT");
+    detail += " firstBad={role=" + std::string(roleName) +
+        " idx=" + std::to_string(b.index) +
+        " live=" + (b.live ? "1" : "0") +
+        " arr=" + (b.array != nullptr ? "ok" : "null") +
+        " shape=" + (b.shapeInfo != nullptr ? "ok" : "null") +
+        " db=" + (b.dataBuffer != nullptr ? "ok" : "null") +
+        " primary=" + (b.primaryBuffer != nullptr ? "ok" : "null") +
+        " special=" + (b.specialBuffer != nullptr ? "ok" : "null") +
+        " empty=" + (b.empty ? "1" : "0");
+    if (b.role != FunctionalReplayPointerRole::EXTERNAL_INPUT && slots != nullptr && b.index >= 0) {
+      for (int s = 0; s < numSlots; ++s) {
+        const auto& sl = slots[s];
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          if (sl.wiring.outputSlotIndices[o] == b.index) {
+            detail += " producerSlot=" + std::to_string(s) + "(" + sl.ident.opName + ")" +
+                " frozen=" + (sl.frozenConstantSlot() ? "1" : "0") +
+                " deadFrozen=" + (sl.deadFrozenIntermediate ? "1" : "0") +
+                " fusedHead=" + (sl.fusedChain.isFusedChainHead ? "1" : "0") +
+                " fusedTail=" + (sl.fusedChain.isFusedChainTail ? "1" : "0");
+            s = numSlots;
+            break;
+          }
+        }
+      }
+    }
+    detail += "}";
+    break;
+  }
+  return detail;
 }
 
 }  // namespace
@@ -11283,8 +11364,27 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKeyPortable(
   // the vector being non-empty only.
   const bool canClassifyExternals = !externalInputIsVariable_.empty();
 
-  for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+  // Exclude strictly segment-internal outputs (produced inside [startSlot..endSlot])
+  // so mid-segment CPU intermediate reclamation never perturbs the segment's
+  // cross-segment input address key or blocks SHAPES_FROZEN -> REPLAYING convergence.
+  std::vector<int> segInternalProduced;
+  const int segSpan = seg.def.endSlot - seg.def.startSlot + 1;
+  if (segSpan > 0) segInternalProduced.reserve(static_cast<size_t>(segSpan));
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
+    const NativeSlot& slot = slots_[s];
+    for (int o = 0; o < slot.wiring.numOutputs; o++) {
+      const int outIdx = slot.wiring.outputSlotIndices[o];
+      if (outIdx >= 0) segInternalProduced.push_back(outIdx);
+    }
+  }
+  std::sort(segInternalProduced.begin(), segInternalProduced.end());
+  segInternalProduced.erase(
+      std::unique(segInternalProduced.begin(), segInternalProduced.end()),
+      segInternalProduced.end());
+
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; s++) {
     NativeSlot& slot = slots_[s];
+    if (slot.frozenConstantSlot()) continue;
     for (int i = 0; i < slot.wiring.numInputs; i++) {
       int srcIdx = slot.wiring.inputSourceIndices[i];
       if (srcIdx < 0) {
@@ -11299,6 +11399,9 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKeyPortable(
         NDArray* extArr = externalInputs[extIdx];
         if (extArr == nullptr) continue;
         mix(reinterpret_cast<uintptr_t>(dspBuffer(extArr)));
+        continue;
+      }
+      if (std::binary_search(segInternalProduced.begin(), segInternalProduced.end(), srcIdx)) {
         continue;
       }
       NDArray* arr = nullptr;
@@ -11870,20 +11973,19 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     Status pointerStatus = buildFunctionalReplayPointerSnapshot(
         seg, slots_, numSlots_, externalArrays, numExt,
         outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo,
-        requestedOutputSlotIndices_, numRequestedOutputs_);
+        requestedOutputSlotIndices_, numRequestedOutputs_, frozenConstantDetectionDone_);
     if (pointerStatus == Status::OK) {
       pointerStatus =
           functionalHandle->validatePointerSnapshotForReplay(
               functionalPointerSnapshot);
     }
     if (pointerStatus != Status::OK) {
+      const std::string detail = describeFunctionalPointerSnapshotFailure(
+          seg, "preflight", pointerStatus, functionalPointerSnapshot, slots_, numSlots_);
       DSP_DIAG(EMULATED_REPLAY,
-               "  ** FUNCTIONAL POINTER PREFLIGHT FAILED: seg[%d-%d] "
-               "status=%s (%d) bindings=%zu",
-               seg.def.startSlot, seg.def.endSlot,
-               statusName_seg(pointerStatus),
-               static_cast<int>(pointerStatus),
-               functionalPointerSnapshot.size());
+               "  ** FUNCTIONAL POINTER PREFLIGHT FAILED: %s",
+               detail.c_str());
+      recordPlanFailureIfMissing(pointerStatus, detail);
       SegmentLifecycle::invalidateSegmentCaptures(
           this, seg, "functional_replay_pointer_preflight_failed");
       return pointerStatus;
@@ -12020,7 +12122,7 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
     Status pointerStatus = buildFunctionalReplayPointerSnapshot(
         seg, slots_, numSlots_, externalArrays, numExt,
         outputSlots_, totalOutputSlots_, &functionalPointerSnapshot, &emulatedTopo,
-        requestedOutputSlotIndices_, numRequestedOutputs_);
+        requestedOutputSlotIndices_, numRequestedOutputs_, frozenConstantDetectionDone_);
     if (pointerStatus == Status::OK) {
       pointerStatus = functionalCaptureStarted
                           ? functionalHandle->publishPointerSnapshot(
@@ -12029,14 +12131,13 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
                                 functionalPointerSnapshot);
     }
     if (pointerStatus != Status::OK) {
+      const std::string detail = describeFunctionalPointerSnapshotFailure(
+          seg, functionalCaptureStarted ? "capture" : "replay",
+          pointerStatus, functionalPointerSnapshot, slots_, numSlots_);
       DSP_DIAG(EMULATED_REPLAY,
-               "  ** FUNCTIONAL POINTER COMMIT FAILED: seg[%d-%d] "
-               "phase=%s status=%s (%d) bindings=%zu",
-               seg.def.startSlot, seg.def.endSlot,
-               functionalCaptureStarted ? "capture" : "replay",
-               statusName_seg(pointerStatus),
-               static_cast<int>(pointerStatus),
-               functionalPointerSnapshot.size());
+               "  ** FUNCTIONAL POINTER COMMIT FAILED: %s",
+               detail.c_str());
+      recordPlanFailureIfMissing(pointerStatus, detail);
       SegmentLifecycle::invalidateSegmentCaptures(
           this, seg,
           functionalCaptureStarted
@@ -12076,7 +12177,8 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   // CROSS_SEGMENT_INPUT and SEGMENT_OUTPUT bindings for this EMULATED_REPLAY segment,
   // retire any cross-segment inputs whose global last use fell within this segment
   // straight into the plan-wide CpuSbsReusePool for immediate reuse by the next segment.
-  if ((!runtimeCompilationAllowed_ || !planLifecycle_.isInFrozenOrReplayState()) &&
+  if (((!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+       !planLifecycle_.isInFrozenOrReplayState() || !seg.def.isCapturable) &&
       tlCpuExecReclaimState.initialized &&
       tlCpuExecReclaimState.planPtr == this &&
       tlCpuExecReclaimState.execCount == executeCount_ &&

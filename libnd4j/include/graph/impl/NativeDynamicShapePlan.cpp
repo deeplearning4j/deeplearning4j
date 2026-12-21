@@ -7994,8 +7994,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     if (allIdentical) {
       lastExternalInputs_ = lastExternalInputsCopy_.data();
       lastNumExternalInputs_ = count;
-      const bool noGraphCompile = !runtimeCompilationAllowed_ ||
-                                  graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+      const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                                   getGraphBackendCandidates().empty();
       for (int e : snap->refreshValueIndices) {
         ExternalInputRecord& record = lastExternalInputRecords_[e];
@@ -8123,8 +8122,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
   }
   lastExternalInputValuePtrs_.assign(count, nullptr);
   lastExternalInputValueCounts_.assign(count, -1);
-  const bool noGraphCompile = !runtimeCompilationAllowed_ ||
-                              graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+  const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
                               getGraphBackendCandidates().empty();
   for (int e = 0; e < count; e++) {
     ExternalInputRecord& record = lastExternalInputRecords_[e];
