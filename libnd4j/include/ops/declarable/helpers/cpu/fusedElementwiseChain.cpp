@@ -292,10 +292,27 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_SILU:
     case FUSED_SWISH:
     case FUSED_RSQRT:
+    case FUSED_ERF:
+    case FUSED_ERFC:
       return true;
     default:
       return false;
   }
+}
+
+// 0-ULP bit-exact 8-wide AVX2 erf/erfc wrappers (keeps surrounding chain ops + transpose in YMM registers).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainErf8F32Avx2_(__m256 x) {
+  alignas(32) float buf[8];
+  _mm256_store_ps(buf, x);
+  for (int k = 0; k < 8; ++k) buf[k] = std::erff(buf[k]);
+  return _mm256_load_ps(buf);
+}
+
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainErfc8F32Avx2_(__m256 x) {
+  alignas(32) float buf[8];
+  _mm256_store_ps(buf, x);
+  for (int k = 0; k < 8; ++k) buf[k] = std::erfcf(buf[k]);
+  return _mm256_load_ps(buf);
 }
 
 // 0-ULP bit-exact 8-wide AVX2 binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA).
@@ -567,6 +584,14 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = _mm256_div_ps(vOne, _mm256_sqrt_ps(v0));
           v1 = _mm256_div_ps(vOne, _mm256_sqrt_ps(v1));
           break;
+        case FUSED_ERF:
+          v0 = fusedChainErf8F32Avx2_(v0);
+          v1 = fusedChainErf8F32Avx2_(v1);
+          break;
+        case FUSED_ERFC:
+          v0 = fusedChainErfc8F32Avx2_(v0);
+          v1 = fusedChainErfc8F32Avx2_(v1);
+          break;
         default:
           break;
       }
@@ -613,6 +638,8 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         case FUSED_SILU:        v = _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v), v); break;
         case FUSED_SWISH:       v = _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(v)); break;
         case FUSED_RSQRT:       v = _mm256_div_ps(vOne, _mm256_sqrt_ps(v)); break;
+        case FUSED_ERF:         v = fusedChainErf8F32Avx2_(v); break;
+        case FUSED_ERFC:        v = fusedChainErfc8F32Avx2_(v); break;
         default: break;
       }
     }
@@ -666,6 +693,8 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainApplyOp8Avx2F3
     case FUSED_SILU:        return _mm256_mul_ps(fusedChainSigmoid8F32Avx2_(v), v);
     case FUSED_SWISH:       return _mm256_mul_ps(v, fusedChainSigmoid8F32Avx2_(v));
     case FUSED_RSQRT:       return _mm256_div_ps(vOne, _mm256_sqrt_ps(v));
+    case FUSED_ERF:         return fusedChainErf8F32Avx2_(v);
+    case FUSED_ERFC:        return fusedChainErfc8F32Avx2_(v);
     default:                return v;
   }
 }
@@ -676,7 +705,7 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
     const float* x, bool xIsDenseC, float* z, LongType numRows, LongType rowLen, LongType refInnerStride,
     const int* codes, int numOps, const FusedChainSecKind* secKind, const float* const* secondary,
     const bool* secondaryScalar, const bool* secondaryIsConst, const float* secondaryConstVal,
-    float clipLow, float clipHigh, LongType sStart, LongType sStop) {
+    float clipLow, float clipHigh, LongType tStart, LongType tStop, LongType colBlocks) {
   const __m256 vSignMask = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int32_t>(0x80000000u)));
   const __m256 vZero = _mm256_setzero_ps();
   const __m256 vOne = _mm256_set1_ps(1.0f);
@@ -706,7 +735,13 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
     }
   }
 
-  for (LongType st = sStart; st < sStop; ++st) {
+  const LongType colMid = (colBlocks == 2) ? (((rowLen / 2) / 8) * 8) : rowLen;
+
+  for (LongType task = tStart; task < tStop; ++task) {
+    const LongType st = (colBlocks == 1) ? task : (task / colBlocks);
+    const LongType cb = (colBlocks == 1) ? 0 : (task % colBlocks);
+    const LongType colBegin = (cb == 0) ? 0 : colMid;
+    const LongType colEnd = (colBlocks == 1 || cb + 1 == colBlocks) ? rowLen : colMid;
     const LongType r0 = st * 8;
     const LongType rEnd = std::min(r0 + 8, numRows);
     if (rEnd - r0 == 8) {
@@ -716,8 +751,8 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
           for (int kr = 0; kr < 8; ++kr) rowBcast[m][kr] = _mm256_set1_ps(secondary[m][r0 + kr]);
         }
       }
-      LongType c = 0;
-      for (; c + 8 <= rowLen; c += 8) {
+      LongType c = colBegin;
+      for (; c + 8 <= colEnd; c += 8) {
         __m256 v[8];
         __m256 xOrig[8];
         if (xIsDenseC) {
@@ -781,7 +816,7 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
       // Tail columns for full 8-row strip
       for (LongType r = r0; r < rEnd; ++r) {
         float* zRow = z + r * rowLen;
-        for (LongType j = c; j < rowLen; ++j) {
+        for (LongType j = c; j < colEnd; ++j) {
           const LongType stridedOff = r + j * refInnerStride;
           float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
           for (int m = 0; m < numOps; ++m) {
@@ -804,7 +839,7 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
     } else {
       for (LongType r = r0; r < rEnd; ++r) {
         float* zRow = z + r * rowLen;
-        for (LongType j = 0; j < rowLen; ++j) {
+        for (LongType j = colBegin; j < colEnd; ++j) {
           const LongType stridedOff = r + j * refInnerStride;
           float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
           for (int m = 0; m < numOps; ++m) {
@@ -853,10 +888,27 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_SILU:
     case FUSED_SWISH:
     case FUSED_RSQRT:
+    case FUSED_ERF:
+    case FUSED_ERFC:
       return true;
     default:
       return false;
   }
+}
+
+// 0-ULP bit-exact 4-wide ARM64 NEON erf/erfc wrappers (keeps surrounding chain ops + transpose in NEON registers).
+static SD_INLINE float32x4_t fusedChainErf4F32Neon_(float32x4_t x) {
+  alignas(16) float buf[4];
+  vst1q_f32(buf, x);
+  for (int k = 0; k < 4; ++k) buf[k] = std::erff(buf[k]);
+  return vld1q_f32(buf);
+}
+
+static SD_INLINE float32x4_t fusedChainErfc4F32Neon_(float32x4_t x) {
+  alignas(16) float buf[4];
+  vst1q_f32(buf, x);
+  for (int k = 0; k < 4; ++k) buf[k] = std::erfcf(buf[k]);
+  return vld1q_f32(buf);
 }
 
 // 0-ULP bit-exact 4-wide ARM64 NEON binary32 exp(x) matching ADR-0196 composeExpF32 (no FMA; compiled with -ffp-contract=off).
@@ -1116,6 +1168,14 @@ static void fusedChainLinearRangeNeonF32_(
           v0 = vdivq_f32(vOne, vsqrtq_f32(v0));
           v1 = vdivq_f32(vOne, vsqrtq_f32(v1));
           break;
+        case FUSED_ERF:
+          v0 = fusedChainErf4F32Neon_(v0);
+          v1 = fusedChainErf4F32Neon_(v1);
+          break;
+        case FUSED_ERFC:
+          v0 = fusedChainErfc4F32Neon_(v0);
+          v1 = fusedChainErfc4F32Neon_(v1);
+          break;
         default:
           break;
       }
@@ -1162,6 +1222,8 @@ static void fusedChainLinearRangeNeonF32_(
         case FUSED_SILU:        v = vmulq_f32(fusedChainSigmoid4F32Neon_(v), v); break;
         case FUSED_SWISH:       v = vmulq_f32(v, fusedChainSigmoid4F32Neon_(v)); break;
         case FUSED_RSQRT:       v = vdivq_f32(vOne, vsqrtq_f32(v)); break;
+        case FUSED_ERF:         v = fusedChainErf4F32Neon_(v); break;
+        case FUSED_ERFC:        v = fusedChainErfc4F32Neon_(v); break;
         default: break;
       }
     }
@@ -1215,6 +1277,8 @@ static SD_INLINE float32x4_t fusedChainApplyOp4NeonF32_(
     case FUSED_SILU:        return vmulq_f32(fusedChainSigmoid4F32Neon_(v), v);
     case FUSED_SWISH:       return vmulq_f32(v, fusedChainSigmoid4F32Neon_(v));
     case FUSED_RSQRT:       return vdivq_f32(vOne, vsqrtq_f32(v));
+    case FUSED_ERF:         return fusedChainErf4F32Neon_(v);
+    case FUSED_ERFC:        return fusedChainErfc4F32Neon_(v);
     default:                return v;
   }
 }
@@ -1223,7 +1287,7 @@ static void fusedChainTransposeStripsNeonF32_(
     const float* x, bool xIsDenseC, float* z, LongType numRows, LongType rowLen, LongType refInnerStride,
     const int* codes, int numOps, const FusedChainSecKind* secKind, const float* const* secondary,
     const bool* secondaryScalar, const bool* secondaryIsConst, const float* secondaryConstVal,
-    float clipLow, float clipHigh, LongType sStart, LongType sStop) {
+    float clipLow, float clipHigh, LongType tStart, LongType tStop, LongType colBlocks) {
   const float32x4_t vZero = vdupq_n_f32(0.0f);
   const float32x4_t vOne = vdupq_n_f32(1.0f);
   const float32x4_t vSix = vdupq_n_f32(6.0f);
@@ -1252,7 +1316,13 @@ static void fusedChainTransposeStripsNeonF32_(
     }
   }
 
-  for (LongType st = sStart; st < sStop; ++st) {
+  const LongType colMid = (colBlocks == 2) ? (((rowLen / 2) / 4) * 4) : rowLen;
+
+  for (LongType task = tStart; task < tStop; ++task) {
+    const LongType st = (colBlocks == 1) ? task : (task / colBlocks);
+    const LongType cb = (colBlocks == 1) ? 0 : (task % colBlocks);
+    const LongType colBegin = (cb == 0) ? 0 : colMid;
+    const LongType colEnd = (colBlocks == 1 || cb + 1 == colBlocks) ? rowLen : colMid;
     const LongType r0 = st * 4;
     const LongType rEnd = std::min(r0 + 4, numRows);
     if (rEnd - r0 == 4) {
@@ -1262,8 +1332,8 @@ static void fusedChainTransposeStripsNeonF32_(
           for (int kr = 0; kr < 4; ++kr) rowBcast[m][kr] = vdupq_n_f32(secondary[m][r0 + kr]);
         }
       }
-      LongType c = 0;
-      for (; c + 4 <= rowLen; c += 4) {
+      LongType c = colBegin;
+      for (; c + 4 <= colEnd; c += 4) {
         float32x4_t v[4];
         float32x4_t xOrig[4];
         if (xIsDenseC) {
@@ -1326,7 +1396,7 @@ static void fusedChainTransposeStripsNeonF32_(
       }
       for (LongType r = r0; r < rEnd; ++r) {
         float* zRow = z + r * rowLen;
-        for (LongType j = c; j < rowLen; ++j) {
+        for (LongType j = c; j < colEnd; ++j) {
           const LongType stridedOff = r + j * refInnerStride;
           float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
           for (int m = 0; m < numOps; ++m) {
@@ -1349,7 +1419,7 @@ static void fusedChainTransposeStripsNeonF32_(
     } else {
       for (LongType r = r0; r < rEnd; ++r) {
         float* zRow = z + r * rowLen;
-        for (LongType j = 0; j < rowLen; ++j) {
+        for (LongType j = colBegin; j < colEnd; ++j) {
           const LongType stridedOff = r + j * refInnerStride;
           float value = xIsDenseC ? x[r * rowLen + j] : x[stridedOff];
           for (int m = 0; m < numOps; ++m) {
@@ -1725,13 +1795,15 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
               const LongType numStrips = (numRows + 7) / 8;
               const LongType stripMinElems = hasTranscendental ? 2048 : 4096;
               if (allAvx2) {
-                auto runStripsAvx2 = [&](LongType sStart, LongType sStop) {
+                const LongType colBlocks = (hasTranscendental && numStrips >= 8 && numStrips < 32 && rowLen >= 64) ? 2 : 1;
+                const LongType totalTasks = numStrips * colBlocks;
+                auto runStripsAvx2 = [&](LongType tStart, LongType tStop) {
                   fusedChainTransposeStripsAvx2F32_(
                       x, xIsDenseC, z, numRows, rowLen, refInnerStride,
                       codes, numOps, secKind, secondary, secondaryScalar, secondaryIsConst, secondaryConstVal,
-                      clipLow, clipHigh, sStart, sStop);
+                      clipLow, clipHigh, tStart, tStop, colBlocks);
                 };
-                fusedChainRunRowRange_(numStrips, length, hasTranscendental, runStripsAvx2, stripMinElems);
+                fusedChainRunRowRange_(totalTasks, length, hasTranscendental, runStripsAvx2, stripMinElems);
                 return;
               }
               auto runStrips = [&](LongType sStart, LongType sStop) {
@@ -1875,13 +1947,15 @@ static void fusedElementwiseChain_(NDArray* input, NDArray* output, const FusedE
             const LongType numStrips = (numRows + 3) / 4;
             const LongType stripMinElems = hasTranscendental ? 2048 : 4096;
             if (allNeon) {
-              auto runStripsNeon = [&](LongType sStart, LongType sStop) {
+              const LongType colBlocks = (hasTranscendental && numStrips >= 8 && numStrips < 32 && rowLen >= 64) ? 2 : 1;
+              const LongType totalTasks = numStrips * colBlocks;
+              auto runStripsNeon = [&](LongType tStart, LongType tStop) {
                 fusedChainTransposeStripsNeonF32_(
                     x, xIsDenseC, z, numRows, rowLen, refInnerStride,
                     codes, numOps, secKind, secondary, secondaryScalar, secondaryIsConst, secondaryConstVal,
-                    clipLow, clipHigh, sStart, sStop);
+                    clipLow, clipHigh, tStart, tStop, colBlocks);
               };
-              fusedChainRunRowRange_(numStrips, length, hasTranscendental, runStripsNeon, stripMinElems);
+              fusedChainRunRowRange_(totalTasks, length, hasTranscendental, runStripsNeon, stripMinElems);
               return;
             }
             auto runStrips = [&](LongType sStart, LongType sStop) {

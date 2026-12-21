@@ -1766,7 +1766,7 @@ static void sbsCmpRangeF32NeonDispatch_(
 #endif
 
 static void sbsRunCompareF32(const float* a, const float* b, float scalarVal, uint8_t* z,
-                             sd::LongType len, SbsCmpOp op, int mode) {
+                             sd::LongType len, SbsCmpOp op, int mode, bool allowSpin = true) {
   if (len <= 0) return;
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   static const bool useAvx2 = __builtin_cpu_supports("avx2");
@@ -1795,7 +1795,7 @@ static void sbsRunCompareF32(const float* a, const float* b, float scalarVal, ui
       z[i] = static_cast<uint8_t>(sbsCmpScalarF32(lv, rv, op));
     }
   };
-  if (len >= 32768) {
+  if (allowSpin && len >= 32768) {
     const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
     const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
     if (nTasks >= 2) {
@@ -1818,7 +1818,7 @@ static void sbsRunCompareF32(const float* a, const float* b, float scalarVal, ui
 
 template <typename T>
 static void sbsRunCompareInt(const T* a, const T* b, T scalarVal, uint8_t* z,
-                             sd::LongType len, SbsCmpOp op, int mode) {
+                             sd::LongType len, SbsCmpOp op, int mode, bool allowSpin = true) {
   if (len <= 0) return;
   auto runRange = [&](sd::LongType s, sd::LongType e) {
     auto exec = [&](auto cmpFn) {
@@ -1839,7 +1839,7 @@ static void sbsRunCompareInt(const T* a, const T* b, T scalarVal, uint8_t* z,
       case SbsCmpOp::LE: exec([](T l, T r) { return l <= r; }); break;
     }
   };
-  if (len >= 32768) {
+  if (allowSpin && len >= 32768) {
     const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
     const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
     if (nTasks >= 2) {
@@ -1858,6 +1858,318 @@ static void sbsRunCompareInt(const T* a, const T* b, T scalarVal, uint8_t* z,
     }
   }
   runRange(0, len);
+}
+
+enum class SbsBoolBinOp : uint8_t {
+  AND = 0, OR = 1, XOR = 2, EQ = 3, NE = 4, GT = 5, LT = 6, GE = 7, LE = 8
+};
+
+static inline uint8_t sbsBoolBinOpScalar(uint8_t a, uint8_t b, SbsBoolBinOp op) {
+  const uint8_t a1 = (a != 0) ? 1u : 0u;
+  const uint8_t b1 = (b != 0) ? 1u : 0u;
+  switch (op) {
+    case SbsBoolBinOp::AND: return a1 & b1;
+    case SbsBoolBinOp::OR:  return a1 | b1;
+    case SbsBoolBinOp::XOR:
+    case SbsBoolBinOp::NE:  return a1 ^ b1;
+    case SbsBoolBinOp::EQ:  return static_cast<uint8_t>(a1 == b1);
+    case SbsBoolBinOp::GT:  return static_cast<uint8_t>(a1 > b1);
+    case SbsBoolBinOp::LT:  return static_cast<uint8_t>(a1 < b1);
+    case SbsBoolBinOp::GE:  return static_cast<uint8_t>(a1 >= b1);
+    case SbsBoolBinOp::LE:  return static_cast<uint8_t>(a1 <= b1);
+  }
+  return 0u;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+template <SbsBoolBinOp Op>
+static SD_INLINE __attribute__((target("avx2"))) __m256i sbsBoolBinOpApplyAvx2_(
+    __m256i l, __m256i r, __m256i vOne) {
+  if constexpr (Op == SbsBoolBinOp::AND) return _mm256_and_si256(l, r);
+  else if constexpr (Op == SbsBoolBinOp::OR) return _mm256_or_si256(l, r);
+  else if constexpr (Op == SbsBoolBinOp::XOR || Op == SbsBoolBinOp::NE) return _mm256_xor_si256(l, r);
+  else if constexpr (Op == SbsBoolBinOp::EQ) return _mm256_xor_si256(_mm256_xor_si256(l, r), vOne);
+  else if constexpr (Op == SbsBoolBinOp::GT) return _mm256_andnot_si256(r, l);
+  else if constexpr (Op == SbsBoolBinOp::LT) return _mm256_andnot_si256(l, r);
+  else if constexpr (Op == SbsBoolBinOp::GE) return _mm256_xor_si256(_mm256_andnot_si256(l, r), vOne);
+  else return _mm256_xor_si256(_mm256_andnot_si256(r, l), vOne);
+}
+
+template <SbsBoolBinOp Op, int Mode>
+__attribute__((target("avx2"))) static void sbsBoolBinOpRangeAvx2Impl_(
+    const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop) {
+  const __m256i vOne = _mm256_set1_epi8(1);
+  const __m256i vS = _mm256_set1_epi8(scalarVal != 0 ? 1 : 0);
+  sd::LongType i = start;
+  for (; i + 32 <= stop; i += 32) {
+    __m256i lv, rv;
+    if constexpr (Mode == 0) {
+      lv = _mm256_min_epu8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)), vOne);
+      rv = _mm256_min_epu8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)), vOne);
+    } else if constexpr (Mode == 1) {
+      lv = _mm256_min_epu8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)), vOne);
+      rv = vS;
+    } else {
+      lv = vS;
+      rv = _mm256_min_epu8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)), vOne);
+    }
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(z + i), sbsBoolBinOpApplyAvx2_<Op>(lv, rv, vOne));
+  }
+  for (; i < stop; ++i) {
+    const uint8_t lv = (Mode == 2) ? scalarVal : a[i];
+    const uint8_t rv = (Mode == 1) ? scalarVal : b[i];
+    z[i] = sbsBoolBinOpScalar(lv, rv, Op);
+  }
+}
+
+template <int Mode>
+static void sbsBoolBinOpRangeAvx2Dispatch_(
+    const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop,
+    SbsBoolBinOp op) {
+  switch (op) {
+    case SbsBoolBinOp::AND: sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::AND, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::OR:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::OR, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::XOR: sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::XOR, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::EQ:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::EQ, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::NE:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::NE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::GT:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::GT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::LT:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::LT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::GE:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::GE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::LE:  sbsBoolBinOpRangeAvx2Impl_<SbsBoolBinOp::LE, Mode>(a, b, scalarVal, z, start, stop); break;
+  }
+}
+#elif defined(__aarch64__)
+template <SbsBoolBinOp Op, int Mode>
+static void sbsBoolBinOpRangeNeonImpl_(
+    const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop) {
+  const uint8x16_t vOne = vdupq_n_u8(1);
+  const uint8x16_t vS = vdupq_n_u8(scalarVal != 0 ? 1u : 0u);
+  auto applyVec = [&](uint8x16_t l, uint8x16_t r) -> uint8x16_t {
+    if constexpr (Op == SbsBoolBinOp::AND) return vandq_u8(l, r);
+    else if constexpr (Op == SbsBoolBinOp::OR) return vorrq_u8(l, r);
+    else if constexpr (Op == SbsBoolBinOp::XOR || Op == SbsBoolBinOp::NE) return veorq_u8(l, r);
+    else if constexpr (Op == SbsBoolBinOp::EQ) return veorq_u8(veorq_u8(l, r), vOne);
+    else if constexpr (Op == SbsBoolBinOp::GT) return vbicq_u8(l, r);
+    else if constexpr (Op == SbsBoolBinOp::LT) return vbicq_u8(r, l);
+    else if constexpr (Op == SbsBoolBinOp::GE) return veorq_u8(vbicq_u8(r, l), vOne);
+    else return veorq_u8(vbicq_u8(l, r), vOne);
+  };
+  sd::LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    uint8x16_t lv, rv;
+    if constexpr (Mode == 0) {
+      lv = vminq_u8(vld1q_u8(a + i), vOne);
+      rv = vminq_u8(vld1q_u8(b + i), vOne);
+    } else if constexpr (Mode == 1) {
+      lv = vminq_u8(vld1q_u8(a + i), vOne);
+      rv = vS;
+    } else {
+      lv = vS;
+      rv = vminq_u8(vld1q_u8(b + i), vOne);
+    }
+    vst1q_u8(z + i, applyVec(lv, rv));
+  }
+  for (; i < stop; ++i) {
+    const uint8_t lv = (Mode == 2) ? scalarVal : a[i];
+    const uint8_t rv = (Mode == 1) ? scalarVal : b[i];
+    z[i] = sbsBoolBinOpScalar(lv, rv, Op);
+  }
+}
+
+template <int Mode>
+static void sbsBoolBinOpRangeNeonDispatch_(
+    const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z, sd::LongType start, sd::LongType stop,
+    SbsBoolBinOp op) {
+  switch (op) {
+    case SbsBoolBinOp::AND: sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::AND, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::OR:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::OR, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::XOR: sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::XOR, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::EQ:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::EQ, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::NE:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::NE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::GT:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::GT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::LT:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::LT, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::GE:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::GE, Mode>(a, b, scalarVal, z, start, stop); break;
+    case SbsBoolBinOp::LE:  sbsBoolBinOpRangeNeonImpl_<SbsBoolBinOp::LE, Mode>(a, b, scalarVal, z, start, stop); break;
+  }
+}
+#endif
+
+static void sbsBoolBinOpRange(const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z,
+                              sd::LongType start, sd::LongType stop, SbsBoolBinOp op, int mode) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+  if (useAvx2 && (stop - start) >= 32) {
+    if (mode == 0) sbsBoolBinOpRangeAvx2Dispatch_<0>(a, b, scalarVal, z, start, stop, op);
+    else if (mode == 1) sbsBoolBinOpRangeAvx2Dispatch_<1>(a, b, scalarVal, z, start, stop, op);
+    else sbsBoolBinOpRangeAvx2Dispatch_<2>(a, b, scalarVal, z, start, stop, op);
+    return;
+  }
+#elif defined(__aarch64__)
+  if ((stop - start) >= 16) {
+    if (mode == 0) sbsBoolBinOpRangeNeonDispatch_<0>(a, b, scalarVal, z, start, stop, op);
+    else if (mode == 1) sbsBoolBinOpRangeNeonDispatch_<1>(a, b, scalarVal, z, start, stop, op);
+    else sbsBoolBinOpRangeNeonDispatch_<2>(a, b, scalarVal, z, start, stop, op);
+    return;
+  }
+#endif
+  for (sd::LongType i = start; i < stop; ++i) {
+    const uint8_t lv = (mode == 2) ? scalarVal : a[i];
+    const uint8_t rv = (mode == 1) ? scalarVal : b[i];
+    z[i] = sbsBoolBinOpScalar(lv, rv, op);
+  }
+}
+
+static void sbsRunBoolBinOp(const uint8_t* a, const uint8_t* b, uint8_t scalarVal, uint8_t* z,
+                            sd::LongType len, SbsBoolBinOp op, int mode) {
+  if (len <= 0) return;
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+    sbsBoolBinOpRange(a, b, scalarVal, z, s, e, op, mode);
+  };
+  if (len >= 65536) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 32768));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
+}
+
+static inline SbsBoolBinOp sbsCmpOpToBoolBinOp(SbsCmpOp op) {
+  switch (op) {
+    case SbsCmpOp::EQ: return SbsBoolBinOp::EQ;
+    case SbsCmpOp::NE: return SbsBoolBinOp::NE;
+    case SbsCmpOp::GT: return SbsBoolBinOp::GT;
+    case SbsCmpOp::LT: return SbsBoolBinOp::LT;
+    case SbsCmpOp::GE: return SbsBoolBinOp::GE;
+    case SbsCmpOp::LE: return SbsBoolBinOp::LE;
+  }
+  return SbsBoolBinOp::EQ;
+}
+
+// General right-aligned dense NumPy broadcast for comparison & boolean binary ops.
+// Dispatches each contiguous inner row to the AVX2/NEON inner kernels (vec-vec, vec-scalar, scalar-vec, or memset).
+static void sbsRunCompareOrBoolBroadcastRows(
+    const void* xPtr, const void* yPtr, uint8_t* zPtr, sd::DataType dt,
+    bool isBoolLogical, SbsBoolBinOp boolOp, SbsCmpOp cmpOp,
+    int outRank, const sd::LongType* outDims,
+    const sd::LongType* xBcastStrides, const sd::LongType* yBcastStrides) {
+  const sd::LongType innerLen = outDims[outRank - 1];
+  sd::LongType numRows = 1;
+  for (int d = 0; d < outRank - 1; ++d) numRows *= outDims[d];
+  if (numRows <= 0 || innerLen <= 0) return;
+  const sd::LongType totalElems = numRows * innerLen;
+  const sd::LongType xInner = xBcastStrides[outRank - 1];
+  const sd::LongType yInner = yBcastStrides[outRank - 1];
+  const int rowMode = (xInner != 0 && yInner != 0) ? 0
+                      : (xInner != 0 ? 1 : (yInner != 0 ? 2 : 3));
+  const int outerRank = outRank - 1;
+
+  auto runRows = [&](sd::LongType rStart, sd::LongType rStop) {
+    for (sd::LongType r = rStart; r < rStop; ++r) {
+      sd::LongType rem = r;
+      sd::LongType xOff = 0;
+      sd::LongType yOff = 0;
+      for (int d = outerRank - 1; d >= 0; --d) {
+        const sd::LongType dim = outDims[d];
+        const sd::LongType coord = (dim > 1) ? (rem % dim) : 0;
+        if (dim > 1) rem /= dim;
+        xOff += coord * xBcastStrides[d];
+        yOff += coord * yBcastStrides[d];
+      }
+      uint8_t* zRow = zPtr + r * innerLen;
+      if (isBoolLogical || dt == sd::DataType::BOOL) {
+        const SbsBoolBinOp bop = isBoolLogical ? boolOp : sbsCmpOpToBoolBinOp(cmpOp);
+        const auto* xp = static_cast<const uint8_t*>(xPtr) + xOff;
+        const auto* yp = static_cast<const uint8_t*>(yPtr) + yOff;
+        if (rowMode == 3) {
+          std::memset(zRow, sbsBoolBinOpScalar(xp[0], yp[0], bop), static_cast<size_t>(innerLen));
+        } else {
+          const uint8_t sv = (rowMode == 1) ? yp[0] : ((rowMode == 2) ? xp[0] : 0u);
+          sbsBoolBinOpRange(xp, yp, sv, zRow, 0, innerLen, bop, rowMode);
+        }
+      } else if (dt == sd::DataType::FLOAT32) {
+        const auto* xp = static_cast<const float*>(xPtr) + xOff;
+        const auto* yp = static_cast<const float*>(yPtr) + yOff;
+        if (rowMode == 3) {
+          std::memset(zRow, static_cast<uint8_t>(sbsCmpScalarF32(xp[0], yp[0], cmpOp)), static_cast<size_t>(innerLen));
+        } else {
+          const float sv = (rowMode == 1) ? yp[0] : ((rowMode == 2) ? xp[0] : 0.0f);
+          sbsRunCompareF32(xp, yp, sv, zRow, innerLen, cmpOp, rowMode, /*allowSpin=*/(numRows == 1));
+        }
+      } else if (dt == sd::DataType::INT64) {
+        const auto* xp = static_cast<const int64_t*>(xPtr) + xOff;
+        const auto* yp = static_cast<const int64_t*>(yPtr) + yOff;
+        if (rowMode == 3) {
+          const int64_t l = xp[0], rv = yp[0];
+          bool res = false;
+          switch (cmpOp) {
+            case SbsCmpOp::EQ: res = (l == rv); break;
+            case SbsCmpOp::NE: res = (l != rv); break;
+            case SbsCmpOp::GT: res = (l > rv); break;
+            case SbsCmpOp::LT: res = (l < rv); break;
+            case SbsCmpOp::GE: res = (l >= rv); break;
+            case SbsCmpOp::LE: res = (l <= rv); break;
+          }
+          std::memset(zRow, static_cast<uint8_t>(res), static_cast<size_t>(innerLen));
+        } else {
+          const int64_t sv = (rowMode == 1) ? yp[0] : ((rowMode == 2) ? xp[0] : 0);
+          sbsRunCompareInt<int64_t>(xp, yp, sv, zRow, innerLen, cmpOp, rowMode, /*allowSpin=*/(numRows == 1));
+        }
+      } else {
+        const auto* xp = static_cast<const int32_t*>(xPtr) + xOff;
+        const auto* yp = static_cast<const int32_t*>(yPtr) + yOff;
+        if (rowMode == 3) {
+          const int32_t l = xp[0], rv = yp[0];
+          bool res = false;
+          switch (cmpOp) {
+            case SbsCmpOp::EQ: res = (l == rv); break;
+            case SbsCmpOp::NE: res = (l != rv); break;
+            case SbsCmpOp::GT: res = (l > rv); break;
+            case SbsCmpOp::LT: res = (l < rv); break;
+            case SbsCmpOp::GE: res = (l >= rv); break;
+            case SbsCmpOp::LE: res = (l <= rv); break;
+          }
+          std::memset(zRow, static_cast<uint8_t>(res), static_cast<size_t>(innerLen));
+        } else {
+          const int32_t sv = (rowMode == 1) ? yp[0] : ((rowMode == 2) ? xp[0] : 0);
+          sbsRunCompareInt<int32_t>(xp, yp, sv, zRow, innerLen, cmpOp, rowMode, /*allowSpin=*/(numRows == 1));
+        }
+      }
+    }
+  };
+
+  if (numRows >= 2 && totalElems >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(
+        {numRows, static_cast<sd::LongType>(maxT), std::max<sd::LongType>(2, totalElems / 16384)}));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRows)* fn;
+        sd::LongType numRows;
+        int nTasks;
+      } ctx{&runRows, numRows, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->numRows) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->numRows) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRows(0, numRows);
 }
 
 enum class SbsAdd3ScaleMode : uint8_t { NONE = 0, MUL = 1, DIV = 2 };
@@ -3765,8 +4077,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0 || outSi >= totalOutputSlots) return false;
   const char c0 = slot.ident.opName[0];
-  if (c0 != 'a' && c0 != 'c' && c0 != 'C' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' && c0 != 't' &&
-      c0 != 'e' && c0 != 'g' && c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'x') {
+  if (c0 != 'a' && c0 != 'b' && c0 != 'c' && c0 != 'C' && c0 != 'm' && c0 != 's' && c0 != 'd' && c0 != 'l' &&
+      c0 != 't' && c0 != 'e' && c0 != 'g' && c0 != 'n' && c0 != 'p' && c0 != 'r' && c0 != 'x') {
     return false;
   }
 
@@ -4397,26 +4709,35 @@ static bool tryExecuteCpuInlineElemFastSlot(
           }
         }
       }
-    } else if (c0 == 'e' || c0 == 'n' || c0 == 'g' || c0 == 'l') {
+    } else if (c0 == 'b' || c0 == 'e' || c0 == 'n' || c0 == 'g' || c0 == 'l') {
       SbsCmpOp cmpOp = SbsCmpOp::EQ;
+      SbsBoolBinOp boolOp = SbsBoolBinOp::AND;
       bool matchedCmp = false;
+      bool matchedBoolLogic = false;
       if (c0 == 'n' && slot.ident.opName == "not_equals") { cmpOp = SbsCmpOp::NE; matchedCmp = true; }
       else if (c0 == 'e' && slot.ident.opName == "equals") { cmpOp = SbsCmpOp::EQ; matchedCmp = true; }
       else if (c0 == 'g' && slot.ident.opName == "greater") { cmpOp = SbsCmpOp::GT; matchedCmp = true; }
       else if (c0 == 'l' && slot.ident.opName == "less") { cmpOp = SbsCmpOp::LT; matchedCmp = true; }
       else if (c0 == 'g' && slot.ident.opName == "greater_equal") { cmpOp = SbsCmpOp::GE; matchedCmp = true; }
       else if (c0 == 'l' && slot.ident.opName == "less_equal") { cmpOp = SbsCmpOp::LE; matchedCmp = true; }
-      if (matchedCmp) {
+      else if (c0 == 'b' && slot.ident.opName == "boolean_and") { boolOp = SbsBoolBinOp::AND; matchedBoolLogic = true; }
+      else if (c0 == 'b' && slot.ident.opName == "boolean_or") { boolOp = SbsBoolBinOp::OR; matchedBoolLogic = true; }
+      else if (c0 == 'b' && slot.ident.opName == "boolean_xor") { boolOp = SbsBoolBinOp::XOR; matchedBoolLogic = true; }
+      if (matchedCmp || matchedBoolLogic) {
         NDArray* x = resolveInput(0);
         NDArray* y = resolveInput(1);
-        if (x != nullptr && y != nullptr && !x->isEmpty() && !y->isEmpty() &&
+        const bool dtOk =
+            x != nullptr && y != nullptr && x->dataType() == y->dataType() &&
+            (matchedBoolLogic
+                 ? (x->dataType() == DataType::BOOL)
+                 : (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::INT64 ||
+                    x->dataType() == DataType::INT32 || x->dataType() == DataType::BOOL));
+        if (dtOk && !x->isEmpty() && !y->isEmpty() &&
             x->dataBuffer() != nullptr && x->dataBuffer()->primary() != nullptr &&
             y->dataBuffer() != nullptr && y->dataBuffer()->primary() != nullptr &&
             !x->hasPaddedBuffer() && !y->hasPaddedBuffer() &&
-            x->dataType() == y->dataType() &&
-            (x->dataType() == DataType::FLOAT32 || x->dataType() == DataType::INT64 ||
-             x->dataType() == DataType::INT32) &&
             shape::isDenseRowMajor(x->shapeInfo()) && shape::isDenseRowMajor(y->shapeInfo())) {
+          const DataType dt = x->dataType();
           const bool sameShape = x->isSameShape(y);
           const bool yScalar = !sameShape && y->lengthOf() == 1 && y->rankOf() <= x->rankOf();
           const bool xScalar = !sameShape && !yScalar && x->lengthOf() == 1 && x->rankOf() <= y->rankOf();
@@ -4431,8 +4752,13 @@ static bool tryExecuteCpuInlineElemFastSlot(
                 const int mode = sameShape ? 0 : (yScalar ? 1 : 2);
                 const LongType len = shapeRef->lengthOf();
                 auto* zp = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
-                const DataType dt = x->dataType();
-                if (dt == DataType::FLOAT32) {
+                if (matchedBoolLogic || dt == DataType::BOOL) {
+                  const SbsBoolBinOp bop = matchedBoolLogic ? boolOp : sbsCmpOpToBoolBinOp(cmpOp);
+                  const auto* xp = static_cast<const uint8_t*>(x->bufferWithOffset(0));
+                  const auto* yp = static_cast<const uint8_t*>(y->bufferWithOffset(0));
+                  const uint8_t sv = (mode == 1) ? yp[0] : ((mode == 2) ? xp[0] : 0u);
+                  sbsRunBoolBinOp(xp, yp, sv, zp, len, bop, mode);
+                } else if (dt == DataType::FLOAT32) {
                   const auto* xp = static_cast<const float*>(x->bufferWithOffset(0));
                   const auto* yp = static_cast<const float*>(y->bufferWithOffset(0));
                   const float sv = (mode == 1) ? yp[0] : ((mode == 2) ? xp[0] : 0.0f);
@@ -4452,6 +4778,57 @@ static bool tryExecuteCpuInlineElemFastSlot(
                 dirtySlotGenerations[outSi] = currentDirtyGeneration;
                 slot.bumpGeneration();
                 return true;
+              }
+            }
+          } else {
+            // General right-aligned dense NumPy broadcast (e.g. Kokoro [N,1] < [1,T], [1,T] >= [N,1], [B,1,T] & [B,N,T]).
+            const int xRank = x->rankOf();
+            const int yRank = y->rankOf();
+            const int outRank = std::max(xRank, yRank);
+            if (outRank >= 1 && outRank <= SD_MAX_RANK) {
+              LongType outDims[SD_MAX_RANK];
+              LongType xBcastStrides[SD_MAX_RANK];
+              LongType yBcastStrides[SD_MAX_RANK];
+              bool bcastOk = true;
+              const int xPad = outRank - xRank;
+              const int yPad = outRank - yRank;
+              LongType xRunStride = 1;
+              LongType yRunStride = 1;
+              for (int d = outRank - 1; d >= 0; --d) {
+                const LongType xd = (d < xPad) ? 1 : x->sizeAt(d - xPad);
+                const LongType yd = (d < yPad) ? 1 : y->sizeAt(d - yPad);
+                if (xd == yd) {
+                  outDims[d] = xd;
+                } else if (xd == 1) {
+                  outDims[d] = yd;
+                } else if (yd == 1) {
+                  outDims[d] = xd;
+                } else {
+                  bcastOk = false;
+                  break;
+                }
+                if (outDims[d] <= 0) {
+                  bcastOk = false;
+                  break;
+                }
+                xBcastStrides[d] = (xd > 1) ? xRunStride : 0;
+                yBcastStrides[d] = (yd > 1) ? yRunStride : 0;
+                xRunStride *= xd;
+                yRunStride *= yd;
+              }
+              if (bcastOk) {
+                NDArray* outArr = acquireDenseF32OutputWithDims(outRank, outDims, DataType::BOOL);
+                if (outArr != nullptr &&
+                    x->dataBuffer() != outArr->dataBuffer() && y->dataBuffer() != outArr->dataBuffer()) {
+                  sbsRunCompareOrBoolBroadcastRows(
+                      x->bufferWithOffset(0), y->bufferWithOffset(0),
+                      static_cast<uint8_t*>(outArr->bufferWithOffset(0)),
+                      dt, matchedBoolLogic, boolOp, cmpOp, outRank, outDims, xBcastStrides, yBcastStrides);
+                  outArr->tickWriteHost();
+                  dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                  slot.bumpGeneration();
+                  return true;
+                }
               }
             }
           }
