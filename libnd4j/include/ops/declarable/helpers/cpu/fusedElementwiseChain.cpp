@@ -698,6 +698,14 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
     }
   }
 
+  bool anySecIsPrimary = false;
+  for (int m = 0; m < numOps; ++m) {
+    if (secKind[m] == SEC_SAME_STRIDE && secondary[m] == x) {
+      anySecIsPrimary = true;
+      break;
+    }
+  }
+
   for (LongType st = sStart; st < sStop; ++st) {
     const LongType r0 = st * 8;
     const LongType rEnd = std::min(r0 + 8, numRows);
@@ -711,10 +719,14 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
       LongType c = 0;
       for (; c + 8 <= rowLen; c += 8) {
         __m256 v[8];
+        __m256 xOrig[8];
         if (xIsDenseC) {
           for (int kr = 0; kr < 8; ++kr) v[kr] = _mm256_loadu_ps(x + (r0 + kr) * rowLen + c);
         } else {
           fusedChainTranspose8x8RegsAvx2F32_(x + r0 + c * refInnerStride, refInnerStride, v);
+        }
+        if (anySecIsPrimary) {
+          for (int kr = 0; kr < 8; ++kr) xOrig[kr] = v[kr];
         }
         for (int m = 0; m < numOps; ++m) {
           const int code = codes[m];
@@ -735,10 +747,16 @@ static __attribute__((target("avx2"))) void fusedChainTransposeStripsAvx2F32_(
               break;
             }
             case SEC_SAME_STRIDE: {
-              __m256 s[8];
-              fusedChainTranspose8x8RegsAvx2F32_(secondary[m] + r0 + c * refInnerStride, refInnerStride, s);
-              for (int kr = 0; kr < 8; ++kr) {
-                v[kr] = fusedChainApplyOp8Avx2F32_(code, v[kr], s[kr], vSignMask, vZero, vOne, vSix, vClipLow, vClipHigh);
+              if (secondary[m] == x) {
+                for (int kr = 0; kr < 8; ++kr) {
+                  v[kr] = fusedChainApplyOp8Avx2F32_(code, v[kr], xOrig[kr], vSignMask, vZero, vOne, vSix, vClipLow, vClipHigh);
+                }
+              } else {
+                __m256 s[8];
+                fusedChainTranspose8x8RegsAvx2F32_(secondary[m] + r0 + c * refInnerStride, refInnerStride, s);
+                for (int kr = 0; kr < 8; ++kr) {
+                  v[kr] = fusedChainApplyOp8Avx2F32_(code, v[kr], s[kr], vSignMask, vZero, vOne, vSix, vClipLow, vClipHigh);
+                }
               }
               break;
             }
@@ -1226,6 +1244,14 @@ static void fusedChainTransposeStripsNeonF32_(
     }
   }
 
+  bool anySecIsPrimary = false;
+  for (int m = 0; m < numOps; ++m) {
+    if (secKind[m] == SEC_SAME_STRIDE && secondary[m] == x) {
+      anySecIsPrimary = true;
+      break;
+    }
+  }
+
   for (LongType st = sStart; st < sStop; ++st) {
     const LongType r0 = st * 4;
     const LongType rEnd = std::min(r0 + 4, numRows);
@@ -1239,10 +1265,14 @@ static void fusedChainTransposeStripsNeonF32_(
       LongType c = 0;
       for (; c + 4 <= rowLen; c += 4) {
         float32x4_t v[4];
+        float32x4_t xOrig[4];
         if (xIsDenseC) {
           for (int kr = 0; kr < 4; ++kr) v[kr] = vld1q_f32(x + (r0 + kr) * rowLen + c);
         } else {
           fusedChainTranspose4x4RegsNeonF32_(x + r0 + c * refInnerStride, refInnerStride, v);
+        }
+        if (anySecIsPrimary) {
+          for (int kr = 0; kr < 4; ++kr) xOrig[kr] = v[kr];
         }
         for (int m = 0; m < numOps; ++m) {
           const int code = codes[m];
@@ -1263,10 +1293,16 @@ static void fusedChainTransposeStripsNeonF32_(
               break;
             }
             case SEC_SAME_STRIDE: {
-              float32x4_t s[4];
-              fusedChainTranspose4x4RegsNeonF32_(secondary[m] + r0 + c * refInnerStride, refInnerStride, s);
-              for (int kr = 0; kr < 4; ++kr) {
-                v[kr] = fusedChainApplyOp4NeonF32_(code, v[kr], s[kr], vZero, vOne, vSix, vClipLow, vClipHigh);
+              if (secondary[m] == x) {
+                for (int kr = 0; kr < 4; ++kr) {
+                  v[kr] = fusedChainApplyOp4NeonF32_(code, v[kr], xOrig[kr], vZero, vOne, vSix, vClipLow, vClipHigh);
+                }
+              } else {
+                float32x4_t s[4];
+                fusedChainTranspose4x4RegsNeonF32_(secondary[m] + r0 + c * refInnerStride, refInnerStride, s);
+                for (int kr = 0; kr < 4; ++kr) {
+                  v[kr] = fusedChainApplyOp4NeonF32_(code, v[kr], s[kr], vZero, vOne, vSix, vClipLow, vClipHigh);
+                }
               }
               break;
             }
