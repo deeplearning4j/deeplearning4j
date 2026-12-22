@@ -2386,8 +2386,16 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   kernelspec::RegisteredLaneTables tables;
   if (!kernelspec::findLaneTables(kernelspec::kEngineVulkan, tables) || tables.traits == nullptr)
     return fail("no Vulkan lane tables are registered");
-  const kernelspec::KernelStages stages = kernelspec::dispatchStages(dispatch, tables.traits(tables.accessor));
-  if (!stages.ok()) return reject(stages.rejection);
+  int32_t stftParams[12] = {};
+  int64_t stftGridX = 0;
+  int64_t stftBlockSize = 0;
+  const bool fusedStft =
+      planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
+  kernelspec::KernelStages stages;
+  if (!fusedStft) {
+    stages = kernelspec::dispatchStages(dispatch, tables.traits(tables.accessor));
+    if (!stages.ok()) return reject(stages.rejection);
+  }
   const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(dispatch);
   const size_t stateCount = dispatch.runtimeState.size();
   // The kernel status record (DispatchKernel::statusRecordInput) follows the runtime state.
@@ -2798,11 +2806,6 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   offsetTable.sources = std::move(argumentOffsetSources);
   offsetTables_.push_back(std::move(offsetTable));
 
-  int32_t stftParams[12] = {};
-  int64_t stftGridX = 0;
-  int64_t stftBlockSize = 0;
-  const bool fusedStft =
-      planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
   int stftParamsStagedIndex = -1;
   if (fusedStft) {
     std::vector<uint8_t> paramBytes(sizeof(stftParams), 0);
@@ -3200,7 +3203,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     prepared.ready = true;
   }
   const auto tEv0 = timingDiag ? RecClock::now() : RecClock::time_point{};
-  if (!stages.stages.empty()) {
+  if (fusedStft || !stages.stages.empty()) {
     ProgramEvidence evidence;
     evidence.dispatch = describedDispatch;
     evidence.artifact = "vulkan-program:" + programArtifact.hexDigest();
@@ -3215,7 +3218,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   }
   // The dispatch's witness: the union of its stages' slots, or an UNWITNESSED line per stage reused from a tier
   // whose emission this process never ran.
-  if (!stages.stages.empty())
+  if (fusedStft || !stages.stages.empty())
     kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, dispatch, kernelspec::kEmittedDispatchProgram,
                                   stageTiers.size(), stageTiers, reusedAnyStage);
   if (stateCount > 0) runtimeConsumers_.push_back(std::move(consumer));
