@@ -546,7 +546,7 @@ Status replaySegment(const GraphBackendRequest& request, GraphSegment& seg, Nati
   }
 
   using HiClock = std::chrono::steady_clock;
-  const bool diagSegTiming = dspDiagEnabled(DSP_DIAG_TIMING) && seg.exec.executionCount >= 2 && seg.exec.executionCount <= 6;
+  const bool diagSegTiming = dspDiagEnabled(DSP_DIAG_TIMING) && seg.exec.executionCount >= 1 && seg.exec.executionCount <= 6;
   const auto tSeg0 = diagSegTiming ? HiClock::now() : HiClock::time_point{};
 
   // Live values are a separate channel from pointers. A central source-class

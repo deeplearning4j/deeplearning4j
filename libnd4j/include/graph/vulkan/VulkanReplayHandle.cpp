@@ -1262,6 +1262,10 @@ void VulkanReplayHandle::cleanup() {
       state_ = ReplayState::ERRORED;
       return;
     }
+    if (timestampProfilingActive_ && !timestampReportedForCapture_ && replayCount_ >= 1 &&
+        DSP_DIAG_ENABLED(TIMING)) {
+      reportTimestampProfile();
+    }
     lastReplayStream_ = nullptr;
     lastReplayStreamId_ = 0;
     lastReplaySequence_ = 0;

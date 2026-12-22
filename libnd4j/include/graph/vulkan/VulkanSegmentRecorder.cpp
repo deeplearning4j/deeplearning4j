@@ -79,6 +79,17 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstm(const kernelspec::RowDispatch& d,
                                          int64_t& outBlockSize,
                                          bool& outParallelDirs);
 
+SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch& d,
+                                                   const kernelspec::KernelStages& stages,
+                                                   size_t stageIndex,
+                                                   const kernelspec::DeviceProfile& device,
+                                                   int64_t& outWxProjElems,
+                                                   int64_t& outWhTransElems,
+                                                   int64_t& outWxGridX,
+                                                   int64_t& outWhGridX,
+                                                   int64_t& outRecurGridX,
+                                                   int64_t& outRecurBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 
@@ -2763,6 +2774,99 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     const bool useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
         carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
         argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes);
+
+    // Wave 11C: 3-micro-stage dynamic lstmLayer (16x16 tiled X@Wx GEMM across all SMs,
+    // 16x16 Wh row-major pack, then unit-stride coalesced Wh-only recurrence).
+    int64_t lstmWxElems = 0, lstmWhElems = 0, lstmWxGridX = 0, lstmWhGridX = 0;
+    int64_t lstmRecurGridX = 0, lstmRecurBlockSize = 0;
+    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1 &&
+        planVulkanDynamicLstmPrecompute(dispatch, stages, s, device,
+                                        lstmWxElems, lstmWhElems, lstmWxGridX, lstmWhGridX,
+                                        lstmRecurGridX, lstmRecurBlockSize)) {
+      scratchBindings_.reserve(scratchBindings_.size() + 2);
+      const int wxProjIdx = allocateScratchBuffer(
+          static_cast<VkDeviceSize>(lstmWxElems) * sizeof(float), /*readBeforeWrite=*/false);
+      if (wxProjIdx < 0) return fail("lstm wxProj scratch allocation failed: " + lastRecordFailureReason_);
+      const int whTransIdx = allocateScratchBuffer(
+          static_cast<VkDeviceSize>(lstmWhElems) * sizeof(float), /*readBeforeWrite=*/false);
+      if (whTransIdx < 0) return fail("lstm whTrans scratch allocation failed: " + lastRecordFailureReason_);
+
+      std::vector<OperandBinding*> extOperands = operands;
+      for (size_t si = 0; si < stage.scratch.size(); ++si) {
+        const int idx = scratchIndices[static_cast<size_t>(stage.scratch[si])];
+        if (idx >= 0) extOperands[arguments.size() + si] = &scratchBindings_[static_cast<size_t>(idx)];
+      }
+      std::vector<std::string> extTypes = types;
+      std::vector<std::string> extCarrierTypes = carrierTypes;
+      OperandBinding* offsetOp = extOperands.back();
+      extOperands.pop_back();
+      extOperands.push_back(&scratchBindings_[static_cast<size_t>(wxProjIdx)]);
+      extOperands.push_back(&scratchBindings_[static_cast<size_t>(whTransIdx)]);
+      extOperands.push_back(offsetOp);
+
+      const std::string offType = extTypes.back();
+      extTypes.pop_back();
+      extTypes.push_back(mlirContiguousMemrefBody({lstmWxElems}, "f32"));
+      extTypes.push_back(mlirContiguousMemrefBody({lstmWhElems}, "f32"));
+      extTypes.push_back(offType);
+
+      if (useCanonicalCarrier && !extCarrierTypes.empty()) {
+        const std::string cOffType = extCarrierTypes.back();
+        extCarrierTypes.pop_back();
+        extCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
+        extCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
+        extCarrierTypes.push_back(cOffType);
+      }
+
+      const size_t wxArgIdx = extOperands.size() - 3;
+      const size_t whArgIdx = extOperands.size() - 2;
+      std::vector<uint8_t> wxWrites(extOperands.size(), 0);
+      wxWrites[wxArgIdx] = 1;
+      std::vector<uint8_t> whWrites(extOperands.size(), 0);
+      whWrites[whArgIdx] = 1;
+      std::vector<uint8_t> recurWrites = writes;
+      const uint8_t offW = recurWrites.back();
+      recurWrites.pop_back();
+      recurWrites.push_back(0);
+      recurWrites.push_back(0);
+      recurWrites.push_back(offW);
+
+      struct LstmMicroStage {
+        size_t stageCode;
+        const char* suffix;
+        int64_t gridX;
+        std::vector<uint8_t>* writeMask;
+      };
+      const LstmMicroStage microStages[3] = {
+          {100u, "wx_proj", lstmWxGridX, &wxWrites},
+          {101u, "wh_pack", lstmWhGridX, &whWrites},
+          {102u, "recur", lstmRecurGridX, &recurWrites},
+      };
+      for (const LstmMicroStage& ms : microStages) {
+        const std::string msMod = useCanonicalCarrier
+            ? vulkanRowDispatchCarrier(extCarrierTypes, carrierSlot, ms.stageCode)
+            : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+        if (msMod.empty()) return fail("lstm micro-stage " + std::string(ms.suffix) + " has empty carrier");
+        const std::string msLabel = std::string("stage 0 ") + ms.suffix;
+        const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
+        declaredDispatchWrites_ = ms.writeMask;
+        VulkanResolvedPipeline compiled;
+        const bool ok = recordCarrierStageDispatch(
+            msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
+        declaredDispatchWrites_ = nullptr;
+        if (!ok) return fail(lastRecordFailureReason_);
+        if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+        const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+        programArtifact.update(part.data(), part.size());
+        stageTiers[s] = compiled.cacheTier;
+        reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+        reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      }
+      stageDigested[s] = 1;
+      recordedAnyStage = true;
+      continue;
+    }
+
     const std::string module = useCanonicalCarrier
         ? vulkanRowDispatchCarrier(carrierTypes, carrierSlot, s)
         : vulkanRowDispatchCarrier(types, carried, s);
@@ -4052,10 +4156,106 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
   }
 
   if (!poolBandsIntact || !allStagedClean_) {
+    struct PendingInlineUpdate {
+      StagedBuffer* staged = nullptr;
+      VkBuffer buffer = VK_NULL_HANDLE;
+      VkDeviceSize dstOffset = 0;
+      VkDeviceSize size = 0;
+      uint64_t generation = 0;
+    };
+    std::vector<PendingInlineUpdate> pendingInline;
+    pendingInline.reserve(stagedBuffers_.size());
     for (StagedBuffer& staged : stagedBuffers_) {
-      if (!uploadStaged(staged)) {
+      if (poolBandsIntact && staged.uploaded && !staged.dirty) {
+        continue;
+      }
+      const bool sameBytes = staged.uploaded &&
+                             staged.uploadedBytes.size() == staged.bytes.size() &&
+                             (staged.bytes.empty() ||
+                              std::memcmp(staged.uploadedBytes.data(), staged.bytes.data(), staged.bytes.size()) == 0);
+      if (poolBandsIntact && sameBytes) {
+        staged.dirty = false;
+        continue;
+      }
+      VulkanAllocRecord record;
+      if (staged.operand.specialToken == nullptr ||
+          !pool.queryRecord(staged.operand.specialToken, record) ||
+          record.buffer != staged.operand.buffer ||
+          record.logicalDevice != handle_->getDevice() ||
+          record.deviceId != handle_->getDeviceId() ||
+          record.logicalSize < staged.bytes.size()) {
+        lastPrepareReplayInputsFailureReason_ = "captured recorder-owned staged buffer changed before replay";
+        DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s", lastPrepareReplayInputsFailureReason_.c_str());
         clearRuntimePending();
         return false;
+      }
+      if (sameBytes && staged.uploadedGeneration == record.generation) {
+        staged.dirty = false;
+        continue;
+      }
+      const VkDeviceSize byteSize = static_cast<VkDeviceSize>(staged.bytes.size());
+      if (record.hostVisible && record.mappedPtr != nullptr &&
+          (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
+          pool.isHostAddressable(staged.operand.specialToken) &&
+          handle_->isReplayComplete()) {
+        std::memcpy(staged.operand.specialToken, staged.bytes.data(), static_cast<size_t>(byteSize));
+        staged.uploadedBytes = staged.bytes;
+        staged.uploadedGeneration = record.generation;
+        staged.uploaded = true;
+        staged.dirty = false;
+      } else if (byteSize > 0 && byteSize <= 65536u && (byteSize & 3u) == 0u) {
+        pendingInline.push_back({&staged, record.buffer, 0, byteSize, record.generation});
+      } else {
+        if (!uploadReplayBytes(staged.operand, record, staged.bytes.data(), staged.bytes.size())) {
+          lastPrepareReplayInputsFailureReason_ = "staged buffer upload on the replay stream failed";
+          DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s", lastPrepareReplayInputsFailureReason_.c_str());
+          clearRuntimePending();
+          return false;
+        }
+        staged.uploadedBytes = staged.bytes;
+        staged.uploadedGeneration = record.generation;
+        staged.uploaded = true;
+        staged.dirty = false;
+      }
+    }
+    if (!pendingInline.empty()) {
+      const uint64_t seq = stream->enqueueCommands([&](VkCommandBuffer cmd) -> bool {
+        VkMemoryBarrier preBarrier = {};
+        preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        preBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                   VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        preBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &preBarrier, 0, nullptr, 0, nullptr);
+        for (const PendingInlineUpdate& u : pendingInline) {
+          vkCmdUpdateBuffer(cmd, u.buffer, u.dstOffset, u.size, u.staged->bytes.data());
+        }
+        VkMemoryBarrier postBarrier = {};
+        postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        postBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        postBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                    VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            0, 1, &postBarrier, 0, nullptr, 0, nullptr);
+        return true;
+      });
+      if (seq == 0) {
+        lastPrepareReplayInputsFailureReason_ = "batched staged buffer upload on the replay stream failed";
+        DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s", lastPrepareReplayInputsFailureReason_.c_str());
+        clearRuntimePending();
+        return false;
+      }
+      for (const PendingInlineUpdate& u : pendingInline) {
+        u.staged->uploadedBytes = u.staged->bytes;
+        u.staged->uploadedGeneration = u.generation;
+        u.staged->uploaded = true;
+        u.staged->dirty = false;
       }
     }
     allStagedClean_ = true;
