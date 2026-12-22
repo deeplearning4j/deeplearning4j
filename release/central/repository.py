@@ -259,6 +259,8 @@ def merge(
             {'worker': source.parent.name,
              'commit': json.loads((source.parent / 'worker-config.json').read_text())['commit']}
             for source in inputs]
+        if allow_absent_owners:
+            manifest['classifierOnlyAppend'] = True
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     Path(str(manifest_path) + ".sha256").write_text(f"{digest(manifest_path)}  {manifest_path.name}\n", encoding="ascii")
@@ -314,8 +316,10 @@ def verify(
     *,
     allow_classifier_only: bool = False,
 ) -> None:
+    manifest_allows_classifier_only = False
     if manifest_path:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest_allows_classifier_only = bool(manifest.get("classifierOnlyAppend"))
         if version and manifest.get("releaseVersion") != version:
             raise ValueError(f"release version mismatch: {manifest.get('releaseVersion')} != {version}")
         if commit and manifest.get("commit") != commit:
@@ -356,7 +360,7 @@ def verify(
     for directory, files in version_dirs.items():
         suffixes = {path.suffix for path in files}
         if ".pom" not in suffixes:
-            if allow_classifier_only and _is_classifier_only_component(directory, files):
+            if (allow_classifier_only or manifest_allows_classifier_only) and _is_classifier_only_component(directory, files):
                 continue
             raise ValueError(f"component is missing its POM: {directory.relative_to(repository)}")
         jars = [path for path in files if path.suffix == ".jar"]

@@ -192,9 +192,12 @@ class CanonicalWorkerMergeTests(unittest.TestCase):
             ['org/eclipse/deeplearning4j/libtokenizers/1.0.0-rewrite/libtokenizers-1.0.0-rewrite-linux-arm64-cpu.jar'],
             paths,
         )
-        # Strict verify still rejects classifier-only directories unless opted in.
+        self.assertTrue(result.get('classifierOnlyAppend'))
+        # Strict verify without manifest or opt-in flag still rejects classifier-only directories.
         with self.assertRaisesRegex(ValueError, 'missing its POM'):
-            verify(output, manifest, '1.0.0-rewrite', 'a' * 40)
+            verify(output, None, '1.0.0-rewrite', 'a' * 40)
+        # Manifest-attested verify (as used by retain-maven-payload) and explicit opt-in both pass.
+        verify(output, manifest, '1.0.0-rewrite', 'a' * 40)
         verify(output, manifest, '1.0.0-rewrite', 'a' * 40, allow_classifier_only=True)
         verify_release_metadata(output, allow_classifier_only=True)
         # Even with allow_classifier_only=True, an unclassified JAR without POM is rejected.
