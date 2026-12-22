@@ -39,10 +39,12 @@
 #include <graph/kernelspec/KernelExprEmitter.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
+#include <graph/dispatch/RuntimeOracleReplay.h>
 #include <helpers/ContentDigest.h>
 #include <graph/kernelspec/LayoutContract.h>
 #include <graph/dispatch/LayoutContractSlot.h>
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/SpirvRowDispatchLowering.h>
 #include <graph/dispatch/RuntimeStateStaging.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
@@ -56,10 +58,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -70,6 +74,10 @@
 
 namespace sd {
 namespace graph {
+
+SD_LIB_HIDDEN kernelspec::SlotDescriptor vulkanCarrierDescriptorFromDispatch(
+    const kernelspec::SlotDescriptor& slot,
+    const kernelspec::RowDispatch& dispatched);
 
 SD_LIB_HIDDEN bool planVulkanDynamicLstm(const kernelspec::RowDispatch& d,
                                          const kernelspec::KernelStages& stages,
@@ -92,6 +100,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
 
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
+thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
 
 constexpr size_t kMaxRecycledDescriptorPoolsPerDevice = 64u;
 
@@ -147,7 +156,60 @@ bool recycleOrDestroyDescriptorPool(VkDevice dev, VkDescriptorPool pool) {
   vkDestroyDescriptorPool(dev, pool, nullptr);
   return false;
 }
+
+struct CachedCanonicalCandidate {
+  kernelspec::RowDispatch dispatch;
+  kernelspec::KernelStages stages;
+  bool stagesComputed = false;
+};
+
+constexpr size_t kMaxCanonicalCandidateCacheEntries = 4096u;
+
+struct CanonicalCandidateCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::shared_ptr<const CachedCanonicalCandidate>> entries;
+};
+
+CanonicalCandidateCache& canonicalCandidateCache() {
+  static auto* cache = new CanonicalCandidateCache();
+  return *cache;
+}
+
+struct RecorderPhaseTimingStats {
+  const VulkanSegmentRecorder* recorder = nullptr;
+  int ops = 0;
+  double dispatchUs = 0.0;
+  double bindUs = 0.0;
+  double canonUs = 0.0;
+  double stageUs = 0.0;
+  double evUs = 0.0;
+};
+
+thread_local RecorderPhaseTimingStats tlsRecorderTimingStats;
+
+void flushRecorderTimingStatsIfMatch(const VulkanSegmentRecorder* rec) {
+  if (tlsRecorderTimingStats.recorder != rec) return;
+  if (tlsRecorderTimingStats.ops > 0 && DSP_DIAG_ENABLED(TIMING)) {
+    const double n = static_cast<double>(tlsRecorderTimingStats.ops);
+    const double total = tlsRecorderTimingStats.dispatchUs + tlsRecorderTimingStats.bindUs +
+                         tlsRecorderTimingStats.canonUs + tlsRecorderTimingStats.stageUs +
+                         tlsRecorderTimingStats.evUs;
+    DSP_DIAG(TIMING,
+             "VULKAN_RECORDER_TIMING ops=%d total_ms=%.3f avg_us=%.1f "
+             "(dispatch=%.1f bind=%.1f canon=%.1f stage=%.1f ev=%.1f)",
+             tlsRecorderTimingStats.ops, total / 1000.0, total / n,
+             tlsRecorderTimingStats.dispatchUs / n, tlsRecorderTimingStats.bindUs / n,
+             tlsRecorderTimingStats.canonUs / n, tlsRecorderTimingStats.stageUs / n,
+             tlsRecorderTimingStats.evUs / n);
+  }
+  tlsRecorderTimingStats = RecorderPhaseTimingStats{};
+}
 }  // namespace
+
+SD_LIB_HIDDEN bool vulkanRecorderLastOpUsedGenerator() {
+  return tlsVulkanRecorderLastOpUsedGenerator_;
+}
 
 void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
   if (dev == VK_NULL_HANDLE) return;
@@ -224,6 +286,7 @@ bool VulkanSegmentRecorder::bufferAddressPreference() {
 }
 
 VulkanSegmentRecorder::~VulkanSegmentRecorder() {
+  flushRecorderTimingStatsIfMatch(this);
   if (evidencePublication_ != nullptr) evidencePublication_->release();
   if (handle_ == nullptr) return;
   VkDevice dev = handle_->getDevice();
@@ -676,7 +739,8 @@ bool canonicalizeRuntimeExtentsCarrier(
     const std::vector<uint8_t>& canonicalizableArg,
     bool allBackingNarrow,
     kernelspec::SlotDescriptor& outSlot,
-    std::vector<std::string>& outTypes) {
+    std::vector<std::string>& outTypes,
+    std::string* outEncodedSlot = nullptr) {
   if (!allBackingNarrow || stageIndex >= stages.stages.size()) return false;
   const kernelspec::KernelStage& stage = stages.stages[stageIndex];
   int64_t lstmGridX = 0;
@@ -1163,7 +1227,38 @@ bool canonicalizeRuntimeExtentsCarrier(
   // Self-verify that the canonicalized carrier reproduces the exact same
   // dispatch kind, types, runtime-state ABI (including SHAPE_TABLE width/size),
   // and stage schedule/rowExtents before substituting it into the cache key.
-  const kernelspec::RowDispatch checkDispatch = kernelspec::dispatchSlot(candidate);
+  // Cache (checkDispatch, checkStages) by (vulkanEncodeSlotDescriptor(candidate), oracleStamp)
+  // so repeated dynamic-extent ops skip redundant dispatchSlot + dispatchStages + re-encoding.
+  std::string encodedCandidate = vulkanEncodeSlotDescriptor(candidate);
+  const uint64_t currentOracleStamp = kernelspec::emissionOracleStamp();
+  std::shared_ptr<const CachedCanonicalCandidate> cachedEntry;
+  {
+    auto& cache = canonicalCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp != currentOracleStamp) {
+      cache.entries.clear();
+      cache.oracleStamp = currentOracleStamp;
+    } else {
+      auto it = cache.entries.find(encodedCandidate);
+      if (it != cache.entries.end()) cachedEntry = it->second;
+    }
+  }
+  if (!cachedEntry) {
+    auto fresh = std::make_shared<CachedCanonicalCandidate>();
+    fresh->dispatch = kernelspec::dispatchSlot(candidate);
+    if (fresh->dispatch.hasProgram()) {
+      fresh->stages = kernelspec::dispatchStages(fresh->dispatch, traits);
+      fresh->stagesComputed = true;
+    }
+    cachedEntry = fresh;
+    auto& cache = canonicalCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp == currentOracleStamp) {
+      if (cache.entries.size() >= kMaxCanonicalCandidateCacheEntries) cache.entries.clear();
+      cache.entries.emplace(encodedCandidate, cachedEntry);
+    }
+  }
+  const kernelspec::RowDispatch& checkDispatch = cachedEntry->dispatch;
   if (!checkDispatch.hasProgram() || checkDispatch.kind != dispatch.kind ||
       checkDispatch.compute != dispatch.compute || checkDispatch.storage != dispatch.storage ||
       checkDispatch.runtimeState.size() != dispatch.runtimeState.size()) {
@@ -1346,8 +1441,8 @@ bool canonicalizeRuntimeExtentsCarrier(
       return false;
     }
   }
-  const kernelspec::KernelStages checkStages = kernelspec::dispatchStages(checkDispatch, traits);
-  if (!checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
+  const kernelspec::KernelStages& checkStages = cachedEntry->stages;
+  if (!cachedEntry->stagesComputed || !checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
   const kernelspec::KernelStage& checkStage = checkStages.stages[stageIndex];
   const bool scratchMatches = eligibleLstm
       ? (checkStage.scratch.size() == stage.scratch.size())
@@ -1373,6 +1468,7 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
   }
   outSlot = std::move(candidate);
+  if (outEncodedSlot != nullptr) *outEncodedSlot = std::move(encodedCandidate);
   return true;
 }
 
@@ -1995,10 +2091,61 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
                 std::to_string(described.outputs.size()) + " outputs; the call binds " + std::to_string(numIn) +
                 " and " + std::to_string(numOut));
 
+  tlsVulkanRecorderLastOpUsedGenerator_ = false;
+  const bool timingDiag = DSP_DIAG_ENABLED(TIMING);
+  using RecClock = std::chrono::steady_clock;
+  const auto tRecStart = timingDiag ? RecClock::now() : RecClock::time_point{};
   // The carrier's descriptor is the one dispatched here and in the lowering
   // pass, so the recorder and the pass decide on identical values.
-  const kernelspec::SlotDescriptor carried = vulkanCarrierDescriptor(described);
-  const kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(carried);
+  // Compute dispatchSlot(described) once and reuse it for vulkanCarrierDescriptor,
+  // RuntimeConsumer, ProgramEvidence, and (when carried preserves all dispatch
+  // inputs) `dispatch` itself instead of running dispatchSlot 4-5 times.
+  const kernelspec::RowDispatch describedDispatch = kernelspec::dispatchSlot(described);
+  const kernelspec::SlotDescriptor carried = vulkanCarrierDescriptorFromDispatch(described, describedDispatch);
+  const bool carriedPreservesDispatch = [&]() -> bool {
+    if (!describedDispatch.hasProgram()) return false;
+    if (carried.opName == "fused_elementwise_chain") return false;
+    if (carried.iArgs != described.iArgs || carried.tArgs != described.tArgs ||
+        carried.bArgs != described.bArgs || carried.dArgs != described.dArgs ||
+        carried.sameInputViews != described.sameInputViews) {
+      return false;
+    }
+    if (carried.inputs.size() != described.inputs.size() ||
+        carried.outputs.size() != described.outputs.size()) {
+      return false;
+    }
+    if (carried.optionalOutputs != described.optionalOutputs) {
+      if (!carried.optionalOutputs.empty() ||
+          !std::all_of(described.optionalOutputs.begin(), described.optionalOutputs.end(),
+                       [](uint8_t v) { return v == 0; })) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < described.inputs.size(); ++i) {
+      const auto& a = described.inputs[i];
+      const auto& b = carried.inputs[i];
+      if (a.type != b.type || a.order != b.order ||
+          a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
+          a.shape != b.shape || a.strides != b.strides) {
+        return false;
+      }
+      if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
+        return false;
+      }
+    }
+    for (size_t o = 0; o < described.outputs.size(); ++o) {
+      const auto& a = described.outputs[o];
+      const auto& b = carried.outputs[o];
+      if (a.type != b.type || a.order != b.order || a.shape != b.shape || a.strides != b.strides) {
+        return false;
+      }
+    }
+    return true;
+  }();
+  kernelspec::RowDispatch dispatch = carriedPreservesDispatch ? describedDispatch : kernelspec::dispatchSlot(carried);
+  if (carriedPreservesDispatch) {
+    dispatch.slot = carried;
+  }
   // A pure storage transport (layoutRawBytes rows: bitcast, linear_copy) is
   // resolved to explicit DataBuffer bytes by its shared contract
   // (LayoutStorageAction::BUFFER_BYTES, describeLayoutBufferCopy). It is a
@@ -2249,6 +2396,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   bool hasGenerator = false;
   for (size_t s = 0; s < stateCount; ++s)
     hasGenerator = hasGenerator || kernelspec::runtimeStateContent(dispatch, s) == kernelspec::RuntimeStateContent::GENERATOR;
+  tlsVulkanRecorderLastOpUsedGenerator_ = hasGenerator;
   if (hasGenerator && randomState == nullptr)
     return fail("the dispatch declares GENERATOR content but no actual RandomGenerator was passed");
 
@@ -2315,6 +2463,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // here, but must NOT share one offset -- argumentOffsetSources below tracks
   // each argument's own offset independently (ADR-0141 "Runtime operand
   // offsets").
+  const auto tAfterDispatch = timingDiag ? RecClock::now() : RecClock::time_point{};
   auto findBinding = [&](NDArray* array) -> OperandBinding* {
     if (array == nullptr || array->dataBuffer() == nullptr) return nullptr;
     for (auto& existing : bindings_)
@@ -2493,7 +2642,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // Scalar operands have no generator; only generator consumers advance state.
   RuntimeConsumer consumer;
   if (stateCount > 0) {
-    consumer.dispatch = kernelspec::dispatchSlot(described);
+    consumer.dispatch = describedDispatch;
     consumer.hasGenerator = hasGenerator;
     consumer.generator = hasGenerator ? randomState : nullptr;
     consumer.liveIArgs = described.iArgs;
@@ -2717,6 +2866,9 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     std::string pipelineKey;
     std::string label;
   };
+  const auto tAfterBind = timingDiag ? RecClock::now() : RecClock::time_point{};
+  double opCanonUs = 0.0;
+  double opStageUs = 0.0;
   std::vector<PreparedStage> preparedStages(stages.stages.size());
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
@@ -2771,9 +2923,15 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     writes.push_back(0);
     kernelspec::SlotDescriptor carrierSlot;
     std::vector<std::string> carrierTypes;
+    std::string carrierEncodedSlot;
+    const auto tCanon0 = timingDiag ? RecClock::now() : RecClock::time_point{};
     const bool useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
         carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
-        argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes);
+        argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes, &carrierEncodedSlot);
+    const auto tCanon1 = timingDiag ? RecClock::now() : RecClock::time_point{};
+    if (timingDiag) {
+      opCanonUs += std::chrono::duration<double, std::micro>(tCanon1 - tCanon0).count();
+    }
 
     // Wave 11C: 3-micro-stage dynamic lstmLayer (16x16 tiled X@Wx GEMM across all SMs,
     // 16x16 Wh row-major pack, then unit-stride coalesced Wh-only recurrence).
@@ -2844,7 +3002,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       };
       for (const LstmMicroStage& ms : microStages) {
         const std::string msMod = useCanonicalCarrier
-            ? vulkanRowDispatchCarrier(extCarrierTypes, carrierSlot, ms.stageCode)
+            ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
             : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
         if (msMod.empty()) return fail("lstm micro-stage " + std::string(ms.suffix) + " has empty carrier");
         const std::string msLabel = std::string("stage 0 ") + ms.suffix;
@@ -2868,7 +3026,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
 
     const std::string module = useCanonicalCarrier
-        ? vulkanRowDispatchCarrier(carrierTypes, carrierSlot, s)
+        ? kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, s)
         : vulkanRowDispatchCarrier(types, carried, s);
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
     VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
@@ -2902,9 +3060,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     const std::string pipelineKey = "rowdispatch:" + kernel.name + ":" + std::to_string(s);
     declaredDispatchWrites_ = &writes;
     VulkanResolvedPipeline compiled;
+    const auto tStage0 = timingDiag ? RecClock::now() : RecClock::time_point{};
     const bool recorded =
         recordCarrierStageDispatch(label, pipelineKey, module,
                                    static_cast<uint32_t>(schedule.gridX), 1u, operands, 1u, &compiled);
+    if (timingDiag) {
+      opStageUs += std::chrono::duration<double, std::micro>(RecClock::now() - tStage0).count();
+    }
     declaredDispatchWrites_ = nullptr;
     if (!recorded) return fail(lastRecordFailureReason_);
     if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
@@ -2934,9 +3096,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     prepared.resolved = std::move(compiled);
     prepared.ready = true;
   }
+  const auto tEv0 = timingDiag ? RecClock::now() : RecClock::time_point{};
   if (!stages.stages.empty()) {
     ProgramEvidence evidence;
-    evidence.dispatch = kernelspec::dispatchSlot(described);
+    evidence.dispatch = describedDispatch;
     evidence.artifact = "vulkan-program:" + programArtifact.hexDigest();
     lastRecordArtifact_ = evidence.artifact;
     kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
@@ -2953,6 +3116,22 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, dispatch, kernelspec::kEmittedDispatchProgram,
                                   stageTiers.size(), stageTiers, reusedAnyStage);
   if (stateCount > 0) runtimeConsumers_.push_back(std::move(consumer));
+  if (timingDiag) {
+    const auto tEv1 = RecClock::now();
+    if (tlsRecorderTimingStats.recorder != this) {
+      flushRecorderTimingStatsIfMatch(tlsRecorderTimingStats.recorder);
+      tlsRecorderTimingStats.recorder = this;
+    }
+    ++tlsRecorderTimingStats.ops;
+    tlsRecorderTimingStats.dispatchUs +=
+        std::chrono::duration<double, std::micro>(tAfterDispatch - tRecStart).count();
+    tlsRecorderTimingStats.bindUs +=
+        std::chrono::duration<double, std::micro>(tAfterBind - tAfterDispatch).count();
+    tlsRecorderTimingStats.canonUs += opCanonUs;
+    tlsRecorderTimingStats.stageUs += opStageUs;
+    tlsRecorderTimingStats.evUs +=
+        std::chrono::duration<double, std::micro>(tEv1 - tEv0).count();
+  }
 
   DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: recorded opName=%s program=%s stages=%d arguments=%d",
            opName.c_str(), kernelspec::rowProgramKindName(dispatch.kind), static_cast<int>(stageTiers.size()),

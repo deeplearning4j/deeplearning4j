@@ -10163,8 +10163,9 @@ void stripUnneededCarriedInputValues(const kernelspec::RowDispatch& dispatched, 
 
 }  // namespace
 
-kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescriptor& slot) {
-  const kernelspec::RowDispatch dispatched = kernelspec::dispatchSlot(slot);
+SD_LIB_HIDDEN kernelspec::SlotDescriptor vulkanCarrierDescriptorFromDispatch(
+    const kernelspec::SlotDescriptor& slot,
+    const kernelspec::RowDispatch& dispatched) {
   kernelspec::SlotDescriptor carried = kernelspec::compilationSlotDescriptor(dispatched);
   // sliceWindowScatter ops validate dL/dz's shape against the window resolved from iArgs
   // when Vulkan re-dispatches the carrier text, so scrubbing window iArgs to 0 makes the
@@ -10253,6 +10254,10 @@ kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescrip
     carried.fusedChain = cleanChain;
   }
   return carried;
+}
+
+kernelspec::SlotDescriptor vulkanCarrierDescriptor(const kernelspec::SlotDescriptor& slot) {
+  return vulkanCarrierDescriptorFromDispatch(slot, kernelspec::dispatchSlot(slot));
 }
 
 void vulkanCarrierRange(const std::vector<kernelspec::RowDispatch>& members, const std::vector<LongType>& segmentOutputs,

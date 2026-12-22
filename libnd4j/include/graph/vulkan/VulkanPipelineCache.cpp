@@ -175,6 +175,56 @@ void trackEvictedRemove(const VulkanPipelineCache* cache, const std::string& key
   tracker.index.erase(found);
 }
 
+struct SourceKeyMemoEntry {
+  std::string cacheKey;
+  bool physicalInterface = false;
+};
+
+constexpr size_t kMaxSourceKeyMemoEntries = 4096u;
+
+struct SourceKeyMemoRegistry {
+  std::mutex mutex;
+  std::unordered_map<const VulkanPipelineCache*, std::unordered_map<std::string, SourceKeyMemoEntry>> byCache;
+};
+
+SourceKeyMemoRegistry& sourceKeyMemos() {
+  static auto* reg = new SourceKeyMemoRegistry();
+  return *reg;
+}
+
+bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& source,
+                         std::string& outKey, bool& outPhysical) {
+  auto& reg = sourceKeyMemos();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto cit = reg.byCache.find(cache);
+  if (cit == reg.byCache.end()) return false;
+  auto it = cit->second.find(source);
+  if (it == cit->second.end()) return false;
+  outKey = it->second.cacheKey;
+  outPhysical = it->second.physicalInterface;
+  return true;
+}
+
+void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& source,
+                        const std::string& cacheKey, bool physicalInterface) {
+  auto& reg = sourceKeyMemos();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto& map = reg.byCache[cache];
+  if (map.size() >= kMaxSourceKeyMemoEntries) map.clear();
+  map.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+}
+
+void clearSourceKeyMemo(const VulkanPipelineCache* cache, bool dropCache = false) {
+  auto& reg = sourceKeyMemos();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  if (dropCache) {
+    reg.byCache.erase(cache);
+    return;
+  }
+  auto cit = reg.byCache.find(cache);
+  if (cit != reg.byCache.end()) cit->second.clear();
+}
+
 void trackEvictedClear(const VulkanPipelineCache* cache, bool dropCache = false) {
   std::lock_guard<std::mutex> guard(evictedTrackerMutex());
   if (dropCache) {
@@ -512,6 +562,7 @@ VulkanPipelineCache::~VulkanPipelineCache() {
   lru_.clear();
   evictedPipelines_.clear();
   trackEvictedClear(this, /*dropCache=*/true);
+  clearSourceKeyMemo(this, /*dropCache=*/true);
   residentModuleBytes_ = 0;
 }
 
@@ -797,17 +848,6 @@ bool VulkanPipelineCache::acquire(
     VkDevice device, const GraphCompilationPolicy& compilationPolicy,
     uint32_t pushConstantBytes, VulkanPipelinePins& pins,
     VulkanResolvedPipeline& out) {
-  // Modes affect the serialized program, so both in-memory and deployed
-  // artifact identities include the actually queried per-width contract.
-  const std::string mlirModuleStr = source + "\n// nd4j.float_controls=" +
-      std::to_string(denormPreserveMask_) + "/" +
-      std::to_string(signedZeroInfNanPreserveMask_) +
-      (hardwareDenormPreserveMask_ != 0
-           ? "/" + std::to_string(hardwareDenormPreserveMask_)
-           : std::string()) +
-      (hardwareDenormPreserveOps_ != 0
-           ? "/op" + std::to_string(hardwareDenormPreserveOps_)
-           : std::string()) + "\n";
   out = VulkanResolvedPipeline{};
   AcquireLifecycleGuard lifecycleGuard(this);
   if (!lifecycleGuard.acquired()) {
@@ -829,7 +869,43 @@ bool VulkanPipelineCache::acquire(
   // lock released (see the freshlyLowered block).
   std::unique_lock<std::mutex> guard(mutex_);
   vulkanCompileFailureReason().clear();
-  const bool physicalInterface = mlirModuleStr.find("nd4j.buffer_device_address") != std::string::npos;
+
+  std::string mlirModuleStrStorage;
+  auto ensureMlirModuleStr = [&]() -> const std::string& {
+    if (mlirModuleStrStorage.empty()) {
+      // Modes affect the serialized program, so both in-memory and deployed
+      // artifact identities include the actually queried per-width contract.
+      mlirModuleStrStorage = source + "\n// nd4j.float_controls=" +
+          std::to_string(denormPreserveMask_) + "/" +
+          std::to_string(signedZeroInfNanPreserveMask_) +
+          (hardwareDenormPreserveMask_ != 0
+               ? "/" + std::to_string(hardwareDenormPreserveMask_)
+               : std::string()) +
+          (hardwareDenormPreserveOps_ != 0
+               ? "/op" + std::to_string(hardwareDenormPreserveOps_)
+               : std::string()) + "\n";
+    }
+    return mlirModuleStrStorage;
+  };
+
+  const bool memoEligible =
+      pushConstantBytes == 0 && !kernelspec::deviceProfileOverrideActive();
+  std::string cacheKey;
+  bool physicalInterface = false;
+  const bool memoHit = memoEligible &&
+      lookupSourceKeyMemo(this, source, cacheKey, physicalInterface);
+  if (!memoHit) {
+    const std::string& full = ensureMlirModuleStr();
+    physicalInterface = full.find("nd4j.buffer_device_address") != std::string::npos;
+    // The Vulkan pipeline layout is part of pipeline identity. Keep the
+    // push-constant interface in the key without special-casing operation names
+    // (pipelineCacheKey no longer folds opName into the identity -- see its own
+    // comment).
+    cacheKey = pipelineCacheKey(full, pushConstantBytes);
+    if (memoEligible) {
+      storeSourceKeyMemo(this, source, cacheKey, physicalInterface);
+    }
+  }
   if (physicalInterface && !bufferDeviceAddress_) {
     vulkanRecordCompileFailure("buffer-address kernel requested on a logical device without enabled bufferDeviceAddress");
     return false;
@@ -868,13 +944,6 @@ bool VulkanPipelineCache::acquire(
       compilationPolicy.artifactOutputDirectory;
   const bool diskCacheActive =
       allowRuntimeCompilation && VulkanSpirvDiskCache::active();
-
-  // The Vulkan pipeline layout is part of pipeline identity. Keep the
-  // push-constant interface in the key without special-casing operation names
-  // (pipelineCacheKey no longer folds opName into the identity -- see its own
-  // comment).
-  const std::string cacheKey =
-      pipelineCacheKey(mlirModuleStr, pushConstantBytes);
   // The settings every retained entry is checked against, taken before any lowering or load below so an entry made
   // here is stamped with the settings it was produced under (ADR-0192 section 4).
   const uint64_t oracleStamp = kernelspec::emissionOracleStamp();
@@ -887,7 +956,7 @@ bool VulkanPipelineCache::acquire(
   auto publish = [&](CachedPipeline& pipeline, bool cacheReused, const char* tier) -> bool {
     if (!outputDirectory.empty() &&
         !exportPipelineArtifact(outputDirectory, opName, pipeline,
-                                mlirModuleStr)) {
+                                ensureMlirModuleStr())) {
       enforceBudgetLocked();
       return false;
     }
@@ -923,6 +992,7 @@ bool VulkanPipelineCache::acquire(
     auto verified = verifiedBundleArtifacts_.find(verifiedKey);
     if (verified == verifiedBundleArtifacts_.end()) {
       VerifiedBundleArtifact artifact;
+      const std::string& mlirModuleStr = ensureMlirModuleStr();
       if (!VulkanSpirvDiskCache::loadCompatibleFromDirectory(
               artifactDirectory, mlirModuleStr, pushConstantBytes, capsKey,
               opName, artifact.spirv.bytecode,
@@ -1112,6 +1182,7 @@ bool VulkanPipelineCache::acquire(
   // process cache and finally lower MLIR on a miss. The artifact key and target
   // caps follow the words actually used, so an export republishes a compatible
   // (lower-target) bundle artifact under its own target, never the device's.
+  const std::string& mlirModuleStr = ensureMlirModuleStr();
   SpirvModule spirv;
   std::string artifactKey;
   VulkanSpirvDiskCache::DeviceCapsKey targetCaps = capsKey;
@@ -1376,6 +1447,7 @@ void VulkanPipelineCache::clear() {
   // Invalidation means "rebuild from source": evicted words are dropped too.
   evictedPipelines_.clear();
   trackEvictedClear(this);
+  clearSourceKeyMemo(this);
   // Bundle files may have been replaced since they were verified/exported.
   verifiedBundleArtifacts_.clear();
   exportedArtifacts_.clear();

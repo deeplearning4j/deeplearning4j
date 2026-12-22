@@ -1051,11 +1051,62 @@ void recordCentralLaneEvidence(const std::string& engine, const RowDispatch& dis
   // before touching the dispatch or the store, so a probe never needs its
   // own suppression logic.
   if (kernelSpecCensusProbeActive()) return;
-  RegisteredLaneTables tables;
-  if (engine.empty() || !dispatch.hasProgram() || (dispatch.row == nullptr && dispatch.programSpec == nullptr) ||
-      !findLaneTables(engine, tables)) return;
+  if (engine.empty() || !dispatch.hasProgram() || (dispatch.row == nullptr && dispatch.programSpec == nullptr)) return;
   if ((stage == CentralLaneEvidenceStage::COMPILED || stage == CentralLaneEvidenceStage::EXECUTED) && artifact.empty())
     THROW_EXCEPTION("central lane evidence: successful compilation/execution requires an artifact identity");
+  const uint8_t stageBit = static_cast<uint8_t>(stage);
+  const bool legacySlot = dispatch.slot.legacyFamily != graph::LEGACY_NOT_SET && dispatch.slot.legacyOpNum >= 0;
+  const void* rowPtr = dispatch.programSpec != nullptr ? static_cast<const void*>(dispatch.programSpec)
+                                                       : static_cast<const void*>(dispatch.row);
+  struct FastEvidenceKey {
+    std::string engine;
+    const void* rowPtr = nullptr;
+    LongType opHash = 0;
+    int legacyFamily = 0;
+    int legacyOpNum = -1;
+    DataType compute = DataType::UNKNOWN;
+    std::vector<DataType> inputs;
+    std::vector<DataType> outputs;
+    std::string artifact;
+    bool operator==(const FastEvidenceKey& o) const {
+      return rowPtr == o.rowPtr && opHash == o.opHash && legacyFamily == o.legacyFamily &&
+             legacyOpNum == o.legacyOpNum && compute == o.compute && engine == o.engine &&
+             inputs == o.inputs && outputs == o.outputs && artifact == o.artifact;
+    }
+  };
+  struct FastEvidenceKeyHash {
+    size_t operator()(const FastEvidenceKey& k) const noexcept {
+      size_t h = std::hash<const void*>{}(k.rowPtr);
+      h ^= std::hash<LongType>{}(k.opHash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= static_cast<size_t>(k.legacyFamily * 31 + k.legacyOpNum) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= static_cast<size_t>(k.compute) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= std::hash<std::string>{}(k.engine) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      h ^= std::hash<std::string>{}(k.artifact) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      for (DataType dt : k.inputs) h ^= static_cast<size_t>(dt) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      for (DataType dt : k.outputs) h ^= static_cast<size_t>(dt) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  FastEvidenceKey fastKey;
+  fastKey.engine = engine;
+  fastKey.rowPtr = rowPtr;
+  fastKey.opHash = legacySlot ? 0 : dispatch.slot.opHash;
+  fastKey.legacyFamily = legacySlot ? dispatch.slot.legacyFamily : 0;
+  fastKey.legacyOpNum = legacySlot ? dispatch.slot.legacyOpNum : -1;
+  fastKey.compute = dispatch.compute;
+  fastKey.artifact = artifact;
+  fastKey.inputs.reserve(dispatch.slot.inputs.size());
+  for (const auto& input : dispatch.slot.inputs) fastKey.inputs.push_back(operandLiveType(input));
+  fastKey.outputs.reserve(dispatch.slot.outputs.size());
+  for (const auto& output : dispatch.slot.outputs) fastKey.outputs.push_back(operandLiveType(output));
+  if (fastKey.inputs.empty() && fastKey.outputs.empty()) return;
+  thread_local std::unordered_map<FastEvidenceKey, uint8_t, FastEvidenceKeyHash> tlsEvidenceSeen;
+  auto seenIt = tlsEvidenceSeen.find(fastKey);
+  if (seenIt != tlsEvidenceSeen.end() && (seenIt->second & stageBit) == stageBit) {
+    return;
+  }
+  RegisteredLaneTables tables;
+  if (!findLaneTables(engine, tables)) return;
   CentralLaneEvidence evidence;
   evidence.engine = engine;
   evidence.row = (dispatch.programSpec != nullptr ? dispatch.programSpec : dispatch.row)->name;
@@ -1063,7 +1114,6 @@ void recordCentralLaneEvidence(const std::string& engine, const RowDispatch& dis
   evidence.artifact = artifact;
   // A legacy slot also carries its name's hash; it is identified by its
   // (family, opNum) tuple, never by a same-named registered declarable.
-  const bool legacySlot = dispatch.slot.legacyFamily != graph::LEGACY_NOT_SET && dispatch.slot.legacyOpNum >= 0;
   if (!legacySlot && dispatch.slot.opHash != 0) {
     auto* op = ops::OpRegistrator::getInstance().getOperation(dispatch.slot.opHash);
     if (op != nullptr && op->getOpName() != nullptr)
@@ -1078,18 +1128,25 @@ void recordCentralLaneEvidence(const std::string& engine, const RowDispatch& dis
   if (evidence.identity.empty()) return;
   // The array's own dtype (operandLiveType): a storage view's `type` is the equal-width integer view it runs as
   // (viewAsStorageInteger), while the census cell the evidence is for is the native op's call at the array's dtype.
-  for (const auto& input : dispatch.slot.inputs) evidence.inputs.push_back(operandLiveType(input));
-  for (const auto& output : dispatch.slot.outputs) evidence.outputs.push_back(operandLiveType(output));
-  if (evidence.inputs.empty() && evidence.outputs.empty()) return;
+  evidence.inputs = fastKey.inputs;
+  evidence.outputs = fastKey.outputs;
   evidence.dtype = evidence.inputs.empty() ? evidence.outputs[0] : evidence.inputs[0];
-  evidence.stages = static_cast<uint8_t>(stage);
+  evidence.stages = stageBit;
   EvidenceKey key{engine, evidence.identity, evidence.row, evidence.dtype, evidence.compute,
                   evidence.inputs, evidence.outputs, artifact};
   auto& store = centralEvidenceStore();
-  std::lock_guard<std::mutex> lock(store.mutex);
-  auto found = store.records.find(key);
-  if (found == store.records.end()) store.records.emplace(std::move(key), std::move(evidence));
-  else found->second.stages |= evidence.stages;
+  {
+    std::lock_guard<std::mutex> lock(store.mutex);
+    auto found = store.records.find(key);
+    if (found == store.records.end()) store.records.emplace(std::move(key), std::move(evidence));
+    else found->second.stages |= evidence.stages;
+  }
+  if (seenIt != tlsEvidenceSeen.end()) {
+    seenIt->second |= stageBit;
+  } else {
+    if (tlsEvidenceSeen.size() >= 2048u) tlsEvidenceSeen.clear();
+    tlsEvidenceSeen.emplace(std::move(fastKey), stageBit);
+  }
 }
 
 void recordCentralEmissionWitness(const std::string& engine, const RowDispatch& dispatch) {

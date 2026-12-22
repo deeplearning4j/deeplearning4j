@@ -832,12 +832,49 @@ void VulkanMemoryPool::Block::returnSpan(VkDeviceSize offset, VkDeviceSize size)
 
 // ── Static helpers ─────────────────────────────────────────────────────────
 
+namespace {
+
+struct CachedPhysicalDeviceMemProps {
+  std::mutex mtx;
+  std::unordered_map<VkPhysicalDevice, VkPhysicalDeviceMemoryProperties> memProps;
+  std::unordered_map<VkPhysicalDevice, VkDeviceSize> minStorageAlign;
+};
+
+CachedPhysicalDeviceMemProps& cachedPhysProps() {
+  static auto* state = new CachedPhysicalDeviceMemProps();
+  return *state;
+}
+
+const VkPhysicalDeviceMemoryProperties& getCachedPhysicalDeviceMemoryProperties(VkPhysicalDevice physDev) {
+  auto& cache = cachedPhysProps();
+  std::lock_guard<std::mutex> lock(cache.mtx);
+  auto it = cache.memProps.find(physDev);
+  if (it != cache.memProps.end()) return it->second;
+  VkPhysicalDeviceMemoryProperties props = {};
+  vkGetPhysicalDeviceMemoryProperties(physDev, &props);
+  return cache.memProps.emplace(physDev, props).first->second;
+}
+
+VkDeviceSize getCachedMinStorageBufferOffsetAlignment(VkPhysicalDevice physDev) {
+  auto& cache = cachedPhysProps();
+  std::lock_guard<std::mutex> lock(cache.mtx);
+  auto it = cache.minStorageAlign.find(physDev);
+  if (it != cache.minStorageAlign.end()) return it->second;
+  VkPhysicalDeviceProperties props = {};
+  vkGetPhysicalDeviceProperties(physDev, &props);
+  VkDeviceSize align = props.limits.minStorageBufferOffsetAlignment;
+  if (align == 0) align = 1;
+  cache.minStorageAlign.emplace(physDev, align);
+  return align;
+}
+
+}  // namespace
+
 uint32_t VulkanMemoryPool::findMemoryType(VkPhysicalDevice physDev,
                                           uint32_t typeFilter,
                                           VkMemoryPropertyFlags required,
                                           VkMemoryPropertyFlags preferred) {
-  VkPhysicalDeviceMemoryProperties memProps;
-  vkGetPhysicalDeviceMemoryProperties(physDev, &memProps);
+  const VkPhysicalDeviceMemoryProperties memProps = getCachedPhysicalDeviceMemoryProperties(physDev);
 
   uint32_t bestIdx = UINT32_MAX;
   // First pass: prefer compatible types that also satisfy `preferred`.
@@ -870,8 +907,7 @@ uint32_t VulkanMemoryPool::findDeviceMemoryType(VkPhysicalDevice physDev,
   // HOST_VISIBLE|DEVICE_LOCAL type is the PCIe BAR window, a separate small
   // heap without Resizable BAR, so the largest device-local heap wins, and
   // within it a type the host cannot map is preferred.
-  VkPhysicalDeviceMemoryProperties memProps = {};
-  vkGetPhysicalDeviceMemoryProperties(physDev, &memProps);
+  const VkPhysicalDeviceMemoryProperties memProps = getCachedPhysicalDeviceMemoryProperties(physDev);
   uint32_t bestIdx = UINT32_MAX;
   VkDeviceSize bestHeapSize = 0;
   bool bestHostVisible = false;
@@ -913,13 +949,10 @@ static VkDeviceSize checkedBufferExtent(VulkanDeviceContext* context, VkDeviceSi
 }
 
 VkDeviceSize VulkanMemoryPool::defaultAlignment(VkPhysicalDevice physDev) {
-  VkPhysicalDeviceProperties props;
-  vkGetPhysicalDeviceProperties(physDev, &props);
   // Buffer binding additionally enforces VkMemoryRequirements::alignment.
   // bufferImageGranularity applies to mixed image/buffer aliasing; this pool
   // contains buffers only and must not impose that unrelated spacing.
-  VkDeviceSize align = props.limits.minStorageBufferOffsetAlignment;
-  return align == 0 ? 1 : align;
+  return getCachedMinStorageBufferOffsetAlignment(physDev);
 }
 
 void VulkanMemoryPool::diagPlacement(int deviceId, VkDeviceSize bytes,
@@ -1577,8 +1610,8 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
       (context->hasExternalDeviceSharing() &&
        context->caps().externalMemoryDedicatedOnly);
 
-  VkPhysicalDeviceMemoryProperties memoryProperties = {};
-  vkGetPhysicalDeviceMemoryProperties(phys, &memoryProperties);
+  const VkPhysicalDeviceMemoryProperties memoryProperties =
+      getCachedPhysicalDeviceMemoryProperties(phys);
 
   // Placement is chosen from this device's own memory model (caps().uma):
   // UMA maps its host-visible device-local memory; a discrete GPU gets plain
@@ -2207,14 +2240,13 @@ sd::memory::MemoryPressureEvent VulkanMemoryPool::getLastMemoryPressureEvent() c
 
 extern bool vulkanEagerHasOpenBatchOnThisThread();
 extern void vulkanEagerFlushCurrentThreadBatches();
+extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 
 // ── free ──────────────────────────────────────────────────────────────────
 
 bool VulkanMemoryPool::free(void* ptr, uint64_t timelineValue) {
   if (!ptr) return true;
-  if (vulkanEagerHasOpenBatchOnThisThread()) {
-    vulkanEagerFlushCurrentThreadBatches();
-  }
+  vulkanEagerFlushBatchesReferencing(ptr);
 
   VulkanAllocRecord rec;
   bool found = false;
@@ -2306,9 +2338,7 @@ void VulkanMemoryPool::sweep(int deviceId, uint64_t completedTimeline) {
 
 void VulkanMemoryPool::freeImmediate(void* ptr) {
   if (!ptr) return;
-  if (vulkanEagerHasOpenBatchOnThisThread()) {
-    vulkanEagerFlushCurrentThreadBatches();
-  }
+  vulkanEagerFlushBatchesReferencing(ptr);
   if (deferVulkanGraphBakedFreeIfPinned(ptr, 0, 0)) return;
   // Hold devicesMtx_ for the duration: doReclaim() requires it,
   // and retire-list removal also needs it.

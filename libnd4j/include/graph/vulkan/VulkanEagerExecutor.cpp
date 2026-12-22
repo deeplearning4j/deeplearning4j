@@ -41,6 +41,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace sd {
@@ -48,11 +49,12 @@ namespace graph {
 
 extern void vulkanSetEagerCaptureHint(bool active);
 extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
+SD_LIB_HIDDEN bool vulkanRecorderLastOpUsedGenerator();
 
 namespace {
 
 constexpr size_t kMaxPooledEagerHandlesPerDevice = 64u;
-constexpr int kMaxFusedEagerBatchOps = 32;
+constexpr int kMaxFusedEagerBatchOps = 64;
 
 struct EagerHandlePoolState {
   std::mutex mutex;
@@ -118,6 +120,7 @@ struct ActiveEagerBatch {
   GraphCompilationPolicy policy = GraphCompilationPolicy::standaloneEagerOp();
   std::shared_ptr<VulkanReplayHandle> handle;
   std::unique_ptr<VulkanSegmentRecorder> recorder;
+  std::unordered_set<void*> referencedTokens;
   int opCount = 0;
 };
 
@@ -151,6 +154,8 @@ bool flushDetachedEagerBatch(ActiveEagerBatch&& batch) {
     releaseEagerReplayHandle(devId, std::move(batch.handle));
     return true;
   }
+  DSP_DIAG(TIMING, "VULKAN_EAGER_BATCH_FLUSH ops=%d dispatches=%d",
+           batch.opCount, batch.handle->getNumDispatches());
   VulkanExecutionStreamGuard streamGuard(stream);
   if (!batch.handle->endCapture(stream)) {
     batch.recorder.reset();
@@ -259,6 +264,15 @@ void vulkanEagerFlushCurrentThreadBatches() {
   const std::thread::id self = std::this_thread::get_id();
   flushMatchingEagerBatches([self](const ActiveEagerBatch& b) {
     return b.ownerThread == self;
+  });
+}
+
+void vulkanEagerFlushBatchesReferencing(void* ptr) {
+  if (ptr == nullptr) return;
+  auto& reg = openEagerBatches();
+  if (reg.openCount.load(std::memory_order_acquire) == 0 || tlsFlushingEagerBatch) return;
+  flushMatchingEagerBatches([ptr](const ActiveEagerBatch& b) {
+    return b.referencedTokens.find(ptr) != b.referencedTokens.end();
   });
 }
 
@@ -617,6 +631,14 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     const bool isNmsCompaction =
         postSpec != nullptr &&
         postSpec->compactionKind == kernelspec::KernelSpec::CompactionKind::NON_MAX_SUPPRESSION;
+    const bool mayUseRandomGenerator =
+        postSpec == nullptr ||
+        postSpec->legacyFamily == LEGACY_RANDOM ||
+        postSpec->constantGenExpansion == kernelspec::ConstantGenExpansion::RNG ||
+        postSpec->tokenSamplerExpansion != kernelspec::TokenSamplerExpansion::NONE ||
+        postSpec->randomSeedArgument >= 0 ||
+        postSpec->randomStreamRootSeed != 0 ||
+        postSpec->randomLocalStreamSeedArgument >= 0;
 
     // Single-command-buffer fused eager batching when a deferred step submission
     // window is active on this thread (e.g. DSP slot_by_slot execution on Pi 4B V3D
@@ -624,8 +646,12 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     // device-resident eager ops into one VkCommandBuffer + one VulkanSegmentRecorder
     // + one recycled VkDescriptorPool, avoiding per-op DRM CSD job submissions and
     // per-op command-buffer reset/begin/end overhead.
+    // Note: executeCustomOp always forwards &context.randomGenerator(), so gate
+    // on whether the op's KernelSpec row may draw from a RandomGenerator rather
+    // than raw pointer non-nullness (and flush immediately if a composite row
+    // unexpectedly consumes a generator).
     bool canFuseIntoBatch = vulkanDeviceDeferredActiveOnThisThread(replayDeviceId) &&
-                            randomState == nullptr && !isNmsCompaction;
+                            (!mayUseRandomGenerator || randomState == nullptr) && !isNmsCompaction;
     if (canFuseIntoBatch && inputData != nullptr) {
       for (int i = 0; i < numInputs; ++i) {
         NDArray* in = inputData[i];
@@ -716,10 +742,25 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
                  "produced zero dispatches for " + opLabel);
         return Status::KERNEL_FAILURE;
       }
+      if (inputData != nullptr) {
+        for (int i = 0; i < numInputs; ++i) {
+          if (inputData[i] != nullptr && inputData[i]->dataBuffer() != nullptr) {
+            if (void* tok = inputData[i]->dataBuffer()->special()) batch.referencedTokens.insert(tok);
+          }
+        }
+      }
+      if (outputData != nullptr) {
+        for (int o = 0; o < numOutputs; ++o) {
+          if (outputData[o] != nullptr && outputData[o]->dataBuffer() != nullptr) {
+            if (void* tok = outputData[o]->dataBuffer()->special()) batch.referencedTokens.insert(tok);
+          }
+        }
+      }
       batch.recorder->markReplayOutputs();
       ++tlsEagerReplayCount;
       ++batch.opCount;
-      if (batch.opCount >= kMaxFusedEagerBatchOps || batch.recorder->bindsKernelStatusRecord()) {
+      if (batch.opCount >= kMaxFusedEagerBatchOps || batch.recorder->bindsKernelStatusRecord() ||
+          vulkanRecorderLastOpUsedGenerator()) {
         if (!flushDetachedEagerBatch(std::move(batch))) {
           setError(errorMessage, "Vulkan eager fused batch submission failed for " + opLabel);
           return Status::KERNEL_FAILURE;
