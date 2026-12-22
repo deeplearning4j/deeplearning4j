@@ -48,6 +48,12 @@ public final class ToolCallParser {
     private static final Pattern XML_PARAMETER = Pattern.compile(
             "(?s)\\s*<parameter=([A-Za-z_][A-Za-z0-9_]*)>\\s*"
                     + "(.*?)\\s*</parameter>");
+    private static final Pattern ATEM_BLOCK = Pattern.compile(
+            "(?s)<atem:function_calls>\\s*(.*?)\\s*</atem:function_calls>");
+    private static final Pattern ATEM_INVOKE = Pattern.compile(
+            "(?s)<atem:invoke\\s+name=\"([^\"]+)\"\\s*>(.*?)</atem:invoke>");
+    private static final Pattern ATEM_PARAMETER = Pattern.compile(
+            "(?s)<atem:parameter\\s+name=\"([^\"]+)\">(.*?)</atem:parameter>");
 
     private ToolCallParser() {
     }
@@ -57,7 +63,8 @@ public final class ToolCallParser {
         JSON,
         LFM_NATIVE,
         XML,
-        GEMMA
+        GEMMA,
+        ATEM
     }
 
     public static final class ParseResult {
@@ -115,6 +122,9 @@ public final class ToolCallParser {
             case XML:
                 protocol = Protocol.XML;
                 break;
+            case ATEM:
+                protocol = Protocol.ATEM;
+                break;
             case JSON:
                 protocol = Protocol.JSON;
                 break;
@@ -170,6 +180,16 @@ public final class ToolCallParser {
                 if (required) {
                     return new ParseResult(raw, raw.trim(), List.of(),
                             List.of("required XML tool call was missing or invalid"));
+                }
+                return new ParseResult(raw, raw.trim(), List.of(), List.of());
+            case ATEM:
+                if (raw.contains(ChatTemplate.ATEM_TOOL_CALL_START)
+                        || raw.contains(ChatTemplate.ATEM_TOOL_CALL_END)) {
+                    return parseAtemEnvelope(raw, byName);
+                }
+                if (required) {
+                    return new ParseResult(raw, raw.trim(), List.of(),
+                            List.of("required ATEM tool call was missing or invalid"));
                 }
                 return new ParseResult(raw, raw.trim(), List.of(), List.of());
             default:
@@ -358,6 +378,167 @@ public final class ToolCallParser {
         }
         return new ParseResult(raw, content,
                 List.of(new ChatTemplate.ToolCall(null, name, arguments)), List.of());
+    }
+
+    private static ParseResult parseAtemEnvelope(
+            String raw, Map<String, ChatTemplate.Tool> declared) {
+        String trimmed = raw.trim();
+        int firstStart = trimmed.indexOf(ChatTemplate.ATEM_TOOL_CALL_START);
+        if (firstStart < 0) {
+            return new ParseResult(raw, trimmed, List.of(),
+                    List.of("incomplete ATEM tool-call envelope"));
+        }
+        List<ChatTemplate.ToolCall> calls = new ArrayList<>();
+        StringBuilder prose = new StringBuilder();
+        int cursor = 0;
+        while (cursor < trimmed.length()) {
+            int start = trimmed.indexOf(ChatTemplate.ATEM_TOOL_CALL_START, cursor);
+            if (start < 0) {
+                String tail = trimmed.substring(cursor).trim();
+                if (!tail.isEmpty()) {
+                    if (tail.contains(ChatTemplate.ATEM_TOOL_CALL_END)) {
+                        return new ParseResult(raw, prose.toString().trim(), List.of(),
+                                List.of("incomplete ATEM tool-call envelope"));
+                    }
+                    if (prose.length() > 0) prose.append("\n\n");
+                    prose.append(tail);
+                }
+                break;
+            }
+            String before = trimmed.substring(cursor, start).trim();
+            if (!before.isEmpty()) {
+                if (prose.length() > 0) prose.append("\n\n");
+                prose.append(before);
+            }
+            int end = trimmed.indexOf(ChatTemplate.ATEM_TOOL_CALL_END,
+                    start + ChatTemplate.ATEM_TOOL_CALL_START.length());
+            if (end < 0) {
+                return new ParseResult(raw, prose.toString().trim(), List.of(),
+                        List.of("incomplete ATEM tool-call envelope"));
+            }
+            int blockEnd = end + ChatTemplate.ATEM_TOOL_CALL_END.length();
+            String block = trimmed.substring(start, blockEnd);
+            ParseResult parsed = parseAtemBlock(raw, prose.toString().trim(), block, declared);
+            if (!parsed.isClean()) {
+                return parsed;
+            }
+            calls.addAll(parsed.getToolCalls());
+            cursor = blockEnd;
+        }
+        if (calls.isEmpty()) {
+            return new ParseResult(raw, prose.toString().trim(), List.of(),
+                    List.of("incomplete ATEM tool-call envelope"));
+        }
+        return new ParseResult(raw, prose.toString().trim(), calls, List.of());
+    }
+
+    private static ParseResult parseAtemBlock(
+            String raw, String content, String block, Map<String, ChatTemplate.Tool> declared) {
+        Matcher blockMatcher = ATEM_BLOCK.matcher(block);
+        if (!blockMatcher.matches()) {
+            return new ParseResult(raw, content, List.of(),
+                    List.of("incomplete ATEM tool-call envelope"));
+        }
+        String inner = blockMatcher.group(1);
+        Matcher invoke = ATEM_INVOKE.matcher(inner);
+        List<ChatTemplate.ToolCall> calls = new ArrayList<>();
+        int cursor = 0;
+        while (invoke.find(cursor)) {
+            if (!inner.substring(cursor, invoke.start()).isBlank()) {
+                return new ParseResult(raw, content, List.of(),
+                        List.of("unexpected content inside ATEM tool-call envelope"));
+            }
+            String name = unescapeXmlAttr(invoke.group(1).trim());
+            ChatTemplate.Tool tool = declared.get(name);
+            if (tool == null) {
+                return new ParseResult(raw, content, List.of(),
+                        List.of("undeclared tool " + name));
+            }
+            String paramsBody = invoke.group(2);
+            Matcher param = ATEM_PARAMETER.matcher(paramsBody);
+            Map<String, Object> arguments = new LinkedHashMap<>();
+            int pCursor = 0;
+            while (param.find(pCursor)) {
+                if (!paramsBody.substring(pCursor, param.start()).isBlank()) {
+                    return new ParseResult(raw, content, List.of(),
+                            List.of("invalid ATEM parameters for tool " + name));
+                }
+                String key = unescapeXmlAttr(param.group(1).trim());
+                String rawValue = param.group(2);
+                arguments.put(key, parseAtemParameterValue(tool, key, rawValue));
+                pCursor = param.end();
+            }
+            if (!paramsBody.substring(pCursor).isBlank()) {
+                return new ParseResult(raw, content, List.of(),
+                        List.of("invalid ATEM parameters for tool " + name));
+            }
+            List<String> schemaErrors = ToolSchemaValidator.validateArguments(tool, arguments);
+            if (!schemaErrors.isEmpty()) {
+                return new ParseResult(raw, content, List.of(),
+                        List.of("arguments for tool " + name + " violate its schema: "
+                                + String.join("; ", schemaErrors)));
+            }
+            calls.add(new ChatTemplate.ToolCall(null, name, arguments));
+            cursor = invoke.end();
+        }
+        if (calls.isEmpty() || !inner.substring(cursor).isBlank()) {
+            return new ParseResult(raw, content, List.of(),
+                    List.of("incomplete ATEM tool-call envelope"));
+        }
+        return new ParseResult(raw, content, calls, List.of());
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Object parseAtemParameterValue(ChatTemplate.Tool tool, String key, String rawValue) {
+        String declaredType = null;
+        if (tool != null && tool.getParameters() != null) {
+            Object propsObj = tool.getParameters().get("properties");
+            if (propsObj instanceof Map) {
+                Object propObj = ((Map<?, ?>) propsObj).get(key);
+                if (propObj instanceof Map) {
+                    Object typeObj = ((Map<?, ?>) propObj).get("type");
+                    if (typeObj instanceof String) {
+                        declaredType = ((String) typeObj).trim().toLowerCase(Locale.ROOT);
+                    }
+                }
+            }
+        }
+        if ("string".equals(declaredType)) {
+            // Muse Glimmer's ATEM contract: string parameter values are specified as-is without stripping spaces.
+            return rawValue;
+        }
+        String trimmed = rawValue.trim();
+        if ("boolean".equals(declaredType) || "integer".equals(declaredType)
+                || "number".equals(declaredType) || "object".equals(declaredType)
+                || "array".equals(declaredType) || "null".equals(declaredType)) {
+            JsonNode json = readJson(trimmed);
+            if (json != null) {
+                return MAPPER.convertValue(json, Object.class);
+            }
+            return rawValue;
+        }
+        // Unspecified/union schema: parse JSON literals/containers cleanly, else preserve raw string verbatim.
+        if ("true".equals(trimmed) || "false".equals(trimmed) || "null".equals(trimmed)
+                || (trimmed.startsWith("{") && trimmed.endsWith("}"))
+                || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+            JsonNode json = readJson(trimmed);
+            if (json != null) {
+                return MAPPER.convertValue(json, Object.class);
+            }
+        }
+        return rawValue;
+    }
+
+    private static String unescapeXmlAttr(String value) {
+        if (value == null || !value.contains("&")) {
+            return value == null ? "" : value;
+        }
+        return value
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&amp;", "&");
     }
 
     private static void extractJsonCalls(JsonNode root, Map<String, ChatTemplate.Tool> declared,

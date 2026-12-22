@@ -452,4 +452,81 @@ class ToolCallParserTest {
                 () -> GenerationPipeline.samplingForChat(
                         request, SamplingConfig.greedy()));
     }
+
+    @Test
+    void parsesMuseGlimmerRecipientBlocksAndAtemToolCalls() {
+        String museTemplate =
+                "{%- for message in messages -%}<|start|>{{ message.role }}<|message|>{{ message.content }}<|eot|>{%- endfor -%}\n"
+                        + "{# <atem:function_calls><atem:invoke name=\"x\"><atem:parameter name=\"y\">z</atem:parameter></atem:invoke></atem:function_calls> #}\n"
+                        + "{%- if add_generation_prompt -%}<|start|>assistant{%- endif -%}";
+        ChatTemplate template = new ChatTemplate(museTemplate, "<|begin_of_text|>", "<|end_of_text|>");
+        assertTrue(template.isMuseGlimmerTemplate());
+        assertEquals(ChatTemplate.ToolCallFormat.ATEM, template.toolCallFormat());
+
+        // Exact multi-recipient shape: private self reasoning + user-visible commentary.
+        String rawReasoningAndCommentary =
+                "to=self<|message|>Need recall first alone.<|eom|>"
+                        + "<|start|>assistant to=commentary<|message|>Memory recall first, then I'll survey dis";
+        ChatTemplate.AssistantOutput parsedProse = template.parseAssistantOutput(rawReasoningAndCommentary);
+        assertTrue(parsedProse.getErrors().isEmpty());
+        assertEquals("Need recall first alone.", parsedProse.getReasoningContent());
+        assertEquals("Memory recall first, then I'll survey dis", parsedProse.getContent());
+
+        // Multi-recipient turn with self reasoning, commentary, and two parallel ATEM tool calls.
+        List<ChatTemplate.Tool> atemTools = List.of(
+                ChatTemplate.Tool.function(
+                        "search",
+                        "Search files",
+                        Map.of(
+                                "type", "object",
+                                "properties", Map.of(
+                                        "query", Map.of("type", "string"),
+                                        "limit", Map.of("type", "integer")),
+                                "required", List.of("query"))));
+        String rawWithTools = " to=self<|message|>Plan step 1.<|eom|>"
+                + "<|start|>assistant to=commentary<|message|>Searching now.<|eom|>"
+                + "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+                + "<atem:invoke name=\"search\">\n"
+                + "<atem:parameter name=\"query\">  exact spaces  </atem:parameter>\n"
+                + "<atem:parameter name=\"limit\">5</atem:parameter>\n"
+                + "</atem:invoke>\n"
+                + "</atem:function_calls><|eom|>"
+                + "<|start|>assistant to=search<|message|><atem:function_calls>\n"
+                + "<atem:invoke name=\"search\">\n"
+                + "<atem:parameter name=\"query\">second</atem:parameter>\n"
+                + "</atem:invoke>\n"
+                + "</atem:function_calls><|eot|>";
+        ChatTemplate.AssistantOutput normalized = template.parseAssistantOutput(rawWithTools);
+        assertTrue(normalized.getErrors().isEmpty());
+        assertEquals("Plan step 1.", normalized.getReasoningContent());
+
+        ChatGenerationResult result = new ChatGenerationResult(
+                rawWithTools, normalized, atemTools, template.toolCallFormat(), ChatTemplate.ToolChoice.AUTO);
+        assertTrue(result.isParsedCleanly(), () -> "errors=" + result.getParseErrors());
+        assertEquals("Plan step 1.", result.getReasoningContent());
+        assertEquals("Searching now.", result.getContent());
+        assertEquals(2, result.getToolCalls().size());
+        assertEquals("search", result.getToolCalls().get(0).getName());
+        assertEquals("  exact spaces  ", result.getToolCalls().get(0).getArguments().get("query"));
+        assertEquals(5, result.getToolCalls().get(0).getArguments().get("limit"));
+        assertEquals("second", result.getToolCalls().get(1).getArguments().get("query"));
+    }
+
+    @Test
+    void atemToolCallParserFailsClosedOnUndeclaredOrIncompleteCalls() {
+        String undeclared = "<atem:function_calls>\n"
+                + "<atem:invoke name=\"unknown_tool\">\n"
+                + "<atem:parameter name=\"query\">hello</atem:parameter>\n"
+                + "</atem:invoke>\n</atem:function_calls>";
+        ToolCallParser.ParseResult undeclaredResult = ToolCallParser.parse(
+                undeclared, TOOLS, ChatTemplate.ToolCallFormat.ATEM, ChatTemplate.ToolChoice.AUTO);
+        assertTrue(undeclaredResult.getToolCalls().isEmpty());
+        assertFalse(undeclaredResult.getErrors().isEmpty());
+
+        String incomplete = "<atem:function_calls>\n<atem:invoke name=\"search\">";
+        ToolCallParser.ParseResult incompleteResult = ToolCallParser.parse(
+                incomplete, TOOLS, ChatTemplate.ToolCallFormat.ATEM, ChatTemplate.ToolChoice.AUTO);
+        assertTrue(incompleteResult.getToolCalls().isEmpty());
+        assertFalse(incompleteResult.getErrors().isEmpty());
+    }
 }

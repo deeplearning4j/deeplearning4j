@@ -76,9 +76,20 @@ public class ChatTemplate {
     /** Legacy aliases for the common thinking block; block discovery itself is delimiter-generic. */
     public static final String THINKING_START = "<think>";
     public static final String THINKING_END = "</think>";
+    /** Meta Muse Glimmer recipient framing and ATEM tool-call delimiters. */
+    public static final String MUSE_START = "<|start|>";
+    public static final String MUSE_MESSAGE = "<|message|>";
+    public static final String MUSE_EOM = "<|eom|>";
+    public static final String MUSE_EOT = "<|eot|>";
+    public static final String ATEM_TOOL_CALL_START = "<atem:function_calls>";
+    public static final String ATEM_TOOL_CALL_END = "</atem:function_calls>";
+    public static final String ATEM_INVOKE_START = "<atem:invoke";
+    public static final String ATEM_PARAMETER_START = "<atem:parameter";
 
     private static final Pattern OUTPUT_BLOCK_TAG_PATTERN = Pattern.compile(
             "<([A-Za-z][A-Za-z0-9_.:-]*)>|</([A-Za-z][A-Za-z0-9_.:-]*)>");
+    private static final Pattern MUSE_RECIPIENT_HEADER = Pattern.compile(
+            "(?:<\\|start\\|>\\s*assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
 
     private final String template;
     private final String bosToken;
@@ -213,6 +224,11 @@ public class ChatTemplate {
                 && template.contains(GEMMA_TOOL_CALL_END)) {
             return ToolCallFormat.GEMMA;
         }
+        if (template.contains(ATEM_TOOL_CALL_START)
+                && template.contains(ATEM_TOOL_CALL_END)
+                && template.contains(ATEM_INVOKE_START)) {
+            return ToolCallFormat.ATEM;
+        }
         if (template.contains(NATIVE_TOOL_CALL_START)
                 && template.contains(NATIVE_TOOL_CALL_END)) {
             return ToolCallFormat.NATIVE;
@@ -224,6 +240,14 @@ public class ChatTemplate {
             return ToolCallFormat.XML;
         }
         return ToolCallFormat.JSON;
+    }
+
+    /** True when the template uses Meta Muse Glimmer recipient framing ({@code <|start|>...<|message|>...<|eot|>}). */
+    public boolean isMuseGlimmerTemplate() {
+        return template != null
+                && template.contains(MUSE_START)
+                && template.contains(MUSE_MESSAGE)
+                && template.contains(MUSE_EOT);
     }
 
     /**
@@ -315,6 +339,16 @@ public class ChatTemplate {
             value = value.substring(end + GEMMA_CHANNEL_END.length()).trim();
         }
 
+        // Meta Muse Glimmer multi-recipient framing:
+        // [ <|start|>assistant ] to=<recipient><|message|>body(<|eom|>|<|eot|>)
+        if (definitions.isEmpty() && isMuseGlimmerTemplate()) {
+            AssistantOutput muse = parseMuseGlimmerAssistantOutput(raw, value);
+            if (muse != null) {
+                return muse;
+            }
+            value = stripTerminalToken(stripTerminalToken(value, MUSE_EOT), MUSE_EOM).trim();
+        }
+
         // Backward-compatible parsing for outputs which include their own complete think block.
         if (definitions.isEmpty() && template.contains(THINKING_START)
                 && template.contains(THINKING_END) && value.startsWith(THINKING_START)) {
@@ -328,6 +362,94 @@ public class ChatTemplate {
             value = value.substring(end + THINKING_END.length()).trim();
         }
         return new AssistantOutput(raw, value, blocks, errors);
+    }
+
+    private static AssistantOutput parseMuseGlimmerAssistantOutput(String raw, String value) {
+        Matcher first = MUSE_RECIPIENT_HEADER.matcher(value);
+        if (!first.lookingAt()) {
+            return null;
+        }
+        List<OutputBlock> blocks = new ArrayList<>();
+        List<String> proseParts = new ArrayList<>();
+        List<String> toolParts = new ArrayList<>();
+        int cursor = 0;
+        while (cursor < value.length()) {
+            while (cursor < value.length() && Character.isWhitespace(value.charAt(cursor))) {
+                cursor++;
+            }
+            if (cursor >= value.length()) {
+                break;
+            }
+            if (value.startsWith(MUSE_EOT, cursor)) {
+                cursor += MUSE_EOT.length();
+                continue;
+            }
+            if (value.startsWith(MUSE_EOM, cursor)) {
+                cursor += MUSE_EOM.length();
+                continue;
+            }
+            Matcher header = MUSE_RECIPIENT_HEADER.matcher(value);
+            header.region(cursor, value.length());
+            if (!header.lookingAt()) {
+                String tail = stripTerminalToken(
+                        stripTerminalToken(value.substring(cursor), MUSE_EOT), MUSE_EOM).trim();
+                if (!tail.isEmpty()) {
+                    proseParts.add(tail);
+                }
+                break;
+            }
+            String recipient = header.group(1).trim();
+            int bodyStart = header.end();
+            int bodyEnd = findNextMuseBoundary(value, bodyStart);
+            String body = value.substring(bodyStart, bodyEnd).trim();
+            if ("self".equalsIgnoreCase(recipient)) {
+                if (!body.isEmpty()) {
+                    blocks.add(new OutputBlock("think", body));
+                }
+            } else if ("commentary".equalsIgnoreCase(recipient) || "user".equalsIgnoreCase(recipient)) {
+                if (!body.isEmpty()) {
+                    proseParts.add(body);
+                }
+            } else {
+                // Tool recipient (e.g. to=read or to=ns.fn): retain ATEM tool call payload for ToolCallParser.
+                if (!body.isEmpty()) {
+                    toolParts.add(body);
+                }
+            }
+            cursor = bodyEnd;
+            if (cursor < value.length()) {
+                if (value.startsWith(MUSE_EOM, cursor)) {
+                    cursor += MUSE_EOM.length();
+                } else if (value.startsWith(MUSE_EOT, cursor)) {
+                    cursor += MUSE_EOT.length();
+                }
+            }
+        }
+        StringBuilder content = new StringBuilder();
+        for (String part : proseParts) {
+            if (content.length() > 0) {
+                content.append("\n\n");
+            }
+            content.append(part);
+        }
+        for (String toolPart : toolParts) {
+            if (content.length() > 0) {
+                content.append('\n');
+            }
+            content.append(toolPart);
+        }
+        return new AssistantOutput(raw, content.toString().trim(), blocks, List.of());
+    }
+
+    private static int findNextMuseBoundary(String text, int fromIndex) {
+        int eom = text.indexOf(MUSE_EOM, fromIndex);
+        int eot = text.indexOf(MUSE_EOT, fromIndex);
+        int start = text.indexOf(MUSE_START, fromIndex);
+        int best = text.length();
+        if (eom >= 0 && eom < best) best = eom;
+        if (eot >= 0 && eot < best) best = eot;
+        if (start >= 0 && start < best) best = start;
+        return best;
     }
 
     private static String stripTerminalToken(String value, String terminalToken) {
@@ -395,11 +517,16 @@ public class ChatTemplate {
         public String getContent() { return content; }
         public List<OutputBlock> getOutputBlocks() { return outputBlocks; }
         public String getReasoningContent() {
-            return outputBlocks.stream()
-                    .filter(block -> "think".equals(block.getType()))
-                    .map(OutputBlock::getContent)
-                    .findFirst()
-                    .orElse("");
+            StringBuilder reasoning = new StringBuilder();
+            for (OutputBlock block : outputBlocks) {
+                if ("think".equals(block.getType()) && !block.getContent().isEmpty()) {
+                    if (reasoning.length() > 0) {
+                        reasoning.append("\n\n");
+                    }
+                    reasoning.append(block.getContent());
+                }
+            }
+            return reasoning.toString();
         }
         public List<String> getErrors() { return errors; }
     }
@@ -415,6 +542,9 @@ public class ChatTemplate {
             Map<String, Object> value = new LinkedHashMap<>();
             value.put("role", message.getRole());
             value.put("content", message.getContent());
+            if (message.getReasoningContent() != null && !message.getReasoningContent().isEmpty()) {
+                value.put("reasoning_content", message.getReasoningContent());
+            }
             if (!message.getToolCalls().isEmpty()) {
                 List<Object> calls = new ArrayList<>();
                 for (ToolCall call : message.getToolCalls()) {
@@ -825,7 +955,8 @@ public class ChatTemplate {
         NATIVE,
         XML,
         JSON,
-        GEMMA
+        GEMMA,
+        ATEM
     }
 
     /** Whether tools are optional, required, or disabled for this turn. */
@@ -1005,20 +1136,28 @@ public class ChatTemplate {
         private final List<ToolCall> toolCalls;
         private final String toolCallId;
         private final String toolName;
+        private final String reasoningContent;
 
         @Builder
         public Message(String role, String content, List<ContentPart> contentParts) {
-            this(role, content, contentParts, List.of(), null, null);
+            this(role, content, contentParts, List.of(), null, null, null);
         }
 
         public Message(String role, String content, List<ContentPart> contentParts,
                        List<ToolCall> toolCalls, String toolCallId, String toolName) {
+            this(role, content, contentParts, toolCalls, toolCallId, toolName, null);
+        }
+
+        public Message(String role, String content, List<ContentPart> contentParts,
+                       List<ToolCall> toolCalls, String toolCallId, String toolName,
+                       String reasoningContent) {
             this.role = role;
             this.content = content;
             this.contentParts = contentParts;
             this.toolCalls = toolCalls == null ? List.of() : List.copyOf(toolCalls);
             this.toolCallId = toolCallId;
             this.toolName = toolName;
+            this.reasoningContent = reasoningContent;
         }
 
         public Message(String role, String content) {
