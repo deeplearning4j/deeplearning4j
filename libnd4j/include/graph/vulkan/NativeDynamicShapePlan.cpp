@@ -1646,6 +1646,7 @@ struct VulkanExecStagingStamp {
   const NativeDynamicShapePlan* plan = nullptr;
   int executeCount = -1;
   int deviceId = -1;
+  const VulkanExecutionStream* stream = nullptr;
   const NDArray* const* rawExternals = nullptr;
   int numExt = 0;
   std::vector<VulkanExecStagingVarStamp> vars;
@@ -1674,13 +1675,15 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
 
   // Intra-execute() fast path: dispatchSegment() calls performPreReplaySync()
   // before every segment (e.g. ~284 times per Piper sentence). Once Segment 0
-  // of this execute() has staged the variable inputs for `currentDevice`,
-  // reuse `effectiveExternals_` in O(numVarInputs) without enqueueing 850+
-  // redundant VkCommandBuffer copy + global transfer barrier submissions per
-  // sentence whenever the caller's external table and every variable input's
-  // content/staging lineage are unchanged.
+  // of this execute() has staged the variable inputs for `currentDevice` and
+  // `executionStream` (stagingMaintainedThisExec_ is reset to false at the top
+  // of every execute()), reuse `effectiveExternals_` in O(numVarInputs) without
+  // re-scanning all external weights or enqueueing 850+ redundant
+  // VkCommandBuffer copy + global transfer barrier submissions per sentence
+  // whenever the caller's external table and every variable input's
+  // content/staging lineage are unchanged. Applies in both SHAPES_FROZEN (plans
+  // with dynamic segment boundaries like Piper) and REPLAYING.
   if (stagingMaintainedThisExec_ &&
-      getPlanPhase() == PlanPhase::REPLAYING &&
       effectiveExternals_ != nullptr &&
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&
@@ -1689,7 +1692,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     const bool extTableMatch =
         (externalArrays == stamp.rawExternals) || (externalArrays == effectiveExternals_);
     if (stamp.plan == this && stamp.executeCount == executeCount_ &&
-        stamp.deviceId == currentDevice && stamp.numExt == numExt &&
+        stamp.deviceId == currentDevice && stamp.stream == executionStream &&
+        stamp.numExt == numExt &&
         extTableMatch && stamp.vars.size() == cachedVariableExtIndices_.size()) {
       bool allUnchanged = true;
       for (const auto& v : stamp.vars) {
@@ -1822,7 +1826,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   verifyStagingNotStale(externalArrays, effective, numExt, executionStream,
                         diagTag);
   if (stagingMaintainedThisExec_ &&
-      getPlanPhase() == PlanPhase::REPLAYING &&
       effectiveExternals_ != nullptr &&
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&
@@ -1831,6 +1834,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     stamp.plan = this;
     stamp.executeCount = executeCount_;
     stamp.deviceId = currentDevice;
+    stamp.stream = executionStream;
     stamp.rawExternals = externalArrays;
     stamp.numExt = numExt;
     stamp.vars.clear();
