@@ -415,19 +415,21 @@ public class DynamicShapePlan implements Closeable {
         }
 
         // Include CPU as a 3rd/secondary spillover device ONLY when aggregate GPU budgets cannot
-        // hold the plan's estimated footprint or when weights are already CPU-resident. When all
-        // GPUs comfortably fit the plan, keep 100% of slots on GPU without changing GPU placement.
+        // hold the plan's additional footprint (excluding external weights already resident on
+        // those GPUs, whose bytes are already subtracted from cudaFree/deviceAllocated) or when
+        // weights are already CPU-resident. When all GPUs comfortably fit the plan, keep 100% of
+        // slots on GPU without triggering unnecessary CPU spillover on >50%-VRAM models.
         if (cpuSpilloverAvailable) {
-            long estimatedPlanFootprint = estimatePlanFootprintBytes();
+            long additionalGpuFootprint = estimateAdditionalGpuFootprintBytes(freeMemory.keySet());
             boolean cpuResidentWeights = hasCpuResidentExternalInputs();
             if (freeMemory.isEmpty() || cpuResidentWeights
-                    || (estimatedPlanFootprint > 0L && totalGpuBudget < estimatedPlanFootprint)) {
+                    || (additionalGpuFootprint > 0L && totalGpuBudget < additionalGpuFootprint)) {
                 long cpuAvailable = memoryManager.getAvailableMemory(DeviceDescriptor.cpu());
                 if (cpuAvailable > 0L) {
                     freeMemory.put(CPU_SPILLOVER_DEVICE_ID, cpuAvailable);
-                    log.info("DSP placement: enabling CPU spillover (gpuBudget={}MB, planFootprint={}MB, "
+                    log.info("DSP placement: enabling CPU spillover (gpuBudget={}MB, additionalFootprint={}MB, "
                                     + "cpuResidentWeights={}, cpuAvailable={}MB)",
-                            totalGpuBudget / (1024 * 1024), estimatedPlanFootprint / (1024 * 1024),
+                            totalGpuBudget / (1024 * 1024), additionalGpuFootprint / (1024 * 1024),
                             cpuResidentWeights, cpuAvailable / (1024 * 1024));
                 }
             }
@@ -492,15 +494,23 @@ public class DynamicShapePlan implements Closeable {
         return false;
     }
 
-    private long estimatePlanFootprintBytes() {
+    private long estimateAdditionalGpuFootprintBytes(Set<Integer> gpuDeviceIds) {
         long total = 0L;
         if (externalInputBytes != null) {
             for (int i = 0; i < externalInputBytes.length; i++) {
-                if (externalInputBytes[i] > 0L
-                        && (externalInputDevices == null || i >= externalInputDevices.length
-                                || externalInputDevices[i] != CPU_SPILLOVER_DEVICE_ID)) {
-                    total += externalInputBytes[i];
+                if (externalInputBytes[i] <= 0L) {
+                    continue;
                 }
+                int dev = (externalInputDevices != null && i < externalInputDevices.length)
+                        ? externalInputDevices[i] : -1;
+                if (dev == CPU_SPILLOVER_DEVICE_ID) {
+                    continue;
+                }
+                if (dev >= 0 && gpuDeviceIds != null && gpuDeviceIds.contains(dev)) {
+                    // Already allocated on a target GPU — already reflected in cudaFree / deviceAllocated.
+                    continue;
+                }
+                total += externalInputBytes[i];
             }
         }
         if (slots != null) {
