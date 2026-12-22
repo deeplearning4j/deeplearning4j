@@ -141,6 +141,13 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduceRange(const std::vector<kernelspec::Ro
                                                 int64_t& outGridX,
                                                 int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicNorm(const kernelspec::RowDispatch& d,
+                                         const kernelspec::KernelStages& stages,
+                                         size_t stageIndex,
+                                         const kernelspec::DeviceProfile& device,
+                                         int64_t& outGridX,
+                                         int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -1381,8 +1388,15 @@ bool canonicalizeRuntimeExtentsCarrier(
   const bool eligibleReduce =
       dispatch.kind == kernelspec::RowProgramKind::REDUCE &&
       planVulkanDynamicReduce(dispatch, stages, stageIndex, dispatch.slot.device, redGridX, redBlockSize);
-  if (!eligibleLstm && !eligibleReduce && (stage.rowExtents.empty() || !stage.scratch.empty())) return false;
-  if (eligibleReduce && !stage.scratch.empty()) return false;
+  int64_t normGridX = 0;
+  int64_t normBlockSize = 0;
+  const bool eligibleNorm =
+      dispatch.kind == kernelspec::RowProgramKind::NORM &&
+      planVulkanDynamicNorm(dispatch, stages, stageIndex, dispatch.slot.device, normGridX, normBlockSize);
+  if (!eligibleLstm && !eligibleReduce && !eligibleNorm && (stage.rowExtents.empty() || !stage.scratch.empty())) {
+    return false;
+  }
+  if ((eligibleReduce || eligibleNorm) && !stage.scratch.empty()) return false;
   if (kernel.shapeTableInput < 0 ||
       static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size()) {
     return false;
@@ -1437,6 +1451,25 @@ bool canonicalizeRuntimeExtentsCarrier(
       (dispatch.layout.expansion == kernelspec::LayoutExpansion::SPLIT_V ||
        dispatch.layout.expansion == kernelspec::LayoutExpansion::SPLIT) &&
       !dispatch.slot.inputs.empty() && !dispatch.slot.outputs.empty();
+  const bool eligibleBroadcast =
+      dispatch.kind == kernelspec::RowProgramKind::LAYOUT &&
+      dispatch.layout.supported() &&
+      dispatch.layout.expansion == kernelspec::LayoutExpansion::BROADCAST &&
+      dispatch.layout.fillValueSrc >= 0 &&
+      dispatch.slot.outputs.size() == 1 && !dispatch.slot.outputs[0].shape.empty();
+  const bool eligibleGather =
+      dispatch.kind == kernelspec::RowProgramKind::MAP &&
+      dispatch.row != nullptr &&
+      dispatch.row->indexMovement.countIArg < 0 &&
+      dispatch.row->indexMovement.indexDepth == 0 &&
+      !dispatch.row->indexMovement.stackedDataInputs &&
+      dispatch.map.admitted() &&
+      dispatch.map.indexRead.present &&
+      !dispatch.map.indexRead.allZero &&
+      dispatch.map.indexRead.tableStreams.size() == 1 &&
+      dispatch.map.indexRead.idStream >= 0 &&
+      dispatch.map.indexRead.idScales.size() == 1 &&
+      dispatch.slot.outputs.size() == 1 && !dispatch.slot.outputs[0].shape.empty();
   const bool eligibleMatmul =
       dispatch.kind == kernelspec::RowProgramKind::MATMUL &&
       dispatch.slot.opName == "matmul" && dispatch.matmulParts.empty() &&
@@ -1464,7 +1497,8 @@ bool canonicalizeRuntimeExtentsCarrier(
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
       eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast ||
-      eligiblePad || eligibleSplit || eligibleMatmul || eligibleXwPlusB || eligibleLstm || eligibleReduce;
+      eligiblePad || eligibleSplit || eligibleBroadcast || eligibleGather || eligibleMatmul || eligibleXwPlusB ||
+      eligibleLstm || eligibleReduce || eligibleNorm;
   if (!eligibleKind) return false;
 
   auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
@@ -1754,6 +1788,87 @@ bool canonicalizeRuntimeExtentsCarrier(
     if (cLastIdx >= 0) {
       setDenseShape(candidate.outputs[static_cast<size_t>(cLastIdx)], stateShape());
     }
+  } else if (eligibleNorm) {
+    const kernelspec::NormContract& c = dispatch.norm;
+    const int xIdx = kernelspec::dispatchInputOf(dispatch, c.dataSrc);
+    const int outIdx = kernelspec::dispatchOutputOf(dispatch, c.outSlot);
+    if (xIdx < 0 || static_cast<size_t>(xIdx) >= candidate.inputs.size() ||
+        outIdx < 0 || static_cast<size_t>(outIdx) >= candidate.outputs.size()) {
+      return false;
+    }
+    const bool isSkip = dispatch.row != nullptr && dispatch.row->normExpansion == kernelspec::NormExpansion::SKIP_RMS_NORM;
+    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(xIdx)]);
+    candidate.inputs[static_cast<size_t>(xIdx)].values.clear();
+    candidate.inputs[static_cast<size_t>(xIdx)].valuesKnown = false;
+    candidate.inputs[static_cast<size_t>(xIdx)].valuesKeyed = false;
+    canonicalizeDenseAllAxes(candidate.outputs[static_cast<size_t>(outIdx)]);
+    if (isSkip) {
+      const int skipIdx = kernelspec::dispatchInputOf(dispatch, c.params[0].src);
+      if (skipIdx < 0 || static_cast<size_t>(skipIdx) >= candidate.inputs.size()) return false;
+      canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(skipIdx)]);
+      candidate.inputs[static_cast<size_t>(skipIdx)].values.clear();
+      candidate.inputs[static_cast<size_t>(skipIdx)].valuesKnown = false;
+      candidate.inputs[static_cast<size_t>(skipIdx)].valuesKeyed = false;
+      if (c.hiddenSlot >= 0) {
+        const int hIdx = kernelspec::dispatchOutputOf(dispatch, c.hiddenSlot);
+        if (hIdx < 0 || static_cast<size_t>(hIdx) >= candidate.outputs.size()) return false;
+        canonicalizeDenseAllAxes(candidate.outputs[static_cast<size_t>(hIdx)]);
+      }
+    }
+    const size_t firstVecParam = isSkip ? 1u : 0u;
+    for (size_t p = firstVecParam; p < c.params.size(); ++p) {
+      const int pIdx = kernelspec::dispatchInputOf(dispatch, c.params[p].src);
+      if (pIdx < 0 || static_cast<size_t>(pIdx) >= candidate.inputs.size()) return false;
+      auto& pOp = candidate.inputs[static_cast<size_t>(pIdx)];
+      const size_t pRank = pOp.shape.size();
+      pOp.shape.assign(pRank, 1);
+      if (pRank > 0) pOp.shape.back() = 2;
+      pOp.order = 'c';
+      pOp.strides.assign(pRank, 1);
+      pOp.values.clear();
+      pOp.valuesKnown = false;
+      pOp.valuesKeyed = false;
+    }
+  } else if (eligibleBroadcast) {
+    const int dataIdx = kernelspec::dispatchInputOf(dispatch, dispatch.layout.fillValueSrc);
+    if (dataIdx < 0 || static_cast<size_t>(dataIdx) >= candidate.inputs.size()) return false;
+    if (!candidate.inputs[static_cast<size_t>(dataIdx)].shape.empty()) {
+      canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(dataIdx)]);
+    } else {
+      candidate.inputs[static_cast<size_t>(dataIdx)].order = 'c';
+      candidate.inputs[static_cast<size_t>(dataIdx)].strides.clear();
+    }
+    candidate.inputs[static_cast<size_t>(dataIdx)].values.clear();
+    candidate.inputs[static_cast<size_t>(dataIdx)].valuesKnown = false;
+    candidate.inputs[static_cast<size_t>(dataIdx)].valuesKeyed = false;
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
+    for (size_t i = 0; i < candidate.inputs.size(); ++i) {
+      if (static_cast<int>(i) == dataIdx) continue;
+      candidate.inputs[i].values.clear();
+      candidate.inputs[i].valuesKnown = false;
+      candidate.inputs[i].valuesKeyed = false;
+    }
+  } else if (eligibleGather) {
+    const int tableIdx = dispatch.map.indexRead.tableStreams[0];
+    const int idIdx = dispatch.map.indexRead.idStream;
+    if (tableIdx < 0 || static_cast<size_t>(tableIdx) >= candidate.inputs.size() ||
+        idIdx < 0 || static_cast<size_t>(idIdx) >= candidate.inputs.size()) {
+      return false;
+    }
+    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(tableIdx)]);
+    candidate.inputs[static_cast<size_t>(tableIdx)].values.clear();
+    candidate.inputs[static_cast<size_t>(tableIdx)].valuesKnown = false;
+    candidate.inputs[static_cast<size_t>(tableIdx)].valuesKeyed = false;
+    if (!candidate.inputs[static_cast<size_t>(idIdx)].shape.empty()) {
+      canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(idIdx)]);
+    } else {
+      candidate.inputs[static_cast<size_t>(idIdx)].order = 'c';
+      candidate.inputs[static_cast<size_t>(idIdx)].strides.clear();
+    }
+    candidate.inputs[static_cast<size_t>(idIdx)].values.clear();
+    candidate.inputs[static_cast<size_t>(idIdx)].valuesKnown = false;
+    candidate.inputs[static_cast<size_t>(idIdx)].valuesKeyed = false;
+    canonicalizeDenseAllAxes(candidate.outputs[0]);
   } else if (eligibleReduce) {
     const kernelspec::ReduceContract& c = dispatch.reduceOutputs[0];
     const size_t xRank = candidate.inputs[0].shape.size();
@@ -2216,6 +2331,34 @@ bool canonicalizeRuntimeExtentsCarrier(
       return false;
     }
   }
+  if (eligibleNorm) {
+    if (!checkDispatch.norm.supported() ||
+        checkDispatch.row == nullptr || dispatch.row == nullptr ||
+        checkDispatch.row->normExpansion != dispatch.row->normExpansion ||
+        checkDispatch.norm.axes != dispatch.norm.axes ||
+        checkDispatch.norm.params.size() != dispatch.norm.params.size() ||
+        checkDispatch.norm.hiddenSlot != dispatch.norm.hiddenSlot ||
+        checkDispatch.norm.scalars != dispatch.norm.scalars) {
+      return false;
+    }
+  }
+  if (eligibleBroadcast) {
+    if (!checkDispatch.layout.supported() ||
+        checkDispatch.layout.expansion != kernelspec::LayoutExpansion::BROADCAST ||
+        checkDispatch.layout.fillValueSrc != dispatch.layout.fillValueSrc) {
+      return false;
+    }
+  }
+  if (eligibleGather) {
+    if (!checkDispatch.map.admitted() || !checkDispatch.map.indexRead.present ||
+        checkDispatch.map.indexRead.allZero ||
+        checkDispatch.map.indexRead.tableStreams != dispatch.map.indexRead.tableStreams ||
+        checkDispatch.map.indexRead.idStream != dispatch.map.indexRead.idStream ||
+        checkDispatch.map.indexRead.clamp != dispatch.map.indexRead.clamp ||
+        checkDispatch.map.indexRead.statusCode != dispatch.map.indexRead.statusCode) {
+      return false;
+    }
+  }
   if (eligibleReduce) {
     if (checkDispatch.reduceOutputs.size() != 1 || !checkDispatch.reduceOutputs[0].supported() ||
         checkDispatch.reduceOutputs[0].identity ||
@@ -2241,7 +2384,8 @@ bool canonicalizeRuntimeExtentsCarrier(
   const bool scratchMatches = eligibleLstm
       ? (checkStage.scratch.size() == stage.scratch.size())
       : checkStage.scratch.empty();
-  if (checkStage.lanes != stage.lanes || !scratchMatches ||
+  const bool lanesMatch = eligibleNorm || (checkStage.lanes == stage.lanes);
+  if (!lanesMatch || !scratchMatches ||
       !sameRowExtents(checkStage.rowExtents, stage.rowExtents)) {
     return false;
   }
@@ -4526,6 +4670,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       int64_t convBlockSize = 0;
       int64_t reduceGridX = 0;
       int64_t reduceBlockSize = 0;
+      int64_t normGridX = 0;
+      int64_t normBlockSize = 0;
       if (planVulkanDynamicLstm(dispatch, stages, s, device, lstmGridX, lstmBlockSize, lstmParallelDirs)) {
         schedule.gridX = lstmGridX;
         schedule.blockSize = lstmBlockSize;
@@ -4535,6 +4681,9 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       } else if (planVulkanDynamicReduce(describedDispatch, stages, s, device, reduceGridX, reduceBlockSize)) {
         schedule.gridX = reduceGridX;
         schedule.blockSize = reduceBlockSize;
+      } else if (planVulkanDynamicNorm(describedDispatch, stages, s, device, normGridX, normBlockSize)) {
+        schedule.gridX = normGridX;
+        schedule.blockSize = normBlockSize;
       }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))

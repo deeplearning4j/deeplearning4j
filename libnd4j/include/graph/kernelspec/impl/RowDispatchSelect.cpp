@@ -14130,6 +14130,137 @@ bool reduceReadsExtentsFromShapeTable(const RowDispatch& d) {
   return isSupportedFloat(xOp.type) && isSupportedFloat(yOp.type);
 }
 
+// ADR-0194 Wave 46: dynamic-extent BROADCAST (`broadcast_to`), axis GATHER
+// (`gather` MAP indexRead), and last-axis NORM (`fused_layer_norm`, `rms_norm`,
+// `skip_rms_norm`) reading extents/strides from SHAPE_TABLE on device lanes.
+bool broadcastReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::LAYOUT || !d.layout.supported()) return false;
+  if (d.layout.expansion != LayoutExpansion::BROADCAST || d.layout.fillValueSrc < 0) return false;
+  const int dataIdx = dispatchInputOf(d, d.layout.fillValueSrc);
+  if (dataIdx < 0 || static_cast<size_t>(dataIdx) >= d.slot.inputs.size() || d.slot.outputs.size() != 1) {
+    return false;
+  }
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(dataIdx)];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.empty() || yOp.empty() || yOp.shape.empty() || yOp.elements() <= 0) return false;
+  if (xOp.shape.size() > yOp.shape.size() || xOp.type != yOp.type) return false;
+  if (xOp.strides.size() != xOp.shape.size() || yOp.strides.size() != yOp.shape.size()) return false;
+  for (LongType s : xOp.strides) if (s < 0) return false;
+  for (LongType s : yOp.strides) if (s < 0) return false;
+  return operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) &&
+         operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
+}
+
+bool gatherReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::MAP || !d.map.admitted() || !d.map.indexRead.present) return false;
+  if (d.row == nullptr || d.slot.outputs.size() != 1) return false;
+  if (d.row->indexMovement.countIArg >= 0 || d.row->indexMovement.indexDepth > 0 ||
+      d.row->indexMovement.stackedDataInputs) {
+    return false;
+  }
+  const KernelExprIndexRead& r = d.map.indexRead;
+  if (r.allZero || r.tableStreams.size() != 1 || r.idStream < 0 || r.idScales.size() != 1) return false;
+  const int tableIdx = r.tableStreams[0];
+  const int idIdx = r.idStream;
+  if (tableIdx < 0 || static_cast<size_t>(tableIdx) >= d.slot.inputs.size() ||
+      idIdx < 0 || static_cast<size_t>(idIdx) >= d.slot.inputs.size()) {
+    return false;
+  }
+  const SlotOperand& tableOp = d.slot.inputs[static_cast<size_t>(tableIdx)];
+  const SlotOperand& idOp = d.slot.inputs[static_cast<size_t>(idIdx)];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (tableOp.empty() || tableOp.shape.empty() || idOp.empty() || yOp.empty() ||
+      yOp.shape.empty() || yOp.elements() <= 0) {
+    return false;
+  }
+  if (tableOp.type != yOp.type) return false;
+  if (tableOp.shape.size() - 1u + idOp.shape.size() != yOp.shape.size()) return false;
+  if (tableOp.strides.size() != tableOp.shape.size() ||
+      idOp.strides.size() != idOp.shape.size() ||
+      yOp.strides.size() != yOp.shape.size()) {
+    return false;
+  }
+  for (LongType s : tableOp.strides) if (s < 0) return false;
+  for (LongType s : idOp.strides) if (s < 0) return false;
+  for (LongType s : yOp.strides) if (s < 0) return false;
+  const bool idSupported =
+      idOp.type == DataType::INT32 ||
+      (idOp.type == DataType::INT64 && d.slot.device.hasOrLegalizes(DeviceCapability::INT64));
+  if (!idSupported) return false;
+  return operandPlainTypeSupported(d.slot.device, tableOp, /*allowBool=*/true) &&
+         operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
+}
+
+bool normReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::NORM || d.row == nullptr || !d.norm.supported()) return false;
+  const NormExpansion exp = d.row->normExpansion;
+  const bool isLayerNorm = exp == NormExpansion::FUSED_LAYER_NORM;
+  const bool isRms = exp == NormExpansion::RMS_NORM;
+  const bool isSkipRms = exp == NormExpansion::SKIP_RMS_NORM;
+  if (!isLayerNorm && !isRms && !isSkipRms) return false;
+  const NormContract& c = d.norm;
+  if (c.accumulatorType != DataType::FLOAT32 || c.axes.size() != 1 ||
+      !c.paramOutSlots.empty() || c.scalars.empty()) {
+    return false;
+  }
+  if (isLayerNorm && (c.params.empty() || c.params.size() > 2 || c.hiddenSlot >= 0)) return false;
+  if (isRms && (c.params.size() > 1 || c.hiddenSlot >= 0)) return false;
+  if (isSkipRms && (c.params.size() < 2 || c.params.size() > 3)) return false;
+  const int xIdx = dispatchInputOf(d, c.dataSrc);
+  const int outIdx = dispatchOutputOf(d, c.outSlot);
+  if (xIdx < 0 || static_cast<size_t>(xIdx) >= d.slot.inputs.size() ||
+      outIdx < 0 || static_cast<size_t>(outIdx) >= d.slot.outputs.size()) {
+    return false;
+  }
+  const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(xIdx)];
+  const SlotOperand& outOp = d.slot.outputs[static_cast<size_t>(outIdx)];
+  const int rank = static_cast<int>(xOp.shape.size());
+  if (rank < 1 || c.axes[0] != rank - 1 || xOp.empty() || outOp.empty() ||
+      outOp.shape != xOp.shape || xOp.elements() <= 0 || xOp.shape.back() <= 0) {
+    return false;
+  }
+  auto isSupportedFloat = [&](DataType dt) {
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+  };
+  auto checkNonNegStrides = [](const SlotOperand& op) {
+    if (op.strides.size() != op.shape.size()) return false;
+    for (LongType s : op.strides) if (s < 0) return false;
+    return true;
+  };
+  if (!isSupportedFloat(xOp.type) || !isSupportedFloat(outOp.type) ||
+      !checkNonNegStrides(xOp) || !checkNonNegStrides(outOp)) {
+    return false;
+  }
+  const LongType cols = xOp.shape.back();
+  if (isSkipRms) {
+    const int skipIdx = dispatchInputOf(d, c.params[0].src);
+    if (skipIdx < 0 || static_cast<size_t>(skipIdx) >= d.slot.inputs.size()) return false;
+    const SlotOperand& sOp = d.slot.inputs[static_cast<size_t>(skipIdx)];
+    if (sOp.shape != xOp.shape || !isSupportedFloat(sOp.type) || !checkNonNegStrides(sOp)) return false;
+  }
+  if (isSkipRms && c.hiddenSlot >= 0) {
+    const int hIdx = dispatchOutputOf(d, c.hiddenSlot);
+    if (hIdx < 0 || static_cast<size_t>(hIdx) >= d.slot.outputs.size()) return false;
+    const SlotOperand& hOp = d.slot.outputs[static_cast<size_t>(hIdx)];
+    if (hOp.shape != xOp.shape || !isSupportedFloat(hOp.type) || !checkNonNegStrides(hOp)) return false;
+  }
+  const size_t firstVecParam = isSkipRms ? 1u : 0u;
+  for (size_t p = firstVecParam; p < c.params.size(); ++p) {
+    if (c.params[p].axis != rank - 1) return false;
+    const int pIdx = dispatchInputOf(d, c.params[p].src);
+    if (pIdx < 0 || static_cast<size_t>(pIdx) >= d.slot.inputs.size()) return false;
+    const SlotOperand& pOp = d.slot.inputs[static_cast<size_t>(pIdx)];
+    if (pOp.shape.empty() || pOp.shape.back() != cols || pOp.elements() != cols ||
+        !isSupportedFloat(pOp.type) || !checkNonNegStrides(pOp)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 // RUNTIME_STATE: the draw's generator words (section 2b) and the draws one
@@ -14191,6 +14322,8 @@ void describeRuntimeState(RowDispatch& d) {
     d.mapReadsShapeTableExtents = mapReadsExtentsFromShapeTable(d);
     if (d.mapReadsShapeTableExtents)
       appendRuntimeShapeTable(d, {kernel_templates::elementsOf(d.map.space)});
+    else if (gatherReadsExtentsFromShapeTable(d))
+      appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
     else if (!d.integralScalarSources.empty())
       appendRuntimeShapeTable(d);
   }
@@ -14251,11 +14384,20 @@ void describeRuntimeState(RowDispatch& d) {
     for (const SlotOperand& yOp : d.slot.outputs) derived.push_back(yOp.elements());
     appendRuntimeShapeTable(d, derived);
   }
+  if (d.kind == RowProgramKind::LAYOUT && broadcastReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
   if (d.kind == RowProgramKind::MATMUL && matmulReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
   if (d.kind == RowProgramKind::REDUCE && reduceReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
+  if (d.kind == RowProgramKind::NORM && normReadsExtentsFromShapeTable(d)) {
+    const int xIdx = dispatchInputOf(d, d.norm.dataSrc);
+    const LongType cols = d.slot.inputs[static_cast<size_t>(xIdx)].shape.back();
+    const LongType rows = d.slot.inputs[static_cast<size_t>(xIdx)].elements() / cols;
+    appendRuntimeShapeTable(d, {rows});
   }
   // ADR-0194 Wave 9: dynamic-extent Vulkan workgroup-parallel lstmLayer.
   if (d.kind == RowProgramKind::DENSE_RECURRENCE && !d.slot.device.hostMemory &&

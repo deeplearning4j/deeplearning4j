@@ -896,8 +896,19 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
   if (traits.foldOrder == LaneFoldOrder::DEVICE_BLOCK) {
     if (d.kind == RowProgramKind::MAP) {
       KernelStages stages = kernelExprMapStagesOf(d.map);
-      if (d.mapReadsShapeTableExtents && stages.ok()) {
-        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+      bool hasShapeTable = false;
+      for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+        if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) {
+          hasShapeTable = true;
+          break;
+        }
+      }
+      const bool gatherRowExtents =
+          !d.mapReadsShapeTableExtents && d.map.indexRead.present && hasShapeTable &&
+          traits.stageRowsFromShapeTable && !d.slot.outputs.empty() && !d.slot.outputs[0].shape.empty();
+      if ((d.mapReadsShapeTableExtents || gatherRowExtents) && stages.ok()) {
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size() +
+                                                   (d.kernelStatusCode != 0 ? 1u : 0u));
         for (KernelStage& stage : stages.stages) {
           if (stage.part < 0) {
             for (size_t axis = 0; axis < d.map.space.size(); ++axis) {
@@ -1114,7 +1125,7 @@ std::string stageRowExtentsRejection(const RowDispatch& d, const KernelStages& s
       narrowTable = d.runtimeState[state].type == runtimeShapeTableType(IndexWidthClass::NARROW);
     }
   const size_t slotInputs = d.slot.inputs.size();
-  const size_t kernelInputs = slotInputs + d.runtimeState.size();
+  const size_t kernelInputs = slotInputs + d.runtimeState.size() + (d.kernelStatusCode != 0 ? 1u : 0u);
   for (size_t s = 0; s < stages.stages.size(); ++s) {
     const KernelStage& stage = stages.stages[s];
     if (stage.rowExtents.empty()) continue;
