@@ -202,8 +202,11 @@ def merge(
     *,
     allow_unclassified_duplicates: bool = False,
     canonical_worker_owners: bool = False,
+    allow_absent_owners: bool = False,
 ) -> dict:
     include = None
+    if allow_absent_owners and not canonical_worker_owners:
+        raise ValueError("--allow-absent-owners requires --canonical-worker-owners")
     if canonical_worker_owners:
         if allow_unclassified_duplicates:
             raise ValueError("Canonical ownership cannot use first-writer duplicate handling")
@@ -211,7 +214,7 @@ def merge(
             from .worker_merge import select
         except ImportError:
             from worker_merge import select
-        include = select(inputs, release_version, commit)
+        include = select(inputs, release_version, commit, allow_absent_owners=allow_absent_owners)
     output.mkdir(parents=True, exist_ok=True)
     ownership: dict[str, list[str]] = {}
     with tempfile.TemporaryDirectory(prefix="dl4j-central-merge-") as temporary:
@@ -291,7 +294,26 @@ def verify_release_assets(directory: Path, manifest_path: Path, version: str, co
             raise ValueError(f"release asset size mismatch: {name}")
 
 
-def verify(repository: Path, manifest_path: Path | None, version: str | None, commit: str | None) -> None:
+def _is_classifier_only_component(directory: Path, files: list[Path]) -> bool:
+    """Whether a component directory contains only classified release attachments."""
+    artifact, artifact_version = directory.parent.name, directory.name
+    prefix = f"{artifact}-{artifact_version}-"
+    return bool(files) and all(
+        path.suffix in {".jar", ".aar", ".war", ".zip"}
+        and path.name.startswith(prefix)
+        and not path.name.endswith(("-sources.jar", "-javadoc.jar"))
+        for path in files
+    )
+
+
+def verify(
+    repository: Path,
+    manifest_path: Path | None,
+    version: str | None,
+    commit: str | None,
+    *,
+    allow_classifier_only: bool = False,
+) -> None:
     if manifest_path:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         if version and manifest.get("releaseVersion") != version:
@@ -334,6 +356,8 @@ def verify(repository: Path, manifest_path: Path | None, version: str | None, co
     for directory, files in version_dirs.items():
         suffixes = {path.suffix for path in files}
         if ".pom" not in suffixes:
+            if allow_classifier_only and _is_classifier_only_component(directory, files):
+                continue
             raise ValueError(f"component is missing its POM: {directory.relative_to(repository)}")
         jars = [path for path in files if path.suffix == ".jar"]
         non_metadata_jars = [path for path in jars if not path.name.endswith(("-sources.jar", "-javadoc.jar"))]
@@ -341,7 +365,7 @@ def verify(repository: Path, manifest_path: Path | None, version: str | None, co
             raise ValueError(f"component has no main/classifier archive: {directory.relative_to(repository)}")
 
 
-def verify_release_metadata(repository: Path) -> None:
+def verify_release_metadata(repository: Path, *, allow_classifier_only: bool = False) -> None:
     """Check local Central release prerequisites, not full matrix coverage or remote validation.
 
     Generic shard verification intentionally accepts snapshots and classifier-only
@@ -349,7 +373,7 @@ def verify_release_metadata(repository: Path) -> None:
     Metadata may be inherited from parents present in this repository. This is a
     local presence check, not Maven model interpolation or external-parent resolution.
     """
-    verify(repository, None, None, None)
+    verify(repository, None, None, None, allow_classifier_only=allow_classifier_only)
     errors: list[str] = []
     projects: dict[Path, ET.Element] = {}
     for path in sorted(repository.rglob("*")):
@@ -705,9 +729,14 @@ def materialize_test_repository(
     return manifest
 
 
-def sign_repository(repository: Path, gpg_executable: str = "gpg") -> None:
+def sign_repository(
+    repository: Path,
+    gpg_executable: str = "gpg",
+    *,
+    allow_classifier_only: bool = False,
+) -> None:
     """Sign a Maven image without imposing Portal bundle size/lifecycle semantics."""
-    verify_release_metadata(repository)
+    verify_release_metadata(repository, allow_classifier_only=allow_classifier_only)
     for path in primary_files(repository):
         signature = Path(str(path) + ".asc")
         command = [gpg_executable, "--batch", "--yes", "--armor", "--detach-sign", "--output", str(signature)]
@@ -979,6 +1008,11 @@ def parse_args() -> argparse.Namespace:
     merge_cmd.add_argument("--commit", required=True)
     merge_cmd.add_argument("--canonical-worker-owners", action="store_true")
     merge_cmd.add_argument(
+        "--allow-absent-owners",
+        action="store_true",
+        help="Omit POM and unclassified/metadata archives for owned components whose canonical owner is uploaded separately",
+    )
+    merge_cmd.add_argument(
         "--allow-unclassified-duplicates",
         action="store_true",
         help="Prefer the first independently-built copy of duplicate main artifacts",
@@ -1001,6 +1035,8 @@ def parse_args() -> argparse.Namespace:
     verify_cmd.add_argument("--commit")
     verify_cmd.add_argument("--release-metadata", action="store_true",
                             help="Also require local Central release metadata and same-release parent POMs")
+    verify_cmd.add_argument("--allow-classifier-only", action="store_true",
+                            help="Allow component directories that contain only classified release attachments (OPEN staging append)")
     sign_cmd = sub.add_parser("sign-bundle")
     sign_cmd.add_argument("--repository", type=Path, required=True)
     sign_cmd.add_argument("--output", type=Path, required=True)
@@ -1036,15 +1072,22 @@ def main() -> None:
             args.commit,
             allow_unclassified_duplicates=args.allow_unclassified_duplicates,
             canonical_worker_owners=args.canonical_worker_owners,
+            allow_absent_owners=args.allow_absent_owners,
         )
     elif args.command == "materialize-test-repository":
         materialize_test_repository(args.input, args.output, args.manifest, args.release_version, args.commit)
     elif args.command == "verify-release-assets":
         verify_release_assets(args.directory, args.manifest, args.release_version, args.commit)
     elif args.command == "verify":
-        verify(args.repository, args.manifest, args.release_version, args.commit)
+        verify(
+            args.repository,
+            args.manifest,
+            args.release_version,
+            args.commit,
+            allow_classifier_only=args.allow_classifier_only,
+        )
         if args.release_metadata:
-            verify_release_metadata(args.repository)
+            verify_release_metadata(args.repository, allow_classifier_only=args.allow_classifier_only)
     elif args.command == "sign-bundle":
         sign_bundle(args.repository, args.output, args.gpg_executable)
     elif args.command == "upload":

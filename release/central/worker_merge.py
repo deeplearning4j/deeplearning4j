@@ -30,7 +30,7 @@ def _jars_match(left, right):
         return left.read_bytes() == right.read_bytes()
 
 
-def select(inputs, version, commit):
+def select(inputs, version, commit, allow_absent_owners=False):
     root = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location(
         "canonical_release_assembly", root / "release/github/full-repository.py")
@@ -137,6 +137,10 @@ def select(inputs, version, commit):
         for suffix in (".sha512", ".sha256", ".sha1", ".md5", ".asc"):
             if filename.endswith(suffix):
                 filename = filename[:-len(suffix)]
+        if allow_absent_owners and owner not in by_identity:
+            if filename in shared_names or filename == f"{artifact}-{artifact_version}.pom":
+                return False
+            return True
         if filename not in shared_names:
             return True
         owner_repository = by_identity.get(owner)

@@ -246,5 +246,18 @@ class OpenStagingTests(unittest.TestCase):
         self.assertEqual(3, source.count("fromJSON(inputs.staging || '{}').action == '' || fromJSON(inputs.staging || '{}').action == 'none'"))
 
 
+    def test_upload_forwards_allow_classifier_only_to_signing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repository = Path(directory) / "image"
+            repository.mkdir()
+            output = Path(directory) / "receipt.json"
+            with mock.patch.object(ossrh, "check_open"), \
+                 mock.patch.object(ossrh, "sign_repository") as sign, \
+                 mock.patch.object(ossrh, "resolve_maven_command", return_value=["mvn"]), \
+                 mock.patch.object(ossrh.subprocess, "run"):
+                ossrh.upload(repository, PROFILE, REPO, output, allow_classifier_only=True)
+            sign.assert_called_once_with(repository, allow_classifier_only=True)
+
+
 if __name__ == "__main__":
     unittest.main()

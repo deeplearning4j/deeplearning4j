@@ -109,9 +109,12 @@ def upload_command(repository, profile, repository_id, settings, maven="mvn"):
             "-DkeepStagingRepositoryOnFailure=true"]
 
 
-def upload(repository, profile, repository_id, output, maven="mvn"):
+def upload(repository, profile, repository_id, output, maven="mvn", *, allow_classifier_only=False):
     check_open(profile, repository_id)
-    sign_repository(repository)
+    if allow_classifier_only:
+        sign_repository(repository, allow_classifier_only=True)
+    else:
+        sign_repository(repository)
     # Run outside the source reactor: no inherited extensions, lifecycle goals,
     # profiles or project .mvn configuration can turn this into a Portal upload.
     with tempfile.TemporaryDirectory(prefix="dl4j-open-staging-") as directory:
@@ -144,6 +147,7 @@ def main():
     parser.add_argument("--receipt", type=Path, default=Path("open-staging.json"))
     parser.add_argument("--java-log", type=Path)
     parser.add_argument("--version")
+    parser.add_argument("--allow-classifier-only", action="store_true")
     args = parser.parse_args()
     if args.action == "profiles":
         print(json.dumps(profiles(), indent=2))
@@ -160,7 +164,11 @@ def main():
             if not args.version:
                 parser.error("--java-log requires --version")
             verify_java_parents(args.repository, args.java_log, args.version)
-        upload(args.repository, args.profile, args.repository_id, args.receipt)
+        if args.allow_classifier_only:
+            upload(args.repository, args.profile, args.repository_id, args.receipt,
+                   allow_classifier_only=True)
+        else:
+            upload(args.repository, args.profile, args.repository_id, args.receipt)
 
 
 if __name__ == "__main__":

@@ -107,7 +107,7 @@ class CanonicalWorkerMergeTests(unittest.TestCase):
         result = merge([arm, x64], output, self.root / 'manifest.json',
                        '1.0.0-rewrite', 'a' * 40, canonical_worker_owners=True)
         self.assertEqual(5, len(result['files']))
-        javadoc = next(output.rglob('*-javadoc.jar'))
+        javadoc = output / 'org/eclipse/deeplearning4j/nd4j-presets-common/1.0.0-rewrite/nd4j-presets-common-1.0.0-rewrite-javadoc.jar'
         self.assertEqual(b'doc-x64', javadoc.read_bytes())
         pom = next(output.rglob('*.pom'))
         self.assertEqual(b'<project/>', pom.read_bytes())
@@ -175,3 +175,39 @@ class CanonicalWorkerMergeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Conflicting component main artifact'):
             merge([arm, x64], self.root / 'out', self.root / 'manifest.json',
                   '1.0.0-rewrite', 'a' * 40, canonical_worker_owners=True)
+
+    def test_allow_absent_owners_emits_only_classified_attachments_and_verifies(self):
+        from release.central.repository import verify, verify_release_metadata
+        arm = self.worker('linux-arm64-cpu', b'arm')
+        folder = arm / 'org/eclipse/deeplearning4j/libtokenizers/1.0.0-rewrite'
+        (folder / 'libtokenizers-1.0.0-rewrite.pom').write_text('<project/>')
+        (folder / 'libtokenizers-1.0.0-rewrite.jar').write_bytes(b'main-arm')
+        (folder / 'libtokenizers-1.0.0-rewrite-sources.jar').write_bytes(b'src-arm')
+        output = self.root / 'out-absent'
+        manifest = self.root / 'manifest-absent.json'
+        result = merge([arm], output, manifest, '1.0.0-rewrite', 'a' * 40,
+                       canonical_worker_owners=True, allow_absent_owners=True)
+        paths = [row['path'] for row in result['files']]
+        self.assertEqual(
+            ['org/eclipse/deeplearning4j/libtokenizers/1.0.0-rewrite/libtokenizers-1.0.0-rewrite-linux-arm64-cpu.jar'],
+            paths,
+        )
+        # Strict verify still rejects classifier-only directories unless opted in.
+        with self.assertRaisesRegex(ValueError, 'missing its POM'):
+            verify(output, manifest, '1.0.0-rewrite', 'a' * 40)
+        verify(output, manifest, '1.0.0-rewrite', 'a' * 40, allow_classifier_only=True)
+        verify_release_metadata(output, allow_classifier_only=True)
+        # Even with allow_classifier_only=True, an unclassified JAR without POM is rejected.
+        (output / 'org/eclipse/deeplearning4j/libtokenizers/1.0.0-rewrite/libtokenizers-1.0.0-rewrite.jar').write_bytes(b'bad')
+        with self.assertRaisesRegex(ValueError, 'missing its POM'):
+            verify(output, None, '1.0.0-rewrite', 'a' * 40, allow_classifier_only=True)
+
+    def test_allow_absent_owners_still_enforces_owner_when_present(self):
+        arm = self.worker('linux-arm64-cpu', b'arm')
+        x64 = self.worker('linux-x86_64-cpu', b'canonical')
+        output = self.root / 'out-present'
+        result = merge([arm, x64], output, self.root / 'manifest-present.json',
+                       '1.0.0-rewrite', 'a' * 40,
+                       canonical_worker_owners=True, allow_absent_owners=True)
+        self.assertEqual(3, len(result['files']))
+        self.assertEqual(b'canonical', next(output.rglob('*-javadoc.jar')).read_bytes())

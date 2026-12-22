@@ -490,6 +490,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.staged.outputs['release-version'] }}
           SOURCE_COMMIT: ${{ steps.staged.outputs['source-commit'] }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
         run: |
           set -Eeuo pipefail
           artifact_root="${GITHUB_WORKSPACE}/.release-worker-recovery"
@@ -508,6 +509,9 @@ jobs:
             merge_command+=(--allow-unclassified-duplicates)
           else
             merge_command+=(--canonical-worker-owners)
+            if [[ -n "${STAGING_REPOSITORY_ID:-}" ]]; then
+              merge_command+=(--allow-absent-owners)
+            fi
           fi
           repository_count=0
           while IFS= read -r repository; do
@@ -522,6 +526,9 @@ jobs:
           metadata_args=()
           if [[ "${RELEASE_VERSION}" != *-SNAPSHOT ]]; then
             metadata_args+=(--release-metadata)
+            if [[ -n "${STAGING_REPOSITORY_ID:-}" ]]; then
+              metadata_args+=(--allow-classifier-only)
+            fi
           fi
           python3 release/central/repository.py verify \
             --repository "${merged_repository}" \
@@ -599,12 +606,16 @@ jobs:
           RELEASE_VERSION: ${{ needs.publish.outputs['release-version'] }}
           SOURCE_COMMIT: ${{ needs.publish.outputs['source-commit'] }}
           PUBLICATION_MODE: ${{ needs.publish.outputs['publication-mode'] }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
         run: |
           set -Eeuo pipefail
           merged_root="${GITHUB_WORKSPACE}/.release-worker-recovery-merged"
           metadata_args=()
           if [[ "$RELEASE_VERSION" != *-SNAPSHOT ]]; then
             metadata_args+=(--release-metadata)
+            if [[ -n "${STAGING_REPOSITORY_ID:-}" ]]; then
+              metadata_args+=(--allow-classifier-only)
+            fi
           fi
           python3 release/central/repository.py verify \
             --repository "$merged_root/maven-repository" \
@@ -663,6 +674,7 @@ jobs:
           python3 release/central/ossrh.py upload \
             --repository "${merged_root}/maven-repository" \
             --receipt "${merged_root}/open-staging.json" \
+            --allow-classifier-only \
             2>&1 | tee "${merged_root}/central-deployment.log"
       - name: Retain publication evidence
         if: always()
