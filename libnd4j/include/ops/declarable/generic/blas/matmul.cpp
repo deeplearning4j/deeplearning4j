@@ -264,7 +264,11 @@ DECLARE_SHAPE_FN(matmul) {
 
   // The enum order put BFLOAT16 and every integer type above FLOAT32 and DOUBLE.
   auto dtypeZ = helpers::matmulOutputType(dtypeX, dtypeY);
-  if (iSize > 3 && INT_ARG(3) == 1 && block.numD() > 0) dtypeZ = D_ARG(0);
+  const bool explicitOutputDtype =
+      block.numD() > 0 &&
+      ((iSize > 3 && INT_ARG(3) == 1) ||
+       (D_ARG(0) == DataType::FLOAT32 && helpers::matmulSerialStorageSupported(dtypeX, dtypeY, D_ARG(0))));
+  if (explicitOutputDtype) dtypeZ = D_ARG(0);
   // An empty x or y only forces an empty OUTPUT when the empty dimension survives into the
   // result (M or N, or a batch dim). An empty contracted dimension (K) still produces a
   // fully-shaped, zero-filled output: the sum over zero terms is a well-defined 0, not an
@@ -277,7 +281,7 @@ DECLARE_SHAPE_FN(matmul) {
     }
   }
   if (zIsEmpty) {
-    const auto emptyType = iSize > 3 && INT_ARG(3) == 1 ? dtypeZ : dtypeX;
+    const auto emptyType = explicitOutputDtype ? dtypeZ : dtypeX;
     return SHAPELIST(ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(emptyType, zShapeOnly));
   }
 

@@ -1094,43 +1094,6 @@ public class GenerationPipeline implements AutoCloseable {
                 config.getKvCacheStrategy(),
                 config.isDspEnabled());
 
-        // Build cross-request KV prefix block pool if enabled.
-        KvPrefixBlockPool prefixBlockPool = null;
-        if (config.isPrefixCacheEnabled()) {
-            // Validate mutually-exclusive options
-            if (config.isRotatingKvEnabled()) {
-                throw new IllegalArgumentException(
-                        "prefixCacheEnabled=true is not compatible with rotatingKvEnabled=true "
-                        + "(rotating KV changes physical write positions per-step; prefix blocks are "
-                        + "position-indexed and cannot be shared across rotation boundaries in v1). "
-                        + "Disable one or the other.");
-            }
-            if (config.getKvCacheStrategy() == KvCacheStrategy.QUANTIZED
-                    || config.getKvCacheStrategy() == KvCacheStrategy.TURBOQUANT) {
-                throw new IllegalArgumentException(
-                        "prefixCacheEnabled=true is not compatible with KvCacheStrategy."
-                        + config.getKvCacheStrategy() + " in v1. Only STATIC strategy is supported. "
-                        + "QUANTIZED/TURBOQUANT store data in a separate compressed format whose "
-                        + "per-row scale indices are dependent on the full buffer layout, making "
-                        + "block-level reuse incorrect without dequantize+requantize round-trips.");
-            }
-            int resolvedBlockSize = config.getPrefixCacheBlockSize() > 0
-                    ? config.getPrefixCacheBlockSize()
-                    : KvPrefixBlockPool.DEFAULT_BLOCK_SIZE;
-            long resolvedMaxBytes = config.getPrefixCacheMaxBytes() > 0
-                    ? config.getPrefixCacheMaxBytes()
-                    : resolvePrefixCacheDefaultBytes();
-            // Rough bytes-per-block estimate: blockSize * numKVLayers * kvHeads * headDim * 4 bytes.
-            // We don't know the model shape yet, so use a conservatively large placeholder.
-            // The trie uses this only for a saved-memory log message — it does not gate eviction.
-            long bytesPerBlockEstimate = resolvedBlockSize * 4096L;
-            prefixBlockPool = new KvPrefixBlockPool(
-                    resolvedBlockSize, resolvedMaxBytes, bytesPerBlockEstimate,
-                    KvPrefixBlockPool.DEFAULT_MAX_CACHE_ENTRIES);
-            log.info("KvPrefixBlockPool created: blockSize={} maxBytes={}MB",
-                    resolvedBlockSize, resolvedMaxBytes / (1024 * 1024));
-        }
-
         // Enrich modelMetadata with graph-inspected geometry (attention layers, KV head dims,
         // KV dtype width, hidden size, and decoder file size) whenever the importer left a field unset.
         modelMetadata = enrichModelMetadata(
@@ -1158,6 +1121,42 @@ public class GenerationPipeline implements AutoCloseable {
                     receipt.getTotalRequiredBytes() / (1024L * 1024L),
                     receipt.getAvailableDeviceBytes() / (1024L * 1024L),
                     receipt.getHeadroomBytes() / (1024L * 1024L));
+        }
+
+        // Build cross-request KV prefix block pool AFTER runtime envelope resolution so auto-sizing
+        // can scale the byte budget from real device headroom and model KV geometry.
+        KvPrefixBlockPool prefixBlockPool = null;
+        if (config.isPrefixCacheEnabled()) {
+            // Validate mutually-exclusive options
+            if (config.isRotatingKvEnabled()) {
+                throw new IllegalArgumentException(
+                        "prefixCacheEnabled=true is not compatible with rotatingKvEnabled=true "
+                        + "(rotating KV changes physical write positions per-step; prefix blocks are "
+                        + "position-indexed and cannot be shared across rotation boundaries in v1). "
+                        + "Disable one or the other.");
+            }
+            if (config.getKvCacheStrategy() == KvCacheStrategy.QUANTIZED
+                    || config.getKvCacheStrategy() == KvCacheStrategy.TURBOQUANT) {
+                throw new IllegalArgumentException(
+                        "prefixCacheEnabled=true is not compatible with KvCacheStrategy."
+                        + config.getKvCacheStrategy() + " in v1. Only STATIC strategy is supported. "
+                        + "QUANTIZED/TURBOQUANT store data in a separate compressed format whose "
+                        + "per-row scale indices are dependent on the full buffer layout, making "
+                        + "block-level reuse incorrect without dequantize+requantize round-trips.");
+            }
+            int resolvedBlockSize = config.getPrefixCacheBlockSize() > 0
+                    ? config.getPrefixCacheBlockSize()
+                    : KvPrefixBlockPool.DEFAULT_BLOCK_SIZE;
+            long resolvedMaxBytes = config.getPrefixCacheMaxBytes() > 0
+                    ? config.getPrefixCacheMaxBytes()
+                    : resolvePrefixCacheDefaultBytes(runtimeEnvelope);
+            long bytesPerBlockEstimate = estimatePrefixBlockBytes(modelMetadata, resolvedBlockSize);
+            prefixBlockPool = new KvPrefixBlockPool(
+                    resolvedBlockSize, resolvedMaxBytes, bytesPerBlockEstimate,
+                    KvPrefixBlockPool.DEFAULT_MAX_CACHE_ENTRIES);
+            log.info("KvPrefixBlockPool created: blockSize={} maxBytes={}MB (est {}KB/block)",
+                    resolvedBlockSize, resolvedMaxBytes / (1024L * 1024L),
+                    Math.max(1L, bytesPerBlockEstimate / 1024L));
         }
         GenerationPipelineConfig effectiveConfig = config;
         if (config.isAutoSizeRuntimeEnvelope()) {
@@ -7031,9 +7030,56 @@ public class GenerationPipeline implements AutoCloseable {
         return config.getMaxNewTokens();
     }
 
+    static final long PREFIX_CACHE_MIN_AUTO_BYTES = 64L * 1024L * 1024L;
+    static final long PREFIX_CACHE_STANDARD_CAP_BYTES = 512L * 1024L * 1024L;
+    static final long PREFIX_CACHE_MAX_AUTO_BYTES = 4L * 1024L * 1024L * 1024L;
+
     /**
      * Resolve the default byte budget for the cross-request KV prefix block pool.
-     * Heuristic: 10% of the device's total memory, capped at 512 MB, minimum 64 MB.
+     *
+     * <p>When a planned {@link GenerationRuntimeBudget.RuntimeEnvelope} is available, scales from
+     * actual post-admission free memory headroom ({@code headroom / 4}) up to the model's full
+     * KV envelope (capped at 4 GiB, floored at 64 MiB), so full-attention large-KV models on
+     * high-VRAM hosts (e.g. 128 GiB Spark) cache long multi-turn prompts instead of evicting after
+     * a few thousand tokens, while constrained GPUs never exceed safe headroom.</p>
+     */
+    static long resolvePrefixCacheDefaultBytes(GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope) {
+        if (runtimeEnvelope != null) {
+            AutoFitAdmissionPlanner.AdmissionReceipt receipt = runtimeEnvelope.getAdmissionReceipt();
+            long headroomBytes = (receipt != null && receipt.isAdmitted() && receipt.getHeadroomBytes() > 0L)
+                    ? receipt.getHeadroomBytes()
+                    : Math.max(0L, runtimeEnvelope.getAvailableMemoryBytes()
+                            - runtimeEnvelope.estimatedWorkingMemoryBytes());
+            if (headroomBytes > 0L) {
+                long quarterHeadroom = headroomBytes / 4L;
+                long estimatedKv = runtimeEnvelope.getEstimatedKvBytes();
+                long targetCap = estimatedKv > 0L
+                        ? Math.max(PREFIX_CACHE_STANDARD_CAP_BYTES,
+                                Math.min(PREFIX_CACHE_MAX_AUTO_BYTES, estimatedKv))
+                        : PREFIX_CACHE_MAX_AUTO_BYTES;
+                return Math.max(PREFIX_CACHE_MIN_AUTO_BYTES, Math.min(targetCap, quarterHeadroom));
+            }
+        }
+        return resolvePrefixCacheDefaultBytes();
+    }
+
+    private static long estimatePrefixBlockBytes(ModelMetadata meta, int blockSize) {
+        if (meta != null && meta.getNumKvHeads() > 0 && meta.getHeadDim() > 0) {
+            int attnLayers = meta.getAttentionLayers() > 0
+                    ? meta.getAttentionLayers()
+                    : Math.max(1, meta.getNumLayers());
+            int elemBytes = meta.getKvElementBytes() > 0 ? meta.getKvElementBytes() : 2;
+            long perToken = 2L * attnLayers * meta.getNumKvHeads() * meta.getHeadDim() * elemBytes;
+            if (perToken > 0L) {
+                return perToken * Math.max(1, blockSize);
+            }
+        }
+        return Math.max(1, blockSize) * 4096L;
+    }
+
+    /**
+     * Fallback heuristic when no runtime envelope is available: 10% of the device's total memory,
+     * capped at 512 MB, minimum 64 MB.
      */
     private static long resolvePrefixCacheDefaultBytes() {
         try {
@@ -7042,9 +7088,7 @@ public class GenerationPipeline implements AutoCloseable {
             long totalDeviceBytes = (dev != null) ? dev.getTotalMemory() : 0L;
             if (totalDeviceBytes <= 0) return 256L * 1024 * 1024; // 256 MB fallback
             long tenPercent = totalDeviceBytes / 10;
-            long cap = 512L * 1024 * 1024; // 512 MB
-            long floor = 64L * 1024 * 1024; // 64 MB
-            return Math.max(floor, Math.min(cap, tenPercent));
+            return Math.max(PREFIX_CACHE_MIN_AUTO_BYTES, Math.min(PREFIX_CACHE_STANDARD_CAP_BYTES, tenPercent));
         } catch (Exception e) {
             return 256L * 1024 * 1024; // 256 MB fallback
         }

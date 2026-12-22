@@ -74,25 +74,32 @@ public class Mmul extends DynamicCustomOp {
     }
 
     /**
-     * Explicit output storage for SERIAL_FMA. FLOAT output accepts independently
-     * HALF/BFLOAT16/FLOAT operands and uses FP32 arithmetic without materializing
-     * converted operands. Other output types must match both inputs.
+     * Explicit output storage constructor. FLOAT output accepts HALF/BFLOAT16/FLOAT
+     * operands with FP32 accumulation without materializing converted operands.
+     * Under SERIAL_FMA, other output types must match both inputs; under LEGACY,
+     * explicit output storage currently supports DataType.FLOAT.
      */
     public Mmul(SameDiff sd, SDVariable a, SDVariable b, MMulTranspose transpose,
                 Arithmetic arithmetic, DataType outputType) {
         this(sd, a, b, transpose == null ? MMulTranspose.allFalse() : transpose, arithmetic);
-        Preconditions.checkArgument(arithmetic == Arithmetic.SERIAL_FMA,
-                "Explicit output storage constructor requires SERIAL_FMA");
-        addDArgument(Objects.requireNonNull(outputType, "outputType"));
+        Objects.requireNonNull(outputType, "outputType");
+        if (arithmetic != Arithmetic.SERIAL_FMA) {
+            Preconditions.checkArgument(outputType == DataType.FLOAT,
+                    "Explicit output storage with LEGACY arithmetic requires DataType.FLOAT, got %s", outputType);
+        }
+        addDArgument(outputType);
     }
 
-    /** Array equivalent of the explicit SERIAL_FMA output-storage contract. */
+    /** Array equivalent of the explicit output-storage contract. */
     public Mmul(INDArray a, INDArray b, INDArray c, double alpha, double beta,
                 MMulTranspose transpose, Arithmetic arithmetic, DataType outputType) {
         this(a, b, c, alpha, beta, transpose, arithmetic);
-        Preconditions.checkArgument(arithmetic == Arithmetic.SERIAL_FMA,
-                "Explicit output storage constructor requires SERIAL_FMA");
-        addDArgument(Objects.requireNonNull(outputType, "outputType"));
+        Objects.requireNonNull(outputType, "outputType");
+        if (arithmetic != Arithmetic.SERIAL_FMA) {
+            Preconditions.checkArgument(outputType == DataType.FLOAT,
+                    "Explicit output storage with LEGACY arithmetic requires DataType.FLOAT, got %s", outputType);
+        }
+        addDArgument(outputType);
     }
 
     protected MMulTranspose mt;

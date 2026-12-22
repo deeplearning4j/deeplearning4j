@@ -206,7 +206,8 @@ public final class QuantizedLinear {
                 }
                 SDVariable deqWeight = dequantizeBlockFp8Weight(
                         sd, name + "_fp8_deq", weightVar, weights, ggufWeightName, computeDtype);
-                return linearMmul(sd, name, activation, deqWeight, computeDtype, outputDtype);
+                return linearMmul(sd, name, activation, deqWeight, computeDtype, outputDtype,
+                        shouldUseSerialFma(weights, computeDtype));
             }
         }
         INDArray meta = (ggufWeightName != null && weights != null) ? weights.get(ggufWeightName + ".__q__") : null;
@@ -225,7 +226,8 @@ public final class QuantizedLinear {
             return sd.nn().ggmlQMatMul(
                     name, activation, weightVar, quantType, n, k, ggmlOutputDtype);
         }
-        return linearMmul(sd, name, activation, weightVar, computeDtype, outputDtype);
+        return linearMmul(sd, name, activation, weightVar, computeDtype, outputDtype,
+                shouldUseSerialFma(weights, computeDtype));
     }
 
     /**
@@ -396,22 +398,90 @@ public final class QuantizedLinear {
     static final long SERIAL_K_CONTIGUOUS_MAX_OUTPUTS = 1024;
 
     /**
-     * {@code activation @ weight^T} for a dense {@code [N, K]} weight. A narrow SERIAL_FMA
-     * projection (see {@link #SERIAL_K_CONTIGUOUS_MAX_OUTPUTS}) reads the weight through
-     * the matmul's transpose-B flag rather than a permuted view, so the storage stays
-     * K-contiguous per output and there is no permute for constant folding to materialize
-     * as a [K, N] copy. Values and each output's ascending K order are identical either way.
+     * System property ({@code nd4j.matmul.serialFma}) / env ({@code ND4J_MATMUL_SERIAL_FMA}) override
+     * for dense HALF/BFLOAT16 linear projections.
+     *
+     * <p>By default, dense HALF/BFLOAT16 projections use {@link Mmul.Arithmetic#LEGACY} so CUDA DSP
+     * dispatches to cuBLAS / cuBLASLt / CUTLASS Tensor Cores ({@code CUBLAS_COMPUTE_32F}) instead of
+     * scalar {@code SERIAL_FMA}. {@code SERIAL_FMA} is automatically enabled only when the model
+     * carries bundled MTP speculative-decoding weights (requiring bit-exact {@code W=1 == W>1}
+     * draft verification) or when explicitly opted in via this property.</p>
+     */
+    public static final String SERIAL_FMA_PROPERTY = "nd4j.matmul.serialFma";
+    public static final String SERIAL_FMA_ENV = "ND4J_MATMUL_SERIAL_FMA";
+
+    static boolean shouldUseSerialFma(Map<String, INDArray> weights, DataType computeDtype) {
+        if (computeDtype != DataType.HALF && computeDtype != DataType.BFLOAT16) {
+            return false;
+        }
+        String override = System.getProperty(SERIAL_FMA_PROPERTY);
+        if (override == null || override.isBlank()) {
+            override = System.getenv(SERIAL_FMA_ENV);
+        }
+        if (override != null && !override.isBlank()) {
+            String trimmed = override.trim();
+            if ("true".equalsIgnoreCase(trimmed) || "1".equals(trimmed)) {
+                return true;
+            }
+            if ("false".equalsIgnoreCase(trimmed) || "0".equals(trimmed)) {
+                return false;
+            }
+        }
+        return hasMtpWeights(weights);
+    }
+
+    private static boolean hasMtpWeights(Map<String, INDArray> weights) {
+        if (weights == null || weights.isEmpty()) {
+            return false;
+        }
+        for (String key : weights.keySet()) {
+            if (key == null) {
+                continue;
+            }
+            if (key.startsWith("mtp.")
+                    || key.contains(".nextn")
+                    || key.startsWith("nextn.")
+                    || key.contains("nextn_predict")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@code activation @ weight^T} for a dense {@code [N, K]} weight.
+     *
+     * <p>Under Tensor-Core {@link Mmul.Arithmetic#LEGACY} mode (the default for non-MTP dense
+     * HALF/BFLOAT16 models), the weight stays K-contiguous {@code [N, K]} and is read through
+     * {@code transposeB=true} with zero transpose copy: same-dtype output runs directly on
+     * {@code cublasGemmEx(CUBLAS_COMPUTE_32F)} / CUTLASS Tensor Cores, and explicit {@code FLOAT}
+     * output runs on {@code typeHalfFloat} / {@code typeBfloatFloat} Tensor Cores.</p>
+     *
+     * <p>Under {@link Mmul.Arithmetic#SERIAL_FMA} mode (MTP speculative decoding or explicit opt-in),
+     * narrow projections ({@code N <= SERIAL_K_CONTIGUOUS_MAX_OUTPUTS}) keep {@code transposeB=true}
+     * while wider projections permute to {@code [K, N]} for coalesced K-slab loads.</p>
      */
     private static SDVariable linearMmul(SameDiff sd, String name, SDVariable activation, SDVariable weight,
-                                         DataType computeDtype, DataType outputDtype) {
-        boolean serialFma = computeDtype == DataType.HALF || computeDtype == DataType.BFLOAT16;
+                                         DataType computeDtype, DataType outputDtype, boolean serialFma) {
+        boolean lowPrecisionFloat = computeDtype == DataType.HALF || computeDtype == DataType.BFLOAT16;
         DataType accumulationType = outputDtype == DataType.FLOAT
                 ? outputDtype
                 : GGMLDTypePolicy.accumulationType(computeDtype);
+        if (!serialFma && lowPrecisionFloat) {
+            MMulTranspose transposeB = MMulTranspose.builder().transposeB(true).build();
+            if (outputDtype == DataType.FLOAT) {
+                return new Mmul(sd, activation, weight, transposeB, Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                        .outputVariable().rename(name);
+            }
+            if (outputDtype == computeDtype) {
+                return new Mmul(sd, activation, weight, transposeB, Mmul.Arithmetic.LEGACY)
+                        .outputVariable().rename(name);
+            }
+        }
         long[] weightShape = weight.getShape();
         if (!serialFma || accumulationType != DataType.FLOAT || weightShape == null || weightShape.length != 2
                 || weightShape[0] <= 0 || weightShape[0] > SERIAL_K_CONTIGUOUS_MAX_OUTPUTS) {
-            return fp32Mmul(sd, name, activation, weight.permute(1, 0), computeDtype, outputDtype);
+            return fp32Mmul(sd, name, activation, weight.permute(1, 0), computeDtype, outputDtype, serialFma);
         }
         boolean restoreOutputType = accumulationType != outputDtype;
         String resultName = restoreOutputType ? name + "_accum" : name;
@@ -440,18 +510,26 @@ public final class QuantizedLinear {
      * model storage type.
      */
     public static SDVariable fp32Mmul(SameDiff sd, String name, SDVariable a, SDVariable b, DataType dtype) {
-        return fp32Mmul(sd, name, a, b, dtype, dtype);
+        return fp32Mmul(sd, name, a, b, dtype, dtype, shouldUseSerialFma(null, dtype));
     }
 
     private static SDVariable fp32Mmul(SameDiff sd, String name, SDVariable a, SDVariable b,
-                                       DataType computeDtype, DataType outputDtype) {
+                                       DataType computeDtype, DataType outputDtype, boolean serialFma) {
+        boolean lowPrecisionFloat = computeDtype == DataType.HALF || computeDtype == DataType.BFLOAT16;
         DataType accumulationType = outputDtype == DataType.FLOAT
                 ? outputDtype
                 : GGMLDTypePolicy.accumulationType(computeDtype);
+        if (!serialFma && lowPrecisionFloat) {
+            if (outputDtype == DataType.FLOAT) {
+                return new Mmul(sd, a, b, MMulTranspose.allFalse(), Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                        .outputVariable().rename(name);
+            }
+            if (outputDtype == computeDtype) {
+                return new Mmul(sd, a, b, MMulTranspose.allFalse(), Mmul.Arithmetic.LEGACY)
+                        .outputVariable().rename(name);
+            }
+        }
         boolean restoreOutputType = accumulationType != outputDtype;
-        // Dense low-precision inference must use the same K recurrence for W=1
-        // and W>1. Read original storage directly; do not materialize FP32 weights.
-        boolean serialFma = computeDtype == DataType.HALF || computeDtype == DataType.BFLOAT16;
         String resultName = restoreOutputType ? name + "_accum" : name;
         SDVariable result;
         if (serialFma && accumulationType == DataType.FLOAT) {

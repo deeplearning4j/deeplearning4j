@@ -3025,16 +3025,24 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
     if (transY && yRank > 1) {
       std::vector<LongType> permut = lastTwoSwapped(yRank);
       NDArray* permutedView = y->permute(permut, false, false);
-      // On CPU, 2D row-major HALF weights [N, K] transposed to [K, N] are consumed
+      // On CPU, 2D row-major HALF/FLOAT32 weights [N, K] transposed to [K, N] are consumed
       // directly as a zero-copy col-major view by usualGemm (usualGemmF16ColMajorBBlock_)
       // and mixedGemv (mixedGemvF16DepthMajorAvx2_), avoiding a per-token dup() copy of
       // gigabytes of model weights.
+      // On CUDA, MmulHelper::mmulMxM handles zero-copy col-major 2D views directly in cuBLAS
+      // (rowOpB=CUBLAS_OP_T / rowVectorFastPath OP_T / cuBLASLt bColMajor=true), avoiding an
+      // O(K*N) device allocation and transpose copy on every linear projection (prefill & decode)
+      // and preventing CUDA graph capture from recording per-projection weight transpose copies.
+      const bool yDense2d = yRank == 2 && xRank <= 2 &&
+                            (y->sizeAt(1) <= 1 || y->strideAt(1) == 1) &&
+                            (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1));
       const bool cpuZeroCopyWeightView =
-          !sd::graph::dspHasDeviceMemory() && yRank == 2 && xRank <= 2 && !transX &&
-          (y->dataType() == DataType::HALF || y->dataType() == DataType::FLOAT32) &&
-          (y->sizeAt(1) <= 1 || y->strideAt(1) == 1) &&
-          (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1));
-      if (cpuZeroCopyWeightView) {
+          !sd::graph::dspHasDeviceMemory() && yDense2d && !transX &&
+          (y->dataType() == DataType::HALF || y->dataType() == DataType::FLOAT32);
+      const bool cudaZeroCopyWeightView =
+          sd::graph::dspIsCudaBuild() && yDense2d && !y->hasPaddedBuffer() &&
+          y->dataBuffer() != z->dataBuffer();
+      if (cpuZeroCopyWeightView || cudaZeroCopyWeightView) {
         yT = permutedView;
       } else {
         yT = permutedView->dup();

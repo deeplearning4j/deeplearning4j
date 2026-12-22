@@ -1,0 +1,354 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.ggml.architecture;
+
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.ggml.architecture.Gemma4Architecture;
+import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
+import org.nd4j.ggml.architecture.QuantizedLinear;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.factory.Nd4j;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Systemic regression gate preventing dense HALF/BFLOAT16 models from falling off Tensor Cores
+ * onto scalar {@link Mmul.Arithmetic#SERIAL_FMA} unless MTP speculative decoding or explicit
+ * strict-reproducibility mode is requested.
+ */
+class DenseLinearTensorCoreContractTest {
+
+    @ParameterizedTest
+    @EnumSource(value = DataType.class, names = {"HALF", "BFLOAT16"})
+    @DisplayName("QuantizedLinear defaults to LEGACY Tensor-Core matmul for non-MTP dense models and enables SERIAL_FMA for MTP")
+    void quantizedLinearGatesSerialFmaToMtpAndExplicitOptIn(DataType dtype) {
+        String prev = System.getProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+        try {
+            System.clearProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+
+            // 1. Standard non-MTP dense model -> MUST emit LEGACY (Tensor Cores), never SERIAL_FMA.
+            SameDiff nonMtp = SameDiff.create();
+            SDVariable x1 = nonMtp.placeHolder("x", dtype, 1, 8, 64);
+            Map<String, INDArray> denseWeights = new LinkedHashMap<>();
+            INDArray wArr = Nd4j.randn(dtype, 128, 64).muli(0.05f);
+            denseWeights.put("blk.0.attn_q.weight", wArr);
+            SDVariable w1 = nonMtp.var("blk.0.attn_q.weight", wArr);
+            SDVariable outSame = QuantizedLinear.matMul(nonMtp, "q_same", x1, w1, denseWeights, "blk.0.attn_q.weight", dtype);
+            SDVariable outFloat = QuantizedLinear.matMulFloatOutput(nonMtp, "q_float", x1, w1, denseWeights, "blk.0.attn_q.weight", dtype);
+            assertEquals(dtype, outSame.dataType());
+            assertEquals(DataType.FLOAT, outFloat.dataType());
+            assertNoSerialFmaOps(nonMtp, "non-MTP dense " + dtype);
+
+            // 2. Model carrying bundled MTP weights -> enables SERIAL_FMA for bit-exact W=1 == W>1 verify.
+            SameDiff withMtp = SameDiff.create();
+            SDVariable x2 = withMtp.placeHolder("x", dtype, 1, 8, 64);
+            Map<String, INDArray> mtpWeights = new LinkedHashMap<>(denseWeights);
+            mtpWeights.put("mtp.0.norm.weight", Nd4j.ones(dtype, 64));
+            SDVariable w2 = withMtp.var("blk.0.attn_q.weight", wArr);
+            QuantizedLinear.matMul(withMtp, "q_mtp", x2, w2, mtpWeights, "blk.0.attn_q.weight", dtype);
+            assertTrue(countSerialFmaOps(withMtp) > 0, "MTP-bearing model must retain SERIAL_FMA contract");
+
+            // 3. Explicit opt-in via system property enables SERIAL_FMA even without MTP weights.
+            System.setProperty(QuantizedLinear.SERIAL_FMA_PROPERTY, "true");
+            SameDiff optedIn = SameDiff.create();
+            SDVariable x3 = optedIn.placeHolder("x", dtype, 1, 8, 64);
+            SDVariable w3 = optedIn.var("blk.0.attn_q.weight", wArr);
+            QuantizedLinear.matMul(optedIn, "q_opt", x3, w3, denseWeights, "blk.0.attn_q.weight", dtype);
+            assertTrue(countSerialFmaOps(optedIn) > 0, "nd4j.matmul.serialFma=true must enable SERIAL_FMA");
+        } finally {
+            if (prev == null) {
+                System.clearProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+            } else {
+                System.setProperty(QuantizedLinear.SERIAL_FMA_PROPERTY, prev);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("MuseGlimmerArchitecture and Gemma4Architecture dense BF16 graphs emit zero SERIAL_FMA ops")
+    void denseArchitecturesEmitZeroSerialFmaOps() {
+        String prev = System.getProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+        try {
+            System.clearProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+            SameDiff muse = buildTinyMuseGlimmer(DataType.BFLOAT16);
+            assertNoSerialFmaOps(muse, "MuseGlimmerArchitecture BF16");
+            assertTrue(countLegacyMatmulOps(muse) > 0, "MuseGlimmerArchitecture must emit LEGACY matmuls");
+
+            SameDiff gemma4 = buildTinyGemma4(DataType.BFLOAT16);
+            assertNoSerialFmaOps(gemma4, "Gemma4Architecture BF16");
+            assertTrue(countLegacyMatmulOps(gemma4) > 0, "Gemma4Architecture must emit LEGACY matmuls");
+        } finally {
+            if (prev == null) {
+                System.clearProperty(QuantizedLinear.SERIAL_FMA_PROPERTY);
+            } else {
+                System.setProperty(QuantizedLinear.SERIAL_FMA_PROPERTY, prev);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = DataType.class, names = {"HALF", "BFLOAT16"})
+    @DisplayName("LEGACY low-precision matmul (same-dtype and explicit FLOAT output) matches FP32 reference for M=1 and M=64")
+    void legacyLowPrecisionMatmulMatchesReference(DataType dtype) {
+        int[] mSizes = {1, 64};
+        int k = 128;
+        int n = 256;
+        for (int m : mSizes) {
+            try (INDArray x = Nd4j.randn(dtype, m, k).muli(0.2f);
+                 INDArray w = Nd4j.randn(dtype, n, k).muli(0.2f);
+                 INDArray xF32 = x.castTo(DataType.FLOAT);
+                 INDArray wF32 = w.castTo(DataType.FLOAT);
+                 INDArray expected = xF32.mmul(wF32.transpose())) {
+
+                MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
+
+                // Same-dtype output (BF16/HALF -> BF16/HALF, FP32-accumulated)
+                SameDiff sdSame = SameDiff.create();
+                SDVariable vx1 = sdSame.placeHolder("x", dtype, m, k);
+                SDVariable vw1 = sdSame.var("w", w);
+                new Mmul(sdSame, vx1, vw1, transB, Mmul.Arithmetic.LEGACY).outputVariable().rename("out");
+                try (INDArray outSame = sdSame.outputSingle(Map.of("x", x), "out");
+                     INDArray outSameF32 = outSame.castTo(DataType.FLOAT)) {
+                    assertEquals(dtype, outSame.dataType());
+                    double maxErr = maxAbsDiff(expected, outSameF32);
+                    double tol = dtype == DataType.BFLOAT16 ? 0.05 : 0.02;
+                    assertTrue(maxErr < tol, dtype + " M=" + m + " same-dtype maxErr=" + maxErr);
+                }
+
+                // Explicit FLOAT output (BF16/HALF -> FLOAT via typeBfloatFloat / typeHalfFloat)
+                SameDiff sdFloat = SameDiff.create();
+                SDVariable vx2 = sdFloat.placeHolder("x", dtype, m, k);
+                SDVariable vw2 = sdFloat.var("w", w);
+                new Mmul(sdFloat, vx2, vw2, transB, Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                        .outputVariable().rename("out");
+                try (INDArray outFloat = sdFloat.outputSingle(Map.of("x", x), "out")) {
+                    assertEquals(DataType.FLOAT, outFloat.dataType());
+                    double maxErr = maxAbsDiff(expected, outFloat);
+                    double tol = dtype == DataType.BFLOAT16 ? 0.03 : 0.01;
+                    assertTrue(maxErr < tol, dtype + " M=" + m + " float-out maxErr=" + maxErr);
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("CUDA SM80+ BF16 prefill [2048, 6656] x [19968, 6656]^T runs on Tensor Cores (>=3x faster than SERIAL_FMA)")
+    void cudaBf16PrefillTensorCoreSpeedupGate() {
+        if (!Nd4j.getBackend().getClass().getSimpleName().toLowerCase().contains("jcublas")) {
+            return; // CUDA-only throughput gate
+        }
+        int m = 2048;
+        int k = 6656;
+        int n = 19968;
+        boolean prevTf32 = Nd4j.getEnvironment().cublasTf32Enabled();
+        Nd4j.getEnvironment().setCublasTf32Enabled(true);
+        try (INDArray x = Nd4j.randn(DataType.BFLOAT16, 1, m, k).muli(0.02f);
+             INDArray w = Nd4j.randn(DataType.BFLOAT16, n, k).muli(0.02f)) {
+            MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
+
+            double legacySameMs = benchDspMatmul(x, w, transB, Mmul.Arithmetic.LEGACY, null);
+            double legacyFloatMs = benchDspMatmul(x, w, transB, Mmul.Arithmetic.LEGACY, DataType.FLOAT);
+            double serialMs = benchDspMatmul(x, w, transB, Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT);
+
+            double speedupSame = serialMs / Math.max(0.001, legacySameMs);
+            double speedupFloat = serialMs / Math.max(0.001, legacyFloatMs);
+            System.out.printf(
+                    "[DenseLinearTensorCoreContractTest] BF16 [2048x6656]x[19968x6656]^T: "
+                            + "LEGACY(BF16)=%.2fms (%.2fx), LEGACY(FP32)=%.2fms (%.2fx), SERIAL_FMA=%.2fms%n",
+                    legacySameMs, speedupSame, legacyFloatMs, speedupFloat, serialMs);
+
+            assertTrue(speedupSame >= 3.0,
+                    String.format("Expected LEGACY BF16->BF16 Tensor Core prefill >=3x faster than SERIAL_FMA, got %.2fx (%.2fms vs %.2fms)",
+                            speedupSame, legacySameMs, serialMs));
+            assertTrue(speedupFloat >= 3.0,
+                    String.format("Expected LEGACY BF16->FP32 Tensor Core prefill >=3x faster than SERIAL_FMA, got %.2fx (%.2fms vs %.2fms)",
+                            speedupFloat, legacyFloatMs, serialMs));
+        } finally {
+            Nd4j.getEnvironment().setCublasTf32Enabled(prevTf32);
+        }
+    }
+
+    private static double benchDspMatmul(INDArray x, INDArray w, MMulTranspose transB,
+                                         Mmul.Arithmetic arithmetic, DataType explicitOut) {
+        SameDiff sd = SameDiff.create();
+        SDVariable vx = sd.placeHolder("x", x.dataType(), x.shape());
+        SDVariable vw = sd.var("w", w);
+        if (explicitOut != null) {
+            new Mmul(sd, vx, vw, transB, arithmetic, explicitOut).outputVariable().rename("out");
+        } else {
+            new Mmul(sd, vx, vw, transB, arithmetic).outputVariable().rename("out");
+        }
+        sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
+        Map<String, INDArray> feed = Map.of("x", x);
+        // Warmup
+        for (int i = 0; i < 3; i++) {
+            try (INDArray o = sd.outputSingle(feed, "out")) {
+                Nd4j.getExecutioner().commit();
+            }
+        }
+        int iters = 5;
+        long t0 = System.nanoTime();
+        for (int i = 0; i < iters; i++) {
+            try (INDArray o = sd.outputSingle(feed, "out")) {
+                Nd4j.getExecutioner().commit();
+            }
+        }
+        return (System.nanoTime() - t0) / (iters * 1_000_000.0);
+    }
+
+    private static double maxAbsDiff(INDArray a, INDArray b) {
+        float[] af = a.data().asFloat();
+        float[] bf = b.data().asFloat();
+        double max = 0.0;
+        for (int i = 0; i < af.length; i++) {
+            max = Math.max(max, Math.abs(af[i] - bf[i]));
+        }
+        return max;
+    }
+
+    private static void assertNoSerialFmaOps(SameDiff sd, String label) {
+        int serial = countSerialFmaOps(sd);
+        assertEquals(0, serial, label + " emitted " + serial + " SERIAL_FMA matmuls (blocks Tensor Cores!)");
+    }
+
+    private static int countSerialFmaOps(SameDiff sd) {
+        int count = 0;
+        for (DifferentialFunction fn : sd.ops()) {
+            if (fn instanceof Mmul && ((Mmul) fn).arithmetic() == Mmul.Arithmetic.SERIAL_FMA) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static int countLegacyMatmulOps(SameDiff sd) {
+        int count = 0;
+        for (DifferentialFunction fn : sd.ops()) {
+            if (fn instanceof Mmul && ((Mmul) fn).arithmetic() == Mmul.Arithmetic.LEGACY) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private static SameDiff buildTinyMuseGlimmer(DataType dtype) {
+        int hidden = 64, intermediate = 128, heads = 4, kvHeads = 2, headDim = 16, vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", Nd4j.randn(dtype, vocab, hidden).muli(0.05f));
+        w.put("output.weight", Nd4j.randn(dtype, vocab, hidden).muli(0.05f));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l + ".";
+            w.put(p + "attn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_attention_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_ffw_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "attn_q.weight", Nd4j.randn(dtype, heads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_k.weight", Nd4j.randn(dtype, kvHeads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_v.weight", Nd4j.randn(dtype, kvHeads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_gate.weight", Nd4j.randn(dtype, heads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_output.weight", Nd4j.randn(dtype, hidden, heads * headDim).muli(0.05f));
+            w.put(p + "ffn_gate.weight", Nd4j.randn(dtype, intermediate, hidden).muli(0.05f));
+            w.put(p + "ffn_up.weight", Nd4j.randn(dtype, intermediate, hidden).muli(0.05f));
+            w.put(p + "ffn_down.weight", Nd4j.randn(dtype, hidden, intermediate).muli(0.05f));
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("muse-glimmer.attention.sliding_window", 4);
+        raw.put("muse-glimmer.attention.sliding_window_pattern", new boolean[]{true, false});
+        GGMLMetadata meta = GGMLMetadata.builder()
+                .architecture("muse-glimmer")
+                .numLayers(2).hiddenSize(hidden).intermediateSize(intermediate)
+                .numAttentionHeads(heads).numKVHeads(kvHeads)
+                .attentionKeyLength(headDim).attentionValueLength(headDim)
+                .vocabSize(vocab).contextLength(64).layerNormEpsilon(1e-5f).ropeFreqBase(500_000.0f)
+                .rawMetadata(raw).build();
+        ConversionOptions opts = ConversionOptions.forInference();
+        opts.setTargetDataType(dtype);
+        return new MuseGlimmerArchitecture().buildGraph(meta, w, opts);
+    }
+
+    private static SameDiff buildTinyGemma4(DataType dtype) {
+        int hidden = 64, intermediate = 128, heads = 4, kvHeads = 2, headDim = 16, vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", Nd4j.randn(dtype, vocab, hidden).muli(0.05f));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("rope_freqs.weight", Nd4j.ones(DataType.FLOAT, headDim / 2));
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l + ".";
+            w.put(p + "attn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_attention_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_ffw_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            w.put(p + "attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            w.put(p + "attn_q.weight", Nd4j.randn(dtype, heads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_k.weight", Nd4j.randn(dtype, kvHeads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_v.weight", Nd4j.randn(dtype, kvHeads * headDim, hidden).muli(0.05f));
+            w.put(p + "attn_output.weight", Nd4j.randn(dtype, hidden, heads * headDim).muli(0.05f));
+            w.put(p + "ffn_gate.weight", Nd4j.randn(dtype, intermediate, hidden).muli(0.05f));
+            w.put(p + "ffn_up.weight", Nd4j.randn(dtype, intermediate, hidden).muli(0.05f));
+            w.put(p + "ffn_down.weight", Nd4j.randn(dtype, hidden, intermediate).muli(0.05f));
+            w.put(p + "layer_output_scale.weight", Nd4j.ones(DataType.FLOAT, 1));
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("gemma4.attention.key_length_swa", headDim);
+        raw.put("gemma4.attention.key_length", headDim);
+        raw.put("gemma4.attention.value_length_swa", headDim);
+        raw.put("gemma4.attention.value_length", headDim);
+        raw.put("gemma4.rope.dimension_count_swa", headDim);
+        raw.put("gemma4.rope.dimension_count", headDim);
+        raw.put("gemma4.attention.sliding_window", 4);
+        raw.put("gemma4.embedding_length_per_layer_input", 0);
+        raw.put("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        raw.put("gemma4.rope.freq_base_swa", 10_000.0f);
+        raw.put("gemma4.rope.freq_base", 1_000_000.0f);
+        raw.put("gemma4.attention.sliding_window_pattern", new boolean[]{true, false});
+        raw.put("gemma4.attention.head_count", new int[]{heads, heads});
+        raw.put("gemma4.attention.head_count_kv", new int[]{kvHeads, kvHeads});
+        raw.put("gemma4.feed_forward_length", new int[]{intermediate, intermediate});
+        GGMLMetadata meta = GGMLMetadata.builder()
+                .architecture("gemma4")
+                .numLayers(2).hiddenSize(hidden).intermediateSize(intermediate)
+                .numAttentionHeads(heads).numKVHeads(kvHeads)
+                .attentionKeyLength(headDim).attentionValueLength(headDim)
+                .vocabSize(vocab).contextLength(64).layerNormEpsilon(1e-6f).ropeFreqBase(10_000.0f)
+                .rawMetadata(raw).build();
+        ConversionOptions opts = ConversionOptions.forInference();
+        opts.setTargetDataType(dtype);
+        return new Gemma4Architecture().buildGraph(meta, w, opts);
+    }
+}

@@ -419,8 +419,12 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
 
     private static SDVariable linear(SameDiff sd, Map<String, INDArray> weights, String name,
                                      SDVariable x, String key, DataType dtype) {
-        return sd.identity(name, cast(QuantizedLinear.matMulFloatOutput(
-                sd, name + "_fp32", x, weight(sd, weights, key), weights, key, dtype), dtype));
+        // Dense BF16/FP16 projections stay in storage dtype (FP32-accumulated on Tensor Cores),
+        // avoiding an intermediate FP32 tensor + cast per layer while keeping GGML packed
+        // projections (which return FP32) cast cleanly back to storage dtype.
+        SDVariable proj = QuantizedLinear.matMul(
+                sd, name + "_fp32", x, weight(sd, weights, key), weights, key, dtype);
+        return sd.identity(name, cast(proj, dtype));
     }
 
     private static SDVariable weight(SameDiff sd, Map<String, INDArray> weights, String key) {

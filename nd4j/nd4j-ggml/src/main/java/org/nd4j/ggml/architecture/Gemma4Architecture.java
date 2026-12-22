@@ -242,9 +242,9 @@ public final class Gemma4Architecture implements ModelArchitecture {
 
     private static SDVariable linear(SameDiff sd, Map<String, INDArray> weights, String name,
                                      SDVariable x, String key, DataType dtype) {
-        // Both dense and packed paths have the same activation storage boundary.
-        // The packed weight itself is never cast or materialized as a dense matrix.
-        return sd.identity(name, cast(QuantizedLinear.matMulFloatOutput(sd, name + "_fp32", x,
+        // Dense BF16/FP16 projections stay in storage dtype (FP32-accumulated on Tensor Cores),
+        // while packed GGML projections (which return FP32) cast cleanly back to storage dtype.
+        return sd.identity(name, cast(QuantizedLinear.matMul(sd, name + "_fp32", x,
                 weight(sd, weights, key), weights, key, dtype), dtype));
     }
 

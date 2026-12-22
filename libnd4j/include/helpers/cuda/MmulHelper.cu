@@ -1147,11 +1147,14 @@ static int ltDeviceSmMajor(int deviceId) {
 static void buildRowMajorLtDescriptors(LtMatmulDescriptors& descriptors, int M, int N, int K,
                                        cudaDataType aType, cudaDataType bType, cudaDataType cType,
                                        cublasLtEpilogue_t epilogue, const void* biasPtr,
-                                       bool bColMajor = false, bool useTf32 = false) {
+                                       bool bColMajor = false, bool useTf32 = false,
+                                       bool useLowPrecisionTensorCore = false) {
   const cublasComputeType_t computeType =
       (useTf32 && aType == CUDA_R_32F && bType == CUDA_R_32F && cType == CUDA_R_32F)
           ? CUBLAS_COMPUTE_32F_FAST_TF32
-          : kLtComputeType;
+          : (useLowPrecisionTensorCore && (aType == CUDA_R_16F || aType == CUDA_R_16BF) && aType == bType)
+                ? CUBLAS_COMPUTE_32F
+                : kLtComputeType;
   cublasStatus_t status = cublasLtMatmulDescCreate(&descriptors.operation, computeType, CUDA_R_32F);
   const cublasOperation_t transAOp = bColMajor ? CUBLAS_OP_T : CUBLAS_OP_N;
   const cublasOperation_t noTranspose = CUBLAS_OP_N;
@@ -1197,13 +1200,16 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   // When epilogue fusion is requested, relax the gating — cublasLt handles general matmul.
   // Without epilogue, keep tight gating for the decoder logits projection fast path.
   if (epilogue == CUBLASLT_EPILOGUE_DEFAULT) {
-    if (bColMajor) return false;
     if (M != 1) return false;
     if (cType != CUDA_R_32F) return false;
-    if (bType != CUDA_R_16F) return false;
-    if (aType != CUDA_R_32F && aType != CUDA_R_16F) return false;
+    const bool fp16Vocab = bType == CUDA_R_16F && (aType == CUDA_R_32F || aType == CUDA_R_16F);
+    const bool bf16Vocab = bType == CUDA_R_16BF && aType == CUDA_R_16BF &&
+                           ltDeviceSmMajor(AffinityManager::currentDeviceId()) >= 8;
+    if (!fp16Vocab && !bf16Vocab) return false;
     if (N < 16384) return false;  // Only for large vocab projections
-    if (transA || !transB) return false;  // Expect row-major [1,K] x [K,N]
+    // Expect row-major A [1,K] (transA==false) with either row-major B [K,N] (bColMajor==false, transB==true)
+    // or col-major B [K,N] (bColMajor==true, transB==false, i.e. zero-copy w[N,K]^T).
+    if (transA || (!bColMajor && !transB) || (bColMajor && transB)) return false;
   }
 
   auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
@@ -1227,17 +1233,21 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
   // changes between warmup, capture and replay -- an algorithm that followed it would
   // change the reduction order, and the bits, of the same computation. A miss under
   // capture runs the host-only heuristic, which returns that same algorithm.
-  const bool useTf32 = aType == CUDA_R_32F && bType == CUDA_R_32F && cType == CUDA_R_32F &&
-                       Environment::getInstance().cublasTf32Enabled() &&
-                       !zluda::isZludaRuntimeAvailable() &&
-                       ltDeviceSmMajor(key.deviceId) >= 8;
+  const bool fastMathAllowed = Environment::getInstance().cublasTf32Enabled() &&
+                               !tl_cublasLtDisabled &&
+                               !zluda::isZludaRuntimeAvailable() &&
+                               ltDeviceSmMajor(key.deviceId) >= 8;
+  const bool useTf32 = fastMathAllowed && aType == CUDA_R_32F && bType == CUDA_R_32F && cType == CUDA_R_32F;
+  const bool useLowPrecisionTensorCore =
+      fastMathAllowed && (aType == CUDA_R_16F || aType == CUDA_R_16BF) && aType == bType;
   key.workspaceSizeHint = 0;
   key.graphCaptureEnabled = 0;
   key.deterministic = kLtReductionSchemes == CUBLASLT_REDUCTION_SCHEME_NONE ? 1 : 0;
-  key.tf32 = useTf32 ? 1 : 0;
+  key.tf32 = useTf32 ? 1 : (useLowPrecisionTensorCore ? 2 : 0);
 
   LtMatmulDescriptors descriptors;
-  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr, bColMajor, useTf32);
+  buildRowMajorLtDescriptors(descriptors, M, N, K, aType, bType, cType, epilogue, biasPtr, bColMajor,
+                             useTf32, useLowPrecisionTensorCore);
   if (!descriptors.valid) {
     DSP_DIAG(BACKEND, "MmulHelper: cuBLASLt rejected the row-major descriptors: status=%d M=%d N=%d K=%d a=%d b=%d "
              "c=%d epilogue=%d compute=%d", static_cast<int>(descriptors.status), M, N, K, static_cast<int>(aType),
@@ -3278,12 +3288,13 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
  const bool typeBfloat = ABC && effAType == BFLOAT16 && major >= 8 && vendorSameType;
  const bool typeIntFloat = AB && effAType == INT8 && cType == FLOAT32 && major >= 6 && vendorGemm;
  const bool typeHalfFloat = AB && effAType == HALF && cType == FLOAT32 && major >= 6 && vendorSameType;
+ const bool typeBfloatFloat = AB && effAType == BFLOAT16 && cType == FLOAT32 && major >= 8 && vendorSameType;
 
  // The generic kernel below is instantiated on A's type for all three operands, so storage
  // no typed cuBLAS path covers (e.g. FLOAT32 x BFLOAT16 -> BFLOAT16) would be read and
  // written with A's element size. Compute it in one type instead and assign into C.
  // This runs before the device lock, which the same-type call takes itself.
- if (!ABC && !typeIntFloat && !typeHalfFloat) {
+ if (!ABC && !typeIntFloat && !typeHalfFloat && !typeBfloatFloat) {
    const DataType computeType = ops::helpers::mixedGemmComputeType(effAType, effBType, cType);
    std::vector<NDArray*> owned;
    NDArray* computeA = castForMixedGemm(castSideA(), effA, computeType, owned);
@@ -3328,7 +3339,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
     reapplyCublasWorkspace(*handle);
   }
 
- if (!typeDouble && !typeFloat && !typeHalf && !typeBfloat && !typeIntFloat && !typeHalfFloat) {
+ if (!typeDouble && !typeFloat && !typeHalf && !typeBfloat && !typeIntFloat && !typeHalfFloat && !typeBfloatFloat) {
    dim3 dims = getMMulDims(C->lengthOf(),DataTypeUtils::sizeOf(cType));
    // beta reads C, so C's current values must reach the device first.
    NDArray::prepareSpecialUse({C}, {effA, effB, beta != 0.0 ? C : nullptr});
@@ -3494,9 +3505,11 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    // ews() returns 0 for arrays created by DSP pre-allocation even when strides are contiguous.
    const bool aContiguous = shape::strideDescendingCAscendingF(pA->shapeInfo());
    const bool cContiguous = shape::strideDescendingCAscendingF(pC->shapeInfo());
+   const bool bRowFast = transB && (N == 1 || pB->strideAt(1) == 1) && (K == 1 || pB->strideAt(0) >= N);
+   const bool bColFast = !transB && (K == 1 || pB->strideAt(0) == 1) && (N == 1 || pB->strideAt(1) >= K);
    const bool rowVectorFastPath =
-       !useRowMajorGemm && M == 1 && !transA && transB &&
-       aContiguous && pB->strideAt(1) == 1 && cContiguous;
+       !useRowMajorGemm && M == 1 && !transA && (bRowFast || bColFast) &&
+       aContiguous && cContiguous;
 
    const int gemmM = useRowMajorGemm ? N : M;
    const int gemmN = useRowMajorGemm ? M : N;
@@ -3520,15 +3533,18 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
    const cublasGemmAlgo_t gemmAlgo = tl_cublasLtDisabled
        ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
-   if (rowVectorFastPath && (typeDouble || typeFloat || typeHalf || typeHalfFloat)) {
-     const int ldaFast = static_cast<int>(pB->strideAt(0));
+   if (rowVectorFastPath && (typeDouble || typeFloat || typeHalf || typeBfloat || typeHalfFloat || typeBfloatFloat)) {
+     const cublasOperation_t opBFast = bColFast ? CUBLAS_OP_T : CUBLAS_OP_N;
+     const int ldaFast = bColFast
+         ? static_cast<int>(N == 1 ? K : pB->strideAt(1))
+         : static_cast<int>(K == 1 ? N : pB->strideAt(0));
      const int ldbFast = K;
      const int ldcFast = N;
 
      if (typeDouble) {
        getCublasScalars()->alphaD = alpha;
        getCublasScalars()->betaD  = beta;
-       status = cublasGemmEx(*handle, CUBLAS_OP_N, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaD,
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaD,
                             pB->specialBuffer(), CUDA_R_64F, ldaFast,
                             pA->specialBuffer(), CUDA_R_64F, ldbFast,
                             &getCublasScalars()->betaD, pC->specialBuffer(), CUDA_R_64F, ldcFast,
@@ -3536,7 +3552,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      } else if (typeFloat) {
        getCublasScalars()->alphaF = static_cast<float>(alpha);
        getCublasScalars()->betaF  = static_cast<float>(beta);
-       status = cublasGemmEx(*handle, CUBLAS_OP_N, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaF,
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaF,
                             pB->specialBuffer(), CUDA_R_32F, ldaFast,
                             pA->specialBuffer(), CUDA_R_32F, ldbFast,
                             &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, ldcFast,
@@ -3546,20 +3562,40 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
        // cublasHgemm accumulates in FP16 — catastrophic for K=1024 transformer matmuls.
        getCublasScalars()->alphaF = static_cast<float>(alpha);
        getCublasScalars()->betaF  = static_cast<float>(beta);
-       status = cublasGemmEx(*handle, CUBLAS_OP_N, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaF,
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaF,
                              pB->specialBuffer(), CUDA_R_16F, ldaFast,
                              pA->specialBuffer(), CUDA_R_16F, ldbFast,
                              &getCublasScalars()->betaF,
                              pC->specialBuffer(), CUDA_R_16F, ldcFast,
                              CUBLAS_COMPUTE_32F, gemmAlgo);
+     } else if (typeBfloat) {
+       getCublasScalars()->alphaF = static_cast<float>(alpha);
+       getCublasScalars()->betaF  = static_cast<float>(beta);
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaF,
+                             pB->specialBuffer(), CUDA_R_16BF, ldaFast,
+                             pA->specialBuffer(), CUDA_R_16BF, ldbFast,
+                             &getCublasScalars()->betaF,
+                             pC->specialBuffer(), CUDA_R_16BF, ldcFast,
+                             CUBLAS_COMPUTE_32F, gemmAlgo);
      } else if (typeHalfFloat) {
        // HALF inputs with FP32 output, row-vector fast path
        getCublasScalars()->alphaF = static_cast<float>(alpha);
        getCublasScalars()->betaF  = static_cast<float>(beta);
-       status = cublasGemmEx(*handle, CUBLAS_OP_N, CUBLAS_OP_N,
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N,
                              N, 1, K, &getCublasScalars()->alphaF,
                              pB->specialBuffer(), CUDA_R_16F, ldaFast,
                              pA->specialBuffer(), CUDA_R_16F, ldbFast,
+                             &getCublasScalars()->betaF,
+                             pC->specialBuffer(), CUDA_R_32F, ldcFast,
+                             CUBLAS_COMPUTE_32F, gemmAlgo);
+     } else if (typeBfloatFloat) {
+       // BFLOAT16 inputs with FP32 output, row-vector fast path
+       getCublasScalars()->alphaF = static_cast<float>(alpha);
+       getCublasScalars()->betaF  = static_cast<float>(beta);
+       status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N,
+                             N, 1, K, &getCublasScalars()->alphaF,
+                             pB->specialBuffer(), CUDA_R_16BF, ldaFast,
+                             pA->specialBuffer(), CUDA_R_16BF, ldbFast,
                              &getCublasScalars()->betaF,
                              pC->specialBuffer(), CUDA_R_32F, ldcFast,
                              CUBLAS_COMPUTE_32F, gemmAlgo);
@@ -3614,6 +3650,14 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
                            gemmA->specialBuffer(), CUDA_R_16F, gemmLda,
                            gemmB->specialBuffer(), CUDA_R_16F, gemmLdb,
+                           &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, gemmLdc,
+                           CUBLAS_COMPUTE_32F, gemmAlgo);
+   } else if (typeBfloatFloat) {
+     getCublasScalars()->alphaF = static_cast<float>(alpha);
+     getCublasScalars()->betaF  = static_cast<float>(beta);
+     status = cublasGemmEx(*handle, gemmTransA, gemmTransB, gemmM, gemmN, K, &getCublasScalars()->alphaF,
+                           gemmA->specialBuffer(), CUDA_R_16BF, gemmLda,
+                           gemmB->specialBuffer(), CUDA_R_16BF, gemmLdb,
                            &getCublasScalars()->betaF, pC->specialBuffer(), CUDA_R_32F, gemmLdc,
                            CUBLAS_COMPUTE_32F, gemmAlgo);
    }
