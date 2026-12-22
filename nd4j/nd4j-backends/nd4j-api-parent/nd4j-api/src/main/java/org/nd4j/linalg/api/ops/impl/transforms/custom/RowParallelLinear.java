@@ -170,13 +170,13 @@ public class RowParallelLinear extends DynamicCustomOp {
 
     /**
      * row_parallel_linear (native: generic/nn/llm_ops.cpp:1413) computes
-     * output = inputShard @ weightShard and adds the bias only when tpSize <= 1
+     * output = inputShard @ weightShard and adds the bias only when {@code tpSize <= 1}
      * ({@code if (bias != nullptr && tpSize <= 1) *output += *bias;}) — the AllReduce is
      * external. The exact VJP of that map is
      *   dInputShard  = g @ weightShard^T
      *   dWeightShard = inputShard^T @ g
      *   dBias        = column sum of g (rank-2 output), only present when the bias input
-     *                  is bound AND tpSize <= 1; otherwise the bias does not appear in
+     *                  is bound AND {@code tpSize <= 1}; otherwise the bias does not appear in
      *                  the executed forward and receives zero gradient.
      */
     @Override

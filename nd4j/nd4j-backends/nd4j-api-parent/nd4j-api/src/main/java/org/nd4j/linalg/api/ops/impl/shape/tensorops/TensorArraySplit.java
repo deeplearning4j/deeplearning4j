@@ -68,7 +68,7 @@ public class TensorArraySplit extends BaseTensorOp {
 
     /**
      * split_list's gradient: the exact inverse of TensorArrayConcat (see that class's
-     * doDiff for the full split <-> concat rationale). f1.get(0) is whatever this op's
+     * doDiff for the full {@code split <-> concat} rationale). f1.get(0) is whatever this op's
      * own output variable's gradient was registered as - by construction (see
      * TensorArrayConcat#doDiff) that is exactly the shared gradient list, already
      * populated by concatenating the downstream gradient at these same per-element

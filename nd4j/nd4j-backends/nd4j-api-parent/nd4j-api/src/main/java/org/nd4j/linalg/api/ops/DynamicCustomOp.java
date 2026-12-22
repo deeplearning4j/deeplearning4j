@@ -1140,7 +1140,7 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
      * <ul>
      * <li>output 0's D_ARG, when the call gives one (native's free D_ARG(0) output type);</li>
      * <li>output 0 of a row whose integer argument names its type (cast, bitcast, ggml_dequantize): the type the call's
-     * argument names ({@link KernelSpecContract#getOutputTypeArgument()}); a call without that argument throws;</li>
+     * argument names ({@code KernelSpecContract#getOutputTypeArgument()}); a call without that argument throws;</li>
      * <li>a multi-output body's {@code likeInput}: that input's type;</li>
      * <li>a multi-output reduction's member row: that row's output type;</li>
      * <li>output 0: {@link KernelSpecContract#outputType} (the row's output rule, or the native oracle for a mixed or

@@ -98,7 +98,7 @@ public class TensorArrayConcat extends BaseTensorOp {
     }
 
     /**
-     * stack_list/concat's gradient: concat <-> split is the size-preserving inverse pair
+     * stack_list/concat's gradient: {@code concat <-> split} is the size-preserving inverse pair
      * documented for this op family. The incoming gradient for the concatenated output
      * is split back into the shared gradient list (see {@link BaseTensorOp#gradTensorArray})
      * using TensorArraySplit's list-auto-sizing path - passing the FORWARD list itself

@@ -190,7 +190,7 @@ public interface ModelArchitecture {
     public static final String RECURRENT_STATE_COMMIT_NAME = "recurrent_state_commit";
 
     /**
-     * In-place recurrent state commit (see {@link ArchitectureConfig#isInPlaceRecurrentStateCommit()}):
+     * In-place recurrent state commit (see {@code ArchitectureConfig#isInPlaceRecurrentStateCommit()}):
      * on unless {@code -Dnd4j.decode.inPlaceRecurrentCommit=false}.
      */
     public static boolean inPlaceRecurrentStateCommitRequested() {

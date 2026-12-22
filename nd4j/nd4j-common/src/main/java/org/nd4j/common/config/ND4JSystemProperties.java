@@ -1573,7 +1573,7 @@ public class ND4JSystemProperties {
      * Comma-separated list of helper engines to disable at startup (libnd4j execution/EngineNames.h
      * spellings, e.g. {@code onednn}, {@code arm}, {@code accelerate}, {@code mps}, {@code mlir}, plus
      * vendor aliases {@code cudnn}/{@code cusolver}/{@code miopen}), applied via
-     * {@link org.nd4j.linalg.factory.Environment#setDisabledHelperEngines(String)}. Unlike the sibling
+     * {@code org.nd4j.linalg.factory.Environment#setDisabledHelperEngines(String)}. Unlike the sibling
      * constants in this block, this one and {@link #HELPERS_PRIORITY} are read directly by each
      * backend's {@code Environment} implementation during construction, not only by an external
      * orchestrator. An unknown or not-compiled-in name throws, listing every helper engine actually
@@ -1583,7 +1583,7 @@ public class ND4JSystemProperties {
 
     /**
      * Comma-separated helper-engine priority override (same spellings as {@link #HELPERS_DISABLED}),
-     * applied via {@link org.nd4j.linalg.factory.Environment#setHelperEnginePriority(String)}. Named
+     * applied via {@code org.nd4j.linalg.factory.Environment#setHelperEnginePriority(String)}. Named
      * engines run first, in the order given; every other engine this artifact admits keeps its
      * original build-time relative order, appended after.
      */
@@ -1594,7 +1594,7 @@ public class ND4JSystemProperties {
      * {@code op[:dtype[@device]]=choice,choice;...} form, where {@code op} is a census identity
      * key ({@code declarable/<name>} or {@code legacy/<FAMILY>/<opNum>}) and each choice is a
      * helper-engine name (same spellings as {@link #HELPERS_PRIORITY}) or {@code native}. Applied
-     * via {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setOpHelperPriority(String)}.
+     * via {@code org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setOpHelperPriority(String)}.
      * Unlike {@link #HELPERS_PRIORITY}, a matching rule is exclusive: only its listed choices are
      * tried for that op, and if none can run, dispatch fails closed naming the rule rather than
      * falling through to the engine order. An unknown or not-compiled-in choice throws at set time.
@@ -1605,7 +1605,7 @@ public class ND4JSystemProperties {
      * ADR-0167 per-op routing policy for the DSP graph lane. Same rule grammar as
      * {@link #HELPERS_OP_PRIORITY}, but each choice is a compiled-in graph-backend display name
      * (e.g. {@code OneDNN Graph}, {@code Triton GPU}) or {@code native}. Applied via
-     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpBackendPriority(String)}.
+     * {@code org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpBackendPriority(String)}.
      * Consulted per segment by {@code NativeDynamicShapePlan::segmentGraphBackendCandidates} ahead
      * of the (currently no-op) {@code GraphBackendCostModel::rankForAuto} cost model; a matching
      * rule also forces a segmentation boundary so one op can be pinned without its neighbours.
@@ -1618,7 +1618,7 @@ public class ND4JSystemProperties {
      * {@link #HELPERS_OP_PRIORITY}, but each choice is {@code mapped} (requires a resolving
      * {@code ProgramApiMapping}) or {@code translated} (requires the lane's own KernelSpec token
      * coverage), optionally qualified {@code lane/choice}. Applied via
-     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpLaneRoute(String)}.
+     * {@code org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setDspOpLaneRoute(String)}.
      * Consulted by {@code row_dispatch::admitSlot<Lane>} and exported per cell by the KernelSpec
      * census as {@code routePolicy}. An unrealizable choice declines admission closed, naming the
      * rule.
@@ -1628,7 +1628,7 @@ public class ND4JSystemProperties {
     /**
      * KernelSpec admission-probe verdict cache capacity ({@code EmissionProbe.h}'s LRU, default 8192). 0 keeps no
      * verdict, so every admission re-runs the lane's dry-run emission. Applied via
-     * {@link org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setKernelSpecProbeCacheCapacity(int)}; the native
+     * {@code org.nd4j.linalg.factory.config.CoreEnvironmentConfig#setKernelSpecProbeCacheCapacity(int)}; the native
      * environment variable is {@code SD_KERNELSPEC_PROBE_CACHE_CAPACITY}.
      */
     public static final String KERNELSPEC_PROBE_CACHE_CAPACITY = "nd4j.kernelspec.probeCacheCapacity";

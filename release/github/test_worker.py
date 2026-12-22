@@ -1869,11 +1869,11 @@ class WorkerConfigTests(unittest.TestCase):
     def test_config_preserves_explicit_release_and_source_snapshot_versions(self):
         config = prepare_worker.worker_config(
             self.args(
-                release_version="1.0.0-M3",
+                release_version="1.0.0-rewrite-alpha",
                 snapshot_version="1.0.0-SNAPSHOT",
             )
         )
-        self.assertEqual("1.0.0-M3", config["releaseVersion"])
+        self.assertEqual("1.0.0-rewrite-alpha", config["releaseVersion"])
         self.assertEqual("1.0.0-SNAPSHOT", config["snapshotVersion"])
 
     def test_all_r2_shards_use_unified_sccache_without_ccache_l0_snapshot(self):

@@ -48,7 +48,7 @@ import java.util.Map;
  * Low-arithmetic-intensity stages (e.g., decode {@code batch=1} GEMV where DDR5 bandwidth exceeds
  * PCIe H2D bandwidth, elementwise chains, sparse MoE experts) stay on CPU; high-arithmetic-intensity
  * stages (e.g., large-batch prefill dense matmuls) stream CPU weights into a bounded GPU staging
- * buffer (freeing immediately after the stage so VRAM returns to budget).</p>
+ * buffer (freeing immediately after the stage so VRAM returns to budget).
  */
 @Getter
 @Builder(toBuilder = true)

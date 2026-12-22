@@ -38,7 +38,7 @@ import java.util.List;
  * 1 output, inplace-admissible, no args.
  *
  * <p>No native {@code add_inplace_bp} op is registered; since the two inputs have identical
- * shape (no broadcasting possible, unlike {@link AddOp}/{@link AddBpOp}), the gradient of a plain
+ * shape (no broadcasting possible, unlike {@code AddOp}/{@code AddBpOp}), the gradient of a plain
  * elementwise add is the incoming gradient passed through unchanged to both inputs.
  */
 @NoArgsConstructor

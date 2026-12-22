@@ -4,6 +4,7 @@ open module omnihub {
     requires resources;
     requires com.squareup.javapoet;
     requires samediff.pipeline.core;
+    requires nd4j.common;
     requires nd4j.api;
     requires deeplearning4j.nn;
     requires deeplearning4j.modelimport;

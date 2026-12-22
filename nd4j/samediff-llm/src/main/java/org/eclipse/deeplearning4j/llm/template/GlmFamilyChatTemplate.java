@@ -29,7 +29,7 @@ import java.util.List;
  * {@code GlmFamilyChatTemplateGoldenTest}). Rendering rules implemented verbatim:</p>
  * <ul>
  *   <li>Prompt opens with the fixed literal prefix {@code [gMASK]<sop>}. The newline
- *       after it in the Jinja source is stripped by the leading {@code {%-} of the next
+ *       after it in the Jinja source is stripped by the leading <code>{%-</code> of the next
  *       block, so the prefix glues directly into the reasoning-effort system block.</li>
  *   <li>{@code reasoning_effort}: only {@code low}/{@code high} are honored; anything
  *       else (including absent) collapses to {@code max}. The system block

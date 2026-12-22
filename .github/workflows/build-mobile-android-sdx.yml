@@ -554,11 +554,19 @@ jobs:
           echo "ANDROID_NDK_ROOT=${NDK_DIR}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
 
-      - name: Cache Android bionic LabsJDK + SVM support archives
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/android-ndk-bionic-support/clibraries/bionic
-          key: android-sdx-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}
+      - name: Restore Android bionic LabsJDK + SVM support archives from R2 cache
+        id: bionic-cache
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py restore \
+            --name android-sdx-bionic-support \
+            --key "android-sdx-bionic-support-v1-ndk${{ env.ANDROID_NDK_REVISION }}-graal${{ env.GRAALVM_ANDROID_JAVA_VERSION }}" \
+            --destination "${RUNNER_TEMP}/android-ndk-bionic-support/clibraries/bionic" \
+            --optional-credentials
 
       - name: Build Android bionic LabsJDK + SVM support archives (if not cached)
         shell: bash
@@ -577,6 +585,22 @@ jobs:
               --support-libraries-only
           fi
           ls -lh "${BIONIC_DIR}"
+
+      - name: Save Android bionic LabsJDK + SVM support archives to R2 cache
+        if: steps.bionic-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py publish \
+            --name android-sdx-bionic-support \
+            --identity "${{ steps.bionic-cache.outputs.cache-identity }}" \
+            --source "${RUNNER_TEMP}/android-ndk-bionic-support/clibraries/bionic" \
+            --cache-hit "${{ steps.bionic-cache.outputs.cache-hit }}" \
+            --skip-if-hit true \
+            --optional-credentials
 
       - name: Configure Central Snapshots, install parent POMs & resolve Android dependencies
         shell: bash

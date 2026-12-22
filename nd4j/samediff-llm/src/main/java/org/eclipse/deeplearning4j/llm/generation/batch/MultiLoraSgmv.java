@@ -44,7 +44,7 @@ import java.util.Objects;
  *   <li><b>SGMV-expand</b>: {@code Y_g += H_g @ (B_k * scale_k)}</li>
  * </ol>
  * Base-model lanes ({@code adapterId == null} or without the target projection) incur zero FLOPs
- * and zero allocations, and each active adapter's {@code (A_k, B_k)} is read once per segment.</p>
+ * and zero allocations, and each active adapter's {@code (A_k, B_k)} is read once per segment.
  */
 public final class MultiLoraSgmv {
 

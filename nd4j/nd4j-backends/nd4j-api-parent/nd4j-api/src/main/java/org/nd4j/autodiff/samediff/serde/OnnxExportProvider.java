@@ -40,7 +40,7 @@ public interface OnnxExportProvider {
 
     /**
      * Write the ONNX model for {@code sameDiff} to {@code file}. When
-     * {@link OnnxExportConfig#isIncludeTrainingState()} is set and the graph has a training configuration, the
+     * {@code OnnxExportConfig#isIncludeTrainingState()} is set and the graph has a training configuration, the
      * companion {@code <file>.training} state file is written as well.
      *
      * @throws IllegalStateException if the graph contains operations that cannot be expressed in ONNX

@@ -102,8 +102,8 @@ public class ClipByNormBp extends DynamicCustomOp {
 
     /**
      * clipbynorm_bp (helpers::clipByNormBp, clip.cpp:123-217; useAverage is always false for this op)
-     * is two regimes selected by a>clipValue, a=norm2(x,dims,keepDims=true): identity (z=gradO) when
-     * a<=clipValue, else z=C*(gradO-x*S/a^2), C=clipValue/a, S=reduce_sum(gradO*x,dims,keepDims=true).
+     * is two regimes selected by {@code a > clipValue}, {@code a = norm2(x, dims, keepDims=true)}: identity ({@code z = gradO}) when
+     * {@code a <= clipValue}, else {@code z = C*(gradO - x*S/a^2)}, {@code C = clipValue/a}, {@code S = reduce_sum(gradO*x, dims, keepDims=true)}.
      * The regime mask is a step function treated as locally constant a.e. (the usual convention for
      * this codebase's other kink masks). Backpropagating the regime-2 branch step by step
      * (a -> aSq=a*a, S, xS=x*S, xSoveraSq=xS/aSq, inner=gradO-xSoveraSq, C=clipValue/a, regime2=C*inner)

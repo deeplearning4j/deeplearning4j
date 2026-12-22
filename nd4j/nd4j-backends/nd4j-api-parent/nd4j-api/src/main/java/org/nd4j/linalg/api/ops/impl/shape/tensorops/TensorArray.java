@@ -47,7 +47,7 @@ public class TensorArray extends  BaseTensorOp {
      * native execution: create_list has no array input, so the dtype travels as
      * D_ARG(0). Always set through {@link #setTensorArrayDataType(DataType)} so the
      * field and the dArg can never disagree. Null for a list typed by its writes
-     * ({@link #isElementTypeFromWrites()}).
+     * ({@code isElementTypeFromWrites()}).
      */
     @Getter
     protected DataType tensorArrayDataType;
@@ -89,7 +89,7 @@ public class TensorArray extends  BaseTensorOp {
 
     /**
      * A list typed by its writes: its element dtype is that of the first element written into
-     * it (see {@link #isElementTypeFromWrites()}).
+     * it (see {@code isElementTypeFromWrites()}).
      */
     public TensorArray(SameDiff sameDiff) {
         super(sameDiff, new SDVariable[]{});

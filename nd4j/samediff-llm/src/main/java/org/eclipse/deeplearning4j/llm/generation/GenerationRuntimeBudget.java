@@ -548,7 +548,7 @@ public final class GenerationRuntimeBudget {
     }
 
     /**
-     * Estimate peak prefill activation & mask workspace bytes for a prefill step of length {@code stepLen}
+     * Estimate peak prefill activation &amp; mask workspace bytes for a prefill step of length {@code stepLen}
      * against a KV cache of length {@code kvLen}.
      */
     public static long estimatePrefillActivationBytes(

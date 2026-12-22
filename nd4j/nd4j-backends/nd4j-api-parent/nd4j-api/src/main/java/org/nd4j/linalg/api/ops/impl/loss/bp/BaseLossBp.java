@@ -168,7 +168,7 @@ public abstract class BaseLossBp extends DynamicCustomOp {
      * removed, not merely sized 1 - so weights must first be matched against E's own (per-loss)
      * shape (flattening when E is rank 1, exactly as normalizeLossWeights does: softmaxCrossEntropy.cpp
      * :73-82), then re-expanded with a trailing unit class axis before the final broadcast against
-     * predictions: mirrors softmaxCrossEntropy.cpp:436-450 ("weightsBroad->rankOf() < dLdp->rankOf()"
+     * predictions: mirrors softmaxCrossEntropy.cpp:436-450 ({@code "weightsBroad->rankOf() < dLdp->rankOf()"}
      * appends a trailing 1 to weightsBroad, then tiles to dLdp's shape, dLdp being predictions' own
      * shape).
      */

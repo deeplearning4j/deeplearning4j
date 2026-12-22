@@ -36,7 +36,7 @@ import org.nd4j.linalg.api.buffer.DataType;
  * <p>{@link #accepts(DataType...)} mirrors libnd4j's own admission predicate exactly
  * (KernelLaneCoverage.cpp's {@code signatureCovers} / {@code kernelCoverageProbeOutputType}): a
  * call is covered when every input position falls inside this signature's own declared mask and,
- * when {@link #isSameInputTypes()}, every input shares input 0's dtype.
+ * when {@code isSameInputTypes()}, every input shares input 0's dtype.
  */
 @Getter
 public final class OpSignature {
@@ -115,7 +115,7 @@ public final class OpSignature {
   /**
    * True when this signature covers a call whose concrete, per-position input dtypes are
    * {@code concreteInputs}: every position's dtype falls inside this signature's own declared
-   * mask for that position, and, when {@link #isSameInputTypes()}, every position shares input
+   * mask for that position, and, when {@code isSameInputTypes()}, every position shares input
    * 0's dtype. Mirrors libnd4j's {@code signatureCovers} predicate exactly.
    */
   public boolean accepts(DataType... concreteInputs) {

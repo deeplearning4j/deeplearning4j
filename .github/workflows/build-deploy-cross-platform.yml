@@ -68,7 +68,7 @@ on:
       releaseVersion:
         description: Release version when deployToReleaseStaging=1.
         required: false
-        default: 1.0.0-M3
+        default: 1.0.0-rewrite-alpha
       snapshotVersion:
         description: Current snapshot version ending in -SNAPSHOT.
         required: false

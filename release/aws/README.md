@@ -53,7 +53,7 @@ python3 -m pip install boto3
 python3 release/aws/release.py preflight
 
 python3 release/aws/release.py start \
-  --version 1.0.0-M3 \
+  --version 1.0.0-rewrite-alpha \
   --snapshot-version 1.0.0-SNAPSHOT \
   --branch master \
   --reset-kill-switch
@@ -73,7 +73,7 @@ To pin a commit explicitly instead:
 
 ```bash
 python3 release/aws/release.py start \
-  --version 1.0.0-M3 \
+  --version 1.0.0-rewrite-alpha \
   --snapshot-version 1.0.0-SNAPSHOT \
   --commit "$COMMIT" \
   --reset-kill-switch
@@ -158,10 +158,10 @@ Collect only after every planned shard succeeds:
 
 ```bash
 python3 release/aws/release.py collect \
-  --run-id 1.0.0-M3-0123456789 \
+  --run-id 1.0.0-rewrite-alpha-0123456789 \
   --bucket dl4j-release-ACCOUNT-REGION \
-  --release-tag deeplearning4j-1.0.0-M3-build \
-  --version 1.0.0-M3 \
+  --release-tag deeplearning4j-1.0.0-rewrite-alpha-build \
+  --version 1.0.0-rewrite-alpha \
   --commit "$COMMIT"
 ```
 

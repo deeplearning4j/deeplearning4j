@@ -19,7 +19,7 @@ on:
       releaseVersion:
         type: string
         required: false
-        default: 1.0.0-M3
+        default: 1.0.0-rewrite-alpha
       snapshotVersion:
         type: string
         required: false

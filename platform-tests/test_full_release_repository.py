@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("full_repository", ROOT / "release/github/full-repository.py")
 full = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(full)
-VERSION = "1.0.0-M3"
+VERSION = "1.0.0-rewrite-alpha"
 COMMIT = "a" * 40
 RUN = "github-123-2"
 

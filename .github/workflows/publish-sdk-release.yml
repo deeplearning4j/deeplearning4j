@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       releaseVersion:
-        description: 'Release version (e.g., 1.0.0-M3). Used as the GitHub Release tag: sdk-v<version>'
+        description: 'Release version (e.g., 1.0.0-rewrite-alpha). Used as the GitHub Release tag: sdk-v<version>'
         required: true
-        default: 1.0.0-M3
+        default: 1.0.0-rewrite-alpha
 
       collectFromRunId:
         description: >

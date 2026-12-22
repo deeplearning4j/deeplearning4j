@@ -66,7 +66,7 @@ import java.util.Set;
  * <p>Every variant subtracts the GGUF {@code nextn_predict_layers} NextN predictor layers from
  * {@code block_count} (llama.cpp counts them in {@code block_count} and runs them only on the MTP
  * path), so the trunk never executes a predictor layer as an ordinary decoder block, and exposes the
- * count as {@link ArchitectureConfig#getNumMtpLayers()}.</p>
+ * count as {@code ArchitectureConfig#getNumMtpLayers()}.</p>
  *
  * @author Eclipse Deeplearning4j Contributors
  */

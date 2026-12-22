@@ -4239,11 +4239,11 @@ class ReleaseValidationTest(unittest.TestCase):
         # Dense-C-order is one shared predicate (VendorTensorLayout::isDenseC
         # through graph::isDenseCOrderOperand), not a per-backend stride test.
         self.assertIn("isDenseCOrderOperand(arr)", source)
-        # The backend performs the contiguity conversion once while compiling
-        # operands and once again when binding runtime inputs. Outputs are
-        # always staged into their own contiguous NNAPI buffers, so there are
-        # two array-level guards by design.
-        self.assertGreaterEqual(source.count("!isDenseCOrder(arr)"), 2)
+        # Operand declaration is metadata-only (no arr->dup('c') during compile
+        # so shape-only precompile stays safe on storageless placeholders);
+        # executeSegment performs the runtime input contiguity guard, and outputs
+        # are always staged into their own contiguous NNAPI buffers.
+        self.assertGreaterEqual(source.count("!isDenseCOrder(arr)"), 1)
 
         # Older NNAPI paths used the API-28 relax-computation entry point.
         # Current code no longer emits that optional call; if a future backend

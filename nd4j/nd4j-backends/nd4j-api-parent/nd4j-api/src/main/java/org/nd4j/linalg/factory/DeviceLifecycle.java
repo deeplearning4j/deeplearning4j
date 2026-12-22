@@ -36,7 +36,7 @@ import java.util.List;
  * Backend suspend/resume and device-loss handling (Android onPause/onResume, surface loss,
  * VK_ERROR_DEVICE_LOST recovery). Currently implemented by the Vulkan backend.
  *
- * <h3>Contract</h3>
+ * <h2>Contract</h2>
  * <ul>
  *   <li>{@link #suspend()} first drops every compiled DSP plan of every live SameDiff
  *   ({@link NativePlanCacheRegistry#clearAll()}: sessions closed, native plan caches cleared),
@@ -57,7 +57,7 @@ import java.util.List;
  *   explicit {@link #resume()} recovers: it runs the suspend teardown and then resumes.
  *   Arrays whose only valid copy was on the lost device are reported as LOST (every later
  *   read or device use throws "DataBuffer contents were lost"), never silently zeroed;
- *   arrays with a valid host copy survive. {@link Stats#getLostDataBuffers()} counts the
+ *   arrays with a valid host copy survive. {@code Stats#getLostDataBuffers()} counts the
  *   live lost buffers.</li>
  *   <li>Failure contract (matches the CUDA backend: native code records the error, Java
  *   throws an exception carrying the native message). On a healthy backend a plan cache
@@ -72,7 +72,7 @@ import java.util.List;
  *   <li>Allocation identity: memory-pool frees are keyed by address plus the allocation's
  *   generation, so a free issued by the stale owner of an allocation invalidated by a
  *   suspend can never release a newer allocation that reuses its address
- *   ({@link Stats#getStaleGenerationFrees()} counts such ignored frees).</li>
+ *   ({@code Stats#getStaleGenerationFrees()} counts such ignored frees).</li>
  * </ul>
  */
 @Slf4j

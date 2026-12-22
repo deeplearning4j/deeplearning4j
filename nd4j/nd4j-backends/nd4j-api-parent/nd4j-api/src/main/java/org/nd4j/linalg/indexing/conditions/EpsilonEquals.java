@@ -61,7 +61,7 @@ public class EpsilonEquals extends BaseCondition {
         return Conditions.ConditionMode.EPSILON_EQUALS;
     }
 
-    /** |x - value| <= eps with this condition's own eps, in double, as the native EPSILON_EQUALS mode. */
+    /** {@code |x - value| <= eps} with this condition's own eps, in double, as the native EPSILON_EQUALS mode. */
     @Override
     public Boolean apply(Number input) {
         return Math.abs(input.doubleValue() - value.doubleValue()) <= eps;

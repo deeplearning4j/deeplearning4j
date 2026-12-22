@@ -51,7 +51,6 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>{@code enum} / {@code const}: enforces allowed values and prefix-checks partial string values</li>
  *   <li>Nested {@code properties} objects and {@code items} arrays</li>
  * </ul>
- * </p>
  */
 public class JsonSchemaConstraint implements TextConstraint {
 

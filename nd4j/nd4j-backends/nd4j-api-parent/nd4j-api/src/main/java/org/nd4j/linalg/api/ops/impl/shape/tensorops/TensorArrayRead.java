@@ -71,7 +71,7 @@ public class TensorArrayRead extends BaseTensorOp {
      * read_list's gradient: the incoming gradient for the value read out of the list
      * (f1.get(0)) is written back into the shared gradient list (see
      * {@link BaseTensorOp#gradTensorArray}) at the SAME index it was read from - the
-     * read <-> write pairing documented for this op family. The list argument's own
+     * {@code read <-> write} pairing documented for this op family. The list argument's own
      * gradient is that write's output (chained via gradFlow); the index argument is
      * non-differentiable (zerosLike, matching Gather#doDiff's indicesGrad convention).
      */

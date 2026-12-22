@@ -365,7 +365,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
 
     /**
      * Synthesize directly from pre-encoded Piper {@code int64} token IDs (including BOS/PAD/EOS).
-     * When {@link #getInputBucketLength()} is positive, pads {@code tokenIds} up to the smallest
+     * When {@code getInputBucketLength()} is positive, pads {@code tokenIds} up to the smallest
      * multiple of {@code inputBucketLength} while passing the unpadded token count as
      * {@code input_lengths} so VITS masks out trailing pad tokens and DSP reuses a single frozen plan.
      */

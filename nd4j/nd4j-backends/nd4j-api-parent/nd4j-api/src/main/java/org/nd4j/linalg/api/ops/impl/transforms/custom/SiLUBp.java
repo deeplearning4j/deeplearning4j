@@ -90,7 +90,7 @@ public class SiLUBp extends DynamicCustomOp {
      * silu_bp(x,g) = g*f(x), f(x) = s*(1+x*(1-s)), s=sigmoid(x) (native: sigmoid +
      * x*sigmoid*(1-sigmoid)). Bilinear in (x,g) through f, so given upstream dZ:
      * dL/dg = dZ*f(x), dL/dx = dZ*g*f'(x), f'(x) = s*(1-s)*(2+x*(1-2*s)) (same derivative
-     * as {@link SwishDerivative}, since silu is swish with beta=1).
+     * as {@code SwishDerivative}, since silu is swish with beta=1).
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {

@@ -40,7 +40,7 @@ import java.util.Map;
  *   <li>{@code mtp_hidden_states} exports the pre-head-mixer {@code [B, S, hc * D]} residual for
  *       chained drafting, while {@code nextn.hc_head_{norm,down,up}} collapses to {@code [B, S, D]}
  *       for {@code lm_head}.</li>
- * </ol></p>
+ * </ol>
  */
 public final class Qwen4MtpStrategy extends DecoderMtpStrategy {
 

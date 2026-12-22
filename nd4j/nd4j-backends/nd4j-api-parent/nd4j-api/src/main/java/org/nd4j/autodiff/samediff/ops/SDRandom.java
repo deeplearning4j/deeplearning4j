@@ -171,8 +171,8 @@ public class SDRandom extends SDOps {
    * Generate a new random INDArray, where values are randomly sampled according to a Gamma distribution
    * with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
    *
-   * @param alpha Shape parameter alpha (alpha <= 0 or NaN gives 0)
-   * @param beta Rate parameter beta (beta <= 0 or NaN gives NaN)
+   * @param alpha Shape parameter alpha ({@code alpha <= 0} or NaN gives 0)
+   * @param beta Rate parameter beta ({@code beta <= 0} or NaN gives NaN)
    * @param datatype Data type of the output variable
    * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
    * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
@@ -187,8 +187,8 @@ public class SDRandom extends SDOps {
    * with shape alpha and rate beta (mean alpha / beta, variance alpha / beta^2)
    *
    * @param name name May be null. Name for the output variable
-   * @param alpha Shape parameter alpha (alpha <= 0 or NaN gives 0)
-   * @param beta Rate parameter beta (beta <= 0 or NaN gives NaN)
+   * @param alpha Shape parameter alpha ({@code alpha <= 0} or NaN gives 0)
+   * @param beta Rate parameter beta ({@code beta <= 0} or NaN gives NaN)
    * @param datatype Data type of the output variable
    * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
    * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
@@ -303,7 +303,7 @@ public class SDRandom extends SDOps {
    * Generate a new random INDArray, where values are randomly sampled according to a Poisson distribution
    * with rate lambda. Values are whole numbers stored in the requested data type.
    *
-   * @param lambda Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)
+   * @param lambda Rate (mean) parameter lambda ({@code lambda <= 0} or NaN gives 0)
    * @param datatype Data type of the output variable
    * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
    * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)
@@ -318,7 +318,7 @@ public class SDRandom extends SDOps {
    * with rate lambda. Values are whole numbers stored in the requested data type.
    *
    * @param name name May be null. Name for the output variable
-   * @param lambda Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)
+   * @param lambda Rate (mean) parameter lambda ({@code lambda <= 0} or NaN gives 0)
    * @param datatype Data type of the output variable
    * @param shape Shape of the new random INDArray, as a 1D array (Size: AtLeast(min=0))
    * @return output Tensor with the given shape where values are randomly sampled according to a %OP_NAME% distribution (NUMERIC type)

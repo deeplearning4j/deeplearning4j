@@ -94,8 +94,8 @@ fun Random() = Namespace("Random") {
     Op("gamma") {
         javaOpClass = "GammaDistribution"
 
-        Arg(FLOATING_POINT, "alpha") { description = "Shape parameter alpha (alpha <= 0 or NaN gives 0)" }
-        Arg(FLOATING_POINT, "beta") { description = "Rate parameter beta (beta <= 0 or NaN gives NaN)" }
+        Arg(FLOATING_POINT, "alpha") { description = "Shape parameter alpha ({@code alpha <= 0} or NaN gives 0)" }
+        Arg(FLOATING_POINT, "beta") { description = "Rate parameter beta ({@code beta <= 0} or NaN gives NaN)" }
         useMixin(legacyRandom)
 
         Doc(Language.ANY, DocScope.ALL) {
@@ -143,7 +143,7 @@ fun Random() = Namespace("Random") {
     Op("poisson") {
         javaOpClass = "PoissonDistribution"
 
-        Arg(FLOATING_POINT, "lambda") { description = "Rate (mean) parameter lambda (lambda <= 0 or NaN gives 0)" }
+        Arg(FLOATING_POINT, "lambda") { description = "Rate (mean) parameter lambda ({@code lambda <= 0} or NaN gives 0)" }
         useMixin(legacyRandom)
 
         Doc(Language.ANY, DocScope.ALL) {

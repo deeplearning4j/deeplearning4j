@@ -2025,7 +2025,7 @@ fun NN() = Namespace("NN") {
         javaOpClass = "MarlinMatmul"
         Input(NUMERIC, "input") { description = "Input activations [M, K], FLOAT32 or HALF" }
         Input(NUMERIC, "weightPacked") { description = "Row-major nibble-packed INT4 codes [K, N / 2]: the byte at flat (k * N + n) / 2 holds the code of element (k, n) in its low nibble when k * N + n is even and its high nibble when odd (N even)" }
-        Input(NUMERIC, "weightScale") { description = "Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when groupSize <= 0)" }
+        Input(NUMERIC, "weightScale") { description = "Per-group scales [ceil(K / groupSize), N] of the input's data type (one group when {@code groupSize <= 0})" }
         Arg(INT, "groupSize") { description = "Elements per quantization group; -1 for one per-channel group" }
         Output(NUMERIC, "output") { description = "Matmul result [M, N] in the input's data type" }
         Doc(Language.ANY, DocScope.ALL) {
@@ -2716,7 +2716,7 @@ fun NN() = Namespace("NN") {
              Sections count rotation pairs and sum to head_dim/2 (HF mrope_section).
              Contiguous layout (Qwen2-VL / Qwen2.5-VL): pairs [0, T) temporal, [T, T+H)
              height, the rest width. Interleaved layout (Qwen3-VL): pair p is height when
-             p % 3 == 1 and p < 3H, width when p % 3 == 2 and p < 3W, otherwise temporal.
+             {@code p % 3 == 1 and p < 3H}, width when {@code p % 3 == 2 and p < 3W}, otherwise temporal.
              Qwen3-VL: head_dim 128, sections [24, 20, 20], freqBase 5000000.
             """.trimIndent()
         }

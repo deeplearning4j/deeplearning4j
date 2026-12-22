@@ -345,4 +345,9 @@ public class GenerationResult {
     public boolean isTruncated() {
         return finishReason == FinishReason.MAX_TOKENS;
     }
+
+    /**
+     * Builder for {@link GenerationResult} (populated by Lombok {@code @Builder}).
+     */
+    public static class GenerationResultBuilder {}
 }

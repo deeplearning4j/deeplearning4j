@@ -209,10 +209,10 @@ public final class KernelSpecContract {
 
   /**
    * @return the union, over every signature of opNameOrAlias's contract, of the dtypes accepted
-   *     at input {@code position}. A variadic fold (whose {@link #getSignatures()} is empty by
+   *     at input {@code position}. A variadic fold (whose {@code getSignatures()} is empty by
    *     native validation) answers from its per-arity {@link VariadicSpec}, every position being
    *     the family's shared type. A row that states no signature at all (a body-less CANONICAL
-   *     row) answers with its effective dtype mask {@link #getDtypes()} for every declared input
+   *     row) answers with its effective dtype mask {@code getDtypes()} for every declared input
    *     position, so a row that has a dtype mask never answers empty. Empty when the op has no
    *     contract, or {@code position} lies past the row's declared inputs.
    */
@@ -626,7 +626,7 @@ public final class KernelSpecContract {
       this.nativeReason = nativeReason;
     }
 
-    /** True when a graph takes the call: {@link #getToken} names its census cell. */
+    /** True when a graph takes the call: {@code getToken()} names its census cell. */
     public boolean isSelected() {
       return token != null;
     }

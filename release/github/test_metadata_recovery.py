@@ -47,7 +47,7 @@ class MetadataRecoveryTests(unittest.TestCase):
                     archive.writestr('pom.xml', self.fixed)
 
     def prepare(self):
-        return metadata.prepare(self.source, self.fix, 'b' * 40, 'a' * 40, '1.0.0-M3', self.output)
+        return metadata.prepare(self.source, self.fix, 'b' * 40, 'a' * 40, '1.0.0-rewrite-alpha', self.output)
 
     def test_documentation_packaging_overlay_is_exact_and_cumulative(self):
         original = b'<project>\n</project>\n'
@@ -212,22 +212,22 @@ class MetadataRecoveryTests(unittest.TestCase):
         full = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(full)
         worker = self.root / 'worker'
-        directory = full.component_path('libtokenizers', '1.0.0-M3')
+        directory = full.component_path('libtokenizers', '1.0.0-rewrite-alpha')
         (worker / directory).mkdir(parents=True)
         for suffix, data in (('.pom', b'<project/>'), ('.jar', b'native')):
-            (worker / directory / ('libtokenizers-1.0.0-M3' + suffix)).write_bytes(data)
+            (worker / directory / ('libtokenizers-1.0.0-rewrite-alpha' + suffix)).write_bytes(data)
         supplements = {}
         for kind in ('sources', 'javadoc'):
             path = self.root / (kind + '.jar')
             path.write_bytes(kind.encode())
-            supplements[(directory / f'libtokenizers-1.0.0-M3-{kind}.jar').as_posix()] = path
+            supplements[(directory / f'libtokenizers-1.0.0-rewrite-alpha-{kind}.jar').as_posix()] = path
         shards = {'cpu': {'build': {'variants': [{'name': 'base'}]}}}
         with patch.object(full, 'shared_owners', return_value={'libtokenizers': ('cpu', 'base')}), \
              patch.object(full.worker, 'plan_shards', return_value=shards), \
              patch.object(full, 'selected_contract', return_value=({}, {})), \
              patch.object(full.driver, 'attest_variant_classifier_artifacts'), \
              patch.object(full, 'classifier_components', return_value=()):
-            ownership = full.seed_native({('cpu', 'base'): worker}, {}, self.root / 'local', '1.0.0-M3', supplements)
+            ownership = full.seed_native({('cpu', 'base'): worker}, {}, self.root / 'local', '1.0.0-rewrite-alpha', supplements)
         for path in supplements:
             self.assertEqual('metadata-recovery', ownership[path])
             self.assertFalse((worker / path).exists())
@@ -238,4 +238,4 @@ class MetadataRecoveryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.prepare()
         with self.assertRaises(ValueError):
-            metadata.prepare(self.source, self.fix, 'main', 'a' * 40, '1.0.0-M3', self.output)
+            metadata.prepare(self.source, self.fix, 'main', 'a' * 40, '1.0.0-rewrite-alpha', self.output)

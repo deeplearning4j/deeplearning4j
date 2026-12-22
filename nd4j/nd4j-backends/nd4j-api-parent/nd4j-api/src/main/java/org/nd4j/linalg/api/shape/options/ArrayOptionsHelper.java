@@ -67,7 +67,7 @@ public class ArrayOptionsHelper {
     public static final long DTYPE_FLOAT8_BIT = 256;            // ARRAY_FLOAT8 in C++
 
     /** Padded buffer: the strides step over padding the allocation reserves. Its own bit, 39 (ARRAY_HAS_PADDED_BUFFER
-     *  in ArrayOptions.h); it used to be (1 << 25), the same bit as {@link #IS_VIEW}. */
+     *  in ArrayOptions.h); it used to be {@code (1 << 25)}, the same bit as {@link #IS_VIEW}. */
     public static final long HAS_PADDED_BUFFER = 549755813888L;
 
     public static final long IS_VIEW = 33554432;

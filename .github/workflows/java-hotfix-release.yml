@@ -24,9 +24,9 @@ on:
         type: string
         default: ""
       releaseVersion:
-        description: 'Release version (e.g., 1.0.0-M3.1)'
+        description: 'Release version (e.g., 1.0.0-rewrite-alpha.1)'
         required: true
-        default: 1.0.0-M3.1
+        default: 1.0.0-rewrite-alpha.1
 
       snapshotVersion:
         description: 'Next snapshot version (must end with -SNAPSHOT)'

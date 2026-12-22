@@ -36,7 +36,7 @@ import java.util.List;
  * <p>
  * Performs: output = decode(code) * scale, the inverse of the per-token codes ({@link Fp8Quantize#MODE_PER_TENSOR} and
  * {@link Fp8Quantize#MODE_PER_TOKEN}) that {@link Fp8Quantize} writes. The INT8 element holds the raw FP8 byte and it is
- * decoded in the format {@link #getFp8Format()} names, so a tensor has to be dequantized with the format it was quantized
+ * decoded in the format {@code getFp8Format()} names, so a tensor has to be dequantized with the format it was quantized
  * with: E4M3 bytes decoded as E5M2 are different values, not an error.
  * <p>
  * Inputs:

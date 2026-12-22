@@ -53,7 +53,7 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
     def run_script(self, script, cwd=ROOT, **overrides):
         env = dict(os.environ)
         env.update({name: "" for name in SECRET_NAMES})
-        env.update(RELEASE_VERSION="1.0.0-M3", SNAPSHOT_VERSION="1.0.0-SNAPSHOT",
+        env.update(RELEASE_VERSION="1.0.0-rewrite-alpha", SNAPSHOT_VERSION="1.0.0-SNAPSHOT",
                    DEPLOY_TO_RELEASE_STAGING="1", DRY_RUN="false", SERVER_ID="central",
                    EXPECTED_COMMIT="a" * 40, REGENERATE_OPS="false")
         env.update(overrides)
@@ -194,7 +194,7 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
         script = step_script("java-hotfix-release.yml", "Verify built artifacts")
         result, _ = self.run_script('find() { return 0; }\n' + script, DRY_RUN="true")
         self.assertEqual(1, result.returncode, result.stderr)
-        self.assertIn("Missing or ambiguous built artifact: nd4j/nd4j-shade/jackson (jackson-1.0.0-M3.jar)", result.stderr)
+        self.assertIn("Missing or ambiguous built artifact: nd4j/nd4j-shade/jackson (jackson-1.0.0-rewrite-alpha.jar)", result.stderr)
 
     def test_release_preflight_checks_each_secret_without_disclosing_values(self):
         credentials = {name: f"sensitive-{name}" for name in SECRET_NAMES}
@@ -450,7 +450,7 @@ class PublicationWorkflowSafetyTests(unittest.TestCase):
             end = source.index("repository_count=0", start)
             recorder = 'python3() { printf "ARG=<%s>\\n" "$@"; }\n'
             script = recorder + source[start:end] + '\n"${merge_command[@]}"\n'
-            for version, allow in (("1.0.0-M3", False), ("1.0.0-SNAPSHOT", True)):
+            for version, allow in (("1.0.0-rewrite-alpha", False), ("1.0.0-SNAPSHOT", True)):
                 with self.subTest(workflow=filename, version=version):
                     result, _ = self.run_script(script, RELEASE_VERSION=version, SOURCE_COMMIT="a" * 40)
                     self.assertEqual(0, result.returncode, result.stderr)
@@ -480,7 +480,7 @@ class ReleaseMetadataTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def component(self, artifact="nd4j-api", version="1.0.0-M3", group="org.eclipse.deeplearning4j",
+    def component(self, artifact="nd4j-api", version="1.0.0-rewrite-alpha", group="org.eclipse.deeplearning4j",
                   packaging="jar", parent="", metadata=POM_METADATA):
         directory = self.root / Path(*group.split(".")) / artifact / version
         directory.mkdir(parents=True, exist_ok=True)
@@ -525,13 +525,13 @@ class ReleaseMetadataTests(unittest.TestCase):
     def test_staged_parent_metadata_is_inherited(self):
         self.component(artifact="deeplearning4j", packaging="pom")
         self.component(metadata="", parent='<parent><groupId>org.eclipse.deeplearning4j</groupId>'
-                       '<artifactId>deeplearning4j</artifactId><version>1.0.0-M3</version></parent>')
+                       '<artifactId>deeplearning4j</artifactId><version>1.0.0-rewrite-alpha</version></parent>')
         repository.verify_release_metadata(self.root)
 
     def test_parent_cycles_are_rejected(self):
         self.component(artifact="deeplearning4j", packaging="pom", parent='<parent>'
                        '<groupId>org.eclipse.deeplearning4j</groupId><artifactId>deeplearning4j</artifactId>'
-                       '<version>1.0.0-M3</version></parent>')
+                       '<version>1.0.0-rewrite-alpha</version></parent>')
         with self.assertRaisesRegex(ValueError, "cyclic parent POM ancestry"):
             repository.verify_release_metadata(self.root)
 
@@ -584,7 +584,7 @@ class ReleaseMetadataTests(unittest.TestCase):
 
     def test_same_release_parent_must_be_present(self):
         self.component(parent='<parent><groupId>org.eclipse.deeplearning4j</groupId>'
-                       '<artifactId>deeplearning4j</artifactId><version>1.0.0-M3</version></parent>')
+                       '<artifactId>deeplearning4j</artifactId><version>1.0.0-rewrite-alpha</version></parent>')
         with self.assertRaisesRegex(ValueError, "missing same-release parent POM"):
             repository.verify_release_metadata(self.root)
         self.component(artifact="deeplearning4j", packaging="pom")

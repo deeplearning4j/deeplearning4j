@@ -106,7 +106,7 @@ public final class OpCoverageLedgerBridge {
      * legacy wire-protocol family, or when {@code dtype} has no native ordinal.
      *
      * @param nativeOps the backend's own NativeOps binding (never shared across backends)
-     * @param opType    the dispatched op's {@link Op#getOpType()}
+     * @param opType    the dispatched op's {@code Op#opType()}
      * @param opNum     the dispatched op's {@code opNum()}
      * @param dtype     the probed dtype -- input 0, or output 0 for a zero-input op, the same
      *                  rule the native side's own identity denominator uses

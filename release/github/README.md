@@ -40,7 +40,7 @@ gh workflow run build-deploy-cross-platform.yml \
   -f workflow=build-deploy-linux-x86_64.yml \
   -f commitId=FULL_40_CHARACTER_SHA \
   -f deployToReleaseStaging=1 \
-  -f releaseVersion=1.0.0-M3 \
+  -f releaseVersion=1.0.0-rewrite-alpha \
   -f snapshotVersion=1.0.0-SNAPSHOT \
   -f dryRun=true
 ```
@@ -67,7 +67,7 @@ gh workflow run build-deploy-cross-platform.yml \
   -f workflow=all \
   -f commitId=FULL_40_CHARACTER_SHA \
   -f deployToReleaseStaging=1 \
-  -f releaseVersion=1.0.0-M3 \
+  -f releaseVersion=1.0.0-rewrite-alpha \
   -f snapshotVersion=1.0.0-SNAPSHOT \
   -f dryRun=true
 ```

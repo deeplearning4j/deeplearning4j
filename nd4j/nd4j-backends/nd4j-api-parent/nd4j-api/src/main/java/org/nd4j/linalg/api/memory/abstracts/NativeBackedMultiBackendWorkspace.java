@@ -361,7 +361,7 @@ public class NativeBackedMultiBackendWorkspace implements MultiBackendWorkspace 
      *
      * <p>Always synchronous: the native layer has no asynchronous {@code ensureValidOn}, and this
      * method returns {@code void} with nothing a caller could wait on, so
-     * {@link DeviceAwareWorkspaceConfiguration#isAsyncTransfers()} only governs
+     * {@code DeviceAwareWorkspaceConfiguration#isAsyncTransfers()} only governs
      * {@link #transferToAsync}'s executor-backed {@link Future}, not this call.</p>
      */
     @Override
