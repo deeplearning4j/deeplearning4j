@@ -30,6 +30,7 @@
 #include <graph/DspSegmentOutputUtils.h>
 #include <graph/GraphBackendCommon.h>
 #include <graph/RandomGenerator.h>
+#include <graph/kernelspec/CensusProbeScope.h>
 #include <graph/kernelspec/CompactionTemplates.h>
 #include <graph/kernelspec/ConstantGenerationContract.h>
 #include <graph/kernelspec/ElidedOutputs.h>
@@ -181,6 +182,60 @@ struct CanonicalCandidateCache {
 CanonicalCandidateCache& canonicalCandidateCache() {
   static auto* cache = new CanonicalCandidateCache();
   return *cache;
+}
+
+constexpr size_t kMaxCanonicalCarrierMlirEntries = 4096u;
+
+struct CanonicalCarrierMlirCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::string> entries;
+};
+
+CanonicalCarrierMlirCache& canonicalCarrierMlirCache() {
+  static auto* cache = new CanonicalCarrierMlirCache();
+  return *cache;
+}
+
+const std::string& cachedCanonicalCarrierMlir(const std::vector<std::string>& carrierTypes,
+                                              const std::string& carrierEncodedSlot,
+                                              size_t stageIndex,
+                                              std::string& outScratch) {
+  const uint64_t stamp = kernelspec::emissionOracleStamp();
+  std::string key;
+  key.reserve(carrierEncodedSlot.size() + carrierTypes.size() * 24u + 16u);
+  key.append(std::to_string(stageIndex));
+  key.push_back('|');
+  for (const auto& t : carrierTypes) {
+    key.append(t);
+    key.push_back(';');
+  }
+  key.push_back('|');
+  key.append(carrierEncodedSlot);
+
+  auto& cache = canonicalCarrierMlirCache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp != stamp) {
+      cache.entries.clear();
+      cache.oracleStamp = stamp;
+    } else {
+      auto it = cache.entries.find(key);
+      if (it != cache.entries.end()) {
+        outScratch = it->second;
+        return outScratch;
+      }
+    }
+  }
+  outScratch = kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, stageIndex);
+  if (!outScratch.empty()) {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp == stamp) {
+      if (cache.entries.size() >= kMaxCanonicalCarrierMlirEntries) cache.entries.clear();
+      cache.entries.emplace(std::move(key), outScratch);
+    }
+  }
+  return outScratch;
 }
 
 // Cache the immutable (describedDispatch, carried, dispatch, stages, kernel)
@@ -412,6 +467,21 @@ thread_local RecorderEvidenceDedupState tlsEvidenceDedup;
 
 constexpr uint8_t kEvSeenCompiled = 1u << 0;
 constexpr uint8_t kEvSeenCacheReused = 1u << 1;
+constexpr uint8_t kEvSeenExecuted = 1u << 2;
+constexpr uint8_t kEvAllStages = kEvSeenCompiled | kEvSeenCacheReused | kEvSeenExecuted;
+constexpr size_t kMaxPublishedEvidenceEntries = 8192u;
+
+struct GlobalPublishedEvidenceState {
+  std::mutex mutex;
+  std::unordered_map<std::string, uint8_t> stagesByKey;
+};
+
+GlobalPublishedEvidenceState& globalPublishedEvidence() {
+  static auto* state = new GlobalPublishedEvidenceState();
+  return *state;
+}
+
+thread_local std::unordered_set<std::string> tlsFullyPublishedEvidence;
 
 void clearEvidenceDedupIfMatch(const VulkanSegmentRecorder* rec) {
   if (tlsEvidenceDedup.recorder == rec) {
@@ -420,15 +490,9 @@ void clearEvidenceDedupIfMatch(const VulkanSegmentRecorder* rec) {
   }
 }
 
-uint8_t& recorderEvidenceStageBits(const VulkanSegmentRecorder* rec,
-                                   const kernelspec::RowDispatch& dispatch,
-                                   const std::string& artifact) {
-  if (tlsEvidenceDedup.recorder != rec) {
-    tlsEvidenceDedup.recorder = rec;
-    tlsEvidenceDedup.seenStages.clear();
-    tlsEvidenceDedup.seenStages.reserve(64);
-  }
-  std::string& key = tlsEvidenceDedup.keyBuf;
+void buildEvidenceDedupKey(const kernelspec::RowDispatch& dispatch,
+                           const std::string& artifact,
+                           std::string& key) {
   key.clear();
   auto pushPod = [&](const auto& v) {
     key.append(reinterpret_cast<const char*>(&v), sizeof(v));
@@ -461,6 +525,53 @@ uint8_t& recorderEvidenceStageBits(const VulkanSegmentRecorder* rec,
   const uint32_t artLen = static_cast<uint32_t>(artifact.size());
   pushPod(artLen);
   key.append(artifact);
+}
+
+uint8_t globalPublishedEvidenceBits(const std::string& key) {
+  if (tlsFullyPublishedEvidence.find(key) != tlsFullyPublishedEvidence.end()) {
+    return kEvAllStages;
+  }
+  auto& state = globalPublishedEvidence();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  auto it = state.stagesByKey.find(key);
+  if (it == state.stagesByKey.end()) return 0u;
+  if ((it->second & kEvAllStages) == kEvAllStages) {
+    if (tlsFullyPublishedEvidence.size() >= kMaxPublishedEvidenceEntries) {
+      tlsFullyPublishedEvidence.clear();
+    }
+    tlsFullyPublishedEvidence.insert(key);
+  }
+  return it->second;
+}
+
+void markGlobalPublishedEvidenceBits(const std::string& key, uint8_t bits) {
+  if (kernelspec::kernelSpecCensusProbeActive()) return;
+  auto& state = globalPublishedEvidence();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  if (state.stagesByKey.size() >= kMaxPublishedEvidenceEntries &&
+      state.stagesByKey.find(key) == state.stagesByKey.end()) {
+    state.stagesByKey.clear();
+  }
+  uint8_t& stored = state.stagesByKey[key];
+  stored |= bits;
+  if ((stored & kEvAllStages) == kEvAllStages) {
+    if (tlsFullyPublishedEvidence.size() >= kMaxPublishedEvidenceEntries) {
+      tlsFullyPublishedEvidence.clear();
+    }
+    tlsFullyPublishedEvidence.insert(key);
+  }
+}
+
+uint8_t& recorderEvidenceStageBits(const VulkanSegmentRecorder* rec,
+                                   const kernelspec::RowDispatch& dispatch,
+                                   const std::string& artifact) {
+  if (tlsEvidenceDedup.recorder != rec) {
+    tlsEvidenceDedup.recorder = rec;
+    tlsEvidenceDedup.seenStages.clear();
+    tlsEvidenceDedup.seenStages.reserve(64);
+  }
+  std::string& key = tlsEvidenceDedup.keyBuf;
+  buildEvidenceDedupKey(dispatch, artifact, key);
   return tlsEvidenceDedup.seenStages[key];
 }
 }  // namespace
@@ -480,9 +591,15 @@ struct VulkanSegmentRecorder::EvidencePublication {
   }
   void complete() {
     if (published.exchange(true, std::memory_order_acq_rel)) return;
-    for (const auto& evidence : programs)
+    std::string key;
+    for (const auto& evidence : programs) {
       kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
           kernelspec::CentralLaneEvidenceStage::EXECUTED, evidence.artifact);
+      if (!kernelspec::kernelSpecCensusProbeActive()) {
+        buildEvidenceDedupKey(evidence.dispatch, evidence.artifact, key);
+        markGlobalPublishedEvidenceBits(key, kEvSeenExecuted);
+      }
+    }
   }
 };
 
@@ -1877,7 +1994,8 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
         addresses = true;
     }
   }
-  const std::string effectiveMlir = addresses ? VulkanPipelineCache::withBufferAddresses(mlir) : mlir;
+  std::string effectiveMlirStorage;
+  const std::string& effectiveMlir = addresses ? (effectiveMlirStorage = VulkanPipelineCache::withBufferAddresses(mlir)) : mlir;
   if (effectiveMlir.empty()) { lastRecordFailureReason_ = label + ": invalid buffer-address module"; return false; }
   // Resolved and pinned by the handle for as long as its recorded command
   // buffer can replay this dispatch (residency LRU never evicts it). The
@@ -2110,25 +2228,28 @@ bool VulkanSegmentRecorder::recordDispatch(
     }
   }
 
-  // Build the immutable descriptor-set cache key (generation guards against
-  // ABA VkBuffer handle reuse). Word-pad storage-buffer range to 4 bytes so
-  // robustBufferAccess devices cover partial trailing byte-typed elements.
-  DescriptorSetCacheKey cacheKey;
-  cacheKey.layout = descSetLayout;
-  cacheKey.parts.resize(deviceOperands.size());
-  for (size_t i = 0; i < deviceOperands.size(); ++i) {
-    const VkDeviceSize paddedRange =
-        (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
-    cacheKey.parts[i] = DescriptorBindingPart{
-        deviceBindings[i], deviceOperands[i]->buffer, deviceOperands[i]->generation, 0u, paddedRange};
-  }
-
+  // In single-use eager capture batches, every op binds unique input/output
+  // buffers, so descriptorSetCache_ lookup/insert always misses and churns heap
+  // allocations; allocate and update directly with stack arrays when <= 16 bindings.
   VkDescriptorSet ds = VK_NULL_HANDLE;
-  auto cacheIt = descriptorSetCache_.find(cacheKey);
-  if (cacheIt != descriptorSetCache_.end()) {
-    ds = cacheIt->second;
-    ++descriptorCacheHits_;
-  } else {
+  const bool useDescriptorCache = !vulkanIsEagerCaptureHint();
+  DescriptorSetCacheKey cacheKey;
+  if (useDescriptorCache) {
+    cacheKey.layout = descSetLayout;
+    cacheKey.parts.resize(deviceOperands.size());
+    for (size_t i = 0; i < deviceOperands.size(); ++i) {
+      const VkDeviceSize paddedRange =
+          (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
+      cacheKey.parts[i] = DescriptorBindingPart{
+          deviceBindings[i], deviceOperands[i]->buffer, deviceOperands[i]->generation, 0u, paddedRange};
+    }
+    auto cacheIt = descriptorSetCache_.find(cacheKey);
+    if (cacheIt != descriptorSetCache_.end()) {
+      ds = cacheIt->second;
+      ++descriptorCacheHits_;
+    }
+  }
+  if (ds == VK_NULL_HANDLE) {
     ++descriptorCacheMisses_;
     ds = allocateDescriptorSetFromChunks(dev, descSetLayout, static_cast<uint32_t>(deviceOperands.size()));
     if (ds == VK_NULL_HANDLE) {
@@ -2136,27 +2257,40 @@ bool VulkanSegmentRecorder::recordDispatch(
     }
 
     if (!deviceOperands.empty()) {
-      std::vector<VkDescriptorBufferInfo> bufInfos(deviceOperands.size());
-      std::vector<VkWriteDescriptorSet> writes(deviceOperands.size());
+      constexpr size_t kStackDescriptorBindings = 16u;
+      VkDescriptorBufferInfo stackInfos[kStackDescriptorBindings];
+      VkWriteDescriptorSet stackWrites[kStackDescriptorBindings];
+      std::vector<VkDescriptorBufferInfo> heapInfos;
+      std::vector<VkWriteDescriptorSet> heapWrites;
+      VkDescriptorBufferInfo* bufInfos = stackInfos;
+      VkWriteDescriptorSet* writes = stackWrites;
+      if (deviceOperands.size() > kStackDescriptorBindings) {
+        heapInfos.resize(deviceOperands.size());
+        heapWrites.resize(deviceOperands.size());
+        bufInfos = heapInfos.data();
+        writes = heapWrites.data();
+      }
       for (size_t i = 0; i < deviceOperands.size(); ++i) {
-        bufInfos[i].buffer = cacheKey.parts[i].buffer;
-        bufInfos[i].offset = cacheKey.parts[i].offset;
-        bufInfos[i].range = cacheKey.parts[i].range;
+        const VkDeviceSize paddedRange =
+            (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
+        bufInfos[i].buffer = deviceOperands[i]->buffer;
+        bufInfos[i].offset = 0u;
+        bufInfos[i].range = paddedRange;
 
         writes[i] = {};
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         writes[i].dstSet = ds;
-        writes[i].dstBinding = cacheKey.parts[i].binding;
+        writes[i].dstBinding = deviceBindings[i];
         writes[i].dstArrayElement = 0;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         writes[i].pBufferInfo = &bufInfos[i];
       }
-      vkUpdateDescriptorSets(dev, static_cast<uint32_t>(writes.size()),
-                             writes.data(), 0, nullptr);
+      vkUpdateDescriptorSets(dev, static_cast<uint32_t>(deviceOperands.size()),
+                             writes, 0, nullptr);
     }
 
-    if (descriptorSetCache_.size() < kMaxCachedDescriptorSets) {
+    if (useDescriptorCache && descriptorSetCache_.size() < kMaxCachedDescriptorSets) {
       descriptorSetCache_.emplace(std::move(cacheKey), ds);
     }
   }
@@ -3554,9 +3688,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       continue;
     }
 
-    const std::string module = useCanonicalCarrier
-        ? kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, s)
-        : vulkanRowDispatchCarrier(types, carried, s);
+    std::string canonicalModuleStorage;
+    const std::string& module = useCanonicalCarrier
+        ? cachedCanonicalCarrierMlir(carrierTypes, carrierEncodedSlot, s, canonicalModuleStorage)
+        : (canonicalModuleStorage = vulkanRowDispatchCarrier(types, carried, s));
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
     VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
     VulkanCoalescedMatmulPlan coalescedPlan;
@@ -3629,21 +3764,35 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   if (fusedStft || !stages.stages.empty()) {
     const std::string artifact = "vulkan-program:" + programArtifact.hexDigest();
     lastRecordArtifact_ = artifact;
-    uint8_t& seenBits = recorderEvidenceStageBits(this, describedDispatch, artifact);
-    if ((seenBits & kEvSeenCompiled) == 0) {
-      seenBits |= kEvSeenCompiled;
-      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
-          kernelspec::CentralLaneEvidenceStage::COMPILED, artifact);
-      ProgramEvidence evidence;
-      evidence.dispatch = describedDispatch;
-      evidence.artifact = artifact;
-      programEvidence_.push_back(std::move(evidence));
-    }
-    // A program whose every stage is empty compiled nothing, so it reused nothing.
-    if (reusedEveryStage && recordedAnyStage && (seenBits & kEvSeenCacheReused) == 0) {
-      seenBits |= kEvSeenCacheReused;
-      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
-          kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, artifact);
+    std::string& evKey = tlsEvidenceDedup.keyBuf;
+    buildEvidenceDedupKey(describedDispatch, artifact, evKey);
+    const uint8_t globalBits =
+        kernelspec::kernelSpecCensusProbeActive() ? 0u : globalPublishedEvidenceBits(evKey);
+    const uint8_t wantBits = kEvSeenCompiled | kEvSeenExecuted |
+                             ((reusedEveryStage && recordedAnyStage) ? kEvSeenCacheReused : 0u);
+    if ((globalBits & wantBits) != wantBits) {
+      uint8_t& seenBits = recorderEvidenceStageBits(this, describedDispatch, artifact);
+      if ((seenBits & kEvSeenCompiled) == 0 && (globalBits & kEvSeenCompiled) == 0) {
+        seenBits |= kEvSeenCompiled;
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
+            kernelspec::CentralLaneEvidenceStage::COMPILED, artifact);
+        markGlobalPublishedEvidenceBits(evKey, kEvSeenCompiled);
+      }
+      if ((seenBits & kEvSeenExecuted) == 0 && (globalBits & kEvSeenExecuted) == 0) {
+        seenBits |= kEvSeenExecuted;
+        ProgramEvidence evidence;
+        evidence.dispatch = describedDispatch;
+        evidence.artifact = artifact;
+        programEvidence_.push_back(std::move(evidence));
+      }
+      // A program whose every stage is empty compiled nothing, so it reused nothing.
+      if (reusedEveryStage && recordedAnyStage &&
+          (seenBits & kEvSeenCacheReused) == 0 && (globalBits & kEvSeenCacheReused) == 0) {
+        seenBits |= kEvSeenCacheReused;
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
+            kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, artifact);
+        markGlobalPublishedEvidenceBits(evKey, kEvSeenCacheReused);
+      }
     }
   }
   // The dispatch's witness: the union of its stages' slots, or an UNWITNESSED line per stage reused from a tier

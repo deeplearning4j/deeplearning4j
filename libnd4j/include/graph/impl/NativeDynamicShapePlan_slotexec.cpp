@@ -608,19 +608,17 @@ bool seedPlanPureConstantsFromStore(const NativeDynamicShapePlan*, NativeSlot*, 
 // VALUE_SHAPE_CACHE_FAST dispatch and executeSlotGapFast's fallback to executeSlot.
 static thread_local bool tl_inGapFastFallback = false;
 
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
-bool isCpuSbsReusePoolActive();
-NDArray* takeFromCpuSbsReusePool(const LongType* wantShape, DataType dt, bool zeroMemory);
-void cpuZeroSingleOutputArray(NDArray* arr);
-
 namespace {
-bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
+bool isKnownFullOverwriteDenseOp(const std::string& opName, int outputIdx) {
   if (opName == "onnx_multi_head_attention") return outputIdx == 0;
   if (opName == "causal_conv1d_with_prefix") return outputIdx == 0 || outputIdx == 1;
+  if (opName == "layer_norm" || opName == "fused_layer_norm" ||
+      opName == "rms_norm" || opName == "skip_rms_norm") {
+    return outputIdx == 0;
+  }
   return opName == "matmul" || opName == "xw_plus_b" || opName == "add" || opName == "subtract" ||
          opName == "multiply" || opName == "divide" || opName == "realdiv" || opName == "swish_mul" ||
-         opName == "skip_rms_norm" || opName == "rms_norm" || opName == "fused_layer_norm" ||
-         opName == "layer_norm" || opName == "fused_rope" || opName == "softmax" || opName == "gelu" ||
+         opName == "fused_rope" || opName == "softmax" || opName == "gelu" ||
          opName == "gelu_precise" || opName == "silu" || opName == "sigmoid" || opName == "tanh" ||
          opName == "relu" || opName == "cast" || opName == "concat" || opName == "gather" ||
          opName == "permute" || opName == "transpose" || opName == "stack" || opName == "slice" ||
@@ -637,9 +635,20 @@ bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
          opName == "sqrt" || opName == "rsqrt" || opName == "square" || opName == "atan" ||
          opName == "precise_gelu" ||
          opName == "reshape" || opName == "reduce_sum" || opName == "add_scalar" ||
-         opName == "mul_scalar" || opName == "sqrt" || opName == "softplus" || opName == "size_at" ||
-         opName == "stft" || opName == "sin" || opName == "cos" || opName == "image_resize" ||
+         opName == "mul_scalar" || opName == "softplus" || opName == "size_at" ||
+         opName == "stft" || opName == "image_resize" ||
          opName == "reduce_min" || opName == "round";
+}
+}  // namespace
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+bool isCpuSbsReusePoolActive();
+NDArray* takeFromCpuSbsReusePool(const LongType* wantShape, DataType dt, bool zeroMemory);
+void cpuZeroSingleOutputArray(NDArray* arr);
+
+namespace {
+bool isKnownFullOverwriteCpuOp(const std::string& opName, int outputIdx) {
+  return isKnownFullOverwriteDenseOp(opName, outputIdx);
 }
 }  // namespace
 #endif
@@ -9063,6 +9072,22 @@ Status NativeDynamicShapePlan::executeSlot(
       // On CPU, DataBuffer::allocatePrimary() already returns zeroed storage, so passing
       // nullify=false avoids a redundant single-threaded memset + eager page faults.
       const bool ctorNullify = sd::graph::dspHasDeviceMemory();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+      // On Vulkan, new NDArray(order, contigShape, dt) invokes setToZeroBuffers() ->
+      // VulkanExecutionStream::enqueueFill(), submitting a separate vkCmdFillBuffer +
+      // vkQueueSubmit per dynamic output tensor (~400 submits/sentence in Piper).
+      // For dense non-view, non-empty, non-string, non-dynamic-output-size outputs of
+      // ops proven to overwrite every output element, Constructor 7 with nullify=false
+      // allocates the exact dense device buffer with _writeSpecial stamped and zero
+      // redundant GPU fills.
+      const bool skipVulkanNullify =
+          ctorNullify && !slot.isViewCapableOp() && rank > 0 && !DataTypeUtils::isS(dt) &&
+          !slot.hasDynamicOutputSize() &&
+          !shape::isEmpty(const_cast<LongType*>(shapeInfo)) &&
+          isKnownFullOverwriteDenseOp(slot.ident.opName, i);
+#else
+      const bool skipVulkanNullify = false;
+#endif
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
       if (out == nullptr && !firstPassColor && !DataTypeUtils::isS(dt) &&
           !shape::isEmpty(const_cast<LongType*>(shapeInfo))) {
@@ -9083,7 +9108,7 @@ Status NativeDynamicShapePlan::executeSlot(
         // scalarDescriptor which may not match the cached shapeInfo exactly.
         out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, true, LaunchContext::defaultContext(), ctorNullify);
       } else if (!slot.isViewCapableOp()) {
-        if (!ctorNullify) {
+        if (!ctorNullify || skipVulkanNullify) {
           out = new NDArray(denseOutputShapeInfo(shapeInfo), dt, false, LaunchContext::defaultContext(), false);
         } else {
           std::vector<LongType> contigShape(rank);

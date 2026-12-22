@@ -216,6 +216,223 @@ uint64_t heapAvailableBytes(int deviceId, VkPhysicalDevice phys, uint32_t memTyp
   return VulkanDeviceManager::getInstance().getFreeMemory(deviceId);
 }
 
+// ── Virtual-address token-range arena (eliminates per-alloc mmap/munmap + TLB shootdown) ──
+#if !defined(_WIN32) && defined(INTPTR_MAX) && INTPTR_MAX == INT64_MAX
+constexpr VkDeviceSize kTokenArenaMaxSliceBytes = 16ULL * 1024 * 1024;
+constexpr size_t kTokenArenaSlabBytes = 256ULL * 1024 * 1024;
+constexpr size_t kTokenArenaAlign = 64u;
+
+struct TokenArenaSlab {
+  uintptr_t base = 0;
+  size_t size = 0;
+  size_t bump = 0;
+  std::map<uintptr_t, size_t> freeSpans;  // start -> length (coalesced)
+};
+
+struct TokenRangeArenaState {
+  std::mutex mtx;  // Leaf mutex (never calls out to any pool mutex or Vulkan API)
+  std::vector<TokenArenaSlab> slabs;
+};
+
+TokenRangeArenaState& tokenRangeArena() {
+  static auto* state = new TokenRangeArenaState();
+  return *state;
+}
+
+void* tokenArenaAllocate(VkDeviceSize bytes) {
+  if (bytes == 0) bytes = 1;
+  if (bytes > kTokenArenaMaxSliceBytes) return nullptr;
+  const size_t aligned =
+      (static_cast<size_t>(bytes) + (kTokenArenaAlign - 1u)) & ~(kTokenArenaAlign - 1u);
+  auto& arena = tokenRangeArena();
+  std::lock_guard<std::mutex> lock(arena.mtx);
+  for (auto it = arena.slabs.rbegin(); it != arena.slabs.rend(); ++it) {
+    TokenArenaSlab& slab = *it;
+    if (slab.bump + aligned <= slab.size) {
+      const uintptr_t addr = slab.base + slab.bump;
+      slab.bump += aligned;
+      return reinterpret_cast<void*>(addr);
+    }
+    for (auto fit = slab.freeSpans.begin(); fit != slab.freeSpans.end(); ++fit) {
+      if (fit->second >= aligned) {
+        const uintptr_t addr = fit->first;
+        const size_t rem = fit->second - aligned;
+        slab.freeSpans.erase(fit);
+        if (rem > 0) slab.freeSpans.emplace(addr + aligned, rem);
+        return reinterpret_cast<void*>(addr);
+      }
+    }
+  }
+  void* mapped = mmap(nullptr, kTokenArenaSlabBytes, PROT_NONE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+  if (mapped == MAP_FAILED) return nullptr;
+  TokenArenaSlab slab;
+  slab.base = reinterpret_cast<uintptr_t>(mapped);
+  slab.size = kTokenArenaSlabBytes;
+  slab.bump = aligned;
+  arena.slabs.push_back(std::move(slab));
+  return mapped;
+}
+
+bool tokenArenaRelease(void* base, VkDeviceSize bytes) {
+  if (base == nullptr) return false;
+  if (bytes == 0) bytes = 1;
+  if (bytes > kTokenArenaMaxSliceBytes) return false;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
+  const size_t aligned =
+      (static_cast<size_t>(bytes) + (kTokenArenaAlign - 1u)) & ~(kTokenArenaAlign - 1u);
+  auto& arena = tokenRangeArena();
+  std::lock_guard<std::mutex> lock(arena.mtx);
+  for (TokenArenaSlab& slab : arena.slabs) {
+    if (addr >= slab.base && addr < slab.base + slab.size) {
+      uintptr_t mergedStart = addr;
+      size_t mergedLen = aligned;
+      auto next = slab.freeSpans.lower_bound(addr);
+      if (next != slab.freeSpans.end() && mergedStart + mergedLen == next->first) {
+        mergedLen += next->second;
+        next = slab.freeSpans.erase(next);
+      }
+      if (next != slab.freeSpans.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == mergedStart) {
+          mergedStart = prev->first;
+          mergedLen += prev->second;
+          slab.freeSpans.erase(prev);
+        }
+      }
+      if (mergedStart + mergedLen == slab.base + slab.bump) {
+        slab.bump = mergedStart - slab.base;
+      } else {
+        slab.freeSpans.emplace(mergedStart, mergedLen);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+void tokenArenaTrimEmptySlabs() {
+  auto& arena = tokenRangeArena();
+  std::lock_guard<std::mutex> lock(arena.mtx);
+  for (auto it = arena.slabs.begin(); it != arena.slabs.end();) {
+    if (it->bump == 0 && it->freeSpans.empty()) {
+      munmap(reinterpret_cast<void*>(it->base), it->size);
+      it = arena.slabs.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+#endif
+
+// ── Per-device size-bucketed VkBuffer + bound-span recycle cache ──────────────
+// Eliminates per-alloc vkCreateBuffer + vkGetBufferMemoryRequirements +
+// vkBindBufferMemory + vkDestroyBuffer across dynamic-T inference tensors and
+// per-op SHAPE_TABLE staged buffers. Strictly guarded by VulkanMemoryPool::devicesMtx_.
+constexpr VkDeviceSize kMaxRecycledBufferBytes = 4ULL * 1024 * 1024;
+constexpr size_t kMaxRecycledPerBucket = 16u;
+constexpr size_t kMaxRecycledCountPerDevice = 256u;
+constexpr uint64_t kMaxRecycledTotalBytesPerDevice = 64ULL * 1024 * 1024;
+
+VkDeviceSize recycleBucketSize(VkDeviceSize paddedSize) {
+  if (paddedSize <= 256u) return 256u;
+  if (paddedSize > kMaxRecycledBufferBytes) return 0u;
+  uint64_t v = static_cast<uint64_t>(paddedSize - 1u);
+  unsigned msb = 0;
+  while (v >>= 1u) ++msb;
+  const uint64_t step = msb >= 10u ? (1ULL << (msb - 2u)) : 256ULL;
+  const uint64_t rounded = ((static_cast<uint64_t>(paddedSize) + step - 1u) / step) * step;
+  return rounded <= kMaxRecycledBufferBytes ? static_cast<VkDeviceSize>(rounded) : 0u;
+}
+
+struct RecycledVkBufferEntry {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDevice logicalDevice = VK_NULL_HANDLE;
+  int deviceId = -1;
+  uint32_t memTypeIdx = 0;
+  VkMemoryPropertyFlags memoryPropertyFlags = 0;
+  VkBufferUsageFlags bufferUsage = 0;
+  VkMemoryAllocateFlags allocationFlags = 0;
+  bool hostVisible = false;
+  bool uma = false;
+  void* blockKey = nullptr;
+  VkDeviceSize offsetInBlock = 0;
+  VkDeviceSize reservedSize = 0;
+  VkDeviceSize createdBufferSize = 0;
+};
+
+struct DeviceRecycledBufferCache {
+  std::unordered_map<VkDeviceSize, std::vector<RecycledVkBufferEntry>> buckets;
+  size_t totalCount = 0;
+  uint64_t totalReservedBytes = 0;
+};
+
+struct GlobalRecycledBufferCache {
+  std::unordered_map<int, DeviceRecycledBufferCache> byDevice;
+  std::unordered_map<VkBuffer, VkDeviceSize> createdSizeByBuffer;
+  std::unordered_map<VkBuffer, bool> umaByBuffer;
+};
+
+GlobalRecycledBufferCache& recycledBufferCache() {
+  static auto* cache = new GlobalRecycledBufferCache();
+  return *cache;
+}
+
+template <typename ReclaimFn>
+size_t drainRecycledBuffersForDeviceLocked(int deviceId, const uint32_t* filterMemTypeIdx,
+                                           ReclaimFn&& reclaimBlock) {
+  auto& global = recycledBufferCache();
+  auto devIt = global.byDevice.find(deviceId);
+  if (devIt == global.byDevice.end()) return 0;
+  DeviceRecycledBufferCache& devCache = devIt->second;
+  size_t drained = 0;
+  for (auto bit = devCache.buckets.begin(); bit != devCache.buckets.end();) {
+    auto& vec = bit->second;
+    for (auto eit = vec.begin(); eit != vec.end();) {
+      if (filterMemTypeIdx != nullptr && eit->memTypeIdx != *filterMemTypeIdx) {
+        ++eit;
+        continue;
+      }
+      if (eit->buffer != VK_NULL_HANDLE && eit->logicalDevice != VK_NULL_HANDLE) {
+        global.createdSizeByBuffer.erase(eit->buffer);
+        global.umaByBuffer.erase(eit->buffer);
+        vkDestroyBuffer(eit->logicalDevice, eit->buffer, nullptr);
+      }
+      if (eit->blockKey != nullptr) {
+        reclaimBlock(eit->blockKey, eit->offsetInBlock, eit->reservedSize);
+      }
+      if (devCache.totalCount > 0) --devCache.totalCount;
+      devCache.totalReservedBytes = devCache.totalReservedBytes >= eit->reservedSize
+                                        ? devCache.totalReservedBytes - eit->reservedSize
+                                        : 0u;
+      ++drained;
+      eit = vec.erase(eit);
+    }
+    if (vec.empty()) {
+      bit = devCache.buckets.erase(bit);
+    } else {
+      ++bit;
+    }
+  }
+  if (devCache.buckets.empty()) {
+    global.byDevice.erase(devIt);
+  }
+  return drained;
+}
+
+template <typename ReclaimFn>
+void drainAllRecycledBuffersLocked(ReclaimFn&& reclaimBlock) {
+  auto& global = recycledBufferCache();
+  std::vector<int> devIds;
+  devIds.reserve(global.byDevice.size());
+  for (const auto& kv : global.byDevice) devIds.push_back(kv.first);
+  for (int devId : devIds) {
+    drainRecycledBuffersForDeviceLocked(devId, nullptr, reclaimBlock);
+  }
+  global.createdSizeByBuffer.clear();
+  global.umaByBuffer.clear();
+}
+
 }  // namespace
 
 std::string VulkanMemoryPool::lastAllocationError() {
@@ -246,6 +463,9 @@ void* VulkanMemoryPool::reserveTokenRange(VkDeviceSize bytes) {
                             PAGE_NOACCESS);
   return base;
 #else
+#if defined(INTPTR_MAX) && INTPTR_MAX == INT64_MAX
+  if (void* arenaPtr = tokenArenaAllocate(bytes)) return arenaPtr;
+#endif
   void* base = mmap(nullptr, static_cast<size_t>(bytes), PROT_NONE,
                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   if (base == MAP_FAILED) return nullptr;
@@ -260,6 +480,9 @@ void VulkanMemoryPool::releaseTokenRange(void* base, VkDeviceSize bytes) {
   VirtualFree(base, 0, MEM_RELEASE);
 #else
   if (bytes == 0) bytes = 1;
+#if defined(INTPTR_MAX) && INTPTR_MAX == INT64_MAX
+  if (tokenArenaRelease(base, bytes)) return;
+#endif
   munmap(base, static_cast<size_t>(bytes));
 #endif
 }
@@ -323,9 +546,15 @@ void VulkanMemoryPool::shutdown() {
 
     std::lock_guard<std::mutex> devicesLock(devicesMtx_);
     clearVulkanGraphBakedPins();
+    drainAllRecycledBuffersLocked([](void* blockKey, VkDeviceSize off, VkDeviceSize sz) {
+      static_cast<Block*>(blockKey)->reclaim(off, sz);
+    });
     for (void* ptr : livePointers) {
       doReclaim(ptr, false);
     }
+    drainAllRecycledBuffersLocked([](void* blockKey, VkDeviceSize off, VkDeviceSize sz) {
+      static_cast<Block*>(blockKey)->reclaim(off, sz);
+    });
     // Every PINNED_HOST failover record was reclaimed above (CudaMemoryPool
     // teardown zeroes its pinned count the same way).
     pinnedHostBytesUsed_.store(0, std::memory_order_relaxed);
@@ -362,6 +591,9 @@ void VulkanMemoryPool::shutdown() {
     tombstoned.reserve(tombstones_.size());
     for (const auto& entry : tombstones_) tombstoned.push_back(entry.first);
     for (void* ptr : tombstoned) releaseInvalidatedLocked(ptr);
+#if !defined(_WIN32) && defined(INTPTR_MAX) && INTPTR_MAX == INT64_MAX
+    tokenArenaTrimEmptySlabs();
+#endif
   });
 }
 
@@ -436,6 +668,10 @@ uint64_t VulkanMemoryPool::suspendRelease() {
   }
   // Quarantined placements already cleared for reclaim: nobody owns them.
   reclaimReleasedQuarantineLocked();
+  // Drain recycled VkBuffers before destroying live allocations and backing blocks.
+  drainAllRecycledBuffersLocked([](void* blockKey, VkDeviceSize off, VkDeviceSize sz) {
+    static_cast<Block*>(blockKey)->reclaim(off, sz);
+  });
 
   // 2. Everything still registered is owned by a cache that frees it later:
   //    invalidate it (see the header) and release its Vulkan objects.
@@ -1100,6 +1336,22 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
       return {blk, off};
   }
 
+  // Reclaim cached VkBuffers on this device/memory-type before allocating a new
+  // VkDeviceMemory block so the recycle cache never inflates peak VRAM footprint.
+  if (drainRecycledBuffersForDeviceLocked(
+          deviceId, &memTypeIdx,
+          [](void* blockKey, VkDeviceSize off, VkDeviceSize sz) {
+            static_cast<Block*>(blockKey)->reclaim(off, sz);
+          }) > 0) {
+    for (auto it = mtp.blocks.rbegin(); it != mtp.blocks.rend(); ++it) {
+      Block* blk = it->get();
+      if (!blk || blk->memTypeIdx != memTypeIdx) continue;
+      VkDeviceSize off = blk->tryAllocate(size, alignment);
+      if (off != std::numeric_limits<VkDeviceSize>::max())
+        return {blk, off};
+    }
+  }
+
   // No existing block fits — create a new one.
   auto* context = VulkanDeviceContext::getContext(deviceId);
   VkDevice logDev = context != nullptr ? context->device() : VK_NULL_HANDLE;
@@ -1556,6 +1808,108 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   const VkDeviceSize bufferSize = checkedBufferExtent(context, logicalSize);
   if (bufferSize == 0) return nullptr;
 
+  const VkBufferUsageFlags expectedUsage =
+      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+      VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+      VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+      (context->caps().bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0u);
+  const VkMemoryAllocateFlags expectedAllocFlags =
+      context->caps().bufferDeviceAddress ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0u;
+  const bool uma = context->caps().uma;
+  const VkDeviceSize candidateBucketSize =
+      (!context->hasExternalDeviceSharing() && bufferSize <= kMaxRecycledBufferBytes)
+          ? recycleBucketSize(bufferSize)
+          : 0u;
+  const bool useRecycleBucket =
+      candidateBucketSize > 0u &&
+      candidateBucketSize < dedicatedThreshold_ &&
+      checkedBufferExtent(context, candidateBucketSize) == candidateBucketSize;
+
+  // Fast path: pop a recycled (VkBuffer, Block*, offset) from the matching size
+  // bucket, avoiding vkCreateBuffer + vkGetBufferMemoryRequirements +
+  // findOrCreateBlock + vkBindBufferMemory.
+  if (useRecycleBucket) {
+    std::lock_guard<std::mutex> dlk(devicesMtx_);
+    auto* statePtr = ensureDeviceState(deviceId);
+    if (statePtr != nullptr) {
+      DeviceState& state = *statePtr;
+      auto& global = recycledBufferCache();
+      auto devIt = global.byDevice.find(deviceId);
+      if (devIt != global.byDevice.end()) {
+        DeviceRecycledBufferCache& devCache = devIt->second;
+        auto bIt = devCache.buckets.find(candidateBucketSize);
+        if (bIt != devCache.buckets.end() && !bIt->second.empty()) {
+          auto& vec = bIt->second;
+          for (size_t idx = vec.size(); idx-- > 0;) {
+            const RecycledVkBufferEntry& cand = vec[idx];
+            if (cand.logicalDevice != logDev ||
+                cand.bufferUsage != expectedUsage ||
+                cand.allocationFlags != expectedAllocFlags ||
+                cand.uma != uma ||
+                cand.createdBufferSize < bufferSize ||
+                cand.blockKey == nullptr ||
+                (alignment != 0 && (cand.offsetInBlock % alignment) != 0)) {
+              continue;
+            }
+            Block* blk = static_cast<Block*>(cand.blockKey);
+            if (cand.hostVisible && blk->mappedBase == nullptr) continue;
+
+            void* ptr = nullptr;
+            if (cand.hostVisible) {
+              ptr = static_cast<uint8_t*>(blk->mappedBase) + cand.offsetInBlock;
+            } else {
+              ptr = reserveTokenRange(logicalSize);
+              if (ptr == nullptr) break;
+            }
+
+            RecycledVkBufferEntry entry = cand;
+            vec.erase(vec.begin() + static_cast<ptrdiff_t>(idx));
+            if (vec.empty()) devCache.buckets.erase(bIt);
+            if (devCache.totalCount > 0) --devCache.totalCount;
+            devCache.totalReservedBytes = devCache.totalReservedBytes >= entry.reservedSize
+                                              ? devCache.totalReservedBytes - entry.reservedSize
+                                              : 0u;
+            if (devCache.buckets.empty()) global.byDevice.erase(devIt);
+
+            VulkanAllocRecord record;
+            record.deviceId = deviceId;
+            record.memTypeIdx = entry.memTypeIdx;
+            record.memoryPropertyFlags = entry.memoryPropertyFlags;
+            record.dedicated = false;
+            record.hostVisible = entry.hostVisible;
+            record.mappedPtr = entry.hostVisible ? ptr : nullptr;
+            record.blockKey = entry.blockKey;
+            record.offsetInBlock = entry.offsetInBlock;
+            record.buffer = entry.buffer;
+            record.bufferUsage = entry.bufferUsage;
+            record.allocationFlags = entry.allocationFlags;
+            record.logicalDevice = logDev;
+            record.logicalSize = logicalSize;
+            record.bufferSize = storageWordPaddedSize(logicalSize);
+            record.reservedSize = entry.reservedSize;
+            record.backingMemory = blk->memory;
+            record.backingSize = blk->blockSize;
+            record.externalShareable = blk->externalShareable;
+            record.generation = nextGeneration_.fetch_add(1, std::memory_order_relaxed);
+
+            {
+              std::lock_guard<std::mutex> rlk(registryMtx_);
+              registry_[ptr] = record;
+              rangeIndex_[reinterpret_cast<uintptr_t>(ptr)] = logicalSize;
+            }
+
+            state.trackedBytes.fetch_add(
+                static_cast<uint64_t>(entry.reservedSize), std::memory_order_relaxed);
+            state.totalAcquired.fetch_add(1, std::memory_order_relaxed);
+            state.totalReused.fetch_add(1, std::memory_order_relaxed);
+            mgr.trackAllocation(deviceId, static_cast<size_t>(entry.reservedSize));
+            return ptr;
+          }
+        }
+      }
+    }
+  }
+
   VkExternalMemoryBufferCreateInfo externalBufferInfo = {};
   externalBufferInfo.sType =
       VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
@@ -1567,11 +1921,8 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   bufferInfo.pNext = context->hasExternalDeviceSharing()
                          ? &externalBufferInfo
                          : nullptr;
-  bufferInfo.size = bufferSize;
-  bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                     VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-  if (context->caps().bufferDeviceAddress) bufferInfo.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+  bufferInfo.size = useRecycleBucket ? candidateBucketSize : bufferSize;
+  bufferInfo.usage = expectedUsage;
   bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
   VkBuffer buffer = VK_NULL_HANDLE;
@@ -1617,7 +1968,6 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   // UMA maps its host-visible device-local memory; a discrete GPU gets plain
   // VRAM from its main heap (cudaMalloc) and is never host-mapped, so every
   // host transfer goes through the stream's staging buffers.
-  const bool uma = context->caps().uma;
   const VkMemoryPropertyFlags hostPreference =
       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
   const uint32_t memTypeIdx =
@@ -1734,6 +2084,12 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   record.backingSize = block->blockSize;
   record.externalShareable = block->externalShareable;
   record.generation = nextGeneration_.fetch_add(1, std::memory_order_relaxed);
+
+  if (useRecycleBucket && !block->externalShareable) {
+    auto& global = recycledBufferCache();
+    global.createdSizeByBuffer[buffer] = candidateBucketSize;
+    global.umaByBuffer[buffer] = uma;
+  }
 
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
@@ -2508,10 +2864,51 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
     generationBandEpochs_[generationBand(rec.generation)].fetch_add(1, std::memory_order_release);
   }
 
-  // VkBuffer lifetime ends only after the caller's retirement proof and
-  // always before its bound memory is reclaimed or freed.
+  // Attempt to recycle eligible suballocated VkBuffer + bound block span before
+  // destroying it (eliminates vkDestroyBuffer/vkCreateBuffer/vkBindBufferMemory
+  // churn on dynamic-T inference tensors and per-op SHAPE_TABLE buffers).
+  bool recycledVkBuffer = false;
   if (rec.buffer != VK_NULL_HANDLE && rec.logicalDevice != VK_NULL_HANDLE) {
-    vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
+    auto& global = recycledBufferCache();
+    auto sizeIt = global.createdSizeByBuffer.find(rec.buffer);
+    if (updateManagerAccounting && sizeIt != global.createdSizeByBuffer.end() &&
+        !rec.dedicated && !rec.externalShareable && !rec.hostAllocation &&
+        rec.failoverPlacement == VulkanFailoverPlacement::NONE && !rec.spanRecycled &&
+        rec.blockKey != nullptr && rec.deviceId >= 0 &&
+        static_cast<size_t>(rec.deviceId) < deviceStates_.size() &&
+        deviceStates_[static_cast<size_t>(rec.deviceId)] != nullptr &&
+        sizeIt->second <= kMaxRecycledBufferBytes) {
+      DeviceRecycledBufferCache& devCache = global.byDevice[rec.deviceId];
+      auto& vec = devCache.buckets[sizeIt->second];
+      if (vec.size() < kMaxRecycledPerBucket &&
+          devCache.totalCount < kMaxRecycledCountPerDevice &&
+          devCache.totalReservedBytes + rec.reservedSize <= kMaxRecycledTotalBytesPerDevice) {
+        RecycledVkBufferEntry entry;
+        entry.buffer = rec.buffer;
+        entry.logicalDevice = rec.logicalDevice;
+        entry.deviceId = rec.deviceId;
+        entry.memTypeIdx = rec.memTypeIdx;
+        entry.memoryPropertyFlags = rec.memoryPropertyFlags;
+        entry.bufferUsage = rec.bufferUsage;
+        entry.allocationFlags = rec.allocationFlags;
+        entry.hostVisible = rec.hostVisible;
+        auto umaIt = global.umaByBuffer.find(rec.buffer);
+        entry.uma = umaIt != global.umaByBuffer.end() ? umaIt->second : false;
+        entry.blockKey = rec.blockKey;
+        entry.offsetInBlock = rec.offsetInBlock;
+        entry.reservedSize = rec.reservedSize;
+        entry.createdBufferSize = sizeIt->second;
+        vec.push_back(entry);
+        ++devCache.totalCount;
+        devCache.totalReservedBytes += rec.reservedSize;
+        recycledVkBuffer = true;
+      }
+    }
+    if (!recycledVkBuffer) {
+      if (sizeIt != global.createdSizeByBuffer.end()) global.createdSizeByBuffer.erase(sizeIt);
+      global.umaByBuffer.erase(rec.buffer);
+      vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
+    }
   }
 
   // Failover host allocations were never charged to the device (see
@@ -2591,7 +2988,7 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
   // A span recycled in queue order is already back on the free list (and may
   // belong to a later allocation): only this record's block pin remains.
   Block* blk = static_cast<Block*>(rec.blockKey);
-  if (blk) {
+  if (blk && !recycledVkBuffer) {
     if (rec.spanRecycled) {
       if (blk->activeAllocs > 0) --blk->activeAllocs;
     } else {
@@ -3157,8 +3554,19 @@ uint64_t VulkanMemoryPool::trim(int deviceId, uint64_t minimumBytesToKeep) {
 
 uint64_t VulkanMemoryPool::releaseUnusedBlocksLocked(DeviceState& state,
                                                      uint64_t minimumBytesToKeep) {
-  // Caller holds devicesMtx_ and state.mtx. Only blocks with no live
-  // suballocation are returned to the driver.
+  // Caller holds devicesMtx_ and state.mtx. Drain any cached recycled VkBuffers
+  // on this device first so their blocks' activeAllocs drop to 0 and can be
+  // returned to the driver on trim() or OOM retry.
+  for (size_t d = 0; d < deviceStates_.size(); ++d) {
+    if (deviceStates_[d].get() == &state) {
+      drainRecycledBuffersForDeviceLocked(
+          static_cast<int>(d), nullptr,
+          [](void* blockKey, VkDeviceSize off, VkDeviceSize sz) {
+            static_cast<Block*>(blockKey)->reclaim(off, sz);
+          });
+      break;
+    }
+  }
   uint64_t released = 0;
   for (auto& poolEntry : state.pools) {
     auto& blocks = poolEntry.second.blocks;
