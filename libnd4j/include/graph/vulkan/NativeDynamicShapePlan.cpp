@@ -1626,6 +1626,37 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
 }
 
+namespace {
+struct VulkanExecStagingVarStamp {
+  int index = -1;
+  NDArray* rawArr = nullptr;
+  DataBuffer* rawDb = nullptr;
+  void* rawSpecial = nullptr;
+  uint64_t rawContentGen = 0;
+  LongType rawWriteTick = 0;
+  bool rawPrimaryActual = false;
+  bool rawSpecialActual = false;
+  NDArray* stagingArr = nullptr;
+  DataBuffer* stagingDb = nullptr;
+  void* stagingSpecial = nullptr;
+  LongType stagingWriteTick = 0;
+};
+
+struct VulkanExecStagingStamp {
+  const NativeDynamicShapePlan* plan = nullptr;
+  int executeCount = -1;
+  int deviceId = -1;
+  const NDArray* const* rawExternals = nullptr;
+  int numExt = 0;
+  std::vector<VulkanExecStagingVarStamp> vars;
+};
+
+VulkanExecStagingStamp& tlVulkanExecStagingStamp() {
+  static thread_local VulkanExecStagingStamp stamp;
+  return stamp;
+}
+}  // namespace
+
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
   if (numExt <= 0) return {externalArrays, DspStagingSyncStatus::NOT_REQUIRED, 0, false};
@@ -1639,13 +1670,82 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   }
   VulkanExecutionStreamGuard guard(executionStream);
 
+  const int currentDevice = VulkanDeviceManager::currentDeviceId();
+
+  // Intra-execute() fast path: dispatchSegment() calls performPreReplaySync()
+  // before every segment (e.g. ~284 times per Piper sentence). Once Segment 0
+  // of this execute() has staged the variable inputs for `currentDevice`,
+  // reuse `effectiveExternals_` in O(numVarInputs) without enqueueing 850+
+  // redundant VkCommandBuffer copy + global transfer barrier submissions per
+  // sentence whenever the caller's external table and every variable input's
+  // content/staging lineage are unchanged.
+  if (stagingMaintainedThisExec_ &&
+      getPlanPhase() == PlanPhase::REPLAYING &&
+      effectiveExternals_ != nullptr &&
+      activeStagingBuffers_ != nullptr &&
+      activeStagingDevice_ == currentDevice &&
+      !cachedVariableExtIndices_.empty()) {
+    const auto& stamp = tlVulkanExecStagingStamp();
+    const bool extTableMatch =
+        (externalArrays == stamp.rawExternals) || (externalArrays == effectiveExternals_);
+    if (stamp.plan == this && stamp.executeCount == executeCount_ &&
+        stamp.deviceId == currentDevice && stamp.numExt == numExt &&
+        extTableMatch && stamp.vars.size() == cachedVariableExtIndices_.size()) {
+      bool allUnchanged = true;
+      for (const auto& v : stamp.vars) {
+        const int idx = v.index;
+        if (idx < 0 || idx >= numExt ||
+            (idx < static_cast<int>(deviceWritePending_.size()) && deviceWritePending_[idx])) {
+          allUnchanged = false;
+          break;
+        }
+        if (externalArrays != effectiveExternals_) {
+          NDArray* raw = externalArrays[idx];
+          if (raw != v.rawArr) {
+            allUnchanged = false;
+            break;
+          }
+          if (raw != nullptr) {
+            DataBuffer* db = raw->dataBuffer();
+            if (db != v.rawDb ||
+                (db != nullptr &&
+                 (db->isClosed() || db->special() != v.rawSpecial ||
+                  db->contentGeneration() != v.rawContentGen ||
+                  db->lastWriteTick() != v.rawWriteTick ||
+                  db->isPrimaryActual() != v.rawPrimaryActual ||
+                  db->isSpecialActual() != v.rawSpecialActual))) {
+              allUnchanged = false;
+              break;
+            }
+          }
+        }
+        if (v.stagingArr != nullptr) {
+          NDArray* curStg = activeStagingBuffers_[idx];
+          if (curStg != v.stagingArr) {
+            allUnchanged = false;
+            break;
+          }
+          DataBuffer* stgDb = curStg->dataBuffer();
+          if (stgDb == nullptr || stgDb != v.stagingDb || stgDb->isClosed() ||
+              stgDb->special() != v.stagingSpecial ||
+              stgDb->lastWriteTick() != v.stagingWriteTick) {
+            allUnchanged = false;
+            break;
+          }
+        }
+      }
+      if (allUnchanged) {
+        return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
+      }
+    }
+  }
+
   // Prepare only what this device reads AND already owns: calling
   // NDArray::prepareSpecialUse on an input resident on another physical device
   // invokes syncToDevice() -> _buffer->migrate(), which throws a LIFECYCLE
   // VIOLATION on frozen cross-device buffers (or moves caller ownership).
   // Host-dirty remote buffers are synced H2D on their own owning device without
   // migration; cross-device staging copies them into this device's replicas below.
-  const int currentDevice = VulkanDeviceManager::currentDeviceId();
   const auto readHere = cachedExternalsReadOnDevice(
       this, slots_, numSlots_, numExt, currentDevice);
   NDArray** existingStagingTable = nullptr;
@@ -1721,6 +1821,48 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   NDArray** effective = stagingResult.effectiveExternals;
   verifyStagingNotStale(externalArrays, effective, numExt, executionStream,
                         diagTag);
+  if (stagingMaintainedThisExec_ &&
+      getPlanPhase() == PlanPhase::REPLAYING &&
+      effectiveExternals_ != nullptr &&
+      activeStagingBuffers_ != nullptr &&
+      activeStagingDevice_ == currentDevice &&
+      !cachedVariableExtIndices_.empty()) {
+    auto& stamp = tlVulkanExecStagingStamp();
+    stamp.plan = this;
+    stamp.executeCount = executeCount_;
+    stamp.deviceId = currentDevice;
+    stamp.rawExternals = externalArrays;
+    stamp.numExt = numExt;
+    stamp.vars.clear();
+    stamp.vars.reserve(cachedVariableExtIndices_.size());
+    for (int idx : cachedVariableExtIndices_) {
+      VulkanExecStagingVarStamp v;
+      v.index = idx;
+      if (idx >= 0 && idx < numExt) {
+        v.rawArr = externalArrays[idx];
+        if (v.rawArr != nullptr) {
+          v.rawDb = v.rawArr->dataBuffer();
+          if (v.rawDb != nullptr && !v.rawDb->isClosed()) {
+            v.rawSpecial = v.rawDb->special();
+            v.rawContentGen = v.rawDb->contentGeneration();
+            v.rawWriteTick = v.rawDb->lastWriteTick();
+            v.rawPrimaryActual = v.rawDb->isPrimaryActual();
+            v.rawSpecialActual = v.rawDb->isSpecialActual();
+          }
+        }
+        NDArray* stg = activeStagingBuffers_[idx];
+        if (stg != nullptr && effectiveExternals_[idx] == stg) {
+          v.stagingArr = stg;
+          v.stagingDb = stg->dataBuffer();
+          if (v.stagingDb != nullptr && !v.stagingDb->isClosed()) {
+            v.stagingSpecial = v.stagingDb->special();
+            v.stagingWriteTick = v.stagingDb->lastWriteTick();
+          }
+        }
+      }
+      stamp.vars.push_back(v);
+    }
+  }
   return stagingResult;
 }
 

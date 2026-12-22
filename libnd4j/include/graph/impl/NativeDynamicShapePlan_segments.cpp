@@ -10360,6 +10360,7 @@ struct PrecomputedShapeKeyHint {
   const GraphSegment* seg = nullptr;
   LongType key = 0;
   bool valid = false;
+  const GraphBackendRequest* request = nullptr;
 };
 
 PrecomputedShapeKeyHint& tlPrecomputedShapeKeyHint() {
@@ -10369,9 +10370,10 @@ PrecomputedShapeKeyHint& tlPrecomputedShapeKeyHint() {
 
 struct ScopedPrecomputedShapeKeyHint {
   PrecomputedShapeKeyHint prev;
-  ScopedPrecomputedShapeKeyHint(const NativeDynamicShapePlan* plan, const GraphSegment* seg, LongType key)
+  ScopedPrecomputedShapeKeyHint(const NativeDynamicShapePlan* plan, const GraphSegment* seg, LongType key,
+                                const GraphBackendRequest* request = nullptr)
       : prev(tlPrecomputedShapeKeyHint()) {
-    tlPrecomputedShapeKeyHint() = {plan, seg, key, true};
+    tlPrecomputedShapeKeyHint() = {plan, seg, key, true, request};
   }
   ~ScopedPrecomputedShapeKeyHint() { tlPrecomputedShapeKeyHint() = prev; }
 };
@@ -10500,70 +10502,76 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   if (!seg.def.hasDynamicBoundaryInputs &&
       seg.exec.symbolicShapeEnabled && seg.exec.symbolicRangeData != nullptr) {
     auto* profile = static_cast<SegmentShapeProfile*>(seg.exec.symbolicRangeData);
-
-    // Collect cross-segment input arrays (same logic as standard path below)
-    std::unordered_set<int> segOutputSlots;
-    for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-      NativeSlot& slot = slots_[s];
-      for (int i = 0; i < slot.wiring.numOutputs; i++) {
-        segOutputSlots.insert(slot.wiring.outputSlotIndices[i]);
-      }
-    }
-
-    std::vector<NDArray*> crossInputs;
-    // crossInputBindings[i] is crossInputs[i]'s plan binding id (ArgMapping::sourceIndex encoding:
-    // an external input -(index + 1), an output slot its index), which a backend's baked-extent
-    // record is mapped onto (GraphBackend::bakedExtents).
-    std::vector<int> crossInputBindings;
-    for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-      NativeSlot& slot = slots_[s];
-      for (int i = 0; i < slot.wiring.numInputs; i++) {
-        int srcIdx = slot.wiring.inputSourceIndices[i];
-        if (srcIdx < 0) {
-          int extIdx = -(srcIdx + 1);
-          if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
-            crossInputs.push_back(externalInputs[extIdx]);
-            crossInputBindings.push_back(srcIdx);
-          }
-        } else if (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
-          if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
-            crossInputs.push_back(outputSlots_[srcIdx]);
-            crossInputBindings.push_back(srcIdx);
-          }
-        }
-      }
-    }
-
-    // Record observations during warmup.
-    // When planLifecycle_.isShapesFrozen(), shapes are constant — force warmup complete immediately
-    // by recording one observation (sufficient for frozen shapes) and skip waiting
-    // for the normal 2-observation warmup cycle.
-    if (!isWarmupComplete(profile)) {
-      recordObservedShapes(profile, crossInputs.data(),
-                           static_cast<int>(crossInputs.size()));
-      if (!planLifecycle_.isSlotBySlot() && !isWarmupComplete(profile)) {
-        // Frozen shapes won't change, so one observation is enough.
-        // Record again to satisfy the 2-step warmup requirement immediately.
-        recordObservedShapes(profile, crossInputs.data(),
-                             static_cast<int>(crossInputs.size()));
-        DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] fast-completed warmup (shapesFrozen)",
-                 seg.def.startSlot, seg.def.endSlot);
-      } else {
-        DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] observation %d/%d",
-                 seg.def.startSlot, seg.def.endSlot,
-                 getObservationCount(profile), getWarmupSteps(profile));
-      }
-    }
-
-    // After warmup, use the range-based key only when some dimension actually
-    // varied. All-static ranges hash the same facts as the standard key below,
-    // and switching schemes then would read as drift on unchanged shapes and
-    // force a slot-by-slot rebuild warmup plus a recompile.
+    // Fast skip: once warmup finished and saw no dynamic dimension, skip
+    // rebuilding segOutputSlots / crossInputs on every call.
     if (isWarmupComplete(profile) && !hasDynamicDimension(profile)) {
       DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] warmup saw no dynamic dimension; "
                "keeping the standard shape key",
                seg.def.startSlot, seg.def.endSlot);
-    } else if (isWarmupComplete(profile)) {
+    } else {
+      // Collect cross-segment input arrays (same logic as standard path below)
+      std::unordered_set<int> segOutputSlots;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+        NativeSlot& slot = slots_[s];
+        for (int i = 0; i < slot.wiring.numOutputs; i++) {
+          segOutputSlots.insert(slot.wiring.outputSlotIndices[i]);
+        }
+      }
+
+      std::vector<NDArray*> crossInputs;
+      // crossInputBindings[i] is crossInputs[i]'s plan binding id (ArgMapping::sourceIndex encoding:
+      // an external input -(index + 1), an output slot its index), which a backend's baked-extent
+      // record is mapped onto (GraphBackend::bakedExtents).
+      std::vector<int> crossInputBindings;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+        NativeSlot& slot = slots_[s];
+        for (int i = 0; i < slot.wiring.numInputs; i++) {
+          int srcIdx = slot.wiring.inputSourceIndices[i];
+          if (srcIdx < 0) {
+            int extIdx = -(srcIdx + 1);
+            if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
+              crossInputs.push_back(externalInputs[extIdx]);
+              crossInputBindings.push_back(srcIdx);
+            }
+          } else if (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
+            if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
+              crossInputs.push_back(outputSlots_[srcIdx]);
+              crossInputBindings.push_back(srcIdx);
+            }
+          }
+        }
+      }
+
+      // Record observations during warmup.
+      // When planLifecycle_.isShapesFrozen(), shapes are constant — force warmup complete immediately
+      // by recording one observation (sufficient for frozen shapes) and skip waiting
+      // for the normal 2-observation warmup cycle.
+      if (!isWarmupComplete(profile)) {
+        recordObservedShapes(profile, crossInputs.data(),
+                             static_cast<int>(crossInputs.size()));
+        if (!planLifecycle_.isSlotBySlot() && !isWarmupComplete(profile)) {
+          // Frozen shapes won't change, so one observation is enough.
+          // Record again to satisfy the 2-step warmup requirement immediately.
+          recordObservedShapes(profile, crossInputs.data(),
+                               static_cast<int>(crossInputs.size()));
+          DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] fast-completed warmup (shapesFrozen)",
+                   seg.def.startSlot, seg.def.endSlot);
+        } else {
+          DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] observation %d/%d",
+                   seg.def.startSlot, seg.def.endSlot,
+                   getObservationCount(profile), getWarmupSteps(profile));
+        }
+      }
+
+      // After warmup, use the range-based key only when some dimension actually
+      // varied. All-static ranges hash the same facts as the standard key below,
+      // and switching schemes then would read as drift on unchanged shapes and
+      // force a slot-by-slot rebuild warmup plus a recompile.
+      if (isWarmupComplete(profile) && !hasDynamicDimension(profile)) {
+        DSP_DIAG(COMPILE, "SymbolicShapes: seg[%d-%d] warmup saw no dynamic dimension; "
+                 "keeping the standard shape key",
+                 seg.def.startSlot, seg.def.endSlot);
+      } else if (isWarmupComplete(profile)) {
       // ADR-0194 / ruling 952fb945: the extents the segment's compiled artifact bakes stay in
       // the key; every backend's default declaration is every extent (GraphBackend::bakedExtents).
       // A segment with no resolved backend has no compiled artifact, so nothing is baked: none()
@@ -10661,6 +10669,7 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       // Writing it here causes the cascade to skip compilation for fallback backends
       // when the first backend fails (cachedShapeKey != 0 → needsCompile = false).
       return static_cast<LongType>(rangeKeyU64);
+      }
     }
     // Fall through to standard path during warmup
   }
@@ -11429,27 +11438,6 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     return Status::KERNEL_FAILURE;
   }
 
-  // Resolve the concrete segment once through the shared admission gate.
-  // A sticky backend remains preferred, but fallback order stays resolver-owned.
-  // Cascade through resolver-ordered candidates.
-  const auto chain = segmentGraphBackendCandidates(seg);
-  if (chain.empty()) {
-    const std::string cause = describeEmptyGraphBackendChain(
-        makeSegmentGraphBackendRequest(seg), getGraphBackendCandidates(), seg.def.backendOverride);
-    DSP_DIAG(BACKEND,
-             "graph backend resolver produced no candidates for mode=%d seg[%d-%d]: %s",
-             static_cast<int>(graphExecutionMode_), seg.def.startSlot,
-             seg.def.endSlot, cause.c_str());
-    recordPlanFailureIfMissing(
-        Status::KERNEL_FAILURE,
-        "graph backend resolver produced no candidates for mode=" +
-            std::to_string(static_cast<int>(graphExecutionMode_)) +
-            " segment [" + std::to_string(seg.def.startSlot) + "-" +
-            std::to_string(seg.def.endSlot) + "] ops=[" +
-            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "]: " + cause);
-    return Status::KERNEL_FAILURE;
-  }
-
   // Sync cross-segment device-current shape-value controls before computeSegmentShapeKey(),
   // and defer non-shape-value CONTROL / HOST_READBACK syncs until admission actually runs
   // (a sealed segment whose shape key matches reads its control buffers directly on device
@@ -11465,6 +11453,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
     if (dspStreamIsCapturing(controlSyncStream)) return Status::OK;
     std::vector<NDArray*> pendingControls;
+    int firstPendingSrcIdx = -1;
 #if defined(SD_VULKAN)
     std::vector<int> pendingControlSrcIndices;
 #endif
@@ -11482,6 +11471,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       if (!needsSync) continue;
       auto* buf = produced->dataBuffer();
       if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
+        if (firstPendingSrcIdx < 0) firstPendingSrcIdx = ref.srcIdx;
         pendingControls.push_back(produced);
 #if defined(SD_VULKAN)
         pendingControlSrcIndices.push_back(ref.srcIdx);
@@ -11491,6 +11481,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     if (!pendingControls.empty()) {
       if (controlSyncStream != nullptr) {
         noteHostWait();
+        DSP_DIAG(STREAM_SYNC,
+                 "SYNC_LIVE_HOST_CONTROL_REFS: seg[%d-%d] pending=%zu firstSrc=%d shapeValueOnly=%d exec=%d",
+                 seg.def.startSlot, seg.def.endSlot, pendingControls.size(), firstPendingSrcIdx,
+                 shapeValueOnly ? 1 : 0, executeCount_);
         if (!dspSynchronizeStream(controlSyncStream)) {
           recordPlanFailureIfMissing(
               Status::KERNEL_FAILURE,
@@ -11530,6 +11524,111 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
   {
     const Status shapeCtrlSyncStatus = syncLiveHostControlRefs(/*shapeValueOnly=*/true);
     if (shapeCtrlSyncStatus != Status::OK) return shapeCtrlSyncStatus;
+  }
+
+  const uint64_t currentDispatchFingerprint =
+      sd::config::DispatchEpoch::getInstance().fingerprint();
+
+  // Zero-allocation sealed steady-state fast path: when the segment is already
+  // sealed on a ready artifact with no per-segment override or active routing
+  // rules, verify against the memoized plan candidate list directly without
+  // allocating/ranking segmentGraphBackendCandidates() or rescanning all slots
+  // in makeSegmentGraphBackendRequest() on every replay.
+  if (seg.exec.segPhase.isSealed() &&
+      seg.resolvedGraphBackend != nullptr &&
+      seg.resolvedDispatchFingerprint != 0 &&
+      seg.resolvedDispatchFingerprint == currentDispatchFingerprint &&
+      seg.resolvedExecutionMode == graphExecutionMode_ &&
+      seg.def.shapeKeyState.compiledShapeKey != 0 &&
+      seg.def.backendOverride.empty()) {
+    auto& routing = sd::config::RoutingPolicy::getInstance();
+    if (!routing.hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE) &&
+        !routing.hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE)) {
+      const auto& planCandidates = getGraphBackendCandidates();
+      if (std::find(planCandidates.begin(), planCandidates.end(), seg.resolvedGraphBackend) != planCandidates.end() &&
+          seg.resolvedGraphBackend->isAvailable()) {
+        GraphBackendRequest fastRequest = makeGraphBackendRequest();
+        fastRequest.explicitSegmentOverride = false;
+        fastRequest.capabilityOnly =
+            ModeContract::forMode(graphExecutionMode_).requiresCompilation &&
+            graphBackendCandidatesBuilt_ && graphBackendCandidates_.size() == 1;
+        if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+          fastRequest.liveOutputSlots = outputSlots_;
+          fastRequest.numLiveOutputSlots = totalOutputSlots_;
+        }
+        if (seg.resolvedGraphBackend->isResolvable(fastRequest)) {
+          bool ddeSafeForFastPath = true;
+          if (seg.def.rangeHasDataDependentExtent) {
+            ddeSafeForFastPath = seg.resolvedGraphBackendPolicy.supportsDataDependentExtents &&
+                                 outputSlots_ != nullptr && totalOutputSlots_ > 0;
+            for (int s = seg.def.startSlot; ddeSafeForFastPath && s <= seg.def.endSlot; ++s) {
+              const auto& cachedShapes = slots_[s].shapeCache.cachedOutputShapes;
+              const bool isDdeProducerSlot = slots_[s].hasDynamicOutputSize();
+              for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+                const int outIdx = slots_[s].wiring.outputSlotIndices[o];
+                if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+                NDArray* outArr = outputSlots_[outIdx];
+                if (outArr == nullptr || static_cast<size_t>(o) >= cachedShapes.size() || cachedShapes[o] == nullptr ||
+                    ArrayOptions::dataType(outArr->shapeInfo()) != ArrayOptions::dataType(cachedShapes[o])) {
+                  ddeSafeForFastPath = false;
+                  break;
+                }
+                if (isDdeProducerSlot) {
+                  if (shape::rank(outArr->shapeInfo()) != shape::rank(cachedShapes[o])) {
+                    ddeSafeForFastPath = false;
+                    break;
+                  }
+                } else if (!shape::shapeEquals(outArr->shapeInfo(), cachedShapes[o])) {
+                  ddeSafeForFastPath = false;
+                  break;
+                }
+              }
+            }
+          }
+          const bool artifactReady =
+              ddeSafeForFastPath &&
+              ((seg.resolvedGraphBackendPolicy.artifactKind == GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE &&
+                seg.exec.replayHandle && seg.exec.replayHandle->isReady()) ||
+               (seg.resolvedGraphBackendPolicy.artifactKind == GraphBackendArtifactKind::DIRECT_COMPILED &&
+                seg.compiledGraphBackendArtifactOwner == seg.resolvedGraphBackend &&
+                seg.compiledGraphBackendArtifact != nullptr));
+          if (artifactReady) {
+            const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+            if (liveShapeKey == seg.def.shapeKeyState.compiledShapeKey) {
+              ScopedPrecomputedShapeKeyHint shapeKeyHint(this, &seg, liveShapeKey, &fastRequest);
+              DspExecutionResult fastResult = executeSegmentWithSpecificBackend(
+                  seg, seg.resolvedGraphBackend, externalArrays, numExt, stream,
+                  /*invocationAlreadySatisfiedByWarmup=*/false);
+              if (fastResult.ok() || !fastResult.preExecutionRejection()) {
+                return fastResult;
+              }
+              seg.resolvedDispatchFingerprint = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Resolve the concrete segment once through the shared admission gate.
+  // A sticky backend remains preferred, but fallback order stays resolver-owned.
+  // Cascade through resolver-ordered candidates.
+  const auto chain = segmentGraphBackendCandidates(seg);
+  if (chain.empty()) {
+    const std::string cause = describeEmptyGraphBackendChain(
+        makeSegmentGraphBackendRequest(seg), getGraphBackendCandidates(), seg.def.backendOverride);
+    DSP_DIAG(BACKEND,
+             "graph backend resolver produced no candidates for mode=%d seg[%d-%d]: %s",
+             static_cast<int>(graphExecutionMode_), seg.def.startSlot,
+             seg.def.endSlot, cause.c_str());
+    recordPlanFailureIfMissing(
+        Status::KERNEL_FAILURE,
+        "graph backend resolver produced no candidates for mode=" +
+            std::to_string(static_cast<int>(graphExecutionMode_)) +
+            " segment [" + std::to_string(seg.def.startSlot) + "-" +
+            std::to_string(seg.def.endSlot) + "] ops=[" +
+            describeSlotRangeOps(slots_, seg.def.startSlot, seg.def.endSlot) + "]: " + cause);
+    return Status::KERNEL_FAILURE;
   }
 
   // Admission is checked before warmup so a rejected large or unsupported
@@ -11632,13 +11731,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     }
   }
 #endif
-  // Steady-state sealed replay fast path: when the segment is already sealed on
-  // a ready artifact, shapes have not drifted, and neither DispatchEpoch (routing
-  // policy, numerics permissions, helper config) nor execution mode changed since
-  // admission succeeded, dispatch directly to the resolved backend without
-  // re-running per-slot KernelSpec admission across all slots on every replay.
-  const uint64_t currentDispatchFingerprint =
-      sd::config::DispatchEpoch::getInstance().fingerprint();
+  // Steady-state sealed replay fast path (for override / routing-policy segments
+  // that bypassed the zero-allocation direct check above): when already sealed
+  // on a ready artifact with unchanged dispatch fingerprint and shapes, dispatch
+  // directly without re-running per-slot KernelSpec admission.
   if (seg.exec.segPhase.isSealed() &&
       seg.resolvedGraphBackend != nullptr &&
       seg.resolvedDispatchFingerprint != 0 &&
@@ -11689,7 +11785,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     if (artifactReady) {
       const LongType liveShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
       if (liveShapeKey == seg.def.shapeKeyState.compiledShapeKey) {
-        ScopedPrecomputedShapeKeyHint shapeKeyHint(this, &seg, liveShapeKey);
+        ScopedPrecomputedShapeKeyHint shapeKeyHint(this, &seg, liveShapeKey, &request);
         DspExecutionResult fastResult = executeSegmentWithSpecificBackend(
             seg, seg.resolvedGraphBackend, externalArrays, numExt, stream,
             /*invocationAlreadySatisfiedByWarmup=*/false);
@@ -12410,7 +12506,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     }
   }
 
-  GraphBackendRequest request = makeSegmentGraphBackendRequest(seg);
+  const PrecomputedShapeKeyHint& shapeKeyHint = tlPrecomputedShapeKeyHint();
+  const bool hintMatches = shapeKeyHint.valid && shapeKeyHint.plan == this && shapeKeyHint.seg == &seg;
+  GraphBackendRequest request =
+      (hintMatches && shapeKeyHint.request != nullptr)
+          ? *shapeKeyHint.request
+          : makeSegmentGraphBackendRequest(seg);
   if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
     request.liveOutputSlots = outputSlots_;
     request.numLiveOutputSlots = totalOutputSlots_;
@@ -12422,10 +12523,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   // Setting it before compile would cause the cascade to skip compilation for the
   // next backend when the first backend fails (the key would be non-zero but no
   // compiled segment exists in the next backend's cache).
-  const PrecomputedShapeKeyHint& shapeKeyHint = tlPrecomputedShapeKeyHint();
   LongType segShapeKey =
-      (shapeKeyHint.valid && shapeKeyHint.plan == this && shapeKeyHint.seg == &seg &&
-       refreshedViews == 0 && !identityAliasChanged)
+      (hintMatches && refreshedViews == 0 && !identityAliasChanged)
           ? shapeKeyHint.key
           : computeSegmentShapeKey(seg, externalArrays, numExt);
   seg.def.shapeKeyState.recordComputed(segShapeKey);
@@ -13914,7 +14013,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     // backend selected by the outer cascade. A direct graph backend's compiled
     // artifact is its steady-state executable; it reaches SEALED without being
     // mislabeled as, or wrapped in, a platform replay handle.
-    seg.setResolvedGraphBackend(backend, request);
+    if (seg.resolvedGraphBackend != backend || !seg.exec.segPhase.isSealed()) {
+      seg.setResolvedGraphBackend(backend, request);
+    }
     recordBackendExecution(seg);
     // ADR-0141: a sealed segment never binds a written input that partially overlaps one of its outputs.
     if (!seg.exec.segPhase.isSealed())

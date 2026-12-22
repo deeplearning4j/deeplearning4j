@@ -2407,6 +2407,60 @@ void NativeDynamicShapePlan::clearOutputSlot(int slotIdx, const char* tag, bool 
 // fresh. newShapeInfo must be a complete ShapeInfo (dtype + order + rank +
 // dims), not a bare descriptor.
 // ═══════════════════════════════════════════════════════════════════════════════
+namespace {
+struct StashedDdeSlotRegistry {
+  std::mutex mutex;
+  std::unordered_map<const NativeDynamicShapePlan*, std::unordered_map<int, NDArray*>> byPlan;
+};
+
+StashedDdeSlotRegistry& stashedDdeSlots() {
+  static auto* reg = new StashedDdeSlotRegistry();
+  return *reg;
+}
+
+NDArray* stashDdeGrownArray(const NativeDynamicShapePlan* plan, int slotIdx, NDArray* arr) {
+  auto& reg = stashedDdeSlots();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto& perSlot = reg.byPlan[plan];
+  NDArray* replaced = nullptr;
+  auto it = perSlot.find(slotIdx);
+  if (it != perSlot.end()) {
+    replaced = it->second;
+    it->second = arr;
+  } else {
+    perSlot.emplace(slotIdx, arr);
+  }
+  return replaced;
+}
+
+NDArray* takeStashedDdeGrownArray(const NativeDynamicShapePlan* plan, int slotIdx) {
+  auto& reg = stashedDdeSlots();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto planIt = reg.byPlan.find(plan);
+  if (planIt == reg.byPlan.end()) return nullptr;
+  auto slotIt = planIt->second.find(slotIdx);
+  if (slotIt == planIt->second.end()) return nullptr;
+  NDArray* arr = slotIt->second;
+  planIt->second.erase(slotIt);
+  if (planIt->second.empty()) reg.byPlan.erase(planIt);
+  return arr;
+}
+
+std::vector<NDArray*> drainStashedDdeGrownArrays(const NativeDynamicShapePlan* plan) {
+  std::vector<NDArray*> drained;
+  auto& reg = stashedDdeSlots();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  auto planIt = reg.byPlan.find(plan);
+  if (planIt == reg.byPlan.end()) return drained;
+  drained.reserve(planIt->second.size());
+  for (const auto& kv : planIt->second) {
+    if (kv.second != nullptr) drained.push_back(kv.second);
+  }
+  reg.byPlan.erase(planIt);
+  return drained;
+}
+}  // namespace
+
 NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, const LongType* newShapeInfo) {
   if (slotIdx < 0 || slotIdx >= totalOutputSlots_) {
     DSP_THROW(EXECUTE, "resizeDynamicOutputSlotForBackend: index %d out of range [0, %d)",
@@ -2418,6 +2472,7 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
 
   auto dt = ArrayOptions::dataType(newShapeInfo);
   NDArray* cached = outputSlots_[slotIdx];
+  const bool newIsEmpty = shape::isEmpty(const_cast<LongType*>(newShapeInfo));
 
   auto syncProducerCachedShape = [&](NDArray* arr) {
     if (arr == nullptr || slots_ == nullptr) return;
@@ -2443,7 +2498,7 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
   // order: dtype match, valid live buffer, capacity check, non-empty).
   if (cached != nullptr && cached->hasValidShapeInfo() &&
       ArrayOptions::dataType(cached->shapeInfo()) == dt &&
-      !shape::isEmpty(const_cast<LongType*>(newShapeInfo))) {
+      !newIsEmpty) {
     auto* cachedDb = cached->dataBuffer();
     if (cachedDb != nullptr && cachedDb->isValid() && !cachedDb->isClosed()) {
       const size_t requiredBytes =
@@ -2460,13 +2515,73 @@ NDArray* NativeDynamicShapePlan::resizeDynamicOutputSlotForBackend(int slotIdx, 
     }
   }
 
+  // Empty-result shrink: preserve the plan-owned grown NDArray (and its device
+  // allocation identity) in a plan-local stash while installing a genuine
+  // ARRAY_EMPTY array in outputSlots_[slotIdx]. On the next grow back to
+  // non-empty bounds, restoring the stashed NDArray keeps the exact same
+  // DataBuffer* and special() device token so Vulkan DDE replay handles reuse
+  // without re-recording every invocation.
+  if (newIsEmpty && cached != nullptr && cached->hasValidShapeInfo() &&
+      !cached->isEmpty() && !cached->isView() && cached->offset() == 0 &&
+      ArrayOptions::dataType(cached->shapeInfo()) == dt &&
+      planOwnedArrays_.count(cached) > 0) {
+    auto* cachedDb = cached->dataBuffer();
+    if (cachedDb != nullptr && cachedDb->isValid() && !cachedDb->isClosed() &&
+        cachedDb->getLenInBytes() > 0 &&
+        protectedWeightBuffers_.count(cachedDb) == 0) {
+      planOwnedArrays_.erase(cached);
+      if (slotOwnership_ != nullptr) {
+        resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, slotIdx);
+      }
+      outputSlots_[slotIdx] = nullptr;
+      if (NDArray* prevStashed = stashDdeGrownArray(this, slotIdx, cached)) {
+        auto* prevDb = prevStashed->dataBuffer();
+        if (prevDb != nullptr && prevDb->isValid()) {
+          deferredSlotDeletes_.push_back(prevStashed);
+        }
+      }
+      NDArray* emptyFresh = new NDArray(const_cast<LongType*>(newShapeInfo), true);
+      writeOutputSlot(slotIdx, emptyFresh, "ov-dynamic-output-empty");
+      syncProducerCachedShape(emptyFresh);
+      DSP_DIAG_SLOT(SHAPE, slotIdx,
+          "OV_DYNAMIC_OUTPUT_EMPTY_STASH: slot %d stashed grown buffer (%zu bytes) across empty shrink (execCount=%d)",
+          slotIdx, static_cast<size_t>(cachedDb->getLenInBytes()), executeCount_);
+      return emptyFresh;
+    }
+  }
+
+  // Re-growing from an empty slot: restore the stashed grown NDArray zero-copy
+  // if its dtype and capacity still cover newShapeInfo.
+  if (!newIsEmpty) {
+    if (NDArray* stashed = takeStashedDdeGrownArray(this, slotIdx)) {
+      auto* stashedDb = stashed->hasValidShapeInfo() ? stashed->dataBuffer() : nullptr;
+      const size_t requiredBytes =
+          static_cast<size_t>(shape::length(newShapeInfo)) * DataTypeUtils::sizeOf(dt);
+      if (stashedDb != nullptr && stashedDb->isValid() && !stashedDb->isClosed() &&
+          ArrayOptions::dataType(stashed->shapeInfo()) == dt &&
+          requiredBytes <= stashedDb->getLenInBytes()) {
+        clearOutputSlot(slotIdx, "ov-dynamic-output-restore-grown", /*deferDelete=*/true);
+        stashed->setShapeInfo(const_cast<LongType*>(newShapeInfo));
+        writeOutputSlot(slotIdx, stashed, "ov-dynamic-output-restore-grown");
+        syncProducerCachedShape(stashed);
+        DSP_DIAG_SLOT(SHAPE, slotIdx,
+            "OV_DYNAMIC_OUTPUT_RESTORE_GROWN: slot %d restored stashed buffer to %lld elements (execCount=%d)",
+            slotIdx, static_cast<long long>(shape::length(newShapeInfo)), executeCount_);
+        return stashed;
+      }
+      if (stashedDb != nullptr && stashedDb->isValid()) {
+        deferredSlotDeletes_.push_back(stashed);
+      }
+    }
+  }
+
   // No reusable buffer with enough capacity (or an empty-result transition,
   // which must come from the full-shapeInfo constructor to preserve
   // ARRAY_EMPTY, exactly like step 3's empty-output branch): retire the old
   // array through clearOutputSlot — the ONLY safe way to null a slot — and
   // allocate fresh through writeOutputSlot — the ONLY safe way to install one.
   clearOutputSlot(slotIdx, "ov-dynamic-output-resize", /*deferDelete=*/true);
-  NDArray* fresh = shape::isEmpty(const_cast<LongType*>(newShapeInfo))
+  NDArray* fresh = newIsEmpty
                        ? new NDArray(const_cast<LongType*>(newShapeInfo), true)
                        : new NDArray(denseOutputShapeInfo(newShapeInfo), true);
   writeOutputSlot(slotIdx, fresh, "ov-dynamic-output-realloc");
@@ -3030,6 +3145,7 @@ NativeDynamicShapePlan::~NativeDynamicShapePlan() {
   // here cannot resurrect a freed pointer (double-free guard).
   for (NDArray* arr : planOwnedArrays_) gatherOwned(arr);
   for (NDArray* arr : deferredSlotDeletes_) gatherOwned(arr);
+  for (NDArray* arr : drainStashedDdeGrownArrays(this)) gatherOwned(arr);
   for (NDArray* arr : outputDeliveryBuffers_) gatherOwned(arr);
   for (NDArray* arr : retiredRequestedOutputOwners_) {
     if (arr != nullptr && retiredRequestedOutputOwnersSet_.count(arr) != 0) {
@@ -15369,6 +15485,20 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
       // Retire AFTER iteration: retireRequestedOutput erases from
       // planOwnedArrays_, which must not be mutated while iterating it.
       for (NDArray* arr : toAdopt) retireRequestedOutput(arr);
+    }
+    for (NDArray* arr : drainStashedDdeGrownArrays(this)) {
+      if (arr == nullptr || !deleted.insert(arr).second) continue;
+      auto* db = arr->dataBuffer();
+      if (db != nullptr && requestedOutputDataBuffers.count(db) != 0 &&
+          protectedWeightBuffers_.count(db) == 0) {
+        retireRequestedOutput(arr);
+      } else {
+        if (db != nullptr && db->isValid()) {
+          arr->setShapeInfo((sd::LongType*)nullptr);
+          delete arr;
+          freedCount++;
+        }
+      }
     }
     planOwnedArrays_.clear();
   }

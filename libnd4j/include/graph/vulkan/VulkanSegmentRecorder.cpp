@@ -560,20 +560,33 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
 
   // Staged buffers (runtime state, address tables) and stage scratch are
   // recorder-owned. The replay fence above proves no recorded dispatch can
-  // still reference them, so reclaim them immediately.
+  // still reference them, so reclaim them immediately. Use
+  // freeImmediateIfGeneration (with their recorded generation) instead of
+  // freeImmediate so destruction inside VulkanExecutionStream::completeAndDestroy
+  // cleanup callbacks (which hold stream->mutex_) never re-enters
+  // vulkanEagerFlushBatchesReferencing() and inverts lock order against an
+  // in-flight eager batch waiting on stream->mutex_.
   VulkanMemoryPool& memoryPool = VulkanMemoryPool::getInstance();
+  auto reclaimRecorderPrivate = [&memoryPool](const OperandBinding& binding) {
+    if (binding.specialToken == nullptr) return;
+    if (binding.generation != 0) {
+      memoryPool.freeImmediateIfGeneration(binding.specialToken, binding.generation);
+    } else {
+      memoryPool.freeImmediate(binding.specialToken);
+    }
+  };
   for (auto& staged : stagedBuffers_) {
-    if (staged.operand.specialToken != nullptr) memoryPool.freeImmediate(staged.operand.specialToken);
+    reclaimRecorderPrivate(staged.operand);
   }
   stagedBuffers_.clear();
   runtimeConsumers_.clear();
   rangeShapeTables_.clear();
   for (auto& binding : scratchBindings_) {
-    if (binding.specialToken != nullptr) memoryPool.freeImmediate(binding.specialToken);
+    reclaimRecorderPrivate(binding);
   }
   scratchBindings_.clear();
   if (placeholderBinding_.specialToken != nullptr) {
-    memoryPool.freeImmediate(placeholderBinding_.specialToken);
+    reclaimRecorderPrivate(placeholderBinding_);
     placeholderBinding_ = OperandBinding{};
   }
 
@@ -5103,7 +5116,7 @@ void VulkanSegmentRecorder::markReplayOutputs() {
       binding.dataBuffer->writeSpecial();
     }
   }
-  if (g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0) {
+  if (!vulkanIsEagerCaptureHint() && g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0) {
     std::vector<MirroredShapeMetadataBinding> mirroredEntries;
     {
       std::lock_guard<std::mutex> lock(g_mirroredShapeMetadataMtx);
