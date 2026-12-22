@@ -104,11 +104,113 @@ static constexpr LongType serialTileN = kernelspec::kMatmulSerialTileN;
 static constexpr LongType serialTileRows = kernelspec::kMatmulSerialTileRows;
 static constexpr LongType serialTileSharedElements = kernelspec::kMatmulSerialTileSharedElements;
 
+// High-M 2D register-tiled ordered-FMA schedule (64x64 output tile, 4x4 per thread across
+// 256 threads, K-slab=32). Cuts B HBM re-reads by 16x vs 4-row staging while preserving the
+// exact bit-identical strictly-ascending k = 0..K-1 matmulFma recurrence.
+static constexpr LongType serialTile2DM = 64;
+static constexpr LongType serialTile2DN = 64;
+static constexpr LongType serialTile2DK = 32;
+static constexpr LongType serialTile2DRegM = 4;
+static constexpr LongType serialTile2DRegN = 4;
+static constexpr LongType serialTile2DThreads =
+    (serialTile2DM / serialTile2DRegM) * (serialTile2DN / serialTile2DRegN);
+static constexpr LongType serialTile2DSharedElements =
+    serialTile2DM * (serialTile2DK + 1) + serialTile2DN * (serialTile2DK + 1);
+
 using SerialTileLayout = kernelspec::MatmulSerialTileLayout;
 
 static bool serialTileLayout(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty,
                              SerialTileLayout& layout) {
   return kernelspec::matmulSerialTileLayout(x, y, z, tx, ty, layout);
+}
+
+template <typename X, typename Y, typename Z>
+static SD_KERNEL void serialGemmTiled2DKernel(const X* x, const Y* y, Z* z,
+                                              SerialTileLayout layout, double alpha, double beta) {
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  extern __shared__ unsigned char sharedStorage[];
+  auto* aTile = reinterpret_cast<AccT*>(sharedStorage);
+  AccT* bTile = aTile + serialTile2DM * (serialTile2DK + 1);
+  const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
+  const LongType mTiles = (layout.m - 1) / serialTile2DM + 1;
+  const LongType tiles = mTiles * nTiles;
+  const int tid = threadIdx.x;
+  const int ty = tid >> 4;
+  const int tx = tid & 15;
+  for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const LongType firstRow = (tile / nTiles) * serialTile2DM;
+    const LongType firstCol = (tile % nTiles) * serialTile2DN;
+    AccT sums[serialTile2DRegM][serialTile2DRegN] = {};
+    for (LongType firstK = 0; firstK < layout.k;) {
+      const int activeK = static_cast<int>(layout.k - firstK < serialTile2DK ?
+                                           layout.k - firstK : serialTile2DK);
+      for (int i = tid; i < serialTile2DM * serialTile2DK; i += blockDim.x) {
+        const int r = i / serialTile2DK, k = i % serialTile2DK;
+        if (firstRow + r < layout.m && k < activeK)
+          aTile[r * (serialTile2DK + 1) + k] = static_cast<AccT>(x[(firstRow + r) * layout.aRow + firstK + k]);
+      }
+      for (int i = tid; i < serialTile2DN * serialTile2DK; i += blockDim.x) {
+        const int n = i / serialTile2DK, k = i % serialTile2DK;
+        if (firstCol + n < layout.n && k < activeK)
+          bTile[n * (serialTile2DK + 1) + k] = static_cast<AccT>(y[(firstCol + n) * layout.k + firstK + k]);
+      }
+      __syncthreads();
+      for (int k = 0; k < activeK; ++k) {
+        AccT aVals[serialTile2DRegM];
+        AccT bVals[serialTile2DRegN];
+        #pragma unroll
+        for (int rm = 0; rm < serialTile2DRegM; ++rm) {
+          const int r = ty * serialTile2DRegM + rm;
+          aVals[rm] = (firstRow + r < layout.m) ? aTile[r * (serialTile2DK + 1) + k] : static_cast<AccT>(0);
+        }
+        #pragma unroll
+        for (int rn = 0; rn < serialTile2DRegN; ++rn) {
+          const int c = tx + rn * 16;
+          bVals[rn] = (firstCol + c < layout.n) ? bTile[c * (serialTile2DK + 1) + k] : static_cast<AccT>(0);
+        }
+        #pragma unroll
+        for (int rm = 0; rm < serialTile2DRegM; ++rm) {
+          #pragma unroll
+          for (int rn = 0; rn < serialTile2DRegN; ++rn) {
+            sums[rm][rn] = ops::helpers::matmulFma(aVals[rm], bVals[rn], sums[rm][rn]);
+          }
+        }
+      }
+      __syncthreads();
+      firstK += activeK;
+    }
+    #pragma unroll
+    for (int rm = 0; rm < serialTile2DRegM; ++rm) {
+      const LongType row = firstRow + ty * serialTile2DRegM + rm;
+      if (row < layout.m) {
+        #pragma unroll
+        for (int rn = 0; rn < serialTile2DRegN; ++rn) {
+          const LongType col = firstCol + tx + rn * 16;
+          if (col < layout.n) {
+            const LongType offset = row * layout.cRow + col * layout.cCol;
+            AccT result = ops::helpers::matmulMultiply(static_cast<AccT>(alpha), sums[rm][rn]);
+            if (beta != 0.0)
+              result = ops::helpers::matmulFma(static_cast<AccT>(beta), static_cast<AccT>(z[offset]), result);
+            z[offset] = static_cast<Z>(result);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename X, typename Y, typename Z>
+static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x, NDArray* y, NDArray* z,
+                                    SerialTileLayout layout, double alpha, double beta) {
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  if (dims.z != serialTile2DSharedElements * sizeof(AccT))
+    THROW_EXCEPTION("MATMUL SERIAL_FMA 2D: shared memory does not match accumulator dtype");
+  const auto* a = static_cast<const X*>(x->specialBuffer());
+  const auto* b = static_cast<const Y*>(y->specialBuffer());
+  auto* c = static_cast<Z*>(z->specialBuffer());
+  const LongType tiles = ((layout.n - 1) / serialTile2DN + 1) * ((layout.m - 1) / serialTile2DM + 1);
+  const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles));
+  serialGemmTiled2DKernel<X, Y, Z><<<blocks, dims.y, dims.z, *stream>>>(a, b, c, layout, alpha, beta);
 }
 
 template <typename X, typename Y, typename Z, int Rows>
@@ -238,14 +340,21 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
     THROW_EXCEPTION("MATMUL SERIAL_FMA: output must not alias an input");
   SerialTileLayout layout{};
   const bool tiled = serialTileLayout(x, y, z, tx, ty, layout);
-  const auto dims = getLaunchDims(tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma");
-  // Both paths use only existing device buffers and the supplied stream.
+  const size_t accBytes = (z->dataType() == DataType::DOUBLE) ? sizeof(double) : sizeof(float);
+  const bool tiled2d = tiled && layout.m >= 16 && layout.n >= 64 && accBytes == sizeof(float);
+  const auto dims = getLaunchDims(tiled2d ? "matmul_serial_fma_tiled_2d"
+                                          : (tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma"));
+  // All paths use only existing device buffers and the supplied stream.
   const SerialMmulDeviceLimits limits = serialMmulDeviceLimits(context->getDeviceID());
   if (dims.x == 0 || dims.x > static_cast<unsigned int>(limits.maxGridX) ||
       dims.y == 0 || dims.y > static_cast<unsigned int>(limits.maxThreadsPerBlock) ||
       dims.y > static_cast<unsigned int>(limits.maxThreadsDimX))
     THROW_EXCEPTION("MATMUL SERIAL_FMA: invalid named launch dimensions");
-  if (tiled) {
+  if (tiled2d) {
+    if (dims.y != serialTile2DThreads || dims.z != serialTile2DSharedElements * accBytes ||
+        dims.z > static_cast<unsigned int>(limits.sharedMemPerBlock))
+      THROW_EXCEPTION("MATMUL SERIAL_FMA 2D: tiled launch requires 256 threads and 16896 shared bytes");
+  } else if (tiled) {
     if (dims.y != serialTileN || dims.z != serialTileSharedElements * z->sizeOfT() ||
         dims.z > static_cast<unsigned int>(limits.sharedMemPerBlock) || limits.warpSize != serialTileK)
       THROW_EXCEPTION("MATMUL SERIAL_FMA: tiled launch requires 128 threads, 17408 shared bytes and 32-lane warps");
@@ -255,7 +364,11 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
   if (beta != 0.0) NDArray::prepareSpecialUse({z}, {x, y, z});
   else NDArray::prepareSpecialUse({z}, {x, y});
   auto* stream = context->getCudaStream();
-  if (tiled) {
+  if (tiled2d) {
+    BUILD_TRIPLE_SELECTOR(x->dataType(), y->dataType(), z->dataType(), launchSerialGemmTiled2D,
+                          (dims, stream, x, y, z, layout, alpha, beta),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  } else if (tiled) {
     BUILD_TRIPLE_SELECTOR(x->dataType(), y->dataType(), z->dataType(), launchSerialGemmTiled,
                           (dims, stream, x, y, z, layout, alpha, beta),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);

@@ -4441,6 +4441,9 @@ struct CudaSerialMatmulSpec {
   int cols = 4;
   int rowsM = 1;
   bool mParallel = false;
+  bool tile2d = false;
+  int regM = 1;
+  int regN = 1;
   int64_t nGroups = 0;
   int64_t mGroups = 0;
   int64_t totalBlocks = 0;
@@ -4608,6 +4611,9 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
   int cols = 4;
   int rowsM = 1;
   bool mParallel = false;
+  bool tile2d = false;
+  int regM = 1;
+  int regN = 1;
   if (a.m == 1) {
     rowsM = 1;
     warps = 1;
@@ -4620,19 +4626,32 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
     else if (a.n <= 8192) cols = 4;
     else cols = 16;
   } else if (a.m >= 16) {
-    if (a.n > 8192) {
-      // Large-N prefill (e.g. LM head): 16 M-rows per block cuts HBM reads of B by 4x
-      // vs rowsM=4 (21.8 KB shared mem <= 32 KB) while keeping 100% active threads.
-      rowsM = 16;
-      warps = 2;
-      cols = 64;
-      tileK = both2B ? 128 : 64;
+    if (a.n >= 64) {
+      // 2D register-tiled prefill: 64x64 (or 32x64 / 16x64) output tile with 4x4 (or 2x4)
+      // register blocking per thread and double-buffered sm_80+ cp.async K-slabs (<= 36.9 KB
+      // shared memory <= 48 KB). Cuts HBM re-reads of A (by 8x vs cols=8) and B (by 4x vs
+      // rowsM=16) while interleaving 16 independent FP32 FMA chains in strictly ascending K.
+      tile2d = true;
       mParallel = false;
-    } else if (a.n >= 256 || (a.m >= 256 && a.n >= 32)) {
-      // Standard prefill / vision-encoder projections (and large-M small-N GDN alpha/beta
-      // projections such as M=2048, N=48): 16x8 output tile across 4 warps (128/128 active
-      // threads, 2-4x fewer HBM reads of B, 2-8x fewer reads of A, 12.7 KB shared mem with
-      // full 128-bit v4.u32 loads at tileK=256/128).
+      cols = 64;
+      regN = 4;
+      if (a.m >= 64) {
+        rowsM = 64;
+        regM = 4;
+        warps = 8;
+      } else if (a.m >= 32) {
+        rowsM = 32;
+        regM = 4;
+        warps = 4;
+      } else {
+        rowsM = 16;
+        regM = 2;
+        warps = 4;
+      }
+      tileK = both2B ? 64 : 32;
+    } else if (a.m >= 256 && a.n >= 32) {
+      // Large-M small-N GDN alpha/beta projections (e.g. M=2048, N=48): 16x8 output tile
+      // across 4 warps (128/128 active threads).
       rowsM = 16;
       cols = 8;
       warps = 4;
@@ -4711,8 +4730,10 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
   }
   const int shStrideA = tileK + (aB == 2 ? 8 : 4);
   const int shStrideB = tileK + (bB == 2 ? 8 : 4);
-  while (cols > 1 && (cols * shStrideB * bB + rowsM * shStrideA * aB) > 32768) {
-    cols = std::max(1, cols / 2);
+  if (!tile2d) {
+    while (cols > 1 && (cols * shStrideB * bB + rowsM * shStrideA * aB) > 32768) {
+      cols = std::max(1, cols / 2);
+    }
   }
 
   const int64_t nGroups = (a.n + cols - 1) / cols;
@@ -4746,6 +4767,9 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
   spec.cols = cols;
   spec.rowsM = rowsM;
   spec.mParallel = mParallel;
+  spec.tile2d = tile2d;
+  spec.regM = regM;
+  spec.regN = regN;
   spec.nGroups = nGroups;
   spec.mGroups = mGroups;
   spec.totalBlocks = totalBlocks;
@@ -4809,6 +4833,483 @@ bool planCudaSerialMatmulRange(const std::vector<kernelspec::RowDispatch>& membe
   return planCudaSerialMatmulCore(mm, epOut, rangePlan.kernel, stages, leftArgIdx, rightArgIdx, spec);
 }
 
+// Emit 2D register-tiled PTX for prefill SERIAL_FMA (M >= 16, N >= 64).
+// Each thread accumulates a regM x regN (4x4 or 2x4) FP32 tile in strictly ascending
+// k = 0..K-1 fma.rn.f32 order while staging K-slabs into double-buffered shared memory
+// via 8-lane-per-row 16-byte/8-byte cp.async loads (<= 36.9 KB shared memory).
+TritonIRModule emitCudaSerialMatmul2DPtx(const CudaSerialMatmulSpec& spec,
+                                         const kernelspec::DispatchKernel& kernel,
+                                         const kernelspec::KernelStages& stages,
+                                         const std::vector<int>& memberSlots,
+                                         const std::string& kernelPrefix,
+                                         bool fusedCast) {
+  const int aB = cudaSerialMatmulElemBytes(spec.leftType);
+  const int bB = cudaSerialMatmulElemBytes(spec.rightType);
+  const int cB = cudaSerialMatmulElemBytes(spec.storeOutType);
+  const int blockX = spec.warps * 32;
+  const int regM = spec.regM;
+  const int regN = spec.regN;
+  const int numAcc = regM * regN;
+  const bool both2B = (aB == 2 && bB == 2);
+  const bool kExactTile = (spec.k % spec.tileK) == 0;
+  const bool mExactRows = (spec.m % spec.rowsM) == 0;
+  const bool nExactCols = (spec.n % spec.cols) == 0;
+  const int sABytes = spec.rowsM * spec.shStrideA * aB;
+  const int sBBytes = spec.cols * spec.shStrideB * bB;
+  const bool useCpAsync = (spec.smVersion >= 80);
+  const bool useDoubleBuf = useCpAsync && (spec.k > spec.tileK) && (2 * (sABytes + sBBytes) <= 49152);
+  const int numStages = useDoubleBuf ? 2 : 1;
+  const int subVecBytesA = (spec.tileK / 8) * aB;
+  const int subVecBytesB = (spec.tileK / 8) * bB;
+  const bool strideAAligned = (subVecBytesA >= 4) && ((spec.aStrideM * aB) % subVecBytesA == 0) &&
+                              ((spec.aStrideBatch * aB) % subVecBytesA == 0);
+  const bool strideBAligned = (subVecBytesB >= 4) && ((spec.bStrideN * bB) % subVecBytesB == 0) &&
+                              ((spec.bStrideBatch * bB) % subVecBytesB == 0);
+  const bool vecFastA = kExactTile && strideAAligned && (subVecBytesA == 16 || subVecBytesA == 8);
+  const bool vecFastB = kExactTile && strideBAligned && (subVecBytesB == 16 || subVecBytesB == 8);
+  const int rowsPerPass = spec.warps * 4;
+  const int aPasses = spec.rowsM / rowsPerPass;
+  const int bPasses = spec.cols / rowsPerPass;
+  const std::string kName = kernelPrefix + (fusedCast ? "_s0_matmul_cast" : "_s0_matmul");
+
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 param_argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " param_nElem,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ") {\n"
+     << "  .shared .align 16 .b8 sA[" << (sABytes * numStages) << "];\n"
+     << "  .shared .align 16 .b8 sB[" << (sBBytes * numStages) << "];\n"
+     << "  .reg .pred %p_vecA, %p_vecB, %p_fullChunk, %p_doVec, %p_oob, %p_more;\n"
+     << "  .reg .pred %p_inM, %p_inN, %p_kLoop, %p_fullTile, %p_k4, %p_k1, %p_hasNext;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
+     << "  .reg .b32 %r_tid, %r_warp, %r_lane, %r_bid, %r_tmp, %r_bf;\n"
+     << "  .reg .b32 %r_subRow, %r_subLane, %r_wRow, %r_subBytesA, %r_subBytesB;\n"
+     << "  .reg .b32 %r_batch, %r_mGroup, %r_nGroup, %r_mBase, %r_nBase, %r_ty, %r_tx, %r_mThreadBase, %r_nThreadBase;\n"
+     << "  .reg .b32 %r_sArow, %r_sBcol, %r_K, %r_kBase, %r_kNext, %r_activeK, %r_k, %r_kOff, %r_kAbs, %r_kEnd, %r_j, %r_kj, %r_sj;\n"
+     << "  .reg .b32 %r_c, %r_colIdx, %r_rowIdx, %r_sA, %r_sB, %r_sRow, %r_s, %r_sAcur, %r_sBcur;\n"
+     << "  .reg .b32 %r_sAcomp, %r_sBcomp, %r_sAload, %r_sBload;\n"
+     << "  .reg .b32 %v0, %v1, %v2, %v3;\n";
+  if (both2B) {
+    os << "  .reg .b32 %va<" << (regM * 2) << ">, %vb<" << (regN * 2) << ">;\n"
+       << "  .reg .f32 %fa_lo<" << regM << ">, %fa_hi<" << regM << ">, %fb_lo<" << regN << ">, %fb_hi<" << regN << ">;\n";
+  } else {
+    for (int rm = 0; rm < regM; ++rm) {
+      os << "  .reg .f32 %fa" << rm << "_<4>;\n";
+    }
+    for (int rn = 0; rn < regN; ++rn) {
+      os << "  .reg .f32 %fb" << rn << "_<4>;\n";
+    }
+    os << "  .reg .f32 %fa_lo<" << regM << ">, %fb_lo<" << regN << ">;\n";
+  }
+  os << "  .reg .f32 %fa, %acc<" << numAcc << ">;\n"
+     << "  .reg .u64 %rd_tbl, %rd_A, %rd_B, %rd_C, %rd_aB, %rd_bB, %rd_cB, %rd_aBase, %rd_bBase, %rd_cRow, %rd_kOff, %rd_gRow, %rd_off, %rd_g, %rd_tmp;\n\n"
+     << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
+     << "  ld.global.u64 %rd_A, [%rd_tbl + " << (spec.leftArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_B, [%rd_tbl + " << (spec.rightArgIdx * 8) << "];\n"
+     << "  ld.global.u64 %rd_C, [%rd_tbl + " << (spec.outArgIdx * 8) << "];\n";
+
+  if (strideAAligned) {
+    os << "  and.b64 %rd_tmp, %rd_A, " << (subVecBytesA - 1) << ";\n"
+       << "  setp.eq.u64 %p_vecA, %rd_tmp, 0;\n";
+  } else {
+    os << "  setp.eq.u32 %p_vecA, 0, 1;\n";
+  }
+  if (strideBAligned) {
+    os << "  and.b64 %rd_tmp, %rd_B, " << (subVecBytesB - 1) << ";\n"
+       << "  setp.eq.u64 %p_vecB, %rd_tmp, 0;\n";
+  } else {
+    os << "  setp.eq.u32 %p_vecB, 0, 1;\n";
+  }
+
+  os << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  shr.u32 %r_warp, %r_tid, 5;\n"
+     << "  and.b32 %r_lane, %r_tid, 31;\n"
+     << "  shr.u32 %r_subRow, %r_lane, 3;\n"
+     << "  and.b32 %r_subLane, %r_lane, 7;\n"
+     << "  shl.b32 %r_tmp, %r_warp, 2;\n"
+     << "  add.u32 %r_wRow, %r_tmp, %r_subRow;\n"
+     << "  mul.lo.u32 %r_subBytesA, %r_subLane, " << subVecBytesA << ";\n"
+     << "  mul.lo.u32 %r_subBytesB, %r_subLane, " << subVecBytesB << ";\n"
+     << "  mov.u32 %r_bid, %ctaid.x;\n"
+     << "  mov.u32 %r_sA, sA;\n"
+     << "  mov.u32 %r_sB, sB;\n"
+     << "  mov.u32 %r_K, " << spec.k << ";\n";
+
+  if (spec.batch == 1) {
+    os << "  mov.u32 %r_batch, 0;\n";
+    if (spec.mGroups == 1) {
+      os << "  mov.u32 %r_mGroup, 0;\n"
+         << "  mov.u32 %r_nGroup, %r_bid;\n";
+    } else {
+      os << "  div.u32 %r_mGroup, %r_bid, " << spec.nGroups << ";\n"
+         << "  rem.u32 %r_nGroup, %r_bid, " << spec.nGroups << ";\n";
+    }
+  } else {
+    const int64_t mnGroups = spec.mGroups * spec.nGroups;
+    os << "  div.u32 %r_batch, %r_bid, " << mnGroups << ";\n"
+       << "  rem.u32 %r_tmp, %r_bid, " << mnGroups << ";\n"
+       << "  div.u32 %r_mGroup, %r_tmp, " << spec.nGroups << ";\n"
+       << "  rem.u32 %r_nGroup, %r_tmp, " << spec.nGroups << ";\n";
+  }
+  os << "  mul.lo.u32 %r_mBase, %r_mGroup, " << spec.rowsM << ";\n"
+     << "  mul.lo.u32 %r_nBase, %r_nGroup, " << spec.cols << ";\n";
+
+  if (spec.batch == 1) {
+    os << "  mov.u64 %rd_aB, %rd_A;\n"
+       << "  mov.u64 %rd_bB, %rd_B;\n"
+       << "  mov.u64 %rd_cB, %rd_C;\n";
+  } else {
+    os << "  cvt.u64.u32 %rd_tmp, %r_batch;\n"
+       << "  mad.lo.u64 %rd_aB, %rd_tmp, " << (spec.aStrideBatch * aB) << ", %rd_A;\n"
+       << "  mad.lo.u64 %rd_bB, %rd_tmp, " << (spec.bStrideBatch * bB) << ", %rd_B;\n"
+       << "  mad.lo.u64 %rd_cB, %rd_tmp, " << (spec.cStrideBatch * cB) << ", %rd_C;\n";
+  }
+  if (spec.mGroups == 1) {
+    os << "  mov.u64 %rd_aBase, %rd_aB;\n";
+  } else {
+    os << "  cvt.u64.u32 %rd_tmp, %r_mBase;\n"
+       << "  mad.lo.u64 %rd_aBase, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n";
+  }
+  os << "  cvt.u64.u32 %rd_tmp, %r_nBase;\n"
+     << "  mad.lo.u64 %rd_bBase, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_bB;\n";
+
+  os << "  shr.u32 %r_ty, %r_tid, 4;\n"
+     << "  and.b32 %r_tx, %r_tid, 15;\n"
+     << "  mad.lo.u32 %r_mThreadBase, %r_ty, " << regM << ", %r_mBase;\n"
+     << "  add.u32 %r_nThreadBase, %r_nBase, %r_tx;\n";
+  if (useDoubleBuf) {
+    os << "  mul.lo.u32 %r_sArow, %r_ty, " << (regM * spec.shStrideA * aB) << ";\n"
+       << "  mul.lo.u32 %r_sBcol, %r_tx, " << (spec.shStrideB * bB) << ";\n";
+  } else {
+    os << "  mad.lo.u32 %r_sArow, %r_ty, " << (regM * spec.shStrideA * aB) << ", %r_sA;\n"
+       << "  mad.lo.u32 %r_sBcol, %r_tx, " << (spec.shStrideB * bB) << ", %r_sB;\n";
+  }
+
+  for (int i = 0; i < numAcc; ++i) {
+    os << "  mov.f32 %acc" << i << ", 0f00000000;\n";
+  }
+
+  auto emitCpOrVecStore = [&](int vecBytes, bool streamingCg) {
+    if (useCpAsync) {
+      if (streamingCg && vecBytes == 16) {
+        os << "  cp.async.cg.shared.global [%r_s], [%rd_g], 16;\n";
+      } else {
+        os << "  cp.async.ca.shared.global [%r_s], [%rd_g], " << vecBytes << ";\n";
+      }
+    } else if (vecBytes == 16) {
+      os << "  ld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%rd_g];\n"
+         << "  st.shared.v4.u32 [%r_s], {%v0, %v1, %v2, %v3};\n";
+    } else {
+      os << "  ld.global.nc.v2.u32 {%v0, %v1}, [%rd_g];\n"
+         << "  st.shared.v2.u32 [%r_s], {%v0, %v1};\n";
+    }
+  };
+
+  auto emitLoad2D = [&](const char* kBaseReg, const char* sABaseReg, const char* sBBaseReg,
+                        const std::string& pfx) {
+    // Load A: [rowsM, tileK]
+    if (vecFastA) {
+      os << "  @!%p_vecA bra " << pfx << "_LA_GEN;\n"
+         << "  mul.wide.u32 %rd_kOff, " << kBaseReg << ", " << aB << ";\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_subBytesA;\n"
+         << "  add.u64 %rd_kOff, %rd_kOff, %rd_tmp;\n"
+         << "  add.u64 %rd_gRow, %rd_aBase, %rd_kOff;\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_wRow;\n"
+         << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_gRow;\n"
+         << "  add.u32 %r_sRow, " << sABaseReg << ", %r_subBytesA;\n"
+         << "  mad.lo.u32 %r_sRow, %r_wRow, " << (spec.shStrideA * aB) << ", %r_sRow;\n";
+      for (int p = 0; p < aPasses; ++p) {
+        const int rowOff = p * rowsPerPass;
+        if (!mExactRows) {
+          os << "  add.u32 %r_rowIdx, %r_mBase, %r_wRow;\n";
+          if (rowOff > 0) {
+            os << "  add.u32 %r_rowIdx, %r_rowIdx, " << rowOff << ";\n";
+          }
+          os << "  setp.ge.u32 %p_oob, %r_rowIdx, " << spec.m << ";\n"
+             << "  @%p_oob bra " << pfx << "_LA_F" << p << "_SKIP;\n";
+        }
+        if (rowOff == 0) {
+          os << "  mov.u64 %rd_g, %rd_gRow;\n"
+             << "  mov.u32 %r_s, %r_sRow;\n";
+        } else {
+          os << "  add.u64 %rd_g, %rd_gRow, " << (static_cast<int64_t>(rowOff) * spec.aStrideM * aB) << ";\n"
+             << "  add.u32 %r_s, %r_sRow, " << (rowOff * spec.shStrideA * aB) << ";\n";
+        }
+        emitCpOrVecStore(subVecBytesA, false);
+        if (!mExactRows) {
+          os << pfx << "_LA_F" << p << "_SKIP:\n";
+        }
+      }
+      os << "  bra " << pfx << "_LA_DONE;\n"
+         << pfx << "_LA_GEN:\n";
+    }
+    os << "  mov.u32 %r_c, %r_warp;\n"
+       << pfx << "_LA_LOOP:\n"
+       << "  setp.ge.u32 %p_inM, %r_c, " << spec.rowsM << ";\n"
+       << "  @%p_inM bra " << pfx << "_LA_DONE;\n"
+       << "  add.u32 %r_rowIdx, %r_mBase, %r_c;\n"
+       << "  setp.ge.u32 %p_oob, %r_rowIdx, " << spec.m << ";\n"
+       << "  @%p_oob bra " << pfx << "_LA_NEXT;\n"
+       << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
+       << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.aStrideM * aB) << ", %rd_aB;\n"
+       << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideA * aB) << ", " << sABaseReg << ";\n";
+    emitPtxWarpLoadRow(os, spec.leftType, spec.tileK, kBaseReg, "%rd_gRow", "%r_sRow", "%p_vecA",
+                       pfx + "_LA", useCpAsync, false);
+    os << pfx << "_LA_NEXT:\n"
+       << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+       << "  bra " << pfx << "_LA_LOOP;\n"
+       << pfx << "_LA_DONE:\n";
+
+    // Load B: [cols, tileK]
+    if (vecFastB) {
+      os << "  @!%p_vecB bra " << pfx << "_LB_GEN;\n"
+         << "  mul.wide.u32 %rd_kOff, " << kBaseReg << ", " << bB << ";\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_subBytesB;\n"
+         << "  add.u64 %rd_kOff, %rd_kOff, %rd_tmp;\n"
+         << "  add.u64 %rd_gRow, %rd_bBase, %rd_kOff;\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_wRow;\n"
+         << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_gRow;\n"
+         << "  add.u32 %r_sRow, " << sBBaseReg << ", %r_subBytesB;\n"
+         << "  mad.lo.u32 %r_sRow, %r_wRow, " << (spec.shStrideB * bB) << ", %r_sRow;\n";
+      for (int p = 0; p < bPasses; ++p) {
+        const int colOff = p * rowsPerPass;
+        if (!nExactCols) {
+          os << "  add.u32 %r_colIdx, %r_nBase, %r_wRow;\n";
+          if (colOff > 0) {
+            os << "  add.u32 %r_colIdx, %r_colIdx, " << colOff << ";\n";
+          }
+          os << "  setp.ge.u32 %p_oob, %r_colIdx, " << spec.n << ";\n"
+             << "  @%p_oob bra " << pfx << "_LB_F" << p << "_SKIP;\n";
+        }
+        if (colOff == 0) {
+          os << "  mov.u64 %rd_g, %rd_gRow;\n"
+             << "  mov.u32 %r_s, %r_sRow;\n";
+        } else {
+          os << "  add.u64 %rd_g, %rd_gRow, " << (static_cast<int64_t>(colOff) * spec.bStrideN * bB) << ";\n"
+             << "  add.u32 %r_s, %r_sRow, " << (colOff * spec.shStrideB * bB) << ";\n";
+        }
+        emitCpOrVecStore(subVecBytesB, true);
+        if (!nExactCols) {
+          os << pfx << "_LB_F" << p << "_SKIP:\n";
+        }
+      }
+      os << "  bra " << pfx << "_LB_DONE;\n"
+         << pfx << "_LB_GEN:\n";
+    }
+    os << "  mov.u32 %r_c, %r_warp;\n"
+       << pfx << "_LB_LOOP:\n"
+       << "  setp.ge.u32 %p_inN, %r_c, " << spec.cols << ";\n"
+       << "  @%p_inN bra " << pfx << "_LB_DONE;\n"
+       << "  add.u32 %r_colIdx, %r_nBase, %r_c;\n"
+       << "  setp.ge.u32 %p_oob, %r_colIdx, " << spec.n << ";\n"
+       << "  @%p_oob bra " << pfx << "_LB_NEXT;\n"
+       << "  cvt.u64.u32 %rd_tmp, %r_colIdx;\n"
+       << "  mad.lo.u64 %rd_gRow, %rd_tmp, " << (spec.bStrideN * bB) << ", %rd_bB;\n"
+       << "  mad.lo.u32 %r_sRow, %r_c, " << (spec.shStrideB * bB) << ", " << sBBaseReg << ";\n";
+    emitPtxWarpLoadRow(os, spec.rightType, spec.tileK, kBaseReg, "%rd_gRow", "%r_sRow", "%p_vecB",
+                       pfx + "_LB", useCpAsync, true);
+    os << pfx << "_LB_NEXT:\n"
+       << "  add.u32 %r_c, %r_c, " << spec.warps << ";\n"
+       << "  bra " << pfx << "_LB_LOOP;\n"
+       << pfx << "_LB_DONE:\n";
+    if (useCpAsync) {
+      os << "  cp.async.commit_group;\n";
+    }
+  };
+
+  os << "  mov.u32 %r_kBase, 0;\n";
+  if (useDoubleBuf) {
+    os << "  mov.u32 %r_sAcomp, %r_sA;\n"
+       << "  mov.u32 %r_sBcomp, %r_sB;\n"
+       << "  add.u32 %r_sAload, %r_sA, " << sABytes << ";\n"
+       << "  add.u32 %r_sBload, %r_sB, " << sBBytes << ";\n";
+    emitLoad2D("%r_kBase", "%r_sAcomp", "%r_sBcomp", "PRO");
+    os << "K_LOOP:\n"
+       << "  add.u32 %r_kNext, %r_kBase, " << spec.tileK << ";\n"
+       << "  setp.lt.u32 %p_hasNext, %r_kNext, %r_K;\n"
+       << "  @!%p_hasNext bra WAIT_LAST;\n";
+    emitLoad2D("%r_kNext", "%r_sAload", "%r_sBload", "PF");
+    os << "  cp.async.wait_group 1;\n"
+       << "  bra SYNC_COMP;\n"
+       << "WAIT_LAST:\n"
+       << "  cp.async.wait_group 0;\n"
+       << "SYNC_COMP:\n";
+  } else {
+    os << "K_LOOP:\n"
+       << "  setp.ge.u32 %p_kLoop, %r_kBase, %r_K;\n"
+       << "  @%p_kLoop bra K_DONE;\n";
+    emitLoad2D("%r_kBase", "%r_sA", "%r_sB", "S0");
+    if (useCpAsync) {
+      os << "  cp.async.wait_group 0;\n";
+    }
+  }
+  os << "  bar.sync 0;\n"
+     << "  mov.u32 %r_k, 0;\n";
+  if (useDoubleBuf) {
+    os << "  add.u32 %r_sAcur, %r_sAcomp, %r_sArow;\n"
+       << "  add.u32 %r_sBcur, %r_sBcomp, %r_sBcol;\n";
+  } else {
+    os << "  mov.u32 %r_sAcur, %r_sArow;\n"
+       << "  mov.u32 %r_sBcur, %r_sBcol;\n";
+  }
+  if (!kExactTile) {
+    os << "  sub.u32 %r_activeK, %r_K, %r_kBase;\n"
+       << "  min.u32 %r_activeK, %r_activeK, " << spec.tileK << ";\n"
+       << "  setp.eq.u32 %p_fullTile, %r_activeK, " << spec.tileK << ";\n"
+       << "  @!%p_fullTile bra ACC_TAIL;\n";
+  }
+
+  os << "ACC_UNROLL:\n";
+  if (both2B) {
+    for (int rm = 0; rm < regM; ++rm) {
+      os << "  ld.shared.v2.u32 {%va" << (rm * 2) << ", %va" << (rm * 2 + 1)
+         << "}, [%r_sAcur + " << (rm * spec.shStrideA * aB) << "];\n";
+    }
+    for (int rn = 0; rn < regN; ++rn) {
+      os << "  ld.shared.v2.u32 {%vb" << (rn * 2) << ", %vb" << (rn * 2 + 1)
+         << "}, [%r_sBcur + " << (rn * 16 * spec.shStrideB * bB) << "];\n";
+    }
+    for (int u = 0; u < 2; ++u) {
+      for (int rm = 0; rm < regM; ++rm) {
+        const std::string vaReg = "%va" + std::to_string(rm * 2 + u);
+        const std::string loReg = "%fa_lo" + std::to_string(rm);
+        const std::string hiReg = "%fa_hi" + std::to_string(rm);
+        emitPtxUnpack2ToF32(os, spec.leftType, vaReg.c_str(), loReg.c_str(), hiReg.c_str());
+      }
+      for (int rn = 0; rn < regN; ++rn) {
+        const std::string vbReg = "%vb" + std::to_string(rn * 2 + u);
+        const std::string loReg = "%fb_lo" + std::to_string(rn);
+        const std::string hiReg = "%fb_hi" + std::to_string(rn);
+        emitPtxUnpack2ToF32(os, spec.rightType, vbReg.c_str(), loReg.c_str(), hiReg.c_str());
+      }
+      for (int rm = 0; rm < regM; ++rm) {
+        for (int rn = 0; rn < regN; ++rn) {
+          os << "  fma.rn.f32 %acc" << (rm * regN + rn) << ", %fa_lo" << rm << ", %fb_lo" << rn
+             << ", %acc" << (rm * regN + rn) << ";\n";
+        }
+      }
+      for (int rm = 0; rm < regM; ++rm) {
+        for (int rn = 0; rn < regN; ++rn) {
+          os << "  fma.rn.f32 %acc" << (rm * regN + rn) << ", %fa_hi" << rm << ", %fb_hi" << rn
+             << ", %acc" << (rm * regN + rn) << ";\n";
+        }
+      }
+    }
+  } else {
+    for (int rm = 0; rm < regM; ++rm) {
+      const std::string pfxA = "%fa" + std::to_string(rm) + "_";
+      emitPtxLoadShared4ToF32(os, spec.leftType, pfxA.c_str(), "%r_sAcur", rm * spec.shStrideA * aB);
+    }
+    for (int rn = 0; rn < regN; ++rn) {
+      const std::string pfxB = "%fb" + std::to_string(rn) + "_";
+      emitPtxLoadShared4ToF32(os, spec.rightType, pfxB.c_str(), "%r_sBcur", rn * 16 * spec.shStrideB * bB);
+    }
+    for (int u = 0; u < 4; ++u) {
+      for (int rm = 0; rm < regM; ++rm) {
+        for (int rn = 0; rn < regN; ++rn) {
+          os << "  fma.rn.f32 %acc" << (rm * regN + rn) << ", %fa" << rm << "_" << u
+             << ", %fb" << rn << "_" << u << ", %acc" << (rm * regN + rn) << ";\n";
+        }
+      }
+    }
+  }
+  os << "  add.u32 %r_sAcur, %r_sAcur, " << (4 * aB) << ";\n"
+     << "  add.u32 %r_sBcur, %r_sBcur, " << (4 * bB) << ";\n"
+     << "  add.u32 %r_k, %r_k, 4;\n"
+     << "  setp.lt.u32 %p_k4, %r_k, " << spec.tileK << ";\n"
+     << "  @%p_k4 bra ACC_UNROLL;\n";
+
+  if (!kExactTile) {
+    os << "  bra ACC_DONE;\n"
+       << "ACC_TAIL:\n"
+       << "  setp.ge.u32 %p_k1, %r_k, %r_activeK;\n"
+       << "  @%p_k1 bra ACC_DONE;\n";
+    for (int rm = 0; rm < regM; ++rm) {
+      const std::string dst = "%fa_lo" + std::to_string(rm);
+      emitPtxLoadSharedToF32(os, spec.leftType, dst.c_str(), "%r_sAcur", rm * spec.shStrideA * aB);
+    }
+    for (int rn = 0; rn < regN; ++rn) {
+      const std::string dst = "%fb_lo" + std::to_string(rn);
+      emitPtxLoadSharedToF32(os, spec.rightType, dst.c_str(), "%r_sBcur", rn * 16 * spec.shStrideB * bB);
+    }
+    for (int rm = 0; rm < regM; ++rm) {
+      for (int rn = 0; rn < regN; ++rn) {
+        os << "  fma.rn.f32 %acc" << (rm * regN + rn) << ", %fa_lo" << rm << ", %fb_lo" << rn
+           << ", %acc" << (rm * regN + rn) << ";\n";
+      }
+    }
+    os << "  add.u32 %r_sAcur, %r_sAcur, " << aB << ";\n"
+       << "  add.u32 %r_sBcur, %r_sBcur, " << bB << ";\n"
+       << "  add.u32 %r_k, %r_k, 1;\n"
+       << "  bra ACC_TAIL;\n";
+  }
+  os << "ACC_DONE:\n";
+
+  if (useDoubleBuf) {
+    os << "  @!%p_hasNext bra K_DONE;\n"
+       << "  bar.sync 0;\n"
+       << "  mov.u32 %r_tmp, %r_sAcomp;\n"
+       << "  mov.u32 %r_sAcomp, %r_sAload;\n"
+       << "  mov.u32 %r_sAload, %r_tmp;\n"
+       << "  mov.u32 %r_tmp, %r_sBcomp;\n"
+       << "  mov.u32 %r_sBcomp, %r_sBload;\n"
+       << "  mov.u32 %r_sBload, %r_tmp;\n"
+       << "  mov.u32 %r_kBase, %r_kNext;\n"
+       << "  bra K_LOOP;\n";
+  } else {
+    os << "  bar.sync 0;\n"
+       << "  add.u32 %r_kBase, %r_kBase, " << spec.tileK << ";\n"
+       << "  bra K_LOOP;\n";
+  }
+
+  os << "K_DONE:\n";
+  for (int rm = 0; rm < regM; ++rm) {
+    os << "  add.u32 %r_rowIdx, %r_mThreadBase, " << rm << ";\n"
+       << "  setp.ge.u32 %p_inM, %r_rowIdx, " << spec.m << ";\n"
+       << "  @%p_inM bra ST_R" << rm << "_DONE;\n"
+       << "  cvt.u64.u32 %rd_tmp, %r_rowIdx;\n"
+       << "  mad.lo.u64 %rd_cRow, %rd_tmp, " << (spec.cStrideM * cB) << ", %rd_cB;\n";
+    for (int rn = 0; rn < regN; ++rn) {
+      os << "  add.u32 %r_colIdx, %r_nThreadBase, " << (rn * 16) << ";\n"
+         << "  setp.ge.u32 %p_inN, %r_colIdx, " << spec.n << ";\n"
+         << "  @%p_inN bra ST_R" << rm << "_C" << rn << "_SKIP;\n"
+         << "  mul.wide.u32 %rd_off, %r_colIdx, " << cB << ";\n"
+         << "  add.u64 %rd_g, %rd_cRow, %rd_off;\n";
+      const std::string accName = "%acc" + std::to_string(rm * regN + rn);
+      emitPtxCastAndStoreGlobalFromF32(os, spec.matmulOutType, spec.storeOutType, "%rd_g", accName.c_str());
+      os << "ST_R" << rm << "_C" << rn << "_SKIP:\n";
+    }
+    os << "ST_R" << rm << "_DONE:\n";
+  }
+  os << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = spec.warps;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.totalBlocks);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
 // Coalesced shared-memory K-slab PTX emitter for CUDA SERIAL_FMA matmuls (and
 // fused [matmul, cast] ranges) when B is stored K-contiguous (stride(K) == 1,
 // stride(N) > 1), matching Vulkan's VulkanCoalescedMatmulToSpirv and native
@@ -4821,6 +5322,9 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
                                        const std::vector<int>& memberSlots,
                                        const std::string& kernelPrefix,
                                        bool fusedCast) {
+  if (spec.tile2d) {
+    return emitCudaSerialMatmul2DPtx(spec, kernel, stages, memberSlots, kernelPrefix, fusedCast);
+  }
   const int aB = cudaSerialMatmulElemBytes(spec.leftType);
   const int bB = cudaSerialMatmulElemBytes(spec.rightType);
   const int cB = cudaSerialMatmulElemBytes(spec.storeOutType);

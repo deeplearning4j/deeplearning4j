@@ -734,7 +734,13 @@ public class TestReproducibleMmul extends BaseNd4jTestWithBackends {
                 new DataType[]{DataType.BFLOAT16, DataType.FLOAT});
         return configs().flatMap(backend -> storage.stream()
                 .flatMap(types -> Stream.of(512, 5120, 5124)
-                        .flatMap(k -> Stream.of(new int[]{1, 48}, new int[]{5, 40}, new int[]{64, 48}, new int[]{64, 1024})
+                        .flatMap(k -> Stream.of(
+                                new int[]{1, 48},
+                                new int[]{5, 40},
+                                new int[]{32, 67},
+                                new int[]{64, 48},
+                                new int[]{64, 1024},
+                                new int[]{128, 128})
                                 .map(rn -> Arguments.of(backend.get()[0], types[0], types[1], k, rn[0], rn[1])))));
     }
 

@@ -217,6 +217,12 @@ int getEnvVariable(const std::string& varName, int defaultValue);
 #define BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED getEnvVariable("BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED", 128)
 #define SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED getEnvVariable("SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED", 17408)
 
+// High-M 2D register-tiled ordered-FMA operand staging: 64 M rows x (32 K + 1 bank pad)
+// plus 64 N cols x (32 K + 1 bank pad) in FP32 accumulators (4224 * 4 = 16896 bytes).
+#define GRID_SIZE_MATMUL_SERIAL_FMA_TILED_2D getEnvVariable("GRID_SIZE_MATMUL_SERIAL_FMA_TILED_2D", 4096)
+#define BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED_2D getEnvVariable("BLOCK_SIZE_MATMUL_SERIAL_FMA_TILED_2D", 256)
+#define SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED_2D getEnvVariable("SHARED_MEM_SIZE_MATMUL_SERIAL_FMA_TILED_2D", 16896)
+
 // Mixed GEMV (MmulHelper): one warp per depth-major row, in small blocks so that a few hundred
 // rows still reach every SM; row-major W in tiles of 32 rows whose block's warps split the depth.
 // Blocks are whole warps; the column kernel's shared memory is one sum per thread.
