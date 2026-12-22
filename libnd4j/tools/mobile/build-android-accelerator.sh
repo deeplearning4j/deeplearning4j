@@ -591,7 +591,7 @@ if [[ "$SKIP_NATIVE" != "1" ]]; then
     if [[ "$SDX_VARIANT" == "tensor-g3" ]]; then
         NATIVE_ARGS+=(--helpers nnapi,armcompute)
     elif [[ "$SDX_VARIANT" == "vulkan" ]]; then
-        NATIVE_ARGS+=(--helpers mlir)
+        NATIVE_ARGS+=(--mlir ON)
     fi
     if [[ -n "${SDX_DATATYPES:-}" ]]; then
         NATIVE_ARGS+=(--datatypes "$SDX_DATATYPES")
