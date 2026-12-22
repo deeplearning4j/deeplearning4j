@@ -98,6 +98,12 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
                                                    int64_t& outRecurGridX,
                                                    int64_t& outRecurBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
+                                       const kernelspec::DeviceProfile& device,
+                                       int32_t outParams[12],
+                                       int64_t& outGridX,
+                                       int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -2792,24 +2798,42 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   offsetTable.sources = std::move(argumentOffsetSources);
   offsetTables_.push_back(std::move(offsetTable));
 
+  int32_t stftParams[12] = {};
+  int64_t stftGridX = 0;
+  int64_t stftBlockSize = 0;
+  const bool fusedStft =
+      planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
+  int stftParamsStagedIndex = -1;
+  if (fusedStft) {
+    std::vector<uint8_t> paramBytes(sizeof(stftParams), 0);
+    std::memcpy(paramBytes.data(), stftParams, sizeof(stftParams));
+    stftParamsStagedIndex = allocateStagedBuffer(std::move(paramBytes));
+    if (stftParamsStagedIndex < 0) {
+      return fail("stft parameter table allocation failed: " + lastRecordFailureReason_);
+    }
+  }
+
   // Stage scratch: recorder-owned device intermediates the stages exchange,
-  // allocated once for the program.
-  std::vector<int> scratchIndices(stages.scratch.size(), -1);
-  std::vector<std::string> scratchTypes(stages.scratch.size());
-  scratchBindings_.reserve(scratchBindings_.size() + stages.scratch.size());
-  for (size_t b = 0; b < stages.scratch.size(); ++b) {
-    const kernelspec::KernelScratch& scratch = stages.scratch[b];
-    const std::string element = elementOf(scratch.type);
-    if (element.empty() || scratch.elements < 0)
-      return reject("Vulkan stores no " + DataTypeUtils::asString(scratch.type) + " scratch of " +
-                    std::to_string(scratch.elements) + " elements");
-    scratchTypes[b] = mlirContiguousMemrefBody({scratch.elements}, element);
-    if (scratch.elements == 0) continue;
-    const VkDeviceSize bytes =
-        static_cast<VkDeviceSize>(scratch.elements) * static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(scratch.type));
-    scratchIndices[b] = allocateScratchBuffer(bytes, /*readBeforeWrite=*/false);
-    if (scratchIndices[b] < 0) return fail("scratch " + std::to_string(b) + " allocation failed: " +
-                                           lastRecordFailureReason_);
+  // allocated once for the program. Fused single-dispatch STFT needs zero
+  // ROW_GRAPH intermediate scratch buffers.
+  std::vector<int> scratchIndices(fusedStft ? 0 : stages.scratch.size(), -1);
+  std::vector<std::string> scratchTypes(fusedStft ? 0 : stages.scratch.size());
+  if (!fusedStft) {
+    scratchBindings_.reserve(scratchBindings_.size() + stages.scratch.size());
+    for (size_t b = 0; b < stages.scratch.size(); ++b) {
+      const kernelspec::KernelScratch& scratch = stages.scratch[b];
+      const std::string element = elementOf(scratch.type);
+      if (element.empty() || scratch.elements < 0)
+        return reject("Vulkan stores no " + DataTypeUtils::asString(scratch.type) + " scratch of " +
+                      std::to_string(scratch.elements) + " elements");
+      scratchTypes[b] = mlirContiguousMemrefBody({scratch.elements}, element);
+      if (scratch.elements == 0) continue;
+      const VkDeviceSize bytes =
+          static_cast<VkDeviceSize>(scratch.elements) * static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(scratch.type));
+      scratchIndices[b] = allocateScratchBuffer(bytes, /*readBeforeWrite=*/false);
+      if (scratchIndices[b] < 0) return fail("scratch " + std::to_string(b) + " allocation failed: " +
+                                             lastRecordFailureReason_);
+    }
   }
 
   // ADR-0144/G1: a compaction dispatch's true-count scratch element
@@ -2820,7 +2844,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // scratchBase offset applies. VulkanCompactionCountReader
   // (VulkanGraphBackend.cpp) reads this back post-replay through
   // compactionTotalScratchForSlot().
-  if (dispatch.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+  if (!fusedStft && dispatch.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
     const kernelspec::CompactionTotalScratch total = kernelspec::compactionTotalScratch(dispatch.compaction);
     if (total.valid && total.buffer >= 0 && static_cast<size_t>(total.buffer) < scratchIndices.size() &&
         scratchIndices[static_cast<size_t>(total.buffer)] >= 0) {
@@ -2841,18 +2865,22 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // from a cache tier emits nothing. With the scope open the last stage's lowering leaves the witness to the publish
   // after the loop, which knows every stage's tier (EmissionEvidence.h).
   kernelspec::LaneEmittedWitnessScope witnessScope;
-  std::vector<std::string> stageTiers(stages.stages.size());
+  std::vector<std::string> stageTiers(fusedStft ? 1 : stages.stages.size());
   bool reusedAnyStage = false;
   std::vector<size_t> launchOrder;
-  const std::string launchFailure = kernelspec::stageLaunchOrder(stages, launchOrder);
-  if (!launchFailure.empty()) return fail(launchFailure);
+  if (fusedStft) {
+    launchOrder = {0};
+  } else {
+    const std::string launchFailure = kernelspec::stageLaunchOrder(stages, launchOrder);
+    if (!launchFailure.empty()) return fail(launchFailure);
+  }
   VulkanCausalConv1dPlan causalConvPlan;
-  const bool fusedCausalConv = planVulkanCausalConv1d(dispatch, stages, device, causalConvPlan);
+  const bool fusedCausalConv = !fusedStft && planVulkanCausalConv1d(dispatch, stages, device, causalConvPlan);
   if (fusedCausalConv) {
     launchOrder = {0};
     stageTiers.assign(1, std::string());
   }
-  std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
+  std::vector<uint8_t> stageDigested(fusedStft ? 1 : stages.stages.size(), 0);
   // Memoize per-unique-stage compiled pipeline and projected bindings across
   // launchOrder so repeated ROW_GRAPH loop stages (e.g. skipgram/cbow) encode
   // the carrier and acquire the pipeline once per unique stage instead of once
@@ -2869,12 +2897,87 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   const auto tAfterBind = timingDiag ? RecClock::now() : RecClock::time_point{};
   double opCanonUs = 0.0;
   double opStageUs = 0.0;
-  std::vector<PreparedStage> preparedStages(stages.stages.size());
+  std::vector<PreparedStage> preparedStages(fusedStft ? 1 : stages.stages.size());
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
   bool recordedAnyStage = false;
   for (size_t entry = 0; entry < launchOrder.size(); ++entry) {
     const size_t s = launchOrder[entry];
+    if (fusedStft && s == 0) {
+      std::vector<OperandBinding*> stftOperands = arguments;
+      stftOperands.push_back(&stagedBuffers_[static_cast<size_t>(stftParamsStagedIndex)].operand);
+      stftOperands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
+      std::vector<uint8_t> stftWrites = argumentWrites;
+      stftWrites.push_back(0);
+      stftWrites.push_back(0);
+
+      kernelspec::SlotDescriptor stftCarrier = carried;
+      const size_t nIn = stftCarrier.inputs.size();
+      const LongType canonFrame = nIn > 2 ? 16 : 256;
+      const bool onesided = stftCarrier.iArgs.empty() ? true : (stftCarrier.iArgs[0] != 0);
+      const LongType canonBins = onesided ? (canonFrame / 2 + 1) : canonFrame;
+      stftCarrier.inputs[0].shape = {1, canonFrame};
+      stftCarrier.inputs[0].strides = {canonFrame, 1};
+      stftCarrier.inputs[0].order = 'c';
+      stftCarrier.inputs[1].shape = {1};
+      stftCarrier.inputs[1].strides = {1};
+      stftCarrier.inputs[1].order = 'c';
+      if (nIn > 2) {
+        stftCarrier.inputs[2].shape = {canonFrame};
+        stftCarrier.inputs[2].strides = {1};
+        stftCarrier.inputs[2].order = 'c';
+      }
+      if (nIn > 3) {
+        stftCarrier.inputs[3].shape = {1};
+        stftCarrier.inputs[3].strides = {1};
+        stftCarrier.inputs[3].order = 'c';
+      }
+      for (auto& inp : stftCarrier.inputs) {
+        inp.valuesKnown = false;
+        inp.values.clear();
+        inp.keyedRangeKnown = false;
+        inp.keyedMin = 0;
+        inp.keyedMax = 0;
+      }
+      stftCarrier.outputs[0].shape = {1, 1, canonBins, 2};
+      stftCarrier.outputs[0].strides = {canonBins * 2, canonBins * 2, 2, 1};
+      stftCarrier.outputs[0].order = 'c';
+
+      std::vector<std::string> stftCarrierTypes;
+      stftCarrierTypes.reserve(stftOperands.size());
+      for (const auto& inp : dispatch.slot.inputs) {
+        stftCarrierTypes.push_back(mlirContiguousMemrefBody({1}, elementOf(inp.type)));
+      }
+      for (const auto& out : dispatch.slot.outputs) {
+        stftCarrierTypes.push_back(mlirContiguousMemrefBody({1}, elementOf(out.type)));
+      }
+      stftCarrierTypes.push_back(mlirContiguousMemrefBody({12}, "i32"));
+      stftCarrierTypes.push_back(offsetTableType);
+
+      const std::string stftEncoded = vulkanEncodeSlotDescriptor(stftCarrier);
+      const std::string stftMod = kernelspec::spirvRowDispatchCarrier(stftCarrierTypes, stftEncoded, 1000);
+      if (stftMod.empty()) return fail("stft fused kernel has empty carrier");
+      const auto tStage0 = timingDiag ? RecClock::now() : RecClock::time_point{};
+      declaredDispatchWrites_ = &stftWrites;
+      VulkanResolvedPipeline compiled;
+      const bool ok = recordCarrierStageDispatch(
+          "stage 0 stft_fused", "rowdispatch:stft:fused", stftMod,
+          static_cast<uint32_t>(stftGridX), 1u, stftOperands, 1u, &compiled);
+      declaredDispatchWrites_ = nullptr;
+      if (timingDiag) {
+        opStageUs += std::chrono::duration<double, std::micro>(RecClock::now() - tStage0).count();
+      }
+      if (!ok) return fail(lastRecordFailureReason_);
+      if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+      const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+      programArtifact.update(part.data(), part.size());
+      stageDigested[0] = 1;
+      stageTiers[0] = compiled.cacheTier;
+      reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+      reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      recordedAnyStage = true;
+      continue;
+    }
     const kernelspec::KernelStage& stage = stages.stages[s];
     // A stage of no rows writes no element (an empty output of a multi-output program) and opens no kernel
     // (SpirvSimtLane::beginKernel), so it records no dispatch: the lane's own emission probe skips it and the JIT

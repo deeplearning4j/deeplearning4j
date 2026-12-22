@@ -1069,6 +1069,11 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
             seg.exec, lowering.backend->name(), segShapeKey,
             seg.def.startSlot, seg.def.endSlot);
       }
+      if (seg.exec.segPhase.isSealed()) {
+        seg.resolvedDispatchFingerprint =
+            sd::config::DispatchEpoch::getInstance().fingerprint();
+        seg.resolvedExecutionMode = graphExecutionMode_;
+      }
       DSP_DIAG(COMPILE,
                "platformPrecompileSegments: seg[%d-%d] compiled by %s",
                seg.def.startSlot, seg.def.endSlot, lowering.backend->name());

@@ -9732,6 +9732,256 @@ class VulkanCachedRowDispatchPattern final
   }
 };
 
+/// Wave 14: 1-dispatch dynamic-extent SPIR-V lowering for `stft` (`ROW_GRAPH`).
+/// Replaces the unrolled ~375-dispatch frame-loop ROW_GRAPH with a single
+/// workgroup-parallel compute kernel reading runtime extents/strides from a
+/// 12-word `i32` parameter table so every signal length / frame count / frame
+/// length shares one compiled SPIR-V pipeline with zero scratch buffers.
+class VulkanFusedStftToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanFusedStftToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() != 1000) return mlir::failure();
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr) return mlir::failure();
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::ROW_GRAPH ||
+        d.row == nullptr || d.row->composite == nullptr || d.slot.opName != "stft") {
+      return mlir::failure();
+    }
+    const size_t numInputs = d.slot.inputs.size();
+    const size_t numOutputs = d.slot.outputs.size();
+    if (numInputs < 2 || numInputs > 4 || numOutputs != 1) return mlir::failure();
+    if (func.getNumArguments() != numInputs + numOutputs + 2) return mlir::failure();
+
+    auto check1D = [](mlir::Value v) -> mlir::MemRefType {
+      auto mt = llvm::dyn_cast<mlir::MemRefType>(v.getType());
+      return (mt && mt.getRank() == 1) ? mt : mlir::MemRefType{};
+    };
+    mlir::Value sigMem = func.getArgument(0);
+    mlir::Value stepMem = func.getArgument(1);
+    const bool hasWindow = numInputs > 2;
+    mlir::Value winMem = hasWindow ? func.getArgument(2) : mlir::Value();
+    mlir::Value outMem = func.getArgument(static_cast<unsigned>(numInputs));
+    mlir::Value paramsMem = func.getArgument(static_cast<unsigned>(numInputs + numOutputs));
+    mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numInputs + numOutputs + 1));
+
+    auto sigTy = check1D(sigMem);
+    auto stepTy = check1D(stepMem);
+    auto outTy = check1D(outMem);
+    auto paramsTy = check1D(paramsMem);
+    auto offsetsTy = check1D(offsetsMem);
+    if (!sigTy || !stepTy || !outTy || !paramsTy || !offsetsTy) return mlir::failure();
+    if (!paramsTy.getElementType().isInteger(32) || !offsetsTy.getElementType().isInteger(64)) {
+      return mlir::failure();
+    }
+    if (!(stepTy.getElementType().isInteger(32) || stepTy.getElementType().isInteger(64))) {
+      return mlir::failure();
+    }
+    auto workTy = llvm::dyn_cast<mlir::FloatType>(sigTy.getElementType());
+    auto outElemTy = llvm::dyn_cast<mlir::FloatType>(outTy.getElementType());
+    if (!workTy || !outElemTy) return mlir::failure();
+    if (!(workTy.isF32() || (workTy.isF16() && d.slot.device.fp16) ||
+          (workTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
+      return mlir::failure();
+    }
+    if (!(outElemTy.isF32() || (outElemTy.isF16() && d.slot.device.fp16) ||
+          (outElemTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
+      return mlir::failure();
+    }
+    mlir::FloatType winElemTy;
+    if (hasWindow) {
+      auto winTy = check1D(winMem);
+      if (!winTy) return mlir::failure();
+      winElemTy = llvm::dyn_cast<mlir::FloatType>(winTy.getElementType());
+      if (!winElemTy) return mlir::failure();
+      if (!(winElemTy.isF32() || (winElemTy.isF16() && d.slot.device.fp16) ||
+            (winElemTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
+        return mlir::failure();
+      }
+    }
+
+    const int64_t maxWg = d.slot.device.maxWorkgroupSize;
+    if (maxWg > 0 && maxWg < 64) return mlir::failure();
+    const int64_t blockSize = (maxWg > 0 && maxWg < 128) ? 64 : 128;
+
+    rewriter.setInsertionPoint(op);
+    const mlir::Location loc = op.getLoc();
+    const mlir::Location exactLoc = kernelspec::spirvSeparatelyRoundedLoc(loc);
+    const mlir::IndexType idxTy = rewriter.getIndexType();
+    const mlir::IntegerType i32Ty = rewriter.getI32Type();
+    const mlir::IntegerType i64Ty = rewriter.getI64Type();
+    const mlir::FloatType f32Ty = rewriter.getF32Type();
+    const mlir::FloatType f64Ty = rewriter.getF64Type();
+
+    auto idxConst = [&](int64_t v) { return kernelspec::spirvIdxConst(rewriter, loc, v); };
+    auto loadParam = [&](int64_t idx) -> mlir::Value {
+      mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, paramsMem, mlir::ValueRange{idxConst(idx)});
+      return rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, raw);
+    };
+    auto loadArgOffset = [&](int64_t argOrdinal) -> mlir::Value {
+      mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, offsetsMem, mlir::ValueRange{idxConst(argOrdinal)});
+      return rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, raw);
+    };
+    auto castFloat = [&](mlir::Value v, mlir::FloatType dst) -> mlir::Value {
+      return v.getType() == dst ? v : kernelspec::convertFloat(rewriter, exactLoc, v, dst);
+    };
+    auto addIdx = [&](mlir::Value a, mlir::Value b) -> mlir::Value {
+      return rewriter.create<mlir::arith::AddIOp>(loc, a, b);
+    };
+    auto mulIdx = [&](mlir::Value a, mlir::Value b) -> mlir::Value {
+      return rewriter.create<mlir::arith::MulIOp>(loc, a, b);
+    };
+
+    // Feed a non-constant gridX into gpu.launch so FoldLaunchArguments never folds block_id.x / gridDim.x.
+    const mlir::Value hostTotalBins = loadParam(11);
+    const mlir::Value hostRowGroups = rewriter.create<mlir::arith::DivUIOp>(
+        loc, addIdx(hostTotalBins, idxConst(blockSize - 1)), idxConst(blockSize));
+    mlir::gpu::LaunchOp launch =
+        kernelspec::spirvCreateGpuLaunch(rewriter, loc, hostRowGroups, blockSize);
+    mlir::Block& body = launch.getBody().front();
+    rewriter.setInsertionPointToStart(&body);
+
+    const mlir::Value numFrames = loadParam(1);
+    const mlir::Value numBins = loadParam(2);
+    const mlir::Value frameLen = loadParam(3);
+    const mlir::Value sigStrideBatch = loadParam(4);
+    const mlir::Value sigStrideSample = loadParam(5);
+    const mlir::Value winStride = loadParam(6);
+    const mlir::Value outStrideB = loadParam(7);
+    const mlir::Value outStrideF = loadParam(8);
+    const mlir::Value outStrideK = loadParam(9);
+    const mlir::Value outStrideC = loadParam(10);
+    const mlir::Value totalBins = loadParam(11);
+
+    const mlir::Value sigOff = loadArgOffset(0);
+    const mlir::Value stepOff = loadArgOffset(1);
+    const mlir::Value winOff = hasWindow ? loadArgOffset(2) : mlir::Value();
+    const mlir::Value outOff = loadArgOffset(static_cast<int64_t>(numInputs));
+
+    const mlir::Value stepRaw = rewriter.create<mlir::memref::LoadOp>(loc, stepMem, mlir::ValueRange{stepOff});
+    const mlir::Value frameStep = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, stepRaw);
+
+    const mlir::Value rowGroups = rewriter.create<mlir::arith::DivUIOp>(
+        loc, addIdx(totalBins, idxConst(blockSize - 1)), idxConst(blockSize));
+    const mlir::Value tid = launch.getThreadIds().x;
+    const mlir::Value zeroT =
+        rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(workTy, 0.0));
+    const bool useF64Angle = d.slot.device.fp64 && d.slot.device.int64;
+    constexpr double kNegTwoPi = -2.0 * 3.14159265358979323846;
+
+    mlir::Value negTwoPiF64, lenF64;
+    mlir::Value negTwoPiF32, lenF32;
+    if (useF64Angle) {
+      negTwoPiF64 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(f64Ty, kNegTwoPi));
+      const mlir::Value lenI64 = rewriter.create<mlir::arith::IndexCastOp>(loc, i64Ty, frameLen);
+      lenF64 = rewriter.create<mlir::arith::SIToFPOp>(loc, f64Ty, lenI64);
+    } else {
+      negTwoPiF32 = rewriter.create<mlir::arith::ConstantOp>(
+          loc, rewriter.getFloatAttr(f32Ty, static_cast<float>(kNegTwoPi)));
+      const mlir::Value lenI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, frameLen);
+      lenF32 = rewriter.create<mlir::arith::SIToFPOp>(loc, f32Ty, lenI32);
+    }
+
+    auto wgLoop = rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, rowGroups, launch.getGridSize().x);
+    {
+      mlir::OpBuilder::InsertionGuard gWg(rewriter);
+      rewriter.setInsertionPointToStart(wgLoop.getBody());
+      const mlir::Value idx = addIdx(mulIdx(wgLoop.getInductionVar(), idxConst(blockSize)), tid);
+      const mlir::Value inBounds =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, idx, totalBins);
+      auto ifIn = rewriter.create<mlir::scf::IfOp>(loc, inBounds, /*withElseRegion=*/false);
+      {
+        mlir::OpBuilder::InsertionGuard gIn(rewriter);
+        rewriter.setInsertionPointToStart(ifIn.thenBlock());
+
+        const mlir::Value kIdx = rewriter.create<mlir::arith::RemUIOp>(loc, idx, numBins);
+        const mlir::Value bfIdx = rewriter.create<mlir::arith::DivUIOp>(loc, idx, numBins);
+        const mlir::Value fIdx = rewriter.create<mlir::arith::RemUIOp>(loc, bfIdx, numFrames);
+        const mlir::Value bIdx = rewriter.create<mlir::arith::DivUIOp>(loc, bfIdx, numFrames);
+
+        const mlir::Value frameStart = addIdx(
+            addIdx(sigOff, mulIdx(bIdx, sigStrideBatch)),
+            mulIdx(mulIdx(fIdx, frameStep), sigStrideSample));
+
+        mlir::Value binFactorF64;
+        if (useF64Angle) {
+          const mlir::Value kI64 = rewriter.create<mlir::arith::IndexCastOp>(loc, i64Ty, kIdx);
+          const mlir::Value kF64 = rewriter.create<mlir::arith::SIToFPOp>(loc, f64Ty, kI64);
+          binFactorF64 = rewriter.create<mlir::arith::MulFOp>(exactLoc, negTwoPiF64, kF64);
+        }
+
+        auto nLoop = rewriter.create<mlir::scf::ForOp>(
+            loc, idxConst(0), frameLen, idxConst(1), mlir::ValueRange{zeroT, zeroT});
+        {
+          mlir::OpBuilder::InsertionGuard gN(rewriter);
+          rewriter.setInsertionPointToStart(nLoop.getBody());
+          const mlir::Value nIdx = nLoop.getInductionVar();
+          const mlir::Value reAcc = nLoop.getRegionIterArg(0);
+          const mlir::Value imAcc = nLoop.getRegionIterArg(1);
+
+          const mlir::Value sigAddr = addIdx(frameStart, mulIdx(nIdx, sigStrideSample));
+          mlir::Value sample = rewriter.create<mlir::memref::LoadOp>(loc, sigMem, mlir::ValueRange{sigAddr});
+          if (hasWindow) {
+            const mlir::Value winAddr = addIdx(winOff, mulIdx(nIdx, winStride));
+            const mlir::Value winRaw = rewriter.create<mlir::memref::LoadOp>(loc, winMem, mlir::ValueRange{winAddr});
+            const mlir::Value winVal = castFloat(winRaw, workTy);
+            sample = rewriter.create<mlir::arith::MulFOp>(exactLoc, sample, winVal);
+          }
+
+          mlir::Value angleT;
+          if (useF64Angle) {
+            const mlir::Value nI64 = rewriter.create<mlir::arith::IndexCastOp>(loc, i64Ty, nIdx);
+            const mlir::Value nF64 = rewriter.create<mlir::arith::SIToFPOp>(loc, f64Ty, nI64);
+            const mlir::Value turned = rewriter.create<mlir::arith::MulFOp>(exactLoc, binFactorF64, nF64);
+            const mlir::Value angleF64 = rewriter.create<mlir::arith::DivFOp>(exactLoc, turned, lenF64);
+            angleT = castFloat(angleF64, workTy);
+          } else {
+            const mlir::Value knIdx = mulIdx(kIdx, nIdx);
+            const mlir::Value mIdx = rewriter.create<mlir::arith::RemUIOp>(loc, knIdx, frameLen);
+            const mlir::Value mI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, mIdx);
+            const mlir::Value mF32 = rewriter.create<mlir::arith::SIToFPOp>(loc, f32Ty, mI32);
+            const mlir::Value turned = rewriter.create<mlir::arith::MulFOp>(exactLoc, negTwoPiF32, mF32);
+            const mlir::Value angleF32 = rewriter.create<mlir::arith::DivFOp>(exactLoc, turned, lenF32);
+            angleT = castFloat(angleF32, workTy);
+          }
+
+          const std::pair<mlir::Value, mlir::Value> sc =
+              kernelspec::emitSinCos(rewriter, exactLoc, angleT, useF64Angle);
+          const mlir::Value reTerm = rewriter.create<mlir::arith::MulFOp>(exactLoc, sample, sc.second);
+          const mlir::Value imTerm = rewriter.create<mlir::arith::MulFOp>(exactLoc, sample, sc.first);
+          const mlir::Value reNext = rewriter.create<mlir::arith::AddFOp>(exactLoc, reAcc, reTerm);
+          const mlir::Value imNext = rewriter.create<mlir::arith::AddFOp>(exactLoc, imAcc, imTerm);
+          rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{reNext, imNext});
+        }
+
+        const mlir::Value reOut = castFloat(nLoop.getResult(0), outElemTy);
+        const mlir::Value imOut = castFloat(nLoop.getResult(1), outElemTy);
+        const mlir::Value outBase = addIdx(
+            addIdx(outOff, mulIdx(bIdx, outStrideB)),
+            addIdx(mulIdx(fIdx, outStrideF), mulIdx(kIdx, outStrideK)));
+        rewriter.create<mlir::memref::StoreOp>(loc, reOut, outMem, mlir::ValueRange{outBase});
+        rewriter.create<mlir::memref::StoreOp>(loc, imOut, outMem, mlir::ValueRange{addIdx(outBase, outStrideC)});
+      }
+    }
+
+    rewriter.create<mlir::gpu::TerminatorOp>(loc);
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  Public API
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9754,6 +10004,7 @@ void populateVulkanLoweringPatterns(mlir::RewritePatternSet& patterns) {
   patterns.add<VulkanDynamicLstmLayerToSpirv>(patterns.getContext());
   patterns.add<VulkanFusedRopeToSpirv>(patterns.getContext());
   patterns.add<VulkanNmsSelectToSpirv>(patterns.getContext());
+  patterns.add<VulkanFusedStftToSpirv>(patterns.getContext());
   patterns.add<VulkanCachedRowDispatchPattern>(patterns.getContext());
   patterns.add<RowDispatchRangeToSpirv>(patterns.getContext());
 }
@@ -11255,6 +11506,105 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
   outWhTransElems = whElems;
   outWxGridX = wxGrid;
   outWhGridX = whGrid;
+  return true;
+}
+
+SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
+                                       const kernelspec::DeviceProfile& device,
+                                       int32_t outParams[12],
+                                       int64_t& outGridX,
+                                       int64_t& outBlockSize) {
+  outGridX = 0;
+  outBlockSize = 0;
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::ROW_GRAPH ||
+      d.row == nullptr || d.row->composite == nullptr || d.slot.opName != "stft" ||
+      !d.runtimeState.empty()) {
+    return false;
+  }
+  const auto& inputs = d.slot.inputs;
+  const auto& outputs = d.slot.outputs;
+  const size_t numInputs = inputs.size();
+  if (numInputs < 2 || numInputs > 4 || outputs.size() != 1) return false;
+
+  auto floatSupported = [&](DataType dt) {
+    return dt == DataType::FLOAT32 ||
+           (dt == DataType::HALF && device.fp16) ||
+           (dt == DataType::DOUBLE && device.fp64 && device.int64);
+  };
+  auto fitsI32 = [](int64_t v) {
+    return v >= 0 && v <= static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+  };
+
+  const kernelspec::SlotOperand& sigOp = inputs[0];
+  const kernelspec::SlotOperand& stepOp = inputs[1];
+  const kernelspec::SlotOperand& outOp = outputs[0];
+  if (!floatSupported(sigOp.type) || !floatSupported(outOp.type)) return false;
+  if (stepOp.type != DataType::INT32 && stepOp.type != DataType::INT64) return false;
+  if (stepOp.elements() != 1) return false;
+
+  const size_t sigRank = sigOp.shape.size();
+  if (sigRank < 1 || sigRank > 3 || sigOp.strides.size() != sigRank) return false;
+  if (sigRank == 3 && sigOp.shape[2] != 1) return false;
+  const int64_t sigStrideBatch = sigRank == 1 ? 0 : sigOp.strides[0];
+  const int64_t sigStrideSample = sigRank == 1 ? sigOp.strides[0] : sigOp.strides[1];
+  if (!fitsI32(sigStrideBatch) || !fitsI32(sigStrideSample)) return false;
+
+  int64_t frameLen = 256;
+  int64_t winStride = 0;
+  if (numInputs > 2) {
+    const kernelspec::SlotOperand& winOp = inputs[2];
+    if (!floatSupported(winOp.type) || winOp.strides.size() != winOp.shape.size()) return false;
+    frameLen = winOp.elements();
+    if (winOp.shape.size() == 1) {
+      winStride = winOp.strides[0];
+    } else {
+      int64_t expected = 1;
+      for (size_t ax = winOp.shape.size(); ax-- > 0;) {
+        if (winOp.shape[ax] > 1 && winOp.strides[ax] != expected) return false;
+        expected *= winOp.shape[ax];
+      }
+      winStride = 1;
+    }
+    if (!fitsI32(winStride)) return false;
+  }
+  if (outOp.shape.size() != 4 || outOp.strides.size() != 4 || outOp.shape[3] != 2) return false;
+  const int64_t batch = outOp.shape[0];
+  const int64_t numFrames = outOp.shape[1];
+  const int64_t numBins = outOp.shape[2];
+  if (batch < 1 || numFrames < 1 || numBins < 1 || frameLen < 1) return false;
+  if (!fitsI32(batch) || !fitsI32(numFrames) || !fitsI32(numBins) || !fitsI32(frameLen)) return false;
+  if (!fitsI32(outOp.strides[0]) || !fitsI32(outOp.strides[1]) ||
+      !fitsI32(outOp.strides[2]) || !fitsI32(outOp.strides[3])) {
+    return false;
+  }
+  if (batch > std::numeric_limits<int32_t>::max() / numFrames) return false;
+  const int64_t bf = batch * numFrames;
+  if (bf > std::numeric_limits<int32_t>::max() / numBins) return false;
+  const int64_t totalBins = bf * numBins;
+  if (!fitsI32(totalBins)) return false;
+
+  const int64_t maxWg = device.maxWorkgroupSize;
+  if (maxWg > 0 && maxWg < 64) return false;
+  const int64_t blockSize = (maxWg > 0 && maxWg < 128) ? 64 : 128;
+  const kernelspec::ScheduleLimits limits = kernelspec::spirvDeviceScheduleLimits(device);
+  const int64_t rowGroups = (totalBins + blockSize - 1) / blockSize;
+  const int64_t gridX = std::min<int64_t>(limits.maxGroupCountX, rowGroups);
+  if (gridX < 1) return false;
+
+  outParams[0] = static_cast<int32_t>(batch);
+  outParams[1] = static_cast<int32_t>(numFrames);
+  outParams[2] = static_cast<int32_t>(numBins);
+  outParams[3] = static_cast<int32_t>(frameLen);
+  outParams[4] = static_cast<int32_t>(sigStrideBatch);
+  outParams[5] = static_cast<int32_t>(sigStrideSample);
+  outParams[6] = static_cast<int32_t>(winStride);
+  outParams[7] = static_cast<int32_t>(outOp.strides[0]);
+  outParams[8] = static_cast<int32_t>(outOp.strides[1]);
+  outParams[9] = static_cast<int32_t>(outOp.strides[2]);
+  outParams[10] = static_cast<int32_t>(outOp.strides[3]);
+  outParams[11] = static_cast<int32_t>(totalBins);
+  outGridX = gridX;
+  outBlockSize = blockSize;
   return true;
 }
 

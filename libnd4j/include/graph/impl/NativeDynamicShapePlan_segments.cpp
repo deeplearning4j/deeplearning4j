@@ -9484,49 +9484,56 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     return Status::KERNEL_FAILURE;
   }
 
-  // Sync cross-segment device-current shape-value controls and small constant-source
-  // host-readback inputs (e.g. shape_of -> evaluate_reduction_shape) to host before
-  // admission calls describeSlot -> readHostValues (matching slotexec's
-  // VALUE_SHAPE_PRODUCER_SYNC and computeSegmentShapeKey's preparePrimaryUse).
+  // Sync cross-segment device-current shape-value controls before computeSegmentShapeKey(),
+  // and defer non-shape-value CONTROL / HOST_READBACK syncs until admission actually runs
+  // (a sealed segment whose shape key matches reads its control buffers directly on device
+  // without stalling the GPU pipeline).
   const SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
       this, seg, slots_, numSlots_, totalOutputSlots_,
       requestedOutputSlotIndices_, numRequestedOutputs_);
   const bool segNeedsLiveHostControls = segTopo.hasLiveHostControlSlots;
-  if (!segTopo.liveHostControlRefs.empty()) {
+  auto syncLiveHostControlRefs = [&](bool shapeValueOnly) -> Status {
+    if (segTopo.liveHostControlRefs.empty()) return Status::OK;
     void* controlSyncStream = dspGetExecutionStream();
     if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
-    if (!dspStreamIsCapturing(controlSyncStream)) {
-      std::vector<NDArray*> pendingControls;
-      for (const SegmentLiveHostControlRef& ref : segTopo.liveHostControlRefs) {
-        const NativeSlot& slot = slots_[ref.slotIdx];
-        NDArray* produced = outputSlots_[ref.srcIdx];
-        if (produced == nullptr) continue;
-        const bool needsSync =
-            (ref.isValueDep && dsp::isShapeValueControlInput(slot, ref.inputIdx, produced)) ||
-            (ref.isControl && produced->lengthOf() <= (LongType{1} << 16)) ||
-            (ref.isHostReadback && produced->lengthOf() <= (LongType{1} << 16) &&
-             kernelspec::constantSourceAdmissionReason(slots_, ref.slotIdx, ref.inputIdx).empty());
-        if (!needsSync) continue;
-        auto* buf = produced->dataBuffer();
-        if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
-          pendingControls.push_back(produced);
-        }
-      }
-      if (!pendingControls.empty()) {
-        if (controlSyncStream != nullptr) {
-          noteHostWait();
-          if (!dspSynchronizeStream(controlSyncStream)) {
-            recordPlanFailureIfMissing(
-                Status::KERNEL_FAILURE,
-                "segment [" + std::to_string(seg.def.startSlot) + "-" +
-                    std::to_string(seg.def.endSlot) +
-                    "] failed to synchronize stream before shape-control host read");
-            return Status::KERNEL_FAILURE;
-          }
-        }
-        NDArray::preparePrimaryUse({}, pendingControls);
+    if (dspStreamIsCapturing(controlSyncStream)) return Status::OK;
+    std::vector<NDArray*> pendingControls;
+    for (const SegmentLiveHostControlRef& ref : segTopo.liveHostControlRefs) {
+      const NativeSlot& slot = slots_[ref.slotIdx];
+      NDArray* produced = outputSlots_[ref.srcIdx];
+      if (produced == nullptr) continue;
+      const bool isShapeVal = ref.isValueDep && dsp::isShapeValueControlInput(slot, ref.inputIdx, produced);
+      const bool needsSync = shapeValueOnly
+          ? isShapeVal
+          : (isShapeVal ||
+             (ref.isControl && produced->lengthOf() <= (LongType{1} << 16)) ||
+             (ref.isHostReadback && produced->lengthOf() <= (LongType{1} << 16) &&
+              kernelspec::constantSourceAdmissionReason(slots_, ref.slotIdx, ref.inputIdx).empty()));
+      if (!needsSync) continue;
+      auto* buf = produced->dataBuffer();
+      if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
+        pendingControls.push_back(produced);
       }
     }
+    if (!pendingControls.empty()) {
+      if (controlSyncStream != nullptr) {
+        noteHostWait();
+        if (!dspSynchronizeStream(controlSyncStream)) {
+          recordPlanFailureIfMissing(
+              Status::KERNEL_FAILURE,
+              "segment [" + std::to_string(seg.def.startSlot) + "-" +
+                  std::to_string(seg.def.endSlot) +
+                  "] failed to synchronize stream before shape-control host read");
+          return Status::KERNEL_FAILURE;
+        }
+      }
+      NDArray::preparePrimaryUse({}, pendingControls);
+    }
+    return Status::OK;
+  };
+  {
+    const Status shapeCtrlSyncStatus = syncLiveHostControlRefs(/*shapeValueOnly=*/true);
+    if (shapeCtrlSyncStatus != Status::OK) return shapeCtrlSyncStatus;
   }
 
   // Admission is checked before warmup so a rejected large or unsupported
@@ -9618,7 +9625,6 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       sd::config::DispatchEpoch::getInstance().fingerprint();
   if (seg.exec.segPhase.isSealed() &&
       seg.resolvedGraphBackend != nullptr &&
-      seg.exec.executionCount > 0 &&
       seg.resolvedDispatchFingerprint != 0 &&
       seg.resolvedDispatchFingerprint == currentDispatchFingerprint &&
       seg.resolvedExecutionMode == graphExecutionMode_ &&
@@ -9665,6 +9671,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         seg.resolvedDispatchFingerprint = 0;
       }
     }
+  }
+  // Sealed fast path missed: sync any remaining non-shape-value CONTROL and
+  // HOST_READBACK inputs before admission calls describeSlot -> readHostValues.
+  {
+    const Status ctrlSyncStatus = syncLiveHostControlRefs(/*shapeValueOnly=*/false);
+    if (ctrlSyncStatus != Status::OK) return ctrlSyncStatus;
   }
   // ADR-0144: thread the persisted, backend-neutral fact through so a
   // candidate that has NOT opted into supportsDataDependentExtents is
