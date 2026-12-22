@@ -224,7 +224,9 @@ bool AclGraphBackend::isAvailable() const {
 
 bool AclGraphBackend::isResolvable(
     const GraphBackendRequest& request) const {
-  if (!request.runtimeCompilationAllowed) return false;
+  // ARM Compute Library (libarm_compute.so) executes AOT-precompiled NEON
+  // operator functions with no runtime JIT compilation, so it stays resolvable
+  // when runtimeCompilationAllowed is false (matching NnapiGraphBackend).
   return request.executionMode == GraphExecutionMode::GEM_ARM_HYBRID ||
          request.executionMode == GraphExecutionMode::GEM_AUTO ||
          request.executionMode == GraphExecutionMode::GEM_PORTABLE_REPLAY;

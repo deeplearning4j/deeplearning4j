@@ -3261,15 +3261,16 @@ bool nnapiCalibratedCall(const kernelspec::RowDispatch& dispatch, NDArray* packe
     return true;
   };
 
-  // 2. Present the 1x1 CONV_2D's NHWC activation view: rank 2 [m, k] and
-  //    rank 3 [b, m, k] both become [.., m, 1, k]. The presentation is
-  //    metadata-only (shape_adaptation), so the emitted RESHAPE changes no
-  //    value and the CONV_2D's implicit 1x1 window consumes the logical m
-  //    axis exactly as the central contract's presentation states.
+  // 2. Present the 1x1 CONV_2D's 4-D NHWC activation view: rank 2 [m, k]
+  //    becomes [1, m, 1, k] and rank 3 [b, m, k] becomes [b, m, 1, k]. The
+  //    presentation is metadata-only (shape_adaptation), so the emitted
+  //    RESHAPE changes no value and the CONV_2D's implicit 1x1 window consumes
+  //    the logical m axis exactly as the central contract's presentation states.
   uint32_t nhwcActivation = 0;
   {
     std::vector<uint32_t> nhwcDims = nnapiActivationShape;
-    nhwcDims.insert(nhwcDims.end() - 1, 1U);  // [b, m, 1, k] / [m, 1, k]
+    nhwcDims.insert(nhwcDims.end() - 1, 1U);
+    if (nhwcDims.size() == 3) nhwcDims.insert(nhwcDims.begin(), 1U);  // [1, m, 1, k]
     if (!addQuantizedReshape(quantizedActivation, nnapiActivationShape, nhwcDims,
                              contract.calibration.activationScale, &nhwcActivation,
                              "the calibrated CONV_2D presentation reshape"))
@@ -3282,6 +3283,7 @@ bool nnapiCalibratedCall(const kernelspec::RowDispatch& dispatch, NDArray* packe
   uint32_t convOutput = 0;
   std::vector<uint32_t> nhwcResultDims = nnapiResultShape;
   nhwcResultDims.insert(nhwcResultDims.end() - 1, 1U);
+  if (nhwcResultDims.size() == 3) nhwcResultDims.insert(nhwcResultDims.begin(), 1U);  // [1, m, 1, n]
   const std::vector<LongType> convOutputDimensions(nhwcResultDims.begin(), nhwcResultDims.end());
   NnapiKernelExprContext convCtx = ctx;
   if (!buildQ4KConvOperation(convCtx, nhwcActivation, contract, record, convOutputDimensions,

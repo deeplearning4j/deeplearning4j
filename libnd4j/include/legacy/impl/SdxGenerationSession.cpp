@@ -1640,11 +1640,30 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
     return fail(session, SDX_STATUS_EXECUTION_FAILED, error);
   }
   session->decodeReady = true;
+  size_t readySegs = 0;
+  int readyDirectSegs = 0;
+  int readyReplaySegs = 0;
+  if (const auto* readyPlan =
+          sd::dsp::runtime::detail::contextPlan(session->decodeContext)) {
+    const auto& segs = readyPlan->getSegments();
+    readySegs = segs.size();
+    for (const auto& seg : segs) {
+      if (seg.def.allFrozenConstants) continue;
+      if (seg.exec.outcome == sd::graph::SegmentExecOutcome::DIRECT_COMPILED) {
+        ++readyDirectSegs;
+      } else if (seg.exec.outcome == sd::graph::SegmentExecOutcome::GRAPH_REPLAY) {
+        ++readyReplaySegs;
+      }
+    }
+  }
   DSP_DIAG(
       COMPILE,
-      "SDX_FIXED_PLAN_READY capacity=%d plan_phase=2 execution_count=%d",
+      "SDX_FIXED_PLAN_READY capacity=%d plan_phase=2 execution_count=%d segs=%zu direct=%d replay=%d",
       session->activeContextCapacity,
-      loadExecutionCount);
+      loadExecutionCount,
+      readySegs,
+      readyDirectSegs,
+      readyReplaySegs);
   return SDX_STATUS_OK;
 }
 

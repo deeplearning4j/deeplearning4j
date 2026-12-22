@@ -936,10 +936,18 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
   // decides a retype.
   std::unordered_map<int, DataType> viewedSourceType;
   std::unordered_set<int> viewedOperandSources;
+  std::unordered_map<int, int> calibratedPackedWeightInput;
   for (int slot = startSlot; slot <= endSlot; ++slot) {
     kernelspec::RowDispatch dispatch = kernelspec::dispatchSlot(
         nnapiDeviceProfile_, slots, slot, totalSlots, outputSlots, totalOutputSlots, externalInputs,
         numExternalInputs);
+    if (nnapiCalibratedAdmission(dispatch).empty()) {
+      const kernelspec::CalibratedContractionContract calibrated =
+          kernelspec::describeCalibratedContraction(dispatch);
+      if (calibrated.supported()) {
+        calibratedPackedWeightInput[slot] = calibrated.packedWeightInput;
+      }
+    }
     for (int input = 0;
          input < slots[slot].wiring.numInputs && static_cast<size_t>(input) < dispatch.slot.inputs.size(); ++input) {
       const kernelspec::SlotOperand& operand = dispatch.slot.inputs[static_cast<size_t>(input)];
@@ -953,9 +961,13 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
 
   // Phase 1: Add input operands (external inputs + pre-segment intermediates)
   for (int i = startSlot; i <= endSlot; i++) {
+    const auto calibratedWeightIt = calibratedPackedWeightInput.find(i);
+    const int packedWeightInput =
+        calibratedWeightIt != calibratedPackedWeightInput.end() ? calibratedWeightIt->second : -1;
     for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
       int srcIdx = slots[i].wiring.inputSourceIndices[inp];
       if (inp == kernelspec::indexReadAxisInput(slots[i])) continue;
+      if (inp == packedWeightInput) continue;
       const auto layout = layoutContracts.find(i);
       if (layout != layoutContracts.end() &&
           std::find(layout->second.dataSrcs.begin(), layout->second.dataSrcs.end(), srcIdx) == layout->second.dataSrcs.end())
@@ -1066,12 +1078,15 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
     bool laneInputsOk = true;
     const int axisInput = kernelspec::indexReadAxisInput(slots[i]);
     const int idInput = kernelspec::indexReadIdInput(slots[i]);
+    const auto calibratedWeightIt = calibratedPackedWeightInput.find(i);
+    const int packedWeightInput =
+        calibratedWeightIt != calibratedPackedWeightInput.end() ? calibratedWeightIt->second : -1;
     for (int inp = 0; inp < slots[i].wiring.numInputs; inp++) {
       const int srcIdx = slots[i].wiring.inputSourceIndices[inp];
       NDArray* arr = resolveSourceArray(srcIdx);
       std::vector<LongType> shape =
           arr ? std::vector<LongType>(arr->shapeOf(), arr->shapeOf() + arr->rankOf()) : std::vector<LongType>{};
-      if (arr && inp == axisInput) {
+      if (arr && (inp == axisInput || inp == packedWeightInput)) {
         NnapiKernelExprValue control{0, arr->dataType(), std::move(shape)};
         control.bound = false;
         laneInputs.push_back(std::move(control));
@@ -1119,7 +1134,7 @@ bool NnapiGraphBackend::buildModel(ANeuralNetworksModel* model, CompiledModel& c
         // central contract binds as its left operand; the resolved call's
         // inputs[0] names that central ordinal and the packed weight is the
         // right one, already found above.
-        if (laneInputs.empty()) {
+        if (laneInputs.empty() || !laneInputs.front().bound) {
           DSP_DIAG(COMPILE,
                    "NNAPI_CALIBRATED_EMIT_DECLINED seg[%d-%d] slot=%d reason=missing_activation_operand",
                    startSlot, endSlot, i);
