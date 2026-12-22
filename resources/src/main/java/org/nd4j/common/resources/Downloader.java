@@ -120,6 +120,7 @@ public class Downloader {
                     .readIdleTimeout(Duration.ofMillis(Math.max(1000, readTimeout)))
                     .attemptTimeout(Duration.ZERO)
                     .maxRedirects(10)
+                    .computeSha256(false)
                     .build();
             SHARED_DOWNLOADER.download(
                     ResumableDownloader.DownloadRequest.builder(uri, dest).build(),

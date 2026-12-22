@@ -25,6 +25,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import org.deeplearning4j.omnihub.OmnihubConfig;
 import org.nd4j.common.io.ResumableDownloader;
+import org.nd4j.common.io.xet.XetDownloader;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -98,23 +99,58 @@ public class HuggingFaceHubDownloader {
             pattern = Pattern.compile(regex);
         }
 
+        List<String> pending = new ArrayList<>();
         for (String filePath : filePaths) {
             if (pattern != null && !pattern.matcher(filePath).matches()) {
                 continue;
             }
-
             File destFile = new File(destDir, filePath.replace("/", File.separator));
             if (!forceDownload && destFile.exists()) {
                 log.debug("Skipping existing file: {}", filePath);
                 continue;
             }
-
             File parentDir = destFile.getParentFile();
             if (!parentDir.exists()) {
                 parentDir.mkdirs();
             }
+            pending.add(filePath);
+        }
 
-            downloadFile(huggingFaceId, filePath, revision, destFile);
+        if (pending.size() <= 1) {
+            for (String filePath : pending) {
+                File destFile = new File(destDir, filePath.replace("/", File.separator));
+                downloadFile(huggingFaceId, filePath, revision, destFile, 12);
+            }
+        } else {
+            int fileParallelism = Math.min(2, pending.size());
+            int connectionsPerFile = 8;
+            java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(fileParallelism);
+            try {
+                List<java.util.concurrent.Future<?>> futures = new ArrayList<>(pending.size());
+                for (String filePath : pending) {
+                    File destFile = new File(destDir, filePath.replace("/", File.separator));
+                    futures.add(pool.submit(() -> {
+                        downloadFile(huggingFaceId, filePath, revision, destFile, connectionsPerFile);
+                        return null;
+                    }));
+                }
+                for (java.util.concurrent.Future<?> future : futures) {
+                    try {
+                        future.get();
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("Interrupted downloading HuggingFace repo " + huggingFaceId, ie);
+                    } catch (java.util.concurrent.ExecutionException ee) {
+                        Throwable cause = ee.getCause();
+                        if (cause instanceof IOException) {
+                            throw (IOException) cause;
+                        }
+                        throw new IOException("Failed downloading HuggingFace repo " + huggingFaceId, cause);
+                    }
+                }
+            } finally {
+                pool.shutdownNow();
+            }
         }
 
         return destDir;
@@ -166,15 +202,32 @@ public class HuggingFaceHubDownloader {
     /**
      * Downloads a single file from a HuggingFace repo.
      */
-    private static void downloadFile(String huggingFaceId, String filePath, String revision, File destFile) throws IOException {
+    private static void downloadFile(String huggingFaceId, String filePath, String revision, File destFile,
+                                     int parallelConnections) throws IOException {
         String fileUrl = HF_RESOLVE_BASE + "/" + huggingFaceId + "/resolve/" + revision + "/" + filePath;
         log.info("Downloading {} -> {}", fileUrl, destFile.getAbsolutePath());
+
+        String token = System.getenv("HF_TOKEN");
+        if (XetDownloader.isEnabled()) {
+            try {
+                XetDownloader.DownloadOutcome outcome = XetDownloader.shared().tryDownload(
+                        URI.create(fileUrl), destFile.toPath(), token, -1L, parallelConnections, null);
+                if (outcome.isUsedXet()) {
+                    return;
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted downloading " + filePath + " via Xet", ie);
+            } catch (IOException xetErr) {
+                log.warn("Xet CAS download failed for {} ({}); falling back to ResumableDownloader",
+                        filePath, xetErr.getMessage());
+            }
+        }
 
         Files.deleteIfExists(destFile.toPath());
         ResumableDownloader.DownloadRequest.Builder reqBuilder = ResumableDownloader.DownloadRequest
                 .builder(URI.create(fileUrl), destFile.toPath())
                 .header("User-Agent", "DL4J-OmniHub/1.0");
-        String token = System.getenv("HF_TOKEN");
         if (token != null && !token.isEmpty()) {
             reqBuilder.header("Authorization", "Bearer " + token);
         }
@@ -184,6 +237,8 @@ public class HuggingFaceHubDownloader {
                 .readIdleTimeout(Duration.ofMinutes(2))
                 .attemptTimeout(Duration.ZERO)
                 .maxRedirects(10)
+                .parallelConnections(parallelConnections)
+                .computeSha256(false)
                 .build();
         SHARED_DOWNLOADER.download(
                 reqBuilder.build(),

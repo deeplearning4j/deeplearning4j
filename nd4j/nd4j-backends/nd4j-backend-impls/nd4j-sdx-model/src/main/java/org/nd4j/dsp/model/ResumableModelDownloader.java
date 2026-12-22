@@ -541,6 +541,10 @@ public final class ResumableModelDownloader {
         connection.setReadTimeout(currentReadTimeout);
         int transferBufSize = (completionLength >= 0 && completionLength <= LARGE_VERIFY_THRESHOLD_BYTES)
                 ? SMALL_VERIFY_BUFFER_SIZE : BUFFER_SIZE;
+        // Compute SHA-256 inline for large fresh transfers (> 512 KiB) to avoid re-reading
+        // multi-GB model files back from flash storage after writing them.
+        MessageDigest inlineDigest = (offset == 0 && (completionLength < 0 || completionLength > LARGE_VERIFY_THRESHOLD_BYTES))
+                ? newSha256Digest() : null;
         try (InputStream input = connection.getInputStream();
              OutputStream output = new BufferedOutputStream(
                      Files.newOutputStream(partial, options), transferBufSize)) {
@@ -582,6 +586,9 @@ public final class ResumableModelDownloader {
                             + completionLength);
                 }
                 output.write(buffer, 0, count);
+                if (inlineDigest != null && count > 0) {
+                    inlineDigest.update(buffer, 0, count);
+                }
                 bytes += count;
                 long now = clock.nanoTime();
                 if (now - lastEvent >= progressIntervalNanos) {
@@ -599,7 +606,8 @@ public final class ResumableModelDownloader {
         if (request.getExpectedLength() >= 0 && bytes != request.getExpectedLength()) {
             throw new EOFException("Download ended at " + bytes + " bytes; expected " + request.getExpectedLength());
         }
-        return new AttemptResult(bytes, resumed, finalRate);
+        String precomputedSha256 = inlineDigest != null ? toHex(inlineDigest.digest()) : null;
+        return new AttemptResult(bytes, resumed, finalRate, precomputedSha256);
     }
 
     private void configure(HttpURLConnection connection, DownloadRequest request,
@@ -733,9 +741,10 @@ public final class ResumableModelDownloader {
 
     private String validateCompleted(DownloadRequest request, DownloadPolicy policy,
                                      ProgressListener listener, int attempt, Path partial,
-                                     long total, CancellationHandle cancellation,
+                                     AttemptResult completedTransfer, CancellationHandle cancellation,
                                      String message) throws IOException {
         long actual = Files.size(partial);
+        long total = completedTransfer.totalBytes;
         if (actual != total) {
             throw new PoisonedPartialException("Model verification failed: downloaded file length changed "
                     + "before verification (received " + total + " bytes, found " + actual + " bytes)");
@@ -748,7 +757,14 @@ public final class ResumableModelDownloader {
             throw new PoisonedPartialException("Model verification failed: byte length mismatch (expected "
                     + request.getExpectedLength() + " bytes, actual " + actual + " bytes)");
         }
-        String digest = sha256(partial, actual, policy, listener, attempt, cancellation, message);
+        String digest;
+        if (completedTransfer.precomputedSha256 != null) {
+            emit(listener, verificationProgress(attempt, actual, actual, 0,
+                    "SHA-256 calculated inline; comparing verification result"));
+            digest = completedTransfer.precomputedSha256;
+        } else {
+            digest = sha256(partial, actual, policy, listener, attempt, cancellation, message);
+        }
         if (request.getExpectedSha256() != null
                 && !request.getExpectedSha256().equals(digest)) {
             throw new PoisonedPartialException("Model verification failed: SHA-256 mismatch for " + actual
@@ -769,7 +785,7 @@ public final class ResumableModelDownloader {
         String digest;
         try {
             digest = validateCompleted(request, policy, listener, attempt, partial,
-                    completedTransfer.totalBytes, cancellation, verificationMessage);
+                    completedTransfer, cancellation, verificationMessage);
         } catch (PoisonedPartialException poisoned) {
             discardPartial(partial, metadataPath);
             throw poisoned;
@@ -1012,15 +1028,28 @@ public final class ResumableModelDownloader {
         listener.onProgress(event);
     }
 
-    private String sha256(Path path, long totalBytes, DownloadPolicy policy,
-                          ProgressListener listener, int attempt,
-                          CancellationHandle cancellation, String message) throws IOException {
-        MessageDigest digest;
+    private static MessageDigest newSha256Digest() {
         try {
-            digest = MessageDigest.getInstance("SHA-256");
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException impossible) {
             throw new IllegalStateException("SHA-256 is unavailable", impossible);
         }
+    }
+
+    private static String toHex(byte[] bytes) {
+        char[] hex = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xff;
+            hex[i * 2] = HEX_DIGITS[v >>> 4];
+            hex[i * 2 + 1] = HEX_DIGITS[v & 0x0f];
+        }
+        return new String(hex);
+    }
+
+    private String sha256(Path path, long totalBytes, DownloadPolicy policy,
+                          ProgressListener listener, int attempt,
+                          CancellationHandle cancellation, String message) throws IOException {
+        MessageDigest digest = newSha256Digest();
         long verifiedBytes = 0;
         long startNanos = clock.nanoTime();
         long lastEvent = startNanos;
@@ -1218,8 +1247,13 @@ public final class ResumableModelDownloader {
         private final long totalBytes;
         private final boolean resumed;
         private final double rate;
+        private final String precomputedSha256;
         private AttemptResult(long totalBytes, boolean resumed, double rate) {
+            this(totalBytes, resumed, rate, null);
+        }
+        private AttemptResult(long totalBytes, boolean resumed, double rate, String precomputedSha256) {
             this.totalBytes = totalBytes; this.resumed = resumed; this.rate = rate;
+            this.precomputedSha256 = precomputedSha256;
         }
     }
 

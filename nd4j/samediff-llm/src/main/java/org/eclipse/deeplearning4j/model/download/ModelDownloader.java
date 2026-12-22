@@ -25,6 +25,7 @@ import lombok.Data;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.common.config.ND4JSystemProperties;
 import org.nd4j.common.io.ResumableDownloader;
+import org.nd4j.common.io.xet.XetDownloader;
 import org.nd4j.common.util.ND4JFileUtils;
 
 import java.io.*;
@@ -197,6 +198,36 @@ public class ModelDownloader {
         Path partial = sidecar(target, ".part");
         Path metadata = sidecar(target, ".part.properties");
         URL original = new URL(urlString);
+        if (XetDownloader.isEnabled()) {
+            try {
+                URI originalUri = original.toURI();
+                if (XetDownloader.parseResolveUri(originalUri) != null) {
+                    String token = null;
+                    if (isHuggingFaceOrigin(original)) {
+                        token = System.getenv("HF_TOKEN");
+                        if (token == null || token.isEmpty()) {
+                            token = System.getProperty(ND4JSystemProperties.HF_TOKEN);
+                        }
+                    }
+                    XetDownloader.DownloadOutcome outcome = XetDownloader.shared().tryDownload(
+                            originalUri, target, token, -1L, -1, null);
+                    if (outcome.isUsedXet()) {
+                        Files.deleteIfExists(partial);
+                        Files.deleteIfExists(metadata);
+                        Files.deleteIfExists(sidecar(metadata, ".tmp"));
+                        log.info("Download complete via Xet: {} ({} bytes)",
+                                outputFile.getName(), outcome.getBytesWritten());
+                        return;
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("Interrupted during Xet download");
+            } catch (URISyntaxException | IOException xetErr) {
+                log.warn("Xet CAS download failed for {} ({}); falling back to standard HTTP",
+                        outputFile.getName(), xetErr.getMessage());
+            }
+        }
         long[] lastProgress = {System.nanoTime()};
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
             checkInterrupted();
@@ -273,10 +304,9 @@ public class ModelDownloader {
                             : "partial has no matching resumable metadata");
                 }
                 offset = 0;
-                // Upgrade fresh large range-capable model transfers (>= 8 MiB with strong ETag)
+                // Upgrade fresh large range-capable model transfers (>= 8 MiB)
                 // to ResumableDownloader's pooled parallel byte-range engine.
                 if (expected >= PARALLEL_THRESHOLD_BYTES
-                        && strongEtag(etag)
                         && supportsByteRanges(connection.getHeaderField("Accept-Ranges"))) {
                     connection.disconnect();
                     downloadParallelWithResumable(original, target, partial, metadata, expected);
@@ -495,6 +525,7 @@ public class ModelDownloader {
                 .attemptTimeout(Duration.ZERO)
                 .maxRedirects(MAX_REDIRECTS)
                 .progressInterval(Duration.ofSeconds(15))
+                .computeSha256(false)
                 .build();
         ResumableDownloader.CancellationHandle cancel = new ResumableDownloader.CancellationHandle();
         SHARED_DOWNLOADER.download(reqBuilder.build(), policy, event -> {

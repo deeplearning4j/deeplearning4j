@@ -93,14 +93,20 @@ import java.util.concurrent.atomic.AtomicReference;
  */
 public final class ResumableDownloader {
     private static final int TRANSFER_BUFFER_SIZE = 256 * 1024;
+    private static final int WRITE_BATCH_BYTES = 2 * 1024 * 1024;
     private static final int VERIFY_BUFFER_SIZE = 1024 * 1024;
     private static final int DEFAULT_PARALLEL_CONNECTIONS = 12;
     private static final long DEFAULT_MIN_PARALLEL_BYTES = 8L * 1024L * 1024L;
-    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 4L * 1024L * 1024L;
-    private static final long MAX_HEDGED_CHUNK_BYTES = 8L * 1024L * 1024L;
+    private static final long DEFAULT_PARALLEL_CHUNK_BYTES = 8L * 1024L * 1024L;
+    private static final long DEFAULT_PROBE_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long MEDIUM_PARALLEL_CHUNK_BYTES = 16L * 1024L * 1024L;
+    private static final long LARGE_PARALLEL_CHUNK_BYTES = 32L * 1024L * 1024L;
+    private static final long MEDIUM_FILE_THRESHOLD_BYTES = 256L * 1024L * 1024L;
+    private static final long LARGE_FILE_THRESHOLD_BYTES = 2L * 1024L * 1024L * 1024L;
+    private static final long MAX_HEDGED_CHUNK_BYTES = 64L * 1024L * 1024L;
     private static final long HEDGE_MIN_AGE_NANOS = 1_500_000_000L;
-    private static final long METADATA_FLUSH_INTERVAL_NANOS = 2_000_000_000L;
-    private static final int METADATA_FLUSH_CHUNK_STRIDE = 8;
+    private static final long METADATA_FLUSH_INTERVAL_NANOS = 3_000_000_000L;
+    private static final int METADATA_FLUSH_CHUNK_STRIDE = 16;
     private static final long WRITE_BATCH_MAX_AGE_NANOS = 250_000_000L;
     private static final int MAX_PARALLEL_CHUNKS = 65536;
     private static final String META_VERSION = "1";
@@ -252,6 +258,8 @@ public final class ResumableDownloader {
         private final int parallelConnections;
         private final long minParallelBytes;
         private final long parallelChunkBytes;
+        private final boolean explicitParallelChunkBytes;
+        private final boolean computeSha256;
 
         private DownloadPolicy(Builder builder) {
             maxAttempts = positive(builder.maxAttempts, "maxAttempts");
@@ -276,6 +284,8 @@ public final class ResumableDownloader {
             parallelConnections = positive(builder.parallelConnections, "parallelConnections");
             minParallelBytes = positiveLong(builder.minParallelBytes, "minParallelBytes");
             parallelChunkBytes = positiveLong(builder.parallelChunkBytes, "parallelChunkBytes");
+            explicitParallelChunkBytes = builder.explicitParallelChunkBytes;
+            computeSha256 = builder.computeSha256;
         }
 
         public static Builder builder() { return new Builder(); }
@@ -293,9 +303,11 @@ public final class ResumableDownloader {
         public int getParallelConnections() { return parallelConnections; }
         public long getMinParallelBytes() { return minParallelBytes; }
         public long getParallelChunkBytes() { return parallelChunkBytes; }
+        public boolean isComputeSha256() { return computeSha256; }
+        boolean isExplicitParallelChunkBytes() { return explicitParallelChunkBytes; }
 
         public Builder toBuilder() {
-            return new Builder()
+            Builder copy = new Builder()
                     .maxAttempts(maxAttempts)
                     .connectTimeout(connectTimeout)
                     .readIdleTimeout(readIdleTimeout)
@@ -308,7 +320,11 @@ public final class ResumableDownloader {
                     .uriPolicy(uriPolicy)
                     .parallelConnections(parallelConnections)
                     .minParallelBytes(minParallelBytes)
-                    .parallelChunkBytes(parallelChunkBytes);
+                    .computeSha256(computeSha256);
+            if (explicitParallelChunkBytes) {
+                copy.parallelChunkBytes(parallelChunkBytes);
+            }
+            return copy;
         }
 
         public static final class Builder {
@@ -325,6 +341,8 @@ public final class ResumableDownloader {
             private int parallelConnections = DEFAULT_PARALLEL_CONNECTIONS;
             private long minParallelBytes = DEFAULT_MIN_PARALLEL_BYTES;
             private long parallelChunkBytes = DEFAULT_PARALLEL_CHUNK_BYTES;
+            private boolean explicitParallelChunkBytes = false;
+            private boolean computeSha256 = true;
 
             public Builder maxAttempts(int value) { maxAttempts = value; return this; }
             public Builder connectTimeout(Duration value) { connectTimeout = value; return this; }
@@ -338,7 +356,12 @@ public final class ResumableDownloader {
             public Builder uriPolicy(UriPolicy value) { uriPolicy = value; return this; }
             public Builder parallelConnections(int value) { parallelConnections = value; return this; }
             public Builder minParallelBytes(long value) { minParallelBytes = value; return this; }
-            public Builder parallelChunkBytes(long value) { parallelChunkBytes = value; return this; }
+            public Builder parallelChunkBytes(long value) {
+                parallelChunkBytes = value;
+                explicitParallelChunkBytes = true;
+                return this;
+            }
+            public Builder computeSha256(boolean value) { computeSha256 = value; return this; }
             public DownloadPolicy build() { return new DownloadPolicy(this); }
         }
     }
@@ -619,11 +642,27 @@ public final class ResumableDownloader {
         }
         URI uri = request.getUri();
         int redirects = 0;
+        boolean probeRange = allowParallel
+                && !resume
+                && offset == 0
+                && policy.getParallelConnections() > 1
+                && (request.getExpectedLength() < 0 || request.getExpectedLength() >= policy.getMinParallelBytes());
+        long probeChunkBytes = policy.isExplicitParallelChunkBytes()
+                ? policy.getParallelChunkBytes()
+                : DEFAULT_PROBE_CHUNK_BYTES;
+        boolean retriedExpiredRedirect = false;
         while (true) {
             checkCancelled(cancellation);
             ensureTimeRemaining(attemptDeadline, "whole-attempt timeout");
+            long initialRangeEnd = -1L;
+            if (probeRange) {
+                long cap = request.getExpectedLength() > 0
+                        ? Math.min(probeChunkBytes, request.getExpectedLength())
+                        : probeChunkBytes;
+                initialRangeEnd = Math.max(0L, cap - 1L);
+            }
             ResponseHandle responseHandle = transport.open(
-                    uri, request, policy, resume, offset, -1, metadata, attemptDeadline,
+                    uri, request, policy, resume, offset, initialRangeEnd, metadata, attemptDeadline,
                     clock, cancellation);
             boolean keepOpenForParallel = false;
             boolean keepAliveReusable = false;
@@ -647,6 +686,20 @@ public final class ResumableDownloader {
                     redirects++;
                     continue;
                 }
+                if (status == 416 && probeRange) {
+                    // Empty (0-byte) or non-rangeable resource rejected bytes=0-...; retry plain GET.
+                    probeRange = false;
+                    uri = request.getUri();
+                    redirects = 0;
+                    continue;
+                }
+                if ((status == 401 || status == 403) && redirects > 0 && !retriedExpiredRedirect) {
+                    // Redirected presigned URL rejected initial request; re-resolve from original URI.
+                    retriedExpiredRedirect = true;
+                    uri = request.getUri();
+                    redirects = 0;
+                    continue;
+                }
                 if (status < 200 || status >= 300) {
                     throw new HttpStatusException(status, uri, retryAfterMillis(responseHandle));
                 }
@@ -664,28 +717,41 @@ public final class ResumableDownloader {
 
                 // Upgrade fresh large transfers to parallel multi-range download with ZERO extra
                 // HEAD round-trip by reusing this already-open GET connection for chunk 0.
+                // Prefer bounded 206 responses (so socket 0 drains EOF cleanly back into the keep-alive
+                // pool instead of aborting an unbounded full-file response).
+                boolean boundedInitialRange = !resume && status == HttpURLConnection.HTTP_PARTIAL;
+                long firstChunkEnd = -1L;
+                if (boundedInitialRange) {
+                    ContentRange initialCr = parseContentRange(responseHandle.header("Content-Range"));
+                    firstChunkEnd = initialCr.end;
+                }
                 if (allowParallel
                         && !resume
                         && offset == 0
-                        && status == HttpURLConnection.HTTP_OK
                         && policy.getParallelConnections() > 1
                         && response.totalBytes >= policy.getMinParallelBytes()
-                        && response.acceptsByteRanges) {
-                    long chunkSize = chooseChunkSize(response.totalBytes, policy.getParallelChunkBytes());
-                    int chunkCount = computeChunkCount(response.totalBytes, chunkSize);
+                        && (boundedInitialRange
+                            ? (firstChunkEnd >= 0 && firstChunkEnd + 1L < response.totalBytes)
+                            : (status == HttpURLConnection.HTTP_OK && response.acceptsByteRanges))) {
+                    long firstChunkSize = boundedInitialRange
+                            ? (firstChunkEnd + 1L)
+                            : chooseAdaptiveChunkSize(response.totalBytes, policy);
+                    long chunkSize = chooseParallelChunkSize(response.totalBytes, firstChunkSize, policy);
+                    int chunkCount = computeChunkCount(response.totalBytes, firstChunkSize, chunkSize);
                     Metadata parallelMetadata = Metadata.parallel(
                             request.getUri().toASCIIString(),
                             response.etag,
                             response.lastModified,
                             response.totalBytes,
                             request.getExpectedSha256(),
+                            firstChunkSize,
                             chunkSize,
                             chunkCount,
                             new byte[bitsetLength(chunkCount)]);
-                    if (chunkCount > 1 && parallelMetadata.validator() != null) {
+                    if (chunkCount > 1 && (boundedInitialRange || parallelMetadata.validator() != null)) {
                         keepOpenForParallel = true;
                         return executeParallelFromInitialGet(
-                                responseHandle, uri, request, policy, listener, cancellation,
+                                responseHandle, boundedInitialRange, uri, request, policy, listener, cancellation,
                                 partial, metadataPath, parallelMetadata, attempt, attemptDeadline);
                     }
                 }
@@ -712,17 +778,21 @@ public final class ResumableDownloader {
     }
 
     private AttemptResult executeParallelFromInitialGet(
-            ResponseHandle initialResponse, URI resolvedUri, DownloadRequest request,
+            ResponseHandle initialResponse, boolean initialResponseBounded, URI resolvedUri, DownloadRequest request,
             DownloadPolicy policy, ProgressListener listener, CancellationHandle cancellation,
             Path partial, Path metadataPath, Metadata initialMetadata, int attempt,
             long attemptDeadline) throws IOException {
         boolean handedOff = false;
         try {
             preallocatePartial(partial, initialMetadata.totalBytes);
-            writeMetadata(metadataPath, initialMetadata);
+            if (initialMetadata.validator() != null) {
+                writeMetadata(metadataPath, initialMetadata);
+            } else {
+                Files.deleteIfExists(metadataPath);
+            }
             handedOff = true;
             return runParallelTransfer(request, policy, listener, cancellation, partial, metadataPath,
-                    initialMetadata, initialResponse, resolvedUri, attempt, attemptDeadline, false);
+                    initialMetadata, initialResponse, initialResponseBounded, resolvedUri, attempt, attemptDeadline, false);
         } finally {
             if (!handedOff) {
                 initialResponse.close(false);
@@ -740,22 +810,23 @@ public final class ResumableDownloader {
                 "resuming parallel download (" + localMetadata.completedChunkCount()
                         + "/" + localMetadata.chunkCount + " chunks complete)"));
         return runParallelTransfer(request, policy, listener, cancellation, partial, metadataPath,
-                localMetadata, null, request.getUri(), attempt, attemptDeadline, true);
+                localMetadata, null, false, request.getUri(), attempt, attemptDeadline, true);
     }
 
     private AttemptResult runParallelTransfer(
             DownloadRequest request, DownloadPolicy policy, ProgressListener listener,
             CancellationHandle cancellation, Path partial, Path metadataPath,
-            Metadata metadata, ResponseHandle initialChunk0Response, URI initialResolvedUri,
-            int attempt, long attemptDeadline, boolean resumed) throws IOException {
+            Metadata metadata, ResponseHandle initialChunk0Response, boolean initialResponseBounded,
+            URI initialResolvedUri, int attempt, long attemptDeadline, boolean resumed) throws IOException {
         final long totalBytes = metadata.totalBytes;
-        final long chunkSize = metadata.chunkSize;
         final int chunkCount = metadata.chunkCount;
         final byte[] completedBits = Arrays.copyOf(metadata.completedChunks, metadata.completedChunks.length);
         final Object stateLock = new Object();
+        final Object metadataWriteLock = new Object();
         final Object listenerLock = new Object();
         final Object inFlightMonitor = new Object();
         final Object hasherMonitor = new Object();
+        final boolean needSha256 = policy.isComputeSha256() || request.getExpectedSha256() != null;
 
         final ConcurrentLinkedQueue<Integer> pendingChunks = new ConcurrentLinkedQueue<>();
         final ConcurrentHashMap<Integer, InFlightChunk> inFlight = new ConcurrentHashMap<>();
@@ -781,18 +852,18 @@ public final class ResumableDownloader {
         final CancellationHandle parallelCancel = new CancellationHandle();
         final MetadataFlushState metadataFlush = new MetadataFlushState(startNanos);
 
-        // Pipelined frontier SHA-256 hasher: hashes completed contiguous chunks [0..k] from the
-        // hot OS page cache while later chunks are still transferring over the network.
+        // Pipelined frontier SHA-256 hasher: only launched when SHA-256 verification/computation
+        // is actually requested, avoiding 30-50 GB of unnecessary disk/page-cache read-back.
         final AtomicBoolean hasherStop = new AtomicBoolean(false);
         final AtomicBoolean allChunksSignalled = new AtomicBoolean(false);
-        final ExecutorService hasherExecutor = Executors.newSingleThreadExecutor(r -> {
+        final ExecutorService hasherExecutor = needSha256 ? Executors.newSingleThreadExecutor(r -> {
             Thread t = new Thread(r, "nd4j-download-hasher");
             t.setDaemon(true);
             return t;
-        });
-        final Future<String> hasherFuture = hasherExecutor.submit(() -> runPipelinedHasher(
-                partial, totalBytes, chunkSize, chunkCount, completedBits, stateLock, hasherMonitor,
-                hasherStop, allChunksSignalled, cancellation, parallelCancel));
+        }) : null;
+        final Future<String> hasherFuture = hasherExecutor != null ? hasherExecutor.submit(() -> runPipelinedHasher(
+                partial, metadata, completedBits, stateLock, hasherMonitor,
+                hasherStop, allChunksSignalled, cancellation, parallelCancel)) : null;
 
         int remainingCount = pendingChunks.size() + (hasInitialChunk0 ? 1 : 0);
         int workerCount = Math.max(1, Math.min(policy.getParallelConnections(), remainingCount));
@@ -812,21 +883,25 @@ public final class ResumableDownloader {
             for (int w = 0; w < workerCount; w++) {
                 final boolean takeChunk0 = (w == 0 && hasInitialChunk0);
                 futures.add(pool.submit(() -> {
-                    byte[] buffer = new byte[TRANSFER_BUFFER_SIZE];
+                    byte[] readBuf = new byte[TRANSFER_BUFFER_SIZE];
+                    ByteBuffer directWriteBuf = ByteBuffer.allocateDirect(WRITE_BATCH_BYTES);
                     try {
                         if (takeChunk0) {
                             InFlightChunk chunk0Tracker = new InFlightChunk(0, clock.nanoTime());
                             inFlight.put(0, chunk0Tracker);
                             boolean chunk0Done = false;
+                            boolean chunk0KeepAlive = false;
                             try {
                                 chunk0Done = consumeInitialChunk0(
-                                        initialChunk0Response, channel, chunkSize, totalBytes,
-                                        buffer, policy, cancellation, parallelCancel, chunk0Tracker,
+                                        initialChunk0Response, initialResponseBounded, channel,
+                                        metadata.chunkLength(0), totalBytes,
+                                        readBuf, directWriteBuf, policy, cancellation, parallelCancel, chunk0Tracker,
                                         stopWorkers, attemptDeadline, downloadedBytes, initialCompletedBytes,
                                         startNanos, lastProgressNanos, progressIntervalNanos,
                                         listener, listenerLock, attempt);
+                                chunk0KeepAlive = chunk0Done && initialResponseBounded;
                             } finally {
-                                initialChunk0Response.close(false);
+                                initialChunk0Response.close(chunk0KeepAlive);
                                 inFlight.remove(0, chunk0Tracker);
                             }
                             if (chunk0Done) {
@@ -837,7 +912,7 @@ public final class ResumableDownloader {
                                 if (won) {
                                     chunk0Tracker.hedgeCancel.cancel();
                                     markChunkComplete(metadataPath, metadata, completedBits, 0,
-                                            stateLock, metadataFlush, hasherMonitor);
+                                            stateLock, metadataWriteLock, metadataFlush, hasherMonitor);
                                 }
                                 notifyAllQuietly(inFlightMonitor);
                             } else if (!chunk0Tracker.claimed.get() && !stopWorkers.get() && !cancellation.isCancelled()) {
@@ -856,8 +931,8 @@ public final class ResumableDownloader {
                                 inFlight.put(chunkIdx, tracker);
                                 try {
                                     boolean completedByPrimary = downloadChunkWithRetries(
-                                            chunkIdx, chunkSize, totalBytes, channel, request, policy,
-                                            metadata, activeUri, buffer, cancellation, parallelCancel,
+                                            chunkIdx, channel, request, policy,
+                                            metadata, activeUri, readBuf, directWriteBuf, cancellation, parallelCancel,
                                             tracker, stopWorkers, attempt, attemptDeadline,
                                             downloadedBytes, initialCompletedBytes, startNanos,
                                             lastProgressNanos, progressIntervalNanos, listener, listenerLock);
@@ -869,7 +944,7 @@ public final class ResumableDownloader {
                                         if (won) {
                                             tracker.hedgeCancel.cancel();
                                             markChunkComplete(metadataPath, metadata, completedBits, chunkIdx,
-                                                    stateLock, metadataFlush, hasherMonitor);
+                                                    stateLock, metadataWriteLock, metadataFlush, hasherMonitor);
                                         }
                                     }
                                 } finally {
@@ -885,14 +960,14 @@ public final class ResumableDownloader {
                                 break;
                             }
                             InFlightChunk straggler = pickStragglerForHedge(
-                                    inFlight, chunkSize, totalBytes, clock.nanoTime());
+                                    inFlight, metadata, clock.nanoTime());
                             if (straggler != null) {
-                                hedgeChunk(straggler, chunkSize, totalBytes, channel, request, policy,
-                                        metadata, activeUri, cancellation, parallelCancel, stopWorkers,
+                                hedgeChunk(straggler, channel, request, policy,
+                                        metadata, activeUri, readBuf, directWriteBuf, cancellation, parallelCancel, stopWorkers,
                                         attempt, attemptDeadline, downloadedBytes, initialCompletedBytes,
                                         startNanos, lastProgressNanos, progressIntervalNanos,
                                         listener, listenerLock, metadataPath, completedBits,
-                                        stateLock, metadataFlush, inFlightMonitor, hasherMonitor);
+                                        stateLock, metadataWriteLock, metadataFlush, inFlightMonitor, hasherMonitor);
                                 continue;
                             }
                             // In-flight chunks exist but are either young (< HEDGE_MIN_AGE_NANOS)
@@ -949,12 +1024,14 @@ public final class ResumableDownloader {
                 parallelCancel.cancel();
                 // Persist latest chunk bitset before exiting on error/cancel so next run resumes
                 // without redownloading completed chunks.
-                flushMetadataIfDirty(metadataPath, metadata, completedBits, stateLock, metadataFlush);
-                hasherStop.set(true);
-                notifyAllQuietly(hasherMonitor);
-                hasherFuture.cancel(true);
-                hasherExecutor.shutdownNow();
-            } else {
+                flushMetadataIfDirty(metadataPath, metadata, completedBits, stateLock, metadataWriteLock, metadataFlush);
+                if (hasherExecutor != null) {
+                    hasherStop.set(true);
+                    notifyAllQuietly(hasherMonitor);
+                    hasherFuture.cancel(true);
+                    hasherExecutor.shutdownNow();
+                }
+            } else if (hasherExecutor != null) {
                 allChunksSignalled.set(true);
                 notifyAllQuietly(hasherMonitor);
             }
@@ -981,18 +1058,20 @@ public final class ResumableDownloader {
         }
 
         String precomputedSha256 = null;
-        try {
-            precomputedSha256 = hasherFuture.get();
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-            hasherStop.set(true);
-            hasherFuture.cancel(true);
-            throw new IOException("Interrupted awaiting SHA-256 verification", interrupted);
-        } catch (ExecutionException ignored) {
-            // Fall back to standard disk SHA-256 verification in validateCompleted().
-            precomputedSha256 = null;
-        } finally {
-            hasherExecutor.shutdownNow();
+        if (hasherFuture != null) {
+            try {
+                precomputedSha256 = hasherFuture.get();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                hasherStop.set(true);
+                hasherFuture.cancel(true);
+                throw new IOException("Interrupted awaiting SHA-256 verification", interrupted);
+            } catch (ExecutionException ignored) {
+                // Fall back to standard disk SHA-256 verification in validateCompleted().
+                precomputedSha256 = null;
+            } finally {
+                hasherExecutor.shutdownNow();
+            }
         }
 
         long elapsed = clock.nanoTime() - startNanos;
@@ -1002,15 +1081,14 @@ public final class ResumableDownloader {
 
     private InFlightChunk pickStragglerForHedge(
             ConcurrentHashMap<Integer, InFlightChunk> inFlight,
-            long chunkSize, long totalBytes, long nowNanos) {
+            Metadata metadata, long nowNanos) {
         InFlightChunk candidate = null;
         long oldestStart = Long.MAX_VALUE;
         for (InFlightChunk chunk : inFlight.values()) {
             if (chunk.claimed.get() || chunk.hedged.get()) {
                 continue;
             }
-            long start = chunk.chunkIdx * chunkSize;
-            long expectedLen = Math.min(totalBytes - 1, start + chunkSize - 1) - start + 1;
+            long expectedLen = metadata.chunkLength(chunk.chunkIdx);
             if (expectedLen <= 0 || expectedLen > MAX_HEDGED_CHUNK_BYTES) {
                 continue;
             }
@@ -1029,27 +1107,30 @@ public final class ResumableDownloader {
     }
 
     private void hedgeChunk(
-            InFlightChunk tracker, long chunkSize, long totalBytes, FileChannel channel,
+            InFlightChunk tracker, FileChannel channel,
             DownloadRequest request, DownloadPolicy policy, Metadata metadata,
-            AtomicReference<URI> activeUri, CancellationHandle cancellation,
-            CancellationHandle parallelCancel, AtomicBoolean stopWorkers, int outerAttempt,
+            AtomicReference<URI> activeUri, byte[] readBuf, ByteBuffer directWriteBuf,
+            CancellationHandle cancellation, CancellationHandle parallelCancel,
+            AtomicBoolean stopWorkers, int outerAttempt,
             long attemptDeadline, AtomicLong downloadedBytes, long initialCompletedBytes,
             long startNanos, AtomicLong lastProgressNanos, long progressIntervalNanos,
             ProgressListener listener, Object listenerLock, Path metadataPath,
-            byte[] completedBits, Object stateLock, MetadataFlushState metadataFlush,
-            Object inFlightMonitor, Object hasherMonitor) {
-        long start = tracker.chunkIdx * chunkSize;
-        long end = Math.min(totalBytes - 1, start + chunkSize - 1);
-        int expectedLen = (int) (end - start + 1);
-        byte[] hedgeBuf = new byte[expectedLen];
+            byte[] completedBits, Object stateLock, Object metadataWriteLock,
+            MetadataFlushState metadataFlush, Object inFlightMonitor, Object hasherMonitor) {
+        long start = metadata.chunkStart(tracker.chunkIdx);
+        long end = metadata.chunkEnd(tracker.chunkIdx);
+        long expectedLen = end - start + 1;
+        // Hedge only the unreceived tail when primary has already safely written prefix bytes.
+        long committed = Math.max(0L, Math.min(tracker.primaryCommittedBytes.get(), expectedLen));
+        long hedgeStart = (committed > 0 && committed < expectedLen) ? (start + committed) : start;
         try {
             if (tracker.claimed.get() || stopWorkers.get() || cancellation.isCancelled()
                     || parallelCancel.isCancelled() || tracker.hedgeCancel.isCancelled()) {
                 return;
             }
-            boolean ok = fetchChunkIntoBuffer(
-                    start, end, hedgeBuf, request, policy, metadata, activeUri,
-                    cancellation, parallelCancel, tracker.hedgeCancel, stopWorkers, attemptDeadline);
+            boolean ok = streamHedgeToChannel(
+                    hedgeStart, end, channel, readBuf, directWriteBuf, request, policy, metadata, activeUri,
+                    tracker, cancellation, parallelCancel, tracker.hedgeCancel, stopWorkers, attemptDeadline);
             if (!ok || tracker.claimed.get()) {
                 return;
             }
@@ -1059,7 +1140,6 @@ public final class ResumableDownloader {
                 won = tracker.claimed.compareAndSet(false, true);
                 if (won) {
                     tracker.primaryCancel.cancel();
-                    writeFully(channel, hedgeBuf, expectedLen, start);
                     long prevPrimary = tracker.primaryReportedBytes.getAndSet(0);
                     long delta = expectedLen - prevPrimary;
                     totalNow = delta != 0 ? downloadedBytes.addAndGet(delta) : downloadedBytes.get();
@@ -1067,10 +1147,10 @@ public final class ResumableDownloader {
             }
             if (won) {
                 maybeEmitParallelProgress(listener, listenerLock, outerAttempt, totalNow,
-                        initialCompletedBytes, totalBytes, startNanos, lastProgressNanos,
+                        initialCompletedBytes, metadata.totalBytes, startNanos, lastProgressNanos,
                         progressIntervalNanos);
                 markChunkComplete(metadataPath, metadata, completedBits, tracker.chunkIdx,
-                        stateLock, metadataFlush, hasherMonitor);
+                        stateLock, metadataWriteLock, metadataFlush, hasherMonitor);
                 notifyAllQuietly(inFlightMonitor);
             }
         } catch (Throwable ignored) {
@@ -1081,17 +1161,18 @@ public final class ResumableDownloader {
         }
     }
 
-    private boolean fetchChunkIntoBuffer(
-            long start, long end, byte[] targetBuffer, DownloadRequest request,
-            DownloadPolicy policy, Metadata metadata, AtomicReference<URI> activeUri,
-            CancellationHandle cancellation, CancellationHandle parallelCancel,
+    private boolean streamHedgeToChannel(
+            long start, long end, FileChannel channel, byte[] readBuf, ByteBuffer directWriteBuf,
+            DownloadRequest request, DownloadPolicy policy, Metadata metadata, AtomicReference<URI> activeUri,
+            InFlightChunk tracker, CancellationHandle cancellation, CancellationHandle parallelCancel,
             CancellationHandle hedgeCancel, AtomicBoolean stopWorkers, long attemptDeadline)
             throws IOException {
         URI startingUri = activeUri.get();
         URI uri = startingUri;
         int redirects = 0;
+        long expectedLen = end - start + 1;
         while (true) {
-            if (stopWorkers.get() || cancellation.isCancelled()
+            if (tracker.claimed.get() || stopWorkers.get() || cancellation.isCancelled()
                     || parallelCancel.isCancelled() || hedgeCancel.isCancelled()) {
                 return false;
             }
@@ -1123,26 +1204,55 @@ public final class ResumableDownloader {
                 if (!uri.equals(activeUri.get())) {
                     activeUri.set(uri);
                 }
-                int filled = 0;
-                int expectedLen = targetBuffer.length;
+                long written = 0;
+                directWriteBuf.clear();
                 try (InputStream input = responseHandle.body()) {
-                    while (filled < expectedLen) {
-                        if (stopWorkers.get() || cancellation.isCancelled()
+                    while (written < expectedLen) {
+                        if (tracker.claimed.get() || stopWorkers.get() || cancellation.isCancelled()
                                 || parallelCancel.isCancelled() || hedgeCancel.isCancelled()) {
                             return false;
                         }
-                        int count = input.read(targetBuffer, filled, expectedLen - filled);
-                        if (count < 0) {
+                        int batchTarget = (int) Math.min(directWriteBuf.capacity(), expectedLen - written);
+                        directWriteBuf.clear();
+                        directWriteBuf.limit(batchTarget);
+                        long batchStart = clock.nanoTime();
+                        while (directWriteBuf.hasRemaining()) {
+                            if (tracker.claimed.get() || stopWorkers.get() || cancellation.isCancelled()
+                                    || parallelCancel.isCancelled() || hedgeCancel.isCancelled()) {
+                                return false;
+                            }
+                            int toRead = Math.min(readBuf.length, directWriteBuf.remaining());
+                            int count = input.read(readBuf, 0, toRead);
+                            if (count < 0) {
+                                break;
+                            }
+                            if (count > 0) {
+                                responseHandle.updateActivity();
+                                directWriteBuf.put(readBuf, 0, count);
+                                if (directWriteBuf.hasRemaining()
+                                        && (clock.nanoTime() - batchStart) >= WRITE_BATCH_MAX_AGE_NANOS) {
+                                    break;
+                                }
+                            }
+                        }
+                        int filled = directWriteBuf.position();
+                        if (filled == 0) {
                             return false;
                         }
-                        if (count > 0) {
-                            responseHandle.updateActivity();
-                            filled += count;
+                        directWriteBuf.flip();
+                        synchronized (tracker.writeLock) {
+                            if (tracker.claimed.get()) {
+                                return false;
+                            }
+                            writeFullyDirect(channel, directWriteBuf, start + written);
                         }
+                        written += filled;
+                    }
+                    if (written == expectedLen && drainEof(input, readBuf)) {
+                        keepAliveCleanClose = true;
                     }
                 }
-                keepAliveCleanClose = (filled == expectedLen);
-                return keepAliveCleanClose;
+                return written == expectedLen;
             } finally {
                 responseHandle.close(keepAliveCleanClose);
             }
@@ -1150,13 +1260,14 @@ public final class ResumableDownloader {
     }
 
     private String runPipelinedHasher(
-            Path partial, long totalBytes, long chunkSize, int chunkCount,
+            Path partial, Metadata metadata,
             byte[] completedBits, Object stateLock, Object hasherMonitor,
             AtomicBoolean hasherStop, AtomicBoolean allChunksSignalled,
             CancellationHandle cancellation, CancellationHandle parallelCancel) throws IOException {
         MessageDigest digest = newSha256Digest();
         ByteBuffer buf = ByteBuffer.allocate(VERIFY_BUFFER_SIZE);
         int nextChunk = 0;
+        final int chunkCount = metadata.chunkCount;
         try (FileChannel readChannel = FileChannel.open(partial, StandardOpenOption.READ)) {
             while (nextChunk < chunkCount) {
                 if (hasherStop.get() || cancellation.isCancelled() || parallelCancel.isCancelled()) {
@@ -1187,9 +1298,8 @@ public final class ResumableDownloader {
                     continue;
                 }
 
-                long pos = nextChunk * chunkSize;
-                long end = Math.min(totalBytes - 1, pos + chunkSize - 1);
-                long remaining = end - pos + 1;
+                long pos = metadata.chunkStart(nextChunk);
+                long remaining = metadata.chunkLength(nextChunk);
                 while (remaining > 0) {
                     if (hasherStop.get() || cancellation.isCancelled() || parallelCancel.isCancelled()) {
                         return null;
@@ -1213,13 +1323,12 @@ public final class ResumableDownloader {
     }
 
     private boolean consumeInitialChunk0(
-            ResponseHandle responseHandle, FileChannel channel, long chunkSize, long totalBytes,
-            byte[] buffer, DownloadPolicy policy, CancellationHandle cancellation,
+            ResponseHandle responseHandle, boolean boundedRangeResponse, FileChannel channel, long targetBytes, long totalBytes,
+            byte[] readBuf, ByteBuffer directWriteBuf, DownloadPolicy policy, CancellationHandle cancellation,
             CancellationHandle parallelCancel, InFlightChunk tracker, AtomicBoolean stopWorkers,
             long attemptDeadline, AtomicLong downloadedBytes, long initialCompletedBytes,
             long startNanos, AtomicLong lastProgressNanos, long progressIntervalNanos,
             ProgressListener listener, Object listenerLock, int attempt) throws IOException {
-        long targetBytes = Math.min(chunkSize, totalBytes);
         long written = 0;
         long lastTimeoutCheck = startNanos;
         int currentReadTimeout = computeReadTimeoutMillis(policy, attemptDeadline, startNanos);
@@ -1245,37 +1354,42 @@ public final class ResumableDownloader {
                             lastTimeoutCheck = now;
                         }
                     }
-                    int batchTarget = (int) Math.min(buffer.length, targetBytes - written);
-                    int filled = 0;
+                    int batchTarget = (int) Math.min(directWriteBuf.capacity(), targetBytes - written);
+                    directWriteBuf.clear();
+                    directWriteBuf.limit(batchTarget);
                     long batchStart = clock.nanoTime();
-                    while (filled < batchTarget) {
+                    while (directWriteBuf.hasRemaining()) {
                         if (stopWorkers.get() || cancellation.isCancelled()
                                 || parallelCancel.isCancelled() || tracker.claimed.get()
                                 || tracker.primaryCancel.isCancelled()) {
                             return false;
                         }
-                        int count = input.read(buffer, filled, batchTarget - filled);
+                        int toRead = Math.min(readBuf.length, directWriteBuf.remaining());
+                        int count = input.read(readBuf, 0, toRead);
                         if (count < 0) {
                             break;
                         }
                         if (count > 0) {
                             responseHandle.updateActivity();
-                            filled += count;
-                            if (filled < batchTarget
+                            directWriteBuf.put(readBuf, 0, count);
+                            if (directWriteBuf.hasRemaining()
                                     && (clock.nanoTime() - batchStart) >= WRITE_BATCH_MAX_AGE_NANOS) {
                                 break;
                             }
                         }
                     }
+                    int filled = directWriteBuf.position();
                     if (filled == 0) {
                         return false;
                     }
+                    directWriteBuf.flip();
                     long totalNow;
                     synchronized (tracker.writeLock) {
                         if (tracker.claimed.get()) {
                             return false;
                         }
-                        writeFully(channel, buffer, filled, written);
+                        writeFullyDirect(channel, directWriteBuf, written);
+                        tracker.primaryCommittedBytes.set(written + filled);
                         tracker.primaryReportedBytes.addAndGet(filled);
                         totalNow = downloadedBytes.addAndGet(filled);
                     }
@@ -1283,6 +1397,9 @@ public final class ResumableDownloader {
                     maybeEmitParallelProgress(listener, listenerLock, attempt, totalNow,
                             initialCompletedBytes, totalBytes, startNanos, lastProgressNanos,
                             progressIntervalNanos);
+                }
+                if (boundedRangeResponse) {
+                    drainEof(input, readBuf);
                 }
                 return true;
             }
@@ -1307,16 +1424,16 @@ public final class ResumableDownloader {
     }
 
     private boolean downloadChunkWithRetries(
-            int chunkIdx, long chunkSize, long totalBytes, FileChannel channel,
+            int chunkIdx, FileChannel channel,
             DownloadRequest request, DownloadPolicy policy, Metadata metadata,
-            AtomicReference<URI> activeUri, byte[] buffer,
+            AtomicReference<URI> activeUri, byte[] readBuf, ByteBuffer directWriteBuf,
             CancellationHandle cancellation, CancellationHandle parallelCancel,
             InFlightChunk tracker, AtomicBoolean stopWorkers, int outerAttempt, long attemptDeadline,
             AtomicLong downloadedBytes, long initialCompletedBytes, long startNanos,
             AtomicLong lastProgressNanos, long progressIntervalNanos,
             ProgressListener listener, Object listenerLock) throws IOException {
-        long start = chunkIdx * chunkSize;
-        long end = Math.min(totalBytes - 1, start + chunkSize - 1);
+        long start = metadata.chunkStart(chunkIdx);
+        long end = metadata.chunkEnd(chunkIdx);
         long expectedLen = end - start + 1;
         IOException last = null;
         boolean forceOriginalUri = false;
@@ -1332,7 +1449,7 @@ public final class ResumableDownloader {
             try {
                 boolean finished = fetchSingleChunk(
                         start, end, expectedLen, channel, request, policy, metadata, activeUri,
-                        forceOriginalUri, buffer, cancellation, parallelCancel, tracker, stopWorkers,
+                        forceOriginalUri, readBuf, directWriteBuf, cancellation, parallelCancel, tracker, stopWorkers,
                         outerAttempt, attemptDeadline, downloadedBytes, initialCompletedBytes,
                         startNanos, lastProgressNanos, progressIntervalNanos, listener, listenerLock);
                 return finished;
@@ -1381,7 +1498,7 @@ public final class ResumableDownloader {
     private boolean fetchSingleChunk(
             long start, long end, long expectedLen, FileChannel channel,
             DownloadRequest request, DownloadPolicy policy, Metadata metadata,
-            AtomicReference<URI> activeUri, boolean forceOriginalUri, byte[] buffer,
+            AtomicReference<URI> activeUri, boolean forceOriginalUri, byte[] readBuf, ByteBuffer directWriteBuf,
             CancellationHandle cancellation, CancellationHandle parallelCancel,
             InFlightChunk tracker, AtomicBoolean stopWorkers, int outerAttempt, long attemptDeadline,
             AtomicLong downloadedBytes, long initialCompletedBytes, long startNanos,
@@ -1466,19 +1583,21 @@ public final class ResumableDownloader {
                                 lastTimeoutCheck = now;
                             }
                         }
-                        int batchTarget = (int) Math.min(buffer.length, expectedLen - written);
-                        int filled = 0;
+                        int batchTarget = (int) Math.min(directWriteBuf.capacity(), expectedLen - written);
+                        directWriteBuf.clear();
+                        directWriteBuf.limit(batchTarget);
                         long batchStart = clock.nanoTime();
-                        while (filled < batchTarget) {
+                        while (directWriteBuf.hasRemaining()) {
                             if (tracker.claimed.get() || tracker.primaryCancel.isCancelled()) {
                                 throw new HedgeSupersededException();
                             }
                             if (stopWorkers.get() || cancellation.isCancelled() || parallelCancel.isCancelled()) {
                                 throw new DownloadCancelledException();
                             }
+                            int toRead = Math.min(readBuf.length, directWriteBuf.remaining());
                             int count;
                             try {
-                                count = input.read(buffer, filled, batchTarget - filled);
+                                count = input.read(readBuf, 0, toRead);
                             } catch (SocketTimeoutException timeout) {
                                 throw new SocketTimeoutException("Read-idle or whole-attempt timeout");
                             }
@@ -1487,22 +1606,25 @@ public final class ResumableDownloader {
                             }
                             if (count > 0) {
                                 responseHandle.updateActivity();
-                                filled += count;
-                                if (filled < batchTarget
+                                directWriteBuf.put(readBuf, 0, count);
+                                if (directWriteBuf.hasRemaining()
                                         && (clock.nanoTime() - batchStart) >= WRITE_BATCH_MAX_AGE_NANOS) {
                                     break;
                                 }
                             }
                         }
+                        int filled = directWriteBuf.position();
                         if (filled == 0) {
                             break;
                         }
+                        directWriteBuf.flip();
                         long totalNow;
                         synchronized (tracker.writeLock) {
                             if (tracker.claimed.get()) {
                                 throw new HedgeSupersededException();
                             }
-                            writeFully(channel, buffer, filled, start + written);
+                            writeFullyDirect(channel, directWriteBuf, start + written);
+                            tracker.primaryCommittedBytes.set(written + filled);
                             tracker.primaryReportedBytes.addAndGet(filled);
                             totalNow = downloadedBytes.addAndGet(filled);
                         }
@@ -1511,17 +1633,18 @@ public final class ResumableDownloader {
                                 initialCompletedBytes, metadata.totalBytes, startNanos,
                                 lastProgressNanos, progressIntervalNanos);
                     }
+                    if (written != expectedLen) {
+                        throw new EOFException("Range " + start + "-" + end + " ended at "
+                                + written + " bytes; expected " + expectedLen);
+                    }
+                    // Consume the trailing EOF (-1) before closing InputStream so JDK's
+                    // HttpResponseInputStream marks the response complete and returns the warm
+                    // HTTP/1.1 TLS socket to the keep-alive pool instead of cancelling it.
+                    keepAliveCleanClose = drainEof(input, readBuf);
                 }
-                if (written != expectedLen) {
-                    throw new EOFException("Range " + start + "-" + end + " ended at "
-                            + written + " bytes; expected " + expectedLen);
-                }
-                // Happy path: InputStream drained exact range length and closed cleanly, so
-                // allow keep-alive pool reuse of the warm HTTP/1.1 TLS socket.
-                keepAliveCleanClose = true;
                 return true;
             } finally {
-                if (!keepAliveCleanClose) {
+                if (!keepAliveCleanClose && written != expectedLen) {
                     if (!tracker.claimed.get()) {
                         long prev = tracker.primaryReportedBytes.getAndSet(0);
                         if (prev > 0) {
@@ -1571,8 +1694,10 @@ public final class ResumableDownloader {
 
     private void markChunkComplete(Path metadataPath, Metadata baseMetadata,
                                    byte[] completedBits, int chunkIdx,
-                                   Object stateLock, MetadataFlushState flushState,
+                                   Object stateLock, Object metadataWriteLock,
+                                   MetadataFlushState flushState,
                                    Object hasherMonitor) throws IOException {
+        byte[] snapshotToFlush = null;
         synchronized (stateLock) {
             if (!isBitSet(completedBits, chunkIdx)) {
                 setBit(completedBits, chunkIdx);
@@ -1580,46 +1705,61 @@ public final class ResumableDownloader {
                 flushState.chunksSinceFlush++;
             }
             long now = clock.nanoTime();
-            boolean shouldFlush = flushState.chunksSinceFlush >= METADATA_FLUSH_CHUNK_STRIDE
-                    || (now - flushState.lastFlushNanos) >= METADATA_FLUSH_INTERVAL_NANOS;
+            boolean shouldFlush = baseMetadata.validator() != null
+                    && (flushState.chunksSinceFlush >= METADATA_FLUSH_CHUNK_STRIDE
+                        || (now - flushState.lastFlushNanos) >= METADATA_FLUSH_INTERVAL_NANOS);
             if (shouldFlush && !areAllBitsSet(completedBits, baseMetadata.chunkCount)) {
-                writeParallelMetadataLocked(metadataPath, baseMetadata, completedBits);
+                snapshotToFlush = Arrays.copyOf(completedBits, completedBits.length);
                 flushState.dirty = false;
                 flushState.chunksSinceFlush = 0;
                 flushState.lastFlushNanos = now;
             }
         }
         notifyAllQuietly(hasherMonitor);
+        if (snapshotToFlush != null) {
+            synchronized (metadataWriteLock) {
+                writeParallelMetadataSnapshot(metadataPath, baseMetadata, snapshotToFlush);
+            }
+        }
     }
 
     private static void flushMetadataIfDirty(Path metadataPath, Metadata baseMetadata,
                                              byte[] completedBits, Object stateLock,
+                                             Object metadataWriteLock,
                                              MetadataFlushState flushState) {
+        if (baseMetadata.validator() == null) {
+            return;
+        }
+        byte[] snapshot;
         synchronized (stateLock) {
             if (!flushState.dirty) {
                 return;
             }
+            snapshot = Arrays.copyOf(completedBits, completedBits.length);
+            flushState.dirty = false;
+            flushState.chunksSinceFlush = 0;
+        }
+        synchronized (metadataWriteLock) {
             try {
-                writeParallelMetadataLocked(metadataPath, baseMetadata, completedBits);
-                flushState.dirty = false;
-                flushState.chunksSinceFlush = 0;
+                writeParallelMetadataSnapshot(metadataPath, baseMetadata, snapshot);
             } catch (IOException ignored) {
                 // Best-effort flush on error/cancellation path.
             }
         }
     }
 
-    private static void writeParallelMetadataLocked(Path metadataPath, Metadata baseMetadata,
-                                                    byte[] completedBits) throws IOException {
+    private static void writeParallelMetadataSnapshot(Path metadataPath, Metadata baseMetadata,
+                                                      byte[] snapshot) throws IOException {
         Metadata updated = Metadata.parallel(
                 baseMetadata.uri,
                 baseMetadata.etag,
                 baseMetadata.lastModified,
                 baseMetadata.totalBytes,
                 baseMetadata.expectedSha256,
+                baseMetadata.firstChunkSize,
                 baseMetadata.chunkSize,
                 baseMetadata.chunkCount,
-                Arrays.copyOf(completedBits, completedBits.length));
+                snapshot);
         writeMetadata(metadataPath, updated);
     }
 
@@ -1638,15 +1778,23 @@ public final class ResumableDownloader {
         }
     }
 
-    private static void writeFully(FileChannel channel, byte[] buffer, int length, long position) throws IOException {
-        ByteBuffer view = ByteBuffer.wrap(buffer, 0, length);
+    private static void writeFullyDirect(FileChannel channel, ByteBuffer buffer, long position) throws IOException {
         long pos = position;
-        while (view.hasRemaining()) {
-            int n = channel.write(view, pos);
+        while (buffer.hasRemaining()) {
+            int n = channel.write(buffer, pos);
             if (n <= 0) {
                 throw new IOException("FileChannel.write made no progress at offset " + pos);
             }
             pos += n;
+        }
+    }
+
+    private static boolean drainEof(InputStream input, byte[] scratch) {
+        try {
+            int extra = input.read(scratch, 0, 1);
+            return extra < 0;
+        } catch (IOException ignored) {
+            return false;
         }
     }
 
@@ -1671,9 +1819,10 @@ public final class ResumableDownloader {
         long lastEvent = startNanos;
         long lastTimeoutCheck = startNanos;
         long progressIntervalNanos = policy.getProgressInterval().toNanos();
-        // Compute SHA-256 inline on fresh single-stream downloads (offset == 0) so we avoid
-        // re-reading multi-GB payloads back from disk after writing them.
-        MessageDigest inlineDigest = (offset == 0) ? newSha256Digest() : null;
+        // Compute SHA-256 inline on fresh single-stream downloads (offset == 0) only when requested,
+        // avoiding re-reading multi-GB payloads back from disk after writing them.
+        boolean needSha256 = policy.isComputeSha256() || request.getExpectedSha256() != null;
+        MessageDigest inlineDigest = (offset == 0 && needSha256) ? newSha256Digest() : null;
         StandardOpenOption[] options = offset == 0
                 ? new StandardOpenOption[] { StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                                              StandardOpenOption.WRITE }
@@ -1893,9 +2042,10 @@ public final class ResumableDownloader {
         if (valid && metadata.isParallel()) {
             valid = metadata.totalBytes > 0
                     && bytes == metadata.totalBytes
+                    && metadata.firstChunkSize > 0
                     && metadata.chunkSize > 0
                     && metadata.chunkCount > 1
-                    && metadata.chunkCount == computeChunkCount(metadata.totalBytes, metadata.chunkSize)
+                    && metadata.chunkCount == computeChunkCount(metadata.totalBytes, metadata.firstChunkSize, metadata.chunkSize)
                     && metadata.completedChunks != null
                     && metadata.completedChunks.length == bitsetLength(metadata.chunkCount);
         }
@@ -1921,6 +2071,12 @@ public final class ResumableDownloader {
         if (request.getExpectedLength() >= 0 && actual != request.getExpectedLength()) {
             throw new PoisonedPartialException("Verification failed: actual file length " + actual
                     + " does not match expected length " + request.getExpectedLength());
+        }
+        boolean needSha256 = policy.isComputeSha256() || request.getExpectedSha256() != null;
+        if (!needSha256) {
+            emit(listener, verificationProgress(attempt, actual, actual, 0,
+                    "length verified"));
+            return null;
         }
         String digest;
         if (completedTransfer.precomputedSha256 != null) {
@@ -2081,11 +2237,13 @@ public final class ResumableDownloader {
         if (MODE_PARALLEL.equals(mode)) {
             try {
                 long chunkSize = Long.parseLong(properties.getProperty("chunkSize", "0"));
+                long firstChunkSize = Long.parseLong(
+                        properties.getProperty("firstChunkSize", Long.toString(chunkSize)));
                 int chunkCount = Integer.parseInt(properties.getProperty("chunkCount", "0"));
                 String hexBits = properties.getProperty("completedChunks", "");
                 byte[] completed = fromHex(hexBits);
                 return Metadata.parallel(uri, etag, lastModified, total, expectedSha256,
-                        chunkSize, chunkCount, completed);
+                        firstChunkSize, chunkSize, chunkCount, completed);
             } catch (IllegalArgumentException invalid) {
                 throw new IOException("Invalid parallel partial metadata", invalid);
             }
@@ -2105,6 +2263,9 @@ public final class ResumableDownloader {
                 metadata.expectedSha256 == null ? "" : metadata.expectedSha256);
         if (metadata.isParallel()) {
             appendProperty(value, "mode", MODE_PARALLEL);
+            if (metadata.firstChunkSize != metadata.chunkSize) {
+                appendProperty(value, "firstChunkSize", Long.toString(metadata.firstChunkSize));
+            }
             appendProperty(value, "chunkSize", Long.toString(metadata.chunkSize));
             appendProperty(value, "chunkCount", Integer.toString(metadata.chunkCount));
             appendProperty(value, "completedChunks", toHex(metadata.completedChunks));
@@ -2312,14 +2473,43 @@ public final class ResumableDownloader {
         return out;
     }
 
-    private static long chooseChunkSize(long totalBytes, long requestedChunkBytes) {
-        long chunkSize = Math.max(1L, requestedChunkBytes);
-        long minChunkForCap = (totalBytes + MAX_PARALLEL_CHUNKS - 1) / MAX_PARALLEL_CHUNKS;
-        return Math.max(chunkSize, minChunkForCap);
+    private static long chooseAdaptiveChunkSize(long totalBytes, DownloadPolicy policy) {
+        if (policy.isExplicitParallelChunkBytes()) {
+            return Math.max(1L, policy.getParallelChunkBytes());
+        }
+        if (totalBytes >= LARGE_FILE_THRESHOLD_BYTES) {
+            return LARGE_PARALLEL_CHUNK_BYTES;
+        }
+        if (totalBytes >= MEDIUM_FILE_THRESHOLD_BYTES) {
+            return MEDIUM_PARALLEL_CHUNK_BYTES;
+        }
+        long target = Math.max(4L * 1024L * 1024L,
+                (totalBytes + policy.getParallelConnections() - 1L) / policy.getParallelConnections());
+        return Math.min(DEFAULT_PARALLEL_CHUNK_BYTES, target);
     }
 
-    private static int computeChunkCount(long totalBytes, long chunkSize) {
-        return (int) ((totalBytes + chunkSize - 1) / chunkSize);
+    private static long chooseParallelChunkSize(long totalBytes, long firstChunkSize, DownloadPolicy policy) {
+        long requested = chooseAdaptiveChunkSize(totalBytes, policy);
+        long remaining = Math.max(0L, totalBytes - firstChunkSize);
+        if (!policy.isExplicitParallelChunkBytes() && remaining > 0L && policy.getParallelConnections() > 1) {
+            long minChunk = Math.min(requested, 4L * 1024L * 1024L);
+            long balanced = (remaining + policy.getParallelConnections() - 1L) / policy.getParallelConnections();
+            requested = Math.min(requested, Math.max(minChunk, balanced));
+        }
+        long minChunkForCap = remaining == 0L ? 1L
+                : (remaining + (MAX_PARALLEL_CHUNKS - 1) - 1) / (MAX_PARALLEL_CHUNKS - 1);
+        return Math.max(Math.max(1L, requested), minChunkForCap);
+    }
+
+    private static int computeChunkCount(long totalBytes, long firstChunkSize, long chunkSize) {
+        if (totalBytes <= 0L) {
+            return 0;
+        }
+        if (firstChunkSize >= totalBytes) {
+            return 1;
+        }
+        long remaining = totalBytes - firstChunkSize;
+        return 1 + (int) ((remaining + chunkSize - 1) / chunkSize);
     }
 
     private static int bitsetLength(int chunkCount) {
@@ -2468,12 +2658,13 @@ public final class ResumableDownloader {
         private final long totalBytes;
         private final String expectedSha256;
         private final boolean parallel;
+        private final long firstChunkSize;
         private final long chunkSize;
         private final int chunkCount;
         private final byte[] completedChunks;
 
         private Metadata(String uri, String etag, String lastModified, long totalBytes,
-                         String expectedSha256, boolean parallel, long chunkSize,
+                         String expectedSha256, boolean parallel, long firstChunkSize, long chunkSize,
                          int chunkCount, byte[] completedChunks) {
             this.uri = uri;
             this.etag = strongEtag(etag);
@@ -2481,6 +2672,7 @@ public final class ResumableDownloader {
             this.totalBytes = totalBytes;
             this.expectedSha256 = expectedSha256;
             this.parallel = parallel;
+            this.firstChunkSize = firstChunkSize;
             this.chunkSize = chunkSize;
             this.chunkCount = chunkCount;
             this.completedChunks = completedChunks;
@@ -2489,18 +2681,31 @@ public final class ResumableDownloader {
         private static Metadata single(String uri, String etag, String lastModified,
                                        long totalBytes, String expectedSha256) {
             return new Metadata(uri, etag, lastModified, totalBytes, expectedSha256,
-                    false, 0, 0, null);
+                    false, 0, 0, 0, null);
         }
 
         private static Metadata parallel(String uri, String etag, String lastModified,
                                          long totalBytes, String expectedSha256,
-                                         long chunkSize, int chunkCount, byte[] completedChunks) {
+                                         long firstChunkSize, long chunkSize, int chunkCount, byte[] completedChunks) {
             return new Metadata(uri, etag, lastModified, totalBytes, expectedSha256,
-                    true, chunkSize, chunkCount, completedChunks);
+                    true, firstChunkSize, chunkSize, chunkCount, completedChunks);
         }
 
         private String validator() { return etag != null ? etag : lastModified; }
         private boolean isParallel() { return parallel; }
+
+        private long chunkStart(int idx) {
+            return idx == 0 ? 0L : firstChunkSize + (long) (idx - 1) * chunkSize;
+        }
+
+        private long chunkEnd(int idx) {
+            long end = idx == 0 ? firstChunkSize - 1L : chunkStart(idx) + chunkSize - 1L;
+            return Math.min(totalBytes - 1L, end);
+        }
+
+        private long chunkLength(int idx) {
+            return chunkEnd(idx) - chunkStart(idx) + 1L;
+        }
 
         private int completedChunkCount() {
             if (!parallel || completedChunks == null) return 0;
@@ -2520,9 +2725,7 @@ public final class ResumableDownloader {
             long bytes = 0;
             for (int i = 0; i < chunkCount; i++) {
                 if (isBitSet(completedChunks, i)) {
-                    long start = i * chunkSize;
-                    long end = Math.min(totalBytes - 1, start + chunkSize - 1);
-                    bytes += (end - start + 1);
+                    bytes += chunkLength(i);
                 }
             }
             return bytes;
@@ -2601,7 +2804,7 @@ public final class ResumableDownloader {
                     connectMs > Long.MAX_VALUE - readIdleMs ? Long.MAX_VALUE : connectMs + readIdleMs,
                     remainingMs));
 
-            HttpClient client = sharedHttpClient(Math.min(connectMs, remainingMs));
+            HttpClient client = sharedHttpClient(connectMs);
             HttpRequest.Builder reqBuilder = HttpRequest.newBuilder(targetUri)
                     .GET()
                     .timeout(Duration.ofMillis(headerTimeoutMs));
@@ -2612,14 +2815,16 @@ public final class ResumableDownloader {
                 }
                 reqBuilder.header(header.getKey(), header.getValue());
             }
-            if (resume) {
+            if (resume || rangeEnd >= 0) {
                 String rangeSpec = rangeEnd >= 0
                         ? "bytes=" + offset + "-" + rangeEnd
                         : "bytes=" + offset + "-";
                 reqBuilder.header("Range", rangeSpec);
-                String validator = metadata == null ? null : metadata.validator();
-                if (validator != null) {
-                    reqBuilder.header("If-Range", validator);
+                if (resume) {
+                    String validator = metadata == null ? null : metadata.validator();
+                    if (validator != null) {
+                        reqBuilder.header("If-Range", validator);
+                    }
                 }
             }
 
@@ -2881,14 +3086,16 @@ public final class ResumableDownloader {
                     }
                     connection.setRequestProperty(header.getKey(), header.getValue());
                 }
-                if (resume) {
+                if (resume || rangeEnd >= 0) {
                     String rangeSpec = rangeEnd >= 0
                             ? "bytes=" + offset + "-" + rangeEnd
                             : "bytes=" + offset + "-";
                     connection.setRequestProperty("Range", rangeSpec);
-                    String validator = metadata == null ? null : metadata.validator();
-                    if (validator != null) {
-                        connection.setRequestProperty("If-Range", validator);
+                    if (resume) {
+                        String validator = metadata == null ? null : metadata.validator();
+                        if (validator != null) {
+                            connection.setRequestProperty("If-Range", validator);
+                        }
                     }
                 }
                 long remainingMs = remainingMillis(attemptDeadline, clock.nanoTime());
@@ -2987,6 +3194,7 @@ public final class ResumableDownloader {
         private final CancellationHandle primaryCancel = new CancellationHandle();
         private final CancellationHandle hedgeCancel = new CancellationHandle();
         private final AtomicLong primaryReportedBytes = new AtomicLong(0);
+        private final AtomicLong primaryCommittedBytes = new AtomicLong(0);
 
         private InFlightChunk(int chunkIdx, long startedNanos) {
             this.chunkIdx = chunkIdx;
