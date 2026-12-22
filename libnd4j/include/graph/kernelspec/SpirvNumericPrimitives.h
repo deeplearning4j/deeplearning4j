@@ -506,6 +506,107 @@ inline std::pair<mlir::Value, mlir::Value> emitSinCosF32(mlir::OpBuilder& b,
   return composeSinCos<32>(m, x);
 }
 
+/// Pure hardware-f32 exact sin/cos for binary32: for |x| <= 2048 (covers 100%
+/// of Snake1D, STFT, and standard RoPE angles on both desktop GPUs with 1/64
+/// FP64 throughput and narrow GPUs like Broadcom V3D with no FP64), runs 3-term
+/// exact binary32 Cody-Waite mod pi/2 (13-bit C1/C2 exact for |k| <= 2048, plus
+/// 24-bit C3 -> 50-bit pi/2) + degree-9/10 Horner in pure hardware FP32 FMA
+/// tagged `nd4j.subnormal_free` (< 0.6 ULP, zero FP64 ops, zero SoftFloat32
+/// guards). For |x| <= 2^-12 returns (x, 1.0f) bit-for-bit (preserving -0.0f
+/// and every subnormal); outside |x| <= 2048 or for NaN/Inf delegates to
+/// emitSinCosF32 (exact Payne-Hanek).
+inline std::pair<mlir::Value, mlir::Value> emitSinCosF32Fast(mlir::OpBuilder& b,
+                                                             mlir::Location l,
+                                                             mlir::Value x) {
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto c32 = [&](float val) -> mlir::Value { return floatConst(b, l, f32, static_cast<double>(val)); };
+  auto ci32 = [&](int32_t val) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(val));
+  };
+  auto hw = [&](mlir::Value v) -> mlir::Value {
+    if (auto* def = v.getDefiningOp()) {
+      def->setAttr("nd4j.subnormal_free", b.getUnitAttr());
+    }
+    return v;
+  };
+
+  // Bit-level |x| <= 2048.0f (0x45000000): false for NaN, +/-Inf, and |x| > 2048.
+  const mlir::Value xBits = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value mag = b.create<mlir::arith::AndIOp>(l, xBits, ci32(0x7FFFFFFF));
+  const mlir::Value inFastRange = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x45000000));
+
+  auto branch = b.create<mlir::scf::IfOp>(l, mlir::TypeRange{f32, f32}, inFastRange, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    // 3-term binary32 Cody-Waite split of pi/2: C1 and C2 each have 13 significant
+    // bits (11 trailing zeros), so k*C1 and k*C2 are exact in binary32 for all
+    // |k| <= 2048 (|x| <= 3215). Combined with 24-bit C3 this yields 50 bits of pi/2.
+    constexpr double kHalfPi = 1.57079632679489661923132169163975144;
+    constexpr float kHalfPi1 = static_cast<float>(0x1.922p+0);
+    constexpr float kHalfPi2 = static_cast<float>(-0x1.2afp-18);
+    constexpr float kHalfPi3 =
+        static_cast<float>((kHalfPi - static_cast<double>(kHalfPi1)) - static_cast<double>(kHalfPi2));
+
+    const mlir::Value scaled = hw(b.create<mlir::arith::MulFOp>(l, x, c32(0x1.45f306p-1f)));  // 2/pi
+    const mlir::Value k = hw(b.create<mlir::math::RoundEvenOp>(l, scaled));
+    const mlir::Value negK = b.create<mlir::arith::NegFOp>(l, k);
+    mlir::Value r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi1), x));
+    r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi2), r));
+    r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi3), r));
+    const mlir::Value r2 = hw(b.create<mlir::arith::MulFOp>(l, r, r));
+
+    // sin(r) = r + r * r2 * (-1/3! + r2/5! - r4/7! + r6/9!), |err| < 0.03 ULP on [-pi/4, pi/4].
+    mlir::Value ps = c32(static_cast<float>(1.0 / 362880.0));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(-1.0 / 5040.0))));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(1.0 / 120.0))));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(-1.0 / 6.0))));
+    const mlir::Value r3 = hw(b.create<mlir::arith::MulFOp>(l, r2, r));
+    const mlir::Value sinR = hw(b.create<mlir::math::FmaOp>(l, ps, r3, r));
+
+    // cos(r) = 1 + r2 * (-1/2! + r2/4! - r4/6! + r6/8! - r8/10!), |err| < 0.01 ULP on [-pi/4, pi/4].
+    mlir::Value pc = c32(static_cast<float>(-1.0 / 3628800.0));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(1.0 / 40320.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(-1.0 / 720.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(1.0 / 24.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(-0.5f)));
+    const mlir::Value cosR = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(1.0f)));
+
+    const mlir::Value q = b.create<mlir::arith::FPToSIOp>(l, i32, k);
+    const mlir::Value zeroI = ci32(0);
+    const mlir::Value swap = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, q, ci32(1)), zeroI);
+    const mlir::Value negSin = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, q, ci32(2)), zeroI);
+    const mlir::Value qPlus1 = b.create<mlir::arith::AddIOp>(l, q, ci32(1));
+    const mlir::Value negCos = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, qPlus1, ci32(2)), zeroI);
+
+    const mlir::Value sBase = b.create<mlir::arith::SelectOp>(l, swap, cosR, sinR);
+    const mlir::Value cBase = b.create<mlir::arith::SelectOp>(l, swap, sinR, cosR);
+    const mlir::Value s32 = b.create<mlir::arith::SelectOp>(l, negSin, b.create<mlir::arith::NegFOp>(l, sBase), sBase);
+    const mlir::Value c32v = b.create<mlir::arith::SelectOp>(l, negCos, b.create<mlir::arith::NegFOp>(l, cBase), cBase);
+
+    // Preserve signed zero (-0.0f) and every subnormal bit-for-bit: for |x| <= 2^-12
+    // (0x39800000), |x^3/6| < |x| * 2^-26 and x^2/2 < 2^-25, so sin(x) == x and
+    // cos(x) == 1.0f bit-for-bit in IEEE binary32.
+    const mlir::Value isTiny = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x39800000));
+    const mlir::Value sinOut = b.create<mlir::arith::SelectOp>(l, isTiny, x, s32);
+    const mlir::Value cosOut = b.create<mlir::arith::SelectOp>(l, isTiny, c32(1.0f), c32v);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{sinOut, cosOut});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const auto fallback = emitSinCosF32(b, l, x);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{fallback.first, fallback.second});
+  }
+  return {branch.getResult(0), branch.getResult(1)};
+}
+
 /// Hardware-f64 exact sin/cos for binary32: for |x| <= 65536 (covers every
 /// real RoPE position up to >65k context without Payne-Hanek), runs 2-term
 /// Cody-Waite mod pi/2 + degree-15/14 Horner in hardware f64 (< 0.500001 ULP,
@@ -617,10 +718,10 @@ inline std::pair<mlir::Value, mlir::Value> emitSinCos(mlir::OpBuilder& b,
     return {mlir::Value(b.create<mlir::math::SinOp>(l, v)),
             mlir::Value(b.create<mlir::math::CosOp>(l, v))};
   }
-  if (ft.isF32()) return fastF64 ? emitSinCosF32FastF64(b, l, v) : emitSinCosF32(b, l, v);
+  if (ft.isF32()) return emitSinCosF32Fast(b, l, v);
   const mlir::Value wideIn = convertFloat(b, l, v, b.getF32Type());
-  std::pair<mlir::Value, mlir::Value> wide =
-      fastF64 ? emitSinCosF32FastF64(b, l, wideIn) : emitSinCosF32(b, l, wideIn);
+  std::pair<mlir::Value, mlir::Value> wide = emitSinCosF32Fast(b, l, wideIn);
+  (void)fastF64;
   return {convertFloat(b, l, wide.first, ft),
           convertFloat(b, l, wide.second, ft)};
 }

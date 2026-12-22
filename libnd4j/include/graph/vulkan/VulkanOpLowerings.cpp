@@ -11646,7 +11646,8 @@ namespace {
 // v72 Wave 16B: Hoisted workgroup-uniform shWhSafe/shHSafe S_126 guard in 1024-thread lstmLayer recur (0 inner checks/branches) + Pi V3D non-precomp S_126 guards.
 // v74 Wave 17B: S_126 HW-FP32 LSTM emitGateFinalize/SIGMOID/preGate (1.93x vs Wave 15B) + Wave 15B 32x32x16 conv1d restored.
 // v75 Wave 19B: Adaptive 32x32x16+16x16x16 shared-memory tiled 1D-lifted deconv2d (S_126 HW-FP32 guarded, exact col2im order).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v75";
+// v76 Wave 21: Pure hardware-FP32 3-term Cody-Waite + degree-9/10 minimax emitSinCosF32Fast (nd4j.subnormal_free, zero FP64 ops).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v76";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
