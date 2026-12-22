@@ -747,7 +747,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                          segment, externalInputs, numExternalInputs, stream,
                          usedGraph);
     }
-    if (!usedGraph) allSegmentsUsedGraph = false;
+    if (!usedGraph || segment.resolvedGraphBackend == nullptr) allSegmentsUsedGraph = false;
     runProbe.count(runAccounting, segment, totalGraphReplays_, status);
     if (status == Status::OK && !usedGraph) {
       // platformExecuteSegmentWithBackends legitimately took the
@@ -1669,7 +1669,7 @@ Status NativeDynamicShapePlan::platformExecuteSegmentWithBackends(
              segment.def.startSlot, segment.def.endSlot);
     return result.status;
   }
-  usedGraph = segment.resolvedGraphBackend != nullptr;
+  usedGraph = segment.resolvedGraphBackend != nullptr || result.invocationSatisfiedByWarmup;
   if (totalGraphReplays_ != replaysBefore) {
     // The segment's recording was submitted this call: count its
     // rebind-by-copy refreshes with the CUDA REBOUND copies

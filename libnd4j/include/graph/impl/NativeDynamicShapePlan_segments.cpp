@@ -55,6 +55,7 @@
 #include <graph/profiling/OpTimingTracker.h>
 #include <graph/dispatch/OpCoverageLedger.h>
 #include <system/config/DispatchEpoch.h>
+#include <system/config/RoutingPolicy.h>
 #include <graph/DspStreamGuard.h>
 #include <execution/LaunchContext.h>
 #include <graph/cpu/FunctionalReplayHandle.h>
@@ -73,7 +74,6 @@
 #include <ops/declarable/platform/mkldnn/OneDnnFastConv1d.h>
 #include <helpers/KernelSelectionEnvironment.h>
 #include <ops/declarable/helpers/kv_window.h>
-#include <system/config/RoutingPolicy.h>
 #endif
 #endif
 #include <helpers/MmulHelper.h>
@@ -8249,13 +8249,13 @@ struct SegmentTopologyCacheEntry {
   std::vector<int> funcCrossSegIndices;
   std::vector<int> funcProducedOutputIndices;
 
-  // Dynamic-shape drift stabilization state (CPU GEM_AUTO only).
+  // Dynamic-shape drift stabilization state (CPU GEM_AUTO and Vulkan GEM_AUTO/GEM_VULKAN).
   int driftConsecutiveUnreplayed = 0;
   bool driftWaitingForRepeat = false;
   LongType driftPendingShapeKey = 0;
 };
 
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
 static constexpr int kDynamicShapeDriftStabilizeThreshold = 1;
 
 static inline bool canStabilizeDynamicShapeDrift(
@@ -8265,7 +8265,11 @@ static inline bool canStabilizeDynamicShapeDrift(
     const std::vector<std::string>& backendPriority,
     const GraphSegment& seg) {
   if (!hasDynamicSegmentBoundaries) return false;
+#if defined(SD_VULKAN)
+  if (mode != GraphExecutionMode::GEM_AUTO && mode != GraphExecutionMode::GEM_VULKAN) return false;
+#else
   if (mode != GraphExecutionMode::GEM_AUTO) return false;
+#endif
   if (request.explicitSegmentOverride) return false;
   if (!backendPriority.empty()) return false;
   if (sd::coverage::ledgerEnabled()) return false;
@@ -9533,7 +9537,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     request.liveOutputSlots = outputSlots_;
     request.numLiveOutputSlots = totalOutputSlots_;
   }
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
   if (seg.exec.executionCount == 0) {
     SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
         this, seg, slots_, numSlots_, totalOutputSlots_,
@@ -9581,6 +9585,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         platformResetBatchD2D();
         Status warmupStatus = Status::OK;
         {
+#if defined(SD_VULKAN)
+          SyncOverride driftSyncGuard(*this, "vulkan_dynamic_drift_deferred_sbs");
+#endif
           ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
           warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
         }
@@ -10381,7 +10388,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           ? shapeKeyHint.key
           : computeSegmentShapeKey(seg, externalArrays, numExt);
   seg.def.shapeKeyState.recordComputed(segShapeKey);
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
   if (segTopo.driftWaitingForRepeat &&
       canStabilizeDynamicShapeDrift(
           graphExecutionMode_, hasDynamicSegmentBoundaries_,
@@ -10398,6 +10405,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
       platformResetBatchD2D();
       Status warmupStatus = Status::OK;
       {
+#if defined(SD_VULKAN)
+        SyncOverride driftSyncGuard(*this, "vulkan_dynamic_drift_deferred_sbs");
+#endif
         ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
         warmupStatus = executeSegmentSlotBySlot(seg, externalArrays, numExt, stream);
       }
@@ -10470,6 +10480,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     SegmentLifecycle::invalidateSegmentCaptures(this, seg, "cpu_shape_change");
     platformResetGapCaches();
     platformResetBatchD2D();
+#if defined(SD_VULKAN)
+    SyncOverride driftWarmupSyncGuard(*this, "vulkan_shape_change_warmup");
+#endif
     ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
     Status warmupStatus = executeSegmentSlotBySlot(
         seg, externalArrays, numExt, stream);
@@ -10481,7 +10494,14 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     segShapeKey = computeSegmentShapeKey(seg, externalArrays, numExt);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
     needsCompile = true;
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+    if (hadRealShapeDrift) {
+      // A compiled segment's boundary shape key actually changed between executions:
+      // promote the runtime truth onto the plan/segment flags even when pre-freeze
+      // static analysis missed a transitive shape producer across segment boundaries.
+      seg.def.hasDynamicBoundaryInputs = true;
+      hasDynamicSegmentBoundaries_ = true;
+    }
     if (hadRealShapeDrift &&
         canStabilizeDynamicShapeDrift(
             graphExecutionMode_, hasDynamicSegmentBoundaries_,
@@ -11770,7 +11790,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   }
 
   if (status == Status::OK) {
-#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
     segTopo.driftConsecutiveUnreplayed = 0;
     segTopo.driftWaitingForRepeat = false;
     segTopo.driftPendingShapeKey = 0;
