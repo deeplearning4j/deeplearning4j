@@ -12137,9 +12137,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        (!runtimeCompilationAllowed_ && !hasActiveGraphBackends) ||
        (executeCount_ == 0 && !hasActiveGraphBackends) ||
+       (executeCount_ >= 1 && !seg.def.isCapturable) ||
        (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
-         seg.exec.compilationFailed || !seg.def.isCapturable)));
+         seg.exec.compilationFailed)));
   bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
   CpuSbsReusePoolGuard cpuSbsReusePoolGuard(reclaimCpuIntermediates);
   CpuReclaimPlanCache* planCachePtr = nullptr;

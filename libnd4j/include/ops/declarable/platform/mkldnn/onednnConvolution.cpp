@@ -1385,7 +1385,6 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   if (useWriteOnlyCol2im) {
     const LongType numQ = (oW + pW + sW - 1) / sW;
     if (numQ >= 1) {
-      constexpr size_t kTargetDeconvL2Bytes = 160ULL * 1024ULL;
       const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
       const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
       const int maxThreads = std::min(maxWide, envMax);
@@ -1402,6 +1401,11 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
                                    ? static_cast<int>(std::max<LongType>(1, oC / 4))
                                    : static_cast<int>(std::max<LongType>(1, numQ / 8));
       const int nTasks = (deconvMacs < 65536ULL) ? 1 : std::max(1, std::min(maxThreads, maxWorkTasks));
+      const size_t llcBytesDeconv = sd::detail::cpuLastLevelCacheBytes();
+      const size_t kTargetDeconvL2Bytes =
+          std::min<size_t>(160ULL * 1024ULL,
+                           std::max<size_t>(32ULL * 1024ULL,
+                                            ((llcBytesDeconv * 3u) / 8u) / static_cast<size_t>(nTasks)));
 
       for (LongType b = 0; b < bS; ++b) {
         const float* inBatch = inBase + b * inBatchStride;
@@ -3218,7 +3222,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     // input slice, hold disjoint 64 KB weight + 64 KB cPanel tiles (~800 KB total < 1 MB L2),
     // avoid 4T L2 thrashing, and cut weight DRAM traffic 4x + output DRAM traffic 11x.
     const int nOcTasks = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oC / 32))));
-    const LongType chunkW = 256;
+    const LongType chunkW = (iC <= 128 && oC <= 128) ? 512 : 256;
     const LongType maxSpan = (kW - 1) * dW;
     static thread_local std::vector<float> s_sharedInLeaky;
 
@@ -3356,9 +3360,18 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
+  const size_t llcBudgetBytes =
+      (llcBytes <= 2ULL * 1024ULL * 1024ULL && totalWeightBytes < (llcBytes * 3u) / 4u)
+          ? std::max<size_t>(llcBytes / 4u, (llcBytes * 3u) / 4u - totalWeightBytes)
+          : (llcBytes / 2u);
   const size_t targetL2Bytes =
-      std::min<size_t>(192ULL * 1024ULL, std::max<size_t>(32ULL * 1024ULL, (llcBytes / 2u) / static_cast<size_t>(nTasks)));
-  const size_t colPairBytes = static_cast<size_t>(iC + oC) * sizeof(float);
+      std::min<size_t>(192ULL * 1024ULL,
+                       std::max<size_t>(32ULL * 1024ULL, llcBudgetBytes / static_cast<size_t>(nTasks)));
+  // Account for s_inLeakyTile (+iC) and s_cPanel (+oC) so 4T workers on small shared LLCs
+  // (e.g. Raspberry Pi 4B 1 MB shared L2) do not spill out of L2 and anti-scale vs 2T.
+  const size_t activeCols = static_cast<size_t>(iC) * (applyInputLeakyRelu ? 2u : 1u) +
+                            static_cast<size_t>(oC) * (kW >= 3 ? 2u : 1u);
+  const size_t colPairBytes = activeCols * sizeof(float);
   LongType rawSubTileW = static_cast<LongType>(targetL2Bytes / std::max<size_t>(1u, colPairBytes));
   rawSubTileW = (rawSubTileW / 32) * 32;
   const LongType subTileW = std::max<LongType>(64, std::min<LongType>(1024, rawSubTileW));
