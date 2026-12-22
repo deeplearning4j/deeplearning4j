@@ -237,6 +237,72 @@ void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
   }
 }
 
+// Wave 16C: per-recorder thread-local evidence deduplication (mirrors
+// TritonCpuGraphBackend.cpp:2113) so repeated ops/ranges inside one segment
+// skip redundant ~20 KB RowDispatch copies and global-mutex evidence inserts.
+namespace {
+struct RecorderEvidenceDedupState {
+  const VulkanSegmentRecorder* recorder = nullptr;
+  std::unordered_map<std::string, uint8_t> seenStages;
+  std::string keyBuf;
+};
+thread_local RecorderEvidenceDedupState tlsEvidenceDedup;
+
+constexpr uint8_t kEvSeenCompiled = 1u << 0;
+constexpr uint8_t kEvSeenCacheReused = 1u << 1;
+
+void clearEvidenceDedupIfMatch(const VulkanSegmentRecorder* rec) {
+  if (tlsEvidenceDedup.recorder == rec) {
+    tlsEvidenceDedup.recorder = nullptr;
+    tlsEvidenceDedup.seenStages.clear();
+  }
+}
+
+uint8_t& recorderEvidenceStageBits(const VulkanSegmentRecorder* rec,
+                                   const kernelspec::RowDispatch& dispatch,
+                                   const std::string& artifact) {
+  if (tlsEvidenceDedup.recorder != rec) {
+    tlsEvidenceDedup.recorder = rec;
+    tlsEvidenceDedup.seenStages.clear();
+    tlsEvidenceDedup.seenStages.reserve(64);
+  }
+  std::string& key = tlsEvidenceDedup.keyBuf;
+  key.clear();
+  auto pushPod = [&](const auto& v) {
+    key.append(reinterpret_cast<const char*>(&v), sizeof(v));
+  };
+  const kernelspec::KernelSpec* spec = dispatch.programSpec != nullptr ? dispatch.programSpec : dispatch.row;
+  const uintptr_t specAddr = reinterpret_cast<uintptr_t>(spec);
+  pushPod(specAddr);
+  pushPod(dispatch.compute);
+  const bool legacySlot =
+      dispatch.slot.legacyFamily != graph::LEGACY_NOT_SET && dispatch.slot.legacyOpNum >= 0;
+  pushPod(legacySlot);
+  if (legacySlot) {
+    pushPod(dispatch.slot.legacyFamily);
+    pushPod(dispatch.slot.legacyOpNum);
+  } else {
+    pushPod(dispatch.slot.opHash);
+  }
+  const uint32_t nIn = static_cast<uint32_t>(dispatch.slot.inputs.size());
+  const uint32_t nOut = static_cast<uint32_t>(dispatch.slot.outputs.size());
+  pushPod(nIn);
+  for (const auto& inp : dispatch.slot.inputs) {
+    const DataType liveDt = kernelspec::operandLiveType(inp);
+    pushPod(liveDt);
+  }
+  pushPod(nOut);
+  for (const auto& outp : dispatch.slot.outputs) {
+    const DataType liveDt = kernelspec::operandLiveType(outp);
+    pushPod(liveDt);
+  }
+  const uint32_t artLen = static_cast<uint32_t>(artifact.size());
+  pushPod(artLen);
+  key.append(artifact);
+  return tlsEvidenceDedup.seenStages[key];
+}
+}  // namespace
+
 // Immutable artifact metadata shared by the recorder and original-submission
 // callbacks. A discarded callback only drops a lease; no pending latch can
 // suppress evidence for the next real successful attempt.
@@ -245,7 +311,7 @@ struct VulkanSegmentRecorder::EvidencePublication {
   std::atomic<bool> published{false};
   const std::vector<ProgramEvidence> programs;
 
-  explicit EvidencePublication(const std::vector<ProgramEvidence>& source) : programs(source) {}
+  explicit EvidencePublication(std::vector<ProgramEvidence>&& source) : programs(std::move(source)) {}
   void retain() { references.fetch_add(1, std::memory_order_relaxed); }
   void release() {
     if (references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete this;
@@ -293,6 +359,7 @@ bool VulkanSegmentRecorder::bufferAddressPreference() {
 
 VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   flushRecorderTimingStatsIfMatch(this);
+  clearEvidenceDedupIfMatch(this);
   if (evidencePublication_ != nullptr) evidencePublication_->release();
   if (handle_ == nullptr) return;
   VkDevice dev = handle_->getDevice();
@@ -3204,17 +3271,24 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   }
   const auto tEv0 = timingDiag ? RecClock::now() : RecClock::time_point{};
   if (fusedStft || !stages.stages.empty()) {
-    ProgramEvidence evidence;
-    evidence.dispatch = describedDispatch;
-    evidence.artifact = "vulkan-program:" + programArtifact.hexDigest();
-    lastRecordArtifact_ = evidence.artifact;
-    kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
-        kernelspec::CentralLaneEvidenceStage::COMPILED, evidence.artifact);
+    const std::string artifact = "vulkan-program:" + programArtifact.hexDigest();
+    lastRecordArtifact_ = artifact;
+    uint8_t& seenBits = recorderEvidenceStageBits(this, describedDispatch, artifact);
+    if ((seenBits & kEvSeenCompiled) == 0) {
+      seenBits |= kEvSeenCompiled;
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
+          kernelspec::CentralLaneEvidenceStage::COMPILED, artifact);
+      ProgramEvidence evidence;
+      evidence.dispatch = describedDispatch;
+      evidence.artifact = artifact;
+      programEvidence_.push_back(std::move(evidence));
+    }
     // A program whose every stage is empty compiled nothing, so it reused nothing.
-    if (reusedEveryStage && recordedAnyStage)
-      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
-          kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, evidence.artifact);
-    programEvidence_.push_back(std::move(evidence));
+    if (reusedEveryStage && recordedAnyStage && (seenBits & kEvSeenCacheReused) == 0) {
+      seenBits |= kEvSeenCacheReused;
+      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, describedDispatch,
+          kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, artifact);
+    }
   }
   // The dispatch's witness: the union of its stages' slots, or an UNWITNESSED line per stage reused from a tier
   // whose emission this process never ran.
@@ -3703,16 +3777,22 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     const std::string artifact = "vulkan-program:" + programArtifact.hexDigest();
     lastRecordArtifact_ = artifact;
     for (const kernelspec::RowDispatch& member : members) {
-      ProgramEvidence evidence;
-      evidence.dispatch = member;
-      evidence.artifact = artifact;
-      kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
-          kernelspec::CentralLaneEvidenceStage::COMPILED, evidence.artifact);
+      uint8_t& seenBits = recorderEvidenceStageBits(this, member, artifact);
+      if ((seenBits & kEvSeenCompiled) == 0) {
+        seenBits |= kEvSeenCompiled;
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, member,
+            kernelspec::CentralLaneEvidenceStage::COMPILED, artifact);
+        ProgramEvidence evidence;
+        evidence.dispatch = member;
+        evidence.artifact = artifact;
+        programEvidence_.push_back(std::move(evidence));
+      }
       // A program whose every stage is empty compiled nothing, so it reused nothing.
-      if (reusedEveryStage && recordedAnyStage)
-        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, evidence.dispatch,
-            kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, evidence.artifact);
-      programEvidence_.push_back(std::move(evidence));
+      if (reusedEveryStage && recordedAnyStage && (seenBits & kEvSeenCacheReused) == 0) {
+        seenBits |= kEvSeenCacheReused;
+        kernelspec::recordCentralLaneEvidence(kernelspec::kEngineVulkan, member,
+            kernelspec::CentralLaneEvidenceStage::CACHE_REUSED, artifact);
+      }
     }
   }
   // Each member's witness: the union of the range kernel's stage slots under that member, or UNWITNESSED lines.
@@ -4570,8 +4650,11 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
 }
 
 std::function<void()> VulkanSegmentRecorder::replaySuccessCallback() {
-  if (programEvidence_.empty()) return {};
-  if (evidencePublication_ == nullptr) evidencePublication_ = new EvidencePublication(programEvidence_);
+  if (evidencePublication_ == nullptr) {
+    if (programEvidence_.empty()) return {};
+    evidencePublication_ = new EvidencePublication(std::move(programEvidence_));
+    programEvidence_.clear();
+  }
   if (evidencePublication_->published.load(std::memory_order_acquire)) return {};
   // Every attempt until a proven success has its own original-submission
   // callback. Rejection/discard only destroys this lease. Overlapping attempts
