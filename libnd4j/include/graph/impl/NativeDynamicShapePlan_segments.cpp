@@ -9944,7 +9944,281 @@ struct SegmentTopologyCacheEntry {
   int driftConsecutiveUnreplayed = 0;
   bool driftWaitingForRepeat = false;
   LongType driftPendingShapeKey = 0;
+
+#if defined(SD_VULKAN)
+  // Pure-shape-derived control outputs produced by this segment that are consumed
+  // downstream as live host controls, plus the cross-segment cone inputs that
+  // uniquely determine their values.
+  bool pureShapeConeBuilt = false;
+  std::vector<int> pureShapeExportOutputs;
+  std::vector<int> pureShapeConeShapeInputs;
+  std::vector<std::pair<int, int>> pureShapeConeValueInputs;  // (srcIdx, srcType)
+#endif
 };
+
+#if defined(SD_VULKAN)
+struct PureShapePlanInfo {
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  std::vector<uint8_t> isPureShapeOut;
+  std::vector<uint8_t> consumedAsLiveControl;
+};
+
+struct PureShapeHostOutputRecord {
+  DataBuffer* db = nullptr;
+  void* primaryPtr = nullptr;
+  LongType lenInBytes = 0;
+  uint64_t coneHash = 0;
+  bool valid = false;
+  DataBuffer* pendingDb = nullptr;
+  void* pendingPrimaryPtr = nullptr;
+  LongType pendingLenInBytes = 0;
+  uint64_t pendingConeHash = 0;
+};
+
+struct PureShapePlanState {
+  PureShapePlanInfo info;
+  std::unordered_map<int, PureShapeHostOutputRecord> outputRecords;
+};
+
+std::unordered_map<const NativeDynamicShapePlan*, PureShapePlanState>& tlPureShapePlanStates() {
+  static thread_local std::unordered_map<const NativeDynamicShapePlan*, PureShapePlanState> states;
+  return states;
+}
+
+bool isPureShapeMetadataOpName(const std::string& op) {
+  return op == "shape_of" || op == "rank" || op == "size" || op == "size_at";
+}
+
+bool isPureShapeArithmeticOpName(const std::string& op) {
+  return op == "gather" || op == "strided_slice" || op == "slice" || op == "concat" ||
+         op == "stack" || op == "squeeze" || op == "unsqueeze" || op == "expand_dims" ||
+         op == "reshape" || op == "reshape_no_copy" || op == "cast" || op == "add" ||
+         op == "subtract" || op == "multiply" || op == "floordiv" || op == "floormod" ||
+         op == "maximum" || op == "minimum" || op == "equals" || op == "not_equals" ||
+         op == "less" || op == "greater" || op == "less_equal" || op == "greater_equal" ||
+         op == "select" || op == "neg" || op == "abs" || op == "clipbyvalue" ||
+         op == "create" || op == "fill" || op == "range" || op == "tile" ||
+         op == "broadcast_to" || op == "cumsum" || op == "cumprod" ||
+         op == "reduce_sum" || op == "reduce_prod" || op == "reduce_max" || op == "reduce_min" ||
+         op == "identity" || op == "assign";
+}
+
+PureShapePlanState& getOrBuildPureShapePlanState(
+    const NativeDynamicShapePlan* plan, const NativeSlot* slots, int numSlots, int totalOutputSlots) {
+  auto& states = tlPureShapePlanStates();
+  if (states.size() > 64) states.clear();
+  PureShapePlanState& state = states[plan];
+  if (state.info.slotsPtr == slots && state.info.numSlots == numSlots &&
+      state.info.totalOutputSlots == totalOutputSlots) {
+    return state;
+  }
+  state = PureShapePlanState{};
+  state.info.slotsPtr = slots;
+  state.info.numSlots = numSlots;
+  state.info.totalOutputSlots = totalOutputSlots;
+  state.info.isPureShapeOut.assign(static_cast<size_t>(std::max(0, totalOutputSlots)), 0);
+  state.info.consumedAsLiveControl.assign(static_cast<size_t>(std::max(0, totalOutputSlots)), 0);
+  if (slots == nullptr || numSlots <= 0 || totalOutputSlots <= 0) return state;
+
+  for (int s = 0; s < numSlots; ++s) {
+    const NativeSlot& slot = slots[s];
+    if (slot.wiring.numOutputs == 1 && slot.wiring.outputSlotIndices != nullptr &&
+        !slot.hasDynamicOutputSize() && !slot.flags.inPlaceFused &&
+        slot.runtimeRandomGenerator == nullptr && slot.flags.priorOutputInputs == 0) {
+      const int outIdx = slot.wiring.outputSlotIndices[0];
+      if (outIdx >= 0 && outIdx < totalOutputSlots) {
+        if (isPureShapeMetadataOpName(slot.ident.opName)) {
+          state.info.isPureShapeOut[static_cast<size_t>(outIdx)] = 1;
+        } else if (isPureShapeArithmeticOpName(slot.ident.opName) &&
+                   slot.wiring.inputSourceIndices != nullptr) {
+          bool allPure = true;
+          for (int i = 0; i < slot.wiring.numInputs; ++i) {
+            const int src = slot.wiring.inputSourceIndices[i];
+            if (src < 0) {
+              const int srcType = (slot.wiring.inputSourceTypes != nullptr)
+                                      ? slot.wiring.inputSourceTypes[i]
+                                      : SOURCE_PLACEHOLDER;
+              if (srcType != SOURCE_CONSTANT) {
+                allPure = false;
+                break;
+              }
+            } else if (src >= totalOutputSlots || state.info.isPureShapeOut[static_cast<size_t>(src)] == 0) {
+              allPure = false;
+              break;
+            }
+          }
+          if (allPure) {
+            state.info.isPureShapeOut[static_cast<size_t>(outIdx)] = 1;
+          }
+        }
+      }
+    }
+    const bool isValueDep = slot.flags.outputShapeDependsOnInputValues;
+    const bool isHostReadback = slot.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK);
+    const auto* opDesc = slot.ident.op ? slot.ident.op->getOpDescriptor() : nullptr;
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      if (slot.wiring.inputSourceIndices == nullptr) break;
+      const int srcIdx = slot.wiring.inputSourceIndices[i];
+      if (srcIdx < 0 || srcIdx >= totalOutputSlots) continue;
+      const bool isControlInput = opDesc != nullptr &&
+          opDesc->inputRole(i, slot.wiring.numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs) ==
+              sd::ops::InputRole::CONTROL;
+      if (isValueDep || isHostReadback || isControlInput) {
+        state.info.consumedAsLiveControl[static_cast<size_t>(srcIdx)] = 1;
+      }
+    }
+  }
+  // Propagate live-control demand backwards through pure-shape-derived producers so
+  // multi-segment shape chains (e.g. shape_of -> gather -> concat -> reshape) keep
+  // intermediate pure-shape control outputs host-valid across segment boundaries.
+  for (int s = numSlots - 1; s >= 0; --s) {
+    const NativeSlot& slot = slots[s];
+    if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr) continue;
+    const int outIdx = slot.wiring.outputSlotIndices[0];
+    if (outIdx < 0 || outIdx >= totalOutputSlots) continue;
+    if (state.info.isPureShapeOut[static_cast<size_t>(outIdx)] == 0 ||
+        state.info.consumedAsLiveControl[static_cast<size_t>(outIdx)] == 0) {
+      continue;
+    }
+    if (isPureShapeMetadataOpName(slot.ident.opName) || slot.wiring.inputSourceIndices == nullptr) continue;
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      const int src = slot.wiring.inputSourceIndices[i];
+      if (src >= 0 && src < totalOutputSlots && state.info.isPureShapeOut[static_cast<size_t>(src)] != 0) {
+        state.info.consumedAsLiveControl[static_cast<size_t>(src)] = 1;
+      }
+    }
+  }
+  return state;
+}
+
+void ensureSegmentPureShapeCone(
+    SegmentTopologyCacheEntry& entry, const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+    const NativeSlot* slots, int numSlots, int totalOutputSlots) {
+  if (entry.pureShapeConeBuilt) return;
+  entry.pureShapeConeBuilt = true;
+  entry.pureShapeExportOutputs.clear();
+  entry.pureShapeConeShapeInputs.clear();
+  entry.pureShapeConeValueInputs.clear();
+  if (seg.def.rangeHasDataDependentExtent || slots == nullptr || totalOutputSlots <= 0) return;
+
+  const PureShapePlanState& planState = getOrBuildPureShapePlanState(plan, slots, numSlots, totalOutputSlots);
+  std::unordered_map<int, int> outSlotToLocalSlot;
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    const NativeSlot& slot = slots[s];
+    for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+      if (slot.wiring.outputSlotIndices == nullptr) break;
+      const int outIdx = slot.wiring.outputSlotIndices[o];
+      if (outIdx >= 0 && outIdx < totalOutputSlots) {
+        outSlotToLocalSlot[outIdx] = s;
+      }
+    }
+  }
+  std::vector<int> worklist;
+  std::unordered_set<int> visitedSlots;
+  for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+    const NativeSlot& slot = slots[s];
+    if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr) continue;
+    const int outIdx = slot.wiring.outputSlotIndices[0];
+    if (outIdx < 0 || outIdx >= totalOutputSlots) continue;
+    if (planState.info.isPureShapeOut[static_cast<size_t>(outIdx)] != 0 &&
+        planState.info.consumedAsLiveControl[static_cast<size_t>(outIdx)] != 0) {
+      entry.pureShapeExportOutputs.push_back(outIdx);
+      if (visitedSlots.insert(s).second) worklist.push_back(s);
+    }
+  }
+  if (entry.pureShapeExportOutputs.empty()) return;
+
+  std::unordered_set<int> seenShapeIn;
+  std::unordered_set<int> seenValueIn;
+  while (!worklist.empty()) {
+    const int s = worklist.back();
+    worklist.pop_back();
+    const NativeSlot& slot = slots[s];
+    if (slot.wiring.inputSourceIndices == nullptr) continue;
+    const bool metaOp = isPureShapeMetadataOpName(slot.ident.opName);
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      const int src = slot.wiring.inputSourceIndices[i];
+      if (metaOp) {
+        auto localIt = outSlotToLocalSlot.find(src);
+        if (localIt == outSlotToLocalSlot.end()) {
+          if (seenShapeIn.insert(src).second) entry.pureShapeConeShapeInputs.push_back(src);
+        }
+        // For intra-segment shape_of, the segment's compiledShapeKey already fixes
+        // all intra-segment tensor shapes when the segment replays without drift.
+        continue;
+      }
+      auto localIt = outSlotToLocalSlot.find(src);
+      if (localIt != outSlotToLocalSlot.end()) {
+        if (visitedSlots.insert(localIt->second).second) worklist.push_back(localIt->second);
+      } else {
+        const int srcType = (src < 0 && slot.wiring.inputSourceTypes != nullptr)
+                                ? slot.wiring.inputSourceTypes[i]
+                                : SOURCE_PLACEHOLDER;
+        if (seenValueIn.insert(src).second) {
+          entry.pureShapeConeValueInputs.emplace_back(src, srcType);
+        }
+      }
+    }
+  }
+}
+
+uint64_t computeSegmentPureShapeConeHash(
+    const SegmentTopologyCacheEntry& entry, const GraphSegment& seg,
+    NDArray** externalArrays, int numExt, NDArray** outputSlots, int totalOutputSlots) {
+  if (entry.pureShapeExportOutputs.empty() || seg.def.rangeHasDataDependentExtent) return 0;
+  uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(seg.def.shapeKeyState.compiledShapeKey));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(seg.exec.replayHandle.get())));
+  auto resolveArr = [&](int src) -> NDArray* {
+    if (src < 0) {
+      const int extIdx = -(src + 1);
+      return (externalArrays != nullptr && extIdx >= 0 && extIdx < numExt) ? externalArrays[extIdx] : nullptr;
+    }
+    return (outputSlots != nullptr && src < totalOutputSlots) ? outputSlots[src] : nullptr;
+  };
+  auto mixShape = [&](NDArray* arr) -> bool {
+    if (arr == nullptr || !arr->hasValidShapeInfo()) return false;
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(arr->dataType()));
+    const int rank = arr->rankOf();
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(rank));
+    for (int d = 0; d < rank; ++d) {
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(arr->sizeAt(d)));
+    }
+    return true;
+  };
+  for (int src : entry.pureShapeConeShapeInputs) {
+    if (!mixShape(resolveArr(src))) return 0;
+  }
+  for (const auto& [src, srcType] : entry.pureShapeConeValueInputs) {
+    NDArray* arr = resolveArr(src);
+    if (!mixShape(arr)) return 0;
+    DataBuffer* db = arr->dataBuffer();
+    if (db == nullptr || db->isClosed()) return 0;
+    if (src < 0) {
+      if (srcType != SOURCE_CONSTANT) return 0;
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(db)));
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(db->contentGeneration()));
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(arr->offset()));
+    } else {
+      if (arr->isEmpty() || arr->isView() || arr->offset() != 0 || arr->lengthOf() > 64 ||
+          !db->isPrimaryActual() || db->primary() == nullptr) {
+        return 0;
+      }
+      const size_t elemBytes = DataTypeUtils::sizeOfElement(arr->dataType());
+      const size_t byteLen = static_cast<size_t>(arr->lengthOf()) * elemBytes;
+      if (elemBytes == 0 || static_cast<size_t>(db->getLenInBytes()) < byteLen) return 0;
+      const auto* bytes = static_cast<const uint8_t*>(db->primary());
+      for (size_t b = 0; b < byteLen; ++b) {
+        h ^= static_cast<uint64_t>(bytes[b]);
+        h *= 1099511628211ULL;
+      }
+    }
+  }
+  return h == 0ULL ? 1ULL : h;
+}
+#endif
 
 #if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
 static constexpr int kDynamicShapeDriftStabilizeThreshold = 1;
@@ -11191,6 +11465,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     if (controlSyncStream == nullptr) controlSyncStream = dspStreamPtrToValue(stream);
     if (dspStreamIsCapturing(controlSyncStream)) return Status::OK;
     std::vector<NDArray*> pendingControls;
+#if defined(SD_VULKAN)
+    std::vector<int> pendingControlSrcIndices;
+#endif
     for (const SegmentLiveHostControlRef& ref : topo.liveHostControlRefs) {
       const NativeSlot& slot = slots_[ref.slotIdx];
       NDArray* produced = outputSlots_[ref.srcIdx];
@@ -11206,6 +11483,9 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       auto* buf = produced->dataBuffer();
       if (buf != nullptr && !buf->isClosed() && buf->isSpecialActual() && !buf->isPrimaryActual()) {
         pendingControls.push_back(produced);
+#if defined(SD_VULKAN)
+        pendingControlSrcIndices.push_back(ref.srcIdx);
+#endif
       }
     }
     if (!pendingControls.empty()) {
@@ -11221,6 +11501,29 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         }
       }
       NDArray::preparePrimaryUse({}, pendingControls);
+#if defined(SD_VULKAN)
+      auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+      for (size_t pi = 0; pi < pendingControls.size(); ++pi) {
+        NDArray* synced = pendingControls[pi];
+        const int srcIdx = pendingControlSrcIndices[pi];
+        if (synced == nullptr || synced->dataBuffer() == nullptr) continue;
+        DataBuffer* syncedBuf = synced->dataBuffer();
+        if (!syncedBuf->isPrimaryActual() || syncedBuf->primary() == nullptr) continue;
+        auto recIt = pureState.outputRecords.find(srcIdx);
+        if (recIt != pureState.outputRecords.end()) {
+          auto& rec = recIt->second;
+          if (rec.pendingConeHash != 0 && rec.pendingDb == syncedBuf &&
+              rec.pendingLenInBytes == syncedBuf->getLenInBytes() &&
+              (rec.pendingPrimaryPtr == nullptr || rec.pendingPrimaryPtr == syncedBuf->primary())) {
+            rec.db = syncedBuf;
+            rec.primaryPtr = syncedBuf->primary();
+            rec.lenInBytes = syncedBuf->getLenInBytes();
+            rec.coneHash = rec.pendingConeHash;
+            rec.valid = true;
+          }
+        }
+      }
+#endif
     }
     return Status::OK;
   };
@@ -11289,6 +11592,19 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         Status warmupStatus = Status::OK;
         {
 #if defined(SD_VULKAN)
+          {
+            auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+            for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+              if (slots_[s].wiring.outputSlotIndices == nullptr) continue;
+              for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+                auto it = pureState.outputRecords.find(slots_[s].wiring.outputSlotIndices[o]);
+                if (it != pureState.outputRecords.end()) {
+                  it->second.valid = false;
+                  it->second.pendingConeHash = 0;
+                }
+              }
+            }
+          }
           SyncOverride driftSyncGuard(*this, "vulkan_dynamic_drift_deferred_sbs");
 #endif
           ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
@@ -11338,13 +11654,25 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
                            outputSlots_ != nullptr && totalOutputSlots_ > 0;
       for (int s = seg.def.startSlot; ddeSafeForFastPath && s <= seg.def.endSlot; ++s) {
         const auto& cachedShapes = slots_[s].shapeCache.cachedOutputShapes;
+        const bool isDdeProducerSlot = slots_[s].hasDynamicOutputSize();
         for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
           const int outIdx = slots_[s].wiring.outputSlotIndices[o];
           if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
           NDArray* outArr = outputSlots_[outIdx];
           if (outArr == nullptr || static_cast<size_t>(o) >= cachedShapes.size() || cachedShapes[o] == nullptr ||
-              ArrayOptions::dataType(outArr->shapeInfo()) != ArrayOptions::dataType(cachedShapes[o]) ||
-              !shape::shapeEquals(outArr->shapeInfo(), cachedShapes[o])) {
+              ArrayOptions::dataType(outArr->shapeInfo()) != ArrayOptions::dataType(cachedShapes[o])) {
+            ddeSafeForFastPath = false;
+            break;
+          }
+          // A DDE producer slot holds the previous invocation's shrunk extent until
+          // executeSegment calls growDataDependentOutputs() to restore its upper bound.
+          // Only rank/dtype must match here; non-DDE slots keep exact shape equality.
+          if (isDdeProducerSlot) {
+            if (shape::rank(outArr->shapeInfo()) != shape::rank(cachedShapes[o])) {
+              ddeSafeForFastPath = false;
+              break;
+            }
+          } else if (!shape::shapeEquals(outArr->shapeInfo(), cachedShapes[o])) {
             ddeSafeForFastPath = false;
             break;
           }
@@ -12122,6 +12450,19 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         Status warmupStatus = Status::OK;
         {
 #if defined(SD_VULKAN)
+          {
+            auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+            for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+              if (slots_[s].wiring.outputSlotIndices == nullptr) continue;
+              for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+                auto it = pureState.outputRecords.find(slots_[s].wiring.outputSlotIndices[o]);
+                if (it != pureState.outputRecords.end()) {
+                  it->second.valid = false;
+                  it->second.pendingConeHash = 0;
+                }
+              }
+            }
+          }
           SyncOverride driftSyncGuard(*this, "vulkan_dynamic_drift_deferred_sbs");
 #endif
           ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
@@ -12397,6 +12738,20 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   // paths (CPU backends, Triton warmup). Capture manages the flag internally.
   DSP_DIAG(EXECUTE, "PRE-EXECUTE: seg[%d-%d] backend=%s shapeKey=%lld",
            seg.def.startSlot, seg.def.endSlot, backendName, (long long)segShapeKey);
+
+#if defined(SD_VULKAN)
+  uint64_t pureShapePreReplayConeHash = 0;
+  if (!needsCompile && seg.exec.segPhase.isSealed() && !seg.def.rangeHasDataDependentExtent) {
+    SegmentTopologyCacheEntry& preTopo = getSegmentTopologyCacheEntry(
+        this, seg, slots_, numSlots_, totalOutputSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    ensureSegmentPureShapeCone(preTopo, this, seg, slots_, numSlots_, totalOutputSlots_);
+    if (!preTopo.pureShapeExportOutputs.empty()) {
+      pureShapePreReplayConeHash = computeSegmentPureShapeConeHash(
+          preTopo, seg, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+    }
+  }
+#endif
 
   bool nativeExecutionStarted = false;
 #if !defined(SD_VULKAN)
@@ -13521,6 +13876,39 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     segTopo.driftConsecutiveUnreplayed = 0;
     segTopo.driftWaitingForRepeat = false;
     segTopo.driftPendingShapeKey = 0;
+#endif
+#if defined(SD_VULKAN)
+    ensureSegmentPureShapeCone(segTopo, this, seg, slots_, numSlots_, totalOutputSlots_);
+    if (!segTopo.pureShapeExportOutputs.empty()) {
+      auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+      for (int outIdx : segTopo.pureShapeExportOutputs) {
+        if (outIdx < 0 || outIdx >= totalOutputSlots_ || outputSlots_ == nullptr) continue;
+        NDArray* outArr = outputSlots_[outIdx];
+        DataBuffer* outBuf = outArr != nullptr ? outArr->dataBuffer() : nullptr;
+        auto& rec = pureState.outputRecords[outIdx];
+        if (pureShapePreReplayConeHash != 0 && outArr != nullptr && !outArr->isEmpty() &&
+            !outArr->isView() && outArr->offset() == 0 && outArr->lengthOf() <= 64 &&
+            outBuf != nullptr && !outBuf->isClosed() && outBuf->isSpecialActual()) {
+          if (rec.valid && rec.coneHash == pureShapePreReplayConeHash &&
+              rec.db == outBuf && rec.primaryPtr != nullptr &&
+              rec.primaryPtr == outBuf->primary() &&
+              rec.lenInBytes == outBuf->getLenInBytes()) {
+            if (!outBuf->isPrimaryActual()) {
+              outBuf->readPrimary();
+            }
+          } else {
+            rec.pendingConeHash = pureShapePreReplayConeHash;
+            rec.pendingDb = outBuf;
+            rec.pendingPrimaryPtr = outBuf->primary();
+            rec.pendingLenInBytes = outBuf->getLenInBytes();
+            rec.valid = false;
+          }
+        } else {
+          rec.valid = false;
+          rec.pendingConeHash = 0;
+        }
+      }
+    }
 #endif
     // Publish backend identity on every successful path, including a sticky
     // backend selected by the outer cascade. A direct graph backend's compiled

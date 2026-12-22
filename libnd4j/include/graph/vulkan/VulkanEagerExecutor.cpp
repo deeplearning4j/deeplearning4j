@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -122,6 +123,7 @@ struct ActiveEagerBatch {
   std::shared_ptr<VulkanReplayHandle> handle;
   std::unique_ptr<VulkanSegmentRecorder> recorder;
   std::unordered_set<void*> referencedTokens;
+  std::unordered_set<const DataBuffer*> referencedBuffers;
   std::unordered_set<const DataBuffer*> hostMirroredBuffers;
   int opCount = 0;
 };
@@ -220,16 +222,54 @@ const DataBuffer* mirrorShapeMetadataOutputToHost(
   return buf;
 }
 
+struct InFlightBatchRecord {
+  std::thread::id ownerThread;
+  int deviceId = -1;
+  VulkanExecutionStream* stream = nullptr;
+  std::unordered_set<void*> referencedTokens;
+  std::unordered_set<const DataBuffer*> referencedBuffers;
+};
+
 struct OpenEagerBatchRegistry {
   std::mutex mutex;
+  std::condition_variable cv;
   std::vector<ActiveEagerBatch> batches;
+  std::vector<InFlightBatchRecord> inFlight;
   std::atomic<int> openCount{0};
+  std::atomic<int> inFlightCount{0};
 };
 
 OpenEagerBatchRegistry& openEagerBatches() {
   static auto* reg = new OpenEagerBatchRegistry();
   return *reg;
 }
+
+void releaseInFlightEagerBatch(std::thread::id owner) {
+  auto& reg = openEagerBatches();
+  bool removed = false;
+  {
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    for (auto it = reg.inFlight.begin(); it != reg.inFlight.end(); ++it) {
+      if (it->ownerThread == owner) {
+        reg.inFlight.erase(it);
+        reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
+        removed = true;
+        break;
+      }
+    }
+  }
+  if (removed) reg.cv.notify_all();
+}
+
+struct ScopedInFlightEagerBatchRelease {
+  std::thread::id owner;
+  bool active = false;
+  ~ScopedInFlightEagerBatchRelease() {
+    if (active) releaseInFlightEagerBatch(owner);
+  }
+};
+
+void publishUnreportedError(Status status, const std::string& message);
 
 thread_local bool tlsFlushingEagerBatch = false;
 
@@ -253,20 +293,32 @@ bool flushDetachedEagerBatch(ActiveEagerBatch&& batch, const char* reason = "uns
   DSP_DIAG(TIMING, "VULKAN_EAGER_BATCH_FLUSH ops=%d dispatches=%d reason=%s",
            batch.opCount, batch.handle->getNumDispatches(), reason);
   VulkanExecutionStreamGuard streamGuard(stream);
+  auto reportBatchFailure = [&](const char* stage, const std::string& detail) {
+    const std::string msg = std::string("Vulkan eager batch flush failed at ") + stage +
+                            " (ops=" + std::to_string(batch.opCount) + ", reason=" +
+                            (reason != nullptr ? reason : "unspecified") + ")" +
+                            (detail.empty() ? "" : (": " + detail));
+    sd_printf("ERROR: %s\n", msg.c_str());
+    publishUnreportedError(Status::KERNEL_FAILURE, msg);
+  };
   if (!batch.handle->endCapture(stream)) {
+    reportBatchFailure("endCapture", batch.handle->lastReplayFailureReason());
     batch.recorder.reset();
     return false;
   }
   if (!batch.handle->finalize()) {
+    reportBatchFailure("finalize", batch.handle->lastReplayFailureReason());
     batch.recorder.reset();
     return false;
   }
   if (!batch.recorder->prepareReplayInputs(stream)) {
+    reportBatchFailure("prepareReplayInputs", batch.recorder->lastPrepareReplayInputsFailureReason());
     batch.recorder.reset();
     return false;
   }
   batch.handle->setRecorder(std::move(batch.recorder));
   if (!batch.handle->replay(stream)) {
+    reportBatchFailure("replay", batch.handle->lastReplayFailureReason());
     return false;
   }
   // Re-stamp written DataBuffers AFTER replay(stream) has actually enqueued/submitted
@@ -291,13 +343,26 @@ bool flushDetachedEagerBatch(ActiveEagerBatch&& batch, const char* reason = "uns
   return true;
 }
 
-template <typename Pred>
-void flushMatchingEagerBatches(Pred&& pred, const char* reason) {
+template <typename Pred, typename InFlightPred>
+void flushMatchingEagerBatches(Pred&& pred, InFlightPred&& inFlightPred, const char* reason) {
   auto& reg = openEagerBatches();
-  if (reg.openCount.load(std::memory_order_acquire) == 0 || tlsFlushingEagerBatch) return;
+  if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
+       reg.inFlightCount.load(std::memory_order_acquire) == 0) ||
+      tlsFlushingEagerBatch) {
+    return;
+  }
+  const std::thread::id self = std::this_thread::get_id();
   std::vector<ActiveEagerBatch> toFlush;
   {
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::unique_lock<std::mutex> lock(reg.mutex);
+    if (!reg.inFlight.empty()) {
+      reg.cv.wait(lock, [&]() {
+        for (const auto& f : reg.inFlight) {
+          if (f.ownerThread != self && inFlightPred(f)) return false;
+        }
+        return true;
+      });
+    }
     for (auto it = reg.batches.begin(); it != reg.batches.end();) {
       if (pred(*it)) {
         toFlush.push_back(std::move(*it));
@@ -326,6 +391,14 @@ bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionS
         if (!found && it->ownerThread == self && it->deviceId == deviceId &&
             it->stream == stream && sameCompilationPolicy(it->policy, policy)) {
           out = std::move(*it);
+          InFlightBatchRecord rec;
+          rec.ownerThread = self;
+          rec.deviceId = out.deviceId;
+          rec.stream = out.stream;
+          rec.referencedTokens = out.referencedTokens;
+          rec.referencedBuffers = out.referencedBuffers;
+          reg.inFlight.push_back(std::move(rec));
+          reg.inFlightCount.fetch_add(1, std::memory_order_release);
           found = true;
         } else {
           const char* why = "mismatched";
@@ -350,9 +423,22 @@ bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionS
 
 void parkOpenEagerBatch(ActiveEagerBatch&& batch) {
   auto& reg = openEagerBatches();
-  std::lock_guard<std::mutex> lock(reg.mutex);
-  reg.batches.push_back(std::move(batch));
-  reg.openCount.fetch_add(1, std::memory_order_release);
+  const std::thread::id owner = batch.ownerThread;
+  bool notify = false;
+  {
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    reg.batches.push_back(std::move(batch));
+    reg.openCount.fetch_add(1, std::memory_order_release);
+    for (auto it = reg.inFlight.begin(); it != reg.inFlight.end(); ++it) {
+      if (it->ownerThread == owner) {
+        reg.inFlight.erase(it);
+        reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
+        notify = true;
+        break;
+      }
+    }
+  }
+  if (notify) reg.cv.notify_all();
 }
 
 }  // namespace
@@ -362,35 +448,60 @@ bool vulkanEagerHasOpenBatchOnThisThread() {
 }
 
 void vulkanEagerFlushBatchesForStream(void* streamPtr) {
-  flushMatchingEagerBatches([streamPtr](const ActiveEagerBatch& b) {
-    return static_cast<void*>(b.stream) == streamPtr;
-  }, "stream");
+  flushMatchingEagerBatches(
+      [streamPtr](const ActiveEagerBatch& b) { return static_cast<void*>(b.stream) == streamPtr; },
+      [streamPtr](const InFlightBatchRecord& f) { return static_cast<void*>(f.stream) == streamPtr; },
+      "stream");
 }
 
 void vulkanEagerFlushBatchesForDevice(int deviceId) {
-  flushMatchingEagerBatches([deviceId](const ActiveEagerBatch& b) {
-    return b.deviceId == deviceId;
-  }, "device");
+  flushMatchingEagerBatches(
+      [deviceId](const ActiveEagerBatch& b) { return b.deviceId == deviceId; },
+      [deviceId](const InFlightBatchRecord& f) { return f.deviceId == deviceId; },
+      "device");
 }
 
 void vulkanEagerFlushCurrentThreadBatches() {
   const std::thread::id self = std::this_thread::get_id();
-  flushMatchingEagerBatches([self](const ActiveEagerBatch& b) {
-    return b.ownerThread == self;
-  }, "thread");
+  flushMatchingEagerBatches(
+      [self](const ActiveEagerBatch& b) { return b.ownerThread == self; },
+      [self](const InFlightBatchRecord& f) { return f.ownerThread == self; },
+      "thread");
 }
 
 void vulkanEagerFlushBatchesReferencing(void* ptr) {
   if (ptr == nullptr) return;
   auto& reg = openEagerBatches();
-  if (reg.openCount.load(std::memory_order_acquire) == 0 || tlsFlushingEagerBatch) return;
-  flushMatchingEagerBatches([ptr](const ActiveEagerBatch& b) {
-    return b.referencedTokens.find(ptr) != b.referencedTokens.end();
-  }, "token_ref");
+  if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
+       reg.inFlightCount.load(std::memory_order_acquire) == 0) ||
+      tlsFlushingEagerBatch) {
+    return;
+  }
+  flushMatchingEagerBatches(
+      [ptr](const ActiveEagerBatch& b) { return b.referencedTokens.find(ptr) != b.referencedTokens.end(); },
+      [ptr](const InFlightBatchRecord& f) { return f.referencedTokens.find(ptr) != f.referencedTokens.end(); },
+      "token_ref");
+}
+
+void vulkanEagerFlushBatchesReferencingBuffer(const DataBuffer* buf) {
+  if (buf == nullptr) return;
+  auto& reg = openEagerBatches();
+  if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
+       reg.inFlightCount.load(std::memory_order_acquire) == 0) ||
+      tlsFlushingEagerBatch) {
+    return;
+  }
+  flushMatchingEagerBatches(
+      [buf](const ActiveEagerBatch& b) { return b.referencedBuffers.find(buf) != b.referencedBuffers.end(); },
+      [buf](const InFlightBatchRecord& f) { return f.referencedBuffers.find(buf) != f.referencedBuffers.end(); },
+      "buffer_ref");
 }
 
 void vulkanEagerFlushAllBatches() {
-  flushMatchingEagerBatches([](const ActiveEagerBatch&) { return true; }, "all");
+  flushMatchingEagerBatches(
+      [](const ActiveEagerBatch&) { return true; },
+      [](const InFlightBatchRecord&) { return true; },
+      "all");
 }
 
 int vulkanEagerPooledHandleCount() {
@@ -789,6 +900,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       const std::thread::id self = std::this_thread::get_id();
       ActiveEagerBatch batch;
       const bool reusedBatch = takeReusableEagerBatch(self, replayDeviceId, &stream, compilationPolicy, batch);
+      ScopedInFlightEagerBatchRelease inFlightGuard{self, reusedBatch};
       if (!reusedBatch) {
         batch.ownerThread = self;
         batch.deviceId = replayDeviceId;
@@ -839,6 +951,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         if (batch.recorder->deliberateNoOpCount() > prevNoOps) {
           if (batch.opCount > 0) {
             parkOpenEagerBatch(std::move(batch));
+            inFlightGuard.active = false;
           } else {
             batch.recorder.reset();
             releaseEagerReplayHandle(replayDeviceId, std::move(batch.handle));
@@ -858,6 +971,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       if (inputData != nullptr) {
         for (int i = 0; i < numInputs; ++i) {
           if (inputData[i] != nullptr && inputData[i]->dataBuffer() != nullptr) {
+            batch.referencedBuffers.insert(inputData[i]->dataBuffer());
             if (void* tok = inputData[i]->dataBuffer()->special()) batch.referencedTokens.insert(tok);
           }
         }
@@ -865,6 +979,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       if (outputData != nullptr) {
         for (int o = 0; o < numOutputs; ++o) {
           if (outputData[o] != nullptr && outputData[o]->dataBuffer() != nullptr) {
+            batch.referencedBuffers.insert(outputData[o]->dataBuffer());
             if (void* tok = outputData[o]->dataBuffer()->special()) batch.referencedTokens.insert(tok);
           }
         }
@@ -913,6 +1028,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         }
       } else {
         parkOpenEagerBatch(std::move(batch));
+        inFlightGuard.active = false;
       }
       return Status::OK;
     }

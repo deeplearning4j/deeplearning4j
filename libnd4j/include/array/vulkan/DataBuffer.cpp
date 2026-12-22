@@ -79,6 +79,7 @@ namespace graph {
 // request on this thread, admitted against the device's cap (-1: uncharged).
 extern thread_local LongType tl_cappedAllocationCharge;
 extern void vulkanEagerFlushBatchesReferencing(void* ptr);
+extern void vulkanEagerFlushBatchesReferencingBuffer(const DataBuffer* buf);
 }  // namespace graph
 
 // ─── Thread-local state (required by DataBuffer.h macros) ──────────────────────
@@ -376,6 +377,7 @@ void DataBuffer::clearPrimaryPendingEvent() const {}
 
 void DataBuffer::replaceSpecialBuffer(void* newPtr, bool isOwner) {
   throwIfFrozen("replaceSpecialBuffer");
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(this);
   int devId = -1;
   if (newPtr != nullptr) {
     devId = sd::graph::VulkanMemoryPool::getInstance().getDeviceId(newPtr);
@@ -488,6 +490,7 @@ void DataBuffer::allocateSpecial() {
 // ─── deleteSpecial ─────────────────────────────────────────────────────────────
 
 void DataBuffer::deleteSpecial() {
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(this);
   if (_isOwnerSpecial && _specialBuffer != nullptr && getLenInBytes() != 0) {
     auto& pool = sd::graph::VulkanMemoryPool::getInstance();
     // If the allocation was already invalidated by vulkanSuspend() or
@@ -563,6 +566,7 @@ void DataBuffer::freeGpuOnly() {
 }
 
 void DataBuffer::freeGpuOnStreamNoGuard(void* stream) {
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(this);
   if (_isOwnerSpecial && _specialBuffer != nullptr && getLenInBytes() != 0) {
     const int deviceId = resolveVulkanAllocationDevice(
         _specialBuffer, _specialDeviceId, _deviceId,
@@ -1571,11 +1575,20 @@ SD_LIB_EXPORT void vulkanDataBufferTrackSpecialHolder(DataBuffer* buffer) {
 }
 
 SD_LIB_EXPORT void vulkanDataBufferForget(DataBuffer* buffer) {
+  // Flush any parked Vulkan eager batch holding this DataBuffer* BEFORE
+  // ~DataBuffer() marks MAGIC_DESTROYED or skips deleteSpecial() for
+  // constant/non-owning buffers (e.g. NDArrayFactory::create constant scalars).
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(buffer);
   VulkanDataBufferLifecycle::forget(buffer);
 }
 
 SD_LIB_EXPORT void vulkanDataBufferTransfer(DataBuffer* from, DataBuffer* to) {
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(from);
   VulkanDataBufferLifecycle::transfer(from, to);
+}
+
+SD_LIB_EXPORT void vulkanDataBufferFlushPendingEager(const DataBuffer* buffer) {
+  sd::graph::vulkanEagerFlushBatchesReferencingBuffer(buffer);
 }
 
 /**

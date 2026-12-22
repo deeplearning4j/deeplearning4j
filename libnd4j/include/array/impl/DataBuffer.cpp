@@ -59,6 +59,7 @@ namespace sd {
 SD_LIB_EXPORT void vulkanDataBufferTrackSpecialHolder(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferForget(DataBuffer* buffer);
 SD_LIB_EXPORT void vulkanDataBufferTransfer(DataBuffer* from, DataBuffer* to);
+SD_LIB_EXPORT void vulkanDataBufferFlushPendingEager(const DataBuffer* buffer);
 #endif
 #if defined(__linux__) && !defined(SD_VULKAN)
 namespace {
@@ -1294,6 +1295,11 @@ int DataBuffer::deviceId() const { return _deviceId.load(); }
 
 void DataBuffer::close() {
   throwIfFrozen("close");
+#if defined(SD_VULKAN)
+  // Flush any parked Vulkan eager batch holding this DataBuffer before
+  // deleteBuffers() tears down primary/special storage or acquires _deleteMutex.
+  vulkanDataBufferFlushPendingEager(this);
+#endif
   this->deleteBuffers();
 }
 

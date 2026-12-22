@@ -1188,7 +1188,21 @@ bool VulkanGraphBackend::compileSegment(const GraphBackendRequest& request, Grap
     // A data-dependent output has its real extent only after an execution:
     // executeSegment grows every such output to its bound, records against the
     // grown arrays, replays and shrinks. Compilation is the admission alone.
-    if (auto* oldHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get())) {
+    // Preserve an existing ready replay handle on this device so executeSegment
+    // can reuse it once growDataDependentOutputs restores the upper-bound shape
+    // and buffer (matching computeVulkanDataDependentGrownKey), avoiding a full
+    // multi-stage re-recording on every invocation after the previous call's shrink.
+    auto* oldHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
+    if (oldHandle != nullptr && oldHandle->isReady() && oldHandle->getDeviceId() == deviceId &&
+        oldHandle->getRecorder() != nullptr) {
+      seg.exec.cachedShapeKey = shapeKey;
+      seg.def.shapeKeyState.markCompiled(shapeKey);
+      audit = perSlotAudit(slots, start, end,
+                           "admitted; preserving recorded Vulkan DDE replay handle for grown-key reuse");
+      publishAudit();
+      return true;
+    }
+    if (oldHandle != nullptr) {
       eraseVulkanDdeGrownKey(oldHandle);
     }
     seg.exec.replayHandle.reset();

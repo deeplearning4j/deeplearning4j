@@ -31,6 +31,7 @@
 #include <graph/GraphBackendCommon.h>
 #include <graph/RandomGenerator.h>
 #include <graph/kernelspec/CompactionTemplates.h>
+#include <graph/kernelspec/ConstantGenerationContract.h>
 #include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/EmissionEvidence.h>
 #include <graph/kernelspec/IndexMovement.h>
@@ -212,11 +213,17 @@ RecordOpDispatchCache& recordOpDispatchCache() {
 
 // Per-active-recorder thread-local fast index for O(1) DataBuffer->binding lookup
 // and shared zero-offset operand offset table on single-use eager captures.
+// NOTE: A VulkanSegmentRecorder may be constructed on thread A and destroyed on
+// thread B (e.g. GC/finalizer retiring a stream fence). Both the constructor and
+// destructor clear matching entries, and firstBindingBuffer / zeroOffsetToken
+// guard against cross-thread pointer-reuse (ABA) even if a stale TLS entry survives.
 struct RecorderFastState {
   const VulkanSegmentRecorder* recorder = nullptr;
   size_t indexedBindings = 0;
+  const DataBuffer* firstBindingBuffer = nullptr;
   std::unordered_map<const DataBuffer*, size_t> bindingIndexByBuffer;
   int zeroOffsetStagedIndex = -1;
+  void* zeroOffsetToken = nullptr;
 };
 
 thread_local RecorderFastState tlsRecorderFastState;
@@ -225,8 +232,10 @@ void clearRecorderFastStateIfMatch(const VulkanSegmentRecorder* rec) {
   if (tlsRecorderFastState.recorder == rec) {
     tlsRecorderFastState.recorder = nullptr;
     tlsRecorderFastState.indexedBindings = 0;
+    tlsRecorderFastState.firstBindingBuffer = nullptr;
     tlsRecorderFastState.bindingIndexByBuffer.clear();
     tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+    tlsRecorderFastState.zeroOffsetToken = nullptr;
   }
 }
 
@@ -258,6 +267,111 @@ void flushRecorderTimingStatsIfMatch(const VulkanSegmentRecorder* rec) {
              tlsRecorderTimingStats.evUs / n);
   }
   tlsRecorderTimingStats = RecorderPhaseTimingStats{};
+}
+
+// Host-side mirror of SHAPE_METADATA (shape_of / rank / size / size_at) outputs
+// recorded inside reusable Vulkan graph segments. A recorded Vulkan segment's
+// shapes are fixed for the lifetime of its command buffer (any shape drift
+// invalidates and re-records the segment), so the exact metadata bytes produced
+// by a SHAPE_METADATA op are invariant across replays. Restoring those bytes
+// into the output DataBuffer's primary buffer and calling readPrimary() in
+// markReplayOutputs() keeps BOTH special and primary actual, preventing
+// downstream shape-control consumers from calling dspSynchronizeStream() + D2H
+// readback just to recover host-known shape metadata.
+struct MirroredShapeMetadataBinding {
+  size_t bindingIndex = 0;
+  std::vector<uint8_t> bytes;
+};
+
+std::mutex g_mirroredShapeMetadataMtx;
+std::unordered_map<const VulkanSegmentRecorder*, std::vector<MirroredShapeMetadataBinding>>
+    g_mirroredShapeMetadataByRecorder;
+std::atomic<size_t> g_mirroredShapeMetadataCount{0};
+
+void clearMirroredShapeMetadataForRecorder(const VulkanSegmentRecorder* rec) {
+  if (rec == nullptr || g_mirroredShapeMetadataCount.load(std::memory_order_acquire) == 0) return;
+  std::lock_guard<std::mutex> lock(g_mirroredShapeMetadataMtx);
+  if (g_mirroredShapeMetadataByRecorder.erase(rec) > 0) {
+    g_mirroredShapeMetadataCount.fetch_sub(1, std::memory_order_release);
+  }
+}
+
+void eraseMirroredShapeMetadataForBinding(const VulkanSegmentRecorder* rec, size_t bindingIndex) {
+  if (rec == nullptr || g_mirroredShapeMetadataCount.load(std::memory_order_acquire) == 0) return;
+  std::lock_guard<std::mutex> lock(g_mirroredShapeMetadataMtx);
+  auto it = g_mirroredShapeMetadataByRecorder.find(rec);
+  if (it == g_mirroredShapeMetadataByRecorder.end()) return;
+  auto& vec = it->second;
+  vec.erase(std::remove_if(vec.begin(), vec.end(),
+                           [bindingIndex](const MirroredShapeMetadataBinding& entry) {
+                             return entry.bindingIndex == bindingIndex;
+                           }),
+            vec.end());
+  if (vec.empty()) {
+    g_mirroredShapeMetadataByRecorder.erase(it);
+    g_mirroredShapeMetadataCount.fetch_sub(1, std::memory_order_release);
+  }
+}
+
+void recordMirroredShapeMetadata(const VulkanSegmentRecorder* rec, size_t bindingIndex,
+                                 const kernelspec::RowDispatch& dispatch, NDArray* out) {
+  if (rec == nullptr || out == nullptr ||
+      dispatch.kind != kernelspec::RowProgramKind::SHAPE_METADATA ||
+      !dispatch.shapeMetadata.ok()) {
+    return;
+  }
+  if (out->isEmpty() || out->isView() || out->offset() != 0 ||
+      !kernelspec::layoutCoversDataBuffer(out)) {
+    return;
+  }
+  const auto& sm = dispatch.shapeMetadata;
+  if (out->dataType() != sm.outputType) return;
+  const bool isVector = sm.kind == kernelspec::ConstantGenIotaKind::SHAPE_OF;
+  const size_t count = isVector ? sm.shapeValues.size() : size_t{1};
+  if (static_cast<LongType>(count) != out->lengthOf() || count == 0) return;
+  const size_t elemBytes = DataTypeUtils::sizeOf(sm.outputType);
+  if (elemBytes == 0) return;
+  DataBuffer* db = out->dataBuffer();
+  if (db == nullptr || db->isClosed() || static_cast<size_t>(db->getLenInBytes()) < count * elemBytes) {
+    return;
+  }
+
+  std::vector<uint8_t> bytes(count * elemBytes);
+  auto valAt = [&](size_t idx) -> LongType {
+    return isVector ? sm.shapeValues[idx] : sm.scalarValue;
+  };
+  auto writeTyped = [&](auto* typedDst) {
+    using T = std::remove_pointer_t<decltype(typedDst)>;
+    for (size_t i = 0; i < count; ++i) {
+      typedDst[i] = static_cast<T>(valAt(i));
+    }
+  };
+  switch (sm.outputType) {
+    case DataType::INT64:   writeTyped(reinterpret_cast<LongType*>(bytes.data())); break;
+    case DataType::INT32:   writeTyped(reinterpret_cast<int32_t*>(bytes.data())); break;
+    case DataType::INT16:   writeTyped(reinterpret_cast<int16_t*>(bytes.data())); break;
+    case DataType::INT8:    writeTyped(reinterpret_cast<int8_t*>(bytes.data())); break;
+    case DataType::UINT64:  writeTyped(reinterpret_cast<uint64_t*>(bytes.data())); break;
+    case DataType::UINT32:  writeTyped(reinterpret_cast<uint32_t*>(bytes.data())); break;
+    case DataType::UINT16:  writeTyped(reinterpret_cast<uint16_t*>(bytes.data())); break;
+    case DataType::UINT8:   writeTyped(reinterpret_cast<uint8_t*>(bytes.data())); break;
+    case DataType::FLOAT32: writeTyped(reinterpret_cast<float*>(bytes.data())); break;
+    case DataType::DOUBLE:  writeTyped(reinterpret_cast<double*>(bytes.data())); break;
+    default: return;
+  }
+
+  std::lock_guard<std::mutex> lock(g_mirroredShapeMetadataMtx);
+  auto& vec = g_mirroredShapeMetadataByRecorder[rec];
+  if (vec.empty()) {
+    g_mirroredShapeMetadataCount.fetch_add(1, std::memory_order_release);
+  }
+  for (auto& existing : vec) {
+    if (existing.bindingIndex == bindingIndex) {
+      existing.bytes = std::move(bytes);
+      return;
+    }
+  }
+  vec.push_back(MirroredShapeMetadataBinding{bindingIndex, std::move(bytes)});
 }
 }  // namespace
 
@@ -392,6 +506,13 @@ struct VulkanSegmentRecorder::EvidenceCompletion {
 VulkanSegmentRecorder::VulkanSegmentRecorder(
     VulkanReplayHandle* handle, GraphCompilationPolicy compilationPolicy)
     : handle_(handle), compilationPolicy_(std::move(compilationPolicy)) {
+  // Clear any stale thread-local or side-table state left by a previous recorder
+  // at this exact heap address that was destroyed on another thread (e.g. finalizer
+  // retiring a completed stream fence).
+  clearMirroredShapeMetadataForRecorder(this);
+  flushRecorderTimingStatsIfMatch(this);
+  clearEvidenceDedupIfMatch(this);
+  clearRecorderFastStateIfMatch(this);
   VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
   validatedClearEpoch_ = pool.registryClearEpoch();
   validatedBandEpochs_.resize(VulkanMemoryPool::kGenerationBandCount);
@@ -413,6 +534,7 @@ bool VulkanSegmentRecorder::bufferAddressPreference() {
 }
 
 VulkanSegmentRecorder::~VulkanSegmentRecorder() {
+  clearMirroredShapeMetadataForRecorder(this);
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
@@ -1888,7 +2010,7 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
       VkBufferMemoryBarrier barrier = {};
       barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
       barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-      barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
       barrier.buffer = record.buffer;
@@ -2694,14 +2816,19 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   const auto tAfterDispatch = timingDiag ? RecClock::now() : RecClock::time_point{};
   auto findBinding = [&](NDArray* array) -> OperandBinding* {
     if (array == nullptr || array->dataBuffer() == nullptr) return nullptr;
-    if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size()) {
+    if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size() ||
+        (tlsRecorderFastState.indexedBindings > 0 &&
+         bindings_[0].dataBuffer != tlsRecorderFastState.firstBindingBuffer)) {
       tlsRecorderFastState.recorder = this;
       tlsRecorderFastState.indexedBindings = 0;
+      tlsRecorderFastState.firstBindingBuffer = nullptr;
       tlsRecorderFastState.bindingIndexByBuffer.clear();
       tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+      tlsRecorderFastState.zeroOffsetToken = nullptr;
     }
     while (tlsRecorderFastState.indexedBindings < bindings_.size()) {
       const size_t idx = tlsRecorderFastState.indexedBindings++;
+      if (idx == 0) tlsRecorderFastState.firstBindingBuffer = bindings_[0].dataBuffer;
       if (bindings_[idx].dataBuffer != nullptr) {
         tlsRecorderFastState.bindingIndexByBuffer.emplace(bindings_[idx].dataBuffer, idx);
       }
@@ -3048,16 +3175,28 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   int offsetTableIndex = -1;
   constexpr size_t kSharedZeroOffsetSlots = 32u;
   if (vulkanIsEagerCaptureHint() && allZeroOffsets && arguments.size() <= kSharedZeroOffsetSlots) {
-    if (tlsRecorderFastState.recorder != this) {
+    if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size() ||
+        (tlsRecorderFastState.indexedBindings > 0 &&
+         bindings_[0].dataBuffer != tlsRecorderFastState.firstBindingBuffer)) {
       tlsRecorderFastState.recorder = this;
       tlsRecorderFastState.indexedBindings = 0;
+      tlsRecorderFastState.firstBindingBuffer = nullptr;
       tlsRecorderFastState.bindingIndexByBuffer.clear();
       tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+      tlsRecorderFastState.zeroOffsetToken = nullptr;
     }
     if (tlsRecorderFastState.zeroOffsetStagedIndex < 0 ||
-        static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) >= stagedBuffers_.size()) {
+        static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) >= stagedBuffers_.size() ||
+        tlsRecorderFastState.zeroOffsetToken == nullptr ||
+        stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.specialToken !=
+            tlsRecorderFastState.zeroOffsetToken) {
       std::vector<uint8_t> sharedZeroBytes(kSharedZeroOffsetSlots * sizeof(int64_t), 0);
       tlsRecorderFastState.zeroOffsetStagedIndex = allocateStagedBuffer(std::move(sharedZeroBytes));
+      tlsRecorderFastState.zeroOffsetToken =
+          (tlsRecorderFastState.zeroOffsetStagedIndex >= 0 &&
+           static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) < stagedBuffers_.size())
+              ? stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.specialToken
+              : nullptr;
     }
     offsetTableIndex = tlsRecorderFastState.zeroOffsetStagedIndex;
     if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
@@ -3500,6 +3639,31 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, dispatch, kernelspec::kEmittedDispatchProgram,
                                   stageTiers.size(), stageTiers, reusedAnyStage);
   if (trackRuntimeConsumer) runtimeConsumers_.push_back(std::move(consumer));
+  if (!vulkanIsEagerCaptureHint()) {
+    // Any non-SHAPE_METADATA output write invalidates an earlier mirrored
+    // metadata entry on the same binding; a SHAPE_METADATA op records its
+    // exact invariant host bytes for markReplayOutputs().
+    auto findBindingIndex = [&](const DataBuffer* db) -> size_t {
+      if (db == nullptr) return bindings_.size();
+      for (size_t bi = bindings_.size(); bi-- > 0;) {
+        if (bindings_[bi].dataBuffer == db) return bi;
+      }
+      return bindings_.size();
+    };
+    if (dispatch.kind == kernelspec::RowProgramKind::SHAPE_METADATA && numOut == 1 &&
+        outputs[0] != nullptr && outputs[0]->dataBuffer() != nullptr) {
+      const size_t bi = findBindingIndex(outputs[0]->dataBuffer());
+      if (bi < bindings_.size()) {
+        recordMirroredShapeMetadata(this, bi, dispatch, outputs[0]);
+      }
+    } else if (g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0) {
+      for (int k = 0; k < numOut; ++k) {
+        if (outputs[k] == nullptr || outputs[k]->dataBuffer() == nullptr) continue;
+        const size_t bi = findBindingIndex(outputs[k]->dataBuffer());
+        if (bi < bindings_.size()) eraseMirroredShapeMetadataForBinding(this, bi);
+      }
+    }
+  }
   if (timingDiag) {
     const auto tEv1 = RecClock::now();
     if (tlsRecorderTimingStats.recorder != this) {
@@ -3795,7 +3959,17 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     } else if (!binding->writtenBySegment) {
       binding->readBeforeWrite = true;
     }
-    if (argWritten) binding->writtenBySegment = true;
+    if (argWritten) {
+      binding->writtenBySegment = true;
+      if (g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0 && binding->dataBuffer != nullptr) {
+        for (size_t bi = bindings_.size(); bi-- > 0;) {
+          if (&bindings_[bi] == binding) {
+            eraseMirroredShapeMetadataForBinding(this, bi);
+            break;
+          }
+        }
+      }
+    }
     arguments.push_back(binding);
     argumentOffsetSources.push_back(offsetSource);
   }
@@ -4927,6 +5101,35 @@ void VulkanSegmentRecorder::markReplayOutputs() {
   for (auto& binding : bindings_) {
     if (binding.writtenBySegment && binding.dataBuffer != nullptr) {
       binding.dataBuffer->writeSpecial();
+    }
+  }
+  if (g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0) {
+    std::vector<MirroredShapeMetadataBinding> mirroredEntries;
+    {
+      std::lock_guard<std::mutex> lock(g_mirroredShapeMetadataMtx);
+      auto it = g_mirroredShapeMetadataByRecorder.find(this);
+      if (it != g_mirroredShapeMetadataByRecorder.end()) {
+        mirroredEntries = it->second;
+      }
+    }
+    for (const auto& entry : mirroredEntries) {
+      if (entry.bindingIndex >= bindings_.size()) continue;
+      auto& binding = bindings_[entry.bindingIndex];
+      if (!binding.writtenBySegment || binding.dataBuffer == nullptr) continue;
+      DataBuffer* db = binding.dataBuffer;
+      if (db->isClosed() || !db->isSpecialActual() ||
+          static_cast<size_t>(db->getLenInBytes()) < entry.bytes.size()) {
+        continue;
+      }
+      if (db->primary() == nullptr) {
+        db->allocatePrimary();
+      }
+      void* dst = db->primary();
+      if (dst == nullptr) continue;
+      if (std::memcmp(dst, entry.bytes.data(), entry.bytes.size()) != 0) {
+        std::memcpy(dst, entry.bytes.data(), entry.bytes.size());
+      }
+      db->readPrimary();
     }
   }
 
