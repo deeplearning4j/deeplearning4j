@@ -3034,6 +3034,16 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
+            if (reusePrefixLen == 0 && prefixBlockPool != null && !useNativeDraft && !useNativeMtp
+                    && !config.isRotatingKvEnabled() && !isQuantizedV2 && actualPrefillLen > 1) {
+                int restoredFromPool = restorePrefixBlockPoolIntoFixedChunkedBuffers(
+                        promptTokenIds, actualPrefillLen, prefillSeqLen, maxKvLen,
+                        kvInputNames, staticKvBuffers, recurrentStates, recurrentStateBuffers);
+                if (restoredFromPool > 0) {
+                    reusePrefixLen = restoredFromPool;
+                }
+            }
+
             if (reuseState != null && reuseState.prefillInputMap != null) {
                 prefillInputMap = reuseState.prefillInputMap;
                 prefillInputIds = prefillInputMap.get(inputIdsName);
@@ -5028,6 +5038,93 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
+     * Restore cached prefix blocks from {@link #prefixBlockPool} directly into fixed-buffer chunked
+     * {@code staticKvBuffers} (and optional {@code recurrentStateBuffers}) without changing buffer
+     * shapes, device addresses, or fixed-chunk prefill plan signatures.
+     *
+     * @return number of leading prompt tokens restored ({@code 0} when no safe hit is available),
+     *         always strictly less than {@code actualPrefillLen} so at least one suffix token runs
+     *         through the frozen chunked prefill plan to produce logits.
+     */
+    private int restorePrefixBlockPoolIntoFixedChunkedBuffers(
+            int[] promptTokenIds,
+            int actualPrefillLen,
+            int prefillSeqLen,
+            long maxKvLen,
+            ModelIOConfig.KVCacheNames kvInputNames,
+            Map<String, INDArray> staticKvBuffers,
+            List<ModelIOConfig.RecurrentStatePair> recurrentStates,
+            Map<String, INDArray> recurrentStateBuffers) {
+        if (prefixBlockPool == null || promptTokenIds == null || actualPrefillLen <= 1) {
+            return 0;
+        }
+        // Leave at least 1 suffix token so the final chunk always computes prefill logits.
+        int[] lookupIds = Arrays.copyOf(promptTokenIds, actualPrefillLen - 1);
+        PrefixLookupResult lookup = prefixBlockPool.getRadixCache().lookup(lookupIds);
+        prefixBlockPool.recordLookup(lookup);
+        if (!lookup.hasMatch()) {
+            return 0;
+        }
+        int matched = lookup.getMatchedTokenCount();
+        if (matched <= 0 || matched >= actualPrefillLen) {
+            return 0;
+        }
+        long remaining = actualPrefillLen - matched;
+        long lastChunkStart = matched + ((remaining - 1L) / prefillSeqLen) * prefillSeqLen;
+        if (lastChunkStart + prefillSeqLen > maxKvLen) {
+            return 0;
+        }
+        boolean hasRecurrent = recurrentStates != null && !recurrentStates.isEmpty();
+        Map<String, INDArray> recurrentSnapshot = null;
+        if (hasRecurrent) {
+            recurrentSnapshot = prefixBlockPool.getRecurrentSnapshot(matched);
+            if (recurrentSnapshot == null) {
+                return 0;
+            }
+        }
+        List<String> allLayerNames = new ArrayList<>(kvInputNames.keyNames.size() + kvInputNames.valueNames.size());
+        allLayerNames.addAll(kvInputNames.keyNames);
+        allLayerNames.addAll(kvInputNames.valueNames);
+        int restored = prefixBlockPool.restoreBlocks(lookupIds, staticKvBuffers, allLayerNames);
+        if (restored <= 0 || restored >= actualPrefillLen
+                || (hasRecurrent && restored != matched)) {
+            if (restored > 0) {
+                for (INDArray buf : staticKvBuffers.values()) {
+                    if (buf != null && !buf.wasClosed()) buf.assign(0);
+                }
+            }
+            return 0;
+        }
+        long restoredRemaining = actualPrefillLen - restored;
+        long restoredLastChunkStart = restored + ((restoredRemaining - 1L) / prefillSeqLen) * prefillSeqLen;
+        if (restoredLastChunkStart + prefillSeqLen > maxKvLen) {
+            for (INDArray buf : staticKvBuffers.values()) {
+                if (buf != null && !buf.wasClosed()) buf.assign(0);
+            }
+            return 0;
+        }
+        if (recurrentSnapshot != null) {
+            for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                INDArray snap = recurrentSnapshot.get(pair.inputName);
+                INDArray target = recurrentStateBuffers.get(pair.inputName);
+                if (snap == null || target == null || snap.wasClosed() || target.wasClosed()) {
+                    for (INDArray buf : staticKvBuffers.values()) {
+                        if (buf != null && !buf.wasClosed()) buf.assign(0);
+                    }
+                    for (INDArray st : recurrentStateBuffers.values()) {
+                        if (st != null && !st.wasClosed()) st.assign(0);
+                    }
+                    return 0;
+                }
+                target.assign(snap);
+            }
+        }
+        log.info("[PrefixCache] Restored {} prefix tokens into fixed-buffer chunked KV (chunkSize={} maxKvLen={} recurrent={})",
+                restored, prefillSeqLen, maxKvLen, recurrentSnapshot != null);
+        return restored;
+    }
+
+    /**
      * Run suffix-only prefill for a prefix cache hit, then complete warmup and freeze.
      *
      * <p>Called when a prefix cache lookup found a hit covering tokens 0..M-1 where M =
@@ -5780,7 +5877,12 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         // ── Prefix cache lookup ──────────────────────────────────────────────────────────────────
-        if (prefixBlockPool != null && reuse == null) {
+        // Variable-shape suffix prefill (prefillSuffixOnlyAndFreeze) runs unpadded [1, suffixLen]
+        // and maxKvLen = fullLen + maxNewTokens, which shatters fixed-buffer plans and poisons
+        // cachedFixedBufferState on subsequent turns. In fixed-buffer mode, prefillWarmupAndFreeze
+        // restores prefixBlockPool blocks directly into the fixed [1, maxKvLen] KV buffers and runs
+        // only the suffix chunks on the frozen [1, prefillChunkSize] plan.
+        if (!fixedBuffers && prefixBlockPool != null && reuse == null) {
             // A prefix-cache hit builds a fresh suffix-prefill (or GDN-fallback full prefill) with its
             // own executor freeze. Skipped entirely when the shape signature matched above — the
             // retained state IS the better reuse (same plan, zero re-warm).
@@ -6854,10 +6956,11 @@ public class GenerationPipeline implements AutoCloseable {
             }
 
             // ── Prefix cache lookup for session start ──────────────────────────────────────────
-            // A retained fixed-buffer state is the stronger cache: it preserves captured addresses
-            // and refills the complete prompt in place, so do not replace it with a suffix plan.
+            // Variable-shape suffix prefill (prefillSuffixOnlyAndFreeze) is only for non-fixed-buffer
+            // pipelines; fixed-buffer chunked prefill restores prefixBlockPool blocks in-place inside
+            // prefillWarmupAndFreeze without breaking the frozen [1, prefillSeqLen]/[1, maxKvLen] envelope.
             InGraphKvState state = null;
-            if (prefixBlockPool != null && reuseState == null) {
+            if (!fixedBuffers && prefixBlockPool != null && reuseState == null) {
                 List<ModelIOConfig.RecurrentStatePair> recurrentStates =
                         ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
                 long roughMaxKvLen = (long) promptTokenIds.length + resolvedCapacity;
@@ -6996,6 +7099,11 @@ public class GenerationPipeline implements AutoCloseable {
     /** Package-visible retained fixed-buffer state accessor for reuse inspection fixtures. */
     InGraphKvState retainedFixedBufferStateForInspection() {
         return cachedFixedBufferState;
+    }
+
+    /** Returns the prefix block pool holding hit/miss statistics, or null when prefix caching is disabled. */
+    public KvPrefixBlockPool getPrefixCacheStats() {
+        return prefixBlockPool;
     }
 
     /** Device-guarded native decode step for a session (with capacity clamp for continuation). */

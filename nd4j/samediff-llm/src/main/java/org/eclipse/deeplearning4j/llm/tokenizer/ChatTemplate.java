@@ -89,7 +89,7 @@ public class ChatTemplate {
     private static final Pattern OUTPUT_BLOCK_TAG_PATTERN = Pattern.compile(
             "<([A-Za-z][A-Za-z0-9_.:-]*)>|</([A-Za-z][A-Za-z0-9_.:-]*)>");
     private static final Pattern MUSE_RECIPIENT_HEADER = Pattern.compile(
-            "(?:<\\|start\\|>\\s*assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
+            "(?:(?:<\\|start\\|>\\s*)?assistant\\s+)?to=([^\\s<]+)\\s*<\\|message\\|>");
 
     private final String template;
     private final String bosToken;

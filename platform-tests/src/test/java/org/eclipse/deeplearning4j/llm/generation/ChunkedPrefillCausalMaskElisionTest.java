@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.GenerationSession;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
@@ -425,6 +426,126 @@ public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackend
                 "Multi-turn in-place chunked prefix continuation (Turn 2) must match cold prefill token-for-token");
         assertArrayEquals(coldTurn3Tokens, reusedTurn3Tokens,
                 "Diverged-branch in-place chunked prefix reuse (Turn 3) must match cold prefill token-for-token");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Fixed-buffer chunked prefill restores prefixBlockPool without variable-shape suffix poisoning")
+    public void fixedBufferChunkedPrefillUsesPrefixBlockPoolWithoutVariableShapePoison(Nd4jBackend backend) throws Exception {
+        final int vocabSize = 64;
+        final int numQHeads = 4;
+        final int numKvHeads = 2;
+        final int headDim = 16;
+        final int maxNewTokens = 4;
+        final int chunkSize = 8;
+        final int maxKvLen = 64;
+
+        int[] promptTurn1 = new int[]{
+                3, 7, 11, 15, 19, 23, 27, 31,
+                5, 9, 13, 17, 21, 25, 29, 33,
+                4, 8, 12, 16
+        };
+        int[] promptTurn2 = new int[]{
+                3, 7, 11, 15, 19, 23, 27, 31,
+                5, 9, 13, 17, 21, 25, 29, 33,
+                4, 8, 12, 16, 40, 41, 42, 43, 44
+        };
+        int[] promptTurn3 = new int[]{
+                3, 7, 11, 15, 19, 23, 27, 31,
+                5, 9, 13, 17, 21, 25, 29, 33,
+                4, 8, 12, 16, 50, 51, 52, 53, 54, 55
+        };
+
+        GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .maxPrefillLength(48)
+                .prefillChunkSize(chunkSize)
+                .maxKvCacheLength(maxKvLen)
+                .maxNewTokens(maxNewTokens)
+                .dspEnabled(true)
+                .autoSizeRuntimeEnvelope(false)
+                .prefixCacheEnabled(true)
+                .prefixCacheBlockSize(4)
+                .prefixCacheMaxBytes(16L * 1024 * 1024)
+                .samplingConfig(SamplingConfig.greedy().toBuilder()
+                        .eosTokenId(0)
+                        .maxNewTokens(maxNewTokens)
+                        .build())
+                .build();
+
+        AtomicReference<int[]> activePrompt = new AtomicReference<>(promptTurn1);
+        Tokenizer dynamicStub = decodingStubTokenizer(activePrompt, vocabSize);
+
+        int[] turn2Tokens;
+        int[] turn3Tokens;
+        try (SameDiff sd = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            GenerationPipelineConfig liveCfg = cfg.toBuilder()
+                    .decoder(sd)
+                    .tokenizer(dynamicStub)
+                    .graphOptimizerEnabled(false)
+                    .build();
+            try (GenerationPipeline pipeline = GenerationPipeline.create(liveCfg)) {
+                // 1. Cold chunked prefill populates prefixBlockPool and retains fixed-buffer state.
+                GenerationResult turn1 = pipeline.generate("t1", maxNewTokens, cfg.getSamplingConfig());
+                assertEquals(maxNewTokens, turn1.getTokenIds().length);
+                assertNotNull(pipeline.retainedFixedBufferStateForInspection());
+
+                // 2. One-shot maxNewTokens=1 drops cachedFixedBufferState while leaving prefixBlockPool populated.
+                pipeline.generate("drop-cache", 1, cfg.getSamplingConfig().toBuilder().maxNewTokens(1).build());
+                assertNull(pipeline.retainedFixedBufferStateForInspection(),
+                        "maxNewTokens=1 one-shot must clear retained fixed-buffer state");
+
+                // 3. Session start with shared prefix MUST stay on fixed chunked envelope (prefillSeqLen=chunkSize,
+                //    maxKvLen=64), restore from prefixBlockPool, and NOT fall into variable-shape suffix prefill.
+                activePrompt.set(promptTurn2);
+                InGraphKvState turn2State;
+                try (GenerationPipeline.GenerationSession session2 = pipeline.startSession("t2", maxNewTokens)) {
+                    turn2State = session2.retainedStateForInspection();
+                    assertEquals(chunkSize, turn2State.prefillSeqLen,
+                            "Fixed-buffer session must preserve chunkSize prefillSeqLen after prefix pool restore");
+                    assertEquals(maxKvLen, turn2State.maxKvLen,
+                            "Fixed-buffer session must preserve fixed maxKvLen after prefix pool restore");
+                    turn2Tokens = session2.generate(maxNewTokens).getTokenIds();
+                }
+                assertNotNull(pipeline.getPrefixBlockPool(), "prefixBlockPool must be initialized");
+                assertTrue(pipeline.getPrefixBlockPool().getTotalHits() > 0,
+                        "Fixed-buffer chunked prefill should restore matching blocks from prefixBlockPool");
+                assertSame(turn2State, pipeline.retainedFixedBufferStateForInspection(),
+                        "Closed fixed-buffer session must be retained in cachedFixedBufferState");
+
+                // 4. Subsequent session MUST reuse turn2State in place (no signature mismatch / poison loop).
+                activePrompt.set(promptTurn3);
+                try (GenerationPipeline.GenerationSession session3 = pipeline.startSession("t3", maxNewTokens)) {
+                    assertSame(turn2State, session3.retainedStateForInspection(),
+                            "Subsequent fixed-buffer session must reuse the retained fixed-buffer state");
+                    turn3Tokens = session3.generate(maxNewTokens).getTokenIds();
+                }
+            }
+        }
+
+        // Parity against cold no-prefix-cache baseline.
+        GenerationPipelineConfig baselineCfg = cfg.toBuilder().prefixCacheEnabled(false).build();
+        int[] coldTurn2;
+        try (SameDiff sdCold2 = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdCold2);
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdCold2, decodingStubTokenizer(promptTurn2), io, baselineCfg)) {
+                coldTurn2 = pipeline.generate("cold2", maxNewTokens, baselineCfg.getSamplingConfig()).getTokenIds();
+            }
+        }
+        int[] coldTurn3;
+        try (SameDiff sdCold3 = buildMiniDecoderGraph(vocabSize, numQHeads, numKvHeads, headDim, false)) {
+            ModelIOConfig io = ModelIOConfig.discover(sdCold3);
+            try (GenerationPipeline pipeline = GenerationPipeline.forTesting(
+                    sdCold3, decodingStubTokenizer(promptTurn3), io, baselineCfg)) {
+                coldTurn3 = pipeline.generate("cold3", maxNewTokens, baselineCfg.getSamplingConfig()).getTokenIds();
+            }
+        }
+
+        assertArrayEquals(coldTurn2, turn2Tokens,
+                "Fixed-buffer chunked prefill restored from prefixBlockPool must match cold baseline token-for-token");
+        assertArrayEquals(coldTurn3, turn3Tokens,
+                "Reused fixed-buffer session after prefixBlockPool restore must match cold baseline token-for-token");
     }
 
     @ParameterizedTest
