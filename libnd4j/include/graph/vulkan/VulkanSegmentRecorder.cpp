@@ -3002,6 +3002,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         bindings_.pop_back();
         return fail("binding output " + std::to_string(k) + " failed: " + cause);
       }
+      if (slot.wiring.outputSlotIndices != nullptr && k < slot.wiring.numOutputs &&
+          slot.wiring.outputSlotIndices[k] >= 0) {
+        binding->internalSourceSlotIndex = slot.wiring.outputSlotIndices[k];
+      }
     } else if (preserveBacking && !binding->writtenBySegment) {
       // Prior backing bytes originate outside the recorded command buffer.
       binding->readBeforeWrite = true;
@@ -4478,6 +4482,40 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
       if (!reason.empty()) {
         if (binding.readBeforeWrite && tryRebindDriftedInput(binding, reason)) {
           continue;
+        }
+        // A write-only output whose live slot buffer was replaced/reallocated
+        // (e.g. a dynamic-shape segment or compaction op like Where whose output
+        // slot resized between sentences) still has a valid live Vulkan buffer on
+        // this device, but the recorded command buffer's descriptor sets still
+        // reference the old VkBuffer handle. Signal recapture so the caller cleanly
+        // re-records the segment against the live output buffer; fail closed if
+        // no valid live Vulkan allocation exists.
+        if (!binding.readBeforeWrite && binding.writtenBySegment && binding.dataBuffer != nullptr) {
+          void* newToken = binding.dataBuffer->special();
+          VulkanAllocRecord newRecord;
+          bool newTracked =
+              newToken != nullptr &&
+              pool.queryRecord(newToken, newRecord) &&
+              newRecord.logicalDevice == handle_->getDevice() &&
+              newRecord.deviceId == handle_->getDeviceId();
+          if (!newTracked) {
+            binding.dataBuffer->allocateSpecial();
+            newToken = binding.dataBuffer->special();
+            newTracked =
+                newToken != nullptr &&
+                pool.queryRecord(newToken, newRecord) &&
+                newRecord.logicalDevice == handle_->getDevice() &&
+                newRecord.deviceId == handle_->getDeviceId();
+          }
+          if (newTracked) {
+            lastPrepareReplayInputsNeedsRecapture_ = true;
+            lastPrepareReplayInputsFailureReason_ =
+                "frozen output device binding moved before replay: " + reason +
+                " -- needs segment recapture";
+            DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s",
+                     lastPrepareReplayInputsFailureReason_.c_str());
+            return false;
+          }
         }
         if (lastPrepareReplayInputsFailureReason_.empty()) {
           lastPrepareReplayInputsFailureReason_ =
