@@ -2104,15 +2104,16 @@ function(setup_triton)
     set(SD_TRITON_CONSUMER_KIND "${_TRITON_CONSUMER_KIND}" CACHE INTERNAL
         "Compiler package consumer selected by setup_triton" FORCE)
     # Upstream deliberately does not support its monolithic LLVM/MLIR DLL graph
-    # on MinGW. Vulkan needs only the MLIR-to-SPIR-V component graph, so embed
-    # those upstream static targets in nd4jvulkan instead of forcing unsupported
-    # shared targets (especially MLIRExecutionEngineShared) into existence.
+    # on MinGW, and Android mobile AARs embed only the static MLIR-to-SPIR-V
+    # component graph directly into libnd4jvulkan.so (dead-stripped via
+    # --gc-sections, zero extra shared libraries, zero LLVM codegen backends).
     set(_TRITON_MINGW_VULKAN_STATIC OFF)
-    if(MINGW AND _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
+    if((MINGW OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android") AND
+       _TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV")
         set(_TRITON_MINGW_VULKAN_STATIC ON)
     endif()
     set(SD_TRITON_MANAGED_LLVM_STATIC "${_TRITON_MINGW_VULKAN_STATIC}"
-        CACHE INTERNAL "Managed LLVM/MLIR uses the static MinGW Vulkan graph" FORCE)
+        CACHE INTERNAL "Managed LLVM/MLIR uses the static Vulkan MLIR-to-SPIR-V graph" FORCE)
     set(_TRITON_VULKAN_STATIC_MLIR_TARGETS
         MLIRParser
         MLIRTransforms
@@ -2893,7 +2894,11 @@ function(setup_triton)
         string(SUBSTRING "${TRITON_LLVM_COMMIT}" 0 8 TRITON_LLVM_COMMIT_SHORT)
         set(_TRITON_LLVM_LINKAGE_CACHE "shared")
         if(_TRITON_MINGW_VULKAN_STATIC)
-            set(_TRITON_LLVM_LINKAGE_CACHE "mingw-vulkan-static")
+            if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+                set(_TRITON_LLVM_LINKAGE_CACHE "android-vulkan-static")
+            else()
+                set(_TRITON_LLVM_LINKAGE_CACHE "mingw-vulkan-static")
+            endif()
         endif()
         sd_dep_cache_key("triton_llvm" "${TRITON_LLVM_COMMIT_SHORT}"
             "TARGETS=${TRITON_LLVM_TARGETS};linkage=${_TRITON_LLVM_LINKAGE_CACHE};recipe=${_TRITON_LLVM_RECIPE_REVISION};${_TRITON_TARGET_CACHE_CONFIG}"
@@ -3264,6 +3269,7 @@ function(setup_triton)
 
         if(_TRITON_MINGW_VULKAN_STATIC)
             list(APPEND TRITON_LLVM_CMAKE_ARGS
+                -DCMAKE_POSITION_INDEPENDENT_CODE=ON
                 -DLLVM_BUILD_LLVM_DYLIB=OFF
                 -DLLVM_LINK_LLVM_DYLIB=OFF
                 -DMLIR_LINK_MLIR_DYLIB=OFF

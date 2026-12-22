@@ -590,7 +590,14 @@ public final class SdxModelCompiler {
         }
 
         if (target == SdxTargetProfile.ANDROID_ARM64_VULKAN) {
-            validateVulkanDirectory(artifact);
+            Path devicePolicy = artifact.resolve(SdxVulkanDevicePolicy.FILE_NAME);
+            if (Files.isRegularFile(devicePolicy)
+                    && filesWithSuffix(artifact, ".spv").isEmpty()) {
+                SdxVulkanDevicePolicy.load(devicePolicy).validateFor(
+                        target, options.targetSoc(), sourceIdentity);
+            } else {
+                validateVulkanDirectory(artifact);
+            }
         } else if (target == SdxTargetProfile.ANDROID_ARM64_HEXAGON_HTP) {
             validateHexagonDirectory(artifact);
         } else if (isDirectoryEmpty(artifact)) {
@@ -1148,6 +1155,9 @@ public final class SdxModelCompiler {
         if (!quantizationRequested && target == SdxTargetProfile.IOS_ARM64_METAL) {
             return Optional.of(metalDeviceCompilationPolicy(soc));
         }
+        if (!quantizationRequested && target == SdxTargetProfile.ANDROID_ARM64_VULKAN) {
+            return Optional.of(vulkanDeviceCompilationPolicy(soc));
+        }
         if (target == SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR) {
             if (!quantizationRequested) {
                 return Optional.of(nnapiDeviceCompilationPolicy(soc));
@@ -1308,6 +1318,71 @@ public final class SdxModelCompiler {
                 && !expectedSoc.equals(options.targetSoc())) {
             throw new IOException(
                     "NNAPI policy SoC " + expectedSoc
+                            + " does not match requested SoC " + options.targetSoc());
+        }
+    }
+
+    /**
+     * Built-in policy compiler for SameDiff models compiled on device by the
+     * Android Vulkan MLIR-to-SPIR-V runtime with persistent Tier-1/Tier-2 cache.
+     */
+    public static TargetCompiler vulkanDeviceCompilationPolicy(String targetSoc) {
+        String soc = requireSingleLine(targetSoc, "Vulkan target SoC").trim();
+        return new TargetCompiler() {
+            @Override
+            public String id() {
+                return "sdx-vulkan-device-policy";
+            }
+
+            @Override
+            public String version() {
+                return "1";
+            }
+
+            @Override
+            public boolean requiresIsolatedSourceSnapshot() {
+                return false;
+            }
+
+            @Override
+            public String cacheKeyMaterial(
+                    Path sourceModel,
+                    SdxTargetProfile target,
+                    CompileOptions options) throws IOException {
+                requireVulkanDeviceTarget(target, options, soc);
+                return "policyAbi:" + SdxVulkanDevicePolicy.POLICY_ABI
+                        + ";targetSoc:" + soc;
+            }
+
+            @Override
+            public Path compile(CompilationContext context) throws IOException {
+                requireVulkanDeviceTarget(context.target(), context.options(), soc);
+                Path outputDir = context.suggestedOutput();
+                Files.createDirectories(outputDir);
+                SdxVulkanDevicePolicy.create(
+                        context.target(), soc, context.sourceIdentity())
+                        .write(outputDir.resolve(SdxVulkanDevicePolicy.FILE_NAME));
+                return outputDir;
+            }
+        };
+    }
+
+    private static void requireVulkanDeviceTarget(
+            SdxTargetProfile target,
+            CompileOptions options,
+            String expectedSoc) throws IOException {
+        if (target != SdxTargetProfile.ANDROID_ARM64_VULKAN) {
+            throw new IOException(
+                    "Vulkan device compilation policy cannot compile target " + target.id());
+        }
+        if (options.quantizationConfig() != null) {
+            throw new IOException(
+                    "Vulkan device compilation policy cannot quantize the canonical SDZ. "
+                            + "Stage an already-quantized SDZ or configure a graph-rewrite compiler.");
+        }
+        if (options.targetSoc() != null && !expectedSoc.equals(options.targetSoc())) {
+            throw new IOException(
+                    "Vulkan policy SoC " + expectedSoc
                             + " does not match requested SoC " + options.targetSoc());
         }
     }

@@ -27,7 +27,8 @@ endif()
 # consumer embeds the exported static MLIR-to-SPIR-V component graph instead;
 # all other consumers retain the versioned shared-library boundary.
 set(_sd_mingw_vulkan_static OFF)
-if(MINGW AND SD_TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV" AND
+if((MINGW OR ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android") AND
+   SD_TRITON_CONSUMER_KIND STREQUAL "VULKAN_SPIRV" AND
    SD_TRITON_MANAGED_LLVM_STATIC)
     set(_sd_mingw_vulkan_static ON)
     set(LLVM_LINK_LLVM_DYLIB OFF)

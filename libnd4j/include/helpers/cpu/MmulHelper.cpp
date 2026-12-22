@@ -50,6 +50,8 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 namespace sd {
 namespace detail {
@@ -3207,6 +3209,164 @@ static void usualDot(const sd::LongType length, const double alpha, const void* 
 //////////////////////////////////////////////////////////////////////////////
 // Mixed GEMV (ops::helpers::MixedGemvLayout): W, x and y are read in place in their storage
 // types and summed in the accumulator type, so no operand is copied.
+#if defined(__aarch64__) || defined(_M_ARM64)
+// ARM64 NEON 4-row unrolled GEMV kernels for float / float16 / bfloat16 weights
+// (notably tied BFLOAT16 lm_head projections such as Qwen3.5 [1, 1024] x [1024, 248320]).
+// Kind: 0 = float, 1 = float16, 2 = bfloat16.
+template <int Kind>
+static SD_INLINE float32x4_t mmulLoad4F32Neon_(const void* ptr) {
+  if constexpr (Kind == 0) {
+    return vld1q_f32(static_cast<const float*>(ptr));
+  } else if constexpr (Kind == 1) {
+    const uint16x4_t raw = vld1_u16(static_cast<const uint16_t*>(ptr));
+    return vcvt_f32_f16(vreinterpret_f16_u16(raw));
+  } else {
+    const uint16x4_t raw = vld1_u16(static_cast<const uint16_t*>(ptr));
+    return vreinterpretq_f32_u32(vshll_n_u16(raw, 16));
+  }
+}
+
+template <int Kind>
+static SD_INLINE float mmulLoadScalarF32Neon_(const void* ptr, sd::LongType idx) {
+  if constexpr (Kind == 0) {
+    return static_cast<const float*>(ptr)[idx];
+  } else if constexpr (Kind == 1) {
+    return static_cast<float>(static_cast<const float16*>(ptr)[idx]);
+  } else {
+    const uint32_t bits = static_cast<uint32_t>(static_cast<const uint16_t*>(ptr)[idx]) << 16;
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+  }
+}
+
+template <int Kind>
+static void mixedGemvDepthMajorNeon_(
+    const void* weights, const float* xVals, float* outSums,
+    sd::LongType rowStart, sd::LongType rowStop, sd::LongType depth, sd::LongType rowStride) {
+  constexpr sd::LongType kElemBytes = (Kind == 0) ? 4 : 2;
+  const auto* wBytes = static_cast<const uint8_t*>(weights);
+  const sd::LongType rowBytes = rowStride * kElemBytes;
+  sd::LongType row = rowStart;
+  for (; row + 4 <= rowStop; row += 4) {
+    const uint8_t* w0 = wBytes + (row + 0) * rowBytes;
+    const uint8_t* w1 = wBytes + (row + 1) * rowBytes;
+    const uint8_t* w2 = wBytes + (row + 2) * rowBytes;
+    const uint8_t* w3 = wBytes + (row + 3) * rowBytes;
+    float32x4_t s0a = vdupq_n_f32(0.0f), s0b = vdupq_n_f32(0.0f);
+    float32x4_t s1a = vdupq_n_f32(0.0f), s1b = vdupq_n_f32(0.0f);
+    float32x4_t s2a = vdupq_n_f32(0.0f), s2b = vdupq_n_f32(0.0f);
+    float32x4_t s3a = vdupq_n_f32(0.0f), s3b = vdupq_n_f32(0.0f);
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const sd::LongType off0 = k * kElemBytes;
+      const sd::LongType off1 = (k + 4) * kElemBytes;
+      if ((k & 31) == 0 && k + 64 < depth) {
+        const sd::LongType pfOff = (k + 64) * kElemBytes;
+        __builtin_prefetch(w0 + pfOff, 0, 0);
+        __builtin_prefetch(w1 + pfOff, 0, 0);
+        __builtin_prefetch(w2 + pfOff, 0, 0);
+        __builtin_prefetch(w3 + pfOff, 0, 0);
+      }
+      const float32x4_t vx0 = vld1q_f32(xVals + k);
+      const float32x4_t vx1 = vld1q_f32(xVals + k + 4);
+      s0a = vfmaq_f32(s0a, mmulLoad4F32Neon_<Kind>(w0 + off0), vx0);
+      s0b = vfmaq_f32(s0b, mmulLoad4F32Neon_<Kind>(w0 + off1), vx1);
+      s1a = vfmaq_f32(s1a, mmulLoad4F32Neon_<Kind>(w1 + off0), vx0);
+      s1b = vfmaq_f32(s1b, mmulLoad4F32Neon_<Kind>(w1 + off1), vx1);
+      s2a = vfmaq_f32(s2a, mmulLoad4F32Neon_<Kind>(w2 + off0), vx0);
+      s2b = vfmaq_f32(s2b, mmulLoad4F32Neon_<Kind>(w2 + off1), vx1);
+      s3a = vfmaq_f32(s3a, mmulLoad4F32Neon_<Kind>(w3 + off0), vx0);
+      s3b = vfmaq_f32(s3b, mmulLoad4F32Neon_<Kind>(w3 + off1), vx1);
+    }
+    if (k + 4 <= depth) {
+      const sd::LongType off0 = k * kElemBytes;
+      const float32x4_t vx0 = vld1q_f32(xVals + k);
+      s0a = vfmaq_f32(s0a, mmulLoad4F32Neon_<Kind>(w0 + off0), vx0);
+      s1a = vfmaq_f32(s1a, mmulLoad4F32Neon_<Kind>(w1 + off0), vx0);
+      s2a = vfmaq_f32(s2a, mmulLoad4F32Neon_<Kind>(w2 + off0), vx0);
+      s3a = vfmaq_f32(s3a, mmulLoad4F32Neon_<Kind>(w3 + off0), vx0);
+      k += 4;
+    }
+    float r0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+    float r1 = vaddvq_f32(vaddq_f32(s1a, s1b));
+    float r2 = vaddvq_f32(vaddq_f32(s2a, s2b));
+    float r3 = vaddvq_f32(vaddq_f32(s3a, s3b));
+    for (; k < depth; ++k) {
+      const float xv = xVals[k];
+      r0 += mmulLoadScalarF32Neon_<Kind>(w0, k) * xv;
+      r1 += mmulLoadScalarF32Neon_<Kind>(w1, k) * xv;
+      r2 += mmulLoadScalarF32Neon_<Kind>(w2, k) * xv;
+      r3 += mmulLoadScalarF32Neon_<Kind>(w3, k) * xv;
+    }
+    outSums[row - rowStart + 0] = r0;
+    outSums[row - rowStart + 1] = r1;
+    outSums[row - rowStart + 2] = r2;
+    outSums[row - rowStart + 3] = r3;
+  }
+  for (; row < rowStop; ++row) {
+    const uint8_t* w0 = wBytes + row * rowBytes;
+    float32x4_t s0a = vdupq_n_f32(0.0f), s0b = vdupq_n_f32(0.0f);
+    sd::LongType k = 0;
+    for (; k + 8 <= depth; k += 8) {
+      const float32x4_t vx0 = vld1q_f32(xVals + k);
+      const float32x4_t vx1 = vld1q_f32(xVals + k + 4);
+      s0a = vfmaq_f32(s0a, mmulLoad4F32Neon_<Kind>(w0 + k * kElemBytes), vx0);
+      s0b = vfmaq_f32(s0b, mmulLoad4F32Neon_<Kind>(w0 + (k + 4) * kElemBytes), vx1);
+    }
+    if (k + 4 <= depth) {
+      s0a = vfmaq_f32(s0a, mmulLoad4F32Neon_<Kind>(w0 + k * kElemBytes), vld1q_f32(xVals + k));
+      k += 4;
+    }
+    float r0 = vaddvq_f32(vaddq_f32(s0a, s0b));
+    for (; k < depth; ++k) {
+      r0 += mmulLoadScalarF32Neon_<Kind>(w0, k) * xVals[k];
+    }
+    outSums[row - rowStart] = r0;
+  }
+}
+
+template <int Kind>
+static void mixedGemvRowBlockNeon_(
+    const void* weights, const float* xVals, float* sums,
+    sd::LongType depth, sd::LongType depthStride, sd::LongType count) {
+  constexpr sd::LongType kElemBytes = (Kind == 0) ? 4 : 2;
+  const auto* wBytes = static_cast<const uint8_t*>(weights);
+  const sd::LongType depthBytes = depthStride * kElemBytes;
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  sd::LongType r = 0;
+  for (; r + 4 <= count; r += 4) vst1q_f32(sums + r, vZero);
+  for (; r < count; ++r) sums[r] = 0.0f;
+
+  for (sd::LongType k = 0; k < depth; ++k) {
+    const float xv = xVals[k];
+    const float32x4_t vx = vdupq_n_f32(xv);
+    const uint8_t* rowPtr = wBytes + k * depthBytes;
+    if (k + 4 < depth) {
+      __builtin_prefetch(wBytes + (k + 4) * depthBytes, 0, 0);
+    }
+    r = 0;
+    for (; r + 8 <= count; r += 8) {
+      float32x4_t a0 = vld1q_f32(sums + r);
+      float32x4_t a1 = vld1q_f32(sums + r + 4);
+      a0 = vfmaq_f32(a0, mmulLoad4F32Neon_<Kind>(rowPtr + r * kElemBytes), vx);
+      a1 = vfmaq_f32(a1, mmulLoad4F32Neon_<Kind>(rowPtr + (r + 4) * kElemBytes), vx);
+      vst1q_f32(sums + r, a0);
+      vst1q_f32(sums + r + 4, a1);
+    }
+    if (r + 4 <= count) {
+      float32x4_t a0 = vld1q_f32(sums + r);
+      a0 = vfmaq_f32(a0, mmulLoad4F32Neon_<Kind>(rowPtr + r * kElemBytes), vx);
+      vst1q_f32(sums + r, a0);
+      r += 4;
+    }
+    for (; r < count; ++r) {
+      sums[r] += mmulLoadScalarF32Neon_<Kind>(rowPtr, r) * xv;
+    }
+  }
+}
+#endif
+
 template <typename W, typename X, typename Y>
 static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::MixedGemvLayout& layout,
                        double alpha, double beta) {
@@ -3261,6 +3421,36 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
         return;
       }
     }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if constexpr ((std::is_same<W, float>::value || std::is_same<W, float16>::value ||
+                   std::is_same<W, bfloat16>::value) &&
+                  std::is_same<AccT, float>::value) {
+      constexpr int kKind = std::is_same<W, float>::value ? 0 : (std::is_same<W, float16>::value ? 1 : 2);
+      if (layout.depthStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+        alignas(16) float stackX[4096];
+        std::vector<float> heapX;
+        float* xF32 = stackX;
+        if (layout.depth > 4096) {
+          heapX.resize(static_cast<size_t>(layout.depth));
+          xF32 = heapX.data();
+        }
+        for (sd::LongType k = 0; k < layout.depth; ++k) {
+          xF32[k] = static_cast<float>(vector[k * layout.xStride]);
+        }
+        constexpr sd::LongType kRowBlock = 32;
+        const sd::LongType numBlocks = (layout.rows + kRowBlock - 1) / kRowBlock;
+        mmulCpuRunSpinOrParallel_(numBlocks, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
+          float sums[kRowBlock];
+          for (sd::LongType blk = start; blk < stop; ++blk) {
+            const sd::LongType r0 = blk * kRowBlock;
+            const sd::LongType r1 = std::min(layout.rows, r0 + kRowBlock);
+            mixedGemvDepthMajorNeon_<kKind>(weights, xF32, sums, r0, r1, layout.depth, layout.rowStride);
+            for (sd::LongType r = r0; r < r1; ++r) store(r, sums[r - r0]);
+          }
+        });
+        return;
+      }
+    }
 #endif
     // A row's weights are adjacent: one dot product per row.
     mmulCpuRunSpinOrParallel_(layout.rows, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
@@ -3308,6 +3498,34 @@ static void mixedGemv_(NDArray* w, NDArray* x, NDArray* y, const ops::helpers::M
           } else {
             mixedGemvBf16RowBlockAvx2_(wU16 + first, xF32, sums, layout.depth, layout.depthStride, count);
           }
+          for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
+        }
+      });
+      return;
+    }
+  }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  if constexpr ((std::is_same<W, float>::value || std::is_same<W, float16>::value ||
+                 std::is_same<W, bfloat16>::value) &&
+                std::is_same<AccT, float>::value) {
+    constexpr int kKind = std::is_same<W, float>::value ? 0 : (std::is_same<W, float16>::value ? 1 : 2);
+    if (layout.rowStride == 1 && layout.rows > 0 && layout.depth >= 0) {
+      alignas(16) float stackX[4096];
+      std::vector<float> heapX;
+      float* xF32 = stackX;
+      if (layout.depth > 4096) {
+        heapX.resize(static_cast<size_t>(layout.depth));
+        xF32 = heapX.data();
+      }
+      for (sd::LongType k = 0; k < layout.depth; ++k) {
+        xF32[k] = static_cast<float>(vector[k * layout.xStride]);
+      }
+      mmulCpuRunSpinOrParallel_(blocks, layout.rows * layout.depth, false, [&](sd::LongType start, sd::LongType stop) {
+        alignas(16) float sums[kBlockRows];
+        for (sd::LongType block = start; block < stop; ++block) {
+          const sd::LongType first = block * kBlockRows;
+          const sd::LongType count = std::min(kBlockRows, layout.rows - first);
+          mixedGemvRowBlockNeon_<kKind>(weights + first, xF32, sums, layout.depth, layout.depthStride, count);
           for (sd::LongType r = 0; r < count; ++r) store(first + r, sums[r]);
         }
       });

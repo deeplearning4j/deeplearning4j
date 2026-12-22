@@ -324,6 +324,21 @@ jobs:
             --skip-if-hit true \
             --optional-credentials
 
+      - name: Restore Android Vulkan static MLIR dep-cache
+        if: matrix.variant == 'vulkan'
+        id: vulkan-mlir-cache
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py restore \
+            --name android-vulkan-mlir \
+            --key "android-vulkan-static-mlir-ndk-${{ env.ANDROID_NDK_REVISION }}-v1" \
+            --destination '~/.libnd4j/dep-cache' \
+            --optional-credentials
+
       - name: Build and verify Android arm64 SDX AAR (${{ matrix.variant }})
         shell: bash
         env:
@@ -383,6 +398,24 @@ jobs:
 
           if [[ -n "${SCCACHE_BIN}" && "${DL4J_COMPILER_CACHE}" == "${SCCACHE_BIN}" ]]; then
             "${SCCACHE_BIN}" --show-stats || true
+          fi
+
+      - name: Save Android Vulkan static MLIR dep-cache
+        if: matrix.variant == 'vulkan' && steps.vulkan-mlir-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -d "$HOME/.libnd4j/dep-cache/triton_llvm" ]]; then
+            "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py publish \
+              --name android-vulkan-mlir \
+              --identity "${{ steps.vulkan-mlir-cache.outputs.cache-identity }}" \
+              --source '~/.libnd4j/dep-cache' \
+              --cache-hit "${{ steps.vulkan-mlir-cache.outputs.cache-hit }}" \
+              --skip-if-hit true \
+              --optional-credentials
           fi
 
       - name: Stage verified AAR and Maven snapshot repository

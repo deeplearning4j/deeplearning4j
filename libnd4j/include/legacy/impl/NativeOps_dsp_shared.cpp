@@ -58,6 +58,9 @@
 #include <graph/kernelspec/ProgramApiMappingCheck.h>
 #include <graph/kernelspec/ProgramPrimitives.h>
 #include <graph/kernelspec/ReduceContract.h>
+#if defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <system/config/VulkanConfig.h>
+#endif
 #include <graph/kernelspec/WrittenInputPublishOrder.h>
 #include <graph/levelzero/LevelZeroDeviceProfile.h>
 #include <graph/levelzero/LevelZeroLaneAdmission.h>
@@ -1878,6 +1881,24 @@ sd::Pointer compileModelPlanWithRuntimeOptions(
         deviceCompilationCacheModelKey == nullptr
             ? ""
             : deviceCompilationCacheModelKey;
+
+#if defined(HAVE_VULKAN) && HAVE_VULKAN
+    // On Android (and other sandboxed runtimes), $HOME is unset or read-only.
+    // Route Vulkan's Tier-1 SPIR-V and Tier-2 VkPipelineCache disk caches into
+    // the app-supplied writable deviceCompilationCacheDirectory so on-device
+    // MLIR->SPIR-V compilation persists across sessions.
+    if (!compileOptions.deviceCompilationCacheDirectory.empty()) {
+      auto& vkCfg = sd::config::VulkanConfig::getInstance();
+      if (vkCfg.spirvCacheDir().empty()) {
+        vkCfg.setSpirvCacheDir(
+            compileOptions.deviceCompilationCacheDirectory + "/vulkan/spirv_cache");
+      }
+      if (vkCfg.pipelineCacheDir().empty()) {
+        vkCfg.setPipelineCacheDir(
+            compileOptions.deviceCompilationCacheDirectory + "/vulkan/pipeline_cache");
+      }
+    }
+#endif
 
     std::string compileError;
     auto* plan = NativeDynamicShapePlan::fromFlatGraph(

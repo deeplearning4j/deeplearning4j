@@ -268,7 +268,8 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
     static SdxRuntime.ModelOptions runtimeOptions(SdxTargetProfile target) {
         switch (target) {
             case ANDROID_ARM64_VULKAN:
-                return SdxRuntime.ModelOptions.mobileVulkan();
+                return SdxRuntime.ModelOptions.mobileVulkan()
+                        .allowRuntimeJit(true);
             case ANDROID_ARM64_HEXAGON_HTP:
                 return SdxRuntime.ModelOptions.mobileHexagon();
             case ANDROID_ARM64_NNAPI_ACCELERATOR:

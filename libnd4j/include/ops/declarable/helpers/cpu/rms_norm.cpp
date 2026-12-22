@@ -38,6 +38,8 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -228,6 +230,232 @@ static __attribute__((target("avx2,f16c"))) void rmsNormScaleStoreAvx2_(
         }
     }
 }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+static SD_INLINE float rmsNormAddF32Neon_(float a, float b) { return a + b; }
+
+// 0-ULP bit-exact NEON tree merge for a single 32-lane group matching rmsNormTreeMerge32Avx2_:
+// p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> (p[0]+p[2])+(p[1]+p[3]).
+static SD_INLINE float rmsNormTreeMerge32Neon_(const float* p) {
+    const float32x4_t a0 = vaddq_f32(vld1q_f32(p + 0), vld1q_f32(p + 16));
+    const float32x4_t a1 = vaddq_f32(vld1q_f32(p + 4), vld1q_f32(p + 20));
+    const float32x4_t a2 = vaddq_f32(vld1q_f32(p + 8), vld1q_f32(p + 24));
+    const float32x4_t a3 = vaddq_f32(vld1q_f32(p + 12), vld1q_f32(p + 28));
+    const float32x4_t b0 = vaddq_f32(a0, a2);
+    const float32x4_t b1 = vaddq_f32(a1, a3);
+    const float32x4_t c = vaddq_f32(b0, b1);
+    const float32x2_t d = vadd_f32(vget_low_f32(c), vget_high_f32(c));
+    return vget_lane_f32(d, 0) + vget_lane_f32(d, 1);
+}
+
+static SD_INLINE float rmsNormFinishPartialsNeon_(float* partials, int lanes, int group) {
+    const int groups = lanes / group;
+    if (group == 32) {
+        alignas(16) float groupTotals[32];
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (int g = 0; g < 32; g += 4) vst1q_f32(groupTotals + g, zero);
+        for (int g = 0; g < groups; ++g) groupTotals[g] = rmsNormTreeMerge32Neon_(partials + g * 32);
+        return rmsNormTreeMerge32Neon_(groupTotals);
+    }
+    for (int g = 0; g < groups; ++g) rowBlockTreeMerge(partials + g * group, group / 2, rmsNormAddF32Neon_);
+    float groupTotals[kRowBlockFoldMaxLanes];
+    for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+    for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+    rowBlockTreeMerge(groupTotals, group / 2, rmsNormAddF32Neon_);
+    return groupTotals[0];
+}
+
+// 0-ULP bit-exact NEON rowBlockFold sum-of-squares for F32 rows using non-contracting mul+add.
+static float rmsNormRowBlockSumSqNeon_(const float* xF32, LongType rowLen, int lanes, int group) {
+    alignas(16) float partials[kRowBlockFoldMaxLanes];
+    LongType base = 0;
+    if (rowLen >= lanes) {
+        for (int l = 0; l < lanes; l += 4) {
+            const float32x4_t v = vld1q_f32(xF32 + l);
+            float32x4_t sq = vmulq_f32(v, v);
+            asm("" : "+w"(sq));
+            vst1q_f32(partials + l, sq);
+        }
+        base = lanes;
+    } else {
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
+    }
+    for (; base + lanes <= rowLen; base += lanes) {
+        const float* rowChunk = xF32 + base;
+        for (int l = 0; l < lanes; l += 4) {
+            const float32x4_t v = vld1q_f32(rowChunk + l);
+            float32x4_t sq = vmulq_f32(v, v);
+            asm("" : "+w"(sq));
+            float32x4_t acc = vaddq_f32(vld1q_f32(partials + l), sq);
+            asm("" : "+w"(acc));
+            vst1q_f32(partials + l, acc);
+        }
+    }
+    const int rem = static_cast<int>(rowLen - base);
+    if (rem > 0) {
+        const float* rowChunk = xF32 + base;
+        int l = 0;
+        for (; l + 4 <= rem; l += 4) {
+            const float32x4_t v = vld1q_f32(rowChunk + l);
+            float32x4_t sq = vmulq_f32(v, v);
+            asm("" : "+w"(sq));
+            float32x4_t acc = vaddq_f32(vld1q_f32(partials + l), sq);
+            asm("" : "+w"(acc));
+            vst1q_f32(partials + l, acc);
+        }
+        for (; l < rem; ++l) {
+            const float v = rowChunk[l];
+            float sq = v * v;
+            asm("" : "+w"(sq));
+            float acc = partials[l] + sq;
+            asm("" : "+w"(acc));
+            partials[l] = acc;
+        }
+    }
+    return rmsNormFinishPartialsNeon_(partials, lanes, group);
+}
+
+static float skipRmsNormAddSumSqF32Neon_(
+    const float* x, const float* s, const float* b, float* vDst, LongType rowLen, int lanes, int group) {
+    alignas(16) float partials[kRowBlockFoldMaxLanes];
+    LongType base = 0;
+    if (rowLen >= lanes) {
+        for (int l = 0; l < lanes; l += 4) {
+            float32x4_t vv = vaddq_f32(vld1q_f32(x + l), vld1q_f32(s + l));
+            asm("" : "+w"(vv));
+            if (b != nullptr) {
+                vv = vaddq_f32(vv, vld1q_f32(b + l));
+                asm("" : "+w"(vv));
+            }
+            vst1q_f32(vDst + l, vv);
+            float32x4_t sq = vmulq_f32(vv, vv);
+            asm("" : "+w"(sq));
+            vst1q_f32(partials + l, sq);
+        }
+        base = lanes;
+    } else {
+        const float32x4_t zero = vdupq_n_f32(0.0f);
+        for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
+    }
+    for (; base + lanes <= rowLen; base += lanes) {
+        for (int l = 0; l < lanes; l += 4) {
+            const LongType idx = base + l;
+            float32x4_t vv = vaddq_f32(vld1q_f32(x + idx), vld1q_f32(s + idx));
+            asm("" : "+w"(vv));
+            if (b != nullptr) {
+                vv = vaddq_f32(vv, vld1q_f32(b + idx));
+                asm("" : "+w"(vv));
+            }
+            vst1q_f32(vDst + idx, vv);
+            float32x4_t sq = vmulq_f32(vv, vv);
+            asm("" : "+w"(sq));
+            float32x4_t acc = vaddq_f32(vld1q_f32(partials + l), sq);
+            asm("" : "+w"(acc));
+            vst1q_f32(partials + l, acc);
+        }
+    }
+    const int rem = static_cast<int>(rowLen - base);
+    if (rem > 0) {
+        int l = 0;
+        for (; l + 4 <= rem; l += 4) {
+            const LongType idx = base + l;
+            float32x4_t vv = vaddq_f32(vld1q_f32(x + idx), vld1q_f32(s + idx));
+            asm("" : "+w"(vv));
+            if (b != nullptr) {
+                vv = vaddq_f32(vv, vld1q_f32(b + idx));
+                asm("" : "+w"(vv));
+            }
+            vst1q_f32(vDst + idx, vv);
+            float32x4_t sq = vmulq_f32(vv, vv);
+            asm("" : "+w"(sq));
+            float32x4_t acc = vaddq_f32(vld1q_f32(partials + l), sq);
+            asm("" : "+w"(acc));
+            vst1q_f32(partials + l, acc);
+        }
+        for (; l < rem; ++l) {
+            const LongType idx = base + l;
+            float vv = x[idx] + s[idx];
+            asm("" : "+w"(vv));
+            if (b != nullptr) {
+                vv = vv + b[idx];
+                asm("" : "+w"(vv));
+            }
+            vDst[idx] = vv;
+            float sq = vv * vv;
+            asm("" : "+w"(sq));
+            float acc = partials[l] + sq;
+            asm("" : "+w"(acc));
+            partials[l] = acc;
+        }
+    }
+    return rmsNormFinishPartialsNeon_(partials, lanes, group);
+}
+
+template <typename T>
+static void rmsNormConvertToF32Neon_(const T* src, float* dst, LongType rowLen) {
+    LongType i = 0;
+    if constexpr (std::is_same<T, float16>::value) {
+        const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+        for (; i + 4 <= rowLen; i += 4) {
+            vst1q_f32(dst + i, vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(u16 + i))));
+        }
+        for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+    } else if constexpr (std::is_same<T, bfloat16>::value) {
+        const auto* u16 = reinterpret_cast<const uint16_t*>(src);
+        for (; i + 4 <= rowLen; i += 4) {
+            vst1q_f32(dst + i, vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(u16 + i), 16)));
+        }
+        for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+    } else {
+        for (; i < rowLen; ++i) dst[i] = static_cast<float>(src[i]);
+    }
+}
+
+template <typename G, typename Z>
+static void rmsNormScaleStoreNeon_(const float* xF32, const G* g, Z* z, LongType rowLen, float inv) {
+    const float32x4_t vInv = vdupq_n_f32(inv);
+    LongType i = 0;
+    for (; i + 4 <= rowLen; i += 4) {
+        const float32x4_t vx = vld1q_f32(xF32 + i);
+        float32x4_t prod = vmulq_f32(vx, vInv);
+        asm("" : "+w"(prod));
+        if (g != nullptr) {
+            float32x4_t vg;
+            if constexpr (std::is_same<G, float>::value) {
+                vg = vld1q_f32(g + i);
+            } else if constexpr (std::is_same<G, float16>::value) {
+                vg = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(g + i))));
+            } else if constexpr (std::is_same<G, bfloat16>::value) {
+                vg = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(reinterpret_cast<const uint16_t*>(g + i)), 16));
+            } else {
+                alignas(16) float gTmp[4] = {
+                    static_cast<float>(g[i + 0]), static_cast<float>(g[i + 1]),
+                    static_cast<float>(g[i + 2]), static_cast<float>(g[i + 3])};
+                vg = vld1q_f32(gTmp);
+            }
+            prod = vmulq_f32(prod, vg);
+            asm("" : "+w"(prod));
+        }
+        if constexpr (std::is_same<Z, float>::value) {
+            vst1q_f32(z + i, prod);
+        } else if constexpr (std::is_same<Z, float16>::value) {
+            vst1_u16(reinterpret_cast<uint16_t*>(z + i), vreinterpret_u16_f16(vcvt_f16_f32(prod)));
+        } else {
+            alignas(16) float outTmp[4];
+            vst1q_f32(outTmp, prod);
+            for (int j = 0; j < 4; ++j) z[i + j] = static_cast<Z>(outTmp[j]);
+        }
+    }
+    for (; i < rowLen; ++i) {
+        float val = xF32[i] * inv;
+        asm("" : "+w"(val));
+        if (g != nullptr) {
+            val = val * static_cast<float>(g[i]);
+            asm("" : "+w"(val));
+        }
+        z[i] = static_cast<Z>(val);
+    }
+}
 #endif
 
 template <typename T, typename G, typename Z = T>
@@ -266,6 +494,9 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
     const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
                          xs == 1 && zs == 1 && (g == nullptr || gs == 1) && rowLen <= 8192;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const bool useNeon = std::is_same<AccT, float>::value &&
+                         xs == 1 && zs == 1 && (g == nullptr || gs == 1) && rowLen <= 8192;
 #else
     const bool useAvx2 = false;
 #endif
@@ -273,6 +504,8 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
     auto runRange = [&](LongType start, LongType stop, LongType increment) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
         [[maybe_unused]] alignas(32) float xBufStack[std::is_same<T, float>::value ? 1 : 8192];
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        [[maybe_unused]] alignas(16) float xBufStack[std::is_same<T, float>::value ? 1 : 8192];
 #endif
         for (LongType row = start; row < stop; row += increment) {
             const LongType xo = simpleContigRows ? (row * rowStrideX) : rmsRowOffset(row, inShape);
@@ -297,6 +530,29 @@ static void rmsNorm_(NDArray* input, NDArray* gamma, NDArray* output, double eps
                           });
                     const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) + static_cast<float>(epsilon));
                     rmsNormScaleStoreAvx2_<G, Z>(xF32, g, z + zo, rowLen, inv);
+                    continue;
+                }
+            }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            if constexpr (std::is_same<AccT, float>::value) {
+                if (useNeon) {
+                    const float* xF32 = nullptr;
+                    if constexpr (std::is_same<T, float>::value) {
+                        xF32 = x + xo;
+                    } else {
+                        rmsNormConvertToF32Neon_<T>(x + xo, xBufStack, rowLen);
+                        xF32 = xBufStack;
+                    }
+                    const int blockLanes = block.lanes > 0 ? block.lanes : 1;
+                    const int blockGroup = block.group > 0 ? block.group : blockLanes;
+                    const float sumSq = (blockLanes >= 4 && (blockLanes & 3) == 0 && blockLanes <= kRowBlockFoldMaxLanes)
+                        ? rmsNormRowBlockSumSqNeon_(xF32, rowLen, blockLanes, blockGroup)
+                        : rowBlockFold<float>(rowLen, block, [&](LongType i) {
+                              const float v = xF32[i];
+                              return v * v;
+                          });
+                    const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) + static_cast<float>(epsilon));
+                    rmsNormScaleStoreNeon_<G, Z>(xF32, g, z + zo, rowLen, inv);
                     continue;
                 }
             }
@@ -707,6 +963,10 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
     const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c &&
                          xs == 1 && ss == 1 && zs == 1 && gs == 1 &&
                          (b == nullptr || bs == 1) && (h == nullptr || hs == 1) && rowLen <= 8192;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const bool useNeon = std::is_same<AccT, float>::value && std::is_same<T, float>::value &&
+                         xs == 1 && ss == 1 && zs == 1 && gs == 1 &&
+                         (b == nullptr || bs == 1) && (h == nullptr || hs == 1) && rowLen <= 8192;
 #else
     const bool useAvx2 = false;
 #endif
@@ -738,6 +998,18 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
             }
         }
         bool didStreamH = false;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+        const int blockLanes = block.lanes > 0 ? block.lanes : 1;
+        const int blockGroup = block.group > 0 ? block.group : blockLanes;
+        const bool blockNeon = (blockLanes >= 4 && (blockLanes & 3) == 0 && blockLanes <= kRowBlockFoldMaxLanes);
+        thread_local std::vector<float> tlVBuf;
+        float* vTmp = nullptr;
+        if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+            if (useNeon && blockNeon && !hiddenNoAlias) {
+                if (tlVBuf.size() < static_cast<size_t>(rowLen)) tlVBuf.resize(static_cast<size_t>(rowLen));
+                vTmp = tlVBuf.data();
+            }
+        }
 #endif
         for (LongType row = start; row < stop; row += increment) {
             const LongType xo = simpleContigRows ? (row * rowLen) : rmsRowOffset(row, inShape);
@@ -780,6 +1052,21 @@ static void skipRmsNorm_(NDArray* input, NDArray* skip, NDArray* gamma, NDArray*
                     const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) +
                                                                          static_cast<float>(epsilon));
                     rmsNormScaleStoreAvx2_<G, T>(vTmp, g, z + zo, rowLen, inv);
+                    continue;
+                }
+            }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+            if constexpr (std::is_same<AccT, float>::value && std::is_same<T, float>::value) {
+                if (useNeon && blockNeon) {
+                    float* vDst = hiddenNoAlias ? (h + ho) : vTmp;
+                    const float sumSq =
+                        skipRmsNormAddSumSqF32Neon_(x + xo, s + so, b, vDst, rowLen, blockLanes, blockGroup);
+                    if (h != nullptr && !hiddenNoAlias) {
+                        std::memcpy(h + ho, vDst, static_cast<size_t>(rowLen) * sizeof(float));
+                    }
+                    const float inv = 1.0f / math::sd_sqrt<float, float>(sumSq / static_cast<float>(rowLen) +
+                                                                         static_cast<float>(epsilon));
+                    rmsNormScaleStoreNeon_<G, T>(vDst, g, z + zo, rowLen, inv);
                     continue;
                 }
             }

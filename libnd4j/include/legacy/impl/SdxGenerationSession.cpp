@@ -16,6 +16,7 @@
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
 #include <execution/LaunchContext.h>
+#include <graph/DspDeviceDispatch.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/GraphBackend.h>
 #include <graph/NativeDynamicShapePlan.h>
@@ -1182,6 +1183,238 @@ sdx_status_t executeFixedStep(
   return SDX_STATUS_OK;
 }
 
+bool tryRunPrefillDirectPlan(
+    sdx_generation_session_t* session,
+    const int64_t* prompt,
+    int32_t promptCount,
+    const GenerationPolicy& policy,
+    const sdx_generation_callbacks_t* callbacks,
+    LongType* firstTokenOut,
+    sdx_status_t* statusOut,
+    std::string* error) {
+  if (session == nullptr || !session->decodeReady || promptCount <= 0 ||
+      promptCount > session->activeContextCapacity) {
+    return false;
+  }
+  auto* plan = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+  auto* extCtx = sd::dsp::runtime::detail::contextGraph(session->decodeContext);
+  const int32_t numInputs = sd::dsp::runtime::detail::contextPlanInputCount(session->decodeContext);
+  const int32_t numOutputs = sd::dsp::runtime::detail::contextOutputCount(session->decodeContext);
+  if (plan == nullptr || extCtx == nullptr ||
+      plan->getPlanPhase() != sd::graph::PlanPhase::REPLAYING ||
+      numInputs <= 0 || numOutputs <= 0 ||
+      session->decodeLogitsOutputIndex < 0 || session->decodeLogitsOutputIndex >= numOutputs) {
+    return false;
+  }
+
+  NDArray* inputIds = sd::dsp::runtime::detail::contextPlanInputArray(
+      session->decodeContext, session->decodeInputIdsPlanIndex);
+  NDArray* mask = sd::dsp::runtime::detail::contextPlanInputArray(
+      session->decodeContext, session->decodeCausalMaskPlanIndex);
+  NDArray* positionOffset = sd::dsp::runtime::detail::contextPlanInputArray(
+      session->decodeContext, session->decodePositionOffsetPlanIndex);
+  NDArray* cachePosition = sd::dsp::runtime::detail::contextPlanInputArray(
+      session->decodeContext, session->decodeCachePositionPlanIndex);
+  NDArray* actualLength = sd::dsp::runtime::detail::contextPlanInputArray(
+      session->decodeContext, session->decodeActualSequenceLengthPlanIndex);
+  if (inputIds == nullptr || mask == nullptr || positionOffset == nullptr ||
+      cachePosition == nullptr || actualLength == nullptr) {
+    return false;
+  }
+
+  std::vector<NDArray*> extInputs(static_cast<size_t>(numInputs), nullptr);
+  for (int32_t i = 0; i < numInputs; ++i) {
+    extInputs[static_cast<size_t>(i)] = extCtx->array(i);
+    if (extInputs[static_cast<size_t>(i)] == nullptr) return false;
+  }
+
+  struct RecurrentPair {
+    int32_t inputIndex = -1;
+    int32_t outputIndex = -1;
+    size_t elementSize = 0;
+    const TextGenerationRecurrentState* state = nullptr;
+  };
+  std::vector<RecurrentPair> recurrentPairs;
+  recurrentPairs.reserve(session->metadata.recurrentStates.size());
+  std::vector<bool> deliverOutputs(static_cast<size_t>(numOutputs), false);
+  for (const auto& state : session->metadata.recurrentStates) {
+    const int32_t inIdx =
+        sd::dsp::runtime::detail::contextPlanInputIndex(session->decodeContext, state.input);
+    int32_t outIdx = -1;
+    if (inIdx < 0 || inIdx >= numInputs ||
+        !outputIndexByName(session->decodeContext, state.output, &outIdx) ||
+        outIdx < 0 || outIdx >= numOutputs) {
+      return false;
+    }
+    recurrentPairs.push_back(RecurrentPair{
+        inIdx, outIdx, sd::DataTypeUtils::sizeOfElement(state.dataType), &state});
+    deliverOutputs[static_cast<size_t>(outIdx)] = true;
+  }
+
+  // Ensure the plan's causal mask starts completely masked before token 0.
+  // resetFixedExecutionState resets decodeOwned's mask, which may be distinct from
+  // the plan's bound input array until runOwnedArrays runs.
+  assignScalar(mask, maskFillValue(session->metadata.maskDataType));
+  mask->syncToDevice();
+
+  std::vector<NDArray*> planOutputs(static_cast<size_t>(numOutputs), nullptr);
+  void* stream = sd::graph::dspHasDeviceMemory()
+                     ? sd::graph::dspGetExecutionStream()
+                     : nullptr;
+
+  struct DirectCopyJob {
+    const void* src = nullptr;
+    void* dst = nullptr;
+    size_t bytes = 0;
+    NDArray* destination = nullptr;
+  };
+  std::vector<DirectCopyJob> copyJobs;
+  copyJobs.reserve(recurrentPairs.size());
+
+  for (int32_t index = 0; index < promptCount; ++index) {
+    if (cancellationRequested(session, callbacks)) break;
+    const bool isLastToken = (index + 1 == promptCount);
+    inputIds->p(0, static_cast<LongType>(prompt[index]));
+    mask->p(static_cast<LongType>(index), 0.0);
+    positionOffset->p(0, static_cast<LongType>(index));
+    cachePosition->p(0, static_cast<LongType>(index));
+    actualLength->p(0, static_cast<LongType>(1));
+    inputIds->syncToDevice();
+    mask->syncToDevice();
+    positionOffset->syncToDevice();
+    cachePosition->syncToDevice();
+    actualLength->syncToDevice();
+
+    deliverOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)] = isLastToken;
+    sd::Status planStatus = plan->executeSteadyState(
+        extInputs.data(), numInputs,
+        planOutputs.data(), numOutputs,
+        stream, &deliverOutputs);
+    if (planStatus == sd::Status::BAD_ARGUMENTS) {
+      planStatus = plan->execute(
+          extInputs.data(), numInputs,
+          planOutputs.data(), numOutputs,
+          stream);
+    }
+    if (planStatus != sd::Status::OK) {
+      if (error != nullptr) {
+        *error = "direct prefill plan step failed at position " + std::to_string(index) +
+                 " with status " + std::to_string(static_cast<int>(planStatus));
+      }
+      *statusOut = SDX_STATUS_EXECUTION_FAILED;
+      return true;
+    }
+
+    if (!recurrentPairs.empty()) {
+      copyJobs.clear();
+      size_t totalBytes = 0;
+      for (const auto& pair : recurrentPairs) {
+        NDArray* source = planOutputs[static_cast<size_t>(pair.outputIndex)];
+        NDArray* destination = extInputs[static_cast<size_t>(pair.inputIndex)];
+        if (!validateRecurrentArray(source, *pair.state, error) ||
+            !validateRecurrentArray(destination, *pair.state, error)) {
+          *statusOut = SDX_STATUS_EXECUTION_FAILED;
+          return true;
+        }
+        source->forceSyncToHost();
+        destination->forceSyncToHost();
+        const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
+        if (pair.elementSize != 0 &&
+            elements > std::numeric_limits<size_t>::max() / pair.elementSize) {
+          if (error != nullptr) {
+            *error = "recurrent state byte size overflow: " + pair.state->output;
+          }
+          *statusOut = SDX_STATUS_EXECUTION_FAILED;
+          return true;
+        }
+        const size_t bytes = static_cast<size_t>(elements) * pair.elementSize;
+        if (bytes == 0) continue;
+        auto* srcData = source->dataBuffer();
+        auto* dstData = destination->dataBuffer();
+        if (srcData == nullptr || dstData == nullptr) {
+          if (error != nullptr) {
+            *error = "recurrent state has no DataBuffer: " + pair.state->output;
+          }
+          *statusOut = SDX_STATUS_EXECUTION_FAILED;
+          return true;
+        }
+        if (destination->buffer() == nullptr) {
+          dstData->allocatePrimary();
+        }
+        void* srcBuf = source->buffer();
+        void* dstBuf = destination->buffer();
+        if (srcBuf == nullptr || dstBuf == nullptr ||
+            srcData->getLenInBytes() < bytes || dstData->getLenInBytes() < bytes) {
+          if (error != nullptr) {
+            *error = "recurrent state buffer invalid during direct prefill: " + pair.state->output;
+          }
+          *statusOut = SDX_STATUS_EXECUTION_FAILED;
+          return true;
+        }
+        copyJobs.push_back(DirectCopyJob{srcBuf, dstBuf, bytes, destination});
+        totalBytes += bytes;
+      }
+      if (!copyJobs.empty()) {
+        bool copiedInParallel = false;
+        if (copyJobs.size() > 1 && totalBytes >= 65536) {
+          struct DirectFeedbackCtx {
+            const DirectCopyJob* jobs;
+            size_t count;
+            std::atomic<size_t> nextIndex;
+          } fctx{copyJobs.data(), copyJobs.size(), {0}};
+          auto worker = +[](int /*tid*/, void* raw) {
+            auto* c = static_cast<DirectFeedbackCtx*>(raw);
+            for (;;) {
+              const size_t idx = c->nextIndex.fetch_add(1, std::memory_order_relaxed);
+              if (idx >= c->count) break;
+              const auto& job = c->jobs[idx];
+              std::memcpy(job.dst, job.src, job.bytes);
+            }
+          };
+          const int numTasks = static_cast<int>(std::min<size_t>(copyJobs.size(), 5));
+          copiedInParallel = sd::detail::tryRunCpuDecodeSpinTasks(numTasks, worker, &fctx);
+        }
+        if (!copiedInParallel) {
+          for (const auto& job : copyJobs) {
+            std::memcpy(job.dst, job.src, job.bytes);
+          }
+        }
+        for (const auto& job : copyJobs) {
+          job.destination->tickWriteHost();
+          job.destination->syncToDevice();
+        }
+      }
+    }
+
+    session->cachePosition = index + 1;
+
+    if (isLastToken && firstTokenOut != nullptr) {
+      NDArray* logits = planOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)];
+      if (logits == nullptr) {
+        logits = sd::dsp::runtime::detail::contextOutputArray(
+            session->decodeContext, session->decodeLogitsOutputIndex);
+      }
+      if (!sampleFromLogits(
+              logits, 0, session->history, policy, session->metadata,
+              session->totalGenerated, session->samplerCompilationPolicy,
+              firstTokenOut, error)) {
+        *statusOut = SDX_STATUS_EXECUTION_FAILED;
+        return true;
+      }
+    }
+  }
+
+  captureExecutionReport(session, session->decodeContext);
+  if (NDArray* ownedMask = findNamed(session->decodeOwned, session->metadata.causalMask);
+      ownedMask != nullptr && ownedMask != mask) {
+    for (int32_t i = 0; i < session->cachePosition; ++i) {
+      ownedMask->p(static_cast<LongType>(i), 0.0);
+    }
+  }
+  *statusOut = SDX_STATUS_OK;
+  return true;
+}
+
 sdx_status_t runPrefill(
     sdx_generation_session_t* session,
     const int64_t* prompt,
@@ -1199,16 +1432,23 @@ sdx_status_t runPrefill(
       session->activeContextCapacity);
   std::string error;
   LongType firstToken = -1;
-  for (int32_t index = 0; index < promptCount; ++index) {
-    if (cancellationRequested(session, callbacks)) break;
-    const GenerationPolicy* samplePolicy =
-        index + 1 == promptCount ? &policy : nullptr;
-    LongType* sampleOutput = index + 1 == promptCount ? &firstToken : nullptr;
-    const sdx_status_t status = executeFixedStep(
-        session, static_cast<LongType>(prompt[index]), index,
-        samplePolicy, sampleOutput, &error);
-    if (status != SDX_STATUS_OK) return fail(session, status, error);
-    session->cachePosition = index + 1;
+  sdx_status_t directStatus = SDX_STATUS_OK;
+  if (tryRunPrefillDirectPlan(
+          session, prompt, promptCount, policy, callbacks, &firstToken,
+          &directStatus, &error)) {
+    if (directStatus != SDX_STATUS_OK) return fail(session, directStatus, error);
+  } else {
+    for (int32_t index = 0; index < promptCount; ++index) {
+      if (cancellationRequested(session, callbacks)) break;
+      const GenerationPolicy* samplePolicy =
+          index + 1 == promptCount ? &policy : nullptr;
+      LongType* sampleOutput = index + 1 == promptCount ? &firstToken : nullptr;
+      const sdx_status_t status = executeFixedStep(
+          session, static_cast<LongType>(prompt[index]), index,
+          samplePolicy, sampleOutput, &error);
+      if (status != SDX_STATUS_OK) return fail(session, status, error);
+      session->cachePosition = index + 1;
+    }
   }
 
   session->hasPrompt = true;

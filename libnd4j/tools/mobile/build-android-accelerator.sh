@@ -549,6 +549,8 @@ REQUIRED_ACCELERATOR_DEVICE="none"
 if [[ "$SDX_VARIANT" == "tensor-g3" ]]; then
     NATIVE_HELPERS="nnapi,armcompute"
     REQUIRED_ACCELERATOR_DEVICE="$SD_NNAPI_REQUIRED_DEVICE_NAME"
+elif [[ "$SDX_VARIANT" == "vulkan" ]]; then
+    NATIVE_HELPERS="mlir"
 fi
 NATIVE_INPUTS_SHA256="$(
     printf '%s\n' \
@@ -588,6 +590,8 @@ if [[ "$SKIP_NATIVE" != "1" ]]; then
     )
     if [[ "$SDX_VARIANT" == "tensor-g3" ]]; then
         NATIVE_ARGS+=(--helpers nnapi,armcompute)
+    elif [[ "$SDX_VARIANT" == "vulkan" ]]; then
+        NATIVE_ARGS+=(--helpers mlir)
     fi
     if [[ -n "${SDX_DATATYPES:-}" ]]; then
         NATIVE_ARGS+=(--datatypes "$SDX_DATATYPES")

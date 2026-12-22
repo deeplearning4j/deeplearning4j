@@ -33,6 +33,8 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -54,6 +56,12 @@ static SD_INLINE AccT convMul(AccT a, AccT b) {
         asm("" : "+x"(r));
         return r;
     }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a * b;
+        asm("" : "+w"(r));
+        return r;
+    }
 #endif
     return reproducible::multiply<AccT>(a, b);
 }
@@ -64,6 +72,12 @@ static SD_INLINE AccT convAdd(AccT a, AccT b) {
     if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
         AccT r = a + b;
         asm("" : "+x"(r));
+        return r;
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a + b;
+        asm("" : "+w"(r));
         return r;
     }
 #endif
@@ -78,6 +92,12 @@ static SD_INLINE AccT convSub(AccT a, AccT b) {
         asm("" : "+x"(r));
         return r;
     }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a - b;
+        asm("" : "+w"(r));
+        return r;
+    }
 #endif
     return reproducible::subtract<AccT>(a, b);
 }
@@ -88,6 +108,12 @@ static SD_INLINE AccT convDiv(AccT a, AccT b) {
     if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
         AccT r = a / b;
         asm("" : "+x"(r));
+        return r;
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a / b;
+        asm("" : "+w"(r));
         return r;
     }
 #endif
@@ -1189,6 +1215,266 @@ static void causalConv1dAvx2_(LongType B, LongType L, LongType D, LongType K, Lo
         }
     }
 }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+static constexpr LongType CONV_NEON_MAX_K = 16;
+
+static SD_INLINE float32x4_t convMulNeon_(float32x4_t a, float32x4_t b) {
+    float32x4_t r = vmulq_f32(a, b);
+    asm("" : "+w"(r));
+    return r;
+}
+
+static SD_INLINE float32x4_t convAddNeon_(float32x4_t a, float32x4_t b) {
+    float32x4_t r = vaddq_f32(a, b);
+    asm("" : "+w"(r));
+    return r;
+}
+
+static SD_INLINE float32x4_t convSubNeon_(float32x4_t a, float32x4_t b) {
+    float32x4_t r = vsubq_f32(a, b);
+    asm("" : "+w"(r));
+    return r;
+}
+
+static SD_INLINE float32x4_t convFastExpNeon_(float32x4_t x) {
+    const float32x4_t vMax = vdupq_n_f32(88.0f);
+    const float32x4_t vMin = vdupq_n_f32(-88.0f);
+    const float32x4_t clamped = vmaxq_f32(vMin, vminq_f32(vMax, x));
+    const float32x4_t log2e = vdupq_n_f32(1.44269504088896341f);
+    const float32x4_t scaled = convMulNeon_(clamped, log2e);
+    const float32x4_t kf = vrndnq_f32(scaled);
+    const int32x4_t ki = vcvtq_s32_f32(kf);
+    const float32x4_t ln2Hi = vdupq_n_f32(0.693359375f);
+    const float32x4_t ln2Lo = vdupq_n_f32(-2.12194440e-4f);
+    const float32x4_t r = convSubNeon_(convSubNeon_(clamped, convMulNeon_(kf, ln2Hi)), convMulNeon_(kf, ln2Lo));
+    float32x4_t poly = vdupq_n_f32(1.0f / 120.0f);
+    poly = convAddNeon_(convMulNeon_(poly, r), vdupq_n_f32(1.0f / 24.0f));
+    poly = convAddNeon_(convMulNeon_(poly, r), vdupq_n_f32(1.0f / 6.0f));
+    poly = convAddNeon_(convMulNeon_(poly, r), vdupq_n_f32(0.5f));
+    poly = convAddNeon_(convMulNeon_(poly, r), vdupq_n_f32(1.0f));
+    poly = convAddNeon_(convMulNeon_(poly, r), vdupq_n_f32(1.0f));
+    const int32x4_t expBits = vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23);
+    const float32x4_t result = convMulNeon_(poly, vreinterpretq_f32_s32(expBits));
+    const uint32x4_t notNan = vceqq_f32(x, x);
+    return vbslq_f32(notNan, result, x);
+}
+
+template <typename T>
+static SD_INLINE float32x4_t convLoad4Neon_(const T* ptr) {
+    if constexpr (std::is_same<T, float>::value) {
+        return vld1q_f32(ptr);
+    } else if constexpr (std::is_same<T, float16>::value) {
+        return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(reinterpret_cast<const uint16_t*>(ptr))));
+    } else if constexpr (std::is_same<T, bfloat16>::value) {
+        return vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(reinterpret_cast<const uint16_t*>(ptr)), 16));
+    } else {
+        alignas(16) float tmp[4] = {
+            static_cast<float>(ptr[0]), static_cast<float>(ptr[1]),
+            static_cast<float>(ptr[2]), static_cast<float>(ptr[3])};
+        return vld1q_f32(tmp);
+    }
+}
+
+template <typename T>
+static SD_INLINE void convStore4Neon_(T* ptr, float32x4_t v) {
+    if constexpr (std::is_same<T, float>::value) {
+        vst1q_f32(ptr, v);
+    } else if constexpr (std::is_same<T, float16>::value) {
+        vst1_u16(reinterpret_cast<uint16_t*>(ptr), vreinterpret_u16_f16(vcvt_f16_f32(v)));
+    } else {
+        alignas(16) float tmp[4];
+        vst1q_f32(tmp, v);
+        for (int j = 0; j < 4; ++j) ptr[j] = static_cast<T>(tmp[j]);
+    }
+}
+
+template <typename X, typename W, typename S>
+static void causalConv1dNeonSingleStepRange_(
+    LongType startBlock, LongType stopBlock, LongType numBlocksPerBatch,
+    LongType D, LongType K,
+    const X* xBuf, const W* wBuf, const X* bBuf,
+    const S* sInBuf, X* outBuf, S* sOutBuf,
+    int activation,
+    LongType xS0, LongType wChanStride, LongType wDimStride,
+    LongType oS0, LongType soS0, LongType soS1, LongType soS2,
+    LongType siS0, LongType siS1, LongType siS2) {
+    const float32x4_t vZero = vdupq_n_f32(0.0f);
+    const float32x4_t vOne = vdupq_n_f32(1.0f);
+    const bool packedK4F32 = (K == 4) && std::is_same<W, float>::value && std::is_same<S, float>::value &&
+                             wChanStride == 4 && wDimStride == 1 &&
+                             soS1 == 3 && soS2 == 1 &&
+                             (sInBuf == nullptr || (siS1 == 3 && siS2 == 1));
+
+    for (LongType blk = startBlock; blk < stopBlock; ++blk) {
+        const LongType b = blk / numBlocksPerBatch;
+        const LongType d0 = (blk % numBlocksPerBatch) * 4;
+        if (d0 + 4 <= D) {
+            const float32x4_t vx = convLoad4Neon_<X>(xBuf + b * xS0 + d0);
+            float32x4_t sum = vZero;
+            if (packedK4F32) {
+                if constexpr (std::is_same<W, float>::value && std::is_same<S, float>::value) {
+                    const float32x4x4_t vw = vld4q_f32(wBuf + d0 * 4);
+                    float32x4_t s0 = vZero, s1 = vZero, s2 = vZero;
+                    if (sInBuf != nullptr) {
+                        const float32x4x3_t vs = vld3q_f32(sInBuf + b * siS0 + d0 * 3);
+                        s0 = vs.val[0];
+                        s1 = vs.val[1];
+                        s2 = vs.val[2];
+                    }
+                    sum = convAddNeon_(sum, convMulNeon_(vw.val[3], vx));
+                    sum = convAddNeon_(sum, convMulNeon_(vw.val[2], s2));
+                    sum = convAddNeon_(sum, convMulNeon_(vw.val[1], s1));
+                    sum = convAddNeon_(sum, convMulNeon_(vw.val[0], s0));
+                    float32x4x3_t nextState;
+                    nextState.val[0] = s1;
+                    nextState.val[1] = s2;
+                    nextState.val[2] = vx;
+                    vst3q_f32(sOutBuf + b * soS0 + d0 * 3, nextState);
+                }
+            } else {
+                // General K <= 16 single-step NEON path
+                S sInRaw[CONV_NEON_MAX_K][4];
+                float32x4_t vState[CONV_NEON_MAX_K];
+                if (sInBuf != nullptr) {
+                    for (LongType s = 0; s < K - 1; ++s) {
+                        alignas(16) float sTmp[4];
+                        for (int j = 0; j < 4; ++j) {
+                            const S sv = sInBuf[b * siS0 + (d0 + j) * siS1 + s * siS2];
+                            sInRaw[s][j] = sv;
+                            sTmp[j] = static_cast<float>(sv);
+                        }
+                        vState[s] = vld1q_f32(sTmp);
+                    }
+                }
+                for (LongType kk = 0; kk < K; ++kk) {
+                    alignas(16) float wTmp[4];
+                    const LongType wIdx = (K - 1 - kk) * wDimStride;
+                    for (int j = 0; j < 4; ++j) {
+                        wTmp[j] = static_cast<float>(wBuf[(d0 + j) * wChanStride + wIdx]);
+                    }
+                    const float32x4_t vw = vld1q_f32(wTmp);
+                    const float32x4_t xVal = (kk == 0)
+                                                 ? vx
+                                                 : ((sInBuf != nullptr && (K - 1 - kk) >= 0) ? vState[K - 1 - kk] : vZero);
+                    sum = convAddNeon_(sum, convMulNeon_(vw, xVal));
+                }
+                for (LongType kk = 0; kk < K - 1; ++kk) {
+                    const LongType srcT = 1 - (K - 1) + kk;
+                    if (srcT >= 0) {
+                        const X* xp = xBuf + b * xS0 + d0;
+                        for (int j = 0; j < 4; ++j) {
+                            sOutBuf[b * soS0 + (d0 + j) * soS1 + kk * soS2] = static_cast<S>(xp[j]);
+                        }
+                    } else if (sInBuf != nullptr && (K - 1) + srcT >= 0) {
+                        const LongType sIdx = (K - 1) + srcT;
+                        for (int j = 0; j < 4; ++j) {
+                            sOutBuf[b * soS0 + (d0 + j) * soS1 + kk * soS2] = sInRaw[sIdx][j];
+                        }
+                    } else {
+                        for (int j = 0; j < 4; ++j) {
+                            sOutBuf[b * soS0 + (d0 + j) * soS1 + kk * soS2] = static_cast<S>(0);
+                        }
+                    }
+                }
+            }
+
+            if (bBuf != nullptr) {
+                sum = convAddNeon_(sum, convLoad4Neon_<X>(bBuf + d0));
+            }
+            if (activation == 1) {
+                const float32x4_t expVal = convFastExpNeon_(vnegq_f32(sum));
+                float32x4_t denom = convAddNeon_(vOne, expVal);
+                float32x4_t sig = vdivq_f32(vOne, denom);
+                asm("" : "+w"(sig));
+                sum = convMulNeon_(sum, sig);
+            }
+            convStore4Neon_<X>(outBuf + b * oS0 + d0, sum);
+        } else {
+            for (LongType d = d0; d < D; ++d) {
+                float sum = 0.0f;
+                for (LongType kk = 0; kk < K; ++kk) {
+                    float xVal = 0.0f;
+                    if (kk == 0) {
+                        xVal = static_cast<float>(xBuf[b * xS0 + d]);
+                    } else if (sInBuf != nullptr && (K - 1 - kk) >= 0) {
+                        xVal = static_cast<float>(sInBuf[b * siS0 + d * siS1 + (K - 1 - kk) * siS2]);
+                    }
+                    const float wVal = static_cast<float>(wBuf[d * wChanStride + (K - 1 - kk) * wDimStride]);
+                    sum = convAdd<float>(sum, convMul<float>(wVal, xVal));
+                }
+                if (bBuf != nullptr) sum = convAdd<float>(sum, static_cast<float>(bBuf[d]));
+                if (activation == 1) {
+                    const float sig = convDiv<float>(1.0f, convAdd<float>(1.0f, convFastExp<float>(-sum)));
+                    sum = convMul<float>(sum, sig);
+                }
+                outBuf[b * oS0 + d] = static_cast<X>(sum);
+                for (LongType kk = 0; kk < K - 1; ++kk) {
+                    const LongType srcT = 1 - (K - 1) + kk;
+                    S val = static_cast<S>(0);
+                    if (srcT >= 0) {
+                        val = static_cast<S>(xBuf[b * xS0 + d]);
+                    } else if (sInBuf != nullptr && (K - 1) + srcT >= 0) {
+                        val = sInBuf[b * siS0 + d * siS1 + ((K - 1) + srcT) * siS2];
+                    }
+                    sOutBuf[b * soS0 + d * soS1 + kk * soS2] = val;
+                }
+            }
+        }
+    }
+}
+
+template <typename X, typename W, typename S>
+static void causalConv1dNeonSingleStep_(
+    LongType B, LongType D, LongType K,
+    const X* xBuf, const W* wBuf, const X* bBuf,
+    const S* sInBuf, X* outBuf, S* sOutBuf,
+    int activation,
+    LongType xS0, LongType wChanStride, LongType wDimStride,
+    LongType oS0, LongType soS0, LongType soS1, LongType soS2,
+    LongType siS0, LongType siS1, LongType siS2) {
+    const LongType numBlocksPerBatch = (D + 3) / 4;
+    const LongType totalBlocks = B * numBlocksPerBatch;
+    const LongType totalElems = B * D;
+    const LongType maxThreads = std::min<LongType>(
+        4, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+
+    if (totalElems >= 2048 && totalBlocks >= 8 && maxThreads >= 2) {
+        const int numTasks = static_cast<int>(std::min<LongType>(maxThreads, totalBlocks));
+        struct ConvNeonCtx {
+            LongType totalBlocks, numBlocksPerBatch, D, K;
+            const X* xBuf;
+            const W* wBuf;
+            const X* bBuf;
+            const S* sInBuf;
+            X* outBuf;
+            S* sOutBuf;
+            int activation;
+            LongType xS0, wChanStride, wDimStride, oS0, soS0, soS1, soS2, siS0, siS1, siS2;
+            int workers;
+        } ctx{totalBlocks, numBlocksPerBatch, D, K, xBuf, wBuf, bBuf, sInBuf, outBuf, sOutBuf,
+              activation, xS0, wChanStride, wDimStride, oS0, soS0, soS1, soS2, siS0, siS1, siS2, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            auto* c = static_cast<ConvNeonCtx*>(raw);
+            const LongType b0 = (static_cast<LongType>(taskId) * c->totalBlocks) / c->workers;
+            const LongType b1 = (static_cast<LongType>(taskId + 1) * c->totalBlocks) / c->workers;
+            if (b0 < b1) {
+                causalConv1dNeonSingleStepRange_<X, W, S>(
+                    b0, b1, c->numBlocksPerBatch, c->D, c->K,
+                    c->xBuf, c->wBuf, c->bBuf, c->sInBuf, c->outBuf, c->sOutBuf,
+                    c->activation, c->xS0, c->wChanStride, c->wDimStride,
+                    c->oS0, c->soS0, c->soS1, c->soS2, c->siS0, c->siS1, c->siS2);
+            }
+        };
+        if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+            return;
+        }
+    }
+    causalConv1dNeonSingleStepRange_<X, W, S>(
+        0, totalBlocks, numBlocksPerBatch, D, K,
+        xBuf, wBuf, bBuf, sInBuf, outBuf, sOutBuf,
+        activation, xS0, wChanStride, wDimStride,
+        oS0, soS0, soS1, soS2, siS0, siS1, siS2);
+}
 #endif
 
 template <typename S>
@@ -1300,6 +1586,17 @@ static void causalConv1d_(LaunchContext* context, NDArray* x, NDArray* weight, N
                              (long long)xS2, (long long)oS2, us);
                 }
             }
+            return;
+        }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if constexpr (std::is_same<AccT, float>::value) {
+        if (!emitFloat32Out && dilation == 1 && L == 1 && effectiveLen == 1 && prefixOut == nullptr &&
+            K >= 1 && K <= CONV_NEON_MAX_K && xS2 == 1 && oS2 == 1 && (bBuf == nullptr || bS0 == 1)) {
+            causalConv1dNeonSingleStep_<X, W, S>(
+                B, D, K, xBuf, wBuf, bBuf, sInBuf, outBuf, sOutBuf,
+                activation, xS0, wChanStride, wDimStride,
+                oS0, soS0, soS1, soS2, siS0, siS1, siS2);
             return;
         }
     }

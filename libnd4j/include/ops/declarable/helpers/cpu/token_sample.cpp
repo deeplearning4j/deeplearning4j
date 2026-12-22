@@ -39,6 +39,8 @@
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
 #endif
 
 namespace sd {
@@ -221,6 +223,125 @@ static LongType greedyArgmaxRowAvx2_(const void* rowPtr, LongType vocabSize, flo
 
 // Host-side token-mask layout (token_sample.h resolveTokenSampleMask) with the
 // mask's primary pointer; throws on a malformed mask (the ops validate first).
+#if defined(__aarch64__) || defined(_M_ARM64)
+// 4x-unrolled single-pass ARM64 NEON greedy argmax over contiguous unmasked logits [begin, end).
+// Bit-identical to greedyArgmaxRangeAvx2_ / scalar: ignores NaN and values <= negSentinel,
+// breaks ties by smallest index, and returns vocabSize if no unmasked candidate exists.
+// StorageKind: 0 = FLOAT32, 1 = FLOAT16, 2 = BFLOAT16.
+template <int StorageKind>
+static SD_INLINE float32x4_t load4ToF32Neon_(const void* rowPtr, LongType offset) {
+  if constexpr (StorageKind == 0) {
+    return vld1q_f32(static_cast<const float*>(rowPtr) + offset);
+  } else if constexpr (StorageKind == 1) {
+    const uint16x4_t raw = vld1_u16(reinterpret_cast<const uint16_t*>(rowPtr) + offset);
+    return vcvt_f32_f16(vreinterpret_f16_u16(raw));
+  } else {
+    const uint16x4_t raw = vld1_u16(reinterpret_cast<const uint16_t*>(rowPtr) + offset);
+    return vreinterpretq_f32_u32(vshll_n_u16(raw, 16));
+  }
+}
+
+template <int StorageKind>
+static void greedyArgmaxRangeNeon_(
+    const void* rowPtr, LongType begin, LongType end, LongType vocabSize, float negSentinel,
+    float& outMaxVal, LongType& outMaxIdx) {
+  const float32x4_t vNegSentinel = vdupq_n_f32(negSentinel);
+  const int32x4_t vMaxI32 = vdupq_n_s32(std::numeric_limits<int32_t>::max());
+  float32x4_t vBestVal0 = vNegSentinel, vBestVal1 = vNegSentinel, vBestVal2 = vNegSentinel, vBestVal3 = vNegSentinel;
+  int32x4_t vBestIdx0 = vMaxI32, vBestIdx1 = vMaxI32, vBestIdx2 = vMaxI32, vBestIdx3 = vMaxI32;
+
+  const int32_t b32 = static_cast<int32_t>(begin);
+  const int32_t init0[4] = {b32 + 0, b32 + 1, b32 + 2, b32 + 3};
+  int32x4_t vCur0 = vld1q_s32(init0);
+  int32x4_t vCur1 = vaddq_s32(vCur0, vdupq_n_s32(4));
+  int32x4_t vCur2 = vaddq_s32(vCur0, vdupq_n_s32(8));
+  int32x4_t vCur3 = vaddq_s32(vCur0, vdupq_n_s32(12));
+  const int32x4_t vStep16 = vdupq_n_s32(16);
+  const int32x4_t vStep4 = vdupq_n_s32(4);
+
+  LongType v = begin;
+  const LongType end16 = begin + ((end - begin) & ~static_cast<LongType>(15));
+  for (; v < end16; v += 16) {
+    const float32x4_t val0 = load4ToF32Neon_<StorageKind>(rowPtr, v);
+    const float32x4_t val1 = load4ToF32Neon_<StorageKind>(rowPtr, v + 4);
+    const float32x4_t val2 = load4ToF32Neon_<StorageKind>(rowPtr, v + 8);
+    const float32x4_t val3 = load4ToF32Neon_<StorageKind>(rowPtr, v + 12);
+    const uint32x4_t gt0 = vcgtq_f32(val0, vBestVal0);
+    const uint32x4_t gt1 = vcgtq_f32(val1, vBestVal1);
+    const uint32x4_t gt2 = vcgtq_f32(val2, vBestVal2);
+    const uint32x4_t gt3 = vcgtq_f32(val3, vBestVal3);
+    vBestVal0 = vbslq_f32(gt0, val0, vBestVal0);
+    vBestVal1 = vbslq_f32(gt1, val1, vBestVal1);
+    vBestVal2 = vbslq_f32(gt2, val2, vBestVal2);
+    vBestVal3 = vbslq_f32(gt3, val3, vBestVal3);
+    vBestIdx0 = vbslq_s32(gt0, vCur0, vBestIdx0);
+    vBestIdx1 = vbslq_s32(gt1, vCur1, vBestIdx1);
+    vBestIdx2 = vbslq_s32(gt2, vCur2, vBestIdx2);
+    vBestIdx3 = vbslq_s32(gt3, vCur3, vBestIdx3);
+    vCur0 = vaddq_s32(vCur0, vStep16);
+    vCur1 = vaddq_s32(vCur1, vStep16);
+    vCur2 = vaddq_s32(vCur2, vStep16);
+    vCur3 = vaddq_s32(vCur3, vStep16);
+  }
+
+  const LongType end4 = begin + ((end - begin) & ~static_cast<LongType>(3));
+  for (; v < end4; v += 4) {
+    const float32x4_t val0 = load4ToF32Neon_<StorageKind>(rowPtr, v);
+    const uint32x4_t gt0 = vcgtq_f32(val0, vBestVal0);
+    vBestVal0 = vbslq_f32(gt0, val0, vBestVal0);
+    vBestIdx0 = vbslq_s32(gt0, vCur0, vBestIdx0);
+    vCur0 = vaddq_s32(vCur0, vStep4);
+  }
+
+  alignas(16) float bestVals[16];
+  alignas(16) int32_t bestIdxs[16];
+  vst1q_f32(bestVals + 0, vBestVal0);
+  vst1q_f32(bestVals + 4, vBestVal1);
+  vst1q_f32(bestVals + 8, vBestVal2);
+  vst1q_f32(bestVals + 12, vBestVal3);
+  vst1q_s32(bestIdxs + 0, vBestIdx0);
+  vst1q_s32(bestIdxs + 4, vBestIdx1);
+  vst1q_s32(bestIdxs + 8, vBestIdx2);
+  vst1q_s32(bestIdxs + 12, vBestIdx3);
+
+  float maxVal = -std::numeric_limits<float>::infinity();
+  LongType maxIdx = vocabSize;
+  for (int i = 0; i < 16; ++i) {
+    if (bestIdxs[i] == std::numeric_limits<int32_t>::max()) continue;
+    const LongType idx = static_cast<LongType>(bestIdxs[i]);
+    if (greedyTakeOther<float>(maxVal, maxIdx, bestVals[i], idx, vocabSize)) {
+      maxVal = bestVals[i];
+      maxIdx = idx;
+    }
+  }
+
+  for (; v < end; ++v) {
+    float val;
+    if constexpr (StorageKind == 0) {
+      val = static_cast<const float*>(rowPtr)[v];
+    } else if constexpr (StorageKind == 1) {
+      val = static_cast<float>(static_cast<const float16*>(rowPtr)[v]);
+    } else {
+      val = static_cast<float>(static_cast<const bfloat16*>(rowPtr)[v]);
+    }
+    if (val > negSentinel && val == val && greedyTakeOther<float>(maxVal, maxIdx, val, v, vocabSize)) {
+      maxVal = val;
+      maxIdx = v;
+    }
+  }
+  outMaxVal = maxVal;
+  outMaxIdx = maxIdx;
+}
+
+template <int StorageKind>
+static LongType greedyArgmaxRowNeon_(const void* rowPtr, LongType vocabSize, float negSentinel) {
+  float maxVal = -std::numeric_limits<float>::infinity();
+  LongType maxIdx = vocabSize;
+  greedyArgmaxRangeNeon_<StorageKind>(rowPtr, 0, vocabSize, vocabSize, negSentinel, maxVal, maxIdx);
+  return maxIdx;
+}
+#endif
+
 static TokenSampleMaskLayout hostMaskLayout(NDArray* mask, LongType rows, LongType vocabSize) {
   TokenSampleMaskLayout layout;
   const char* error = "";
@@ -372,6 +493,70 @@ static void tokenSample_(NDArray* logits, NDArray* output, NDArray* mask,
               const LongType end = ((c + 1) * vocabSize) / chunks;
               const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
               greedyArgmaxRangeAvx2_<kKind>(rowPtr, begin, end, vocabSize, negSentinel,
+                                            partialValPtr[item], partialIdxPtr[item]);
+            }
+          });
+          for (LongType b = 0; b < batch; ++b) {
+            float maxVal = -std::numeric_limits<float>::infinity();
+            LongType maxIdx = vocabSize;
+            for (LongType c = 0; c < chunks; ++c) {
+              const LongType item = b * chunks + c;
+              if (greedyTakeOther<float>(maxVal, maxIdx, partialValPtr[item], partialIdxPtr[item], vocabSize)) {
+                maxVal = partialValPtr[item];
+                maxIdx = partialIdxPtr[item];
+              }
+            }
+            outputBuf[b * outputElemStride] = maxIdx;
+          }
+        }
+        output->tickWriteHost();
+        NDArray::registerPrimaryUse({output}, {logits});
+        output->syncToDevice();
+        return;
+      }
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if constexpr (std::is_same<T, float>::value || std::is_same<T, float16>::value ||
+                  std::is_same<T, bfloat16>::value) {
+      if (maskWords == nullptr && logitsElemStride == 1 &&
+          vocabSize < static_cast<LongType>(std::numeric_limits<int32_t>::max())) {
+        constexpr int kKind = std::is_same<T, float>::value ? 0 : (std::is_same<T, float16>::value ? 1 : 2);
+        const float negSentinel = -static_cast<float>(sd::DataTypeUtils::maskSentinelOrMax<T>());
+        if (batch * vocabSize < 32768) {
+          for (LongType b = 0; b < batch; ++b) {
+            const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+            outputBuf[b * outputElemStride] = greedyArgmaxRowNeon_<kKind>(rowPtr, vocabSize, negSentinel);
+          }
+        } else if (batch >= 8) {
+          tsRunSpinOrParallel_(batch, batch * vocabSize, [&](LongType b0, LongType b1) {
+            for (LongType b = b0; b < b1; ++b) {
+              const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+              outputBuf[b * outputElemStride] = greedyArgmaxRowNeon_<kKind>(rowPtr, vocabSize, negSentinel);
+            }
+          });
+        } else {
+          const LongType chunks = std::min<LongType>(8, std::max<LongType>(1, vocabSize / 16384));
+          const LongType totalTasks = batch * chunks;
+          float partialValStack[64];
+          LongType partialIdxStack[64];
+          std::vector<float> partialValHeap;
+          std::vector<LongType> partialIdxHeap;
+          float* partialValPtr = partialValStack;
+          LongType* partialIdxPtr = partialIdxStack;
+          if (totalTasks > 64) {
+            partialValHeap.resize(static_cast<size_t>(totalTasks));
+            partialIdxHeap.resize(static_cast<size_t>(totalTasks));
+            partialValPtr = partialValHeap.data();
+            partialIdxPtr = partialIdxHeap.data();
+          }
+          tsRunSpinOrParallel_(totalTasks, batch * vocabSize, [&](LongType t0, LongType t1) {
+            for (LongType item = t0; item < t1; ++item) {
+              const LongType b = item / chunks;
+              const LongType c = item % chunks;
+              const LongType begin = (c * vocabSize) / chunks;
+              const LongType end = ((c + 1) * vocabSize) / chunks;
+              const T* rowPtr = logitsBuf + b * logitsBatchStride + logitsRowOffset;
+              greedyArgmaxRangeNeon_<kKind>(rowPtr, begin, end, vocabSize, negSentinel,
                                             partialValPtr[item], partialIdxPtr[item]);
             }
           });

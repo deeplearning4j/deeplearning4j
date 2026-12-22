@@ -282,6 +282,7 @@ for class_name in \
     'org/nd4j/dsp/model/SdxModelCache.class' \
     'org/nd4j/dsp/model/SdxTargetProfile.class' \
     'org/nd4j/dsp/model/SdxTextModelAssets.class' \
+    'org/nd4j/dsp/model/SdxVulkanDevicePolicy.class' \
     'org/nd4j/dsp/runtime/SdxRuntime.class' \
     'org/nd4j/dsp/runtime/SdxRuntime$ModelOptions.class' \
     'org/nd4j/dsp/runtime/SdxTextSession.class' \
