@@ -118,7 +118,7 @@ public class ClipByNorm extends DynamicCustomOp {
      * The argument form (x; clip value and axes as arguments) hands its arguments to the backward op. The operand form
      * (x, clip[, axes]) hands it the same operands: the native clipbynorm_bp reads the clip value from its input 2 and
      * the axes from its input 3. The clip value then has a gradient of its own: where a tensor is clipped,
-     * z = x * clip / a with a = |x| > clip, so dz/dclip = x / a. The axes have none.
+     * {@code z = x * clip / a} with {@code a = |x| > clip}, so dz/dclip = x / a. The axes have none.
      */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {

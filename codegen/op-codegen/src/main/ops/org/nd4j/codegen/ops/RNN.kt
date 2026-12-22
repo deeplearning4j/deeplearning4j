@@ -382,7 +382,7 @@ fun SDRNN() = Namespace("RNN") {
         Input(NUMERIC, "Wh") { description = "hidden-to-hidden weights, [numUnits, numUnits]" }
         Input(NUMERIC, "b") { description = "biases, [2*numUnits]" }
         Input(NUMERIC, "h0") { description = "optional initial cell output (at time step = 0) [bS, numUnits]"; defaultValue = null }
-        Input(NUMERIC, "maxTimeStep") { description = "optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked"; defaultValue = null }
+        Input(NUMERIC, "maxTimeStep") { description = "optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked"; defaultValue = null }
 
         Output(NUMERIC, "h") { description = "cell outputs [time, bS, numUnits], that is per each time step" }
         Output(NUMERIC, "hFinal") { description = "final cell output [bS, numUnits]" }
@@ -402,7 +402,7 @@ fun SDRNN() = Namespace("RNN") {
         Input(NUMERIC, "Wh") { description = "hidden-to-hidden weights, [numUnits, numUnits]" }
         Input(NUMERIC, "b") { description = "biases, [2*numUnits]" }
         Input(NUMERIC, "h0") { description = "optional initial cell output (at time step = 0) [bS, numUnits]"; defaultValue = null }
-        Input(NUMERIC, "maxTimeStep") { description = "optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked"; defaultValue = null }
+        Input(NUMERIC, "maxTimeStep") { description = "optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked"; defaultValue = null }
         Arg(BOOL, "timeMajor") { description = "if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]"; defaultValue = false }
 
         Output(NUMERIC, "h") { description = "cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor" }

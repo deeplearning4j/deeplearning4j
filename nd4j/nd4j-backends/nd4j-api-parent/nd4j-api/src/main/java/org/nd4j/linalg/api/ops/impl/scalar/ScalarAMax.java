@@ -30,7 +30,7 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * Legacy SCALAR op 24 (AMaxPairwise, libnd4j/include/loops/legacy_ops.h): z[i] = |x[i]| > |s| ? x[i] : s,
+ * Legacy SCALAR op 24 (AMaxPairwise, libnd4j/include/loops/legacy_ops.h): {@code z[i] = |x[i]| > |s| ? x[i] : s},
  * the operand of larger magnitude, the scalar on a tie.
  */
 public class ScalarAMax extends BaseScalarOp {

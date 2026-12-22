@@ -106,7 +106,7 @@ public class ClipByNormBp extends DynamicCustomOp {
      * {@code a <= clipValue}, else {@code z = C*(gradO - x*S/a^2)}, {@code C = clipValue/a}, {@code S = reduce_sum(gradO*x, dims, keepDims=true)}.
      * The regime mask is a step function treated as locally constant a.e. (the usual convention for
      * this codebase's other kink masks). Backpropagating the regime-2 branch step by step
-     * (a -> aSq=a*a, S, xS=x*S, xSoveraSq=xS/aSq, inner=gradO-xSoveraSq, C=clipValue/a, regime2=C*inner)
+     * ({@code a -> aSq=a*a}, S, xS=x*S, xSoveraSq=xS/aSq, inner=gradO-xSoveraSq, C=clipValue/a, regime2=C*inner)
      * with upstream u, then routing the a-mediated terms back through Norm2Bp's own (already
      * implemented) second-order formula for d(norm2)/dx, gives:
      *   dL/d(gradO) = C*u - (C/a^2)*Sux*x,                 Sux=reduce_sum(u*x,dims,keepDims=true)

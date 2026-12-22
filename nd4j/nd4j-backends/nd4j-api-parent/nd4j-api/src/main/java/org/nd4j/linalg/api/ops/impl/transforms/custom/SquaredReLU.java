@@ -72,7 +72,7 @@ public class SquaredReLU extends DynamicCustomOp {
 
     /**
      * squared_relu (native: generic/nn/squared_relu.cpp:36, out = max(0,x)^2) has the
-     * native backward squared_relu_bp (squared_relu.cpp:61), dIn = g*2*x*(x>0), which
+     * native backward squared_relu_bp (squared_relu.cpp:61), {@code dIn = g*2*x*(x>0)}, which
      * {@link SquaredReLUBp} wraps. That bp op itself has a differentiable second order
      * (its doDiff), so the VJP is higher-order safe.
      */

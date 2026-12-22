@@ -92,7 +92,7 @@ public class GeluAndMul extends DynamicCustomOp {
     }
 
     /**
-     * gelu_and_mul (native: activation_mul_ops.cpp:95 -> helpers::geluAndMul /
+     * gelu_and_mul (native: {@code activation_mul_ops.cpp:95 -> helpers::geluAndMul} /
      * geluTanhAndMul, cpu loops helpers/cpu/activation_mul.cpp:147 and :173) computes
      * out = gelu(gate)*up with
      *   exact:  gelu(g) = 0.5*g*(1 + erf(g/sqrt(2)))

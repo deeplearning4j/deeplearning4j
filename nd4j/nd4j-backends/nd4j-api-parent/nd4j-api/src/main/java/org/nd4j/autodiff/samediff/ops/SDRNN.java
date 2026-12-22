@@ -48,7 +48,7 @@ public class SDRNN extends SDOps {
    * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
    * @param b biases, [2*numUnits] (NUMERIC type)
    * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
-   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked (NUMERIC type)
    * @param timeMajor if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]
    * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
    * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
@@ -78,7 +78,7 @@ public class SDRNN extends SDOps {
    * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
    * @param b biases, [2*numUnits] (NUMERIC type)
    * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
-   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked (NUMERIC type)
    * @param timeMajor if true, x/h are [time, bS, numUnits]; if false, [bS, time, numUnits]
    * @return h cell outputs [time, bS, numUnits] or [bS, time, numUnits], depends on timeMajor (NUMERIC type)
    * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
@@ -763,7 +763,7 @@ public class SDRNN extends SDOps {
    * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
    * @param b biases, [2*numUnits] (NUMERIC type)
    * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
-   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked (NUMERIC type)
    * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
    * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
    */
@@ -791,7 +791,7 @@ public class SDRNN extends SDOps {
    * @param Wh hidden-to-hidden weights, [numUnits, numUnits] (NUMERIC type)
    * @param b biases, [2*numUnits] (NUMERIC type)
    * @param h0 optional initial cell output (at time step = 0) [bS, numUnits] (NUMERIC type)
-   * @param maxTimeStep optional per-batch-row [bS] integer step limit: timesteps >= maxTimeStep[batch] are masked (NUMERIC type)
+   * @param maxTimeStep optional per-batch-row [bS] integer step limit: {@code timesteps >= maxTimeStep[batch]} are masked (NUMERIC type)
    * @return h cell outputs [time, bS, numUnits], that is per each time step (NUMERIC type)
    * @return hFinal final cell output [bS, numUnits] (NUMERIC type)
    */

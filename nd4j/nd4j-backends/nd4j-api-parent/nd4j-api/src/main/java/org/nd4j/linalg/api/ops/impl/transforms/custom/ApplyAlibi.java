@@ -101,7 +101,7 @@ public class ApplyAlibi extends DynamicCustomOp {
     }
 
     /**
-     * apply_alibi (native: generic/nn/llm_ops.cpp:679 -> helpers::applyAlibi,
+     * apply_alibi (native: {@code generic/nn/llm_ops.cpp:679 -> helpers::applyAlibi},
      * cpu loop helpers/cpu/relative_position_bias.cpp:225) computes
      * out[i] = score[i] + (-slope[h]) * |sq - sk| for the first batch*numHeads rows and
      * out[i] = score[i] elsewhere. The added bias is a function of the position indices

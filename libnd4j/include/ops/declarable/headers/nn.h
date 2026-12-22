@@ -994,7 +994,7 @@ DECLARE_CUSTOM_OP(kv_scatter, 2, 1, false, 0, 1);
 /**
  * kv_scatter_dynamic - checked KV cache scatter at a device-resident position.
  *
- * Inputs: 3*N tensors, N >= 1 groups (static_i, present_i, position):
+ * Inputs: 3*N tensors, `N >= 1` groups (static_i, present_i, position):
  *   static_i  [batch, heads, maxKvLen, dim] float, written in place
  *   present_i [batch, heads, seqLen, dim]   same dtype as static_i
  *   position  INT64 [1], the SAME array in every group

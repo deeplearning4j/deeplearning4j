@@ -4238,7 +4238,7 @@ public class SDNN extends SDOps {
    *
    * output = input / sqrt(sum(input^2, axis=-1) + eps)
    *
-   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param input Input variable, {@code rank >= 1} (NUMERIC type)
    * @param eps Added to the sum of squares before the square root
    * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
    */
@@ -4253,7 +4253,7 @@ public class SDNN extends SDOps {
    * output = input / sqrt(sum(input^2, axis=-1) + eps)
    *
    * @param name name May be null. Name for the output variable
-   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param input Input variable, {@code rank >= 1} (NUMERIC type)
    * @param eps Added to the sum of squares before the square root
    * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
    */
@@ -4268,7 +4268,7 @@ public class SDNN extends SDOps {
    *
    * output = input / sqrt(sum(input^2, axis=-1) + eps)
    *
-   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param input Input variable, {@code rank >= 1} (NUMERIC type)
    * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
    */
   public SDVariable l2Normalize(SDVariable input) {
@@ -4282,7 +4282,7 @@ public class SDNN extends SDOps {
    * output = input / sqrt(sum(input^2, axis=-1) + eps)
    *
    * @param name name May be null. Name for the output variable
-   * @param input Input variable, rank >= 1 (NUMERIC type)
+   * @param input Input variable, {@code rank >= 1} (NUMERIC type)
    * @return output Input scaled to unit L2 norm along the last dimension (NUMERIC type)
    */
   public SDVariable l2Normalize(String name, SDVariable input) {
@@ -8815,7 +8815,7 @@ public class SDNN extends SDOps {
    * op from the root seed.
    *
    * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
-   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id {@code >= 2^63} saturates beyond every vocab and is rejected. (LONG type)
    * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
    * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
    * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
@@ -8839,7 +8839,7 @@ public class SDNN extends SDOps {
    *
    * @param names names May be null. Arrays of names for the output variables.
    * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
-   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id {@code >= 2^63} saturates beyond every vocab and is rejected. (LONG type)
    * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
    * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
    * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
@@ -8864,7 +8864,7 @@ public class SDNN extends SDOps {
    *
    * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
    * @param draftProbs Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses). (NUMERIC type)
-   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id {@code >= 2^63} saturates beyond every vocab and is rejected. (LONG type)
    * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
    * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
    * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)
@@ -8892,7 +8892,7 @@ public class SDNN extends SDOps {
    * @param names names May be null. Arrays of names for the output variables.
    * @param targetProbs The processed target distributions [1, K+1, vocab] (FLOAT; row r judges draft r, row K is the bonus row). (NUMERIC type)
    * @param draftProbs Optional draft distributions [1, K, vocab] of the same dtype; absent when the drafts are deterministic proposals (point masses). (NUMERIC type)
-   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id >= 2^63 saturates beyond every vocab and is rejected. (LONG type)
+   * @param draftTokenIds The drafts [K] of any integer type (INT64 / UINT64 included); the first negative id ends the proposal early, an unsigned id {@code >= 2^63} saturates beyond every vocab and is rejected. (LONG type)
    * @param rootSeed The resolved step root of the decode sampler's Philox stream (positive).
    * @param rowBase The accept-test stream row (default 1: rows base + r for the K+1 tests, base + K for the single draw).
    * @return tokens INT64 [1, K+1]: accepted drafts at [0, accepted), the residual / bonus token at index accepted, -1 after that. (LONG type)

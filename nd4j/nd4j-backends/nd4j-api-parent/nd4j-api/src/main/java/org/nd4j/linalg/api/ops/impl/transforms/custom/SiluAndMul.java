@@ -72,7 +72,7 @@ public class SiluAndMul extends DynamicCustomOp {
     }
 
     /**
-     * silu_and_mul (native: activation_mul_ops.cpp:46 -> helpers::siluAndMul, cpu
+     * silu_and_mul (native: {@code activation_mul_ops.cpp:46 -> helpers::siluAndMul}, cpu
      * loop helpers/cpu/activation_mul.cpp:39) computes out = silu(gate)*up with
      * silu(x)=x*sigmoid(x). With s = sigmoid(gate) the exact elementwise adjoint of
      * the native {@code siluAndMulBackwardElement} (helpers/activation_mul.h:78) is

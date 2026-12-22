@@ -38,7 +38,7 @@ import java.util.List;
  * </pre>
  *
  * Inputs:
- *   0: input tensor, rank >= 1, floating point
+ *   0: input tensor, {@code rank >= 1}, floating point
  *
  * Float args:
  *   0: eps (default 1e-12)

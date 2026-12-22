@@ -88,7 +88,7 @@ public class ClipByAvgNorm extends DynamicCustomOp {
      * The argument form (x; clip value and axes as arguments) hands its arguments to the backward op. The operand form
      * (x, clip) hands it the same clip operand: the native clipbyavgnorm_bp reads the clip value from its input 2, and
      * the axes are the integer arguments in both forms. The clip value then has a gradient of its own: where a tensor
-     * is clipped, z = x * clip / a with a = |x| / n > clip (n the tensor's element count, as native's clip helper
+     * is clipped, {@code z = x * clip / a} with {@code a = |x| / n > clip} (n the tensor's element count, as native's clip helper
      * averages the norm), so dz/dclip = x / a.
      */
     @Override

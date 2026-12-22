@@ -63,7 +63,7 @@ public final class NativeOpsBufferOwner implements NativeBufferOwner {
      * Resolved per call, never in the constructor. MultiBackendNativeOpsHolder builds this owner
      * inside backendOwners.compute(); DeallocatorService.getInstance() is Nd4j.getDeallocatorService(),
      * which on first use bootstraps Nd4j and loads the backends. A backend's runtime then registers
-     * its own owner into the same map (VulkanRuntime -> registerBackendOwner), which
+     * its own owner into the same map ({@code VulkanRuntime -> registerBackendOwner}), which
      * ConcurrentHashMap rejects as a recursive update, so the backend was skipped and Nd4j came up
      * on another backend.
      */

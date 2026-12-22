@@ -1998,11 +1998,11 @@ DECLARE_CUSTOM_OP(non_max_suppression_overlaps, 2, 1, false, 0, 0);
 #endif
 
 /*
- * cholesky op - decomposite positive square symetric matrix (or matrices when rank > 2).
+ * cholesky op - decomposite positive square symetric matrix (or matrices when rank exceeds 2).
  * input:
  *     0 - matrices - tensor with shape (..., N, N) by float type
  *
- * output - lower triangular matrix (matrices when rank > 2) with the same shape as input.
+ * output - lower triangular matrix (matrices when rank exceeds 2) with the same shape as input.
  * */
 #if NOT_EXCLUDED(OP_cholesky)
 DECLARE_OP(cholesky, 1, 1, true);

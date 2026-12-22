@@ -344,7 +344,7 @@ DECLARE_CUSTOM_OP(lstm, 8, 2, false, 3, 2);
  *    0: linearBeforeReset, default true when omitted
  *    1: hasSequenceLens, default false; append integer sequence_lens [batch] after b or bRc
  * Optional activation arguments, supplied together: IArgs [fId,gId] (lstmLayer IDs 0..10),
- * TArgs [clip,alphaF,betaF,alphaG,betaG]. clip=-1 disables clipping; clip>=0 clips preactivations.
+ * TArgs [clip,alphaF,betaF,alphaG,betaG]. clip=-1 disables clipping; `clip>=0` clips preactivations.
  * Absent arguments retain Sigmoid/Tanh without clipping. Lengths must be in [0,time];
  * Y is zero outside each valid prefix, including length zero. Reverse order is handled by the importer.
  *

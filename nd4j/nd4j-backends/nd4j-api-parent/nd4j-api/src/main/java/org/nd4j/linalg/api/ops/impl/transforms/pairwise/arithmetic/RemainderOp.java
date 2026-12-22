@@ -83,7 +83,7 @@ public class RemainderOp extends BaseTransformAnyOp {
     }
 
     /**
-     * Native pairwise op 14 (ops.h Remainder -> sd_remainder -> C remainder()) is the IEEE
+     * Native pairwise op 14 ({@code ops.h Remainder -> sd_remainder -> C remainder()}) is the IEEE
      * remainder r = x - n*y with n = x/y rounded half to even, not a truncated or floored mod.
      * Away from the jumps of n, dr/dx = 1 and dr/dy = -n. n is recovered from the forward
      * result as rint((x - r)/y), the quotient remainder() actually used. AddBpOp reduces each

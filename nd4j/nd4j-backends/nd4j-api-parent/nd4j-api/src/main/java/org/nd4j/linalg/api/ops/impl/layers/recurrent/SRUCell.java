@@ -88,7 +88,7 @@ public class SRUCell extends DynamicCustomOp {
      * comment) and consumed through {@code mmulNT}/{@code mmulTN}. Transposing each column slice
      * before the call (and transposing the three weight-gradient slices back before reassembling
      * {@code dW}) reconciles the two conventions exactly, since {@code mmulNT(x, W^T) = x@W}
-     * algebraically - the gate math itself (candidate/forget/reset -> c -> h) is otherwise
+     * algebraically - the gate math itself ({@code candidate/forget/reset -> c -> h}) is otherwise
      * identical between {@code sruCell} and a single step of {@code sru}.
      */
     @Override

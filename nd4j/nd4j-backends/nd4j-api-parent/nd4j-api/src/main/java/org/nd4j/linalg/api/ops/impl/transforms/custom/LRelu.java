@@ -77,7 +77,7 @@ public class LRelu extends DynamicCustomOp {
         return Collections.singletonList(dataTypes.get(0));
     }
 
-    /** dL/dx = dL/dz * (x >= 0 ? 1 : alpha): the lrelu_bp declarable over x and the incoming gradient. */
+    /** {@code dL/dx = dL/dz * (x >= 0 ? 1 : alpha)}: the lrelu_bp declarable over x and the incoming gradient. */
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         return Collections.singletonList(new LeakyReLUBp(sameDiff, arg(0), f1.get(0), alpha).outputVariable());

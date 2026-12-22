@@ -1155,7 +1155,7 @@ SD_LIB_EXPORT void resetTritonCounters();
  * Vulkan pipeline-cache compile counters (process-wide, every device).
  * getVulkanPipelineCompileCount(): in-memory cache misses that built a new
  * VkPipeline (any SPIR-V source). getVulkanSpirvCompileCount(): the subset
- * that ran the MLIR -> SPIR-V lowering. A warmed-up steady-state eager or
+ * that ran the `MLIR -> SPIR-V` lowering. A warmed-up steady-state eager or
  * replay loop must leave both unchanged. resetVulkanPipelineCompileCount()
  * zeroes both. A negative value means "not applicable": CPU/CUDA builds
  * return -1 for both (no Vulkan pipeline cache; reset is a no-op), and a
@@ -1649,7 +1649,7 @@ SD_LIB_EXPORT const char* kernelSpecPrimitiveDeclarationReport();
 
 /**
  * kernelSpecPrimitiveDeclarationReport() under a build budget and a row
- * filter. budgetMs > 0: the native build throws once it has run longer than
+ * filter. `budgetMs > 0`: the native build throws once it has run longer than
  * budgetMs, naming the section, row and cell it was in, so a caller's limit
  * stops the work instead of waiting it out (0 = unbounded). rows:
  * comma-separated registered row names narrowing the PRIMITIVE_CLOSURE /
@@ -1774,7 +1774,7 @@ SD_LIB_EXPORT int kernelSpecResolveOutputTypeCode(const char* opNameOrAlias, con
  * (`dtype` the swept cell dtype; `targetDtype` the type output 0 is written
  * at for a row whose output type is a call argument -- cast, bitcast,
  * ggml_dequantize -- and null for every other row; `key` the cell's token,
- * "F32" or "F32>I64", as the COVERAGE line spells it)
+ * "F32" or `"F32>I64"`, as the COVERAGE line spells it)
  * so a caller (org.nd4j.linalg.api.ops.contract.KernelSpecContract's
  * coverage()/admits()) gets a Jackson-parseable per-(engine, row, dtype)
  * admission cell instead of regex-scraping the text report itself.

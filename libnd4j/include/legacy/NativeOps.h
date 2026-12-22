@@ -804,7 +804,7 @@ SD_LIB_EXPORT OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int s
  * ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE, 4 ASYNC) and writes the first
  * min(count, capacity) entries in list order to `out`, four ints each: timeStep, stageId, microBatchId, isForward
  * (1 forward, 0 backward). Returns the entry count. On failure (numStages or numMicroBatches below 1, an unknown
- * schedule, a negative capacity, a null `out` with capacity > 0) returns -1 and sets the error context.
+ * schedule, a negative capacity, a null `out` with `capacity > 0`) returns -1 and sets the error context.
  */
 SD_LIB_EXPORT int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int* out, int capacity) ;
 

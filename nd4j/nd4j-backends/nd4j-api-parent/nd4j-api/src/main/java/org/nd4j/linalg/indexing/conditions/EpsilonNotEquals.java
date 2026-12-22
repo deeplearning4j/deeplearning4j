@@ -63,7 +63,7 @@ public class EpsilonNotEquals extends BaseCondition {
     }
 
     /**
-     * |x - value| > eps with this condition's own eps, in double, as the native EPSILON_NOT_EQUALS mode. It used to
+     * {@code |x - value| > eps} with this condition's own eps, in double, as the native EPSILON_NOT_EQUALS mode. It used to
      * return the equals test.
      */
     @Override

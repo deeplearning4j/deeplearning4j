@@ -62,9 +62,9 @@ public class CpuBlas extends Nd4jBlas {
 
     /**
      * Converts a character to its proper enum
-     * t -> transpose
-     * n -> no transpose
-     * c -> conj
+     * t: transpose
+     * n: no transpose
+     * c: conj
      */
     static int convertTranspose(int from) {
         switch (from) {
@@ -84,8 +84,8 @@ public class CpuBlas extends Nd4jBlas {
 
     /**
      * Upper or lower
-     * U/u -> upper
-     * L/l -> lower
+     * U/u: upper
+     * L/l: lower
      *
      * Default is upper
      */
@@ -105,8 +105,8 @@ public class CpuBlas extends Nd4jBlas {
 
     /**
      * For diagonals:
-     * u/U -> unit
-     * n/N -> non unit
+     * u/U: unit
+     * n/N: non unit
      *
      * Default: unit
      */
@@ -125,8 +125,8 @@ public class CpuBlas extends Nd4jBlas {
 
     /**
      * Side of a matrix, left or right
-     * l /L -> left
-     * r/R -> right
+     * l/L: left
+     * r/R: right
      * default: left
      */
     static int convertSide(int from) {
