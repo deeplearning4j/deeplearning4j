@@ -2880,33 +2880,48 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // live invocation IArgs or an actual declared GENERATOR before every replay.
   // Scalar operands have no generator; only generator consumers advance state.
   RuntimeConsumer consumer;
+  bool trackRuntimeConsumer = false;
   if (stateCount > 0) {
-    consumer.dispatch = describedDispatch;
-    consumer.hasGenerator = hasGenerator;
-    consumer.generator = hasGenerator ? randomState : nullptr;
-    consumer.liveIArgs = described.iArgs;
-    consumer.liveTArgs = described.tArgs;
-    consumer.slotIndex = runtimeSlotIndex;
+    const bool eagerInlineCandidate =
+        vulkanIsEagerCaptureHint() && !hasGenerator && runtimeSlotIndex < 0;
+    std::vector<size_t> allocatedStateIndices;
+    allocatedStateIndices.reserve(stateCount);
+    bool allInlineUploaded = eagerInlineCandidate;
     for (size_t s = 0; s < stateCount; ++s) {
       const kernelspec::SlotOperand& state = dispatch.runtimeState[s];
       const std::string element = elementOf(state.type);
       if (element.empty()) return reject("Vulkan stores no " + DataTypeUtils::asString(state.type) +
                                          " (runtime-state operand " + std::to_string(s) + ")");
       std::vector<uint8_t> bytes =
-          kernelspec::runtimeStateBytes(consumer.dispatch, s, consumer.generator, consumer.liveIArgs, consumer.liveTArgs);
+          kernelspec::runtimeStateBytes(describedDispatch, s, hasGenerator ? randomState : nullptr,
+                                        described.iArgs, described.tArgs);
       const size_t expected = static_cast<size_t>(state.elements()) * DataTypeUtils::sizeOfElement(state.type);
       if (bytes.empty() || bytes.size() != expected)
         return fail("runtime-state operand " + std::to_string(s) + " holds " + std::to_string(bytes.size()) +
                     " bytes; its shape takes " + std::to_string(expected));
       const int index = allocateStagedBuffer(std::move(bytes));
       if (index < 0) return fail("runtime-state buffer allocation failed: " + lastRecordFailureReason_);
-      consumer.stagedBuffers.push_back(static_cast<size_t>(index));
-      arguments.push_back(&stagedBuffers_[static_cast<size_t>(index)].operand);
+      const size_t stagedIdx = static_cast<size_t>(index);
+      allocatedStateIndices.push_back(stagedIdx);
+      if (allInlineUploaded && (!stagedBuffers_[stagedIdx].uploaded || stagedBuffers_[stagedIdx].dirty)) {
+        allInlineUploaded = false;
+      }
+      arguments.push_back(&stagedBuffers_[stagedIdx].operand);
       // Recorder-owned dense storage: always addressed from element 0.
       argumentOffsetSources.push_back(OperandOffsetSource{});
       argumentTypes.push_back(mlirContiguousMemrefBody(state.shape, element));
       argumentWrites.push_back(0);
       argumentCanonicalizable.push_back(0);
+    }
+    if (!allInlineUploaded) {
+      consumer.dispatch = describedDispatch;
+      consumer.hasGenerator = hasGenerator;
+      consumer.generator = hasGenerator ? randomState : nullptr;
+      consumer.liveIArgs = described.iArgs;
+      consumer.liveTArgs = described.tArgs;
+      consumer.slotIndex = runtimeSlotIndex;
+      consumer.stagedBuffers = std::move(allocatedStateIndices);
+      trackRuntimeConsumer = true;
     }
   }
 
@@ -3480,7 +3495,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   if (fusedStft || !stages.stages.empty())
     kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, dispatch, kernelspec::kEmittedDispatchProgram,
                                   stageTiers.size(), stageTiers, reusedAnyStage);
-  if (stateCount > 0) runtimeConsumers_.push_back(std::move(consumer));
+  if (trackRuntimeConsumer) runtimeConsumers_.push_back(std::move(consumer));
   if (timingDiag) {
     const auto tEv1 = RecClock::now();
     if (tlsRecorderTimingStats.recorder != this) {

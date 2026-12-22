@@ -19,6 +19,9 @@
 #include <unordered_set>
 
 namespace sd {
+namespace graph {
+extern void vulkanPipelineCacheBeginAllShutdowns();
+}  // namespace graph
 namespace modelparallel {
 
 namespace {
@@ -93,6 +96,9 @@ void DeviceManager::shutdown() {
   // tombstoning pool allocations via suspendRelease(), then destroy events,
   // logical VkDevice contexts, and the VkInstance.
   graph::VulkanDeviceContext::setSuspended(true);
+  // Signal every VulkanPipelineCache to reject new compiles and abort in-flight
+  // acquires immediately on SIGTERM, before handle/stream teardown begins.
+  graph::vulkanPipelineCacheBeginAllShutdowns();
   (void)graph::VulkanReplayHandle::invalidateAllForDeviceTeardown();
   graph::VulkanDeviceContext::releaseResidentCaches();
   graph::VulkanExecutionStream::destroyAll();

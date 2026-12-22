@@ -583,8 +583,71 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
     kernelspec::RegisteredLaneTables tables;
     const bool haveTables = kernelspec::findLaneTables(kernelspec::kEngineVulkan, tables) && tables.traits != nullptr;
     const VulkanDeviceCaps* caps = handle->getDeviceCaps();
+    const bool narrowSubgroupGpu = caps != nullptr && caps->subgroupSize > 0 && caps->subgroupSize <= 16;
     const LaneRangeCheck check = [&](const LaneSegmentAdmission& candidate,
                                      const kernelspec::DispatchRangePlan& plan) -> std::string {
+      if (narrowSubgroupGpu && candidate.members.size() >= 2) {
+        // Register-constrained 16-wide GPUs (Broadcom V3D 4.2, 64 physical registers,
+        // where Mesa V3DV nir_inline_functions inlines SoftFloat32/transcendentals into
+        // the entry point) hang for minutes in VIR register allocation on long fused
+        // ranges (e.g. 16-op spline quadratic with div/sqrt or 7-op erf chains).
+        // Split ranges centrally by ExprOp cost while keeping desktop GPUs untouched.
+        if (candidate.members.size() > 4) {
+          return "narrow-subgroup device caps fused range length at 4 ops to avoid VIR register-allocator hang";
+        }
+        int weightedExprCost = 0;
+        for (const kernelspec::RowDispatch& member : candidate.members) {
+          if (member.kind != kernelspec::RowProgramKind::MAP) {
+            weightedExprCost += 3;
+            continue;
+          }
+          const kernelspec::KernelSpec* spec =
+              member.programSpec != nullptr ? member.programSpec : member.row;
+          if (spec == nullptr || spec->body.nodes().empty()) {
+            weightedExprCost += 1;
+            continue;
+          }
+          for (const kernelspec::ExprNode& node : spec->body.nodes()) {
+            switch (node.op) {
+              case kernelspec::ExprOp::INPUT:
+              case kernelspec::ExprOp::SCALAR_PARAM:
+              case kernelspec::ExprOp::CONST_F:
+                break;
+              case kernelspec::ExprOp::DIV:
+              case kernelspec::ExprOp::SQRT:
+              case kernelspec::ExprOp::POW:
+              case kernelspec::ExprOp::EXP:
+              case kernelspec::ExprOp::EXPM1:
+              case kernelspec::ExprOp::LOG:
+              case kernelspec::ExprOp::LOG1P:
+              case kernelspec::ExprOp::SIN:
+              case kernelspec::ExprOp::COS:
+              case kernelspec::ExprOp::TAN:
+              case kernelspec::ExprOp::SINH:
+              case kernelspec::ExprOp::COSH:
+              case kernelspec::ExprOp::TANH:
+              case kernelspec::ExprOp::ASIN:
+              case kernelspec::ExprOp::ACOS:
+              case kernelspec::ExprOp::ATAN:
+              case kernelspec::ExprOp::ATAN2:
+              case kernelspec::ExprOp::ASINH:
+              case kernelspec::ExprOp::ACOSH:
+              case kernelspec::ExprOp::ATANH:
+              case kernelspec::ExprOp::ERF:
+              case kernelspec::ExprOp::ERFC:
+              case kernelspec::ExprOp::FMOD:
+                weightedExprCost += 4;
+                break;
+              default:
+                weightedExprCost += 1;
+                break;
+            }
+          }
+        }
+        if (weightedExprCost > 6) {
+          return "narrow-subgroup device caps fused range ExprOp weight at 6 to avoid VIR register-allocator hang";
+        }
+      }
       if (haveTables && candidate.members.size() >= 2) {
         const kernelspec::LaneTableTraits& traits = tables.traits(tables.accessor);
         for (size_t mIdx = 0; mIdx < candidate.members.size(); ++mIdx) {

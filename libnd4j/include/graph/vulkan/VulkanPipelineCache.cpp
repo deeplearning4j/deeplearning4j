@@ -442,6 +442,14 @@ void vulkanPipelineCacheBeginShutdown(VulkanPipelineCache* cache) {
   }
 }
 
+void vulkanPipelineCacheBeginAllShutdowns() {
+  auto& life = pipelineCacheLifecycle();
+  std::lock_guard<std::mutex> lifeLock(life.mutex);
+  for (auto& kv : life.states) {
+    kv.second.shuttingDown = true;
+  }
+}
+
 bool vulkanPipelineCacheTeardownTimedOut(int deviceId) {
   auto& reg = teardownTimeoutRegistry();
   std::lock_guard<std::mutex> lock(reg.mutex);

@@ -55,7 +55,7 @@ SD_LIB_HIDDEN bool vulkanRecorderLastOpUsedGenerator();
 namespace {
 
 constexpr size_t kMaxPooledEagerHandlesPerDevice = 64u;
-constexpr int kMaxFusedEagerBatchOps = 64;
+constexpr int kMaxFusedEagerBatchOps = 128;
 
 struct EagerHandlePoolState {
   std::mutex mutex;
@@ -901,11 +901,12 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       }
       ++tlsEagerReplayCount;
       ++batch.opCount;
-      if (batch.opCount >= kMaxFusedEagerBatchOps || batch.recorder->bindsKernelStatusRecord() ||
-          vulkanRecorderLastOpUsedGenerator()) {
-        const char* flushWhy = batch.opCount >= kMaxFusedEagerBatchOps
-                                   ? "max_ops"
-                                   : (batch.recorder->bindsKernelStatusRecord() ? "status_record" : "generator");
+      // Note: bindsKernelStatusRecord() is still published by flushDetachedEagerBatch
+      // (at segment/stream/token_ref/max_ops boundaries) and the device status record
+      // is monotonic (first error wins), so avoiding a premature mid-batch flush
+      // eliminates 6+ tiny 1..7 op submits per Piper sentence without losing status checks.
+      if (batch.opCount >= kMaxFusedEagerBatchOps || vulkanRecorderLastOpUsedGenerator()) {
+        const char* flushWhy = batch.opCount >= kMaxFusedEagerBatchOps ? "max_ops" : "generator";
         if (!flushDetachedEagerBatch(std::move(batch), flushWhy)) {
           setError(errorMessage, "Vulkan eager fused batch submission failed for " + opLabel);
           return Status::KERNEL_FAILURE;
