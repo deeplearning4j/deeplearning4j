@@ -1238,11 +1238,23 @@ bool canonicalizeRuntimeExtentsCarrier(
       dispatch.matmul.alpha == 1.0 && dispatch.matmul.beta == 0.0 &&
       dispatch.matmulProgram.epilogue.nodes().size() <= 1 &&
       dispatch.slot.outputs.size() == 1;
+  const bool eligibleXwPlusB =
+      dispatch.kind == kernelspec::RowProgramKind::MATMUL &&
+      dispatch.slot.opName == "xw_plus_b" && dispatch.matmulParts.empty() &&
+      dispatch.matmulAddressing.supported() && dispatch.matmulProgram.passes.empty() &&
+      !dispatch.matmulProgram.hasLeftPrologue() &&
+      dispatch.matmulAddressing.rightInputs.size() == 1 &&
+      dispatch.matmulAddressing.paramInputs.size() <= 1 &&
+      dispatch.matmulAddressing.outputScratch < 0 &&
+      dispatch.matmul.alpha == 1.0 && dispatch.matmul.beta == 0.0 &&
+      dispatch.slot.outputs.size() == 1 &&
+      dispatch.slot.outputs[0].shape.size() == 2 &&
+      dispatch.matmulAddressing.batch == 1;
   const bool eligibleKind =
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
       eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast ||
-      eligiblePad || eligibleSplit || eligibleMatmul || eligibleLstm || eligibleReduce;
+      eligiblePad || eligibleSplit || eligibleMatmul || eligibleXwPlusB || eligibleLstm || eligibleReduce;
   if (!eligibleKind) return false;
 
   auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
@@ -1367,6 +1379,76 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
     for (kernelspec::SlotOperand& outOp : candidate.outputs) {
       canonicalizeDenseAllAxes(outOp);
+    }
+  } else if (eligibleXwPlusB) {
+    const kernelspec::MatmulAddressing& a = dispatch.matmulAddressing;
+    const int leftIdx = a.leftInput;
+    const int rightIdx = a.rightInputs[0];
+    if (leftIdx < 0 || static_cast<size_t>(leftIdx) >= candidate.inputs.size() ||
+        rightIdx < 0 || static_cast<size_t>(rightIdx) >= candidate.inputs.size() ||
+        a.left.size() != 2 || a.rights[0].size() != 2 || a.output.size() != 2) {
+      return false;
+    }
+    int aM = -1, aK = -1, bK = -1, bN = -1, cM = -1, cN = -1;
+    for (int i = 0; i < 2; ++i) {
+      if (a.left[i].component == kernelspec::MatmulDim::M) aM = i;
+      else if (a.left[i].component == kernelspec::MatmulDim::K) aK = i;
+      if (a.rights[0][i].component == kernelspec::MatmulDim::K) bK = i;
+      else if (a.rights[0][i].component == kernelspec::MatmulDim::N) bN = i;
+      if (a.output[i].component == kernelspec::MatmulDim::M) cM = i;
+      else if (a.output[i].component == kernelspec::MatmulDim::N) cN = i;
+    }
+    if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
+    const bool narrowSubgroup =
+        dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16;
+    const bool wideOk =
+        !narrowSubgroup && (dispatch.slot.device.maxWorkgroupSize == 0 || dispatch.slot.device.maxWorkgroupSize >= 256);
+    LongType cMVal = 16, cKVal = 16, cNVal = 16;
+    if (wideOk) {
+      cKVal = 32;
+      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 32) {
+        cMVal = 64;
+        cNVal = 512;
+      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 32) {
+        cMVal = 16;
+        cNVal = 2048;
+      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 32) {
+        cMVal = 16;
+        cNVal = 1024;
+      } else {
+        cMVal = 16;
+        cNVal = 64;
+      }
+    }
+    auto setDense = [](kernelspec::SlotOperand& op, std::vector<LongType> shape) {
+      op.shape = std::move(shape);
+      op.order = 'c';
+      op.strides.assign(op.shape.size(), 1);
+      LongType stride = 1;
+      for (size_t d = op.shape.size(); d-- > 0;) {
+        op.strides[d] = stride;
+        stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+      }
+    };
+    std::vector<LongType> xShape(2), wShape(2), yShape(2);
+    xShape[aM] = cMVal;
+    xShape[aK] = cKVal;
+    wShape[bK] = cKVal;
+    wShape[bN] = cNVal;
+    yShape[cM] = cMVal;
+    yShape[cN] = cNVal;
+    setDense(candidate.inputs[static_cast<size_t>(leftIdx)], std::move(xShape));
+    setDense(candidate.inputs[static_cast<size_t>(rightIdx)], std::move(wShape));
+    setDense(candidate.outputs[0], std::move(yShape));
+    if (a.paramInputs.size() == 1) {
+      const int biasIdx = a.paramInputs[0];
+      if (biasIdx < 0 || static_cast<size_t>(biasIdx) >= candidate.inputs.size()) return false;
+      setDense(candidate.inputs[static_cast<size_t>(biasIdx)], {cNVal});
+    }
+    for (kernelspec::SlotOperand& input : candidate.inputs) {
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
     }
   } else if (eligibleMatmul) {
     const int leftIdx = dispatch.matmulAddressing.leftInput;
@@ -1850,6 +1932,25 @@ bool canonicalizeRuntimeExtentsCarrier(
       return false;
     }
   }
+  if (eligibleXwPlusB) {
+    const kernelspec::MatmulAddressing& origA = dispatch.matmulAddressing;
+    const kernelspec::MatmulAddressing& checkA = checkDispatch.matmulAddressing;
+    if (!checkA.supported() || checkDispatch.matmul.kind != dispatch.matmul.kind ||
+        checkA.leftInput != origA.leftInput || checkA.rightInputs != origA.rightInputs ||
+        checkA.paramInputs != origA.paramInputs ||
+        checkA.left.size() != 2 || origA.left.size() != 2 ||
+        checkA.rights.size() != 1 || checkA.rights[0].size() != 2 ||
+        checkA.output.size() != 2) {
+      return false;
+    }
+    for (size_t i = 0; i < 2; ++i) {
+      if (checkA.left[i].component != origA.left[i].component ||
+          checkA.rights[0][i].component != origA.rights[0][i].component ||
+          checkA.output[i].component != origA.output[i].component) {
+        return false;
+      }
+    }
+  }
   if (eligibleMatmul) {
     const kernelspec::MatmulAddressing& origA = dispatch.matmulAddressing;
     const kernelspec::MatmulAddressing& checkA = checkDispatch.matmulAddressing;
@@ -1983,22 +2084,138 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
     return false;
   }
   if (carriedMembers.size() != carriedDispatches.size() || carriedMembers.size() < 2) return false;
+  bool allMap = true;
   for (const kernelspec::RowDispatch& member : carriedDispatches) {
     if (member.kind != kernelspec::RowProgramKind::MAP || !member.mapReadsShapeTableExtents) {
-      return false;
+      allMap = false;
+      break;
     }
   }
+  const bool eligibleXwPlusBRange =
+      !allMap && carriedDispatches.size() == 2 &&
+      carriedDispatches[0].kind == kernelspec::RowProgramKind::MATMUL &&
+      carriedDispatches[0].slot.opName == "xw_plus_b" &&
+      carriedDispatches[0].matmulParts.empty() &&
+      carriedDispatches[0].matmulAddressing.supported() &&
+      carriedDispatches[0].matmulAddressing.batch == 1 &&
+      carriedDispatches[0].slot.outputs.size() == 1 &&
+      carriedDispatches[0].slot.outputs[0].shape.size() == 2 &&
+      (carriedDispatches[1].kind == kernelspec::RowProgramKind::MAP ||
+       carriedDispatches[1].kind == kernelspec::RowProgramKind::CAST);
+  if (!allMap && !eligibleXwPlusBRange) return false;
 
   std::vector<kernelspec::SlotDescriptor> candidateMembers = carriedMembers;
-  for (kernelspec::SlotDescriptor& member : candidateMembers) {
-    for (kernelspec::SlotOperand& input : member.inputs) {
-      canonicalizeRuntimeExtentOperand(input);
+  if (allMap) {
+    for (kernelspec::SlotDescriptor& member : candidateMembers) {
+      for (kernelspec::SlotOperand& input : member.inputs) {
+        canonicalizeRuntimeExtentOperand(input);
+        if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+          input.values.clear();
+        }
+      }
+      for (kernelspec::SlotOperand& output : member.outputs) {
+        canonicalizeRuntimeExtentOperand(output);
+      }
+    }
+  } else {
+    const kernelspec::RowDispatch& mm = carriedDispatches[0];
+    const kernelspec::KernelStages mmStages = kernelspec::dispatchStages(mm, traits);
+    int64_t liveGemmGridX = 0, liveGemmBlockSize = 0;
+    if (!planVulkanTiledGemmRange(carriedDispatches, plan, mmStages, mm.slot.device,
+                                  liveGemmGridX, liveGemmBlockSize)) {
+      return false;
+    }
+    const kernelspec::MatmulAddressing& a = mm.matmulAddressing;
+    const int leftIdx = a.leftInput;
+    const int rightIdx = a.rightInputs[0];
+    if (leftIdx < 0 || static_cast<size_t>(leftIdx) >= candidateMembers[0].inputs.size() ||
+        rightIdx < 0 || static_cast<size_t>(rightIdx) >= candidateMembers[0].inputs.size() ||
+        a.left.size() != 2 || a.rights[0].size() != 2 || a.output.size() != 2) {
+      return false;
+    }
+    int aM = -1, aK = -1, bK = -1, bN = -1, cM = -1, cN = -1;
+    for (int i = 0; i < 2; ++i) {
+      if (a.left[i].component == kernelspec::MatmulDim::M) aM = i;
+      else if (a.left[i].component == kernelspec::MatmulDim::K) aK = i;
+      if (a.rights[0][i].component == kernelspec::MatmulDim::K) bK = i;
+      else if (a.rights[0][i].component == kernelspec::MatmulDim::N) bN = i;
+      if (a.output[i].component == kernelspec::MatmulDim::M) cM = i;
+      else if (a.output[i].component == kernelspec::MatmulDim::N) cN = i;
+    }
+    if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
+    const bool narrowSubgroup =
+        mm.slot.device.subgroupSize > 0 && mm.slot.device.subgroupSize <= 16;
+    const bool wideOk =
+        !narrowSubgroup && (mm.slot.device.maxWorkgroupSize == 0 || mm.slot.device.maxWorkgroupSize >= 256);
+    LongType cMVal = 16, cKVal = 16, cNVal = 16;
+    if (wideOk) {
+      cKVal = 32;
+      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 32) {
+        cMVal = 64;
+        cNVal = 512;
+      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 32) {
+        cMVal = 16;
+        cNVal = 2048;
+      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 32) {
+        cMVal = 16;
+        cNVal = 1024;
+      } else {
+        cMVal = 16;
+        cNVal = 64;
+      }
+    }
+    auto setDense = [](kernelspec::SlotOperand& op, std::vector<LongType> shape) {
+      op.shape = std::move(shape);
+      op.order = 'c';
+      op.strides.assign(op.shape.size(), 1);
+      LongType stride = 1;
+      for (size_t d = op.shape.size(); d-- > 0;) {
+        op.strides[d] = stride;
+        stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+      }
+    };
+    std::vector<LongType> xShape(2), wShape(2), yShape(2);
+    xShape[aM] = cMVal;
+    xShape[aK] = cKVal;
+    wShape[bK] = cKVal;
+    wShape[bN] = cNVal;
+    yShape[cM] = cMVal;
+    yShape[cN] = cNVal;
+    setDense(candidateMembers[0].inputs[static_cast<size_t>(leftIdx)], std::move(xShape));
+    setDense(candidateMembers[0].inputs[static_cast<size_t>(rightIdx)], std::move(wShape));
+    setDense(candidateMembers[0].outputs[0], yShape);
+    if (a.paramInputs.size() == 1) {
+      const int biasIdx = a.paramInputs[0];
+      if (biasIdx < 0 || static_cast<size_t>(biasIdx) >= candidateMembers[0].inputs.size()) return false;
+      setDense(candidateMembers[0].inputs[static_cast<size_t>(biasIdx)], {cNVal});
+    }
+    for (kernelspec::SlotOperand& input : candidateMembers[0].inputs) {
       if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
         input.values.clear();
       }
     }
-    for (kernelspec::SlotOperand& output : member.outputs) {
-      canonicalizeRuntimeExtentOperand(output);
+    // Canonicalize member 1 (epilogue) preserving internal-edge shape and broadcast-1 axes.
+    if (candidateMembers[1].outputs.size() != 1 || candidateMembers[1].outputs[0].shape.size() != 2) return false;
+    setDense(candidateMembers[1].outputs[0], yShape);
+    const LongType mmOutId = candidateMembers[0].outputs[0].id;
+    for (kernelspec::SlotOperand& input : candidateMembers[1].inputs) {
+      if (input.id == mmOutId) {
+        setDense(input, yShape);
+      } else {
+        const size_t er = input.shape.size();
+        if (er > 2) return false;
+        std::vector<LongType> eShape(er);
+        if (er == 2) {
+          eShape[cM] = (input.shape[cM] == 1) ? 1 : cMVal;
+          eShape[cN] = (input.shape[cN] == 1) ? 1 : cNVal;
+        } else if (er == 1) {
+          eShape[0] = (input.shape[0] == 1) ? 1 : cNVal;
+        }
+        setDense(input, std::move(eShape));
+      }
+      if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        input.values.clear();
+      }
     }
   }
 
@@ -2038,6 +2255,14 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
   if (checkStage.lanes != stage.lanes || !checkStage.scratch.empty() ||
       !sameRowExtents(checkStage.rowExtents, stage.rowExtents)) {
     return false;
+  }
+  if (eligibleXwPlusBRange) {
+    const kernelspec::KernelStages checkMmStages = kernelspec::dispatchStages(checkDispatches[0], traits);
+    int64_t checkGemmGridX = 0, checkGemmBlockSize = 0;
+    if (!planVulkanTiledGemmRange(checkDispatches, checkPlan, checkMmStages, checkDispatches[0].slot.device,
+                                  checkGemmGridX, checkGemmBlockSize)) {
+      return false;
+    }
   }
 
   outTypes = types;
@@ -3829,7 +4054,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     if (planVulkanCoalescedMatmul(dispatch, stages, s, device, coalescedPlan)) {
       schedule.gridX = coalescedPlan.gridX;
       schedule.blockSize = coalescedPlan.blockSize;
-    } else if (planVulkanTiledGemm(dispatch, stages, s, device, tiledGemmGridX, tiledGemmBlockSize)) {
+    } else if (planVulkanTiledGemm(describedDispatch, stages, s, device, tiledGemmGridX, tiledGemmBlockSize)) {
       schedule.gridX = tiledGemmGridX;
       schedule.blockSize = tiledGemmBlockSize;
     } else if (planVulkanGatedDeltaRule(dispatch, stages, s, device, gdrPlan)) {

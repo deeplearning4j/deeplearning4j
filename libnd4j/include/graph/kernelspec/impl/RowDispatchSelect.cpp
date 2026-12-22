@@ -13980,20 +13980,31 @@ bool splitReadsExtentsFromShapeTable(const RowDispatch& d) {
 }
 
 // ADR-0194 dynamic-extent MATMUL for non-GEMV / general-shape float matmuls
-// (e.g. Piper VITS dynamic-T attention matmul). Preserves VulkanCoalescedMatmulToSpirv
-// for LLM decode/MTP small-M GEMVs and large K-contiguous projections.
+// (e.g. Piper VITS dynamic-T attention matmul) and 2D xw_plus_b projections
+// (Kokoro/ALBERT/BERT/LLM linear layers). Preserves VulkanCoalescedMatmulToSpirv
+// for LLM decode/MTP small-M GEMVs and large K-contiguous matmul projections.
 bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
-  if (d.kind != RowProgramKind::MATMUL || d.slot.opName != "matmul" || !d.matmulParts.empty()) {
+  if (d.kind != RowProgramKind::MATMUL || !d.matmulParts.empty()) {
     return false;
   }
+  const bool isMatmul = (d.slot.opName == "matmul");
+  const bool isXwPlusB = (d.slot.opName == "xw_plus_b");
+  if (!isMatmul && !isXwPlusB) return false;
   const MatmulAddressing& a = d.matmulAddressing;
   if (!a.supported() || !d.matmulProgram.passes.empty() || d.matmulProgram.hasLeftPrologue() ||
-      a.rightInputs.size() != 1 || !a.paramInputs.empty() || a.outputScratch >= 0) {
+      a.rightInputs.size() != 1 || a.outputScratch >= 0) {
     return false;
   }
-  if (d.matmul.alpha != 1.0 || d.matmul.beta != 0.0 || d.matmulProgram.epilogue.nodes().size() > 1) {
+  if (d.matmul.alpha != 1.0 || d.matmul.beta != 0.0) {
     return false;
+  }
+  const bool hasBias = isXwPlusB && a.paramInputs.size() == 1;
+  if (isMatmul) {
+    if (!a.paramInputs.empty() || d.matmulProgram.epilogue.nodes().size() > 1) return false;
+  } else {
+    if (a.paramInputs.size() > 1) return false;
+    if (!hasBias && d.matmulProgram.epilogue.nodes().size() > 1) return false;
   }
   if (d.compute != DataType::FLOAT32 ||
       (d.matmul.kind != MatmulProgramKind::TILED_DOT && d.matmul.kind != MatmulProgramKind::SERIAL_FMA)) {
@@ -14016,7 +14027,22 @@ bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (!isSupportedFloat(xOp) || !isSupportedFloat(wOp) || !isSupportedFloat(yOp)) return false;
   const size_t rank = yOp.shape.size();
   if (rank < 2 || xOp.shape.size() != rank || wOp.shape.size() != rank) return false;
+  if (isXwPlusB && (rank != 2 || a.batch != 1 || a.m < 8)) return false;
   if (a.left.size() != rank || a.rights[0].size() != rank || a.output.size() != rank) return false;
+  if (hasBias) {
+    const int biasIdx = a.paramInputs[0];
+    if (biasIdx < 0 || static_cast<size_t>(biasIdx) >= d.slot.inputs.size() || a.params.size() != 1) {
+      return false;
+    }
+    const SlotOperand& biasOp = d.slot.inputs[static_cast<size_t>(biasIdx)];
+    if (!isSupportedFloat(biasOp) || biasOp.shape.size() != 1 || a.params[0].size() != 1) {
+      return false;
+    }
+    if (a.params[0][0].component != MatmulDim::N || a.params[0][0].divisor != 1 ||
+        a.params[0][0].extent != a.n) {
+      return false;
+    }
+  }
 
   // Verify simple 1-to-1 axis mapping: leading rank-2 batch axes (including extent-1
   // unit/broadcast batch axes, whose component is ZERO with at==0) + 1 M + 1 K in A,
@@ -14049,11 +14075,13 @@ bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   }
   if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
 
-  // Keep VulkanCoalescedMatmulToSpirv for small-M LLM decode/MTP GEMVs and large K-contiguous prefill GEMMs.
-  if (a.batch == 1 && a.m <= 8 && a.k >= 32) return false;
-  const bool bKContig = wOp.strides.size() == rank && wOp.strides[static_cast<size_t>(bK)] == 1 &&
-                        wOp.strides[static_cast<size_t>(bN)] > 1;
-  if (bKContig && a.k >= 128 && a.n >= 256) return false;
+  if (isMatmul) {
+    // Keep VulkanCoalescedMatmulToSpirv for small-M LLM decode/MTP GEMVs and large K-contiguous prefill GEMMs.
+    if (a.batch == 1 && a.m <= 8 && a.k >= 32) return false;
+    const bool bKContig = wOp.strides.size() == rank && wOp.strides[static_cast<size_t>(bK)] == 1 &&
+                          wOp.strides[static_cast<size_t>(bN)] > 1;
+    if (bKContig && a.k >= 128 && a.n >= 256) return false;
+  }
   return yOp.elements() > 0;
 }
 
