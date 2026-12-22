@@ -192,9 +192,14 @@ class AclGraphBackend : public GraphBackend {
     // Per-slot compilation audit: tracks which ops were compiled vs skipped
     std::vector<CompilationAuditEntry> compilationAudit;
 
+    // Staged ACL tensors whose backing buffers are owned by ACL's allocator and
+    // reused across executions under executionMtx (avoids per-token free/allocate).
+    std::unordered_set<arm_compute::Tensor*> ownedStagedTensors;
+
     void invalidate() {
       std::lock_guard<std::mutex> lock(executionMtx);
       valid = false;
+      ownedStagedTensors.clear();
       functions.clear();
       slotToTensor.clear();
       extToTensor.clear();

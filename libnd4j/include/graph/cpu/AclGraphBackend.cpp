@@ -50,6 +50,9 @@
 #include <mutex>
 
 namespace sd {
+namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
+}  // namespace detail
 namespace graph {
 
 // Layout transport only: both buffers describe the same logical tensor.
@@ -78,6 +81,35 @@ void copyAclTensorBytes(NDArray& array, arm_compute::Tensor& tensor, bool fromTe
   const auto vendor = reinterpret_cast<uintptr_t>(tensor.buffer());
   const bool overlaps = fromTensor && vendor >= allocation &&
       vendor - allocation < array.dataBuffer()->getLenInBytes();
+  // Row-contiguous fast path: ACL padding lives between rows/slices while the
+  // innermost dimension (ACL axis 0 = NDArray last axis) stays element-contiguous.
+  // Copy whole rows with one memcpy instead of per-element div/mod coordinate math.
+  const int rank = array.rankOf();
+  if (!overlaps && rank >= 1 && isDenseCOrderOperand(&array) &&
+      info->strides_in_bytes()[0] == width) {
+    const LongType innerLen = array.sizeAt(rank - 1);
+    const size_t rowBytes = static_cast<size_t>(innerLen) * width;
+    const LongType numRows = innerLen > 0 ? (array.lengthOf() / innerLen) : 0;
+    if (rank == 1) {
+      if (fromTensor) std::memcpy(arrayBase, tensorBase, rowBytes);
+      else std::memcpy(tensorBase, arrayBase, rowBytes);
+      return;
+    }
+    for (LongType row = 0; row < numRows; ++row) {
+      LongType rest = row;
+      size_t tensorOffset = 0;
+      for (int d = rank - 2; d >= 0; --d) {
+        const LongType coord = rest % array.sizeAt(d);
+        rest /= array.sizeAt(d);
+        tensorOffset += static_cast<size_t>(coord) * info->strides_in_bytes()[rank - 1 - d];
+      }
+      uint8_t* arrRow = arrayBase + static_cast<size_t>(row) * rowBytes;
+      uint8_t* tenRow = tensorBase + tensorOffset;
+      if (fromTensor) std::memcpy(arrRow, tenRow, rowBytes);
+      else std::memcpy(tenRow, arrRow, rowBytes);
+    }
+    return;
+  }
   std::vector<uint8_t> snapshot;
   if (overlaps) snapshot.resize(static_cast<size_t>(array.lengthOf()) * width);
   for (LongType linear = 0; linear < array.lengthOf(); ++linear) {
@@ -1030,9 +1062,9 @@ Status AclGraphBackend::executeSegment(
   // capture/replay lane that could skip that point). No per-backend copy
   // here.
 
-  auto bindTensor = [](NDArray* array,
-                       const std::shared_ptr<arm_compute::Tensor>& tensor,
-                       bool producedHere, bool& staged) {
+  auto bindTensor = [&compiled](NDArray* array,
+                                const std::shared_ptr<arm_compute::Tensor>& tensor,
+                                bool producedHere, bool& staged) {
     staged = false;
     if (array == nullptr || tensor == nullptr || array->dataBuffer() == nullptr ||
         !array->dataBuffer()->isValid()) {
@@ -1048,18 +1080,26 @@ Status AclGraphBackend::executeSegment(
       array->dataBuffer()->allocatePrimary();
     }
     if (array->buffer() == nullptr) return false;
+    arm_compute::Tensor* rawTensor = tensor.get();
     if (!array->hasPaddedBuffer() && !tensor->info()->has_padding() &&
         kernelspec::vendorTensorLayoutOf(*array).isDenseC()) {
-      if (tensor->allocator()->is_allocated() &&
+      const bool wasOwnedStaged = compiled->ownedStagedTensors.count(rawTensor) != 0;
+      if (!wasOwnedStaged && tensor->allocator()->is_allocated() &&
           tensor->buffer() == static_cast<uint8_t*>(array->buffer())) {
         return true;
       }
       if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
+      compiled->ownedStagedTensors.erase(rawTensor);
       return static_cast<bool>(
           tensor->allocator()->import_memory(array->buffer()));
     }
-    if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
-    tensor->allocator()->allocate();
+    // Reuse persistent ACL-owned staging memory across executions instead of
+    // freeing and reallocating padded tensors on every decode token.
+    if (compiled->ownedStagedTensors.count(rawTensor) == 0 || !tensor->allocator()->is_allocated()) {
+      if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
+      tensor->allocator()->allocate();
+      compiled->ownedStagedTensors.insert(rawTensor);
+    }
     // Existing payload may be an aliased input. A newly materialized output
     // has no value to stage; ACL writes it before downstream functions read it.
     if (hadPayload) {
@@ -1187,6 +1227,14 @@ Status AclGraphBackend::executeSegment(
   // budget change applies; set_num_threads only runs when the size differs.
   {
     int budget = sd::Environment::getInstance().maxMasterThreads();
+#if defined(__aarch64__)
+    // Cap ACL's thread team to detected big/mid performance cores so heterogeneous
+    // mobile SoCs (e.g. Tensor G3 1+4+4) do not stall every small op on LITTLE cores.
+    const int perfCores = sd::detail::cpuDecodeSpinPoolMaxThreads();
+    if (perfCores > 0 && (budget <= 0 || perfCores < budget)) {
+      budget = perfCores;
+    }
+#endif
     if (budget > 0) {
       auto& scheduler = arm_compute::Scheduler::get();
       if (scheduler.num_threads() != static_cast<unsigned int>(budget)) {
@@ -1222,11 +1270,9 @@ Status AclGraphBackend::executeSegment(
       arr->tickWriteHost();
     }
   }
-  for (arm_compute::Tensor* stagedTensor : stagedAllocatedTensors) {
-    if (stagedTensor != nullptr && stagedTensor->allocator()->is_allocated()) {
-      stagedTensor->allocator()->free();
-    }
-  }
+  // Persistent staged tensors stay allocated inside compiled->ownedStagedTensors
+  // until AclFunctionGroup::invalidate() or a switch back to zero-copy import_memory.
+  (void)stagedAllocatedTensors;
 
   // ACL's run() is synchronous. Publish only after every function and output
   // transfer succeeds, once per retained artifact rather than per decode token.

@@ -1358,8 +1358,68 @@ static const MmulDecodeTopology_& mmulImplDetectDecodeTopology_() {
       }
       out.maxThreads = std::max(1, l3Cores);
       const auto& dom0 = domCpus[0];
-      const int wantWorkers = std::min(static_cast<int>(dom0.size()), out.maxThreads);
 #if defined(__aarch64__)
+      // On heterogeneous ARM64 big.LITTLE SoCs (e.g. Pixel Tensor G3: 1x X3 + 4x A715 + 4x A510),
+      // splitting equal rows across LITTLE cores causes big/mid cores to spin-wait for slow LITTLE
+      // stragglers and inflates background CPU usage. Filter to performance cores via Linux EAS
+      // cpu_capacity (fallback: cpuinfo_max_freq) when heterogeneity is detected.
+      std::vector<std::pair<long long, int>> scoredCpus;
+      scoredCpus.reserve(dom0.size());
+      long long maxCap = 0, minCap = std::numeric_limits<long long>::max();
+      bool allHaveCap = !dom0.empty();
+      for (int cpu : dom0) {
+        std::ifstream capFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity");
+        long long cap = 0;
+        if (capFile.is_open() && (capFile >> cap) && cap > 0) {
+          scoredCpus.emplace_back(cap, cpu);
+          maxCap = std::max(maxCap, cap);
+          minCap = std::min(minCap, cap);
+        } else {
+          allHaveCap = false;
+          break;
+        }
+      }
+      int perfThresholdPct = 50;
+      if (!allHaveCap) {
+        scoredCpus.clear();
+        maxCap = 0;
+        minCap = std::numeric_limits<long long>::max();
+        bool allHaveFreq = !dom0.empty();
+        for (int cpu : dom0) {
+          std::ifstream freqFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpufreq/cpuinfo_max_freq");
+          long long freq = 0;
+          if (freqFile.is_open() && (freqFile >> freq) && freq > 0) {
+            scoredCpus.emplace_back(freq, cpu);
+            maxCap = std::max(maxCap, freq);
+            minCap = std::min(minCap, freq);
+          } else {
+            allHaveFreq = false;
+            break;
+          }
+        }
+        allHaveCap = allHaveFreq;
+        perfThresholdPct = 68;
+      }
+      if (allHaveCap && maxCap > minCap && scoredCpus.size() >= 2) {
+        const long long cutoff = (maxCap * perfThresholdPct) / 100;
+        std::vector<std::pair<long long, int>> perfCpus;
+        for (const auto& entry : scoredCpus) {
+          if (entry.first >= cutoff) perfCpus.push_back(entry);
+        }
+        if (perfCpus.size() >= 2 && perfCpus.size() < scoredCpus.size()) {
+          std::sort(perfCpus.begin(), perfCpus.end(),
+                    [](const auto& a, const auto& b) {
+                      return a.first != b.first ? a.first > b.first : a.second > b.second;
+                    });
+          out.maxThreads = static_cast<int>(perfCpus.size());
+          for (const auto& entry : perfCpus) {
+            pushWorker(entry.second, 0);
+          }
+          out.decodeWorkerCount = static_cast<int>(out.workerCpus.size());
+          out.maxWideThreads = out.maxThreads;
+          return out;
+        }
+      }
       // On small single-cluster ARM64 systems (e.g. 4-core Cortex-A72 Pi 4B with one shared L2),
       // hard-pinning spin workers onto CPUs 0..3 collides directly with OpenBLAS / ACL / JVM threads
       // on the exact same 4 cores. Leave workers unpinned so the Linux scheduler can migrate cleanly.
@@ -1367,6 +1427,7 @@ static const MmulDecodeTopology_& mmulImplDetectDecodeTopology_() {
 #else
       const bool pinSingleClusterWorkers = true;
 #endif
+      const int wantWorkers = std::min(static_cast<int>(dom0.size()), out.maxThreads);
       for (size_t i = dom0.size(); i > 0 && static_cast<int>(out.workerCpus.size()) < wantWorkers; --i) {
         if (pinSingleClusterWorkers) {
           pushWorker(dom0[i - 1], 0);

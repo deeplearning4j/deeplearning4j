@@ -2167,70 +2167,32 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   if (runtimeInputs.size() != compiled->runtimeBindings.size())
     return nnapiFailure(startSlot, endSlot, executionDevice, "NNAPI runtime operand count changed after compilation");
 
-  // Driver ownership also covers C++ exceptions during input/output staging.
-  // Release explicitly at the wait boundary; the destructor handles every
-  // earlier return or allocation failure without retaining a driver object.
-  struct ExecutionOwner {
-    ANeuralNetworksExecution* value = nullptr;
-    void release() {
-      if (value != nullptr) ANeuralNetworksExecution_free(value);
-      value = nullptr;
-    }
-    ~ExecutionOwner() { release(); }
-  } ownedExecution;
-  ANeuralNetworksExecution*& execution = ownedExecution.value;
-  int result = ANeuralNetworksExecution_create(compiled->compilation, &execution);
-  if (result != ANEURALNETWORKS_NO_ERROR || !execution) {
-    DSP_DIAG(EXECUTE,
-             "NnapiGraphBackend: failed to create execution: %s (%d)",
-             nnapiStatusName(result), result);
-    if (result != ANEURALNETWORKS_NO_ERROR) {
-      return nnapiApiFailure(startSlot, endSlot, executionDevice,
-                             "ANeuralNetworksExecution_create", result);
-    }
-    return nnapiFailure(
-        startSlot, endSlot, executionDevice,
-        "ANeuralNetworksExecution_create returned ANEURALNETWORKS_NO_ERROR (0) but produced a null execution");
-  }
-
 #if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
   // Feature level 5 lets the compilation describe the alignment and trailing
   // padding its selected driver expects. Opt in before binding any operands so
   // output lengths may include that padding. Tensor accelerators can otherwise
   // access a full transfer unit past the raw tensor payload.
   const bool usePreferredBufferLayout = apiLevel_ >= 31;
-  if (usePreferredBufferLayout) {
-    result = ANeuralNetworksExecution_enableInputAndOutputPadding(execution, true);
-    if (result != ANEURALNETWORKS_NO_ERROR) {
-      DSP_DIAG(EXECUTE,
-               "NnapiGraphBackend: failed to enable NNAPI operand padding: %s (%d)",
-               nnapiStatusName(result), result);
-      ownedExecution.release();
-      return nnapiApiFailure(
-          startSlot, endSlot, executionDevice,
-          "ANeuralNetworksExecution_enableInputAndOutputPadding", result);
-    }
-  }
 #else
   const bool usePreferredBufferLayout = false;
 #endif
+  const bool verifyOutputGuards = DSP_DIAG_ENABLED(VERIFY);
+  int result = ANEURALNETWORKS_NO_ERROR;
 
-  // Temporary contiguous copies for non-contiguous input arrays
+  // Temporary contiguous/cast copies for non-contiguous or dtype-mismatched input arrays
   std::vector<std::unique_ptr<NDArray>> contiguousInputCopies;
 
-  // Padded input staging buffers (API 31+). With input/output padding enabled
-  // the driver may access input buffers in padded chunks; bind aligned,
-  // padded staging instead of exact-size buffers so the driver never reads
-  // past the logical tensor payload. Entries must outlive the execution.
-  struct StagedInputBuffer {
-    std::vector<uint8_t> storage;
-    size_t dataOffset = 0;
-    size_t boundBytes = 0;
+  const size_t totalInputCount = compiled->inputMappings.size() + compiled->runtimeBindings.size();
+  if (compiled->inputStaging.size() != totalInputCount) {
+    compiled->inputStaging.resize(totalInputCount);
+  }
+  if (compiled->outputStaging.size() != compiled->outputMappings.size()) {
+    compiled->outputStaging.resize(compiled->outputMappings.size());
+  }
 
-    uint8_t* data() { return storage.data() + dataOffset; }
-  };
-  std::vector<StagedInputBuffer> stagedInputs;
-  stagedInputs.reserve(compiled->inputMappings.size());
+  std::vector<const void*> boundInputPtrs(totalInputCount, nullptr);
+  std::vector<size_t> boundInputSizes(totalInputCount, 0);
+  bool anyStagingBufferReallocated = false;
 
   // ADR-0145 host-staged index/bound checks (gather/scatter checkIndices
   // whose index is EXTERNAL_INPUT/FROZEN_CONSTANT; DEVICE_PRODUCED declined
@@ -2241,22 +2203,32 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   // capture/replay lane that could skip that point). No per-backend copy
   // here.
 
-  // Tensor and runtime inputs use the same driver alignment/padding ABI.
-  auto bindInput = [&](uint32_t idx, int sourceSlot, const void* buffer, size_t bufferSize) -> bool {
+  // Stage an input into persistent aligned storage when the driver requires
+  // alignment/padding, or keep the live pointer zero-copy when unpadded.
+  // Preferred alignment/padding is queried once per compiled segment.
+  auto prepareInput = [&](uint32_t idx, int sourceSlot, const void* buffer, size_t bufferSize) -> bool {
+    auto& staging = compiled->inputStaging[idx];
 #if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
     if (usePreferredBufferLayout) {
-      uint32_t preferredAlignment = 1, preferredPadding = 1;
-      result = ANeuralNetworksCompilation_getPreferredMemoryAlignmentForInput(
-          compiled->compilation, idx, &preferredAlignment);
-      if (result == ANEURALNETWORKS_NO_ERROR)
-        result = ANeuralNetworksCompilation_getPreferredMemoryPaddingForInput(
-            compiled->compilation, idx, &preferredPadding);
-      if (result != ANEURALNETWORKS_NO_ERROR || preferredAlignment == 0 || preferredPadding == 0 ||
-          (preferredAlignment & (preferredAlignment - 1)) != 0 ||
-          (preferredPadding & (preferredPadding - 1)) != 0) {
-        if (result == ANEURALNETWORKS_NO_ERROR) result = ANEURALNETWORKS_BAD_DATA;
-        return false;
+      if (!staging.layoutQueried) {
+        uint32_t preferredAlignment = 1, preferredPadding = 1;
+        result = ANeuralNetworksCompilation_getPreferredMemoryAlignmentForInput(
+            compiled->compilation, idx, &preferredAlignment);
+        if (result == ANEURALNETWORKS_NO_ERROR)
+          result = ANeuralNetworksCompilation_getPreferredMemoryPaddingForInput(
+              compiled->compilation, idx, &preferredPadding);
+        if (result != ANEURALNETWORKS_NO_ERROR || preferredAlignment == 0 || preferredPadding == 0 ||
+            (preferredAlignment & (preferredAlignment - 1)) != 0 ||
+            (preferredPadding & (preferredPadding - 1)) != 0) {
+          if (result == ANEURALNETWORKS_NO_ERROR) result = ANEURALNETWORKS_BAD_DATA;
+          return false;
+        }
+        staging.alignment = preferredAlignment;
+        staging.padding = preferredPadding;
+        staging.layoutQueried = true;
       }
+      const uint32_t preferredAlignment = staging.alignment;
+      const uint32_t preferredPadding = staging.padding;
       const size_t paddingMask = static_cast<size_t>(preferredPadding - 1);
       const size_t alignmentSlack = static_cast<size_t>(preferredAlignment - 1);
       if (bufferSize > std::numeric_limits<size_t>::max() - paddingMask - alignmentSlack) {
@@ -2265,14 +2237,25 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       }
       if (preferredAlignment > 1 || preferredPadding > 1) {
         const size_t boundBytes = (bufferSize + paddingMask) & ~paddingMask;
-        stagedInputs.emplace_back();
-        auto& staging = stagedInputs.back();
-        staging.storage.assign(alignmentSlack + boundBytes, static_cast<uint8_t>(0));
-        const uintptr_t storageAddress = reinterpret_cast<uintptr_t>(staging.storage.data());
-        const uintptr_t alignedDataAddress = (storageAddress + alignmentSlack) & ~static_cast<uintptr_t>(alignmentSlack);
-        staging.dataOffset = static_cast<size_t>(alignedDataAddress - storageAddress);
-        staging.boundBytes = boundBytes;
-        std::memcpy(staging.data(), buffer, bufferSize);
+        const size_t requiredStorage = alignmentSlack + boundBytes;
+        if (staging.storage.size() < requiredStorage || staging.boundBytes != boundBytes) {
+          staging.storage.assign(requiredStorage, static_cast<uint8_t>(0));
+          const uintptr_t storageAddress = reinterpret_cast<uintptr_t>(staging.storage.data());
+          const uintptr_t alignedDataAddress =
+              (storageAddress + alignmentSlack) & ~static_cast<uintptr_t>(alignmentSlack);
+          staging.dataOffset = static_cast<size_t>(alignedDataAddress - storageAddress);
+          staging.rawBytes = bufferSize;
+          staging.boundBytes = boundBytes;
+          anyStagingBufferReallocated = true;
+        } else if (staging.rawBytes != bufferSize) {
+          if (boundBytes > bufferSize) {
+            std::memset(staging.data() + bufferSize, 0, boundBytes - bufferSize);
+          }
+          staging.rawBytes = bufferSize;
+        }
+        if (bufferSize > 0) {
+          std::memcpy(staging.data(), buffer, bufferSize);
+        }
         DSP_DIAG(EXECUTE, "NNAPI_INPUT_STAGING seg[%d-%d] input=%u source_slot=%d "
                  "raw_bytes=%zu bound_bytes=%zu alignment=%u padding=%u",
                  startSlot, endSlot, idx, sourceSlot, bufferSize, boundBytes, preferredAlignment, preferredPadding);
@@ -2281,11 +2264,12 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       }
     }
 #endif
-    result = ANeuralNetworksExecution_setInput(execution, idx, nullptr, buffer, bufferSize);
-    return result == ANEURALNETWORKS_NO_ERROR;
+    boundInputPtrs[idx] = buffer;
+    boundInputSizes[idx] = bufferSize;
+    return true;
   };
 
-  // Set inputs — map source indices to actual NDArray buffers
+  // Validate and prepare inputs — map source indices to actual NDArray buffers
   for (uint32_t idx = 0; idx < compiled->inputMappings.size(); idx++) {
     auto& mapping = compiled->inputMappings[idx];
     NDArray* arr = nullptr;
@@ -2300,7 +2284,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
 
     if (!arr) {
       DSP_DIAG(EXECUTE, "NnapiGraphBackend: null input array for source %d", mapping.sourceIndex);
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI input binding resolved a null array: input=" +
@@ -2314,7 +2297,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                "arr=%p db=%p",
                startSlot, endSlot, idx, mapping.sourceIndex, (void*)arr,
                (void*)inputDataBuffer);
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI input target has no valid DataBuffer: input=" +
@@ -2333,7 +2315,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           static_cast<int>(mapping.sourceDataType),
           static_cast<int>(arr->dataType()), mapping.dimensions.size(),
           arr->rankOf());
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI input descriptor differs from the compiled operand: input=" +
@@ -2355,22 +2336,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       contiguousInputCopies.push_back(std::move(copy));
     }
 
-    void* buffer = nullptr;
-    size_t bufferSize = 0;
-    // CompiledModel::BoundaryTransform::QUANTIZE_ASYMM_SIGNED was the
-    // signed-pointwise/Q4_K compiled-boundary quantization path. No
-    // OperandMapping is ever constructed with that transform (buildModel
-    // always binds a plain, uncalibrated operand), so the branch that used
-    // to guard this was provably dead and has been removed; this is the
-    // branch that always ran.
-    // BoundaryTransform::INT64_TO_INT32 was the index-read id boundary of the
-    // same kind: the lane's index region is INT32-only
-    // (withIndexRegionTypes({INT32})), so an index read over INT64 ids
-    // declines at admission and no mapping carries the transform. Its
-    // saturating narrow was provably dead and has been removed; an INT64 id
-    // array on the ordinary path is answered by addOperand's non-floating
-    // rejection below, an explicit decline that never truncates.
-
     // Bind the representation that addOperand() compiled into the model. A
     // storage view is never converted: its live array's bytes ARE the view's
     // bits (same storage width), so they bind as they are.
@@ -2389,7 +2354,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                startSlot, endSlot, idx, mapping.sourceIndex,
                static_cast<int>(mapping.bindingDataType),
                static_cast<int>(contiguous->dataType()));
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI cast input still differs from the compiled operand: input=" +
@@ -2399,14 +2363,13 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               ", actualDtype=" +
               std::to_string(static_cast<int>(contiguous->dataType())));
     }
-    buffer = contiguous->buffer();
-    bufferSize = contiguous->lengthOf() * contiguous->sizeOfT();
+    const void* buffer = contiguous->buffer();
+    const size_t bufferSize = static_cast<size_t>(contiguous->lengthOf()) * contiguous->sizeOfT();
 
-    if (!bindInput(idx, mapping.sourceIndex, buffer, bufferSize)) {
+    if (!prepareInput(idx, mapping.sourceIndex, buffer, bufferSize)) {
       DSP_DIAG(EXECUTE,
-               "NnapiGraphBackend: setInput failed for idx %d: %s (%d)",
+               "NnapiGraphBackend: input staging failed for idx %d: %s (%d)",
                idx, nnapiStatusName(result), result);
-      ownedExecution.release();
       return nnapiApiFailure(startSlot, endSlot, executionDevice,
                              "ANeuralNetworksExecution_setInput", result);
     }
@@ -2416,29 +2379,15 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     const auto& binding = compiled->runtimeBindings[state];
     const auto& bytes = runtimeInputs[state];
     const uint32_t input = static_cast<uint32_t>(compiled->inputMappings.size() + state);
-    if (!bindInput(input, compiled->centralMembers.at(binding.member).slotIndex, bytes.data(), bytes.size())) {
-      ownedExecution.release();
+    if (!prepareInput(input, compiled->centralMembers.at(binding.member).slotIndex, bytes.data(), bytes.size())) {
       return nnapiApiFailure(startSlot, endSlot, executionDevice,
                              "ANeuralNetworksExecution_setInput(runtime)", result);
     }
   }
 
-  // Bind every output to host-owned storage using the alignment and trailing
-  // padding requested by the selected compilation. Keep guards outside the
-  // driver-visible region and construct NDArray metadata only after execution.
-  struct StagedOutputBuffer {
-    std::vector<uint8_t> storage;
-    size_t dataOffset = 0;
-    size_t rawBytes = 0;
-    size_t boundBytes = 0;
-    uint32_t alignment = 1;
-    uint32_t padding = 1;
-
-    uint8_t* data() { return storage.data() + dataOffset; }
-  };
-  std::vector<StagedOutputBuffer> stagedOutputs;
-  stagedOutputs.reserve(compiled->outputMappings.size());
-
+  // Prepare persistent aligned output staging buffers. Preferred alignment and
+  // padding are queried once per compiled segment; guard regions are populated
+  // and checked when VERIFY diagnostics are active.
   for (uint32_t idx = 0; idx < compiled->outputMappings.size(); idx++) {
     auto& mapping = compiled->outputMappings[idx];
     NDArray* arr = nullptr;
@@ -2449,7 +2398,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
 
     if (!arr) {
       DSP_DIAG(EXECUTE, "NnapiGraphBackend: null output array for source %d", mapping.sourceIndex);
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output binding resolved a null array: output=" +
@@ -2463,7 +2411,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                "stage=before_bind arr=%p db=%p",
                startSlot, endSlot, idx, mapping.sourceIndex, (void*)arr,
                (void*)outputDataBuffer);
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output target has no valid DataBuffer before binding: output=" +
@@ -2482,7 +2429,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           static_cast<int>(mapping.sourceDataType),
           static_cast<int>(arr->dataType()), mapping.dimensions.size(),
           arr->rankOf());
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output descriptor differs from the compiled operand: output=" +
@@ -2494,10 +2440,11 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               ", actualRank=" + std::to_string(arr->rankOf()));
     }
 
-    uint32_t preferredAlignment = 1;
-    uint32_t preferredPadding = 1;
+    auto& staging = compiled->outputStaging[idx];
 #if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
-    if (usePreferredBufferLayout) {
+    if (usePreferredBufferLayout && !staging.layoutQueried) {
+      uint32_t preferredAlignment = 1;
+      uint32_t preferredPadding = 1;
       result = ANeuralNetworksCompilation_getPreferredMemoryAlignmentForOutput(
           compiled->compilation, idx, &preferredAlignment);
       if (result == ANEURALNETWORKS_NO_ERROR) {
@@ -2513,7 +2460,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                  "output %u: status=%s (%d) alignment=%u padding=%u",
                  idx, nnapiStatusName(result), result,
                  preferredAlignment, preferredPadding);
-        ownedExecution.release();
         return nnapiFailure(
             startSlot, endSlot, executionDevice,
             "NNAPI preferred output layout is invalid: output=" +
@@ -2522,8 +2468,13 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                 "), alignment=" + std::to_string(preferredAlignment) +
                 ", padding=" + std::to_string(preferredPadding));
       }
+      staging.alignment = preferredAlignment;
+      staging.padding = preferredPadding;
+      staging.layoutQueried = true;
     }
 #endif
+    const uint32_t preferredAlignment = staging.alignment;
+    const uint32_t preferredPadding = staging.padding;
 
     const LongType outputLength = arr->lengthOf();
     const size_t elementSize = DataTypeUtils::sizeOf(mapping.bindingDataType);
@@ -2536,7 +2487,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                "source slot %d length=%lld element_bytes=%zu",
                idx, mapping.sourceIndex, static_cast<long long>(outputLength),
                elementSize);
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output staging capacity is invalid: output=" +
@@ -2550,7 +2500,6 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     const size_t paddingMask = static_cast<size_t>(preferredPadding - 1);
     const size_t alignmentSlack = static_cast<size_t>(preferredAlignment - 1);
     if (rawBytes > maxBufferBytes - paddingMask) {
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output padded-size overflow: output=" +
@@ -2559,10 +2508,9 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               std::to_string(preferredPadding));
     }
     const size_t boundBytes = (rawBytes + paddingMask) & ~paddingMask;
-    const size_t guardBytes = 2 * kNnapiOutputGuardBytes;
+    const size_t guardBytes = verifyOutputGuards ? (2 * kNnapiOutputGuardBytes) : 0;
     if (alignmentSlack > maxBufferBytes - guardBytes ||
         boundBytes > maxBufferBytes - guardBytes - alignmentSlack) {
-      ownedExecution.release();
       return nnapiFailure(
           startSlot, endSlot, executionDevice,
           "NNAPI output guarded staging-size overflow: output=" +
@@ -2572,25 +2520,29 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               std::to_string(guardBytes));
     }
 
-    stagedOutputs.emplace_back();
-    auto& staging = stagedOutputs.back();
-    staging.storage.assign(guardBytes + alignmentSlack + boundBytes,
-                           kNnapiOutputGuardValue);
-    const uintptr_t storageAddress =
-        reinterpret_cast<uintptr_t>(staging.storage.data());
-    const uintptr_t minimumDataAddress =
-        storageAddress + kNnapiOutputGuardBytes;
-    const uintptr_t alignedDataAddress =
-        (minimumDataAddress + alignmentSlack) & ~static_cast<uintptr_t>(alignmentSlack);
-    staging.dataOffset = static_cast<size_t>(alignedDataAddress - storageAddress);
-    staging.rawBytes = rawBytes;
-    staging.boundBytes = boundBytes;
-    staging.alignment = preferredAlignment;
-    staging.padding = preferredPadding;
-    std::fill(staging.data(), staging.data() + boundBytes,
-              static_cast<uint8_t>(0));
+    const size_t requiredStorage = guardBytes + alignmentSlack + boundBytes;
+    if (staging.storage.size() < requiredStorage ||
+        staging.boundBytes != boundBytes ||
+        staging.rawBytes != rawBytes ||
+        staging.guarded != verifyOutputGuards) {
+      staging.storage.assign(requiredStorage,
+                             verifyOutputGuards ? kNnapiOutputGuardValue : static_cast<uint8_t>(0));
+      const uintptr_t storageAddress =
+          reinterpret_cast<uintptr_t>(staging.storage.data());
+      const uintptr_t minimumDataAddress =
+          storageAddress + (verifyOutputGuards ? kNnapiOutputGuardBytes : 0);
+      const uintptr_t alignedDataAddress =
+          (minimumDataAddress + alignmentSlack) & ~static_cast<uintptr_t>(alignmentSlack);
+      staging.dataOffset = static_cast<size_t>(alignedDataAddress - storageAddress);
+      staging.rawBytes = rawBytes;
+      staging.boundBytes = boundBytes;
+      staging.guarded = verifyOutputGuards;
+      if (verifyOutputGuards && boundBytes > 0) {
+        std::memset(staging.data(), 0, boundBytes);
+      }
+      anyStagingBufferReallocated = true;
+    }
 
-    void* buffer = staging.data();
     DSP_DIAG(
         EXECUTE,
         "NNAPI_OUTPUT_STAGING seg[%d-%d] output=%u source_slot=%d "
@@ -2601,54 +2553,192 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
         static_cast<int>(mapping.bindingDataType),
         arr->lengthOf() * arr->sizeOfT(), rawBytes, boundBytes,
         preferredAlignment, preferredPadding);
-
-    result = ANeuralNetworksExecution_setOutput(
-        execution, idx, nullptr, buffer, boundBytes);
-    if (result != ANEURALNETWORKS_NO_ERROR) {
-      DSP_DIAG(EXECUTE,
-               "NnapiGraphBackend: setOutput failed for idx %d: %s (%d)",
-               idx, nnapiStatusName(result), result);
-      ownedExecution.release();
-      return nnapiApiFailure(startSlot, endSlot, executionDevice,
-                             "ANeuralNetworksExecution_setOutput", result);
-    }
   }
 
-  // Execute synchronously via startCompute + wait. In accelerator-only builds
-  // this compilation was created exclusively for selectedDeviceName_.
+  // Lazily create a burst object (API 29+) for FMQ fast-path execution.
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+  if (apiLevel_ >= 29 && !compiled->burstInitAttempted) {
+    compiled->burstInitAttempted = true;
+    ANeuralNetworksBurst* newBurst = nullptr;
+    const int burstStatus = ANeuralNetworksBurst_create(compiled->compilation, &newBurst);
+    if (burstStatus == ANEURALNETWORKS_NO_ERROR && newBurst != nullptr) {
+      compiled->burst = newBurst;
+      DSP_DIAG(EXECUTE, "NNAPI_BURST_CREATED seg[%d-%d]", startSlot, endSlot);
+    } else {
+      DSP_DIAG(EXECUTE, "NNAPI_BURST_UNAVAILABLE seg[%d-%d] status=%s (%d)",
+               startSlot, endSlot, nnapiStatusName(burstStatus), burstStatus);
+    }
+  }
+#endif
+
+  // Driver ownership for one-shot fallback executions.
+  struct ExecutionOwner {
+    ANeuralNetworksExecution* value = nullptr;
+    void release() {
+      if (value != nullptr) ANeuralNetworksExecution_free(value);
+      value = nullptr;
+    }
+    ~ExecutionOwner() { release(); }
+  } ownedExecution;
+
+  auto bindAllOperands = [&](ANeuralNetworksExecution* exec) -> bool {
+    for (uint32_t idx = 0; idx < totalInputCount; ++idx) {
+      result = ANeuralNetworksExecution_setInput(
+          exec, idx, nullptr, boundInputPtrs[idx], boundInputSizes[idx]);
+      if (result != ANEURALNETWORKS_NO_ERROR) {
+        DSP_DIAG(EXECUTE, "NnapiGraphBackend: setInput failed for idx %u: %s (%d)",
+                 idx, nnapiStatusName(result), result);
+        return false;
+      }
+    }
+    for (uint32_t idx = 0; idx < compiled->outputMappings.size(); ++idx) {
+      auto& outStaging = compiled->outputStaging[idx];
+      result = ANeuralNetworksExecution_setOutput(
+          exec, idx, nullptr, outStaging.data(), outStaging.boundBytes);
+      if (result != ANEURALNETWORKS_NO_ERROR) {
+        DSP_DIAG(EXECUTE, "NnapiGraphBackend: setOutput failed for idx %u: %s (%d)",
+                 idx, nnapiStatusName(result), result);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  ANeuralNetworksExecution* activeExecution = nullptr;
+  bool usingReusableExecution = false;
+
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
+  const bool canUseReusable =
+      usePreferredBufferLayout &&
+      compiled->runtimeBindings.empty() &&
+      !compiled->reusableExecutionDisabled &&
+      contiguousInputCopies.empty();
+  if (canUseReusable) {
+    if (compiled->reusableExecution != nullptr &&
+        (anyStagingBufferReallocated ||
+         compiled->reusableBoundInputPtrs != boundInputPtrs ||
+         compiled->reusableBoundInputSizes != boundInputSizes)) {
+      ANeuralNetworksExecution_free(compiled->reusableExecution);
+      compiled->reusableExecution = nullptr;
+    }
+    if (compiled->reusableExecution == nullptr) {
+      ANeuralNetworksExecution* reusable = nullptr;
+      result = ANeuralNetworksExecution_create(compiled->compilation, &reusable);
+      if (result == ANEURALNETWORKS_NO_ERROR && reusable != nullptr) {
+        result = ANeuralNetworksExecution_enableInputAndOutputPadding(reusable, true);
+        if (result == ANEURALNETWORKS_NO_ERROR) {
+          result = ANeuralNetworksExecution_setReusable(reusable, true);
+        }
+        if (result == ANEURALNETWORKS_NO_ERROR && bindAllOperands(reusable)) {
+          compiled->reusableExecution = reusable;
+          compiled->reusableBoundInputPtrs = boundInputPtrs;
+          compiled->reusableBoundInputSizes = boundInputSizes;
+          DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_BOUND seg[%d-%d]", startSlot, endSlot);
+        } else {
+          ANeuralNetworksExecution_free(reusable);
+          compiled->reusableExecutionDisabled = true;
+          DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_DISABLED seg[%d-%d] status=%s (%d)",
+                   startSlot, endSlot, nnapiStatusName(result), result);
+        }
+      }
+    }
+    if (compiled->reusableExecution != nullptr) {
+      activeExecution = compiled->reusableExecution;
+      usingReusableExecution = true;
+    }
+  }
+#endif
+
+  if (activeExecution == nullptr) {
+    ANeuralNetworksExecution*& execution = ownedExecution.value;
+    result = ANeuralNetworksExecution_create(compiled->compilation, &execution);
+    if (result != ANEURALNETWORKS_NO_ERROR || !execution) {
+      DSP_DIAG(EXECUTE,
+               "NnapiGraphBackend: failed to create execution: %s (%d)",
+               nnapiStatusName(result), result);
+      if (result != ANEURALNETWORKS_NO_ERROR) {
+        return nnapiApiFailure(startSlot, endSlot, executionDevice,
+                               "ANeuralNetworksExecution_create", result);
+      }
+      return nnapiFailure(
+          startSlot, endSlot, executionDevice,
+          "ANeuralNetworksExecution_create returned ANEURALNETWORKS_NO_ERROR (0) but produced a null execution");
+    }
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
+    if (usePreferredBufferLayout) {
+      result = ANeuralNetworksExecution_enableInputAndOutputPadding(execution, true);
+      if (result != ANEURALNETWORKS_NO_ERROR) {
+        DSP_DIAG(EXECUTE,
+                 "NnapiGraphBackend: failed to enable NNAPI operand padding: %s (%d)",
+                 nnapiStatusName(result), result);
+        ownedExecution.release();
+        return nnapiApiFailure(
+            startSlot, endSlot, executionDevice,
+            "ANeuralNetworksExecution_enableInputAndOutputPadding", result);
+      }
+    }
+#endif
+    if (!bindAllOperands(execution)) {
+      ownedExecution.release();
+      return nnapiApiFailure(startSlot, endSlot, executionDevice,
+                             "ANeuralNetworksExecution_setInput/setOutput", result);
+    }
+    activeExecution = execution;
+  }
+
+  // Execute synchronously via burstCompute (FMQ fast path, API 29+), falling
+  // back to synchronous compute (API 29+) or startCompute + wait (API < 29).
   DSP_DIAG(EXECUTE,
            "NNAPI_DEVICE_EXECUTE_BEGIN device=%s seg[%d-%d]",
            selectedDeviceName_.empty() ? "nnapi-default" : selectedDeviceName_.c_str(),
            startSlot, endSlot);
   DSP_DIAG(EXECUTE, "NNAPI_PHASE start_compute_begin seg[%d-%d]", startSlot, endSlot);
-  ANeuralNetworksEvent* event = nullptr;
-  result = ANeuralNetworksExecution_startCompute(execution, &event);
-  if (result != ANEURALNETWORKS_NO_ERROR) {
-    DSP_DIAG(EXECUTE, "NnapiGraphBackend: startCompute failed: %s (%d)",
-             nnapiStatusName(result), result);
-    ownedExecution.release();
-    return nnapiApiFailure(startSlot, endSlot, executionDevice,
-                           "ANeuralNetworksExecution_startCompute", result);
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+  if (compiled->burst != nullptr) {
+    result = ANeuralNetworksExecution_burstCompute(activeExecution, compiled->burst);
+  } else if (apiLevel_ >= 29) {
+    result = ANeuralNetworksExecution_compute(activeExecution);
+  } else {
+    ANeuralNetworksEvent* event = nullptr;
+    result = ANeuralNetworksExecution_startCompute(activeExecution, &event);
+    if (result == ANEURALNETWORKS_NO_ERROR) {
+      result = ANeuralNetworksEvent_wait(event);
+      ANeuralNetworksEvent_free(event);
+    }
   }
-
-  DSP_DIAG(EXECUTE, "NNAPI_PHASE event_wait_begin seg[%d-%d]", startSlot, endSlot);
-  result = ANeuralNetworksEvent_wait(event);
-  DSP_DIAG(EXECUTE,
-           "NNAPI_PHASE event_wait_done seg[%d-%d] status=%s (%d)",
-           startSlot, endSlot, nnapiStatusName(result), result);
-  ANeuralNetworksEvent_free(event);
+#else
+  {
+    ANeuralNetworksEvent* event = nullptr;
+    result = ANeuralNetworksExecution_startCompute(activeExecution, &event);
+    if (result == ANEURALNETWORKS_NO_ERROR) {
+      DSP_DIAG(EXECUTE, "NNAPI_PHASE event_wait_begin seg[%d-%d]", startSlot, endSlot);
+      result = ANeuralNetworksEvent_wait(event);
+      DSP_DIAG(EXECUTE,
+               "NNAPI_PHASE event_wait_done seg[%d-%d] status=%s (%d)",
+               startSlot, endSlot, nnapiStatusName(result), result);
+      ANeuralNetworksEvent_free(event);
+    }
+  }
+#endif
   ownedExecution.release();
 
   if (result != ANEURALNETWORKS_NO_ERROR) {
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
+    if (usingReusableExecution && compiled->reusableExecution != nullptr) {
+      ANeuralNetworksExecution_free(compiled->reusableExecution);
+      compiled->reusableExecution = nullptr;
+    }
+#endif
     DSP_DIAG(EXECUTE,
              "NnapiGraphBackend: execution failed for segment [%d-%d]: %s (%d)",
              startSlot, endSlot, nnapiStatusName(result), result);
     return nnapiApiFailure(startSlot, endSlot, executionDevice,
-                           "ANeuralNetworksEvent_wait", result);
+                           "ANeuralNetworksExecution_compute", result);
   }
 
-  // Publish accelerator outputs only after the event completed. Staging data
-  // is copied or converted into the DynamicShapePlan-owned target here.
+  // Publish accelerator outputs only after compute completed. Staging data
+  // is copied directly into contiguous C-order targets (zero NDArray allocation),
+  // falling back to NDArray::assign only for strided or dtype-converting targets.
   for (uint32_t idx = 0; idx < compiled->outputMappings.size(); idx++) {
     auto& mapping = compiled->outputMappings[idx];
     if (mapping.sourceIndex < 0 || mapping.sourceIndex >= totalOutputSlots || !outputSlots) {
@@ -2674,47 +2764,37 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     }
     recordOutputTargetIdentity("before_copyback", idx, mapping.sourceIndex, arr);
 
-    auto& staging = stagedOutputs[idx];
-    const bool prefixGuardIntact = std::all_of(
-        staging.storage.begin(), staging.storage.begin() + staging.dataOffset,
-        [](uint8_t value) { return value == kNnapiOutputGuardValue; });
-    const bool suffixGuardIntact = std::all_of(
-        staging.storage.begin() + staging.dataOffset + staging.boundBytes,
-        staging.storage.end(),
-        [](uint8_t value) { return value == kNnapiOutputGuardValue; });
-    if (!prefixGuardIntact || !suffixGuardIntact) {
-      DSP_DIAG(EXECUTE,
-               "NNAPI_OUTPUT_GUARD_CORRUPTION seg[%d-%d] output=%u "
-               "source_slot=%d raw_bytes=%zu bound_bytes=%zu alignment=%u "
-               "padding=%u prefix_intact=%d suffix_intact=%d",
-               startSlot, endSlot, idx, mapping.sourceIndex,
-               staging.rawBytes, staging.boundBytes, staging.alignment,
-               staging.padding, prefixGuardIntact ? 1 : 0,
-               suffixGuardIntact ? 1 : 0);
-      return nnapiFailure(
-          startSlot, endSlot, executionDevice,
-          "NNAPI driver wrote outside the bound output buffer: output=" +
-              std::to_string(idx) + ", sourceSlot=" +
-              std::to_string(mapping.sourceIndex) + ", rawBytes=" +
-              std::to_string(staging.rawBytes) + ", boundBytes=" +
-              std::to_string(staging.boundBytes) + ", prefixGuardIntact=" +
-              std::to_string(prefixGuardIntact ? 1 : 0) +
-              ", suffixGuardIntact=" +
-              std::to_string(suffixGuardIntact ? 1 : 0));
+    auto& outStaging = compiled->outputStaging[idx];
+    if (outStaging.guarded) {
+      const bool prefixGuardIntact = std::all_of(
+          outStaging.storage.begin(), outStaging.storage.begin() + outStaging.dataOffset,
+          [](uint8_t value) { return value == kNnapiOutputGuardValue; });
+      const bool suffixGuardIntact = std::all_of(
+          outStaging.storage.begin() + outStaging.dataOffset + outStaging.boundBytes,
+          outStaging.storage.end(),
+          [](uint8_t value) { return value == kNnapiOutputGuardValue; });
+      if (!prefixGuardIntact || !suffixGuardIntact) {
+        DSP_DIAG(EXECUTE,
+                 "NNAPI_OUTPUT_GUARD_CORRUPTION seg[%d-%d] output=%u "
+                 "source_slot=%d raw_bytes=%zu bound_bytes=%zu alignment=%u "
+                 "padding=%u prefix_intact=%d suffix_intact=%d",
+                 startSlot, endSlot, idx, mapping.sourceIndex,
+                 outStaging.rawBytes, outStaging.boundBytes, outStaging.alignment,
+                 outStaging.padding, prefixGuardIntact ? 1 : 0,
+                 suffixGuardIntact ? 1 : 0);
+        return nnapiFailure(
+            startSlot, endSlot, executionDevice,
+            "NNAPI driver wrote outside the bound output buffer: output=" +
+                std::to_string(idx) + ", sourceSlot=" +
+                std::to_string(mapping.sourceIndex) + ", rawBytes=" +
+                std::to_string(outStaging.rawBytes) + ", boundBytes=" +
+                std::to_string(outStaging.boundBytes) + ", prefixGuardIntact=" +
+                std::to_string(prefixGuardIntact ? 1 : 0) +
+                ", suffixGuardIntact=" +
+                std::to_string(suffixGuardIntact ? 1 : 0));
+      }
     }
 
-    std::vector<LongType> stagingShape = mapping.dimensions;
-    // CompiledModel::BoundaryTransform::DEQUANTIZE_ASYMM_SIGNED was the
-    // signed-pointwise/Q4_K compiled-boundary output dequantize path. No
-    // OperandMapping is ever constructed with that transform, so this is
-    // the branch that always ran.
-    // A storage-view output's staged bytes are the live array's own element
-    // bits: wrap them as the live dtype (same width as the view the model
-    // produced) so assign() copies them, rather than converting the integer
-    // view's values numerically into the float array.
-    NDArray boundOutput(staging.data(), 'c', stagingShape,
-                        isStorageView(mapping) ? arr->dataType() : mapping.bindingDataType, arr->getContext(), false);
-    boundOutput.tickWriteHost();
     // Shape-only warmup publishes metadata-only placeholders (primary == nullptr).
     // Materialize backing storage in-place before copyback so wrapper/DataBuffer
     // identity survives for downstream views and aliases (matching AclGraphBackend).
@@ -2729,7 +2809,19 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               std::to_string(idx) + ", sourceSlot=" +
               std::to_string(mapping.sourceIndex));
     }
-    arr->assign(&boundOutput);
+    if (!arr->isEmpty() && outStaging.rawBytes > 0) {
+      const DataType effectiveStagingType =
+          isStorageView(mapping) ? arr->dataType() : mapping.bindingDataType;
+      if (arr->dataType() == effectiveStagingType && isDenseCOrder(arr)) {
+        std::memcpy(arr->buffer(), outStaging.data(), outStaging.rawBytes);
+      } else {
+        std::vector<LongType> stagingShape = mapping.dimensions;
+        NDArray boundOutput(outStaging.data(), 'c', stagingShape,
+                            effectiveStagingType, arr->getContext(), false);
+        boundOutput.tickWriteHost();
+        arr->assign(&boundOutput);
+      }
+    }
     if (!outputDataBuffer->isValid()) {
       DSP_DIAG(EXECUTE,
                "NNAPI_OUTPUT_TARGET_INVALID seg[%d-%d] output=%u source_slot=%d "

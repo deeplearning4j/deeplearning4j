@@ -198,11 +198,42 @@ class NnapiGraphBackend : public GraphBackend {
 
     ANeuralNetworksModel* model = nullptr;
     ANeuralNetworksCompilation* compilation = nullptr;
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    // Persistent burst object (FMQ fast path, API 29+) eliminating per-segment Binder IPC.
+    // Guarded by executionMutex; always freed before compilation in invalidate().
+    ANeuralNetworksBurst* burst = nullptr;
+    bool burstInitAttempted = false;
+#endif
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
+    // Persistent reusable execution (API 31+) when all input/output buffers remain stable.
+    // Guarded by executionMutex; always freed before burst and compilation in invalidate().
+    ANeuralNetworksExecution* reusableExecution = nullptr;
+    bool reusableExecutionDisabled = false;
+#endif
     int startSlot = -1;
     int endSlot = -1;
     LongType shapeKey = 0;
     int compilationPreference = ANEURALNETWORKS_PREFER_SUSTAINED_SPEED;
     bool valid = false;
+
+    // Persistent aligned staging buffer reused across executions under executionMutex.
+    struct PersistentStagingBuffer {
+      std::vector<uint8_t> storage;
+      size_t dataOffset = 0;
+      size_t rawBytes = 0;
+      size_t boundBytes = 0;
+      uint32_t alignment = 1;
+      uint32_t padding = 1;
+      bool layoutQueried = false;
+      bool guarded = false;
+
+      uint8_t* data() { return storage.data() + dataOffset; }
+      const uint8_t* data() const { return storage.data() + dataOffset; }
+    };
+    std::vector<PersistentStagingBuffer> inputStaging;
+    std::vector<PersistentStagingBuffer> outputStaging;
+    std::vector<const void*> reusableBoundInputPtrs;
+    std::vector<size_t> reusableBoundInputSizes;
 
     // Operand index mapping: maps external input/output source indices
     // to NNAPI operand indices within the model
@@ -284,6 +315,20 @@ class NnapiGraphBackend : public GraphBackend {
 
     void invalidate() {
       std::lock_guard<std::mutex> lock(executionMutex);
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
+      if (reusableExecution) {
+        ANeuralNetworksExecution_free(reusableExecution);
+        reusableExecution = nullptr;
+      }
+      reusableExecutionDisabled = false;
+#endif
+#if defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+      if (burst) {
+        ANeuralNetworksBurst_free(burst);
+        burst = nullptr;
+      }
+      burstInitAttempted = false;
+#endif
       if (compilation) {
         ANeuralNetworksCompilation_free(compilation);
         compilation = nullptr;
@@ -299,6 +344,10 @@ class NnapiGraphBackend : public GraphBackend {
       std::vector<std::vector<int32_t>>().swap(int32Constants);
       std::vector<std::vector<float>>().swap(floatConstants);
       std::vector<std::vector<uint8_t>>().swap(boolConstants);
+      std::vector<PersistentStagingBuffer>().swap(inputStaging);
+      std::vector<PersistentStagingBuffer>().swap(outputStaging);
+      reusableBoundInputPtrs.clear();
+      reusableBoundInputSizes.clear();
       emittedCalibratedIdentity.clear();
       sourceWeightIdentity.clear();
       sourceLoweringIdentity.clear();
