@@ -294,10 +294,31 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_RSQRT:
     case FUSED_ERF:
     case FUSED_ERFC:
+    case FUSED_CEIL:
+    case FUSED_FLOOR:
+    case FUSED_ROUND:
       return true;
     default:
       return false;
   }
+}
+
+// 0-ULP bit-exact 8-wide AVX2 roundf (ties away from zero, matching std::roundf / p_round<float>).
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainRound8F32Avx2_(__m256 x) {
+  const __m256 signMask = _mm256_set1_ps(-0.0f);
+  const __m256 absMask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256 bigLimit = _mm256_set1_ps(8388608.0f);
+  const __m256 half = _mm256_set1_ps(0.5f);
+  const __m256 one = _mm256_set1_ps(1.0f);
+  const __m256 ax = _mm256_and_ps(x, absMask);
+  const __m256 inRange = _mm256_cmp_ps(ax, bigLimit, _CMP_LT_OQ);
+  const __m256 t = _mm256_round_ps(x, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+  const __m256 frac = _mm256_and_ps(_mm256_sub_ps(x, t), absMask);
+  const __m256 geHalf = _mm256_cmp_ps(frac, half, _CMP_GE_OQ);
+  const __m256 signedOne = _mm256_or_ps(one, _mm256_and_ps(x, signMask));
+  const __m256 bumped = _mm256_add_ps(t, signedOne);
+  const __m256 rounded = _mm256_blendv_ps(t, bumped, geHalf);
+  return _mm256_blendv_ps(x, rounded, inRange);
 }
 
 // 0-ULP bit-exact 8-wide AVX2 erf/erfc wrappers (keeps surrounding chain ops + transpose in YMM registers).
@@ -464,6 +485,24 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
     }
   }
 
+  // Specialized zero-branch loop for DynamicQuantizeLinear's hot divide(x, scalar) -> round chain.
+  if (numOps == 2 && codes[0] == FUSED_DIV && isScalarOp[0] && codes[1] == FUSED_ROUND) {
+    const __m256 vDiv = scalarVec[0];
+    const float sDiv = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+    LongType i = start;
+    for (; i + 16 <= stop; i += 16) {
+      const __m256 r0 = fusedChainRound8F32Avx2_(_mm256_div_ps(_mm256_loadu_ps(x + i), vDiv));
+      const __m256 r1 = fusedChainRound8F32Avx2_(_mm256_div_ps(_mm256_loadu_ps(x + i + 8), vDiv));
+      _mm256_storeu_ps(z + i, r0);
+      _mm256_storeu_ps(z + i + 8, r1);
+    }
+    for (; i + 8 <= stop; i += 8) {
+      _mm256_storeu_ps(z + i, fusedChainRound8F32Avx2_(_mm256_div_ps(_mm256_loadu_ps(x + i), vDiv)));
+    }
+    for (; i < stop; ++i) z[i] = std::roundf(x[i] / sDiv);
+    return;
+  }
+
   LongType i = start;
   for (; i + 16 <= stop; i += 16) {
     __m256 v0 = _mm256_loadu_ps(x + i);
@@ -554,6 +593,18 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v1 = _mm256_blendv_ps(r1, vClipHigh, _mm256_cmp_ps(v1, vClipHigh, _CMP_GT_OQ));
           break;
         }
+        case FUSED_CEIL:
+          v0 = _mm256_round_ps(v0, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+          v1 = _mm256_round_ps(v1, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+          break;
+        case FUSED_FLOOR:
+          v0 = _mm256_round_ps(v0, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+          v1 = _mm256_round_ps(v1, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+          break;
+        case FUSED_ROUND:
+          v0 = fusedChainRound8F32Avx2_(v0);
+          v1 = fusedChainRound8F32Avx2_(v1);
+          break;
         case FUSED_EXP:
           v0 = fusedChainClampedExp8F32Avx2_(v0);
           v1 = fusedChainClampedExp8F32Avx2_(v1);
@@ -640,6 +691,9 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         case FUSED_RSQRT:       v = _mm256_div_ps(vOne, _mm256_sqrt_ps(v)); break;
         case FUSED_ERF:         v = fusedChainErf8F32Avx2_(v); break;
         case FUSED_ERFC:        v = fusedChainErfc8F32Avx2_(v); break;
+        case FUSED_CEIL:        v = _mm256_round_ps(v, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC); break;
+        case FUSED_FLOOR:       v = _mm256_round_ps(v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); break;
+        case FUSED_ROUND:       v = fusedChainRound8F32Avx2_(v); break;
         default: break;
       }
     }
@@ -695,6 +749,9 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainApplyOp8Avx2F3
     case FUSED_RSQRT:       return _mm256_div_ps(vOne, _mm256_sqrt_ps(v));
     case FUSED_ERF:         return fusedChainErf8F32Avx2_(v);
     case FUSED_ERFC:        return fusedChainErfc8F32Avx2_(v);
+    case FUSED_CEIL:        return _mm256_round_ps(v, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
+    case FUSED_FLOOR:       return _mm256_round_ps(v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    case FUSED_ROUND:       return fusedChainRound8F32Avx2_(v);
     default:                return v;
   }
 }
@@ -890,6 +947,9 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_RSQRT:
     case FUSED_ERF:
     case FUSED_ERFC:
+    case FUSED_CEIL:
+    case FUSED_FLOOR:
+    case FUSED_ROUND:
       return true;
     default:
       return false;
@@ -1048,6 +1108,23 @@ static void fusedChainLinearRangeNeonF32_(
     }
   }
 
+  // Specialized zero-branch loop for DynamicQuantizeLinear's hot divide(x, scalar) -> round chain.
+  if (numOps == 2 && codes[0] == FUSED_DIV && isScalarOp[0] && codes[1] == FUSED_ROUND) {
+    const float32x4_t vDiv = scalarVec[0];
+    const float sDiv = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      __builtin_prefetch(x + i + 64, 0, 0);
+      vst1q_f32(z + i, vrndaq_f32(vdivq_f32(vld1q_f32(x + i), vDiv)));
+      vst1q_f32(z + i + 4, vrndaq_f32(vdivq_f32(vld1q_f32(x + i + 4), vDiv)));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, vrndaq_f32(vdivq_f32(vld1q_f32(x + i), vDiv)));
+    }
+    for (; i < stop; ++i) z[i] = std::roundf(x[i] / sDiv);
+    return;
+  }
+
   LongType i = start;
   for (; i + 8 <= stop; i += 8) {
     __builtin_prefetch(x + i + 64, 0, 0);
@@ -1138,6 +1215,18 @@ static void fusedChainLinearRangeNeonF32_(
           v1 = vbslq_f32(vcgtq_f32(v1, vClipHigh), vClipHigh, r1);
           break;
         }
+        case FUSED_CEIL:
+          v0 = vrndpq_f32(v0);
+          v1 = vrndpq_f32(v1);
+          break;
+        case FUSED_FLOOR:
+          v0 = vrndmq_f32(v0);
+          v1 = vrndmq_f32(v1);
+          break;
+        case FUSED_ROUND:
+          v0 = vrndaq_f32(v0);
+          v1 = vrndaq_f32(v1);
+          break;
         case FUSED_EXP:
           v0 = fusedChainClampedExp4F32Neon_(v0);
           v1 = fusedChainClampedExp4F32Neon_(v1);
@@ -1224,6 +1313,9 @@ static void fusedChainLinearRangeNeonF32_(
         case FUSED_RSQRT:       v = vdivq_f32(vOne, vsqrtq_f32(v)); break;
         case FUSED_ERF:         v = fusedChainErf4F32Neon_(v); break;
         case FUSED_ERFC:        v = fusedChainErfc4F32Neon_(v); break;
+        case FUSED_CEIL:        v = vrndpq_f32(v); break;
+        case FUSED_FLOOR:       v = vrndmq_f32(v); break;
+        case FUSED_ROUND:       v = vrndaq_f32(v); break;
         default: break;
       }
     }
@@ -1279,6 +1371,9 @@ static SD_INLINE float32x4_t fusedChainApplyOp4NeonF32_(
     case FUSED_RSQRT:       return vdivq_f32(vOne, vsqrtq_f32(v));
     case FUSED_ERF:         return fusedChainErf4F32Neon_(v);
     case FUSED_ERFC:        return fusedChainErfc4F32Neon_(v);
+    case FUSED_CEIL:        return vrndpq_f32(v);
+    case FUSED_FLOOR:       return vrndmq_f32(v);
+    case FUSED_ROUND:       return vrndaq_f32(v);
     default:                return v;
   }
 }
