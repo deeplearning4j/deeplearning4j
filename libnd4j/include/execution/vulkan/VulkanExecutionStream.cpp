@@ -1311,7 +1311,29 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
                                         VkDeviceSize srcOffset) {
   if (!isActive() || dst == nullptr || src == nullptr || direction < 0 || direction > 3) return false;
   if (bytes == 0) return true;
-  vulkanEagerFlushBatchesForDevice(deviceId_);
+  {
+    auto& pool = VulkanMemoryPool::getInstance();
+    auto flushTokenIfTracked = [&](const void* ptr) -> bool {
+      VulkanAllocRecord rec;
+      VkDeviceSize interior = 0;
+      if (!pool.resolveRecord(const_cast<void*>(ptr), rec, interior)) return false;
+      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - static_cast<uintptr_t>(interior));
+      vulkanEagerFlushBatchesReferencing(basePtr);
+      if (basePtr != ptr) vulkanEagerFlushBatchesReferencing(const_cast<void*>(ptr));
+      return true;
+    };
+    if (direction == 1) {
+      if (!flushTokenIfTracked(dst)) vulkanEagerFlushBatchesForDevice(deviceId_);
+    } else if (direction == 2) {
+      if (!flushTokenIfTracked(src)) vulkanEagerFlushBatchesForDevice(deviceId_);
+    } else if (direction == 3) {
+      const bool sOk = flushTokenIfTracked(src);
+      const bool dOk = flushTokenIfTracked(dst);
+      if (!sOk || !dOk) vulkanEagerFlushBatchesForDevice(deviceId_);
+    } else {
+      vulkanEagerFlushBatchesForDevice(deviceId_);
+    }
+  }
 
   if (direction == 3) {
     VulkanAllocRecord source;
@@ -1698,7 +1720,21 @@ bool VulkanExecutionStream::enqueueDeviceCopyRegions(void* dst, const void* src,
                                                      const std::vector<VkBufferCopy>& regions) {
   if (!isActive() || dst == nullptr || src == nullptr) return false;
   if (regions.empty()) return true;
-  vulkanEagerFlushBatchesForDevice(deviceId_);
+  {
+    auto& pool = VulkanMemoryPool::getInstance();
+    auto flushTokenIfTracked = [&](const void* ptr) -> bool {
+      VulkanAllocRecord rec;
+      VkDeviceSize interior = 0;
+      if (!pool.resolveRecord(const_cast<void*>(ptr), rec, interior)) return false;
+      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - static_cast<uintptr_t>(interior));
+      vulkanEagerFlushBatchesReferencing(basePtr);
+      if (basePtr != ptr) vulkanEagerFlushBatchesReferencing(const_cast<void*>(ptr));
+      return true;
+    };
+    if (!flushTokenIfTracked(src) || !flushTokenIfTracked(dst)) {
+      vulkanEagerFlushBatchesForDevice(deviceId_);
+    }
+  }
   // vkCmdCopyBuffer takes a uint32_t region count.
   if (regions.size() > std::numeric_limits<uint32_t>::max()) return false;
 
@@ -1752,7 +1788,18 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
                                         VkDeviceSize dstOffset) {
   if (!isActive() || dst == nullptr) return false;
   if (bytes == 0) return true;
-  vulkanEagerFlushBatchesForDevice(deviceId_);
+  {
+    auto& pool = VulkanMemoryPool::getInstance();
+    VulkanAllocRecord rec;
+    VkDeviceSize interior = 0;
+    if (pool.resolveRecord(dst, rec, interior)) {
+      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dst) - static_cast<uintptr_t>(interior));
+      vulkanEagerFlushBatchesReferencing(basePtr);
+      if (basePtr != dst) vulkanEagerFlushBatchesReferencing(dst);
+    } else {
+      vulkanEagerFlushBatchesForDevice(deviceId_);
+    }
+  }
   auto& pool = VulkanMemoryPool::getInstance();
   VulkanAllocRecord record;
   // dst may be an interior (view) pointer; fold its offset into every

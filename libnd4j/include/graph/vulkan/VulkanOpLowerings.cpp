@@ -8369,7 +8369,9 @@ class VulkanDynamicLstmLayerToSpirv final
         }
         case kernelspec::DenseRecurrenceActivationId::SIGMOID: {
           mlir::Value negX = rewriter.create<mlir::arith::NegFOp>(loc, x);
-          mlir::Value denom = exactAdd(f32Const(1.0f), emitSdExp(negX));
+          // 1.0f + e is unconditionally subnormal-free: any subnormal e < 2^-126 << 2^-24 = 0.5*ulp(1.0f)
+          // rounds identically to 1.0f in IEEE-754 RNE and FTZ.
+          mlir::Value denom = tagSubnormalFree(rewriter, exactAdd(f32Const(1.0f), emitSdExp(negX)), true);
           return kernelspec::emitRoundedDivide(rewriter, loc, f32Const(1.0f), denom);
         }
         case kernelspec::DenseRecurrenceActivationId::AFFINE: {
@@ -9062,10 +9064,35 @@ class VulkanDynamicLstmLayerToSpirv final
           const mlir::Value jCol3 = addIdx(h3Idx, j);
 
           if (s.bias >= 0) {
-            preI = exactAdd(preI, widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol0, bStrCol))}), biasElemTy));
-            preF = exactAdd(preF, widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol1, bStrCol))}), biasElemTy));
-            preG = exactAdd(preG, widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol2, bStrCol))}), biasElemTy));
-            preO = exactAdd(preO, widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol3, bStrCol))}), biasElemTy));
+            const mlir::Value bI = widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol0, bStrCol))}), biasElemTy);
+            const mlir::Value bF = widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol1, bStrCol))}), biasElemTy);
+            const mlir::Value bG = widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol2, bStrCol))}), biasElemTy);
+            const mlir::Value bO = widen(rewriter.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{addIdx(bPassBase, mulIdx(jCol3, bStrCol))}), biasElemTy);
+            mlir::Value bSafe = rewriter.create<mlir::arith::AndIOp>(loc, emitIsSafeF32(rewriter, loc, preI, 25u), emitIsSafeF32(rewriter, loc, bI, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, preF, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, bF, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, preG, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, bG, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, preO, 25u));
+            bSafe = rewriter.create<mlir::arith::AndIOp>(loc, bSafe, emitIsSafeF32(rewriter, loc, bO, 25u));
+            auto bIf = rewriter.create<mlir::scf::IfOp>(
+                loc, mlir::TypeRange{f32Ty, f32Ty, f32Ty, f32Ty}, bSafe, /*withElseRegion=*/true);
+            rewriter.setInsertionPointToStart(&bIf.getThenRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{
+                tagSubnormalFree(rewriter, exactAdd(preI, bI), true),
+                tagSubnormalFree(rewriter, exactAdd(preF, bF), true),
+                tagSubnormalFree(rewriter, exactAdd(preG, bG), true),
+                tagSubnormalFree(rewriter, exactAdd(preO, bO), true),
+            });
+            rewriter.setInsertionPointToStart(&bIf.getElseRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{
+                exactAdd(preI, bI), exactAdd(preF, bF), exactAdd(preG, bG), exactAdd(preO, bO),
+            });
+            rewriter.setInsertionPointAfter(bIf);
+            preI = bIf.getResult(0);
+            preF = bIf.getResult(1);
+            preG = bIf.getResult(2);
+            preO = bIf.getResult(3);
           }
 
           const mlir::Value cPrev = loadCState(j);
@@ -9080,7 +9107,23 @@ class VulkanDynamicLstmLayerToSpirv final
           const mlir::Value fg = storeRound(emitActivation(c.gateAct, c.gateAlpha, c.gateBeta, preF));
           const mlir::Value cg = storeRound(emitActivation(c.cellAct, c.cellAlpha, c.cellBeta, preG));
 
-          mlir::Value rawState = exactAdd(storeRound(exactMul(fg, cPrev)), storeRound(exactMul(ig, cg)));
+          mlir::Value rawState;
+          {
+            mlir::Value sSafe = rewriter.create<mlir::arith::AndIOp>(
+                loc, emitIsSafeF32(rewriter, loc, fg, 76u), emitIsSafeF32(rewriter, loc, cPrev, 76u));
+            sSafe = rewriter.create<mlir::arith::AndIOp>(loc, sSafe, emitIsSafeF32(rewriter, loc, ig, 76u));
+            sSafe = rewriter.create<mlir::arith::AndIOp>(loc, sSafe, emitIsSafeF32(rewriter, loc, cg, 76u));
+            auto sIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, sSafe, /*withElseRegion=*/true);
+            rewriter.setInsertionPointToStart(&sIf.getThenRegion().front());
+            const mlir::Value p0 = storeRound(tagSubnormalFree(rewriter, exactMul(fg, cPrev), true));
+            const mlir::Value p1 = storeRound(tagSubnormalFree(rewriter, exactMul(ig, cg), true));
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{tagSubnormalFree(rewriter, exactAdd(p0, p1), true)});
+            rewriter.setInsertionPointToStart(&sIf.getElseRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(
+                loc, mlir::ValueRange{exactAdd(storeRound(exactMul(fg, cPrev)), storeRound(exactMul(ig, cg)))});
+            rewriter.setInsertionPointAfter(sIf);
+            rawState = sIf.getResult(0);
+          }
           if (prog.hasCellClip) {
             const float clipF = static_cast<float>(c.clipValue);
             rawState = clampF32(rawState, f32Const(-clipF), f32Const(clipF));
@@ -9095,7 +9138,18 @@ class VulkanDynamicLstmLayerToSpirv final
           const mlir::Value activated = prog.hasOutActivation
               ? storeRound(emitActivation(c.outAct, c.outAlpha, c.outBeta, state))
               : state;
-          const mlir::Value outVal = prog.hasOutputCombine ? exactMul(og, activated) : activated;
+          mlir::Value outVal = activated;
+          if (prog.hasOutputCombine) {
+            const mlir::Value oSafe = rewriter.create<mlir::arith::AndIOp>(
+                loc, emitIsSafeF32(rewriter, loc, og, 76u), emitIsSafeF32(rewriter, loc, activated, 76u));
+            auto oIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, oSafe, /*withElseRegion=*/true);
+            rewriter.setInsertionPointToStart(&oIf.getThenRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{tagSubnormalFree(rewriter, exactMul(og, activated), true)});
+            rewriter.setInsertionPointToStart(&oIf.getElseRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{exactMul(og, activated)});
+            rewriter.setInsertionPointAfter(oIf);
+            outVal = oIf.getResult(0);
+          }
           const mlir::Value roundedOut = storeRound(outVal);
 
           mlir::Value cCarry = state;
@@ -9526,8 +9580,16 @@ class VulkanDynamicLstmLayerToSpirv final
 
               const mlir::Value wxVal =
                   rewriter.create<mlir::memref::LoadOp>(loc, wxProjMem, mlir::ValueRange{addIdx(wxProjBase, col)});
-              const mlir::Value preGate = exactAdd(wxVal, safeStepIf.getResult(0));
-              rewriter.create<mlir::memref::StoreOp>(loc, preGate, sharedGates, mlir::ValueRange{col});
+              const mlir::Value mSumVal = safeStepIf.getResult(0);
+              const mlir::Value pgSafe = rewriter.create<mlir::arith::AndIOp>(
+                  loc, emitIsSafeF32(rewriter, loc, wxVal, 25u), emitIsSafeF32(rewriter, loc, mSumVal, 25u));
+              auto pgIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, pgSafe, /*withElseRegion=*/true);
+              rewriter.setInsertionPointToStart(&pgIf.getThenRegion().front());
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{tagSubnormalFree(rewriter, exactAdd(wxVal, mSumVal), true)});
+              rewriter.setInsertionPointToStart(&pgIf.getElseRegion().front());
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{exactAdd(wxVal, mSumVal)});
+              rewriter.setInsertionPointAfter(pgIf);
+              rewriter.create<mlir::memref::StoreOp>(loc, pgIf.getResult(0), sharedGates, mlir::ValueRange{col});
               rewriter.setInsertionPointAfter(colGuard);
             }
             rewriter.setInsertionPointAfter(colLoop);
@@ -10873,7 +10935,8 @@ namespace {
 // v66 Wave 11C: 3-micro-stage dynamic lstmLayer (16x16 tiled X@Wx GEMM + Wh row-major pack + coalesced recurrence).
 // v70 Wave 15B: S_126 hardware-FP32 guarded 32x32x16+16x16x16 conv1d, deconv2d (desktop+V3D), generic conv (V3D), and lstmLayer (wx_proj+recur).
 // v72 Wave 16B: Hoisted workgroup-uniform shWhSafe/shHSafe S_126 guard in 1024-thread lstmLayer recur (0 inner checks/branches) + Pi V3D non-precomp S_126 guards.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v72";
+// v74 Wave 17B: S_126 HW-FP32 LSTM emitGateFinalize/SIGMOID/preGate (1.93x vs Wave 15B) + Wave 15B 32x32x16 conv1d restored.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v74";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
