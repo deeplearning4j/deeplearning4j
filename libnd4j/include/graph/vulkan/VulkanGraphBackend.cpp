@@ -122,6 +122,26 @@ bool isRawBufferCopySlot(const kernelspec::DeviceProfile& device, const GraphBac
 // segment records on: the slot's registered device profile (its placement, or
 // the caller's current device when unplaced), which must be that device, then
 // the central dispatcher. On success `devices` holds each slot's profile.
+std::string resolveRecordingDevices(NativeSlot* slots, int start, int end, int deviceId,
+                                    std::vector<kernelspec::DeviceProfile>& devices) {
+  ensureVulkanKernelLaneMetadata();
+  devices.assign(static_cast<size_t>(end - start + 1), kernelspec::DeviceProfile{});
+  for (int slotIndex = start; slotIndex <= end; ++slotIndex) {
+    const NativeSlot& slot = slots[slotIndex];
+    if (!slotRecordsDeviceWork(slot)) continue;
+    kernelspec::DeviceProfile& device = devices[static_cast<size_t>(slotIndex - start)];
+    std::string reason = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, slot.targetDeviceId, device);
+    if (reason.empty() && device.ordinal != deviceId) {
+      reason = "the slot is placed on Vulkan device " + std::to_string(device.ordinal) +
+               " but its segment records on device " + std::to_string(deviceId);
+    }
+    if (!reason.empty()) {
+      return "slot " + std::to_string(slotIndex) + " op '" + slot.ident.opName + "': " + reason;
+    }
+  }
+  return "";
+}
+
 std::string admitOnRecordingDevice(const GraphBackendRequest& request, NativeSlot* slots, int start, int end,
                                    int deviceId, std::vector<kernelspec::DeviceProfile>& devices) {
   ensureVulkanKernelLaneMetadata();
@@ -499,8 +519,12 @@ Status replaySegment(const GraphBackendRequest& request, GraphSegment& seg, Nati
   reRecorded = false;
   auto rerecord = [&](const char* why) -> Status {
     std::vector<kernelspec::DeviceProfile> devices;
+    // The segment was already admitted; skip the redundant full
+    // kernelLaneSlotRejection pass and validate device profiles only.
+    // recordSegment -> recordOp still runs full dispatchSlot/dispatchStages
+    // admission on every slot and rejects cleanly if any dynamic extent fails.
     const std::string rejection =
-        admitOnRecordingDevice(request, slots, seg.def.startSlot, seg.def.endSlot, deviceId, devices);
+        resolveRecordingDevices(slots, seg.def.startSlot, seg.def.endSlot, deviceId, devices);
     if (!rejection.empty()) {
       return publishFailure(seg, std::string(why) + ": vulkan_segment_contains_unrecordable_op: " + rejection,
                             Status::KERNEL_FAILURE);

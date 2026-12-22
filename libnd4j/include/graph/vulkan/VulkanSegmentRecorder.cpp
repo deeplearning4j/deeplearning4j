@@ -182,6 +182,54 @@ CanonicalCandidateCache& canonicalCandidateCache() {
   return *cache;
 }
 
+// Cache the immutable (describedDispatch, carried, dispatch, stages, kernel)
+// bundle of VulkanSegmentRecorder::recordOp keyed by exact encoded SlotDescriptor
+// + compilation policy + oracleStamp. Eliminates redundant dispatchSlot /
+// vulkanCarrierDescriptorFromDispatch / dispatchStages / dispatchKernelOf work
+// (and deep struct copies) across identical dynamic-shape ops in Piper flow /
+// HiFi-GAN blocks and Kokoro/Piper rerecords.
+struct CachedRecordOpDispatch {
+  kernelspec::RowDispatch describedDispatch;
+  kernelspec::SlotDescriptor carried;
+  kernelspec::RowDispatch dispatch;
+  bool hasStagesAndKernel = false;
+  kernelspec::KernelStages stages;
+  kernelspec::DispatchKernel kernel;
+};
+
+constexpr size_t kMaxRecordOpDispatchCacheEntries = 4096u;
+
+struct RecordOpDispatchCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::shared_ptr<const CachedRecordOpDispatch>> entries;
+};
+
+RecordOpDispatchCache& recordOpDispatchCache() {
+  static auto* cache = new RecordOpDispatchCache();
+  return *cache;
+}
+
+// Per-active-recorder thread-local fast index for O(1) DataBuffer->binding lookup
+// and shared zero-offset operand offset table on single-use eager captures.
+struct RecorderFastState {
+  const VulkanSegmentRecorder* recorder = nullptr;
+  size_t indexedBindings = 0;
+  std::unordered_map<const DataBuffer*, size_t> bindingIndexByBuffer;
+  int zeroOffsetStagedIndex = -1;
+};
+
+thread_local RecorderFastState tlsRecorderFastState;
+
+void clearRecorderFastStateIfMatch(const VulkanSegmentRecorder* rec) {
+  if (tlsRecorderFastState.recorder == rec) {
+    tlsRecorderFastState.recorder = nullptr;
+    tlsRecorderFastState.indexedBindings = 0;
+    tlsRecorderFastState.bindingIndexByBuffer.clear();
+    tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+  }
+}
+
 struct RecorderPhaseTimingStats {
   const VulkanSegmentRecorder* recorder = nullptr;
   int ops = 0;
@@ -360,6 +408,7 @@ bool VulkanSegmentRecorder::bufferAddressPreference() {
 VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
+  clearRecorderFastStateIfMatch(this);
   if (evidencePublication_ != nullptr) evidencePublication_->release();
   if (handle_ == nullptr) return;
   VkDevice dev = handle_->getDevice();
@@ -2173,52 +2222,103 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // Compute dispatchSlot(described) once and reuse it for vulkanCarrierDescriptor,
   // RuntimeConsumer, ProgramEvidence, and (when carried preserves all dispatch
   // inputs) `dispatch` itself instead of running dispatchSlot 4-5 times.
-  const kernelspec::RowDispatch describedDispatch = kernelspec::dispatchSlot(described);
-  const kernelspec::SlotDescriptor carried = vulkanCarrierDescriptorFromDispatch(described, describedDispatch);
-  const bool carriedPreservesDispatch = [&]() -> bool {
-    if (!describedDispatch.hasProgram()) return false;
-    if (carried.opName == "fused_elementwise_chain") return false;
-    if (carried.iArgs != described.iArgs || carried.tArgs != described.tArgs ||
-        carried.bArgs != described.bArgs || carried.dArgs != described.dArgs ||
-        carried.sameInputViews != described.sameInputViews) {
-      return false;
-    }
-    if (carried.inputs.size() != described.inputs.size() ||
-        carried.outputs.size() != described.outputs.size()) {
-      return false;
-    }
-    if (carried.optionalOutputs != described.optionalOutputs) {
-      if (!carried.optionalOutputs.empty() ||
-          !std::all_of(described.optionalOutputs.begin(), described.optionalOutputs.end(),
-                       [](uint8_t v) { return v == 0; })) {
-        return false;
+  bool canCacheRecordDispatch =
+      described.resolvedRow == nullptr && described.rejection.empty() &&
+      described.opName != "fused_elementwise_chain";
+  if (canCacheRecordDispatch) {
+    size_t totalValues = 0;
+    for (const auto& opIn : described.inputs) {
+      totalValues += opIn.values.size();
+      if (totalValues > 64u) {
+        canCacheRecordDispatch = false;
+        break;
       }
     }
-    for (size_t i = 0; i < described.inputs.size(); ++i) {
-      const auto& a = described.inputs[i];
-      const auto& b = carried.inputs[i];
-      if (a.type != b.type || a.order != b.order ||
-          a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
-          a.shape != b.shape || a.strides != b.strides) {
-        return false;
-      }
-      if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
-        return false;
-      }
-    }
-    for (size_t o = 0; o < described.outputs.size(); ++o) {
-      const auto& a = described.outputs[o];
-      const auto& b = carried.outputs[o];
-      if (a.type != b.type || a.order != b.order || a.shape != b.shape || a.strides != b.strides) {
-        return false;
-      }
-    }
-    return true;
-  }();
-  kernelspec::RowDispatch dispatch = carriedPreservesDispatch ? describedDispatch : kernelspec::dispatchSlot(carried);
-  if (carriedPreservesDispatch) {
-    dispatch.slot = carried;
   }
+  std::string dispatchCacheKey;
+  uint64_t dispatchOracleStamp = 0;
+  std::shared_ptr<const CachedRecordOpDispatch> cachedRecordDispatch;
+  if (canCacheRecordDispatch) {
+    dispatchCacheKey = vulkanEncodeSlotDescriptor(described);
+    dispatchCacheKey.push_back('|');
+    dispatchCacheKey.push_back(described.compilation.runtimeCompilationAllowed ? '1' : '0');
+    if (!described.compilation.runtimeArtifactDirectory.empty()) {
+      dispatchCacheKey.push_back('|');
+      dispatchCacheKey.append(described.compilation.runtimeArtifactDirectory);
+    }
+    if (!described.compilation.artifactOutputDirectory.empty()) {
+      dispatchCacheKey.push_back('|');
+      dispatchCacheKey.append(described.compilation.artifactOutputDirectory);
+    }
+    dispatchOracleStamp = kernelspec::emissionOracleStamp();
+    auto& dCache = recordOpDispatchCache();
+    std::lock_guard<std::mutex> lock(dCache.mutex);
+    if (dCache.oracleStamp != dispatchOracleStamp) {
+      dCache.entries.clear();
+      dCache.oracleStamp = dispatchOracleStamp;
+    } else {
+      auto it = dCache.entries.find(dispatchCacheKey);
+      if (it != dCache.entries.end()) cachedRecordDispatch = it->second;
+    }
+  }
+  std::shared_ptr<CachedRecordOpDispatch> freshRecordDispatch;
+  if (!cachedRecordDispatch) {
+    freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
+    freshRecordDispatch->describedDispatch = kernelspec::dispatchSlot(described);
+    freshRecordDispatch->carried =
+        vulkanCarrierDescriptorFromDispatch(described, freshRecordDispatch->describedDispatch);
+    const auto& dd = freshRecordDispatch->describedDispatch;
+    const auto& cd = freshRecordDispatch->carried;
+    const bool carriedPreservesDispatch = [&]() -> bool {
+      if (!dd.hasProgram()) return false;
+      if (cd.opName == "fused_elementwise_chain") return false;
+      if (cd.iArgs != described.iArgs || cd.tArgs != described.tArgs ||
+          cd.bArgs != described.bArgs || cd.dArgs != described.dArgs ||
+          cd.sameInputViews != described.sameInputViews) {
+        return false;
+      }
+      if (cd.inputs.size() != described.inputs.size() ||
+          cd.outputs.size() != described.outputs.size()) {
+        return false;
+      }
+      if (cd.optionalOutputs != described.optionalOutputs) {
+        if (!cd.optionalOutputs.empty() ||
+            !std::all_of(described.optionalOutputs.begin(), described.optionalOutputs.end(),
+                         [](uint8_t v) { return v == 0; })) {
+          return false;
+        }
+      }
+      for (size_t i = 0; i < described.inputs.size(); ++i) {
+        const auto& a = described.inputs[i];
+        const auto& b = cd.inputs[i];
+        if (a.type != b.type || a.order != b.order ||
+            a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
+            a.shape != b.shape || a.strides != b.strides) {
+          return false;
+        }
+        if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
+          return false;
+        }
+      }
+      for (size_t o = 0; o < described.outputs.size(); ++o) {
+        const auto& a = described.outputs[o];
+        const auto& b = cd.outputs[o];
+        if (a.type != b.type || a.order != b.order || a.shape != b.shape || a.strides != b.strides) {
+          return false;
+        }
+      }
+      return true;
+    }();
+    freshRecordDispatch->dispatch = carriedPreservesDispatch ? dd : kernelspec::dispatchSlot(cd);
+    if (carriedPreservesDispatch) {
+      freshRecordDispatch->dispatch.slot = cd;
+    }
+  }
+  const CachedRecordOpDispatch& activeRecordDispatch =
+      cachedRecordDispatch ? *cachedRecordDispatch : *freshRecordDispatch;
+  const kernelspec::RowDispatch& describedDispatch = activeRecordDispatch.describedDispatch;
+  const kernelspec::SlotDescriptor& carried = activeRecordDispatch.carried;
+  const kernelspec::RowDispatch& dispatch = activeRecordDispatch.dispatch;
   // A pure storage transport (layoutRawBytes rows: bitcast, linear_copy) is
   // resolved to explicit DataBuffer bytes by its shared contract
   // (LayoutStorageAction::BUFFER_BYTES, describeLayoutBufferCopy). It is a
@@ -2458,12 +2558,32 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   int64_t stftBlockSize = 0;
   const bool fusedStft =
       planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
-  kernelspec::KernelStages stages;
-  if (!fusedStft) {
-    stages = kernelspec::dispatchStages(dispatch, tables.traits(tables.accessor));
-    if (!stages.ok()) return reject(stages.rejection);
+  kernelspec::KernelStages localStages;
+  kernelspec::DispatchKernel localKernel;
+  const bool useCachedStagesAndKernel =
+      !fusedStft && cachedRecordDispatch != nullptr && cachedRecordDispatch->hasStagesAndKernel;
+  if (!useCachedStagesAndKernel) {
+    if (!fusedStft) {
+      localStages = kernelspec::dispatchStages(dispatch, tables.traits(tables.accessor));
+      if (!localStages.ok()) return reject(localStages.rejection);
+    }
+    localKernel = kernelspec::dispatchKernelOf(dispatch);
+    if (canCacheRecordDispatch && freshRecordDispatch != nullptr && !fusedStft) {
+      freshRecordDispatch->stages = localStages;
+      freshRecordDispatch->kernel = localKernel;
+      freshRecordDispatch->hasStagesAndKernel = true;
+      auto& dCache = recordOpDispatchCache();
+      std::lock_guard<std::mutex> lock(dCache.mutex);
+      if (dCache.oracleStamp == dispatchOracleStamp) {
+        if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
+        dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+      }
+    }
   }
-  const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(dispatch);
+  const kernelspec::KernelStages& stages =
+      useCachedStagesAndKernel ? cachedRecordDispatch->stages : localStages;
+  const kernelspec::DispatchKernel& kernel =
+      useCachedStagesAndKernel ? cachedRecordDispatch->kernel : localKernel;
   const size_t stateCount = dispatch.runtimeState.size();
   // The kernel status record (DispatchKernel::statusRecordInput) follows the runtime state.
   const size_t recordCount = kernel.statusRecordInput >= 0 ? 1 : 0;
@@ -2547,9 +2667,20 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   const auto tAfterDispatch = timingDiag ? RecClock::now() : RecClock::time_point{};
   auto findBinding = [&](NDArray* array) -> OperandBinding* {
     if (array == nullptr || array->dataBuffer() == nullptr) return nullptr;
-    for (auto& existing : bindings_)
-      if (existing.dataBuffer == array->dataBuffer()) return &existing;
-    return nullptr;
+    if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size()) {
+      tlsRecorderFastState.recorder = this;
+      tlsRecorderFastState.indexedBindings = 0;
+      tlsRecorderFastState.bindingIndexByBuffer.clear();
+      tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+    }
+    while (tlsRecorderFastState.indexedBindings < bindings_.size()) {
+      const size_t idx = tlsRecorderFastState.indexedBindings++;
+      if (bindings_[idx].dataBuffer != nullptr) {
+        tlsRecorderFastState.bindingIndexByBuffer.emplace(bindings_[idx].dataBuffer, idx);
+      }
+    }
+    auto it = tlsRecorderFastState.bindingIndexByBuffer.find(array->dataBuffer());
+    return it != tlsRecorderFastState.bindingIndexByBuffer.end() ? &bindings_[it->second] : nullptr;
   };
   const auto elementOf = [&](sd::DataType type) { return std::string(vulkanStorageElementType(type)); };
 
@@ -2861,17 +2992,44 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // replay, so a KV-cache slice whose offset moves every decode step is never
   // a reason to recompile.
   const std::string offsetTableType = mlirContiguousMemrefBody({static_cast<LongType>(arguments.size())}, "i64");
-  std::vector<uint8_t> offsetTableBytes(arguments.size() * sizeof(int64_t), 0);
+  bool allZeroOffsets = true;
   for (size_t a = 0; a < argumentOffsetSources.size(); ++a) {
-    const int64_t value = static_cast<int64_t>(argumentOffsetSources[a].currentElementOffset);
-    std::memcpy(offsetTableBytes.data() + a * sizeof(int64_t), &value, sizeof(int64_t));
+    if (argumentOffsetSources[a].currentElementOffset != 0) {
+      allZeroOffsets = false;
+      break;
+    }
   }
-  const int offsetTableIndex = allocateStagedBuffer(std::move(offsetTableBytes));
-  if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
-  OperandOffsetTable offsetTable;
-  offsetTable.stagedBufferIndex = static_cast<size_t>(offsetTableIndex);
-  offsetTable.sources = std::move(argumentOffsetSources);
-  offsetTables_.push_back(std::move(offsetTable));
+  int offsetTableIndex = -1;
+  constexpr size_t kSharedZeroOffsetSlots = 32u;
+  if (vulkanIsEagerCaptureHint() && allZeroOffsets && arguments.size() <= kSharedZeroOffsetSlots) {
+    if (tlsRecorderFastState.recorder != this) {
+      tlsRecorderFastState.recorder = this;
+      tlsRecorderFastState.indexedBindings = 0;
+      tlsRecorderFastState.bindingIndexByBuffer.clear();
+      tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+    }
+    if (tlsRecorderFastState.zeroOffsetStagedIndex < 0 ||
+        static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) >= stagedBuffers_.size()) {
+      std::vector<uint8_t> sharedZeroBytes(kSharedZeroOffsetSlots * sizeof(int64_t), 0);
+      tlsRecorderFastState.zeroOffsetStagedIndex = allocateStagedBuffer(std::move(sharedZeroBytes));
+    }
+    offsetTableIndex = tlsRecorderFastState.zeroOffsetStagedIndex;
+    if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
+  } else {
+    std::vector<uint8_t> offsetTableBytes(arguments.size() * sizeof(int64_t), 0);
+    if (!allZeroOffsets) {
+      for (size_t a = 0; a < argumentOffsetSources.size(); ++a) {
+        const int64_t value = static_cast<int64_t>(argumentOffsetSources[a].currentElementOffset);
+        std::memcpy(offsetTableBytes.data() + a * sizeof(int64_t), &value, sizeof(int64_t));
+      }
+    }
+    offsetTableIndex = allocateStagedBuffer(std::move(offsetTableBytes));
+    if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
+    OperandOffsetTable offsetTable;
+    offsetTable.stagedBufferIndex = static_cast<size_t>(offsetTableIndex);
+    offsetTable.sources = std::move(argumentOffsetSources);
+    offsetTables_.push_back(std::move(offsetTable));
+  }
 
   int stftParamsStagedIndex = -1;
   if (fusedStft) {
