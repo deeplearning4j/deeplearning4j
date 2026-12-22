@@ -561,11 +561,24 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
                                    LongType pH, LongType pW, LongType dH, LongType dW,
                                    int wFormat) {
   if (wFormat < 0 || wFormat > 2) return false;
-  if (!depthwiseIsDenseC_(input) || !depthwiseIsDenseC_(weights) || !depthwiseIsDenseC_(output)) return false;
+  if (!depthwiseIsDenseC_(input) || !depthwiseIsDenseC_(output)) return false;
+  if (weights == nullptr || weights->isEmpty() || weights->hasPaddedBuffer() || weights->rankOf() != 4 ||
+      weights->dataBuffer() == nullptr || weights->dataBuffer()->primary() == nullptr) {
+    return false;
+  }
+  const int khAxis = (wFormat == 0) ? 0 : (wFormat == 1 ? 2 : 1);
+  const int kwAxis = (wFormat == 0) ? 1 : (wFormat == 1 ? 3 : 2);
+  const int icAxis = (wFormat == 0) ? 2 : (wFormat == 1 ? 1 : 3);
+  const int mcAxis = (wFormat == 0) ? 3 : 0;
+  const LongType wStrKh = weights->strideAt(khAxis);
+  const LongType wStrKw = weights->strideAt(kwAxis);
+  const LongType wStrIc = weights->strideAt(icAxis);
+  const LongType wStrMc = weights->strideAt(mcAxis);
+  if (wStrKh < 0 || wStrKw < 0 || wStrIc < 0 || wStrMc < 0) return false;
   if (bias != nullptr && (!depthwiseIsDenseC_(bias) || bias->lengthOf() != oC)) return false;
 
   const T* inPtr = input->bufferAsT<T>();
-  const T* wPtr = weights->bufferAsT<T>();
+  const T* wPtr = static_cast<const T*>(weights->bufferWithOffset(0));
   const T* bPtr = bias != nullptr ? bias->bufferAsT<T>() : nullptr;
   T* outPtr = output->bufferAsT<T>();
 
@@ -574,41 +587,47 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
   const LongType totalOutCh = bS * oC;
   const LongType totalWork = totalOutCh * outSpatial * kH * kW;
 
-  if (kH == 1 && iH == 1 && oH == 1 && pH == 0 && sH == 1) {
-    // 1D NCHW depthwise conv (e.g. TTS/audio conv1d groups==channels): zero-alloc cache-hot inner loop.
-    const LongType wTapStride = (wFormat == 0) ? (iC * mC) : (wFormat == 1 ? 1 : iC);
+  const bool is1dAlongW = (kH == 1 && iH == 1 && oH == 1 && pH == 0 && sH == 1);
+  const bool is1dAlongH = (!is1dAlongW && kW == 1 && iW == 1 && oW == 1 && pW == 0 && sW == 1);
+  if (is1dAlongW || is1dAlongH) {
+    // 1D NCHW depthwise conv (both [bS, C, 1, L] and [bS, C, L, 1], dense or permuted-view weights):
+    // zero-alloc cache-hot AVX2/NEON inner loop.
+    const LongType inL = is1dAlongW ? iW : iH;
+    const LongType outL = is1dAlongW ? oW : oH;
+    const LongType kL = is1dAlongW ? kW : kH;
+    const LongType sL = is1dAlongW ? sW : sH;
+    const LongType pL = is1dAlongW ? pW : pH;
+    const LongType dL = is1dAlongW ? dW : dH;
+    const LongType wTapStride = is1dAlongW ? wStrKw : wStrKh;
     depthwiseRunSpinOrParallel_(totalOutCh, totalWork, [&](LongType chStart, LongType chEnd) {
       for (LongType bo = chStart; bo < chEnd; ++bo) {
         const LongType b = bo / oC;
         const LongType oc = bo - b * oC;
         const LongType ic = oc / mC;
         const LongType m = oc - ic * mC;
-        const T* inRow = inPtr + (b * iC + ic) * iW;
-        T* outRow = outPtr + bo * oW;
+        const T* inRow = inPtr + (b * iC + ic) * inL;
+        T* outRow = outPtr + bo * outL;
         const T biasVal = bPtr != nullptr ? bPtr[oc] : static_cast<T>(0);
-        const LongType wBase = (wFormat == 0)
-            ? (ic * mC + m)
-            : (wFormat == 1 ? ((m * iC + ic) * kW) : (m * kW * iC + ic));
-        const T* wCh = wPtr + wBase;
+        const T* wCh = wPtr + ic * wStrIc + m * wStrMc;
 
-        // Compute interior [owStart, owEnd) where all kW taps are guaranteed in-bounds.
-        const LongType maxSpan = (kW - 1) * dW;
-        LongType owInteriorStart = (pW > 0) ? ((pW + sW - 1) / sW) : 0;
-        if (owInteriorStart > oW) owInteriorStart = oW;
+        // Compute interior [owStart, owEnd) where all kL taps are guaranteed in-bounds.
+        const LongType maxSpan = (kL - 1) * dL;
+        LongType owInteriorStart = (pL > 0) ? ((pL + sL - 1) / sL) : 0;
+        if (owInteriorStart > outL) owInteriorStart = outL;
         LongType owInteriorEnd = 0;
-        if (iW > maxSpan) {
-          const LongType maxIw0 = iW - 1 - maxSpan;
-          owInteriorEnd = (maxIw0 + pW >= 0) ? ((maxIw0 + pW) / sW + 1) : 0;
-          if (owInteriorEnd > oW) owInteriorEnd = oW;
+        if (inL > maxSpan) {
+          const LongType maxIw0 = inL - 1 - maxSpan;
+          owInteriorEnd = (maxIw0 + pL >= 0) ? ((maxIw0 + pL) / sL + 1) : 0;
+          if (owInteriorEnd > outL) owInteriorEnd = outL;
         }
         if (owInteriorEnd < owInteriorStart) owInteriorEnd = owInteriorStart;
 
         auto evalBoundary = [&](LongType ow) {
           T acc = biasVal;
-          const LongType iw0 = ow * sW - pW;
-          for (LongType kw = 0; kw < kW; ++kw) {
-            const LongType iw = iw0 + kw * dW;
-            if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(iW)) {
+          const LongType iw0 = ow * sL - pL;
+          for (LongType kw = 0; kw < kL; ++kw) {
+            const LongType iw = iw0 + kw * dL;
+            if (static_cast<uint64_t>(iw) < static_cast<uint64_t>(inL)) {
               acc += inRow[iw] * wCh[kw * wTapStride];
             }
           }
@@ -617,27 +636,27 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
 
         for (LongType ow = 0; ow < owInteriorStart; ++ow) evalBoundary(ow);
         if (owInteriorStart < owInteriorEnd) {
-          if (sW == 1) {
+          if (sL == 1) {
             bool ranSimd = false;
             if constexpr (std::is_same<T, float>::value) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
               if (depthwiseHasAvx2_()) {
                 depthwise1dInteriorS1Avx2F32_(inRow, wCh, outRow, owInteriorStart, owInteriorEnd,
-                                              kW, pW, dW, wTapStride, biasVal);
+                                              kL, pL, dL, wTapStride, biasVal);
                 ranSimd = true;
               }
 #elif defined(__aarch64__)
               depthwise1dInteriorS1NeonF32_(inRow, wCh, outRow, owInteriorStart, owInteriorEnd,
-                                            kW, pW, dW, wTapStride, biasVal);
+                                            kL, pL, dL, wTapStride, biasVal);
               ranSimd = true;
 #endif
             }
             if (!ranSimd) {
               // Initialize interior output with bias then accumulate per tap so inner loop over ow vectorizes cleanly.
               for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
-              for (LongType kw = 0; kw < kW; ++kw) {
+              for (LongType kw = 0; kw < kL; ++kw) {
                 const T wv = wCh[kw * wTapStride];
-                const T* src = inRow + (owInteriorStart - pW + kw * dW);
+                const T* src = inRow + (owInteriorStart - pL + kw * dL);
                 T* dst = outRow + owInteriorStart;
                 const LongType len = owInteriorEnd - owInteriorStart;
                 for (LongType j = 0; j < len; ++j) {
@@ -647,16 +666,16 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
             }
           } else {
             for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) outRow[ow] = biasVal;
-            for (LongType kw = 0; kw < kW; ++kw) {
+            for (LongType kw = 0; kw < kL; ++kw) {
               const T wv = wCh[kw * wTapStride];
-              const LongType offset = kw * dW - pW;
+              const LongType offset = kw * dL - pL;
               for (LongType ow = owInteriorStart; ow < owInteriorEnd; ++ow) {
-                outRow[ow] += inRow[ow * sW + offset] * wv;
+                outRow[ow] += inRow[ow * sL + offset] * wv;
               }
             }
           }
         }
-        for (LongType ow = owInteriorEnd; ow < oW; ++ow) evalBoundary(ow);
+        for (LongType ow = owInteriorEnd; ow < outL; ++ow) evalBoundary(ow);
       }
     });
     return true;
@@ -672,6 +691,7 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
       const T* inPlane = inPtr + (b * iC + ic) * inSpatial;
       T* outPlane = outPtr + bo * outSpatial;
       const T biasVal = bPtr != nullptr ? bPtr[oc] : static_cast<T>(0);
+      const T* wChBase = wPtr + ic * wStrIc + m * wStrMc;
 
       for (LongType oh = 0; oh < oH; ++oh) {
         T* outRow = outPlane + oh * oW;
@@ -681,12 +701,9 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
           const LongType ih = ih0 + kh * dH;
           if (static_cast<uint64_t>(ih) >= static_cast<uint64_t>(iH)) continue;
           const T* inRow = inPlane + ih * iW;
+          const T* wKhBase = wChBase + kh * wStrKh;
           for (LongType kw = 0; kw < kW; ++kw) {
-            const LongType wIdx = (wFormat == 0)
-                ? (((kh * kW + kw) * iC + ic) * mC + m)
-                : (wFormat == 1 ? (((m * iC + ic) * kH + kh) * kW + kw)
-                                : (((m * kH + kh) * kW + kw) * iC + ic));
-            const T wv = wPtr[wIdx];
+            const T wv = wKhBase[kw * wStrKw];
             const LongType offset = kw * dW - pW;
             if (sW == 1) {
               const LongType owStart = std::max<LongType>(0, -offset);

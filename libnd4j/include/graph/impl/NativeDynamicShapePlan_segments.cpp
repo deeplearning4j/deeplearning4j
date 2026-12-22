@@ -3212,6 +3212,71 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
     dst[i] = rf;
   }
 }
+
+static __attribute__((target("avx2"))) void sbsMinMaxF32Avx2_(
+    const float* x, sd::LongType s, sd::LongType e, float& outMin, float& outMax, bool& outHasNan) {
+  __m256 vmin0 = _mm256_set1_ps(x[s]);
+  __m256 vmax0 = vmin0;
+  __m256 vmin1 = vmin0;
+  __m256 vmax1 = vmin0;
+  __m256 vnan = _mm256_setzero_ps();
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 a = _mm256_loadu_ps(x + i);
+    const __m256 b = _mm256_loadu_ps(x + i + 8);
+    vnan = _mm256_or_ps(vnan, _mm256_or_ps(_mm256_cmp_ps(a, a, _CMP_UNORD_Q), _mm256_cmp_ps(b, b, _CMP_UNORD_Q)));
+    vmin0 = _mm256_min_ps(vmin0, a);
+    vmax0 = _mm256_max_ps(vmax0, a);
+    vmin1 = _mm256_min_ps(vmin1, b);
+    vmax1 = _mm256_max_ps(vmax1, b);
+  }
+  vmin0 = _mm256_min_ps(vmin0, vmin1);
+  vmax0 = _mm256_max_ps(vmax0, vmax1);
+  for (; i + 8 <= e; i += 8) {
+    const __m256 a = _mm256_loadu_ps(x + i);
+    vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(a, a, _CMP_UNORD_Q));
+    vmin0 = _mm256_min_ps(vmin0, a);
+    vmax0 = _mm256_max_ps(vmax0, a);
+  }
+  bool hasNan = (_mm256_movemask_ps(vnan) != 0);
+  alignas(32) float minBuf[8];
+  alignas(32) float maxBuf[8];
+  _mm256_store_ps(minBuf, vmin0);
+  _mm256_store_ps(maxBuf, vmax0);
+  float mn = minBuf[0], mx = maxBuf[0];
+  for (int k = 1; k < 8; ++k) {
+    if (minBuf[k] < mn) mn = minBuf[k];
+    if (maxBuf[k] > mx) mx = maxBuf[k];
+  }
+  for (; i < e; ++i) {
+    const float v = x[i];
+    if (std::isnan(v)) {
+      hasNan = true;
+    } else {
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+  }
+  outMin = mn;
+  outMax = mx;
+  outHasNan = hasNan;
+}
+
+static __attribute__((target("avx2"))) void sbsFusedDivRoundAvx2_(
+    const float* x, float* dst, sd::LongType s, sd::LongType e, float divScale) {
+  const __m256 vDiv = _mm256_set1_ps(divScale);
+  sd::LongType i = s;
+  for (; i + 16 <= e; i += 16) {
+    const __m256 r0 = sbsRoundAwayZeroAvx2_(_mm256_div_ps(_mm256_loadu_ps(x + i), vDiv));
+    const __m256 r1 = sbsRoundAwayZeroAvx2_(_mm256_div_ps(_mm256_loadu_ps(x + i + 8), vDiv));
+    _mm256_storeu_ps(dst + i, r0);
+    _mm256_storeu_ps(dst + i + 8, r1);
+  }
+  for (; i + 8 <= e; i += 8) {
+    _mm256_storeu_ps(dst + i, sbsRoundAwayZeroAvx2_(_mm256_div_ps(_mm256_loadu_ps(x + i), vDiv)));
+  }
+  for (; i < e; ++i) dst[i] = std::roundf(x[i] / divScale);
+}
 #endif
 
 static void sbsRunScalarBinOpF32(const float* x, float scalar, float* z, sd::LongType len, SbsScalarBinOp op) {
@@ -3847,6 +3912,185 @@ static void sbsRunFusedRoundI32F32Mul(
     }
   }
   runLastRows(0, outer);
+}
+
+static void sbsRunMinMaxF32(const float* x, sd::LongType len, float& outMin, float& outMax) {
+  if (len <= 0) {
+    outMin = 0.0f;
+    outMax = 0.0f;
+    return;
+  }
+  auto runRange = [&](sd::LongType s, sd::LongType e, float& rMin, float& rMax, bool& rNan) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool useAvx2 = __builtin_cpu_supports("avx2");
+    if (useAvx2 && (e - s) >= 16) {
+      sbsMinMaxF32Avx2_(x, s, e, rMin, rMax, rNan);
+      return;
+    }
+#elif defined(__aarch64__)
+    if ((e - s) >= 8) {
+      float32x4_t vmin0 = vdupq_n_f32(x[s]);
+      float32x4_t vmax0 = vmin0;
+      float32x4_t vmin1 = vmin0;
+      float32x4_t vmax1 = vmin0;
+      uint32x4_t vnan = vdupq_n_u32(0u);
+      sd::LongType i = s;
+      for (; i + 8 <= e; i += 8) {
+        const float32x4_t a = vld1q_f32(x + i);
+        const float32x4_t b = vld1q_f32(x + i + 4);
+        vnan = vorrq_u32(vnan, vorrq_u32(vmvnq_u32(vceqq_f32(a, a)), vmvnq_u32(vceqq_f32(b, b))));
+        vmin0 = vminq_f32(vmin0, a);
+        vmax0 = vmaxq_f32(vmax0, a);
+        vmin1 = vminq_f32(vmin1, b);
+        vmax1 = vmaxq_f32(vmax1, b);
+      }
+      vmin0 = vminq_f32(vmin0, vmin1);
+      vmax0 = vmaxq_f32(vmax0, vmax1);
+      for (; i + 4 <= e; i += 4) {
+        const float32x4_t a = vld1q_f32(x + i);
+        vnan = vorrq_u32(vnan, vmvnq_u32(vceqq_f32(a, a)));
+        vmin0 = vminq_f32(vmin0, a);
+        vmax0 = vmaxq_f32(vmax0, a);
+      }
+      bool hasNan = (vmaxvq_u32(vnan) != 0u);
+      float mn = vminvq_f32(vmin0);
+      float mx = vmaxvq_f32(vmax0);
+      for (; i < e; ++i) {
+        const float v = x[i];
+        if (std::isnan(v)) {
+          hasNan = true;
+        } else {
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
+      }
+      rMin = mn;
+      rMax = mx;
+      rNan = hasNan;
+      return;
+    }
+#endif
+    float mn = x[s], mx = x[s];
+    bool hasNan = std::isnan(mn);
+    for (sd::LongType i = s + 1; i < e; ++i) {
+      const float v = x[i];
+      if (std::isnan(v)) {
+        hasNan = true;
+      } else {
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+    }
+    rMin = mn;
+    rMax = mx;
+    rNan = hasNan;
+  };
+
+  bool anyNan = false;
+  float gMin = x[0], gMax = x[0];
+  if (len >= 32768) {
+    const int maxT = std::min(16, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
+    if (nTasks >= 2) {
+      float pMin[16];
+      float pMax[16];
+      bool pNan[16];
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+        float* pMin;
+        float* pMax;
+        bool* pNan;
+      } ctx{&runRange, len, nTasks, pMin, pMax, pNan};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        (*c->fn)(s, e, c->pMin[tid], c->pMax[tid], c->pNan[tid]);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) {
+        gMin = pMin[0];
+        gMax = pMax[0];
+        anyNan = pNan[0];
+        for (int t = 1; t < nTasks; ++t) {
+          if (pNan[t]) anyNan = true;
+          if (pMin[t] < gMin) gMin = pMin[t];
+          if (pMax[t] > gMax) gMax = pMax[t];
+        }
+        if (anyNan) {
+          // Exact first-NaN-bits propagation (INC-513fe7ccf87b).
+          for (sd::LongType i = 0; i < len; ++i) {
+            if (std::isnan(x[i])) {
+              outMin = x[i];
+              outMax = x[i];
+              return;
+            }
+          }
+        }
+        outMin = gMin;
+        outMax = gMax;
+        return;
+      }
+    }
+  }
+  runRange(0, len, gMin, gMax, anyNan);
+  if (anyNan) {
+    for (sd::LongType i = 0; i < len; ++i) {
+      if (std::isnan(x[i])) {
+        outMin = x[i];
+        outMax = x[i];
+        return;
+      }
+    }
+  }
+  outMin = gMin;
+  outMax = gMax;
+}
+
+static void sbsRunFusedDivRoundF32(const float* x, float* dst, sd::LongType len, float divScale) {
+  if (len <= 0) return;
+  auto runRange = [&](sd::LongType s, sd::LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool useAvx2 = __builtin_cpu_supports("avx2");
+    if (useAvx2 && (e - s) >= 8) {
+      sbsFusedDivRoundAvx2_(x, dst, s, e, divScale);
+      return;
+    }
+#elif defined(__aarch64__)
+    const float32x4_t vDiv = vdupq_n_f32(divScale);
+    sd::LongType i = s;
+    for (; i + 8 <= e; i += 8) {
+      vst1q_f32(dst + i, vrndaq_f32(vdivq_f32(vld1q_f32(x + i), vDiv)));
+      vst1q_f32(dst + i + 4, vrndaq_f32(vdivq_f32(vld1q_f32(x + i + 4), vDiv)));
+    }
+    for (; i + 4 <= e; i += 4) {
+      vst1q_f32(dst + i, vrndaq_f32(vdivq_f32(vld1q_f32(x + i), vDiv)));
+    }
+    for (; i < e; ++i) dst[i] = std::roundf(x[i] / divScale);
+    return;
+#endif
+    for (sd::LongType i = s; i < e; ++i) dst[i] = std::roundf(x[i] / divScale);
+  };
+  if (len >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, len / 16384));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runRange)* fn;
+        sd::LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+        const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+        if (s < e) (*c->fn)(s, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, len);
 }
 
 }  // namespace
@@ -8436,7 +8680,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
           x->dataType() == DataType::FLOAT32 && w->dataType() == DataType::FLOAT32 &&
           !x->hasPaddedBuffer() && !w->hasPaddedBuffer() &&
           x->rankOf() == 4 && w->rankOf() == 4 &&
-          w->ordering() == 'c' && shape::isDenseRowMajor(w->shapeInfo()) &&
+          (isNCHW ? (w->strideAt(0) >= 0 && w->strideAt(1) >= 0 && w->strideAt(2) >= 0 && w->strideAt(3) >= 0)
+                  : (w->ordering() == 'c' && shape::isDenseRowMajor(w->shapeInfo()))) &&
           (b == nullptr || (!b->isEmpty() && b->dataType() == DataType::FLOAT32 &&
                             b->dataBuffer() != nullptr && b->dataBuffer()->primary() != nullptr &&
                             !b->hasPaddedBuffer() && b->ordering() == 'c' && shape::isDenseRowMajor(b->shapeInfo())))) {
@@ -14883,8 +15128,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsXwPlusB = (firstOp == "xw_plus_b");
     const bool startIsDivide = (firstOp == "divide");
     const bool startIsRound = (firstOp == "round");
+    const bool startIsReduceMax = (firstOp == "reduce_max");
+    const bool startIsReduceMin = (firstOp == "reduce_min");
     if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv &&
-        !startIsTanh && !startIsSigmoid && !startIsXwPlusB && !startIsDivide && !startIsRound) {
+        !startIsTanh && !startIsSigmoid && !startIsXwPlusB && !startIsDivide && !startIsRound &&
+        !startIsReduceMax && !startIsReduceMin) {
       return false;
     }
 
@@ -14916,7 +15164,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return !sl.fusedChain.isFusedChainHead && !sl.fusedChain.isFusedChainTail;
     };
 
-    if (startIsAdd || startIsDivide || startIsRound) {
+    if (startIsAdd || startIsDivide || startIsRound || startIsReduceMax || startIsReduceMin) {
       if (slots_[sStart].fusedChain.isFusedChainTail ||
           !slotFusableAllowInternalChain(sStart) || !slotFusableAllowInternalChain(sStart + 1)) {
         return false;
@@ -14963,6 +15211,264 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           ++tlUseCache.useCount[static_cast<size_t>(rsi)];
         }
       }
+    }
+
+    // ── Pattern H: DynamicQuantizeLinear prefix (10 slots) ──
+    // {reduce_max(x)->maximum(.,0), reduce_min(x)->minimum(.,0)} -> subtract(qMax, qMin) ->
+    // multiply|divide(., cFactor) -> equals(., 0) -> Where(cond, 1, scale) -> divide(x, divScale) -> round(.)
+    // Collapses 2 full-tensor reduction scans + 6 scalar ops + divide+round into ONE single-pass
+    // AVX2/NEON minmax + scalar scale/divScale + L2/L3-hot divide+round pass.
+    if (startIsReduceMax || startIsReduceMin) {
+      if (maxContig < 10 || sStart + 9 > seg.def.endSlot) return false;
+      auto resolveSrc = [&](int src) -> NDArray* {
+        return (src < 0)
+                   ? ((-(src + 1) < numExt) ? externalArrays[-(src + 1)] : nullptr)
+                   : ((src < totalOutputSlots_) ? outputSlots_[src] : nullptr);
+      };
+      auto chainFitsWindow = [&](int sEnd) -> bool {
+        for (int k = sStart; k <= sEnd; ++k) {
+          if (!slotFusableAllowInternalChain(k)) return false;
+          if (slots_[k].fusedChain.isFusedChainHead &&
+              k + slots_[k].fusedChain.fusedChainLength - 1 > sEnd) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (!chainFitsWindow(sStart + 9)) return false;
+      if (sStart + 10 <= seg.def.endSlot && slots_[sStart + 10].fusedChain.isFusedChainTail) return false;
+
+      NativeSlot& s0 = slots_[sStart];
+      NativeSlot& s1 = slots_[sStart + 1];
+      NativeSlot& s2 = slots_[sStart + 2];
+      NativeSlot& s3 = slots_[sStart + 3];
+      NativeSlot& s4 = slots_[sStart + 4];
+      NativeSlot& s5 = slots_[sStart + 5];
+      NativeSlot& s6 = slots_[sStart + 6];
+      NativeSlot& s7 = slots_[sStart + 7];
+      NativeSlot& s8 = slots_[sStart + 8];
+      NativeSlot& s9 = slots_[sStart + 9];
+
+      auto isWholeReduce = [](const NativeSlot& sl, const char* op) -> bool {
+        return sl.ident.opName == op && sl.wiring.numInputs == 1 &&
+               sl.args.numIArgs == 0 && sl.args.numTArgs == 0 && sl.args.numDArgs == 0 &&
+               (sl.args.numBArgs == 0 || (sl.args.numBArgs == 1 && sl.args.bArgs != nullptr && !sl.args.bArgs[0]));
+      };
+      auto isPlainBin = [](const NativeSlot& sl, const char* op) -> bool {
+        return sl.ident.opName == op && sl.wiring.numInputs == 2 &&
+               sl.args.numIArgs == 0 && sl.args.numTArgs == 0 && sl.args.numDArgs == 0;
+      };
+
+      const bool maxFirst = startIsReduceMax;
+      if (maxFirst) {
+        if (!isWholeReduce(s0, "reduce_max") || !isPlainBin(s1, "maximum") ||
+            !isWholeReduce(s2, "reduce_min") || !isPlainBin(s3, "minimum")) {
+          return false;
+        }
+      } else {
+        if (!isWholeReduce(s0, "reduce_min") || !isPlainBin(s1, "minimum") ||
+            !isWholeReduce(s2, "reduce_max") || !isPlainBin(s3, "maximum")) {
+          return false;
+        }
+      }
+      const bool s5IsMul = isPlainBin(s5, "multiply");
+      const bool s5IsDiv = (!s5IsMul && isPlainBin(s5, "divide"));
+      if (!isPlainBin(s4, "subtract") || (!s5IsMul && !s5IsDiv) || !isPlainBin(s6, "equals") ||
+          (s7.ident.opName != "Where" && s7.ident.opName != "where") || s7.wiring.numInputs != 3 ||
+          s7.args.numIArgs != 0 || s7.args.numTArgs != 0 || s7.args.numDArgs != 0 ||
+          !isPlainBin(s8, "divide") || s9.ident.opName != "round" || s9.wiring.numInputs != 1 ||
+          s9.args.numIArgs != 0 || s9.args.numTArgs != 0 || s9.args.numDArgs != 0) {
+        return false;
+      }
+
+      const int xSrc = s0.wiring.inputSourceIndices[0];
+      if (s2.wiring.inputSourceIndices[0] != xSrc || s8.wiring.inputSourceIndices[0] != xSrc) return false;
+
+      const int o0 = s0.wiring.outputSlotIndices[0];
+      const int o1 = s1.wiring.outputSlotIndices[0];
+      const int o2 = s2.wiring.outputSlotIndices[0];
+      const int o3 = s3.wiring.outputSlotIndices[0];
+      const int o4 = s4.wiring.outputSlotIndices[0];
+      const int o5 = s5.wiring.outputSlotIndices[0];
+      const int o6 = s6.wiring.outputSlotIndices[0];
+      const int o7 = s7.wiring.outputSlotIndices[0];
+      const int o8 = s8.wiring.outputSlotIndices[0];
+      const int o9 = s9.wiring.outputSlotIndices[0];
+      if (o0 < 0 || o0 >= totalOutputSlots_ || o1 < 0 || o1 >= totalOutputSlots_ ||
+          o2 < 0 || o2 >= totalOutputSlots_ || o3 < 0 || o3 >= totalOutputSlots_ ||
+          o4 < 0 || o4 >= totalOutputSlots_ || o5 < 0 || o5 >= totalOutputSlots_ ||
+          o6 < 0 || o6 >= totalOutputSlots_ || o7 < 0 || o7 >= totalOutputSlots_ ||
+          o8 < 0 || o8 >= totalOutputSlots_ || o9 < 0 || o9 >= totalOutputSlots_) {
+        return false;
+      }
+
+      const int oQMax = maxFirst ? o1 : o3;
+      const int oQMin = maxFirst ? o3 : o1;
+      const int qMinSlotIdx = maxFirst ? (sStart + 3) : (sStart + 1);
+      if (tlUseCache.useCount[static_cast<size_t>(o0)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(o2)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(oQMax)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(o4)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(o6)] != 1 ||
+          tlUseCache.useCount[static_cast<size_t>(o8)] != 1) {
+        return false;
+      }
+
+      if ((s1.wiring.inputSourceIndices[0] != o0 && s1.wiring.inputSourceIndices[1] != o0) ||
+          (s3.wiring.inputSourceIndices[0] != o2 && s3.wiring.inputSourceIndices[1] != o2) ||
+          s4.wiring.inputSourceIndices[0] != oQMax || s4.wiring.inputSourceIndices[1] != oQMin ||
+          (s5IsMul ? (s5.wiring.inputSourceIndices[0] != o4 && s5.wiring.inputSourceIndices[1] != o4)
+                   : (s5.wiring.inputSourceIndices[0] != o4)) ||
+          (s6.wiring.inputSourceIndices[0] != o5 && s6.wiring.inputSourceIndices[1] != o5) ||
+          s7.wiring.inputSourceIndices[0] != o6 || s7.wiring.inputSourceIndices[2] != o5 ||
+          s8.wiring.inputSourceIndices[1] != o7 || s9.wiring.inputSourceIndices[0] != o8) {
+        return false;
+      }
+
+      const int c1Src = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
+      const int c3Src = (s3.wiring.inputSourceIndices[0] == o2) ? s3.wiring.inputSourceIndices[1] : s3.wiring.inputSourceIndices[0];
+      const int c5Src = (s5.wiring.inputSourceIndices[0] == o4) ? s5.wiring.inputSourceIndices[1] : s5.wiring.inputSourceIndices[0];
+      const int c6Src = (s6.wiring.inputSourceIndices[0] == o5) ? s6.wiring.inputSourceIndices[1] : s6.wiring.inputSourceIndices[0];
+      const int c7Src = s7.wiring.inputSourceIndices[1];
+
+      auto isInternalOut = [&](int src) -> bool {
+        return src == o0 || src == o1 || src == o2 || src == o3 || src == o4 ||
+               src == o5 || src == o6 || src == o7 || src == o8 || src == o9;
+      };
+      if (isInternalOut(c1Src) || isInternalOut(c3Src) || isInternalOut(c5Src) ||
+          isInternalOut(c6Src) || isInternalOut(c7Src)) {
+        return false;
+      }
+
+      NDArray* xArr = resolveSrc(xSrc);
+      NDArray* c1Arr = resolveSrc(c1Src);
+      NDArray* c3Arr = resolveSrc(c3Src);
+      NDArray* c5Arr = resolveSrc(c5Src);
+      NDArray* c6Arr = resolveSrc(c6Src);
+      NDArray* c7Arr = resolveSrc(c7Src);
+      auto isRank0F32 = [](NDArray* a) -> bool {
+        return a != nullptr && !a->isEmpty() && a->dataType() == DataType::FLOAT32 &&
+               a->rankOf() == 0 && a->lengthOf() == 1 &&
+               a->dataBuffer() != nullptr && a->dataBuffer()->primary() != nullptr;
+      };
+      if (xArr == nullptr || xArr->isEmpty() || xArr->dataType() != DataType::FLOAT32 ||
+          xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
+          xArr->hasPaddedBuffer() || !shape::isDenseRowMajor(xArr->shapeInfo()) ||
+          xArr->rankOf() < 1 || xArr->rankOf() > SD_MAX_RANK ||
+          !isRank0F32(c1Arr) || !isRank0F32(c3Arr) || !isRank0F32(c5Arr) ||
+          !isRank0F32(c6Arr) || !isRank0F32(c7Arr)) {
+        return false;
+      }
+
+      const float cZeroMax = *static_cast<const float*>(maxFirst ? c1Arr->bufferWithOffset(0) : c3Arr->bufferWithOffset(0));
+      const float cZeroMin = *static_cast<const float*>(maxFirst ? c3Arr->bufferWithOffset(0) : c1Arr->bufferWithOffset(0));
+      const float cFactor = *static_cast<const float*>(c5Arr->bufferWithOffset(0));
+      const float cEqZero = *static_cast<const float*>(c6Arr->bufferWithOffset(0));
+      const float cTrueVal = *static_cast<const float*>(c7Arr->bufferWithOffset(0));
+
+      NDArray* outArr = outputSlots_[o9];
+      if (outArr != nullptr) {
+        const bool ownWritable =
+            !outArr->isView() &&
+            (slotOwnership_ == nullptr ||
+             slotOwnership_[o9].ownership == BufferOwnership::SLOT_OWNED ||
+             slotOwnership_[o9].ownership == BufferOwnership::WORKSPACE);
+        if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+            outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+            !outArr->isSameShape(xArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const int rank = xArr->rankOf();
+        LongType dims[SD_MAX_RANK];
+        for (int d = 0; d < rank; ++d) dims[d] = xArr->sizeAt(d);
+        const LongType* wantShape =
+            ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, dims);
+        if (wantShape == nullptr) return false;
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (outArr == nullptr) {
+          outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(o9, outArr, "sbs-fused-dyn-quant-minmax-div-round");
+        if (s9.shapeCache.cachedOutputShapes.empty()) s9.shapeCache.cachedOutputShapes.push_back(wantShape);
+        else s9.shapeCache.cachedOutputShapes[0] = wantShape;
+        if (contextPool_[sStart + 9] != nullptr) contextPool_[sStart + 9]->setOutputArray(0, outArr);
+        if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, o9);
+          auto& info = slotOwnership_[o9];
+          info.deviceId = outArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = outArr->dataBuffer();
+        }
+      }
+      if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
+          outArr->dataBuffer() == xArr->dataBuffer()) {
+        return false;
+      }
+
+      auto writeRank0ScalarF32 = [&](int slotIdx, int outSi, float val) -> bool {
+        NDArray* arr = outputSlots_[outSi];
+        if (arr != nullptr) {
+          const bool ownWritable =
+              !arr->isView() &&
+              (slotOwnership_ == nullptr ||
+               slotOwnership_[outSi].ownership == BufferOwnership::SLOT_OWNED ||
+               slotOwnership_[outSi].ownership == BufferOwnership::WORKSPACE);
+          if (!ownWritable || arr->isEmpty() || arr->dataType() != DataType::FLOAT32 ||
+              arr->rankOf() != 0 || arr->lengthOf() != 1 ||
+              arr->dataBuffer() == nullptr || arr->dataBuffer()->primary() == nullptr) {
+            return false;
+          }
+        } else {
+          const LongType* scShape = ConstantShapeHelper::getInstance().scalarShapeInfo(DataType::FLOAT32);
+          if (scShape == nullptr) return false;
+          arr = new NDArray(const_cast<LongType*>(scShape), true, LaunchContext::defaultContext(), false);
+          writeOutputSlot(outSi, arr, "sbs-fused-dyn-quant-scalar");
+          NativeSlot& slS = slots_[slotIdx];
+          if (slS.shapeCache.cachedOutputShapes.empty()) slS.shapeCache.cachedOutputShapes.push_back(scShape);
+          else slS.shapeCache.cachedOutputShapes[0] = scShape;
+          if (contextPool_[slotIdx] != nullptr) contextPool_[slotIdx]->setOutputArray(0, arr);
+          if (slotOwnership_ != nullptr && arr->dataBuffer() != nullptr) {
+            resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, outSi);
+            auto& info = slotOwnership_[outSi];
+            info.deviceId = arr->dataBuffer()->deviceId();
+            info.ownership = BufferOwnership::SLOT_OWNED;
+            info.parentSlotIdx = -1;
+            info.dataBuffer = arr->dataBuffer();
+          }
+        }
+        *static_cast<float*>(arr->bufferWithOffset(0)) = val;
+        arr->tickWriteHost();
+        dirtySlotGenerations_[outSi] = currentDirtyGeneration_;
+        return true;
+      };
+
+      const float* xp = static_cast<const float*>(xArr->bufferWithOffset(0));
+      float xMin = 0.0f, xMax = 0.0f;
+      sbsRunMinMaxF32(xp, xArr->lengthOf(), xMin, xMax);
+      const float qMax = std::isnan(xMax) ? xMax : (std::isnan(cZeroMax) ? cZeroMax : (xMax > cZeroMax ? xMax : cZeroMax));
+      const float qMin = std::isnan(xMin) ? xMin : (std::isnan(cZeroMin) ? cZeroMin : (xMin < cZeroMin ? xMin : cZeroMin));
+      const float range = qMax - qMin;
+      const float scale = s5IsMul ? (range * cFactor) : (range / cFactor);
+      const bool isZeroScale = (scale == cEqZero);
+      const float divScale = isZeroScale ? cTrueVal : scale;
+
+      if (!writeRank0ScalarF32(qMinSlotIdx, oQMin, qMin) ||
+          !writeRank0ScalarF32(sStart + 5, o5, scale) ||
+          !writeRank0ScalarF32(sStart + 7, o7, divScale)) {
+        return false;
+      }
+
+      sbsRunFusedDivRoundF32(xp, static_cast<float*>(outArr->bufferWithOffset(0)), xArr->lengthOf(), divScale);
+      outArr->tickWriteHost();
+      dirtySlotGenerations_[o9] = currentDirtyGeneration_;
+      for (int k = sStart; k <= sStart + 9; ++k) slots_[k].bumpGeneration();
+      *outConsumed = 10;
+      if (outLabel != nullptr) *outLabel = "fused:dyn_quant_minmax_div_round";
+      return true;
     }
 
     // ── Pattern F: DynamicQuantizeLinear (+ optional ConvInteger/MatMulInteger dequant shift) ──
@@ -17921,7 +18427,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
           if (call->commands != nullptr && myCmdIdx + 1 < call->commands->size()) {
             int maxConvContig = 1;
-            const size_t convCap = std::min<size_t>(8, call->commands->size() - myCmdIdx);
+            const size_t convCap = std::min<size_t>(10, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < convCap; ++k) {
               const auto& c = (*call->commands)[myCmdIdx + k];
               if (c.type != FunctionalReplayCommandType::EXECUTE_SLOT ||
@@ -18470,7 +18976,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     int consumedConv = 0;
     const int maxConvAvail = seg.def.endSlot - stepIdx + 1;
     if (maxConvAvail >= 2 &&
-        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 8), &consumedConv, &sbsFusedConvTag) &&
+        tryRunSbsFusedConv1dEpilogue(stepIdx, std::min(maxConvAvail, 10), &consumedConv, &sbsFusedConvTag) &&
         consumedConv >= 2) {
       for (int k = 0; k < consumedConv; ++k) {
         if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
