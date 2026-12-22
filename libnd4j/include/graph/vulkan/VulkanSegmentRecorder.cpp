@@ -106,6 +106,20 @@ SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
                                        int64_t& outGridX,
                                        int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanTiledGemm(const kernelspec::RowDispatch& d,
+                                       const kernelspec::KernelStages& stages,
+                                       size_t stageIndex,
+                                       const kernelspec::DeviceProfile& device,
+                                       int64_t& outGridX,
+                                       int64_t& outBlockSize);
+
+SD_LIB_HIDDEN bool planVulkanTiledGemmRange(const std::vector<kernelspec::RowDispatch>& members,
+                                            const kernelspec::DispatchRangePlan& rangePlan,
+                                            const kernelspec::KernelStages& matmulStages,
+                                            const kernelspec::DeviceProfile& device,
+                                            int64_t& outGridX,
+                                            int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -2563,10 +2577,41 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     const bool carriedPreservesDispatch = [&]() -> bool {
       if (!dd.hasProgram()) return false;
       if (cd.opName == "fused_elementwise_chain") return false;
-      if (cd.iArgs != described.iArgs || cd.tArgs != described.tArgs ||
-          cd.bArgs != described.bArgs || cd.dArgs != described.dArgs ||
+      if (cd.bArgs != described.bArgs || cd.dArgs != described.dArgs ||
           cd.sameInputViews != described.sameInputViews) {
         return false;
+      }
+      if (cd.iArgs != described.iArgs) {
+        // Non-temporal CONVOLUTION with SHAPE_TABLE only scrubs runtime size/pad/dilation iArgs
+        // to their narrow/wide class (0 stays 0, >=1 becomes 1); admission, stages, kernel, and
+        // runtimeState layout are invariant, avoiding a redundant 2nd dispatchSlot(cd) call.
+        bool hasShapeTable = false;
+        if (dd.kind == kernelspec::RowProgramKind::CONVOLUTION &&
+            dd.convolution.supported() && !dd.convolution.temporalHistory &&
+            cd.iArgs.size() == described.iArgs.size()) {
+          for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
+            if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::SHAPE_TABLE) {
+              hasShapeTable = true;
+              break;
+            }
+          }
+        }
+        if (!hasShapeTable) return false;
+      }
+      if (cd.tArgs != described.tArgs) {
+        // MAP with BOUND_WORDS only scrubs runtime scalar tArgs to {0.0, 1.0, ...}; live values
+        // flow through runtimeStateBytes(describedDispatch), so dispatch metadata is invariant.
+        bool hasBoundWords = false;
+        if (dd.kind == kernelspec::RowProgramKind::MAP &&
+            cd.tArgs.size() == described.tArgs.size()) {
+          for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
+            if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::BOUND_WORDS) {
+              hasBoundWords = true;
+              break;
+            }
+          }
+        }
+        if (!hasBoundWords) return false;
       }
       if (cd.inputs.size() != described.inputs.size() ||
           cd.outputs.size() != described.outputs.size()) {
@@ -3697,9 +3742,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     VulkanCoalescedMatmulPlan coalescedPlan;
     VulkanGatedDeltaRulePlan gdrPlan;
     VulkanFusedRopePlan ropePlan;
+    int64_t tiledGemmGridX = 0;
+    int64_t tiledGemmBlockSize = 0;
     if (planVulkanCoalescedMatmul(dispatch, stages, s, device, coalescedPlan)) {
       schedule.gridX = coalescedPlan.gridX;
       schedule.blockSize = coalescedPlan.blockSize;
+    } else if (planVulkanTiledGemm(dispatch, stages, s, device, tiledGemmGridX, tiledGemmBlockSize)) {
+      schedule.gridX = tiledGemmGridX;
+      schedule.blockSize = tiledGemmBlockSize;
     } else if (planVulkanGatedDeltaRule(dispatch, stages, s, device, gdrPlan)) {
       schedule.gridX = gdrPlan.gridX;
       schedule.blockSize = gdrPlan.blockSize;
@@ -4269,11 +4319,16 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     const VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
     int64_t dispatchGridX = schedule.gridX;
     if (s == 0 && members.size() == 2 && members[0].kind == kernelspec::RowProgramKind::MATMUL &&
-        members[0].slot.opName == "matmul") {
+        (members[0].slot.opName == "matmul" || members[0].slot.opName == "xw_plus_b")) {
       const kernelspec::KernelStages mStages = kernelspec::dispatchStages(members[0], tables.traits(tables.accessor));
       VulkanCoalescedMatmulPlan coalescedPlan;
-      if (planVulkanCoalescedMatmulRange(members, plan, mStages, device, coalescedPlan)) {
+      int64_t tiledGemmGridX = 0;
+      int64_t tiledGemmBlockSize = 0;
+      if (members[0].slot.opName == "matmul" &&
+          planVulkanCoalescedMatmulRange(members, plan, mStages, device, coalescedPlan)) {
         dispatchGridX = coalescedPlan.gridX;
+      } else if (planVulkanTiledGemmRange(members, plan, mStages, device, tiledGemmGridX, tiledGemmBlockSize)) {
+        dispatchGridX = tiledGemmGridX;
       }
     }
     if (stage.rows < 1 || dispatchGridX < 1 || dispatchGridX > static_cast<int64_t>(UINT32_MAX))
