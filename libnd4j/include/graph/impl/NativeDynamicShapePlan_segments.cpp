@@ -90,6 +90,12 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+
+namespace sd {
+namespace graph {
+bool isPlanPureConstantSeeded(const NativeDynamicShapePlan* plan);
+}  // namespace graph
+}  // namespace sd
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
@@ -13788,6 +13794,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // segment can contain hundreds of ops, and zeroing every future output at
   // segment entry can clobber buffers still visible through earlier views.
 
+  const bool hasSeededPureConstants = isPlanPureConstantSeeded(this);
+
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   // Dynamic intermediate reclamation nulls outputSlots_[si] and deletes or
   // LIFO-pools uncolored buffers after last use. For capturable EMULATED_REPLAY
@@ -19756,6 +19764,31 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           stepIdx++;
           continue;
         }
+      }
+    }
+
+    // ── Seeded pure-constant fast skip (exec=0 across sibling shape plans) ────
+    if (hasSeededPureConstants && slot.frozenConstantSlot()) {
+      if (slot.deadFrozenIntermediate) {
+        stepIdx++;
+        continue;
+      }
+      bool allPopulated = true;
+      for (int o = 0; o < slot.wiring.numOutputs; o++) {
+        int si = slot.wiring.outputSlotIndices[o];
+        if (si >= 0 && si < totalOutputSlots_) {
+          NDArray* arr = outputSlots_[si];
+          if (arr == nullptr || arr->dataBuffer() == nullptr || arr->dataBuffer()->isClosed() ||
+              (!arr->isEmpty() && arr->dataBuffer()->primary() == nullptr &&
+               arr->dataBuffer()->special() == nullptr)) {
+            allPopulated = false;
+            break;
+          }
+        }
+      }
+      if (allPopulated) {
+        stepIdx++;
+        continue;
       }
     }
 

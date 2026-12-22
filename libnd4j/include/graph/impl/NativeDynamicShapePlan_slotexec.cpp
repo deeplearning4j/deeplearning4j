@@ -36,6 +36,7 @@
 #include <graph/DspHashUtils.h>
 #include <graph/FrozenConstantBufferRegistry.h>
 #include <atomic>
+#include <list>
 #include <mutex>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspAnalysisUtils.h>
@@ -164,6 +165,444 @@ bool isSealedFrozenConstantBuffer(const sd::DataBuffer* db, uint64_t contentGen)
   return it != reg.byBuffer.end() && it->second.refCount > 0 && !it->second.conflict &&
          it->second.contentGen == contentGen;
 }
+
+// ── Cross-plan shared pure-constant output store (CPU) ─────────────────────
+// Dynamic-shape models (e.g. Kokoro-82M INT8, Piper VITS) execute hundreds of
+// shape-independent pure-constant ops (INT8/UINT8 weight dequantization,
+// WeightNorm, LSTM weight packing) on exec=0 of EVERY new shape-bucket plan.
+// Sharing the surviving boundary outputs across plans of the same
+// (cacheOwner, planContentHash, outputSetHash) eliminates both the redundant
+// weight preprocessing (~50ms+) and duplicate packed-weight cache misses
+// (~25-40ms + ~150-300MB RAM) whenever sentence/bucket shapes change.
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+namespace {
+
+struct PureConstExtRecord {
+  int extIdx = -1;
+  const sd::DataBuffer* db = nullptr;
+  uint64_t contentGen = 0;
+  const void* primary = nullptr;
+  const void* special = nullptr;
+  size_t lenInBytes = 0;
+  LongType offset = 0;
+  const LongType* shapeInfo = nullptr;
+};
+
+struct PureConstBoundaryEntry {
+  int slotIdx = -1;
+  int outOrdinal = -1;
+  int outputSlotIdx = -1;
+  NDArray* arr = nullptr;
+};
+
+struct SharedPureConstantSnapshot {
+  const void* cacheOwner = nullptr;
+  uint64_t planContentHash = 0;
+  uint64_t outputSetHash = 0;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  size_t ownedBytes = 0;
+  std::atomic<int> refCount{0};
+  std::vector<uint8_t> canSkipSlot;
+  std::vector<uint8_t> deadPureSlot;
+  std::vector<PureConstExtRecord> extRecords;
+  std::vector<PureConstBoundaryEntry> boundaries;
+  std::vector<NDArray*> viewArrays;
+  std::vector<NDArray*> ownedArrays;
+
+  ~SharedPureConstantSnapshot() {
+    clearSealedFrozenConstantBuffers(this);
+    // Always delete view wrappers before owning arrays (mirrors ~NativeDynamicShapePlan).
+    for (NDArray* v : viewArrays) {
+      delete v;
+    }
+    for (NDArray* o : ownedArrays) {
+      delete o;
+    }
+  }
+};
+
+struct PlanPureConstKey {
+  const void* cacheOwner = nullptr;
+  uint64_t planContentHash = 0;
+  uint64_t outputSetHash = 0;
+  bool operator==(const PlanPureConstKey& o) const {
+    return cacheOwner == o.cacheOwner && planContentHash == o.planContentHash &&
+           outputSetHash == o.outputSetHash;
+  }
+};
+
+struct PlanPureConstKeyHash {
+  size_t operator()(const PlanPureConstKey& k) const noexcept {
+    size_t h = std::hash<const void*>{}(k.cacheOwner);
+    h ^= std::hash<uint64_t>{}(k.planContentHash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.outputSetHash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+struct PureConstPlanAttachment {
+  SharedPureConstantSnapshot* snap = nullptr;
+  bool seeded = false;  // true if this plan was seeded from snap (skip pure slots on exec=0)
+};
+
+struct SharedPureConstantStore {
+  static constexpr size_t kMaxSnapshots = 8;
+  static constexpr size_t kMaxBytes = 512ULL * 1024ULL * 1024ULL;
+
+  std::mutex mu;
+  std::unordered_map<const NativeDynamicShapePlan*, PlanPureConstKey> planKeys;
+  std::unordered_map<const NativeDynamicShapePlan*, PureConstPlanAttachment> attachments;
+  std::list<std::pair<PlanPureConstKey, SharedPureConstantSnapshot*>> lru;
+  std::unordered_map<PlanPureConstKey,
+                     std::list<std::pair<PlanPureConstKey, SharedPureConstantSnapshot*>>::iterator,
+                     PlanPureConstKeyHash>
+      byKey;
+  size_t cachedBytes = 0;
+};
+
+SharedPureConstantStore& sharedPureConstantStore() {
+  static SharedPureConstantStore* store = new SharedPureConstantStore();
+  return *store;
+}
+
+std::atomic<size_t> g_seededPurePlanCount{0};
+
+void releaseSnapshotRefOutsideLock(SharedPureConstantSnapshot* snap) {
+  if (snap == nullptr) return;
+  if (snap->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    delete snap;
+  }
+}
+
+void dropCacheSnapshotLocked(SharedPureConstantStore& st,
+                             std::list<std::pair<PlanPureConstKey, SharedPureConstantSnapshot*>>::iterator it,
+                             std::vector<SharedPureConstantSnapshot*>& toRelease) {
+  SharedPureConstantSnapshot* snap = it->second;
+  if (snap != nullptr) {
+    if (st.cachedBytes >= snap->ownedBytes) {
+      st.cachedBytes -= snap->ownedBytes;
+    } else {
+      st.cachedBytes = 0;
+    }
+    toRelease.push_back(snap);
+  }
+  st.byKey.erase(it->first);
+  st.lru.erase(it);
+}
+
+void updateSeededCountLocked(const SharedPureConstantStore& st) {
+  size_t cnt = 0;
+  for (const auto& kv : st.attachments) {
+    if (kv.second.seeded && kv.second.snap != nullptr) cnt++;
+  }
+  g_seededPurePlanCount.store(cnt, std::memory_order_release);
+}
+
+}  // namespace
+
+void registerPlanPureConstantKey(const NativeDynamicShapePlan* plan, const void* cacheOwner,
+                                 uint64_t planContentHash, uint64_t outputSetHash) {
+  if (plan == nullptr || cacheOwner == nullptr || planContentHash == 0) return;
+  auto& st = sharedPureConstantStore();
+  std::lock_guard<std::mutex> lock(st.mu);
+  st.planKeys[plan] = PlanPureConstKey{cacheOwner, planContentHash, outputSetHash};
+}
+
+void evictPureConstantSnapshotsForCache(const void* cacheOwner) {
+  if (cacheOwner == nullptr) return;
+  std::vector<SharedPureConstantSnapshot*> toRelease;
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    for (auto it = st.lru.begin(); it != st.lru.end();) {
+      if (it->first.cacheOwner == cacheOwner) {
+        auto cur = it++;
+        dropCacheSnapshotLocked(st, cur, toRelease);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (auto* snap : toRelease) {
+    releaseSnapshotRefOutsideLock(snap);
+  }
+}
+
+bool isPlanPureConstantSeeded(const NativeDynamicShapePlan* plan) {
+  if (plan == nullptr || g_seededPurePlanCount.load(std::memory_order_acquire) == 0) return false;
+  auto& st = sharedPureConstantStore();
+  std::lock_guard<std::mutex> lock(st.mu);
+  auto it = st.attachments.find(plan);
+  return it != st.attachments.end() && it->second.seeded && it->second.snap != nullptr;
+}
+
+bool isPlanSeededPureConstantSlot(const NativeDynamicShapePlan* plan, int slotIdx, bool* outIsDead) {
+  if (outIsDead != nullptr) *outIsDead = false;
+  if (plan == nullptr || slotIdx < 0 || g_seededPurePlanCount.load(std::memory_order_acquire) == 0) return false;
+  auto& st = sharedPureConstantStore();
+  std::lock_guard<std::mutex> lock(st.mu);
+  auto it = st.attachments.find(plan);
+  if (it == st.attachments.end() || !it->second.seeded || it->second.snap == nullptr) return false;
+  const auto* snap = it->second.snap;
+  if (slotIdx >= snap->numSlots) return false;
+  if (!snap->canSkipSlot[static_cast<size_t>(slotIdx)]) return false;
+  if (outIsDead != nullptr) *outIsDead = snap->deadPureSlot[static_cast<size_t>(slotIdx)] != 0;
+  return true;
+}
+
+void detachPlanFromPureConstantStore(const NativeDynamicShapePlan* plan) {
+  if (plan == nullptr) return;
+  SharedPureConstantSnapshot* toRelease = nullptr;
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.planKeys.erase(plan);
+    auto it = st.attachments.find(plan);
+    if (it != st.attachments.end()) {
+      toRelease = it->second.snap;
+      st.attachments.erase(it);
+      updateSeededCountLocked(st);
+    }
+  }
+  releaseSnapshotRefOutsideLock(toRelease);
+}
+
+void unseedPlanPureConstants(const NativeDynamicShapePlan* plan, NativeSlot* slots, int numSlots,
+                             NDArray** outputSlots, int totalOutputSlots, SlotBufferInfo* slotOwnership,
+                             const std::unordered_set<NDArray*>& planOwnedArrays) {
+  if (plan == nullptr) return;
+  SharedPureConstantSnapshot* snap = nullptr;
+  bool wasSeeded = false;
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    auto it = st.attachments.find(plan);
+    if (it == st.attachments.end()) return;
+    snap = it->second.snap;
+    wasSeeded = it->second.seeded;
+    st.attachments.erase(it);
+    updateSeededCountLocked(st);
+  }
+  if (snap != nullptr) {
+    if (slots != nullptr && numSlots == snap->numSlots) {
+      for (int s = 0; s < numSlots; ++s) {
+        if (snap->canSkipSlot[static_cast<size_t>(s)]) {
+          if (wasSeeded) {
+            slots[s].slotPhase.unseal();
+            slots[s].deadFrozenIntermediate = false;
+            slots[s].frozenOutputPtrs.clear();
+          }
+        }
+      }
+    }
+    if (outputSlots != nullptr && totalOutputSlots == snap->totalOutputSlots) {
+      for (const auto& b : snap->boundaries) {
+        if (b.outputSlotIdx >= 0 && b.outputSlotIdx < totalOutputSlots &&
+            outputSlots[b.outputSlotIdx] == b.arr &&
+            planOwnedArrays.count(b.arr) == 0) {
+          outputSlots[b.outputSlotIdx] = nullptr;
+          if (slotOwnership != nullptr) {
+            slotOwnership[b.outputSlotIdx].reset();
+          }
+        }
+      }
+    }
+    releaseSnapshotRefOutsideLock(snap);
+  }
+}
+
+bool invalidatePlanPureConstantsIfExtUsed(const NativeDynamicShapePlan* plan, int extIdx, NativeSlot* slots,
+                                          int numSlots, NDArray** outputSlots, int totalOutputSlots,
+                                          SlotBufferInfo* slotOwnership,
+                                          const std::unordered_set<NDArray*>& planOwnedArrays) {
+  if (plan == nullptr || extIdx < 0) return false;
+  std::vector<SharedPureConstantSnapshot*> cacheReleases;
+  bool needUnseed = false;
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    auto keyIt = st.planKeys.find(plan);
+    if (keyIt != st.planKeys.end()) {
+      auto mapIt = st.byKey.find(keyIt->second);
+      if (mapIt != st.byKey.end() && mapIt->second->second != nullptr) {
+        const auto* cSnap = mapIt->second->second;
+        for (const auto& rec : cSnap->extRecords) {
+          if (rec.extIdx == extIdx) {
+            dropCacheSnapshotLocked(st, mapIt->second, cacheReleases);
+            break;
+          }
+        }
+      }
+    }
+    auto attIt = st.attachments.find(plan);
+    if (attIt != st.attachments.end() && attIt->second.snap != nullptr) {
+      for (const auto& rec : attIt->second.snap->extRecords) {
+        if (rec.extIdx == extIdx) {
+          needUnseed = true;
+          break;
+        }
+      }
+    }
+  }
+  for (auto* s : cacheReleases) {
+    releaseSnapshotRefOutsideLock(s);
+  }
+  if (needUnseed) {
+    unseedPlanPureConstants(plan, slots, numSlots, outputSlots, totalOutputSlots, slotOwnership, planOwnedArrays);
+    return true;
+  }
+  return false;
+}
+
+bool seedPlanPureConstantsFromStore(const NativeDynamicShapePlan* plan, NativeSlot* slots, int numSlots,
+                                    NDArray** outputSlots, int totalOutputSlots, SlotBufferInfo* slotOwnership,
+                                    Context** contextPool, uint32_t* dirtySlotGenerations,
+                                    uint32_t currentDirtyGeneration,
+                                    const std::vector<bool>& externalInputIsVariable,
+                                    const std::vector<bool>& externalInputWrittenInPlace,
+                                    NDArray** externalInputs, int numExternalInputs) {
+  if (plan == nullptr || slots == nullptr || outputSlots == nullptr || externalInputs == nullptr ||
+      numSlots <= 0 || totalOutputSlots <= 0 || numExternalInputs <= 0) {
+    return false;
+  }
+  SharedPureConstantSnapshot* snap = nullptr;
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (st.attachments.count(plan) != 0) return false;
+    auto keyIt = st.planKeys.find(plan);
+    if (keyIt == st.planKeys.end()) return false;
+    auto mapIt = st.byKey.find(keyIt->second);
+    if (mapIt == st.byKey.end()) return false;
+    if (mapIt->second != st.lru.begin()) {
+      st.lru.splice(st.lru.begin(), st.lru, mapIt->second);
+    }
+    snap = mapIt->second->second;
+    if (snap == nullptr || snap->numSlots != numSlots || snap->totalOutputSlots != totalOutputSlots) {
+      return false;
+    }
+    snap->refCount.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // Validate every constant external input used by the snapshot outside the mutex.
+  bool allValid = !snap->extRecords.empty() && !snap->boundaries.empty();
+  for (const auto& rec : snap->extRecords) {
+    if (!allValid) break;
+    if (rec.extIdx < 0 || rec.extIdx >= numExternalInputs) {
+      allValid = false;
+      break;
+    }
+    if ((rec.extIdx < static_cast<int>(externalInputIsVariable.size()) && externalInputIsVariable[rec.extIdx]) ||
+        (rec.extIdx < static_cast<int>(externalInputWrittenInPlace.size()) &&
+         externalInputWrittenInPlace[rec.extIdx])) {
+      allValid = false;
+      break;
+    }
+    NDArray* ext = externalInputs[rec.extIdx];
+    if (ext == nullptr || ext->shapeInfo() == nullptr) {
+      allValid = false;
+      break;
+    }
+    DataBuffer* db = ext->dataBuffer();
+    if (db == nullptr || db != rec.db || db->isClosed() || db->contentGeneration() != rec.contentGen ||
+        db->primary() != rec.primary || db->special() != rec.special ||
+        db->getLenInBytes() != rec.lenInBytes || ext->offset() != rec.offset ||
+        !shape::equalsStrict(ext->shapeInfo(), rec.shapeInfo)) {
+      allValid = false;
+      break;
+    }
+  }
+
+  // Also ensure every boundary array's buffer is still live.
+  for (const auto& b : snap->boundaries) {
+    if (!allValid) break;
+    if (b.slotIdx < 0 || b.slotIdx >= numSlots || b.outputSlotIdx < 0 || b.outputSlotIdx >= totalOutputSlots ||
+        b.arr == nullptr || b.arr->dataBuffer() == nullptr || b.arr->dataBuffer()->isClosed() ||
+        b.arr->shapeInfo() == nullptr) {
+      allValid = false;
+      break;
+    }
+  }
+
+  if (!allValid) {
+    releaseSnapshotRefOutsideLock(snap);
+    return false;
+  }
+
+  // Install snapshot boundaries and seal skipped pure-constant slots.
+  int skippedCount = 0;
+  for (int s = 0; s < numSlots; ++s) {
+    if (!snap->canSkipSlot[static_cast<size_t>(s)]) continue;
+    skippedCount++;
+    auto& sl = slots[s];
+    sl.slotPhase.seal(true);
+    sl.deadFrozenIntermediate = snap->deadPureSlot[static_cast<size_t>(s)] != 0;
+    if (!sl.deadFrozenIntermediate) {
+      sl.shapeCache.cachedOutputShapes.assign(static_cast<size_t>(sl.wiring.numOutputs), nullptr);
+      sl.frozenOutputPtrs.assign(static_cast<size_t>(sl.wiring.numOutputs), nullptr);
+    }
+  }
+  for (const auto& b : snap->boundaries) {
+    NDArray* arr = b.arr;
+    auto& sl = slots[b.slotIdx];
+    outputSlots[b.outputSlotIdx] = arr;
+    if (slotOwnership != nullptr) {
+      auto& info = slotOwnership[b.outputSlotIdx];
+      info.ownership =
+          ArrayOptions::isView(arr->shapeInfo()) ? BufferOwnership::VIEW_OF_WEIGHT : BufferOwnership::WEIGHT;
+      info.parentSlotIdx = -1;
+      info.viewRefCount = 0;
+      info.dataBuffer = arr->dataBuffer();
+      info.deviceId = arr->dataBuffer()->deviceId();
+    }
+    if (b.outOrdinal >= 0 && b.outOrdinal < static_cast<int>(sl.shapeCache.cachedOutputShapes.size())) {
+      sl.shapeCache.cachedOutputShapes[static_cast<size_t>(b.outOrdinal)] = arr->shapeInfo();
+    }
+    if (b.outOrdinal >= 0 && b.outOrdinal < static_cast<int>(sl.frozenOutputPtrs.size())) {
+      sl.frozenOutputPtrs[static_cast<size_t>(b.outOrdinal)] = arr->dataBuffer()->primary();
+    }
+    if (contextPool != nullptr && contextPool[b.slotIdx] != nullptr && b.outOrdinal >= 0) {
+      contextPool[b.slotIdx]->setOutputArray(b.outOrdinal, arr);
+    }
+    if (dirtySlotGenerations != nullptr) {
+      dirtySlotGenerations[b.outputSlotIdx] = currentDirtyGeneration;
+    }
+    sl.slotPhase.markShapeCached();
+  }
+
+  {
+    auto& st = sharedPureConstantStore();
+    std::lock_guard<std::mutex> lock(st.mu);
+    st.attachments[plan] = PureConstPlanAttachment{snap, true};
+    updateSeededCountLocked(st);
+  }
+  DSP_DIAG(MEMORY, "PURE_CONST_SEED: plan=%p skippedSlots=%d boundaryOutputs=%zu ownedMB=%.2f",
+           (const void*)plan, skippedCount, snap->boundaries.size(),
+           snap->ownedBytes / (1024.0 * 1024.0));
+  return true;
+}
+#else
+void registerPlanPureConstantKey(const NativeDynamicShapePlan*, const void*, uint64_t, uint64_t) {}
+void evictPureConstantSnapshotsForCache(const void*) {}
+bool isPlanPureConstantSeeded(const NativeDynamicShapePlan*) { return false; }
+bool isPlanSeededPureConstantSlot(const NativeDynamicShapePlan*, int, bool* outIsDead) {
+  if (outIsDead != nullptr) *outIsDead = false;
+  return false;
+}
+void detachPlanFromPureConstantStore(const NativeDynamicShapePlan*) {}
+void unseedPlanPureConstants(const NativeDynamicShapePlan*, NativeSlot*, int, NDArray**, int, SlotBufferInfo*,
+                             const std::unordered_set<NDArray*>&) {}
+bool invalidatePlanPureConstantsIfExtUsed(const NativeDynamicShapePlan*, int, NativeSlot*, int, NDArray**, int,
+                                          SlotBufferInfo*, const std::unordered_set<NDArray*>&) {
+  return false;
+}
+bool seedPlanPureConstantsFromStore(const NativeDynamicShapePlan*, NativeSlot*, int, NDArray**, int, SlotBufferInfo*,
+                                    Context**, uint32_t*, uint32_t, const std::vector<bool>&,
+                                    const std::vector<bool>&, NDArray**, int) {
+  return false;
+}
+#endif
 
 // Re-entrancy guard preventing mutual recursion between executeSlot's
 // VALUE_SHAPE_CACHE_FAST dispatch and executeSlotGapFast's fallback to executeSlot.
@@ -3002,6 +3441,19 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   for (int s = 0; s < numSlots_; s++) {
     auto& sl = slots_[s];
 
+    // Preserve dead internal pure-constant slots seeded from a sibling shape plan:
+    // their intermediate outputs were intentionally never materialized on this plan
+    // because no non-pure-constant op reads them.
+    {
+      bool seededDead = false;
+      if (foldingEnabled && isPlanSeededPureConstantSlot(this, s, &seededDead) && seededDead) {
+        sl.slotPhase.seal(true);
+        sl.deadFrozenIntermediate = true;
+        frozenConstCount++;
+        continue;
+      }
+    }
+
     // Check: do all output slot fingerprints prove stability?
     // dependsOnExternal[si] == true means a variable external is in the
     // transitive input chain (propagated topologically above). With folding
@@ -3390,6 +3842,359 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     }
     registerSealedFrozenConstantBuffers(this, sealedBuffers);
   }
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+  // ── Publish cross-plan pure-constant snapshot (CPU) ─────────────────────
+  // Any slot whose transitive inputs are strictly immutable non-variable
+  // external constants (never placeholders/variables, never shape-of-variable)
+  // produces bit-identical tensors across all shape buckets of the same plan.
+  // Transfer surviving boundary outputs into a refcounted SharedPureConstantSnapshot
+  // so sibling shape plans skip re-computing weight dequantization/packing AND
+  // get O(1) hits in OneDnnConv1dTapWeightCache / weight caches on exec=0.
+  if (foldingEnabled && frozenConstCount > 0 && !isPlanPureConstantSeeded(this) &&
+      slots_ != nullptr && outputSlots_ != nullptr && numSlots_ > 0 && totalOutputSlots_ > 0 &&
+      !externalInputIsVariable_.empty() && !lastExternalInputsCopy_.empty()) {
+    bool hasAnyVarExt = false;
+    for (bool v : externalInputIsVariable_) {
+      if (v) {
+        hasAnyVarExt = true;
+        break;
+      }
+    }
+    PlanPureConstKey planKey{};
+    bool hasPlanKey = false;
+    bool alreadyHasSnap = false;
+    if (hasAnyVarExt) {
+      auto& st = sharedPureConstantStore();
+      std::lock_guard<std::mutex> lock(st.mu);
+      auto keyIt = st.planKeys.find(this);
+      if (keyIt != st.planKeys.end()) {
+        planKey = keyIt->second;
+        hasPlanKey = true;
+        alreadyHasSnap = (st.byKey.find(planKey) != st.byKey.end()) || (st.attachments.count(this) != 0);
+      }
+    }
+    if (hasAnyVarExt && hasPlanKey && !alreadyHasSnap) {
+      // Pass 1 (forward): structural pure-constant dataflow (strictly no variable/placeholder
+      // externals and no shape-only bypass over variable inputs).
+      std::vector<uint8_t> canSkipSlot(static_cast<size_t>(numSlots_), 0);
+      std::vector<uint8_t> pureOut(static_cast<size_t>(totalOutputSlots_), 0);
+      for (int s = 0; s < numSlots_; ++s) {
+        const auto& sl = slots_[s];
+        const auto* desc = sl.ident.op != nullptr ? sl.ident.op->getOpDescriptor() : nullptr;
+        if (sl.wiring.numOutputs <= 0 || sl.flags.isDynamicShape || dynOutputSizeTainted[s] ||
+            sl.isListOp() || sl.cf.controlFlowType != CF_NONE ||
+            (desc != nullptr &&
+             (sl.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) ||
+              desc->mayWriteAnyInput(sl.wiring.numInputs, sl.args.iArgs, sl.args.numIArgs)))) {
+          continue;
+        }
+        bool allPure = (sl.wiring.numInputs > 0);
+        for (int i = 0; allPure && i < sl.wiring.numInputs; ++i) {
+          const int src = sl.wiring.inputSourceIndices[i];
+          if (src < 0) {
+            const int extIdx = -(src + 1);
+            if (extIdx < 0 || extIdx >= static_cast<int>(externalInputIsVariable_.size()) ||
+                externalInputIsVariable_[static_cast<size_t>(extIdx)] ||
+                (extIdx < static_cast<int>(externalInputWrittenInPlace_.size()) &&
+                 externalInputWrittenInPlace_[static_cast<size_t>(extIdx)]) ||
+                extIdx >= static_cast<int>(lastExternalInputsCopy_.size())) {
+              allPure = false;
+              break;
+            }
+            NDArray* ext = lastExternalInputsCopy_[static_cast<size_t>(extIdx)];
+            if (ext == nullptr || ext->shapeInfo() == nullptr || ext->dataBuffer() == nullptr ||
+                ext->dataBuffer()->isClosed()) {
+              allPure = false;
+              break;
+            }
+          } else if (src >= totalOutputSlots_ || !pureOut[static_cast<size_t>(src)]) {
+            allPure = false;
+            break;
+          }
+        }
+        if (allPure) {
+          canSkipSlot[static_cast<size_t>(s)] = 1;
+          for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+            const int si = sl.wiring.outputSlotIndices[o];
+            if (si >= 0 && si < totalOutputSlots_) pureOut[static_cast<size_t>(si)] = 1;
+          }
+        }
+      }
+
+      // Precompute transferable buffer ownership maps.
+      std::unordered_map<const DataBuffer*, int> extConstDbToIdx;
+      for (int ei = 0; ei < static_cast<int>(lastExternalInputsCopy_.size()); ++ei) {
+        if (ei < static_cast<int>(externalInputIsVariable_.size()) &&
+            externalInputIsVariable_[static_cast<size_t>(ei)]) {
+          continue;
+        }
+        if (ei < static_cast<int>(externalInputWrittenInPlace_.size()) &&
+            externalInputWrittenInPlace_[static_cast<size_t>(ei)]) {
+          continue;
+        }
+        NDArray* ext = lastExternalInputsCopy_[static_cast<size_t>(ei)];
+        if (ext != nullptr && ext->dataBuffer() != nullptr && !ext->dataBuffer()->isClosed()) {
+          extConstDbToIdx.emplace(ext->dataBuffer(), ei);
+        }
+      }
+      std::unordered_map<const DataBuffer*, NDArray*> planOwnedOwnerByDb;
+      for (NDArray* arr : planOwnedArrays_) {
+        if (arr != nullptr && arr->shapeInfo() != nullptr && !ArrayOptions::isView(arr->shapeInfo()) &&
+            arr->ownsDataBuffer() && arr->dataBuffer() != nullptr && !arr->dataBuffer()->isClosed()) {
+          planOwnedOwnerByDb.emplace(arr->dataBuffer(), arr);
+        }
+      }
+
+      // Pass 2 (reverse): exact maximal sound skippable prefix — any required boundary
+      // output that is not snapshot-valid unmarks its producer and propagates upward.
+      std::vector<uint8_t> neededByUnskipped(static_cast<size_t>(totalOutputSlots_), 0);
+      for (int reqSi : requestedOutputSlotSet) {
+        if (reqSi >= 0 && reqSi < totalOutputSlots_) neededByUnskipped[static_cast<size_t>(reqSi)] = 1;
+      }
+      auto isBoundaryOutputSnapshotValid = [&](const NativeSlot& sl, int si) -> bool {
+        if (!sl.frozenConstantSlot() || sl.deadFrozenIntermediate) return false;
+        if (si < 0 || si >= totalOutputSlots_) return false;
+        NDArray* arr = outputSlots_[si];
+        if (arr == nullptr || arr->shapeInfo() == nullptr || arr->dataBuffer() == nullptr ||
+            arr->dataBuffer()->isClosed()) {
+          return false;
+        }
+        DataBuffer* db = arr->dataBuffer();
+        if (!arr->isEmpty() && db->primary() == nullptr && db->special() == nullptr) {
+          return false;
+        }
+        if (transientStorage[static_cast<size_t>(si)] || reusedBuffers.count(db) != 0 ||
+            (colorMap_.isApplied() && si < colorMap_.totalSlots() && colorMap_.colorOf(si) >= 0)) {
+          return false;
+        }
+        if (requestedOutputSlotSet.count(si) > 0) {
+          // Keep user-requested outputs under normal plan ownership.
+          return false;
+        }
+        const bool isView = ArrayOptions::isView(arr->shapeInfo());
+        const bool inOwned = planOwnedArrays_.count(arr) > 0;
+        if (!isView) {
+          if (inOwned && arr->ownsDataBuffer() && protectedWeightBuffers_.count(db) == 0) return true;
+          // Direct identity alias of a constant external array.
+          return !inOwned && extConstDbToIdx.count(db) > 0;
+        }
+        if (!inOwned) return false;
+        return (planOwnedOwnerByDb.count(db) > 0 && protectedWeightBuffers_.count(db) == 0) ||
+               extConstDbToIdx.count(db) > 0;
+      };
+
+      for (int s = numSlots_ - 1; s >= 0; --s) {
+        const auto& sl = slots_[s];
+        if (!canSkipSlot[static_cast<size_t>(s)]) {
+          for (int i = 0; i < sl.wiring.numInputs; ++i) {
+            const int src = sl.wiring.inputSourceIndices[i];
+            if (src >= 0 && src < totalOutputSlots_) neededByUnskipped[static_cast<size_t>(src)] = 1;
+          }
+          continue;
+        }
+        bool anyNeeded = false;
+        bool validBoundary = true;
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int si = sl.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_ && neededByUnskipped[static_cast<size_t>(si)]) {
+            anyNeeded = true;
+            if (!isBoundaryOutputSnapshotValid(sl, si)) {
+              validBoundary = false;
+              break;
+            }
+          }
+        }
+        if (anyNeeded && !validBoundary) {
+          canSkipSlot[static_cast<size_t>(s)] = 0;
+          for (int i = 0; i < sl.wiring.numInputs; ++i) {
+            const int src = sl.wiring.inputSourceIndices[i];
+            if (src >= 0 && src < totalOutputSlots_) neededByUnskipped[static_cast<size_t>(src)] = 1;
+          }
+        }
+      }
+
+      int skippedCount = 0;
+      int boundaryCount = 0;
+      for (int s = 0; s < numSlots_; ++s) {
+        if (!canSkipSlot[static_cast<size_t>(s)]) continue;
+        skippedCount++;
+        const auto& sl = slots_[s];
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int si = sl.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_ && neededByUnskipped[static_cast<size_t>(si)]) {
+            boundaryCount++;
+          }
+        }
+      }
+
+      if (skippedCount >= 4 && boundaryCount > 0) {
+        auto* snap = new SharedPureConstantSnapshot();
+        snap->cacheOwner = planKey.cacheOwner;
+        snap->planContentHash = planKey.planContentHash;
+        snap->outputSetHash = planKey.outputSetHash;
+        snap->numSlots = numSlots_;
+        snap->totalOutputSlots = totalOutputSlots_;
+        snap->canSkipSlot = std::move(canSkipSlot);
+        snap->deadPureSlot.assign(static_cast<size_t>(numSlots_), 0);
+
+        std::unordered_set<int> usedExtSet;
+        std::unordered_set<NDArray*> transferredSet;
+        std::unordered_set<int> transferredBoundarySlots;
+        std::unordered_set<const DataBuffer*> ownedDbsForSealing;
+        std::vector<std::pair<const sd::DataBuffer*, uint64_t>> snapSealedBuffers;
+
+        auto transferArrayToSnap = [&](NDArray* arr, bool asView) {
+          if (arr == nullptr || !transferredSet.insert(arr).second) return;
+          if (planOwnedArrays_.erase(arr) > 0) {
+            deferredSlotDeletes_.erase(
+                std::remove(deferredSlotDeletes_.begin(), deferredSlotDeletes_.end(), arr),
+                deferredSlotDeletes_.end());
+            if (asView) {
+              snap->viewArrays.push_back(arr);
+            } else {
+              snap->ownedArrays.push_back(arr);
+              if (arr->dataBuffer() != nullptr) {
+                DataBuffer* ownedDb = arr->dataBuffer();
+                snap->ownedBytes += ownedDb->getLenInBytes();
+                if (!ownedDb->isConstant && ownedDbsForSealing.insert(ownedDb).second) {
+                  snapSealedBuffers.emplace_back(ownedDb, ownedDb->contentGeneration());
+                }
+                // Release any plan-level frozenOutputRefBuffers_ pin held by Plan A on
+                // this transferred buffer (snap now owns its lifetime while Plan A holds
+                // a refcount on snap). Prevents PINNED_BUFFER_DESTROYED on teardown.
+                if (!frozenOutputRefBuffers_.empty()) {
+                  auto newEnd = std::remove(frozenOutputRefBuffers_.begin(), frozenOutputRefBuffers_.end(), ownedDb);
+                  const auto removedCount = std::distance(newEnd, frozenOutputRefBuffers_.end());
+                  if (removedCount > 0) {
+                    frozenOutputRefBuffers_.erase(newEnd, frozenOutputRefBuffers_.end());
+                    for (auto r = 0; r < removedCount; ++r) {
+                      ownedDb->removeFrozenRef();
+                    }
+                  }
+                }
+              }
+            }
+          }
+        };
+
+        for (int s = 0; s < numSlots_; ++s) {
+          if (!snap->canSkipSlot[static_cast<size_t>(s)]) continue;
+          const auto& sl = slots_[s];
+          for (int i = 0; i < sl.wiring.numInputs; ++i) {
+            const int src = sl.wiring.inputSourceIndices[i];
+            if (src < 0) usedExtSet.insert(-(src + 1));
+          }
+          bool hasBoundaryOut = false;
+          for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+            const int si = sl.wiring.outputSlotIndices[o];
+            if (si >= 0 && si < totalOutputSlots_ && neededByUnskipped[static_cast<size_t>(si)]) {
+              hasBoundaryOut = true;
+              NDArray* arr = outputSlots_[si];
+              snap->boundaries.push_back(PureConstBoundaryEntry{s, o, si, arr});
+              transferredBoundarySlots.insert(si);
+              const bool isView = ArrayOptions::isView(arr->shapeInfo());
+              if (isView) {
+                transferArrayToSnap(arr, /*asView=*/true);
+                auto ownerIt = planOwnedOwnerByDb.find(arr->dataBuffer());
+                if (ownerIt != planOwnedOwnerByDb.end()) {
+                  transferArrayToSnap(ownerIt->second, /*asView=*/false);
+                } else {
+                  auto extIt = extConstDbToIdx.find(arr->dataBuffer());
+                  if (extIt != extConstDbToIdx.end()) usedExtSet.insert(extIt->second);
+                }
+              } else {
+                if (planOwnedArrays_.count(arr) > 0) {
+                  transferArrayToSnap(arr, /*asView=*/false);
+                } else {
+                  auto extIt = extConstDbToIdx.find(arr->dataBuffer());
+                  if (extIt != extConstDbToIdx.end()) usedExtSet.insert(extIt->second);
+                }
+              }
+            }
+          }
+          if (!hasBoundaryOut) {
+            snap->deadPureSlot[static_cast<size_t>(s)] = 1;
+          }
+        }
+
+        // Update Plan A's slotOwnership_ for every transferred owner/boundary slot so
+        // validateOwnership() and releaseGpuIntermediates() see consistent WEIGHT / VIEW_OF_WEIGHT.
+        if (slotOwnership_ != nullptr) {
+          std::unordered_set<int> movedToWeightSlots;
+          for (int si = 0; si < totalOutputSlots_; ++si) {
+            NDArray* arr = outputSlots_[si];
+            if (arr == nullptr) continue;
+            if (transferredSet.count(arr) > 0 || transferredBoundarySlots.count(si) > 0) {
+              const bool isView = ArrayOptions::isView(arr->shapeInfo());
+              if (slotOwnership_[si].ownership == BufferOwnership::SLOT_OWNED) {
+                movedToWeightSlots.insert(si);
+              }
+              slotOwnership_[si].ownership =
+                  isView ? BufferOwnership::VIEW_OF_WEIGHT : BufferOwnership::WEIGHT;
+              slotOwnership_[si].parentSlotIdx = -1;
+              slotOwnership_[si].viewRefCount = 0;
+              slotOwnership_[si].dataBuffer = arr->dataBuffer();
+            }
+          }
+          if (!movedToWeightSlots.empty()) {
+            for (int si = 0; si < totalOutputSlots_; ++si) {
+              if (slotOwnership_[si].ownership == BufferOwnership::VIEW_OF_SLOT &&
+                  movedToWeightSlots.count(slotOwnership_[si].parentSlotIdx) > 0) {
+                slotOwnership_[si].ownership = BufferOwnership::VIEW_OF_WEIGHT;
+                slotOwnership_[si].parentSlotIdx = -1;
+              }
+            }
+          }
+        }
+
+        // Build deterministic sorted external-constant validation table.
+        std::vector<int> sortedExt(usedExtSet.begin(), usedExtSet.end());
+        std::sort(sortedExt.begin(), sortedExt.end());
+        snap->extRecords.reserve(sortedExt.size());
+        for (int ei : sortedExt) {
+          NDArray* ext = lastExternalInputsCopy_[static_cast<size_t>(ei)];
+          DataBuffer* db = ext->dataBuffer();
+          snap->extRecords.push_back(PureConstExtRecord{
+              ei, db, db->contentGeneration(), db->primary(), db->special(),
+              db->getLenInBytes(), ext->offset(), ext->shapeInfo()});
+        }
+
+        if (!snapSealedBuffers.empty()) {
+          registerSealedFrozenConstantBuffers(snap, snapSealedBuffers);
+        }
+
+        // Publish into store (refCount = 1 for cache + 1 for Plan A = 2).
+        std::vector<SharedPureConstantSnapshot*> evicted;
+        {
+          auto& st = sharedPureConstantStore();
+          std::lock_guard<std::mutex> lock(st.mu);
+          auto existing = st.byKey.find(planKey);
+          if (existing != st.byKey.end()) {
+            dropCacheSnapshotLocked(st, existing->second, evicted);
+          }
+          while (!st.lru.empty() &&
+                 (st.lru.size() >= SharedPureConstantStore::kMaxSnapshots ||
+                  st.cachedBytes + snap->ownedBytes > SharedPureConstantStore::kMaxBytes)) {
+            dropCacheSnapshotLocked(st, std::prev(st.lru.end()), evicted);
+          }
+          snap->refCount.store(2, std::memory_order_release);
+          st.lru.emplace_front(planKey, snap);
+          st.byKey[planKey] = st.lru.begin();
+          st.cachedBytes += snap->ownedBytes;
+          st.attachments[this] = PureConstPlanAttachment{snap, false};
+        }
+        for (auto* oldSnap : evicted) {
+          releaseSnapshotRefOutsideLock(oldSnap);
+        }
+        DSP_DIAG(MEMORY,
+                 "PURE_CONST_PUBLISH: plan=%p skippedSlots=%d boundaryOutputs=%d extDeps=%zu ownedMB=%.2f",
+                 (const void*)this, skippedCount, boundaryCount, snap->extRecords.size(),
+                 snap->ownedBytes / (1024.0 * 1024.0));
+      }
+    }
+  }
+#endif
 
   // Under backendShapeOnlyWarmup (e.g. Android NNAPI/ACL), detectFrozenConstants() runs
   // at the end of Pass 0 before any slot has actually executed, so constant slots still
@@ -4781,9 +5586,12 @@ Status NativeDynamicShapePlan::executeSlot(
   // ── Frozen constant optimization ──────────────────────────────────────────
   // Skip frozen constant slots from executeCount_ >= 1 onward (detectFrozenConstants()
   // runs at the end of warmup when executeCount_ becomes 1 and validates every frozen
-  // slot's outputs). The allOutputsPopulated and frozenOutputPtrs checks below ensure
-  // stale or reallocated buffers always fall through to re-execute.
-  if (slot.frozenConstantSlot() && !planLifecycle_.isSlotBySlot() && executeCount_ >= 1) {
+  // slot's outputs), or on executeCount_ == 0 when pre-seeded from a sibling shape
+  // plan's verified pure-constant snapshot. The allOutputsPopulated and
+  // frozenOutputPtrs checks below ensure stale or reallocated buffers always fall
+  // through to re-execute.
+  if (slot.frozenConstantSlot() &&
+      ((!planLifecycle_.isSlotBySlot() && executeCount_ >= 1) || isPlanPureConstantSeeded(this))) {
     if (slot.deadFrozenIntermediate) {
       DSP_DIAG(VERIFY, "SLOT_EXEC step=%d op=%s [SKIPPED:dead-frozen-intermediate]", stepIdx,
                slot.ident.opName.c_str());

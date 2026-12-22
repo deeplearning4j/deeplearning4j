@@ -95,6 +95,23 @@ namespace graph {
 void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
 void endBuildSegmentsAdmissionMemo();
 void resetBuildSegmentsLiveMemoEntries();
+bool isPlanPureConstantSeeded(const NativeDynamicShapePlan* plan);
+bool isPlanSeededPureConstantSlot(const NativeDynamicShapePlan* plan, int slotIdx, bool* outIsDead = nullptr);
+void detachPlanFromPureConstantStore(const NativeDynamicShapePlan* plan);
+void unseedPlanPureConstants(const NativeDynamicShapePlan* plan, NativeSlot* slots, int numSlots,
+                             NDArray** outputSlots, int totalOutputSlots, SlotBufferInfo* slotOwnership,
+                             const std::unordered_set<NDArray*>& planOwnedArrays);
+bool invalidatePlanPureConstantsIfExtUsed(const NativeDynamicShapePlan* plan, int extIdx, NativeSlot* slots,
+                                          int numSlots, NDArray** outputSlots, int totalOutputSlots,
+                                          SlotBufferInfo* slotOwnership,
+                                          const std::unordered_set<NDArray*>& planOwnedArrays);
+bool seedPlanPureConstantsFromStore(const NativeDynamicShapePlan* plan, NativeSlot* slots, int numSlots,
+                                    NDArray** outputSlots, int totalOutputSlots, SlotBufferInfo* slotOwnership,
+                                    Context** contextPool, uint32_t* dirtySlotGenerations,
+                                    uint32_t currentDirtyGeneration,
+                                    const std::vector<bool>& externalInputIsVariable,
+                                    const std::vector<bool>& externalInputWrittenInPlace,
+                                    NDArray** externalInputs, int numExternalInputs);
 }  // namespace graph
 namespace kernelspec {
 void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
@@ -3211,6 +3228,7 @@ NativeDynamicShapePlan::~NativeDynamicShapePlan() {
 #undef DSP_DTOR_PHASE
 
   // Finalize diagnostics AFTER all cleanup so destructor logging is captured
+  detachPlanFromPureConstantStore(this);
   DspDiagnostics::getInstance().endPlanExecution();
   DspDiagnostics::getInstance().printPlanReport();
   DspDiagnostics::getInstance().flushJsonReport();
@@ -5095,6 +5113,8 @@ Status NativeDynamicShapePlan::execute(
     frozenSnapshot_.clear();
     frozenConstantDetectionDone_ = false;
     clearSealedFrozenConstantBuffers(this);
+    unseedPlanPureConstants(this, slots_, numSlots_, outputSlots_, totalOutputSlots_,
+                            slotOwnership_, planOwnedArrays_);
     planLifecycle_.invalidateCompilation(
         "protected external buffers rebound (added=" + std::to_string(added) +
         " removed=" + std::to_string(removed) + ")");
@@ -5656,6 +5676,19 @@ Status NativeDynamicShapePlan::execute(
       (modeContract.requiresSuccessfulShapePrePass ||
        backendPlanningPolicy.requiresSuccessfulShapePrePass) &&
       !hasControlFlow_ && !hasListOps && !hasDeferredShapeOps;
+  // Cross-plan pure-constant seeding (CPU): before shape prepass / exec=0 on a new
+  // shape bucket plan, inherit verified shape-independent constant outputs (weight
+  // dequantizations, WeightNorm, LSTM weight transforms) from a sibling plan of the
+  // same graph + identical constant external buffers.
+  if (executeCount_ == 0 && !isPlanPureConstantSeeded(this) && !modeContract.isShapeInferenceOnly &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+      Environment::getInstance().dspFrozenConstantFolding()) {
+    seedPlanPureConstantsFromStore(
+        this, slots_, numSlots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
+        dirtySlotGenerations_.empty() ? nullptr : dirtySlotGenerations_.data(), currentDirtyGeneration_,
+        externalInputIsVariable_, externalInputWrittenInPlace_, externalInputs, numExternalInputs);
+  }
+
   // Every execution mode admits bound input contracts before executing or
   // compiling kernels, including modes that never call DeclarableOp::execute.
   if (!shapePrePassDone_ && !modeContract.isShapeInferenceOnly) {
@@ -8343,6 +8376,10 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
   // depend on a variable external.
   frozenConstantDetectionDone_ = false;
   clearSealedFrozenConstantBuffers(this);
+  if (invalidatePlanPureConstantsIfExtUsed(this, extIdx, slots_, numSlots_, outputSlots_,
+                                           totalOutputSlots_, slotOwnership_, planOwnedArrays_)) {
+    shapePrePassDone_ = false;
+  }
 
   const char* name = (extIdx < static_cast<int>(externalInputNames_.size()))
                      ? externalInputNames_[extIdx].c_str() : "?";
@@ -9001,7 +9038,11 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
   // frozenContextReady()=true would use stale cached output shapes/types
   // from the unfrozen pass. Preserve shape-only caches only when the resolved
   // backend policy explicitly allows the shape-only lifecycle.
+  const bool preserveSeededPure = isPlanPureConstantSeeded(this);
   for (int i = 0; i < numSlots_; i++) {
+    if (preserveSeededPure && isPlanSeededPureConstantSlot(this, i)) {
+      continue;
+    }
     if (!backendShapeOnlyWarmup &&
         (slots_[i].slotPhase.shapeCacheValid || slots_[i].slotPhase.isSealed())) {
       slots_[i].slotPhase.reset();  // PRIMARY
@@ -10803,7 +10844,9 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
 
   std::vector<bool> eligible(totalOutputSlots_, false);
   int eligibleWriters = 0, alreadyAllocated = 0, maxSized = 0;
+  const bool skipSeededPureColoring = isPlanPureConstantSeeded(this);
   for (int step = 0; step < numSlots_; ++step) {
+    if (skipSeededPureColoring && isPlanSeededPureConstantSlot(this, step)) continue;
     const auto& slot = slots_[step];
     // Narrowing: view-capable producers (reshape/transpose/squeeze/expand_dims)
     // seed their outputs for first-pass coloring. A zero-copy view of the input
@@ -11415,6 +11458,15 @@ const char* NativeDynamicShapePlan::restageExternalLogically(int extIdx, NDArray
 Status NativeDynamicShapePlan::prepareShapesAndPlacement(NDArray** externalInputs, int numExternalInputs,
                                                          void* stream, bool requiresSuccessfulShapePrePass,
                                                          const char* site) {
+  if (executeCount_ == 0 && !isPlanPureConstantSeeded(this) &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY &&
+      Environment::getInstance().dspFrozenConstantFolding()) {
+    seedPlanPureConstantsFromStore(
+        this, slots_, numSlots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
+        dirtySlotGenerations_.empty() ? nullptr : dirtySlotGenerations_.data(), currentDirtyGeneration_,
+        externalInputIsVariable_, externalInputWrittenInPlace_, externalInputs, numExternalInputs);
+  }
   DSP_DIAG(SHAPE, "%s: running shape pre-pass before first execution (slots=%d extInputs=%d)", site, numSlots_,
            numExternalInputs);
   const Status prePassStatus =
@@ -11548,9 +11600,25 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
   // Thread-local scratch vectors to avoid per-slot heap allocation.
   static thread_local std::vector<NDArray*> siInputs;
   static thread_local std::vector<const LongType*> siOutputShapes;
+  const bool hasSeededPure = isPlanPureConstantSeeded(this);
 
   for (int stepIdx = 0; stepIdx < numSlots_; stepIdx++) {
     NativeSlot& slot = slots_[stepIdx];
+
+    if (hasSeededPure) {
+      bool seededDead = false;
+      if (isPlanSeededPureConstantSlot(this, stepIdx, &seededDead)) {
+        if (!seededDead) {
+          for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+            const int si = slot.wiring.outputSlotIndices[o];
+            if (si >= 0 && si < totalOutputSlots_ && outputSlots_[si] != nullptr) {
+              materializedControlOutputs[si] = 1;
+            }
+          }
+        }
+        continue;
+      }
+    }
 
     // ── Step 1: Gather inputs ────────────────────────────────────────────
     siInputs.resize(slot.wiring.numInputs);
@@ -15082,6 +15150,8 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
     // longer live. Drop frozen refs before any identity-mutating cleanup below
     // (slot deletion, staging deletion, weight migration).
     releaseFrozenRefsForTeardown();
+    unseedPlanPureConstants(this, slots_, numSlots_, outputSlots_, totalOutputSlots_,
+                            slotOwnership_, planOwnedArrays_);
 
     // Incremental colors can retain an owning master outside outputSlots_ when
     // a later shape replaces its publication. Retire the whole owned group,

@@ -37,6 +37,11 @@ namespace graph {
 // of a collected graph, whose arrays other deallocator threads are freeing.
 SD_LIB_EXPORT void setPlanTeardownForCollectedOwner(bool collected);
 
+// Defined in NativeDynamicShapePlan_slotexec.cpp: cross-plan pure-constant snapshot store.
+void registerPlanPureConstantKey(const NativeDynamicShapePlan* plan, const void* cacheOwner,
+                                 uint64_t planContentHash, uint64_t outputSetHash);
+void evictPureConstantSnapshotsForCache(const void* cacheOwner);
+
 namespace {
 void judgePlanCaptureChurn(const NativePlanCache::Key& key, const NativeDynamicShapePlan* plan,
                            bool unbind) {
@@ -191,6 +196,10 @@ void NativePlanCache::clear() {
   DSP_DIAG(MEMORY, "PLAN_CACHE_CLEAR: deleting=%zu leasedRemaining=%zu entriesRemaining=%zu",
            toDelete.size(), leasedRemaining, entriesRemaining);
 
+  // Drop cache-owned pure-constant snapshots before tearing down plans so their
+  // buffers reclaim immediately once the last borrowing plan is destroyed.
+  evictPureConstantSnapshotsForCache(this);
+
   // Teardown is deliberately two-phase. Cached shape plans can share the same
   // external weight DataBuffers and each frozen plan pins those device pointers.
   // If plans are deleted one at a time, the first destructor still sees the
@@ -322,6 +331,7 @@ NativeDynamicShapePlan* NativePlanCache::getOrInsert(
       if (!plan) {
         return nullptr;
       }
+      registerPlanPureConstantKey(plan, this, key.planContentHash, key.outputSetHash);
 
       if (donorPlan != nullptr) {
         DSP_DIAG(EXECUTE, "PLAN_CACHE THREAD_DUP thread=0x%llx newPlan=%p donorPlan=%p "
