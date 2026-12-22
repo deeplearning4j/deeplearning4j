@@ -214,3 +214,25 @@ class CanonicalWorkerMergeTests(unittest.TestCase):
                        canonical_worker_owners=True, allow_absent_owners=True)
         self.assertEqual(3, len(result['files']))
         self.assertEqual(b'canonical', next(output.rglob('*-javadoc.jar')).read_bytes())
+
+    def test_platform_aggregator_uses_backend_canonical_owner(self):
+        x64 = self.worker('linux-x86_64-vulkan', b'vk-x64')
+        arm = self.worker('linux-arm64-vulkan', b'vk-arm')
+        win = self.worker('windows-x86_64-vulkan', b'vk-win')
+        for repo, payload in ((x64, b'linux-jar'), (arm, b'arm-jar'), (win, b'win-crlf-jar')):
+            # Remove the cpu fixture from self.worker and place vulkan-platform files.
+            import shutil
+            shutil.rmtree(repo / 'org/eclipse/deeplearning4j/libtokenizers')
+            folder = repo / 'org/eclipse/deeplearning4j/nd4j-vulkan-platform/1.0.0-rewrite'
+            folder.mkdir(parents=True)
+            (folder / 'nd4j-vulkan-platform-1.0.0-rewrite.pom').write_text('<project/>')
+            (folder / 'nd4j-vulkan-platform-1.0.0-rewrite.jar').write_bytes(payload)
+            (folder / 'nd4j-vulkan-platform-1.0.0-rewrite-sources.jar').write_bytes(payload)
+            (folder / 'nd4j-vulkan-platform-1.0.0-rewrite-javadoc.jar').write_bytes(payload)
+        output = self.root / 'out-vk'
+        result = merge([arm, x64, win], output, self.root / 'manifest-vk.json',
+                       '1.0.0-rewrite', 'a' * 40,
+                       canonical_worker_owners=True, allow_absent_owners=True)
+        jar = output / 'org/eclipse/deeplearning4j/nd4j-vulkan-platform/1.0.0-rewrite/nd4j-vulkan-platform-1.0.0-rewrite.jar'
+        self.assertEqual(b'linux-jar', jar.read_bytes())
+        self.assertEqual(4, len(result['files']))

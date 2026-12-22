@@ -37,7 +37,16 @@ def select(inputs, version, commit, allow_absent_owners=False):
     assembly = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(assembly)
     plan = assembly.load_json(root / "release/aws/release-plan.json")
-    owners = assembly.shared_owners(plan)
+    owners = dict(assembly.shared_owners(plan))
+    # Standalone lane merges also package *-platform aggregator JARs across OS
+    # workers (full-repository.py builds them in its Java pass instead). Give
+    # each platform aggregator the same canonical owner as its backend module so
+    # OS-specific JAR metadata (MANIFEST.MF / pom.properties) comes from one owner.
+    for artifact, owner in list(owners.items()):
+        if artifact in ("nd4j-native", "nd4j-vulkan", "nd4j-zluda-12.9") or (
+            artifact.startswith("nd4j-cuda-") and not artifact.endswith(("-preset", "-backend-common"))
+        ):
+            owners.setdefault(f"{artifact}-platform", owner)
     selected = {}
     by_identity = {}
     for repository in inputs:
