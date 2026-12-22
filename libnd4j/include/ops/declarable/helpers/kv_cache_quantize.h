@@ -293,7 +293,8 @@ SD_LIB_HIDDEN void fusedGQADecodeQuantisedCpu(
     NDArray* attentionScores = nullptr,
     NDArray* attentionLogits = nullptr,
     int quantFormat = static_cast<int>(KVQuantFormat::INT8),
-    bool isCausal = false);
+    bool isCausal = false,
+    int windowSize = 0);
 
 }  // namespace helpers
 }  // namespace ops

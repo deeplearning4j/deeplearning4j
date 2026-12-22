@@ -18,6 +18,7 @@ import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -191,7 +192,9 @@ class Gemma4ArchitectureContractTest {
                 assertEquals(Arrays.asList("q_rope_" + l, "v_heads_" + l, "k_rope_" + l),
                         attn.getInputsToOp().subList(0, 3));
                 assertEquals("cache_position", attn.getInputsToOp().get(7));
-                assertEquals(LOCAL[l] ? "gemma4_local_mask" : "_causal_mask", attn.getInputsToOp().get(8));
+                assertEquals("_causal_mask", attn.getInputsToOp().get(8));
+                assertEquals(LOCAL[l] ? 2 : 0, ((DotProductAttentionV2) attn.getOp()).getWindowSize(),
+                        "Layer " + l + " native sliding window size mismatch");
                 assertEquals(1.0, ((DynamicCustomOp)attn.getOp()).tArgs()[0]);
                 if (l >= 2) {
                     assertEquals(List.of("k_rope_" + (l - 2)), producer(sd, "k_rope_" + l).getInputsToOp());
@@ -208,6 +211,8 @@ class Gemma4ArchitectureContractTest {
                 assertNotNull(sd.getVariable("ple_gelu_" + l));
                 assertNotNull(sd.getVariable("layer_out_" + l));
             }
+            assertNull(sd.getVariable("gemma4_local_mask"),
+                    "sliding window must be enforced natively by DotProductAttentionV2, not a graph-built mask");
             assertEquals(2 * L, sd.getOps().values().stream()
                     .filter(op -> "precise_gelu".equals(op.getOp().opName())).count());
             assertEquals(DataType.FLOAT, sd.getVariable("logits").dataType());
@@ -241,23 +246,60 @@ class Gemma4ArchitectureContractTest {
     }
 
     @Test
-    void localMaskKeepsPaddingAndUsesCacheNotRopePosition() {
+    void nativeSlidingWindowKeepsPaddingAndUsesCachePosition() {
         try (SameDiff sd = SameDiff.create()) {
-            SDVariable mask = sd.placeHolder("mask", DataType.FLOAT, -1, -1, -1, -1);
+            SDVariable q = sd.placeHolder("q", DataType.FLOAT, 2, 2, 3, 2);
+            SDVariable k = sd.placeHolder("k", DataType.FLOAT, 2, 2, 1, 2);
+            SDVariable v = sd.placeHolder("v", DataType.FLOAT, 2, 2, 1, 2);
+            SDVariable kc = sd.placeHolder("kc", DataType.FLOAT, 2, 7, 1, 2);
+            SDVariable vc = sd.placeHolder("vc", DataType.FLOAT, 2, 7, 1, 2);
             SDVariable pos = sd.placeHolder("cache", DataType.INT64);
-            Gemma4Architecture.slidingMask(sd, mask, pos, sd.sizeAt(mask, 2), 2);
-            // Unequal batch/head/query sizes expose accidental axis broadcasting.
+            SDVariable mask = sd.placeHolder("mask", DataType.FLOAT, 2, 3, 2, 7);
+            SDVariable out = sd.nn().dotProductAttentionV2(
+                    "attn", q, v, k, null, null, kc, vc, pos, mask, 1.0, 0.0, false, false, 0, 2);
+            assertEquals(2, ((DotProductAttentionV2) out.getCreator()).getWindowSize());
+
+            INDArray qArr = Nd4j.ones(DataType.FLOAT, 2, 2, 3, 2);
+            INDArray kArr = Nd4j.ones(DataType.FLOAT, 2, 2, 1, 2);
+            INDArray vArr = Nd4j.ones(DataType.FLOAT, 2, 2, 1, 2).muli(5.0);
             for (int offset : new int[]{0, 3}) {
+                INDArray kcArr = Nd4j.ones(DataType.FLOAT, 2, 7, 1, 2);
+                INDArray vcArr = Nd4j.zeros(DataType.FLOAT, 2, 7, 1, 2);
+                // Distinct sentinel value at cache positions 0..offset-1 so any leak past window=2 is visible.
+                for (int c = 0; c < offset; c++) {
+                    vcArr.putScalar(new long[]{0, c, 0, 0}, 100.0 + c);
+                    vcArr.putScalar(new long[]{1, c, 0, 0}, 100.0 + c);
+                }
                 INDArray bias = Nd4j.zeros(DataType.FLOAT, 2, 3, 2, 7);
-                bias.putScalar(new long[]{1, 2, 1, 4}, -77.0);
-                INDArray actual = sd.outputSingle(Map.of("mask", bias, "cache", Nd4j.scalar((long)offset)), "gemma4_local_mask");
-                assertArrayEquals(bias.shape(), actual.shape());
-                for (int b = 0; b < 2; b++) for (int h = 0; h < 3; h++)
-                    for (int q = 0; q < 2; q++) for (int k = 0; k < 7; k++) {
-                        double v = actual.getDouble(b, h, q, k);
-                        if (k <= offset + q - 2) assertTrue(v < -1e30);
-                        else assertEquals(bias.getDouble(b, h, q, k), v);
+                for (int b = 0; b < 2; b++) {
+                    for (int h = 0; h < 3; h++) {
+                        for (int qi = 0; qi < 2; qi++) {
+                            for (int ki = 0; ki < 7; ki++) {
+                                if (ki > offset + qi) {
+                                    bias.putScalar(new long[]{b, h, qi, ki}, -1e9f);
+                                }
+                            }
+                        }
                     }
+                }
+                // Extra caller padding bias on an in-window key for (b=1, h=2, q=1, k=offset) must be honored.
+                if (offset > 0) {
+                    bias.putScalar(new long[]{1, 2, 1, offset}, -1e9f);
+                }
+                Map<String, INDArray> feed = Map.of(
+                        "q", qArr, "k", kArr, "v", vArr, "kc", kcArr, "vc", vcArr,
+                        "cache", Nd4j.scalar((long) offset), "mask", bias);
+                INDArray actual = sd.outputSingle(feed, "attn");
+                // At offset=3, q=0 attends {2, 3} -> values {102, 5} (mean 53.5), never {0, 1} (100, 101).
+                // At offset=3, q=1 attends {3, 4} -> values {5, 5} (mean 5.0), completely masking {0, 1, 2}.
+                if (offset == 3) {
+                    assertEquals(53.5, actual.getDouble(0, 0, 0, 0), 1e-4);
+                    assertEquals(5.0, actual.getDouble(0, 1, 0, 0), 1e-4);
+                    assertEquals(5.0, actual.getDouble(1, 1, 2, 0), 1e-4);
+                } else {
+                    assertEquals(5.0, actual.getDouble(0, 0, 0, 0), 1e-4);
+                    assertEquals(5.0, actual.getDouble(0, 1, 0, 0), 1e-4);
+                }
             }
         }
     }

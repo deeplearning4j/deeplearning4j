@@ -33,6 +33,7 @@
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <ops/declarable/helpers/kv_window.h>
 #include <array/HostActualScalar.h>
+#include <limits>
 #include <graph/DspDiagnostics.h>
 #include <helpers/AttentionHelper.h>
 #include <helpers/FlashAttentionHelper.h>
@@ -413,6 +414,14 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
                "cache of dtype %i",
                kvQuantFormat, keyCache != nullptr ? static_cast<int>(keyCache->dataType()) : -1);
 
+  // Optional I_ARG(2): sliding window size (0 = full attention). Checked at 64-bit width before narrowing
+  // so an overflowing value is never truncated to a valid window.
+  const LongType slidingWindowArg = block.numI() > 2 ? INT_ARG(2) : 0;
+  REQUIRE_TRUE(slidingWindowArg >= 0 && slidingWindowArg <= static_cast<LongType>(std::numeric_limits<int>::max()), 0,
+               "dot_product_attention_v2: sliding window size %lld (I_ARG(2)) must be in [0, %d]",
+               (long long)slidingWindowArg, std::numeric_limits<int>::max());
+  const int windowSize = static_cast<int>(slidingWindowArg);
+
   // ADR 0107 V2 diagnosis: record whether the quantised-KV path is taken at each call.
   // At CUDA-graph capture the taken branch is baked into the replayed graph, so a capture-time
   // useQuant=0 on an INT8 cache means the frozen plan will forever run the float-on-INT8 path.
@@ -618,6 +627,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   config.scale = scaleArg > 0.0 ? scaleArg : 0.0;
   config.isCausal = useCausalMask;
   config.dropout = 0.0;
+  config.windowSize = windowSize;
   if (isRank4) {
     // Rank 4: [batch, seq, numHeads, headDim] (BSHD format)
     config.numHeads = queries->sizeAt(2);
@@ -714,12 +724,12 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 #if defined(__CUDACC__) || defined(SD_CUDA)
       fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
                                   block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
-                                  attentionScores, attentionLogits, kvQuantFormat, config.isCausal);
+                                  attentionScores, attentionLogits, kvQuantFormat, config.isCausal, config.windowSize);
 #else
       helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
                                           scale, quantBias, block.launchContext(), keyWindow, valueWindow,
                                           currentKvPosition, attentionScores, attentionLogits, kvQuantFormat,
-                                          config.isCausal);
+                                          config.isCausal, config.windowSize);
 #endif
       if (dropoutMask != nullptr) {
         // No dropout was applied (inference or p == 0): every weight is kept.
@@ -1153,6 +1163,11 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
                "dot_product_attention_v2_bp: the dropout (drop) probability must be in [0, 1], got %f", dropout);
   const bool useCausalMask = block.numB() > 0 ? B_ARG(0) : false;
   const bool training = block.numB() > 1 ? B_ARG(1) : false;
+  const LongType slidingWindowArg = block.numI() > 0 ? INT_ARG(0) : 0;
+  REQUIRE_TRUE(slidingWindowArg >= 0 && slidingWindowArg <= static_cast<LongType>(std::numeric_limits<int>::max()), 0,
+               "dot_product_attention_v2_bp: sliding window size %lld (I_ARG(0)) must be in [0, %d]",
+               (long long)slidingWindowArg, std::numeric_limits<int>::max());
+  const int windowSize = static_cast<int>(slidingWindowArg);
 
   // Views (never in-place reshapes of the caller's arrays). An input that cannot be viewed in
   // the new shape is read from a contiguous copy; a gradient that cannot be viewed is computed
@@ -1273,6 +1288,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2_bp, -2, -1, false, 0, -2) {
   config.scale = scaleArg > 0.0 ? scaleArg : 0.0;
   config.isCausal = useCausalMask;
   config.dropout = training && dropout > 0.0 ? dropout : 0.0;
+  config.windowSize = windowSize;
   config.numHeads = q->rankOf() == 4 ? static_cast<int>(q->sizeAt(2)) : 1;
   config.numKvHeads = k->rankOf() == 4 ? static_cast<int>(k->sizeAt(2)) : 1;
   // The bias and its gradient keep their own (unlifted) shapes: a batchless rank-2 call's

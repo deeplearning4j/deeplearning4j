@@ -1980,13 +1980,17 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
         headsPerKvHead == 2 || headsPerKvHead == 3 || headsPerKvHead == 4 || headsPerKvHead == 8;
     if (seqQ == 1 && supportedGqaGroup && kS3 == 1 && vS3 == 1) {
       const LongType queryPosition = cacheWindow.queryPosition(0);
-      const LongType boundKV = isCausal
-          ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV)
-          : writtenKV;
+      LongType boundKV = writtenKV;
+      if (isCausal) {
+        boundKV = sd::math::sd_min<LongType>(queryPosition + 1, boundKV);
+      } else if (windowSize > 0) {
+        boundKV = sd::math::sd_min<LongType>(queryPosition + static_cast<LongType>(windowSize), boundKV);
+      }
       const LongType maxKV = boundKV > 0 ? boundKV : 0;
-      const LongType minKV = (isCausal && windowSize > 0)
-          ? sd::math::sd_max<LongType>(static_cast<LongType>(0), queryPosition - windowSize + 1)
+      const LongType rawMinKV = windowSize > 0
+          ? queryPosition - static_cast<LongType>(windowSize) + 1
           : static_cast<LongType>(0);
+      const LongType minKV = rawMinKV > 0 ? sd::math::sd_min<LongType>(rawMinKV, maxKV) : static_cast<LongType>(0);
       const LongType winBegin =
           validCurrentWindow ? sd::math::sd_max<LongType>(minKV, sd::math::sd_min<LongType>(maxKV, currentStart))
                              : maxKV;
@@ -2249,17 +2253,20 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
       const LongType h = row % numHeads;
       const LongType kvHead = h / headsPerKvHead;
       const LongType queryPosition = cacheWindow.queryPosition(qi);
-      const LongType boundKV = isCausal
-          ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV)
-          : writtenKV;
+      LongType boundKV = writtenKV;
+      if (isCausal) {
+        boundKV = sd::math::sd_min<LongType>(queryPosition + 1, boundKV);
+      } else if (windowSize > 0) {
+        boundKV = sd::math::sd_min<LongType>(queryPosition + static_cast<LongType>(windowSize), boundKV);
+      }
       const LongType maxKV = boundKV > 0 ? boundKV : 0;
-      // windowSize > 0 additionally excludes keys at or before queryPosition - windowSize; the
-      // non-causal + window case is defensive only (sliding_window_attention always forces
-      // isCausal = true) and keeps minKV at 0, matching flashWindowKeyExcluded's symmetric-band
-      // definition for that combination.
-      const LongType minKV = (isCausal && windowSize > 0)
-          ? sd::math::sd_max<LongType>(static_cast<LongType>(0), queryPosition - windowSize + 1)
+      // windowSize > 0 excludes keys outside the sliding window: [queryPosition - windowSize + 1, queryPosition]
+      // when isCausal, or the symmetric band [queryPosition - windowSize + 1, queryPosition + windowSize - 1]
+      // when !isCausal (matching flashWindowKeyExcluded so explicit causal masks work identically).
+      const LongType rawMinKV = windowSize > 0
+          ? queryPosition - static_cast<LongType>(windowSize) + 1
           : static_cast<LongType>(0);
+      const LongType minKV = rawMinKV > 0 ? sd::math::sd_min<LongType>(rawMinKV, maxKV) : static_cast<LongType>(0);
       const T* q = qBuf + b * qS0 + qi * qS1 + h * qS2;
       T* logitsRow = logitsBuf != nullptr
           ? logitsBuf + b * logitsS0 + h * logitsS1 + qi * logitsS2 : nullptr;
@@ -4664,7 +4671,7 @@ void FlashAttentionHelper::forwardMaskedImpl(
     fusedGQADecodeQuantisedCuda(q4, quantised->keyCache, quantised->keyScaleCache, quantised->valueCache,
                                 quantised->valueScaleCache, out4, quantScale, context, bias,
                                 config4.currentKeyWindow, config4.currentValueWindow, config.currentKvPosition,
-                                kernelScores, logits4, quantised->quantFormat, config.isCausal);
+                                kernelScores, logits4, quantised->quantFormat, config.isCausal, config.windowSize);
 #else
     // Host execution; a non-host device build (Vulkan) syncs the host copies first.
     const std::vector<NDArray*> writes = {out4, kernelScores, logits4};
@@ -4676,7 +4683,7 @@ void FlashAttentionHelper::forwardMaskedImpl(
                                              quantised->valueCache, quantised->valueScaleCache, out4, quantScale,
                                              bias, context, config4.currentKeyWindow, config4.currentValueWindow,
                                              config.currentKvPosition, kernelScores, logits4,
-                                             quantised->quantFormat, config.isCausal);
+                                             quantised->quantFormat, config.isCausal, config.windowSize);
     NDArray::registerPrimaryUse(writes, reads);
 #endif
   }
@@ -6233,6 +6240,7 @@ void FlashAttentionHelper::backward4D(
   }
 
   bool softmaxCausal = config.isCausal;
+  int softmaxWindow = config.windowSize;
   if (present(forwardLogits)) {
     REQUIRE_TRUE(forwardLogits->lengthOf() == auxLength, 0,
                  "FlashAttentionHelper::backward: the forward logits have %lld elements, expected [batch, heads, seqQ, "
@@ -6240,6 +6248,7 @@ void FlashAttentionHelper::backward4D(
                  (long long)forwardLogits->lengthOf(), (long long)auxLength);
     asCallerShape(scores, forwardLogits)->assign(forwardLogits);
     softmaxCausal = false;
+    softmaxWindow = 0;
   } else {
     MmulHelper::matmul(q3, k3, scores, false, true, scale, 0.0);
     if (biasArg != nullptr) scores4->applyTrueBroadcast(sd::BroadcastOpsTuple::Add(), biasArg, scores4, false);
@@ -6256,10 +6265,11 @@ void FlashAttentionHelper::backward4D(
   NDArray* attnWeights = scores;
   if (cudaBuild) {
     attnWeights = workspace->getBuffer("backward4d_attnWeights", scoresShape, qType, context);
-    fusedCausalMaskSoftmaxCuda(scores, attnWeights, nullptr, softmaxCausal, context);
+    fusedCausalMaskSoftmaxCuda(scores, attnWeights, nullptr, softmaxCausal, context, softmaxWindow);
   } else {
     NDArray::preparePrimaryUse({scores}, {scores});
-    BUILD_SINGLE_SELECTOR(qType, cpuMaskedRowSoftmax_, (scores, nullptr, softmaxCausal), SD_FLOAT_TYPES);
+    BUILD_SINGLE_SELECTOR(qType, cpuMaskedRowSoftmax_, (scores, nullptr, softmaxCausal, nullptr, nullptr, softmaxWindow),
+                          SD_FLOAT_TYPES);
     NDArray::registerPrimaryUse({scores}, {scores});
   }
 

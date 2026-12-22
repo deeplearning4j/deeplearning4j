@@ -617,7 +617,8 @@ extern void fusedGQADecodeQuantisedCuda(
     NDArray* attentionScores = nullptr,        // T [batch, qHeads, seqQ, seqKV] or nullptr
     NDArray* attentionLogits = nullptr,        // T [batch, qHeads, seqQ, seqKV] or nullptr
     int quantFormat = 0,                       // KVQuantFormat of the cache bytes: 0 INT8, 1/2 FP8_E4M3/E5M2, 3 INT4
-    bool isCausal = false);                    // cap each query row at its own position
+    bool isCausal = false,                     // cap each query row at its own position
+    int windowSize = 0);                       // sliding window size (0 = full attention)
 
 // In place on a floating-point (query-dtype) array holding a key mask, any layout (read and
 // written through its shape/strides): non-zero (kept) -> 0, zero (masked) -> -inf, the additive
@@ -655,7 +656,8 @@ static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,
                                                 NDArray* = nullptr, NDArray* = nullptr,
                                                 const void* = nullptr, NDArray* = nullptr,
-                                                NDArray* = nullptr, int = 0, bool = false) {}
+                                                NDArray* = nullptr, int = 0, bool = false,
+                                                int = 0) {}
 static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
 static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
                                                NDArray*, const void*, bool = false) {}

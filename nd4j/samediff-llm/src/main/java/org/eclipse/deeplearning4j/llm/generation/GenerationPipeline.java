@@ -240,6 +240,39 @@ public class GenerationPipeline implements AutoCloseable {
     /** Statistics from the most recent {@link PipelinedDecodeFeedbackController} execution. */
     private volatile PipelinedDecodeFeedbackController.Stats lastPipelinedDecodeStats;
 
+    /** Most recently active decoder {@link DynamicShapePlanExecutor} for cross-thread status inspection. */
+    private volatile DynamicShapePlanExecutor activeDecoderExecutor;
+
+    /**
+     * Live DSP plan phase name ({@code SLOT_BY_SLOT}, {@code SHAPES_FROZEN}, {@code REPLAYING})
+     * of the active decoder executor, or {@code null} if no native plan has been created yet.
+     * Safe to call from any thread (e.g. HTTP status polling) without creating a thread-local session.
+     */
+    public String getDecoderPlanPhase() {
+        DynamicShapePlanExecutor exec = this.activeDecoderExecutor;
+        if (exec == null) return null;
+        try {
+            PlanPhase phase = exec.getPlanPhase();
+            return phase != null ? phase.name() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Post-freeze execution count of the active decoder DSP plan, or {@code -1} if shapes are
+     * not yet frozen or no native plan exists. Safe to call from any thread.
+     */
+    public int getDecoderFrozenExecutionCount() {
+        DynamicShapePlanExecutor exec = this.activeDecoderExecutor;
+        if (exec == null) return -1;
+        try {
+            return exec.getFrozenExecutionCount();
+        } catch (Throwable ignored) {
+            return -1;
+        }
+    }
+
     /** Return stats from the most recent pipelined decode run (or {@code null} if none yet). */
     public PipelinedDecodeFeedbackController.Stats getLastPipelinedDecodeStats() {
         return lastPipelinedDecodeStats;
@@ -4058,6 +4091,7 @@ public class GenerationPipeline implements AutoCloseable {
         // ══════════════════════════════════════════════════════════════════════
         InferenceSession session = decoder.getOrCreateSession();
         DynamicShapePlanExecutor executor = session != null ? session.getDynamicShapePlanExecutor() : null;
+        if (executor != null) this.activeDecoderExecutor = executor;
         Pointer planHandle = executor != null ? executor.getNativePlanHandle() : null;
         boolean nativePlanAvailable = planHandle != null && !planHandle.isNull();
 
@@ -4124,10 +4158,21 @@ public class GenerationPipeline implements AutoCloseable {
             // does not match gemma-style k_rope_N / v_heads_N outputs, and unmatched slots are never
             // max-length pinned — every decode step then allocates fresh full-length KV buffers
             // (~120MB/step on gemma4, filling a 24GB card by step ~224). The overload accepting
-            // explicit names is the model-agnostic path.
-            executor.configureMaxAllocationForKvCache(
-                    decodeOutputs, kvOutputNamesForMaxAlloc(kvInputNames));
-            log.info("[Perf] GGUF configured KV cache max-allocation: maxKvLen={}", maxKvLen);
+            // explicit names is the model-agnostic path. When skipChunkedKvReadback omitted KV
+            // outputs from decodeOutputs (in-place KV caches are already pre-allocated at maxKvLen
+            // via staticKvBuffers), skip the call instead of emitting a false-positive warning.
+            List<String> kvOutputNames = kvOutputNamesForMaxAlloc(kvInputNames);
+            boolean hasKvOutputs = false;
+            for (String kvOut : kvOutputNames) {
+                if (decodeOutputs.containsKey(kvOut)) {
+                    hasKvOutputs = true;
+                    break;
+                }
+            }
+            if (hasKvOutputs) {
+                executor.configureMaxAllocationForKvCache(decodeOutputs, kvOutputNames);
+                log.info("[Perf] GGUF configured KV cache max-allocation: maxKvLen={}", maxKvLen);
+            }
             boolean forcedSlotBySlot = decoder.getGraphExecutionMode() == GraphExecutionMode.SLOT_BY_SLOT
                     || Nd4j.getEnvironment().tritonSkipKernels();
             if (forcedSlotBySlot) {
@@ -5386,6 +5431,7 @@ public class GenerationPipeline implements AutoCloseable {
         // ── Freeze plan (STEP 4) — same as in prefillWarmupAndFreeze ────────────────────────────
         InferenceSession session = decoder.getOrCreateSession();
         DynamicShapePlanExecutor executor = session != null ? session.getDynamicShapePlanExecutor() : null;
+        if (executor != null) this.activeDecoderExecutor = executor;
         Pointer planHandle = executor != null ? executor.getNativePlanHandle() : null;
 
         if (planHandle == null || planHandle.isNull()) {
@@ -10774,6 +10820,7 @@ public class GenerationPipeline implements AutoCloseable {
         // ══════════════════════════════════════════════════════════════════════
         InferenceSession session = decoder.getOrCreateSession();
         DynamicShapePlanExecutor executor = session != null ? session.getDynamicShapePlanExecutor() : null;
+        if (executor != null) this.activeDecoderExecutor = executor;
         Pointer planHandle = executor != null ? executor.getNativePlanHandle() : null;
 
         // If plan not available, fall back to returning just the two tokens we already have

@@ -2439,12 +2439,22 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
 
   const LongType queryPosition = cacheWindow.queryPosition(0);
   const LongType writtenKV = cacheWindow.writtenKV;
-  const LongType rawMaxKV = isCausal ? (queryPosition + 1 < writtenKV ? queryPosition + 1 : writtenKV) : writtenKV;
+  LongType rawMaxKV = writtenKV;
+  if (isCausal) {
+    rawMaxKV = queryPosition + 1 < rawMaxKV ? queryPosition + 1 : rawMaxKV;
+  } else if (windowSize > 0) {
+    rawMaxKV = queryPosition + static_cast<LongType>(windowSize) < rawMaxKV
+                   ? queryPosition + static_cast<LongType>(windowSize)
+                   : rawMaxKV;
+  }
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  const LongType rawMinKV = windowSize > 0 ? queryPosition - static_cast<LongType>(windowSize) + 1 : 0;
+  const LongType minKV = rawMinKV > 0 ? (rawMinKV < maxKV ? rawMinKV : maxKV) : 0;
+  const LongType activeKV = maxKV - minKV;
   constexpr LongType kMinRowsPerSplit = 16;
-  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType rawPerSplit = (activeKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
   const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
-  const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType splitStart = minKV + static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
 
   if (splitStart >= splitEnd) {
@@ -3301,12 +3311,22 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
 
   const LongType queryPosition = cacheWindow.queryPosition(0);
   const LongType writtenKV = cacheWindow.writtenKV;
-  const LongType rawMaxKV = isCausal ? (queryPosition + 1 < writtenKV ? queryPosition + 1 : writtenKV) : writtenKV;
+  LongType rawMaxKV = writtenKV;
+  if (isCausal) {
+    rawMaxKV = queryPosition + 1 < rawMaxKV ? queryPosition + 1 : rawMaxKV;
+  } else if (windowSize > 0) {
+    rawMaxKV = queryPosition + static_cast<LongType>(windowSize) < rawMaxKV
+                   ? queryPosition + static_cast<LongType>(windowSize)
+                   : rawMaxKV;
+  }
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  const LongType rawMinKV = windowSize > 0 ? queryPosition - static_cast<LongType>(windowSize) + 1 : 0;
+  const LongType minKV = rawMinKV > 0 ? (rawMinKV < maxKV ? rawMinKV : maxKV) : 0;
+  const LongType activeKV = maxKV - minKV;
   constexpr LongType kMinRowsPerSplit = 16;
-  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType rawPerSplit = (activeKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
   const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
-  const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType splitStart = minKV + static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
   const LongType outIdx = (batchIdx * numQHeads + qHead) * static_cast<LongType>(numSplits) + static_cast<LongType>(splitIdx);
 
@@ -3841,14 +3861,25 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
   const FlashSoftmaxLane<AccT> softmax{};
   const AccT masked = kernelspec::softmaxMaskedScore(softmax);
 
+  const LongType firstQueryPos = cacheWindow.queryPosition(0);
   const LongType lastQueryPos = cacheWindow.queryPosition(seqQ - 1);
   const LongType writtenKV = cacheWindow.writtenKV;
-  const LongType rawMaxKV = isCausal ? (lastQueryPos + 1 < writtenKV ? lastQueryPos + 1 : writtenKV) : writtenKV;
+  LongType rawMaxKV = writtenKV;
+  if (isCausal) {
+    rawMaxKV = lastQueryPos + 1 < rawMaxKV ? lastQueryPos + 1 : rawMaxKV;
+  } else if (windowSize > 0) {
+    rawMaxKV = lastQueryPos + static_cast<LongType>(windowSize) < rawMaxKV
+                   ? lastQueryPos + static_cast<LongType>(windowSize)
+                   : rawMaxKV;
+  }
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  const LongType rawMinKV = windowSize > 0 ? firstQueryPos - static_cast<LongType>(windowSize) + 1 : 0;
+  const LongType minKV = rawMinKV > 0 ? (rawMinKV < maxKV ? rawMinKV : maxKV) : 0;
+  const LongType activeKV = maxKV - minKV;
   constexpr LongType kMinRowsPerSplit = GQA_MULTIQ_TILE_KV;
-  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType rawPerSplit = (activeKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
   const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
-  const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType splitStart = minKV + static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
 
   const int tid = static_cast<int>(threadIdx.x);
@@ -6193,14 +6224,25 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const FlashSoftmaxLane<float> softmax{};
   const float masked = kernelspec::softmaxMaskedScore(softmax);
 
+  const LongType firstQueryPos = cacheWindow.queryPosition(0);
   const LongType lastQueryPos = cacheWindow.queryPosition(seqQ - 1);
   const LongType writtenKV = cacheWindow.writtenKV;
-  const LongType rawMaxKV = isCausal ? (lastQueryPos + 1 < writtenKV ? lastQueryPos + 1 : writtenKV) : writtenKV;
+  LongType rawMaxKV = writtenKV;
+  if (isCausal) {
+    rawMaxKV = lastQueryPos + 1 < rawMaxKV ? lastQueryPos + 1 : rawMaxKV;
+  } else if (windowSize > 0) {
+    rawMaxKV = lastQueryPos + static_cast<LongType>(windowSize) < rawMaxKV
+                   ? lastQueryPos + static_cast<LongType>(windowSize)
+                   : rawMaxKV;
+  }
   const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  const LongType rawMinKV = windowSize > 0 ? firstQueryPos - static_cast<LongType>(windowSize) + 1 : 0;
+  const LongType minKV = rawMinKV > 0 ? (rawMinKV < maxKV ? rawMinKV : maxKV) : 0;
+  const LongType activeKV = maxKV - minKV;
   constexpr LongType kMinRowsPerSplit = BKV;
-  const LongType rawPerSplit = (maxKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
+  const LongType rawPerSplit = (activeKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits);
   const LongType perSplit = rawPerSplit < kMinRowsPerSplit ? kMinRowsPerSplit : rawPerSplit;
-  const LongType splitStart = static_cast<LongType>(splitIdx) * perSplit;
+  const LongType splitStart = minKV + static_cast<LongType>(splitIdx) * perSplit;
   const LongType splitEnd = (splitStart + perSplit < maxKV) ? (splitStart + perSplit) : maxKV;
 
   const int threadId = static_cast<int>(threadIdx.x);
@@ -7829,7 +7871,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
     // FP8_QUANT_FORMAT_* of the cache bytes
     const int fp8Format,
     // The device's kernel status record (execution/KernelStatusRecord.h)
-    int32_t* __restrict__ status) {
+    int32_t* __restrict__ status,
+    const int windowSize) {
   using AccT = typename FlashAccType<T>::type;
 
   // Legacy decode launches (seqQ <= 1) use blockIdx.x = batch * numQHeads + qHead. Multi-row windows (seqQ > 1) use
@@ -7902,7 +7945,15 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
   // position. ownRow is the one cache row this query reads from the float window: its own window row.
   const LongType queryPosition = cacheWindow.queryPosition(queryIdx);
   const LongType writtenKV = cacheWindow.writtenKV;
-  const LongType maxKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
+  LongType rawMaxKV = writtenKV;
+  if (isCausal) {
+    rawMaxKV = sd::math::sd_min<LongType>(queryPosition + 1, rawMaxKV);
+  } else if (windowSize > 0) {
+    rawMaxKV = sd::math::sd_min<LongType>(queryPosition + static_cast<LongType>(windowSize), rawMaxKV);
+  }
+  const LongType maxKV = rawMaxKV > 0 ? rawMaxKV : 0;
+  const LongType rawMinKV = windowSize > 0 ? queryPosition - static_cast<LongType>(windowSize) + 1 : 0;
+  const LongType minKV = rawMinKV > 0 ? sd::math::sd_min<LongType>(rawMinKV, maxKV) : 0;
   const LongType ownRow = validCurrentWindow && queryIdx < currentSeq ? currentStart + queryIdx : -1;
 
   const FlashSoftmaxLane<AccT> softmax{};
@@ -7954,7 +8005,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
   }
   __syncthreads();
 
-  for (LongType kvStart = 0; kvStart < maxKV; kvStart += GQA_DECODE_TILE_SIZE_KV) {
+  for (LongType kvStart = minKV; kvStart < maxKV; kvStart += GQA_DECODE_TILE_SIZE_KV) {
     const int tileSize = static_cast<int>(sd::math::sd_min<LongType>(GQA_DECODE_TILE_SIZE_KV, maxKV - kvStart));
 
     // Step 1: scores = Q.K * scale + bias, plus a per-thread max.
@@ -8058,7 +8109,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
   // scores are recomputed against the final max and sum. The last tile barrier published both.
   if (scoresRow != nullptr || logitsRow != nullptr) {
     for (LongType kvIdx = threadIdx.x; kvIdx < seqKV; kvIdx += blockDim.x) {
-      const AccT score = kvIdx < maxKV ? scoreAt(kvIdx) : masked;
+      const AccT score = (kvIdx >= minKV && kvIdx < maxKV) ? scoreAt(kvIdx) : masked;
       if (logitsRow != nullptr) logitsRow[kvIdx * logitsStride3] = static_cast<T>(score);
       if (scoresRow != nullptr) {
         scoresRow[kvIdx * scoresStride3] =
@@ -8092,7 +8143,7 @@ static void fusedGQADecodeQuantisedLauncher(
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     LongType scoresStride0, LongType scoresStride1, LongType scoresStride2, LongType scoresStride3,
     LongType logitsStride0, LongType logitsStride1, LongType logitsStride2, LongType logitsStride3,
-    const int fp8Format, int32_t* status) {
+    const int fp8Format, int32_t* status, const int windowSize) {
   using AccT = typename FlashAccType<T>::type;
   // Never launch with less than the score tile plus the headDim accumulator in AccT, and for FP8 and INT4 caches
   // (every format that does not fold the row scale) the tile's FLOAT32 V row scales after them (the kernel's
@@ -8132,7 +8183,7 @@ static void fusedGQADecodeQuantisedLauncher(
       biasStride0, biasStride1, biasStride2, biasStride3,
       scoresStride0, scoresStride1, scoresStride2, scoresStride3,
       logitsStride0, logitsStride1, logitsStride2, logitsStride3,
-      fp8Format, status);
+      fp8Format, status, windowSize);
   if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
     DebugHelper::checkGlobalErrorCode("fusedGQADecodeQuantised failed");
   }
@@ -8157,7 +8208,8 @@ void fusedGQADecodeQuantisedCuda(
     NDArray* attentionScores,
     NDArray* attentionLogits,
     int quantFormat,
-    bool isCausal) {
+    bool isCausal,
+    int windowSize) {
 
   // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
   // rather than being read as INT8.
@@ -8372,7 +8424,7 @@ void fusedGQADecodeQuantisedCuda(
                          logitsOut != nullptr ? logitsOut->strideAt(1) : 0,
                          logitsOut != nullptr ? logitsOut->strideAt(2) : 0,
                          logitsOut != nullptr ? logitsOut->strideAt(3) : 0,
-                         fp8Format, kernelStatusDeviceWords(context)),
+                         fp8Format, kernelStatusDeviceWords(context), windowSize),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse(outputs, inputs);

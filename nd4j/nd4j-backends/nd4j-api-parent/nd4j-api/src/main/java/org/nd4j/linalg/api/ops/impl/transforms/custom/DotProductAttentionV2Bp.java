@@ -107,9 +107,34 @@ public class DotProductAttentionV2Bp extends DynamicCustomOp {
                                    double dropout,
                                    boolean useCausalMask,
                                    boolean training) {
+        this(sameDiff, queries, values, keys, eps, queryMask, valueMask, attentionScoresOut, attentionScoreWeights,
+                attentionScoresLogits, dropoutMask, attentionBias, scaleFactor, dropout, useCausalMask, training, 0);
+    }
+
+    public DotProductAttentionV2Bp(SameDiff sameDiff,
+                                   SDVariable queries,
+                                   SDVariable values,
+                                   SDVariable keys,
+                                   SDVariable eps,
+                                   SDVariable queryMask,
+                                   SDVariable valueMask,
+                                   SDVariable attentionScoresOut,
+                                   SDVariable attentionScoreWeights,
+                                   SDVariable attentionScoresLogits,
+                                   SDVariable dropoutMask,
+                                   SDVariable attentionBias,
+                                   double scaleFactor,
+                                   double dropout,
+                                   boolean useCausalMask,
+                                   boolean training,
+                                   int windowSize) {
         super(null, sameDiff, inputs(sameDiff, queries, values, keys, attentionScoresOut,
                 attentionScoreWeights, attentionScoresLogits, eps, dropoutMask, queryMask, valueMask,
                 attentionBias), false);
+        if (windowSize < 0) {
+            throw new IllegalArgumentException(
+                    "dot_product_attention_v2_bp sliding window size must be >= 0, got " + windowSize);
+        }
         this.hasBias = attentionBias != null;
         // T_ARG order: scale, dropout (same as forward pass)
         addTArgument(scaleFactor, dropout);
@@ -122,6 +147,9 @@ public class DotProductAttentionV2Bp extends DynamicCustomOp {
         // native op already reads B_ARGs defensively (block.numB() > n), so appending more here is
         // safe for it.
         addBArgument(useCausalMask, training, dropoutMask != null, queryMask != null);
+        if (windowSize > 0) {
+            addIArgument(windowSize);
+        }
     }
 
     private static SDVariable[] inputs(SameDiff sd,

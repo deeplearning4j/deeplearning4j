@@ -222,8 +222,8 @@ inline ExprGraph attentionValueMaskExclusionGraph() {
 // AttentionContract.cpp's gguf branch). query row (graph.input(0)) is qi, native's own
 // FlashAttentionHelper.cpp:263 queryPosition = pos + qi; the unconditional hard prefix cap
 // key >= min(pos + curSeq, cacheMaxSeq) (FlashAttentionHelper.cpp:174) applies in addition to,
-// not instead of, the causal diagonal. Only ever reached when c.causal (this graph's callers all
-// gate on `c.causal || c.window > 0`, and c.window is never set alongside c.gguf).
+// not instead of, the causal diagonal and optional sliding window (c.window > 0, carried from
+// dot_product_attention_v2 I_ARG(2)).
 ExprGraph attentionKeyExcludedGraph(const AttentionContract& contract);
 ExprGraph attentionKeyIncludedGraph(const AttentionContract& contract);
 

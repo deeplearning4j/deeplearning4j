@@ -1702,6 +1702,44 @@ public class SDNN extends SDOps {
   }
 
   /**
+   * Multi-head dot-product attention with in-place KV cache, KV quantization format, and optional
+   * native sliding window size ({@code windowSize > 0} masks keys outside the window natively
+   * without graph-built mask tensors).
+   */
+  public SDVariable dotProductAttentionV2(String name, SDVariable queries, SDVariable values,
+      SDVariable keys, SDVariable queryMask, SDVariable valueMask, SDVariable keyCache,
+      SDVariable valueCache, SDVariable cachePosition, SDVariable attentionBias, double scaleFactor,
+      double dropoutProbability, boolean useCausalMask, boolean training, int kvQuantFormat,
+      int windowSize) {
+    SDValidation.validateNumerical("dotProductAttentionV2", "queries", queries);
+    SDValidation.validateNumerical("dotProductAttentionV2", "values", values);
+    SDValidation.validateNumerical("dotProductAttentionV2", "keys", keys);
+    if (queryMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "queryMask", queryMask);
+    }
+    if (valueMask != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueMask", valueMask);
+    }
+    if (keyCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "keyCache", keyCache);
+    }
+    if (valueCache != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "valueCache", valueCache);
+    }
+    if (cachePosition != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "cachePosition", cachePosition);
+    }
+    if (attentionBias != null) {
+      SDValidation.validateNumerical("dotProductAttentionV2", "attentionBias", attentionBias);
+    }
+    SDVariable out = new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(
+        sd, queries, values, keys, queryMask, valueMask, keyCache, valueCache, cachePosition,
+        attentionBias, scaleFactor, dropoutProbability, useCausalMask, training, 0, kvQuantFormat)
+        .setWindowSize(windowSize).outputVariable();
+    return sd.updateVariableNameAndReference(out, name);
+  }
+
+  /**
    * Dropout operation
    *
    * @param input Input array (NUMERIC type)

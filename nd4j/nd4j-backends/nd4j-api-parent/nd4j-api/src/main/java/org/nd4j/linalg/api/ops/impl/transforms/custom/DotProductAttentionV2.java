@@ -52,6 +52,12 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
      * I_ARG(1).
      */
     private int kvQuantFormat = KVCacheQuantize.FORMAT_INT8;
+    /**
+     * Optional sliding window size (0 = full attention). Carried to the native op as I_ARG(2).
+     * When {@code windowSize > 0} and causal masking is enabled, query position {@code q} attends
+     * keys {@code k} with {@code q - windowSize < k <= q} (at most {@code windowSize} keys).
+     */
+    private int windowSize = 0;
 
     private SDVariable queryMask;
     private SDVariable valueMask;
@@ -360,6 +366,9 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
         // (ArithmeticException) instead of wrapping to one that does: 2^32 + 1 would otherwise read as FP8_E4M3.
         if(iArguments.size() > 1)
             this.kvQuantFormat = Math.toIntExact(iArguments.get(1));
+
+        if(iArguments.size() > 2)
+            this.windowSize = Math.toIntExact(iArguments.get(2));
     }
 
     @Override
@@ -485,6 +494,47 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
     }
 
     /**
+     * Sliding window size carried as native I_ARG(2). {@code 0} (the default) disables sliding
+     * window masking and attends the full prefix.
+     */
+    public int getWindowSize() {
+        return windowSize;
+    }
+
+    /**
+     * Set the native sliding window size (I_ARG(2)). Values {@code <= 0} disable window masking
+     * (negative values are rejected). When {@code windowSize > 0}, I_ARG(0) and I_ARG(1) are padded
+     * with {@code kvCachePosition} and {@code kvQuantFormat} if not yet populated so I_ARG(2) lands
+     * at the exact index expected by native {@code dot_product_attention_v2}. An op left at
+     * {@code windowSize == 0} keeps its integer arguments unchanged.
+     *
+     * @param windowSize sliding window width ({@code >= 0}, {@code 0} = full attention)
+     * @return this op
+     * @throws IllegalArgumentException if {@code windowSize < 0}
+     */
+    public DotProductAttentionV2 setWindowSize(int windowSize) {
+        if (windowSize < 0) {
+            throw new IllegalArgumentException(
+                    "dot_product_attention_v2 sliding window size must be >= 0, got " + windowSize);
+        }
+        this.windowSize = windowSize;
+        if (windowSize > 0 || iArguments.size() > 2) {
+            if (iArguments.isEmpty()) {
+                iArguments.add((long) kvCachePosition);
+            }
+            if (iArguments.size() < 2) {
+                iArguments.add((long) kvQuantFormat);
+            }
+            if (iArguments.size() < 3) {
+                iArguments.add((long) windowSize);
+            } else {
+                iArguments.set(2, (long) windowSize);
+            }
+        }
+        return this;
+    }
+
+    /**
      * KV cache mode (cache_position input 7 wired): the key/value caches (5/6) and the V2 scale
      * caches (9/10) are written in place. Below width 8, input 5 is a plain attention bias.
      */
@@ -523,7 +573,8 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                 scaleFactor,
                 dropout,
                 useCausalMask,
-                training).outputVariables();
+                training,
+                windowSize).outputVariables();
         // Gradients are positional over args(): q(0), v(1), k(2) <- bp outputs dq, dv, dk.
         if (!differentiateBias) {
             return Arrays.asList(bpOut[0], bpOut[1], bpOut[2]);

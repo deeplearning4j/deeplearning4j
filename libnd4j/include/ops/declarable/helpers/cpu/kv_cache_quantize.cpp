@@ -951,7 +951,8 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                                         const double scale, NDArray* attentionBias,
                                         NDArray* currentKeyWindow, NDArray* currentValueWindow,
                                         const void* currentKvPosition, NDArray* attentionScores,
-                                        NDArray* attentionLogits, const int fp8Format, const bool isCausal) {
+                                        NDArray* attentionLogits, const int fp8Format, const bool isCausal,
+                                        const int windowSize) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const LongType batch          = query->sizeAt(0);
@@ -1099,8 +1100,15 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             const LongType kvHead = qHead / headsPerKvHead;
 
             const LongType queryPosition = cacheWindow.queryPosition(qi);
-            const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
+            LongType boundKV = writtenKV;
+            if (isCausal) {
+                boundKV = sd::math::sd_min<LongType>(queryPosition + 1, boundKV);
+            } else if (windowSize > 0) {
+                boundKV = sd::math::sd_min<LongType>(queryPosition + static_cast<LongType>(windowSize), boundKV);
+            }
             const LongType maxKV = boundKV > 0 ? boundKV : 0;
+            const LongType rawMinKV = windowSize > 0 ? queryPosition - static_cast<LongType>(windowSize) + 1 : 0;
+            const LongType minKV = rawMinKV > 0 ? sd::math::sd_min<LongType>(rawMinKV, maxKV) : 0;
             const LongType ownRow = validCurrentWindow && qi < currentSeq ? currentStart + qi : -1;
 
             const T* Q = qBuf + b * qS0 + qi * qS1 + qHead * qS2;
@@ -1108,9 +1116,15 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             T* scoresRow = scoresBuf != nullptr ? scoresBuf + b * sS0 + qHead * sS1 + qi * sS2 : nullptr;
             T* logitsRow = logitsBuf != nullptr ? logitsBuf + b * lS0 + qHead * lS1 + qi * lS2 : nullptr;
 
+            // Rows before this query row's sliding window are never attended.
+            for (LongType kvIdx = 0; kvIdx < minKV; ++kvIdx) {
+                if (logitsRow != nullptr) logitsRow[kvIdx * lS3] = static_cast<T>(masked);
+                if (scoresRow != nullptr) scoresRow[kvIdx * sS3] = static_cast<T>(0);
+            }
+
             // Scores: Q·K * scale + bias
             AccT maxScore = masked;
-            for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
+            for (LongType kvIdx = minKV; kvIdx < maxKV; ++kvIdx) {
                 const bool useCurrent = kvIdx == ownRow;
                 AccT dot = static_cast<AccT>(0);
                 if (useCurrent) {
@@ -1183,7 +1197,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             // Softmax numerators. A score equal to the mask sentinel (a -inf bias) gets weight 0,
             // so a fully masked row produces zeros instead of NaN.
             AccT sum = static_cast<AccT>(0);
-            for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
+            for (LongType kvIdx = minKV; kvIdx < maxKV; ++kvIdx) {
                 const AccT w = weights[kvIdx] == masked
                                    ? static_cast<AccT>(0)
                                    : sd::math::sd_exp_unclamped<AccT, AccT>(weights[kvIdx] - maxScore);
@@ -1193,7 +1207,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             const AccT invSum = sum > static_cast<AccT>(0) ? static_cast<AccT>(1) / sum : static_cast<AccT>(0);
 
             if (scoresRow != nullptr) {
-                for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
+                for (LongType kvIdx = minKV; kvIdx < maxKV; ++kvIdx) {
                     scoresRow[kvIdx * sS3] = static_cast<T>(weights[kvIdx] * invSum);
                 }
             }
@@ -1205,7 +1219,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
 
             // Weighted sum over V; the V row scale folds into the weight.
             std::fill_n(acc, headDim, static_cast<AccT>(0));
-            for (LongType kvIdx = 0; kvIdx < maxKV; ++kvIdx) {
+            for (LongType kvIdx = minKV; kvIdx < maxKV; ++kvIdx) {
                 const bool useCurrent = kvIdx == ownRow;
                 if (useCurrent) {
                     const T* vRow = curVBuf + b * cV0 + qi * cV1 + kvHead * cV2;
@@ -1302,7 +1316,8 @@ void fusedGQADecodeQuantisedCpu(
     NDArray* attentionScores,
     NDArray* attentionLogits,
     int quantFormat,
-    bool isCausal) {
+    bool isCausal,
+    int windowSize) {
 
     // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
     // rather than being read as INT8.
@@ -1414,7 +1429,7 @@ void fusedGQADecodeQuantisedCpu(
                           (query, quantKeyCache, keyScaleCache, quantValCache, valScaleCache, output, scale,
                            attentionBias, hasWindow ? currentKeyWindow : nullptr,
                            hasWindow ? currentValueWindow : nullptr, currentKvPosition, scoresOut, logitsOut,
-                           fp8Format, isCausal),
+                           fp8Format, isCausal, windowSize),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     output->tickWriteHost();

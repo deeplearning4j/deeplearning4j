@@ -40,6 +40,7 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -64,6 +65,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -191,6 +193,21 @@ class MuseGlimmerArchitectureContractTest {
         opts.setTargetDataType(DataType.FLOAT);
         SameDiff sd = new MuseGlimmerArchitecture().buildGraph(metadata, ggufWeights, opts);
 
+        // Native sliding window contract: no graph-built range/local_mask ops; every attention layer
+        // consumes _causal_mask directly so GenerationPipeline can elide materialized masks and freeze DSP replay.
+        assertNull(sd.getVariable("muse_glimmer_local_mask"),
+                "MuseGlimmer must use native DotProductAttentionV2 windowSize instead of a graph-built mask");
+        assertTrue(sd.getOps().values().stream().noneMatch(op -> "range".equals(op.getOp().opName())),
+                "MuseGlimmer decoder must contain zero value-dependent range ops");
+        for (int l = 0; l < LAYERS; l++) {
+            var attnOp = sd.getVariableOutputOp("attn_out_" + l);
+            assertInstanceOf(DotProductAttentionV2.class, attnOp);
+            assertEquals(l < 3 ? SLIDING_WINDOW : 0, ((DotProductAttentionV2) attnOp).getWindowSize(),
+                    "Layer " + l + " native windowSize mismatch");
+            assertEquals("_causal_mask", sd.getOps().get(attnOp.getOwnName()).getInputsToOp().get(8),
+                    "Layer " + l + " must consume _causal_mask directly");
+        }
+
         // Two sequences differing ONLY at token 0; at query position 3 with sliding_window=2,
         // layer 0 only attends to positions {2, 3}, so attn_out_0 at t=3 must be identical,
         // while layer 3 (full attention) attends to {0, 1, 2, 3}, so logits at t=3 must differ.
@@ -218,6 +235,22 @@ class MuseGlimmerArchitectureContractTest {
         }
         assertTrue(maxLogitDiff > 1e-4,
                 "Full-attention layer 3 must propagate token 0 signal to position 3 (diff=" + maxLogitDiff + ")");
+
+        // Elided-mask path: switching every DotProductAttentionV2 to native causal masking on a fresh
+        // graph (matching GenerationPipeline.enableNativeCausalMaskOnDecoder before first plan compile)
+        // and feeding an empty _causal_mask must produce identical logits and preserve sliding-window masking.
+        try (SameDiff sdElided = new MuseGlimmerArchitecture().buildGraph(metadata, ggufWeights, opts)) {
+            for (int l = 0; l < LAYERS; l++) {
+                ((DotProductAttentionV2) sdElided.getVariableOutputOp("attn_out_" + l)).setUseCausalMask(true);
+            }
+            Map<String, INDArray> elidedFeedA = buildFeed(seqA, 0L, 0L, 4, 8, DataType.FLOAT);
+            elidedFeedA.put("_causal_mask", Nd4j.empty(DataType.FLOAT));
+            Map<String, INDArray> elidedOutA = sdElided.output(elidedFeedA, "attn_out_0", "logits");
+            for (int v = 0; v < VOCAB; v++) {
+                assertEquals(outA.get("logits").getDouble(0, 3, v), elidedOutA.get("logits").getDouble(0, 3, v), 1e-4,
+                        "Elided-mask native causal + sliding window logit mismatch at vocab=" + v);
+            }
+        }
     }
 
     @Test

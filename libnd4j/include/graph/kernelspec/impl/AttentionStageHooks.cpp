@@ -507,12 +507,18 @@ static Expr attentionCacheExclusion(const AttentionContract& c, ExprGraph& graph
   // min(pos + curSeq, cacheMaxSeq) are never read, independent of the causal diagonal below.
   const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
   Expr excluded = logicalOr(refused, key >= cap);
-  // Causal diagonal: right-aligned query row qi sits at max(pos + curSeq - seqQ, 0) + qi.
+  // Causal diagonal & sliding window: right-aligned query row qi sits at max(pos + curSeq - seqQ, 0) + qi.
   // For curSeq == seqQ (standard write), this simplifies to pos + qi (when pos >= 0);
   // for curSeq == 0 (empty current window over cache prefix [0, pos)), it gives max(pos - seqQ, 0) + qi.
-  if (c.causal) {
+  if (c.causal || c.window > 0) {
     const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
-    excluded = logicalOr(excluded, key > qBase + graph.input(0));
+    const Expr qPos = qBase + graph.input(0);
+    if (c.causal) excluded = logicalOr(excluded, key > qPos);
+    if (c.window > 0) {
+      const double reach = static_cast<double>(c.window - 1);
+      excluded = logicalOr(excluded, key < qPos - graph.c(reach));
+      if (!c.causal) excluded = logicalOr(excluded, key > qPos + graph.c(reach));
+    }
   }
   return excluded;
 }
@@ -547,9 +553,15 @@ Expr attentionCacheInclusion(const AttentionContract& c, ExprGraph& graph, const
   const Expr fits = logicalAnd(pos >= graph.c(0.0), pos <= graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
   const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
   Expr included = logicalAnd(fits, key < cap);
-  if (c.causal) {
+  if (c.causal || c.window > 0) {
     const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
-    included = logicalAnd(included, key <= qBase + graph.input(0));
+    const Expr qPos = qBase + graph.input(0);
+    if (c.causal) included = logicalAnd(included, key <= qPos);
+    if (c.window > 0) {
+      const double reach = static_cast<double>(c.window - 1);
+      included = logicalAnd(included, key >= qPos - graph.c(reach));
+      if (!c.causal) included = logicalAnd(included, key <= qPos + graph.c(reach));
+    }
   }
   return included;
 }
@@ -584,9 +596,15 @@ ExprGraph attentionSplitKeyExcludedGraph(const AttentionContract& c) {
       const Expr refused = logicalOr(pos < graph.c(0.0), pos > graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
       const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
       excluded = logicalOr(excluded, logicalOr(refused, key >= cap));
-      if (c.causal) {
+      if (c.causal || c.window > 0) {
         const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
-        excluded = logicalOr(excluded, key > qBase + graph.input(0));
+        const Expr qPos = qBase + graph.input(0);
+        if (c.causal) excluded = logicalOr(excluded, key > qPos);
+        if (c.window > 0) {
+          const double reach = static_cast<double>(c.window - 1);
+          excluded = logicalOr(excluded, key < qPos - graph.c(reach));
+          if (!c.causal) excluded = logicalOr(excluded, key > qPos + graph.c(reach));
+        }
       }
       return excluded;
     }
@@ -612,9 +630,15 @@ ExprGraph attentionSplitKeyIncludedGraph(const AttentionContract& c) {
       const Expr fits = logicalAnd(pos >= graph.c(0.0), pos <= graph.c(static_cast<double>(c.cacheMaxSeq - c.curSeq)));
       const Expr cap = min(pos + graph.c(static_cast<double>(c.curSeq)), graph.c(static_cast<double>(c.cacheMaxSeq)));
       included = logicalAnd(included, logicalAnd(fits, key < cap));
-      if (c.causal) {
+      if (c.causal || c.window > 0) {
         const Expr qBase = max(pos + graph.c(static_cast<double>(c.curSeq - c.seqQ)), graph.c(0.0));
-        included = logicalAnd(included, key <= qBase + graph.input(0));
+        const Expr qPos = qBase + graph.input(0);
+        if (c.causal) included = logicalAnd(included, key <= qPos);
+        if (c.window > 0) {
+          const double reach = static_cast<double>(c.window - 1);
+          included = logicalAnd(included, key >= qPos - graph.c(reach));
+          if (!c.causal) included = logicalAnd(included, key <= qPos + graph.c(reach));
+        }
       }
       return included;
     }

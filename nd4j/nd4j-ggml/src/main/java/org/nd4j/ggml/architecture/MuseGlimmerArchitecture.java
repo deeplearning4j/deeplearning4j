@@ -226,14 +226,6 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
 
         List<String> outputs = new ArrayList<>(c.layers * 2 + 2);
 
-        boolean hasSliding = false;
-        for (boolean s : c.isSliding) {
-            hasSliding |= s;
-        }
-        SDVariable localMask = (hasSliding && c.slidingWindow > 0)
-                ? slidingMask(sd, mask, cachePosition, sd.sizeAt(batchSeqRef, 1), c.slidingWindow)
-                : null;
-
         int qDim = c.heads * c.headDim;
         int kvDim = c.kvHeads * c.headDim;
 
@@ -282,12 +274,14 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
 
             SDVariable kc = sd.placeHolder("past_key_values." + l + ".key", dtype, -1, -1, c.kvHeads, c.headDim);
             SDVariable vc = sd.placeHolder("past_key_values." + l + ".value", dtype, -1, -1, c.kvHeads, c.headDim);
-            SDVariable layerMask = (c.isSliding[l] && localMask != null) ? localMask : mask;
+            int windowSize = (c.isSliding[l] && c.slidingWindow > 0) ? c.slidingWindow : 0;
 
             // scaleFactor = 0.0 -> auto 1 / sqrt(headDim), matching modeling_muse_glimmer.py and muse-glimmer.cpp.
+            // Native windowSize (I_ARG(2)) applies the sliding window inside dot_product_attention_v2 without
+            // graph-built range/mask ops, allowing _causal_mask elision and frozen DSP CUDA-graph replay.
             SDVariable attn = sd.nn().dotProductAttentionV2(
                     "attn_out_" + l, q, v, k, null, null, kc, vc, cachePosition,
-                    layerMask, 0.0, 0.0, false, false);
+                    mask, 0.0, 0.0, false, false, 0, windowSize);
             attn = sd.reshape("attn_flat_" + l, attn, shape(sd, batchSeqRef, qDim));
 
             // Attention output gate: sigmoid(gate_proj(attn_inp)) * attn_out before o_proj.
@@ -384,19 +378,6 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
         SDVariable normalized = new RmsNorm(
                 sd, f, gamma == null ? null : cast(gamma, DataType.FLOAT), epsilon).outputVariable();
         return sd.identity(name, cast(normalized, x.dataType()));
-    }
-
-    static SDVariable slidingMask(SameDiff sd, SDVariable causal, SDVariable cachePosition,
-                                  SDVariable sequenceLength, int window) {
-        SDVariable q = sd.range(sd.constant(0L), sequenceLength, sd.constant(1L), DataType.INT64)
-                .add(cachePosition).reshape(-1, 1);
-        SDVariable k = sd.range(sd.constant(0L), sd.sizeAt(causal, 3), sd.constant(1L), DataType.INT64)
-                .reshape(1, -1);
-        // k > q - window is allowed; k <= q - window is masked out.
-        SDVariable tooOld = sd.lte(k, q.sub(window)).castTo(DataType.FLOAT);
-        SDVariable windowBias = tooOld.mul(-Float.MAX_VALUE);
-        windowBias = sd.expandDims(sd.expandDims(windowBias, 0), 0);
-        return causal.add("muse_glimmer_local_mask", windowBias);
     }
 
     private static SDVariable qNormWeight(SameDiff sd, Map<String, INDArray> weights, String key,

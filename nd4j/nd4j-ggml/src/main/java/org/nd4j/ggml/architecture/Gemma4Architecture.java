@@ -93,7 +93,6 @@ public final class Gemma4Architecture implements ModelArchitecture {
             ple = projected.add(tokenPle).mul("per_layer_inputs", 1.0 / Math.sqrt(2.0));
         }
 
-        SDVariable localMask = slidingMask(sd, mask, cachePosition, sd.sizeAt(ids, 1), c.window);
         SDVariable positions = sd.range(sd.constant(0L), sd.sizeAt(ids, 1), sd.constant(1L), DataType.INT64)
                 .add(position).castTo(DataType.FLOAT).reshape(1, -1, 1, 1);
         SDVariable[][] trig = new SDVariable[2][];
@@ -136,9 +135,10 @@ public final class Gemma4Architecture implements ModelArchitecture {
             }
             SDVariable kc = sd.placeHolder("past_key_values." + l + ".key", dtype, -1, -1, c.kvHeads[l], d);
             SDVariable vc = sd.placeHolder("past_key_values." + l + ".value", dtype, -1, -1, c.kvHeads[l], d);
+            int windowSize = (c.local[l] && c.window > 0) ? c.window : 0;
             SDVariable attn = sd.nn().dotProductAttentionV2("attn_out_" + l,
                     q, values[l], keys[l], null, null, kc, vc, cachePosition,
-                    c.local[l] ? localMask : mask, 1.0, 0.0, false, false);
+                    mask, 1.0, 0.0, false, false, 0, windowSize);
             attn = sd.reshape("attn_flat_" + l, attn, shape(sd, ids, c.heads[l] * d));
             attn = linear(sd, weights, "attn_projection_" + l, attn, p + "attn_output.weight", dtype);
             attn = rmsNorm(sd, "post_attention_norm_" + l, attn,
@@ -217,20 +217,6 @@ public final class Gemma4Architecture implements ModelArchitecture {
     /** PreciseGELU is the tanh formula in libnd4j; SDNN.gelu is x*sigmoid(1.702*x). */
     static SDVariable gelu(SameDiff sd, String name, SDVariable x) {
         return sd.identity(name, cast(sd.nn().preciseGelu(cast(x, DataType.FLOAT)), x.dataType()));
-    }
-
-    static SDVariable slidingMask(SameDiff sd, SDVariable causal, SDVariable cachePosition,
-                                  SDVariable sequenceLength, int window) {
-        SDVariable q = sd.range(sd.constant(0L), sequenceLength, sd.constant(1L), DataType.INT64)
-                .add(cachePosition).reshape(-1, 1);
-        SDVariable k = sd.range(sd.constant(0L), sd.sizeAt(causal, 3), sd.constant(1L), DataType.INT64)
-                .reshape(1, -1);
-        // k > q-window is allowed. Finite negative sentinel avoids 0 * -Infinity.
-        // [1,1,Tq,K] broadcasts only batch/head, retaining every caller padding bias.
-        SDVariable tooOld = sd.lte(k, q.sub(window)).castTo(DataType.FLOAT);
-        SDVariable windowBias = tooOld.mul(-Float.MAX_VALUE);
-        windowBias = sd.expandDims(sd.expandDims(windowBias, 0), 0);
-        return causal.add("gemma4_local_mask", windowBias);
     }
 
     private static SDVariable rope(SameDiff sd, String name, SDVariable x, SDVariable[] trig, int dim) {

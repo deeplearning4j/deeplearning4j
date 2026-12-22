@@ -324,6 +324,12 @@ AttentionContract describeAttentionContract(const SlotDescriptor& slot) {
       if (kvFmt < 0 || kvFmt > 3) return reject("unsupported KV quantization format");
       if (hasKeyCache && kvFmt != 0) return reject("non-zero KV quantization format");
     }
+    if (slot.iArgs.size() > 2) {
+      const LongType win = slot.iArgs[2];
+      if (win < 0 || win > static_cast<LongType>(std::numeric_limits<int>::max()))
+        return reject("unsupported sliding window size");
+      c.window = static_cast<int>(win);
+    }
     c.causal = !slot.bArgs.empty() && slot.bArgs[0] != 0;
     scale = !slot.tArgs.empty() ? slot.tArgs[0] : 1.0;
 

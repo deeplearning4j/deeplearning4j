@@ -3834,6 +3834,7 @@ struct DpaV2GraphConfig {
   bool bias8Slice = false;
   std::vector<LongType> bias8Shape;
   bool causal = false;
+  int windowSize = 0;
   bool applyDropout = false;
   double dropoutProb = 0.0;
   DataType qType = DataType::UNKNOWN;
@@ -3871,7 +3872,7 @@ struct DpaV2GraphConfig {
                       (isQuantisedKv ? "1" : "0") + ":" + (hasSeparateScales ? "1" : "0") + ":" +
                       std::to_string(kvQuantFormat) + ":" + (hasBias5 ? "1" : "0") + ":" + (hasBias8 ? "1" : "0") +
                       ":" + std::to_string(bias8Rank) + ":" + (bias8Slice ? "1" : "0") + ":" + (causal ? "1" : "0") +
-                      ":" + (applyDropout ? "1" : "0") + ":" + std::to_string(probBits) + ":" +
+                      ":" + std::to_string(windowSize) + ":" + (applyDropout ? "1" : "0") + ":" + std::to_string(probBits) + ":" +
                       std::to_string(scaleBits) + ":" +
                       std::to_string(static_cast<int>(qType)) + ":" + std::to_string(static_cast<int>(kType)) + ":" +
                       std::to_string(static_cast<int>(vType)) + ":" + std::to_string(static_cast<int>(vCacheType)) +
@@ -3940,6 +3941,10 @@ std::string dpaV2ConfigOf(const OperandExtentCall& call, DpaV2GraphConfig& cfg) 
   cfg.isQuantisedKv = cachesPresent && call.inputType(5) == DataType::INT8 && call.inputType(6) == DataType::INT8;
 
   cfg.causal = call.bArg(0, false);
+  const LongType winArg = call.iArg(2, 0);
+  if (winArg < 0 || winArg > static_cast<LongType>(std::numeric_limits<int>::max()))
+    return "dot_product_attention_v2: unsupported sliding window size";
+  cfg.windowSize = static_cast<int>(winArg);
   const bool training = call.bArg(1, false);
   cfg.dropoutProb = call.tArg(1, 0.0);
   if (cfg.dropoutProb < 0.0 || cfg.dropoutProb > 1.0)
@@ -4542,6 +4547,18 @@ RowGraph buildDpaV2Graph(const DpaV2GraphConfig& cfg) {
       const int causalOk = pushNode("less_equal", {RowValue::node(kGrid), RowValue::node(ownPos)});
       allowed4 = pushNode("boolean_and", {RowValue::node(allowed4), RowValue::node(causalOk)});
     }
+    if (cfg.windowSize > 0) {
+      const int reach64 = pushNode("add_scalar", {RowValue::node(zeroScalar64)}, {},
+                                   {ArgBinding::literal(static_cast<double>(cfg.windowSize - 1))});
+      const int winMin = pushNode("subtract", {RowValue::node(ownPos), RowValue::node(reach64)});
+      const int winLoOk = pushNode("greater_equal", {RowValue::node(kGrid), RowValue::node(winMin)});
+      allowed4 = pushNode("boolean_and", {RowValue::node(allowed4), RowValue::node(winLoOk)});
+      if (!cfg.causal) {
+        const int winMax = pushNode("add", {RowValue::node(ownPos), RowValue::node(reach64)});
+        const int winHiOk = pushNode("less_equal", {RowValue::node(kGrid), RowValue::node(winMax)});
+        allowed4 = pushNode("boolean_and", {RowValue::node(allowed4), RowValue::node(winHiOk)});
+      }
+    }
     if (cfg.hasVMask) {
       RowValue vm = RowValue::input(4);
       if (cfg.vMaskType != DataType::BOOL) {
@@ -4719,10 +4736,15 @@ RowGraph buildDpaV2Graph(const DpaV2GraphConfig& cfg) {
         (directOut && cfg.numOutputs > 1 && !isElided(1)) ? RowValue::output(1) : RowValue::nodeResult(attnIdx, 1);
     const bool directLogits = cfg.qRank != 2 && cfg.numOutputs > 2 && !isElided(2);
     const RowValue out2Target = directLogits ? RowValue::output(2) : RowValue::nodeResult(attnIdx, 2);
+    std::vector<ArgBinding> innerIArgs;
+    if (cfg.windowSize > 0) {
+      innerIArgs = {ArgBinding::literal(static_cast<LongType>(0)), ArgBinding::literal(static_cast<LongType>(0)),
+                    ArgBinding::literal(static_cast<LongType>(cfg.windowSize))};
+    }
     RowGraphNode attnNode{"dot_product_attention_v2",
                           std::move(innerOps),
                           out0Target,
-                          {},
+                          std::move(innerIArgs),
                           {ArgBinding::parentTArg(0, 1.0), ArgBinding::literal(0.0)},
                           {ArgBinding::literalBoolArg(cfg.causal), bFalse, bTrue}};
     attnNode.moreResults = {out1Target, out2Target};

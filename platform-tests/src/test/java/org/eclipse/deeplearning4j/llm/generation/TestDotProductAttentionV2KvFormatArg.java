@@ -158,6 +158,207 @@ public class TestDotProductAttentionV2KvFormatArg extends BaseNd4jTestWithBacken
         }
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void slidingWindowSizeUsesNativeIArg2AndRoundTrips(Nd4jBackend backend) {
+        DotProductAttentionV2 op = cachedAttention(0, KVCacheQuantize.FORMAT_INT8);
+        assertEquals(0, op.getWindowSize());
+        assertEquals("[]", Arrays.toString(op.iArgs()));
+
+        // Setting windowSize=0 keeps iArgs untouched.
+        op.setWindowSize(0);
+        assertEquals("[]", Arrays.toString(op.iArgs()));
+
+        // Setting windowSize>0 pads I_ARG(0) and I_ARG(1) so windowSize lands at I_ARG(2).
+        op.setWindowSize(2048);
+        assertEquals(2048, op.getWindowSize());
+        assertArrayEquals(new long[]{0, KVCacheQuantize.FORMAT_INT8, 2048}, op.iArgs());
+
+        DotProductAttentionV2 restored = new DotProductAttentionV2();
+        for (long iArg : op.iArgs()) {
+            restored.addIArgument(iArg);
+        }
+        restored.configureFromArguments();
+        assertEquals(2048, restored.getWindowSize());
+        assertArrayEquals(new long[]{0, KVCacheQuantize.FORMAT_INT8, 2048}, restored.iArgs());
+
+        // Combining non-default kvQuantFormat + windowSize keeps both at their exact indices.
+        DotProductAttentionV2 quantWin = cachedAttention(0, KVCacheQuantize.FORMAT_FP8_E4M3).setWindowSize(512);
+        assertArrayEquals(new long[]{0, KVCacheQuantize.FORMAT_FP8_E4M3, 512}, quantWin.iArgs());
+
+        assertThrows(IllegalArgumentException.class, () -> op.setWindowSize(-1));
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void nativeSlidingWindowMatchesExplicitMaskForFloatAndQuantisedKv(Nd4jBackend backend) {
+        Nd4j.getRandom().setSeed(12345L);
+        final int batch = 1, seqQ = 2, qHeads = 4, kvHeads = 2, headDim = 8, maxKv = 8, pos = 4, window = 2;
+        INDArray q = Nd4j.randn(DataType.FLOAT, batch, seqQ, qHeads, headDim);
+        INDArray kCur = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHeads, headDim);
+        INDArray vCur = Nd4j.randn(DataType.FLOAT, batch, seqQ, kvHeads, headDim);
+        INDArray kHist = Nd4j.randn(DataType.FLOAT, batch, pos, kvHeads, headDim);
+        INDArray vHist = Nd4j.randn(DataType.FLOAT, batch, pos, kvHeads, headDim);
+
+        // Explicit causal + sliding window bias [1, 1, seqQ, maxKv].
+        float[] explicitBiasData = new float[seqQ * maxKv];
+        for (int qi = 0; qi < seqQ; qi++) {
+            int qPos = pos + qi;
+            for (int ki = 0; ki < maxKv; ki++) {
+                if (ki > qPos || ki <= qPos - window) {
+                    explicitBiasData[qi * maxKv + ki] = -1e9f;
+                }
+            }
+        }
+        INDArray explicitBias = Nd4j.createFromArray(explicitBiasData).reshape(1, 1, seqQ, maxKv);
+
+        // 1. Float KV cache: native windowSize=2 + useCausalMask=true (no bias) vs explicit sliding bias.
+        INDArray floatKcRef = Nd4j.zeros(DataType.FLOAT, batch, maxKv, kvHeads, headDim);
+        INDArray floatVcRef = Nd4j.zeros(DataType.FLOAT, batch, maxKv, kvHeads, headDim);
+        for (int p = 0; p < pos; p++) {
+            floatKcRef.get(org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.point(p),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.all())
+                    .assign(kHist.get(org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.point(p),
+                            org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.all()));
+            floatVcRef.get(org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.point(p),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.all())
+                    .assign(vHist.get(org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.point(p),
+                            org.nd4j.linalg.indexing.NDArrayIndex.all(), org.nd4j.linalg.indexing.NDArrayIndex.all()));
+        }
+        INDArray floatKcNative = floatKcRef.dup();
+        INDArray floatVcNative = floatVcRef.dup();
+
+        try (SameDiff sdRef = SameDiff.create(); SameDiff sdNative = SameDiff.create()) {
+            SDVariable rOut = sdRef.nn().dotProductAttentionV2("out",
+                    sdRef.placeHolder("q", DataType.FLOAT, batch, seqQ, qHeads, headDim),
+                    sdRef.placeHolder("v", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    sdRef.placeHolder("k", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    null, null,
+                    sdRef.placeHolder("kc", DataType.FLOAT, batch, maxKv, kvHeads, headDim),
+                    sdRef.placeHolder("vc", DataType.FLOAT, batch, maxKv, kvHeads, headDim),
+                    sdRef.placeHolder("pos", DataType.INT64),
+                    sdRef.placeHolder("bias", DataType.FLOAT, 1, 1, seqQ, maxKv),
+                    0.0, 0.0, false, false, 0, 0);
+            SDVariable nOut = sdNative.nn().dotProductAttentionV2("out",
+                    sdNative.placeHolder("q", DataType.FLOAT, batch, seqQ, qHeads, headDim),
+                    sdNative.placeHolder("v", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    sdNative.placeHolder("k", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    null, null,
+                    sdNative.placeHolder("kc", DataType.FLOAT, batch, maxKv, kvHeads, headDim),
+                    sdNative.placeHolder("vc", DataType.FLOAT, batch, maxKv, kvHeads, headDim),
+                    sdNative.placeHolder("pos", DataType.INT64),
+                    null, 0.0, 0.0, true, false, 0, window);
+            INDArray expectedFloat = sdRef.outputSingle(java.util.Map.of(
+                    "q", q, "k", kCur, "v", vCur, "kc", floatKcRef, "vc", floatVcRef,
+                    "pos", Nd4j.scalar((long) pos), "bias", explicitBias), rOut.name());
+            INDArray actualFloat = sdNative.outputSingle(java.util.Map.of(
+                    "q", q, "k", kCur, "v", vCur, "kc", floatKcNative, "vc", floatVcNative,
+                    "pos", Nd4j.scalar((long) pos)), nOut.name());
+            assertEquals(0.0, expectedFloat.sub(actualFloat).amaxNumber().doubleValue(), 1e-4,
+                    "Float KV native sliding window must match explicit sliding-window bias");
+        }
+
+        // 2. Quantised INT8 row-inline KV cache: native windowSize=2 + useCausalMask=true vs explicit sliding bias.
+        INDArray qKcRef = Nd4j.zeros(DataType.INT8, batch, maxKv, kvHeads, headDim + 4);
+        INDArray qVcRef = Nd4j.zeros(DataType.INT8, batch, maxKv, kvHeads, headDim + 4);
+        // Populate history rows [0, pos) via an initial write at position 0.
+        try (SameDiff sdInit = SameDiff.create()) {
+            SDVariable initOut = sdInit.nn().dotProductAttentionV2("init",
+                    sdInit.placeHolder("q", DataType.FLOAT, batch, pos, qHeads, headDim),
+                    sdInit.placeHolder("v", DataType.FLOAT, batch, pos, kvHeads, headDim),
+                    sdInit.placeHolder("k", DataType.FLOAT, batch, pos, kvHeads, headDim),
+                    null, null,
+                    sdInit.placeHolder("kc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdInit.placeHolder("vc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdInit.placeHolder("pos", DataType.INT64),
+                    null, 0.0, 0.0, true, false, KVCacheQuantize.FORMAT_INT8, 0);
+            sdInit.outputSingle(java.util.Map.of(
+                    "q", Nd4j.zeros(DataType.FLOAT, batch, pos, qHeads, headDim),
+                    "k", kHist, "v", vHist, "kc", qKcRef, "vc", qVcRef, "pos", Nd4j.scalar(0L)), initOut.name());
+        }
+        INDArray qKcNative = qKcRef.dup();
+        INDArray qVcNative = qVcRef.dup();
+
+        try (SameDiff sdRef = SameDiff.create(); SameDiff sdNative = SameDiff.create()) {
+            SDVariable rOut = sdRef.nn().dotProductAttentionV2("out",
+                    sdRef.placeHolder("q", DataType.FLOAT, batch, seqQ, qHeads, headDim),
+                    sdRef.placeHolder("v", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    sdRef.placeHolder("k", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    null, null,
+                    sdRef.placeHolder("kc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdRef.placeHolder("vc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdRef.placeHolder("pos", DataType.INT64),
+                    sdRef.placeHolder("bias", DataType.FLOAT, 1, 1, seqQ, maxKv),
+                    0.0, 0.0, false, false, KVCacheQuantize.FORMAT_INT8, 0);
+            SDVariable nOut = sdNative.nn().dotProductAttentionV2("out",
+                    sdNative.placeHolder("q", DataType.FLOAT, batch, seqQ, qHeads, headDim),
+                    sdNative.placeHolder("v", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    sdNative.placeHolder("k", DataType.FLOAT, batch, seqQ, kvHeads, headDim),
+                    null, null,
+                    sdNative.placeHolder("kc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdNative.placeHolder("vc", DataType.INT8, batch, maxKv, kvHeads, headDim + 4),
+                    sdNative.placeHolder("pos", DataType.INT64),
+                    null, 0.0, 0.0, true, false, KVCacheQuantize.FORMAT_INT8, window);
+            INDArray expectedQuant = sdRef.outputSingle(java.util.Map.of(
+                    "q", q, "k", kCur, "v", vCur, "kc", qKcRef, "vc", qVcRef,
+                    "pos", Nd4j.scalar((long) pos), "bias", explicitBias), rOut.name());
+            INDArray actualQuant = sdNative.outputSingle(java.util.Map.of(
+                    "q", q, "k", kCur, "v", vCur, "kc", qKcNative, "vc", qVcNative,
+                    "pos", Nd4j.scalar((long) pos)), nOut.name());
+            assertEquals(0.0, expectedQuant.sub(actualQuant).amaxNumber().doubleValue(), 1e-4,
+                    "Quantised INT8 KV native sliding window must match explicit sliding-window bias");
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void nativeSlidingWindowBackwardMatchesExplicitSlidingMask(Nd4jBackend backend) {
+        Nd4j.getRandom().setSeed(54321L);
+        final int batch = 1, seq = 5, heads = 2, headDim = 4, window = 2;
+        INDArray qArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, headDim);
+        INDArray kArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, headDim);
+        INDArray vArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, headDim);
+        float[] biasData = new float[seq * seq];
+        for (int qi = 0; qi < seq; qi++) {
+            for (int ki = 0; ki < seq; ki++) {
+                if (ki > qi || ki <= qi - window) {
+                    biasData[qi * seq + ki] = -1e9f;
+                }
+            }
+        }
+        INDArray biasArr = Nd4j.createFromArray(biasData).reshape(1, 1, seq, seq);
+
+        java.util.Map<String, INDArray> refGrads;
+        try (SameDiff sdRef = SameDiff.create()) {
+            SDVariable q = sdRef.var("q", qArr.dup());
+            SDVariable k = sdRef.var("k", kArr.dup());
+            SDVariable v = sdRef.var("v", vArr.dup());
+            SDVariable bias = sdRef.constant("bias", biasArr);
+            SDVariable out = new DotProductAttentionV2(sdRef, q, v, k, null, null, null, null, null, bias, 0.0, 0.0, false, false)
+                    .outputVariable();
+            SDVariable loss = out.sum("loss");
+            sdRef.setLossVariables(loss);
+            refGrads = sdRef.calculateGradients(java.util.Collections.emptyMap(), "q", "k", "v");
+        }
+
+        java.util.Map<String, INDArray> nativeGrads;
+        try (SameDiff sdNative = SameDiff.create()) {
+            SDVariable q = sdNative.var("q", qArr.dup());
+            SDVariable k = sdNative.var("k", kArr.dup());
+            SDVariable v = sdNative.var("v", vArr.dup());
+            SDVariable out = new DotProductAttentionV2(sdNative, q, v, k, null, null, null, null, null, null, 0.0, 0.0, true, false)
+                    .setWindowSize(window).outputVariable();
+            SDVariable loss = out.sum("loss");
+            sdNative.setLossVariables(loss);
+            nativeGrads = sdNative.calculateGradients(java.util.Collections.emptyMap(), "q", "k", "v");
+        }
+
+        for (String name : new String[]{"q", "k", "v"}) {
+            assertEquals(0.0, refGrads.get(name).sub(nativeGrads.get(name)).amaxNumber().doubleValue(), 1e-4,
+                    "Backward gradient mismatch for " + name + " with native sliding window");
+        }
+    }
+
     /** One decode-step attention over INT8-typed row-inline caches (headDim + 4 for the row scale), as INDArrays. */
     private static DotProductAttentionV2 cachedAttention(int kvCachePosition, int kvQuantFormat) {
         return new DotProductAttentionV2(
