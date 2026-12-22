@@ -367,6 +367,179 @@ struct RecorderPhaseTimingStats {
 
 thread_local RecorderPhaseTimingStats tlsRecorderTimingStats;
 
+// Optional per-dispatch read mask parallel to declaredDispatchWrites_. When
+// set (e.g. for multi-micro-stage LSTM precompute kernels whose carrier
+// signature carries outputs/scratch untouched by earlier stages), operands
+// marked neither write nor read are omitted from hazard tracking so
+// independent stages (wx_proj / wh_pack) and parallel directions overlap.
+thread_local const std::vector<uint8_t>* tlsDeclaredDispatchReads_ = nullptr;
+
+// Dependency-aware wavefront scheduler for multi-slot Vulkan segment captures
+// (Wave 45A). Buffers dispatches with their exact (VkBuffer, start, end) read
+// and write ranges, computes ALAP dependency levels over the RAW+WAW+WAR DAG,
+// and emits level-by-level through VulkanHazardTracker so independent branches
+// (e.g. Kokoro forward+backward BiLSTM recur, HiFi-GAN 3-branch MRF ResBlocks,
+// ALBERT Q/K/V) execute concurrently on separate SMs with minimal barriers.
+struct DeferredVulkanDispatch {
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+  VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+  uint32_t groupCountX = 0;
+  uint32_t groupCountY = 0;
+  uint32_t groupCountZ = 0;
+  std::vector<VulkanHazardTracker::Range> reads;
+  std::vector<VulkanHazardTracker::Range> writes;
+  std::string profileLabel;
+  bool hasProfileLabel = false;
+};
+
+struct VulkanWavefrontState {
+  const VulkanSegmentRecorder* recorder = nullptr;
+  VulkanReplayHandle* handle = nullptr;
+  VulkanHazardTracker* tracker = nullptr;
+  uint64_t* hazardEpoch = nullptr;
+  std::vector<DeferredVulkanDispatch> queue;
+  std::string pendingLabel;
+  bool hasPendingLabel = false;
+};
+
+constexpr size_t kMaxVulkanWavefrontWindow = 512u;
+thread_local VulkanWavefrontState tlsVulkanWavefront;
+
+template <typename BindingT>
+void extractOperandsHazardRanges(
+    const std::vector<BindingT*>& operands,
+    const std::vector<uint8_t>* declaredWrites,
+    const std::vector<uint8_t>* declaredReads,
+    const std::vector<std::pair<VkDeviceSize, VkDeviceSize>>* declaredRanges,
+    std::vector<VulkanHazardTracker::Range>& reads,
+    std::vector<VulkanHazardTracker::Range>& writes) {
+  const bool exactWrites = declaredWrites != nullptr && declaredWrites->size() == operands.size();
+  const bool exactReads = declaredReads != nullptr && declaredReads->size() == operands.size();
+  const bool hasRanges = declaredRanges != nullptr && declaredRanges->size() == operands.size();
+  reads.clear();
+  writes.clear();
+  reads.reserve(operands.size());
+  writes.reserve(operands.size());
+  for (size_t i = 0; i < operands.size(); ++i) {
+    const auto* operand = operands[i];
+    if (operand == nullptr || operand->buffer == VK_NULL_HANDLE) continue;
+    const uint64_t bufHandle = reinterpret_cast<uint64_t>(operand->buffer);
+    VkDeviceSize start = 0u;
+    VkDeviceSize end = operand->bytes > 0u ? operand->bytes : 1u;
+    if (hasRanges) {
+      const auto& r = (*declaredRanges)[i];
+      if (r.second > r.first) {
+        start = r.first;
+        end = r.second;
+      }
+    }
+    const VulkanHazardTracker::Range range{bufHandle, static_cast<uint64_t>(start), static_cast<uint64_t>(end)};
+    const bool isWrite = exactWrites ? (*declaredWrites)[i] != 0 : true;
+    if (isWrite) {
+      writes.push_back(range);
+    } else if (!exactReads || (*declaredReads)[i] != 0) {
+      reads.push_back(range);
+    }
+  }
+}
+
+void flushTlsVulkanWavefrontQueue() {
+  auto& wf = tlsVulkanWavefront;
+  if (wf.queue.empty()) return;
+  if (wf.handle == nullptr || wf.tracker == nullptr || wf.hazardEpoch == nullptr) {
+    wf.queue.clear();
+    return;
+  }
+  if (*wf.hazardEpoch != wf.handle->captureEpoch()) {
+    *wf.hazardEpoch = wf.handle->captureEpoch();
+    wf.tracker->clear();
+  }
+  auto emitOne = [&](const DeferredVulkanDispatch& d) {
+    const VulkanHazardTracker::BarrierKind barrier = wf.tracker->checkAndRecord(d.reads, d.writes);
+    if (barrier == VulkanHazardTracker::BarrierKind::MEMORY) {
+      wf.handle->recordComputeBarrier();
+    } else if (barrier == VulkanHazardTracker::BarrierKind::EXECUTION) {
+      wf.handle->recordHazardBarrier(nullptr, 0, false);
+    }
+    if (d.hasProfileLabel) {
+      wf.handle->setNextDispatchLabel(d.profileLabel);
+    }
+    wf.handle->recordDispatch(d.pipeline, d.pipelineLayout, d.descriptorSet,
+                              d.groupCountX, d.groupCountY, d.groupCountZ, nullptr, 0u);
+  };
+
+  const size_t n = wf.queue.size();
+  if (n == 1u) {
+    emitOne(wf.queue[0]);
+    wf.queue.clear();
+    return;
+  }
+
+  auto overlapsAny = [](const std::vector<VulkanHazardTracker::Range>& xs,
+                        const std::vector<VulkanHazardTracker::Range>& ys) -> bool {
+    for (const auto& x : xs) {
+      if (x.buffer == 0 || x.start >= x.end) continue;
+      for (const auto& y : ys) {
+        if (y.buffer == 0 || y.start >= y.end) continue;
+        if (x.overlaps(y)) return true;
+      }
+    }
+    return false;
+  };
+  auto conflicts = [&](const DeferredVulkanDispatch& a, const DeferredVulkanDispatch& b) -> bool {
+    return overlapsAny(a.writes, b.reads) ||
+           overlapsAny(a.writes, b.writes) ||
+           overlapsAny(a.reads, b.writes);
+  };
+
+  std::vector<int> asap(n, 0);
+  std::vector<std::vector<size_t>> succ(n);
+  int maxLevel = 0;
+  for (size_t i = 1; i < n; ++i) {
+    for (size_t j = 0; j < i; ++j) {
+      if (conflicts(wf.queue[j], wf.queue[i])) {
+        succ[j].push_back(i);
+        if (asap[j] + 1 > asap[i]) asap[i] = asap[j] + 1;
+      }
+    }
+    if (asap[i] > maxLevel) maxLevel = asap[i];
+  }
+
+  // Fast exit for a pure serial chain where every dispatch depends on the previous one.
+  if (static_cast<size_t>(maxLevel + 1) >= n) {
+    for (size_t i = 0; i < n; ++i) emitOne(wf.queue[i]);
+    wf.queue.clear();
+    return;
+  }
+
+  // ALAP leveling pulls parallel branches into lockstep before shared consumers
+  // or segment sinks (e.g. forward+backward BiLSTM recur, 3-branch MRF ResBlocks).
+  std::vector<int> alap(n, maxLevel);
+  for (size_t j = n; j-- > 0;) {
+    for (size_t i : succ[j]) {
+      if (alap[i] - 1 < alap[j]) alap[j] = alap[i] - 1;
+    }
+  }
+
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+    if (alap[a] != alap[b]) return alap[a] < alap[b];
+    // Within each level, place dispatches that depend on an earlier level first
+    // so one barrier synchronizes the level transition before fresh roots join.
+    const int depA = asap[a] > 0 ? 0 : 1;
+    const int depB = asap[b] > 0 ? 0 : 1;
+    if (depA != depB) return depA < depB;
+    return a < b;
+  });
+
+  for (size_t idx : order) {
+    emitOne(wf.queue[idx]);
+  }
+  wf.queue.clear();
+}
+
 void flushRecorderTimingStatsIfMatch(const VulkanSegmentRecorder* rec) {
   if (tlsRecorderTimingStats.recorder != rec) return;
   if (tlsRecorderTimingStats.ops > 0 && DSP_DIAG_ENABLED(TIMING)) {
@@ -691,6 +864,9 @@ VulkanSegmentRecorder::VulkanSegmentRecorder(
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
+  if (tlsVulkanWavefront.recorder == this) {
+    tlsVulkanWavefront = VulkanWavefrontState{};
+  }
   VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
   validatedClearEpoch_ = pool.registryClearEpoch();
   validatedBandEpochs_.resize(VulkanMemoryPool::kGenerationBandCount);
@@ -716,6 +892,9 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
+  if (tlsVulkanWavefront.recorder == this) {
+    tlsVulkanWavefront = VulkanWavefrontState{};
+  }
   if (evidencePublication_ != nullptr) evidencePublication_->release();
   if (handle_ == nullptr) return;
   VkDevice dev = handle_->getDevice();
@@ -2548,8 +2727,10 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
   // descriptor map as the bindings, rather than conservatively treating
   // read-only inputs (including runtime-state words) as writes.
   const auto* signatureWrites = declaredDispatchWrites_;
+  const auto* signatureReads = tlsDeclaredDispatchReads_;
   const auto* signatureRanges = declaredDispatchRanges_;
   std::vector<uint8_t> capturedWrites;
+  std::vector<uint8_t> capturedReads;
   std::vector<std::pair<VkDeviceSize, VkDeviceSize>> capturedRanges;
   if (signatureWrites != nullptr) {
     if (signatureWrites->size() != operands.size()) {
@@ -2559,18 +2740,29 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
     for (uint32_t binding : descriptorBindings) capturedWrites.push_back((*signatureWrites)[binding]);
     declaredDispatchWrites_ = &capturedWrites;
   }
+  if (signatureReads != nullptr && signatureReads->size() == operands.size()) {
+    for (uint32_t binding : descriptorBindings) capturedReads.push_back((*signatureReads)[binding]);
+    tlsDeclaredDispatchReads_ = &capturedReads;
+  }
   if (signatureRanges != nullptr && signatureRanges->size() == operands.size()) {
     for (uint32_t binding : descriptorBindings) capturedRanges.push_back((*signatureRanges)[binding]);
     declaredDispatchRanges_ = &capturedRanges;
   }
   if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING)) {
-    handle_->setNextDispatchLabel(tlsVulkanProfileLabelOverride_.empty() ? pipelineKey
-                                                                        : tlsVulkanProfileLabelOverride_);
+    const std::string lbl = tlsVulkanProfileLabelOverride_.empty() ? pipelineKey
+                                                                   : tlsVulkanProfileLabelOverride_;
+    if (tlsVulkanWavefront.recorder == this) {
+      tlsVulkanWavefront.pendingLabel = lbl;
+      tlsVulkanWavefront.hasPendingLabel = true;
+    } else {
+      handle_->setNextDispatchLabel(lbl);
+    }
   }
   tlsVulkanProfileLabelOverride_.clear();
   const bool recorded = recordDispatch(pipeline, pipelineLayout, descSetLayout, descriptorBindings,
                                       capturedOperands, groupX, groupY, groupZ, resolved.bufferAddresses);
   declaredDispatchWrites_ = signatureWrites;
+  tlsDeclaredDispatchReads_ = signatureReads;
   declaredDispatchRanges_ = signatureRanges;
   if (!recorded) {
     const std::string cause = lastRecordFailureReason_;
@@ -2639,6 +2831,7 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
     } else if (!record.hostVisible && size <= 65536u && (size & 3u) == 0u &&
                handle_->getState() == ReplayState::CAPTURING &&
                handle_->getCommandBuffer() != VK_NULL_HANDLE) {
+      if (tlsVulkanWavefront.recorder == this) flushTlsVulkanWavefrontQueue();
       VkCommandBuffer cmd = handle_->getCommandBuffer();
       vkCmdUpdateBuffer(cmd, record.buffer, 0, size, staged.bytes.data());
       VkBufferMemoryBarrier barrier = {};
@@ -2800,15 +2993,52 @@ bool VulkanSegmentRecorder::recordDispatch(
 
   // Dependency-aware byte-range ordering against earlier dispatches in this
   // command buffer (the explicit form of CUDA's in-order stream semantics).
+  auto recordOrDefer = [&](const std::vector<OperandBinding*>& trackedOperands) {
+    if (tlsVulkanWavefront.recorder == this) {
+      tlsVulkanWavefront.handle = handle_;
+      tlsVulkanWavefront.tracker = &hazardTracker_;
+      tlsVulkanWavefront.hazardEpoch = &hazardEpoch_;
+      DeferredVulkanDispatch d;
+      d.pipeline = pipeline;
+      d.pipelineLayout = pipelineLayout;
+      d.descriptorSet = ds;
+      d.groupCountX = groupCountX;
+      d.groupCountY = groupCountY;
+      d.groupCountZ = groupCountZ;
+      extractOperandsHazardRanges(trackedOperands, declaredDispatchWrites_, tlsDeclaredDispatchReads_,
+                                  declaredDispatchRanges_, d.reads, d.writes);
+      if (tlsVulkanWavefront.hasPendingLabel) {
+        d.profileLabel = std::move(tlsVulkanWavefront.pendingLabel);
+        d.hasProfileLabel = true;
+        tlsVulkanWavefront.pendingLabel.clear();
+        tlsVulkanWavefront.hasPendingLabel = false;
+      }
+      tlsVulkanWavefront.queue.push_back(std::move(d));
+      if (tlsVulkanWavefront.queue.size() >= kMaxVulkanWavefrontWindow) {
+        flushTlsVulkanWavefrontQueue();
+      }
+      return;
+    }
+    recordHazardBarriers(trackedOperands);
+    handle_->recordDispatch(pipeline, pipelineLayout, ds, groupCountX, groupCountY, groupCountZ, nullptr, 0u);
+  };
+
   if (bufferAddresses) {
     auto tracked = operands;
     tracked.push_back(addressOperands.front());
     auto* savedWrites = declaredDispatchWrites_;
+    auto* savedReads = tlsDeclaredDispatchReads_;
     auto* savedRanges = declaredDispatchRanges_;
     std::vector<uint8_t> writes;
     if (savedWrites != nullptr && savedWrites->size() == operands.size()) writes = *savedWrites;
     else writes.assign(operands.size(), 1u);
     writes.push_back(0u);  // The address table is read-only.
+    std::vector<uint8_t> readsMask;
+    if (savedReads != nullptr && savedReads->size() == operands.size()) {
+      readsMask = *savedReads;
+      readsMask.push_back(1u);  // The address table is read.
+      tlsDeclaredDispatchReads_ = &readsMask;
+    }
     std::vector<std::pair<VkDeviceSize, VkDeviceSize>> ranges;
     if (savedRanges != nullptr && savedRanges->size() == operands.size()) {
       ranges = *savedRanges;
@@ -2816,15 +3046,13 @@ bool VulkanSegmentRecorder::recordDispatch(
       declaredDispatchRanges_ = &ranges;
     }
     declaredDispatchWrites_ = &writes;
-    recordHazardBarriers(tracked);
+    recordOrDefer(tracked);
     declaredDispatchWrites_ = savedWrites;
+    tlsDeclaredDispatchReads_ = savedReads;
     declaredDispatchRanges_ = savedRanges;
   } else {
-    recordHazardBarriers(operands);
+    recordOrDefer(operands);
   }
-
-  // Record the exact workgroup grid of the stage's kernel (no push constants).
-  handle_->recordDispatch(pipeline, pipelineLayout, ds, groupCountX, groupCountY, groupCountZ, nullptr, 0u);
 
   // No unconditional barrier here: the next dispatch emits exactly the
   // dependency its operands need (recordHazardBarriers), and endCapture's
@@ -2928,39 +3156,10 @@ void VulkanSegmentRecorder::recordHazardBarriers(
     hazardEpoch_ = handle_->captureEpoch();
     hazardTracker_.clear();
   }
-  const std::vector<uint8_t>* declared = declaredDispatchWrites_;
-  const bool exact = declared != nullptr && declared->size() == operands.size();
-  const auto* declaredRanges = declaredDispatchRanges_;
-  const bool hasRanges = declaredRanges != nullptr && declaredRanges->size() == operands.size();
-
   std::vector<VulkanHazardTracker::Range> reads;
   std::vector<VulkanHazardTracker::Range> writes;
-  reads.reserve(operands.size());
-  writes.reserve(operands.size());
-
-  for (size_t i = 0; i < operands.size(); ++i) {
-    const OperandBinding* operand = operands[i];
-    if (operand == nullptr || operand->buffer == VK_NULL_HANDLE) continue;
-    const uint64_t bufHandle = reinterpret_cast<uint64_t>(operand->buffer);
-    VkDeviceSize start = 0u;
-    VkDeviceSize end = operand->bytes > 0u ? operand->bytes : 1u;
-    if (hasRanges) {
-      const auto& r = (*declaredRanges)[i];
-      if (r.second > r.first) {
-        start = r.first;
-        end = r.second;
-      }
-    }
-    const VulkanHazardTracker::Range range{bufHandle, static_cast<uint64_t>(start), static_cast<uint64_t>(end)};
-    // Undeclared dispatches (carrier and sampler stages) are treated as
-    // writing every operand: correct for any stage, never under-ordered.
-    const bool isWrite = exact ? (*declared)[i] != 0 : true;
-    if (isWrite) {
-      writes.push_back(range);
-    } else {
-      reads.push_back(range);
-    }
-  }
+  extractOperandsHazardRanges(operands, declaredDispatchWrites_, tlsDeclaredDispatchReads_,
+                              declaredDispatchRanges_, reads, writes);
 
   const VulkanHazardTracker::BarrierKind barrier = hazardTracker_.checkAndRecord(reads, writes);
   if (barrier == VulkanHazardTracker::BarrierKind::MEMORY) {
@@ -2979,6 +3178,23 @@ SD_LIB_HIDDEN void setVulkanPrecomputedRecordOpDispatch(
     const kernelspec::RowDispatch* dispatch) {
   tlsPrecomputedDescribedPtr_ = described;
   tlsPrecomputedDispatchPtr_ = dispatch;
+}
+
+SD_LIB_HIDDEN void beginVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder) {
+  tlsVulkanWavefront = VulkanWavefrontState{};
+  tlsVulkanWavefront.recorder = recorder;
+}
+
+SD_LIB_HIDDEN void flushVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder) {
+  if (tlsVulkanWavefront.recorder == recorder) {
+    flushTlsVulkanWavefrontQueue();
+  }
+}
+
+SD_LIB_HIDDEN void endVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder) {
+  if (tlsVulkanWavefront.recorder == recorder) {
+    tlsVulkanWavefront = VulkanWavefrontState{};
+  }
 }
 
 bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described, const NativeSlot& slot,
@@ -3238,6 +3454,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       // Bytes beyond a short raw copy originate outside this command buffer.
       dstBinding->readBeforeWrite = true;
     }
+    if (tlsVulkanWavefront.recorder == this) flushTlsVulkanWavefrontQueue();
     if (!handle_->recordBufferCopy(srcBinding->buffer, dstBinding->buffer, static_cast<VkDeviceSize>(copyBytes)))
       return fail("recording the raw layout copy failed");
     dstBinding->writtenBySegment = true;
@@ -3380,6 +3597,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         curDstOffset += bytes;
       }
 
+      if (tlsVulkanWavefront.recorder == this) flushTlsVulkanWavefrontQueue();
       if (!handle_->recordBufferCopyRegions(srcBuffers.data(), srcOffsets.data(), dstOffsets.data(),
                                             copySizes.data(), srcBuffers.size(), bindings_[dstIdx].buffer)) {
         return fail("recording DMA concat copy regions failed");
@@ -4106,8 +4324,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       const auto* savedWrites = declaredDispatchWrites_;
       declaredDispatchWrites_ = &p.capturedWrites;
       if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING)) {
-        handle_->setNextDispatchLabel(tlsVulkanProfileLabelOverride_.empty() ? p.pipelineKey
-                                                                            : tlsVulkanProfileLabelOverride_);
+        const std::string lbl = tlsVulkanProfileLabelOverride_.empty() ? p.pipelineKey
+                                                                       : tlsVulkanProfileLabelOverride_;
+        if (tlsVulkanWavefront.recorder == this) {
+          tlsVulkanWavefront.pendingLabel = lbl;
+          tlsVulkanWavefront.hasPendingLabel = true;
+        } else {
+          handle_->setNextDispatchLabel(lbl);
+        }
       }
       tlsVulkanProfileLabelOverride_.clear();
       const bool recorded = recordDispatch(p.resolved.pipeline, p.resolved.layout, p.resolved.descSetLayout,
@@ -4196,6 +4420,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
 
       const size_t wxArgIdx = extOperands.size() - 3;
       const size_t whArgIdx = extOperands.size() - 2;
+      const size_t offArgIdx = extOperands.size() - 1;
       std::vector<uint8_t> wxWrites(extOperands.size(), 0);
       wxWrites[wxArgIdx] = 1;
       std::vector<uint8_t> whWrites(extOperands.size(), 0);
@@ -4207,16 +4432,38 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       recurWrites.push_back(0);
       recurWrites.push_back(offW);
 
+      // Exact per-micro-stage read masks: wx_proj (stage 100) and wh_pack
+      // (stage 101) only read input operands + offsetTable and write their own
+      // scratch buffer; they never touch outputs, stage scratch, or each
+      // other's scratch buffer, allowing full overlap across stages and
+      // parallel BiLSTM directions.
+      std::vector<uint8_t> wxReads(extOperands.size(), 0);
+      std::vector<uint8_t> whReads(extOperands.size(), 0);
+      std::vector<uint8_t> recurReads(extOperands.size(), 0);
+      for (size_t i = 0; i < arguments.size(); ++i) {
+        if (argumentWrites[i] == 0) {
+          wxReads[i] = 1;
+          whReads[i] = 1;
+          recurReads[i] = 1;
+        }
+      }
+      wxReads[offArgIdx] = 1;
+      whReads[offArgIdx] = 1;
+      recurReads[wxArgIdx] = 1;
+      recurReads[whArgIdx] = 1;
+      recurReads[offArgIdx] = 1;
+
       struct LstmMicroStage {
         size_t stageCode;
         const char* suffix;
         int64_t gridX;
         std::vector<uint8_t>* writeMask;
+        std::vector<uint8_t>* readMask;
       };
       const LstmMicroStage microStages[3] = {
-          {100u, "wx_proj", lstmWxGridX, &wxWrites},
-          {101u, "wh_pack", lstmWhGridX, &whWrites},
-          {102u, "recur", lstmRecurGridX, &recurWrites},
+          {100u, "wx_proj", lstmWxGridX, &wxWrites, &wxReads},
+          {101u, "wh_pack", lstmWhGridX, &whWrites, &whReads},
+          {102u, "recur", lstmRecurGridX, &recurWrites, &recurReads},
       };
       for (const LstmMicroStage& ms : microStages) {
         const std::string msMod = useCanonicalCarrier
@@ -4226,10 +4473,12 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         const std::string msLabel = std::string("stage 0 ") + ms.suffix;
         const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
         declaredDispatchWrites_ = ms.writeMask;
+        tlsDeclaredDispatchReads_ = ms.readMask;
         VulkanResolvedPipeline compiled;
         const bool ok = recordCarrierStageDispatch(
             msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
         declaredDispatchWrites_ = nullptr;
+        tlsDeclaredDispatchReads_ = nullptr;
         if (!ok) return fail(lastRecordFailureReason_);
         if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
         const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;

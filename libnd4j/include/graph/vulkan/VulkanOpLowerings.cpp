@@ -6221,7 +6221,7 @@ class VulkanDynamicConvToSpirv final
       const mlir::Value shW = kernelspec::spirvAddWorkgroupScratch(
           rewriter, loc, f32Ty, (useBigTileStatic ? kBigTileM : kMidTileM) * kPadW);
       const mlir::Value shX = kernelspec::spirvAddWorkgroupScratch(
-          rewriter, loc, f32Ty, kTileK * (useBigTileStatic ? kBigPadX : kPadX));
+          rewriter, loc, f32Ty, kTileK * kBigPadX);
       const mlir::Value shSafe = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, i32Ty, 1);
 
       const mlir::Value tid = launch.getThreadIds().x;
@@ -6705,7 +6705,7 @@ class VulkanDynamicConvToSpirv final
             loc, rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, ocTiles64), owTiles64);
         emitRegBlockedTile(/*regM=*/4, /*regN=*/4, kBigPadX, ocTiles64, owTiles64, totalTiles64I32);
       } else {
-        // ── Medium/small SPIR-V binary: 32x32x16 (2x2) + 16x16x16 (4.3 KB smem) ──
+        // ── Medium/small SPIR-V binary: 32x32x16 (2x2) + 16x64x16 (1x4) + 16x16x16 ──
         const mlir::Value ocTiles32 = rewriter.create<mlir::arith::DivUIOp>(
             loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(31)), i32Const(32));
         const mlir::Value owTiles32 = rewriter.create<mlir::arith::DivUIOp>(
@@ -6725,8 +6725,28 @@ class VulkanDynamicConvToSpirv final
         rewriter.setInsertionPointToStart(&tileModeIf.getThenRegion().front());
         emitRegBlockedTile(/*regM=*/2, /*regN=*/2, kPadX, ocTiles32, owTiles32, totalTiles32I32);
 
-        // ── Fallback path: 16x16x16 shared-memory tile for small shapes ────────
         rewriter.setInsertionPointToStart(&tileModeIf.getElseRegion().front());
+        {
+        // Narrow-channel wide-spatial fast path (e.g. Kokoro conv_post oC=22, oW=10080;
+        // Piper conv_post oC=1, oW=50000+): 16x64x16 (regM=1, regN=4 = 4 outputs/thread,
+        // same 4 accumulators as 32x32x16 -> 4x fewer tiles, weight loads & barriers).
+        const mlir::Value ocTiles16Narrow = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(15)), i32Const(16));
+        const mlir::Value owTiles64Narrow = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, oWI32, i32Const(63)), i32Const(64));
+        const mlir::Value totalTiles16x64I32 = rewriter.create<mlir::arith::MulIOp>(
+            loc, rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, ocTiles16Narrow), owTiles64Narrow);
+        const mlir::Value useNarrowTile = rewriter.create<mlir::arith::AndIOp>(
+            loc,
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, oWI32, i32Const(64)),
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, totalTiles16x64I32, i32Const(32)));
+        auto narrowModeIf = rewriter.create<mlir::scf::IfOp>(loc, useNarrowTile, /*withElseRegion=*/true);
+
+        rewriter.setInsertionPointToStart(&narrowModeIf.getThenRegion().front());
+        emitRegBlockedTile(/*regM=*/1, /*regN=*/4, kBigPadX, ocTiles16Narrow, owTiles64Narrow, totalTiles16x64I32);
+
+        // ── Fallback path: 16x16x16 shared-memory tile for tiny shapes ────────
+        rewriter.setInsertionPointToStart(&narrowModeIf.getElseRegion().front());
         {
         const mlir::Value shWRowBase = rewriter.create<mlir::arith::MulIOp>(loc, ty, idxConst(kSmallPad));
         const mlir::Value shStoreIdx = rewriter.create<mlir::arith::AddIOp>(loc, shWRowBase, tx);
@@ -6926,6 +6946,7 @@ class VulkanDynamicConvToSpirv final
                 rewriter.create<mlir::arith::MulIOp>(loc, ocIdx, yStrIdx[cAxis])),
             rewriter.create<mlir::arith::MulIOp>(loc, owIdx, yStrIdx[spAxis[0]]));
         finalizeAndStore(kwLoop.getResult(0), yAddr, loadBias(ocIdx));
+        }
         }
       }
 
@@ -13345,7 +13366,8 @@ namespace {
 // v79 Wave 26A-3: Split 64x64x16 (8.5 KB smem) vs 32x32x16+16x16x16 (4.3 KB smem) conv1d into 2 SPIR-V binaries (zero VGPR contamination).
 // v81 Wave 40: 256-thread 4-gate register-blocked lstmLayer recur + HW-FP32 tanh/sigmoid/gelu + general 2D tiled S_126 GEMM (matmul/xw_plus_b + fused epilogues, benefit=2) + dynamic matmul S_126.
 // v82 Wave 41B: Exact tile gridX for dynamic conv1d/deconv2d, coalesced wFormat==0/NWC + branchless interior loads + low-VGPR base+imm indexing in conv1d.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v88";
+// v89 Wave 45: 16x64x16 narrow-channel wide-spatial conv1d fast path (Kokoro/Piper conv_post).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v89";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -14765,6 +14787,12 @@ SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
       const int64_t totalTiles32 = B * ((oC + 31) / 32) * ((oW + 31) / 32);
       if (oC >= 32 && oW >= 32 && totalTiles32 >= 64) {
         outGridX = clampGrid(totalTiles32);
+        outBlockSize = 256;
+        return true;
+      }
+      const int64_t totalTiles16x64 = B * ((oC + 15) / 16) * ((oW + 63) / 64);
+      if (oW >= 64 && totalTiles16x64 >= 32) {
+        outGridX = clampGrid(totalTiles16x64);
         outBlockSize = 256;
         return true;
       }

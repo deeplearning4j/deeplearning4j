@@ -50,8 +50,26 @@ namespace graph {
 SD_LIB_HIDDEN void setVulkanPrecomputedRecordOpDispatch(
     const kernelspec::SlotDescriptor* described,
     const kernelspec::RowDispatch* dispatch);
+SD_LIB_HIDDEN void beginVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder);
+SD_LIB_HIDDEN void flushVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder);
+SD_LIB_HIDDEN void endVulkanWavefrontCapture(const VulkanSegmentRecorder* recorder);
 
 namespace {
+
+struct ScopedVulkanWavefrontCapture {
+  const VulkanSegmentRecorder* recorder = nullptr;
+  explicit ScopedVulkanWavefrontCapture(const VulkanSegmentRecorder* rec) : recorder(rec) {
+    beginVulkanWavefrontCapture(recorder);
+  }
+  void flush() {
+    if (recorder != nullptr) flushVulkanWavefrontCapture(recorder);
+  }
+  ~ScopedVulkanWavefrontCapture() {
+    if (recorder != nullptr) endVulkanWavefrontCapture(recorder);
+  }
+  ScopedVulkanWavefrontCapture(const ScopedVulkanWavefrontCapture&) = delete;
+  ScopedVulkanWavefrontCapture& operator=(const ScopedVulkanWavefrontCapture&) = delete;
+};
 
 struct ScopedVulkanPrecomputedRecordOpDispatch {
   ScopedVulkanPrecomputedRecordOpDispatch(const kernelspec::SlotDescriptor* described,
@@ -431,6 +449,7 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
     return false;
   }
   auto recorder = std::make_unique<VulkanSegmentRecorder>(handle, request.compilationPolicy());
+  ScopedVulkanWavefrontCapture wavefrontScope(recorder.get());
   audit.clear();
 
   bool segmentRecordsDeviceWork = false;
@@ -757,6 +776,10 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
   }
   for (; nextSlot <= end; ++nextSlot)
     if (!recordSlot(nextSlot)) return false;
+
+  // Flush the dependency-aware wavefront scheduler into the command buffer
+  // before checking dispatch counts and ending capture.
+  wavefrontScope.flush();
 
   // A segment whose device-work slots all had empty outputs records no dispatch
   // on purpose (recordOp's empty-tensor no-op, CUDA's early return for
