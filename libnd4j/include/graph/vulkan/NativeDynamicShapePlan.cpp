@@ -1022,6 +1022,19 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
             ? stagingResult.effectiveExternals
             : externalInputs;
 
+    // Refresh any view wrappers inside this segment before recording: if an
+    // earlier data-dependent segment in this precompile pass pre-grew its
+    // output buffer to its upper-bound capacity, a downstream view op (e.g.
+    // permute/reshape over a Where output) must point at that grown DataBuffer
+    // before its own command buffer is recorded.
+    {
+      const int firstOutSlot = dsp::firstSegmentOutputSlot(
+          slots_, numSlots_, seg.def.startSlot, seg.def.endSlot, totalOutputSlots_);
+      if (outputSlots_ != nullptr && firstOutSlot >= 0 && outputSlots_[firstOutSlot] != nullptr) {
+        refreshStaleViewWrappersInSegment(seg, effectiveInputs, numExternalInputs);
+      }
+    }
+
     // Stage cross-device producer outputs and remote externals onto this segment's
     // bound device before recording/lowering, matching executeSegmentWithGraphBackend
     // so baked replica addresses are resident on the target device and restored after.
@@ -1041,6 +1054,109 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     const LongType segShapeKey =
         computeSegmentShapeKey(seg, effectiveInputs, numExternalInputs);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
+
+    // Pre-grow data-dependent output buffers (e.g. Where/NonZero compaction)
+    // to their upper-bound capacity BEFORE recording this segment and its
+    // downstream consumers, while preserving the live warmup shape and data via
+    // an RAII restore guard. Without this, exec=1's first grow reallocates the
+    // output DataBuffer from the shrunk warmup size to the upper bound, forcing
+    // both this segment to record on exec=1 and every downstream consumer to
+    // re-record on exec=1 due to DataBuffer::getLenInBytes() growth.
+    struct SavedDdeOutput {
+      int outSlotIdx = -1;
+      std::vector<LongType> savedShapeInfo;
+      NDArray* oldArr = nullptr;
+      size_t savedBytes = 0;
+      bool wasDeviceActual = false;
+      bool wasHostActual = false;
+    };
+    struct DdePregrowGuard {
+      NativeDynamicShapePlan* plan = nullptr;
+      std::vector<SavedDdeOutput> saved;
+      bool active = false;
+      ~DdePregrowGuard() {
+        if (!active || plan == nullptr) return;
+        for (const auto& entry : saved) {
+          if (entry.outSlotIdx >= 0 && !entry.savedShapeInfo.empty()) {
+            plan->resizeDynamicOutputSlotForBackend(entry.outSlotIdx, entry.savedShapeInfo.data());
+          }
+        }
+      }
+    } ddePregrowGuard{this, {}, false};
+
+    if (seg.def.rangeHasDataDependentExtent && outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+      bool canPregrow = true;
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot && canPregrow; ++s) {
+        if (!slots_[s].hasDynamicOutputSize()) continue;
+        if (slots_[s].wiring.outputSlotIndices == nullptr) {
+          canPregrow = false;
+          break;
+        }
+        for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
+          const int outSlotIdx = slots_[s].wiring.outputSlotIndices[o];
+          if (outSlotIdx < 0 || outSlotIdx >= totalOutputSlots_) {
+            canPregrow = false;
+            break;
+          }
+          NDArray* arr = outputSlots_[outSlotIdx];
+          if (arr == nullptr || !arr->hasValidShapeInfo() || arr->isEmpty() || arr->dataBuffer() == nullptr ||
+              !arr->dataBuffer()->isValid() || arr->dataBuffer()->isClosed()) {
+            canPregrow = false;
+            break;
+          }
+          const int siLen = shape::shapeInfoLength(arr->rankOf());
+          SavedDdeOutput entry;
+          entry.outSlotIdx = outSlotIdx;
+          entry.savedShapeInfo.assign(arr->shapeInfo(), arr->shapeInfo() + siLen);
+          entry.oldArr = arr;
+          entry.savedBytes = static_cast<size_t>(arr->lengthOf()) * DataTypeUtils::sizeOfElement(arr->dataType());
+          entry.wasDeviceActual = arr->isActualOnDeviceSide() && arr->dataBuffer()->special() != nullptr;
+          entry.wasHostActual = arr->isActualOnHostSide() && arr->dataBuffer()->primary() != nullptr;
+          ddePregrowGuard.saved.push_back(std::move(entry));
+        }
+      }
+      if (canPregrow && !ddePregrowGuard.saved.empty()) {
+        class PrecompileResizer final : public DynamicOutputResizer {
+         public:
+          explicit PrecompileResizer(NativeDynamicShapePlan* p) : plan_(p) {}
+          NDArray* resizeDynamicOutputSlot(int slotIdx, const LongType* newShapeInfo) override {
+            return plan_->resizeDynamicOutputSlotForBackend(slotIdx, newShapeInfo);
+          }
+         private:
+          NativeDynamicShapePlan* plan_;
+        } resizer(this);
+        const int devId = VulkanDeviceManager::currentDeviceId();
+        std::string growReason;
+        if (kernelspec::growDataDependentOutputs(kernelspec::kEngineVulkan, devId, slots_, seg.def.startSlot,
+                                                 seg.def.endSlot, effectiveInputs, numExternalInputs, outputSlots_,
+                                                 totalOutputSlots_, &resizer, growReason) == Status::OK) {
+          ddePregrowGuard.active = true;
+          VulkanExecutionStream* copyStream = VulkanExecutionStream::currentOrDefault(devId);
+          for (const auto& entry : ddePregrowGuard.saved) {
+            NDArray* newArr = outputSlots_[entry.outSlotIdx];
+            if (newArr == nullptr || newArr == entry.oldArr || entry.savedBytes == 0) continue;
+            DataBuffer* oldDb = entry.oldArr != nullptr ? entry.oldArr->dataBuffer() : nullptr;
+            DataBuffer* newDb = newArr->dataBuffer();
+            if (oldDb == nullptr || newDb == nullptr || newDb->getLenInBytes() < entry.savedBytes) continue;
+            if (entry.wasHostActual && oldDb->primary() != nullptr && newDb->primary() != nullptr) {
+              std::memcpy(newDb->primary(), oldDb->primary(), entry.savedBytes);
+              newDb->writePrimary();
+              if (entry.wasDeviceActual) {
+                newDb->allocateSpecial();
+                newDb->syncToSpecial(/*forceSync=*/true);
+              }
+            } else if (entry.wasDeviceActual && oldDb->special() != nullptr && copyStream != nullptr) {
+              newDb->allocateSpecial();
+              if (newDb->special() != nullptr &&
+                  VulkanMemoryPool::getInstance().copyDeviceToDeviceAsync(
+                      newDb->special(), oldDb->special(), entry.savedBytes, copyStream)) {
+                newDb->writeSpecial();
+              }
+            }
+          }
+        }
+      }
+    }
 
     const GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
     const auto lowering = GraphBackendResolver::lowerSegment(

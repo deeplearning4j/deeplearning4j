@@ -38,7 +38,9 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -61,6 +63,191 @@ VulkanExecutionStream* segmentStream(int deviceId) {
     return resolved != nullptr && resolved->deviceId() == deviceId ? resolved : nullptr;
   }
   return VulkanExecutionStream::currentOrDefault(deviceId);
+}
+
+struct VulkanDdeGrownKeyEntry {
+  VkCommandBuffer cmdBuffer = VK_NULL_HANDLE;
+  const VulkanSegmentRecorder* recorder = nullptr;
+  uint64_t grownKey = 0;
+};
+
+std::mutex& vulkanDdeGrownKeyMutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::unordered_map<const VulkanReplayHandle*, VulkanDdeGrownKeyEntry>& vulkanDdeGrownKeyMap() {
+  static std::unordered_map<const VulkanReplayHandle*, VulkanDdeGrownKeyEntry> map;
+  return map;
+}
+
+void storeVulkanDdeGrownKey(const VulkanReplayHandle* handle, uint64_t grownKey) {
+  if (handle == nullptr || grownKey == 0ULL) return;
+  std::lock_guard<std::mutex> lock(vulkanDdeGrownKeyMutex());
+  auto& map = vulkanDdeGrownKeyMap();
+  if (map.size() >= 4096 && map.find(handle) == map.end()) {
+    map.clear();
+  }
+  map[handle] = VulkanDdeGrownKeyEntry{handle->getCommandBuffer(), handle->getRecorder(), grownKey};
+}
+
+void eraseVulkanDdeGrownKey(const VulkanReplayHandle* handle) {
+  if (handle == nullptr) return;
+  std::lock_guard<std::mutex> lock(vulkanDdeGrownKeyMutex());
+  vulkanDdeGrownKeyMap().erase(handle);
+}
+
+bool matchesVulkanDdeGrownKey(const VulkanReplayHandle* handle, uint64_t grownKey) {
+  if (handle == nullptr || grownKey == 0ULL) return false;
+  std::lock_guard<std::mutex> lock(vulkanDdeGrownKeyMutex());
+  auto& map = vulkanDdeGrownKeyMap();
+  const auto it = map.find(handle);
+  if (it == map.end()) return false;
+  return it->second.cmdBuffer == handle->getCommandBuffer() &&
+         it->second.recorder == handle->getRecorder() &&
+         it->second.grownKey == grownKey;
+}
+
+uint64_t computeVulkanDataDependentGrownKey(const GraphBackendRequest& request, int deviceId, int start, int end,
+                                            NativeSlot* slots, NDArray** externalInputs, int numExternalInputs,
+                                            NDArray** outputSlots, int totalOutputSlots, bool& canReuseOut) {
+  canReuseOut = true;
+  uint64_t h = 14695981039346656037ULL;
+  auto mixU64 = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  auto mixBytes = [&](const void* ptr, size_t n) {
+    const auto* bytes = static_cast<const uint8_t*>(ptr);
+    for (size_t idx = 0; idx < n; ++idx) {
+      h ^= static_cast<uint64_t>(bytes[idx]);
+      h *= 1099511628211ULL;
+    }
+  };
+  mixU64(static_cast<uint64_t>(deviceId));
+  mixU64(static_cast<uint64_t>(start));
+  mixU64(static_cast<uint64_t>(end));
+  const GraphCompilationPolicy policy = request.compilationPolicy();
+  mixU64(policy.runtimeCompilationAllowed ? 1ULL : 0ULL);
+  mixBytes(policy.runtimeArtifactDirectory.data(), policy.runtimeArtifactDirectory.size());
+  mixU64(0x9e3779b97f4a7c15ULL);
+  mixBytes(policy.artifactOutputDirectory.data(), policy.artifactOutputDirectory.size());
+  mixU64(kernelspec::emissionOracleStamp());
+
+  auto mixArrayShape = [&](NDArray* arr) {
+    if (arr == nullptr) {
+      mixU64(0ULL);
+      return;
+    }
+    mixU64(1ULL);
+    mixU64(arr->isEmpty() ? 1ULL : 0ULL);
+    mixU64(static_cast<uint64_t>(arr->dataType()));
+    mixU64(static_cast<uint64_t>(static_cast<unsigned char>(arr->ordering())));
+    const int rank = arr->rankOf();
+    mixU64(static_cast<uint64_t>(rank));
+    mixU64(static_cast<uint64_t>(arr->offset()));
+    for (int d = 0; d < rank; ++d) {
+      mixU64(static_cast<uint64_t>(arr->sizeAt(d)));
+      mixU64(static_cast<uint64_t>(arr->strideAt(d)));
+    }
+    DataBuffer* db = arr->dataBuffer();
+    mixU64(db != nullptr ? static_cast<uint64_t>(db->getLenInBytes()) : 0ULL);
+  };
+
+  for (int s = start; s <= end; ++s) {
+    const NativeSlot& slot = slots[s];
+    mixU64(static_cast<uint64_t>(s));
+    mixU64(static_cast<uint64_t>(slot.ident.opHash));
+    mixU64(static_cast<uint64_t>(slot.legacy.legacyOpType));
+    mixU64(static_cast<uint64_t>(slot.legacy.legacyOpNum));
+    mixU64(slot.frozenConstantSlot() ? 1ULL : 0ULL);
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      NDArray* in = nullptr;
+      if (slot.wiring.inputSourceIndices != nullptr) {
+        const int src = slot.wiring.inputSourceIndices[i];
+        if (src < 0) {
+          const int extIdx = -(src + 1);
+          if (externalInputs != nullptr && extIdx >= 0 && extIdx < numExternalInputs) {
+            in = externalInputs[extIdx];
+          }
+        } else if (outputSlots != nullptr && src < totalOutputSlots) {
+          in = outputSlots[src];
+        }
+      }
+      mixArrayShape(in);
+      if (in != nullptr && !in->isEmpty() && !in->isS() && in->lengthOf() <= 64 &&
+          kernelspec::constantSourceAdmissionReason(slots, s, i).empty()) {
+        if (!in->isActualOnHostSide() || in->isView() || in->offset() != 0 ||
+            !shape::strideDescendingCAscendingF(in->shapeInfo()) || in->buffer() == nullptr) {
+          canReuseOut = false;
+        } else {
+          const size_t byteLen =
+              static_cast<size_t>(in->lengthOf()) * DataTypeUtils::sizeOfElement(in->dataType());
+          mixU64(byteLen);
+          mixBytes(in->buffer(), byteLen);
+        }
+      }
+    }
+    for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+      NDArray* out = nullptr;
+      if (slot.wiring.outputSlotIndices != nullptr) {
+        const int outIdx = slot.wiring.outputSlotIndices[o];
+        if (outputSlots != nullptr && outIdx >= 0 && outIdx < totalOutputSlots) {
+          out = outputSlots[outIdx];
+        }
+      }
+      mixArrayShape(out);
+      DataBuffer* outDb = out != nullptr ? out->dataBuffer() : nullptr;
+      mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb)));
+      mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb != nullptr ? outDb->special() : nullptr)));
+    }
+  }
+  return h == 0ULL ? 1ULL : h;
+}
+
+bool areDataDependentOutputsAlreadyGrown(NativeSlot* slots, int start, int end, NDArray** externalInputs,
+                                         int numExternalInputs, NDArray** outputSlots, int totalOutputSlots) {
+  if (slots == nullptr || outputSlots == nullptr || totalOutputSlots <= 0) return false;
+  bool checkedAny = false;
+  for (int s = start; s <= end; ++s) {
+    if (!slots[s].hasDynamicOutputSize()) continue;
+    if (slots[s].wiring.outputSlotIndices == nullptr) return false;
+    std::vector<NDArray*> inputs(static_cast<size_t>(std::max(0, slots[s].wiring.numInputs)), nullptr);
+    for (int i = 0; i < slots[s].wiring.numInputs; ++i) {
+      if (slots[s].wiring.inputSourceIndices == nullptr) continue;
+      const int src = slots[s].wiring.inputSourceIndices[i];
+      if (src < 0) {
+        const int extIdx = -(src + 1);
+        if (externalInputs != nullptr && extIdx >= 0 && extIdx < numExternalInputs) {
+          inputs[static_cast<size_t>(i)] = externalInputs[extIdx];
+        }
+      } else if (src < totalOutputSlots) {
+        inputs[static_cast<size_t>(i)] = outputSlots[src];
+      }
+    }
+    for (int o = 0; o < slots[s].wiring.numOutputs; ++o) {
+      const int outIdx = slots[s].wiring.outputSlotIndices[o];
+      if (outIdx < 0 || outIdx >= totalOutputSlots) return false;
+      NDArray* outArr = outputSlots[outIdx];
+      if (outArr == nullptr || !outArr->hasValidShapeInfo() || outArr->isEmpty()) return false;
+      std::string reason;
+      const LongType* expectedShape =
+          kernelspec::dataDependentOutputProgramShapeInfo(slots[s], inputs, {}, o, reason);
+      if (expectedShape == nullptr || shape::isEmpty(const_cast<LongType*>(expectedShape))) return false;
+      if (ArrayOptions::dataType(outArr->shapeInfo()) != ArrayOptions::dataType(expectedShape) ||
+          !shape::shapeEquals(outArr->shapeInfo(), expectedShape)) {
+        return false;
+      }
+      DataBuffer* db = outArr->dataBuffer();
+      const size_t requiredBytes =
+          static_cast<size_t>(shape::length(expectedShape)) * DataTypeUtils::sizeOfElement(outArr->dataType());
+      if (db == nullptr || !db->isValid() || db->isClosed() || db->getLenInBytes() < requiredBytes) {
+        return false;
+      }
+      checkedAny = true;
+    }
+  }
+  return checkedAny;
 }
 
 std::string segmentLabel(const GraphSegment& seg) {
@@ -504,6 +691,9 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
   }
   handle->setRecorder(std::move(recorder));
   handle->snapshotExternalAddresses(externalInputs, numExternalInputs);
+  if (auto* oldHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get())) {
+    eraseVulkanDdeGrownKey(oldHandle);
+  }
   seg.exec.replayHandle = std::move(owned);
   return true;
 }
@@ -909,9 +1099,35 @@ bool VulkanGraphBackend::compileSegment(const GraphBackendRequest& request, Grap
   if (!rejection.empty()) return declineAll("vulkan_segment_contains_unrecordable_op: " + rejection);
 
   if (seg.def.rangeHasDataDependentExtent) {
+    if (areDataDependentOutputsAlreadyGrown(slots, start, end, externalInputs, numExternalInputs, outputSlots,
+                                            totalOutputSlots)) {
+      std::string reason;
+      if (!recordSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                         recordSlots, deviceId, devices, stream, audit, reason)) {
+        return declineAll(reason);
+      }
+      bool postCanReuse = true;
+      const uint64_t postKey = computeVulkanDataDependentGrownKey(
+          request, deviceId, start, end, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+          postCanReuse);
+      auto* recordedHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
+      if (postCanReuse && recordedHandle != nullptr) {
+        storeVulkanDdeGrownKey(recordedHandle, postKey);
+      }
+      seg.exec.cachedShapeKey = shapeKey;
+      seg.def.shapeKeyState.markCompiled(shapeKey);
+      publishAudit();
+      DSP_DIAG(COMPILE,
+               "VulkanGraphBackend: DDE seg[%d-%d] pre-recorded at grown bounds on device %d (shapeKey=%lld)",
+               start, end, deviceId, static_cast<long long>(shapeKey));
+      return true;
+    }
     // A data-dependent output has its real extent only after an execution:
     // executeSegment grows every such output to its bound, records against the
     // grown arrays, replays and shrinks. Compilation is the admission alone.
+    if (auto* oldHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get())) {
+      eraseVulkanDdeGrownKey(oldHandle);
+    }
     seg.exec.replayHandle.reset();
     seg.exec.cachedShapeKey = 0;
     audit = perSlotAudit(slots, start, end,
@@ -1027,113 +1243,15 @@ Status VulkanGraphBackend::executeSegment(const GraphBackendRequest& request, Gr
   // Any change to upper-bound shape, output buffer reallocation (e.g. after a
   // zero-count empty shrink), control tensor bytes, or compilation policy
   // misses this fingerprint and records fresh against the live grown arrays.
-  auto computeGrownKey = [&](bool& canReuseOut) -> uint64_t {
-    canReuseOut = true;
-    uint64_t h = 14695981039346656037ULL;
-    auto mixU64 = [&](uint64_t v) {
-      h ^= v;
-      h *= 1099511628211ULL;
-    };
-    auto mixBytes = [&](const void* ptr, size_t n) {
-      const auto* bytes = static_cast<const uint8_t*>(ptr);
-      for (size_t idx = 0; idx < n; ++idx) {
-        h ^= static_cast<uint64_t>(bytes[idx]);
-        h *= 1099511628211ULL;
-      }
-    };
-    mixU64(static_cast<uint64_t>(deviceId));
-    mixU64(static_cast<uint64_t>(start));
-    mixU64(static_cast<uint64_t>(end));
-    const GraphCompilationPolicy policy = request.compilationPolicy();
-    mixU64(policy.runtimeCompilationAllowed ? 1ULL : 0ULL);
-    mixBytes(policy.runtimeArtifactDirectory.data(), policy.runtimeArtifactDirectory.size());
-    mixU64(0x9e3779b97f4a7c15ULL);
-    mixBytes(policy.artifactOutputDirectory.data(), policy.artifactOutputDirectory.size());
-    mixU64(kernelspec::emissionOracleStamp());
-
-    auto mixArrayShape = [&](NDArray* arr) {
-      if (arr == nullptr) {
-        mixU64(0ULL);
-        return;
-      }
-      mixU64(1ULL);
-      mixU64(arr->isEmpty() ? 1ULL : 0ULL);
-      mixU64(static_cast<uint64_t>(arr->dataType()));
-      mixU64(static_cast<uint64_t>(static_cast<unsigned char>(arr->ordering())));
-      const int rank = arr->rankOf();
-      mixU64(static_cast<uint64_t>(rank));
-      mixU64(static_cast<uint64_t>(arr->offset()));
-      for (int d = 0; d < rank; ++d) {
-        mixU64(static_cast<uint64_t>(arr->sizeAt(d)));
-        mixU64(static_cast<uint64_t>(arr->strideAt(d)));
-      }
-      DataBuffer* db = arr->dataBuffer();
-      mixU64(db != nullptr ? static_cast<uint64_t>(db->getLenInBytes()) : 0ULL);
-    };
-
-    for (int s = start; s <= end; ++s) {
-      const NativeSlot& slot = slots[s];
-      mixU64(static_cast<uint64_t>(s));
-      mixU64(static_cast<uint64_t>(slot.ident.opHash));
-      mixU64(static_cast<uint64_t>(slot.legacy.legacyOpType));
-      mixU64(static_cast<uint64_t>(slot.legacy.legacyOpNum));
-      mixU64(slot.frozenConstantSlot() ? 1ULL : 0ULL);
-      for (int i = 0; i < slot.wiring.numInputs; ++i) {
-        NDArray* in = nullptr;
-        if (slot.wiring.inputSourceIndices != nullptr) {
-          const int src = slot.wiring.inputSourceIndices[i];
-          if (src < 0) {
-            const int extIdx = -(src + 1);
-            if (externalInputs != nullptr && extIdx >= 0 && extIdx < numExternalInputs) {
-              in = externalInputs[extIdx];
-            }
-          } else if (outputSlots != nullptr && src < totalOutputSlots) {
-            in = outputSlots[src];
-          }
-        }
-        mixArrayShape(in);
-        if (in != nullptr && !in->isEmpty() && !in->isS() && in->lengthOf() <= 64 &&
-            kernelspec::constantSourceAdmissionReason(slots, s, i).empty()) {
-          if (!in->isActualOnHostSide() || in->isView() || in->offset() != 0 ||
-              !shape::strideDescendingCAscendingF(in->shapeInfo()) || in->buffer() == nullptr) {
-            canReuseOut = false;
-          } else {
-            const size_t byteLen =
-                static_cast<size_t>(in->lengthOf()) * DataTypeUtils::sizeOfElement(in->dataType());
-            mixU64(byteLen);
-            mixBytes(in->buffer(), byteLen);
-          }
-        }
-      }
-      for (int o = 0; o < slot.wiring.numOutputs; ++o) {
-        NDArray* out = nullptr;
-        if (slot.wiring.outputSlotIndices != nullptr) {
-          const int outIdx = slot.wiring.outputSlotIndices[o];
-          if (outputSlots != nullptr && outIdx >= 0 && outIdx < totalOutputSlots) {
-            out = outputSlots[outIdx];
-          }
-        }
-        mixArrayShape(out);
-        // Output bindings do not rebind in-place if their DataBuffer or
-        // special() token changed (e.g. after an empty trueCount==0 shrink
-        // caused reallocation); include both identities so any buffer swap
-        // cleanly triggers a fresh recording.
-        DataBuffer* outDb = out != nullptr ? out->dataBuffer() : nullptr;
-        mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb)));
-        mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb != nullptr ? outDb->special() : nullptr)));
-      }
-    }
-    return h == 0ULL ? 1ULL : h;
-  };
-
   bool preCanReuse = true;
-  const uint64_t preKey = computeGrownKey(preCanReuse);
+  const uint64_t preKey = computeVulkanDataDependentGrownKey(
+      request, deviceId, start, end, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+      preCanReuse);
   auto* existingHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
   const bool reuseExisting = preCanReuse && existingHandle != nullptr && existingHandle->isReady() &&
                              existingHandle->getDeviceId() == deviceId &&
                              existingHandle->getRecorder() != nullptr &&
-                             seg.exec.cachedShapeKey != 0 &&
-                             seg.exec.cachedShapeKey == static_cast<LongType>(preKey);
+                             matchesVulkanDdeGrownKey(existingHandle, preKey);
   if (!reuseExisting) {
     std::vector<kernelspec::DeviceProfile> devices;
     // The segment was already admitted in compileSegment; validate device
@@ -1150,8 +1268,13 @@ Status VulkanGraphBackend::executeSegment(const GraphBackendRequest& request, Gr
       return publishFailure(seg, reason, Status::KERNEL_FAILURE);
     }
     bool postCanReuse = true;
-    const uint64_t postKey = computeGrownKey(postCanReuse);
-    seg.exec.cachedShapeKey = postCanReuse ? static_cast<LongType>(postKey) : 0;
+    const uint64_t postKey = computeVulkanDataDependentGrownKey(
+        request, deviceId, start, end, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+        postCanReuse);
+    auto* recordedHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
+    if (postCanReuse && recordedHandle != nullptr) {
+      storeVulkanDdeGrownKey(recordedHandle, postKey);
+    }
   }
   bool reRecorded = false;
   const Status replayed = replaySegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots,
@@ -1159,8 +1282,13 @@ Status VulkanGraphBackend::executeSegment(const GraphBackendRequest& request, Gr
   if (replayed != Status::OK) return replayed;
   if (reRecorded) {
     bool postCanReuse = true;
-    const uint64_t postKey = computeGrownKey(postCanReuse);
-    seg.exec.cachedShapeKey = postCanReuse ? static_cast<LongType>(postKey) : 0;
+    const uint64_t postKey = computeVulkanDataDependentGrownKey(
+        request, deviceId, start, end, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+        postCanReuse);
+    auto* recordedHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
+    if (postCanReuse && recordedHandle != nullptr) {
+      storeVulkanDdeGrownKey(recordedHandle, postKey);
+    }
   }
 
   VulkanCompactionCountReader countReader(dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get()));
