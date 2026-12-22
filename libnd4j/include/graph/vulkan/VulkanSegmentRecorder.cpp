@@ -391,7 +391,14 @@ struct VulkanSegmentRecorder::EvidenceCompletion {
 
 VulkanSegmentRecorder::VulkanSegmentRecorder(
     VulkanReplayHandle* handle, GraphCompilationPolicy compilationPolicy)
-    : handle_(handle), compilationPolicy_(std::move(compilationPolicy)) {}
+    : handle_(handle), compilationPolicy_(std::move(compilationPolicy)) {
+  VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
+  validatedClearEpoch_ = pool.registryClearEpoch();
+  validatedBandEpochs_.resize(VulkanMemoryPool::kGenerationBandCount);
+  for (size_t b = 0; b < VulkanMemoryPool::kGenerationBandCount; ++b) {
+    validatedBandEpochs_[b] = pool.generationBandEpoch(b);
+  }
+}
 
 namespace {
 std::atomic<bool> vulkanPreferBufferAddresses{false};
@@ -2546,22 +2553,27 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
   }
   if (!dispatch.hasProgram()) return reject("no primitive program: " + dispatch.nativeReason);
-  // The admission tables every Vulkan build registers, MLIR or not.
-  ensureVulkanKernelLaneMetadata();
-  const std::string admission = kernelspec::admitOnRegisteredLane(kernelspec::kEngineVulkan, dispatch).text();
-  if (!admission.empty()) return reject(admission);
-  kernelspec::RegisteredLaneTables tables;
-  if (!kernelspec::findLaneTables(kernelspec::kEngineVulkan, tables) || tables.traits == nullptr)
-    return fail("no Vulkan lane tables are registered");
   int32_t stftParams[12] = {};
   int64_t stftGridX = 0;
   int64_t stftBlockSize = 0;
   const bool fusedStft =
       planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
-  kernelspec::KernelStages localStages;
-  kernelspec::DispatchKernel localKernel;
   const bool useCachedStagesAndKernel =
       !fusedStft && cachedRecordDispatch != nullptr && cachedRecordDispatch->hasStagesAndKernel;
+  // The admission tables every Vulkan build registers, MLIR or not.
+  // Entries in recordOpDispatchCache are populated only after
+  // admitOnRegisteredLane(kEngineVulkan, dispatch) succeeded under the same
+  // emissionOracleStamp(), so a cache hit is already admitted.
+  if (!useCachedStagesAndKernel) {
+    ensureVulkanKernelLaneMetadata();
+    const std::string admission = kernelspec::admitOnRegisteredLane(kernelspec::kEngineVulkan, dispatch).text();
+    if (!admission.empty()) return reject(admission);
+  }
+  kernelspec::RegisteredLaneTables tables;
+  if (!kernelspec::findLaneTables(kernelspec::kEngineVulkan, tables) || tables.traits == nullptr)
+    return fail("no Vulkan lane tables are registered");
+  kernelspec::KernelStages localStages;
+  kernelspec::DispatchKernel localKernel;
   if (!useCachedStagesAndKernel) {
     if (!fusedStft) {
       localStages = kernelspec::dispatchStages(dispatch, tables.traits(tables.accessor));
@@ -4214,6 +4226,28 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
       }
     }
   }
+  // On the very first replay after capture (!poolValidationCached_), every
+  // captured OperandBinding in bindings_ was just resolved via pool.queryRecord
+  // during recording. If no covered binding band has seen a free/quarantine/clear
+  // since the recorder's constructor snapshot, bindings_ can take the zero-lock
+  // fast path immediately while stagedBuffers_ still perform their initial upload.
+  bool captureBandsIntact = false;
+  if (!poolValidationCached_ && validatedBands_.empty() &&
+      validatedBandEpochs_.size() == VulkanMemoryPool::kGenerationBandCount &&
+      pool.registryClearEpoch() == validatedClearEpoch_) {
+    captureBandsIntact = true;
+    for (const auto& binding : bindings_) {
+      if (binding.generation == 0) {
+        captureBandsIntact = false;
+        break;
+      }
+      const size_t band = VulkanMemoryPool::generationBand(binding.generation);
+      if (pool.generationBandEpoch(band) != validatedBandEpochs_[band]) {
+        captureBandsIntact = false;
+        break;
+      }
+    }
+  }
   const uint64_t passStartClearEpoch = poolBandsIntact ? validatedClearEpoch_ : pool.registryClearEpoch();
   uint64_t passStartBandEpochs[VulkanMemoryPool::kGenerationBandCount];
   if (!poolBandsIntact) {
@@ -4401,7 +4435,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     // captured bindings is intact and this DataBuffer still points to the exact
     // captured specialToken with device-current data, pool.queryRecord() is
     // mathematically guaranteed to return the identical live record.
-    if (poolBandsIntact && binding.dataBuffer != nullptr &&
+    if ((poolBandsIntact || captureBandsIntact) && binding.dataBuffer != nullptr &&
         binding.dataBuffer->special() == binding.specialToken &&
         binding.dataBuffer->getLenInBytes() == binding.exactLenBytes &&
         binding.dataBuffer->isSpecialActual()) {

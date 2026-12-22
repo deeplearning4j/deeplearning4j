@@ -58,7 +58,7 @@ VulkanExecutionStream* resolveStream(sd::LaunchContext* launchContext,
   if (contextOwned != nullptr) {
     stream = VulkanExecutionStream::fromOpaque(contextOwned, false);
   } else {
-    stream = VulkanExecutionStream::defaultExecution(deviceId);
+    stream = VulkanExecutionStream::currentOrDefault(deviceId);
   }
 
   if (stream == nullptr || !stream->isActive() ||

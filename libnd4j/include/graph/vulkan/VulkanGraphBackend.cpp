@@ -18,9 +18,11 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/RoutingPolicySegmentHelpers.h>
 #include <graph/kernelspec/DeviceProfile.h>
+#include <graph/dispatch/ArithmeticSequenceContractSlot.h>
 #include <graph/dispatch/DynamicOutputExtents.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
+#include <graph/dispatch/RuntimeOracleReplay.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/dispatch/RowDispatchSlot.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
@@ -911,6 +913,7 @@ bool VulkanGraphBackend::compileSegment(const GraphBackendRequest& request, Grap
     // executeSegment grows every such output to its bound, records against the
     // grown arrays, replays and shrinks. Compilation is the admission alone.
     seg.exec.replayHandle.reset();
+    seg.exec.cachedShapeKey = 0;
     audit = perSlotAudit(slots, start, end,
                          "admitted; recorded at execution once data-dependent outputs grow to their bounds");
     publishAudit();
@@ -1017,21 +1020,148 @@ Status VulkanGraphBackend::executeSegment(const GraphBackendRequest& request, Gr
     return publishFailure(seg, "vulkan_grow_data_dependent_outputs_failed: " + growFailReason,
                           Status::KERNEL_FAILURE);
   }
-  std::vector<kernelspec::DeviceProfile> devices;
-  const std::string rejection = admitOnRecordingDevice(request, slots, start, end, deviceId, devices);
-  if (!rejection.empty()) {
-    return publishFailure(seg, "vulkan_segment_contains_unrecordable_op: " + rejection, Status::KERNEL_FAILURE);
-  }
-  std::vector<CompilationAuditEntry> audit;
-  std::string reason;
-  if (!recordSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
-                     request.totalSlots, deviceId, devices, executionStream, audit, reason)) {
-    return publishFailure(seg, reason, Status::KERNEL_FAILURE);
+  // Reuse the segment's recorded VulkanReplayHandle across executions when
+  // growDataDependentOutputs restores identical post-grow shapes, small
+  // host-constant control values, and output DataBuffer/special() identities
+  // (resizeDynamicOutputSlotForBackend reuses the grown buffer zero-copy).
+  // Any change to upper-bound shape, output buffer reallocation (e.g. after a
+  // zero-count empty shrink), control tensor bytes, or compilation policy
+  // misses this fingerprint and records fresh against the live grown arrays.
+  auto computeGrownKey = [&](bool& canReuseOut) -> uint64_t {
+    canReuseOut = true;
+    uint64_t h = 14695981039346656037ULL;
+    auto mixU64 = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    auto mixBytes = [&](const void* ptr, size_t n) {
+      const auto* bytes = static_cast<const uint8_t*>(ptr);
+      for (size_t idx = 0; idx < n; ++idx) {
+        h ^= static_cast<uint64_t>(bytes[idx]);
+        h *= 1099511628211ULL;
+      }
+    };
+    mixU64(static_cast<uint64_t>(deviceId));
+    mixU64(static_cast<uint64_t>(start));
+    mixU64(static_cast<uint64_t>(end));
+    const GraphCompilationPolicy policy = request.compilationPolicy();
+    mixU64(policy.runtimeCompilationAllowed ? 1ULL : 0ULL);
+    mixBytes(policy.runtimeArtifactDirectory.data(), policy.runtimeArtifactDirectory.size());
+    mixU64(0x9e3779b97f4a7c15ULL);
+    mixBytes(policy.artifactOutputDirectory.data(), policy.artifactOutputDirectory.size());
+    mixU64(kernelspec::emissionOracleStamp());
+
+    auto mixArrayShape = [&](NDArray* arr) {
+      if (arr == nullptr) {
+        mixU64(0ULL);
+        return;
+      }
+      mixU64(1ULL);
+      mixU64(arr->isEmpty() ? 1ULL : 0ULL);
+      mixU64(static_cast<uint64_t>(arr->dataType()));
+      mixU64(static_cast<uint64_t>(static_cast<unsigned char>(arr->ordering())));
+      const int rank = arr->rankOf();
+      mixU64(static_cast<uint64_t>(rank));
+      mixU64(static_cast<uint64_t>(arr->offset()));
+      for (int d = 0; d < rank; ++d) {
+        mixU64(static_cast<uint64_t>(arr->sizeAt(d)));
+        mixU64(static_cast<uint64_t>(arr->strideAt(d)));
+      }
+      DataBuffer* db = arr->dataBuffer();
+      mixU64(db != nullptr ? static_cast<uint64_t>(db->getLenInBytes()) : 0ULL);
+    };
+
+    for (int s = start; s <= end; ++s) {
+      const NativeSlot& slot = slots[s];
+      mixU64(static_cast<uint64_t>(s));
+      mixU64(static_cast<uint64_t>(slot.ident.opHash));
+      mixU64(static_cast<uint64_t>(slot.legacy.legacyOpType));
+      mixU64(static_cast<uint64_t>(slot.legacy.legacyOpNum));
+      mixU64(slot.frozenConstantSlot() ? 1ULL : 0ULL);
+      for (int i = 0; i < slot.wiring.numInputs; ++i) {
+        NDArray* in = nullptr;
+        if (slot.wiring.inputSourceIndices != nullptr) {
+          const int src = slot.wiring.inputSourceIndices[i];
+          if (src < 0) {
+            const int extIdx = -(src + 1);
+            if (externalInputs != nullptr && extIdx >= 0 && extIdx < numExternalInputs) {
+              in = externalInputs[extIdx];
+            }
+          } else if (outputSlots != nullptr && src < totalOutputSlots) {
+            in = outputSlots[src];
+          }
+        }
+        mixArrayShape(in);
+        if (in != nullptr && !in->isEmpty() && !in->isS() && in->lengthOf() <= 64 &&
+            kernelspec::constantSourceAdmissionReason(slots, s, i).empty()) {
+          if (!in->isActualOnHostSide() || in->isView() || in->offset() != 0 ||
+              !shape::strideDescendingCAscendingF(in->shapeInfo()) || in->buffer() == nullptr) {
+            canReuseOut = false;
+          } else {
+            const size_t byteLen =
+                static_cast<size_t>(in->lengthOf()) * DataTypeUtils::sizeOfElement(in->dataType());
+            mixU64(byteLen);
+            mixBytes(in->buffer(), byteLen);
+          }
+        }
+      }
+      for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+        NDArray* out = nullptr;
+        if (slot.wiring.outputSlotIndices != nullptr) {
+          const int outIdx = slot.wiring.outputSlotIndices[o];
+          if (outputSlots != nullptr && outIdx >= 0 && outIdx < totalOutputSlots) {
+            out = outputSlots[outIdx];
+          }
+        }
+        mixArrayShape(out);
+        // Output bindings do not rebind in-place if their DataBuffer or
+        // special() token changed (e.g. after an empty trueCount==0 shrink
+        // caused reallocation); include both identities so any buffer swap
+        // cleanly triggers a fresh recording.
+        DataBuffer* outDb = out != nullptr ? out->dataBuffer() : nullptr;
+        mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb)));
+        mixU64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(outDb != nullptr ? outDb->special() : nullptr)));
+      }
+    }
+    return h == 0ULL ? 1ULL : h;
+  };
+
+  bool preCanReuse = true;
+  const uint64_t preKey = computeGrownKey(preCanReuse);
+  auto* existingHandle = dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get());
+  const bool reuseExisting = preCanReuse && existingHandle != nullptr && existingHandle->isReady() &&
+                             existingHandle->getDeviceId() == deviceId &&
+                             existingHandle->getRecorder() != nullptr &&
+                             seg.exec.cachedShapeKey != 0 &&
+                             seg.exec.cachedShapeKey == static_cast<LongType>(preKey);
+  if (!reuseExisting) {
+    std::vector<kernelspec::DeviceProfile> devices;
+    // The segment was already admitted in compileSegment; validate device
+    // profiles only (recordSegment -> recordOp runs full dispatchSlot /
+    // dispatchStages admission on every slot against the grown shapes).
+    const std::string rejection = resolveRecordingDevices(slots, start, end, deviceId, devices);
+    if (!rejection.empty()) {
+      return publishFailure(seg, "vulkan_segment_contains_unrecordable_op: " + rejection, Status::KERNEL_FAILURE);
+    }
+    std::vector<CompilationAuditEntry> audit;
+    std::string reason;
+    if (!recordSegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots,
+                       request.totalSlots, deviceId, devices, executionStream, audit, reason)) {
+      return publishFailure(seg, reason, Status::KERNEL_FAILURE);
+    }
+    bool postCanReuse = true;
+    const uint64_t postKey = computeGrownKey(postCanReuse);
+    seg.exec.cachedShapeKey = postCanReuse ? static_cast<LongType>(postKey) : 0;
   }
   bool reRecorded = false;
   const Status replayed = replaySegment(request, seg, slots, externalInputs, numExternalInputs, outputSlots,
                                         totalOutputSlots, deviceId, executionStream, reRecorded);
   if (replayed != Status::OK) return replayed;
+  if (reRecorded) {
+    bool postCanReuse = true;
+    const uint64_t postKey = computeGrownKey(postCanReuse);
+    seg.exec.cachedShapeKey = postCanReuse ? static_cast<LongType>(postKey) : 0;
+  }
 
   VulkanCompactionCountReader countReader(dynamic_cast<VulkanReplayHandle*>(seg.exec.replayHandle.get()));
   std::string shrinkFailReason;
