@@ -3095,10 +3095,45 @@ static __attribute__((target("avx2"))) void sbsFusedAddClipU8DequantAvx2_(
 
 static __attribute__((target("avx2"))) void sbsFusedRoundI32F32Avx2_(
     const float* x, float* dst, sd::LongType s, sd::LongType e,
-    bool hasBias, int32_t biasVal, bool hasScale, float scaleVal) {
+    bool hasBias, int32_t biasVal, bool hasScale, float scaleVal,
+    bool hasF32Bias = false, float f32BiasVal = 0.0f) {
   const __m256i vb = _mm256_set1_epi32(biasVal);
   const __m256 vs = _mm256_set1_ps(scaleVal);
+  const __m256 vfb = _mm256_set1_ps(f32BiasVal);
   sd::LongType i = s;
+  if (hasF32Bias) {
+    for (; i + 16 <= e; i += 16) {
+      __m256i q0 = sbsSatF32ToI32Avx2_(sbsRoundAwayZeroAvx2_(_mm256_loadu_ps(x + i)));
+      __m256i q1 = sbsSatF32ToI32Avx2_(sbsRoundAwayZeroAvx2_(_mm256_loadu_ps(x + i + 8)));
+      if (hasBias) {
+        q0 = _mm256_add_epi32(q0, vb);
+        q1 = _mm256_add_epi32(q1, vb);
+      }
+      __m256 r0 = _mm256_cvtepi32_ps(q0);
+      __m256 r1 = _mm256_cvtepi32_ps(q1);
+      if (hasScale) {
+        r0 = _mm256_mul_ps(r0, vs);
+        r1 = _mm256_mul_ps(r1, vs);
+      }
+      _mm256_storeu_ps(dst + i, _mm256_add_ps(r0, vfb));
+      _mm256_storeu_ps(dst + i + 8, _mm256_add_ps(r1, vfb));
+    }
+    for (; i + 8 <= e; i += 8) {
+      __m256i q0 = sbsSatF32ToI32Avx2_(sbsRoundAwayZeroAvx2_(_mm256_loadu_ps(x + i)));
+      if (hasBias) q0 = _mm256_add_epi32(q0, vb);
+      __m256 r0 = _mm256_cvtepi32_ps(q0);
+      if (hasScale) r0 = _mm256_mul_ps(r0, vs);
+      _mm256_storeu_ps(dst + i, _mm256_add_ps(r0, vfb));
+    }
+    for (; i < e; ++i) {
+      int32_t qi = sd::sd_cast<float, int32_t>(std::round(x[i]));
+      if (hasBias) qi = static_cast<int32_t>(static_cast<uint32_t>(qi) + static_cast<uint32_t>(biasVal));
+      float rf = static_cast<float>(qi);
+      if (hasScale) rf *= scaleVal;
+      dst[i] = rf + f32BiasVal;
+    }
+    return;
+  }
   if (hasBias && hasScale) {
     for (; i + 16 <= e; i += 16) {
       const __m256i q0 = _mm256_add_epi32(sbsSatF32ToI32Avx2_(sbsRoundAwayZeroAvx2_(_mm256_loadu_ps(x + i))), vb);
@@ -3155,9 +3190,12 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32Avx2_(
 
 static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
     const float* x, const int32_t* biasVec, int32_t biasScalar, bool hasBias,
-    const float* scaleVec, float scaleScalar, bool hasScale, float* dst, sd::LongType len) {
+    const float* scaleVec, float scaleScalar, bool hasScale,
+    const float* f32BiasVec, float f32BiasScalar, bool hasF32Bias,
+    float* dst, sd::LongType len) {
   const __m256i vbScalar = _mm256_set1_epi32(biasScalar);
   const __m256 vsScalar = _mm256_set1_ps(scaleScalar);
+  const __m256 vfbScalar = _mm256_set1_ps(f32BiasScalar);
   sd::LongType i = 0;
   for (; i + 16 <= len; i += 16) {
     __m256i q0 = sbsSatF32ToI32Avx2_(sbsRoundAwayZeroAvx2_(_mm256_loadu_ps(x + i)));
@@ -3178,6 +3216,13 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
       r0 = _mm256_mul_ps(r0, vsScalar);
       r1 = _mm256_mul_ps(r1, vsScalar);
     }
+    if (f32BiasVec != nullptr) {
+      r0 = _mm256_add_ps(r0, _mm256_loadu_ps(f32BiasVec + i));
+      r1 = _mm256_add_ps(r1, _mm256_loadu_ps(f32BiasVec + i + 8));
+    } else if (hasF32Bias) {
+      r0 = _mm256_add_ps(r0, vfbScalar);
+      r1 = _mm256_add_ps(r1, vfbScalar);
+    }
     _mm256_storeu_ps(dst + i, r0);
     _mm256_storeu_ps(dst + i + 8, r1);
   }
@@ -3194,6 +3239,11 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
     } else if (hasScale) {
       r0 = _mm256_mul_ps(r0, vsScalar);
     }
+    if (f32BiasVec != nullptr) {
+      r0 = _mm256_add_ps(r0, _mm256_loadu_ps(f32BiasVec + i));
+    } else if (hasF32Bias) {
+      r0 = _mm256_add_ps(r0, vfbScalar);
+    }
     _mm256_storeu_ps(dst + i, r0);
   }
   for (; i < len; ++i) {
@@ -3208,6 +3258,11 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
       rf *= scaleVec[i];
     } else if (hasScale) {
       rf *= scaleScalar;
+    }
+    if (f32BiasVec != nullptr) {
+      rf += f32BiasVec[i];
+    } else if (hasF32Bias) {
+      rf += f32BiasScalar;
     }
     dst[i] = rf;
   }
@@ -3771,25 +3826,48 @@ static void sbsRunFusedRoundI32F32Mul(
     const float* x, float* dst, sd::LongType totalLen,
     int biasMode, const int32_t* biasPtr,
     int scaleMode, const float* scalePtr,
+    int f32BiasMode, const float* f32BiasPtr,
     sd::LongType outer, sd::LongType mid, sd::LongType inner) {
   if (totalLen <= 0) return;
   const bool hasBias = (biasMode != 0);
   const bool hasScale = (scaleMode != 0);
+  const bool hasF32Bias = (f32BiasMode != 0);
   const int32_t bvScalar = (biasMode == 1) ? biasPtr[0] : 0;
   const float svScalar = (scaleMode == 1) ? scalePtr[0] : 1.0f;
+  const float fbvScalar = (f32BiasMode == 1) ? f32BiasPtr[0] : 0.0f;
 
-  auto runRowConst = [&](const float* xr, float* dr, sd::LongType len, bool rowBias, int32_t bv, bool rowScale, float sv) {
+  auto runRowConst = [&](const float* xr, float* dr, sd::LongType len, bool rowBias, int32_t bv,
+                         bool rowScale, float sv, bool rowF32Bias, float fbv) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     static const bool useAvx2 = __builtin_cpu_supports("avx2");
     if (useAvx2 && len >= 8) {
-      sbsFusedRoundI32F32Avx2_(xr, dr, 0, len, rowBias, bv, rowScale, sv);
+      sbsFusedRoundI32F32Avx2_(xr, dr, 0, len, rowBias, bv, rowScale, sv, rowF32Bias, fbv);
       return;
     }
 #elif defined(__aarch64__)
     const int32x4_t vbv = vdupq_n_s32(bv);
     const float32x4_t vsv = vdupq_n_f32(sv);
+    const float32x4_t vfbv = vdupq_n_f32(fbv);
     sd::LongType i = 0;
-    if (rowBias && rowScale) {
+    if (rowF32Bias) {
+      for (; i + 8 <= len; i += 8) {
+        int32x4_t q0 = vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i)));
+        int32x4_t q1 = vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i + 4)));
+        if (rowBias) { q0 = vaddq_s32(q0, vbv); q1 = vaddq_s32(q1, vbv); }
+        float32x4_t r0 = vcvtq_f32_s32(q0);
+        float32x4_t r1 = vcvtq_f32_s32(q1);
+        if (rowScale) { r0 = vmulq_f32(r0, vsv); r1 = vmulq_f32(r1, vsv); }
+        vst1q_f32(dr + i, vaddq_f32(r0, vfbv));
+        vst1q_f32(dr + i + 4, vaddq_f32(r1, vfbv));
+      }
+      for (; i + 4 <= len; i += 4) {
+        int32x4_t q0 = vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i)));
+        if (rowBias) q0 = vaddq_s32(q0, vbv);
+        float32x4_t r0 = vcvtq_f32_s32(q0);
+        if (rowScale) r0 = vmulq_f32(r0, vsv);
+        vst1q_f32(dr + i, vaddq_f32(r0, vfbv));
+      }
+    } else if (rowBias && rowScale) {
       for (; i + 8 <= len; i += 8) {
         const int32x4_t q0 = vaddq_s32(vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i))), vbv);
         const int32x4_t q1 = vaddq_s32(vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i + 4))), vbv);
@@ -3829,6 +3907,7 @@ static void sbsRunFusedRoundI32F32Mul(
       if (rowBias) qi = static_cast<int32_t>(static_cast<uint32_t>(qi) + static_cast<uint32_t>(bv));
       float rf = static_cast<float>(qi);
       if (rowScale) rf *= sv;
+      if (rowF32Bias) rf += fbv;
       dr[i] = rf;
     }
     return;
@@ -3838,21 +3917,26 @@ static void sbsRunFusedRoundI32F32Mul(
       if (rowBias) qi = static_cast<int32_t>(static_cast<uint32_t>(qi) + static_cast<uint32_t>(bv));
       float rf = static_cast<float>(qi);
       if (rowScale) rf *= sv;
+      if (rowF32Bias) rf += fbv;
       dr[i] = rf;
     }
   };
 
   auto runRowVec = [&](const float* xr, const int32_t* bVec, int32_t bScal, bool rowBias,
-                       const float* sVec, float sScal, bool rowScale, float* dr, sd::LongType len) {
+                       const float* sVec, float sScal, bool rowScale,
+                       const float* fbVec, float fbScal, bool rowF32Bias,
+                       float* dr, sd::LongType len) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     static const bool useAvx2 = __builtin_cpu_supports("avx2");
     if (useAvx2 && len >= 8) {
-      sbsFusedRoundI32F32VecAvx2_(xr, bVec, bScal, rowBias, sVec, sScal, rowScale, dr, len);
+      sbsFusedRoundI32F32VecAvx2_(xr, bVec, bScal, rowBias, sVec, sScal, rowScale,
+                                  fbVec, fbScal, rowF32Bias, dr, len);
       return;
     }
 #elif defined(__aarch64__)
     const int32x4_t vbScal = vdupq_n_s32(bScal);
     const float32x4_t vsScal = vdupq_n_f32(sScal);
+    const float32x4_t vfbScal = vdupq_n_f32(fbScal);
     sd::LongType i = 0;
     for (; i + 4 <= len; i += 4) {
       int32x4_t qi = vcvtq_s32_f32(vrndaq_f32(vld1q_f32(xr + i)));
@@ -3867,6 +3951,11 @@ static void sbsRunFusedRoundI32F32Mul(
       } else if (rowScale) {
         rf = vmulq_f32(rf, vsScal);
       }
+      if (fbVec != nullptr) {
+        rf = vaddq_f32(rf, vld1q_f32(fbVec + i));
+      } else if (rowF32Bias) {
+        rf = vaddq_f32(rf, vfbScal);
+      }
       vst1q_f32(dr + i, rf);
     }
     for (; i < len; ++i) {
@@ -3876,6 +3965,8 @@ static void sbsRunFusedRoundI32F32Mul(
       float rf = static_cast<float>(qi);
       if (sVec != nullptr) rf *= sVec[i];
       else if (rowScale) rf *= sScal;
+      if (fbVec != nullptr) rf += fbVec[i];
+      else if (rowF32Bias) rf += fbScal;
       dr[i] = rf;
     }
     return;
@@ -3887,17 +3978,21 @@ static void sbsRunFusedRoundI32F32Mul(
       float rf = static_cast<float>(qi);
       if (sVec != nullptr) rf *= sVec[i];
       else if (rowScale) rf *= sScal;
+      if (fbVec != nullptr) rf += fbVec[i];
+      else if (rowF32Bias) rf += fbScal;
       dr[i] = rf;
     }
   };
 
-  if (biasMode <= 2 && scaleMode <= 2) {
+  if (biasMode <= 2 && scaleMode <= 2 && f32BiasMode <= 2) {
     auto runFlat = [&](sd::LongType s, sd::LongType e) {
-      if (biasMode == 2 || scaleMode == 2) {
+      if (biasMode == 2 || scaleMode == 2 || f32BiasMode == 2) {
         runRowVec(x + s, (biasMode == 2) ? (biasPtr + s) : nullptr, bvScalar, hasBias,
-                  (scaleMode == 2) ? (scalePtr + s) : nullptr, svScalar, hasScale, dst + s, e - s);
+                  (scaleMode == 2) ? (scalePtr + s) : nullptr, svScalar, hasScale,
+                  (f32BiasMode == 2) ? (f32BiasPtr + s) : nullptr, fbvScalar, hasF32Bias,
+                  dst + s, e - s);
       } else {
-        runRowConst(x + s, dst + s, e - s, hasBias, bvScalar, hasScale, svScalar);
+        runRowConst(x + s, dst + s, e - s, hasBias, bvScalar, hasScale, svScalar, hasF32Bias, fbvScalar);
       }
     };
     if (totalLen >= 32768) {
@@ -3922,7 +4017,7 @@ static void sbsRunFusedRoundI32F32Mul(
     return;
   }
 
-  if (biasMode == 3 || scaleMode == 3) {
+  if (biasMode == 3 || scaleMode == 3 || f32BiasMode == 3) {
     // Channel broadcast [outer, C=mid, inner]
     const sd::LongType totalRows = outer * mid;
     auto runRows = [&](sd::LongType r0, sd::LongType r1) {
@@ -3930,7 +4025,8 @@ static void sbsRunFusedRoundI32F32Mul(
         const sd::LongType c = r % mid;
         const int32_t bv = (biasMode == 3) ? biasPtr[c] : bvScalar;
         const float sv = (scaleMode == 3) ? scalePtr[c] : svScalar;
-        runRowConst(x + r * inner, dst + r * inner, inner, hasBias, bv, hasScale, sv);
+        const float fbv = (f32BiasMode == 3) ? f32BiasPtr[c] : fbvScalar;
+        runRowConst(x + r * inner, dst + r * inner, inner, hasBias, bv, hasScale, sv, hasF32Bias, fbv);
       }
     };
     if (totalRows >= 2 && totalLen >= 32768) {
@@ -3959,7 +4055,9 @@ static void sbsRunFusedRoundI32F32Mul(
   auto runLastRows = [&](sd::LongType r0, sd::LongType r1) {
     for (sd::LongType r = r0; r < r1; ++r) {
       runRowVec(x + r * inner, (biasMode == 4) ? biasPtr : nullptr, bvScalar, hasBias,
-                (scaleMode == 4) ? scalePtr : nullptr, svScalar, hasScale, dst + r * inner, inner);
+                (scaleMode == 4) ? scalePtr : nullptr, svScalar, hasScale,
+                (f32BiasMode == 4) ? f32BiasPtr : nullptr, fbvScalar, hasF32Bias,
+                dst + r * inner, inner);
     }
   };
   if (outer >= 2 && totalLen >= 32768) {
@@ -16215,12 +16313,22 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       const float* scalePtr = nullptr;
       LongType scOuter = bOuter, scMid = bMid, scInner = bInner;
       NDArray* scaleArr = nullptr;
+      int f32BiasMode = 0;
+      const float* f32BiasPtr = nullptr;
+      NDArray* f32BiasArr = nullptr;
 
       const int mulSlotIdx = castF32SlotIdx + 1;
       if (mulSlotIdx <= seg.def.endSlot && (mulSlotIdx - sStart + 1) <= maxContig &&
-          tlUseCache.useCount[static_cast<size_t>(oCastF32)] == 1 && chainFitsWindow(mulSlotIdx)) {
+          tlUseCache.useCount[static_cast<size_t>(oCastF32)] == 1 &&
+          slotFusableAllowInternalChain(mulSlotIdx)) {
+        const bool mulFitsAlone = chainFitsWindow(mulSlotIdx);
+        const int addSlotIdx = mulSlotIdx + 1;
+        const bool mulAddFits =
+            addSlotIdx <= seg.def.endSlot && (addSlotIdx - sStart + 1) <= maxContig &&
+            chainFitsWindow(addSlotIdx);
         NativeSlot& sMul = slots_[mulSlotIdx];
-        if (sMul.ident.opName == "multiply" && sMul.wiring.numInputs == 2 &&
+        if ((mulFitsAlone || mulAddFits) &&
+            sMul.ident.opName == "multiply" && sMul.wiring.numInputs == 2 &&
             sMul.args.numIArgs == 0 && sMul.args.numTArgs == 0 && sMul.args.numDArgs == 0 &&
             (sMul.wiring.inputSourceIndices[0] == oCastF32 || sMul.wiring.inputSourceIndices[1] == oCastF32)) {
           const int scSrc = (sMul.wiring.inputSourceIndices[0] == oCastF32) ? sMul.wiring.inputSourceIndices[1]
@@ -16236,16 +16344,70 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                   (biasMode == 0 || biasMode == 1 || candMode == 1 ||
                    (biasMode == candMode && (candMode == 2 || (bOuter == cOuter && bMid == cMid && bInner == cInner))));
               if (compat) {
-                scaleMode = candMode;
-                scaleArr = scCand;
-                scalePtr = static_cast<const float*>(scaleArr->bufferWithOffset(0));
-                if (scaleMode == 3 || scaleMode == 4) {
-                  scOuter = cOuter;
-                  scMid = cMid;
-                  scInner = cInner;
+                bool absorbedAdd = false;
+                if (mulAddFits && tlUseCache.useCount[static_cast<size_t>(oMul)] == 1) {
+                  NativeSlot& sAdd = slots_[addSlotIdx];
+                  if (sAdd.ident.opName == "add" && sAdd.wiring.numInputs == 2 &&
+                      sAdd.args.numIArgs == 0 && sAdd.args.numTArgs == 0 && sAdd.args.numDArgs == 0 &&
+                      (sAdd.wiring.inputSourceIndices[0] == oMul || sAdd.wiring.inputSourceIndices[1] == oMul)) {
+                    const int fbSrc = (sAdd.wiring.inputSourceIndices[0] == oMul)
+                                          ? sAdd.wiring.inputSourceIndices[1]
+                                          : sAdd.wiring.inputSourceIndices[0];
+                    const int oAdd = sAdd.wiring.outputSlotIndices[0];
+                    if (fbSrc != o0 && fbSrc != o1 && fbSrc != oBiasAdd && fbSrc != oCastF32 && fbSrc != oMul &&
+                        oAdd >= 0 && oAdd < totalOutputSlots_) {
+                      NDArray* fbCand = resolveSrc(fbSrc);
+                      int fbMode = 0;
+                      LongType fbOuter = 1, fbMid = 1, fbInner = 1;
+                      if (classifyBroadcast(fbCand, DataType::FLOAT32, fbMode, fbOuter, fbMid, fbInner)) {
+                        const int refMode = (biasMode == 3 || biasMode == 4)
+                                                ? biasMode
+                                                : ((candMode == 3 || candMode == 4) ? candMode : 0);
+                        const LongType refOuter = (biasMode == 3 || biasMode == 4) ? bOuter : cOuter;
+                        const LongType refMid = (biasMode == 3 || biasMode == 4) ? bMid : cMid;
+                        const LongType refInner = (biasMode == 3 || biasMode == 4) ? bInner : cInner;
+                        const bool fbCompat =
+                            (fbMode == 1) ||
+                            (fbMode == 2 && biasMode <= 2 && candMode <= 2) ||
+                            (refMode == 0 && biasMode <= 1 && candMode <= 1 && (fbMode == 3 || fbMode == 4)) ||
+                            (refMode == fbMode && refOuter == fbOuter && refMid == fbMid && refInner == fbInner);
+                        if (fbCompat) {
+                          scaleMode = candMode;
+                          scaleArr = scCand;
+                          scalePtr = static_cast<const float*>(scaleArr->bufferWithOffset(0));
+                          if (scaleMode == 3 || scaleMode == 4) {
+                            scOuter = cOuter;
+                            scMid = cMid;
+                            scInner = cInner;
+                          }
+                          f32BiasMode = fbMode;
+                          f32BiasArr = fbCand;
+                          f32BiasPtr = static_cast<const float*>(f32BiasArr->bufferWithOffset(0));
+                          if (f32BiasMode == 3 || f32BiasMode == 4) {
+                            scOuter = fbOuter;
+                            scMid = fbMid;
+                            scInner = fbInner;
+                          }
+                          finalSlotIdx = addSlotIdx;
+                          finalOutSi = oAdd;
+                          absorbedAdd = true;
+                        }
+                      }
+                    }
+                  }
                 }
-                finalSlotIdx = mulSlotIdx;
-                finalOutSi = oMul;
+                if (!absorbedAdd && mulFitsAlone) {
+                  scaleMode = candMode;
+                  scaleArr = scCand;
+                  scalePtr = static_cast<const float*>(scaleArr->bufferWithOffset(0));
+                  if (scaleMode == 3 || scaleMode == 4) {
+                    scOuter = cOuter;
+                    scMid = cMid;
+                    scInner = cInner;
+                  }
+                  finalSlotIdx = mulSlotIdx;
+                  finalOutSi = oMul;
+                }
               }
             }
           }
@@ -16306,20 +16468,24 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (outArr == nullptr || outArr->dataBuffer() == nullptr ||
           outArr->dataBuffer() == xArr->dataBuffer() ||
           (biasArr != nullptr && outArr->dataBuffer() == biasArr->dataBuffer()) ||
-          (scaleArr != nullptr && outArr->dataBuffer() == scaleArr->dataBuffer())) {
+          (scaleArr != nullptr && outArr->dataBuffer() == scaleArr->dataBuffer()) ||
+          (f32BiasArr != nullptr && outArr->dataBuffer() == f32BiasArr->dataBuffer())) {
         return false;
       }
 
       sbsRunFusedRoundI32F32Mul(
           static_cast<const float*>(xArr->bufferWithOffset(0)),
           static_cast<float*>(outArr->bufferWithOffset(0)),
-          xArr->lengthOf(), biasMode, biasPtr, scaleMode, scalePtr, scOuter, scMid, scInner);
+          xArr->lengthOf(), biasMode, biasPtr, scaleMode, scalePtr, f32BiasMode, f32BiasPtr,
+          scOuter, scMid, scInner);
       outArr->tickWriteHost();
       dirtySlotGenerations_[finalOutSi] = currentDirtyGeneration_;
       for (int k = sStart; k <= finalSlotIdx; ++k) slots_[k].bumpGeneration();
       *outConsumed = finalSlotIdx - sStart + 1;
       if (outLabel != nullptr) {
-        if (biasMode != 0 && scaleMode != 0) *outLabel = "fused:round_i32_add_f32_mul";
+        if (biasMode != 0 && scaleMode != 0 && f32BiasMode != 0) *outLabel = "fused:round_i32_add_f32_mul_add";
+        else if (scaleMode != 0 && f32BiasMode != 0) *outLabel = "fused:round_i32_f32_mul_add";
+        else if (biasMode != 0 && scaleMode != 0) *outLabel = "fused:round_i32_add_f32_mul";
         else if (biasMode != 0) *outLabel = "fused:round_i32_add_f32";
         else if (scaleMode != 0) *outLabel = "fused:round_i32_f32_mul";
         else *outLabel = "fused:round_i32_f32";
@@ -17102,15 +17268,50 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             }
           }
           NativeSlot& s6 = slots_[sStart + 6];
+          int subSlotIdx = -1;
+          int subInZpSrc = oZpF32;
           if (castsValid && xU8Slot >= 0 && xF32Slot >= 0 && zpU8Slot >= 0 && zpF32Slot >= 0 &&
-              s6.ident.opName == "subtract" && s6.wiring.numInputs == 2 &&
-              s6.args.numIArgs == 0 && s6.args.numTArgs == 0 && s6.args.numDArgs == 0 &&
-              s6.wiring.inputSourceIndices[0] == oXF32 &&
-              s6.wiring.inputSourceIndices[1] == oZpF32 &&
               tlUseCache.useCount[static_cast<size_t>(oXU8)] == 1 &&
               tlUseCache.useCount[static_cast<size_t>(oXF32)] == 1) {
-            const int o6 = s6.wiring.outputSlotIndices[0];
-            if (o6 >= 0 && o6 < totalOutputSlots_) {
+            if (s6.ident.opName == "subtract" && s6.wiring.numInputs == 2 &&
+                s6.args.numIArgs == 0 && s6.args.numTArgs == 0 && s6.args.numDArgs == 0 &&
+                s6.wiring.inputSourceIndices[0] == oXF32 &&
+                s6.wiring.inputSourceIndices[1] == oZpF32) {
+              subSlotIdx = sStart + 6;
+            } else if (maxContig >= 8 && sStart + 7 <= seg.def.endSlot && chainFitsWindow(sStart + 7) &&
+                       (s6.ident.opName == "reshape" || s6.ident.opName == "reshape_no_copy") &&
+                       (s6.wiring.numInputs == 1 || s6.wiring.numInputs == 2) &&
+                       s6.wiring.inputSourceIndices[0] == oZpF32 &&
+                       tlUseCache.useCount[static_cast<size_t>(oZpF32)] == 1) {
+              const int oReshape = s6.wiring.outputSlotIndices[0];
+              int reshapedRank = -1;
+              if (s6.wiring.numInputs == 1 && s6.args.numIArgs > 0 && s6.args.iArgs != nullptr) {
+                const bool hasOrderSentinel = (s6.args.iArgs[0] == -99 || s6.args.iArgs[0] == -102);
+                reshapedRank = s6.args.numIArgs - (hasOrderSentinel ? 1 : 0);
+              } else if (s6.wiring.numInputs == 2) {
+                NDArray* rShapeArr = resolveSrc(s6.wiring.inputSourceIndices[1]);
+                if (rShapeArr != nullptr && rShapeArr->rankOf() <= 1 && rShapeArr->lengthOf() >= 0 &&
+                    rShapeArr->lengthOf() <= SD_MAX_RANK) {
+                  reshapedRank = static_cast<int>(rShapeArr->lengthOf());
+                }
+              }
+              NativeSlot& s7 = slots_[sStart + 7];
+              if (oReshape >= 0 && oReshape < totalOutputSlots_ &&
+                  reshapedRank >= 0 && reshapedRank <= xArr->rankOf() &&
+                  tlUseCache.useCount[static_cast<size_t>(oReshape)] == 1 &&
+                  s7.ident.opName == "subtract" && s7.wiring.numInputs == 2 &&
+                  s7.args.numIArgs == 0 && s7.args.numTArgs == 0 && s7.args.numDArgs == 0 &&
+                  s7.wiring.inputSourceIndices[0] == oXF32 &&
+                  s7.wiring.inputSourceIndices[1] == oReshape) {
+                subSlotIdx = sStart + 7;
+                subInZpSrc = oReshape;
+              }
+            }
+          }
+          (void)subInZpSrc;
+          if (subSlotIdx >= 0) {
+            const int oSub = slots_[subSlotIdx].wiring.outputSlotIndices[0];
+            if (oSub >= 0 && oSub < totalOutputSlots_) {
               NDArray* zpInArr = resolveSrc(zpInSrc);
               if (zpInArr != nullptr && !zpInArr->isEmpty() && zpInArr->lengthOf() == 1 &&
                   zpInArr->rankOf() <= xArr->rankOf() &&
@@ -17128,8 +17329,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
                   scalarF32SlotIdx = zpF32Slot;
                   scalarF32OutSi = oZpF32;
                 }
-                finalSlotIdx = sStart + 6;
-                finalOutSi = o6;
+                finalSlotIdx = subSlotIdx;
+                finalOutSi = oSub;
               }
             }
           }
