@@ -75,7 +75,7 @@ void executeDataMovement(Op& op, LaunchContext* launchContext,
           : graph::vulkanExecutionStream(launchContext);
   auto* stream =
       contextStream == nullptr
-          ? graph::VulkanExecutionStream::defaultExecution(deviceId)
+          ? graph::VulkanExecutionStream::currentOrDefault(deviceId)
           : graph::VulkanExecutionStream::fromOpaque(contextStream, false);
   if (stream == nullptr || !stream->isActive() ||
       stream->deviceId() != deviceId) {

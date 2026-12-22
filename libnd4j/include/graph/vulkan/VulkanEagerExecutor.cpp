@@ -305,7 +305,7 @@ bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionS
                             const GraphCompilationPolicy& policy, ActiveEagerBatch& out) {
   auto& reg = openEagerBatches();
   if (reg.openCount.load(std::memory_order_acquire) == 0) return false;
-  std::vector<ActiveEagerBatch> mismatched;
+  std::vector<std::pair<ActiveEagerBatch, const char*>> mismatched;
   bool found = false;
   {
     std::lock_guard<std::mutex> lock(reg.mutex);
@@ -316,7 +316,12 @@ bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionS
           out = std::move(*it);
           found = true;
         } else {
-          mismatched.push_back(std::move(*it));
+          const char* why = "mismatched";
+          if (it->ownerThread != self) why = "mismatched_thread";
+          else if (it->deviceId != deviceId) why = "mismatched_device";
+          else if (it->stream != stream) why = "mismatched_stream";
+          else if (!sameCompilationPolicy(it->policy, policy)) why = "mismatched_policy";
+          mismatched.emplace_back(std::move(*it), why);
         }
         it = reg.batches.erase(it);
         reg.openCount.fetch_sub(1, std::memory_order_acq_rel);
@@ -325,8 +330,8 @@ bool takeReusableEagerBatch(std::thread::id self, int deviceId, VulkanExecutionS
       }
     }
   }
-  for (auto& batch : mismatched) {
-    (void)flushDetachedEagerBatch(std::move(batch), "mismatched");
+  for (auto& entry : mismatched) {
+    (void)flushDetachedEagerBatch(std::move(entry.first), entry.second);
   }
   return found;
 }
