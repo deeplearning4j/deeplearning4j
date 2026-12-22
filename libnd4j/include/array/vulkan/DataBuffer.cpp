@@ -78,6 +78,7 @@ namespace graph {
 // Defined in VulkanMemoryPool.cpp: the MemoryCounter charge of the next allocate()
 // request on this thread, admitted against the device's cap (-1: uncharged).
 extern thread_local LongType tl_cappedAllocationCharge;
+extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 }  // namespace graph
 
 // ─── Thread-local state (required by DataBuffer.h macros) ──────────────────────
@@ -312,18 +313,19 @@ bool DataBuffer::isSpecialActual() const {
 
 void DataBuffer::waitForSpecialWriteEvent(void* stream) const {
   if (!_writeEventRecorded.load(std::memory_order_acquire)) return;
-  auto* event = sd::graph::VulkanExecutionEvent::fromOpaque(_writeEvent);
-  if (event == nullptr) {
+  const int deviceId = _writeEventDeviceId.load(std::memory_order_acquire);
+  if (deviceId < 0) {
     THROW_EXCEPTION("DataBuffer::waitForSpecialWriteEvent: invalid Vulkan event");
   }
-  const int deviceId = _writeEventDeviceId.load(std::memory_order_acquire);
   auto* target = stream == nullptr
       ? sd::graph::VulkanExecutionStream::defaultExecution(deviceId)
       : sd::graph::VulkanExecutionStream::fromOpaque(stream, false);
-  if (target == nullptr || target->deviceId() != deviceId ||
-      !target->waitEvent(*event)) {
+  if (target == nullptr || !target->isActive() || target->deviceId() != deviceId) {
     THROW_EXCEPTION("DataBuffer::waitForSpecialWriteEvent: Vulkan stream/event ordering failed");
   }
+  // All streams on one Vulkan logical device submit through one canonical
+  // VkQueue; queue submission is externally synchronized by VulkanDeviceContext,
+  // so every later submission on `target` follows the prior write on `deviceId`.
 }
 
 void DataBuffer::recordSpecialWriteEvent(void* stream) const {
@@ -334,16 +336,16 @@ void DataBuffer::recordSpecialWriteEvent(void* stream) const {
   auto* source = stream == nullptr
       ? sd::graph::VulkanExecutionStream::defaultExecution(deviceId)
       : sd::graph::VulkanExecutionStream::fromOpaque(stream, false);
-  if (source == nullptr || source->deviceId() != deviceId) {
+  if (source == nullptr || !source->isActive() || source->deviceId() != deviceId) {
     THROW_EXCEPTION("DataBuffer::recordSpecialWriteEvent: invalid Vulkan stream");
   }
-  auto* event = sd::graph::VulkanExecutionEvent::fromOpaque(_writeEvent);
-  if (event == nullptr) {
-    event = sd::graph::VulkanExecutionEvent::create();
-    _writeEvent = event;
-  }
-  if (event == nullptr || !event->record(source)) {
-    THROW_EXCEPTION("DataBuffer::recordSpecialWriteEvent: Vulkan event record failed");
+  // Flush only an open eager batch that actually references this buffer's device
+  // token (O(1) no-op for newly allocated / unreferenced buffers), instead of
+  // calling VulkanExecutionEvent::record() -> enqueueHostCallback([]() {}) which
+  // unconditionally flushed every open eager batch on `source` and submitted a
+  // redundant empty vkQueueSubmit + VkFence on every fill/H2D copy.
+  if (_specialBuffer != nullptr) {
+    sd::graph::vulkanEagerFlushBatchesReferencing(_specialBuffer);
   }
   _writeEventDeviceId.store(deviceId, std::memory_order_release);
   _writeEventRecorded.store(true, std::memory_order_release);

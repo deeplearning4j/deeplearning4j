@@ -18,6 +18,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/LegacyOpTypeCodes.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/kernelspec/ConstantGenerationContract.h>
 #include <graph/kernelspec/DeviceProfileOverride.h>
 #include <graph/dispatch/EagerDispatch.h>
 #include <graph/dispatch/IndexMovementSlot.h>
@@ -121,8 +122,103 @@ struct ActiveEagerBatch {
   std::shared_ptr<VulkanReplayHandle> handle;
   std::unique_ptr<VulkanSegmentRecorder> recorder;
   std::unordered_set<void*> referencedTokens;
+  std::unordered_set<const DataBuffer*> hostMirroredBuffers;
   int opCount = 0;
 };
+
+// Mirror a SHAPE_METADATA (shape_of / rank / size / size_at) output's exact
+// contract values into its host primary buffer and call readPrimary() after
+// markReplayOutputs() so BOTH primary and special are actual. Downstream
+// shape-value / control consumers (e.g. create, reshape, pad, strided_slice)
+// then read the exact host metadata immediately without triggering a
+// stream.synchronize() + D2H GPU pipeline stall, while the GPU dispatch stays
+// queued inside the open eager batch for any device consumer.
+const DataBuffer* mirrorShapeMetadataOutputToHost(
+    const kernelspec::KernelSpec* postSpec,
+    const kernelspec::SlotDescriptor& described,
+    NDArray* const* outputData, int numOutputs) {
+  if (postSpec == nullptr ||
+      postSpec->category != kernelspec::KernelCategory::CONSTANT_GENERATION ||
+      postSpec->constantGenExpansion != kernelspec::ConstantGenExpansion::IOTA ||
+      !kernelspec::isConstantGenIotaShapeMetadata(postSpec->constantGenIotaKind)) {
+    return nullptr;
+  }
+  if (numOutputs != 1 || outputData == nullptr || outputData[0] == nullptr) return nullptr;
+  NDArray* out = outputData[0];
+  if (out->isEmpty() || out->isView() || out->offset() != 0 ||
+      !kernelspec::layoutCoversDataBuffer(out)) {
+    return nullptr;
+  }
+  auto* buf = out->dataBuffer();
+  if (buf == nullptr || buf->isClosed() || !buf->isSpecialActual()) return nullptr;
+
+  const auto sm = kernelspec::describeShapeMetadataContract(described);
+  if (!sm.ok() || out->dataType() != sm.outputType) return nullptr;
+
+  const bool isVector = sm.kind == kernelspec::ConstantGenIotaKind::SHAPE_OF;
+  const size_t count = isVector ? sm.shapeValues.size() : size_t{1};
+  if (static_cast<LongType>(count) != out->lengthOf() || count == 0) return nullptr;
+
+  const size_t elemBytes = DataTypeUtils::sizeOf(sm.outputType);
+  if (elemBytes == 0 || static_cast<size_t>(buf->getLenInBytes()) < count * elemBytes) return nullptr;
+
+  if (buf->primary() == nullptr) {
+    buf->allocatePrimary();
+    if (buf->primary() == nullptr) return nullptr;
+  }
+
+  void* dst = buf->primary();
+  auto valAt = [&](size_t idx) -> LongType {
+    return isVector ? sm.shapeValues[idx] : sm.scalarValue;
+  };
+  auto writeTyped = [&](auto* typedDst) {
+    using T = std::remove_pointer_t<decltype(typedDst)>;
+    for (size_t i = 0; i < count; ++i) {
+      typedDst[i] = static_cast<T>(valAt(i));
+    }
+  };
+  switch (sm.outputType) {
+    case DataType::INT64:
+      writeTyped(static_cast<LongType*>(dst));
+      break;
+    case DataType::INT32:
+      writeTyped(static_cast<int32_t*>(dst));
+      break;
+    case DataType::INT16:
+      writeTyped(static_cast<int16_t*>(dst));
+      break;
+    case DataType::INT8:
+      writeTyped(static_cast<int8_t*>(dst));
+      break;
+    case DataType::UINT64:
+      writeTyped(static_cast<uint64_t*>(dst));
+      break;
+    case DataType::UINT32:
+      writeTyped(static_cast<uint32_t*>(dst));
+      break;
+    case DataType::UINT16:
+      writeTyped(static_cast<uint16_t*>(dst));
+      break;
+    case DataType::UINT8:
+      writeTyped(static_cast<uint8_t*>(dst));
+      break;
+    case DataType::FLOAT32:
+      writeTyped(static_cast<float*>(dst));
+      break;
+    case DataType::DOUBLE:
+      writeTyped(static_cast<double*>(dst));
+      break;
+    case DataType::BOOL: {
+      auto* typedDst = static_cast<bool*>(dst);
+      for (size_t i = 0; i < count; ++i) typedDst[i] = (valAt(i) != 0);
+      break;
+    }
+    default:
+      return nullptr;
+  }
+  buf->readPrimary();
+  return buf;
+}
 
 struct OpenEagerBatchRegistry {
   std::mutex mutex;
@@ -756,7 +852,36 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
           }
         }
       }
+      if (!batch.hostMirroredBuffers.empty()) {
+        if (outputData != nullptr) {
+          for (int o = 0; o < numOutputs; ++o) {
+            if (outputData[o] != nullptr && outputData[o]->dataBuffer() != nullptr) {
+              batch.hostMirroredBuffers.erase(outputData[o]->dataBuffer());
+            }
+          }
+        }
+        if (inputData != nullptr && numInputs > 0 && postSpec != nullptr &&
+            ((postSpec->indexMovement.indexOperand >= 0 &&
+              postSpec->indexMovement.direction == kernelspec::IndexDirection::SCATTER) ||
+             postSpec->updaterKind != kernelspec::OptimizerUpdaterKind::NONE ||
+             postSpec->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE ||
+             postSpec->tadSlotMoves || postSpec->sliceWindowScatter)) {
+          for (int i = 0; i < numInputs; ++i) {
+            if (inputData[i] != nullptr && inputData[i]->dataBuffer() != nullptr) {
+              batch.hostMirroredBuffers.erase(inputData[i]->dataBuffer());
+            }
+          }
+        }
+      }
       batch.recorder->markReplayOutputs();
+      for (const DataBuffer* mirrored : batch.hostMirroredBuffers) {
+        if (mirrored != nullptr && mirrored->isSpecialActual()) {
+          mirrored->readPrimary();
+        }
+      }
+      if (const DataBuffer* mirrored = mirrorShapeMetadataOutputToHost(postSpec, described, outputData, numOutputs)) {
+        batch.hostMirroredBuffers.insert(mirrored);
+      }
       ++tlsEagerReplayCount;
       ++batch.opCount;
       if (batch.opCount >= kMaxFusedEagerBatchOps || batch.recorder->bindsKernelStatusRecord() ||
@@ -854,6 +979,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     }
 
     handle->getRecorder()->markReplayOutputs();
+    (void)mirrorShapeMetadataOutputToHost(postSpec, described, outputData, numOutputs);
     ++tlsEagerReplayCount;
     // Non-max suppression sizes its eager output to capacity [min(maxOut, N)] before launch and narrows
     // the view to the selected count written in compactionTotalScratch (matching nonMaxSuppressionOp).
@@ -945,7 +1071,7 @@ VulkanExecutionStream* contextExecutionStream(Context& context, std::string* err
     }
     return stream;
   }
-  VulkanExecutionStream* stream = VulkanExecutionStream::defaultExecution(deviceId);
+  VulkanExecutionStream* stream = VulkanExecutionStream::currentOrDefault(deviceId);
   if (stream == nullptr || !stream->isActive() || stream->deviceId() != deviceId) {
     setError(errorMessage, "Vulkan eager execution could not resolve the exact-device default stream");
     return nullptr;

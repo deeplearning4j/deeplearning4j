@@ -677,6 +677,17 @@ struct SlotSyncGuard {
         if (db != nullptr && !db->isClosed() && db->getLenInBytes() > 0 &&
             db->isPrimaryActual() && !db->isSpecialActual()) {
           out->syncToDevice();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+        } else if (db != nullptr && !db->isClosed() && db->getLenInBytes() > 0 &&
+                   db->isPrimaryActual() && db->isSpecialActual()) {
+          // On Vulkan, every writing op in VulkanEagerExecutor already calls
+          // markReplayOutputs() (writeSpecial()); both domains are only actual
+          // together when an op explicitly mirrored exact values to host
+          // (e.g. SHAPE_METADATA) or returned a coherent view/alias. Skipping
+          // registerSpecialUse preserves host actuality so downstream
+          // shape-value consumers avoid a GPU-to-CPU synchronize()+D2H stall.
+          continue;
+#endif
         } else {
           deviceOutputs.push_back(out);
         }
