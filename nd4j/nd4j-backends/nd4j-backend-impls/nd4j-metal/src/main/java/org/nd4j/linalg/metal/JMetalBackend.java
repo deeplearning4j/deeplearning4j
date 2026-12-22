@@ -52,7 +52,7 @@ import java.util.Map;
  * <p>Per-op eager execution (the "gaps" path) uses the existing MPS platform helpers under
  * {@code include/ops/declarable/platform/mps/} (mps_conv, mps_blas, mps_attention, etc.).</p>
  *
- * <h3>Requirements</h3>
+ * <h2>Requirements</h2>
  * <ul>
  *   <li>macOS arm64 (Apple Silicon, M1 or later)</li>
  *   <li>macOS 13+ (Ventura; macOS 14+ for full ICB Private-mode support)</li>
@@ -60,7 +60,7 @@ import java.util.Map;
  *   <li>MLX framework (libmlx) installed at a known path or via -DSD_MLX=ON cmake build</li>
  * </ul>
  *
- * <h3>Current status</h3>
+ * <h2>Current status</h2>
  * <p>{@link #canRun()} returns {@code false} until native JavaCPP bindings for the MLX/MPS
  * native layer are generated and the native .dylib is present. All Java-side plumbing
  * (SPI registration, properties, module-info, smoke test) is complete and builds on Linux/CI.</p>
@@ -68,7 +68,7 @@ import java.util.Map;
  * <p>This mirrors the TPU backend pattern: {@code JTpuBackend.canRun()} is also a stub
  * returning false until PJRT bindings land.</p>
  *
- * @see org.nd4j.common.config.ND4JSystemProperties#GRAPH_EXECUTION_MODE
+ * @see org.nd4j.common.config.ND4JSystemProperties#DSP_GRAPH_EXECUTION_MODE
  */
 public class JMetalBackend extends Nd4jBackend {
 

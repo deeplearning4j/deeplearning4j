@@ -1967,7 +1967,7 @@ DECLARE_OP(Assert, 1, 1, false);
  *     0 - output_size - as arg 2 used for same target. Eigher this or arg 2 should be provided.
  *
  * output:
- *     - vector with size M, where M <= output_size by int type
+ *     - vector with size M, where M is at most output_size, by int type
  *
  * */
 #if NOT_EXCLUDED(OP_non_max_suppression)
@@ -1990,7 +1990,7 @@ DECLARE_CUSTOM_OP(non_max_suppression_v3, 2, 1, false, 0, 0);
  *     0 - output_size - as arg 2 used for same target. Eigher this or arg 2 should be provided.
  *
  * output:
- *     0 - 1D integer tensor with shape [M], epresenting the selected indices from the overlaps tensor, where M <=
+ *     0 - 1D integer tensor with shape [M], representing the selected indices from the overlaps tensor, where M is at most
  * max_output_size
  * */
 #if NOT_EXCLUDED(OP_non_max_suppression_overlaps)

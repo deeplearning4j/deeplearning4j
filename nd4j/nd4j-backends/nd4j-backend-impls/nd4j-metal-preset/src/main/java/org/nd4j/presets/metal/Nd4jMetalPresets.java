@@ -33,7 +33,7 @@ import org.bytedeco.javacpp.tools.*;
  * via the Metal framework (per-op MPS helpers + Metal ICB replay) and MLX
  * (lazy graph evaluation via mlx::core, dispatching to Metal shaders).</p>
  *
- * <h3>Native build requirements</h3>
+ * <h2>Native build requirements</h2>
  * <ul>
  *   <li>macOS arm64 (Apple Silicon M1+)</li>
  *   <li>Xcode Command Line Tools (clang with Objective-C++ / .mm support)</li>
@@ -43,13 +43,13 @@ import org.bytedeco.javacpp.tools.*;
  *       {@code -DSD_MLX=ON} in the libnd4j CMake build which fetches + builds MLX</li>
  * </ul>
  *
- * <h3>Cmake build command (macOS arm64)</h3>
- * <pre>
+ * <h2>Cmake build command (macOS arm64)</h2>
+ * <pre>{@code
  * /path/to/mvn -Pcpu -Dlibnd4j.chip=cpu -Dlibnd4j.helper=mps \
  *   -Dlibnd4j.platform=macosx-arm64 -Djavacpp.platform=macosx-arm64 \
  *   -DSD_MLX=ON -Dlibnd4j.triton=ON \
  *   -pl libnd4j,:nd4j-native clean install -DskipTests 2>&1 | tee metal-build.log
- * </pre>
+ * }</pre>
  *
  * <p>The portable NativeOps and Environment headers can be parsed on any host.
  * Native compilation and Metal execution still require the macOS arm64 toolchain.</p>

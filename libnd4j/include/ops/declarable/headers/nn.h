@@ -446,7 +446,7 @@ DECLARE_CUSTOM_OP(adaptive_avgpool3d, 1, 1, false, 0, 4);
  *      gradient-safe choice; the Java MixtureOfExperts op sends its normalizeProbs flag here)
  *
  * T args:
- *   0: capacity_factor - per-expert capacity, exactly as moe_shared_experts takes it (ADR-0186). Absent, or <= 0, is
+ *   0: capacity_factor - per-expert capacity, exactly as moe_shared_experts takes it (ADR-0186). Absent, or `<= 0`, is
  *      unlimited: every token applies every expert the router selected for it. A positive factor bounds each expert to
  *        capacity = ceil(capacity_factor * tokens * top_k / num_experts)
  *      tokens (tokens = batch * seq_len; computed in double and limited to `tokens`, which can never bind). Tokens are
@@ -504,7 +504,7 @@ DECLARE_CUSTOM_OP(mixture_of_experts, 3, -1, false, 0, 3);
  *   2: normalize_probs - whether to normalize router probs (default 1)
  *
  * T args:
- *   0: capacity_factor - per-expert capacity. Absent, or <= 0, is unlimited: every token applies every expert the
+ *   0: capacity_factor - per-expert capacity. Absent, or `<= 0`, is unlimited: every token applies every expert the
  *      router selected for it. A positive factor bounds each routed expert to
  *        capacity = ceil(capacity_factor * tokens * top_k / num_routed_experts)
  *      tokens (tokens = batch * seq_len; computed in double and limited to `tokens`, which can never bind). Tokens are

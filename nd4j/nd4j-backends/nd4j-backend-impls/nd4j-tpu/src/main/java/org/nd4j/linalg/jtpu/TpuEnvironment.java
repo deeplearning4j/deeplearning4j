@@ -61,7 +61,7 @@ public final class TpuEnvironment {
 
     private static final class NativeEnvironmentHandler implements InvocationHandler {
         /**
-         * Java Environment method -> {subsystem accessor, native method} for settings that
+         * Java Environment method to {@code {subsystem accessor, native method}} for settings that
          * sd::Environment exposes only through dsp() / triton() / pjrt() / deviceProfile(), or under another name.
          * A route whose native method is absent from the generated binding falls back to
          * the interface default, exactly like an unmatched flat name.

@@ -344,7 +344,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
      *
      * @param inputs  input arrays from OpContext (may be null)
      * @param outputs output arrays from OpContext (may be null)
-     * @return target device ID (>= 0), or -1 if single-GPU or no arrays
+     * @return target device ID ({@code >= 0}), or -1 if single-GPU or no arrays
      */
     private int selectTargetDevice(List<INDArray> inputs, List<INDArray> outputs) {
         int numDevices = getDeviceCount();
@@ -1634,7 +1634,7 @@ public class CudaExecutioner extends DefaultOpExecutioner {
     /**
      * Native CUDA release is ordered behind the queued work that still uses the storage: the device
      * free waits on the GPU for the buffer's last write and every recorded use
-     * (DataBuffer::deleteSpecial -> prepareSpecialFree, which keeps the block out of the pool if that
+     * ({@code DataBuffer::deleteSpecial -> prepareSpecialFree}, which keeps the block out of the pool if that
      * ordering fails), and a host primary is freed only after its own pending copies. Releasing
      * therefore needs no host wait; a commit() here drained the launch stream on every close(),
      * related work or not.

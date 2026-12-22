@@ -132,7 +132,7 @@ SD_LIB_EXPORT const char* vulkanTokenSamplerTargetKey(int deviceId);
  * capabilityBits uses loadCompatibleFromDirectory's availableMask encoding: bit0 fp16, 1 storage16, 2 fp64,
  * 3 int64, 4 int8, 5 int16. Masks are 0..7 (bits 0/1/2 = 16/32/64-bit), flavor is 0 (SHADER) or 1 (KERNEL).
  * Anything else fails with the NativeOps error set; nothing is truncated.
- * Returns "<key>;<contentDigest>", or "" with the error set.
+ * Returns `"<key>;<contentDigest>"`, or "" with the error set.
  */
 SD_LIB_EXPORT const char* vulkanSpirvArtifactIdentity(const char* mlirModule, int pushConstantBytes, int apiVersion,
                                                       int capabilityBits, int denormPreserveMask,

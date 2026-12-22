@@ -52,7 +52,7 @@ import java.util.List;
  *   <li>Higher scheduling priority than CPU (GPU base priority + 20)</li>
  * </ul>
  *
- * <h3>Runtime discovery</h3>
+ * <h2>Runtime discovery</h2>
  * <p>{@link #canRun()} and {@link #discoverDevices()} use the native Vulkan bindings
  * as the device authority. The backend is runnable only when the Vulkan runtime
  * reports at least one usable device.</p>
