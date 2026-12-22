@@ -120,6 +120,13 @@ SD_LIB_HIDDEN bool planVulkanTiledGemmRange(const std::vector<kernelspec::RowDis
                                             int64_t& outGridX,
                                             int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
+                                             const kernelspec::KernelStages& stages,
+                                             size_t stageIndex,
+                                             const kernelspec::DeviceProfile& device,
+                                             int64_t& outGridX,
+                                             int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -2624,12 +2631,22 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           return false;
         }
       }
+      auto stridesMatchEffective = [](const kernelspec::SlotOperand& a,
+                                      const kernelspec::SlotOperand& b) -> bool {
+        if (a.strides.size() != b.strides.size()) return false;
+        const size_t rank = a.shape.size();
+        if (a.strides.size() != rank) return a.strides == b.strides;
+        for (size_t d = 0; d < rank; ++d) {
+          if (a.shape[d] > 1 && a.strides[d] != b.strides[d]) return false;
+        }
+        return true;
+      };
       for (size_t i = 0; i < described.inputs.size(); ++i) {
         const auto& a = described.inputs[i];
         const auto& b = cd.inputs[i];
         if (a.type != b.type || a.order != b.order ||
             a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
-            a.shape != b.shape || a.strides != b.strides) {
+            a.shape != b.shape || !stridesMatchEffective(a, b)) {
           return false;
         }
         if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
@@ -2639,7 +2656,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       for (size_t o = 0; o < described.outputs.size(); ++o) {
         const auto& a = described.outputs[o];
         const auto& b = cd.outputs[o];
-        if (a.type != b.type || a.order != b.order || a.shape != b.shape || a.strides != b.strides) {
+        if (a.type != b.type || a.order != b.order || a.shape != b.shape || !stridesMatchEffective(a, b)) {
           return false;
         }
       }
@@ -3763,9 +3780,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       int64_t lstmGridX = 0;
       int64_t lstmBlockSize = 0;
       bool lstmParallelDirs = false;
+      int64_t convGridX = 0;
+      int64_t convBlockSize = 0;
       if (planVulkanDynamicLstm(dispatch, stages, s, device, lstmGridX, lstmBlockSize, lstmParallelDirs)) {
         schedule.gridX = lstmGridX;
         schedule.blockSize = lstmBlockSize;
+      } else if (planVulkanDynamicConvGrid(describedDispatch, stages, s, device, convGridX, convBlockSize)) {
+        schedule.gridX = convGridX;
+        schedule.blockSize = convBlockSize;
       }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))
