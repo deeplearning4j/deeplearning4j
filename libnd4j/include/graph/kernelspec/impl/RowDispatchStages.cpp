@@ -85,6 +85,18 @@ std::vector<LongType> matmulTiledSpace(const RowDispatch& d) {
   return {a.batch * a.m, a.n};
 }
 
+bool isShapeTableReduceStage(const RowDispatch& d, const LaneTableTraits& traits) {
+  if (traits.foldOrder != LaneFoldOrder::DEVICE_BLOCK || !traits.stageRowsFromShapeTable ||
+      d.kind != RowProgramKind::REDUCE || d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1 ||
+      !d.reduceOutputs[0].supported() || d.reduceOutputs[0].identity) {
+    return false;
+  }
+  for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+    if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::string dispatchFoldOrder(const RowDispatch& d, const LaneTableTraits& traits, const KernelStage& stage,
@@ -97,6 +109,7 @@ std::string dispatchFoldOrder(const RowDispatch& d, const LaneTableTraits& trait
       const size_t output = static_cast<size_t>(stage.part < 0 ? 0 : stage.part);
       if (output >= d.reduceOutputs.size()) return "reduction stage names no output";
       const ReduceContract& contract = d.reduceOutputs[output];
+      if (isShapeTableReduceStage(d, traits)) return "";
       // A lane that folds a whole presented slice (LaneTableTraits::foldsOrderFreeIndexWhole) takes a program of
       // first-extreme index passes in the trivial order set above: its emitted REDUCE's whole-slice pick is native's
       // result in every order (reduceProgramPicksOrderFree). This is the one place the order is decided, so admission,
@@ -895,7 +908,20 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
       }
       return stages;
     }
-    if (d.kind == RowProgramKind::REDUCE) return reduceStagesOf(d.reduceOutputs);
+    if (d.kind == RowProgramKind::REDUCE) {
+      if (isShapeTableReduceStage(d, traits)) {
+        KernelStages stages;
+        const LongType rows = kernel_templates::elementsOf(d.reduceOutputs[0].outputShape);
+        KernelStage stage{0, -1, rows, 1, {}};
+        const int spaceArgument = static_cast<int>(d.slot.inputs.size() + d.runtimeState.size());
+        for (size_t axis = 0; axis < d.slot.outputs[0].shape.size(); ++axis) {
+          stage.rowExtents.push_back(KernelStageExtent{spaceArgument, static_cast<int>(axis)});
+        }
+        stages.stages.push_back(std::move(stage));
+        return stages;
+      }
+      return reduceStagesOf(d.reduceOutputs);
+    }
     if (d.kind == RowProgramKind::NORM) return normStagesOf(d.norm);
   }
   KernelStages result;

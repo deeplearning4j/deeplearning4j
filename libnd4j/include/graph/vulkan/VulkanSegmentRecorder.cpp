@@ -127,6 +127,13 @@ SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
                                              int64_t& outGridX,
                                              int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
+                                           const kernelspec::KernelStages& stages,
+                                           size_t stageIndex,
+                                           const kernelspec::DeviceProfile& device,
+                                           int64_t& outGridX,
+                                           int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -1153,7 +1160,19 @@ bool canonicalizeRuntimeExtentsCarrier(
         dispatch.denseRecurrence.seqLenIsConstantSource) &&
       planVulkanDynamicLstm(dispatch, stages, stageIndex, dispatch.slot.device,
                             lstmGridX, lstmBlockSize, lstmParallelDirs);
-  if (!eligibleLstm && (stage.rowExtents.empty() || !stage.scratch.empty())) return false;
+  const bool eligibleReduce =
+      dispatch.kind == kernelspec::RowProgramKind::REDUCE &&
+      dispatch.row != nullptr && dispatch.row->legacyFamily == graph::LEGACY_REDUCE_BOOL &&
+      (dispatch.row->legacyOpNum == static_cast<int>(reduce::Any) ||
+       dispatch.row->legacyOpNum == static_cast<int>(reduce::All)) &&
+      dispatch.reduceOutputs.size() == 1 && dispatch.slot.outputs.size() == 1 &&
+      dispatch.reduceOutputs[0].supported() && !dispatch.reduceOutputs[0].identity &&
+      dispatch.reduceOutputs[0].outputScratch < 0 && !dispatch.reduceOutputs[0].inputViaOutput &&
+      dispatch.reduceOutputs[0].dataSrcs.size() == 1 && dispatch.reduceOutputs[0].dataSrcs[0] == 0 &&
+      dispatch.reduceOutputs[0].count > 0 && !dispatch.slot.inputs.empty() &&
+      !dispatch.slot.inputs[0].shape.empty() && dispatch.slot.outputs[0].type == DataType::BOOL;
+  if (!eligibleLstm && !eligibleReduce && (stage.rowExtents.empty() || !stage.scratch.empty())) return false;
+  if (eligibleReduce && !stage.scratch.empty()) return false;
   if (kernel.shapeTableInput < 0 ||
       static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size()) {
     return false;
@@ -1223,7 +1242,7 @@ bool canonicalizeRuntimeExtentsCarrier(
       dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX ||
       (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) ||
       eligibleConv || eligibleRandomGaussian || eligibleShapeOf || eligibleRange || eligibleFill || eligibleCast ||
-      eligiblePad || eligibleSplit || eligibleMatmul || eligibleLstm;
+      eligiblePad || eligibleSplit || eligibleMatmul || eligibleLstm || eligibleReduce;
   if (!eligibleKind) return false;
 
   auto canonicalizeDenseAllAxes = [](kernelspec::SlotOperand& op, LongType firstAxisValue = 2) {
@@ -1442,6 +1461,40 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
     if (cLastIdx >= 0) {
       setDenseShape(candidate.outputs[static_cast<size_t>(cLastIdx)], stateShape());
+    }
+  } else if (eligibleReduce) {
+    const kernelspec::ReduceContract& c = dispatch.reduceOutputs[0];
+    const size_t xRank = candidate.inputs[0].shape.size();
+    if (xRank == 0 || xRank > 20) return false;
+    std::vector<uint8_t> isReduced(xRank, 0);
+    for (int ax : c.axes) {
+      if (ax < 0 || static_cast<size_t>(ax) >= xRank) return false;
+      isReduced[static_cast<size_t>(ax)] = 1;
+    }
+    canonicalizeDenseAllAxes(candidate.inputs[0]);
+    if (!candidate.inputs[0].valuesKeyed && candidate.inputs[0].inputRole == ::sd::ops::InputRole::DATA) {
+      candidate.inputs[0].values.clear();
+    }
+    kernelspec::SlotOperand& yOp = candidate.outputs[0];
+    if (c.keepDims && yOp.shape.size() == xRank) {
+      for (size_t a = 0; a < xRank; ++a) {
+        yOp.shape[a] = isReduced[a] ? 1 : 2;
+      }
+      yOp.order = 'c';
+      yOp.strides.assign(xRank, 1);
+      LongType stride = 1;
+      for (size_t d = xRank; d-- > 0;) {
+        yOp.strides[d] = stride;
+        stride *= yOp.shape[d] > 0 ? yOp.shape[d] : 1;
+      }
+    } else if (c.axes.size() == xRank && yOp.shape.size() == 1 && yOp.shape[0] == 1) {
+      yOp.order = 'c';
+      yOp.strides = {1};
+    } else if (!yOp.shape.empty()) {
+      canonicalizeDenseAllAxes(yOp);
+    } else {
+      yOp.order = 'c';
+      yOp.strides.clear();
     }
   } else if (eligibleConv) {
     const kernelspec::ConvolutionContract& c = dispatch.convolution;
@@ -1849,6 +1902,18 @@ bool canonicalizeRuntimeExtentsCarrier(
         checkC.outSlot != origC.outSlot || checkC.hasLastH != origC.hasLastH ||
         checkC.lastHSlot != origC.lastHSlot || checkC.hasLastC != origC.hasLastC ||
         checkC.lastCSlot != origC.lastCSlot) {
+      return false;
+    }
+  }
+  if (eligibleReduce) {
+    if (checkDispatch.reduceOutputs.size() != 1 || !checkDispatch.reduceOutputs[0].supported() ||
+        checkDispatch.reduceOutputs[0].identity ||
+        checkDispatch.reduceOutputs[0].axes != dispatch.reduceOutputs[0].axes ||
+        checkDispatch.reduceOutputs[0].keepDims != dispatch.reduceOutputs[0].keepDims ||
+        checkDispatch.reduceOutputs[0].dataSrcs != dispatch.reduceOutputs[0].dataSrcs ||
+        checkDispatch.row == nullptr || dispatch.row == nullptr ||
+        checkDispatch.row->legacyFamily != dispatch.row->legacyFamily ||
+        checkDispatch.row->legacyOpNum != dispatch.row->legacyOpNum) {
       return false;
     }
   }
@@ -3782,12 +3847,17 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       bool lstmParallelDirs = false;
       int64_t convGridX = 0;
       int64_t convBlockSize = 0;
+      int64_t reduceGridX = 0;
+      int64_t reduceBlockSize = 0;
       if (planVulkanDynamicLstm(dispatch, stages, s, device, lstmGridX, lstmBlockSize, lstmParallelDirs)) {
         schedule.gridX = lstmGridX;
         schedule.blockSize = lstmBlockSize;
       } else if (planVulkanDynamicConvGrid(describedDispatch, stages, s, device, convGridX, convBlockSize)) {
         schedule.gridX = convGridX;
         schedule.blockSize = convBlockSize;
+      } else if (planVulkanDynamicReduce(describedDispatch, stages, s, device, reduceGridX, reduceBlockSize)) {
+        schedule.gridX = reduceGridX;
+        schedule.blockSize = reduceBlockSize;
       }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))

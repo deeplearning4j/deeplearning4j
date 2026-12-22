@@ -14057,6 +14057,36 @@ bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   return yOp.elements() > 0;
 }
 
+// ADR-0194 dynamic-extent BOOL reduction (reduce::Any / reduce::All) for device lanes
+// that read runtime extents from SHAPE_TABLE (Vulkan): single-stage workgroup reduction
+// over dynamic input extents (associative OR/AND is bit-exact independent of chunking),
+// eliminating per-length SPIR-V recompiles (e.g. variable-length audio w.isNaN().any()).
+bool reduceBoolReadsExtentsFromShapeTable(const RowDispatch& d) {
+  if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
+  if (d.kind != RowProgramKind::REDUCE || d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1) {
+    return false;
+  }
+  if (d.row == nullptr || d.row->legacyFamily != graph::LEGACY_REDUCE_BOOL) return false;
+  const int opNum = d.row->legacyOpNum;
+  if (opNum != static_cast<int>(reduce::Any) && opNum != static_cast<int>(reduce::All)) {
+    return false;
+  }
+  const ReduceContract& c = d.reduceOutputs[0];
+  if (!c.supported() || c.identity || c.outputScratch >= 0 || c.inputViaOutput ||
+      c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0) {
+    return false;
+  }
+  if (d.slot.inputs.empty()) return false;
+  const SlotOperand& xOp = d.slot.inputs[0];
+  const SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.empty() || xOp.shape.empty() || yOp.empty() || yOp.type != DataType::BOOL) return false;
+  if (!operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) ||
+      !operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true)) {
+    return false;
+  }
+  return yOp.elements() > 0;
+}
+
 }  // namespace
 
 // RUNTIME_STATE: the draw's generator words (section 2b) and the draws one
@@ -14179,6 +14209,9 @@ void describeRuntimeState(RowDispatch& d) {
     appendRuntimeShapeTable(d, derived);
   }
   if (d.kind == RowProgramKind::MATMUL && matmulReadsExtentsFromShapeTable(d)) {
+    appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
+  }
+  if (d.kind == RowProgramKind::REDUCE && reduceBoolReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
   // ADR-0194 Wave 9: dynamic-extent Vulkan workgroup-parallel lstmLayer.
