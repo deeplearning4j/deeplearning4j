@@ -3213,6 +3213,75 @@ static __attribute__((target("avx2"))) void sbsFusedRoundI32F32VecAvx2_(
   }
 }
 
+static __attribute__((target("avx2"))) void sbsIntDequantSubScalarAvx2_(
+    const void* srcRaw, bool isUnsigned, float zp, float* dst, sd::LongType len) {
+  const __m256 vzp = _mm256_set1_ps(zp);
+  sd::LongType i = 0;
+  if (isUnsigned) {
+    const auto* src = static_cast<const uint8_t*>(srcRaw);
+    for (; i + 16 <= len; i += 16) {
+      const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      const __m256i i0 = _mm256_cvtepu8_epi32(b16);
+      const __m256i i1 = _mm256_cvtepu8_epi32(_mm_srli_si128(b16, 8));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(i0), vzp));
+      _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(_mm256_cvtepi32_ps(i1), vzp));
+    }
+    for (; i + 8 <= len; i += 8) {
+      const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b8)), vzp));
+    }
+    for (; i < len; ++i) dst[i] = static_cast<float>(src[i]) - zp;
+  } else {
+    const auto* src = static_cast<const int8_t*>(srcRaw);
+    for (; i + 16 <= len; i += 16) {
+      const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      const __m256i i0 = _mm256_cvtepi8_epi32(b16);
+      const __m256i i1 = _mm256_cvtepi8_epi32(_mm_srli_si128(b16, 8));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(i0), vzp));
+      _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(_mm256_cvtepi32_ps(i1), vzp));
+    }
+    for (; i + 8 <= len; i += 8) {
+      const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8)), vzp));
+    }
+    for (; i < len; ++i) dst[i] = static_cast<float>(src[i]) - zp;
+  }
+}
+
+static __attribute__((target("avx2"))) void sbsIntDequantSubVecAvx2_(
+    const void* srcRaw, bool isUnsigned, const float* zpVec, float* dst, sd::LongType len) {
+  sd::LongType i = 0;
+  if (isUnsigned) {
+    const auto* src = static_cast<const uint8_t*>(srcRaw);
+    for (; i + 16 <= len; i += 16) {
+      const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      const __m256i i0 = _mm256_cvtepu8_epi32(b16);
+      const __m256i i1 = _mm256_cvtepu8_epi32(_mm_srli_si128(b16, 8));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(i0), _mm256_loadu_ps(zpVec + i)));
+      _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(_mm256_cvtepi32_ps(i1), _mm256_loadu_ps(zpVec + i + 8)));
+    }
+    for (; i + 8 <= len; i += 8) {
+      const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b8)), _mm256_loadu_ps(zpVec + i)));
+    }
+    for (; i < len; ++i) dst[i] = static_cast<float>(src[i]) - zpVec[i];
+  } else {
+    const auto* src = static_cast<const int8_t*>(srcRaw);
+    for (; i + 16 <= len; i += 16) {
+      const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+      const __m256i i0 = _mm256_cvtepi8_epi32(b16);
+      const __m256i i1 = _mm256_cvtepi8_epi32(_mm_srli_si128(b16, 8));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(i0), _mm256_loadu_ps(zpVec + i)));
+      _mm256_storeu_ps(dst + i + 8, _mm256_sub_ps(_mm256_cvtepi32_ps(i1), _mm256_loadu_ps(zpVec + i + 8)));
+    }
+    for (; i + 8 <= len; i += 8) {
+      const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + i));
+      _mm256_storeu_ps(dst + i, _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8)), _mm256_loadu_ps(zpVec + i)));
+    }
+    for (; i < len; ++i) dst[i] = static_cast<float>(src[i]) - zpVec[i];
+  }
+}
+
 static __attribute__((target("avx2"))) void sbsMinMaxF32Avx2_(
     const float* x, sd::LongType s, sd::LongType e, float& outMin, float& outMax, bool& outHasNan) {
   __m256 vmin0 = _mm256_set1_ps(x[s]);
@@ -3914,6 +3983,190 @@ static void sbsRunFusedRoundI32F32Mul(
   runLastRows(0, outer);
 }
 
+// zpMode: 1=scalar(zpPtr[0]), 2=same-shape dense, 3=axis-0 channel [C=mid, inner], 4=last-dim [outer, D=inner]
+static void sbsRunIntDequantSubF32(
+    const void* srcRaw, bool isUnsigned, float* dst, sd::LongType totalLen,
+    int zpMode, const float* zpPtr, sd::LongType outer, sd::LongType mid, sd::LongType inner) {
+  if (totalLen <= 0) return;
+  const float zpScalar = (zpMode == 1) ? zpPtr[0] : 0.0f;
+
+  auto runRowScalar = [&](const void* sRaw, float* dr, sd::LongType len, float zp) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool useAvx2 = __builtin_cpu_supports("avx2");
+    if (useAvx2 && len >= 8) {
+      sbsIntDequantSubScalarAvx2_(sRaw, isUnsigned, zp, dr, len);
+      return;
+    }
+#elif defined(__aarch64__)
+    const float32x4_t vzp = vdupq_n_f32(zp);
+    sd::LongType i = 0;
+    if (isUnsigned) {
+      const auto* s = static_cast<const uint8_t*>(sRaw);
+      for (; i + 16 <= len; i += 16) {
+        const uint8x16_t b = vld1q_u8(s + i);
+        const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+        const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+        vst1q_f32(dr + i, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), vzp));
+        vst1q_f32(dr + i + 4, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), vzp));
+        vst1q_f32(dr + i + 8, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), vzp));
+        vst1q_f32(dr + i + 12, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), vzp));
+      }
+      for (; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zp;
+    } else {
+      const auto* s = static_cast<const int8_t*>(sRaw);
+      for (; i + 16 <= len; i += 16) {
+        const int8x16_t b = vld1q_s8(s + i);
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(b));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(b));
+        vst1q_f32(dr + i, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vzp));
+        vst1q_f32(dr + i + 4, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vzp));
+        vst1q_f32(dr + i + 8, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vzp));
+        vst1q_f32(dr + i + 12, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vzp));
+      }
+      for (; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zp;
+    }
+    return;
+#endif
+    if (isUnsigned) {
+      const auto* s = static_cast<const uint8_t*>(sRaw);
+      for (sd::LongType i = 0; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zp;
+    } else {
+      const auto* s = static_cast<const int8_t*>(sRaw);
+      for (sd::LongType i = 0; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zp;
+    }
+  };
+
+  auto runRowVec = [&](const void* sRaw, const float* zv, float* dr, sd::LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool useAvx2 = __builtin_cpu_supports("avx2");
+    if (useAvx2 && len >= 8) {
+      sbsIntDequantSubVecAvx2_(sRaw, isUnsigned, zv, dr, len);
+      return;
+    }
+#elif defined(__aarch64__)
+    sd::LongType i = 0;
+    if (isUnsigned) {
+      const auto* s = static_cast<const uint8_t*>(sRaw);
+      for (; i + 16 <= len; i += 16) {
+        const uint8x16_t b = vld1q_u8(s + i);
+        const uint16x8_t lo16 = vmovl_u8(vget_low_u8(b));
+        const uint16x8_t hi16 = vmovl_u8(vget_high_u8(b));
+        vst1q_f32(dr + i, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(lo16))), vld1q_f32(zv + i)));
+        vst1q_f32(dr + i + 4, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(lo16))), vld1q_f32(zv + i + 4)));
+        vst1q_f32(dr + i + 8, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(hi16))), vld1q_f32(zv + i + 8)));
+        vst1q_f32(dr + i + 12, vsubq_f32(vcvtq_f32_u32(vmovl_u16(vget_high_u16(hi16))), vld1q_f32(zv + i + 12)));
+      }
+      for (; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zv[i];
+    } else {
+      const auto* s = static_cast<const int8_t*>(sRaw);
+      for (; i + 16 <= len; i += 16) {
+        const int8x16_t b = vld1q_s8(s + i);
+        const int16x8_t lo16 = vmovl_s8(vget_low_s8(b));
+        const int16x8_t hi16 = vmovl_s8(vget_high_s8(b));
+        vst1q_f32(dr + i, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo16))), vld1q_f32(zv + i)));
+        vst1q_f32(dr + i + 4, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo16))), vld1q_f32(zv + i + 4)));
+        vst1q_f32(dr + i + 8, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi16))), vld1q_f32(zv + i + 8)));
+        vst1q_f32(dr + i + 12, vsubq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi16))), vld1q_f32(zv + i + 12)));
+      }
+      for (; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zv[i];
+    }
+    return;
+#endif
+    if (isUnsigned) {
+      const auto* s = static_cast<const uint8_t*>(sRaw);
+      for (sd::LongType i = 0; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zv[i];
+    } else {
+      const auto* s = static_cast<const int8_t*>(sRaw);
+      for (sd::LongType i = 0; i < len; ++i) dr[i] = static_cast<float>(s[i]) - zv[i];
+    }
+  };
+
+  const auto* baseBytes = static_cast<const uint8_t*>(srcRaw);
+  if (zpMode == 1 || zpMode == 2) {
+    auto runFlat = [&](sd::LongType s, sd::LongType e) {
+      if (zpMode == 2) {
+        runRowVec(baseBytes + s, zpPtr + s, dst + s, e - s);
+      } else {
+        runRowScalar(baseBytes + s, dst + s, e - s, zpScalar);
+      }
+    };
+    if (totalLen >= 32768) {
+      const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, totalLen / 16384));
+      if (nTasks >= 2) {
+        struct Ctx {
+          decltype(runFlat)* fn;
+          sd::LongType len;
+          int nTasks;
+        } ctx{&runFlat, totalLen, nTasks};
+        auto task = [](int tid, void* raw) {
+          const auto* c = static_cast<const Ctx*>(raw);
+          const sd::LongType s = (static_cast<sd::LongType>(tid) * c->len) / c->nTasks;
+          const sd::LongType e = (static_cast<sd::LongType>(tid + 1) * c->len) / c->nTasks;
+          if (s < e) (*c->fn)(s, e);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+      }
+    }
+    runFlat(0, totalLen);
+    return;
+  }
+
+  if (zpMode == 3) {
+    const sd::LongType totalRows = outer * mid;
+    auto runChRows = [&](sd::LongType r0, sd::LongType r1) {
+      for (sd::LongType r = r0; r < r1; ++r) {
+        runRowScalar(baseBytes + r * inner, dst + r * inner, inner, zpPtr[r % mid]);
+      }
+    };
+    if (totalRows >= 2 && totalLen >= 32768) {
+      const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, std::min<sd::LongType>(totalRows, totalLen / 16384)));
+      if (nTasks >= 2) {
+        struct Ctx {
+          decltype(runChRows)* fn;
+          sd::LongType rows;
+          int nTasks;
+        } ctx{&runChRows, totalRows, nTasks};
+        auto task = [](int tid, void* raw) {
+          const auto* c = static_cast<const Ctx*>(raw);
+          const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->rows) / c->nTasks;
+          const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->rows) / c->nTasks;
+          if (r0 < r1) (*c->fn)(r0, r1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+      }
+    }
+    runChRows(0, totalRows);
+    return;
+  }
+
+  auto runLastRows = [&](sd::LongType r0, sd::LongType r1) {
+    for (sd::LongType r = r0; r < r1; ++r) {
+      runRowVec(baseBytes + r * inner, zpPtr, dst + r * inner, inner);
+    }
+  };
+  if (outer >= 2 && totalLen >= 32768) {
+    const int maxT = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(maxT, std::min<sd::LongType>(outer, totalLen / 16384)));
+    if (nTasks >= 2) {
+      struct Ctx {
+        decltype(runLastRows)* fn;
+        sd::LongType outer;
+        int nTasks;
+      } ctx{&runLastRows, outer, nTasks};
+      auto task = [](int tid, void* raw) {
+        const auto* c = static_cast<const Ctx*>(raw);
+        const sd::LongType r0 = (static_cast<sd::LongType>(tid) * c->outer) / c->nTasks;
+        const sd::LongType r1 = (static_cast<sd::LongType>(tid + 1) * c->outer) / c->nTasks;
+        if (r0 < r1) (*c->fn)(r0, r1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runLastRows(0, outer);
+}
+
 static void sbsRunMinMaxF32(const float* x, sd::LongType len, float& outMin, float& outMax) {
   if (len <= 0) {
     outMin = 0.0f;
@@ -4182,7 +4435,8 @@ struct CpuSbsReusePool {
   void put(NDArray* arr) {
     if (arr == nullptr) return;
     if (!arr->isView() && arr->ownsDataBuffer() &&
-        arr->dataBuffer() != nullptr && arr->dataBuffer()->isValid() && !arr->isEmpty() &&
+        arr->dataBuffer() != nullptr && arr->dataBuffer()->isValid() &&
+        arr->dataBuffer()->primary() != nullptr && !arr->isEmpty() &&
         !DataTypeUtils::isS(arr->dataType()) && arr->offset() == 0) {
       const size_t bytes = arr->dataBuffer()->getLenInBytes();
       if (bytes >= kMinBytes && bytes <= kMaxBytes) {
@@ -4257,7 +4511,7 @@ struct CpuSbsReusePool {
       NDArray* cand = arrays[idx - 1];
       if (cand == nullptr || cand->dataType() != dt) continue;
       auto* db = cand->dataBuffer();
-      if (db == nullptr || !db->isValid()) continue;
+      if (db == nullptr || !db->isValid() || db->primary() == nullptr) continue;
       const size_t candBytes = db->getLenInBytes();
       if (candBytes < wantBytes) continue;
       if (shape::equalsStrict(cand->shapeInfo(), wantShape)) {
@@ -4606,6 +4860,29 @@ NDArray* takeFromCpuSbsReusePool(const LongType* wantShape, DataType dt, bool ze
 #endif
 
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
+// During exec=0 in SLOT_BY_SLOT lifecycle, phaseShapeInferenceOnly() pre-populates
+// static-shape outputSlots_ with payload-less metadata-only placeholders
+// (db->primary() == nullptr && db->special() == nullptr). Match executeSlot()'s
+// cache-miss policy by treating those placeholders as replaceable (writeOutputSlot
+// cleanly retires the old placeholder into deferredSlotDeletes_).
+static inline bool isCpuReplaceableShapePrepassPlaceholder(
+    bool allowReplace, NDArray* arr, const SlotBufferInfo* slotOwnership, int si) {
+  if (!allowReplace || arr == nullptr || arr->isEmpty() || arr->isView() || arr->offset() != 0) {
+    return false;
+  }
+  DataBuffer* db = arr->dataBuffer();
+  if (db == nullptr || db->primary() != nullptr || db->special() != nullptr) {
+    return false;
+  }
+  if (slotOwnership != nullptr) {
+    const auto own = slotOwnership[si].ownership;
+    if (own != BufferOwnership::SLOT_OWNED && own != BufferOwnership::UNSET) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool tryExecuteCpuInlineViewOrMetaSlot(
     NativeDynamicShapePlan* plan,
     NativeSlot* slots,
@@ -4619,7 +4896,8 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
     NDArray** externalArrays,
     int numExt,
     int targetSlotIdx,
-    bool updateOwnershipNow) {
+    bool updateOwnershipNow,
+    bool allowPlaceholderReplace = false) {
   NativeSlot& slot = slots[targetSlotIdx];
   if (slot.wiring.numOutputs != 1 || slot.ident.opName.empty() || slot.isInPlaceFused()) {
     return false;
@@ -4741,6 +5019,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
       }
     }
     if (existing != nullptr && !existing->isView() && existing->dataBuffer() != nullptr &&
+        !isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, outSi) &&
         (protectedWeightBuffers.count(existing->dataBuffer()) != 0 ||
          (slotOwnership != nullptr && slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED &&
           slotOwnership[outSi].viewRefCount > 0))) {
@@ -4872,6 +5151,9 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
   auto acquireOwnedMetaOutput = [&](const LongType* wantShape, DataType wantDt) -> NDArray* {
     if (wantShape == nullptr) return nullptr;
     NDArray* existing = outputSlots[outSi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, outSi)) {
+      existing = nullptr;
+    }
     if (existing != nullptr) {
       if (existing->isView() || existing->dataBuffer() == nullptr || existing->buffer() == nullptr ||
           existing->dataType() != wantDt || !shape::equalsStrict(existing->shapeInfo(), wantShape)) {
@@ -5332,6 +5614,9 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
               // bypassing Context/calculateOutputShape/DelegatedOp allocation overhead.
               const DataType outDt = in0->dataType();
               NDArray* outArr = outputSlots[outSi];
+              if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership, outSi)) {
+                outArr = nullptr;
+              }
               bool ready = false;
               if (outArr != nullptr) {
                 const bool ownWritable =
@@ -5451,6 +5736,9 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
       const size_t wantBytes = static_cast<size_t>(totalElems) * elemSz;
 
       NDArray* existing = outputSlots[outSi];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, outSi)) {
+        existing = nullptr;
+      }
       if (existing != nullptr) {
         if (existing->isView() || existing->dataBuffer() == nullptr || existing->buffer() == nullptr ||
             existing->dataType() != outDt || existing->ordering() != 'c' ||
@@ -6465,7 +6753,8 @@ static bool tryExecuteCpuInlineSplitSlot(
     NDArray** externalArrays,
     int numExt,
     int slotIdx,
-    bool updateOwnershipNow) {
+    bool updateOwnershipNow,
+    bool allowPlaceholderReplace = false) {
   NativeSlot& slot = slots[slotIdx];
   const int numSplits = slot.wiring.numOutputs;
   if (numSplits < 2 || numSplits > 16 || slot.wiring.outputSlotIndices == nullptr ||
@@ -6633,6 +6922,9 @@ static bool tryExecuteCpuInlineSplitSlot(
     dims[axis] = chunkSizes[e];
     const int osi = outSis[e];
     NDArray* existing = outputSlots[osi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, osi)) {
+      existing = nullptr;
+    }
     bool reuse =
         (existing != nullptr && !existing->isView() && existing->dataBuffer() != nullptr &&
          existing->dataBuffer()->primary() != nullptr && existing->dataType() == dt &&
@@ -6828,7 +7120,8 @@ static bool tryExecuteCpuInlineLstmSlot(
     NDArray** externalArrays,
     int numExt,
     int slotIdx,
-    bool updateOwnershipNow) {
+    bool updateOwnershipNow,
+    bool allowPlaceholderReplace = false) {
   NativeSlot& slot = slots[slotIdx];
   const int numOuts = slot.wiring.numOutputs;
   if ((numOuts != 1 && numOuts != 3) || slot.ident.opName != "lstmLayer" ||
@@ -6960,6 +7253,9 @@ static bool tryExecuteCpuInlineLstmSlot(
     if (osi < 0 || osi >= totalOutputSlots) { releaseNewlyCreated(); return false; }
     outSis[e] = osi;
     NDArray* existing = outputSlots[osi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, osi)) {
+      existing = nullptr;
+    }
     bool reuse =
         (existing != nullptr && !existing->isView() && existing->dataBuffer() != nullptr &&
          existing->dataBuffer()->primary() != nullptr && existing->dataType() == DataType::FLOAT32 &&
@@ -7061,7 +7357,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
     uint32_t currentDirtyGeneration,
     NDArray** externalArrays,
     int numExt,
-    int slotIdx) {
+    int slotIdx,
+    bool allowPlaceholderReplace = false) {
   NativeSlot& slot = slots[slotIdx];
   if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr ||
       slot.wiring.inputSourceIndices == nullptr || slot.ident.opName.empty()) {
@@ -7092,6 +7389,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
       return nullptr;
     }
     NDArray* existing = outputSlots[outSi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, outSi)) {
+      existing = nullptr;
+    }
     if (existing != nullptr) {
       const bool ownWritable =
           !existing->isView() &&
@@ -7135,6 +7435,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
       return nullptr;
     }
     NDArray* existing = outputSlots[outSi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, existing, slotOwnership, outSi)) {
+      existing = nullptr;
+    }
     if (existing != nullptr) {
       const bool ownWritable =
           !existing->isView() &&
@@ -7186,6 +7489,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
           LongType dims[SD_MAX_RANK];
           for (int d = 0; d < rank; ++d) dims[d] = in0->sizeAt(d);
           NDArray* outArr = outputSlots[outSi];
+          if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership, outSi)) {
+            outArr = nullptr;
+          }
           if (outArr != nullptr) {
             const bool ownWritable =
                 !outArr->isView() &&
@@ -7476,6 +7782,9 @@ static bool tryExecuteCpuInlineElemFastSlot(
   auto acquireDenseF32OutputWithDims = [&](int outRank, const LongType* outDims,
                                            DataType outDt = DataType::FLOAT32) -> NDArray* {
     NDArray* outArr = outputSlots[outSi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership, outSi)) {
+      outArr = nullptr;
+    }
     if (outArr != nullptr) {
       const bool ownWritable =
           !outArr->isView() &&
@@ -13252,10 +13561,16 @@ inline void verifyCfSlotWrite(int stepIdx, const char* cfType, const char* opNam
 namespace dsp {
 struct WarmupAncestorsTable {
   const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slots = nullptr;
+  const int* producerStep = nullptr;
   int numSlots = 0;
+  int totalOutputSlots = 0;
   int wordsPerSlot = 0;
+  bool built = false;
+  bool failed = false;
   std::vector<uint64_t> bits;
 };
+WarmupAncestorsTable* activeWarmupAncestors();
 WarmupAncestorsTable* swapActiveWarmupAncestors(WarmupAncestorsTable* next);
 }  // namespace dsp
 
@@ -13270,32 +13585,15 @@ struct WarmupAncestorsScopeGuard {
         totalOutputSlots <= 0) {
       return;
     }
-    const int wps = (numSlots + 63) >> 6;
-    table.plan = plan;
-    table.numSlots = numSlots;
-    table.wordsPerSlot = wps;
-    table.bits.assign(static_cast<size_t>(numSlots) * static_cast<size_t>(wps), 0ULL);
-    for (int step = 0; step < numSlots; ++step) {
-      uint64_t* dst = table.bits.data() + static_cast<size_t>(step) * static_cast<size_t>(wps);
-      const auto& slot = slots[step];
-      for (int i = 0; i < slot.wiring.numInputs; ++i) {
-        const int si = slot.wiring.inputSourceIndices[i];
-        if (si < 0 || si >= totalOutputSlots) continue;
-        const int producer = producerStep[si];
-        if (producer < 0) continue;
-        if (producer >= step) {
-          // Non-topological edge (e.g. loop back-edge): abort fast table and fall back to exact DFS.
-          table.bits.clear();
-          return;
-        }
-        const int pWord = producer >> 6;
-        dst[pWord] |= (1ULL << (producer & 63));
-        const uint64_t* src = table.bits.data() + static_cast<size_t>(producer) * static_cast<size_t>(wps);
-        for (int w = 0; w <= pWord; ++w) {
-          dst[w] |= src[w];
-        }
-      }
+    if (auto* existing = dsp::activeWarmupAncestors();
+        existing != nullptr && existing->plan == plan && existing->numSlots == numSlots) {
+      return;
     }
+    table.plan = plan;
+    table.slots = slots;
+    table.producerStep = producerStep;
+    table.numSlots = numSlots;
+    table.totalOutputSlots = totalOutputSlots;
     prev = dsp::swapActiveWarmupAncestors(&table);
     active = true;
   }
@@ -13865,6 +14163,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         !graph::OpTimingTracker::getInstance().isEnabled();
     const bool cpuInlineBaseEligible = cpuInlineMultiEligible && slot.wiring.numOutputs == 1;
     const bool cpuInlineCommonEligible = cpuInlineBaseEligible && !slot.hasDynamicOutputSize();
+    const bool allowCpuPlaceholderReplace =
+        (executeCount_ == 0 && (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()));
     const bool cpuInlineViewMetaEligible =
         cpuInlineBaseEligible && (!slot.hasDynamicOutputSize() || cpuInlineDynViewOp) &&
         slot.flags.ltEpilogueType == 0;
@@ -13874,7 +14174,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             protectedWeightBuffers_, dirtySlotGenerations_, currentDirtyGeneration_,
             externalArrays, numExt, targetSlotIdx,
             /*updateOwnershipNow=*/(executeCount_ >= 2 ||
-                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())))) {
+                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())),
+            allowCpuPlaceholderReplace)) {
       return Status::OK;
     }
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_TPU)
@@ -13889,7 +14190,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
             dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, targetSlotIdx,
             /*updateOwnershipNow=*/(executeCount_ >= 2 ||
-                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())))) {
+                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())),
+            allowCpuPlaceholderReplace)) {
       return Status::OK;
     }
 #if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_lstmLayer)
@@ -13905,7 +14207,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
             dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, targetSlotIdx,
             /*updateOwnershipNow=*/(executeCount_ >= 2 ||
-                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())))) {
+                                    (syncOverrideDepth_ > 0 && planLifecycle_.isInFrozenOrReplayState())),
+            allowCpuPlaceholderReplace)) {
       return Status::OK;
     }
 #endif
@@ -13952,7 +14255,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (cpuInlineElemEligible &&
         tryExecuteCpuInlineElemFastSlot(
             this, slots_, outputSlots_, totalOutputSlots_, slotOwnership_, contextPool_,
-            dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, targetSlotIdx)) {
+            dirtySlotGenerations_, currentDirtyGeneration_, externalArrays, numExt, targetSlotIdx,
+            allowCpuPlaceholderReplace)) {
       return Status::OK;
     }
 #endif
@@ -15130,9 +15434,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsRound = (firstOp == "round");
     const bool startIsReduceMax = (firstOp == "reduce_max");
     const bool startIsReduceMin = (firstOp == "reduce_min");
+    const bool startIsCast = (firstOp == "cast");
     if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv &&
         !startIsTanh && !startIsSigmoid && !startIsXwPlusB && !startIsDivide && !startIsRound &&
-        !startIsReduceMax && !startIsReduceMin) {
+        !startIsReduceMax && !startIsReduceMin && !startIsCast) {
       return false;
     }
 
@@ -15143,6 +15448,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     if (executeCount_ == 0 && !noGraphCompile) {
       return false;
     }
+    const bool allowPlaceholderReplace =
+        (executeCount_ == 0 && (planLifecycle_.isSlotBySlot() || planLifecycle_.isShapesFrozen()));
 
     auto slotFusableAllowInternalChain = [&](int idx) -> bool {
       const NativeSlot& sl = slots_[idx];
@@ -15164,7 +15471,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return !sl.fusedChain.isFusedChainHead && !sl.fusedChain.isFusedChainTail;
     };
 
-    if (startIsAdd || startIsDivide || startIsRound || startIsReduceMax || startIsReduceMin) {
+    if (startIsAdd || startIsDivide || startIsRound || startIsReduceMax || startIsReduceMin || startIsCast) {
       if (slots_[sStart].fusedChain.isFusedChainTail ||
           !slotFusableAllowInternalChain(sStart) || !slotFusableAllowInternalChain(sStart + 1)) {
         return false;
@@ -15367,6 +15674,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       const float cTrueVal = *static_cast<const float*>(c7Arr->bufferWithOffset(0));
 
       NDArray* outArr = outputSlots_[o9];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, o9)) {
+        outArr = nullptr;
+      }
       if (outArr != nullptr) {
         const bool ownWritable =
             !outArr->isView() &&
@@ -15411,6 +15721,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 
       auto writeRank0ScalarF32 = [&](int slotIdx, int outSi, float val) -> bool {
         NDArray* arr = outputSlots_[outSi];
+        if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, arr, slotOwnership_, outSi)) {
+          arr = nullptr;
+        }
         if (arr != nullptr) {
           const bool ownWritable =
               !arr->isView() &&
@@ -15659,6 +15972,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // Helper to acquire writable dense output array of shape matching shapeRef and dtype outDt
       auto acquireDenseOut = [&](int slotI, int outSiTarget, NDArray* shapeRef, DataType outDt) -> NDArray* {
         NDArray* outArr = outputSlots_[outSiTarget];
+        if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, outSiTarget)) {
+          outArr = nullptr;
+        }
         if (outArr != nullptr) {
           const bool ownWritable =
               !outArr->isView() &&
@@ -15941,6 +16257,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
 
       NDArray* outArr = outputSlots_[finalOutSi];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, finalOutSi)) {
+        outArr = nullptr;
+      }
       if (outArr != nullptr) {
         const bool ownWritable =
             !outArr->isView() &&
@@ -16008,6 +16327,155 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return true;
     }
 
+    // ── Pattern I: cast(INT8|UINT8 -> F32) -> subtract(., zp_f32) (2 slots) ──
+    // Fuses Kokoro-82M INT8 quantized weight & activation dequantization
+    // (137 weight tensors in seg=[0-1676] + MatMulInteger activations) into a single
+    // AVX2/NEON read-1B-write-4B pass, eliminating intermediate FP32 weight allocations
+    // and 3x DRAM traffic.
+    if (startIsCast) {
+      if (maxContig < 2 || sStart + 1 > seg.def.endSlot) return false;
+      if (sStart + 2 <= seg.def.endSlot && slots_[sStart + 2].fusedChain.isFusedChainTail) return false;
+      if (!slotFusableAllowInternalChain(sStart) || !slotFusableAllowInternalChain(sStart + 1)) return false;
+      if ((slots_[sStart].fusedChain.isFusedChainHead && slots_[sStart].fusedChain.fusedChainLength > 2) ||
+          (slots_[sStart + 1].fusedChain.isFusedChainHead && slots_[sStart + 1].fusedChain.fusedChainLength > 1)) {
+        return false;
+      }
+      NativeSlot& s0 = slots_[sStart];
+      NativeSlot& s1 = slots_[sStart + 1];
+      if (s0.wiring.numInputs != 1 || s0.args.numTArgs != 0 ||
+          s0.args.numIArgs > 1 || s0.args.numDArgs > 1 || (s0.args.numIArgs + s0.args.numDArgs) < 1) {
+        return false;
+      }
+      DataType targetDt = DataType::INHERIT;
+      if (s0.args.numIArgs == 1) {
+        if (s0.args.iArgs == nullptr || s0.args.iArgs[0] < 0 || s0.args.iArgs[0] > 255) return false;
+        targetDt = DataTypeUtils::fromInt(static_cast<int>(s0.args.iArgs[0]));
+      }
+      if (s0.args.numDArgs == 1) {
+        if (s0.args.dArgs == nullptr) return false;
+        if (s0.args.numIArgs == 1 && targetDt != s0.args.dArgs[0]) return false;
+        targetDt = s0.args.dArgs[0];
+      }
+      if (targetDt != DataType::FLOAT32) return false;
+      if (s1.ident.opName != "subtract" || s1.wiring.numInputs != 2 ||
+          s1.args.numIArgs != 0 || s1.args.numTArgs != 0 || s1.args.numDArgs != 0) {
+        return false;
+      }
+      const int o0 = s0.wiring.outputSlotIndices[0];
+      const int o1 = s1.wiring.outputSlotIndices[0];
+      if (o0 < 0 || o0 >= totalOutputSlots_ || o1 < 0 || o1 >= totalOutputSlots_ ||
+          o0 == o1 || tlUseCache.useCount[static_cast<size_t>(o0)] != 1 ||
+          s1.wiring.inputSourceIndices[0] != o0 || s1.wiring.inputSourceIndices[1] == o0) {
+        return false;
+      }
+      auto resolveSrc = [&](int src) -> NDArray* {
+        return (src < 0)
+                   ? ((-(src + 1) < numExt) ? externalArrays[-(src + 1)] : nullptr)
+                   : ((src < totalOutputSlots_) ? outputSlots_[src] : nullptr);
+      };
+      NDArray* xArr = resolveSrc(s0.wiring.inputSourceIndices[0]);
+      NDArray* zpArr = resolveSrc(s1.wiring.inputSourceIndices[1]);
+      if (xArr == nullptr || zpArr == nullptr || xArr->isEmpty() || zpArr->isEmpty() ||
+          (xArr->dataType() != DataType::INT8 && xArr->dataType() != DataType::UINT8) ||
+          zpArr->dataType() != DataType::FLOAT32 ||
+          xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
+          zpArr->dataBuffer() == nullptr || zpArr->dataBuffer()->primary() == nullptr ||
+          xArr->hasPaddedBuffer() || zpArr->hasPaddedBuffer() ||
+          !shape::isDenseRowMajor(xArr->shapeInfo()) || !shape::isDenseRowMajor(zpArr->shapeInfo()) ||
+          xArr->rankOf() < 1 || xArr->rankOf() > SD_MAX_RANK) {
+        return false;
+      }
+      int zpMode = 0;
+      LongType zOuter = 1, zMid = 1, zInner = 1;
+      if (zpArr->lengthOf() == 1 && zpArr->rankOf() <= xArr->rankOf()) {
+        zpMode = 1;
+      } else if (zpArr->isSameShape(xArr)) {
+        zpMode = 2;
+      } else if (xArr->rankOf() >= 2 && zpArr->rankOf() == xArr->rankOf() &&
+                 zpArr->sizeAt(0) == xArr->sizeAt(0) && zpArr->lengthOf() == xArr->sizeAt(0)) {
+        zpMode = 3;
+        zOuter = 1;
+        zMid = xArr->sizeAt(0);
+        zInner = xArr->lengthOf() / zMid;
+      } else if (xArr->rankOf() >= 3 && zpArr->rankOf() == xArr->rankOf() &&
+                 zpArr->sizeAt(1) == xArr->sizeAt(1) && zpArr->lengthOf() == xArr->sizeAt(1)) {
+        zpMode = 3;
+        zOuter = xArr->sizeAt(0);
+        zMid = xArr->sizeAt(1);
+        zInner = xArr->lengthOf() / (zOuter * zMid);
+      } else if (zpArr->rankOf() >= 1 && zpArr->rankOf() <= xArr->rankOf() &&
+                 zpArr->lengthOf() == xArr->sizeAt(-1) && zpArr->sizeAt(-1) == xArr->sizeAt(-1)) {
+        zpMode = 4;
+        zInner = xArr->sizeAt(-1);
+        zOuter = xArr->lengthOf() / zInner;
+        zMid = 1;
+      } else {
+        return false;
+      }
+
+      NDArray* outArr = outputSlots_[o1];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, o1)) {
+        outArr = nullptr;
+      }
+      if (outArr != nullptr) {
+        const bool ownWritable =
+            !outArr->isView() &&
+            (slotOwnership_ == nullptr ||
+             slotOwnership_[o1].ownership == BufferOwnership::SLOT_OWNED ||
+             slotOwnership_[o1].ownership == BufferOwnership::WORKSPACE);
+        if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+            outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
+            !outArr->isSameShape(xArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const int rank = xArr->rankOf();
+        LongType dims[SD_MAX_RANK];
+        for (int d = 0; d < rank; ++d) dims[d] = xArr->sizeAt(d);
+        const LongType* wantShape =
+            ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, dims);
+        if (wantShape == nullptr) return false;
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          outArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (outArr == nullptr) {
+          outArr = new NDArray(const_cast<LongType*>(wantShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(o1, outArr, "sbs-fused-int-dequant-sub");
+        if (s1.shapeCache.cachedOutputShapes.empty()) {
+          s1.shapeCache.cachedOutputShapes.push_back(wantShape);
+        } else {
+          s1.shapeCache.cachedOutputShapes[0] = wantShape;
+        }
+        if (contextPool_[sStart + 1] != nullptr) {
+          contextPool_[sStart + 1]->setOutputArray(0, outArr);
+        }
+        if (slotOwnership_ != nullptr && outArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, o1);
+          auto& info = slotOwnership_[o1];
+          info.deviceId = outArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = outArr->dataBuffer();
+        }
+      }
+      if (outArr->dataBuffer() == xArr->dataBuffer() || outArr->dataBuffer() == zpArr->dataBuffer()) {
+        return false;
+      }
+
+      sbsRunIntDequantSubF32(
+          xArr->bufferWithOffset(0), xArr->dataType() == DataType::UINT8,
+          static_cast<float*>(outArr->bufferWithOffset(0)), xArr->lengthOf(),
+          zpMode, static_cast<const float*>(zpArr->bufferWithOffset(0)), zOuter, zMid, zInner);
+      outArr->tickWriteHost();
+      dirtySlotGenerations_[o1] = currentDirtyGeneration_;
+      s0.bumpGeneration();
+      s1.bumpGeneration();
+      *outConsumed = 2;
+      if (outLabel != nullptr) *outLabel = "fused:int_dequant_sub";
+      return true;
+    }
+
     // ── Pattern E: tanh(a) -> sigmoid(b) -> multiply(t, s) (or sigmoid -> tanh -> multiply) ──
     // Fuses Piper's 16x WaveNet flow gated activations into a single AVX2/NEON transcendental pass,
     // eliminating 32 intermediate buffers, 32 thread barriers, and 3x memory traffic.
@@ -16061,6 +16529,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
 
       NDArray* outArr = outputSlots_[s2Out];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, s2Out)) {
+        outArr = nullptr;
+      }
       if (outArr != nullptr) {
         const bool ownWritable =
             !outArr->isView() &&
@@ -16707,6 +17178,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         // Materialize scalar zp slots only if referenced outside this fused window.
         auto ensureScalarOut = [&](int slotIdx, int outSi, DataType dt, const void* valBytes, size_t nBytes) -> bool {
           NDArray* arr = outputSlots_[outSi];
+          if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, arr, slotOwnership_, outSi)) {
+            arr = nullptr;
+          }
           if (arr != nullptr) {
             const bool ownWritable =
                 !arr->isView() &&
@@ -16746,6 +17220,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         };
 
         NDArray* outArr = outputSlots_[finalOutSi];
+        if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, finalOutSi)) {
+          outArr = nullptr;
+        }
         if (outArr != nullptr) {
           const bool ownWritable =
               !outArr->isView() &&
@@ -16909,6 +17386,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
 
       NDArray* outArr = outputSlots_[finalOutSi];
+      if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, finalOutSi)) {
+        outArr = nullptr;
+      }
       if (outArr != nullptr) {
         const bool ownWritable =
             !outArr->isView() &&
@@ -16916,6 +17396,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
              slotOwnership_[finalOutSi].ownership == BufferOwnership::SLOT_OWNED ||
              slotOwnership_[finalOutSi].ownership == BufferOwnership::WORKSPACE);
         if (!ownWritable || outArr->isEmpty() || outArr->dataType() != DataType::FLOAT32 ||
+            outArr->dataBuffer() == nullptr || outArr->dataBuffer()->primary() == nullptr ||
             !outArr->isSameShape(aArr) || !shape::isDenseRowMajor(outArr->shapeInfo())) {
           return false;
         }
@@ -17289,6 +17770,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     NDArray* outArr = outputSlots_[finalOutSi];
+    if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership_, finalOutSi)) {
+      outArr = nullptr;
+    }
     if (outArr != nullptr) {
       const bool ownWritable =
           !outArr->isView() &&

@@ -932,7 +932,7 @@ NDArray::NDArray(LaunchContext *context) {
 // creates new NDArray using shape information from "shapeInfo" array, set all elements in new array to be zeros, set
 // dtype as array type
 NDArray::NDArray(sd::LongType *shapeInfo, const bool copyStrides, sd::LaunchContext *context, const bool nullify)
-    : NDArray(shapeInfo, ArrayOptions::dataType(shapeInfo), copyStrides, context) {
+    : NDArray(shapeInfo, ArrayOptions::dataType(shapeInfo), copyStrides, context, nullify) {
   if(Environment::getInstance().isLogNativeNDArrayCreation()) {
     sd_print("NDArray::NDArray(const sd::LongType *shapeInfo, const bool copyStrides, sd::LaunchContext *context, const bool nullify) - constructor 11\n");
     fflush(stdout);

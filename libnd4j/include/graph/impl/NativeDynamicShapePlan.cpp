@@ -2030,8 +2030,18 @@ void NativeDynamicShapePlan::writeOutputSlot(int slotIdx, NDArray* value, const 
       const bool isFunctionalReplayAliasTag =
           inShapeChangeWarmup_ && tag != nullptr &&
           strcmp(tag, "functional-replay-identity") == 0 && newDbValid;
+      // During executeCount_ == 0 warmup on a frozen plan (e.g. second cached shape),
+      // phaseShapeInferenceOnly() leaves payload-less metadata-only placeholders
+      // (primary == nullptr && special == nullptr). Replacing such a placeholder with
+      // the slot's first real storage is identical to executeSlot()'s cache-miss path.
+      const bool isShapePrepassPlaceholderSwap =
+          executeCount_ == 0 && planLifecycle_.isShapesFrozen() && newDbValid &&
+          oldShapeValid && !old->isEmpty() && !old->isView() && old->offset() == 0 &&
+          old->dataBuffer() != nullptr && old->dataBuffer()->isValid() &&
+          old->dataBuffer()->primary() == nullptr && old->dataBuffer()->special() == nullptr;
       if (!sameView && !allowSameBufferViewSwap && !allowViewProducerDbSwap &&
-          !isCfTag && !isOptionalOutputTag && !isFunctionalReplayAliasTag) {
+          !isCfTag && !isOptionalOutputTag && !isFunctionalReplayAliasTag &&
+          !isShapePrepassPlaceholderSwap) {
         DSP_THROW(EXECUTE,
                  "LIFECYCLE VIOLATION: NDArray pointer replacement at slot %d (tag=%s) "
                  "during frozen phase (phase=%s execCount=%d). old=%p new=%p "
@@ -8800,6 +8810,97 @@ static void widenLivenessToUnits(const Units& units,
                                  const std::unordered_set<int>& protectedSlots,
                                  SlotLivenessData& liveness);
 
+namespace dsp {
+struct WarmupAncestorsTable {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slots = nullptr;
+  const int* producerStep = nullptr;
+  int numSlots = 0;
+  int totalOutputSlots = 0;
+  int wordsPerSlot = 0;
+  bool built = false;
+  bool failed = false;
+  std::vector<uint64_t> bits;
+};
+
+static thread_local WarmupAncestorsTable* tl_activeWarmupAncestors = nullptr;
+
+WarmupAncestorsTable* activeWarmupAncestors() {
+  return tl_activeWarmupAncestors;
+}
+
+WarmupAncestorsTable* swapActiveWarmupAncestors(WarmupAncestorsTable* next) {
+  WarmupAncestorsTable* prev = tl_activeWarmupAncestors;
+  tl_activeWarmupAncestors = next;
+  return prev;
+}
+
+static void ensureWarmupAncestorsTableBuilt(WarmupAncestorsTable& table) {
+  if (table.built || table.failed) return;
+  if (table.plan == nullptr || table.slots == nullptr || table.producerStep == nullptr ||
+      table.numSlots <= 0 || table.totalOutputSlots <= 0) {
+    table.failed = true;
+    return;
+  }
+  const int wps = (table.numSlots + 63) >> 6;
+  table.wordsPerSlot = wps;
+  table.bits.assign(static_cast<size_t>(table.numSlots) * static_cast<size_t>(wps), 0ULL);
+  for (int step = 0; step < table.numSlots; ++step) {
+    uint64_t* dst = table.bits.data() + static_cast<size_t>(step) * static_cast<size_t>(wps);
+    const auto& slot = table.slots[step];
+    for (int i = 0; i < slot.wiring.numInputs; ++i) {
+      const int si = slot.wiring.inputSourceIndices[i];
+      if (si < 0 || si >= table.totalOutputSlots) continue;
+      const int producer = table.producerStep[si];
+      if (producer < 0) continue;
+      if (producer >= step) {
+        // Non-topological edge (e.g. loop back-edge): abort fast table and fall back to exact DFS.
+        table.bits.clear();
+        table.failed = true;
+        return;
+      }
+      const int pWord = producer >> 6;
+      dst[pWord] |= (1ULL << (producer & 63));
+      const uint64_t* src = table.bits.data() + static_cast<size_t>(producer) * static_cast<size_t>(wps);
+      for (int w = 0; w <= pWord; ++w) {
+        dst[w] |= src[w];
+      }
+    }
+  }
+  table.built = true;
+}
+
+struct PlanWarmupAncestorsGuard {
+  WarmupAncestorsTable table;
+  WarmupAncestorsTable* prev = nullptr;
+  bool active = false;
+
+  PlanWarmupAncestorsGuard(const NativeDynamicShapePlan* plan, const NativeSlot* slots, int numSlots,
+                           const int* producerStep, int totalOutputSlots, bool enable) {
+    if (!enable || plan == nullptr || slots == nullptr || numSlots <= 0 || producerStep == nullptr ||
+        totalOutputSlots <= 0) {
+      return;
+    }
+    if (tl_activeWarmupAncestors != nullptr &&
+        tl_activeWarmupAncestors->plan == plan &&
+        tl_activeWarmupAncestors->numSlots == numSlots) {
+      return;
+    }
+    table.plan = plan;
+    table.slots = slots;
+    table.producerStep = producerStep;
+    table.numSlots = numSlots;
+    table.totalOutputSlots = totalOutputSlots;
+    prev = swapActiveWarmupAncestors(&table);
+    active = true;
+  }
+
+  ~PlanWarmupAncestorsGuard() {
+    if (active) swapActiveWarmupAncestors(prev);
+  }
+};
+}  // namespace dsp
+
 Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExternalInputs,
                                            void* stream, PhaseExecutionStats* stats) {
   DSP_DIAG(EXECUTE, "phaseWarmup: BEGIN segments=%d extInputs=%d", (int)segments_.size(), numExternalInputs);
@@ -8923,6 +9024,14 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
   // A released plan may be externally frozen again before its first call.
   // Share dead intermediates during functional warmup, not after its peak.
   prepareFirstExecutionColoring();
+  const bool usePlanWarmupAncestors =
+      executeCount_ == 0 && !hasControlFlow_ && slotLiveness_ != nullptr &&
+      slotLiveness_->producerStep != nullptr &&
+      slotLiveness_->totalOutputSlots == totalOutputSlots_ && numSlots_ >= 16;
+  dsp::PlanWarmupAncestorsGuard planWarmupAncestorsGuard(
+      this, slots_, numSlots_,
+      usePlanWarmupAncestors ? slotLiveness_->producerStep : nullptr,
+      totalOutputSlots_, usePlanWarmupAncestors);
   // Execute all segments slot-by-slot to populate shapes. A loop whose predicate held
   // restarts at its first Merge, as in phaseReplay.
   cfLoopBackStep_ = -1;
@@ -11002,23 +11111,6 @@ static void widenLivenessToUnits(const Units& units,
   }
 }
 
-namespace dsp {
-struct WarmupAncestorsTable {
-  const NativeDynamicShapePlan* plan = nullptr;
-  int numSlots = 0;
-  int wordsPerSlot = 0;
-  std::vector<uint64_t> bits;
-};
-
-static thread_local WarmupAncestorsTable* tl_activeWarmupAncestors = nullptr;
-
-WarmupAncestorsTable* swapActiveWarmupAncestors(WarmupAncestorsTable* next) {
-  WarmupAncestorsTable* prev = tl_activeWarmupAncestors;
-  tl_activeWarmupAncestors = next;
-  return prev;
-}
-}  // namespace dsp
-
 std::vector<bool> NativeDynamicShapePlan::warmupAncestors(int stepIdx) const {
   // Earlier steps of the writer's own unit run in the writer's program; they
   // have not finished reading when it stores.
@@ -11039,29 +11131,32 @@ std::vector<bool> NativeDynamicShapePlan::warmupAncestors(int stepIdx) const {
   if (auto* tbl = dsp::tl_activeWarmupAncestors;
       tbl != nullptr && tbl->plan == this && tbl->numSlots == numSlots_ &&
       stepIdx >= 0 && stepIdx < numSlots_) {
-    const uint64_t* row = tbl->bits.data() + static_cast<size_t>(stepIdx) * static_cast<size_t>(tbl->wordsPerSlot);
-    const int maxWord = (limit + 63) >> 6;
-    for (int w = 0; w < maxWord; ++w) {
-      uint64_t word = row[w];
-      if (word == 0) continue;
-      const int base = w << 6;
-      if (base + 64 > limit) {
-        const int rem = limit - base;
-        word &= (1ULL << rem) - 1ULL;
-      }
+    dsp::ensureWarmupAncestorsTableBuilt(*tbl);
+    if (tbl->built) {
+      const uint64_t* row = tbl->bits.data() + static_cast<size_t>(stepIdx) * static_cast<size_t>(tbl->wordsPerSlot);
+      const int maxWord = (limit + 63) >> 6;
+      for (int w = 0; w < maxWord; ++w) {
+        uint64_t word = row[w];
+        if (word == 0) continue;
+        const int base = w << 6;
+        if (base + 64 > limit) {
+          const int rem = limit - base;
+          word &= (1ULL << rem) - 1ULL;
+        }
 #if defined(__GNUC__) || defined(__clang__)
-      while (word != 0) {
-        ancestors[base + __builtin_ctzll(word)] = true;
-        word &= word - 1;
-      }
+        while (word != 0) {
+          ancestors[base + __builtin_ctzll(word)] = true;
+          word &= word - 1;
+        }
 #else
-      const int endBit = std::min(64, limit - base);
-      for (int b = 0; b < endBit; ++b) {
-        if ((word >> b) & 1ULL) ancestors[base + b] = true;
-      }
+        const int endBit = std::min(64, limit - base);
+        for (int b = 0; b < endBit; ++b) {
+          if ((word >> b) & 1ULL) ancestors[base + b] = true;
+        }
 #endif
+      }
+      return ancestors;
     }
-    return ancestors;
   }
 
   std::vector<int> pending{stepIdx};
@@ -13828,6 +13923,15 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
   };
   std::vector<ReplaySegSample> replaySegSamples;
   if (profileReplaySegs) replaySegSamples.reserve(segments_.size());
+
+  const bool usePlanWarmupAncestors =
+      executeCount_ == 0 && !hasControlFlow_ && slotLiveness_ != nullptr &&
+      slotLiveness_->producerStep != nullptr &&
+      slotLiveness_->totalOutputSlots == totalOutputSlots_ && numSlots_ >= 16;
+  dsp::PlanWarmupAncestorsGuard planWarmupAncestorsGuard(
+      this, slots_, numSlots_,
+      usePlanWarmupAncestors ? slotLiveness_->producerStep : nullptr,
+      totalOutputSlots_, usePlanWarmupAncestors);
 
   for (size_t segIdx = 0; segIdx < segments_.size(); segIdx++) {
     auto& segment = segments_[segIdx];
