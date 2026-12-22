@@ -1242,23 +1242,37 @@ bool canonicalizeRuntimeExtentsCarrier(
         isDeconv && spatial == 2 && dispatch.shapeTableIArgs.size() == 2u &&
         dispatch.shapeTableIArgs[0] == 3 && dispatch.shapeTableIArgs[1] == 5 &&
         candidate.iArgs.size() >= 9u;
+    const LongType origBatch = yOp.shape[0];
     const LongType origXChannels = xOp.shape[cAxis];
     const LongType origYChannels = yOp.shape[cAxis];
     const bool canonicalizeChannels = !isDepthwise || (origXChannels > 0 && origXChannels == origYChannels);
+    const bool narrowSubgroupGpu =
+        dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16;
+    const size_t spAxis0 = c.isNCHW ? 2u : 1u;
+    const LongType origOutW = yOp.shape[spAxis0];
+    // Wave 26A-3: Split 1D forward stride-1 non-depthwise conv on desktop GPUs into
+    // two canonical shape regimes — big-tile (64x64x16, totalTiles64 >= 128) vs
+    // medium/small-tile (32x32x16+16x16x16) — so each compiles to its own SPIR-V
+    // binary with zero register-count contamination across tile regimes.
+    const bool useBigConv1dTile =
+        !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] == 1 &&
+        canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
+        origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 128;
+    const LongType canonOutC = useBigConv1dTile ? 64 : 2;
 
     xOp.shape[0] = 2;
     yOp.shape[0] = 2;
     if (canonicalizeChannels) {
       xOp.shape[cAxis] = 2;
-      yOp.shape[cAxis] = 2;
+      yOp.shape[cAxis] = canonOutC;
       wOp.shape[wInAxis] = 2;
       if (!isDepthwise) {
-        wOp.shape[wOutAxis] = 2;
+        wOp.shape[wOutAxis] = canonOutC;
       }
       if (b.bias >= 0 && static_cast<size_t>(b.bias) < candidate.inputs.size()) {
         kernelspec::SlotOperand& biasOp = candidate.inputs[static_cast<size_t>(b.bias)];
         if (biasOp.shape.size() == 1 && biasOp.shape[0] == origYChannels) {
-          biasOp.shape[0] = 2;
+          biasOp.shape[0] = canonOutC;
           biasOp.order = 'c';
           recomputeStrides(biasOp);
         }
@@ -1299,15 +1313,16 @@ bool canonicalizeRuntimeExtentsCarrier(
         candidate.iArgs[5] = usedPBefore;
       }
       const LongType effK = (usedK - 1) * usedD + 1;
+      const LongType targetOut = (useBigConv1dTile && dim == 0) ? 4096 : 2;
       LongType canonIn = 2;
-      LongType canonOut = 2;
+      LongType canonOut = targetOut;
       if (!isDeconv) {
         if (c.padMode == kernelspec::ConvPadMode::SAME) {
-          canonOut = 2;
-          canonIn = 2 * usedS;
+          canonOut = targetOut;
+          canonIn = targetOut * usedS;
         } else {
           const LongType totalPad = usedPBefore + usedPAfter;
-          const LongType neededIn = (2 - 1) * usedS + effK - totalPad;
+          const LongType neededIn = (targetOut - 1) * usedS + effK - totalPad;
           canonIn = neededIn > 2 ? neededIn : 2;
           const LongType num = canonIn + totalPad - effK;
           if (num < 0) return false;
