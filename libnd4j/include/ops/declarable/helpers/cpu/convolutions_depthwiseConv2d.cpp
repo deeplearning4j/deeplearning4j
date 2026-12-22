@@ -561,7 +561,20 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
                                    LongType pH, LongType pW, LongType dH, LongType dW,
                                    int wFormat) {
   if (wFormat < 0 || wFormat > 2) return false;
-  if (!depthwiseIsDenseC_(input) || !depthwiseIsDenseC_(output)) return false;
+  if (!depthwiseIsDenseC_(output)) return false;
+  if (input == nullptr || input->isEmpty() || input->hasPaddedBuffer() || input->rankOf() != 4 ||
+      input->dataBuffer() == nullptr || input->dataBuffer()->primary() == nullptr) {
+    return false;
+  }
+  const bool is1dAlongW = (kH == 1 && iH == 1 && oH == 1 && pH == 0 && sH == 1);
+  const bool is1dAlongH = (!is1dAlongW && kW == 1 && iW == 1 && oW == 1 && pW == 0 && sW == 1);
+  const bool xDenseC = depthwiseIsDenseC_(input);
+  const LongType xStrB = input->strideAt(0);
+  const LongType xStrC = input->strideAt(1);
+  const bool x1dSliceView =
+      !xDenseC && (is1dAlongW || is1dAlongH) && xStrB >= 0 && xStrC >= 0 &&
+      (is1dAlongW ? (iW == 1 || input->strideAt(3) == 1) : (iH == 1 || input->strideAt(2) == 1));
+  if (!xDenseC && !x1dSliceView) return false;
   if (weights == nullptr || weights->isEmpty() || weights->hasPaddedBuffer() || weights->rankOf() != 4 ||
       weights->dataBuffer() == nullptr || weights->dataBuffer()->primary() == nullptr) {
     return false;
@@ -577,7 +590,7 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
   if (wStrKh < 0 || wStrKw < 0 || wStrIc < 0 || wStrMc < 0) return false;
   if (bias != nullptr && (!depthwiseIsDenseC_(bias) || bias->lengthOf() != oC)) return false;
 
-  const T* inPtr = input->bufferAsT<T>();
+  const T* inPtr = static_cast<const T*>(input->bufferWithOffset(0));
   const T* wPtr = static_cast<const T*>(weights->bufferWithOffset(0));
   const T* bPtr = bias != nullptr ? bias->bufferAsT<T>() : nullptr;
   T* outPtr = output->bufferAsT<T>();
@@ -587,11 +600,9 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
   const LongType totalOutCh = bS * oC;
   const LongType totalWork = totalOutCh * outSpatial * kH * kW;
 
-  const bool is1dAlongW = (kH == 1 && iH == 1 && oH == 1 && pH == 0 && sH == 1);
-  const bool is1dAlongH = (!is1dAlongW && kW == 1 && iW == 1 && oW == 1 && pW == 0 && sW == 1);
   if (is1dAlongW || is1dAlongH) {
-    // 1D NCHW depthwise conv (both [bS, C, 1, L] and [bS, C, L, 1], dense or permuted-view weights):
-    // zero-alloc cache-hot AVX2/NEON inner loop.
+    // 1D NCHW depthwise conv (both [bS, C, 1, L] and [bS, C, L, 1], dense or strided slice-view input,
+    // dense or permuted-view weights): zero-alloc cache-hot AVX2/NEON inner loop.
     const LongType inL = is1dAlongW ? iW : iH;
     const LongType outL = is1dAlongW ? oW : oH;
     const LongType kL = is1dAlongW ? kW : kH;
@@ -599,13 +610,15 @@ bool depthwiseConv2dCpuDirectNchw_(NDArray* input, NDArray* weights, NDArray* bi
     const LongType pL = is1dAlongW ? pW : pH;
     const LongType dL = is1dAlongW ? dW : dH;
     const LongType wTapStride = is1dAlongW ? wStrKw : wStrKh;
+    const LongType rowStrideB = xDenseC ? (iC * inL) : xStrB;
+    const LongType rowStrideC = xDenseC ? inL : xStrC;
     depthwiseRunSpinOrParallel_(totalOutCh, totalWork, [&](LongType chStart, LongType chEnd) {
       for (LongType bo = chStart; bo < chEnd; ++bo) {
         const LongType b = bo / oC;
         const LongType oc = bo - b * oC;
         const LongType ic = oc / mC;
         const LongType m = oc - ic * mC;
-        const T* inRow = inPtr + (b * iC + ic) * inL;
+        const T* inRow = inPtr + b * rowStrideB + ic * rowStrideC;
         T* outRow = outPtr + bo * outL;
         const T biasVal = bPtr != nullptr ? bPtr[oc] : static_cast<T>(0);
         const T* wCh = wPtr + ic * wStrIc + m * wStrMc;
@@ -912,8 +925,9 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
     int paddingMode, int isNCHW, int wFormat) {
   if (sd::Environment::getInstance().isDebug() || wFormat < 0 || wFormat > 2 ||
       paddingMode < 0 || paddingMode > 2 || input == nullptr || weights == nullptr || output == nullptr ||
-      input->dataType() != DataType::FLOAT32 || weights->dataType() != DataType::FLOAT32 ||
-      output->dataType() != DataType::FLOAT32 ||
+      input->dataType() != DataType::FLOAT32 || output->dataType() != DataType::FLOAT32 ||
+      (weights->dataType() != DataType::FLOAT32 && weights->dataType() != DataType::HALF &&
+       weights->dataType() != DataType::BFLOAT16) ||
       (bias != nullptr && bias->dataType() != DataType::FLOAT32)) {
     return false;
   }
@@ -938,6 +952,61 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
       pH = (kH - 1) * dH;
       pW = (kW - 1) * dW;
     }
+  }
+  // Exact widening for FP16/BF16 weights (e.g. Kokoro ONNX quantized ConvTranspose depthwise layers
+  // where activations are FLOAT32 and weights are HALF). Avoids falling back to generic im2col+mmul.
+  if (weights->dataType() == DataType::HALF || weights->dataType() == DataType::BFLOAT16) {
+    if (weights->isEmpty() || weights->hasPaddedBuffer() || weights->rankOf() != 4 ||
+        weights->dataBuffer() == nullptr || weights->dataBuffer()->primary() == nullptr ||
+        weights->lengthOf() <= 0 || weights->lengthOf() > 1048576) {
+      return false;
+    }
+    const LongType d0 = weights->sizeAt(0);
+    const LongType d1 = weights->sizeAt(1);
+    const LongType d2 = weights->sizeAt(2);
+    const LongType d3 = weights->sizeAt(3);
+    const LongType st0 = weights->strideAt(0);
+    const LongType st1 = weights->strideAt(1);
+    const LongType st2 = weights->strideAt(2);
+    const LongType st3 = weights->strideAt(3);
+    if (st0 < 0 || st1 < 0 || st2 < 0 || st3 < 0) return false;
+    static thread_local std::vector<float> s_wF32;
+    const size_t total = static_cast<size_t>(d0) * static_cast<size_t>(d1) *
+                         static_cast<size_t>(d2) * static_cast<size_t>(d3);
+    if (s_wF32.size() < total) s_wF32.resize(total);
+    float* dst = s_wF32.data();
+    auto widenLoop = [&](const auto* src) {
+      size_t outIdx = 0;
+      for (LongType i0 = 0; i0 < d0; ++i0) {
+        const LongType o0 = i0 * st0;
+        for (LongType i1 = 0; i1 < d1; ++i1) {
+          const LongType o1 = o0 + i1 * st1;
+          for (LongType i2 = 0; i2 < d2; ++i2) {
+            const LongType o2 = o1 + i2 * st2;
+            for (LongType i3 = 0; i3 < d3; ++i3) {
+              dst[outIdx++] = static_cast<float>(src[o2 + i3 * st3]);
+            }
+          }
+        }
+      }
+    };
+    if (weights->dataType() == DataType::HALF) {
+      widenLoop(static_cast<const float16*>(weights->bufferWithOffset(0)));
+    } else {
+      widenLoop(static_cast<const bfloat16*>(weights->bufferWithOffset(0)));
+    }
+    LongType wDims[4] = {d0, d1, d2, d3};
+    const LongType* wShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', 4, wDims);
+    if (wShape == nullptr) return false;
+    NDArray wF32(static_cast<void*>(dst), const_cast<LongType*>(wShape), LaunchContext::defaultContext(), false, 0);
+    if (!isNCHW) {
+      return depthwiseConv2dCpuDirectNhwc1dF32_(
+          input, &wF32, bias, output, bS, iC, iH, iW, mC, oC, oH, oW,
+          kH, kW, sH, sW, pH, pW, dH, dW, wFormat);
+    }
+    return depthwiseConv2dCpuDirectNchw_<float>(
+        input, &wF32, bias, output, bS, iC, iH, iW, mC, oC, oH, oW,
+        kH, kW, sH, sW, pH, pW, dH, dW, wFormat);
   }
   if (!isNCHW) {
     return depthwiseConv2dCpuDirectNhwc1dF32_(

@@ -1822,26 +1822,109 @@ class OneDnnConv1dTapWeightCache {
     uint64_t userHash = 0;
     uint64_t contentGen = 0;
     bool isConstant = false;
-    std::vector<float> packed;
+    float* packedData = nullptr;
+    size_t packedElems = 0;
     std::vector<float> packedMicro;
   };
+
+  ~OneDnnConv1dTapWeightCache() {
+    for (auto& e : _lru) {
+      delete[] e.packedData;
+      e.packedData = nullptr;
+      e.packedElems = 0;
+    }
+  }
+
+  // Parallel L1-tiled tap transpose: eliminates single-threaded zero-init memset and
+  // avoids kW-way power-of-2 L1d cache-set conflict thrashing on large [oC, iC, kW] weights
+  // (e.g. Kokoro resblocks.2 / noise_res.0 oC=256, iC=256, kW=11: tapSize=256 KB).
+  static void packTapsInto(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
+                           LongType sKw, float* out) {
+    const size_t tapSize = static_cast<size_t>(oC) * static_cast<size_t>(iC);
+    const size_t total = static_cast<size_t>(kW) * tapSize;
+    auto runOcRange = [&](LongType ocBegin, LongType ocEnd) {
+      if (kW <= 16) {
+        constexpr LongType kIcStrip = 64;
+        float tile[16][kIcStrip];
+        for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+          const float* ocBase = src + oc * sOc;
+          const size_t ocRowOff = static_cast<size_t>(oc) * static_cast<size_t>(iC);
+          for (LongType ic0 = 0; ic0 < iC; ic0 += kIcStrip) {
+            const LongType icLen = std::min<LongType>(kIcStrip, iC - ic0);
+            if (sKw == 1) {
+              for (LongType j = 0; j < icLen; ++j) {
+                const float* icBase = ocBase + (ic0 + j) * sIc;
+                for (LongType k = 0; k < kW; ++k) {
+                  tile[k][j] = icBase[k];
+                }
+              }
+            } else {
+              for (LongType j = 0; j < icLen; ++j) {
+                const float* icBase = ocBase + (ic0 + j) * sIc;
+                for (LongType k = 0; k < kW; ++k) {
+                  tile[k][j] = icBase[k * sKw];
+                }
+              }
+            }
+            const size_t copyBytes = static_cast<size_t>(icLen) * sizeof(float);
+            const size_t rowColOff = ocRowOff + static_cast<size_t>(ic0);
+            for (LongType k = 0; k < kW; ++k) {
+              std::memcpy(out + static_cast<size_t>(k) * tapSize + rowColOff, tile[k], copyBytes);
+            }
+          }
+        }
+      } else {
+        for (LongType k = 0; k < kW; ++k) {
+          float* tapOut = out + static_cast<size_t>(k) * tapSize;
+          const LongType kOff = k * sKw;
+          for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+            const float* ocBase = src + oc * sOc + kOff;
+            float* dstRow = tapOut + static_cast<size_t>(oc) * static_cast<size_t>(iC);
+            for (LongType ic = 0; ic < iC; ++ic) {
+              dstRow[ic] = ocBase[ic * sIc];
+            }
+          }
+        }
+      }
+    };
+
+    if (total >= 32768u && oC >= 16) {
+      const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+      const int maxT = std::min(maxWide, envMax);
+      const int nTasks = static_cast<int>(std::min<LongType>(
+          maxT, std::min<LongType>(oC / 8, static_cast<LongType>(total / 16384u))));
+      if (nTasks >= 2) {
+        struct PackCtx {
+          decltype(runOcRange)* fn;
+          LongType oC;
+          int nTasks;
+        } ctx{&runOcRange, oC, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<PackCtx*>(vctx);
+          const LongType b = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+          const LongType e = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+          if (b < e) (*(c->fn))(b, e);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    }
+    runOcRange(0, oC);
+  }
 
   static void packTaps(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
                        LongType sKw, std::vector<float>& dst) {
     const size_t total = static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC);
     dst.resize(total);
-    float* out = dst.data();
-    const size_t tapSize = static_cast<size_t>(oC) * static_cast<size_t>(iC);
-    for (LongType oc = 0; oc < oC; ++oc) {
-      const float* ocBase = src + oc * sOc;
-      for (LongType ic = 0; ic < iC; ++ic) {
-        const float* icBase = ocBase + ic * sIc;
-        const size_t matOff = static_cast<size_t>(oc) * static_cast<size_t>(iC) + static_cast<size_t>(ic);
-        for (LongType k = 0; k < kW; ++k) {
-          out[static_cast<size_t>(k) * tapSize + matOff] = icBase[k * sKw];
-        }
-      }
-    }
+    packTapsInto(src, iC, oC, kW, sOc, sIc, sKw, dst.data());
+  }
+
+  static float* allocAndPackTaps(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
+                                 LongType sKw, size_t& outElems) {
+    outElems = static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC);
+    float* buf = new float[outElems];
+    packTapsInto(src, iC, oC, kW, sOc, sIc, sKw, buf);
+    return buf;
   }
 
 #if defined(__aarch64__)
@@ -1850,22 +1933,51 @@ class OneDnnConv1dTapWeightCache {
     const LongType nPanels = (oC + kConv1dMicroMR - 1) / kConv1dMicroMR;
     const size_t panelElems = static_cast<size_t>(iC) * static_cast<size_t>(kConv1dMicroMR);
     const size_t tapElems = static_cast<size_t>(nPanels) * panelElems;
-    dst.assign(static_cast<size_t>(kW) * tapElems, 0.0f);
+    const size_t total = static_cast<size_t>(kW) * tapElems;
+    dst.resize(total);
     float* out = dst.data();
-    for (LongType k = 0; k < kW; ++k) {
-      float* tapOut = out + static_cast<size_t>(k) * tapElems;
-      for (LongType p = 0; p < nPanels; ++p) {
-        const LongType ocBase = p * kConv1dMicroMR;
-        const LongType mr = std::min<LongType>(kConv1dMicroMR, oC - ocBase);
-        float* pOut = tapOut + static_cast<size_t>(p) * panelElems;
-        for (LongType ic = 0; ic < iC; ++ic) {
-          float* kOut = pOut + static_cast<size_t>(ic) * kConv1dMicroMR;
-          for (LongType r = 0; r < mr; ++r) {
-            kOut[r] = src[(ocBase + r) * sOc + ic * sIc + k * sKw];
+    auto runPanelRange = [&](LongType pBegin, LongType pEnd) {
+      for (LongType k = 0; k < kW; ++k) {
+        float* tapOut = out + static_cast<size_t>(k) * tapElems;
+        const LongType kOff = k * sKw;
+        for (LongType p = pBegin; p < pEnd; ++p) {
+          const LongType ocBase = p * kConv1dMicroMR;
+          const LongType mr = std::min<LongType>(kConv1dMicroMR, oC - ocBase);
+          float* pOut = tapOut + static_cast<size_t>(p) * panelElems;
+          for (LongType ic = 0; ic < iC; ++ic) {
+            float* kOut = pOut + static_cast<size_t>(ic) * kConv1dMicroMR;
+            const LongType icOff = ic * sIc + kOff;
+            for (LongType r = 0; r < mr; ++r) {
+              kOut[r] = src[(ocBase + r) * sOc + icOff];
+            }
+            for (LongType r = mr; r < kConv1dMicroMR; ++r) {
+              kOut[r] = 0.0f;
+            }
           }
         }
       }
+    };
+    if (total >= 32768u && nPanels >= 4) {
+      const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+      const int maxT = std::min(maxWide, envMax);
+      const int nTasks = static_cast<int>(std::min<LongType>(maxT, nPanels / 2));
+      if (nTasks >= 2) {
+        struct PackMicroCtx {
+          decltype(runPanelRange)* fn;
+          LongType nPanels;
+          int nTasks;
+        } ctx{&runPanelRange, nPanels, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<PackMicroCtx*>(vctx);
+          const LongType b = (static_cast<LongType>(tid) * c->nPanels) / c->nTasks;
+          const LongType e = (static_cast<LongType>(tid + 1) * c->nPanels) / c->nTasks;
+          if (b < e) (*(c->fn))(b, e);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
     }
+    runPanelRange(0, nPanels);
   }
 #endif
 
@@ -1885,15 +1997,22 @@ class OneDnnConv1dTapWeightCache {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
           if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
-              it->userBytes == userBytes && !it->packed.empty()) {
+              it->userBytes == userBytes && it->packedData != nullptr) {
             it->isConstant = true;
-            return it->packed.data();
+            return it->packedData;
           }
           const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
-          if (it->packed.empty() || it->userBytes != userBytes || it->userHash != userHash) {
-            const size_t oldSz = it->packed.size() * sizeof(float);
-            packTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packed);
-            const size_t newSz = it->packed.size() * sizeof(float);
+          if (it->packedData == nullptr || it->userBytes != userBytes || it->userHash != userHash) {
+            const size_t oldSz = it->packedElems * sizeof(float);
+            const size_t needElems =
+                static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC);
+            if (it->packedData == nullptr || it->packedElems != needElems) {
+              delete[] it->packedData;
+              it->packedData = new float[needElems];
+              it->packedElems = needElems;
+            }
+            packTapsInto(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packedData);
+            const size_t newSz = it->packedElems * sizeof(float);
             _totalBytes = _totalBytes - oldSz + newSz;
             if (it->userBytes != userBytes || it->userHash != userHash) {
               _totalBytes -= it->microBytes;
@@ -1905,21 +2024,21 @@ class OneDnnConv1dTapWeightCache {
           }
           it->isConstant = isConst;
           it->contentGen = contentGen;
-          return it->packed.data();
+          return it->packedData;
         }
       }
     }
     const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
-    std::vector<float> packed;
-    packTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, packed);
+    size_t packedElems = 0;
+    float* packedData = allocAndPackTaps(wPtr, iC, oC, kW, sOc, sIc, sKw, packedElems);
     while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
     _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, 0u, userHash, contentGen, isConst,
-                          std::move(packed), {}});
+                          packedData, packedElems, {}});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += userBytes;
-    return _lru.front().packed.data();
+    return _lru.front().packedData;
   }
 
 #if defined(__aarch64__)
@@ -1946,9 +2065,11 @@ class OneDnnConv1dTapWeightCache {
           const uint64_t userHash = isConst ? it->userHash : oneDnnConvFastHash64(wPtr, userBytes);
           const bool hashChanged = (!isConst && (it->userBytes != userBytes || it->userHash != userHash));
           if (it->packedMicro.empty() || hashChanged) {
-            if (hashChanged && !it->packed.empty()) {
-              _totalBytes -= it->packed.size() * sizeof(float);
-              it->packed.clear();
+            if (hashChanged && it->packedData != nullptr) {
+              _totalBytes -= it->packedElems * sizeof(float);
+              delete[] it->packedData;
+              it->packedData = nullptr;
+              it->packedElems = 0;
             }
             _totalBytes -= it->microBytes;
             packTapsMicro(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packedMicro);
@@ -1970,8 +2091,8 @@ class OneDnnConv1dTapWeightCache {
     while (!_lru.empty() && (_totalBytes + microBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, microBytes, userHash, contentGen, isConst, {},
-                          std::move(packedMicro)});
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, microBytes, userHash, contentGen, isConst,
+                          nullptr, 0u, std::move(packedMicro)});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += microBytes;
     return _lru.front().packedMicro.data();
@@ -1981,7 +2102,10 @@ class OneDnnConv1dTapWeightCache {
  private:
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
-    _totalBytes -= (lastIt->packed.size() * sizeof(float) + lastIt->microBytes);
+    _totalBytes -= (lastIt->packedElems * sizeof(float) + lastIt->microBytes);
+    delete[] lastIt->packedData;
+    lastIt->packedData = nullptr;
+    lastIt->packedElems = 0;
     auto mapIt = _byPtr.find(lastIt->wPtr);
     if (mapIt != _byPtr.end()) {
       auto& vec = mapIt->second;
