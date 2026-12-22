@@ -9385,6 +9385,7 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
     // value-independent shape op are excluded — weight casts and activation
     // buffers remain fully colorable.
     if (slots_ != nullptr && numSlots_ > 0 && totalOutputSlots_ > 0) {
+      std::vector<bool> pureConstant(static_cast<size_t>(totalOutputSlots_), false);
       std::vector<bool> shapeDerived(static_cast<size_t>(totalOutputSlots_), false);
       const std::vector<bool> dynOutputSizeTainted =
           dsp::computeDynamicOutputSizeTaintedSlots(slots_, numSlots_, totalOutputSlots_);
@@ -9397,8 +9398,10 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
              descriptor->mayWriteAnyInput(sl.wiring.numInputs, sl.args.iArgs, sl.args.numIArgs))) {
           continue;
         }
+        bool isPureConst = false;
         bool isDerived = false;
         if (sl.isValueIndependentShapeOutput()) {
+          isPureConst = true;
           isDerived = true;
         } else if (sl.wiring.numInputs > 0) {
           bool hasShapeInput = false;
@@ -9415,24 +9418,48 @@ Status NativeDynamicShapePlan::phaseWarmup(NDArray** externalInputs, int numExte
                 allConstOrShape = false;
                 break;
               }
-            } else if (srcIdx < totalOutputSlots_ && shapeDerived[static_cast<size_t>(srcIdx)]) {
-              hasShapeInput = true;
+            } else if (srcIdx < totalOutputSlots_ && pureConstant[static_cast<size_t>(srcIdx)]) {
+              if (shapeDerived[static_cast<size_t>(srcIdx)]) hasShapeInput = true;
             } else {
               allConstOrShape = false;
               break;
             }
           }
+          isPureConst = allConstOrShape;
           isDerived = hasShapeInput && allConstOrShape;
         }
-        if (isDerived) {
+        if (isPureConst || isDerived) {
           for (int o = 0; o < sl.wiring.numOutputs; ++o) {
             const int si = sl.wiring.outputSlotIndices[o];
             if (si >= 0 && si < totalOutputSlots_) {
-              shapeDerived[static_cast<size_t>(si)] = true;
-              coloringProtectedSlots.insert(si);
+              if (isPureConst) pureConstant[static_cast<size_t>(si)] = true;
+              if (isDerived) shapeDerived[static_cast<size_t>(si)] = true;
             }
           }
         }
+      }
+      // Pull in pure-constant helper inputs (e.g. negative-index lessthan_scalar -> cast)
+      // that feed a shape-derived chain so coloring never taints them with transientStorage.
+      for (int s = numSlots_ - 1; s >= 0; --s) {
+        const auto& sl = slots_[s];
+        bool anyOutShape = false;
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int si = sl.wiring.outputSlotIndices[o];
+          if (si >= 0 && si < totalOutputSlots_ && shapeDerived[static_cast<size_t>(si)]) {
+            anyOutShape = true;
+            break;
+          }
+        }
+        if (!anyOutShape || sl.isValueIndependentShapeOutput()) continue;
+        for (int i = 0; i < sl.wiring.numInputs; ++i) {
+          const int srcIdx = sl.wiring.inputSourceIndices[i];
+          if (srcIdx >= 0 && srcIdx < totalOutputSlots_ && pureConstant[static_cast<size_t>(srcIdx)]) {
+            shapeDerived[static_cast<size_t>(srcIdx)] = true;
+          }
+        }
+      }
+      for (int si = 0; si < totalOutputSlots_; ++si) {
+        if (shapeDerived[static_cast<size_t>(si)]) coloringProtectedSlots.insert(si);
       }
     }
 
@@ -10534,6 +10561,7 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
   // for detectFrozenConstants() instead of hitting FREEZE_SKIP_TRANSIENT_STORAGE.
   std::vector<bool> shapeDerivedConstantSlots(static_cast<size_t>(std::max(0, totalOutputSlots_)), false);
   if (slots_ != nullptr && numSlots_ > 0 && totalOutputSlots_ > 0) {
+    std::vector<bool> pureConstantSlots(static_cast<size_t>(totalOutputSlots_), false);
     const std::vector<bool> dynOutputSizeTainted =
         dsp::computeDynamicOutputSizeTaintedSlots(slots_, numSlots_, totalOutputSlots_);
     for (int s = 0; s < numSlots_; ++s) {
@@ -10545,8 +10573,10 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
            descriptor->mayWriteAnyInput(sl.wiring.numInputs, sl.args.iArgs, sl.args.numIArgs))) {
         continue;
       }
+      bool isPureConst = false;
       bool isDerived = false;
       if (sl.isValueIndependentShapeOutput()) {
+        isPureConst = true;
         isDerived = true;
       } else if (sl.wiring.numInputs > 0) {
         bool hasShapeInput = false;
@@ -10564,22 +10594,54 @@ void NativeDynamicShapePlan::prepareFirstExecutionColoring() {
               break;
             }
           } else if (srcIdx < totalOutputSlots_ &&
-                     shapeDerivedConstantSlots[static_cast<size_t>(srcIdx)]) {
-            hasShapeInput = true;
+                     pureConstantSlots[static_cast<size_t>(srcIdx)]) {
+            if (shapeDerivedConstantSlots[static_cast<size_t>(srcIdx)]) hasShapeInput = true;
           } else {
             allConstOrShape = false;
             break;
           }
         }
+        isPureConst = allConstOrShape;
         isDerived = hasShapeInput && allConstOrShape;
       }
-      if (isDerived) {
+      if (isPureConst || isDerived) {
         for (int o = 0; o < sl.wiring.numOutputs; ++o) {
           const int si = sl.wiring.outputSlotIndices[o];
           if (si >= 0 && si < totalOutputSlots_) {
-            shapeDerivedConstantSlots[static_cast<size_t>(si)] = true;
+            if (isPureConst) pureConstantSlots[static_cast<size_t>(si)] = true;
+            if (isDerived) shapeDerivedConstantSlots[static_cast<size_t>(si)] = true;
           }
         }
+      }
+    }
+    for (int s = numSlots_ - 1; s >= 0; --s) {
+      const auto& sl = slots_[s];
+      bool anyOutShape = false;
+      for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+        const int si = sl.wiring.outputSlotIndices[o];
+        if (si >= 0 && si < totalOutputSlots_ && shapeDerivedConstantSlots[static_cast<size_t>(si)]) {
+          anyOutShape = true;
+          break;
+        }
+      }
+      if (!anyOutShape || sl.isValueIndependentShapeOutput()) continue;
+      for (int i = 0; i < sl.wiring.numInputs; ++i) {
+        const int srcIdx = sl.wiring.inputSourceIndices[i];
+        if (srcIdx >= 0 && srcIdx < totalOutputSlots_ && pureConstantSlots[static_cast<size_t>(srcIdx)]) {
+          shapeDerivedConstantSlots[static_cast<size_t>(srcIdx)] = true;
+        }
+      }
+    }
+    // Disable in-place fusion on shape-derived constant slots (e.g. negative-index
+    // multiply -> add feeding gather/concat) so each tiny intermediate keeps its
+    // own dedicated DataBuffer instead of overwriting its predecessor and hitting
+    // FREEZE_SKIP_TRANSIENT_STORAGE in detectFrozenConstants().
+    for (int s = 0; s < numSlots_; ++s) {
+      auto& sl = slots_[s];
+      const int inPlaceSrc = sl.inPlaceSourceSlot();
+      if (inPlaceSrc >= 0 && inPlaceSrc < totalOutputSlots_ &&
+          shapeDerivedConstantSlots[static_cast<size_t>(inPlaceSrc)]) {
+        sl.disableInPlaceFusion();
       }
     }
   }

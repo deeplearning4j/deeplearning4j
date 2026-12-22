@@ -1861,6 +1861,12 @@ void NativeDynamicShapePlan::platformEndExecution(
 
   auto* executionStream =
       static_cast<VulkanExecutionStream*>(context->dspStream);
+  // Flush any open eager batch BEFORE recording the step's thread completion
+  // event so the completion token is strictly >= every eager op's submission.
+  if (executionStream != nullptr) {
+    extern void vulkanEagerFlushBatchesForDevice(int deviceId);
+    vulkanEagerFlushBatchesForDevice(executionStream->deviceId());
+  }
   dspPublishThreadCompletionEvent(executionStream);
   const int completionError = dspPeekLastCudaError();
   const std::string completionErrorText =

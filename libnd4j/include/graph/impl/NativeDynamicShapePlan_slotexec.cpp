@@ -2933,9 +2933,14 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       int si = sl.wiring.outputSlotIndices[o];
       if (si >= 0 && si < totalOutputSlots_ && transientStorage[si]) transient = true;
     }
-    for (int i = 0; i < sl.wiring.numInputs; i++) {
-      int src = sl.wiring.inputSourceIndices[i];
-      if (src >= 0 && src < totalOutputSlots_ && transientStorage[src]) transient = true;
+    // Value-independent shape ops (shape_of / size_at / rank) read only input
+    // shape metadata, never input buffer bytes, so a recycled/colored input
+    // buffer does not make their own dedicated output buffer transient.
+    if (!isValueIndependentSlot[s]) {
+      for (int i = 0; i < sl.wiring.numInputs; i++) {
+        int src = sl.wiring.inputSourceIndices[i];
+        if (src >= 0 && src < totalOutputSlots_ && transientStorage[src]) transient = true;
+      }
     }
     if (!transient) continue;
     for (int o = 0; o < sl.wiring.numOutputs; o++) {
@@ -3165,10 +3170,15 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       NDArray* srcArr = outputSlots_[srcIdx];
       if (srcArr != nullptr && srcArr->hasValidShapeInfo() &&
           srcArr->dataType() != DataType::UNKNOWN &&
-          srcArr->dataBuffer() != nullptr && !srcArr->dataBuffer()->isClosed() &&
-          srcArr->dataBuffer()->primary() != nullptr &&
-          srcArr->isActualOnHostSide()) {
-        continue;
+          srcArr->dataBuffer() != nullptr && !srcArr->dataBuffer()->isClosed()) {
+        if (!srcArr->isActualOnHostSide() && srcArr->isActualOnDeviceSide() &&
+            srcArr->lengthOf() <= (LongType{1} << 16)) {
+          srcArr->syncToHost();
+        }
+        if (srcArr->dataBuffer()->primary() != nullptr &&
+            srcArr->isActualOnHostSide()) {
+          continue;
+        }
       }
 
       // Find the producing slot and unfreeze it

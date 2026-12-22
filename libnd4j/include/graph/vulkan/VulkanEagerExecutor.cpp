@@ -269,8 +269,20 @@ bool flushDetachedEagerBatch(ActiveEagerBatch&& batch, const char* reason = "uns
   if (!batch.handle->replay(stream)) {
     return false;
   }
-  if (batch.handle->getRecorder() != nullptr && batch.handle->getRecorder()->bindsKernelStatusRecord()) {
-    publishVulkanKernelStatus(devId, stream);
+  // Re-stamp written DataBuffers AFTER replay(stream) has actually enqueued/submitted
+  // the batch command buffer so DataBuffer::recordSpecialWriteEvent captures this
+  // batch's true timeline value rather than the earlier submission value that was
+  // active when the ops were merely buffered into the open batch.
+  if (batch.handle->getRecorder() != nullptr) {
+    batch.handle->getRecorder()->markReplayOutputs();
+    for (const DataBuffer* mirrored : batch.hostMirroredBuffers) {
+      if (mirrored != nullptr && mirrored->isSpecialActual()) {
+        mirrored->readPrimary();
+      }
+    }
+    if (batch.handle->getRecorder()->bindsKernelStatusRecord()) {
+      publishVulkanKernelStatus(devId, stream);
+    }
   }
   std::function<void()> release = [retired = std::move(batch.handle), devId]() mutable {
     releaseEagerReplayHandle(devId, std::move(retired));
