@@ -115,6 +115,50 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmRangePlan(const std::vector<kernelspec::R
                                                  const kernelspec::DeviceProfile& device,
                                                  VulkanTiledGemmPlan& plan);
 
+enum class VulkanDynamicReduceKind {
+  NONE = 0,
+  BOOL_ANY = 1,
+  BOOL_ALL = 2,
+  FLOAT_SUM = 3,
+  FLOAT_MEAN = 4,
+  FLOAT_MEAN_SQUARE = 5,
+};
+
+enum class VulkanReduceEpilogueOp {
+  ADD_EXT = 0,
+  MUL_EXT = 1,
+  SQRT = 2,
+  RSQRT = 3,
+  CAST = 4,
+};
+
+struct VulkanDynamicReduceEpilogueStep {
+  VulkanReduceEpilogueOp op = VulkanReduceEpilogueOp::CAST;
+  int extArgIdx = -1;
+  bool extIsScalar = false;
+  DataType extType = DataType::FLOAT32;
+  DataType outType = DataType::FLOAT32;
+  // Length == yRank when !extIsScalar: 1 means broadcast-1 axis (stride 0).
+  std::vector<uint8_t> extBroadcastAxis;
+  // Length == yRank when !extIsScalar: index into extOp's axes (or -1 if leading-broadcast).
+  std::vector<int> extAxisForOutAxis;
+};
+
+struct VulkanDynamicReduceRangePlan {
+  VulkanDynamicReduceKind reduceKind = VulkanDynamicReduceKind::NONE;
+  int64_t gridX = 0;
+  int64_t blockSize = 0;
+  int xArgIdx = -1;
+  int shapeTableArgIdx = -1;
+  std::vector<VulkanDynamicReduceEpilogueStep> epilogues;
+};
+
+SD_LIB_HIDDEN bool buildVulkanDynamicReduceRangePlan(const std::vector<kernelspec::RowDispatch>& members,
+                                                     const kernelspec::DispatchRangePlan& rangePlan,
+                                                     const kernelspec::KernelStages& reduceStages,
+                                                     const kernelspec::DeviceProfile& device,
+                                                     VulkanDynamicReduceRangePlan& plan);
+
 }  // namespace graph
 }  // namespace sd
 #endif
@@ -841,6 +885,14 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
     unsigned aArgIdx, unsigned bArgIdx, unsigned cArgIdx, unsigned offArgIdx,
     const kernelspec::SlotOperand& storeOutOp);
 
+mlir::LogicalResult emitVulkanDynamicReduce(
+    mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
+    const kernelspec::RowDispatch& d, VulkanDynamicReduceKind reduceKind,
+    unsigned xArgIdx, unsigned shapeTableArgIdx, unsigned yArgIdx, unsigned offArgIdx,
+    const kernelspec::SlotOperand& storeOutOp,
+    const kernelspec::RuntimeShapeTableLayout& layout,
+    const std::vector<VulkanDynamicReduceEpilogueStep>& epilogues);
+
 /// The fused-range analogue of RowDispatchToSpirv: decodes
 /// kVulkanRowDispatchRangeAttr's list of carrier-normalized SlotDescriptors
 /// plus kVulkanRowDispatchRangeOutputsAttr's externally-visible output ids,
@@ -940,6 +992,28 @@ struct RowDispatchRangeToSpirv : public mlir::OpRewritePattern<mlir::scf::Execut
                   tiledPlan.dynamicShapeTable ? &rangePlan.kernel.shapeTableLayout : nullptr))) {
             return mlir::success();
           }
+        }
+      }
+    }
+    if (stage.getInt() == 0 && members.size() >= 2 && members.size() <= 4 &&
+        members[0].kind == kernelspec::RowProgramKind::REDUCE) {
+      const kernelspec::DispatchRangePlan rangePlan = kernelspec::planDispatchRange(members, segmentOutputs);
+      const kernelspec::KernelStages rStages = kernelspec::dispatchStages(members[0], vulkanKernelLane().traits);
+      const size_t numRangeInputs = rangePlan.kernel.inputs.size();
+      const size_t numRangeOutputs = rangePlan.kernel.outputs.size();
+      VulkanDynamicReduceRangePlan reduceRangePlan;
+      if (func.getNumArguments() == numRangeInputs + numRangeOutputs + 1 &&
+          buildVulkanDynamicReduceRangePlan(members, rangePlan, rStages, members[0].slot.device, reduceRangePlan)) {
+        if (mlir::succeeded(emitVulkanDynamicReduce(
+                op, rewriter, func, members[0], reduceRangePlan.reduceKind,
+                static_cast<unsigned>(reduceRangePlan.xArgIdx),
+                static_cast<unsigned>(reduceRangePlan.shapeTableArgIdx),
+                static_cast<unsigned>(numRangeInputs),
+                static_cast<unsigned>(numRangeInputs + numRangeOutputs),
+                members.back().slot.outputs[0],
+                rangePlan.kernel.shapeTableLayout,
+                reduceRangePlan.epilogues))) {
+          return mlir::success();
         }
       }
     }
@@ -9499,221 +9573,276 @@ int64_t vulkanDynamicReduceBlockSize(const kernelspec::DeviceProfile& device) {
   return blockSize;
 }
 
-/// Dynamic-extent ADR-0194 SPIR-V lowering for BOOL reductions (`reduce::Any` / `reduce::All`):
-/// reads all input/output extents and strides from SHAPE_TABLE and executes one workgroup-parallel
-/// shared-memory OR/AND tree reduction per output element, eliminating per-length SPIR-V recompiles.
-class VulkanDynamicReduceToSpirv final
-    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
- public:
-  explicit VulkanDynamicReduceToSpirv(mlir::MLIRContext* context)
-      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+VulkanDynamicReduceKind classifyVulkanDynamicReduce(const kernelspec::RowDispatch& d,
+                                                    const kernelspec::DeviceProfile& device) {
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::REDUCE || d.row == nullptr) {
+    return VulkanDynamicReduceKind::NONE;
+  }
+  if (d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1 || d.slot.inputs.empty()) {
+    return VulkanDynamicReduceKind::NONE;
+  }
+  const kernelspec::ReduceContract& c = d.reduceOutputs[0];
+  if (!c.supported() || c.identity || c.outputScratch >= 0 || c.inputViaOutput ||
+      c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0 || c.axes.empty()) {
+    return VulkanDynamicReduceKind::NONE;
+  }
+  const kernelspec::SlotOperand& xOp = d.slot.inputs[0];
+  const kernelspec::SlotOperand& yOp = d.slot.outputs[0];
+  if (xOp.empty() || xOp.shape.empty() || yOp.empty() || yOp.elements() <= 0) {
+    return VulkanDynamicReduceKind::NONE;
+  }
+  if (d.row->legacyFamily == graph::LEGACY_REDUCE_BOOL) {
+    if (yOp.type != DataType::BOOL) return VulkanDynamicReduceKind::NONE;
+    if (d.row->legacyOpNum == static_cast<int>(reduce::Any)) return VulkanDynamicReduceKind::BOOL_ANY;
+    if (d.row->legacyOpNum == static_cast<int>(reduce::All)) return VulkanDynamicReduceKind::BOOL_ALL;
+    return VulkanDynamicReduceKind::NONE;
+  }
+  if (d.compute != DataType::FLOAT32) return VulkanDynamicReduceKind::NONE;
+  auto isSupportedFloat = [&](DataType dt) {
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+  };
+  if (!isSupportedFloat(xOp.type) || !isSupportedFloat(yOp.type)) {
+    return VulkanDynamicReduceKind::NONE;
+  }
+  if (d.row->name == "reduce_mean" ||
+      (d.row->legacyFamily == graph::LEGACY_REDUCE_FLOAT &&
+       d.row->legacyOpNum == static_cast<int>(reduce::Mean))) {
+    return VulkanDynamicReduceKind::FLOAT_MEAN;
+  }
+  if (d.row->name == "reduce_sum" ||
+      (d.row->legacyFamily == graph::LEGACY_REDUCE_SAME &&
+       d.row->legacyOpNum == static_cast<int>(reduce::Sum))) {
+    return VulkanDynamicReduceKind::FLOAT_SUM;
+  }
+  if (d.row->name == "mean_square") {
+    return VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE;
+  }
+  return VulkanDynamicReduceKind::NONE;
+}
 
-  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
-                                      mlir::PatternRewriter& rewriter) const override {
-    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
-    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
-    if (!encoded || !stageAttr || stageAttr.getInt() != 0) return mlir::failure();
-    auto func = op->getParentOfType<mlir::func::FuncOp>();
-    if (!func) return mlir::failure();
+mlir::LogicalResult emitVulkanDynamicReduce(
+    mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
+    const kernelspec::RowDispatch& d, VulkanDynamicReduceKind reduceKind,
+    unsigned xArgIdx, unsigned shapeTableArgIdx, unsigned yArgIdx, unsigned offArgIdx,
+    const kernelspec::SlotOperand& storeOutOp,
+    const kernelspec::RuntimeShapeTableLayout& layout,
+    const std::vector<VulkanDynamicReduceEpilogueStep>& epilogues) {
+  if (reduceKind == VulkanDynamicReduceKind::NONE) return mlir::failure();
+  const bool isBool =
+      reduceKind == VulkanDynamicReduceKind::BOOL_ANY || reduceKind == VulkanDynamicReduceKind::BOOL_ALL;
+  const bool isAll = reduceKind == VulkanDynamicReduceKind::BOOL_ALL;
+  if (isBool && !epilogues.empty()) return mlir::failure();
+  if (d.reduceOutputs.size() != 1 || d.slot.inputs.empty() || d.slot.outputs.empty()) {
+    return mlir::failure();
+  }
+  const kernelspec::ReduceContract& c = d.reduceOutputs[0];
+  const kernelspec::SlotOperand& xOp = d.slot.inputs[0];
+  const size_t xRank = xOp.shape.size();
+  const size_t yRank = storeOutOp.shape.size();
+  if (xRank == 0) return mlir::failure();
+  if (isBool && storeOutOp.type != DataType::BOOL) return mlir::failure();
 
-    std::string why;
-    const std::string encodedStr = encoded.getValue().str();
-    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
-    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::REDUCE) {
+  std::vector<uint8_t> isReducedAxis(xRank, 0);
+  for (int ax : c.axes) {
+    if (ax < 0 || static_cast<size_t>(ax) >= xRank || isReducedAxis[static_cast<size_t>(ax)] != 0) {
       return mlir::failure();
     }
-    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
-    if (cached == nullptr) return mlir::failure();
+    isReducedAxis[static_cast<size_t>(ax)] = 1;
+  }
+  std::vector<size_t> keptAxes;
+  keptAxes.reserve(xRank);
+  for (size_t a = 0; a < xRank; ++a) {
+    if (isReducedAxis[a] == 0) keptAxes.push_back(a);
+  }
 
-    const kernelspec::RowDispatch& d = cached->dispatch;
-    const kernelspec::KernelStages& stages = cached->stages;
-    if (stages.stages.size() != 1 || !stages.stages[0].scratch.empty()) return mlir::failure();
-    if (d.row == nullptr || d.row->legacyFamily != graph::LEGACY_REDUCE_BOOL) return mlir::failure();
-    const int opNum = d.row->legacyOpNum;
-    const bool isAll = (opNum == static_cast<int>(reduce::All));
-    if (!isAll && opNum != static_cast<int>(reduce::Any)) return mlir::failure();
-    if (d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1 || d.slot.inputs.empty()) {
-      return mlir::failure();
-    }
-    const kernelspec::ReduceContract& c = d.reduceOutputs[0];
-    if (!c.supported() || c.identity || c.outputScratch >= 0 || c.inputViaOutput ||
-        c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0 || c.axes.empty()) {
-      return mlir::failure();
-    }
-    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
-    if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
-        kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
-      return mlir::failure();
-    }
-    const size_t numKernelInputs = kernel.inputs.size();
-    const size_t numKernelOutputs = kernel.outputs.size();
-    if (numKernelOutputs != 1 || func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
-      return mlir::failure();
-    }
-    const kernelspec::SlotOperand& xOp = d.slot.inputs[0];
-    const kernelspec::SlotOperand& yOp = d.slot.outputs[0];
-    const size_t xRank = xOp.shape.size();
-    const size_t yRank = yOp.shape.size();
-    if (xRank == 0 || yOp.type != DataType::BOOL) return mlir::failure();
-
-    std::vector<uint8_t> isReducedAxis(xRank, 0);
-    for (int ax : c.axes) {
-      if (ax < 0 || static_cast<size_t>(ax) >= xRank || isReducedAxis[static_cast<size_t>(ax)] != 0) {
+  if (xArgIdx >= func.getNumArguments() || shapeTableArgIdx >= func.getNumArguments() ||
+      yArgIdx >= func.getNumArguments() || offArgIdx >= func.getNumArguments()) {
+    return mlir::failure();
+  }
+  mlir::Value xMem = func.getArgument(xArgIdx);
+  mlir::Value shapeTableMem = func.getArgument(shapeTableArgIdx);
+  mlir::Value yMem = func.getArgument(yArgIdx);
+  mlir::Value offsetsMem = func.getArgument(offArgIdx);
+  if (!memrefMatchesDataType(xMem, xOp.type) || !memrefMatchesDataType(yMem, storeOutOp.type)) {
+    return mlir::failure();
+  }
+  for (const auto& step : epilogues) {
+    if (step.op == VulkanReduceEpilogueOp::ADD_EXT || step.op == VulkanReduceEpilogueOp::MUL_EXT) {
+      if (step.extArgIdx < 0 || static_cast<unsigned>(step.extArgIdx) >= func.getNumArguments()) {
         return mlir::failure();
       }
-      isReducedAxis[static_cast<size_t>(ax)] = 1;
-    }
-    std::vector<size_t> keptAxes;
-    keptAxes.reserve(xRank);
-    for (size_t a = 0; a < xRank; ++a) {
-      if (isReducedAxis[a] == 0) keptAxes.push_back(a);
-    }
-
-    mlir::Value xMem = func.getArgument(0);
-    mlir::Value shapeTableMem = func.getArgument(static_cast<unsigned>(kernel.shapeTableInput));
-    mlir::Value yMem = func.getArgument(static_cast<unsigned>(numKernelInputs));
-    mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numKernelInputs + numKernelOutputs));
-    if (!memrefMatchesDataType(xMem, xOp.type) || !memrefMatchesDataType(yMem, yOp.type)) {
-      return mlir::failure();
-    }
-
-    const int64_t blockSize = vulkanDynamicReduceBlockSize(d.slot.device);
-    const kernelspec::RuntimeShapeTableLayout layout =
-        kernelspec::RuntimeShapeTableLayout::of(d.slot, kernelspec::shapeTableArgumentCount(d));
-
-    rewriter.setInsertionPoint(op);
-    const mlir::Location loc = op.getLoc();
-    const mlir::Type idxTy = rewriter.getIndexType();
-    const mlir::Type i32Ty = rewriter.getI32Type();
-    auto idxConst = [&](int64_t v) -> mlir::Value {
-      return rewriter.create<mlir::arith::ConstantIndexOp>(loc, v);
-    };
-    auto i32Const = [&](int32_t v) -> mlir::Value {
-      return rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(v));
-    };
-
-    const mlir::Value rawGrid =
-        rewriter.create<mlir::memref::LoadOp>(loc, offsetsMem, mlir::ValueRange{idxConst(0)});
-    const mlir::Value launchGridX = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, rawGrid);
-    mlir::gpu::LaunchOp launch = kernelspec::spirvCreateGpuLaunch(rewriter, loc, launchGridX, blockSize);
-    rewriter.setInsertionPointToStart(&launch.getBody().front());
-
-    const mlir::Value shBuf = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, i32Ty, blockSize);
-    const mlir::Value tid = launch.getThreadIds().x;
-
-    int64_t extLow = 0, extHigh = 0;
-    const bool haveExtRange =
-        kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
-    const mlir::DenseI64ArrayAttr extRangeAttr =
-        haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
-
-    const kernelspec::ShapeTableOperandRef xRef{kernelspec::ShapeTableOperandKind::INPUT, 0};
-    const kernelspec::ShapeTableOperandRef yRef{kernelspec::ShapeTableOperandKind::OUTPUT, 0};
-    std::vector<mlir::Value> xExtI32(xRank), xStrIdx(xRank);
-    for (size_t a = 0; a < xRank; ++a) {
-      xExtI32[a] = DynamicLaunchHelper::loadExtentI32(rewriter, loc, shapeTableMem, layout, extRangeAttr, xRef,
-                                                      static_cast<int32_t>(a));
-      xStrIdx[a] = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, xRef,
-                                                      static_cast<int32_t>(a));
-    }
-    std::vector<mlir::Value> yExtI32(yRank), yStrIdx(yRank);
-    for (size_t a = 0; a < yRank; ++a) {
-      yExtI32[a] = DynamicLaunchHelper::loadExtentI32(rewriter, loc, shapeTableMem, layout, extRangeAttr, yRef,
-                                                      static_cast<int32_t>(a));
-      yStrIdx[a] = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, yRef,
-                                                      static_cast<int32_t>(a));
-    }
-    const mlir::Value xOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, 0);
-    const mlir::Value yOff =
-        kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, static_cast<int>(numKernelInputs));
-
-    mlir::Value outRowsI32 = i32Const(1);
-    for (size_t a : keptAxes) {
-      outRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, outRowsI32, xExtI32[a]);
-    }
-    mlir::Value redCountI32 = i32Const(1);
-    std::vector<mlir::Value> redExtI32;
-    std::vector<mlir::Value> redStrIdx;
-    redExtI32.reserve(c.axes.size());
-    redStrIdx.reserve(c.axes.size());
-    for (int ax : c.axes) {
-      const size_t a = static_cast<size_t>(ax);
-      redCountI32 = rewriter.create<mlir::arith::MulIOp>(loc, redCountI32, xExtI32[a]);
-      redExtI32.push_back(xExtI32[a]);
-      redStrIdx.push_back(xStrIdx[a]);
-    }
-
-    const mlir::Value outRowsIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outRowsI32);
-    const mlir::Value redCountIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, redCountI32);
-    const mlir::Value initAcc = i32Const(isAll ? 1 : 0);
-    const mlir::Type yElemTy = llvm::cast<mlir::MemRefType>(yMem.getType()).getElementType();
-    const bool reducesAllAxes = keptAxes.empty();
-    const mlir::Value zeroF32 =
-        xOp.type == DataType::FLOAT32
-            ? mlir::Value(rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(rewriter.getF32Type(), 0.0f)))
-            : mlir::Value();
-    const mlir::Value zeroF16 =
-        xOp.type == DataType::HALF
-            ? mlir::Value(rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(rewriter.getF16Type(), 0.0)))
-            : mlir::Value();
-    const mlir::Value zeroI32 = i32Const(0);
-    const mlir::Value zeroI64 =
-        xOp.type == DataType::INT64
-            ? mlir::Value(rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0)))
-            : mlir::Value();
-
-    auto groupLoop =
-        rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, outRowsIdx, launch.getGridSize().x);
-    rewriter.setInsertionPointToStart(groupLoop.getBody());
-
-    const mlir::Value rowIdx = groupLoop.getInductionVar();
-    const mlir::Value rowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, rowIdx);
-
-    mlir::Value xBaseAddr = xOff;
-    mlir::Value yAddr = yOff;
-    if (!reducesAllAxes) {
-      std::vector<mlir::Value> keptCoordIdx(keptAxes.size());
-      mlir::Value remI32 = rowI32;
-      for (size_t k = keptAxes.size(); k-- > 0;) {
-        mlir::Value coordI32;
-        if (k == 0) {
-          coordI32 = remI32;
-        } else {
-          coordI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remI32, xExtI32[keptAxes[k]]);
-          remI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remI32, xExtI32[keptAxes[k]]);
-        }
-        keptCoordIdx[k] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, coordI32);
-        xBaseAddr = rewriter.create<mlir::arith::AddIOp>(
-            loc, xBaseAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], xStrIdx[keptAxes[k]]));
-      }
-      if (c.keepDims && yRank == xRank) {
-        for (size_t k = 0; k < keptAxes.size(); ++k) {
-          yAddr = rewriter.create<mlir::arith::AddIOp>(
-              loc, yAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], yStrIdx[keptAxes[k]]));
-        }
-      } else if (!c.keepDims && yRank == keptAxes.size()) {
-        for (size_t k = 0; k < keptAxes.size(); ++k) {
-          yAddr = rewriter.create<mlir::arith::AddIOp>(
-              loc, yAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], yStrIdx[k]));
-        }
-      } else if (yRank > 0) {
-        yAddr = emitDynamicStridedAddr(rewriter, loc, rowI32, yExtI32, yStrIdx, yOff);
+      if (!memrefMatchesDataType(func.getArgument(static_cast<unsigned>(step.extArgIdx)), step.extType)) {
+        return mlir::failure();
       }
     }
+  }
 
-    auto innerLoop = rewriter.create<mlir::scf::ForOp>(loc, tid, redCountIdx, idxConst(blockSize),
-                                                       mlir::ValueRange{initAcc});
-    rewriter.setInsertionPointToStart(innerLoop.getBody());
-    const mlir::Value redIdx = innerLoop.getInductionVar();
-    mlir::Value xAddr;
-    if (redExtI32.size() == 1) {
-      xAddr = rewriter.create<mlir::arith::AddIOp>(
-          loc, xBaseAddr, rewriter.create<mlir::arith::MulIOp>(loc, redIdx, redStrIdx[0]));
-    } else {
-      const mlir::Value redIdxI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, redIdx);
-      xAddr = emitDynamicStridedAddr(rewriter, loc, redIdxI32, redExtI32, redStrIdx, xBaseAddr);
+  const int64_t blockSize = vulkanDynamicReduceBlockSize(d.slot.device);
+  rewriter.setInsertionPoint(op);
+  const mlir::Location loc = op.getLoc();
+  const mlir::Type idxTy = rewriter.getIndexType();
+  const mlir::Type i32Ty = rewriter.getI32Type();
+  const mlir::Type f32Ty = rewriter.getF32Type();
+  const mlir::Type f16Ty = rewriter.getF16Type();
+  auto idxConst = [&](int64_t v) -> mlir::Value {
+    return rewriter.create<mlir::arith::ConstantIndexOp>(loc, v);
+  };
+  auto i32Const = [&](int32_t v) -> mlir::Value {
+    return rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI32IntegerAttr(v));
+  };
+  auto f32Const = [&](float v) -> mlir::Value {
+    return rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(f32Ty, v));
+  };
+
+  const mlir::Value rawGrid =
+      rewriter.create<mlir::memref::LoadOp>(loc, offsetsMem, mlir::ValueRange{idxConst(0)});
+  const mlir::Value launchGridX = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, rawGrid);
+  mlir::gpu::LaunchOp launch = kernelspec::spirvCreateGpuLaunch(rewriter, loc, launchGridX, blockSize);
+  rewriter.setInsertionPointToStart(&launch.getBody().front());
+
+  const mlir::Value shBuf = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, isBool ? i32Ty : f32Ty, blockSize);
+  const mlir::Value tid = launch.getThreadIds().x;
+
+  int64_t extLow = 0, extHigh = 0;
+  const bool haveExtRange =
+      kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
+  const mlir::DenseI64ArrayAttr extRangeAttr =
+      haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
+
+  const kernelspec::ShapeTableOperandRef xRef{kernelspec::ShapeTableOperandKind::INPUT, static_cast<int>(xArgIdx)};
+  const kernelspec::ShapeTableOperandRef yRef{kernelspec::ShapeTableOperandKind::OUTPUT, 0};
+  std::vector<mlir::Value> xExtI32(xRank), xStrIdx(xRank);
+  for (size_t a = 0; a < xRank; ++a) {
+    xExtI32[a] = DynamicLaunchHelper::loadExtentI32(rewriter, loc, shapeTableMem, layout, extRangeAttr, xRef,
+                                                    static_cast<int32_t>(a));
+    xStrIdx[a] = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, xRef,
+                                                    static_cast<int32_t>(a));
+  }
+  std::vector<mlir::Value> yExtI32(yRank), yStrIdx(yRank);
+  for (size_t a = 0; a < yRank; ++a) {
+    yExtI32[a] = DynamicLaunchHelper::loadExtentI32(rewriter, loc, shapeTableMem, layout, extRangeAttr, yRef,
+                                                    static_cast<int32_t>(a));
+    yStrIdx[a] = DynamicLaunchHelper::loadStrideIdx(rewriter, loc, shapeTableMem, layout, yRef,
+                                                    static_cast<int32_t>(a));
+  }
+  const mlir::Value xOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, static_cast<int>(xArgIdx));
+  const mlir::Value yOff = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, static_cast<int>(yArgIdx));
+
+  // Pre-load epilogue external operand offsets & strides once per workgroup.
+  std::vector<mlir::Value> epOffsets(epilogues.size());
+  std::vector<std::vector<mlir::Value>> epStrIdx(epilogues.size());
+  for (size_t ei = 0; ei < epilogues.size(); ++ei) {
+    const auto& step = epilogues[ei];
+    if (step.op != VulkanReduceEpilogueOp::ADD_EXT && step.op != VulkanReduceEpilogueOp::MUL_EXT) continue;
+    epOffsets[ei] = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, step.extArgIdx);
+    if (!step.extIsScalar) {
+      const kernelspec::ShapeTableOperandRef eRef{kernelspec::ShapeTableOperandKind::INPUT, step.extArgIdx};
+      epStrIdx[ei].resize(yRank);
+      for (size_t oa = 0; oa < yRank; ++oa) {
+        if (!step.extBroadcastAxis[oa] && step.extAxisForOutAxis[oa] >= 0) {
+          epStrIdx[ei][oa] = DynamicLaunchHelper::loadStrideIdx(
+              rewriter, loc, shapeTableMem, layout, eRef, static_cast<int32_t>(step.extAxisForOutAxis[oa]));
+        }
+      }
     }
-    const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr});
+  }
+
+  mlir::Value outRowsI32 = i32Const(1);
+  for (size_t a : keptAxes) {
+    outRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, outRowsI32, xExtI32[a]);
+  }
+  mlir::Value redCountI32 = i32Const(1);
+  std::vector<mlir::Value> redExtI32;
+  std::vector<mlir::Value> redStrIdx;
+  redExtI32.reserve(c.axes.size());
+  redStrIdx.reserve(c.axes.size());
+  for (int ax : c.axes) {
+    const size_t a = static_cast<size_t>(ax);
+    redCountI32 = rewriter.create<mlir::arith::MulIOp>(loc, redCountI32, xExtI32[a]);
+    redExtI32.push_back(xExtI32[a]);
+    redStrIdx.push_back(xStrIdx[a]);
+  }
+
+  const mlir::Value outRowsIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outRowsI32);
+  const mlir::Value redCountIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, redCountI32);
+  const mlir::Value initAcc = isBool ? i32Const(isAll ? 1 : 0) : f32Const(0.0f);
+  const mlir::Type yElemTy = llvm::cast<mlir::MemRefType>(yMem.getType()).getElementType();
+  const bool reducesAllAxes = keptAxes.empty();
+  const mlir::Value zeroF32 = f32Const(0.0f);
+  const mlir::Value oneF32 = f32Const(1.0f);
+  const mlir::Value zeroF16 =
+      (isBool && xOp.type == DataType::HALF)
+          ? mlir::Value(rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(f16Ty, 0.0)))
+          : mlir::Value();
+  const mlir::Value zeroI32 = i32Const(0);
+  const mlir::Value zeroI64 =
+      (isBool && xOp.type == DataType::INT64)
+          ? mlir::Value(rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI64IntegerAttr(0)))
+          : mlir::Value();
+  const mlir::Value redCountF32 =
+      (!isBool && (reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN ||
+                   reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE))
+          ? mlir::Value(rewriter.create<mlir::arith::UIToFPOp>(loc, f32Ty, redCountI32))
+          : mlir::Value();
+
+  auto groupLoop =
+      rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, outRowsIdx, launch.getGridSize().x);
+  rewriter.setInsertionPointToStart(groupLoop.getBody());
+
+  const mlir::Value rowIdx = groupLoop.getInductionVar();
+  const mlir::Value rowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, rowIdx);
+
+  mlir::Value xBaseAddr = xOff;
+  mlir::Value yAddr = yOff;
+  std::vector<mlir::Value> outCoordIdx(yRank);
+  if (!reducesAllAxes) {
+    std::vector<mlir::Value> keptCoordIdx(keptAxes.size());
+    mlir::Value remI32 = rowI32;
+    for (size_t k = keptAxes.size(); k-- > 0;) {
+      mlir::Value coordI32;
+      if (k == 0) {
+        coordI32 = remI32;
+      } else {
+        coordI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remI32, xExtI32[keptAxes[k]]);
+        remI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remI32, xExtI32[keptAxes[k]]);
+      }
+      keptCoordIdx[k] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, coordI32);
+      xBaseAddr = rewriter.create<mlir::arith::AddIOp>(
+          loc, xBaseAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], xStrIdx[keptAxes[k]]));
+    }
+    if (c.keepDims && yRank == xRank) {
+      for (size_t k = 0; k < keptAxes.size(); ++k) {
+        outCoordIdx[keptAxes[k]] = keptCoordIdx[k];
+        yAddr = rewriter.create<mlir::arith::AddIOp>(
+            loc, yAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], yStrIdx[keptAxes[k]]));
+      }
+    } else if (!c.keepDims && yRank == keptAxes.size()) {
+      for (size_t k = 0; k < keptAxes.size(); ++k) {
+        outCoordIdx[k] = keptCoordIdx[k];
+        yAddr = rewriter.create<mlir::arith::AddIOp>(
+            loc, yAddr, rewriter.create<mlir::arith::MulIOp>(loc, keptCoordIdx[k], yStrIdx[k]));
+      }
+    } else if (yRank > 0) {
+      yAddr = emitDynamicStridedAddr(rewriter, loc, rowI32, yExtI32, yStrIdx, yOff);
+    }
+  }
+
+  auto innerLoop = rewriter.create<mlir::scf::ForOp>(loc, tid, redCountIdx, idxConst(blockSize),
+                                                     mlir::ValueRange{initAcc});
+  rewriter.setInsertionPointToStart(innerLoop.getBody());
+  const mlir::Value redIdx = innerLoop.getInductionVar();
+  mlir::Value xAddr;
+  if (redExtI32.size() == 1) {
+    xAddr = rewriter.create<mlir::arith::AddIOp>(
+        loc, xBaseAddr, rewriter.create<mlir::arith::MulIOp>(loc, redIdx, redStrIdx[0]));
+  } else {
+    const mlir::Value redIdxI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, redIdx);
+    xAddr = emitDynamicStridedAddr(rewriter, loc, redIdxI32, redExtI32, redStrIdx, xBaseAddr);
+  }
+  const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr});
+  const mlir::Value prevAcc = innerLoop.getRegionIterArg(0);
+  mlir::Value nextAcc;
+  if (isBool) {
     mlir::Value truthyI1;
     switch (xOp.type) {
       case DataType::FLOAT32:
@@ -9744,46 +9873,178 @@ class VulkanDynamicReduceToSpirv final
         return mlir::failure();
     }
     const mlir::Value truthyI32 = rewriter.create<mlir::arith::ExtUIOp>(loc, i32Ty, truthyI1);
-    const mlir::Value prevAcc = innerLoop.getRegionIterArg(0);
-    const mlir::Value nextAcc =
-        isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, prevAcc, truthyI32))
-              : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, prevAcc, truthyI32));
-    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextAcc});
-
-    rewriter.setInsertionPointAfter(innerLoop);
-    rewriter.create<mlir::memref::StoreOp>(loc, innerLoop.getResult(0), shBuf, mlir::ValueRange{tid});
-    rewriter.create<mlir::gpu::BarrierOp>(loc);
-
-    for (int64_t step = blockSize / 2; step > 0; step /= 2) {
-      const mlir::Value active =
-          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, idxConst(step));
-      auto stepIf = rewriter.create<mlir::scf::IfOp>(loc, active, /*withElseRegion=*/false);
-      rewriter.setInsertionPointToStart(&stepIf.getThenRegion().front());
-      const mlir::Value peerIdx = rewriter.create<mlir::arith::AddIOp>(loc, tid, idxConst(step));
-      const mlir::Value lhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{tid});
-      const mlir::Value rhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{peerIdx});
-      const mlir::Value merged =
-          isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, lhs, rhs))
-                : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, lhs, rhs));
-      rewriter.create<mlir::memref::StoreOp>(loc, merged, shBuf, mlir::ValueRange{tid});
-      rewriter.setInsertionPointAfter(stepIf);
-      rewriter.create<mlir::gpu::BarrierOp>(loc);
+    nextAcc = isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, prevAcc, truthyI32))
+                    : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, prevAcc, truthyI32));
+  } else {
+    mlir::Value valF32;
+    if (xOp.type == DataType::HALF) {
+      if (reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE) {
+        // mean_square contract: storageRound(x * x) before adding to accumulator.
+        const mlir::Value sq16 = rewriter.create<mlir::arith::MulFOp>(loc, raw, raw);
+        valF32 = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, sq16);
+      } else {
+        valF32 = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, raw);
+      }
+    } else {
+      valF32 = (reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE)
+                   ? mlir::Value(rewriter.create<mlir::arith::MulFOp>(loc, raw, raw))
+                   : raw;
     }
+    nextAcc = rewriter.create<mlir::arith::AddFOp>(loc, prevAcc, valF32);
+  }
+  rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextAcc});
 
-    const mlir::Value isTid0 =
-        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, tid, idxConst(0));
-    auto storeIf = rewriter.create<mlir::scf::IfOp>(loc, isTid0, /*withElseRegion=*/false);
-    rewriter.setInsertionPointToStart(&storeIf.getThenRegion().front());
+  rewriter.setInsertionPointAfter(innerLoop);
+  rewriter.create<mlir::memref::StoreOp>(loc, innerLoop.getResult(0), shBuf, mlir::ValueRange{tid});
+  rewriter.create<mlir::gpu::BarrierOp>(loc);
+
+  for (int64_t step = blockSize / 2; step > 0; step /= 2) {
+    const mlir::Value active =
+        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, idxConst(step));
+    auto stepIf = rewriter.create<mlir::scf::IfOp>(loc, active, /*withElseRegion=*/false);
+    rewriter.setInsertionPointToStart(&stepIf.getThenRegion().front());
+    const mlir::Value peerIdx = rewriter.create<mlir::arith::AddIOp>(loc, tid, idxConst(step));
+    const mlir::Value lhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{tid});
+    const mlir::Value rhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{peerIdx});
+    mlir::Value merged;
+    if (isBool) {
+      merged = isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, lhs, rhs))
+                     : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, lhs, rhs));
+    } else {
+      merged = rewriter.create<mlir::arith::AddFOp>(loc, lhs, rhs);
+    }
+    rewriter.create<mlir::memref::StoreOp>(loc, merged, shBuf, mlir::ValueRange{tid});
+    rewriter.setInsertionPointAfter(stepIf);
+    rewriter.create<mlir::gpu::BarrierOp>(loc);
+  }
+
+  const mlir::Value isTid0 =
+      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, tid, idxConst(0));
+  auto storeIf = rewriter.create<mlir::scf::IfOp>(loc, isTid0, /*withElseRegion=*/false);
+  rewriter.setInsertionPointToStart(&storeIf.getThenRegion().front());
+  if (isBool) {
     const mlir::Value finalI32 = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idxConst(0)});
     const mlir::Value finalBool = rewriter.create<mlir::arith::TruncIOp>(loc, yElemTy, finalI32);
     rewriter.create<mlir::memref::StoreOp>(loc, finalBool, yMem, mlir::ValueRange{yAddr});
-    rewriter.setInsertionPointAfter(storeIf);
-    rewriter.create<mlir::gpu::BarrierOp>(loc);
+  } else {
+    mlir::Value res = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idxConst(0)});
+    if (reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN ||
+        reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE) {
+      res = rewriter.create<mlir::arith::DivFOp>(loc, res, redCountF32);
+    }
+    // If member 0's logical output was HALF and an epilogue follows, match its narrowing boundary.
+    if (!epilogues.empty() && d.slot.outputs[0].type == DataType::HALF) {
+      const mlir::Value trunc16 = rewriter.create<mlir::arith::TruncFOp>(loc, f16Ty, res);
+      res = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, trunc16);
+    }
+    for (size_t ei = 0; ei < epilogues.size(); ++ei) {
+      const auto& step = epilogues[ei];
+      switch (step.op) {
+        case VulkanReduceEpilogueOp::ADD_EXT:
+        case VulkanReduceEpilogueOp::MUL_EXT: {
+          mlir::Value extMem = func.getArgument(static_cast<unsigned>(step.extArgIdx));
+          mlir::Value extAddr = epOffsets[ei];
+          if (!step.extIsScalar) {
+            for (size_t oa = 0; oa < yRank; ++oa) {
+              if (!step.extBroadcastAxis[oa] && outCoordIdx[oa]) {
+                extAddr = rewriter.create<mlir::arith::AddIOp>(
+                    loc, extAddr, rewriter.create<mlir::arith::MulIOp>(loc, outCoordIdx[oa], epStrIdx[ei][oa]));
+              }
+            }
+          }
+          mlir::Value extVal = rewriter.create<mlir::memref::LoadOp>(loc, extMem, mlir::ValueRange{extAddr});
+          if (step.extType == DataType::HALF) {
+            extVal = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, extVal);
+          }
+          res = (step.op == VulkanReduceEpilogueOp::ADD_EXT)
+                    ? mlir::Value(rewriter.create<mlir::arith::AddFOp>(loc, res, extVal))
+                    : mlir::Value(rewriter.create<mlir::arith::MulFOp>(loc, res, extVal));
+          break;
+        }
+        case VulkanReduceEpilogueOp::SQRT:
+          res = rewriter.create<mlir::math::SqrtOp>(loc, res);
+          break;
+        case VulkanReduceEpilogueOp::RSQRT: {
+          const mlir::Value sq = rewriter.create<mlir::math::SqrtOp>(loc, res);
+          res = rewriter.create<mlir::arith::DivFOp>(loc, oneF32, sq);
+          break;
+        }
+        case VulkanReduceEpilogueOp::CAST:
+          break;
+      }
+      if (ei + 1 < epilogues.size() && step.outType == DataType::HALF) {
+        const mlir::Value trunc16 = rewriter.create<mlir::arith::TruncFOp>(loc, f16Ty, res);
+        res = rewriter.create<mlir::arith::ExtFOp>(loc, f32Ty, trunc16);
+      }
+    }
+    const mlir::Value stored =
+        (storeOutOp.type == DataType::HALF)
+            ? mlir::Value(rewriter.create<mlir::arith::TruncFOp>(loc, f16Ty, res))
+            : res;
+    rewriter.create<mlir::memref::StoreOp>(loc, stored, yMem, mlir::ValueRange{yAddr});
+  }
+  rewriter.setInsertionPointAfter(storeIf);
+  rewriter.create<mlir::gpu::BarrierOp>(loc);
 
-    rewriter.setInsertionPointAfter(groupLoop);
-    rewriter.create<mlir::gpu::TerminatorOp>(loc);
-    rewriter.eraseOp(op);
-    return mlir::success();
+  rewriter.setInsertionPointAfter(groupLoop);
+  rewriter.create<mlir::gpu::TerminatorOp>(loc);
+  rewriter.eraseOp(op);
+  return mlir::success();
+}
+
+/// Dynamic-extent ADR-0194 SPIR-V lowering for BOOL (`reduce::Any`/`All`) and FP32/FP16
+/// float reductions (`reduce_mean`, `reduce_sum`, `mean_square`, legacy `Mean`/`Sum`):
+/// reads all input/output extents and strides from SHAPE_TABLE and executes one workgroup-parallel
+/// shared-memory tree reduction per output element, eliminating per-length SPIR-V recompiles.
+class VulkanDynamicReduceToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanDynamicReduceToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() != 0) return mlir::failure();
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::REDUCE) {
+      return mlir::failure();
+    }
+    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
+    if (cached == nullptr) return mlir::failure();
+
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    const kernelspec::KernelStages& stages = cached->stages;
+    if (stages.stages.size() != 1 || !stages.stages[0].scratch.empty()) return mlir::failure();
+    const VulkanDynamicReduceKind reduceKind = classifyVulkanDynamicReduce(d, d.slot.device);
+    if (reduceKind == VulkanDynamicReduceKind::NONE) return mlir::failure();
+
+    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+    if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+        kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+      return mlir::failure();
+    }
+    const size_t numKernelInputs = kernel.inputs.size();
+    const size_t numKernelOutputs = kernel.outputs.size();
+    if (numKernelOutputs != 1 || func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
+      return mlir::failure();
+    }
+    const kernelspec::RuntimeShapeTableLayout layout =
+        kernelspec::RuntimeShapeTableLayout::of(d.slot, kernelspec::shapeTableArgumentCount(d));
+    const std::vector<VulkanDynamicReduceEpilogueStep> noEpilogues;
+    return emitVulkanDynamicReduce(
+        op, rewriter, func, d, reduceKind,
+        /*xArgIdx=*/0u,
+        static_cast<unsigned>(kernel.shapeTableInput),
+        static_cast<unsigned>(numKernelInputs),
+        static_cast<unsigned>(numKernelInputs + numKernelOutputs),
+        d.slot.outputs[0], layout, noEpilogues);
   }
 };
 
@@ -13084,7 +13345,7 @@ namespace {
 // v79 Wave 26A-3: Split 64x64x16 (8.5 KB smem) vs 32x32x16+16x16x16 (4.3 KB smem) conv1d into 2 SPIR-V binaries (zero VGPR contamination).
 // v81 Wave 40: 256-thread 4-gate register-blocked lstmLayer recur + HW-FP32 tanh/sigmoid/gelu + general 2D tiled S_126 GEMM (matmul/xw_plus_b + fused epilogues, benefit=2) + dynamic matmul S_126.
 // v82 Wave 41B: Exact tile gridX for dynamic conv1d/deconv2d, coalesced wFormat==0/NWC + branchless interior loads + low-VGPR base+imm indexing in conv1d.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v87";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v88";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -14554,24 +14815,41 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
   outBlockSize = 0;
   if (stageIndex != 0 || !d.hasProgram() || d.kind != kernelspec::RowProgramKind::REDUCE) return false;
   if (!stages.ok() || stages.stages.size() != 1 || !stages.stages[0].scratch.empty()) return false;
-  if (d.row == nullptr || d.row->legacyFamily != graph::LEGACY_REDUCE_BOOL) return false;
-  const int opNum = d.row->legacyOpNum;
-  if (opNum != static_cast<int>(reduce::Any) && opNum != static_cast<int>(reduce::All)) return false;
-  if (d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1 || d.slot.inputs.empty()) return false;
+  if (d.row == nullptr || d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1 || d.slot.inputs.empty()) {
+    return false;
+  }
   const kernelspec::ReduceContract& c = d.reduceOutputs[0];
   if (!c.supported() || c.identity || c.outputScratch >= 0 || c.inputViaOutput ||
       c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0 || c.axes.empty()) {
     return false;
   }
+  const auto& xOp = d.slot.inputs[0];
+  const auto& yOp = d.slot.outputs[0];
+  if (xOp.empty() || xOp.shape.empty() || yOp.empty()) return false;
+  const bool isBool =
+      d.row->legacyFamily == graph::LEGACY_REDUCE_BOOL &&
+      (d.row->legacyOpNum == static_cast<int>(reduce::Any) ||
+       d.row->legacyOpNum == static_cast<int>(reduce::All)) &&
+      yOp.type == DataType::BOOL;
+  auto isSupportedFloat = [&](DataType dt) {
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+  };
+  const bool isFloat =
+      !isBool && d.compute == DataType::FLOAT32 &&
+      (d.row->name == "reduce_mean" || d.row->name == "reduce_sum" || d.row->name == "mean_square" ||
+       (d.row->legacyFamily == graph::LEGACY_REDUCE_FLOAT &&
+        d.row->legacyOpNum == static_cast<int>(reduce::Mean)) ||
+       (d.row->legacyFamily == graph::LEGACY_REDUCE_SAME &&
+        d.row->legacyOpNum == static_cast<int>(reduce::Sum))) &&
+      isSupportedFloat(xOp.type) && isSupportedFloat(yOp.type);
+  if (!isBool && !isFloat) return false;
+
   const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
   if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
       kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32 ||
       kernel.outputs.size() != 1) {
     return false;
   }
-  const auto& xOp = d.slot.inputs[0];
-  const auto& yOp = d.slot.outputs[0];
-  if (xOp.empty() || xOp.shape.empty() || yOp.empty() || yOp.type != DataType::BOOL) return false;
   const int64_t outRows = yOp.elements();
   if (outRows <= 0) return false;
   constexpr int64_t maxGrid = 65535;
@@ -14584,6 +14862,157 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
     blockSize = pow2;
   }
   outBlockSize = blockSize;
+  return true;
+}
+
+SD_LIB_HIDDEN bool buildVulkanDynamicReduceRangePlan(const std::vector<kernelspec::RowDispatch>& members,
+                                                     const kernelspec::DispatchRangePlan& rangePlan,
+                                                     const kernelspec::KernelStages& reduceStages,
+                                                     const kernelspec::DeviceProfile& device,
+                                                     VulkanDynamicReduceRangePlan& plan) {
+  plan = VulkanDynamicReduceRangePlan{};
+  if (members.size() < 2 || members.size() > 4 || !rangePlan.ok()) return false;
+  if (rangePlan.outputs.size() != members.size() || rangePlan.inputs.size() != members.size()) return false;
+  if (rangePlan.kernel.outputs.size() != 1) return false;
+  for (size_t m = 0; m < members.size(); ++m) {
+    if (rangePlan.outputs[m].size() != 1) return false;
+    const int expectedOut = (m + 1 == members.size()) ? 0 : -1;
+    if (rangePlan.outputs[m][0] != expectedOut) return false;
+  }
+  const bool onlyRangeShapeTable =
+      rangePlan.kernel.runtimeStateSources.size() == 1 &&
+      rangePlan.kernel.runtimeStateSources[0].member ==
+          kernelspec::DispatchKernel::RuntimeStateSource::kRangeShapeTable &&
+      rangePlan.kernel.shapeTableInput >= 0 &&
+      static_cast<size_t>(rangePlan.kernel.shapeTableInput) < rangePlan.kernel.inputs.size() &&
+      rangePlan.kernel.inputs[static_cast<size_t>(rangePlan.kernel.shapeTableInput)].type == DataType::INT32;
+  if (!onlyRangeShapeTable) return false;
+
+  int64_t gridX = 0, blockSize = 0;
+  if (!planVulkanDynamicReduce(members[0], reduceStages, 0, device, gridX, blockSize)) return false;
+  const kernelspec::RowDispatch& r0 = members[0];
+  if (r0.row == nullptr || r0.row->legacyFamily == graph::LEGACY_REDUCE_BOOL) return false;
+  VulkanDynamicReduceKind kind = VulkanDynamicReduceKind::NONE;
+  if (r0.row->name == "reduce_mean" ||
+      (r0.row->legacyFamily == graph::LEGACY_REDUCE_FLOAT &&
+       r0.row->legacyOpNum == static_cast<int>(reduce::Mean))) {
+    kind = VulkanDynamicReduceKind::FLOAT_MEAN;
+  } else if (r0.row->name == "reduce_sum" ||
+             (r0.row->legacyFamily == graph::LEGACY_REDUCE_SAME &&
+              r0.row->legacyOpNum == static_cast<int>(reduce::Sum))) {
+    kind = VulkanDynamicReduceKind::FLOAT_SUM;
+  } else if (r0.row->name == "mean_square") {
+    kind = VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE;
+  } else {
+    return false;
+  }
+  if (rangePlan.inputs[0].empty() || rangePlan.inputs[0][0].argument < 0) return false;
+  const int xArgIdx = rangePlan.inputs[0][0].argument;
+
+  auto isSupportedFloat = [&](DataType dt) {
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+  };
+  const auto& yShape = r0.slot.outputs[0].shape;
+  const size_t yRank = yShape.size();
+  const kernelspec::ReduceContract& rc = r0.reduceOutputs[0];
+  const size_t xRank = r0.slot.inputs[0].shape.size();
+  const bool hasDirectOutCoords =
+      yRank == 0 || (rc.keepDims && yRank == xRank) || (!rc.keepDims && yRank + rc.axes.size() == xRank);
+
+  std::vector<VulkanDynamicReduceEpilogueStep> steps;
+  steps.reserve(members.size() - 1);
+  for (size_t m = 1; m < members.size(); ++m) {
+    const kernelspec::RowDispatch& em = members[m];
+    if (em.slot.outputs.size() != 1 || em.slot.outputs[0].shape != yShape ||
+        !isSupportedFloat(em.slot.outputs[0].type)) {
+      return false;
+    }
+    if (!em.slot.tArgs.empty()) return false;
+    VulkanDynamicReduceEpilogueStep step;
+    step.outType = em.slot.outputs[0].type;
+    if (em.kind == kernelspec::RowProgramKind::CAST) {
+      if (em.castPairs.size() != 1 || em.slot.inputs.size() != 1 || rangePlan.inputs[m].size() < 1) return false;
+      if (rangePlan.inputs[m][0].member != static_cast<int>(m - 1) || rangePlan.inputs[m][0].output != 0) return false;
+      step.op = VulkanReduceEpilogueOp::CAST;
+      steps.push_back(std::move(step));
+      continue;
+    }
+    if (em.kind != kernelspec::RowProgramKind::MAP || !em.mapReadsShapeTableExtents) return false;
+    const std::string& opName = em.slot.opName;
+    if (opName == "sqrt" || opName == "rsqrt") {
+      if (em.slot.inputs.size() != 1 || rangePlan.inputs[m].size() < 1) return false;
+      if (rangePlan.inputs[m][0].member != static_cast<int>(m - 1) || rangePlan.inputs[m][0].output != 0) return false;
+      step.op = (opName == "sqrt") ? VulkanReduceEpilogueOp::SQRT : VulkanReduceEpilogueOp::RSQRT;
+      steps.push_back(std::move(step));
+      continue;
+    }
+    if (opName == "add" || opName == "multiply") {
+      if (em.slot.inputs.size() != 2 || rangePlan.inputs[m].size() < 2) return false;
+      const auto& s0 = rangePlan.inputs[m][0];
+      const auto& s1 = rangePlan.inputs[m][1];
+      int extIn = -1;
+      if (s0.member == static_cast<int>(m - 1) && s0.output == 0 && s1.argument >= 0) {
+        extIn = 1;
+      } else if (s1.member == static_cast<int>(m - 1) && s1.output == 0 && s0.argument >= 0) {
+        extIn = 0;
+      } else {
+        return false;
+      }
+      const int extArg = rangePlan.inputs[m][static_cast<size_t>(extIn)].argument;
+      const kernelspec::SlotOperand& extOp = em.slot.inputs[static_cast<size_t>(extIn)];
+      if (!isSupportedFloat(extOp.type) || extOp.empty()) return false;
+      step.op = (opName == "add") ? VulkanReduceEpilogueOp::ADD_EXT : VulkanReduceEpilogueOp::MUL_EXT;
+      step.extArgIdx = extArg;
+      step.extType = extOp.type;
+      if (extOp.elements() == 1) {
+        step.extIsScalar = true;
+      } else {
+        if (!hasDirectOutCoords || extOp.shape.size() > yRank) return false;
+        const size_t eRank = extOp.shape.size();
+        const size_t lead = yRank - eRank;
+        step.extBroadcastAxis.assign(yRank, 1);
+        step.extAxisForOutAxis.assign(yRank, -1);
+        for (size_t ea = 0; ea < eRank; ++ea) {
+          const size_t oa = lead + ea;
+          if (extOp.shape[ea] == 1) {
+            step.extBroadcastAxis[oa] = 1;
+          } else if (extOp.shape[ea] == yShape[oa]) {
+            step.extBroadcastAxis[oa] = 0;
+            step.extAxisForOutAxis[oa] = static_cast<int>(ea);
+          } else {
+            return false;
+          }
+        }
+      }
+      steps.push_back(std::move(step));
+      continue;
+    }
+    return false;
+  }
+
+  plan.reduceKind = kind;
+  plan.gridX = gridX;
+  plan.blockSize = blockSize;
+  plan.xArgIdx = xArgIdx;
+  plan.shapeTableArgIdx = rangePlan.kernel.shapeTableInput;
+  plan.epilogues = std::move(steps);
+  return true;
+}
+
+SD_LIB_HIDDEN bool planVulkanDynamicReduceRange(const std::vector<kernelspec::RowDispatch>& members,
+                                                const kernelspec::DispatchRangePlan& rangePlan,
+                                                const kernelspec::KernelStages& reduceStages,
+                                                const kernelspec::DeviceProfile& device,
+                                                int64_t& outGridX,
+                                                int64_t& outBlockSize) {
+  VulkanDynamicReduceRangePlan plan;
+  if (!buildVulkanDynamicReduceRangePlan(members, rangePlan, reduceStages, device, plan)) {
+    outGridX = 0;
+    outBlockSize = 0;
+    return false;
+  }
+  outGridX = plan.gridX;
+  outBlockSize = plan.blockSize;
   return true;
 }
 

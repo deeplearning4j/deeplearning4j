@@ -134,9 +134,42 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
                                            int64_t& outGridX,
                                            int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicReduceRange(const std::vector<kernelspec::RowDispatch>& members,
+                                                const kernelspec::DispatchRangePlan& rangePlan,
+                                                const kernelspec::KernelStages& reduceStages,
+                                                const kernelspec::DeviceProfile& device,
+                                                int64_t& outGridX,
+                                                int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
+thread_local const kernelspec::SlotDescriptor* tlsPrecomputedDescribedPtr_ = nullptr;
+thread_local const kernelspec::RowDispatch* tlsPrecomputedDispatchPtr_ = nullptr;
+
+struct CachedCanonicalRangeCandidate {
+  bool valid = false;
+  std::vector<kernelspec::RowDispatch> dispatches;
+  kernelspec::DispatchRangePlan plan;
+  kernelspec::KernelStages stages;
+  bool tiledGemmRangeChecked = false;
+  bool tiledGemmRangeOk = false;
+  bool reduceRangeChecked = false;
+  bool reduceRangeOk = false;
+};
+
+constexpr size_t kMaxCanonicalRangeCandidateCacheEntries = 2048u;
+
+struct CanonicalRangeCandidateCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::shared_ptr<CachedCanonicalRangeCandidate>> entries;
+};
+
+CanonicalRangeCandidateCache& canonicalRangeCandidateCache() {
+  static auto* cache = new CanonicalRangeCandidateCache();
+  return *cache;
+}
 
 constexpr size_t kMaxRecycledDescriptorPoolsPerDevice = 64u;
 
@@ -1032,10 +1065,14 @@ namespace {
 // never views.
 std::string mlirContiguousMemrefBody(const std::vector<LongType>& shape,
                                      const std::string& elementType) {
-  std::ostringstream type;
-  for (LongType dim : shape) type << dim << "x";
-  type << elementType;
-  return type.str();
+  std::string type;
+  type.reserve(shape.size() * 6 + elementType.size() + 4);
+  for (LongType dim : shape) {
+    type += std::to_string(static_cast<long long>(dim));
+    type.push_back('x');
+  }
+  type += elementType;
+  return type;
 }
 
 // The memref type of an operand bound to the 16-byte placeholder (placeholderBinding): as
@@ -1160,17 +1197,11 @@ bool canonicalizeRuntimeExtentsCarrier(
         dispatch.denseRecurrence.seqLenIsConstantSource) &&
       planVulkanDynamicLstm(dispatch, stages, stageIndex, dispatch.slot.device,
                             lstmGridX, lstmBlockSize, lstmParallelDirs);
+  int64_t redGridX = 0;
+  int64_t redBlockSize = 0;
   const bool eligibleReduce =
       dispatch.kind == kernelspec::RowProgramKind::REDUCE &&
-      dispatch.row != nullptr && dispatch.row->legacyFamily == graph::LEGACY_REDUCE_BOOL &&
-      (dispatch.row->legacyOpNum == static_cast<int>(reduce::Any) ||
-       dispatch.row->legacyOpNum == static_cast<int>(reduce::All)) &&
-      dispatch.reduceOutputs.size() == 1 && dispatch.slot.outputs.size() == 1 &&
-      dispatch.reduceOutputs[0].supported() && !dispatch.reduceOutputs[0].identity &&
-      dispatch.reduceOutputs[0].outputScratch < 0 && !dispatch.reduceOutputs[0].inputViaOutput &&
-      dispatch.reduceOutputs[0].dataSrcs.size() == 1 && dispatch.reduceOutputs[0].dataSrcs[0] == 0 &&
-      dispatch.reduceOutputs[0].count > 0 && !dispatch.slot.inputs.empty() &&
-      !dispatch.slot.inputs[0].shape.empty() && dispatch.slot.outputs[0].type == DataType::BOOL;
+      planVulkanDynamicReduce(dispatch, stages, stageIndex, dispatch.slot.device, redGridX, redBlockSize);
   if (!eligibleLstm && !eligibleReduce && (stage.rowExtents.empty() || !stage.scratch.empty())) return false;
   if (eligibleReduce && !stage.scratch.empty()) return false;
   if (kernel.shapeTableInput < 0 ||
@@ -2013,6 +2044,7 @@ bool canonicalizeRuntimeExtentsCarrier(
         checkDispatch.reduceOutputs[0].keepDims != dispatch.reduceOutputs[0].keepDims ||
         checkDispatch.reduceOutputs[0].dataSrcs != dispatch.reduceOutputs[0].dataSrcs ||
         checkDispatch.row == nullptr || dispatch.row == nullptr ||
+        checkDispatch.row->name != dispatch.row->name ||
         checkDispatch.row->legacyFamily != dispatch.row->legacyFamily ||
         checkDispatch.row->legacyOpNum != dispatch.row->legacyOpNum) {
       return false;
@@ -2075,7 +2107,7 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
     std::vector<std::string>& outTypes) {
   if (!allBackingNarrow || stageIndex >= stages.stages.size()) return false;
   const kernelspec::KernelStage& stage = stages.stages[stageIndex];
-  if (stage.rowExtents.empty() || !stage.scratch.empty()) return false;
+  if (!stage.scratch.empty()) return false;
   if (plan.kernel.shapeTableInput < 0 ||
       static_cast<size_t>(plan.kernel.shapeTableInput) >= plan.kernel.inputs.size()) {
     return false;
@@ -2102,7 +2134,17 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
       carriedDispatches[0].slot.outputs[0].shape.size() == 2 &&
       (carriedDispatches[1].kind == kernelspec::RowProgramKind::MAP ||
        carriedDispatches[1].kind == kernelspec::RowProgramKind::CAST);
-  if (!allMap && !eligibleXwPlusBRange) return false;
+  bool eligibleReduceRange = false;
+  if (!allMap && !eligibleXwPlusBRange && stageIndex == 0 &&
+      carriedDispatches.size() >= 2 && carriedDispatches.size() <= 4 &&
+      carriedDispatches[0].kind == kernelspec::RowProgramKind::REDUCE) {
+    const kernelspec::KernelStages rStages = kernelspec::dispatchStages(carriedDispatches[0], traits);
+    int64_t liveRedGridX = 0, liveRedBlockSize = 0;
+    eligibleReduceRange = planVulkanDynamicReduceRange(
+        carriedDispatches, plan, rStages, carriedDispatches[0].slot.device, liveRedGridX, liveRedBlockSize);
+  }
+  if (!eligibleReduceRange && stage.rowExtents.empty()) return false;
+  if (!allMap && !eligibleXwPlusBRange && !eligibleReduceRange) return false;
 
   std::vector<kernelspec::SlotDescriptor> candidateMembers = carriedMembers;
   if (allMap) {
@@ -2115,6 +2157,67 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
       }
       for (kernelspec::SlotOperand& output : member.outputs) {
         canonicalizeRuntimeExtentOperand(output);
+      }
+    }
+  } else if (eligibleReduceRange) {
+    const kernelspec::RowDispatch& r0 = carriedDispatches[0];
+    const kernelspec::ReduceContract& rc = r0.reduceOutputs[0];
+    const size_t xRank = candidateMembers[0].inputs[0].shape.size();
+    if (xRank == 0 || candidateMembers[0].outputs.size() != 1) return false;
+    std::vector<uint8_t> isReduced(xRank, 0);
+    for (int ax : rc.axes) {
+      if (ax < 0 || static_cast<size_t>(ax) >= xRank) return false;
+      isReduced[static_cast<size_t>(ax)] = 1;
+    }
+    auto setDense = [](kernelspec::SlotOperand& op, std::vector<LongType> shape) {
+      op.shape = std::move(shape);
+      op.order = 'c';
+      op.strides.assign(op.shape.size(), 1);
+      LongType stride = 1;
+      for (size_t d = op.shape.size(); d-- > 0;) {
+        op.strides[d] = stride;
+        stride *= op.shape[d] > 0 ? op.shape[d] : 1;
+      }
+    };
+    setDense(candidateMembers[0].inputs[0], std::vector<LongType>(xRank, 2));
+    if (!candidateMembers[0].inputs[0].valuesKeyed &&
+        candidateMembers[0].inputs[0].inputRole == ::sd::ops::InputRole::DATA) {
+      candidateMembers[0].inputs[0].values.clear();
+    }
+    std::vector<LongType> yShape;
+    const size_t yRank = candidateMembers[0].outputs[0].shape.size();
+    if (rc.keepDims && yRank == xRank) {
+      yShape.resize(xRank);
+      for (size_t a = 0; a < xRank; ++a) yShape[a] = isReduced[a] ? 1 : 2;
+    } else if (rc.axes.size() == xRank && yRank == 1 && candidateMembers[0].outputs[0].shape[0] == 1) {
+      yShape = {1};
+    } else {
+      yShape.assign(yRank, 2);
+    }
+    setDense(candidateMembers[0].outputs[0], yShape);
+    for (size_t m = 1; m < candidateMembers.size(); ++m) {
+      if (candidateMembers[m].outputs.size() != 1) return false;
+      const LongType prevOutId = candidateMembers[m - 1].outputs[0].id;
+      setDense(candidateMembers[m].outputs[0], yShape);
+      for (kernelspec::SlotOperand& input : candidateMembers[m].inputs) {
+        if (input.id == prevOutId) {
+          setDense(input, yShape);
+        } else if (input.elements() == 1) {
+          // Keep scalar shape ([] or [1] or [1,1,...]) verbatim.
+          setDense(input, input.shape);
+        } else {
+          const size_t eRank = input.shape.size();
+          if (eRank > yRank) return false;
+          const size_t lead = yRank - eRank;
+          std::vector<LongType> eShape(eRank);
+          for (size_t ea = 0; ea < eRank; ++ea) {
+            eShape[ea] = (input.shape[ea] == 1) ? 1 : yShape[lead + ea];
+          }
+          setDense(input, std::move(eShape));
+        }
+        if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+          input.values.clear();
+        }
       }
     }
   } else {
@@ -2219,10 +2322,77 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
     }
   }
 
-  std::vector<kernelspec::RowDispatch> checkDispatches;
-  checkDispatches.reserve(candidateMembers.size());
+  std::string rangeCacheKey;
+  rangeCacheKey.reserve(candidateMembers.size() * 256u + carriedOutputs.size() * 8u + 16u);
   for (size_t m = 0; m < candidateMembers.size(); ++m) {
-    const kernelspec::RowDispatch check = kernelspec::dispatchSlot(candidateMembers[m]);
+    if (m > 0) rangeCacheKey.push_back('|');
+    rangeCacheKey += vulkanEncodeSlotDescriptor(candidateMembers[m]);
+  }
+  rangeCacheKey += "#";
+  for (LongType outId : carriedOutputs) {
+    rangeCacheKey += std::to_string(static_cast<long long>(outId));
+    rangeCacheKey.push_back(',');
+  }
+  const uint64_t currentOracleStamp = kernelspec::emissionOracleStamp();
+  std::shared_ptr<CachedCanonicalRangeCandidate> cachedRange;
+  {
+    auto& cache = canonicalRangeCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp != currentOracleStamp) {
+      cache.entries.clear();
+      cache.oracleStamp = currentOracleStamp;
+    } else {
+      auto it = cache.entries.find(rangeCacheKey);
+      if (it != cache.entries.end()) cachedRange = it->second;
+    }
+  }
+  if (!cachedRange) {
+    auto fresh = std::make_shared<CachedCanonicalRangeCandidate>();
+    fresh->dispatches.reserve(candidateMembers.size());
+    bool allPrograms = true;
+    for (size_t m = 0; m < candidateMembers.size(); ++m) {
+      kernelspec::RowDispatch check = kernelspec::dispatchSlot(candidateMembers[m]);
+      if (!check.hasProgram()) {
+        allPrograms = false;
+        break;
+      }
+      fresh->dispatches.push_back(std::move(check));
+    }
+    if (allPrograms) {
+      fresh->plan = kernelspec::planDispatchRange(fresh->dispatches, carriedOutputs);
+      if (fresh->plan.ok()) {
+        fresh->stages = kernelspec::dispatchRangeStages(fresh->dispatches, fresh->plan, traits);
+        fresh->valid = fresh->stages.ok();
+      }
+    }
+    if (fresh->valid && eligibleXwPlusBRange) {
+      const kernelspec::KernelStages checkMmStages = kernelspec::dispatchStages(fresh->dispatches[0], traits);
+      int64_t checkGemmGridX = 0, checkGemmBlockSize = 0;
+      fresh->tiledGemmRangeChecked = true;
+      fresh->tiledGemmRangeOk = planVulkanTiledGemmRange(
+          fresh->dispatches, fresh->plan, checkMmStages, fresh->dispatches[0].slot.device,
+          checkGemmGridX, checkGemmBlockSize);
+    }
+    if (fresh->valid && eligibleReduceRange) {
+      const kernelspec::KernelStages checkRStages = kernelspec::dispatchStages(fresh->dispatches[0], traits);
+      int64_t checkRedGridX = 0, checkRedBlockSize = 0;
+      fresh->reduceRangeChecked = true;
+      fresh->reduceRangeOk = planVulkanDynamicReduceRange(
+          fresh->dispatches, fresh->plan, checkRStages, fresh->dispatches[0].slot.device,
+          checkRedGridX, checkRedBlockSize);
+    }
+    cachedRange = fresh;
+    auto& cache = canonicalRangeCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp == currentOracleStamp) {
+      if (cache.entries.size() >= kMaxCanonicalRangeCandidateCacheEntries) cache.entries.clear();
+      cache.entries.emplace(std::move(rangeCacheKey), cachedRange);
+    }
+  }
+  if (!cachedRange->valid || cachedRange->dispatches.size() != carriedDispatches.size()) return false;
+  const auto& checkDispatches = cachedRange->dispatches;
+  for (size_t m = 0; m < checkDispatches.size(); ++m) {
+    const kernelspec::RowDispatch& check = checkDispatches[m];
     if (!check.hasProgram() || check.kind != carriedDispatches[m].kind ||
         check.compute != carriedDispatches[m].compute || check.storage != carriedDispatches[m].storage ||
         check.mapReadsShapeTableExtents != carriedDispatches[m].mapReadsShapeTableExtents ||
@@ -2235,9 +2405,8 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
         return false;
       }
     }
-    checkDispatches.push_back(check);
   }
-  const kernelspec::DispatchRangePlan checkPlan = kernelspec::planDispatchRange(checkDispatches, carriedOutputs);
+  const kernelspec::DispatchRangePlan& checkPlan = cachedRange->plan;
   if (!checkPlan.ok() || checkPlan.kernel.inputs.size() != plan.kernel.inputs.size() ||
       checkPlan.kernel.outputs.size() != plan.kernel.outputs.size() ||
       checkPlan.kernel.shapeTableInput != plan.kernel.shapeTableInput) {
@@ -2249,7 +2418,7 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
           plan.kernel.inputs[static_cast<size_t>(plan.kernel.shapeTableInput)].shape) {
     return false;
   }
-  const kernelspec::KernelStages checkStages = kernelspec::dispatchRangeStages(checkDispatches, checkPlan, traits);
+  const kernelspec::KernelStages& checkStages = cachedRange->stages;
   if (!checkStages.ok() || checkStages.stages.size() != stages.stages.size()) return false;
   const kernelspec::KernelStage& checkStage = checkStages.stages[stageIndex];
   if (checkStage.lanes != stage.lanes || !checkStage.scratch.empty() ||
@@ -2257,11 +2426,34 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
     return false;
   }
   if (eligibleXwPlusBRange) {
-    const kernelspec::KernelStages checkMmStages = kernelspec::dispatchStages(checkDispatches[0], traits);
-    int64_t checkGemmGridX = 0, checkGemmBlockSize = 0;
-    if (!planVulkanTiledGemmRange(checkDispatches, checkPlan, checkMmStages, checkDispatches[0].slot.device,
-                                  checkGemmGridX, checkGemmBlockSize)) {
+    if (cachedRange->tiledGemmRangeChecked) {
+      if (!cachedRange->tiledGemmRangeOk) return false;
+    } else {
+      const kernelspec::KernelStages checkMmStages = kernelspec::dispatchStages(checkDispatches[0], traits);
+      int64_t checkGemmGridX = 0, checkGemmBlockSize = 0;
+      if (!planVulkanTiledGemmRange(checkDispatches, checkPlan, checkMmStages, checkDispatches[0].slot.device,
+                                    checkGemmGridX, checkGemmBlockSize)) {
+        return false;
+      }
+    }
+  }
+  if (eligibleReduceRange) {
+    if (checkDispatches[0].reduceOutputs.size() != 1 || !checkDispatches[0].reduceOutputs[0].supported() ||
+        checkDispatches[0].reduceOutputs[0].axes != carriedDispatches[0].reduceOutputs[0].axes ||
+        checkDispatches[0].reduceOutputs[0].keepDims != carriedDispatches[0].reduceOutputs[0].keepDims ||
+        checkDispatches[0].row == nullptr || carriedDispatches[0].row == nullptr ||
+        checkDispatches[0].row->name != carriedDispatches[0].row->name) {
       return false;
+    }
+    if (cachedRange->reduceRangeChecked) {
+      if (!cachedRange->reduceRangeOk) return false;
+    } else {
+      const kernelspec::KernelStages checkRStages = kernelspec::dispatchStages(checkDispatches[0], traits);
+      int64_t checkRedGridX = 0, checkRedBlockSize = 0;
+      if (!planVulkanDynamicReduceRange(checkDispatches, checkPlan, checkRStages, checkDispatches[0].slot.device,
+                                        checkRedGridX, checkRedBlockSize)) {
+        return false;
+      }
     }
   }
 
@@ -2782,6 +2974,13 @@ void VulkanSegmentRecorder::recordHazardBarriers(
 //  recordOp -- one slot, one dispatch per stage of its RowDispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
+SD_LIB_HIDDEN void setVulkanPrecomputedRecordOpDispatch(
+    const kernelspec::SlotDescriptor* described,
+    const kernelspec::RowDispatch* dispatch) {
+  tlsPrecomputedDescribedPtr_ = described;
+  tlsPrecomputedDispatchPtr_ = dispatch;
+}
+
 bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described, const NativeSlot& slot,
                                      NDArray** inputs, int numIn, NDArray** outputs, int numOut,
                                      RandomGenerator* randomState, const HostGuardArrays* hostGuards,
@@ -2866,7 +3065,11 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   std::shared_ptr<CachedRecordOpDispatch> freshRecordDispatch;
   if (!cachedRecordDispatch) {
     freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
-    freshRecordDispatch->describedDispatch = kernelspec::dispatchSlot(described);
+    if (tlsPrecomputedDescribedPtr_ == &described && tlsPrecomputedDispatchPtr_ != nullptr) {
+      freshRecordDispatch->describedDispatch = *tlsPrecomputedDispatchPtr_;
+    } else {
+      freshRecordDispatch->describedDispatch = kernelspec::dispatchSlot(described);
+    }
     freshRecordDispatch->carried =
         vulkanCarrierDescriptorFromDispatch(described, freshRecordDispatch->describedDispatch);
     const auto& dd = freshRecordDispatch->describedDispatch;
@@ -4646,6 +4849,14 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
         dispatchGridX = coalescedPlan.gridX;
       } else if (planVulkanTiledGemmRange(members, plan, mStages, device, tiledGemmGridX, tiledGemmBlockSize)) {
         dispatchGridX = tiledGemmGridX;
+      }
+    } else if (s == 0 && members.size() >= 2 && members.size() <= 4 &&
+               members[0].kind == kernelspec::RowProgramKind::REDUCE) {
+      const kernelspec::KernelStages rStages = kernelspec::dispatchStages(members[0], tables.traits(tables.accessor));
+      int64_t reduceGridX = 0;
+      int64_t reduceBlockSize = 0;
+      if (planVulkanDynamicReduceRange(members, plan, rStages, device, reduceGridX, reduceBlockSize)) {
+        dispatchGridX = reduceGridX;
       }
     }
     if (stage.rows < 1 || dispatchGridX < 1 || dispatchGridX > static_cast<int64_t>(UINT32_MAX))

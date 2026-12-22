@@ -14085,34 +14085,49 @@ bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   return yOp.elements() > 0;
 }
 
-// ADR-0194 dynamic-extent BOOL reduction (reduce::Any / reduce::All) for device lanes
-// that read runtime extents from SHAPE_TABLE (Vulkan): single-stage workgroup reduction
-// over dynamic input extents (associative OR/AND is bit-exact independent of chunking),
-// eliminating per-length SPIR-V recompiles (e.g. variable-length audio w.isNaN().any()).
-bool reduceBoolReadsExtentsFromShapeTable(const RowDispatch& d) {
+// ADR-0194 dynamic-extent reductions for device lanes that read runtime extents
+// from SHAPE_TABLE (Vulkan): single-stage workgroup-parallel tree reduction over
+// dynamic input extents for BOOL (reduce::Any / reduce::All) and FP32/FP16 float
+// reductions (reduce_mean, reduce_sum, mean_square, legacy Mean/Sum), eliminating
+// per-length SPIR-V recompiles across variable-length TTS/audio graphs.
+bool reduceReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
   if (d.kind != RowProgramKind::REDUCE || d.reduceOutputs.size() != 1 || d.slot.outputs.size() != 1) {
     return false;
   }
-  if (d.row == nullptr || d.row->legacyFamily != graph::LEGACY_REDUCE_BOOL) return false;
-  const int opNum = d.row->legacyOpNum;
-  if (opNum != static_cast<int>(reduce::Any) && opNum != static_cast<int>(reduce::All)) {
-    return false;
-  }
+  if (d.row == nullptr || d.slot.inputs.empty()) return false;
   const ReduceContract& c = d.reduceOutputs[0];
   if (!c.supported() || c.identity || c.outputScratch >= 0 || c.inputViaOutput ||
-      c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0) {
+      c.dataSrcs.size() != 1 || c.dataSrcs[0] != 0 || c.count <= 0 || c.axes.empty()) {
     return false;
   }
-  if (d.slot.inputs.empty()) return false;
   const SlotOperand& xOp = d.slot.inputs[0];
   const SlotOperand& yOp = d.slot.outputs[0];
-  if (xOp.empty() || xOp.shape.empty() || yOp.empty() || yOp.type != DataType::BOOL) return false;
-  if (!operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) ||
-      !operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true)) {
-    return false;
+  if (xOp.empty() || xOp.shape.empty() || yOp.empty() || yOp.elements() <= 0) return false;
+  if (xOp.strides.size() != xOp.shape.size() || yOp.strides.size() != yOp.shape.size()) return false;
+  for (LongType s : xOp.strides) if (s < 0) return false;
+  for (LongType s : yOp.strides) if (s < 0) return false;
+
+  const bool isBoolAnyAll =
+      d.row->legacyFamily == graph::LEGACY_REDUCE_BOOL &&
+      (d.row->legacyOpNum == static_cast<int>(reduce::Any) ||
+       d.row->legacyOpNum == static_cast<int>(reduce::All));
+  if (isBoolAnyAll) {
+    if (yOp.type != DataType::BOOL) return false;
+    return operandPlainTypeSupported(d.slot.device, xOp, /*allowBool=*/true) &&
+           operandPlainTypeSupported(d.slot.device, yOp, /*allowBool=*/true);
   }
-  return yOp.elements() > 0;
+
+  const bool isFloatReduce =
+      d.compute == DataType::FLOAT32 &&
+      (d.row->name == "reduce_mean" || d.row->name == "reduce_sum" || d.row->name == "mean_square" ||
+       (d.row->legacyFamily == graph::LEGACY_REDUCE_FLOAT && d.row->legacyOpNum == static_cast<int>(reduce::Mean)) ||
+       (d.row->legacyFamily == graph::LEGACY_REDUCE_SAME && d.row->legacyOpNum == static_cast<int>(reduce::Sum)));
+  if (!isFloatReduce) return false;
+  auto isSupportedFloat = [&](DataType dt) {
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+  };
+  return isSupportedFloat(xOp.type) && isSupportedFloat(yOp.type);
 }
 
 }  // namespace
@@ -14239,7 +14254,7 @@ void describeRuntimeState(RowDispatch& d) {
   if (d.kind == RowProgramKind::MATMUL && matmulReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
-  if (d.kind == RowProgramKind::REDUCE && reduceBoolReadsExtentsFromShapeTable(d)) {
+  if (d.kind == RowProgramKind::REDUCE && reduceReadsExtentsFromShapeTable(d)) {
     appendRuntimeShapeTable(d, {d.slot.outputs[0].elements()});
   }
   // ADR-0194 Wave 9: dynamic-extent Vulkan workgroup-parallel lstmLayer.

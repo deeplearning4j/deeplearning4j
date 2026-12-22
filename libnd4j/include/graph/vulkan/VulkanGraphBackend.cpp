@@ -47,7 +47,23 @@
 namespace sd {
 namespace graph {
 
+SD_LIB_HIDDEN void setVulkanPrecomputedRecordOpDispatch(
+    const kernelspec::SlotDescriptor* described,
+    const kernelspec::RowDispatch* dispatch);
+
 namespace {
+
+struct ScopedVulkanPrecomputedRecordOpDispatch {
+  ScopedVulkanPrecomputedRecordOpDispatch(const kernelspec::SlotDescriptor* described,
+                                          const kernelspec::RowDispatch* dispatch) {
+    setVulkanPrecomputedRecordOpDispatch(described, dispatch);
+  }
+  ~ScopedVulkanPrecomputedRecordOpDispatch() {
+    setVulkanPrecomputedRecordOpDispatch(nullptr, nullptr);
+  }
+  ScopedVulkanPrecomputedRecordOpDispatch(const ScopedVulkanPrecomputedRecordOpDispatch&) = delete;
+  ScopedVulkanPrecomputedRecordOpDispatch& operator=(const ScopedVulkanPrecomputedRecordOpDispatch&) = delete;
+};
 
 // slotRecordsDeviceWork (resolved views and forward identity slots are
 // zero-compute metadata nodes) is the shared definition in
@@ -552,6 +568,7 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
     // ADR-0194 phase-4 witness (ArtifactCacheWitness.h): the pipeline-cache lookups recordOp makes are this slot's.
     const kernelspec::ArtifactLookupScope witnessScope(slotIndex, slotIndex, runtime);
     RandomGenerator* randomState = slotGenerator(slot, runtime);
+    const ScopedVulkanPrecomputedRecordOpDispatch precomputedDispatchGuard(&described, &runtime);
     if (!recorder->recordOp(described, slot, slotInputs.data(), static_cast<int>(slotInputs.size()),
                             slotOutputs.data(), static_cast<int>(slotOutputs.size()), randomState, nullptr,
                             slotIndex)) {
