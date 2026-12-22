@@ -1833,6 +1833,10 @@ static void dotQ4_KPairNeon_(
   const uint8x16_t maskLow = vdupq_n_u8(0x0F);
   float total0 = 0.0f, total1 = 0.0f;
   for (sd::LongType b = 0; b < numBlocks; ++b) {
+    if (b + 2 < numBlocks) {
+      __builtin_prefetch(wRow0 + (b + 2) * 144, 0, 0);
+      __builtin_prefetch(wRow1 + (b + 2) * 144, 0, 0);
+    }
     const uint8_t* blk0 = wRow0 + b * 144;
     const uint8_t* blk1 = wRow1 + b * 144;
     const float* aBlk = act + b * 256;
@@ -1889,6 +1893,113 @@ static void dotQ4_KPairNeon_(
   }
   out0 = total0;
   out1 = total1;
+}
+
+static void dotQ4_KQuadNeon_(
+    const float* act,
+    const uint8_t* wRow0, const uint8_t* wRow1, const uint8_t* wRow2, const uint8_t* wRow3,
+    sd::LongType numBlocks,
+    float& out0, float& out1, float& out2, float& out3) {
+  const uint8x16_t maskLow = vdupq_n_u8(0x0F);
+  float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
+  for (sd::LongType b = 0; b < numBlocks; ++b) {
+    if (b + 2 < numBlocks) {
+      __builtin_prefetch(wRow0 + (b + 2) * 144, 0, 0);
+      __builtin_prefetch(wRow1 + (b + 2) * 144, 0, 0);
+      __builtin_prefetch(wRow2 + (b + 2) * 144, 0, 0);
+      __builtin_prefetch(wRow3 + (b + 2) * 144, 0, 0);
+    }
+    const uint8_t* blk0 = wRow0 + b * 144;
+    const uint8_t* blk1 = wRow1 + b * 144;
+    const uint8_t* blk2 = wRow2 + b * 144;
+    const uint8_t* blk3 = wRow3 + b * 144;
+    const float* aBlk = act + b * 256;
+    const float d0 = fp16BitsToF32Exact_(readU16Le_(blk0));
+    const float dm0 = fp16BitsToF32Exact_(readU16Le_(blk0 + 2));
+    const float d1 = fp16BitsToF32Exact_(readU16Le_(blk1));
+    const float dm1 = fp16BitsToF32Exact_(readU16Le_(blk1 + 2));
+    const float d2 = fp16BitsToF32Exact_(readU16Le_(blk2));
+    const float dm2 = fp16BitsToF32Exact_(readU16Le_(blk2 + 2));
+    const float d3 = fp16BitsToF32Exact_(readU16Le_(blk3));
+    const float dm3 = fp16BitsToF32Exact_(readU16Le_(blk3 + 2));
+    const uint8_t* scales0 = blk0 + 4;
+    const uint8_t* scales1 = blk1 + 4;
+    const uint8_t* scales2 = blk2 + 4;
+    const uint8_t* scales3 = blk3 + 4;
+    const uint8_t* qs0 = blk0 + 16;
+    const uint8_t* qs1 = blk1 + 16;
+    const uint8_t* qs2 = blk2 + 16;
+    const uint8_t* qs3 = blk3 + 16;
+    for (int pair = 0; pair < 4; ++pair) {
+      int sc00, mn00, sc01, mn01, sc10, mn10, sc11, mn11;
+      int sc20, mn20, sc21, mn21, sc30, mn30, sc31, mn31;
+      decodeKScalesPairNeon_(scales0, pair, sc00, mn00, sc01, mn01);
+      decodeKScalesPairNeon_(scales1, pair, sc10, mn10, sc11, mn11);
+      decodeKScalesPairNeon_(scales2, pair, sc20, mn20, sc21, mn21);
+      decodeKScalesPairNeon_(scales3, pair, sc30, mn30, sc31, mn31);
+      const uint8_t* qp0 = qs0 + pair * 32;
+      const uint8_t* qp1 = qs1 + pair * 32;
+      const uint8_t* qp2 = qs2 + pair * 32;
+      const uint8_t* qp3 = qs3 + pair * 32;
+      const float* a0 = aBlk + pair * 64;
+      const float* a1 = a0 + 32;
+      float32x4_t dot00a = vdupq_n_f32(0.0f), dot00b = vdupq_n_f32(0.0f);
+      float32x4_t dot01a = vdupq_n_f32(0.0f), dot01b = vdupq_n_f32(0.0f);
+      float32x4_t dot10a = vdupq_n_f32(0.0f), dot10b = vdupq_n_f32(0.0f);
+      float32x4_t dot11a = vdupq_n_f32(0.0f), dot11b = vdupq_n_f32(0.0f);
+      float32x4_t dot20a = vdupq_n_f32(0.0f), dot20b = vdupq_n_f32(0.0f);
+      float32x4_t dot21a = vdupq_n_f32(0.0f), dot21b = vdupq_n_f32(0.0f);
+      float32x4_t dot30a = vdupq_n_f32(0.0f), dot30b = vdupq_n_f32(0.0f);
+      float32x4_t dot31a = vdupq_n_f32(0.0f), dot31b = vdupq_n_f32(0.0f);
+      float32x4_t sumA0 = vdupq_n_f32(0.0f), sumA1 = vdupq_n_f32(0.0f);
+      for (int off = 0; off < 32; off += 16) {
+        const float32x4_t va00 = vld1q_f32(a0 + off + 0);
+        const float32x4_t va04 = vld1q_f32(a0 + off + 4);
+        const float32x4_t va08 = vld1q_f32(a0 + off + 8);
+        const float32x4_t va0c = vld1q_f32(a0 + off + 12);
+        const float32x4_t va10 = vld1q_f32(a1 + off + 0);
+        const float32x4_t va14 = vld1q_f32(a1 + off + 4);
+        const float32x4_t va18 = vld1q_f32(a1 + off + 8);
+        const float32x4_t va1c = vld1q_f32(a1 + off + 12);
+        sumA0 = vaddq_f32(sumA0, vaddq_f32(vaddq_f32(va00, va04), vaddq_f32(va08, va0c)));
+        sumA1 = vaddq_f32(sumA1, vaddq_f32(vaddq_f32(va10, va14), vaddq_f32(va18, va1c)));
+        const uint8x16_t raw0 = vld1q_u8(qp0 + off);
+        neonDotU8x16_(va00, va04, va08, va0c, vandq_u8(raw0, maskLow), dot00a, dot00b);
+        neonDotU8x16_(va10, va14, va18, va1c, vshrq_n_u8(raw0, 4), dot01a, dot01b);
+        const uint8x16_t raw1 = vld1q_u8(qp1 + off);
+        neonDotU8x16_(va00, va04, va08, va0c, vandq_u8(raw1, maskLow), dot10a, dot10b);
+        neonDotU8x16_(va10, va14, va18, va1c, vshrq_n_u8(raw1, 4), dot11a, dot11b);
+        const uint8x16_t raw2 = vld1q_u8(qp2 + off);
+        neonDotU8x16_(va00, va04, va08, va0c, vandq_u8(raw2, maskLow), dot20a, dot20b);
+        neonDotU8x16_(va10, va14, va18, va1c, vshrq_n_u8(raw2, 4), dot21a, dot21b);
+        const uint8x16_t raw3 = vld1q_u8(qp3 + off);
+        neonDotU8x16_(va00, va04, va08, va0c, vandq_u8(raw3, maskLow), dot30a, dot30b);
+        neonDotU8x16_(va10, va14, va18, va1c, vshrq_n_u8(raw3, 4), dot31a, dot31b);
+      }
+      const float sA0 = vaddvq_f32(sumA0);
+      const float sA1 = vaddvq_f32(sumA1);
+      total0 += (d0 * static_cast<float>(sc00)) * vaddvq_f32(vaddq_f32(dot00a, dot00b))
+              - (dm0 * static_cast<float>(mn00)) * sA0
+              + (d0 * static_cast<float>(sc01)) * vaddvq_f32(vaddq_f32(dot01a, dot01b))
+              - (dm0 * static_cast<float>(mn01)) * sA1;
+      total1 += (d1 * static_cast<float>(sc10)) * vaddvq_f32(vaddq_f32(dot10a, dot10b))
+              - (dm1 * static_cast<float>(mn10)) * sA0
+              + (d1 * static_cast<float>(sc11)) * vaddvq_f32(vaddq_f32(dot11a, dot11b))
+              - (dm1 * static_cast<float>(mn11)) * sA1;
+      total2 += (d2 * static_cast<float>(sc20)) * vaddvq_f32(vaddq_f32(dot20a, dot20b))
+              - (dm2 * static_cast<float>(mn20)) * sA0
+              + (d2 * static_cast<float>(sc21)) * vaddvq_f32(vaddq_f32(dot21a, dot21b))
+              - (dm2 * static_cast<float>(mn21)) * sA1;
+      total3 += (d3 * static_cast<float>(sc30)) * vaddvq_f32(vaddq_f32(dot30a, dot30b))
+              - (dm3 * static_cast<float>(mn30)) * sA0
+              + (d3 * static_cast<float>(sc31)) * vaddvq_f32(vaddq_f32(dot31a, dot31b))
+              - (dm3 * static_cast<float>(mn31)) * sA1;
+    }
+  }
+  out0 = total0;
+  out1 = total1;
+  out2 = total2;
+  out3 = total3;
 }
 
 static float dotQ6_KSingleNeon_(const float* act, const uint8_t* wRow, sd::LongType numBlocks) {
@@ -2347,6 +2458,21 @@ static void qmatmulRowRange_(const X* act,
   if constexpr (std::is_same<X, float>::value && std::is_same<AccT, float>::value) {
     if (M == 1 && useNeonDot && hasFusedDotNeon_(quantType)) {
       sd::LongType n = nStart;
+      if (quantType == 8) {
+        for (; n + 3 < nStop; n += 4) {
+          float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+          dotQ4_KQuadNeon_(act,
+                           wBytes + (n + 0) * rowBytes,
+                           wBytes + (n + 1) * rowBytes,
+                           wBytes + (n + 2) * rowBytes,
+                           wBytes + (n + 3) * rowBytes,
+                           numBlocks, r0, r1, r2, r3);
+          out[n + 0] = static_cast<Z>(r0);
+          out[n + 1] = static_cast<Z>(r1);
+          out[n + 2] = static_cast<Z>(r2);
+          out[n + 3] = static_cast<Z>(r3);
+        }
+      }
       for (; n + 1 < nStop; n += 2) {
         float r0 = 0.0f;
         float r1 = 0.0f;

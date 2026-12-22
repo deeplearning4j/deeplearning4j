@@ -933,6 +933,46 @@ std::shared_ptr<AclGraphBackend::AclFunctionGroup> AclGraphBackend::buildFunctio
                     [](const CompilationAuditEntry& entry) { return entry.wasCompiled; });
     result->valid = functionsBuilt == expectedFunctions && completeAudit && aliasLayoutsHold;
     if (result->valid) {
+      // Precompute topology-invariant flat binding tables once so executeSegment()
+      // does zero unordered_map / unordered_set allocations per token.
+      std::unordered_map<arm_compute::Tensor*, size_t> tensorBindings;
+      for (const auto& binding : result->slotToTensor) ++tensorBindings[binding.second.get()];
+      for (const auto& binding : result->extToTensor) ++tensorBindings[binding.second.get()];
+      std::unordered_set<arm_compute::Tensor*> aliasTensors;
+      for (const auto& alias : result->aliases) aliasTensors.insert(alias.tensor.get());
+
+      std::unordered_map<int, int> producedIdxBySlot;
+      result->producedSlotBindings.reserve(result->producedSlots.size());
+      for (int slotIdx : result->producedSlots) {
+        auto tensorIt = result->slotToTensor.find(slotIdx);
+        if (tensorIt == result->slotToTensor.end()) continue;
+        arm_compute::Tensor* raw = tensorIt->second.get();
+        const bool isAlias = aliasTensors.count(raw) != 0;
+        const bool isShared = tensorBindings[raw] > 1;
+        const int prodIdx = static_cast<int>(result->producedSlotBindings.size());
+        producedIdxBySlot[slotIdx] = prodIdx;
+        result->producedSlotBindings.push_back({slotIdx, raw, isAlias || isShared});
+      }
+      result->scratchProducedCopyOut.resize(result->producedSlotBindings.size(), 0);
+
+      result->primarySlotBindings.reserve(result->slotToTensor.size());
+      for (const auto& [slotIdx, tensor] : result->slotToTensor) {
+        arm_compute::Tensor* raw = tensor.get();
+        if (aliasTensors.count(raw) != 0) continue;
+        auto prodIt = producedIdxBySlot.find(slotIdx);
+        const int prodIdx = prodIt != producedIdxBySlot.end() ? prodIt->second : -1;
+        if (prodIdx >= 0 && tensorBindings[raw] > 1) {
+          result->deferredSharedBindings.push_back({slotIdx, raw, prodIdx});
+          continue;
+        }
+        result->primarySlotBindings.push_back({slotIdx, raw, prodIdx});
+      }
+      result->extBindings.reserve(result->extToTensor.size());
+      for (const auto& [extIdx, tensor] : result->extToTensor) {
+        result->extBindings.push_back({extIdx, tensor.get()});
+      }
+      result->bindingTablesBuilt = true;
+
       DSP_DIAG(COMPILE, "AclGraphBackend: built %d functions for segment [%d-%d]",
                 functionsBuilt, startSlot, endSlot);
     }
@@ -1063,10 +1103,10 @@ Status AclGraphBackend::executeSegment(
   // here.
 
   auto bindTensor = [&compiled](NDArray* array,
-                                const std::shared_ptr<arm_compute::Tensor>& tensor,
+                                arm_compute::Tensor* rawTensor,
                                 bool producedHere, bool& staged) {
     staged = false;
-    if (array == nullptr || tensor == nullptr || array->dataBuffer() == nullptr ||
+    if (array == nullptr || rawTensor == nullptr || array->dataBuffer() == nullptr ||
         !array->dataBuffer()->isValid()) {
       return false;
     }
@@ -1080,114 +1120,83 @@ Status AclGraphBackend::executeSegment(
       array->dataBuffer()->allocatePrimary();
     }
     if (array->buffer() == nullptr) return false;
-    arm_compute::Tensor* rawTensor = tensor.get();
-    if (!array->hasPaddedBuffer() && !tensor->info()->has_padding() &&
+    if (!array->hasPaddedBuffer() && !rawTensor->info()->has_padding() &&
         kernelspec::vendorTensorLayoutOf(*array).isDenseC()) {
       const bool wasOwnedStaged = compiled->ownedStagedTensors.count(rawTensor) != 0;
-      if (!wasOwnedStaged && tensor->allocator()->is_allocated() &&
-          tensor->buffer() == static_cast<uint8_t*>(array->buffer())) {
+      if (!wasOwnedStaged && rawTensor->allocator()->is_allocated() &&
+          rawTensor->buffer() == static_cast<uint8_t*>(array->buffer())) {
         return true;
       }
-      if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
+      if (rawTensor->allocator()->is_allocated()) rawTensor->allocator()->free();
       compiled->ownedStagedTensors.erase(rawTensor);
       return static_cast<bool>(
-          tensor->allocator()->import_memory(array->buffer()));
+          rawTensor->allocator()->import_memory(array->buffer()));
     }
     // Reuse persistent ACL-owned staging memory across executions instead of
     // freeing and reallocating padded tensors on every decode token.
-    if (compiled->ownedStagedTensors.count(rawTensor) == 0 || !tensor->allocator()->is_allocated()) {
-      if (tensor->allocator()->is_allocated()) tensor->allocator()->free();
-      tensor->allocator()->allocate();
+    if (compiled->ownedStagedTensors.count(rawTensor) == 0 || !rawTensor->allocator()->is_allocated()) {
+      if (rawTensor->allocator()->is_allocated()) rawTensor->allocator()->free();
+      rawTensor->allocator()->allocate();
       compiled->ownedStagedTensors.insert(rawTensor);
     }
     // Existing payload may be an aliased input. A newly materialized output
     // has no value to stage; ACL writes it before downstream functions read it.
     if (hadPayload) {
-      copyAclTensorBytes(*array, *tensor, false);
+      copyAclTensorBytes(*array, *rawTensor, false);
     }
     staged = true;
     return true;
   };
 
-  std::unordered_set<int> stagedProducedSlots;
-  std::vector<arm_compute::Tensor*> stagedAllocatedTensors;
-  std::unordered_map<arm_compute::Tensor*, size_t> tensorBindings;
-  for (const auto& binding : compiled->slotToTensor) ++tensorBindings[binding.second.get()];
-  for (const auto& binding : compiled->extToTensor) ++tensorBindings[binding.second.get()];
-  // A typed alias (AclFunctionGroup::TypedAlias) is not a primary: it has no
-  // array of its own to bind. It imports its root's memory once every primary
-  // is bound (below), so the binding loops here skip it.
-  std::unordered_set<arm_compute::Tensor*> aliasTensors;
-  for (const auto& alias : compiled->aliases) aliasTensors.insert(alias.tensor.get());
-  // Produced slots whose tensor is shared with another key, bound after the
-  // segment's input bindings when none of those bound it (see below).
-  std::vector<std::pair<int, std::shared_ptr<arm_compute::Tensor>>> deferredShared;
+  auto& copyOutFlags = compiled->scratchProducedCopyOut;
+  if (copyOutFlags.size() != compiled->producedSlotBindings.size()) {
+    copyOutFlags.resize(compiled->producedSlotBindings.size(), 0);
+  }
+  for (size_t i = 0; i < compiled->producedSlotBindings.size(); ++i) {
+    copyOutFlags[i] = compiled->producedSlotBindings[i].alwaysCopyOut ? 1 : 0;
+  }
 
-  // Import buffers from NDArrays into ACL tensors
-  for (auto& [slotIdx, tensor] : compiled->slotToTensor) {
-    if (slotIdx >= 0 && slotIdx < totalOutputSlots && outputSlots[slotIdx] != nullptr) {
-      // A typed alias registered under a slot is the forwarded value of an
-      // in-island retype (a bitcast's identity output, or a value read at another
-      // type): its bytes are its root's, imported below. Like any forwarded
-      // value it is copied to the slot's own array after execution when the slot
-      // is produced here, and needs no binding of its own otherwise.
-      if (aliasTensors.count(tensor.get()) != 0) {
-        if (compiled->producedSlots.count(slotIdx)) stagedProducedSlots.insert(slotIdx);
-        continue;
-      }
-      // A forwarded/view value shares a tensor with its source. It has one
-      // authoritative input binding, not two competing import_memory calls.
-      // Copy that value to each declared output after execution; otherwise
-      // rebinding the output erases the input (or vice versa).
-      if (compiled->producedSlots.count(slotIdx) && tensorBindings[tensor.get()] > 1) {
-        stagedProducedSlots.insert(slotIdx);
-        deferredShared.emplace_back(slotIdx, tensor);
-        continue;
-      }
-      NDArray* arr = outputSlots[slotIdx];
+  // Import buffers from NDArrays into ACL tensors using precomputed flat tables
+  // (zero per-call hash-table or vector allocations).
+  for (const auto& entry : compiled->primarySlotBindings) {
+    if (entry.slotIdx >= 0 && entry.slotIdx < totalOutputSlots && outputSlots[entry.slotIdx] != nullptr) {
+      NDArray* arr = outputSlots[entry.slotIdx];
       bool staged = false;
-      if (!bindTensor(arr, tensor, compiled->producedSlots.count(slotIdx) != 0, staged)) {
+      if (!bindTensor(arr, entry.tensor, entry.producedBindingIdx >= 0, staged)) {
         return fail("ACL output-slot tensor binding failed: slot=" +
-                    std::to_string(slotIdx));
+                    std::to_string(entry.slotIdx));
       }
-      if (staged) {
-        stagedAllocatedTensors.push_back(tensor.get());
-        if (compiled->producedSlots.count(slotIdx) != 0) {
-          stagedProducedSlots.insert(slotIdx);
-        }
+      if (staged && entry.producedBindingIdx >= 0) {
+        copyOutFlags[static_cast<size_t>(entry.producedBindingIdx)] = 1;
       }
     }
   }
 
-  for (auto& [extIdx, tensor] : compiled->extToTensor) {
-    if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs[extIdx] != nullptr) {
-      NDArray* arr = externalInputs[extIdx];
+  for (const auto& entry : compiled->extBindings) {
+    if (entry.extIdx >= 0 && entry.extIdx < numExternalInputs && externalInputs[entry.extIdx] != nullptr) {
+      NDArray* arr = externalInputs[entry.extIdx];
       bool staged = false;
-      if (!bindTensor(arr, tensor, false, staged)) {
+      if (!bindTensor(arr, entry.tensor, false, staged)) {
         return fail("ACL external-input tensor binding failed: externalIndex=" +
-                    std::to_string(extIdx));
+                    std::to_string(entry.extIdx));
       }
-      if (staged) stagedAllocatedTensors.push_back(tensor.get());
     }
   }
 
   // The authoritative binding of a shared tensor is the key that is an input of
   // the segment (an external input, or an upstream slot), bound above. When every
-  // key sharing the tensor is produced inside this segment -- a value one
-  // function writes that an identity statement then forwards to a second slot,
-  // as the INT32 value a bitcast reads back as FLOAT32 -- none of them bound it
-  // and the producing function would run over a tensor with no memory. The first
-  // such slot's array becomes its memory; every other sharing slot keeps its
-  // copy-out below, so each array still receives the value.
-  for (auto& [slotIdx, tensor] : deferredShared) {
-    if (tensor->allocator()->is_allocated()) continue;
+  // key sharing the tensor is produced inside this segment, bind the first such
+  // slot's array as its memory; every other sharing slot keeps its copy-out below.
+  for (const auto& entry : compiled->deferredSharedBindings) {
+    if (entry.tensor->allocator()->is_allocated()) continue;
+    if (entry.slotIdx < 0 || entry.slotIdx >= totalOutputSlots || outputSlots[entry.slotIdx] == nullptr) continue;
     bool staged = false;
-    if (!bindTensor(outputSlots[slotIdx], tensor, true, staged)) {
-      return fail("ACL forwarded-slot tensor binding failed: slot=" + std::to_string(slotIdx));
+    if (!bindTensor(outputSlots[entry.slotIdx], entry.tensor, true, staged)) {
+      return fail("ACL forwarded-slot tensor binding failed: slot=" + std::to_string(entry.slotIdx));
     }
-    // Bound zero-copy, the slot's own array IS the tensor's memory: nothing to copy.
-    if (staged) stagedAllocatedTensors.push_back(tensor.get());
-    else stagedProducedSlots.erase(slotIdx);
+    if (!staged && entry.producedBindingIdx >= 0) {
+      copyOutFlags[static_cast<size_t>(entry.producedBindingIdx)] = 0;
+    }
   }
 
   // Import each typed alias over its root's memory, after every primary is bound
@@ -1257,22 +1266,19 @@ Status AclGraphBackend::executeSegment(
   while (cursor < compiled->functions.size()) compiled->functions[cursor++].function->run();
 
   // Copy results back if needed (when import_memory wasn't used)
-  for (int slotIdx : compiled->producedSlots) {
-    auto tensorIt = compiled->slotToTensor.find(slotIdx);
-    if (tensorIt != compiled->slotToTensor.end() && slotIdx >= 0 &&
-        slotIdx < totalOutputSlots && outputSlots[slotIdx] != nullptr) {
-      NDArray* arr = outputSlots[slotIdx];
-      auto& tensor = tensorIt->second;
-      if (stagedProducedSlots.count(slotIdx) != 0) {
+  for (size_t i = 0; i < compiled->producedSlotBindings.size(); ++i) {
+    const auto& prod = compiled->producedSlotBindings[i];
+    if (prod.slotIdx >= 0 && prod.slotIdx < totalOutputSlots && outputSlots[prod.slotIdx] != nullptr) {
+      NDArray* arr = outputSlots[prod.slotIdx];
+      if (copyOutFlags[i] != 0) {
         if (arr->dataBuffer()->primary() == nullptr) arr->dataBuffer()->allocatePrimary();
-        copyAclTensorBytes(*arr, *tensor, true);
+        copyAclTensorBytes(*arr, *prod.tensor, true);
       }
       arr->tickWriteHost();
     }
   }
   // Persistent staged tensors stay allocated inside compiled->ownedStagedTensors
   // until AclFunctionGroup::invalidate() or a switch back to zero-copy import_memory.
-  (void)stagedAllocatedTensors;
 
   // ACL's run() is synchronous. Publish only after every function and output
   // transfer succeeds, once per retained artifact rather than per decode token.

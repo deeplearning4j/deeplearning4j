@@ -196,10 +196,44 @@ class AclGraphBackend : public GraphBackend {
     // reused across executions under executionMtx (avoids per-token free/allocate).
     std::unordered_set<arm_compute::Tensor*> ownedStagedTensors;
 
+    // Precomputed flat execution binding tables populated once at the end of
+    // buildFunctions() so executeSegment() performs zero hash-table allocations.
+    struct PrimarySlotBinding {
+      int slotIdx = -1;
+      arm_compute::Tensor* tensor = nullptr;
+      int producedBindingIdx = -1;  // index into producedSlotBindings, or -1 if input-only
+    };
+    struct DeferredSharedBinding {
+      int slotIdx = -1;
+      arm_compute::Tensor* tensor = nullptr;
+      int producedBindingIdx = -1;
+    };
+    struct ExtBinding {
+      int extIdx = -1;
+      arm_compute::Tensor* tensor = nullptr;
+    };
+    struct ProducedSlotBinding {
+      int slotIdx = -1;
+      arm_compute::Tensor* tensor = nullptr;
+      bool alwaysCopyOut = false;  // true for alias or shared-forwarded slots
+    };
+    std::vector<PrimarySlotBinding> primarySlotBindings;
+    std::vector<DeferredSharedBinding> deferredSharedBindings;
+    std::vector<ExtBinding> extBindings;
+    std::vector<ProducedSlotBinding> producedSlotBindings;
+    std::vector<uint8_t> scratchProducedCopyOut;
+    bool bindingTablesBuilt = false;
+
     void invalidate() {
       std::lock_guard<std::mutex> lock(executionMtx);
       valid = false;
       ownedStagedTensors.clear();
+      primarySlotBindings.clear();
+      deferredSharedBindings.clear();
+      extBindings.clear();
+      producedSlotBindings.clear();
+      scratchProducedCopyOut.clear();
+      bindingTablesBuilt = false;
       functions.clear();
       slotToTensor.clear();
       extToTensor.clear();

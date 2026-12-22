@@ -29,6 +29,10 @@
 #if HAVE_NNAPI
 
 #include <android/NeuralNetworks.h>
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #include <graph/cpu/NnapiKernelExprLane.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/kernelspec/RowDispatch.h>
@@ -234,6 +238,54 @@ class NnapiGraphBackend : public GraphBackend {
     std::vector<PersistentStagingBuffer> outputStaging;
     std::vector<const void*> reusableBoundInputPtrs;
     std::vector<size_t> reusableBoundInputSizes;
+    std::vector<const void*> scratchBoundInputPtrs;
+    std::vector<size_t> scratchBoundInputSizes;
+
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    // Single ashmem/ANeuralNetworksMemory arena holding all aligned+padded input and
+    // output slices for this compiled segment. Binding via setInputFromMemory /
+    // setOutputFromMemory lets ANeuralNetworksBurst cache the memory slot inside the
+    // EdgeTPU HAL across decode steps (true zero-copy FMQ fast path).
+    struct SharedMemoryArena {
+      int fd = -1;
+      uint8_t* mapped = nullptr;
+      size_t totalBytes = 0;
+      ANeuralNetworksMemory* memory = nullptr;
+      std::vector<size_t> inputOffsets;
+      std::vector<size_t> inputRawBytes;
+      std::vector<size_t> inputBoundBytes;
+      std::vector<size_t> outputOffsets;
+      std::vector<size_t> outputRawBytes;
+      std::vector<size_t> outputBoundBytes;
+      bool initAttempted = false;
+      bool valid = false;
+
+      void release() {
+        if (memory != nullptr) {
+          ANeuralNetworksMemory_free(memory);
+          memory = nullptr;
+        }
+        if (mapped != nullptr && mapped != MAP_FAILED) {
+          munmap(mapped, totalBytes);
+        }
+        mapped = nullptr;
+        if (fd >= 0) {
+          close(fd);
+          fd = -1;
+        }
+        totalBytes = 0;
+        inputOffsets.clear();
+        inputRawBytes.clear();
+        inputBoundBytes.clear();
+        outputOffsets.clear();
+        outputRawBytes.clear();
+        outputBoundBytes.clear();
+        initAttempted = false;
+        valid = false;
+      }
+    };
+    SharedMemoryArena sharedArena;
+#endif
 
     // Operand index mapping: maps external input/output source indices
     // to NNAPI operand indices within the model
@@ -337,6 +389,9 @@ class NnapiGraphBackend : public GraphBackend {
         ANeuralNetworksModel_free(model);
         model = nullptr;
       }
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+      sharedArena.release();
+#endif
       // Large operand buffers must outlive the NNAPI model, but not the model
       // itself. Release their capacity immediately after model teardown so a
       // cache invalidation does not retain dense INT8 copies until plan deletion.
@@ -348,6 +403,8 @@ class NnapiGraphBackend : public GraphBackend {
       std::vector<PersistentStagingBuffer>().swap(outputStaging);
       reusableBoundInputPtrs.clear();
       reusableBoundInputSizes.clear();
+      scratchBoundInputPtrs.clear();
+      scratchBoundInputSizes.clear();
       emittedCalibratedIdentity.clear();
       sourceWeightIdentity.clear();
       sourceLoweringIdentity.clear();

@@ -40,6 +40,12 @@
 #include <utility>
 #include <vector>
 
+namespace sd {
+namespace detail {
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -967,7 +973,20 @@ bool updateFixedStepInputs(
 bool feedbackRecurrentState(
     sdx_generation_session_t* session,
     std::string* error) {
-  for (const auto& state : session->metadata.recurrentStates) {
+  const auto& recurrentStates = session->metadata.recurrentStates;
+  if (recurrentStates.empty()) return true;
+
+  struct CopyJob {
+    const void* src = nullptr;
+    void* dst = nullptr;
+    size_t bytes = 0;
+    NDArray* destination = nullptr;
+  };
+  std::vector<CopyJob> jobs;
+  jobs.reserve(recurrentStates.size());
+  size_t totalBytes = 0;
+
+  for (const auto& state : recurrentStates) {
     const int inputIndex =
         sd::dsp::runtime::detail::contextPlanInputIndex(
             session->decodeContext, state.input);
@@ -983,7 +1002,85 @@ bool feedbackRecurrentState(
         session->decodeContext, outputIndex);
     NDArray* destination = sd::dsp::runtime::detail::contextPlanInputArray(
         session->decodeContext, inputIndex);
-    if (!copyRecurrentArrayInto(source, destination, state, error)) return false;
+    if (!validateRecurrentArray(source, state, error) ||
+        !validateRecurrentArray(destination, state, error)) {
+      return false;
+    }
+    source->forceSyncToHost();
+    destination->forceSyncToHost();
+
+    const size_t elementSize =
+        sd::DataTypeUtils::sizeOfElement(state.dataType);
+    const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
+    if (elementSize != 0 &&
+        elements > std::numeric_limits<size_t>::max() / elementSize) {
+      if (error != nullptr) {
+        *error = "recurrent state byte size overflow: " + state.output;
+      }
+      return false;
+    }
+    const size_t bytes = static_cast<size_t>(elements) * elementSize;
+    if (bytes == 0) continue;
+
+    auto* sourceData = source->dataBuffer();
+    auto* destinationData = destination->dataBuffer();
+    if (sourceData == nullptr || destinationData == nullptr) {
+      if (error != nullptr) {
+        *error = "recurrent state has no DataBuffer: " + state.output;
+      }
+      return false;
+    }
+    if (destination->buffer() == nullptr) {
+      destinationData->allocatePrimary();
+    }
+    void* sourceBuffer = source->buffer();
+    void* destinationBuffer = destination->buffer();
+    if (sourceBuffer == nullptr || destinationBuffer == nullptr) {
+      if (error != nullptr) {
+        *error = "recurrent state has no host buffer: " + state.output;
+      }
+      return false;
+    }
+    if (sourceData->getLenInBytes() < bytes ||
+        destinationData->getLenInBytes() < bytes) {
+      if (error != nullptr) {
+        *error = "recurrent state DataBuffer is smaller than its shape: " +
+                 state.output;
+      }
+      return false;
+    }
+    jobs.push_back({sourceBuffer, destinationBuffer, bytes, destination});
+    totalBytes += bytes;
+  }
+
+  if (jobs.empty()) return true;
+
+  bool copiedInParallel = false;
+  if (jobs.size() > 1 && totalBytes >= 65536) {
+    struct FeedbackCopyCtx {
+      const CopyJob* jobs;
+      size_t count;
+      std::atomic<size_t> nextIndex;
+    } ctx{jobs.data(), jobs.size(), {0}};
+    auto worker = +[](int /*tid*/, void* raw) {
+      auto* c = static_cast<FeedbackCopyCtx*>(raw);
+      for (;;) {
+        const size_t idx = c->nextIndex.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= c->count) break;
+        const auto& job = c->jobs[idx];
+        std::memcpy(job.dst, job.src, job.bytes);
+      }
+    };
+    const int numTasks = static_cast<int>(std::min<size_t>(jobs.size(), 5));
+    copiedInParallel = sd::detail::tryRunCpuDecodeSpinTasks(numTasks, worker, &ctx);
+  }
+  if (!copiedInParallel) {
+    for (const auto& job : jobs) {
+      std::memcpy(job.dst, job.src, job.bytes);
+    }
+  }
+  for (const auto& job : jobs) {
+    job.destination->tickWriteHost();
   }
   return true;
 }

@@ -38,6 +38,9 @@
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace sd {
 namespace detail {
@@ -87,6 +90,12 @@ static SD_INLINE AccT gdrMul(AccT a, AccT b) {
         asm("" : "+x"(r));
         return r;
     }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a * b;
+        asm("" : "+w"(r));
+        return r;
+    }
 #endif
     return reproducible::multiply<AccT>(a, b);
 }
@@ -99,6 +108,12 @@ static SD_INLINE AccT gdrAdd(AccT a, AccT b) {
         asm("" : "+x"(r));
         return r;
     }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a + b;
+        asm("" : "+w"(r));
+        return r;
+    }
 #endif
     return reproducible::add<AccT>(a, b);
 }
@@ -109,6 +124,12 @@ static SD_INLINE AccT gdrSub(AccT a, AccT b) {
     if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
         AccT r = a - b;
         asm("" : "+x"(r));
+        return r;
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value || std::is_same<AccT, double>::value) {
+        AccT r = a - b;
+        asm("" : "+w"(r));
         return r;
     }
 #endif
@@ -147,6 +168,37 @@ static SD_INLINE AccT gatedDeltaReproducibleDot(
                 __m128 s = _mm_add_ps(evens, odds);
                 asm("" : "+x"(s));
                 _mm_store_ps(partials + i, s);
+            }
+            for (; i < pairs; ++i) {
+                partials[i] = gdrAdd<float>(partials[i * 2], partials[i * 2 + 1]);
+            }
+            if ((active & 1) != 0) {
+                partials[pairs] = partials[active - 1];
+            }
+            active = pairs + (active & 1);
+        }
+        return active == 0 ? 0.0f : partials[0];
+    }
+#elif defined(__aarch64__)
+    if constexpr (std::is_same<AccT, float>::value) {
+        int index = 0;
+        for (; index + 4 <= length; index += 4) {
+            float32x4_t p = vmulq_f32(vld1q_f32(left + index), vld1q_f32(right + index));
+            asm("" : "+w"(p));
+            vst1q_f32(partials + index, p);
+        }
+        for (; index < length; ++index) {
+            partials[index] = gdrMul<float>(left[index], right[index]);
+        }
+        int active = length;
+        while (active > 1) {
+            const int pairs = active / 2;
+            int i = 0;
+            for (; i + 4 <= pairs; i += 4) {
+                float32x4x2_t v = vld2q_f32(partials + i * 2);
+                float32x4_t s = vaddq_f32(v.val[0], v.val[1]);
+                asm("" : "+w"(s));
+                vst1q_f32(partials + i, s);
             }
             for (; i < pairs; ++i) {
                 partials[i] = gdrAdd<float>(partials[i * 2], partials[i * 2 + 1]);
@@ -1331,6 +1383,394 @@ static void gatedDeltaRuleAvx2Tiled_(LongType B, LongType L, LongType H, LongTyp
 }
 #endif
 
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+static SD_INLINE float32x4_t gdrNeonPairwiseDot1(const float32x4_t* sTile, const float* vec, LongType D_k) {
+    alignas(16) float32x4_t partials[(GDR_MAX_HEAD_DIM + 1) / 2];
+    const int pairs0 = static_cast<int>(D_k / 2);
+    for (int i = 0; i < pairs0; ++i) {
+        float32x4_t p0 = vmulq_f32(sTile[i * 2], vdupq_n_f32(vec[i * 2]));
+        float32x4_t p1 = vmulq_f32(sTile[i * 2 + 1], vdupq_n_f32(vec[i * 2 + 1]));
+        asm("" : "+w"(p0), "+w"(p1));
+        float32x4_t s = vaddq_f32(p0, p1);
+        asm("" : "+w"(s));
+        partials[i] = s;
+    }
+    if ((D_k & 1) != 0) {
+        float32x4_t plast = vmulq_f32(sTile[D_k - 1], vdupq_n_f32(vec[D_k - 1]));
+        asm("" : "+w"(plast));
+        partials[pairs0] = plast;
+    }
+    int active = pairs0 + static_cast<int>(D_k & 1);
+    while (active > 1) {
+        const int pairs = active / 2;
+        for (int i = 0; i < pairs; ++i) {
+            float32x4_t s = vaddq_f32(partials[i * 2], partials[i * 2 + 1]);
+            asm("" : "+w"(s));
+            partials[i] = s;
+        }
+        if ((active & 1) != 0) {
+            partials[pairs] = partials[active - 1];
+        }
+        active = pairs + (active & 1);
+    }
+    return active == 0 ? vdupq_n_f32(0.0f) : partials[0];
+}
+
+static SD_INLINE void gdrNeonPairwiseDot4(const float32x4_t* s0, const float32x4_t* s1,
+                                          const float32x4_t* s2, const float32x4_t* s3,
+                                          const float* vec, LongType D_k,
+                                          float32x4_t& out0, float32x4_t& out1,
+                                          float32x4_t& out2, float32x4_t& out3) {
+    alignas(16) float32x4_t pA[(GDR_MAX_HEAD_DIM + 1) / 2];
+    alignas(16) float32x4_t pB[(GDR_MAX_HEAD_DIM + 1) / 2];
+    alignas(16) float32x4_t pC[(GDR_MAX_HEAD_DIM + 1) / 2];
+    alignas(16) float32x4_t pD[(GDR_MAX_HEAD_DIM + 1) / 2];
+    const int pairs0 = static_cast<int>(D_k / 2);
+    for (int i = 0; i < pairs0; ++i) {
+        const float32x4_t v0 = vdupq_n_f32(vec[i * 2]);
+        const float32x4_t v1 = vdupq_n_f32(vec[i * 2 + 1]);
+        float32x4_t a0 = vmulq_f32(s0[i * 2], v0), a1 = vmulq_f32(s0[i * 2 + 1], v1);
+        float32x4_t b0 = vmulq_f32(s1[i * 2], v0), b1 = vmulq_f32(s1[i * 2 + 1], v1);
+        float32x4_t c0 = vmulq_f32(s2[i * 2], v0), c1 = vmulq_f32(s2[i * 2 + 1], v1);
+        float32x4_t d0 = vmulq_f32(s3[i * 2], v0), d1 = vmulq_f32(s3[i * 2 + 1], v1);
+        asm("" : "+w"(a0), "+w"(a1), "+w"(b0), "+w"(b1), "+w"(c0), "+w"(c1), "+w"(d0), "+w"(d1));
+        float32x4_t sa = vaddq_f32(a0, a1);
+        float32x4_t sb = vaddq_f32(b0, b1);
+        float32x4_t sc = vaddq_f32(c0, c1);
+        float32x4_t sd = vaddq_f32(d0, d1);
+        asm("" : "+w"(sa), "+w"(sb), "+w"(sc), "+w"(sd));
+        pA[i] = sa;
+        pB[i] = sb;
+        pC[i] = sc;
+        pD[i] = sd;
+    }
+    if ((D_k & 1) != 0) {
+        const float32x4_t vl = vdupq_n_f32(vec[D_k - 1]);
+        float32x4_t al = vmulq_f32(s0[D_k - 1], vl);
+        float32x4_t bl = vmulq_f32(s1[D_k - 1], vl);
+        float32x4_t cl = vmulq_f32(s2[D_k - 1], vl);
+        float32x4_t dl = vmulq_f32(s3[D_k - 1], vl);
+        asm("" : "+w"(al), "+w"(bl), "+w"(cl), "+w"(dl));
+        pA[pairs0] = al;
+        pB[pairs0] = bl;
+        pC[pairs0] = cl;
+        pD[pairs0] = dl;
+    }
+    int active = pairs0 + static_cast<int>(D_k & 1);
+    while (active > 1) {
+        const int pairs = active / 2;
+        for (int i = 0; i < pairs; ++i) {
+            float32x4_t sa = vaddq_f32(pA[i * 2], pA[i * 2 + 1]);
+            float32x4_t sb = vaddq_f32(pB[i * 2], pB[i * 2 + 1]);
+            float32x4_t sc = vaddq_f32(pC[i * 2], pC[i * 2 + 1]);
+            float32x4_t sd = vaddq_f32(pD[i * 2], pD[i * 2 + 1]);
+            asm("" : "+w"(sa), "+w"(sb), "+w"(sc), "+w"(sd));
+            pA[i] = sa;
+            pB[i] = sb;
+            pC[i] = sc;
+            pD[i] = sd;
+        }
+        if ((active & 1) != 0) {
+            pA[pairs] = pA[active - 1];
+            pB[pairs] = pB[active - 1];
+            pC[pairs] = pC[active - 1];
+            pD[pairs] = pD[active - 1];
+        }
+        active = pairs + (active & 1);
+    }
+    if (active == 0) {
+        out0 = out1 = out2 = out3 = vdupq_n_f32(0.0f);
+    } else {
+        out0 = pA[0];
+        out1 = pB[0];
+        out2 = pC[0];
+        out3 = pD[0];
+    }
+}
+
+static void gatedDeltaRuleNeonSingleStepRange_(
+    LongType startHead, LongType stopHead,
+    LongType H, LongType qkGroup, LongType D_k, LongType D_v, LongType effectiveLen,
+    const float* qBuf, const float* kBuf, const float* vBuf,
+    const float* betaBuf, const float* gateBuf,
+    const float* dtBiasBuf, LongType dtBiasS0,
+    const float* ssmABuf, LongType ssmAS0,
+    const float* sInBuf, float* outBuf, float* stateOutBuf,
+    LongType qS0, LongType qS2, LongType qS3,
+    LongType kS0, LongType kS2, LongType kS3,
+    LongType vS0, LongType vS2,
+    LongType bS0, LongType bS2,
+    LongType gS0, LongType gS2,
+    LongType oS0, LongType oS2,
+    LongType sS0, LongType sS1, LongType sS2,
+    LongType siS0, LongType siS1, LongType siS2) {
+    const bool updateState = effectiveLen > 0;
+    const bool inPlaceSameLayout =
+        (sInBuf == stateOutBuf) && (siS0 == sS0) && (siS1 == sS1) && (siS2 == sS2);
+
+    alignas(16) float32x4_t sTile0[GDR_MAX_HEAD_DIM];
+    alignas(16) float32x4_t sTile1[GDR_MAX_HEAD_DIM];
+    alignas(16) float32x4_t sTile2[GDR_MAX_HEAD_DIM];
+    alignas(16) float32x4_t sTile3[GDR_MAX_HEAD_DIM];
+    alignas(16) float kLocal[GDR_MAX_HEAD_DIM];
+    alignas(16) float qLocal[GDR_MAX_HEAD_DIM];
+    alignas(16) float sCol[GDR_MAX_HEAD_DIM];
+
+    for (LongType bh = startHead; bh < stopHead; ++bh) {
+        const LongType b = bh / H;
+        const LongType h = bh % H;
+        const LongType qkHead = h / qkGroup;
+
+        const float* inHead = sInBuf != nullptr ? (sInBuf + b * siS0 + h * siS1) : nullptr;
+        float* outHead = stateOutBuf + b * sS0 + h * sS1;
+        const float* vRow = vBuf + b * vS0 + h * vS2;
+        float* outRow = outBuf + b * oS0 + h * oS2;
+
+        const LongType qBase = b * qS0 + qkHead * qS2;
+        if (qS3 == 1) {
+            std::memcpy(qLocal, qBuf + qBase, static_cast<size_t>(D_k) * sizeof(float));
+        } else {
+            for (LongType dk = 0; dk < D_k; ++dk) qLocal[dk] = qBuf[qBase + dk * qS3];
+        }
+
+        float expGate = 1.0f;
+        float betaValue = 0.0f;
+        if (updateState) {
+            expGate = reproducible::exp<float>(gatedDeltaLoadGateCpu<float, float>(
+                gateBuf, b * gS0 + h * gS2, dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0, h));
+            betaValue = gatedDeltaLoadBetaCpu<float, float>(
+                betaBuf, b * bS0 + h * bS2, ssmABuf != nullptr);
+            const LongType kBase = b * kS0 + qkHead * kS2;
+            if (kS3 == 1) {
+                std::memcpy(kLocal, kBuf + kBase, static_cast<size_t>(D_k) * sizeof(float));
+            } else {
+                for (LongType dk = 0; dk < D_k; ++dk) kLocal[dk] = kBuf[kBase + dk * kS3];
+            }
+        }
+        const float32x4_t vExp = vdupq_n_f32(expGate);
+        const float32x4_t vBeta = vdupq_n_f32(betaValue);
+
+        LongType dv0 = 0;
+        for (; dv0 + 16 <= D_v; dv0 += 16) {
+            if (inHead != nullptr) {
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    if (dk + 2 < D_k) {
+                        __builtin_prefetch(inHead + (dk + 2) * siS2 + dv0, 0, 1);
+                    }
+                    const float* row = inHead + dk * siS2 + dv0;
+                    sTile0[dk] = vld1q_f32(row);
+                    sTile1[dk] = vld1q_f32(row + 4);
+                    sTile2[dk] = vld1q_f32(row + 8);
+                    sTile3[dk] = vld1q_f32(row + 12);
+                }
+            } else {
+                const float32x4_t zero = vdupq_n_f32(0.0f);
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    sTile0[dk] = zero;
+                    sTile1[dk] = zero;
+                    sTile2[dk] = zero;
+                    sTile3[dk] = zero;
+                }
+            }
+
+            if (updateState) {
+                float32x4_t p0, p1, p2, p3;
+                gdrNeonPairwiseDot4(sTile0, sTile1, sTile2, sTile3, kLocal, D_k, p0, p1, p2, p3);
+                float32x4_t dp0 = vmulq_f32(vExp, p0), dp1 = vmulq_f32(vExp, p1);
+                float32x4_t dp2 = vmulq_f32(vExp, p2), dp3 = vmulq_f32(vExp, p3);
+                asm("" : "+w"(dp0), "+w"(dp1), "+w"(dp2), "+w"(dp3));
+                float32x4_t dl0 = vsubq_f32(vld1q_f32(vRow + dv0), dp0);
+                float32x4_t dl1 = vsubq_f32(vld1q_f32(vRow + dv0 + 4), dp1);
+                float32x4_t dl2 = vsubq_f32(vld1q_f32(vRow + dv0 + 8), dp2);
+                float32x4_t dl3 = vsubq_f32(vld1q_f32(vRow + dv0 + 12), dp3);
+                asm("" : "+w"(dl0), "+w"(dl1), "+w"(dl2), "+w"(dl3));
+                float32x4_t bd0 = vmulq_f32(vBeta, dl0), bd1 = vmulq_f32(vBeta, dl1);
+                float32x4_t bd2 = vmulq_f32(vBeta, dl2), bd3 = vmulq_f32(vBeta, dl3);
+                asm("" : "+w"(bd0), "+w"(bd1), "+w"(bd2), "+w"(bd3));
+
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    const float32x4_t vk = vdupq_n_f32(kLocal[dk]);
+                    float32x4_t ds0 = vmulq_f32(vExp, sTile0[dk]), us0 = vmulq_f32(bd0, vk);
+                    float32x4_t ds1 = vmulq_f32(vExp, sTile1[dk]), us1 = vmulq_f32(bd1, vk);
+                    float32x4_t ds2 = vmulq_f32(vExp, sTile2[dk]), us2 = vmulq_f32(bd2, vk);
+                    float32x4_t ds3 = vmulq_f32(vExp, sTile3[dk]), us3 = vmulq_f32(bd3, vk);
+                    asm("" : "+w"(ds0), "+w"(us0), "+w"(ds1), "+w"(us1),
+                             "+w"(ds2), "+w"(us2), "+w"(ds3), "+w"(us3));
+                    float32x4_t ns0 = vaddq_f32(ds0, us0);
+                    float32x4_t ns1 = vaddq_f32(ds1, us1);
+                    float32x4_t ns2 = vaddq_f32(ds2, us2);
+                    float32x4_t ns3 = vaddq_f32(ds3, us3);
+                    asm("" : "+w"(ns0), "+w"(ns1), "+w"(ns2), "+w"(ns3));
+                    sTile0[dk] = ns0;
+                    sTile1[dk] = ns1;
+                    sTile2[dk] = ns2;
+                    sTile3[dk] = ns3;
+                    float* dst = outHead + dk * sS2 + dv0;
+                    vst1q_f32(dst, ns0);
+                    vst1q_f32(dst + 4, ns1);
+                    vst1q_f32(dst + 8, ns2);
+                    vst1q_f32(dst + 12, ns3);
+                }
+            } else if (!inPlaceSameLayout) {
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    float* dst = outHead + dk * sS2 + dv0;
+                    vst1q_f32(dst, sTile0[dk]);
+                    vst1q_f32(dst + 4, sTile1[dk]);
+                    vst1q_f32(dst + 8, sTile2[dk]);
+                    vst1q_f32(dst + 12, sTile3[dk]);
+                }
+            }
+
+            float32x4_t o0, o1, o2, o3;
+            gdrNeonPairwiseDot4(sTile0, sTile1, sTile2, sTile3, qLocal, D_k, o0, o1, o2, o3);
+            vst1q_f32(outRow + dv0, o0);
+            vst1q_f32(outRow + dv0 + 4, o1);
+            vst1q_f32(outRow + dv0 + 8, o2);
+            vst1q_f32(outRow + dv0 + 12, o3);
+        }
+
+        for (; dv0 + 4 <= D_v; dv0 += 4) {
+            if (inHead != nullptr) {
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    sTile0[dk] = vld1q_f32(inHead + dk * siS2 + dv0);
+                }
+            } else {
+                const float32x4_t zero = vdupq_n_f32(0.0f);
+                for (LongType dk = 0; dk < D_k; ++dk) sTile0[dk] = zero;
+            }
+            if (updateState) {
+                float32x4_t p0 = gdrNeonPairwiseDot1(sTile0, kLocal, D_k);
+                float32x4_t dp0 = vmulq_f32(vExp, p0);
+                asm("" : "+w"(dp0));
+                float32x4_t dl0 = vsubq_f32(vld1q_f32(vRow + dv0), dp0);
+                asm("" : "+w"(dl0));
+                float32x4_t bd0 = vmulq_f32(vBeta, dl0);
+                asm("" : "+w"(bd0));
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    const float32x4_t vk = vdupq_n_f32(kLocal[dk]);
+                    float32x4_t ds0 = vmulq_f32(vExp, sTile0[dk]);
+                    float32x4_t us0 = vmulq_f32(bd0, vk);
+                    asm("" : "+w"(ds0), "+w"(us0));
+                    float32x4_t ns0 = vaddq_f32(ds0, us0);
+                    asm("" : "+w"(ns0));
+                    sTile0[dk] = ns0;
+                    vst1q_f32(outHead + dk * sS2 + dv0, ns0);
+                }
+            } else if (!inPlaceSameLayout) {
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    vst1q_f32(outHead + dk * sS2 + dv0, sTile0[dk]);
+                }
+            }
+            vst1q_f32(outRow + dv0, gdrNeonPairwiseDot1(sTile0, qLocal, D_k));
+        }
+
+        for (; dv0 < D_v; ++dv0) {
+            if (inHead != nullptr) {
+                for (LongType dk = 0; dk < D_k; ++dk) sCol[dk] = inHead[dk * siS2 + dv0];
+            } else {
+                std::memset(sCol, 0, static_cast<size_t>(D_k) * sizeof(float));
+            }
+            if (updateState) {
+                const float pred = gatedDeltaReproducibleDot<float>(sCol, kLocal, static_cast<int>(D_k));
+                const float bd = gdrMul<float>(betaValue, gdrSub<float>(vRow[dv0], gdrMul<float>(expGate, pred)));
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    sCol[dk] = gdrAdd<float>(gdrMul<float>(expGate, sCol[dk]), gdrMul<float>(bd, kLocal[dk]));
+                    outHead[dk * sS2 + dv0] = sCol[dk];
+                }
+            } else if (!inPlaceSameLayout) {
+                for (LongType dk = 0; dk < D_k; ++dk) {
+                    outHead[dk * sS2 + dv0] = sCol[dk];
+                }
+            }
+            outRow[dv0] = gatedDeltaReproducibleDot<float>(sCol, qLocal, static_cast<int>(D_k));
+        }
+    }
+}
+
+static void gatedDeltaRuleNeonSingleStep_(
+    LongType B, LongType H, LongType qkGroup, LongType D_k, LongType D_v, LongType effectiveLen,
+    const float* qBuf, const float* kBuf, const float* vBuf,
+    const float* betaBuf, const float* gateBuf,
+    const float* dtBiasBuf, LongType dtBiasS0,
+    const float* ssmABuf, LongType ssmAS0,
+    const float* sInBuf, float* outBuf, float* stateOutBuf,
+    LongType qS0, LongType qS2, LongType qS3,
+    LongType kS0, LongType kS2, LongType kS3,
+    LongType vS0, LongType vS2,
+    LongType bS0, LongType bS2,
+    LongType gS0, LongType gS2,
+    LongType oS0, LongType oS2,
+    LongType sS0, LongType sS1, LongType sS2,
+    LongType siS0, LongType siS1, LongType siS2) {
+    const LongType totalHeads = B * H;
+    const LongType maxThreads = static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads());
+    if (totalHeads >= 2 && maxThreads >= 2) {
+        struct GdrNeonSpinCtx {
+            LongType H, qkGroup, D_k, D_v, effectiveLen;
+            const float* qBuf;
+            const float* kBuf;
+            const float* vBuf;
+            const float* betaBuf;
+            const float* gateBuf;
+            const float* dtBiasBuf;
+            LongType dtBiasS0;
+            const float* ssmABuf;
+            LongType ssmAS0;
+            const float* sInBuf;
+            float* outBuf;
+            float* stateOutBuf;
+            LongType qS0, qS2, qS3, kS0, kS2, kS3, vS0, vS2;
+            LongType bS0, bS2, gS0, gS2, oS0, oS2;
+            LongType sS0, sS1, sS2, siS0, siS1, siS2;
+            LongType totalHeads;
+            int numTasks;
+        };
+        const int numTasks = static_cast<int>(std::min<LongType>(std::min<LongType>(8, maxThreads), totalHeads));
+        GdrNeonSpinCtx ctx{H, qkGroup, D_k, D_v, effectiveLen,
+                           qBuf, kBuf, vBuf, betaBuf, gateBuf,
+                           dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+                           sInBuf, outBuf, stateOutBuf,
+                           qS0, qS2, qS3, kS0, kS2, kS3, vS0, vS2,
+                           bS0, bS2, gS0, gS2, oS0, oS2,
+                           sS0, sS1, sS2, siS0, siS1, siS2,
+                           totalHeads, numTasks};
+        auto spinFn = +[](int taskId, void* raw) {
+            const auto* c = static_cast<const GdrNeonSpinCtx*>(raw);
+            const LongType base = c->totalHeads / c->numTasks;
+            const LongType rem = c->totalHeads % c->numTasks;
+            const LongType h0 = taskId * base + (taskId < rem ? taskId : rem);
+            const LongType h1 = h0 + base + (taskId < rem ? 1 : 0);
+            if (h0 < h1) {
+                gatedDeltaRuleNeonSingleStepRange_(
+                    h0, h1, c->H, c->qkGroup, c->D_k, c->D_v, c->effectiveLen,
+                    c->qBuf, c->kBuf, c->vBuf, c->betaBuf, c->gateBuf,
+                    c->dtBiasBuf, c->dtBiasS0, c->ssmABuf, c->ssmAS0,
+                    c->sInBuf, c->outBuf, c->stateOutBuf,
+                    c->qS0, c->qS2, c->qS3, c->kS0, c->kS2, c->kS3,
+                    c->vS0, c->vS2, c->bS0, c->bS2, c->gS0, c->gS2,
+                    c->oS0, c->oS2, c->sS0, c->sS1, c->sS2,
+                    c->siS0, c->siS1, c->siS2);
+            }
+        };
+        if (sd::detail::tryRunCpuDecodeSpinTasks(numTasks, spinFn, &ctx)) {
+            return;
+        }
+    }
+    auto func = PRAGMA_THREADS_FOR {
+        gatedDeltaRuleNeonSingleStepRange_(
+            start, stop, H, qkGroup, D_k, D_v, effectiveLen,
+            qBuf, kBuf, vBuf, betaBuf, gateBuf,
+            dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+            sInBuf, outBuf, stateOutBuf,
+            qS0, qS2, qS3, kS0, kS2, kS3, vS0, vS2,
+            bS0, bS2, gS0, gS2, oS0, oS2,
+            sS0, sS1, sS2, siS0, siS1, siS2);
+    };
+    const LongType targetThreads = std::max<LongType>(1, std::min<LongType>(std::min<LongType>(8, maxThreads), totalHeads));
+    samediff::Threads::parallel_tad(func, 0, totalHeads, 1, targetThreads);
+}
+#endif
+
 template <typename T>
 static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDArray* V,
                              NDArray* beta, NDArray* gate, NDArray* stateIn,
@@ -1400,6 +1840,21 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
                                      vS0, vS1, vS2, bS0, bS1, bS2, gS0, gS1, gS2,
                                      oS0, oS1, oS2, sS0, sS1, sS2, siS0, siS1, siS2,
                                      pS0, pS1, pS2, pS3);
+            return;
+        }
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
+    if constexpr (std::is_same<T, float>::value) {
+        if (L == 1 && prefixBuf == nullptr && D_k <= GDR_MAX_HEAD_DIM &&
+            vS3 == 1 && oS3 == 1 && sS3 == 1 && (sInBuf == nullptr || siS3 == 1)) {
+            gatedDeltaRuleNeonSingleStep_(B, H, qkGroup, D_k, D_v, effectiveLen,
+                                          qBuf, kBuf, vBuf, betaBuf, gateBuf,
+                                          dtBiasBuf, dtBiasS0, ssmABuf, ssmAS0,
+                                          sInBuf, outBuf, stateOutBuf,
+                                          qS0, qS2, qS3, kS0, kS2, kS3,
+                                          vS0, vS2, bS0, bS2, gS0, gS2,
+                                          oS0, oS2, sS0, sS1, sS2,
+                                          siS0, siS1, siS2);
             return;
         }
     }
@@ -1482,6 +1937,24 @@ static void gatedDeltaRule_(LaunchContext* context, NDArray* Q, NDArray* K, NDAr
                                 __m128 nextS = _mm_add_ps(dS, uS);
                                 asm("" : "+x"(nextS));
                                 _mm_storeu_ps(sRow + dk, nextS);
+                            }
+                            for (; dk < D_k; ++dk) {
+                                sRow[dk] = gdrAdd<float>(gdrMul<float>(expGate, sRow[dk]),
+                                                         gdrMul<float>(betaDelta, kLocal[dk]));
+                            }
+                        } else
+#elif defined(__aarch64__)
+                        if constexpr (std::is_same<AccT, float>::value) {
+                            const float32x4_t vExp = vdupq_n_f32(expGate);
+                            const float32x4_t vBd = vdupq_n_f32(betaDelta);
+                            LongType dk = 0;
+                            for (; dk + 4 <= D_k; dk += 4) {
+                                float32x4_t dS = vmulq_f32(vExp, vld1q_f32(sRow + dk));
+                                float32x4_t uS = vmulq_f32(vBd, vld1q_f32(kLocal + dk));
+                                asm("" : "+w"(dS), "+w"(uS));
+                                float32x4_t nextS = vaddq_f32(dS, uS);
+                                asm("" : "+w"(nextS));
+                                vst1q_f32(sRow + dk, nextS);
                             }
                             for (; dk < D_k; ++dk) {
                                 sRow[dk] = gdrAdd<float>(gdrMul<float>(expGate, sRow[dk]),

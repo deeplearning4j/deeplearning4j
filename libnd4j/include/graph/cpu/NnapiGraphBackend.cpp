@@ -56,6 +56,9 @@
 
 #include <android/NeuralNetworks.h>
 #include <sys/system_properties.h>
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -85,6 +88,23 @@ static int getAndroidApiLevel() {
   __system_property_get("ro.build.version.sdk", value);
   return atoi(value);
 }
+
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+static int createAndroidSharedMemoryFd(const char* name, size_t size) {
+  using ASharedMemoryCreateFn = int (*)(const char*, size_t);
+  static ASharedMemoryCreateFn createFn = nullptr;
+  static std::once_flag resolveOnce;
+  std::call_once(resolveOnce, []() {
+    void* handle = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+    if (handle != nullptr) {
+      createFn = reinterpret_cast<ASharedMemoryCreateFn>(
+          dlsym(handle, "ASharedMemory_create"));
+    }
+  });
+  if (createFn == nullptr) return -1;
+  return createFn(name, size);
+}
+#endif
 
 static const char* nnapiStatusName(int status) {
   switch (status) {
@@ -2089,9 +2109,12 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     return true;
   };
 
-  if (!compiled->matchesArguments(slots))
-    return nnapiFailure(startSlot, endSlot, executionDevice,
-                        "NNAPI live arguments differ from the central compilation descriptor");
+  if (!seg.exec.segPhase.isSealed() || seg.exec.needsArgRefresh() ||
+      seg.exec.needsRuntimeValueRefresh()) {
+    if (!compiled->matchesArguments(slots))
+      return nnapiFailure(startSlot, endSlot, executionDevice,
+                          "NNAPI live arguments differ from the central compilation descriptor");
+  }
 
   auto recordOutputTargetIdentity = [&](const char* stage, uint32_t outputIndex,
                                         int sourceSlot, NDArray* array) {
@@ -2190,9 +2213,25 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     compiled->outputStaging.resize(compiled->outputMappings.size());
   }
 
-  std::vector<const void*> boundInputPtrs(totalInputCount, nullptr);
-  std::vector<size_t> boundInputSizes(totalInputCount, 0);
+  auto& boundInputPtrs = compiled->scratchBoundInputPtrs;
+  auto& boundInputSizes = compiled->scratchBoundInputSizes;
+  boundInputPtrs.assign(totalInputCount, nullptr);
+  boundInputSizes.assign(totalInputCount, 0);
   bool anyStagingBufferReallocated = false;
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+  bool arenaEligible = (apiLevel_ >= 29 && !verifyOutputGuards && compiled->runtimeBindings.empty());
+  bool arenaSizeMismatch = false;
+  struct DeferredArenaRelease {
+    CompiledModel* model = nullptr;
+    bool* mismatch = nullptr;
+    ~DeferredArenaRelease() {
+      if (model != nullptr && mismatch != nullptr && *mismatch && model->sharedArena.valid) {
+        model->sharedArena.release();
+        model->sharedArena.initAttempted = true;
+      }
+    }
+  } deferredArenaRelease{compiled, &arenaSizeMismatch};
+#endif
 
   // ADR-0145 host-staged index/bound checks (gather/scatter checkIndices
   // whose index is EXTERNAL_INPUT/FROZEN_CONSTANT; DEVICE_PRODUCED declined
@@ -2208,6 +2247,22 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   // Preferred alignment/padding is queried once per compiled segment.
   auto prepareInput = [&](uint32_t idx, int sourceSlot, const void* buffer, size_t bufferSize) -> bool {
     auto& staging = compiled->inputStaging[idx];
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    if (arenaEligible && compiled->sharedArena.valid &&
+        idx < compiled->sharedArena.inputOffsets.size()) {
+      if (bufferSize == compiled->sharedArena.inputRawBytes[idx]) {
+        uint8_t* dst = compiled->sharedArena.mapped + compiled->sharedArena.inputOffsets[idx];
+        if (bufferSize > 0) {
+          std::memcpy(dst, buffer, bufferSize);
+        }
+        boundInputPtrs[idx] = dst;
+        boundInputSizes[idx] = compiled->sharedArena.inputBoundBytes[idx];
+        return true;
+      }
+      arenaSizeMismatch = true;
+    }
+#endif
+    const size_t rawInputBytes = bufferSize;
 #if defined(__ANDROID_API__) && __ANDROID_API__ >= 31
     if (usePreferredBufferLayout) {
       if (!staging.layoutQueried) {
@@ -2261,8 +2316,14 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
                  startSlot, endSlot, idx, sourceSlot, bufferSize, boundBytes, preferredAlignment, preferredPadding);
         buffer = staging.data();
         bufferSize = boundBytes;
+      } else {
+        staging.rawBytes = rawInputBytes;
       }
+    } else {
+      staging.rawBytes = rawInputBytes;
     }
+#else
+    staging.rawBytes = rawInputBytes;
 #endif
     boundInputPtrs[idx] = buffer;
     boundInputSizes[idx] = bufferSize;
@@ -2497,6 +2558,15 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     }
 
     const size_t rawBytes = static_cast<size_t>(outputLength) * elementSize;
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    if (arenaEligible && !arenaSizeMismatch && compiled->sharedArena.valid &&
+        idx < compiled->sharedArena.outputOffsets.size()) {
+      if (rawBytes == compiled->sharedArena.outputRawBytes[idx]) {
+        continue;
+      }
+      arenaSizeMismatch = true;
+    }
+#endif
     const size_t paddingMask = static_cast<size_t>(preferredPadding - 1);
     const size_t alignmentSlack = static_cast<size_t>(preferredAlignment - 1);
     if (rawBytes > maxBufferBytes - paddingMask) {
@@ -2571,6 +2641,107 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   }
 #endif
 
+  // Lazily create a single ashmem + ANeuralNetworksMemory arena (API 29+) so
+  // ANeuralNetworksBurst caches the memory handle inside the EdgeTPU HAL across
+  // calls instead of copying raw host pointers through temporary ashmem every step.
+  bool usingSharedArena = false;
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+  if (arenaSizeMismatch) {
+    arenaEligible = false;
+    anyStagingBufferReallocated = true;
+  }
+  if (arenaEligible && !compiled->sharedArena.initAttempted) {
+    compiled->sharedArena.initAttempted = true;
+    const size_t outCount = compiled->outputMappings.size();
+    bool sizesOk = (totalInputCount + outCount) > 0;
+    size_t offset = 0;
+    std::vector<size_t> inOffsets(totalInputCount, 0);
+    std::vector<size_t> inRaw(totalInputCount, 0);
+    std::vector<size_t> inBound(totalInputCount, 0);
+    std::vector<size_t> outOffsets(outCount, 0);
+    std::vector<size_t> outRaw(outCount, 0);
+    std::vector<size_t> outBound(outCount, 0);
+    constexpr size_t kMaxSharedArenaBytes = 256ULL * 1024ULL * 1024ULL;
+    for (size_t i = 0; i < totalInputCount && sizesOk; ++i) {
+      const size_t bound = boundInputSizes[i];
+      if (bound == 0 || boundInputPtrs[i] == nullptr) {
+        sizesOk = false;
+        break;
+      }
+      const size_t align = std::max<size_t>(64, compiled->inputStaging[i].alignment);
+      offset = (offset + align - 1) & ~(align - 1);
+      if (bound > kMaxSharedArenaBytes || offset > kMaxSharedArenaBytes - bound) {
+        sizesOk = false;
+        break;
+      }
+      inOffsets[i] = offset;
+      inRaw[i] = compiled->inputStaging[i].rawBytes;
+      inBound[i] = bound;
+      offset += bound;
+    }
+    for (size_t i = 0; i < outCount && sizesOk; ++i) {
+      const size_t bound = compiled->outputStaging[i].boundBytes;
+      if (bound == 0) {
+        sizesOk = false;
+        break;
+      }
+      const size_t align = std::max<size_t>(64, compiled->outputStaging[i].alignment);
+      offset = (offset + align - 1) & ~(align - 1);
+      if (bound > kMaxSharedArenaBytes || offset > kMaxSharedArenaBytes - bound) {
+        sizesOk = false;
+        break;
+      }
+      outOffsets[i] = offset;
+      outRaw[i] = compiled->outputStaging[i].rawBytes;
+      outBound[i] = bound;
+      offset += bound;
+    }
+    if (sizesOk && offset > 0) {
+      const size_t pageBytes = std::max<size_t>(4096, (offset + 4095) & ~size_t(4095));
+      int fd = createAndroidSharedMemoryFd("nd4j_nnapi_seg", pageBytes);
+      if (fd >= 0) {
+        void* mapped = mmap(nullptr, pageBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped != nullptr && mapped != MAP_FAILED) {
+          ANeuralNetworksMemory* mem = nullptr;
+          const int memStatus = ANeuralNetworksMemory_createFromFd(
+              pageBytes, PROT_READ | PROT_WRITE, fd, 0, &mem);
+          if (memStatus == ANEURALNETWORKS_NO_ERROR && mem != nullptr) {
+            auto& arena = compiled->sharedArena;
+            arena.fd = fd;
+            arena.mapped = static_cast<uint8_t*>(mapped);
+            arena.totalBytes = pageBytes;
+            arena.memory = mem;
+            arena.inputOffsets = std::move(inOffsets);
+            arena.inputRawBytes = std::move(inRaw);
+            arena.inputBoundBytes = std::move(inBound);
+            arena.outputOffsets = std::move(outOffsets);
+            arena.outputRawBytes = std::move(outRaw);
+            arena.outputBoundBytes = std::move(outBound);
+            for (size_t i = 0; i < totalInputCount; ++i) {
+              std::memcpy(arena.mapped + arena.inputOffsets[i],
+                          boundInputPtrs[i], arena.inputBoundBytes[i]);
+            }
+            arena.valid = true;
+            anyStagingBufferReallocated = true;
+            DSP_DIAG(EXECUTE,
+                     "NNAPI_SHARED_ARENA_CREATED seg[%d-%d] bytes=%zu inputs=%zu outputs=%zu",
+                     startSlot, endSlot, pageBytes, totalInputCount, outCount);
+          } else {
+            munmap(mapped, pageBytes);
+            close(fd);
+            DSP_DIAG(EXECUTE,
+                     "NNAPI_SHARED_ARENA_UNAVAILABLE seg[%d-%d] status=%s (%d)",
+                     startSlot, endSlot, nnapiStatusName(memStatus), memStatus);
+          }
+        } else {
+          close(fd);
+        }
+      }
+    }
+  }
+  usingSharedArena = arenaEligible && compiled->sharedArena.valid;
+#endif
+
   // Driver ownership for one-shot fallback executions.
   struct ExecutionOwner {
     ANeuralNetworksExecution* value = nullptr;
@@ -2582,6 +2753,32 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
   } ownedExecution;
 
   auto bindAllOperands = [&](ANeuralNetworksExecution* exec) -> bool {
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    if (usingSharedArena) {
+      const auto& arena = compiled->sharedArena;
+      for (uint32_t idx = 0; idx < totalInputCount; ++idx) {
+        result = ANeuralNetworksExecution_setInputFromMemory(
+            exec, idx, nullptr, arena.memory,
+            arena.inputOffsets[idx], arena.inputBoundBytes[idx]);
+        if (result != ANEURALNETWORKS_NO_ERROR) {
+          DSP_DIAG(EXECUTE, "NnapiGraphBackend: setInputFromMemory failed for idx %u: %s (%d)",
+                   idx, nnapiStatusName(result), result);
+          return false;
+        }
+      }
+      for (uint32_t idx = 0; idx < compiled->outputMappings.size(); ++idx) {
+        result = ANeuralNetworksExecution_setOutputFromMemory(
+            exec, idx, nullptr, arena.memory,
+            arena.outputOffsets[idx], arena.outputBoundBytes[idx]);
+        if (result != ANEURALNETWORKS_NO_ERROR) {
+          DSP_DIAG(EXECUTE, "NnapiGraphBackend: setOutputFromMemory failed for idx %u: %s (%d)",
+                   idx, nnapiStatusName(result), result);
+          return false;
+        }
+      }
+      return true;
+    }
+#endif
     for (uint32_t idx = 0; idx < totalInputCount; ++idx) {
       result = ANeuralNetworksExecution_setInput(
           exec, idx, nullptr, boundInputPtrs[idx], boundInputSizes[idx]);
@@ -2612,12 +2809,13 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       usePreferredBufferLayout &&
       compiled->runtimeBindings.empty() &&
       !compiled->reusableExecutionDisabled &&
-      contiguousInputCopies.empty();
+      (usingSharedArena || contiguousInputCopies.empty());
   if (canUseReusable) {
     if (compiled->reusableExecution != nullptr &&
         (anyStagingBufferReallocated ||
-         compiled->reusableBoundInputPtrs != boundInputPtrs ||
-         compiled->reusableBoundInputSizes != boundInputSizes)) {
+         (!usingSharedArena &&
+          (compiled->reusableBoundInputPtrs != boundInputPtrs ||
+           compiled->reusableBoundInputSizes != boundInputSizes)))) {
       ANeuralNetworksExecution_free(compiled->reusableExecution);
       compiled->reusableExecution = nullptr;
     }
@@ -2633,12 +2831,25 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
           compiled->reusableExecution = reusable;
           compiled->reusableBoundInputPtrs = boundInputPtrs;
           compiled->reusableBoundInputSizes = boundInputSizes;
-          DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_BOUND seg[%d-%d]", startSlot, endSlot);
+          DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_BOUND seg[%d-%d] shared_arena=%d",
+                   startSlot, endSlot, usingSharedArena ? 1 : 0);
         } else {
           ANeuralNetworksExecution_free(reusable);
-          compiled->reusableExecutionDisabled = true;
-          DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_DISABLED seg[%d-%d] status=%s (%d)",
-                   startSlot, endSlot, nnapiStatusName(result), result);
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+          if (usingSharedArena) {
+            compiled->sharedArena.release();
+            compiled->sharedArena.initAttempted = true;
+            usingSharedArena = false;
+            DSP_DIAG(EXECUTE,
+                     "NNAPI_SHARED_ARENA_FALLBACK seg[%d-%d] status=%s (%d)",
+                     startSlot, endSlot, nnapiStatusName(result), result);
+          } else
+#endif
+          {
+            compiled->reusableExecutionDisabled = true;
+            DSP_DIAG(EXECUTE, "NNAPI_REUSABLE_EXECUTION_DISABLED seg[%d-%d] status=%s (%d)",
+                     startSlot, endSlot, nnapiStatusName(result), result);
+          }
         }
       }
     }
@@ -2765,7 +2976,7 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
     recordOutputTargetIdentity("before_copyback", idx, mapping.sourceIndex, arr);
 
     auto& outStaging = compiled->outputStaging[idx];
-    if (outStaging.guarded) {
+    if (!usingSharedArena && outStaging.guarded) {
       const bool prefixGuardIntact = std::all_of(
           outStaging.storage.begin(), outStaging.storage.begin() + outStaging.dataOffset,
           [](uint8_t value) { return value == kNnapiOutputGuardValue; });
@@ -2809,14 +3020,22 @@ Status NnapiGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
               std::to_string(idx) + ", sourceSlot=" +
               std::to_string(mapping.sourceIndex));
     }
-    if (!arr->isEmpty() && outStaging.rawBytes > 0) {
+    uint8_t* outputDataPtr = outStaging.data();
+    size_t outputRawBytes = outStaging.rawBytes;
+#if defined(__ANDROID__) && defined(__ANDROID_API__) && __ANDROID_API__ >= 29
+    if (usingSharedArena) {
+      outputDataPtr = compiled->sharedArena.mapped + compiled->sharedArena.outputOffsets[idx];
+      outputRawBytes = compiled->sharedArena.outputRawBytes[idx];
+    }
+#endif
+    if (!arr->isEmpty() && outputRawBytes > 0) {
       const DataType effectiveStagingType =
           isStorageView(mapping) ? arr->dataType() : mapping.bindingDataType;
       if (arr->dataType() == effectiveStagingType && isDenseCOrder(arr)) {
-        std::memcpy(arr->buffer(), outStaging.data(), outStaging.rawBytes);
+        std::memcpy(arr->buffer(), outputDataPtr, outputRawBytes);
       } else {
         std::vector<LongType> stagingShape = mapping.dimensions;
-        NDArray boundOutput(outStaging.data(), 'c', stagingShape,
+        NDArray boundOutput(outputDataPtr, 'c', stagingShape,
                             effectiveStagingType, arr->getContext(), false);
         boundOutput.tickWriteHost();
         arr->assign(&boundOutput);
