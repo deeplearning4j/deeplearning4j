@@ -86,22 +86,86 @@ class LSTM : PreImportHook {
         val initialC = if (initialCInput != null && layout == 1L)
             sd.permute("${opName}_init_c_dir", initialCInput, 1, 0, 2) else initialCInput
 
+        val resultMap = mutableMapOf<String, List<SDVariable>>()
+        val yName = outputNames.getOrNull(0)
+        val yHName = outputNames.getOrNull(1)
+        val yCName = outputNames.getOrNull(2)
+
+        if (direction == "bidirectional") {
+            // Native bidirectional lstmLayer (T2NS + BIDIR_EXTRA_DIM) executes forward & backward
+            // directions concurrently in a single op and directly emits ONNX shapes
+            // Y [sL, 2, bS, H], Y_h [2, bS, H], Y_c [2, bS, H] with zero stack ops.
+            val wReordered = reorderGates4Axis(sd, w, 1, "${opName}_w")
+            val wx = sd.permute("${opName}_wx", wReordered, 0, 2, 1)
+
+            val rReordered = reorderGates4Axis(sd, r, 1, "${opName}_r")
+            val wr = sd.permute("${opName}_wr", rReordered, 0, 2, 1)
+
+            val bias = if (b != null) {
+                val bHalves = sd.split(b, 2, 1) // Wb [2, 4*H], Rb [2, 4*H]
+                val bSum = bHalves[0].add("${opName}_b_sum", bHalves[1])
+                reorderGates4Axis(sd, bSum, 1, "${opName}_b")
+            } else null
+
+            val wp = if (peepholes != null) {
+                val pGates = sd.split(peepholes, 3, 1) // [2, H] each: [i, o, f]
+                sd.concat("${opName}_wp", 1, pGates[0], pGates[2], pGates[1]) // [i, f, o]
+            } else null
+
+            val config = LSTMLayerConfig.builder()
+                .lstmdataformat(LSTMDataFormat.T2NS)
+                .directionMode(LSTMDirectionMode.BIDIR_EXTRA_DIM)
+                .cellClip(clip)
+                .retFullSequence(true)
+                .retLastH(true)
+                .retLastC(true)
+                .build()
+
+            val weights = LSTMLayerWeights.builder()
+                .weights(wx)
+                .rWeights(wr)
+                .bias(bias)
+                .peepholeWeights(wp)
+                .build()
+
+            val outNames = arrayOf(
+                if (layout == 0L && !yName.isNullOrEmpty()) yName else "${opName}_y_seq_major",
+                if (layout == 0L && !yHName.isNullOrEmpty()) yHName else "${opName}_yh_dir_major",
+                if (layout == 0L && !yCName.isNullOrEmpty()) yCName else "${opName}_yc_dir_major"
+            )
+            val outs = sd.rnn.lstmLayer(outNames, x, initialC, initialH, seqLens, weights, config)
+
+            if (!yName.isNullOrEmpty()) {
+                val y = if (layout == 1L) sd.permute(yName, outs[0], 2, 0, 1, 3) else outs[0]
+                resultMap[yName] = listOf(y)
+            }
+            if (!yHName.isNullOrEmpty()) {
+                val yH = if (layout == 1L) sd.permute(yHName, outs[1], 1, 0, 2) else outs[1]
+                resultMap[yHName] = listOf(yH)
+            }
+            if (!yCName.isNullOrEmpty()) {
+                val yC = if (layout == 1L) sd.permute(yCName, outs[2], 1, 0, 2) else outs[2]
+                resultMap[yCName] = listOf(yC)
+            }
+            return resultMap
+        }
+
         val dirResults = reverseFlags.mapIndexed { d, reverse ->
             val tag = "${opName}_d$d"
             // Slice direction d -> [4*H, I], reorder gates [i, o, f, c] -> [i, f, c, o], transpose -> [I, 4*H]
             val wDir = directionSlice(sd, w, d, numDirections, "${tag}_w_dir")
-            val wReordered = reorderGates4(sd, wDir, "${tag}_w")
+            val wReordered = reorderGates4Axis(sd, wDir, 0, "${tag}_w")
             val wx = sd.permute("${tag}_wx", wReordered, 1, 0)
 
             val rDir = directionSlice(sd, r, d, numDirections, "${tag}_r_dir")
-            val rReordered = reorderGates4(sd, rDir, "${tag}_r")
+            val rReordered = reorderGates4Axis(sd, rDir, 0, "${tag}_r")
             val wr = sd.permute("${tag}_wr", rReordered, 1, 0)
 
             val biasDir = if (b != null) {
                 val bSlice = directionSlice(sd, b, d, numDirections, "${tag}_b_dir") // [8*H]
                 val bHalves = sd.split(bSlice, 2, 0) // Wb [4*H], Rb [4*H]
                 val bSum = bHalves[0].add("${tag}_b_sum", bHalves[1])
-                reorderGates4(sd, bSum, "${tag}_b")
+                reorderGates4Axis(sd, bSum, 0, "${tag}_b")
             } else null
 
             val wpDir = if (peepholes != null) {
@@ -133,9 +197,6 @@ class LSTM : PreImportHook {
             Triple(outs[0], outs[1], outs[2])
         }
 
-        val resultMap = mutableMapOf<String, List<SDVariable>>()
-
-        val yName = outputNames.getOrNull(0)
         if (!yName.isNullOrEmpty()) {
             val ySeqName = if (layout == 1L) "${opName}_y_seq_major" else yName
             val ySeqMajor = if (numDirections == 1) sd.expandDims(ySeqName, dirResults[0].first, 1)
@@ -144,7 +205,6 @@ class LSTM : PreImportHook {
             resultMap[yName] = listOf(y)
         }
 
-        val yHName = outputNames.getOrNull(1)
         if (!yHName.isNullOrEmpty()) {
             val yHDirName = if (layout == 1L) "${opName}_yh_dir_major" else yHName
             val yHDirMajor = if (numDirections == 1) sd.expandDims(yHDirName, dirResults[0].second, 0)
@@ -153,7 +213,6 @@ class LSTM : PreImportHook {
             resultMap[yHName] = listOf(yH)
         }
 
-        val yCName = outputNames.getOrNull(2)
         if (!yCName.isNullOrEmpty()) {
             val yCDirName = if (layout == 1L) "${opName}_yc_dir_major" else yCName
             val yCDirMajor = if (numDirections == 1) sd.expandDims(yCDirName, dirResults[0].third, 0)
@@ -170,9 +229,9 @@ class LSTM : PreImportHook {
         return sd.squeeze(name, slice, 0)
     }
 
-    /** ONNX gate blocks [i; o; f; c] along axis 0 -> native order [i; f; c; o]. */
-    private fun reorderGates4(sd: SameDiff, value: SDVariable, name: String): SDVariable {
-        val gates = sd.split(value, 4, 0)
-        return sd.concat("${name}_ifco", 0, gates[0], gates[2], gates[3], gates[1])
+    /** ONNX gate blocks [i; o; f; c] along {@code axis} -> native order [i; f; c; o]. */
+    private fun reorderGates4Axis(sd: SameDiff, value: SDVariable, axis: Int, name: String): SDVariable {
+        val gates = sd.split(value, 4, axis)
+        return sd.concat("${name}_ifco", axis, gates[0], gates[2], gates[3], gates[1])
     }
 }

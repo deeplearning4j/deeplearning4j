@@ -1126,7 +1126,10 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
                                   int directionMode, NDArray* h, NDArray* hL, NDArray* cL, bool diagLstm,
                                   int dataFormat = 0) {
   if (x == nullptr || Wx == nullptr || Wr == nullptr || h == nullptr) return false;
-  if (directionMode < 0 || directionMode > 3) return false;
+  const bool validFormatDir =
+      ((dataFormat == 0 || dataFormat == 1) && directionMode >= 0 && directionMode <= 3) ||
+      (dataFormat == 3 && directionMode == 4);
+  if (!validFormatDir) return false;
   if (x->dataType() != DataType::FLOAT32 || Wx->dataType() != DataType::FLOAT32 ||
       Wr->dataType() != DataType::FLOAT32 || h->dataType() != DataType::FLOAT32) {
     return false;
@@ -1394,8 +1397,9 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     const float* rfRow = recPtr + nOut;
     const float* rcRow = recPtr + 2 * nOut;
     const float* roRow = recPtr + 3 * nOut;
-    float* hOutRow = (directionMode == 3) ? (hBase + t * 2 * nOut + static_cast<sd::LongType>(d) * nOut)
-                                          : (hBase + t * nOut);
+    float* hOutRow = (directionMode == 3 || directionMode == 4)
+                         ? (hBase + t * 2 * nOut + static_cast<sd::LongType>(d) * nOut)
+                         : (hBase + t * nOut);
     const bool accumulateOut = (directionMode == 2 && d == 1);
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     if (useAvx2Fma) {
@@ -1522,7 +1526,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   const sd::LongType recOps = fourOut * nOut;
   const int decodeCap = std::max(1, std::min(maxThreads, 8));
   const int maxColsSplit = usePackedWr ? static_cast<int>(numTiles) : std::max(1, static_cast<int>(fourOut / 32));
-  const bool runBiParallel = (dirDim == 2 && directionMode == 3);
+  const bool runBiParallel = (dirDim == 2 && (directionMode == 3 || directionMode == 4));
 
   if (runBiParallel) {
     // Run forward & backward directions concurrently in one spin-pool wave per step:
@@ -2114,9 +2118,14 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     if (region.seqLenInput >= 0)
       return "oneDNN LSTM doesn't support an array specifying max time step per batch example";
     const int dataFormat = static_cast<int>(region.dataFormat);
-    if (dataFormat >= 2) return "oneDNN LSTM only supports TNC and NTC data formats";
     const int directionMode = static_cast<int>(region.direction);
-    if (directionMode >= 4) return "oneDNN LSTM doesn't support the bidirectional-extra-output-dimension mode";
+    NDArray* const xCap = inputs.at(static_cast<size_t>(region.xInput));
+    const bool extraDimB1 = (dataFormat == 3 && directionMode == 4 && xCap->rankOf() == 3 && xCap->sizeAt(0) > 0 &&
+                             xCap->sizeAt(1) == 1);
+    if (!extraDimB1) {
+      if (dataFormat >= 2) return "oneDNN LSTM only supports TNC and NTC data formats";
+      if (directionMode >= 4) return "oneDNN LSTM doesn't support the bidirectional-extra-output-dimension mode";
+    }
     if ((region.hLOutput >= 0) != (region.cLOutput >= 0))
       return "oneDNN LSTM requires returning both or neither of last-H and last-C";
     if ((region.hIInput >= 0) != (region.cIInput >= 0))
@@ -2180,8 +2189,8 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     const double cellClip = region.clipValue;  // 0 here, always (capability() declined otherwise)
 
     // evaluate dimensions
-    const sd::LongType sL = x->sizeAt(dataFormat);
-    const sd::LongType bS = dataFormat == 0 ? x->sizeAt(1) : x->sizeAt(0);
+    const sd::LongType sL = (dataFormat == 1) ? x->sizeAt(1) : x->sizeAt(0);
+    const sd::LongType bS = (dataFormat == 1) ? x->sizeAt(0) : x->sizeAt(1);
     const sd::LongType nIn = x->sizeAt(2);
     const sd::LongType nOut = Wx->sizeAt(-1) / 4;
 
@@ -2242,11 +2251,12 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
                             .c_str());
     }
 
-    // Zero-overhead bS==1 FP32 direct entry: for bS==1, [1, sL, C] (dataFormat==1) and [sL, 1, C]
-    // (dataFormat==0) have the exact same contiguous linear byte layout, so skipping x/h permutes,
-    // b/hI/cI/hL/cL 5D reshapes, and scalar assign() (using AVX2/NEON tiled writeReshapedElements
-    // when x is a permuted [1, sL, C] view from conv1d) eliminates 150-350 us/call on Kokoro's 12 LSTMs.
-    if (bS == 1 && (dataFormat == 0 || dataFormat == 1) && cellClip == 0.0 &&
+    // Zero-overhead bS==1 FP32 direct entry: for bS==1, [1, sL, C] (dataFormat==1), [sL, 1, C]
+    // (dataFormat==0), and [sL, 2, 1, nOut] (dataFormat==3, directionMode==4) have the exact same
+    // contiguous linear byte layout, so skipping x/h permutes, b/hI/cI/hL/cL 5D reshapes, and scalar
+    // assign() eliminates 150-350 us/call on Kokoro's LSTMs.
+    if (bS == 1 && (dataFormat == 0 || dataFormat == 1 || (dataFormat == 3 && directionMode == 4)) &&
+        cellClip == 0.0 &&
         x->dataType() == DataType::FLOAT32 && Wx->dataType() == DataType::FLOAT32 &&
         Wr->dataType() == DataType::FLOAT32 && h->dataType() == DataType::FLOAT32 &&
         lstmIsDenseC(h) && (hL == nullptr || lstmIsDenseC(hL)) && (cL == nullptr || lstmIsDenseC(cL))) {
@@ -2272,7 +2282,9 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
       }
     }
 
-    std::vector<double> params = {static_cast<double>(dataFormat), static_cast<double>(directionMode),
+    const bool extraDimB1 = (dataFormat == 3 && directionMode == 4 && bS == 1);
+    std::vector<double> params = {static_cast<double>(extraDimB1 ? 0 : dataFormat),
+                                 static_cast<double>(extraDimB1 ? 3 : directionMode),
                                  static_cast<double>(cellClip)};
 
     const int dirDim = directionMode < 2 ? 1 : 2;  // number of dimensions, 1 unidirectional, 2 for bidirectional
@@ -2320,7 +2332,7 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     NDArray* cLOut = stageOutputC(cL, cLDenseOwned);
 
     // reshape dense C-order auxiliary arrays in accordance to mkl allowed formats
-    NDArray *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr);
+    NDArray *bR(nullptr), *hIR(nullptr), *cIR(nullptr), *hLR(nullptr), *cLR(nullptr), *hR(nullptr);
 
     std::vector<sd::LongType> shapeTwo = {1, dirDim, 4, nOut};
     if (bIn)
@@ -2333,9 +2345,14 @@ class OneDnnLstmLayerPrimitive final : public kernelspec::StatefulVendorPrimitiv
     if (cIIn) cIR = cIIn->reshape('c', shapeThree, false);
     if (hLOut) hLR = hLOut->reshape('c', shapeThree, false);
     if (cLOut) cLR = cLOut->reshape('c', shapeThree, false);
+    if (extraDimB1 && hOut != nullptr) {
+      std::vector<sd::LongType> shapeH = {sL, 1, 2 * nOut};
+      hR = hOut->reshape('c', shapeH, false);
+    }
 
-    lstmLayerMKLDNN(xIn, wxIn, wrIn, bR, hIR, cIR, params, hOut, hLR, cLR);
+    lstmLayerMKLDNN(xIn, wxIn, wrIn, bR, hIR, cIR, params, hR != nullptr ? hR : hOut, hLR, cLR);
 
+    delete hR;
     delete bR;
     delete hIR;
     delete cIR;
@@ -2380,14 +2397,16 @@ SD_LIB_HIDDEN bool tryRunCpuDirectF32LstmB1(
     NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
     int directionMode, NDArray* h, NDArray* hL, NDArray* cL, int dataFormat) {
   if (x == nullptr || Wx == nullptr || Wr == nullptr || h == nullptr) return false;
-  if (dataFormat != 0 && dataFormat != 1) return false;
-  if (directionMode < 0 || directionMode > 3) return false;
+  const bool validFormatDir =
+      ((dataFormat == 0 || dataFormat == 1) && directionMode >= 0 && directionMode <= 3) ||
+      (dataFormat == 3 && directionMode == 4);
+  if (!validFormatDir) return false;
   if (x->rankOf() != 3 || x->dataType() != DataType::FLOAT32 || Wx->dataType() != DataType::FLOAT32 ||
       Wr->dataType() != DataType::FLOAT32 || h->dataType() != DataType::FLOAT32) {
     return false;
   }
-  const sd::LongType sL = x->sizeAt(dataFormat);
-  const sd::LongType bS = (dataFormat == 0) ? x->sizeAt(1) : x->sizeAt(0);
+  const sd::LongType sL = (dataFormat == 1) ? x->sizeAt(1) : x->sizeAt(0);
+  const sd::LongType bS = (dataFormat == 1) ? x->sizeAt(0) : x->sizeAt(1);
   const sd::LongType nIn = x->sizeAt(2);
   if (bS != 1 || sL <= 0 || nIn <= 0) return false;
   auto isDenseC = [](NDArray* arr) -> bool {

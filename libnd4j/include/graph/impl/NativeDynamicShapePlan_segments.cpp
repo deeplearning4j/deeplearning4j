@@ -7244,8 +7244,10 @@ static bool tryExecuteCpuInlineLstmSlot(
   const LongType gateAct = slot.args.iArgs[2];
   const LongType cellAct = slot.args.iArgs[3];
   const LongType outAct = slot.args.iArgs[4];
-  if ((dataFormat != 0 && dataFormat != 1) || directionMode < 0 || directionMode > 3 ||
-      gateAct != 2 || cellAct != 0 || outAct != 0) {
+  const bool validFormatDir =
+      ((dataFormat == 0 || dataFormat == 1) && directionMode >= 0 && directionMode <= 3) ||
+      (dataFormat == 3 && directionMode == 4);
+  if (!validFormatDir || gateAct != 2 || cellAct != 0 || outAct != 0) {
     return false;
   }
   if (slot.args.tArgs[0] != 0.0) return false;  // cellClip != 0
@@ -7291,8 +7293,8 @@ static bool tryExecuteCpuInlineLstmSlot(
     return false;
   }
 
-  const LongType sL = x->sizeAt(static_cast<int>(dataFormat));
-  const LongType bS = (dataFormat == 0) ? x->sizeAt(1) : x->sizeAt(0);
+  const LongType sL = (dataFormat == 1) ? x->sizeAt(1) : x->sizeAt(0);
+  const LongType bS = (dataFormat == 1) ? x->sizeAt(0) : x->sizeAt(1);
   const LongType nIn = x->sizeAt(2);
   if (bS != 1 || sL <= 0 || nIn <= 0) return false;
   const LongType fourOut = Wx->sizeAt(-1);
@@ -7317,19 +7319,21 @@ static bool tryExecuteCpuInlineLstmSlot(
   }
 
   const LongType hOutC = (directionMode == 3) ? (2 * nOut) : nOut;
-  int outRanks[3] = {3, directionMode < 2 ? 2 : 3, directionMode < 2 ? 2 : 3};
-  LongType outDims[3][3];
-  if (dataFormat == 0) {
-    outDims[0][0] = sL; outDims[0][1] = bS; outDims[0][2] = hOutC;
+  int outRanks[3] = {(directionMode == 4) ? 4 : 3, directionMode < 2 ? 2 : 3, directionMode < 2 ? 2 : 3};
+  LongType outDims[3][4];
+  if (directionMode == 4) {
+    outDims[0][0] = sL; outDims[0][1] = 2; outDims[0][2] = bS; outDims[0][3] = nOut;
+  } else if (dataFormat == 0) {
+    outDims[0][0] = sL; outDims[0][1] = bS; outDims[0][2] = hOutC; outDims[0][3] = 0;
   } else {
-    outDims[0][0] = bS; outDims[0][1] = sL; outDims[0][2] = hOutC;
+    outDims[0][0] = bS; outDims[0][1] = sL; outDims[0][2] = hOutC; outDims[0][3] = 0;
   }
   if (directionMode < 2) {
-    outDims[1][0] = bS; outDims[1][1] = nOut; outDims[1][2] = 0;
-    outDims[2][0] = bS; outDims[2][1] = nOut; outDims[2][2] = 0;
+    outDims[1][0] = bS; outDims[1][1] = nOut; outDims[1][2] = 0; outDims[1][3] = 0;
+    outDims[2][0] = bS; outDims[2][1] = nOut; outDims[2][2] = 0; outDims[2][3] = 0;
   } else {
-    outDims[1][0] = 2; outDims[1][1] = bS; outDims[1][2] = nOut;
-    outDims[2][0] = 2; outDims[2][1] = bS; outDims[2][2] = nOut;
+    outDims[1][0] = 2; outDims[1][1] = bS; outDims[1][2] = nOut; outDims[1][3] = 0;
+    outDims[2][0] = 2; outDims[2][1] = bS; outDims[2][2] = nOut; outDims[2][3] = 0;
   }
 
   int outSis[3] = {-1, -1, -1};

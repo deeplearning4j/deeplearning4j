@@ -96,22 +96,88 @@ class DynamicQuantizeLSTM : PreImportHook {
         val initialC = if (initialCInput != null && layout == 1L)
             sd.permute("${opName}_init_c_dir", initialCInput, 1, 0, 2) else initialCInput
 
+        val resultMap = mutableMapOf<String, List<SDVariable>>()
+        val yName = outputNames.getOrNull(0)
+        val yHName = outputNames.getOrNull(1)
+        val yCName = outputNames.getOrNull(2)
+
+        if (direction == "bidirectional") {
+            val wxRaw = dequantizeBidirectionalWeight(sd, wQuant, wScale, wZeroPoint, computeType, "${opName}_w")
+            val wx = reorderGatesAxis(sd, wxRaw, 2, "${opName}_wx")
+
+            val wrRaw = dequantizeBidirectionalWeight(sd, rQuant, rScale, rZeroPoint, computeType, "${opName}_r")
+            val wr = reorderGatesAxis(sd, wrRaw, 2, "${opName}_wr")
+
+            val bias = if (b != null) {
+                val bCast = b.castTo(computeType)
+                val bHalves = sd.split(bCast, 2, 1)
+                val bSum = bHalves[0].add("${opName}_b_sum", bHalves[1])
+                reorderGatesAxis(sd, bSum, 1, "${opName}_b")
+            } else null
+
+            val wp = if (peepholes != null) {
+                val pCast = peepholes.castTo(computeType)
+                val pGates = sd.split(pCast, 3, 1)
+                sd.concat("${opName}_wp", 1, pGates[0], pGates[2], pGates[1])
+            } else null
+
+            val h0 = initialH?.castTo(computeType)
+            val c0 = initialC?.castTo(computeType)
+
+            val config = LSTMLayerConfig.builder()
+                .lstmdataformat(LSTMDataFormat.T2NS)
+                .directionMode(LSTMDirectionMode.BIDIR_EXTRA_DIM)
+                .cellClip(clip)
+                .retFullSequence(true)
+                .retLastH(true)
+                .retLastC(true)
+                .build()
+
+            val weights = LSTMLayerWeights.builder()
+                .weights(wx)
+                .rWeights(wr)
+                .bias(bias)
+                .peepholeWeights(wp)
+                .build()
+
+            val outNames = arrayOf(
+                if (layout == 0L && !yName.isNullOrEmpty()) yName else "${opName}_y_seq_major",
+                if (layout == 0L && !yHName.isNullOrEmpty()) yHName else "${opName}_yh_dir_major",
+                if (layout == 0L && !yCName.isNullOrEmpty()) yCName else "${opName}_yc_dir_major"
+            )
+            val outs = sd.rnn.lstmLayer(outNames, x, c0, h0, seqLens, weights, config)
+
+            if (!yName.isNullOrEmpty()) {
+                val y = if (layout == 1L) sd.permute(yName, outs[0], 2, 0, 1, 3) else outs[0]
+                resultMap[yName] = listOf(y)
+            }
+            if (!yHName.isNullOrEmpty()) {
+                val yH = if (layout == 1L) sd.permute(yHName, outs[1], 1, 0, 2) else outs[1]
+                resultMap[yHName] = listOf(yH)
+            }
+            if (!yCName.isNullOrEmpty()) {
+                val yC = if (layout == 1L) sd.permute(yCName, outs[2], 1, 0, 2) else outs[2]
+                resultMap[yCName] = listOf(yC)
+            }
+            return resultMap
+        }
+
         val dirResults = reverseFlags.mapIndexed { d, reverse ->
             val tag = "${opName}_d$d"
 
             // Dequantize W for direction d: [I, 4*H]
             val wDir = dequantizeDirectionWeight(sd, wQuant, wScale, wZeroPoint, d, numDirections, computeType, "${tag}_w")
-            val wx = reorderGatesAxis1(sd, wDir, "${tag}_wx")
+            val wx = reorderGatesAxis(sd, wDir, 1, "${tag}_wx")
 
             // Dequantize R for direction d: [H, 4*H]
             val rDir = dequantizeDirectionWeight(sd, rQuant, rScale, rZeroPoint, d, numDirections, computeType, "${tag}_r")
-            val wr = reorderGatesAxis1(sd, rDir, "${tag}_wr")
+            val wr = reorderGatesAxis(sd, rDir, 1, "${tag}_wr")
 
             val biasDir = if (b != null) {
                 val bSlice = directionSlice(sd, b, d, numDirections, "${tag}_b_dir").castTo(computeType)
                 val bHalves = sd.split(bSlice, 2, 0)
                 val bSum = bHalves[0].add("${tag}_b_sum", bHalves[1])
-                reorderGatesAxis0(sd, bSum, "${tag}_b")
+                reorderGatesAxis(sd, bSum, 0, "${tag}_b")
             } else null
 
             val wpDir = if (peepholes != null) {
@@ -145,9 +211,6 @@ class DynamicQuantizeLSTM : PreImportHook {
             Triple(outs[0], outs[1], outs[2])
         }
 
-        val resultMap = mutableMapOf<String, List<SDVariable>>()
-
-        val yName = outputNames.getOrNull(0)
         if (!yName.isNullOrEmpty()) {
             val ySeqName = if (layout == 1L) "${opName}_y_seq_major" else yName
             val ySeqMajor = if (numDirections == 1) sd.expandDims(ySeqName, dirResults[0].first, 1)
@@ -156,7 +219,6 @@ class DynamicQuantizeLSTM : PreImportHook {
             resultMap[yName] = listOf(y)
         }
 
-        val yHName = outputNames.getOrNull(1)
         if (!yHName.isNullOrEmpty()) {
             val yHDirName = if (layout == 1L) "${opName}_yh_dir_major" else yHName
             val yHDirMajor = if (numDirections == 1) sd.expandDims(yHDirName, dirResults[0].second, 0)
@@ -165,7 +227,6 @@ class DynamicQuantizeLSTM : PreImportHook {
             resultMap[yHName] = listOf(yH)
         }
 
-        val yCName = outputNames.getOrNull(2)
         if (!yCName.isNullOrEmpty()) {
             val yCDirName = if (layout == 1L) "${opName}_yc_dir_major" else yCName
             val yCDirMajor = if (numDirections == 1) sd.expandDims(yCDirName, dirResults[0].third, 0)
@@ -179,6 +240,48 @@ class DynamicQuantizeLSTM : PreImportHook {
 
     private fun optInput(sd: SameDiff, inputs: List<String>, index: Int): SDVariable? {
         return if (inputs.size > index && inputs[index].isNotEmpty()) sd.getVariable(inputs[index]) else null
+    }
+
+    private fun dequantizeBidirectionalWeight(
+        sd: SameDiff,
+        weight: SDVariable,
+        scale: SDVariable,
+        zeroPoint: SDVariable?,
+        computeType: DataType,
+        tag: String
+    ): SDVariable {
+        val scaleBroad = broadcastDirectionParam(sd, scale, 2, "${tag}_s")
+        val zpBroad = if (zeroPoint != null) broadcastDirectionParam(sd, zeroPoint, 2, "${tag}_zp") else null
+        if (scaleBroad != null && (zeroPoint == null || zpBroad != null)) {
+            val wCast = weight.castTo(computeType)
+            val shifted = if (zpBroad != null) {
+                sd.math.sub("${tag}_shift", wCast, zpBroad.castTo(computeType))
+            } else {
+                wCast
+            }
+            return sd.math.mul("${tag}_dequant", shifted, scaleBroad.castTo(computeType))
+        }
+        val d0 = dequantizeDirectionWeight(sd, weight, scale, zeroPoint, 0, 2, computeType, "${tag}_d0")
+        val d1 = dequantizeDirectionWeight(sd, weight, scale, zeroPoint, 1, 2, computeType, "${tag}_d1")
+        return sd.stack("${tag}_dequant", 0, d0, d1)
+    }
+
+    private fun broadcastDirectionParam(
+        sd: SameDiff,
+        param: SDVariable,
+        numDirections: Int,
+        name: String
+    ): SDVariable? {
+        val shape = param.shape ?: return null
+        return when {
+            shape.isEmpty() -> param
+            shape.size == 1 && shape[0] == 1L -> sd.squeeze(name, param, 0)
+            shape.size == 1 && shape[0] == numDirections.toLong() ->
+                sd.reshape(name, param, numDirections.toLong(), 1L, 1L)
+            shape.size == 2 -> sd.expandDims(name, param, 1)
+            shape.size == 3 -> param
+            else -> null
+        }
     }
 
     private fun dequantizeDirectionWeight(
@@ -241,15 +344,9 @@ class DynamicQuantizeLSTM : PreImportHook {
         return sd.squeeze(name, slice, 0)
     }
 
-    /** ONNX gate blocks [i; o; f; c] along axis 0 -> native order [i; f; c; o]. */
-    private fun reorderGatesAxis0(sd: SameDiff, value: SDVariable, name: String): SDVariable {
-        val gates = sd.split(value, 4, 0)
-        return sd.concat("${name}_ifco", 0, gates[0], gates[2], gates[3], gates[1])
-    }
-
-    /** ONNX gate blocks [i; o; f; c] along axis 1 of [K, 4*H] -> native order [i; f; c; o]. */
-    private fun reorderGatesAxis1(sd: SameDiff, value: SDVariable, name: String): SDVariable {
-        val gates = sd.split(value, 4, 1)
-        return sd.concat("${name}_ifco", 1, gates[0], gates[2], gates[3], gates[1])
+    /** ONNX gate blocks [i; o; f; c] along {@code axis} -> native order [i; f; c; o]. */
+    private fun reorderGatesAxis(sd: SameDiff, value: SDVariable, axis: Int, name: String): SDVariable {
+        val gates = sd.split(value, 4, axis)
+        return sd.concat("${name}_ifco", axis, gates[0], gates[2], gates[3], gates[1])
     }
 }
