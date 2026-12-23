@@ -69,6 +69,14 @@ class Gather : PreImportHook {
         // Indices are used exactly as imported: a [1] index keeps the gathered axis and a
         // 0-d index drops it, so single-element indices must not be squeezed.
 
+        // ONNX: index i < 0 addresses i + dim(axis) (valid range [-dim, dim-1]). When indices are
+        // statically provable to be non-negative (e.g. non-negative constants, NonZero, ArgMax),
+        // emit native gather directly without the 8-op runtime negative-wrapping subgraph.
+        if (isProvablyNonNegative(sd, indicesVariable)) {
+            val outputVar = sd.gather(outputNames[0], dataVariable, indicesVariable, axis)
+            return mapOf(outputNames[0] to listOf(outputVar))
+        }
+
         // A negative axis counts from the last dimension. The gather op (Java shape function,
         // native forward and gather_bp) normalises it against the runtime rank, so it is passed
         // through unchanged; only the graph-side dim lookup below needs the normalised index.

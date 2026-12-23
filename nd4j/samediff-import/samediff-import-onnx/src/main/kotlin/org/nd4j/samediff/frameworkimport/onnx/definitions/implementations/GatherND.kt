@@ -70,6 +70,34 @@ class GatherND : PreImportHook {
         // Get batch_dims attribute (default is 0)
         val batchDims = (attributes.getOrDefault("batch_dims", 0L) as Number).toLong()
 
+        // Fast path for batch_dims == 0: libnd4j's native gather_nd implements exact ONNX
+        // GatherND(batch_dims=0) for any Q in [1, rank(data)] and any dynamic shapes, with
+        // direct KernelSpec/Vulkan/CUDA/CPU lowering and zero shape-control segment splits.
+        if (batchDims == 0L) {
+            if (isProvablyNonNegative(sd, indices)) {
+                val result = sd.gatherNd(outputNames[0], data, indices)
+                return mapOf(outputNames[0] to listOf(result))
+            }
+            // ONNX allows negative coordinates c < 0 -> c + data.shape[k]. Native gather_nd
+            // writes zeros for out-of-range coordinates (ADR-0128), so wrap negatives against
+            // data.shape[:Q] before dispatching to native gather_nd.
+            val dataShape = sd.shape("${opName}_data_shape", data)
+            val indicesShape = sd.shape("${opName}_indices_shape", indices)
+            val indicesRank = sd.rank("${opName}_indices_rank", indices)
+            val zero = sd.constant("${opName}_zero", 0L)
+            val one = sd.constant("${opName}_one", 1L)
+            val indicesLastAxis = indicesRank.sub("${opName}_indices_last_axis", one)
+            val q = sd.gather("${opName}_q", indicesShape, indicesLastAxis, 0)
+            val indexedDims = sd.gather("${opName}_indexed_dims", dataShape,
+                sd.range("${opName}_indexed_axes", zero, q, one, DataType.INT64), 0)
+            val isNegative = sd.castTo("${opName}_idx_negative",
+                sd.lt("${opName}_idx_lt_zero", indices, 0.0), DataType.INT64)
+            val wrapped = indices.add("${opName}_idx_wrapped",
+                isNegative.mul("${opName}_idx_offset", indexedDims))
+            val result = sd.gatherNd(outputNames[0], data, wrapped)
+            return mapOf(outputNames[0] to listOf(result))
+        }
+
         // Every shape comes from runtime shape/rank ops, so the mapping holds for shapes
         // unknown at import time. Indices have shape [batch..., inner..., Q]; each index tuple
         // addresses data dims [b, b + Q).
