@@ -3484,22 +3484,56 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
+  // Wave 81: On desktop/server CPUs with large LLC (> 2 MB, excludes Pi 4B's 1 MB shared L2),
+  // use 2D (nOcTiles x nWTiles) tiling for wide kW>=3 convolutions (Kokoro [1,256,1260] -> 8x2,
+  // [1,128,7561] -> 4x4; Piper [1,128,1880] -> 4x4): cuts per-thread SGEMM A-panel from 128-256 KB
+  // to L1-resident 16-32 KB (4-16x less A-packing), widens N from 64/14/128 to 315-473, and shares
+  // L3-hot input slices across nOcTiles cores.
+  int nOcTiles = 1;
+  int nWTiles = nTasks;
+  if (llcBytes > 2ULL * 1024ULL * 1024ULL && kW >= 3 && oC >= 64 && iC >= 32 && maxThreads >= 4) {
+    const int maxOcTiles = std::min(maxThreads, static_cast<int>(oC / 32));
+    int bestOc = 1;
+    int bestW = nTasks;
+    int bestScore = -1;
+    for (int oct = maxOcTiles; oct >= 2; --oct) {
+      const int maxWtByThreads = maxThreads / oct;
+      const int maxWtByWidth = static_cast<int>(oW / 192);
+      const int wt = std::min(maxWtByThreads, maxWtByWidth);
+      if (wt < 1) continue;
+      const int tot = oct * wt;
+      if (tot < nTasks) continue;
+      const bool aligned16 = (oC % (static_cast<LongType>(oct) * 16) == 0);
+      // Prefer full thread utilization, 16-row-aligned ocLen, and higher oct (smaller L1-hot A panel).
+      const int score = tot * 1024 + (aligned16 ? 256 : 0) + oct;
+      if (score > bestScore) {
+        bestScore = score;
+        bestOc = oct;
+        bestW = wt;
+      }
+    }
+    nOcTiles = bestOc;
+    nWTiles = bestW;
+  }
+  const int totalTasks = nOcTiles * nWTiles;
+  const LongType ocPerTask = (oC + nOcTiles - 1) / nOcTiles;
+
   const size_t llcBudgetBytes =
       (llcBytes <= 2ULL * 1024ULL * 1024ULL && totalWeightBytes < (llcBytes * 3u) / 4u)
           ? std::max<size_t>(llcBytes / 4u, (llcBytes * 3u) / 4u - totalWeightBytes)
           : (llcBytes / 2u);
-  const size_t targetL2Bytes =
-      std::min<size_t>(192ULL * 1024ULL,
-                       std::max<size_t>(32ULL * 1024ULL, llcBudgetBytes / static_cast<size_t>(nTasks)));
-  // Account for s_inLeakyTile (+iC) and s_cPanel (+oC) so 4T workers on small shared LLCs
+  const size_t targetL2Bytes = (nOcTiles > 1)
+      ? ((llcBytes >= 8ULL * 1024ULL * 1024ULL) ? (384ULL * 1024ULL) : (256ULL * 1024ULL))
+      : std::min<size_t>(192ULL * 1024ULL,
+                         std::max<size_t>(32ULL * 1024ULL, llcBudgetBytes / static_cast<size_t>(totalTasks)));
+  // Account for s_inLeakyTile (+iC) and s_cPanel (+ocPerTask) so 4T workers on small shared LLCs
   // (e.g. Raspberry Pi 4B 1 MB shared L2) do not spill out of L2 and anti-scale vs 2T.
   const size_t activeCols = static_cast<size_t>(iC) * (applyInputLeakyRelu ? 2u : 1u) +
-                            static_cast<size_t>(oC) * (kW >= 3 ? 2u : 1u);
+                            static_cast<size_t>(ocPerTask) * (kW >= 3 ? 2u : 1u);
   const size_t colPairBytes = activeCols * sizeof(float);
   LongType rawSubTileW = static_cast<LongType>(targetL2Bytes / std::max<size_t>(1u, colPairBytes));
   rawSubTileW = (rawSubTileW / 32) * 32;
   const LongType subTileW = std::max<LongType>(64, std::min<LongType>(1024, rawSubTileW));
-  const bool useCPanel = (kW >= 3) && (static_cast<size_t>(oC) * static_cast<size_t>(subTileW) * sizeof(float) <= 128ULL * 1024ULL);
 
   for (LongType b = 0; b < bS; ++b) {
     const float* inBatch = inBase + b * inBatchStride;
@@ -3509,12 +3543,20 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     float* outBatch = outBase + b * outBatchStride;
     std::atomic<bool> failed{false};
 
-    auto runRange = [&](LongType wBegin, LongType wEnd) {
+    auto runRange = [&](LongType ocBegin, LongType ocEnd, LongType wBegin, LongType wEnd) {
+      const LongType ocLen = ocEnd - ocBegin;
+      const LongType wSpan = wEnd - wBegin;
+      if (ocLen <= 0 || wSpan <= 0) return;
       static thread_local std::vector<float> s_inLeakyTile;
       static thread_local std::vector<float> s_cPanel;
       const LongType maxSpan = (kW - 1) * dW;
-      for (LongType t0 = wBegin; t0 < wEnd; t0 += subTileW) {
-        const LongType tw = std::min<LongType>(subTileW, wEnd - t0);
+      // Balance subtiles evenly across wSpan so we never emit a tiny remainder tile (e.g. 64 + 14).
+      const LongType nSub = (wSpan <= (subTileW * 5) / 4) ? 1 : ((wSpan + subTileW - 1) / subTileW);
+      const LongType balSubW = std::max<LongType>(1, (wSpan + nSub - 1) / nSub);
+      const bool useCPanel =
+          (kW >= 3) && (static_cast<size_t>(ocLen) * static_cast<size_t>(balSubW) * sizeof(float) <= 192ULL * 1024ULL);
+      for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
+        const LongType tw = std::min<LongType>(balSubW, wEnd - t0);
         const LongType inTileLo = applyInputLeakyRelu ? std::max<LongType>(0, t0 - pW) : 0;
         const LongType inTileHi = applyInputLeakyRelu ? std::min<LongType>(iW, t0 + tw + maxSpan - pW) : 0;
         const LongType inTileLen = applyInputLeakyRelu ? std::max<LongType>(0, inTileHi - inTileLo) : 0;
@@ -3536,7 +3578,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         const LongType k0End = std::min<LongType>(t0 + tw, iW - shift0);
         const bool fullTap0 = (k0Begin == t0 && k0End == t0 + tw);
         if (useCPanel) {
-          const size_t cNeed = static_cast<size_t>(oC) * static_cast<size_t>(tw);
+          const size_t cNeed = static_cast<size_t>(ocLen) * static_cast<size_t>(tw);
           if (s_cPanel.size() < cNeed) s_cPanel.resize(cNeed);
           float* cPanel = s_cPanel.data();
           if (!fullTap0) {
@@ -3554,24 +3596,27 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 #if defined(__aarch64__)
             if (usePackedMicroA) {
               const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
-              conv1dPackedASgemmNeon_(oC, len, iC, wTapMicro, 0, nMicroPanels, inSlice, tileInStride, beta,
+              const LongType pStart = ocBegin / kConv1dMicroMR;
+              const LongType pCnt = (ocLen + kConv1dMicroMR - 1) / kConv1dMicroMR;
+              conv1dPackedASgemmNeon_(ocLen, len, iC, wTapMicro, pStart, pCnt, inSlice, tileInStride, beta,
                                       cPanel + (cBegin - t0), tw);
             } else
 #endif
             {
               const float* wTap = wPtrA + k * tapStride;
-              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
+              const float* wSlice = (transA == 'N') ? (wTap + ocBegin * iC) : (wTap + ocBegin);
+              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', ocLen, len, iC, 1.0f, wSlice, lda, inSlice,
                                                         tileInStride, beta, cPanel + (cBegin - t0), tw)) {
                 failed.store(true, std::memory_order_relaxed);
                 return;
               }
             }
           }
-          scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw,
+          scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, t0, tw,
                                                applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2, resBatch3);
         } else {
           if (!fullTap0) {
-            for (LongType oc = 0; oc < oC; ++oc) {
+            for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
               float* dstRow = outBatch + oc * oW + t0;
               const float bv = biasPtr != nullptr ? biasPtr[oc] : 0.0f;
               if (resBatch != nullptr) {
@@ -3599,16 +3644,19 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
             const float* inSlice = applyInputLeakyRelu ? (tileInBase + ((cBegin + shift) - inTileLo))
                                                        : (inBatch + (cBegin + shift));
-            float* outSlice = outBatch + cBegin;
+            float* outSlice = outBatch + ocBegin * oW + cBegin;
 #if defined(__aarch64__)
             if (usePackedMicroA) {
               const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
-              conv1dPackedASgemmNeon_(oC, len, iC, wTapMicro, 0, nMicroPanels, inSlice, tileInStride, beta, outSlice, oW);
+              const LongType pStart = ocBegin / kConv1dMicroMR;
+              const LongType pCnt = (ocLen + kConv1dMicroMR - 1) / kConv1dMicroMR;
+              conv1dPackedASgemmNeon_(ocLen, len, iC, wTapMicro, pStart, pCnt, inSlice, tileInStride, beta, outSlice, oW);
             } else
 #endif
             {
               const float* wTap = wPtrA + k * tapStride;
-              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', oC, len, iC, 1.0f, wTap, lda, inSlice,
+              const float* wSlice = (transA == 'N') ? (wTap + ocBegin * iC) : (wTap + ocBegin);
+              if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', ocLen, len, iC, 1.0f, wSlice, lda, inSlice,
                                                         tileInStride, beta, outSlice, oW)) {
                 failed.store(true, std::memory_order_relaxed);
                 return;
@@ -3616,10 +3664,10 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
           if (fullTap0) {
-            applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, t0, tw, applyLeakyRelu, leakyAlpha,
+            applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, t0, tw, applyLeakyRelu, leakyAlpha,
                                         postScaleMode, postScaleVal, resBatch2, resBatch3);
           } else if (applyLeakyRelu || postScaleMode != 0 || resBatch2 != nullptr || resBatch3 != nullptr) {
-            applyBiasAndResidualTileF32(outBatch, nullptr, resBatch2, oW, 0, oC, t0, tw, applyLeakyRelu, leakyAlpha,
+            applyBiasAndResidualTileF32(outBatch, nullptr, resBatch2, oW, ocBegin, ocEnd, t0, tw, applyLeakyRelu, leakyAlpha,
                                         postScaleMode, postScaleVal, resBatch3);
           }
         }
@@ -3627,22 +3675,49 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     };
 
     bool ranParallel = false;
-    if (nTasks > 1) {
+    if (totalTasks > 1) {
       struct ConvS1Ctx {
         decltype(runRange)* fn;
+        LongType oC;
         LongType oW;
-        int nTasks;
-      } ctx{&runRange, oW, nTasks};
+#if defined(__aarch64__)
+        LongType nPanels;
+        bool alignPanels;
+#endif
+        int nOcTiles;
+        int nWTiles;
+      } ctx{&runRange, oC, oW,
+#if defined(__aarch64__)
+            nMicroPanels, usePackedMicroA,
+#endif
+            nOcTiles, nWTiles};
       auto taskFn = [](int tid, void* vctx) {
         auto* c = static_cast<ConvS1Ctx*>(vctx);
-        const LongType wb = (static_cast<LongType>(tid) * c->oW) / c->nTasks;
-        const LongType we = (static_cast<LongType>(tid + 1) * c->oW) / c->nTasks;
-        if (wb < we) (*(c->fn))(wb, we);
+        const int ocTid = tid / c->nWTiles;
+        const int wTid = tid % c->nWTiles;
+        LongType cb = 0, ce = c->oC;
+        if (c->nOcTiles > 1) {
+#if defined(__aarch64__)
+          if (c->alignPanels) {
+            const LongType p0 = (static_cast<LongType>(ocTid) * c->nPanels) / c->nOcTiles;
+            const LongType p1 = (static_cast<LongType>(ocTid + 1) * c->nPanels) / c->nOcTiles;
+            cb = std::min(c->oC, p0 * kConv1dMicroMR);
+            ce = std::min(c->oC, p1 * kConv1dMicroMR);
+          } else
+#endif
+          {
+            cb = (static_cast<LongType>(ocTid) * c->oC) / c->nOcTiles;
+            ce = (static_cast<LongType>(ocTid + 1) * c->oC) / c->nOcTiles;
+          }
+        }
+        const LongType wb = (static_cast<LongType>(wTid) * c->oW) / c->nWTiles;
+        const LongType we = (static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles;
+        if (cb < ce && wb < we) (*(c->fn))(cb, ce, wb, we);
       };
-      ranParallel = sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx);
+      ranParallel = sd::detail::tryRunCpuWideSpinTasks(totalTasks, taskFn, &ctx);
     }
     if (!ranParallel) {
-      runRange(0, oW);
+      runRange(0, oC, 0, oW);
     }
     if (failed.load(std::memory_order_relaxed)) {
       throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 tiled conv SGEMM");
