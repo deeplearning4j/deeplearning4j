@@ -2912,10 +2912,40 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
   const uint64_t macs =
       static_cast<uint64_t>(oC) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(oW);
   const bool splitWidth = (oW >= 1024) || (oW >= 256 && oC < 128);
-  const int maxWorkTasks = splitWidth
-                               ? static_cast<int>(std::max<LongType>(1, oW / 64))
-                               : static_cast<int>(std::max<LongType>(1, oC / 16));
-  const int nTasks = (macs < 65536ULL) ? 1 : std::max(1, std::min(maxThreads, maxWorkTasks));
+  int nOcTiles = 1;
+  int nWTiles = 1;
+  if (macs >= 65536ULL) {
+    if (splitWidth) {
+      nWTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oW / 64))));
+    } else {
+      nOcTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oC / 16))));
+      // 2D (oC x oW) tiling when oW >= 96 and input B >= 128 KB: maximizes thread utilization
+      // (e.g. Piper [1,192,256]->[1,192,256] 12x1 -> 4x4=16T) and cuts redundant B-packing by wt-fold
+      // while increasing M-reuse per packed B-panel (e.g. Kokoro [1,1090,126]->[1,512,126] 16x1 -> 8x2).
+      const size_t inBytes = static_cast<size_t>(iC) * static_cast<size_t>(oW) * sizeof(float);
+      if (maxThreads >= 4 && oW >= 96 && oC >= 64 && macs >= 262144ULL && inBytes >= 131072ULL) {
+        const int maxWTiles = static_cast<int>(std::min<LongType>(4, (oW + 15) / 64));
+        int bestWTiles = 1;
+        int bestOcTiles = nOcTiles;
+        int bestTotal = nOcTiles;
+        for (int wt = 2; wt <= maxWTiles; ++wt) {
+          if (wt > maxThreads) break;
+          const int maxOcByThreads = maxThreads / wt;
+          const int maxOcByMinRows = static_cast<int>(std::max<LongType>(1, oC / 32));
+          const int oct = std::max(1, std::min(maxOcByThreads, maxOcByMinRows));
+          const int tot = oct * wt;
+          if (tot > bestTotal || (tot == bestTotal && oct < bestOcTiles)) {
+            bestTotal = tot;
+            bestWTiles = wt;
+            bestOcTiles = oct;
+          }
+        }
+        nWTiles = bestWTiles;
+        nOcTiles = bestOcTiles;
+      }
+    }
+  }
+  const int nTasks = nOcTiles * nWTiles;
 
   for (LongType b = 0; b < bS; ++b) {
     const float* inBatch = inBase + b * inBatchStride;
@@ -2925,63 +2955,53 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
     float* outBatch = outBase + b * outBatchStride;
     std::atomic<bool> failed{false};
 
-    auto runWidthRange = [&](LongType wBegin, LongType wEnd) {
-      const LongType len = wEnd - wBegin;
-      if (!sd::detail::fastSingleThreadSgemmF32(transA, transB, oC, len, iC, 1.0f, wPtrA, lda,
-                                                inBatch + wBegin * inColStep, ldb, 0.0f, outBatch + wBegin, oW)) {
-        failed.store(true, std::memory_order_relaxed);
-        return;
-      }
-      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, 0, oC, wBegin, len, applyLeakyRelu, leakyAlpha,
-                                  postScaleMode, postScaleVal, resBatch2, resBatch3);
-    };
-
-    auto runChannelRange = [&](LongType ocBegin, LongType ocEnd) {
+    auto runTileRange = [&](LongType ocBegin, LongType ocEnd, LongType wBegin, LongType wEnd) {
       const LongType ocLen = ocEnd - ocBegin;
+      const LongType wLen = wEnd - wBegin;
       const float* wSlice = (transA == 'N') ? (wPtrA + ocBegin * iC) : (wPtrA + ocBegin);
-      if (!sd::detail::fastSingleThreadSgemmF32(transA, transB, ocLen, oW, iC, 1.0f, wSlice, lda, inBatch, ldb, 0.0f,
-                                                outBatch + ocBegin * oW, oW)) {
+      if (!sd::detail::fastSingleThreadSgemmF32(transA, transB, ocLen, wLen, iC, 1.0f, wSlice, lda,
+                                                inBatch + wBegin * inColStep, ldb, 0.0f,
+                                                outBatch + ocBegin * oW + wBegin, oW)) {
         failed.store(true, std::memory_order_relaxed);
         return;
       }
-      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, 0, oW, applyLeakyRelu, leakyAlpha,
-                                  postScaleMode, postScaleVal, resBatch2, resBatch3);
+      applyBiasAndResidualTileF32(outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, wBegin, wLen, applyLeakyRelu,
+                                  leakyAlpha, postScaleMode, postScaleVal, resBatch2, resBatch3);
     };
 
     bool ranParallel = false;
     if (nTasks > 1) {
-      if (splitWidth) {
-        struct PwWCtx {
-          decltype(runWidthRange)* fn;
-          LongType oW;
-          int nTasks;
-        } ctx{&runWidthRange, oW, nTasks};
-        auto taskFn = [](int tid, void* vctx) {
-          auto* c = static_cast<PwWCtx*>(vctx);
-          const LongType wb = (static_cast<LongType>(tid) * c->oW) / c->nTasks;
-          const LongType we = (static_cast<LongType>(tid + 1) * c->oW) / c->nTasks;
-          if (wb < we) (*(c->fn))(wb, we);
-        };
-        ranParallel = (macs >= 8000000ULL) ? sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)
-                                           : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx);
-      } else {
-        struct PwCCtx {
-          decltype(runChannelRange)* fn;
-          LongType oC;
-          int nTasks;
-        } ctx{&runChannelRange, oC, nTasks};
-        auto taskFn = [](int tid, void* vctx) {
-          auto* c = static_cast<PwCCtx*>(vctx);
-          const LongType cb = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
-          const LongType ce = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
-          if (cb < ce) (*(c->fn))(cb, ce);
-        };
-        ranParallel = (macs >= 8000000ULL) ? sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)
-                                           : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx);
-      }
+      struct PwTileCtx {
+        decltype(runTileRange)* fn;
+        LongType oC;
+        LongType oW;
+        int nOcTiles;
+        int nWTiles;
+      } ctx{&runTileRange, oC, oW, nOcTiles, nWTiles};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<PwTileCtx*>(vctx);
+        const int ocTid = tid / c->nWTiles;
+        const int wTid = tid % c->nWTiles;
+        const LongType cb = (static_cast<LongType>(ocTid) * c->oC) / c->nOcTiles;
+        const LongType ce = (static_cast<LongType>(ocTid + 1) * c->oC) / c->nOcTiles;
+        const LongType wb =
+            (wTid == 0) ? 0
+                        : ((c->nWTiles <= 4)
+                               ? (((static_cast<LongType>(wTid) * c->oW) / c->nWTiles) & ~static_cast<LongType>(15))
+                               : ((static_cast<LongType>(wTid) * c->oW) / c->nWTiles));
+        const LongType we =
+            (wTid + 1 == c->nWTiles)
+                ? c->oW
+                : ((c->nWTiles <= 4)
+                       ? (((static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles) & ~static_cast<LongType>(15))
+                       : ((static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles));
+        if (cb < ce && wb < we) (*(c->fn))(cb, ce, wb, we);
+      };
+      ranParallel = (macs >= 8000000ULL) ? sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)
+                                         : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx);
     }
     if (!ranParallel) {
-      runWidthRange(0, oW);
+      runTileRange(0, oC, 0, oW);
     }
     if (failed.load(std::memory_order_relaxed)) {
       throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D pointwise conv SGEMM");
@@ -3223,7 +3243,10 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   // When weights are ONNX contiguous [oC, iC, kW], im2col + oC-parallel single SGEMM reads wRaw
   // zero-copy with ZERO weight packing and ZERO weight hashing!
   if (channelParallelPath) {
-    const size_t im2colElems = static_cast<size_t>(Kfull) * static_cast<size_t>(oW);
+    // Pad power-of-2 multiples of 128 floats (512B/1KB/2KB/4KB, e.g. Piper oW=256) by +16 floats (64B)
+    // to eliminate Zen 3 L1D 4K-aliasing during im2col fill and SGEMM B-panel packing.
+    const LongType im2colStride = ((oW & 127) == 0) ? (oW + 16) : oW;
+    const size_t im2colElems = static_cast<size_t>(Kfull) * static_cast<size_t>(im2colStride);
     const bool useZeroPackIm2Col =
         isContigOcIcKw && (im2colElems * sizeof(float) <= 4ULL * 1024ULL * 1024ULL);
     if (useZeroPackIm2Col) {
@@ -3231,14 +3254,15 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       if (s_im2colBuf.size() < im2colElems) s_im2colBuf.resize(im2colElems);
       float* bIm2Col = s_im2colBuf.data();
       const int nIm2ColTasks = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, iC / 16))));
-      // 2D (oC x oW) tiling when 1D oC tiling cannot saturate all threads (nOcTiles < maxThreads)
-      // and im2col is large enough (>=512 KB, oW >= 128) to amortize splitting W in 16-float aligned chunks
-      // (e.g. Piper encoder FFN conv_2 [1,768,256]->[1,192,256] k=3: 4x4=16 vs 12x1, 64-float aligned B slices).
+      // 2D (oC x oW) tiling whenever oW >= 96 and im2col >= 512 KB: maximizes thread utilization and,
+      // at equal thread count, prefers larger wt (smaller oct) to cut redundant B-packing by wt-fold
+      // and raise M-reuse per packed B-panel (Kokoro [1,1090,126]->[1,512,126]: 16x1 -> 8x2;
+      // Piper [1,192,256]->[1,768,256]: 16x1 -> 4x4; Piper [1,768,256]->[1,192,256]: 12x1 -> 4x4).
       const size_t im2colBytesPath1 = im2colElems * sizeof(float);
       int nWTiles = 1;
       int nOcTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oC / 16))));
-      if (nOcTiles < maxThreads && maxThreads >= 4 && oW >= 128 && im2colBytesPath1 >= 512ULL * 1024ULL) {
-        const int maxWTiles = static_cast<int>(std::min<LongType>(4, oW / 64));
+      if (maxThreads >= 4 && oW >= 96 && im2colBytesPath1 >= 512ULL * 1024ULL) {
+        const int maxWTiles = static_cast<int>(std::min<LongType>(4, (oW + 15) / 64));
         int bestWTiles = 1;
         int bestOcTiles = nOcTiles;
         int bestTotal = nOcTiles;
@@ -3248,7 +3272,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           const int maxOcByMinRows = static_cast<int>(std::max<LongType>(1, oC / 32));
           const int oct = std::max(1, std::min(maxOcByThreads, maxOcByMinRows));
           const int tot = oct * wt;
-          if (tot > bestTotal) {
+          if (tot > bestTotal || (tot == bestTotal && oct < bestOcTiles)) {
             bestTotal = tot;
             bestWTiles = wt;
             bestOcTiles = oct;
@@ -3270,7 +3294,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           for (LongType ic = icBegin; ic < icEnd; ++ic) {
             const float* inRow = inBatch + ic * iW;
             for (LongType k = 0; k < kW; ++k) {
-              float* dstRow = bIm2Col + (ic * kW + k) * oW;
+              float* dstRow = bIm2Col + (ic * kW + k) * im2colStride;
               const LongType shift = k * dW - pW;
               const LongType cBegin =
                   (sW == 1) ? std::max<LongType>(0, -shift) : (shift >= 0 ? 0 : ((-shift + sW - 1) / sW));
@@ -3323,7 +3347,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           const LongType ocLen = ocEnd - ocBegin;
           const LongType wLen = wEnd - wBegin;
           if (!sd::detail::fastSingleThreadSgemmF32('N', 'N', ocLen, wLen, Kfull, 1.0f, wRaw + ocBegin * Kfull, Kfull,
-                                                    bIm2Col + wBegin, oW, 0.0f, outBatch + ocBegin * oW + wBegin, oW)) {
+                                                    bIm2Col + wBegin, im2colStride, 0.0f,
+                                                    outBatch + ocBegin * oW + wBegin, oW)) {
             failed.store(true, std::memory_order_relaxed);
             return;
           }
