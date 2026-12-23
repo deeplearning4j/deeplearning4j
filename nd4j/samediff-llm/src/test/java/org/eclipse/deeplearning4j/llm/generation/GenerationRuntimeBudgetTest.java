@@ -198,4 +198,27 @@ class GenerationRuntimeBudgetTest {
         assertTrue(ex.getMessage().contains("Prompt length 7952 exceeds maxPrefillLength=4096"),
                 "Unexpected message: " + ex.getMessage());
     }
+
+    @Test
+    void deepLargeHeadDimModelAutoDownsizesPrefillChunkToFitDeviceMemory() {
+        // Gemma-4-31B-Persona-Voice-GGUF on DGX Spark: 60 layers, hidden=5376, kvHeads=8, headDim=512,
+        // 262144 declared ctx, 18.94 GiB Q4_K_M weights, 72.3 GiB free after weights.
+        long weights = 20_336_390_878L;
+        long postLoadFree = 77_629_293_630L;
+        GenerationPipeline.ModelMetadata gemma4 = modelMeta(262144, 60, 60, 5376, 8, 512, weights);
+
+        GenerationRuntimeBudget.RuntimeEnvelope env = GenerationRuntimeBudget.plan(
+                gemma4, KvCacheStrategy.STATIC, 0, 3, postLoadFree, false, 0, 0, 0, true);
+
+        assertEquals(GenerationRuntimeBudget.SizingMode.AUTO, env.getSizingMode());
+        assertTrue(env.getPrefillChunkSize() <= 1024,
+                "60-layer 31B model with headDim=512 must step chunk down from 2048 to avoid prefill OOM, got "
+                        + env.getSummary());
+        assertTrue(env.getMaxKvCacheLength() >= 16384,
+                "Should still preserve multi-10k context window, got " + env.getSummary());
+        assertTrue(env.getEstimatedPrefillActivationBytes() >= 15L * GIB,
+                "Activation estimate must account for all 60 layers of DSP prefill slots, got " + env.getSummary());
+        assertTrue(env.estimatedWorkingMemoryBytes() < postLoadFree - 15L * GIB,
+                "Working memory must leave >=15 GiB headroom for decode plan and prefix cache: " + env.getSummary());
+    }
 }

@@ -2971,6 +2971,9 @@ public class GenerationPipeline implements AutoCloseable {
             if (chunkCheckpointTokenIds != null && reusePrefixLen < chunkCheckpointTokenIds.length) {
                 chunkCheckpointTokenIds = null;
             }
+            final boolean ownsFreshChunkedBuffers = (reuseState == null);
+            prefillInputMap = null;
+            try {
             staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
                     ? reuseState.staticKvBuffers : new LinkedHashMap<>();
             for (int i = 0; i < numLayers; i++) {
@@ -3311,6 +3314,54 @@ public class GenerationPipeline implements AutoCloseable {
             if (!recurrentStates.isEmpty() && !config.isRotatingKvEnabled() && !useNativeDraft) {
                 prefillRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
                         recurrentStateBuffers, prefillRecurrentSnapshot);
+            }
+            } catch (Throwable prefillFailure) {
+                if (ownsFreshChunkedBuffers) {
+                    try {
+                        decoder.resetSession();
+                        decoder.clearDynamicShapePlanCache();
+                    } catch (Throwable ignored) {
+                        // Best-effort cleanup of partially compiled DSP slots on prefill failure/OOM.
+                    }
+                    for (INDArray donor : prefillRecurrentCopyDonors) {
+                        if (donor != null && !donor.wasClosed()) donor.close();
+                    }
+                    if (prefillLogits != null && !prefillLogits.wasClosed()) {
+                        prefillLogits.close();
+                    }
+                    if (targetPrefillHidden != null && !targetPrefillHidden.wasClosed()) {
+                        targetPrefillHidden.close();
+                    }
+                    if (chunkedMtp != null) {
+                        if (chunkedMtp.prefillInputMap != null) {
+                            for (INDArray v : chunkedMtp.prefillInputMap.values()) {
+                                if (v != null && !v.wasClosed()) v.close();
+                            }
+                        }
+                        if (chunkedMtp.kvBuffers != null) {
+                            for (INDArray v : chunkedMtp.kvBuffers.values()) {
+                                if (v != null && !v.wasClosed()) v.close();
+                            }
+                        }
+                    }
+                    if (prefillInputMap != null) {
+                        for (INDArray v : prefillInputMap.values()) {
+                            if (v != null && !v.wasClosed()) v.close();
+                        }
+                    }
+                    if (staticKvBuffers != null) {
+                        for (INDArray v : staticKvBuffers.values()) {
+                            if (v != null && !v.wasClosed()) v.close();
+                        }
+                    }
+                    if (recurrentStateBuffers != null) {
+                        for (INDArray v : recurrentStateBuffers.values()) {
+                            if (v != null && !v.wasClosed()) v.close();
+                        }
+                    }
+                    SameDiffMemoryUtils.trimAllDevicePools();
+                }
+                throw prefillFailure;
             }
         } else {
             if (reuseState != null && reuseState.prefillInputMap != null) {

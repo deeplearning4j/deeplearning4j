@@ -57,6 +57,11 @@ public final class GenerationRuntimeBudget {
     private static final int LARGE_CHUNK_SIZE = 2048;
     private static final int MEDIUM_CHUNK_SIZE = 1024;
     private static final int SMALL_CHUNK_SIZE = 512;
+    private static final int TINY_CHUNK_SIZE = 256;
+    private static final int[] AUTO_CHUNK_CANDIDATES = new int[]{
+            LARGE_CHUNK_SIZE, MEDIUM_CHUNK_SIZE, SMALL_CHUNK_SIZE, TINY_CHUNK_SIZE
+    };
+    private static final int PREFERRED_LARGE_CHUNK_MIN_KV = 16384;
 
     private GenerationRuntimeBudget() {
     }
@@ -397,21 +402,53 @@ public final class GenerationRuntimeBudget {
         long chosenActBytes = 0L;
 
         int[] candidates = candidateBucketsForCap(upperCap);
-        for (int i = candidates.length - 1; i >= 0; i--) {
-            int kv = candidates[i];
-            int prefill = Math.max(Math.min(512, kv - 1), kv - decodeHeadroomFor(kv));
-            int chunk = resolveAutoOrRequestedChunk(reqChunk, prefill, kv, strategy);
-            int stepLen = chunk > 0 ? chunk : prefill;
-            long kvBytes = safeMul(kvBytesPerToken, kv);
-            long actBytes = estimatePrefillActivationBytes(meta, stepLen, kv);
-            long needed = safeAdd(safeAdd(kvBytes, actBytes), RUNTIME_OVERHEAD_BYTES);
-            if (usableRuntimeBytes <= 0 || needed <= usableRuntimeBytes) {
-                chosenKv = kv;
-                chosenPrefill = prefill;
-                chosenChunk = chunk;
-                chosenKvBytes = kvBytes;
-                chosenActBytes = actBytes;
-                break;
+        if (reqChunk == 0 && strategy == KvCacheStrategy.STATIC) {
+            // Prefer the largest prefill chunk that still admits a full multi-10k KV window;
+            // on deep / wide-head models (e.g. 60-layer 31B with headDim=512), automatically step
+            // prefillChunkSize down (2048 -> 1024 -> 512 -> 256) so per-layer DSP prefill slot
+            // allocations stay well inside device memory instead of OOMing mid-prefill.
+            int minPreferredKv = Math.min(upperCap, PREFERRED_LARGE_CHUNK_MIN_KV);
+            for (int chunkCandidate : AUTO_CHUNK_CANDIDATES) {
+                for (int i = candidates.length - 1; i >= 0; i--) {
+                    int kv = candidates[i];
+                    int prefill = Math.max(Math.min(512, kv - 1), kv - decodeHeadroomFor(kv));
+                    int chunk = resolveAutoChunkWithCap(chunkCandidate, prefill, kv, strategy);
+                    int stepLen = chunk > 0 ? chunk : prefill;
+                    long kvBytes = safeMul(kvBytesPerToken, kv);
+                    long actBytes = estimatePrefillActivationBytes(meta, stepLen, kv);
+                    long needed = safeAdd(safeAdd(kvBytes, actBytes), RUNTIME_OVERHEAD_BYTES);
+                    if (usableRuntimeBytes <= 0 || needed <= usableRuntimeBytes) {
+                        if (kv > chosenKv) {
+                            chosenKv = kv;
+                            chosenPrefill = prefill;
+                            chosenChunk = chunk;
+                            chosenKvBytes = kvBytes;
+                            chosenActBytes = actBytes;
+                        }
+                        break;
+                    }
+                }
+                if (chosenKv >= minPreferredKv) {
+                    break;
+                }
+            }
+        } else {
+            for (int i = candidates.length - 1; i >= 0; i--) {
+                int kv = candidates[i];
+                int prefill = Math.max(Math.min(512, kv - 1), kv - decodeHeadroomFor(kv));
+                int chunk = resolveAutoOrRequestedChunk(reqChunk, prefill, kv, strategy);
+                int stepLen = chunk > 0 ? chunk : prefill;
+                long kvBytes = safeMul(kvBytesPerToken, kv);
+                long actBytes = estimatePrefillActivationBytes(meta, stepLen, kv);
+                long needed = safeAdd(safeAdd(kvBytes, actBytes), RUNTIME_OVERHEAD_BYTES);
+                if (usableRuntimeBytes <= 0 || needed <= usableRuntimeBytes) {
+                    chosenKv = kv;
+                    chosenPrefill = prefill;
+                    chosenChunk = chunk;
+                    chosenKvBytes = kvBytes;
+                    chosenActBytes = actBytes;
+                    break;
+                }
             }
         }
 
@@ -423,7 +460,7 @@ public final class GenerationRuntimeBudget {
             }
             chosenPrefill = Math.max(Math.min(512, chosenKv - 1), chosenKv - decodeHeadroomFor(chosenKv));
             chosenChunk = resolveAutoOrRequestedChunk(
-                    reqChunk > 0 ? reqChunk : (strategy == KvCacheStrategy.STATIC && chosenPrefill > SMALL_CHUNK_SIZE ? SMALL_CHUNK_SIZE : 0),
+                    reqChunk > 0 ? reqChunk : (strategy == KvCacheStrategy.STATIC && chosenPrefill > TINY_CHUNK_SIZE ? TINY_CHUNK_SIZE : 0),
                     chosenPrefill, chosenKv, strategy);
             int stepLen = chosenChunk > 0 ? chosenChunk : chosenPrefill;
             chosenKvBytes = safeMul(kvBytesPerToken, chosenKv);
@@ -556,9 +593,17 @@ public final class GenerationRuntimeBudget {
         if (stepLen <= 0) {
             return 0L;
         }
+        int layers = meta != null && meta.getNumLayers() > 0
+                ? meta.getNumLayers()
+                : (meta != null && meta.getAttentionLayers() > 0 ? meta.getAttentionLayers() : 32);
         long hidden = meta != null && meta.getHiddenSize() > 0 ? meta.getHiddenSize() : 4096L;
-        // Activation scratch for residual + QKV + FFN intermediate (~48 bytes per hidden element per step token)
-        long mlpAndNormScratch = safeMul(safeMul(stepLen, hidden), 48L);
+        long kvHeads = meta != null && meta.getNumKvHeads() > 0 ? meta.getNumKvHeads() : 8L;
+        long headDim = meta != null && meta.getHeadDim() > 0 ? meta.getHeadDim() : 128L;
+        // DynamicShapePlan retains pre-allocated per-layer slot buffers across the compiled graph
+        // for native CUDA graph replay (~40 B per hidden + ~40 B per kvHeads*headDim per layer per
+        // step token covering QKV, attention, FFN gate/up/silu/mul/down, norms, and casts).
+        long perLayerPerToken = safeAdd(safeMul(hidden, 40L), safeMul(safeMul(kvHeads, headDim), 40L));
+        long mlpAndNormScratch = safeMul(safeMul(layers, stepLen), perLayerPerToken);
         // Causal mask + attention scratch for [stepLen, kvLen]
         long maskAndAttnScratch = safeMul(safeMul(stepLen, Math.max(stepLen, kvLen)), 4L);
         return safeAdd(mlpAndNormScratch, maskAndAttnScratch);
@@ -715,6 +760,18 @@ public final class GenerationRuntimeBudget {
             return MEDIUM_CHUNK_SIZE;
         }
         return 0;
+    }
+
+    private static int resolveAutoChunkWithCap(
+            int chunkCap, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
+        if (strategy != KvCacheStrategy.STATIC) {
+            return 0;
+        }
+        int defaultChunk = resolveAutoOrRequestedChunk(0, maxPrefill, maxKv, strategy);
+        if (defaultChunk > 0) {
+            return Math.min(defaultChunk, chunkCap);
+        }
+        return (maxPrefill > chunkCap && chunkCap > 0) ? chunkCap : 0;
     }
 
     private static int clampChunkSize(int chunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
