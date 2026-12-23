@@ -14309,12 +14309,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   const bool pinEmulatedCrossSegForReplay =
       (runtimeCompilationAllowed_ || hasActiveGraphBackends) &&
       planTargetsReplay && planLifecycle_.isInFrozenOrReplayState();
+  const bool isDriftDeferredGraphSeg =
+      inShapeChangeWarmup_ &&
+      seg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND &&
+      getSegmentTopologyCacheEntry(this, seg, slots_, numSlots_, totalOutputSlots_,
+                                   requestedOutputSlotIndices_, numRequestedOutputs_)
+          .driftWaitingForRepeat;
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        (!runtimeCompilationAllowed_ && !hasActiveGraphBackends) ||
        (executeCount_ == 0 && !hasActiveGraphBackends) ||
        (executeCount_ >= 1 && !seg.def.isCapturable) ||
+       isDriftDeferredGraphSeg ||
        (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed)));
@@ -14332,6 +14339,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       segSig ^= static_cast<uint64_t>(sObj.def.selectedBackend);
       segSig *= 1099511628211ULL;
     }
+    segSig ^= static_cast<uint64_t>(isDriftDeferredGraphSeg ? (seg.def.startSlot + 1) : 0);
+    segSig *= 1099511628211ULL;
     const int planPhaseVal = static_cast<int>(planLifecycle_.phase);
     const int execModeKey =
         (static_cast<int>(graphExecutionMode_) << 2) |
@@ -14381,6 +14390,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       std::vector<uint8_t> slotInCapturableSeg(static_cast<size_t>(numSlots_), 0);
       for (const auto& otherSeg : segments_) {
         if (!otherSeg.def.isCapturable) continue;
+        if (isDriftDeferredGraphSeg &&
+            otherSeg.def.startSlot == seg.def.startSlot &&
+            otherSeg.def.endSlot == seg.def.endSlot) {
+          continue;
+        }
         const int sEnd = std::min(otherSeg.def.endSlot, numSlots_ - 1);
         for (int s = std::max(0, otherSeg.def.startSlot); s <= sEnd; ++s) {
           slotInCapturableSeg[static_cast<size_t>(s)] = 1;
@@ -14421,15 +14435,51 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // cleanly to REPLAYING without blocking strictly-internal or dynamic-segment reclamation.
       for (const auto& otherSeg : segments_) {
         if (otherSeg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) {
-          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
-            const auto& c = slots_[s];
-            for (int o = 0; o < c.wiring.numOutputs; ++o) {
-              const int si = c.wiring.outputSlotIndices[o];
-              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+          const bool isCurrentDriftDeferred =
+              isDriftDeferredGraphSeg &&
+              otherSeg.def.startSlot == seg.def.startSlot &&
+              otherSeg.def.endSlot == seg.def.endSlot;
+          if (isCurrentDriftDeferred) {
+            for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+              const auto& c = slots_[s];
+              for (int o = 0; o < c.wiring.numOutputs; ++o) {
+                const int si = c.wiring.outputSlotIndices[o];
+                if (si >= 0 && si < totalOutputSlots_ && cache.cpuLastUse[si] > otherSeg.def.endSlot) {
+                  cache.cpuLastUse[si] = numSlots_;
+                }
+              }
+              for (int i = 0; i < c.wiring.numInputs; ++i) {
+                const int si = c.wiring.inputSourceIndices[i];
+                if (si >= 0 && si < totalOutputSlots_) {
+                  const int prod = cache.slotProducer[si];
+                  if (prod < otherSeg.def.startSlot || prod > otherSeg.def.endSlot) {
+                    cache.cpuLastUse[si] = numSlots_;
+                  }
+                }
+              }
             }
-            for (int i = 0; i < c.wiring.numInputs; ++i) {
-              const int si = c.wiring.inputSourceIndices[i];
-              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            const auto& driftTopo = getSegmentTopologyCacheEntry(
+                this, otherSeg, slots_, numSlots_, totalOutputSlots_,
+                requestedOutputSlotIndices_, numRequestedOutputs_);
+            for (int hs : driftTopo.hostShapedSlots) {
+              if (hs < 0 || hs >= numSlots_) continue;
+              const auto& c = slots_[hs];
+              for (int i = 0; i < c.wiring.numInputs; ++i) {
+                const int si = c.wiring.inputSourceIndices[i];
+                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+              }
+            }
+          } else {
+            for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+              const auto& c = slots_[s];
+              for (int o = 0; o < c.wiring.numOutputs; ++o) {
+                const int si = c.wiring.outputSlotIndices[o];
+                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+              }
+              for (int i = 0; i < c.wiring.numInputs; ++i) {
+                const int si = c.wiring.inputSourceIndices[i];
+                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+              }
             }
           }
         } else if (pinEmulatedCrossSegForReplay &&

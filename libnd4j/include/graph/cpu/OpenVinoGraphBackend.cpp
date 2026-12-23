@@ -48,6 +48,12 @@
 #include <helpers/ContentDigest.h>
 #include <helpers/shape.h>
 #include <helpers/ConstantShapeHelper.h>
+
+namespace sd {
+namespace detail {
+void parkCpuSpinPoolForExternalPool();
+}  // namespace detail
+}  // namespace sd
 #include <helpers/IntegerScalar.h>
 #include <array/ArrayOptions.h>
 
@@ -998,7 +1004,7 @@ static ov::AnyMap openVinoCompileOptions(const OpenVinoCompileConfig& config) {
                     ov::hint::performance_mode(ov::hint::PerformanceMode::LATENCY),
                     ov::hint::num_requests(1),
                     ov::hint::enable_hyper_threading(false),
-                    ov::hint::enable_cpu_pinning(true),
+                    ov::hint::enable_cpu_pinning(false),
                     ov::hint::scheduling_core_type(ov::hint::SchedulingCoreType::PCORE_ONLY)};
 }
 
@@ -4994,6 +5000,7 @@ Status OpenVinoGraphBackend::executeSegment(
     // zero.
     try {
       const auto tInfer0 = profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+      sd::detail::parkCpuSpinPoolForExternalPool();
       const ScopedOvDenormalsEnabled denormalsEnabled;
       request.infer();
       if (profileTiming) {
@@ -5075,6 +5082,7 @@ Status OpenVinoGraphBackend::executeSegment(
             fresh.set_output_tensor(static_cast<int>(i), poisoned);
           }
           {
+            sd::detail::parkCpuSpinPoolForExternalPool();
             const ScopedOvDenormalsEnabled denormalsEnabled;
             fresh.infer();
           }
