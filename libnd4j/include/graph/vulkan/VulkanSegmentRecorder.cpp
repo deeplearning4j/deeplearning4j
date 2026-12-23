@@ -2230,12 +2230,14 @@ bool canonicalizeRuntimeExtentsCarrier(
         (!dispatch.slot.device.subgroups && dispatch.slot.device.subgroupSize == 0);
     const size_t spAxis0 = c.isNCHW ? 2u : 1u;
     const LongType origOutW = yOp.shape[spAxis0];
-    // Wave 26A-3 / Wave 47 / Wave 56 / Wave 61: Split 1D forward stride-1 non-depthwise conv on
-    // desktop GPUs into three standalone SPIR-V binaries with zero register contamination:
+    // Wave 26A-3 / Wave 47 / Wave 56 / Wave 61 / Wave 77: Split 1D forward non-depthwise conv on
+    // desktop GPUs into four standalone SPIR-V binaries with zero register contamination:
     //   1) big-tile (64x64x16, 4x4=16 acc/thread, totalTiles64 >= 96)
     //   2) wide-mid-tile (32x64x16, 2x4=8 acc/thread, totalTiles32x64 >= 96; hits Kokoro vocoder
     //      Stage 1 oC=256/oW=1260 [80->160 tiles] and Piper HiFi-GAN Stage 4 oC=32/oW=25000+)
-    //   3) medium/small-tile (32x32x16 + 16x64x16 + 16x16x16)
+    //   3) mid32-tile (32x32x16, 2x2=4 acc/thread, totalTiles32 >= 96)
+    //   4) small/narrow-tile (16x64x16 for oC<32 + 32x16x16 [totalTiles32x16>=96] + double-buf 16x16x16;
+    //      saturates all 128 SMs on Kokoro decoder oC=1024/oW=63, oC=512/oW=126, oC=256/oW=126 & Piper oC=192)
     const bool useBigConv1dTile =
         !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
@@ -2244,7 +2246,12 @@ bool canonicalizeRuntimeExtentsCarrier(
         !useBigConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 32 && origOutW >= 64 &&
         origBatch * ((origYChannels + 31) / 32) * ((origOutW + 63) / 64) >= 96;
-    const LongType canonOutC = useBigConv1dTile ? 64 : (useWideMidConv1dTile ? 32 : 2);
+    const bool useMid32Conv1dTile =
+        !useBigConv1dTile && !useWideMidConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise &&
+        spatial == 1 && c.stride[0] >= 1 && canonicalizeChannels && origBatch > 0 && origYChannels >= 32 &&
+        origOutW >= 32 && origBatch * ((origYChannels + 31) / 32) * ((origOutW + 31) / 32) >= 96;
+    const LongType canonOutC =
+        useBigConv1dTile ? 64 : ((useWideMidConv1dTile || useMid32Conv1dTile) ? 32 : 2);
 
     xOp.shape[0] = 2;
     yOp.shape[0] = 2;
@@ -2299,7 +2306,9 @@ bool canonicalizeRuntimeExtentsCarrier(
         candidate.iArgs[5] = usedPBefore;
       }
       const LongType effK = (usedK - 1) * usedD + 1;
-      const LongType targetOut = ((useBigConv1dTile || useWideMidConv1dTile) && dim == 0) ? 4096 : 2;
+      const LongType targetOut = ((useBigConv1dTile || useWideMidConv1dTile) && dim == 0)
+                                     ? 4096
+                                     : ((useMid32Conv1dTile && dim == 0) ? 1536 : 2);
       LongType canonIn = 2;
       LongType canonOut = targetOut;
       if (!isDeconv) {
