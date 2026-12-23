@@ -210,7 +210,8 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         INDArray gathered = Nd4j.pullRows(cb, 1, idx); // [T, 8]
         INDArray w2d = outW.reshape(outW.size(0), outW.size(1)); // [C, 8]
         try {
-            INDArray proj = w2d.mmul(gathered.transpose()); // [C, T]
+            INDArray rawProj = w2d.mmul(gathered.transpose()); // [C, T] (may be F-order from GEMM)
+            INDArray proj = ensureCOrder(rawProj);
             if (outB != null) {
                 proj.addiColumnVector(outB);
             }
@@ -224,7 +225,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         INDArray w = requireWeight(prefix + "weight"); // [Cout, Cin, 1]
         INDArray b = weights.get(prefix + "bias");
         INDArray w2d = w.reshape(w.size(0), w.size(1));
-        INDArray out = w2d.mmul(xCT); // [Cout, T]
+        INDArray out = ensureCOrder(w2d.mmul(xCT)); // [Cout, T]
         if (b != null) {
             out.addiColumnVector(b);
         }
@@ -237,8 +238,8 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         INDArray dwB = weights.get(prefix + "dwconv.bias"); // [C]
         INDArray conv = causalDepthwiseConv1d(xCT, dwW, dwB); // [C, T]
         try {
-            // 2. Transpose to [T, C] -> LayerNorm(1e-6) -> pwconv1 -> GELU -> pwconv2 -> transpose back + residual
-            INDArray tc = conv.transpose().dup();
+            // 2. Transpose to [T, C] (C-order!) -> LayerNorm(1e-6) -> pwconv1 -> GELU -> pwconv2 -> transpose back + residual
+            INDArray tc = conv.transpose().dup('c');
             try {
                 INDArray normed = layerNorm(tc, requireWeight(prefix + "norm.weight"),
                         requireWeight(prefix + "norm.bias"), CONVNEXT_LN_EPS);
@@ -251,7 +252,12 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
                             INDArray pw2 = linear(gelu, requireWeight(prefix + "pwconv2.weight"),
                                     weights.get(prefix + "pwconv2.bias"));
                             try {
-                                return xCT.add(pw2.transpose());
+                                INDArray pw2T = pw2.transpose().dup('c');
+                                try {
+                                    return ensureCOrder(xCT.add(pw2T));
+                                } finally {
+                                    pw2T.close();
+                                }
                             } finally {
                                 pw2.close();
                             }
@@ -276,9 +282,9 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         int c = (int) xCT.size(0);
         int t = (int) xCT.size(1);
         int k = (int) wC1K.size(2);
-        float[] xData = xCT.data().asFloat();
-        float[] wData = wC1K.data().asFloat();
-        float[] bData = bias != null ? bias.data().asFloat() : null;
+        float[] xData = toRowMajorFloatArray(xCT);
+        float[] wData = toRowMajorFloatArray(wC1K);
+        float[] bData = bias != null ? toRowMajorFloatArray(bias) : null;
         float[] out = new float[c * t];
 
         for (int ch = 0; ch < c; ch++) {
@@ -299,19 +305,31 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         return Nd4j.create(out, new long[]{c, t}, DataType.FLOAT);
     }
 
-    private static INDArray patchUp2(INDArray xCT) {
+    static INDArray patchUp2(INDArray xCT) {
         int c = (int) xCT.size(0);
         int t = (int) xCT.size(1);
         int outC = c / 2;
         int outT = t * 2;
-        // [outC, 2, t] -> permute(0, 2, 1) -> [outC, t*2]
-        INDArray reshaped = xCT.reshape(outC, 2, t);
-        return reshaped.permute(0, 2, 1).dup('c').reshape(outC, outT);
+        // Must reshape in C-order: [outC, 2, t] -> permute(0, 2, 1) -> [outC, t*2]
+        INDArray cOrder = (xCT.ordering() == 'c' && !xCT.isView()) ? xCT : xCT.dup('c');
+        try {
+            INDArray reshaped = cOrder.reshape('c', outC, 2, t);
+            INDArray permuted = reshaped.permute(0, 2, 1).dup('c');
+            try {
+                return permuted.reshape('c', outC, outT).dup('c');
+            } finally {
+                permuted.close();
+            }
+        } finally {
+            if (cOrder != xCT) cOrder.close();
+        }
     }
 
     private INDArray runProjectedTransformer(INDArray xCT, String prefix, int heads, int layers, int contextFrames) {
-        // [C_in, T] -> [T, C_in] -> input_proj -> [T, D]
-        INDArray h = linear(xCT.transpose(), requireWeight(prefix + "input_proj.weight"), null);
+        // [C_in, T] -> [T, C_in] (C-order) -> input_proj -> [T, D]
+        INDArray xTC = xCT.transpose().dup('c');
+        INDArray h = linear(xTC, requireWeight(prefix + "input_proj.weight"), null);
+        xTC.close();
         int seqLen = (int) h.size(0);
         int dModel = (int) h.size(1);
         int headDim = dModel / heads;
@@ -352,7 +370,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
             h.close();
             h = projected;
         }
-        INDArray ct = h.transpose().dup();
+        INDArray ct = h.transpose().dup('c');
         h.close();
         return ct;
     }
@@ -361,7 +379,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
                                                  int contextFrames, float[] ropeCos, float[] ropeSin) {
         int t = (int) qkvTD3.size(0);
         int d = heads * headDim;
-        float[] qkv = qkvTD3.data().asFloat();
+        float[] qkv = toRowMajorFloatArray(qkvTD3);
         int stride = 3 * d;
         float scale = (float) (1.0 / Math.sqrt(headDim));
 
@@ -437,14 +455,14 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
     }
 
     private float[] runIstftHead(INDArray hiddenCT) {
-        INDArray x = hiddenCT.dup();
+        INDArray x = hiddenCT.dup('c');
         try {
             for (int i = 0; i < ISTFT_HEAD_DEPTH; i++) {
                 INDArray next = convNeXtBlock(x, "head.blocks." + i + ".");
                 x.close();
                 x = next;
             }
-            INDArray tc = x.transpose().dup();
+            INDArray tc = x.transpose().dup('c');
             INDArray normed = layerNorm(tc, requireWeight("head.norm.weight"),
                     requireWeight("head.norm.bias"), CONVNEXT_LN_EPS);
             tc.close();
@@ -458,7 +476,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
                     INDArray proj = linear(normed, requireWeight("head.outs." + b + ".weight"),
                             weights.get("head.outs." + b + ".bias")); // [T, fftSize + 2]
                     try {
-                        branches[b] = inverseStftBranch(proj.data().asFloat(), numHeadFrames, fftSize, sampleCount);
+                        branches[b] = inverseStftBranch(toRowMajorFloatArray(proj), numHeadFrames, fftSize, sampleCount);
                     } finally {
                         proj.close();
                     }
@@ -469,7 +487,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
 
             // FIR branch mixer: Conv1d(2, 1, kernel=127, padding=63, bias=False)
             INDArray mixerW = requireWeight("head.mixer.weight"); // [1, 2, 127]
-            float[] mw = mixerW.data().asFloat();
+            float[] mw = toRowMajorFloatArray(mixerW);
             int k = (int) mixerW.size(2);
             int halfK = k / 2;
             float[] mixed = new float[sampleCount];
@@ -556,7 +574,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         int halfWidth = (taps - inRatio) / 2;
         int n = internalWave.length;
         int outCount = (int) Math.ceil((double) outRatio * n / inRatio);
-        float[] kData = kernel.data().asFloat();
+        float[] kData = toRowMajorFloatArray(kernel);
         int numBlocks = (n + halfWidth * 2 + inRatio - taps) / inRatio + 1;
         float[] res = new float[outCount];
 
@@ -578,8 +596,26 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
         return res;
     }
 
+    static INDArray ensureCOrder(INDArray arr) {
+        if (arr.ordering() == 'c' && !arr.isView()) {
+            return arr;
+        }
+        INDArray copy = arr.dup('c');
+        arr.close();
+        return copy;
+    }
+
+    static float[] toRowMajorFloatArray(INDArray arr) {
+        if (arr.ordering() == 'c' && !arr.isView()) {
+            return arr.data().asFloat();
+        }
+        try (INDArray copy = arr.dup('c')) {
+            return copy.data().asFloat();
+        }
+    }
+
     static INDArray gelu(INDArray x) {
-        INDArray copy = x.dup();
+        INDArray copy = x.dup('c');
         INDArray res = Nd4j.nn().gelu(copy);
         if (res != copy) {
             copy.close();
@@ -588,7 +624,7 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
     }
 
     static INDArray linear(INDArray x, INDArray weightOutIn, INDArray bias) {
-        INDArray out = x.mmul(weightOutIn.transpose());
+        INDArray out = ensureCOrder(x.mmul(weightOutIn.transpose()));
         if (bias != null) {
             out.addiRowVector(bias);
         }

@@ -243,14 +243,34 @@ public class Zonos3WaveEncoder implements AutoCloseable {
         }
 
         if (stage.mergeAfter > 1) {
-            long curT = h.size(0);
-            long curD = h.size(1);
-            long newT = curT / stage.mergeAfter;
-            INDArray merged = h.reshape(newT, curD * stage.mergeAfter).dup();
+            INDArray merged = mergeTemporalTokens(h, stage.mergeAfter);
             h.close();
             return merged;
         }
         return h;
+    }
+
+    /**
+     * Exact match of {@code zonos3/wave_encoder.py:WaveStage.forward}:
+     * {@code tokens.view(-1, merge_after, C).transpose(1, 2).reshape(-1, merge_after * C)}
+     * (channel-major interleaved temporal merge, NOT time-major).
+     */
+    static INDArray mergeTemporalTokens(INDArray tokens, int mergeAfter) {
+        long curT = tokens.size(0);
+        long curD = tokens.size(1);
+        long newT = curT / mergeAfter;
+        INDArray cOrder = (tokens.ordering() == 'c' && !tokens.isView()) ? tokens : tokens.dup('c');
+        try {
+            INDArray view = cOrder.reshape('c', newT, mergeAfter, curD);
+            INDArray permuted = view.permute(0, 2, 1).dup('c');
+            try {
+                return permuted.reshape('c', newT, curD * mergeAfter).dup('c');
+            } finally {
+                permuted.close();
+            }
+        } finally {
+            if (cOrder != tokens) cOrder.close();
+        }
     }
 
     private static INDArray bandedLocalAttention(INDArray qkvTD3, int heads, int headDim,
@@ -258,7 +278,7 @@ public class Zonos3WaveEncoder implements AutoCloseable {
         int t = (int) qkvTD3.size(0);
         int d = heads * headDim;
         int stride = 3 * d;
-        float[] qkv = qkvTD3.data().asFloat();
+        float[] qkv = Zac1AudioCodec.toRowMajorFloatArray(qkvTD3);
         float scale = (float) (1.0 / Math.sqrt(headDim));
         int halfHd = headDim / 2;
 

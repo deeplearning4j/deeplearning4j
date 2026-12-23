@@ -183,8 +183,38 @@ public class Zonos3SmallModelTest {
         logits[eoaId] = 10.0f;
         java.util.Random rng = new java.util.Random(7L);
         for (int i = 0; i < 10; i++) {
-            int sampled = Zonos3SmallModel.sampleCodebook(logits, true, eoaId, 4096, 0.7f, 0.9f, rng);
+            int sampled = Zonos3SmallModel.sampleCodebook(logits, true, eoaId, 4096, 0.75f, 80, 0.69f, 2.4f, null, rng);
             assertEquals(eoaId, sampled, "EOA token at last index must not be truncated by top-P");
+        }
+
+        // 3. Verify repetition penalty (2.4) suppresses recently repeated codebook-0 token
+        float[] repLogits = new float[4098];
+        java.util.Arrays.fill(repLogits, -10.0f);
+        repLogits[478] = 6.0f;
+        repLogits[100] = 4.0f;
+        int[] recent = new int[]{478, 478, -1};
+        int penalizedPick = Zonos3SmallModel.sampleCodebook(repLogits, false, eoaId, 4096, 0.0f, 80, 0.69f, 2.4f, recent, rng);
+        assertEquals(100, penalizedPick, "Repetition penalty 2.4 must reduce 478 logit (6.0/2.4=2.5) below 100 (4.0)");
+
+        // 4. Verify WaveEncoder temporal merge matches PyTorch view(-1, M, C).transpose(1, 2).reshape(-1, M*C)
+        try (org.nd4j.linalg.api.ndarray.INDArray toks = org.nd4j.linalg.factory.Nd4j.create(
+                new float[]{1, 2, 3, 4, 5, 6}, new long[]{2, 3}, org.nd4j.linalg.api.buffer.DataType.FLOAT);
+             org.nd4j.linalg.api.ndarray.INDArray merged = Zonos3WaveEncoder.mergeTemporalTokens(toks, 2)) {
+            assertArrayEquals(new long[]{1, 6}, merged.shape());
+            // Expected channel-major: [t0_c0, t1_c0, t0_c1, t1_c1, t0_c2, t1_c2] = [1, 4, 2, 5, 3, 6]
+            assertArrayEquals(new float[]{1, 4, 2, 5, 3, 6}, merged.data().asFloat(), 1e-5f);
+        }
+
+        // 5. Verify Zac1AudioCodec.patchUp2 produces identical C-order [C/2, T*2] even when input is F-order!
+        // Input [C=4, T=2]: rows [10,11], [20,21], [30,31], [40,41] -> [outC=2, 2, T=2] -> permute(0,2,1) -> [2, 4]
+        // Expected: ch0=[10,20,11,21], ch1=[30,40,31,41]
+        try (org.nd4j.linalg.api.ndarray.INDArray tc = org.nd4j.linalg.factory.Nd4j.create(
+                new float[]{10, 20, 30, 40, 11, 21, 31, 41}, new long[]{2, 4}, org.nd4j.linalg.api.buffer.DataType.FLOAT);
+             org.nd4j.linalg.api.ndarray.INDArray fOrderCT = tc.transpose().dup();
+             org.nd4j.linalg.api.ndarray.INDArray up = Zac1AudioCodec.patchUp2(fOrderCT)) {
+            assertArrayEquals(new long[]{2, 4}, up.shape());
+            assertEquals('c', up.ordering());
+            assertArrayEquals(new float[]{10, 20, 11, 21, 30, 40, 31, 41}, Zac1AudioCodec.toRowMajorFloatArray(up), 1e-5f);
         }
     }
 

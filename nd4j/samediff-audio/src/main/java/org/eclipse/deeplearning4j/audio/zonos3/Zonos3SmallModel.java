@@ -52,6 +52,13 @@ import java.util.function.Consumer;
 public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeechTranscriber {
 
     private static final int STREAM_DECODE_CHUNK_FRAMES = 15; // 1 second @ 15 fps
+    // Exact AUDIO_DEFAULT sampling parameters from zonos3/sampling.py (deploy/zonos3.yaml)
+    private static final float AUDIO_DEFAULT_TEMPERATURE = 0.75f;
+    private static final int AUDIO_DEFAULT_TOP_K = 80;
+    private static final float AUDIO_DEFAULT_TOP_P = 0.69f;
+    private static final float AUDIO_DEFAULT_REPETITION_PENALTY = 2.4f;
+    private static final int REPETITION_WINDOW = 96;
+    private static final int PENALTY_CODEBOOKS = 6;
 
     private final Path artifactDir;
     private final Zonos3Config config;
@@ -129,20 +136,11 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
 
     @Override
     public GeneratedAudioFile generate(AudioSynthesisRequest request, Path outputDirectory) throws Exception {
-        List<float[]> chunks = new ArrayList<>();
-        int[] totalSamples = {0};
-        synthesizeStreaming(request, () -> false, chunk -> {
-            float[] s = chunk.getSamples();
-            chunks.add(s);
-            totalSamples[0] += s.length;
-        });
-
-        float[] full = new float[totalSamples[0]];
-        int pos = 0;
-        for (float[] c : chunks) {
-            System.arraycopy(c, 0, full, pos, c.length);
-            pos += c.length;
-        }
+        // Whole-clip ZAC-1 decode preserves full causal ConvNeXt + 240 Hz transformer + iSTFT continuity
+        List<int[]> allFrames = generateAudioFrames(request, () -> false, null);
+        Zac1AudioCodec codec = requireCodec();
+        int[][] frameArray = allFrames.toArray(new int[0][]);
+        float[] full = frameArray.length > 0 ? codec.decode(frameArray) : new float[0];
 
         String fileName = "zonos3-" + System.currentTimeMillis() + ".wav";
         Path wavPath;
@@ -164,24 +162,43 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
                         "sample_rate_hz", Zonos3Config.SAMPLE_RATE,
                         "channels", 1,
                         "sample_format", PcmWavFileWriter.SAMPLE_FORMAT,
-                        "sample_count", full.length));
+                        "sample_count", full.length,
+                        "frame_count", frameArray.length));
     }
 
     @Override
     public void synthesizeStreaming(AudioSynthesisRequest request,
                                     BooleanSupplier cancelled,
                                     AudioChunkConsumer consumer) throws Exception {
+        Zac1AudioCodec codec = requireCodec();
+        int[] chunkIndex = {0};
+        generateAudioFrames(request, cancelled, (frameBatch, finished, estTotal) -> {
+            float[] pcm = codec.decode(frameBatch);
+            int idx = chunkIndex[0]++;
+            int total = finished ? chunkIndex[0] : Math.max(chunkIndex[0] + 1, estTotal);
+            consumer.accept(new AudioChunk(pcm, Zonos3Config.SAMPLE_RATE, idx, total, ""));
+        });
+    }
+
+    @FunctionalInterface
+    private interface FrameBatchConsumer {
+        void accept(int[][] frameBatch, boolean finished, int estimatedTotalChunks) throws Exception;
+    }
+
+    private List<int[]> generateAudioFrames(AudioSynthesisRequest request,
+                                            BooleanSupplier cancelled,
+                                            FrameBatchConsumer batchConsumer) throws Exception {
         String text = request != null && request.getText() != null ? request.getText().trim() : "";
         if (text.isEmpty()) {
             throw new IllegalArgumentException("TTS text must not be empty");
         }
 
         Zonos3Lm model = requireLm();
-        Zac1AudioCodec codec = requireCodec();
         int nCb = config.getNCodebooks();
         int eoa = config.getEoaId();
         int audioPad = config.getAudioPadId();
         int textPad = config.getTextPad();
+        int codebookSize = config.getCodebookSize();
 
         // Build TTS prompt: <system><tts>[<instructions>]<user><text_ids><assistant><audio>
         List<Integer> promptIds = new ArrayList<>();
@@ -204,38 +221,61 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
 
         float[] lastHidden = null;
         for (int tok : promptIds) {
-            if (cancelled != null && cancelled.getAsBoolean()) return;
+            if (cancelled != null && cancelled.getAsBoolean()) return new ArrayList<>();
             lastHidden = model.stepRow(session, textRow(tok, nCb, audioPad), null);
         }
 
-        // Autoregressive 10-codebook delayed audio generation (AudioSpan state machine)
+        // Exact AudioSpan state machine from zonos3/program.py + zonos3/sampling.py:
+        // Every codebook of every row is sampled freely and fed back as sampled (NEVER force audioPad
+        // on j < c or after endFrame), with repetition penalty (2.4) over a 96-row window on codebooks 0..5.
         List<int[]> delayedRows = new ArrayList<>();
+        List<int[]> allEmittedFrames = new ArrayList<>();
+        int[][] recent = new int[REPETITION_WINDOW][PENALTY_CODEBOOKS];
+        for (int[] row : recent) Arrays.fill(row, -1);
+        int recentCursor = 0;
+
         int emittedFrames = 0;
         Integer endFrame = null;
         Random rng = new Random(42L);
-        int chunkIndex = 0;
+        int estTotalChunks = Math.max(1, (maxFrames + STREAM_DECODE_CHUNK_FRAMES - 1) / STREAM_DECODE_CHUNK_FRAMES);
 
         for (int j = 0; j < maxFrames + nCb; j++) {
             if (cancelled != null && cancelled.getAsBoolean()) break;
             float[][] cbLogits = model.computeAudioLogits(lastHidden);
             int[] sampled = new int[nCb];
             for (int c = 0; c < nCb; c++) {
-                if (j < c) {
-                    sampled[c] = audioPad;
-                } else if (endFrame != null && j >= endFrame + c) {
-                    sampled[c] = (j == endFrame + c) ? eoa : audioPad;
+                if (endFrame == null && j == maxFrames && c == 0) {
+                    sampled[c] = eoa;
                 } else {
-                    boolean allowEoa = (c == 0 && j > 3);
-                    sampled[c] = sampleCodebook(cbLogits[c], allowEoa, eoa, config.getCodebookSize(), 0.7f, 0.9f, rng);
+                    boolean allowEoa = (j - c >= 1);
+                    float repPenalty = (c < PENALTY_CODEBOOKS) ? AUDIO_DEFAULT_REPETITION_PENALTY : 1.0f;
+                    int[] recentForCb = null;
+                    if (c < PENALTY_CODEBOOKS) {
+                        recentForCb = new int[REPETITION_WINDOW];
+                        for (int r = 0; r < REPETITION_WINDOW; r++) recentForCb[r] = recent[r][c];
+                    }
+                    sampled[c] = sampleCodebook(cbLogits[c], allowEoa, eoa, codebookSize,
+                            AUDIO_DEFAULT_TEMPERATURE, AUDIO_DEFAULT_TOP_K, AUDIO_DEFAULT_TOP_P,
+                            repPenalty, recentForCb, rng);
                 }
             }
             delayedRows.add(sampled);
 
-            if (endFrame == null && sampled[0] == eoa) {
-                endFrame = j;
+            // Push codebooks 0..5 into 96-row repetition window (matching zonos3/sampling.py recent_push)
+            for (int c = 0; c < PENALTY_CODEBOOKS; c++) {
+                recent[recentCursor][c] = (sampled[c] >= 0 && sampled[c] < codebookSize) ? sampled[c] : -1;
             }
-            if (endFrame == null && j == maxFrames) {
-                endFrame = maxFrames;
+            recentCursor = (recentCursor + 1) % REPETITION_WINDOW;
+
+            // First row containing EOA in any codebook ends the span at end = max(j - c_max, 0)
+            if (endFrame == null) {
+                int cMax = -1;
+                for (int c = 0; c < nCb; c++) {
+                    if (sampled[c] == eoa) cMax = c;
+                }
+                if (cMax >= 0) {
+                    endFrame = Math.max(j - cMax, 0);
+                }
             }
 
             // Un-delay completed frames whose codebook 9 is now available
@@ -245,21 +285,23 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
             }
             boolean finished = (endFrame != null && j >= endFrame + nCb - 1);
 
-            if (readyUpTo - emittedFrames >= STREAM_DECODE_CHUNK_FRAMES || (finished && readyUpTo > emittedFrames)) {
-                int count = readyUpTo - emittedFrames;
-                int[][] frameCodes = new int[count][nCb];
-                for (int fi = 0; fi < count; fi++) {
-                    int f = emittedFrames + fi;
-                    for (int c = 0; c < nCb; c++) {
-                        int v = delayedRows.get(f + c)[c];
-                        frameCodes[fi][c] = Math.max(0, Math.min(config.getCodebookSize() - 1, v));
+            if (readyUpTo > emittedFrames) {
+                if (batchConsumer == null || readyUpTo - emittedFrames >= STREAM_DECODE_CHUNK_FRAMES || finished) {
+                    int count = readyUpTo - emittedFrames;
+                    int[][] frameCodes = new int[count][nCb];
+                    for (int fi = 0; fi < count; fi++) {
+                        int f = emittedFrames + fi;
+                        for (int c = 0; c < nCb; c++) {
+                            int v = delayedRows.get(f + c)[c];
+                            frameCodes[fi][c] = Math.max(0, Math.min(codebookSize - 1, v));
+                        }
+                        allEmittedFrames.add(frameCodes[fi]);
+                    }
+                    emittedFrames = readyUpTo;
+                    if (batchConsumer != null) {
+                        batchConsumer.accept(frameCodes, finished, estTotalChunks);
                     }
                 }
-                emittedFrames = readyUpTo;
-                float[] pcm = codec.decode(frameCodes);
-                int idx = chunkIndex++;
-                int estTotal = finished ? chunkIndex : Math.max(chunkIndex + 1, (maxFrames + STREAM_DECODE_CHUNK_FRAMES - 1) / STREAM_DECODE_CHUNK_FRAMES);
-                consumer.accept(new AudioChunk(pcm, Zonos3Config.SAMPLE_RATE, idx, estTotal, ""));
             }
 
             if (finished) {
@@ -267,6 +309,7 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
             }
             lastHidden = model.stepRow(session, audioRow(sampled, textPad), null);
         }
+        return allEmittedFrames;
     }
 
     // ==================== StreamingSpeechTranscriber (ASR / STT) ====================
@@ -310,7 +353,7 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
 
         int numCtxRows = (int) ctxRows.size(0);
         int dim = (int) ctxRows.size(1);
-        float[] ctxFlat = ctxRows.data().asFloat();
+        float[] ctxFlat = Zac1AudioCodec.toRowMajorFloatArray(ctxRows);
         ctxRows.close();
 
         // 2. Build ASR prompt: <system><asr>[<translate instruction>]<user><audio> Ctx(x_user) <assistant>
@@ -414,7 +457,27 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
 
     static int sampleCodebook(float[] logits, boolean allowEoa, int eoaId, int codebookSize,
                               float temperature, float topP, Random rng) {
+        return sampleCodebook(logits, allowEoa, eoaId, codebookSize, temperature, 0, topP, 1.0f, null, rng);
+    }
+
+    static int sampleCodebook(float[] rawLogits, boolean allowEoa, int eoaId, int codebookSize,
+                              float temperature, int topK, float topP,
+                              float repetitionPenalty, int[] recentCodes, Random rng) {
         int limit = allowEoa ? (eoaId + 1) : codebookSize;
+        float[] logits = Arrays.copyOf(rawLogits, limit);
+
+        // Apply repetition penalty once per distinct recent code in [0, codebookSize) (matching zonos3/sampling.py)
+        if (repetitionPenalty > 1.0f && recentCodes != null) {
+            boolean[] seen = new boolean[codebookSize];
+            for (int code : recentCodes) {
+                if (code >= 0 && code < codebookSize && !seen[code]) {
+                    seen[code] = true;
+                    float x = logits[code];
+                    logits[code] = x > 0.0f ? (x / repetitionPenalty) : (x * repetitionPenalty);
+                }
+            }
+        }
+
         if (temperature <= 0.05f) {
             int best = 0;
             float max = logits[0];
@@ -426,55 +489,50 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
             }
             return best;
         }
-        float max = Float.NEGATIVE_INFINITY;
-        for (int i = 0; i < limit; i++) if (logits[i] > max) max = logits[i];
+
+        // Sort candidates descending by logit (with optional top-K cap matching zonos3/sampling.py)
+        Integer[] order = new Integer[limit];
+        for (int i = 0; i < limit; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> Float.compare(logits[b], logits[a]));
+        int kCap = (topK > 0) ? Math.min(topK, limit) : limit;
+
+        float max = logits[order[0]];
         float invT = 1.0f / temperature;
+        double[] probs = new double[kCap];
         double sum = 0.0;
-        double[] probs = new double[limit];
-        for (int i = 0; i < limit; i++) {
-            double p = Math.exp((logits[i] - max) * invT);
+        for (int i = 0; i < kCap; i++) {
+            double p = Math.exp((logits[order[i]] - max) * invT);
             probs[i] = p;
             sum += p;
         }
+        if (sum <= 0.0 || !Double.isFinite(sum)) {
+            return order[0];
+        }
+
+        // Top-P nucleus truncation (keep token i while cumsum_before(i) <= topP * sum, always keeping top-1)
+        int cut = kCap;
+        double nucleusMass = sum;
         if (topP > 0.0f && topP < 1.0f) {
-            // Proper nucleus (top-P) sampling: sort candidates descending by probability so high-index
-            // tokens like EOA (4096) are never artificially truncated by index position.
-            Integer[] order = new Integer[limit];
-            int count = 0;
-            double floor = sum * 1e-7;
-            for (int i = 0; i < limit; i++) {
-                if (probs[i] >= floor) {
-                    order[count++] = i;
-                }
-            }
-            if (count == 0) {
-                for (int i = 0; i < limit; i++) order[count++] = i;
-            }
-            Arrays.sort(order, 0, count, (a, b) -> Double.compare(probs[b], probs[a]));
             double target = sum * topP;
-            double nucleusMass = 0.0;
-            int cut = 0;
-            while (cut < count) {
-                nucleusMass += probs[order[cut]];
+            double cum = 0.0;
+            cut = 0;
+            while (cut < kCap) {
+                if (cut > 0 && cum > target) {
+                    break;
+                }
+                cum += probs[cut];
                 cut++;
-                if (nucleusMass >= target) break;
             }
-            double r = rng.nextDouble() * nucleusMass;
-            double acc = 0.0;
-            for (int k = 0; k < cut; k++) {
-                int idx = order[k];
-                acc += probs[idx];
-                if (acc >= r) return idx;
-            }
-            return order[cut - 1];
+            nucleusMass = cum;
         }
-        double r = rng.nextDouble() * sum;
+
+        double r = rng.nextDouble() * nucleusMass;
         double acc = 0.0;
-        for (int i = 0; i < limit; i++) {
+        for (int i = 0; i < cut; i++) {
             acc += probs[i];
-            if (acc >= r) return i;
+            if (acc >= r) return order[i];
         }
-        return limit - 1;
+        return order[cut - 1];
     }
 
     @Override

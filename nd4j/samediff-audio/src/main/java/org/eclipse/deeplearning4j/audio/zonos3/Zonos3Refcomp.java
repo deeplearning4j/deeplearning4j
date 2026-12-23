@@ -168,8 +168,8 @@ public class Zonos3Refcomp implements AutoCloseable {
         int f = (int) qkvF3D.size(0);
         int d = heads * headDim;
         int stride = 3 * d;
-        float[] qkv = qkvF3D.data().asFloat();
-        float[] temps = tempAbs.data().asFloat();
+        float[] qkv = Zac1AudioCodec.toRowMajorFloatArray(qkvF3D);
+        float[] temps = Zac1AudioCodec.toRowMajorFloatArray(tempAbs);
         int halfHd = headDim / 2;
         float scale = (float) (1.0 / Math.sqrt(headDim));
 
@@ -260,7 +260,7 @@ public class Zonos3Refcomp implements AutoCloseable {
     private static INDArray groupFrames(INDArray srcFD, int[][] frameIndex, int maxX) {
         int groups = frameIndex.length;
         int d = (int) srcFD.size(1);
-        float[] src = srcFD.data().asFloat();
+        float[] src = Zac1AudioCodec.toRowMajorFloatArray(srcFD);
         float[] out = new float[groups * maxX * d];
         for (int g = 0; g < groups; g++) {
             for (int k = 0; k < maxX; k++) {
