@@ -2442,6 +2442,24 @@ void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster,
     if (cluster.size() > 2) hoistSubnormalSafeF32ClusterSlice(cluster.drop_front(1), hwOps, softArms);
     return;
   }
+  // Wave 73: Tighten chosenGuardExp to the lowest provably-safe exponent that admits the
+  // exact same cluster prefix (e.g. 26u = 2^-101 for Add/Sub chains, 76u = 2^-51 for Mul+Add
+  // chains instead of 96u = 2^-31 / 104u = 2^-23), eliminating false-positive warp-wide trips
+  // into DontInline SoftFloat32 on near-zero audio/neural activations while keeping the
+  // tryPrefix SafeF32Bounds proof 100% intact.
+  for (uint32_t candExp : {26u, 52u, 64u, 76u, 86u, 92u}) {
+    if (candExp >= chosenGuardExp) break;
+    size_t candEnd = 0;
+    llvm::SmallVector<mlir::Value, 8> candInputs;
+    const int candTargets = tryPrefix(candExp, candEnd, candInputs);
+    if (candTargets >= targets && candEnd >= endIdx) {
+      chosenGuardExp = candExp;
+      endIdx = candEnd;
+      targets = candTargets;
+      guardInputs = std::move(candInputs);
+      break;
+    }
+  }
 
   llvm::ArrayRef<mlir::Operation*> prefix = cluster.take_front(endIdx);
   llvm::DenseSet<mlir::Operation*> prefixSet(prefix.begin(), prefix.end());
