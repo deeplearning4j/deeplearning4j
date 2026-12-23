@@ -570,6 +570,7 @@ struct OvArtifactPortMeta {
   bool allOutputsStatic = false;
   size_t totalStaticOutputBytes = 0;
   bool hasStorageViewOperand = false;
+  bool singleThreaded = false;
 };
 
 struct OvBoundPortRecord {
@@ -750,6 +751,11 @@ static std::shared_ptr<const OvArtifactPortMeta> getOvArtifactPortMeta(
       if (hasView) break;
     }
     built->hasStorageViewOperand = hasView;
+    try {
+      built->singleThreaded = (compiledModel.get_property(ov::inference_num_threads) == 1);
+    } catch (const std::exception&) {
+      built->singleThreaded = false;
+    }
     meta = std::move(built);
     {
       std::lock_guard<std::mutex> lock(ovPortMetaCacheMutex());
@@ -965,6 +971,58 @@ struct OpenVinoCompileConfig {
   ov::element::Type precision = ov::element::f32;
 };
 
+// Pure deterministic classifier of the ov::Model alone (ADR-0184/INC-bf9c95e8cda8):
+// Tiny control/layout/pad/gather micro-islands (e.g. Piper encoder relative-position Pad
+// and shape-control Gather/NonZero/Convert islands, 8-80 us total) cost ~1000 us of oneTBB
+// worker spin-down contention on the immediately following MmulM1SpinPool_ spin_sgemm when
+// compiled with 16 threads. Running them with inference_num_threads=1 executes inline on the
+// caller thread with zero TBB worker wakeups, zero spin-pool parking, and exact config keying
+// via dl4j_ov_compile_config.
+static bool isLightweightSingleThreadOvModel(const std::shared_ptr<ov::Model>& model) {
+  if (!model) return false;
+  const auto ops = model->get_ordered_ops();
+  if (ops.size() > 64u) return false;
+  auto isStr = [](const char* s, const char* lit) { return s != nullptr && std::strcmp(s, lit) == 0; };
+  constexpr size_t kMaxStaticElements = 524288u;  // 2 MB FP32 (~50 us single-thread memcpy/pad)
+  for (const auto& op : ops) {
+    if (!op) continue;
+    const char* t = op->get_type_info().name;
+    if (isStr(t, "Parameter") || isStr(t, "Constant") || isStr(t, "Result")) continue;
+    if (isStr(t, "MatMul") || isStr(t, "Convolution") || isStr(t, "GroupConvolution") ||
+        isStr(t, "ConvolutionBackpropData") || isStr(t, "GroupConvolutionBackpropData") ||
+        isStr(t, "LSTMSequence") || isStr(t, "GRUSequence") || isStr(t, "RNNSequence") ||
+        isStr(t, "LSTMCell") || isStr(t, "GRUCell") || isStr(t, "RNNCell") ||
+        isStr(t, "ScaledDotProductAttention") || isStr(t, "DFT") || isStr(t, "IDFT") ||
+        isStr(t, "RDFT") || isStr(t, "IRDFT") || isStr(t, "Einsum") ||
+        isStr(t, "MaxPool") || isStr(t, "AvgPool") || isStr(t, "Interpolate")) {
+      return false;
+    }
+    for (size_t i = 0; i < op->get_output_size(); ++i) {
+      const ov::PartialShape& ps = op->get_output_partial_shape(i);
+      if (ps.is_static()) {
+        if (ov::shape_size(ps.to_shape()) > kMaxStaticElements) return false;
+      } else {
+        if (ps.rank().is_static()) {
+          for (int64_t d = 0; d < ps.rank().get_length(); ++d) {
+            if (ps[d].is_static() && static_cast<size_t>(ps[d].get_length()) > kMaxStaticElements) return false;
+          }
+        }
+        if (op->get_output_element_type(i).is_real()) {
+          if (isStr(t, "Sin") || isStr(t, "Cos") || isStr(t, "Tan") || isStr(t, "Exp") ||
+              isStr(t, "Log") || isStr(t, "Tanh") || isStr(t, "Sigmoid") || isStr(t, "Softmax") ||
+              isStr(t, "ReduceSum") || isStr(t, "ReduceMean") || isStr(t, "ReduceProd") ||
+              isStr(t, "ReduceMax") || isStr(t, "ReduceMin") || isStr(t, "MVN") ||
+              isStr(t, "NormalizeL2") || isStr(t, "Erf") || isStr(t, "Pow") ||
+              isStr(t, "Sqrt") || isStr(t, "Gelu") || isStr(t, "Swish") || isStr(t, "Mish")) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
 static OpenVinoCompileConfig openVinoCompileConfig(const ov::element::Type& precision) {
   OpenVinoCompileConfig config;
   config.numThreads = sd::Environment::getInstance().maxMasterThreads();
@@ -1087,7 +1145,7 @@ OpenVinoGraphBackend::OpenVinoGraphBackend() {
     // like Triton's and Vulkan's), so they share the store's gates, digest,
     // size budget, inventory, bundle and export directories.
     DSP_DIAG(COMPILE, "OpenVINO: configured CPU with %d threads, LATENCY mode, "
-             "HT=off, pinning=on, P-core-only; compiled models: tier %s, compiler %s",
+             "HT=off, pinning=off, P-core-only; compiled models: tier %s, compiler %s",
              numThreads, openVinoModelArtifactLayout(compilerAbi()).cacheDir.c_str(), compilerAbi().c_str());
     DSP_DIAG(COMPILE, "OpenVINO: CPU native FP16 ISA: %s (f16 island inputs %s; "
              "inference precision f32)",
@@ -1426,10 +1484,13 @@ std::string OpenVinoGraphBackend::modelArtifactKey(const std::shared_ptr<ov::Mod
 
 // The .meta fields every stored or exported compiled model records (informational: the key holds all of them).
 static KernelArtifactFieldList modelArtifactFields(const std::string& modelName, const ov::element::Type& precision,
-                                                   const std::string& cpuDevice) {
+                                                   const std::string& cpuDevice,
+                                                   const std::string& compileConfigOverride = std::string()) {
   return {{"modelName", modelName},
           {"precision", precision.get_type_name()},
-          {"compileConfig", OpenVinoGraphBackend::compileConfigFingerprint(precision)},
+          {"compileConfig",
+           compileConfigOverride.empty() ? OpenVinoGraphBackend::compileConfigFingerprint(precision)
+                                         : compileConfigOverride},
           {"cpuDevice", cpuDevice}};
 }
 
@@ -1654,11 +1715,15 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
     }
   }
   requireNoStorageExactSelect(model, modelLabel != nullptr ? modelLabel : "model");
-  const OpenVinoCompileConfig config = openVinoCompileConfig(precision);
+  OpenVinoCompileConfig config = openVinoCompileConfig(precision);
+  if (isLightweightSingleThreadOvModel(model)) {
+    config.numThreads = 1;
+  }
   ov::AnyMap options = openVinoCompileOptions(config);
+  const std::string configFp = openVinoCompileFingerprint(config);
   // The configuration is part of the model's identity (ADR-0115 OpenVINO section): the plugin keys none of a
   // compile's options, so it is stamped into rt_info, which forEachModelIdentityPart reads. Stamped before the key.
-  model->get_results().front()->get_rt_info()["dl4j_ov_compile_config"] = openVinoCompileFingerprint(config);
+  model->get_results().front()->get_rt_info()["dl4j_ov_compile_config"] = configFp;
   const std::string key = modelArtifactKey(model, precision);
   const std::string modelName = modelLabel != nullptr ? modelLabel : "model";
   const bool enableNodeProfiling =
@@ -1686,7 +1751,7 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
     std::istringstream in(blob);
     return core_.import_model(in, "CPU", options);
   };
-  const KernelArtifactFieldList fields = modelArtifactFields(modelName, precision, cpuDeviceFullName_);
+  const KernelArtifactFieldList fields = modelArtifactFields(modelName, precision, cpuDeviceFullName_, configFp);
 
   ModelSource from = ModelSource::COMPILED;
   std::string blob;
@@ -4998,9 +5063,12 @@ Status OpenVinoGraphBackend::executeSegment(
     // the whole call so every op in the island -- the plugin's own compiled
     // kernels -- keeps denormal results instead of silently rounding them to
     // zero.
+    const bool ovSingleThreaded = (portMeta != nullptr && portMeta->singleThreaded);
     try {
       const auto tInfer0 = profileTiming ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-      sd::detail::parkCpuSpinPoolForExternalPool();
+      if (!ovSingleThreaded) {
+        sd::detail::parkCpuSpinPoolForExternalPool();
+      }
       const ScopedOvDenormalsEnabled denormalsEnabled;
       request.infer();
       if (profileTiming) {
@@ -5082,7 +5150,9 @@ Status OpenVinoGraphBackend::executeSegment(
             fresh.set_output_tensor(static_cast<int>(i), poisoned);
           }
           {
-            sd::detail::parkCpuSpinPoolForExternalPool();
+            if (!ovSingleThreaded) {
+              sd::detail::parkCpuSpinPoolForExternalPool();
+            }
             const ScopedOvDenormalsEnabled denormalsEnabled;
             fresh.infer();
           }
