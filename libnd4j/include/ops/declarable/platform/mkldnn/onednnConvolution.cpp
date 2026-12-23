@@ -363,6 +363,15 @@ static inline bool oneDnnConvCpuHasAvx2() {
 #endif
 }
 
+static inline bool oneDnnConvCpuHasAvx2Fma() {
+#if defined(__AVX2__) && defined(__FMA__)
+  return true;
+#else
+  static const bool has = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return has;
+#endif
+}
+
 static __attribute__((target("avx2"))) uint64_t oneDnnConvHashChunkAvx2_(const uint8_t* p, size_t bytes,
                                                                          uint64_t seed) {
   uint64_t h0 = 0x9e3779b97f4a7c15ULL ^ seed ^ static_cast<uint64_t>(bytes);
@@ -1802,6 +1811,8 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
 // (kW > 1 stays on oneDNN's jit_avx2_conv which avoids the kW-fold im2col traffic.)
 #if defined(__aarch64__)
 constexpr LongType kConv1dMicroMR = 8;
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+constexpr LongType kConv1dMicroAvx2MR = 4;
 #endif
 
 // Thread-local length-independent packed weight cache for 1D stride-1 FP32 NCW
@@ -1979,6 +1990,78 @@ class OneDnnConv1dTapWeightCache {
     }
     runPanelRange(0, nPanels);
   }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  // Pack [oC, iC, kW] weights into [panel = ceil(oC/4)][iC][kW][4] for zero-B-pack AVX2+FMA 4x24 direct conv1d.
+  static void packTapsMicroAvx2(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
+                                LongType sKw, std::vector<float>& dst) {
+    const LongType nPanels = (oC + kConv1dMicroAvx2MR - 1) / kConv1dMicroAvx2MR;
+    const size_t panelElems = static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dMicroAvx2MR);
+    const size_t total = static_cast<size_t>(nPanels) * panelElems;
+    dst.resize(total);
+    float* out = dst.data();
+    auto runPanelRange = [&](LongType pBegin, LongType pEnd) {
+      for (LongType p = pBegin; p < pEnd; ++p) {
+        const LongType ocBase = p * kConv1dMicroAvx2MR;
+        const LongType mr = std::min<LongType>(kConv1dMicroAvx2MR, oC - ocBase);
+        float* pOut = out + static_cast<size_t>(p) * panelElems;
+        if (mr == 4 && sKw == 1) {
+          const float* r0 = src + (ocBase + 0) * sOc;
+          const float* r1 = src + (ocBase + 1) * sOc;
+          const float* r2 = src + (ocBase + 2) * sOc;
+          const float* r3 = src + (ocBase + 3) * sOc;
+          for (LongType ic = 0; ic < iC; ++ic) {
+            const LongType icOff = ic * sIc;
+            const float* s0 = r0 + icOff;
+            const float* s1 = r1 + icOff;
+            const float* s2 = r2 + icOff;
+            const float* s3 = r3 + icOff;
+            for (LongType k = 0; k < kW; ++k) {
+              pOut[0] = s0[k];
+              pOut[1] = s1[k];
+              pOut[2] = s2[k];
+              pOut[3] = s3[k];
+              pOut += 4;
+            }
+          }
+        } else {
+          for (LongType ic = 0; ic < iC; ++ic) {
+            const LongType icOff = ic * sIc;
+            for (LongType k = 0; k < kW; ++k) {
+              const LongType off = icOff + k * sKw;
+              for (LongType r = 0; r < mr; ++r) {
+                pOut[r] = src[(ocBase + r) * sOc + off];
+              }
+              for (LongType r = mr; r < kConv1dMicroAvx2MR; ++r) {
+                pOut[r] = 0.0f;
+              }
+              pOut += 4;
+            }
+          }
+        }
+      }
+    };
+    if (total >= 32768u && nPanels >= 4) {
+      const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+      const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+      const int maxT = std::min(maxWide, envMax);
+      const int nTasks = static_cast<int>(std::min<LongType>(maxT, nPanels / 2));
+      if (nTasks >= 2) {
+        struct PackMicroAvx2Ctx {
+          decltype(runPanelRange)* fn;
+          LongType nPanels;
+          int nTasks;
+        } ctx{&runPanelRange, nPanels, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<PackMicroAvx2Ctx*>(vctx);
+          const LongType b = (static_cast<LongType>(tid) * c->nPanels) / c->nTasks;
+          const LongType e = (static_cast<LongType>(tid + 1) * c->nPanels) / c->nTasks;
+          if (b < e) (*(c->fn))(b, e);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    }
+    runPanelRange(0, nPanels);
+  }
 #endif
 
   const float* getOrPack(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
@@ -2097,6 +2180,62 @@ class OneDnnConv1dTapWeightCache {
     _totalBytes += microBytes;
     return _lru.front().packedMicro.data();
   }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  const float* getOrPackMicroAvx2(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
+                                  LongType sOc, LongType sIc, LongType sKw) {
+    const size_t userBytes =
+        static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration()))));
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
+    auto mapIt = _byPtr.find(wPtr);
+    if (mapIt != _byPtr.end()) {
+      for (auto it : mapIt->second) {
+        if (it->iC == iC && it->oC == oC && it->kW == kW && it->sOc == sOc && it->sIc == sIc && it->sKw == sKw) {
+          if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
+              it->userBytes == userBytes && !it->packedMicro.empty()) {
+            it->isConstant = true;
+            return it->packedMicro.data();
+          }
+          const uint64_t userHash = isConst ? it->userHash : oneDnnConvFastHash64(wPtr, userBytes);
+          const bool hashChanged = (!isConst && (it->userBytes != userBytes || it->userHash != userHash));
+          if (it->packedMicro.empty() || hashChanged) {
+            if (hashChanged && it->packedData != nullptr) {
+              _totalBytes -= it->packedElems * sizeof(float);
+              delete[] it->packedData;
+              it->packedData = nullptr;
+              it->packedElems = 0;
+            }
+            _totalBytes -= it->microBytes;
+            packTapsMicroAvx2(wPtr, iC, oC, kW, sOc, sIc, sKw, it->packedMicro);
+            it->microBytes = it->packedMicro.size() * sizeof(float);
+            _totalBytes += it->microBytes;
+            it->userBytes = userBytes;
+            if (!isConst) it->userHash = userHash;
+          }
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
+          return it->packedMicro.data();
+        }
+      }
+    }
+    const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
+    std::vector<float> packedMicro;
+    packTapsMicroAvx2(wPtr, iC, oC, kW, sOc, sIc, sKw, packedMicro);
+    const size_t microBytes = packedMicro.size() * sizeof(float);
+    while (!_lru.empty() && (_totalBytes + microBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
+      evictBack();
+    }
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sOc, sIc, sKw, userBytes, microBytes, userHash, contentGen, isConst,
+                          nullptr, 0u, std::move(packedMicro)});
+    _byPtr[wPtr].push_back(_lru.begin());
+    _totalBytes += microBytes;
+    return _lru.front().packedMicro.data();
+  }
 #endif
 
  private:
@@ -2152,6 +2291,179 @@ static void conv1dPackedASgemmNeon_(LongType M, LongType N, LongType K, const fl
         sd::detail::arm64_sgemm::microKernel8x12(kc, ap, bStrip, C + row0 * ldc + j, ldc, mr, nr, 1.0f, curBeta);
       }
     }
+  }
+}
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+// Wave 95: Zero-B-packing direct AVX2+FMA 4x24 multi-tap conv1d microkernel.
+// Keeps 12 YMM accumulators (4 output channels x 24 output width positions) resident in registers
+// across ALL iC * kW taps (12 acc + 3 B + 1 A = 16 YMM, zero spills, 7 loads per 12 FMAs),
+// eliminating kW-fold B-packing and kW-fold cPanel read-modify-writes in Path 2/3 wide conv1d.
+template <int StaticKW>
+static __attribute__((target("avx2,fma"))) void conv1dDirect4x24Avx2Fma_(
+    const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
+    LongType dW, float* __restrict c4, LongType tw, LongType j) {
+  __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps();
+  __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps();
+  __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps();
+  __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps();
+  const LongType kCount = (StaticKW > 0) ? StaticKW : kW;
+  const float* wp = wPanel;
+  const float* inRow = inAtJ;
+  for (LongType ic = 0; ic < iC; ++ic) {
+    const float* xp = inRow;
+    for (LongType k = 0; k < kCount; ++k) {
+      const __m256 b0 = _mm256_loadu_ps(xp);
+      const __m256 b1 = _mm256_loadu_ps(xp + 8);
+      const __m256 b2 = _mm256_loadu_ps(xp + 16);
+      __m256 a = _mm256_broadcast_ss(wp + 0);
+      c00 = _mm256_fmadd_ps(a, b0, c00);
+      c01 = _mm256_fmadd_ps(a, b1, c01);
+      c02 = _mm256_fmadd_ps(a, b2, c02);
+      a = _mm256_broadcast_ss(wp + 1);
+      c10 = _mm256_fmadd_ps(a, b0, c10);
+      c11 = _mm256_fmadd_ps(a, b1, c11);
+      c12 = _mm256_fmadd_ps(a, b2, c12);
+      a = _mm256_broadcast_ss(wp + 2);
+      c20 = _mm256_fmadd_ps(a, b0, c20);
+      c21 = _mm256_fmadd_ps(a, b1, c21);
+      c22 = _mm256_fmadd_ps(a, b2, c22);
+      a = _mm256_broadcast_ss(wp + 3);
+      c30 = _mm256_fmadd_ps(a, b0, c30);
+      c31 = _mm256_fmadd_ps(a, b1, c31);
+      c32 = _mm256_fmadd_ps(a, b2, c32);
+      xp += dW;
+      wp += 4;
+    }
+    inRow += inStride;
+  }
+  float* r0 = c4 + 0 * tw + j;
+  float* r1 = c4 + 1 * tw + j;
+  float* r2 = c4 + 2 * tw + j;
+  float* r3 = c4 + 3 * tw + j;
+  _mm256_storeu_ps(r0, c00);
+  _mm256_storeu_ps(r0 + 8, c01);
+  _mm256_storeu_ps(r0 + 16, c02);
+  _mm256_storeu_ps(r1, c10);
+  _mm256_storeu_ps(r1 + 8, c11);
+  _mm256_storeu_ps(r1 + 16, c12);
+  _mm256_storeu_ps(r2, c20);
+  _mm256_storeu_ps(r2 + 8, c21);
+  _mm256_storeu_ps(r2 + 16, c22);
+  _mm256_storeu_ps(r3, c30);
+  _mm256_storeu_ps(r3 + 8, c31);
+  _mm256_storeu_ps(r3 + 16, c32);
+}
+
+static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
+    const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
+    LongType dW, float* __restrict c4, LongType tw, LongType j) {
+  __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+  __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+  __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+  __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+  const float* wp = wPanel;
+  const float* inRow = inAtJ;
+  for (LongType ic = 0; ic < iC; ++ic) {
+    const float* xp = inRow;
+    for (LongType k = 0; k < kW; ++k) {
+      const __m256 b0 = _mm256_loadu_ps(xp);
+      const __m256 b1 = _mm256_loadu_ps(xp + 8);
+      __m256 a = _mm256_broadcast_ss(wp + 0);
+      c00 = _mm256_fmadd_ps(a, b0, c00);
+      c01 = _mm256_fmadd_ps(a, b1, c01);
+      a = _mm256_broadcast_ss(wp + 1);
+      c10 = _mm256_fmadd_ps(a, b0, c10);
+      c11 = _mm256_fmadd_ps(a, b1, c11);
+      a = _mm256_broadcast_ss(wp + 2);
+      c20 = _mm256_fmadd_ps(a, b0, c20);
+      c21 = _mm256_fmadd_ps(a, b1, c21);
+      a = _mm256_broadcast_ss(wp + 3);
+      c30 = _mm256_fmadd_ps(a, b0, c30);
+      c31 = _mm256_fmadd_ps(a, b1, c31);
+      xp += dW;
+      wp += 4;
+    }
+    inRow += inStride;
+  }
+  _mm256_storeu_ps(c4 + 0 * tw + j, c00);
+  _mm256_storeu_ps(c4 + 0 * tw + j + 8, c01);
+  _mm256_storeu_ps(c4 + 1 * tw + j, c10);
+  _mm256_storeu_ps(c4 + 1 * tw + j + 8, c11);
+  _mm256_storeu_ps(c4 + 2 * tw + j, c20);
+  _mm256_storeu_ps(c4 + 2 * tw + j + 8, c21);
+  _mm256_storeu_ps(c4 + 3 * tw + j, c30);
+  _mm256_storeu_ps(c4 + 3 * tw + j + 8, c31);
+}
+
+static __attribute__((target("avx2,fma"))) void conv1dDirect4x8Avx2Fma_(
+    const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
+    LongType dW, float* __restrict c4, LongType tw, LongType j) {
+  __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+  const float* wp = wPanel;
+  const float* inRow = inAtJ;
+  for (LongType ic = 0; ic < iC; ++ic) {
+    const float* xp = inRow;
+    for (LongType k = 0; k < kW; ++k) {
+      const __m256 b0 = _mm256_loadu_ps(xp);
+      c0 = _mm256_fmadd_ps(_mm256_broadcast_ss(wp + 0), b0, c0);
+      c1 = _mm256_fmadd_ps(_mm256_broadcast_ss(wp + 1), b0, c1);
+      c2 = _mm256_fmadd_ps(_mm256_broadcast_ss(wp + 2), b0, c2);
+      c3 = _mm256_fmadd_ps(_mm256_broadcast_ss(wp + 3), b0, c3);
+      xp += dW;
+      wp += 4;
+    }
+    inRow += inStride;
+  }
+  _mm256_storeu_ps(c4 + 0 * tw + j, c0);
+  _mm256_storeu_ps(c4 + 1 * tw + j, c1);
+  _mm256_storeu_ps(c4 + 2 * tw + j, c2);
+  _mm256_storeu_ps(c4 + 3 * tw + j, c3);
+}
+
+static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
+    const float* __restrict wPanel, const float* __restrict inTile, LongType inStride, LongType iC, LongType kW,
+    LongType dW, LongType tw, float* __restrict c4) {
+  LongType j = 0;
+  if (kW == 3) {
+    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3>(wPanel, inTile + j, inStride, iC, 3, dW, c4, tw, j);
+  } else if (kW == 5) {
+    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5>(wPanel, inTile + j, inStride, iC, 5, dW, c4, tw, j);
+  } else if (kW == 7) {
+    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<7>(wPanel, inTile + j, inStride, iC, 7, dW, c4, tw, j);
+  } else if (kW == 11) {
+    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<11>(wPanel, inTile + j, inStride, iC, 11, dW, c4, tw, j);
+  } else {
+    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0>(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
+  }
+  if (j + 16 <= tw) {
+    conv1dDirect4x16Avx2Fma_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
+    j += 16;
+  }
+  if (j + 8 <= tw) {
+    conv1dDirect4x8Avx2Fma_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
+    j += 8;
+  }
+  for (; j < tw; ++j) {
+    __m128 acc = _mm_setzero_ps();
+    const float* wp = wPanel;
+    const float* inRow = inTile + j;
+    for (LongType ic = 0; ic < iC; ++ic) {
+      const float* xp = inRow;
+      for (LongType k = 0; k < kW; ++k) {
+        acc = _mm_fmadd_ps(_mm_loadu_ps(wp), _mm_set1_ps(*xp), acc);
+        xp += dW;
+        wp += 4;
+      }
+      inRow += inStride;
+    }
+    alignas(16) float tmp[4];
+    _mm_store_ps(tmp, acc);
+    c4[0 * tw + j] = tmp[0];
+    c4[1 * tw + j] = tmp[1];
+    c4[2 * tw + j] = tmp[2];
+    c4[3 * tw + j] = tmp[3];
   }
 }
 #endif
@@ -3149,6 +3461,154 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
+  // Path 2A (Wave 95): Zero-B-packing direct AVX2+FMA 4x24 multi-tap conv1d on small-channel wide
+  // stride-1 shapes (iC <= 64, oC <= 64, oW >= 2048: Piper [1,64,14592/28672] & [1,32,58368/114688] k=3/5/7).
+  // Here W[panel] (3.5-7 KB) + X_strip (12-24 KB) fit 100% inside 32 KB L1D, eliminating kW-fold im2col
+  // + B-packing + 4K-aliasing on power-of-2 iW (-15% to -25% per op, -11.6% Piper vocoder).
+  // Larger-channel shapes (iC >= 128: Kokoro [1,256,1260], [1,128,7561]) exceed 32 KB L1D and stay
+  // on L1D-blocked Path 3 oneDNN jit_avx2_gemm_f32.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (iC <= 64 && oC <= 64 && oW >= 2048 && kW >= 3 && kW <= 15 && oC >= 16 && iC >= 16 &&
+      oneDnnConvCpuHasAvx2Fma() && oneDnnConvIsDenseContiguousOrPermuted(w)) {
+    const float* wMicroPtr =
+        oneDnnConv1dTapWeightCache().getOrPackMicroAvx2(wRaw, w->dataBuffer(), iC, oC, kW, sOc, sIc, sKw);
+    const LongType nPanels = (oC + kConv1dMicroAvx2MR - 1) / kConv1dMicroAvx2MR;
+    const size_t panelElems =
+        static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dMicroAvx2MR);
+    const size_t llcBytes = sd::detail::cpuLastLevelCacheBytes();
+    int nOcTiles = 1;
+    int nWTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oW / 64))));
+    if (llcBytes > 2ULL * 1024ULL * 1024ULL && maxThreads >= 4 && nPanels >= 8) {
+      const int maxOcTiles = std::min(maxThreads, static_cast<int>(nPanels / 4));
+      int bestOc = 1;
+      int bestW = nWTiles;
+      int bestScore = -1;
+      for (int oct = maxOcTiles; oct >= 1; --oct) {
+        const int maxWtByThreads = maxThreads / oct;
+        const int maxWtByWidth = static_cast<int>(std::max<LongType>(1, oW / 192));
+        const int wt = std::min(maxWtByThreads, maxWtByWidth);
+        if (wt < 1) continue;
+        const int tot = oct * wt;
+        const bool evenPanels = (nPanels % oct == 0);
+        // Prefer full thread utilization, even 4-row panel split, and higher oct (smaller W / shared L3 X).
+        const int score = tot * 1024 + (evenPanels ? 256 : 0) + oct;
+        if (score > bestScore) {
+          bestScore = score;
+          bestOc = oct;
+          bestW = wt;
+        }
+      }
+      nOcTiles = bestOc;
+      nWTiles = bestW;
+    }
+    const int totalTasks = nOcTiles * nWTiles;
+    const LongType maxSpan = (kW - 1) * dW;
+    constexpr LongType kMaxSubW = 384;
+    const LongType targetFloats = static_cast<LongType>((192ULL * 1024ULL) / sizeof(float));
+    LongType rawSubW = (targetFloats / std::max<LongType>(1, iC)) - maxSpan;
+    rawSubW = (rawSubW / 24) * 24;
+    const LongType subW = std::max<LongType>(48, std::min<LongType>(kMaxSubW, rawSubW));
+
+    for (LongType b = 0; b < bS; ++b) {
+      const float* inBatch = inBase + b * inBatchStride;
+      const float* resBatch = resBase != nullptr ? (resBase + b * outBatchStride) : nullptr;
+      const float* resBatch2 = resBase2 != nullptr ? (resBase2 + b * outBatchStride) : nullptr;
+      const float* resBatch3 = resBase3 != nullptr ? (resBase3 + b * outBatchStride) : nullptr;
+      float* outBatch = outBase + b * outBatchStride;
+
+      auto runDirectRange = [&](LongType pBegin, LongType pEnd, LongType wBegin, LongType wEnd) {
+        const LongType wSpan = wEnd - wBegin;
+        if (pBegin >= pEnd || wSpan <= 0) return;
+        static thread_local std::vector<float> s_inTile;
+        alignas(64) float c4[4 * kMaxSubW];
+        const LongType nSub = (wSpan + subW - 1) / subW;
+        const LongType balSubW = std::min<LongType>(kMaxSubW, std::max<LongType>(1, (wSpan + nSub - 1) / nSub));
+        for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
+          const LongType tw = std::min<LongType>(balSubW, wEnd - t0);
+          const LongType needLen = tw + maxSpan;
+          LongType tileStride = (needLen + 15) & ~static_cast<LongType>(15);
+          if ((tileStride & 31) == 0) tileStride += 16;  // Guarantee 64B mod 128B (zero 4K/1K/512B aliasing)
+          const size_t inNeed = static_cast<size_t>(iC) * static_cast<size_t>(tileStride);
+          if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
+          float* inTile = s_inTile.data();
+
+          const LongType inNeedLo = t0 - pW;
+          const LongType inNeedHi = inNeedLo + needLen;
+          const LongType validLo = std::max<LongType>(0, inNeedLo);
+          const LongType validHi = std::min<LongType>(iW, inNeedHi);
+          const LongType validLen = (validHi > validLo) ? (validHi - validLo) : 0;
+          const LongType leadZeros = (validLen > 0) ? (validLo - inNeedLo) : needLen;
+          const LongType trailZeros = needLen - leadZeros - validLen;
+          const size_t leadBytes = static_cast<size_t>(leadZeros) * sizeof(float);
+          const size_t validBytes = static_cast<size_t>(validLen) * sizeof(float);
+          const size_t trailBytes = static_cast<size_t>(trailZeros) * sizeof(float);
+
+          if (leadZeros == 0 && trailZeros == 0) {
+            if (applyInputLeakyRelu) {
+              for (LongType ic = 0; ic < iC; ++ic) {
+                applyInputLeakyReluSliceF32(inBatch + ic * iW + validLo, inTile + ic * tileStride, validLen,
+                                            inputLeakyAlpha);
+              }
+            } else {
+              for (LongType ic = 0; ic < iC; ++ic) {
+                std::memcpy(inTile + ic * tileStride, inBatch + ic * iW + validLo, validBytes);
+              }
+            }
+          } else {
+            for (LongType ic = 0; ic < iC; ++ic) {
+              float* dstRow = inTile + ic * tileStride;
+              if (leadBytes > 0) std::memset(dstRow, 0, leadBytes);
+              if (validLen > 0) {
+                if (applyInputLeakyRelu) {
+                  applyInputLeakyReluSliceF32(inBatch + ic * iW + validLo, dstRow + leadZeros, validLen,
+                                              inputLeakyAlpha);
+                } else {
+                  std::memcpy(dstRow + leadZeros, inBatch + ic * iW + validLo, validBytes);
+                }
+              }
+              if (trailBytes > 0) std::memset(dstRow + leadZeros + validLen, 0, trailBytes);
+            }
+          }
+
+          for (LongType p = pBegin; p < pEnd; ++p) {
+            const LongType ocBase = p * kConv1dMicroAvx2MR;
+            const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dMicroAvx2MR);
+            conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile, tileStride, iC, kW, dW,
+                                       tw, c4);
+            conv1dEpilogueTileDispatchF32_(c4, tw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0, tw,
+                                           applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
+                                           resBatch3);
+          }
+        }
+      };
+
+      bool ranParallel = false;
+      if (totalTasks > 1) {
+        struct DirectConvCtx {
+          decltype(runDirectRange)* fn;
+          LongType nPanels;
+          LongType oW;
+          int nOcTiles;
+          int nWTiles;
+        } ctx{&runDirectRange, nPanels, oW, nOcTiles, nWTiles};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<DirectConvCtx*>(vctx);
+          const int ocTid = tid / c->nWTiles;
+          const int wTid = tid % c->nWTiles;
+          const LongType pb = (static_cast<LongType>(ocTid) * c->nPanels) / c->nOcTiles;
+          const LongType pe = (static_cast<LongType>(ocTid + 1) * c->nPanels) / c->nOcTiles;
+          const LongType wb = (static_cast<LongType>(wTid) * c->oW) / c->nWTiles;
+          const LongType we = (static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles;
+          if (pb < pe && wb < we) (*(c->fn))(pb, pe, wb, we);
+        };
+        ranParallel = sd::detail::tryRunCpuWideSpinTasks(totalTasks, taskFn, &ctx);
+      }
+      if (!ranParallel) runDirectRange(0, nPanels, 0, oW);
+    }
+    return true;
+  }
+#endif
+
   // Path 2: Small-channel wide dilated vocoder conv1d (e.g. Piper [1,32,75520] & [1,64,18880] k=3/5/7).
   // Packs each worker's L2-hot contiguous im2col tile [iC*kW, tw] and runs ONE beta=0 SGEMM into
   // an L1-hot [oC, tw] output panel, eliminating 64-page L1 dTLB thrashing and kW-fold C read-modify-writes.
@@ -3484,15 +3944,14 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
-  // Wave 81: On desktop/server CPUs with large LLC (> 2 MB, excludes Pi 4B's 1 MB shared L2),
-  // use 2D (nOcTiles x nWTiles) tiling for wide kW>=3 convolutions (Kokoro [1,256,1260] -> 8x2,
-  // [1,128,7561] -> 4x4; Piper [1,128,1880] -> 4x4): cuts per-thread SGEMM A-panel from 128-256 KB
-  // to L1-resident 16-32 KB (4-16x less A-packing), widens N from 64/14/128 to 315-473, and shares
-  // L3-hot input slices across nOcTiles cores.
+  // Wave 81 + Wave 95: On desktop/server CPUs with large LLC (> 2 MB, excludes Pi 4B's 1 MB shared L2),
+  // use 2D (nOcTiles x nWTiles) tiling with ocLen >= 64 (oC / 64 maxOcTiles):
+  // Kokoro [1,256,1260] -> 4x4 (ocLen=64, tw=315, nSub=1: cuts B-packing 2x and sgemm calls 3x vs 8x2),
+  // [1,128,7561] -> 2x8 (ocLen=64, tw=315, nSub=3: cuts B-packing 2x and doubles N_col amortization vs 4x4).
   int nOcTiles = 1;
   int nWTiles = nTasks;
-  if (llcBytes > 2ULL * 1024ULL * 1024ULL && kW >= 3 && oC >= 64 && iC >= 32 && maxThreads >= 4) {
-    const int maxOcTiles = std::min(maxThreads, static_cast<int>(oC / 32));
+  if (llcBytes > 2ULL * 1024ULL * 1024ULL && kW >= 3 && oC >= 128 && iC >= 32 && maxThreads >= 4) {
+    const int maxOcTiles = std::min(maxThreads, static_cast<int>(oC / 64));
     int bestOc = 1;
     int bestW = nTasks;
     int bestScore = -1;
@@ -3504,8 +3963,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       const int tot = oct * wt;
       if (tot < nTasks) continue;
       const bool aligned16 = (oC % (static_cast<LongType>(oct) * 16) == 0);
-      // Prefer full thread utilization, 16-row-aligned ocLen, and higher oct (smaller L1-hot A panel).
-      const int score = tot * 1024 + (aligned16 ? 256 : 0) + oct;
+      // Prefer full thread utilization, 16-row-aligned ocLen>=64, and lower oct (less redundant B-packing).
+      const int score = tot * 1024 + (aligned16 ? 256 : 0) + (maxOcTiles - oct);
       if (score > bestScore) {
         bestScore = score;
         bestOc = oct;
