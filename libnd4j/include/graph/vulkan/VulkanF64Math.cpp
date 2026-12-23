@@ -413,7 +413,9 @@ struct VulkanF64MathExpansionPass
           // f32 directly, f16 through f32: the shared width-32 errorFunctionGraph (SpirvNumericPrimitives.h)
           mlir::FloatType wide = builder.getF32Type();
           mlir::Value widened = type.isF32() ? x : mlir::Value(builder.create<mlir::arith::ExtFOp>(op->getLoc(), wide, x));
-          mlir::Value value = sd::kernelspec::emitErfF32(builder, op->getLoc(), widened, complementary);
+          mlir::Value value = complementary
+              ? sd::kernelspec::emitErfF32(builder, op->getLoc(), widened, true)
+              : sd::kernelspec::emitErfF32Fast(builder, op->getLoc(), widened);
           // erf/erfc(NaN) is NaN (C99); narrow it back to the device bits
           // (sd::kernelspec::kspecTruncFDeviceNan) rather than a plain truncf's MLIR-canonicalized
           // payload, matching the TruncFOp sites the pass's binary32 port shares with

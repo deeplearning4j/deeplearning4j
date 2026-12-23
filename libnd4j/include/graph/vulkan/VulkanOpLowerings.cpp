@@ -15852,7 +15852,8 @@ namespace {
 // v107 Wave 59: Guard FP32 kLoop Q*K dot + warpReduceSum (eliminating SoftFloat32 on short-seqK attention such as Kokoro ALBERT) and numWarps==1 final norm in VulkanFusedDecodeAttentionToSpirv; split A/B branchless interior load predicates in VulkanTiledGemmToSpirv; raise wideOk GEMM hasEnoughTiles threshold 32->96 so Kokoro ALBERT M=15/37 GEMMs saturate all SMs.
 // v108 Wave 60: Accept non-unit feature strides (e.g. Kokoro ALBERT Permute(0,3,1,2) K view where kOp.strides.back()==seqK, plus @F_DENSE/@STRIDED views) in VulkanFusedDecodeAttentionToSpirv so all 12 Kokoro ALBERT attention layers hit the fused warp HW-FP32 kernel instead of falling back to the 57,600-word scalar SoftFloat32 SpirvRowDispatchLowering shader.
 // v109 Wave 61: Add standalone 32x64x16 (2x4, 8 outputs/thread, LDS.128) intermediate tile SPIR-V binary for 1D forward stride-1 conv1d when totalTiles64 < 96 and totalTiles32x64 >= 96 (Kokoro vocoder Stage 1 oC=256/oW=1260 and Piper HiFi-GAN Stage 4 oC=32/oW=25000+).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v109";
+// v110 Wave 62: Map ExprOp::ERF to piecewise-branched HW-FP32 emitErfF32Fast (exact fdlibm s_erff.c, 0 FP64, subnormal-safe via untagged |x|<2^-14 branch), eliminating ~100 SoftFloat32 ops + 5 SoftFloat32 divides per erf in Piper VITS DDSConv exact-GELU layers.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v110";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();

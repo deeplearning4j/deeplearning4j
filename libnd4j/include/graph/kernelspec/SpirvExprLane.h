@@ -480,6 +480,7 @@ inline mlir::Value kexprUnary(SpirvExprLane& lane, const SpirvExprArgs& args) {
     case ExprOp::COS: return emitCos(b, l, x, lane.device.fp64 && lane.device.int64);
     case ExprOp::TAN: return emitTan(b, l, x);
     case ExprOp::ATAN: return emitAtan(b, l, x);
+    case ExprOp::ERF: return emitErf(b, l, x);
     case ExprOp::FLOOR: return b.create<mlir::math::FloorOp>(l, x);
     case ExprOp::CEIL: return b.create<mlir::math::CeilOp>(l, x);
     case ExprOp::RINT: return b.create<mlir::math::RoundEvenOp>(l, x);

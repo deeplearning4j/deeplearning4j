@@ -95,8 +95,8 @@
   COMPOSE(ROUND)                                                                                                 \
   /* Transcendental algorithms: EXP maps to kexprUnary (exact f64 Cody-Waite */                                   \
   /* when shaderFloat64 + Int64 hold, falling back to composeExpWithTailAndScale */                               \
-  /* otherwise); EXPM1/ERF/ERFC compose over it. */                                                               \
-  MAP(EXP, kexprUnary) COMPOSE(EXPM1) COMPOSE(ERF) COMPOSE(ERFC)                                                  \
+  /* otherwise); ERF maps to kexprUnary (piecewise HW-FP32 s_erff.c); EXPM1/ERFC compose over EXP. */             \
+  MAP(EXP, kexprUnary) COMPOSE(EXPM1) MAP(ERF, kexprUnary) COMPOSE(ERFC)                                          \
   /* FAST_EXP composes its width split centrally; only its __expf primitive is */                                \
   /* mapped (SpirvExprLane.h's emitFastExpApprox: GLSL.std.450 Exp2 at f32).   */                                \
   COMPOSE(FAST_EXP) MAP(FAST_EXP_APPROX, kexprUnary)                                                             \
