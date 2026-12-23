@@ -2237,11 +2237,11 @@ bool canonicalizeRuntimeExtentsCarrier(
     //      Stage 1 oC=256/oW=1260 [80->160 tiles] and Piper HiFi-GAN Stage 4 oC=32/oW=25000+)
     //   3) medium/small-tile (32x32x16 + 16x64x16 + 16x16x16)
     const bool useBigConv1dTile =
-        !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] == 1 &&
+        !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
         origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 96;
     const bool useWideMidConv1dTile =
-        !useBigConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] == 1 &&
+        !useBigConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 32 && origOutW >= 64 &&
         origBatch * ((origYChannels + 31) / 32) * ((origOutW + 63) / 64) >= 96;
     const LongType canonOutC = useBigConv1dTile ? 64 : (useWideMidConv1dTile ? 32 : 2);
