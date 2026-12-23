@@ -1874,6 +1874,399 @@ void runFusedPrefixSnake1dF32(
                                  snakeDiv, 0, numRows, rowLen);
 }
 
+// Direct AVX2 / ARM64 NEON fast path for single-slot compiled FP32 binary (add/subtract/multiply)
+// and unary (relu/leakyrelu) elementwise ops. Eliminates rangeShapeTableBytes allocation/serialization
+// and strided JIT index decoding on hot broadcast/contiguous TTS steps (Kokoro ALBERT 73x add,
+// Kokoro vocoder [1,128,7561] add, Kokoro/Piper leakyrelu/relu/multiply).
+enum class FastBinOp { ADD, SUB, MUL };
+enum class FastBinMode { FLAT, SCALAR_B, SCALAR_A, ROW_CONST_B, ROW_CONST_A, LAST_AXIS_B, LAST_AXIS_A };
+
+static bool matchFastBroadcastSmallToFull(NDArray* smallArr, NDArray* fullArr, bool smallIsB,
+                                          FastBinMode& outMode, LongType& outMid, LongType& outInner) {
+  const int fRank = fullArr->rankOf();
+  const int sRank = smallArr->rankOf();
+  const LongType* fShp = shape::shapeOf(fullArr->shapeInfo());
+  const LongType* sShp = shape::shapeOf(smallArr->shapeInfo());
+  const LongType sLen = smallArr->lengthOf();
+  if (sLen == 1) {
+    outMode = smallIsB ? FastBinMode::SCALAR_B : FastBinMode::SCALAR_A;
+    outMid = 1;
+    outInner = fullArr->lengthOf();
+    return true;
+  }
+  if (sRank > fRank) {
+    for (int d = 0; d < sRank - fRank; ++d) {
+      if (sShp[d] != 1) return false;
+    }
+  }
+  int firstNon1 = -1;
+  int lastNon1 = -1;
+  for (int d = 0; d < fRank; ++d) {
+    const int sdIdx = d - (fRank - sRank);
+    const LongType sd = (sdIdx >= 0) ? sShp[sdIdx] : 1;
+    const LongType fd = fShp[d];
+    if (sd != 1 && sd != fd) return false;
+    if (sd > 1) {
+      if (firstNon1 < 0) firstNon1 = d;
+      lastNon1 = d;
+    }
+  }
+  if (firstNon1 < 0) {
+    outMode = smallIsB ? FastBinMode::SCALAR_B : FastBinMode::SCALAR_A;
+    outMid = 1;
+    outInner = fullArr->lengthOf();
+    return true;
+  }
+  for (int d = firstNon1; d <= lastNon1; ++d) {
+    const int sdIdx = d - (fRank - sRank);
+    const LongType sd = (sdIdx >= 0) ? sShp[sdIdx] : 1;
+    const LongType fd = fShp[d];
+    if (fd > 1 && sd != fd) return false;
+  }
+  LongType inner = 1;
+  for (int d = lastNon1 + 1; d < fRank; ++d) inner *= fShp[d];
+  if (inner == 1) {
+    outMode = smallIsB ? FastBinMode::LAST_AXIS_B : FastBinMode::LAST_AXIS_A;
+    outMid = sLen;
+    outInner = sLen;
+    return true;
+  }
+  outMode = smallIsB ? FastBinMode::ROW_CONST_B : FastBinMode::ROW_CONST_A;
+  outMid = sLen;
+  outInner = inner;
+  return true;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+template <FastBinOp Op>
+__attribute__((always_inline, target("avx2"))) static inline __m256 fastBinApplyAvx2(__m256 va, __m256 vb) {
+  if constexpr (Op == FastBinOp::ADD) return _mm256_add_ps(va, vb);
+  else if constexpr (Op == FastBinOp::SUB) return _mm256_sub_ps(va, vb);
+  else return _mm256_mul_ps(va, vb);
+}
+
+template <FastBinOp Op>
+__attribute__((target("avx2"))) static void fastBinFlatRangeAvx2(const float* a, const float* b, float* z,
+                                                                 LongType n) {
+  LongType i = 0;
+  for (; i + 32 <= n; i += 32) {
+    _mm256_storeu_ps(z + i, fastBinApplyAvx2<Op>(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    _mm256_storeu_ps(z + i + 8, fastBinApplyAvx2<Op>(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8)));
+    _mm256_storeu_ps(z + i + 16, fastBinApplyAvx2<Op>(_mm256_loadu_ps(a + i + 16), _mm256_loadu_ps(b + i + 16)));
+    _mm256_storeu_ps(z + i + 24, fastBinApplyAvx2<Op>(_mm256_loadu_ps(a + i + 24), _mm256_loadu_ps(b + i + 24)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    _mm256_storeu_ps(z + i, fastBinApplyAvx2<Op>(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+  }
+  for (; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
+    else z[i] = a[i] * b[i];
+  }
+}
+
+template <FastBinOp Op, bool ScalarOnRight>
+__attribute__((always_inline, target("avx2"))) static inline __m256 fastBinApplyScalarAvx2(__m256 vv, __m256 vs) {
+  if constexpr (Op == FastBinOp::ADD) return _mm256_add_ps(vv, vs);
+  else if constexpr (Op == FastBinOp::MUL) return _mm256_mul_ps(vv, vs);
+  else if constexpr (ScalarOnRight) return _mm256_sub_ps(vv, vs);
+  else return _mm256_sub_ps(vs, vv);
+}
+
+template <FastBinOp Op, bool ScalarOnRight>
+__attribute__((target("avx2"))) static void fastBinScalarRangeAvx2(const float* v, float s, float* z, LongType n) {
+  const __m256 vs = _mm256_set1_ps(s);
+  LongType i = 0;
+  for (; i + 32 <= n; i += 32) {
+    _mm256_storeu_ps(z + i, fastBinApplyScalarAvx2<Op, ScalarOnRight>(_mm256_loadu_ps(v + i), vs));
+    _mm256_storeu_ps(z + i + 8, fastBinApplyScalarAvx2<Op, ScalarOnRight>(_mm256_loadu_ps(v + i + 8), vs));
+    _mm256_storeu_ps(z + i + 16, fastBinApplyScalarAvx2<Op, ScalarOnRight>(_mm256_loadu_ps(v + i + 16), vs));
+    _mm256_storeu_ps(z + i + 24, fastBinApplyScalarAvx2<Op, ScalarOnRight>(_mm256_loadu_ps(v + i + 24), vs));
+  }
+  for (; i + 8 <= n; i += 8) {
+    _mm256_storeu_ps(z + i, fastBinApplyScalarAvx2<Op, ScalarOnRight>(_mm256_loadu_ps(v + i), vs));
+  }
+  for (; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
+    else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
+    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
+    else z[i] = s - v[i];
+  }
+}
+
+__attribute__((target("avx2"))) static void fastLeakyReluRangeAvx2(const float* x, float* z, LongType n,
+                                                                   bool isRelu, float alpha) {
+  const __m256 vZero = _mm256_setzero_ps();
+  LongType i = 0;
+  if (isRelu) {
+    for (; i + 32 <= n; i += 32) {
+      _mm256_storeu_ps(z + i, _mm256_max_ps(_mm256_loadu_ps(x + i), vZero));
+      _mm256_storeu_ps(z + i + 8, _mm256_max_ps(_mm256_loadu_ps(x + i + 8), vZero));
+      _mm256_storeu_ps(z + i + 16, _mm256_max_ps(_mm256_loadu_ps(x + i + 16), vZero));
+      _mm256_storeu_ps(z + i + 24, _mm256_max_ps(_mm256_loadu_ps(x + i + 24), vZero));
+    }
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(z + i, _mm256_max_ps(_mm256_loadu_ps(x + i), vZero));
+    for (; i < n; ++i) z[i] = x[i] > 0.0f ? x[i] : 0.0f;
+  } else {
+    const __m256 vA = _mm256_set1_ps(alpha);
+    for (; i + 32 <= n; i += 32) {
+      const __m256 x0 = _mm256_loadu_ps(x + i);
+      const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+      const __m256 x2 = _mm256_loadu_ps(x + i + 16);
+      const __m256 x3 = _mm256_loadu_ps(x + i + 24);
+      _mm256_storeu_ps(z + i, _mm256_blendv_ps(x0, _mm256_mul_ps(x0, vA), _mm256_cmp_ps(x0, vZero, _CMP_LT_OQ)));
+      _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(x1, _mm256_mul_ps(x1, vA), _mm256_cmp_ps(x1, vZero, _CMP_LT_OQ)));
+      _mm256_storeu_ps(z + i + 16, _mm256_blendv_ps(x2, _mm256_mul_ps(x2, vA), _mm256_cmp_ps(x2, vZero, _CMP_LT_OQ)));
+      _mm256_storeu_ps(z + i + 24, _mm256_blendv_ps(x3, _mm256_mul_ps(x3, vA), _mm256_cmp_ps(x3, vZero, _CMP_LT_OQ)));
+    }
+    for (; i + 8 <= n; i += 8) {
+      const __m256 xv = _mm256_loadu_ps(x + i);
+      _mm256_storeu_ps(z + i, _mm256_blendv_ps(xv, _mm256_mul_ps(xv, vA), _mm256_cmp_ps(xv, vZero, _CMP_LT_OQ)));
+    }
+    for (; i < n; ++i) z[i] = x[i] < 0.0f ? (x[i] * alpha) : x[i];
+  }
+}
+#elif defined(__aarch64__)
+template <FastBinOp Op>
+static void fastBinFlatRangeNeon(const float* a, const float* b, float* z, LongType n) {
+  auto applyVec = [](float32x4_t va, float32x4_t vb) -> float32x4_t {
+    if constexpr (Op == FastBinOp::ADD) return vaddq_f32(va, vb);
+    else if constexpr (Op == FastBinOp::SUB) return vsubq_f32(va, vb);
+    else return vmulq_f32(va, vb);
+  };
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    vst1q_f32(z + i, applyVec(vld1q_f32(a + i), vld1q_f32(b + i)));
+    vst1q_f32(z + i + 4, applyVec(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+    vst1q_f32(z + i + 8, applyVec(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+    vst1q_f32(z + i + 12, applyVec(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+  }
+  for (; i + 4 <= n; i += 4) vst1q_f32(z + i, applyVec(vld1q_f32(a + i), vld1q_f32(b + i)));
+  for (; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
+    else z[i] = a[i] * b[i];
+  }
+}
+
+template <FastBinOp Op, bool ScalarOnRight>
+static void fastBinScalarRangeNeon(const float* v, float s, float* z, LongType n) {
+  const float32x4_t vs = vdupq_n_f32(s);
+  auto applyVec = [&](float32x4_t vv) -> float32x4_t {
+    if constexpr (Op == FastBinOp::ADD) return vaddq_f32(vv, vs);
+    else if constexpr (Op == FastBinOp::MUL) return vmulq_f32(vv, vs);
+    else if constexpr (ScalarOnRight) return vsubq_f32(vv, vs);
+    else return vsubq_f32(vs, vv);
+  };
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    vst1q_f32(z + i, applyVec(vld1q_f32(v + i)));
+    vst1q_f32(z + i + 4, applyVec(vld1q_f32(v + i + 4)));
+    vst1q_f32(z + i + 8, applyVec(vld1q_f32(v + i + 8)));
+    vst1q_f32(z + i + 12, applyVec(vld1q_f32(v + i + 12)));
+  }
+  for (; i + 4 <= n; i += 4) vst1q_f32(z + i, applyVec(vld1q_f32(v + i)));
+  for (; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
+    else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
+    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
+    else z[i] = s - v[i];
+  }
+}
+
+static void fastLeakyReluRangeNeon(const float* x, float* z, LongType n, bool isRelu, float alpha) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  LongType i = 0;
+  if (isRelu) {
+    for (; i + 16 <= n; i += 16) {
+      vst1q_f32(z + i, vmaxq_f32(vld1q_f32(x + i), vZero));
+      vst1q_f32(z + i + 4, vmaxq_f32(vld1q_f32(x + i + 4), vZero));
+      vst1q_f32(z + i + 8, vmaxq_f32(vld1q_f32(x + i + 8), vZero));
+      vst1q_f32(z + i + 12, vmaxq_f32(vld1q_f32(x + i + 12), vZero));
+    }
+    for (; i + 4 <= n; i += 4) vst1q_f32(z + i, vmaxq_f32(vld1q_f32(x + i), vZero));
+    for (; i < n; ++i) z[i] = x[i] > 0.0f ? x[i] : 0.0f;
+  } else {
+    const float32x4_t vA = vdupq_n_f32(alpha);
+    for (; i + 16 <= n; i += 16) {
+      const float32x4_t x0 = vld1q_f32(x + i);
+      const float32x4_t x1 = vld1q_f32(x + i + 4);
+      const float32x4_t x2 = vld1q_f32(x + i + 8);
+      const float32x4_t x3 = vld1q_f32(x + i + 12);
+      vst1q_f32(z + i, vbslq_f32(vcgeq_f32(x0, vZero), x0, vmulq_f32(x0, vA)));
+      vst1q_f32(z + i + 4, vbslq_f32(vcgeq_f32(x1, vZero), x1, vmulq_f32(x1, vA)));
+      vst1q_f32(z + i + 8, vbslq_f32(vcgeq_f32(x2, vZero), x2, vmulq_f32(x2, vA)));
+      vst1q_f32(z + i + 12, vbslq_f32(vcgeq_f32(x3, vZero), x3, vmulq_f32(x3, vA)));
+    }
+    for (; i + 4 <= n; i += 4) {
+      const float32x4_t xv = vld1q_f32(x + i);
+      vst1q_f32(z + i, vbslq_f32(vcgeq_f32(xv, vZero), xv, vmulq_f32(xv, vA)));
+    }
+    for (; i < n; ++i) z[i] = x[i] < 0.0f ? (x[i] * alpha) : x[i];
+  }
+}
+#endif
+
+template <FastBinOp Op>
+static void fastBinFlatDispatch(const float* a, const float* b, float* z, LongType n, bool useAvx2) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fastBinFlatRangeAvx2<Op>(a, b, z, n);
+    return;
+  }
+#elif defined(__aarch64__)
+  (void)useAvx2;
+  fastBinFlatRangeNeon<Op>(a, b, z, n);
+  return;
+#else
+  (void)useAvx2;
+#endif
+  for (LongType i = 0; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
+    else z[i] = a[i] * b[i];
+  }
+}
+
+template <FastBinOp Op, bool ScalarOnRight>
+static void fastBinScalarDispatch(const float* v, float s, float* z, LongType n, bool useAvx2) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    fastBinScalarRangeAvx2<Op, ScalarOnRight>(v, s, z, n);
+    return;
+  }
+#elif defined(__aarch64__)
+  (void)useAvx2;
+  fastBinScalarRangeNeon<Op, ScalarOnRight>(v, s, z, n);
+  return;
+#else
+  (void)useAvx2;
+#endif
+  for (LongType i = 0; i < n; ++i) {
+    if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
+    else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
+    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
+    else z[i] = s - v[i];
+  }
+}
+
+template <FastBinOp Op>
+static void runFastBinaryElemTypedF32(const float* a, const float* b, float* z, LongType zLen, FastBinMode mode,
+                                      LongType mid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  if (mode == FastBinMode::FLAT || mode == FastBinMode::SCALAR_B || mode == FastBinMode::SCALAR_A) {
+    auto runSlice = [&](LongType s0, LongType s1) {
+      const LongType len = s1 - s0;
+      if (mode == FastBinMode::FLAT) fastBinFlatDispatch<Op>(a + s0, b + s0, z + s0, len, useAvx2);
+      else if (mode == FastBinMode::SCALAR_B) fastBinScalarDispatch<Op, true>(a + s0, b[0], z + s0, len, useAvx2);
+      else fastBinScalarDispatch<Op, false>(b + s0, a[0], z + s0, len, useAvx2);
+    };
+    if (zLen >= 16384) {
+      const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+      const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, zLen / 8192)));
+      if (nTasks >= 2) {
+        struct FlatCtx {
+          decltype(runSlice)* fn;
+          LongType zLen;
+          int nTasks;
+        } ctx{&runSlice, zLen, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<FlatCtx*>(vctx);
+          const LongType p0 = (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->zLen) / c->nTasks) & ~static_cast<LongType>(31));
+          const LongType p1 = (tid + 1 == c->nTasks) ? c->zLen : (((static_cast<LongType>(tid + 1) * c->zLen) / c->nTasks) & ~static_cast<LongType>(31));
+          if (p0 < p1) (*(c->fn))(p0, p1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    }
+    runSlice(0, zLen);
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  auto runRows = [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (mode == FastBinMode::ROW_CONST_B) {
+        fastBinScalarDispatch<Op, true>(a + off, b[r % mid], z + off, inner, useAvx2);
+      } else if (mode == FastBinMode::ROW_CONST_A) {
+        fastBinScalarDispatch<Op, false>(b + off, a[r % mid], z + off, inner, useAvx2);
+      } else if (mode == FastBinMode::LAST_AXIS_B) {
+        fastBinFlatDispatch<Op>(a + off, b, z + off, inner, useAvx2);
+      } else {
+        fastBinFlatDispatch<Op>(a, b + off, z + off, inner, useAvx2);
+      }
+    }
+  };
+  if (numRows >= 2 && zLen >= 16384) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::min<LongType>(numRows, std::max<LongType>(1, zLen / 8192))));
+    if (nTasks >= 2) {
+      struct RowCtx {
+        decltype(runRows)* fn;
+        LongType numRows;
+        int nTasks;
+      } ctx{&runRows, numRows, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<RowCtx*>(vctx);
+        const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->nTasks;
+        const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->nTasks;
+        if (r0 < r1) (*(c->fn))(r0, r1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  runRows(0, numRows);
+}
+
+static void runFastLeakyReluF32(const float* x, float* z, LongType n, bool isRelu, float alpha) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto runSlice = [&](LongType s0, LongType s1) {
+    const LongType len = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      fastLeakyReluRangeAvx2(x + s0, z + s0, len, isRelu, alpha);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2;
+    fastLeakyReluRangeNeon(x + s0, z + s0, len, isRelu, alpha);
+    return;
+#endif
+    if (isRelu) {
+      for (LongType i = 0; i < len; ++i) z[s0 + i] = x[s0 + i] > 0.0f ? x[s0 + i] : 0.0f;
+    } else {
+      for (LongType i = 0; i < len; ++i) z[s0 + i] = x[s0 + i] < 0.0f ? (x[s0 + i] * alpha) : x[s0 + i];
+    }
+  };
+  if (n >= 16384) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, n / 8192)));
+    if (nTasks >= 2) {
+      struct ActCtx {
+        decltype(runSlice)* fn;
+        LongType n;
+        int nTasks;
+      } ctx{&runSlice, n, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<ActCtx*>(vctx);
+        const LongType p0 = (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->n) / c->nTasks) & ~static_cast<LongType>(31));
+        const LongType p1 = (tid + 1 == c->nTasks) ? c->n : (((static_cast<LongType>(tid + 1) * c->n) / c->nTasks) & ~static_cast<LongType>(31));
+        if (p0 < p1) (*(c->fn))(p0, p1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  runSlice(0, n);
+}
+
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
 // are shared with CpuIRBuilder's kEngineCpuMlir profile
 // (kernelspec::applyHostCpuDeviceFacts): one program id is one host thread
@@ -5373,6 +5766,104 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       if (matchSnake1dRange(step.first, step.last, nullptr, 0, standaloneSnakePlan)) {
         execSnake1dPlan(standaloneSnakePlan);
         continue;
+      }
+    }
+
+    // Direct AVX2/NEON fast path for single-slot compiled FP32 binary (add/subtract/multiply)
+    // and unary (relu/leakyrelu) ops: avoids rangeShapeTableBytes allocation & strided JIT decoding.
+    if (!step.native && step.first == step.last && slots != nullptr && outputSlots != nullptr &&
+        !isSlotFrozenValid(step.first)) {
+      const NativeSlot& s0 = slots[step.first];
+      const std::string& opName = s0.ident.opName;
+      const auto& w0 = s0.wiring;
+      if (w0.numOutputs == 1 && w0.inputSourceIndices != nullptr && w0.outputSlotIndices != nullptr) {
+        const int outSlot = w0.outputSlotIndices[0];
+        NDArray* zArr = (outSlot >= 0 && outSlot < totalOutputSlots) ? outputSlots[outSlot] : nullptr;
+        if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
+            zArr->lengthOf() > 0 && zArr->buffer() != nullptr) {
+          if (w0.numInputs == 2 && (opName == "add" || opName == "subtract" || opName == "multiply")) {
+            NDArray* aArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* bArr = planSourceArray(w0.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (aArr != nullptr && bArr != nullptr && aArr->dataType() == DataType::FLOAT32 &&
+                bArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+                aArr->buffer() != nullptr && bArr->buffer() != nullptr) {
+              FastBinMode mode = FastBinMode::FLAT;
+              LongType mid = 1, inner = zArr->lengthOf();
+              bool matched = false;
+              const bool aFull = aArr->isSameShape(zArr);
+              const bool bFull = bArr->isSameShape(zArr);
+              if (aFull && bFull) {
+                matched = (zArr->dataBuffer() != aArr->dataBuffer() ||
+                           zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
+                          (zArr->dataBuffer() != bArr->dataBuffer() ||
+                           zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0));
+                mode = FastBinMode::FLAT;
+              } else if (aFull && zArr->dataBuffer() != bArr->dataBuffer() &&
+                         (zArr->dataBuffer() != aArr->dataBuffer() ||
+                          zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
+                matched = matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mode, mid, inner);
+              } else if (bFull && zArr->dataBuffer() != aArr->dataBuffer() &&
+                         (zArr->dataBuffer() != bArr->dataBuffer() ||
+                          zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) {
+                matched = matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/false, mode, mid, inner);
+              }
+              if (matched) {
+                const float* aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                const float* bPtr = static_cast<const float*>(bArr->bufferWithOffset(0));
+                float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                const LongType zLen = zArr->lengthOf();
+                if (opName == "add") {
+                  runFastBinaryElemTypedF32<FastBinOp::ADD>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
+                } else if (opName == "subtract") {
+                  runFastBinaryElemTypedF32<FastBinOp::SUB>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
+                } else {
+                  runFastBinaryElemTypedF32<FastBinOp::MUL>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
+                }
+                if (recordProfile) {
+                  const double us =
+                      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                  totalCompiledUs += us;
+                  const std::string label = "fused:fast_" + opName;
+                  auto& agg = opAgg[label];
+                  agg.totalUs += us;
+                  if (us > agg.maxUs) agg.maxUs = us;
+                  ++agg.count;
+                  topSteps.push_back({label, step.first, step.last, us});
+                }
+                continue;
+              }
+            }
+          } else if (w0.numInputs == 1 && (opName == "relu" || opName == "leakyrelu")) {
+            NDArray* xArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (xArr != nullptr && xArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(xArr) &&
+                xArr->isSameShape(zArr) && xArr->buffer() != nullptr &&
+                (zArr->dataBuffer() != xArr->dataBuffer() ||
+                 zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) {
+              const bool isRelu = (opName == "relu");
+              float alpha = 0.01f;
+              if (!isRelu && s0.args.numTArgs >= 1 && s0.args.tArgs != nullptr) {
+                alpha = static_cast<float>(s0.args.tArgs[0]);
+              }
+              runFastLeakyReluF32(static_cast<const float*>(xArr->bufferWithOffset(0)),
+                                  static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), isRelu, alpha);
+              if (recordProfile) {
+                const double us =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                totalCompiledUs += us;
+                const std::string label = "fused:fast_" + opName;
+                auto& agg = opAgg[label];
+                agg.totalUs += us;
+                if (us > agg.maxUs) agg.maxUs = us;
+                ++agg.count;
+                topSteps.push_back({label, step.first, step.last, us});
+              }
+              continue;
+            }
+          }
+        }
       }
     }
 
