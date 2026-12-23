@@ -34,9 +34,15 @@ import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
 import org.nd4j.linalg.api.ops.impl.shape.Concat;
 import org.nd4j.linalg.api.ops.impl.shape.ExpandDims;
+import org.nd4j.linalg.api.ops.impl.shape.Gather;
+import org.nd4j.linalg.api.ops.impl.shape.Slice;
 import org.nd4j.linalg.api.ops.impl.shape.Squeeze;
+import org.nd4j.linalg.api.ops.impl.shape.StridedSlice;
 import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.shape.Reshape;
+import org.nd4j.linalg.api.ops.impl.shape.ReshapeNoCopy;
+import org.nd4j.linalg.api.ops.impl.transforms.floating.Sqrt;
+import org.nd4j.linalg.api.ops.impl.transforms.same.Reciprocal;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
@@ -1591,6 +1597,10 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
         // Reshape between matmul and scale (if exists)
         String reshapeBeforeScaleOpName;
         String reshapeBeforeScaleOutputVar;
+        // Pre-matmul per-input scalar scaling ops peeled from Q/K (e.g. PyTorch SDPA Mul(Q, s), Mul(K, s))
+        List<String> preScaleOpNames;
+        List<String> preScaleOutputVars;
+        List<String> preScaleFactorVars;
         // Mask-related fields
         String maskOpName;
         String maskOutputVar;
@@ -3259,9 +3269,33 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 }
                 OptimizationUtils.removeOp(sd, helper, components.qkMatmulOpName);
 
-                // Remove absorbed upstream permute ops
-                for (String permuteOpName : permuteOpsToRemove) {
-                    OptimizationUtils.removeOp(sd, helper, permuteOpName);
+                // Remove peeled pre-matmul Q/K scalar scaling ops (e.g. PyTorch SDPA Mul(Q, s) / Mul(K, s))
+                if (components.preScaleOpNames != null) {
+                    for (String preScaleOpName : components.preScaleOpNames) {
+                        OptimizationUtils.removeOp(sd, helper, preScaleOpName);
+                    }
+                }
+                if (components.preScaleOutputVars != null) {
+                    for (String preScaleOutVar : components.preScaleOutputVars) {
+                        OptimizationUtils.removeVariable(sd, helper, preScaleOutVar);
+                    }
+                }
+                // Prune dead dynamic-headDim scale computation subgraphs (e.g. Shape -> Slice -> Cast -> Sqrt -> Div -> Sqrt)
+                // BEFORE removing absorbed upstream permutes so Shape(Transpose(Q)) no longer pins Transpose(Q).
+                if (components.preScaleFactorVars != null) {
+                    for (String factorVar : components.preScaleFactorVars) {
+                        pruneDeadScaleSubgraph(sd, helper, factorVar, 0);
+                    }
+                }
+
+                // Remove absorbed upstream permute ops (only if no remaining consumers)
+                for (int pi = 0; pi < permuteOpsToRemove.size(); pi++) {
+                    String permuteOpName = permuteOpsToRemove.get(pi);
+                    String permuteOutVar = permuteVarsToRemove.get(pi);
+                    Variable pv = getVariableWithFallback(helper, sd, permuteOutVar);
+                    if (pv != null && (pv.getInputsForOp() == null || pv.getInputsForOp().isEmpty())) {
+                        OptimizationUtils.removeOp(sd, helper, permuteOpName);
+                    }
                 }
 
                 // Remove intermediate variables
@@ -3276,7 +3310,10 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                 }
                 OptimizationUtils.removeVariable(sd, helper, attentionOutputVar);
                 for (String permuteVarName : permuteVarsToRemove) {
-                    OptimizationUtils.removeVariable(sd, helper, permuteVarName);
+                    Variable pv = getVariableWithFallback(helper, sd, permuteVarName);
+                    if (pv != null && (pv.getInputsForOp() == null || pv.getInputsForOp().isEmpty())) {
+                        OptimizationUtils.removeVariable(sd, helper, permuteVarName);
+                    }
                 }
 
                 return true;
@@ -3371,9 +3408,40 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
 
             String qVar = mmInputs.get(0);
             String kVar = mmInputs.get(1);
+            List<String> preScaleOps = null;
+            List<String> preScaleVars = null;
+            List<String> preScaleFactors = null;
+
+            // Peel PyTorch SDPA pre-matmul scalar scaling on Q and K (e.g. Mul(Permute(Q), Sqrt(1/Sqrt(headDim))),
+            // Mul(Permute(K), Sqrt(1/Sqrt(headDim)))) into scaleFactor so both scalar Mul ops, the dynamic headDim
+            // scale subgraph (including non-capturable Shape->StridedSlice), and upstream Permutes are all absorbed.
+            Object[] qPeeled = peelSingleUseScalarScale(sd, helper, qVar);
+            if (qPeeled != null) {
+                preScaleOps = new ArrayList<>();
+                preScaleVars = new ArrayList<>();
+                preScaleFactors = new ArrayList<>();
+                preScaleOps.add((String) qPeeled[1]);
+                preScaleVars.add(qVar);
+                if (qPeeled[3] != null) preScaleFactors.add((String) qPeeled[3]);
+                qVar = (String) qPeeled[0];
+                scaleFactor *= (Double) qPeeled[2];
+            }
+            Object[] kPeeled = peelSingleUseScalarScale(sd, helper, kVar);
+            if (kPeeled != null) {
+                if (preScaleOps == null) {
+                    preScaleOps = new ArrayList<>();
+                    preScaleVars = new ArrayList<>();
+                    preScaleFactors = new ArrayList<>();
+                }
+                preScaleOps.add((String) kPeeled[1]);
+                preScaleVars.add(kVar);
+                if (kPeeled[3] != null) preScaleFactors.add((String) kPeeled[3]);
+                kVar = (String) kPeeled[0];
+                scaleFactor *= (Double) kPeeled[2];
+            }
 
             boolean kTransposed = isMmulTransposeB(matmulOp);
-            Variable kVariable = helper.getVariable(kVar);
+            Variable kVariable = getVariableWithFallback(helper, sd, kVar);
             if (!kTransposed && kVariable != null) {
                 String kProducerName = kVariable.getOutputOfOp();
                 if (kProducerName != null) {
@@ -3384,6 +3452,20 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
                         if (transposeInputs != null && !transposeInputs.isEmpty()) {
                             kVar = transposeInputs.get(0);
                             kTransposed = true;
+                            // Also peel scalar scale immediately before the trailing key transpose
+                            Object[] kPreTransPeeled = peelSingleUseScalarScale(sd, helper, kVar);
+                            if (kPreTransPeeled != null) {
+                                if (preScaleOps == null) {
+                                    preScaleOps = new ArrayList<>();
+                                    preScaleVars = new ArrayList<>();
+                                    preScaleFactors = new ArrayList<>();
+                                }
+                                preScaleOps.add((String) kPreTransPeeled[1]);
+                                preScaleVars.add(kVar);
+                                if (kPreTransPeeled[3] != null) preScaleFactors.add((String) kPreTransPeeled[3]);
+                                kVar = (String) kPreTransPeeled[0];
+                                scaleFactor *= (Double) kPreTransPeeled[2];
+                            }
                         }
                     }
                 }
@@ -3398,8 +3480,305 @@ public class AttentionFusionOptimizations extends BaseOptimizerSet {
             components.scaleOpName = scaleOpName;
             components.scaleOutputVar = scaleOutputVar;
             components.scaleFactor = scaleFactor;
+            components.preScaleOpNames = preScaleOps;
+            components.preScaleOutputVars = preScaleVars;
+            components.preScaleFactorVars = preScaleFactors;
 
             return components;
+        }
+
+        /**
+         * If {@code varName} is the single-consumer output of a scalar Mul/Div op whose scale input
+         * resolves to a compile-time constant (either a literal 1-element constant or a pure expression
+         * over static Reshape head_dim such as PyTorch SDPA's {@code Sqrt(1 / Sqrt(Cast(Slice(Shape(Q), -1))))}),
+         * returns {@code [unscaledInputVarName, scaleOpName, Double factor, scaleFactorVarName]}.
+         */
+        private Object[] peelSingleUseScalarScale(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null) return null;
+            List<String> users = v.getInputsForOp();
+            if (users == null || users.size() != 1) return null;
+            String producerOpName = v.getOutputOfOp();
+            if (producerOpName == null) return null;
+            SameDiffOp producerOp = sd.getOps().get(producerOpName);
+            if (producerOp == null || producerOp.getOp() == null) return null;
+
+            DifferentialFunction fn = producerOp.getOp();
+            List<String> ins = producerOp.getInputsToOp();
+            if (ins == null || ins.isEmpty()) return null;
+
+            if (fn instanceof ScalarMultiplication || fn instanceof ScalarDivision) {
+                INDArray sArr = (fn instanceof ScalarMultiplication)
+                        ? ((ScalarMultiplication) fn).scalar()
+                        : ((ScalarDivision) fn).scalar();
+                if (sArr == null || sArr.length() != 1) return null;
+                double val = sArr.getDouble(0);
+                if (!Double.isFinite(val) || val == 0.0) return null;
+                double factor = (fn instanceof ScalarMultiplication) ? val : (1.0 / val);
+                if (!Double.isFinite(factor)) return null;
+                return new Object[] { ins.get(0), producerOpName, factor, null };
+            }
+
+            if ((fn instanceof MulOp || fn instanceof DivOp) && ins.size() == 2) {
+                boolean isMul = fn instanceof MulOp;
+                for (int cIdx = 1; cIdx >= (isMul ? 0 : 1); cIdx--) {
+                    String factorCand = ins.get(cIdx);
+                    Double val = resolveStaticScalarValue(sd, helper, factorCand, 0);
+                    if (val != null && Double.isFinite(val) && val != 0.0) {
+                        double factor = isMul ? val : (1.0 / val);
+                        if (Double.isFinite(factor)) {
+                            return new Object[] { ins.get(1 - cIdx), producerOpName, factor, factorCand };
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private Double resolveStaticScalarValue(SameDiff sd, OptimizationHelper helper, String varName, int depth) {
+            if (varName == null || depth > 12) return null;
+            SDVariable sv = sd.getVariable(varName);
+            if (sv != null && sv.getVariableType() == VariableType.CONSTANT) {
+                INDArray arr = sd.getConstantArrays().getArray(sv.name());
+                if (arr == null) arr = sv.getArr();
+                if (arr != null && arr.length() == 1) {
+                    return arr.getDouble(0);
+                }
+                return null;
+            }
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null || v.getOutputOfOp() == null) return null;
+            SameDiffOp prodOp = sd.getOps().get(v.getOutputOfOp());
+            if (prodOp == null || prodOp.getOp() == null) return null;
+            DifferentialFunction fn = prodOp.getOp();
+            List<String> ins = prodOp.getInputsToOp();
+            if (ins == null || ins.isEmpty()) return null;
+
+            if (fn instanceof Cast || fn instanceof Squeeze || fn instanceof ExpandDims
+                    || fn instanceof Reshape || fn instanceof ReshapeNoCopy) {
+                return resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+            }
+            if (fn instanceof Sqrt) {
+                Double a = resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+                return (a != null && a >= 0.0) ? Math.sqrt(a) : null;
+            }
+            if (fn instanceof Reciprocal) {
+                Double a = resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+                return (a != null && a != 0.0) ? (1.0 / a) : null;
+            }
+            if (fn instanceof MulOp && ins.size() == 2) {
+                Double a = resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+                Double b = resolveStaticScalarValue(sd, helper, ins.get(1), depth + 1);
+                return (a != null && b != null) ? (a * b) : null;
+            }
+            if (fn instanceof DivOp && ins.size() == 2) {
+                Double a = resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+                Double b = resolveStaticScalarValue(sd, helper, ins.get(1), depth + 1);
+                return (a != null && b != null && b != 0.0) ? (a / b) : null;
+            }
+            if (fn instanceof ScalarMultiplication || fn instanceof ScalarDivision) {
+                Double a = resolveStaticScalarValue(sd, helper, ins.get(0), depth + 1);
+                INDArray sArr = (fn instanceof ScalarMultiplication)
+                        ? ((ScalarMultiplication) fn).scalar()
+                        : ((ScalarDivision) fn).scalar();
+                if (a == null || sArr == null || sArr.length() != 1) return null;
+                double s = sArr.getDouble(0);
+                if (s == 0.0 && fn instanceof ScalarDivision) return null;
+                return (fn instanceof ScalarMultiplication) ? (a * s) : (a / s);
+            }
+            if (fn instanceof StridedSlice || fn instanceof Slice || fn instanceof Gather) {
+                // Check if this slices/gathers a single axis extent from Shape(tensorVar)
+                Variable shapeVar = getVariableWithFallback(helper, sd, ins.get(0));
+                if (shapeVar == null || shapeVar.getOutputOfOp() == null) return null;
+                SameDiffOp shapeOp = sd.getOps().get(shapeVar.getOutputOfOp());
+                if (shapeOp == null || !(shapeOp.getOp() instanceof Shape)) return null;
+                List<String> shapeIns = shapeOp.getInputsToOp();
+                if (shapeIns == null || shapeIns.isEmpty()) return null;
+
+                Integer axisIdx = extractSingleShapeIndex(sd, helper, prodOp, depth + 1);
+                if (axisIdx == null) return null;
+                return resolveStaticTensorDim(sd, helper, shapeIns.get(0), axisIdx, 0);
+            }
+            return null;
+        }
+
+        private Integer extractSingleShapeIndex(SameDiff sd, OptimizationHelper helper, SameDiffOp sliceOp, int depth) {
+            DifferentialFunction fn = sliceOp.getOp();
+            List<String> ins = sliceOp.getInputsToOp();
+            if (fn instanceof Gather && ins != null && ins.size() >= 2) {
+                Double idx = resolveStaticScalarValue(sd, helper, ins.get(1), depth + 1);
+                if (idx != null && idx == Math.rint(idx)) {
+                    return (int) Math.rint(idx);
+                }
+                return null;
+            }
+            if (fn instanceof StridedSlice && fn instanceof DynamicCustomOp) {
+                DynamicCustomOp dyn = (DynamicCustomOp) fn;
+                long[] iArgs = dyn.iArgs();
+                long beginMask = (iArgs != null && iArgs.length >= 1) ? iArgs[0] : 0L;
+                long endMask = (iArgs != null && iArgs.length >= 3) ? iArgs[2] : 0L;
+                long begin;
+                long end;
+                long stride = 1L;
+                if (ins != null && ins.size() >= 3) {
+                    Double bVal = resolveStaticScalarValue(sd, helper, ins.get(1), depth + 1);
+                    Double eVal = resolveStaticScalarValue(sd, helper, ins.get(2), depth + 1);
+                    if (bVal == null || eVal == null) return null;
+                    begin = Math.round(bVal);
+                    end = Math.round(eVal);
+                    if (ins.size() >= 4) {
+                        Double stVal = resolveStaticScalarValue(sd, helper, ins.get(3), depth + 1);
+                        if (stVal == null) return null;
+                        stride = Math.round(stVal);
+                    }
+                } else if (iArgs != null && iArgs.length >= 8) {
+                    begin = iArgs[5];
+                    end = iArgs[6];
+                    stride = iArgs[7];
+                } else {
+                    return null;
+                }
+                if (stride != 1L || (beginMask & 1L) != 0L) return null;
+                if ((begin >= 0 && end == begin + 1) || (begin == -1 && ((endMask & 1L) != 0L || end >= 4 || end == 0))) {
+                    return (int) begin;
+                }
+            }
+            return null;
+        }
+
+        private Double resolveStaticTensorDim(SameDiff sd, OptimizationHelper helper, String tensorVar, int axisIdx, int depth) {
+            if (tensorVar == null || depth > 8) return null;
+            Variable v = getVariableWithFallback(helper, sd, tensorVar);
+            if (v == null || v.getOutputOfOp() == null) return null;
+            SameDiffOp prodOp = sd.getOps().get(v.getOutputOfOp());
+            if (prodOp == null || prodOp.getOp() == null) return null;
+            DifferentialFunction fn = prodOp.getOp();
+            List<String> ins = prodOp.getInputsToOp();
+            if (ins == null || ins.isEmpty()) return null;
+
+            if (fn instanceof Permute && fn instanceof DynamicCustomOp) {
+                long[] perm = ((DynamicCustomOp) fn).iArgs();
+                if ((perm == null || perm.length == 0) && ins.size() >= 2) {
+                    SDVariable pVar = sd.getVariable(ins.get(1));
+                    if (pVar != null && pVar.getVariableType() == VariableType.CONSTANT) {
+                        INDArray pArr = sd.getConstantArrays().getArray(pVar.name());
+                        if (pArr == null) pArr = pVar.getArr();
+                        if (pArr != null && pArr.length() > 0) {
+                            perm = pArr.toLongVector();
+                        }
+                    }
+                }
+                if (perm == null || perm.length == 0) return null;
+                int resolvedAxis = axisIdx < 0 ? (perm.length + axisIdx) : axisIdx;
+                if (resolvedAxis < 0 || resolvedAxis >= perm.length) return null;
+                return resolveStaticTensorDim(sd, helper, ins.get(0), (int) perm[resolvedAxis], depth + 1);
+            }
+
+            if ((fn instanceof Reshape || fn instanceof ReshapeNoCopy) && ins.size() >= 2) {
+                String shapeVarName = ins.get(1);
+                SDVariable shapeSv = sd.getVariable(shapeVarName);
+                if (shapeSv != null && shapeSv.getVariableType() == VariableType.CONSTANT) {
+                    INDArray shapeArr = sd.getConstantArrays().getArray(shapeSv.name());
+                    if (shapeArr == null) shapeArr = shapeSv.getArr();
+                    if (shapeArr != null && shapeArr.length() > 0) {
+                        int n = (int) shapeArr.length();
+                        int resolvedAxis = axisIdx < 0 ? (n + axisIdx) : axisIdx;
+                        if (resolvedAxis >= 0 && resolvedAxis < n) {
+                            long d = shapeArr.getLong(resolvedAxis);
+                            if (d > 0) return (double) d;
+                        }
+                    }
+                    return null;
+                }
+                Variable shapeV = getVariableWithFallback(helper, sd, shapeVarName);
+                if (shapeV != null && shapeV.getOutputOfOp() != null) {
+                    SameDiffOp concatOp = sd.getOps().get(shapeV.getOutputOfOp());
+                    if (concatOp != null && concatOp.getOp() instanceof Concat) {
+                        List<String> concatIns = concatOp.getInputsToOp();
+                        if (concatIns != null && !concatIns.isEmpty()) {
+                            // Flatten 1-element / constant elements of Concat into axis slots, unwrapping
+                            // Reshape([-1]) / ExpandDims / Squeeze wrappers emitted by ONNX Concat import.
+                            List<Double> slotValues = new ArrayList<>();
+                            for (String ci : concatIns) {
+                                String cur = ci;
+                                boolean sawScalarWrap = false;
+                                for (int w = 0; w < 4; w++) {
+                                    SDVariable uSv = sd.getVariable(cur);
+                                    if (uSv != null && uSv.getVariableType() == VariableType.CONSTANT) break;
+                                    Variable uV = getVariableWithFallback(helper, sd, cur);
+                                    SameDiffOp uProd = (uV != null && uV.getOutputOfOp() != null)
+                                            ? sd.getOps().get(uV.getOutputOfOp()) : null;
+                                    if (uProd == null || uProd.getInputsToOp() == null || uProd.getInputsToOp().isEmpty()) {
+                                        break;
+                                    }
+                                    DifferentialFunction uFn = uProd.getOp();
+                                    if (uFn instanceof ExpandDims || uFn instanceof Squeeze) {
+                                        sawScalarWrap = true;
+                                        cur = uProd.getInputsToOp().get(0);
+                                    } else if (uFn instanceof Reshape || uFn instanceof ReshapeNoCopy) {
+                                        cur = uProd.getInputsToOp().get(0);
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                SDVariable ciSv = sd.getVariable(cur);
+                                if (ciSv != null && ciSv.getVariableType() == VariableType.CONSTANT) {
+                                    INDArray cArr = sd.getConstantArrays().getArray(ciSv.name());
+                                    if (cArr == null) cArr = ciSv.getArr();
+                                    if (cArr == null) return null;
+                                    for (long j = 0; j < cArr.length(); j++) {
+                                        slotValues.add(cArr.getDouble(j));
+                                    }
+                                } else {
+                                    Variable ciV = getVariableWithFallback(helper, sd, cur);
+                                    SameDiffOp ciProd = (ciV != null && ciV.getOutputOfOp() != null)
+                                            ? sd.getOps().get(ciV.getOutputOfOp()) : null;
+                                    if (sawScalarWrap || (ciProd != null && ciProd.getOp() instanceof Gather)) {
+                                        slotValues.add(null);
+                                    } else {
+                                        return null;
+                                    }
+                                }
+                            }
+                            int n = slotValues.size();
+                            int resolvedAxis = axisIdx < 0 ? (n + axisIdx) : axisIdx;
+                            if (resolvedAxis >= 0 && resolvedAxis < n) {
+                                Double d = slotValues.get(resolvedAxis);
+                                if (d != null && d > 0.0) return d;
+                            }
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        private void pruneDeadScaleSubgraph(SameDiff sd, OptimizationHelper helper, String varName, int depth) {
+            if (varName == null || depth > 12) return;
+            SDVariable sv = sd.getVariable(varName);
+            if (sv != null && sv.getVariableType() == VariableType.CONSTANT) return;
+            Variable v = getVariableWithFallback(helper, sd, varName);
+            if (v == null || v.getOutputOfOp() == null) return;
+            List<String> users = v.getInputsForOp();
+            if (users != null && !users.isEmpty()) return;
+            String prodOpName = v.getOutputOfOp();
+            SameDiffOp prodOp = sd.getOps().get(prodOpName);
+            if (prodOp == null || prodOp.getOp() == null) return;
+            DifferentialFunction fn = prodOp.getOp();
+            if (!(fn instanceof Sqrt || fn instanceof DivOp || fn instanceof MulOp || fn instanceof Cast
+                    || fn instanceof Reciprocal || fn instanceof ScalarMultiplication || fn instanceof ScalarDivision
+                    || fn instanceof StridedSlice || fn instanceof Slice || fn instanceof Gather
+                    || fn instanceof Shape || fn instanceof Squeeze || fn instanceof ExpandDims)) {
+                return;
+            }
+            List<String> prodIns = prodOp.getInputsToOp() != null ? new ArrayList<>(prodOp.getInputsToOp()) : null;
+            OptimizationUtils.removeOp(sd, helper, prodOpName);
+            OptimizationUtils.removeVariable(sd, helper, varName);
+            if (prodIns != null) {
+                for (String inVar : prodIns) {
+                    pruneDeadScaleSubgraph(sd, helper, inVar, depth + 1);
+                }
+            }
         }
 
         private boolean isCausalMaskCheck(INDArray arr) {
