@@ -143,12 +143,96 @@ class KvPrefixBlockPoolStatsTest {
         }
     }
 
+    @Test
+    void repeatedAndSuffixPrefillsDeduplicateResidentBlocksAndPreserveValues() {
+        try (KvPrefixBlockPool pool = new KvPrefixBlockPool(BLOCK_SIZE, 0, 64, 16)) {
+            int[] base = {10, 11, 12, 13, 14, 15, 16, 17}; // 2 blocks (8 tokens)
+            LinkedHashMap<String, INDArray> baseKv = filledBuffers(8, 1.0f);
+            pool.storeCompletedPrefill(base, base.length, baseKv, List.of("k0", "v0"), null);
+            assertEquals(2, pool.getResidentBlockCount());
+            assertEquals(8, pool.getTotalStoredTokens());
+            long bytesAfterBase = pool.getCurrentBytes();
+
+            // Storing the exact same prefix again must not duplicate blocks or grow bytes.
+            pool.storeCompletedPrefill(base, base.length, baseKv, List.of("k0", "v0"), null);
+            assertEquals(2, pool.getResidentBlockCount());
+            assertEquals(bytesAfterBase, pool.getCurrentBytes());
+            assertEquals(8, pool.getTotalStoredTokens());
+
+            // Extending by 2 more blocks reuses blocks 0..1 and allocates only blocks 2..3.
+            int[] extended = {10, 11, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 27};
+            LinkedHashMap<String, INDArray> extKv = filledBuffers(16, 1.0f);
+            pool.storeCompletedPrefill(extended, extended.length, extKv, List.of("k0", "v0"), null);
+            assertEquals(4, pool.getResidentBlockCount());
+            assertEquals(bytesAfterBase * 2, pool.getCurrentBytes());
+            assertEquals(16, pool.getTotalStoredTokens());
+
+            // Restore spans two slabs (blocks 0..1 from first slab + blocks 2..3 from second slab)
+            // and must reproduce every token slice exactly.
+            LinkedHashMap<String, INDArray> restoredKv = buffers(16);
+            int restored = pool.restoreBlocks(extended, restoredKv, List.of("k0", "v0"));
+            assertEquals(16, restored);
+            assertEquals(extKv.get("k0"), restoredKv.get("k0"));
+            assertEquals(extKv.get("v0"), restoredKv.get("v0"));
+        }
+    }
+
+    @Test
+    void multiSlabPrefillRestoresExactValuesAndEvictsCleanly() {
+        // Exceed SLAB_MAX_BLOCKS (128) so storeCompletedPrefill spans multiple slabs.
+        int blocks = KvPrefixBlockPool.SLAB_MAX_BLOCKS + 6;
+        int tokens = blocks * BLOCK_SIZE;
+        long bytesPerBlock = (long) NUM_LAYERS * BLOCK_SIZE * KV_H * HEAD_DIM * 4L;
+        long budget = (long) (blocks + 2) * bytesPerBlock;
+        try (KvPrefixBlockPool pool = new KvPrefixBlockPool(BLOCK_SIZE, budget, bytesPerBlock, 16)) {
+            int[] promptA = new int[tokens];
+            for (int i = 0; i < tokens; i++) promptA[i] = 1000 + i;
+            LinkedHashMap<String, INDArray> kvA = filledBuffers(tokens, 0.25f);
+
+            pool.storeCompletedPrefill(promptA, tokens, kvA, List.of("k0", "v0"), null);
+            assertEquals(blocks, pool.getResidentBlockCount());
+
+            LinkedHashMap<String, INDArray> outA = buffers(tokens);
+            assertEquals(tokens, pool.restoreBlocks(promptA, outA, List.of("k0", "v0")));
+            assertEquals(kvA.get("k0"), outA.get("k0"));
+            assertEquals(kvA.get("v0"), outA.get("v0"));
+
+            // Store a disjoint prefix that forces LRU eviction of older blocks without exceeding budget.
+            int[] promptB = new int[16];
+            for (int i = 0; i < 16; i++) promptB[i] = 90000 + i;
+            LinkedHashMap<String, INDArray> kvB = filledBuffers(16, 2.0f);
+            pool.storeCompletedPrefill(promptB, 16, kvB, List.of("k0", "v0"), null);
+            assertTrue(pool.getCurrentBytes() <= budget);
+
+            LinkedHashMap<String, INDArray> outB = buffers(16);
+            assertEquals(16, pool.restoreBlocks(promptB, outB, List.of("k0", "v0")));
+            assertEquals(kvB.get("k0"), outB.get("k0"));
+            assertEquals(kvB.get("v0"), outB.get("v0"));
+        }
+    }
+
     /** Allocates zeroed KV buffers shaped [1, kvLen, kvH, headDim] for k0/v0. */
     private static LinkedHashMap<String, INDArray> buffers(int kvLen) {
         LinkedHashMap<String, INDArray> map = new LinkedHashMap<>();
         for (int i = 0; i < NUM_LAYERS; i++) {
             map.put(i == 0 ? "k0" : "v0",
                     Nd4j.zeros(1, kvLen, KV_H, HEAD_DIM));
+        }
+        return map;
+    }
+
+    /** Allocates deterministic non-zero KV buffers shaped [1, kvLen, kvH, headDim]. */
+    private static LinkedHashMap<String, INDArray> filledBuffers(int kvLen, float offset) {
+        LinkedHashMap<String, INDArray> map = new LinkedHashMap<>();
+        long total = (long) kvLen * KV_H * HEAD_DIM;
+        for (int i = 0; i < NUM_LAYERS; i++) {
+            INDArray arr = Nd4j.linspace(
+                            org.nd4j.linalg.api.buffer.DataType.FLOAT,
+                            offset + i * 100.0,
+                            1.0,
+                            total)
+                    .reshape(1, kvLen, KV_H, HEAD_DIM);
+            map.put(i == 0 ? "k0" : "v0", arr);
         }
         return map;
     }

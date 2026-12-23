@@ -1102,7 +1102,7 @@ dim3 getFusedGQADecodeDims(int numQHeads, int batch, int seqKV, int headDim, int
 // Fused RMSNorm + Linear: grid covers N output columns, block threads do K reduction + GEMV
 // Shared memory holds K normalized floats + warp reduction scratch.
 // Default 33792 = 8192 * 4 + 256 bytes: covers K up to 8192 (hidden_dim).
-#define GRID_SIZE_RMS_NORM_LINEAR getEnvVariable("GRID_SIZE_RMS_NORM_LINEAR", 256)
+#define GRID_SIZE_RMS_NORM_LINEAR getEnvVariable("GRID_SIZE_RMS_NORM_LINEAR", 2048)
 #define BLOCK_SIZE_RMS_NORM_LINEAR getEnvVariable("BLOCK_SIZE_RMS_NORM_LINEAR", 256)
 #define SHARED_MEM_SIZE_RMS_NORM_LINEAR getEnvVariable("SHARED_MEM_SIZE_RMS_NORM_LINEAR", 33792)
 
@@ -1721,6 +1721,20 @@ dim3 getKvCacheQuantizeDims(sd::LongType numRows, sd::LongType rowLen);
 #define GRID_SIZE_SPARSE_SPMM_TILE getEnvVariable("GRID_SIZE_SPARSE_SPMM_TILE", 1)
 #define BLOCK_SIZE_SPARSE_SPMM_TILE getEnvVariable("BLOCK_SIZE_SPARSE_SPMM_TILE", 16)
 #define SHARED_MEM_SIZE_SPARSE_SPMM_TILE getEnvVariable("SHARED_MEM_SIZE_SPARSE_SPMM_TILE", 0)
+
+// fused_qk_norm_rope — fusedQkNormRopeKernel / fusedQkNormRopePairKernel (helpers/cuda/fused_qk_norm_rope.cu).
+// GRID caps the grid-stride block count over [batch * seq * heads] rows (kept moderate so hoisted
+// per-thread RoPE inverse frequencies and gamma weights amortize across rows while saturating all SMs).
+// BLOCK is resolved by kernelspec::resolveReduceBlock(kernelspec::rmsNormRowBlock(), headDim).
+#define GRID_SIZE_FUSED_QK_NORM_ROPE getEnvVariable("GRID_SIZE_FUSED_QK_NORM_ROPE", 2048)
+#define BLOCK_SIZE_FUSED_QK_NORM_ROPE getEnvVariable("BLOCK_SIZE_FUSED_QK_NORM_ROPE", 256)
+#define SHARED_MEM_SIZE_FUSED_QK_NORM_ROPE getEnvVariable("SHARED_MEM_SIZE_FUSED_QK_NORM_ROPE", 0)
+
+// silu_and_mul — siluAndMulRowStridedKernel / siluAndMulRowStridedVecKernel (helpers/cuda/activation_mul.cu).
+// GRID caps the grid-stride block count over rows x column-tiles; BLOCK is threads per block.
+#define GRID_SIZE_SILU_AND_MUL getEnvVariable("GRID_SIZE_SILU_AND_MUL", 4096)
+#define BLOCK_SIZE_SILU_AND_MUL getEnvVariable("BLOCK_SIZE_SILU_AND_MUL", 256)
+#define SHARED_MEM_SIZE_SILU_AND_MUL getEnvVariable("SHARED_MEM_SIZE_SILU_AND_MUL", 0)
 
 // Validated launch dims, x = grid.x (a cap for grid-stride kernels, the structural x extent
 // otherwise), y = block, z = dynamic shared memory. Each reads the named entry with signed values,

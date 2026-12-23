@@ -26,10 +26,11 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
-import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -86,8 +87,83 @@ public class KvPrefixBlockPool implements AutoCloseable {
 
     // ── Block storage ───────────────────────────────────────────────────────────────
 
-    /** Per-block KV data: blockId → array[layerIdx] of shape [1,blockSize,kvH,headDim]. */
-    private final LinkedHashMap<Integer, INDArray[]> blockData;
+    /**
+     * Maximum number of blocks packed into a single contiguous device slab per layer.
+     * 128 blocks × 16 tokens = 2,048 tokens (one prefill chunk), keeping bulk D2D copies
+     * ~1000× faster than per-block dup() while bounding LRU eviction reclamation granularity.
+     */
+    static final int SLAB_MAX_BLOCKS = 128;
+
+    /**
+     * Ref-counted contiguous multi-block KV storage (one {@link INDArray} per layer).
+     * Freed deterministically when every {@link StoredBlock} referencing it is evicted or cleared.
+     */
+    private static final class KvSlab {
+        final INDArray[] layerSlabs;
+        int refCount;
+        boolean closed;
+
+        KvSlab(INDArray[] layerSlabs, int initialRefs) {
+            this.layerSlabs = layerSlabs;
+            this.refCount = initialRefs;
+        }
+
+        void release() {
+            if (closed) return;
+            if (--refCount <= 0) {
+                closed = true;
+                for (INDArray a : layerSlabs) {
+                    if (a != null && !a.wasClosed()) {
+                        try { a.close(); } catch (Exception ignore) {}
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * One logical prefix block: either a zero-allocation offset into a shared {@link KvSlab}
+     * (created by {@link #storeCompletedPrefill}) or owned per-layer slices (created by
+     * {@link #storeBlock}).
+     */
+    private static final class StoredBlock {
+        final KvSlab slab;
+        final int tokenOffsetInSlab;
+        final int tokenCount;
+        final int layerCount;
+        final INDArray[] slices;
+
+        StoredBlock(KvSlab slab, int tokenOffsetInSlab, int tokenCount, int layerCount) {
+            this.slab = slab;
+            this.tokenOffsetInSlab = tokenOffsetInSlab;
+            this.tokenCount = tokenCount;
+            this.layerCount = layerCount;
+            this.slices = null;
+        }
+
+        StoredBlock(INDArray[] ownedSlices) {
+            this.slab = null;
+            this.tokenOffsetInSlab = 0;
+            this.tokenCount = 0;
+            this.layerCount = ownedSlices.length;
+            this.slices = ownedSlices;
+        }
+
+        void close() {
+            if (slab != null) {
+                slab.release();
+            } else if (slices != null) {
+                for (INDArray s : slices) {
+                    if (s != null && !s.wasClosed()) {
+                        try { s.close(); } catch (Exception ignore) {}
+                    }
+                }
+            }
+        }
+    }
+
+    /** Per-block KV data: blockId → StoredBlock (access-order LRU). */
+    private final LinkedHashMap<Integer, StoredBlock> blockData;
 
     /** Per-block byte cost (sum of all layers). Needed for LRU budget accounting. */
     private final LinkedHashMap<Integer, Long> blockBytes;
@@ -174,13 +250,18 @@ public class KvPrefixBlockPool implements AutoCloseable {
         try {
             // Evict LRU blocks until we are within budget (or budget is 0 = unlimited).
             while (maxByteBudget > 0 && currentBytes + byteCost > maxByteBudget && !blockData.isEmpty()) {
-                evictLruBlock();
+                if (!evictLruBlock(null)) break;
             }
             INDArray[] stored = new INDArray[kvSlices.length];
             for (int i = 0; i < kvSlices.length; i++) {
                 stored[i] = kvSlices[i] != null ? kvSlices[i].dup() : null;
             }
-            blockData.put(blockId, stored);
+            StoredBlock prev = blockData.put(blockId, new StoredBlock(stored));
+            if (prev != null) {
+                long prevCost = blockBytes.getOrDefault(blockId, 0L);
+                currentBytes = Math.max(0, currentBytes - prevCost);
+                prev.close();
+            }
             blockBytes.put(blockId, byteCost);
             currentBytes += byteCost;
             log.trace("[KvPrefixBlockPool] stored blockId={} cost={}B totalBytes={}", blockId, byteCost, currentBytes);
@@ -208,7 +289,12 @@ public class KvPrefixBlockPool implements AutoCloseable {
             for (Map.Entry<String, INDArray> e : stateSnapshot.entrySet()) {
                 snap.put(e.getKey(), e.getValue() != null ? e.getValue().dup() : null);
             }
-            blockRecurrentSnapshots.put(lastBlockId, snap);
+            Map<String, INDArray> prevSnap = blockRecurrentSnapshots.put(lastBlockId, snap);
+            if (prevSnap != null) {
+                for (INDArray a : prevSnap.values()) {
+                    if (a != null && !a.wasClosed()) try { a.close(); } catch (Exception ignore) {}
+                }
+            }
             prefixEndBlockId.put(prefixTokenCount, lastBlockId);
             log.trace("[KvPrefixBlockPool] stored recurrent snapshot for prefix={} lastBlockId={}",
                     prefixTokenCount, lastBlockId);
@@ -220,10 +306,9 @@ public class KvPrefixBlockPool implements AutoCloseable {
     /**
      * Look up and restore cached KV blocks into pre-allocated static KV buffers.
      *
-     * <p>Uses the radix trie to find the longest matching prefix. For each matched block,
-     * copies the stored KV slice into the corresponding position of each layer's static
-     * KV buffer. Returns the number of tokens restored (0 if no match, or the number
-     * must be a multiple of {@code blockSize}).</p>
+     * <p>Uses the radix trie to find the longest matching prefix. Consecutive blocks backed by
+     * the same contiguous {@link KvSlab} are coalesced into a single bulk copy per layer.
+     * Returns the number of tokens restored (0 if no match, or a multiple of {@code blockSize}).</p>
      *
      * <p>The static KV buffers must have shape {@code [1, maxKvLen, kvH, headDim]}.
      * Blocks are written at positions {@code [0..blockSize-1], [blockSize..2*blockSize-1]},
@@ -246,45 +331,98 @@ public class KvPrefixBlockPool implements AutoCloseable {
         }
         if (!result.hasMatch()) return 0;
 
-        lock.readLock().lock();
+        // Write lock guards access-order LinkedHashMap mutations on blockData.get(blockId).
+        lock.writeLock().lock();
         try {
             int[] blockIds = result.getSharedBlockIds();
-            int restored = 0;
-
+            StoredBlock[] resolved = new StoredBlock[blockIds.length];
+            int validBlocks = 0;
             for (int bi = 0; bi < blockIds.length; bi++) {
                 int blockId = blockIds[bi];
-                INDArray[] slices = blockData.get(blockId);
-                if (slices == null) {
+                StoredBlock block = blockData.get(blockId);
+                if (block == null) {
                     // Block was evicted — stop at the first hole; prefix is broken.
                     log.debug("[KvPrefixBlockPool] blockId={} not found (evicted); stopping at {} tokens",
-                            blockId, restored);
+                            blockId, validBlocks * blockSize);
                     break;
                 }
-                int tokenOffset = bi * blockSize;
-                int layerIdx = 0;
-                for (String layerName : layerNames) {
-                    INDArray buf = staticKvBuffers.get(layerName);
-                    if (buf == null || layerIdx >= slices.length || slices[layerIdx] == null) {
-                        layerIdx++;
-                        continue;
-                    }
-                    INDArray slice = slices[layerIdx];
-                    long sliceLen = slice.shape()[1];  // actual stored block length
-                    buf.get(NDArrayIndex.all(),
-                            NDArrayIndex.interval(tokenOffset, tokenOffset + sliceLen),
-                            NDArrayIndex.all(),
-                            NDArrayIndex.all()).assign(slice);
-                    layerIdx++;
-                }
-                restored += (int) Math.min(blockSize,
-                        result.getMatchedTokenCount() - tokenOffset);
+                resolved[validBlocks++] = block;
+            }
+            if (validBlocks == 0) {
+                return 0;
             }
 
-            log.debug("[KvPrefixBlockPool] restored {} tokens from {} blocks", restored, blockIds.length);
+            int numLayers = layerNames.size();
+            INDArray[] dstBuffers = new INDArray[numLayers];
+            for (int li = 0; li < numLayers; li++) {
+                dstBuffers[li] = staticKvBuffers.get(layerNames.get(li));
+            }
+
+            int restored = 0;
+            int bi = 0;
+            while (bi < validBlocks) {
+                StoredBlock first = resolved[bi];
+                int dstTokenOffset = bi * blockSize;
+                if (first.slab != null) {
+                    // Coalesce consecutive blocks from the same contiguous slab into one copy/layer.
+                    int runEnd = bi + 1;
+                    int runTokens = first.tokenCount;
+                    int expectedNextSlabOffset = first.tokenOffsetInSlab + first.tokenCount;
+                    while (runEnd < validBlocks) {
+                        StoredBlock next = resolved[runEnd];
+                        if (next.slab != first.slab || next.tokenOffsetInSlab != expectedNextSlabOffset) {
+                            break;
+                        }
+                        runTokens += next.tokenCount;
+                        expectedNextSlabOffset += next.tokenCount;
+                        runEnd++;
+                    }
+                    int srcStart = first.tokenOffsetInSlab;
+                    INDArray[] slabLayers = first.slab.layerSlabs;
+                    int copyLayers = Math.min(numLayers, slabLayers.length);
+                    for (int li = 0; li < copyLayers; li++) {
+                        INDArray dstBuf = dstBuffers[li];
+                        INDArray slabArr = slabLayers[li];
+                        if (dstBuf == null || slabArr == null) continue;
+                        INDArray src = (srcStart == 0 && runTokens == slabArr.shape()[1])
+                                ? slabArr
+                                : slabArr.get(
+                                        NDArrayIndex.all(),
+                                        NDArrayIndex.interval(srcStart, srcStart + runTokens),
+                                        NDArrayIndex.all(),
+                                        NDArrayIndex.all());
+                        dstBuf.get(
+                                NDArrayIndex.all(),
+                                NDArrayIndex.interval(dstTokenOffset, dstTokenOffset + runTokens),
+                                NDArrayIndex.all(),
+                                NDArrayIndex.all()).assign(src);
+                    }
+                    restored += Math.min(runTokens, result.getMatchedTokenCount() - dstTokenOffset);
+                    bi = runEnd;
+                } else {
+                    INDArray[] slices = first.slices;
+                    int copyLayers = Math.min(numLayers, slices.length);
+                    for (int li = 0; li < copyLayers; li++) {
+                        INDArray dstBuf = dstBuffers[li];
+                        INDArray slice = slices[li];
+                        if (dstBuf == null || slice == null) continue;
+                        long sliceLen = slice.shape()[1];
+                        dstBuf.get(
+                                NDArrayIndex.all(),
+                                NDArrayIndex.interval(dstTokenOffset, dstTokenOffset + sliceLen),
+                                NDArrayIndex.all(),
+                                NDArrayIndex.all()).assign(slice);
+                    }
+                    restored += Math.min(blockSize, result.getMatchedTokenCount() - dstTokenOffset);
+                    bi++;
+                }
+            }
+
+            log.debug("[KvPrefixBlockPool] restored {} tokens from {} blocks", restored, validBlocks);
             return restored;
 
         } finally {
-            lock.readLock().unlock();
+            lock.writeLock().unlock();
         }
     }
 
@@ -333,10 +471,10 @@ public class KvPrefixBlockPool implements AutoCloseable {
     /**
      * Extract and store a block-aligned prefix from completed static KV buffers.
      *
-     * <p>Called after a successful prefill. Slices the static KV buffers into blocks of
-     * {@code blockSize} tokens, allocates block IDs, stores the slices in the pool, and
-     * registers the prefix in the radix trie. If the recurrent state map is non-null and
-     * the prefix is exactly block-aligned, a recurrent snapshot is also stored.</p>
+     * <p>Deduplicates any leading blocks already resident in the pool (avoiding redundant GPU
+     * allocations and trie churn on multi-turn suffix chats) and copies only the newly added
+     * suffix blocks into ref-counted contiguous per-layer slabs (up to {@link #SLAB_MAX_BLOCKS}
+     * blocks per slab, single {@code dup()} per layer).</p>
      *
      * @param tokenIds            the full prompt token IDs
      * @param prefillLen          actual (non-padded) prefill length
@@ -381,51 +519,105 @@ public class KvPrefixBlockPool implements AutoCloseable {
                 numFullBlocks = (int) maxBlocksFitting;
             }
         }
-        int numLayers = layerNames.size();
-        List<Integer> allocatedBlockIds = new ArrayList<>();
 
-        for (int bi = 0; bi < numFullBlocks; bi++) {
-            int tokenOffset = bi * blockSize;
-            INDArray[] slices = new INDArray[numLayers];
-            long blockByteCost = 0L;
-            int li = 0;
-            for (String layerName : layerNames) {
-                INDArray buf = staticKvBuffers.get(layerName);
-                if (buf == null) { li++; continue; }
-                // slice shape: [1, blockSize, kvH, headDim]
-                INDArray slice = buf.get(
-                        NDArrayIndex.all(),
-                        NDArrayIndex.interval(tokenOffset, tokenOffset + blockSize),
-                        NDArrayIndex.all(),
-                        NDArrayIndex.all()).dup();
-                slices[li] = slice;
-                blockByteCost += slice.length() * slice.dataType().width();
-                li++;
-            }
-            int blockId = allocateBlockId();
-            storeBlock(blockId, slices, blockByteCost);
-            // Close the temp dup slices (storeBlock dup'd them again internally)
-            for (INDArray s : slices) { if (s != null) s.close(); }
-            allocatedBlockIds.add(blockId);
-        }
-
-        // Register in radix trie (only cover the block-aligned prefix)
         int coveredTokens = numFullBlocks * blockSize;
         int[] prefixTokenIds = new int[coveredTokens];
         System.arraycopy(tokenIds, 0, prefixTokenIds, 0, coveredTokens);
-        int[] blockIdsArr = allocatedBlockIds.stream().mapToInt(Integer::intValue).toArray();
-        registerPrefix(prefixTokenIds, blockIdsArr);
-        totalStoredTokens.addAndGet(coveredTokens);
 
-        // Store recurrent snapshot if we have exactly block-aligned coverage
-        if (recurrentState != null && !recurrentState.isEmpty()
-                && coveredTokens == prefillLen && !allocatedBlockIds.isEmpty()) {
-            int lastBlockId = allocatedBlockIds.get(allocatedBlockIds.size() - 1);
-            storeRecurrentSnapshot(coveredTokens, lastBlockId, recurrentState);
+        int numLayers = layerNames.size();
+        INDArray[] srcBuffers = new INDArray[numLayers];
+        for (int li = 0; li < numLayers; li++) {
+            srcBuffers[li] = staticKvBuffers.get(layerNames.get(li));
         }
 
-        log.info("[KvPrefixBlockPool] stored {} blocks for {} tokens (prefillLen={} coveredTokens={})",
-                allocatedBlockIds.size(), prefixTokenIds.length, prefillLen, coveredTokens);
+        // Check for already-resident leading blocks so multi-turn suffix prefills never
+        // re-copy or duplicate the shared prefix.
+        PrefixLookupResult existing = radixCache.lookup(prefixTokenIds);
+
+        lock.writeLock().lock();
+        try {
+            int[] blockIdsArr = new int[numFullBlocks];
+            Set<Integer> protectedIds = new HashSet<>();
+            int reusedBlocks = 0;
+            if (existing.hasMatch()) {
+                int[] matchedIds = existing.getSharedBlockIds();
+                int maxCheck = Math.min(matchedIds.length, numFullBlocks);
+                for (int i = 0; i < maxCheck; i++) {
+                    int id = matchedIds[i];
+                    StoredBlock existingBlock = blockData.get(id); // touches LRU so shared prefix stays hot
+                    if (existingBlock == null || existingBlock.layerCount != numLayers) {
+                        break;
+                    }
+                    blockIdsArr[i] = id;
+                    protectedIds.add(id);
+                    reusedBlocks++;
+                }
+            }
+
+            if (reusedBlocks == numFullBlocks) {
+                if (hasRecurrentState && coveredTokens == prefillLen && numFullBlocks > 0) {
+                    int lastBlockId = blockIdsArr[numFullBlocks - 1];
+                    if (!blockRecurrentSnapshots.containsKey(lastBlockId)) {
+                        storeRecurrentSnapshot(coveredTokens, lastBlockId, recurrentState);
+                    }
+                }
+                log.debug("[KvPrefixBlockPool] prefix already cached ({} blocks, {} tokens) — zero copies",
+                        numFullBlocks, coveredTokens);
+                return;
+            }
+
+            int newBlocksTotal = numFullBlocks - reusedBlocks;
+            for (int chunkStart = reusedBlocks; chunkStart < numFullBlocks; chunkStart += SLAB_MAX_BLOCKS) {
+                int chunkEnd = Math.min(chunkStart + SLAB_MAX_BLOCKS, numFullBlocks);
+                int chunkBlocks = chunkEnd - chunkStart;
+                long chunkByteCost = chunkBlocks * bytesPerBlockActual;
+
+                // Evict older unrelated blocks before allocating the new slab.
+                while (maxByteBudget > 0 && currentBytes + chunkByteCost > maxByteBudget && !blockData.isEmpty()) {
+                    if (!evictLruBlock(protectedIds)) break;
+                }
+
+                int startTok = chunkStart * blockSize;
+                int endTok = chunkEnd * blockSize;
+                INDArray[] layerSlabs = new INDArray[numLayers];
+                for (int li = 0; li < numLayers; li++) {
+                    INDArray buf = srcBuffers[li];
+                    if (buf == null) continue;
+                    // Single contiguous D2D copy per layer for the entire slab chunk.
+                    layerSlabs[li] = buf.get(
+                            NDArrayIndex.all(),
+                            NDArrayIndex.interval(startTok, endTok),
+                            NDArrayIndex.all(),
+                            NDArrayIndex.all()).dup();
+                }
+
+                KvSlab slab = new KvSlab(layerSlabs, chunkBlocks);
+                for (int bi = chunkStart; bi < chunkEnd; bi++) {
+                    int blockId = allocateBlockId();
+                    int offsetInSlab = (bi - chunkStart) * blockSize;
+                    blockData.put(blockId, new StoredBlock(slab, offsetInSlab, blockSize, numLayers));
+                    blockBytes.put(blockId, bytesPerBlockActual);
+                    currentBytes += bytesPerBlockActual;
+                    blockIdsArr[bi] = blockId;
+                    protectedIds.add(blockId);
+                }
+            }
+
+            // Register full prefix in radix trie (reuses existing blockIds for shared prefix).
+            registerPrefix(prefixTokenIds, blockIdsArr);
+            totalStoredTokens.addAndGet((long) newBlocksTotal * blockSize);
+
+            // Store recurrent snapshot if we have exactly block-aligned coverage.
+            if (hasRecurrentState && coveredTokens == prefillLen && numFullBlocks > 0) {
+                int lastBlockId = blockIdsArr[numFullBlocks - 1];
+                storeRecurrentSnapshot(coveredTokens, lastBlockId, recurrentState);
+            }
+
+            log.info("[KvPrefixBlockPool] stored {} new blocks ({} reused, {} total) for {} tokens (prefillLen={} coveredTokens={})",
+                    newBlocksTotal, reusedBlocks, numFullBlocks, prefixTokenIds.length, prefillLen, coveredTokens);
+        } finally {
+            lock.writeLock().unlock();
+        }
     }
 
     /**
@@ -510,9 +702,9 @@ public class KvPrefixBlockPool implements AutoCloseable {
     public void clear() {
         lock.writeLock().lock();
         try {
-            for (INDArray[] slices : blockData.values()) {
-                for (INDArray s : slices) {
-                    if (s != null && !s.wasClosed()) try { s.close(); } catch (Exception ignore) {}
+            for (StoredBlock block : blockData.values()) {
+                if (block != null) {
+                    block.close();
                 }
             }
             for (Map<String, INDArray> snap : blockRecurrentSnapshots.values()) {
@@ -541,21 +733,31 @@ public class KvPrefixBlockPool implements AutoCloseable {
 
     // ── Internal helpers ────────────────────────────────────────────────────────────
 
-    /** Evict the least-recently-used block. Caller holds the write lock. */
-    private void evictLruBlock() {
-        if (blockData.isEmpty()) return;
-        Map.Entry<Integer, INDArray[]> lruEntry = blockData.entrySet().iterator().next();
-        int evictedId = lruEntry.getKey();
-        INDArray[] slices = lruEntry.getValue();
+    /**
+     * Evict the least-recently-used block not in {@code protectedIds}. Caller holds the write lock.
+     *
+     * @return {@code true} if a block was evicted, {@code false} if no evictable block exists
+     */
+    private boolean evictLruBlock(Set<Integer> protectedIds) {
+        if (blockData.isEmpty()) return false;
+        Integer evictedId = null;
+        StoredBlock evictedBlock = null;
+        for (Map.Entry<Integer, StoredBlock> entry : blockData.entrySet()) {
+            if (protectedIds != null && protectedIds.contains(entry.getKey())) {
+                continue;
+            }
+            evictedId = entry.getKey();
+            evictedBlock = entry.getValue();
+            break;
+        }
+        if (evictedId == null) return false;
+
         long cost = blockBytes.getOrDefault(evictedId, 0L);
         blockData.remove(evictedId);
         blockBytes.remove(evictedId);
         currentBytes = Math.max(0, currentBytes - cost);
-        // Free device memory
-        for (INDArray s : slices) {
-            if (s != null && !s.wasClosed()) {
-                try { s.close(); } catch (Exception ignore) {}
-            }
+        if (evictedBlock != null) {
+            evictedBlock.close();
         }
         // Remove recurrent snapshot if present
         Map<String, INDArray> snap = blockRecurrentSnapshots.remove(evictedId);
@@ -564,9 +766,8 @@ public class KvPrefixBlockPool implements AutoCloseable {
                 if (a != null && !a.wasClosed()) try { a.close(); } catch (Exception ignore) {}
             }
         }
-        // Also evict from radix cache (remove LRU entry from trie)
-        radixCache.evictLru();
         log.debug("[KvPrefixBlockPool] evicted LRU blockId={} (freed {}B, totalBytes={})",
                 evictedId, cost, currentBytes);
+        return true;
     }
 }
