@@ -13765,6 +13765,13 @@ bool mapReadsExtentsFromShapeTable(const RowDispatch& d) {
 
 // ADR-0194 dynamic-spatial CONVOLUTION for device lanes that read runtime extents from
 // SHAPE_TABLE (Vulkan): forward conv1d/conv2d/depthwise_conv2d and transposed deconv2d
+// A device supports HALF operands in SHAPE_TABLE kernels when it holds HALF natively
+// (shaderFloat16 + storageBuffer16BitAccess) OR legalizes HALF via TypeLegalization::FP16_WIDEN_NARROW
+// (ADR-0184: packed 16-bit storage + exact bit-level f16 <-> f32 software conversions, e.g. Pi 4B V3D 4.2).
+bool deviceSupportsHalfStorage(const DeviceProfile& device) {
+  return (device.fp16 && device.storage16) || device.legalizes(TypeLegalization::FP16_WIDEN_NARROW);
+}
+
 // with fixed padding (non-SAME, or forward SAME with stride==1) and FLOAT32/HALF operands.
 bool convolutionReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (d.slot.device.hostMemory || !d.slot.device.mapExtentsFromShapeTable) return false;
@@ -13792,7 +13799,7 @@ bool convolutionReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (b.bias >= 0 && static_cast<size_t>(b.bias) >= d.slot.inputs.size()) return false;
   const auto isSupportedFloat = [&](DataType t) {
     if (t == DataType::FLOAT32) return true;
-    if (t == DataType::HALF) return d.slot.device.fp16 && d.slot.device.storage16;
+    if (t == DataType::HALF) return deviceSupportsHalfStorage(d.slot.device);
     return false;
   };
   const SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(b.data)];
@@ -13818,7 +13825,7 @@ bool isVulkanDynamicShapeTableScalarType(const DeviceProfile& device, DataType t
     case DataType::UINT32:
       return true;
     case DataType::HALF:
-      return device.fp16 && device.storage16;
+      return deviceSupportsHalfStorage(device);
     case DataType::INT64:
       return device.hasOrLegalizes(DeviceCapability::INT64);
     case DataType::BOOL:
@@ -13855,7 +13862,7 @@ bool randomGaussianReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (yOp.empty() || yOp.shape.empty() || yOp.elements() <= 0 || yOp.quantFormat != QuantFormat::NONE) return false;
   if (yOp.liveType != DataType::UNKNOWN && yOp.liveType != yOp.type) return false;
   if (yOp.type == DataType::FLOAT32) return true;
-  return yOp.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16;
+  return yOp.type == DataType::HALF && deviceSupportsHalfStorage(d.slot.device);
 }
 
 // ADR-0194 dynamic-extent SHAPE_METADATA (shape_of): reads input 0's runtime
@@ -14028,7 +14035,7 @@ bool matmulReadsExtentsFromShapeTable(const RowDispatch& d) {
   auto isSupportedFloat = [&](const SlotOperand& op) {
     if (op.empty() || op.quantFormat != QuantFormat::NONE) return false;
     if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
-    return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+    return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && deviceSupportsHalfStorage(d.slot.device));
   };
   if (!isSupportedFloat(xOp) || !isSupportedFloat(wOp) || !isSupportedFloat(yOp)) return false;
   const size_t rank = yOp.shape.size();
@@ -14131,7 +14138,7 @@ bool reduceReadsExtentsFromShapeTable(const RowDispatch& d) {
        (d.row->legacyFamily == graph::LEGACY_REDUCE_SAME && d.row->legacyOpNum == static_cast<int>(reduce::Sum)));
   if (!isFloatReduce) return false;
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && deviceSupportsHalfStorage(d.slot.device));
   };
   return isSupportedFloat(xOp.type) && isSupportedFloat(yOp.type);
 }
@@ -14229,7 +14236,7 @@ bool normReadsExtentsFromShapeTable(const RowDispatch& d) {
     return false;
   }
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && deviceSupportsHalfStorage(d.slot.device));
   };
   auto checkNonNegStrides = [](const SlotOperand& op) {
     if (op.strides.size() != op.shape.size()) return false;
@@ -14428,7 +14435,7 @@ void describeRuntimeState(RowDispatch& d) {
     auto isSupportedFloat = [&](const SlotOperand& op) {
       if (op.empty() || op.quantFormat != QuantFormat::NONE) return false;
       if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
-      return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+      return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && deviceSupportsHalfStorage(d.slot.device));
     };
     const bool bidirectional = c.direction != DenseRecurrenceDirection::FORWARD &&
                                c.direction != DenseRecurrenceDirection::BACKWARD;
@@ -14474,7 +14481,7 @@ void describeRuntimeState(RowDispatch& d) {
         const bool slTypeOk = slOp.type == DataType::INT32 ||
                               (slOp.type == DataType::INT64 && d.slot.device.int64) ||
                               slOp.type == DataType::FLOAT32 ||
-                              (slOp.type == DataType::HALF && d.slot.device.fp16 && d.slot.device.storage16);
+                              (slOp.type == DataType::HALF && deviceSupportsHalfStorage(d.slot.device));
         ok = !slOp.empty() && slOp.quantFormat == QuantFormat::NONE && slOp.shape.size() == 1u && slTypeOk;
       }
     }

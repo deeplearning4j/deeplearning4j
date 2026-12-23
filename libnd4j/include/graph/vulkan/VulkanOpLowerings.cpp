@@ -106,6 +106,14 @@ struct VulkanTiledGemmPlan {
   bool epExtBroadcastN = false;
 };
 
+// True when the device supports HALF operands natively (shaderFloat16 + storageBuffer16BitAccess)
+// OR via ADR-0184 TypeLegalization::FP16_WIDEN_NARROW (packed 16-bit storage + exact f16<->f32
+// bit conversions, e.g. Raspberry Pi 4B Broadcom V3D 4.2 where fp16=no, storage16=yes, int16=no).
+inline bool vulkanSupportsHalfOperand(const kernelspec::DeviceProfile& device) {
+  return (device.fp16 && device.storage16) ||
+         device.legalizes(kernelspec::TypeLegalization::FP16_WIDEN_NARROW);
+}
+
 SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
                                             const kernelspec::KernelStages& stages,
                                             size_t stageIndex,
@@ -5129,7 +5137,7 @@ class VulkanFastRmsNormToSpirv final
       return rewriter.create<mlir::arith::SubFOp>(exactLoc, a, b);
     };
     auto divExact = [&](mlir::Value a, mlir::Value b) -> mlir::Value {
-      return rewriter.create<mlir::arith::DivFOp>(exactLoc, a, b);
+      return kernelspec::emitRoundedDivide(rewriter, loc, a, b);
     };
 
     // Exact composeRoundedSqrt (KernelExprMath.cpp:2237-2261) in f32 so even
@@ -8263,6 +8271,63 @@ class VulkanDynamicConvToSpirv final
               rewriter.setInsertionPointToStart(&fmaIf.getThenRegion().front());
               auto safeIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, tileSafe, /*withElseRegion=*/true);
               auto emitSmallKLoop = [&](bool fast) -> mlir::Value {
+                if (fast) {
+                  const mlir::Value fullKTile = rewriter.create<mlir::arith::CmpIOp>(
+                      loc, mlir::arith::CmpIPredicate::sge, remIcI32, i32Const(16));
+                  auto fullKIf = rewriter.create<mlir::scf::IfOp>(
+                      loc, mlir::TypeRange{f32Ty}, fullKTile, /*withElseRegion=*/true);
+                  rewriter.setInsertionPointToStart(&fullKIf.getThenRegion().front());
+                  {
+                    auto kLoop4 = rewriter.create<mlir::scf::ForOp>(
+                        loc, idxConst(0), idxConst(16), idxConst(4), mlir::ValueRange{icTileLoop.getRegionIterArg(0)});
+                    rewriter.setInsertionPointToStart(kLoop4.getBody());
+                    const mlir::Value k0 = kLoop4.getInductionVar();
+                    mlir::Value acc = kLoop4.getRegionIterArg(0);
+                    mlir::Value wv[4], xv[4];
+                    for (int u = 0; u < 4; ++u) {
+                      const mlir::Value ku = u == 0
+                                                 ? k0
+                                                 : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, k0, idxConst(u)));
+                      wv[u] = rewriter.create<mlir::memref::LoadOp>(
+                          loc, shW, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shWRowBase, ku)});
+                      xv[u] = rewriter.create<mlir::memref::LoadOp>(
+                          loc, shX,
+                          mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(
+                              loc, rewriter.create<mlir::arith::MulIOp>(loc, ku, idxConst(kSmallPad)), tx)});
+                    }
+                    for (int u = 0; u < 4; ++u) {
+                      const mlir::Value prod =
+                          tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv[u], wv[u]), true);
+                      acc = tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, acc, prod), true);
+                    }
+                    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{acc});
+                    rewriter.setInsertionPointAfter(kLoop4);
+                    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{kLoop4.getResult(0)});
+                  }
+                  rewriter.setInsertionPointToStart(&fullKIf.getElseRegion().front());
+                  {
+                    auto kLoopTail = rewriter.create<mlir::scf::ForOp>(
+                        loc, idxConst(0), kLimIdx, idxConst(1), mlir::ValueRange{icTileLoop.getRegionIterArg(0)});
+                    rewriter.setInsertionPointToStart(kLoopTail.getBody());
+                    const mlir::Value k = kLoopTail.getInductionVar();
+                    const mlir::Value wv = rewriter.create<mlir::memref::LoadOp>(
+                        loc, shW, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shWRowBase, k)});
+                    const mlir::Value xv = rewriter.create<mlir::memref::LoadOp>(
+                        loc, shX,
+                        mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(
+                            loc, rewriter.create<mlir::arith::MulIOp>(loc, k, idxConst(kSmallPad)), tx)});
+                    const mlir::Value prod =
+                        tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv), true);
+                    const mlir::Value nextAcc = tagSubnormalFree(
+                        rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, kLoopTail.getRegionIterArg(0), prod),
+                        true);
+                    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextAcc});
+                    rewriter.setInsertionPointAfter(kLoopTail);
+                    rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{kLoopTail.getResult(0)});
+                  }
+                  rewriter.setInsertionPointAfter(fullKIf);
+                  return fullKIf.getResult(0);
+                }
                 auto kLoop = rewriter.create<mlir::scf::ForOp>(
                     loc, idxConst(0), kLimIdx, idxConst(1), mlir::ValueRange{icTileLoop.getRegionIterArg(0)});
                 rewriter.setInsertionPointToStart(kLoop.getBody());
@@ -8274,9 +8339,9 @@ class VulkanDynamicConvToSpirv final
                     mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(
                         loc, rewriter.create<mlir::arith::MulIOp>(loc, k, idxConst(kSmallPad)), tx)});
                 const mlir::Value prod =
-                    tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv), fast);
+                    tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv), false);
                 const mlir::Value nextAcc = tagSubnormalFree(
-                    rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, kLoop.getRegionIterArg(0), prod), fast);
+                    rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, kLoop.getRegionIterArg(0), prod), false);
                 rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextAcc});
                 rewriter.setInsertionPointAfter(kLoop);
                 return kLoop.getResult(0);
@@ -9889,7 +9954,7 @@ VulkanDynamicReduceKind classifyVulkanDynamicReduce(const kernelspec::RowDispatc
   }
   if (d.compute != DataType::FLOAT32) return VulkanDynamicReduceKind::NONE;
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   if (!isSupportedFloat(xOp.type) || !isSupportedFloat(yOp.type)) {
     return VulkanDynamicReduceKind::NONE;
@@ -10387,16 +10452,7 @@ mlir::LogicalResult emitVulkanDynamicReduce(
     mlir::Value res = reducedVal;
     if (reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN ||
         reduceKind == VulkanDynamicReduceKind::FLOAT_MEAN_SQUARE) {
-      const mlir::Value divSafe = emitIsSafeF32(rewriter, loc, res, 76u);
-      auto ifDiv = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, divSafe, /*withElseRegion=*/true);
-      {
-        mlir::OpBuilder::InsertionGuard g(rewriter);
-        rewriter.setInsertionPointToStart(ifDiv.thenBlock());
-        rewriter.create<mlir::scf::YieldOp>(loc, divOpt(res, redCountF32, true));
-        rewriter.setInsertionPointToStart(ifDiv.elseBlock());
-        rewriter.create<mlir::scf::YieldOp>(loc, divOpt(res, redCountF32, false));
-      }
-      res = ifDiv.getResult(0);
+      res = kernelspec::emitRoundedDivide(rewriter, loc, res, redCountF32);
     }
     // If member 0's logical output was HALF and an epilogue follows, match its narrowing boundary.
     if (!epilogues.empty() && d.slot.outputs[0].type == DataType::HALF) {
@@ -11275,7 +11331,7 @@ class VulkanDynamicNormToSpirv final
       return fast ? tagSubnormalFree(rewriter, mulOp, true) : mlir::Value(mulOp);
     };
     auto divExact = [&](mlir::Value a, mlir::Value b) -> mlir::Value {
-      return rewriter.create<mlir::arith::DivFOp>(exactLoc, a, b);
+      return kernelspec::emitRoundedDivide(rewriter, loc, a, b);
     };
     auto emitRoundedSqrtF32 = [&](mlir::Value x) -> mlir::Value {
       const double bound = std::ldexp(1.0, 60);
@@ -15031,11 +15087,12 @@ class VulkanFusedStftToSpirv final
     auto workTy = llvm::dyn_cast<mlir::FloatType>(sigTy.getElementType());
     auto outElemTy = llvm::dyn_cast<mlir::FloatType>(outTy.getElementType());
     if (!workTy || !outElemTy) return mlir::failure();
-    if (!(workTy.isF32() || (workTy.isF16() && d.slot.device.fp16) ||
+    const bool halfSupported = vulkanSupportsHalfOperand(d.slot.device);
+    if (!(workTy.isF32() || (workTy.isF16() && halfSupported) ||
           (workTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
       return mlir::failure();
     }
-    if (!(outElemTy.isF32() || (outElemTy.isF16() && d.slot.device.fp16) ||
+    if (!(outElemTy.isF32() || (outElemTy.isF16() && halfSupported) ||
           (outElemTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
       return mlir::failure();
     }
@@ -15045,7 +15102,7 @@ class VulkanFusedStftToSpirv final
       if (!winTy) return mlir::failure();
       winElemTy = llvm::dyn_cast<mlir::FloatType>(winTy.getElementType());
       if (!winElemTy) return mlir::failure();
-      if (!(winElemTy.isF32() || (winElemTy.isF16() && d.slot.device.fp16) ||
+      if (!(winElemTy.isF32() || (winElemTy.isF16() && halfSupported) ||
             (winElemTy.isF64() && d.slot.device.fp64 && d.slot.device.int64))) {
         return mlir::failure();
       }
@@ -15376,7 +15433,8 @@ namespace {
 // v100 Wave 53: Outlined DontInline cold helpers (__sd_subnormal_cold_{div,sin,cos}_f32) + S_safe HW-FP32 emitRoundedDivide fast path, single-return emitSinOrCosF32Fast, Pi 4B V3D subgroup-16 register-cached fused_layer_norm/rms_norm/skip_rms_norm, and 4-way unrolled kLoop4 in compact 16x16x16 conv1d.
 // v102 Wave 55: Ultra-low-VGPR pointer-stride streaming cols>1024 branch-free HW-FP32 (M_58) VulkanDynamicNormToSpirv + region-level S_safe cluster hoisting in VulkanSubnormalArithmeticPass.
 // v104 Wave 56: Keep LDS.128 16B-aligned conv1d shared loads while eliminating ~50 live VGPRs across kwLoop x icTileLoop x kLoop4, and raise big-tile threshold 48->96 so Kokoro decoder (64->256 tiles) and vocoder (80->320 tiles) saturate all SMs.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v104";
+// v105 Wave 57: Admit HALF operands via TypeLegalization::FP16_WIDEN_NARROW across all Vulkan SHAPE_TABLE dynamic kernels (conv1d/deconv2d/matmul/norm/reduce/lstm/stft/map) so fp16=no devices (Pi 4B V3D 4.2) run 16x16x16 shared-memory tiled conv/deconv/gemm (16x fewer FP16 unpacks, 0 inner-loop unpacks), plus 4-way pipelined kLoop4 in compact 16x16x16 deconv1d.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v105";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -16380,7 +16438,7 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
     return false;
   }
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   if (!isSupportedFloat(leftOp.type) || !isSupportedFloat(rightOp.type) || !isSupportedFloat(outOp.type)) {
     return false;
@@ -16563,7 +16621,7 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmRangePlan(const std::vector<kernelspec::R
   const kernelspec::SlotOperand& mmOut = mm.slot.outputs[0];
   const kernelspec::SlotOperand& epOut = ep.slot.outputs[0];
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   if (!isSupportedFloat(epOut.type) || epOut.shape != mmOut.shape ||
       epOut.strides.size() != mmOut.strides.size()) {
@@ -16889,7 +16947,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
        d.row->legacyOpNum == static_cast<int>(reduce::All)) &&
       yOp.type == DataType::BOOL;
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   const bool isFloat =
       !isBool && d.compute == DataType::FLOAT32 &&
@@ -16960,7 +17018,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicNorm(const kernelspec::RowDispatch& d,
     return false;
   }
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   if (!isSupportedFloat(xOp.type) || !isSupportedFloat(outOp.type)) return false;
   const int64_t cols = xOp.shape.back();
@@ -17050,7 +17108,7 @@ SD_LIB_HIDDEN bool buildVulkanDynamicReduceRangePlan(const std::vector<kernelspe
   const int xArgIdx = rangePlan.inputs[0][0].argument;
 
   auto isSupportedFloat = [&](DataType dt) {
-    return dt == DataType::FLOAT32 || (dt == DataType::HALF && device.fp16 && device.storage16);
+    return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   const auto& yShape = r0.slot.outputs[0].shape;
   const size_t yRank = yShape.size();
@@ -17520,7 +17578,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstm(const kernelspec::RowDispatch& d,
   auto isSupportedFloat = [&](const kernelspec::SlotOperand& op) {
     if (op.empty() || op.quantFormat != kernelspec::QuantFormat::NONE) return false;
     if (op.liveType != DataType::UNKNOWN && op.liveType != op.type) return false;
-    return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && device.fp16 && device.storage16);
+    return op.type == DataType::FLOAT32 || (op.type == DataType::HALF && vulkanSupportsHalfOperand(device));
   };
   const bool bidirectional = s.direction != kernelspec::DenseRecurrenceDirection::FORWARD &&
                              s.direction != kernelspec::DenseRecurrenceDirection::BACKWARD;
@@ -17569,7 +17627,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstm(const kernelspec::RowDispatch& d,
     const bool slTypeOk = slOp.type == DataType::INT32 ||
                           (slOp.type == DataType::INT64 && device.int64) ||
                           slOp.type == DataType::FLOAT32 ||
-                          (slOp.type == DataType::HALF && device.fp16 && device.storage16);
+                          (slOp.type == DataType::HALF && vulkanSupportsHalfOperand(device));
     if (slOp.empty() || slOp.quantFormat != kernelspec::QuantFormat::NONE || slOp.shape.size() != 1u || !slTypeOk) {
       return false;
     }
@@ -17676,7 +17734,7 @@ SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
 
   auto floatSupported = [&](DataType dt) {
     return dt == DataType::FLOAT32 ||
-           (dt == DataType::HALF && device.fp16) ||
+           (dt == DataType::HALF && vulkanSupportsHalfOperand(device)) ||
            (dt == DataType::DOUBLE && device.fp64 && device.int64);
   };
   auto fitsI32 = [](int64_t v) {
