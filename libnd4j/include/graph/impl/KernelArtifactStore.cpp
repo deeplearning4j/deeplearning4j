@@ -587,10 +587,24 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
   };
   if (dir.empty() || key.empty()) return miss("absent");
   const std::string base = basePath(layout, dir, key);
-  std::ifstream in(base + layout.payloadExtension, std::ios::binary);
-  if (!in.good()) return miss("absent");
-  payload.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-  if (payload.empty()) return miss("empty");
+  const std::string payloadPath = base + layout.payloadExtension;
+  size_t payloadSize = 0;
+#ifdef _WIN32
+  {
+    std::error_code szEc;
+    if (!fs::is_regular_file(payloadPath, szEc) || szEc) return miss("absent");
+    const auto sz = fs::file_size(payloadPath, szEc);
+    if (szEc || sz == 0) return miss("empty");
+    payloadSize = static_cast<size_t>(sz);
+  }
+#else
+  {
+    struct stat st {};
+    if (::stat(payloadPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return miss("absent");
+    if (st.st_size <= 0) return miss("empty");
+    payloadSize = static_cast<size_t>(st.st_size);
+  }
+#endif
 
   const std::string metaPath = base + ".meta";
   std::error_code ec;
@@ -611,6 +625,20 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
     }
   } else if (hasMeta) {
     fields = readFields(metaPath);
+  }
+
+  // Read the payload only after metadata/ABI gates pass, using a single exact-sized bulk read
+  // instead of byte-by-byte std::istreambuf_iterator reallocations.
+  std::ifstream in(payloadPath, std::ios::binary);
+  if (!in.good()) return miss("absent");
+  payload.resize(payloadSize);
+  in.read(&payload[0], static_cast<std::streamsize>(payloadSize));
+  const std::streamsize got = in.gcount();
+  if (got <= 0) return miss("empty");
+  if (static_cast<size_t>(got) < payloadSize) {
+    payload.resize(static_cast<size_t>(got));
+  } else if (in.peek() != std::char_traits<char>::eof()) {
+    payload.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
   // Entries written before the digest existed carry no field and are served on the ABI gates alone.
   const auto digest = fields.find(kPayloadDigestField);

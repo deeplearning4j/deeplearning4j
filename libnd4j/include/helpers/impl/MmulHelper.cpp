@@ -3251,6 +3251,147 @@ static __attribute__((target("avx2"))) void mmulReluTileAvx2F32_(
     }
   }
 }
+
+template <int MR>
+static SD_INLINE __attribute__((target("avx2,fma"))) void mmulSmallMNNKernelMRx16Avx2Fma_(
+    const float* __restrict aBase, LongType lda,
+    const float* __restrict bStrip, LongType ldb,
+    float* __restrict bBlk, bool packFromB,
+    float* __restrict cBlk, LongType kc, bool firstK) {
+  __m256 c0[MR];
+  __m256 c1[MR];
+  if (firstK) {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = _mm256_setzero_ps();
+      c1[r] = _mm256_setzero_ps();
+    }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = _mm256_load_ps(cBlk + r * 16);
+      c1[r] = _mm256_load_ps(cBlk + r * 16 + 8);
+    }
+  }
+  if (packFromB) {
+    for (LongType kk = 0; kk < kc; ++kk) {
+      const float* bRow = bStrip + kk * ldb;
+      if (kk + 4 < kc) {
+        _mm_prefetch(reinterpret_cast<const char*>(bRow + 4 * ldb), _MM_HINT_T0);
+      }
+      const __m256 b0 = _mm256_loadu_ps(bRow);
+      const __m256 b1 = _mm256_loadu_ps(bRow + 8);
+      if (bBlk != nullptr) {
+        _mm256_store_ps(bBlk + kk * 16, b0);
+        _mm256_store_ps(bBlk + kk * 16 + 8, b1);
+      }
+      for (int r = 0; r < MR; ++r) {
+        const __m256 ar = _mm256_broadcast_ss(aBase + r * lda + kk);
+        c0[r] = _mm256_fmadd_ps(ar, b0, c0[r]);
+        c1[r] = _mm256_fmadd_ps(ar, b1, c1[r]);
+      }
+    }
+  } else {
+    for (LongType kk = 0; kk < kc; ++kk) {
+      const __m256 b0 = _mm256_load_ps(bBlk + kk * 16);
+      const __m256 b1 = _mm256_load_ps(bBlk + kk * 16 + 8);
+      for (int r = 0; r < MR; ++r) {
+        const __m256 ar = _mm256_broadcast_ss(aBase + r * lda + kk);
+        c0[r] = _mm256_fmadd_ps(ar, b0, c0[r]);
+        c1[r] = _mm256_fmadd_ps(ar, b1, c1[r]);
+      }
+    }
+  }
+  for (int r = 0; r < MR; ++r) {
+    _mm256_store_ps(cBlk + r * 16, c0[r]);
+    _mm256_store_ps(cBlk + r * 16 + 8, c1[r]);
+  }
+}
+
+// L1-tiled AVX2+FMA 6x16 small-M (1 <= M <= 64) row-major NN matmul + bias + optional activation.
+// Eliminates catastrophic L1D/L2 4K-aliasing on power-of-2 ldb/ldc (e.g. N=2048 -> 8192B stride in
+// ALBERT/Transformer FFNs) by streaming each 16-col strip of B once into a contiguous 4KB stack block
+// during the first m-panel pass and accumulating into a contiguous 4KB stack cBlk before fusing bias
+// and activation in L1D and writing each output row to C once.
+static __attribute__((target("avx2,fma"))) void mmulSmallMNNTile16StripsAvx2FmaF32_(
+    const float* __restrict aTile, LongType lda,
+    const float* __restrict bTile, LongType ldb,
+    const float* __restrict biasTile,
+    float* __restrict cTile, LongType ldc,
+    LongType mLen, LongType nFull16, LongType K, int postAct) {
+  constexpr LongType kKC = 64;
+  alignas(32) float bBlk[kKC * 16];
+  alignas(32) float cBlk[64 * 16];
+  const bool needPackB = (mLen > 6);
+  const __m256 vZero = _mm256_setzero_ps();
+
+  for (LongType j0 = 0; j0 < nFull16; j0 += 16) {
+    for (LongType k0 = 0; k0 < K; k0 += kKC) {
+      const LongType kc = std::min<LongType>(kKC, K - k0);
+      const bool firstK = (k0 == 0);
+      const float* bStrip = bTile + k0 * ldb + j0;
+      LongType m = 0;
+      for (; m + 6 <= mLen; m += 6) {
+        const bool packNow = (m == 0);
+        mmulSmallMNNKernelMRx16Avx2Fma_<6>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                           needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+      }
+      const LongType mRem = mLen - m;
+      if (mRem > 0) {
+        const bool packNow = (m == 0);
+        switch (mRem) {
+          case 5:
+            mmulSmallMNNKernelMRx16Avx2Fma_<5>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                               needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+            break;
+          case 4:
+            mmulSmallMNNKernelMRx16Avx2Fma_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                               needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+            break;
+          case 3:
+            mmulSmallMNNKernelMRx16Avx2Fma_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                               needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+            break;
+          case 2:
+            mmulSmallMNNKernelMRx16Avx2Fma_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                               needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+            break;
+          default:
+            mmulSmallMNNKernelMRx16Avx2Fma_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                               needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+            break;
+        }
+      }
+    }
+
+    const __m256 b0 = _mm256_loadu_ps(biasTile + j0);
+    const __m256 b1 = _mm256_loadu_ps(biasTile + j0 + 8);
+    if (postAct == 0) {
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        _mm256_storeu_ps(cRow, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16), b0));
+        _mm256_storeu_ps(cRow + 8, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16 + 8), b1));
+      }
+    } else if (postAct == 2) {
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        const __m256 v0 = _mm256_add_ps(_mm256_load_ps(cBlk + m * 16), b0);
+        const __m256 v1 = _mm256_add_ps(_mm256_load_ps(cBlk + m * 16 + 8), b1);
+        _mm256_storeu_ps(cRow, _mm256_blendv_ps(v0, vZero, _mm256_cmp_ps(v0, vZero, _CMP_LT_OQ)));
+        _mm256_storeu_ps(cRow + 8, _mm256_blendv_ps(v1, vZero, _mm256_cmp_ps(v1, vZero, _CMP_LT_OQ)));
+      }
+    } else {
+      for (LongType m = 0; m < mLen; ++m) {
+        _mm256_store_ps(cBlk + m * 16, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16), b0));
+        _mm256_store_ps(cBlk + m * 16 + 8, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16 + 8), b1));
+      }
+      sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(cBlk, cBlk, 0, mLen * 16);
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        _mm256_storeu_ps(cRow, _mm256_load_ps(cBlk + m * 16));
+        _mm256_storeu_ps(cRow + 8, _mm256_load_ps(cBlk + m * 16 + 8));
+      }
+    }
+  }
+}
 #endif
 
 static void mmulAddBiasTileF32_(
@@ -3494,7 +3635,9 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
     const LongType maxNTiles = (N >= 64) ? std::min<LongType>(want, N / 32) : 1;
     if (maxNTiles >= maxMTiles && maxNTiles > 1 && M < want * 16) {
       const LongType nTilesWant = std::min<LongType>(want, maxNTiles);
-      nTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+      LongType rawNTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+      if (N >= 64) rawNTile = (rawNTile + 15) & ~static_cast<LongType>(15);
+      nTile = std::min<LongType>(N, rawNTile);
       const LongType actualNTiles = (N + nTile - 1) / nTile;
       const LongType remWant = (want + actualNTiles - 1) / actualNTiles;
       if (remWant > 1 && M >= 32) {
@@ -3506,7 +3649,9 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
       const LongType actualMTiles = (M + mTile - 1) / mTile;
       const LongType remWant = (want + actualMTiles - 1) / actualMTiles;
       if (remWant > 1 && N >= 64) {
-        nTile = std::max<LongType>(32, (N + remWant - 1) / remWant);
+        LongType rawNTile = std::max<LongType>(32, (N + remWant - 1) / remWant);
+        rawNTile = (rawNTile + 15) & ~static_cast<LongType>(15);
+        nTile = std::min<LongType>(N, rawNTile);
       }
     }
   }
@@ -3514,6 +3659,12 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
   const LongType nTiles = (N + nTile - 1) / nTile;
   const LongType totalTasks = mTiles * nTiles;
   std::atomic<bool> anyFailed{false};
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+  static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  const bool useAvx2SmallMNN = hasAvx2Fma && effTransA == 'N' && effTransB == 'N' && mTile >= 1 && mTile <= 64 && N >= 16;
+#else
+  const bool useAvx2SmallMNN = false;
+#endif
 
   auto runTaskRange = [&](LongType tStart, LongType tStop) {
     for (LongType t = tStart; t < tStop; ++t) {
@@ -3526,6 +3677,24 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
       const float* aTile = xPtr + (effTransA == 'N' ? m0 * lda : m0);
       const float* bTile = yPtr + (effTransB == 'N' ? n0 : n0 * ldb);
       float* cTile = zPtr + m0 * ldc + n0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+      if (useAvx2SmallMNN && mLen <= 64 && nLen >= 16) {
+        const LongType nFull16 = nLen & ~static_cast<LongType>(15);
+        mmulSmallMNNTile16StripsAvx2FmaF32_(aTile, lda, bTile, ldb, biasPtr + n0, cTile, ldc, mLen, nFull16, K,
+                                            postAct);
+        const LongType nRem = nLen - nFull16;
+        if (nRem > 0) {
+          if (!fastSingleThreadSgemmF32(effTransA, effTransB, mLen, nRem, K, 1.0f, aTile, lda, bTile + nFull16, ldb,
+                                        0.0f, cTile + nFull16, ldc)) {
+            anyFailed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          mmulAddBiasTileF32_(cTile + nFull16, ldc, biasPtr + n0 + nFull16, mLen, nRem);
+          if (postAct != 0) mmulApplyPostActTileF32_(cTile + nFull16, ldc, mLen, nRem, postAct);
+        }
+        continue;
+      }
+#endif
       if (!fastSingleThreadSgemmF32(effTransA, effTransB, mLen, nLen, K, 1.0f, aTile, lda, bTile, ldb,
                                     0.0f, cTile, ldc)) {
         anyFailed.store(true, std::memory_order_relaxed);
@@ -3562,10 +3731,15 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
 
   if (logTiming) {
     const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    const char* pathTag = useAvx2SmallMNN
+                              ? (postAct == 1 ? "spin_avx2_nn_bias_gelu"
+                                              : (postAct == 2 ? "spin_avx2_nn_bias_relu" : "spin_avx2_nn_bias"))
+                              : (postAct == 1 ? "spin_sgemm_bias_gelu"
+                                              : (postAct == 2 ? "spin_sgemm_bias_relu" : "spin_sgemm_bias"));
     DSP_DIAG(TIMING,
              "mmul_matmul_detail path=%s trans=(%c,%c) B=1 M=%lld N=%lld K=%lld "
              "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d total_us=%.1f",
-             postAct == 1 ? "spin_sgemm_bias_gelu" : (postAct == 2 ? "spin_sgemm_bias_relu" : "spin_sgemm_bias"),
+             pathTag,
              effTransA, effTransB, static_cast<long long>(M), static_cast<long long>(N),
              static_cast<long long>(K), static_cast<long long>(lda), static_cast<long long>(ldb),
              static_cast<long long>(ldc), static_cast<long long>(mTile), static_cast<long long>(totalTasks),

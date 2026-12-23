@@ -7186,7 +7186,7 @@ OpenVinoRegisterSweep markOpenVinoRegisterPressureCuts(const std::vector<OvValue
   constexpr size_t kMaxSlotSweepCacheEntries = 2048;
 
   std::string memoKey;
-  bool canMemoize = !DSP_DIAG_ENABLED(COMPILE) && nodes.size() >= 8;
+  bool canMemoize = !DSP_DIAG_ENABLED(COMPILE) && nodes.size() >= 3;
   if (canMemoize) {
     std::unordered_map<const ov::Node*, int32_t> nodeId;
     nodeId.reserve(nodes.size() * 2);
@@ -7847,7 +7847,9 @@ class OpenVinoIslandTokenizer {
   bool admits(const ov::Node* node) const { return slotNodes_.count(node) == 0 || decided_.count(node) != 0; }
 
   bool fitsPool(const openvino_register_sweep::TokenizerReplay::Body& body) {
+    namespace sweep = openvino_register_sweep;
     std::vector<size_t> key;
+    key.reserve(body.members.size() + 1 + body.outputs.size() * 2);
     for (const ov::Node* member : body.members) key.push_back(member->get_instance_id());
     std::sort(key.begin(), key.end());
     key.push_back(std::numeric_limits<size_t>::max());
@@ -7857,8 +7859,181 @@ class OpenVinoIslandTokenizer {
     }
     const auto known = fits_.find(key);
     if (known != fits_.end()) return known->second;
+
+    // Cross-block structural memoization for repeated island bodies (e.g. 16x WaveNet gated blocks
+    // or 12x Transformer blocks): structurally identical bodies yield identical simulateBody results.
+    static std::mutex bodyFitCacheMtx;
+    static auto* bodyFitCache = new std::unordered_map<std::string, bool>();
+    constexpr size_t kMaxBodyFitCacheEntries = 4096;
+
+    std::string structKey;
+    bool canStructMemo = !DSP_DIAG_ENABLED(COMPILE) && body.members.size() >= 3 && !body.outputs.empty();
+    if (canStructMemo) {
+      sweep::NodeSet inside(body.members.begin(), body.members.end());
+      sweep::NodeSet inputs;
+      for (const ov::Node* member : body.members) {
+        for (size_t i = 0; i < member->get_input_size(); ++i) {
+          const ov::Node* producer = member->get_input_node_ptr(i);
+          while (inside.count(producer) == 0 && tokenizer_.dropsConvert(producer)) {
+            inside.insert(producer);
+            producer = producer->get_input_node_ptr(0);
+          }
+          if (inside.count(producer) == 0 && !ov::is_type<ov::op::v0::Constant>(producer) &&
+              !tokenizer_.foldsToConstant(producer)) {
+            inputs.insert(producer);
+          }
+        }
+      }
+      // Deterministic post-order walk from body.outputs stopping at `inputs`.
+      std::vector<const ov::Node*> reachOrder;
+      std::unordered_map<const ov::Node*, int32_t> reachId;
+      reachId.reserve(inside.size() * 2 + 8);
+      struct Frame {
+        const ov::Node* node;
+        size_t next;
+      };
+      for (const OvValue& out : body.outputs) {
+        const ov::Node* root = out.get_node();
+        if (inputs.count(root) != 0 || reachId.count(root) != 0) continue;
+        std::vector<Frame> stack{{root, 0}};
+        while (!stack.empty()) {
+          Frame& top = stack.back();
+          if (reachId.count(top.node) != 0) {
+            stack.pop_back();
+            continue;
+          }
+          if (top.next < top.node->get_input_size()) {
+            const ov::Node* prod = top.node->get_input_node_ptr(top.next++);
+            if (inputs.count(prod) == 0 && reachId.count(prod) == 0) stack.push_back({prod, 0});
+            continue;
+          }
+          reachId.emplace(top.node, static_cast<int32_t>(reachOrder.size()));
+          reachOrder.push_back(top.node);
+          stack.pop_back();
+        }
+      }
+      std::unordered_map<const ov::Node*, int32_t> inputId;
+      inputId.reserve(inputs.size() * 2 + 4);
+      int32_t nextInputId = 0;
+      auto internInput = [&](const ov::Node* n) -> int32_t {
+        auto it = inputId.find(n);
+        if (it != inputId.end()) return it->second;
+        const int32_t id = nextInputId++;
+        inputId.emplace(n, id);
+        return id;
+      };
+      auto appendBytes = [&](const void* ptr, size_t n) {
+        structKey.append(static_cast<const char*>(ptr), n);
+      };
+      auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+      auto appendStr = [&](const char* s) {
+        const uint32_t len = s != nullptr ? static_cast<uint32_t>(std::strlen(s)) : 0u;
+        appendPod(len);
+        if (len > 0) appendBytes(s, len);
+      };
+      auto appendPartialShape = [&](const ov::PartialShape& ps) {
+        const uint8_t rankDyn = ps.rank().is_dynamic() ? 1u : 0u;
+        appendPod(rankDyn);
+        if (!rankDyn) {
+          const uint32_t rk = static_cast<uint32_t>(ps.rank().get_length());
+          appendPod(rk);
+          for (uint32_t d = 0; d < rk; ++d) {
+            const auto& dim = ps[d];
+            const int64_t lo = dim.get_min_length();
+            const int64_t hi = dim.get_max_length();
+            appendPod(lo);
+            appendPod(hi);
+          }
+        }
+      };
+      structKey.reserve(reachOrder.size() * 88 + 64);
+      const uint64_t pool64 = static_cast<uint64_t>(pool_);
+      const uint64_t gprs64 = static_cast<uint64_t>(sweep::snippetsAvailableGprs());
+      const uint32_t nReach = static_cast<uint32_t>(reachOrder.size());
+      const uint32_t nOuts = static_cast<uint32_t>(body.outputs.size());
+      appendPod(pool64);
+      appendPod(gprs64);
+      appendPod(nReach);
+      appendPod(nOuts);
+      for (const OvValue& ov : body.outputs) {
+        const auto it = reachId.find(ov.get_node());
+        const int32_t id = (it != reachId.end()) ? it->second : (-1 - internInput(ov.get_node()));
+        const uint32_t port = static_cast<uint32_t>(ov.get_index());
+        const uint32_t dt = static_cast<uint32_t>(static_cast<ov::element::Type_t>(ov.get_element_type()));
+        appendPod(id);
+        appendPod(port);
+        appendPod(dt);
+        appendPartialShape(ov.get_partial_shape());
+      }
+      for (const ov::Node* node : reachOrder) {
+        if (!node->get_control_dependencies().empty()) {
+          canStructMemo = false;
+          break;
+        }
+        const auto& ti = node->get_type_info();
+        appendStr(ti.name);
+        appendStr(ti.version_id);
+        const uint8_t flags =
+            (ov::pass::constant_folding_is_disabled(node) ? 1u : 0u) |
+            (tokenizer_.dropsConvert(node) ? 2u : 0u) |
+            (tokenizer_.foldsToConstant(node) ? 4u : 0u);
+        appendPod(flags);
+        if (const auto* binary = ov::as_type<const ov::op::util::BinaryElementwiseArithmetic>(node)) {
+          const int32_t ab = static_cast<int32_t>(binary->get_autob().m_type);
+          appendPod(ab);
+        }
+        if (const auto* c = ov::as_type<const ov::op::v0::Constant>(node)) {
+          const size_t nBytes = c->get_byte_size();
+          if (nBytes > 64) {
+            canStructMemo = false;
+            break;
+          }
+          const uint32_t nb32 = static_cast<uint32_t>(nBytes);
+          appendPod(nb32);
+          if (nBytes > 0) appendBytes(c->get_data_ptr(), nBytes);
+        }
+        const uint32_t nIn = static_cast<uint32_t>(node->get_input_size());
+        appendPod(nIn);
+        for (uint32_t i = 0; i < nIn; ++i) {
+          const OvValue iv = node->input_value(i);
+          const ov::Node* prod = iv.get_node();
+          const auto it = reachId.find(prod);
+          const int32_t pid = (it != reachId.end()) ? it->second : (-1 - internInput(prod));
+          const uint32_t pport = static_cast<uint32_t>(iv.get_index());
+          const uint32_t dt = static_cast<uint32_t>(static_cast<ov::element::Type_t>(iv.get_element_type()));
+          appendPod(pid);
+          appendPod(pport);
+          appendPod(dt);
+          appendPartialShape(iv.get_partial_shape());
+        }
+        const uint32_t nOut = static_cast<uint32_t>(node->get_output_size());
+        appendPod(nOut);
+        const std::shared_ptr<ov::Node> self = std::const_pointer_cast<ov::Node>(node->shared_from_this());
+        for (uint32_t p = 0; p < nOut; ++p) {
+          const OvValue outVal = self->output(p);
+          const uint32_t dt = static_cast<uint32_t>(static_cast<ov::element::Type_t>(outVal.get_element_type()));
+          const uint8_t fr = sweep::feedsResult(outVal) ? 1u : 0u;
+          appendPod(dt);
+          appendPod(fr);
+          appendPartialShape(outVal.get_partial_shape());
+        }
+      }
+      if (canStructMemo) {
+        std::lock_guard<std::mutex> lock(bodyFitCacheMtx);
+        const auto hit = bodyFitCache->find(structKey);
+        if (hit != bodyFitCache->end()) {
+          fits_.emplace(std::move(key), hit->second);
+          return hit->second;
+        }
+      }
+    }
+
     const bool fit = replay_.simulateBody(body, pool_).overflowAt < 0;
     fits_.emplace(std::move(key), fit);
+    if (canStructMemo) {
+      std::lock_guard<std::mutex> lock(bodyFitCacheMtx);
+      if (bodyFitCache->size() < kMaxBodyFitCacheEntries) bodyFitCache->emplace(std::move(structKey), fit);
+    }
     return fit;
   }
 };
