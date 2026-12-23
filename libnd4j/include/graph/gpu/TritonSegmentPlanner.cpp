@@ -315,9 +315,15 @@ std::string dispatchAndAdmitSlots(const kernelspec::DeviceProfile& device, const
   auto buildSlotDescKey = [&](const kernelspec::SlotDescriptor& sl, std::string& keyOut) -> bool {
     // Only fused_elementwise_chain dispatches read sl.fusedChain (RowDispatchSelect.cpp:726);
     // ordinary ops tagged by FusionPass ignore sl.fusedChain during dispatchSlot, and we restore
-    // described.fusedChain verbatim on cache hit. Guard ltEpilogue so epilogue parameters stay exact.
-    if (sl.opName == "fused_elementwise_chain" || sl.flags.ltEpilogueType != 0 ||
-        sl.flags.ltEpilogueMember != 0 || !sl.rejection.empty()) {
+    // described.fusedChain verbatim on cache hit. Raw slot-index epilogue fields
+    // (ltEpilogueBiasSourceIdx/ltEpilogueResidualSourceIdx) are only consumed by native/cuBLASLt
+    // epilogue producers (ltEpilogueMember == 0); epilogue member ops (ltEpilogueMember > 0, e.g.
+    // ALBERT add/precise_gelu/sigmoid/tanh) ignore them in dispatchSlot/Triton and safely share
+    // memo/template entries across layers once ltEpilogueType/ltEpilogueMember are hashed.
+    if (sl.opName == "fused_elementwise_chain" ||
+        (sl.flags.ltEpilogueMember == 0 &&
+         (sl.flags.ltEpilogueBiasSourceIdx >= 0 || sl.flags.ltEpilogueResidualSourceIdx >= 0)) ||
+        !sl.rejection.empty()) {
       return false;
     }
     keyOut.clear();

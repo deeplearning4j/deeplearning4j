@@ -293,14 +293,44 @@ thread_local int tl_teamLimit = 0;
 int onednnPhysicalCores_() {
   static const int cores = []() -> int {
 #if defined(__linux__)
+    std::set<int> presentCpus;
+    {
+      std::ifstream presentFile("/sys/devices/system/cpu/present");
+      std::string line;
+      if (presentFile.is_open() && std::getline(presentFile, line)) {
+        size_t pos = 0;
+        while (pos < line.size()) {
+          while (pos < line.size() && (line[pos] == ',' || line[pos] == ' ' || line[pos] == '\n' || line[pos] == '\r'))
+            ++pos;
+          if (pos >= line.size()) break;
+          size_t end = line.find(',', pos);
+          std::string tok = line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+          size_t dash = tok.find('-');
+          try {
+            if (dash == std::string::npos) {
+              presentCpus.insert(std::stoi(tok));
+            } else {
+              int lo = std::stoi(tok.substr(0, dash));
+              int hi = std::stoi(tok.substr(dash + 1));
+              for (int c = lo; c <= hi; ++c) presentCpus.insert(c);
+            }
+          } catch (...) {
+          }
+          if (end == std::string::npos) break;
+          pos = end + 1;
+        }
+      }
+    }
+    if (presentCpus.empty()) {
+      const unsigned hc = std::thread::hardware_concurrency();
+      const int maxCpu = std::max(32, static_cast<int>(hc) * 2);
+      for (int cpu = 0; cpu < maxCpu; ++cpu) presentCpus.insert(cpu);
+    }
     std::set<std::pair<int, int>> uniqueCores;
-    for (int cpu = 0; cpu < 1024; ++cpu) {
+    for (int cpu : presentCpus) {
       std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
       std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
-      if (!pkgFile.is_open() || !coreFile.is_open()) {
-        if (cpu >= 32 && uniqueCores.empty()) break;
-        continue;
-      }
+      if (!pkgFile.is_open() || !coreFile.is_open()) continue;
       int pkg = 0, core = 0;
       if ((pkgFile >> pkg) && (coreFile >> core)) {
         uniqueCores.insert({pkg, core});

@@ -236,6 +236,105 @@ std::atomic<uint64_t>& tritonCpuRangeTemplateEpoch() {
   return *epoch;
 }
 
+// Lazy LLVM-ORC object materialization for disk-cached range templates:
+// obtainSegment loads compiled object bytes from JitArtifactDiskCache without
+// eagerly running loadCpuObjectIntoJit on steps that executeCompiledSegment
+// intercepts via fused native AVX2/NEON/oneDNN fast paths (e.g. 73/80 steps in
+// Kokoro vocoder and 23/25 steps in Kokoro decoder). Any stage actually
+// dispatched through launchStage materializes its JIT entry once via call_once
+// and drops its retained object bytes immediately.
+struct LazyCpuKernelState {
+  std::vector<char> objBytes;
+  std::once_flag once;
+  TritonCpuKernel loaded;
+  bool ok = false;
+  uint8_t tag = 0;
+};
+
+std::atomic<bool>& hasLazyCpuKernelsFlag() {
+  static auto* flag = new std::atomic<bool>(false);
+  return *flag;
+}
+
+std::mutex& lazyCpuKernelMtx() {
+  static auto* mtx = new std::mutex();
+  return *mtx;
+}
+
+std::unordered_map<const void*, LazyCpuKernelState*>& lazyCpuKernelMap() {
+  static auto* map = new std::unordered_map<const void*, LazyCpuKernelState*>();
+  return *map;
+}
+
+bool hasValidCpuObjectHeader(const std::vector<char>& bytes) {
+#if defined(__APPLE__)
+  if (bytes.size() < 4) return false;
+  const uint8_t b0 = static_cast<uint8_t>(bytes[0]);
+  const uint8_t b1 = static_cast<uint8_t>(bytes[1]);
+  const uint8_t b2 = static_cast<uint8_t>(bytes[2]);
+  const uint8_t b3 = static_cast<uint8_t>(bytes[3]);
+  return (b0 == 0xcfu && b1 == 0xfau && b2 == 0xedu && b3 == 0xfeu) ||
+         (b0 == 0xfeu && b1 == 0xedu && b2 == 0xfau && b3 == 0xcfu);
+#elif defined(_WIN32)
+  return bytes.size() >= 20;
+#else
+  return bytes.size() >= 4 && bytes[0] == 0x7f && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F';
+#endif
+}
+
+TritonCpuKernel makeLazyTritonCpuKernel(std::vector<char>&& objBytes) {
+  auto* st = new LazyCpuKernelState();
+  st->objBytes = std::move(objBytes);
+  const void* token = &st->tag;
+  {
+    std::lock_guard<std::mutex> lk(lazyCpuKernelMtx());
+    lazyCpuKernelMap().emplace(token, st);
+  }
+  hasLazyCpuKernelsFlag().store(true, std::memory_order_release);
+  std::shared_ptr<void> owner(st, [](void* raw) {
+    auto* p = static_cast<LazyCpuKernelState*>(raw);
+    {
+      std::lock_guard<std::mutex> lk(lazyCpuKernelMtx());
+      lazyCpuKernelMap().erase(&p->tag);
+    }
+    delete p;
+  });
+  return TritonCpuKernel(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(&st->tag));
+}
+
+bool resolveTritonCpuKernel(const TritonCpuKernel& kernel, TritonCpuKernel& resolvedOut) {
+  if (!kernel.isValid()) return false;
+  if (!hasLazyCpuKernelsFlag().load(std::memory_order_acquire)) {
+    resolvedOut = kernel;
+    return true;
+  }
+  const void* token = reinterpret_cast<const void*>(kernel.function());
+  LazyCpuKernelState* st = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(lazyCpuKernelMtx());
+    auto it = lazyCpuKernelMap().find(token);
+    if (it != lazyCpuKernelMap().end()) st = it->second;
+  }
+  if (st == nullptr) {
+    resolvedOut = kernel;
+    return true;
+  }
+  std::call_once(st->once, [st]() {
+    std::shared_ptr<void> owner;
+    void* fn = nullptr;
+    const size_t objSize = st->objBytes.size();
+    if (sd::mlir_runtime::loadCpuObjectIntoJit(st->objBytes, "__triton_cpu_cached_entry__", owner, fn)) {
+      if (objSize >= 65536) markTritonCpuLargeStackKernel(fn);
+      st->loaded = TritonCpuKernel(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
+      st->ok = true;
+    }
+    std::vector<char>().swap(st->objBytes);
+  });
+  if (!st->ok || !st->loaded.isValid()) return false;
+  resolvedOut = st->loaded;
+  return true;
+}
+
 bool tritonCpuIsDenseC(NDArray* arr) {
   if (arr == nullptr || arr->lengthOf() == 0) return false;
   const LongType* si = arr->shapeInfo();
@@ -2198,7 +2297,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     }
   }
   static const std::string kTmplDiskCompilerVersion =
-      sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt4";
+      sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt5";
   static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
   const std::string cachedDeviceProfileKey = device.profileKey();
   auto buildRangeTemplateKey = [&](const TritonCompileRange& range,
@@ -2269,7 +2368,6 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     for (const kernelspec::RowDispatch& m : range.members) {
       if (m.randomDrawCount != 0 ||
           m.movementOverride != nullptr ||
-          (m.programSpec != nullptr && m.programSpec != m.row) ||
           (m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE && range.members.size() != 1))
         return false;
       for (size_t rs = 0; rs < m.runtimeState.size(); ++rs) {
@@ -2280,11 +2378,19 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       // Only fused_elementwise_chain dispatches consume sl.fusedChain during emission
       // (RowDispatchSelect.cpp). Ordinary ops tagged by FusionPass as chain heads/tails
       // (e.g. add_scalar/sqrt/add/softplus) ignore sl.fusedChain completely in Triton.
+      // Raw slot-index epilogue fields (bias/residual source indices) are only read by
+      // native/cuBLASLt epilogue producers (ltEpilogueMember == 0); epilogue member ops
+      // (ltEpilogueMember > 0, e.g. ALBERT add/precise_gelu/sigmoid/tanh) ignore them in
+      // Triton emission and safely share templates across layers once ltEpilogueType/Member
+      // are hashed below.
       if (sl.opName == "fused_elementwise_chain") return false;
-      if (sl.flags.ltEpilogueType != 0 || sl.flags.ltEpilogueMember != 0 || sl.flags.priorOutputInputs != 0)
+      if ((sl.flags.ltEpilogueMember == 0 &&
+           (sl.flags.ltEpilogueBiasSourceIdx >= 0 || sl.flags.ltEpilogueResidualSourceIdx >= 0)) ||
+          sl.flags.priorOutputInputs != 0)
         return false;
       const uint8_t hasRow = m.row != nullptr ? 1u : 0u;
-      const uint8_t hasProgSpec = m.programSpec != nullptr ? 1u : 0u;
+      const uint8_t hasProgSpec =
+          (m.programSpec == nullptr) ? 0u : ((m.programSpec == m.row) ? 1u : 2u);
       appendPod(hasRow);
       appendPod(hasProgSpec);
       if (m.row != nullptr) {
@@ -2292,6 +2398,12 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         appendPod(m.row->descriptorHash);
         appendPod(m.row->legacyFamily);
         appendPod(m.row->legacyOpNum);
+      }
+      if (m.programSpec != nullptr && m.programSpec != m.row) {
+        appendStr(m.programSpec->name);
+        appendPod(m.programSpec->descriptorHash);
+        appendPod(m.programSpec->legacyFamily);
+        appendPod(m.programSpec->legacyOpNum);
       }
       appendPod(m.compaction.kind);
       if (m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
@@ -2429,6 +2541,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       appendPod(sl.flags.isCustomOp);
       appendPod(sl.flags.inPlaceFused);
       appendPod(sl.flags.inPlaceFusedInputIdx);
+      appendPod(sl.flags.ltEpilogueType);
+      appendPod(sl.flags.ltEpilogueMember);
       appendPod(sl.flags.structuralIArgCount);
       const size_t nOpt = sl.optionalOutputs.size();
       appendPod(nOpt);
@@ -2678,16 +2792,11 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
               if (ok) {
                 std::vector<char> objBytes(objLen);
                 ok = readBytes(objBytes.data(), objLen);
-                if (ok) {
-                  std::shared_ptr<void> owner;
-                  void* fn = nullptr;
-                  if (sd::mlir_runtime::loadCpuObjectIntoJit(objBytes, "__triton_cpu_cached_entry__", owner, fn)) {
-                    if (objBytes.size() >= 65536) markTritonCpuLargeStackKernel(fn);
-                    cs.kernel = TritonCpuKernel(std::move(owner), reinterpret_cast<TritonCpuKernel::FnPtr>(fn));
-                    loadedTmpl->stages.push_back(std::move(cs));
-                  } else {
-                    ok = false;
-                  }
+                if (ok && hasValidCpuObjectHeader(objBytes)) {
+                  cs.kernel = makeLazyTritonCpuKernel(std::move(objBytes));
+                  loadedTmpl->stages.push_back(std::move(cs));
+                } else {
+                  ok = false;
                 }
               }
             }
@@ -3437,7 +3546,11 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     // spin pool (CpuDecodeSpinPool / CpuWideSpinPool) shared with oneDNN (WorkerPoolThreadpool),
     // eliminating ThreadPool CV wake latency and core contention between parallel_tad and still-spinning
     // oneDNN wide spin workers on vocoder conv1d -> fused elementwise chains.
-    if (!CpuKernelLauncher::launch(stage.kernel, tablePtr, elementCount, stage.gridX)) {
+    TritonCpuKernel resolvedKernel;
+    if (!resolveTritonCpuKernel(stage.kernel, resolvedKernel)) {
+      return failSegment("TritonCpuGraphBackend: lazy JIT object load failed");
+    }
+    if (!CpuKernelLauncher::launch(resolvedKernel, tablePtr, elementCount, stage.gridX)) {
       return failSegment("CpuKernelLauncher::launch failed");
     }
     return Status::OK;
@@ -3511,7 +3624,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
   };
 
   const bool doCpuProfile =
-      dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL && compiledSeg->schedule.size() >= 10;
+      dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL && compiledSeg->schedule.size() >= 5;
   const bool recordProfile = doCpuProfile && (seg.exec.executionCount == 1 || seg.exec.executionCount == 4);
   struct CpuOpAgg {
     double totalUs = 0.0;

@@ -130,14 +130,24 @@ ThreadsTopology_ threadsDetectTopology_() {
         l3Cpus = threadsParseLinuxCpuList_(line);
       }
     }
+    std::set<int> presentCpus;
+    {
+      std::ifstream presentFile("/sys/devices/system/cpu/present");
+      std::string line;
+      if (presentFile.is_open() && std::getline(presentFile, line)) {
+        presentCpus = threadsParseLinuxCpuList_(line);
+      }
+    }
+    if (presentCpus.empty()) {
+      const unsigned hc = std::thread::hardware_concurrency();
+      const int maxCpu = std::max(32, static_cast<int>(hc) * 2);
+      for (int cpu = 0; cpu < maxCpu; ++cpu) presentCpus.insert(cpu);
+    }
     std::set<std::pair<int, int>> l3UniqueCores;
-    for (int cpu = 0; cpu < 1024; ++cpu) {
+    for (int cpu : presentCpus) {
       std::ifstream pkgFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id");
       std::ifstream coreFile("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id");
-      if (!pkgFile.is_open() || !coreFile.is_open()) {
-        if (cpu >= 32 && uniqueCores.empty()) break;
-        continue;
-      }
+      if (!pkgFile.is_open() || !coreFile.is_open()) continue;
       int pkg = 0, core = 0;
       if ((pkgFile >> pkg) && (coreFile >> core)) {
         uniqueCores.insert({pkg, core});
