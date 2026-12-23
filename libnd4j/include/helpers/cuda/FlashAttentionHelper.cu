@@ -144,6 +144,8 @@ struct FlashNormalizeBeforePv<float16> {
   static constexpr bool value = false;
 };
 
+#ifndef SD_FLASH_ATTENTION_GQA_TU
+
 //////////////////////////////////////////////////////////////////////////////
 // Fused causal mask + softmax kernel
 // A block owns one row at a time (batch*seqQ rows total, each of length seqKV) and grid-strides
@@ -1174,6 +1176,10 @@ void fusedAttentionCuda(
  }
 }
 
+#endif  // !SD_FLASH_ATTENTION_GQA_TU
+
+#ifdef SD_FLASH_ATTENTION_GQA_TU
+
 // Loads each thread of a GQA decode block issues per staging pass before it stores any, so a
 // pass costs about one memory latency instead of one per element.
 constexpr int GQA_DECODE_STAGE_LOADS = 16;
@@ -1285,6 +1291,8 @@ SD_DEVICE SD_INLINE void flashWriteCurrentKvWindow(
   }
 }
 
+#endif  // SD_FLASH_ATTENTION_GQA_TU
+
 struct GqaDecodeRopeParams {
   const void* cosPtr = nullptr;
   const void* sinPtr = nullptr;
@@ -1309,6 +1317,8 @@ static inline int gqaRopeDtypeCode(DataType dt) {
 #endif
   return 0;
 }
+
+#ifdef SD_FLASH_ATTENTION_GQA_TU
 
 template <typename AccT>
 SD_DEVICE SD_INLINE AccT flashLoadRopeScalar(const void* ptr, LongType idx, int dtypeCode) {
@@ -1415,6 +1425,8 @@ SD_DEVICE SD_INLINE void flashApplyRopeLaneCols(
   flashApplyRopeLaneColsWithCosSin<T, AccT, kMaxCols>(vec, cosVals, sinVals, lane);
 }
 
+#endif  // SD_FLASH_ATTENTION_GQA_TU
+
 // Optional fused output gate (output = attn_out * sigmoid(gate)), passed by value into
 // the attention kernel output epilogue. Supports arbitrary 4D BSHD strides (including
 // non-contiguous views such as Qwen3.5's interleaved [Q | gate] slice) and all native
@@ -1427,6 +1439,8 @@ struct GqaOutputGateParams {
   LongType stride2 = 0;
   LongType stride3 = 0;
 };
+
+#ifdef SD_FLASH_ATTENTION_GQA_TU
 
 template <typename T, typename AccT>
 SD_DEVICE SD_INLINE T flashApplyOutputGate(
@@ -1806,6 +1820,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  }
 }
 
+#endif  // SD_FLASH_ATTENTION_GQA_TU
+
 //////////////////////////////////////////////////////////////////////////////
 // Flash-Decoding Split-KV GQA Decode Kernels
 // For single-query decode (seqQ == 1) with long KV caches (seqKV >= 512) and
@@ -1820,6 +1836,8 @@ constexpr int GQA_SPLITK_TILE_KV = 128;
 constexpr int GQA_SPLITK_MAX_DIM_PER_LANE = 8;  // supports headDim/valueDim <= 256
 constexpr int GQA_SPLITK_MAX_GROUP = 8;         // max headsPerKvHead for GQA-grouped Split-KV
 constexpr int GQA_SPLITK_MAX_GROUP_VCOLS = 32;  // max G * ceil(valueDim / 32) in registers
+
+#ifdef SD_FLASH_ATTENTION_GQA_TU
 
 // GQA-grouped Flash-Decoding Split-KV kernel:
 // Grid: (numSplits, numKvHeads, batch). Each block serves all G = headsPerKvHead query heads
@@ -4362,12 +4380,16 @@ SD_KERNEL void fusedGQADecodeMultiQSplitCombineKernel(
   O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
 }
 
+#endif  // SD_FLASH_ATTENTION_GQA_TU
+
+#ifndef SD_FLASH_ATTENTION_GQA_TU
+
 struct GqaSplitScratchSlot {
   void* ptr = nullptr;
   size_t bytes = 0;
 };
 
-static int gqaDecodeDeviceSmCount(int device) {
+int gqaDecodeDeviceSmCount(int device) {
   static int cachedSmCount[16] = {};
   if (device < 0 || device >= 16) return 64;
   int sm = cachedSmCount[device];
@@ -4381,7 +4403,7 @@ static int gqaDecodeDeviceSmCount(int device) {
   return sm;
 }
 
-static int gqaDecodeDeviceSmMajor(int device) {
+int gqaDecodeDeviceSmMajor(int device) {
   static int cachedMajor[16] = {};
   if (device < 0 || device >= 16) return 0;
   int major = cachedMajor[device];
@@ -4395,7 +4417,7 @@ static int gqaDecodeDeviceSmMajor(int device) {
   return major;
 }
 
-static void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream) {
+void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream) {
   static thread_local GqaSplitScratchSlot tl_scratch[16] = {};
   if (device < 0 || device >= 16) return nullptr;
   if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
@@ -4418,6 +4440,16 @@ static void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t*
   tl_scratch[device].bytes = allocBytes;
   return p;
 }
+
+#else
+
+int gqaDecodeDeviceSmCount(int device);
+int gqaDecodeDeviceSmMajor(int device);
+void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream);
+
+#endif
+
+#ifdef SD_FLASH_ATTENTION_GQA_TU
 
 //////////////////////////////////////////////////////////////////////////////
 // FlashAttention-2 Q-Tiled GQA Prefill Kernel
@@ -6647,7 +6679,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
 // Launcher for fused GQA decode/prefill — templated on (Q/O dtype T, KV dtype KV, bias dtype B)
 //////////////////////////////////////////////////////////////////////////////
 template <typename T, typename KV, typename B>
-static void fusedGQADecodeImplLauncher(
+void fusedGQADecodeImplLauncher(
    const int blocksPerGrid, const int threadsPerBlock,
    const int sharedMem, const cudaStream_t* stream,
    const void* vQuery, void* vKey, void* vValue,
@@ -7352,6 +7384,49 @@ static void fusedGQADecodeImplLauncher(
    DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
  }
 }
+
+#define SD_INSTANTIATE_FUSED_GQA_DECODE(T, KV, B)                                                              \
+  template void fusedGQADecodeImplLauncher<T, KV, B>(                                                          \
+      const int, const int, const int, const cudaStream_t*,                                                    \
+      const void*, void*, void*, const void*, const void*, const void*, LongType,                              \
+      const void*, void*, LongType, LongType, LongType, LongType, LongType,                                    \
+      LongType, LongType, LongType, double, bool, int,                                                         \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      LongType, LongType, LongType, LongType,                                                                  \
+      int32_t, GqaDecodeRopeParams, GqaOutputGateParams, int32_t*)
+
+#else  // !SD_FLASH_ATTENTION_GQA_TU
+
+template <typename T, typename KV, typename B>
+void fusedGQADecodeImplLauncher(
+    const int blocksPerGrid, const int threadsPerBlock,
+    const int sharedMem, const cudaStream_t* stream,
+    const void* vQuery, void* vKey, void* vValue,
+    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
+    const void* vCurrentKvPosition, LongType currentSeq,
+    const void* vAttnBias, void* vOutput,
+    LongType batch, LongType seqQ, LongType seqKV,
+    LongType numQHeads, LongType numKvHeads,
+    LongType headDim, LongType valueDim, LongType headsPerKvHead, double scale, bool isCausal, int windowSize,
+    LongType qStride0, LongType qStride1, LongType qStride2, LongType qStride3,
+    LongType kStride0, LongType kStride1, LongType kStride2, LongType kStride3,
+    LongType vStride0, LongType vStride1, LongType vStride2, LongType vStride3,
+    LongType currentKStride0, LongType currentKStride1,
+    LongType currentKStride2, LongType currentKStride3,
+    LongType currentVStride0, LongType currentVStride1,
+    LongType currentVStride2, LongType currentVStride3,
+    LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
+    LongType biasStride0, LongType biasStride1,
+    LongType biasStride2, LongType biasStride3,
+    int32_t writeCurrentToCacheCode,
+    GqaDecodeRopeParams ropeParams,
+    GqaOutputGateParams outputGateParams,
+    int32_t* status);
 
 template <typename T, typename B>
 static void fusedGQADecodeLauncher(
@@ -8752,5 +8827,7 @@ void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* outp
   // A refused window recorded above reaches the host mirror without a host wait (skipped under capture).
   publishKernelStatus(context, static_cast<void*>(context->getCudaStream()));
 }
+
+#endif  // SD_FLASH_ATTENTION_GQA_TU
 
 }  // namespace sd
