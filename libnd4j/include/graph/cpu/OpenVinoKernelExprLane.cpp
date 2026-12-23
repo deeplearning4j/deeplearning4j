@@ -7168,10 +7168,193 @@ OpenVinoRegisterSweep markOpenVinoRegisterPressureCuts(const std::vector<OvValue
       refusedReaders.push_back(node);
     }
 
+  // Structural memoization for multi-node slots (e.g. 16x sigmoid, 17x tanh, 12x GELU/LayerNorm
+  // in TTS/transformer islands): when COMPILE diagnostics are off, structurally identical slots
+  // (same pool, GPRs, topology, dtypes, partial shapes, constant bytes, refusal/result flags)
+  // yield identical register-pressure simulations and partition ranges.
+  struct CachedSlotSweep {
+    int cuts = 0;
+    size_t uncutPeak = 0;
+    size_t peak = 0;
+    size_t pinned = 0;
+    size_t workSize = 0;
+    std::vector<size_t> excludedWorkIdx;
+    std::vector<std::pair<size_t, size_t>> partitionWorkRanges;
+  };
+  static std::mutex slotSweepCacheMtx;
+  static auto* slotSweepCache = new std::unordered_map<std::string, CachedSlotSweep>();
+  constexpr size_t kMaxSlotSweepCacheEntries = 2048;
+
+  std::string memoKey;
+  bool canMemoize = !DSP_DIAG_ENABLED(COMPILE) && nodes.size() >= 8;
+  if (canMemoize) {
+    std::unordered_map<const ov::Node*, int32_t> nodeId;
+    nodeId.reserve(nodes.size() * 2);
+    for (size_t i = 0; i < nodes.size(); ++i) nodeId.emplace(nodes[i], static_cast<int32_t>(i));
+    std::unordered_map<const ov::Node*, int32_t> boundaryId;
+    boundaryId.reserve(boundary.size() * 2);
+    int32_t nextBoundaryId = 0;
+    auto internBoundary = [&](const ov::Node* n) -> int32_t {
+      auto it = boundaryId.find(n);
+      if (it != boundaryId.end()) return it->second;
+      const int32_t id = nextBoundaryId++;
+      boundaryId.emplace(n, id);
+      return id;
+    };
+    auto appendBytes = [&](const void* ptr, size_t n) {
+      memoKey.append(static_cast<const char*>(ptr), n);
+    };
+    auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+    auto appendStr = [&](const char* s) {
+      const uint32_t len = s != nullptr ? static_cast<uint32_t>(std::strlen(s)) : 0u;
+      appendPod(len);
+      if (len > 0) appendBytes(s, len);
+    };
+    auto appendPartialShape = [&](const ov::PartialShape& ps) {
+      const uint8_t rankDyn = ps.rank().is_dynamic() ? 1u : 0u;
+      appendPod(rankDyn);
+      if (!rankDyn) {
+        const uint32_t rk = static_cast<uint32_t>(ps.rank().get_length());
+        appendPod(rk);
+        for (uint32_t d = 0; d < rk; ++d) {
+          const auto& dim = ps[d];
+          const int64_t lo = dim.get_min_length();
+          const int64_t hi = dim.get_max_length();
+          appendPod(lo);
+          appendPod(hi);
+        }
+      }
+    };
+    memoKey.reserve(nodes.size() * 96);
+    const uint64_t pool64 = static_cast<uint64_t>(pool);
+    const uint64_t gprs64 = static_cast<uint64_t>(sweep::snippetsAvailableGprs());
+    const uint32_t nNodes = static_cast<uint32_t>(nodes.size());
+    const uint32_t nOutVals = static_cast<uint32_t>(outputs.size());
+    appendPod(pool64);
+    appendPod(gprs64);
+    appendPod(nNodes);
+    appendPod(nOutVals);
+    for (const OvValue& ov : outputs) {
+      const auto it = nodeId.find(ov.get_node());
+      int32_t id = (it != nodeId.end()) ? it->second : (-1 - internBoundary(ov.get_node()));
+      const uint32_t port = static_cast<uint32_t>(ov.get_index());
+      appendPod(id);
+      appendPod(port);
+    }
+    for (size_t idx = 0; idx < nodes.size(); ++idx) {
+      const ov::Node* node = nodes[idx];
+      if (!node->get_control_dependencies().empty()) {
+        canMemoize = false;
+        break;
+      }
+      const auto& ti = node->get_type_info();
+      appendStr(ti.name);
+      appendStr(ti.version_id);
+      const uint8_t flags =
+          (ov::pass::constant_folding_is_disabled(node) ? 1u : 0u) |
+          (node->get_rt_info().count("SnippetsNodeType") != 0 ? 2u : 0u) |
+          (refused.count(node) != 0 ? 4u : 0u) |
+          (tokenizer.foldsToConstant(node) ? 8u : 0u) |
+          (tokenizer.dropsConvert(node) ? 16u : 0u);
+      appendPod(flags);
+      if (const auto* binary = ov::as_type<const ov::op::util::BinaryElementwiseArithmetic>(node)) {
+        const int32_t ab = static_cast<int32_t>(binary->get_autob().m_type);
+        appendPod(ab);
+      }
+      if (const auto* c = ov::as_type<const ov::op::v0::Constant>(node)) {
+        const size_t nBytes = c->get_byte_size();
+        if (nBytes > 64) {
+          canMemoize = false;
+          break;
+        }
+        const uint32_t nb32 = static_cast<uint32_t>(nBytes);
+        appendPod(nb32);
+        if (nBytes > 0) appendBytes(c->get_data_ptr(), nBytes);
+      }
+      const uint32_t nIn = static_cast<uint32_t>(node->get_input_size());
+      appendPod(nIn);
+      for (uint32_t i = 0; i < nIn; ++i) {
+        const OvValue iv = node->input_value(i);
+        const ov::Node* prod = iv.get_node();
+        int32_t pid = 0;
+        auto it = nodeId.find(prod);
+        if (it != nodeId.end()) {
+          pid = it->second;
+        } else if (boundaryNodes.count(prod) != 0) {
+          pid = -1 - internBoundary(prod);
+        } else {
+          canMemoize = false;
+          break;
+        }
+        const uint32_t pport = static_cast<uint32_t>(iv.get_index());
+        const uint32_t dt = static_cast<uint32_t>(static_cast<ov::element::Type_t>(iv.get_element_type()));
+        appendPod(pid);
+        appendPod(pport);
+        appendPod(dt);
+        appendPartialShape(iv.get_partial_shape());
+      }
+      if (!canMemoize) break;
+      const uint32_t nOut = static_cast<uint32_t>(node->get_output_size());
+      appendPod(nOut);
+      const std::shared_ptr<ov::Node> self = std::const_pointer_cast<ov::Node>(node->shared_from_this());
+      for (uint32_t p = 0; p < nOut; ++p) {
+        const OvValue outVal = self->output(p);
+        const uint32_t dt = static_cast<uint32_t>(static_cast<ov::element::Type_t>(outVal.get_element_type()));
+        const uint8_t fr = sweep::feedsResult(outVal) ? 1u : 0u;
+        uint32_t resReaders = 0;
+        uint8_t hasExtReader = 0;
+        for (const auto& tgt : outVal.get_target_inputs()) {
+          const ov::Node* r = tgt.get_node();
+          if (ov::is_type<ov::op::v0::Result>(r)) ++resReaders;
+          if (nodeId.count(r) == 0) hasExtReader = 1u;
+        }
+        appendPod(dt);
+        appendPod(fr);
+        appendPod(resReaders);
+        appendPod(hasExtReader);
+        appendPartialShape(outVal.get_partial_shape());
+      }
+    }
+    if (canMemoize) {
+      std::lock_guard<std::mutex> lock(slotSweepCacheMtx);
+      auto it = slotSweepCache->find(memoKey);
+      if (it != slotSweepCache->end()) {
+        const CachedSlotSweep& cached = it->second;
+        result.cuts = cached.cuts;
+        result.uncutPeak = cached.uncutPeak;
+        result.peak = cached.peak;
+        result.pinned = cached.pinned;
+        if (cached.cuts == 0) return result;
+        const std::vector<const ov::Node*> fence = sweep::fenceNodes(boundaryNodes, outputs, nodes);
+        const sweep::NodeSet fenced(fence.begin(), fence.end());
+        std::vector<const ov::Node*> work;
+        work.reserve(nodes.size());
+        for (const ov::Node* node : nodes)
+          if (!ov::is_type<ov::op::v0::Constant>(node) && fenced.count(node) == 0 && refused.count(node) == 0)
+            work.push_back(node);
+        if (work.size() == cached.workSize) {
+          result.excluded.reserve(cached.excludedWorkIdx.size());
+          for (size_t wi : cached.excludedWorkIdx) {
+            result.excluded.push_back(work[wi]);
+            ov::mark_snippets_fusion_boundary(std::const_pointer_cast<ov::Node>(work[wi]->shared_from_this()));
+          }
+          result.partition.reserve(cached.partitionWorkRanges.size());
+          for (const auto& rng : cached.partitionWorkRanges) {
+            result.partition.emplace_back(work.begin() + static_cast<std::ptrdiff_t>(rng.first),
+                                          work.begin() + static_cast<std::ptrdiff_t>(rng.second));
+          }
+          return result;
+        }
+      }
+    }
+  }
+
+  // Hoist TokenizerReplay across all replayOverflow calls in this slot so ensureOrderCache(nodes)
+  // runs once instead of 20-30x per overflowing slot.
+  sweep::TokenizerReplay slotReplay(tokenizer, sweep::snippetsAvailableGprs());
   auto replayOverflow = [&](const auto& admit, sweep::RegisterSimulation& sim) {
-    sweep::TokenizerReplay replay(tokenizer, sweep::snippetsAvailableGprs());
-    for (const sweep::TokenizerReplay::Body& body : replay.run(nodes, admit)) {
-      const sweep::RegisterSimulation replayed = replay.simulateBody(body, pool);
+    for (const sweep::TokenizerReplay::Body& body : slotReplay.run(nodes, admit)) {
+      const sweep::RegisterSimulation replayed = slotReplay.simulateBody(body, pool);
       sim.peak = std::max(sim.peak, replayed.peak);
       sim.pinned = std::max(sim.pinned, replayed.pinned);
       if (replayed.overflowAt >= 0) {
@@ -7200,7 +7383,18 @@ OpenVinoRegisterSweep markOpenVinoRegisterPressureCuts(const std::vector<OvValue
            "through the loop; %zu nodes outside Snippets)%s",
            slotName.c_str(), whole.peak, pool, whole.pinned, refused.size(),
            whole.overflowAt < 0 ? "" : ", splitting");
-  if (whole.overflowAt < 0) return result;
+  if (whole.overflowAt < 0) {
+    if (canMemoize) {
+      CachedSlotSweep entry;
+      entry.cuts = 0;
+      entry.uncutPeak = result.uncutPeak;
+      entry.peak = result.peak;
+      entry.pinned = result.pinned;
+      std::lock_guard<std::mutex> lock(slotSweepCacheMtx);
+      if (slotSweepCache->size() < kMaxSlotSweepCacheEntries) slotSweepCache->emplace(std::move(memoKey), std::move(entry));
+    }
+    return result;
+  }
 
   const std::vector<const ov::Node*> fence = sweep::fenceNodes(boundaryNodes, outputs, nodes);
   const sweep::NodeSet fenced(fence.begin(), fence.end());
@@ -7380,6 +7574,35 @@ OpenVinoRegisterSweep markOpenVinoRegisterPressureCuts(const std::vector<OvValue
   }
   const size_t groupBoundaries = result.partition.empty() ? 0 : result.partition.size() - 1;
   result.cuts = static_cast<int>(groupBoundaries + fence.size() + result.excluded.size());
+  if (canMemoize) {
+    CachedSlotSweep entry;
+    entry.cuts = result.cuts;
+    entry.uncutPeak = result.uncutPeak;
+    entry.peak = result.peak;
+    entry.pinned = result.pinned;
+    entry.workSize = work.size();
+    entry.excludedWorkIdx.reserve(result.excluded.size());
+    for (const ov::Node* ex : result.excluded) {
+      const auto it = workPosition.find(ex);
+      if (it != workPosition.end() && it->second < work.size()) entry.excludedWorkIdx.push_back(it->second);
+    }
+    entry.partitionWorkRanges.reserve(result.partition.size());
+    for (const auto& grp : result.partition) {
+      if (grp.empty()) continue;
+      const auto itB = workPosition.find(grp.front());
+      const auto itE = workPosition.find(grp.back());
+      if (itB != workPosition.end() && itE != workPosition.end() && itB->second <= itE->second &&
+          itE->second < work.size()) {
+        entry.partitionWorkRanges.emplace_back(itB->second, itE->second + 1);
+      }
+    }
+    if (entry.excludedWorkIdx.size() == result.excluded.size() &&
+        entry.partitionWorkRanges.size() == result.partition.size()) {
+      std::lock_guard<std::mutex> lock(slotSweepCacheMtx);
+      if (slotSweepCache->size() < kMaxSlotSweepCacheEntries)
+        slotSweepCache->emplace(std::move(memoKey), std::move(entry));
+    }
+  }
   return result;
 }
 
