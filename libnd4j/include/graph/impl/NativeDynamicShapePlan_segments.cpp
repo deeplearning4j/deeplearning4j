@@ -14320,9 +14320,9 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        (!runtimeCompilationAllowed_ && !hasActiveGraphBackends) ||
        (executeCount_ == 0 && !hasActiveGraphBackends) ||
-       (executeCount_ >= 1 && !seg.def.isCapturable) ||
+       (!planLifecycle_.isSlotBySlot() && !seg.def.isCapturable) ||
        isDriftDeferredGraphSeg ||
-       (!planLifecycle_.isReplaying() && executeCount_ >= 1 &&
+       (!planLifecycle_.isReplaying() && !planLifecycle_.isSlotBySlot() &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed)));
   bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
@@ -14482,7 +14482,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
             }
           }
-        } else if (pinEmulatedCrossSegForReplay &&
+        } else if ((pinEmulatedCrossSegForReplay || (isFirstExec && planTargetsReplay)) &&
                    otherSeg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY &&
                    otherSeg.def.isCapturable) {
           for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
@@ -14506,11 +14506,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
       // On Call 1 under GEM_AUTO (before detectFrozenConstants runs), preserve constant-derived
-      // slots so phaseFreeze can detect and freeze every constant op cleanly.
+      // slots so phaseFreeze can detect and freeze every constant op cleanly, and preserve host-control
+      // / shape-producing inputs that platformPrecompileSegments may inspect via liveOutputSlots.
       if (isFirstExec && graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT) {
         std::vector<uint8_t> depVar(static_cast<size_t>(totalOutputSlots_), 0);
         for (int s = 0; s < numSlots_; ++s) {
           const auto& c = slots_[s];
+          if (c.flags.outputShapeDependsOnInputValues || c.hasOpTrait(sd::ops::OP_TRAIT_HOST_READBACK) ||
+              c.hasDynamicOutputSize()) {
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
+          }
           bool isVar = c.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL) ||
                        c.ident.opName == "randomnormal" || c.ident.opName == "random_normal" ||
                        c.ident.opName == "randomuniform" || c.ident.opName == "random_uniform" ||
@@ -16159,10 +16167,15 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       return false;
     }
 
-    // On exec=0 (before shape freeze): only fuse when no graph backend will compile after exec=0
-    // (GEM_SLOT_BY_SLOT, or jitMode=off with no resolvable graph backend candidate).
-    const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-                                (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
+    // On exec=0: only fuse when no graph backend will compile this segment
+    // (GEM_SLOT_BY_SLOT, jitMode=off with no graph backend candidate, or once final
+    // segmentation is already frozen and the segment is non-capturable / non-GRAPH_BACKEND).
+    const bool noGraphCompile =
+        graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+        (!planLifecycle_.isSlotBySlot() &&
+         (!seg.def.isCapturable || seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+          seg.exec.compilationFailed));
     if (executeCount_ == 0 && !noGraphCompile) {
       return false;
     }
@@ -18864,8 +18877,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // ARM64 Pi 4B builds fuse all 9..14 AdaIN ops into a single L1-resident AVX2/NEON pass.
   auto tryRunSbsFusedNormEpilogue = [&](int sMean, int maxAllowedSlots, int* outConsumedSlots, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
-    const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-                                (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
+    const bool noGraphCompile =
+        graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
+        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+        (!planLifecycle_.isSlotBySlot() &&
+         (!seg.def.isCapturable || seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+          seg.exec.compilationFailed));
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
         maxAllowedSlots < 5 || sMean < seg.def.startSlot || sMean + 4 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||

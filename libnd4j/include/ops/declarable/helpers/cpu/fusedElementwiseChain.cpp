@@ -267,6 +267,11 @@ static bool fusedChainHasAvx2_() {
   return supported;
 }
 
+static bool fusedChainHasAvx2Fma_() {
+  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  return supported;
+}
+
 static bool fusedChainOpSupportedAvx2F32_(int code) {
   switch (code) {
     case FUSED_ADD:
@@ -294,12 +299,358 @@ static bool fusedChainOpSupportedAvx2F32_(int code) {
     case FUSED_RSQRT:
     case FUSED_ERF:
     case FUSED_ERFC:
+    case FUSED_SIN:
+    case FUSED_COS:
     case FUSED_CEIL:
     case FUSED_FLOOR:
     case FUSED_ROUND:
       return true;
     default:
       return false;
+  }
+}
+
+template <bool IsCos, bool ReturnSquare>
+static __attribute__((noinline, target("avx2"))) __m256 fusedChainSinCosHuge8Avx2F32_(__m256 x) {
+  alignas(32) float inArr[8];
+  alignas(32) float outArr[8];
+  _mm256_store_ps(inArr, x);
+  for (int k = 0; k < 8; ++k) {
+    const float v = IsCos ? std::cos(inArr[k]) : std::sin(inArr[k]);
+    outArr[k] = ReturnSquare ? (v * v) : v;
+  }
+  return _mm256_load_ps(outArr);
+}
+
+template <bool IsCos, bool ReturnSquare>
+static __attribute__((noinline, target("avx2"))) __m256 fusedChainSinCosSlow8Avx2F32_(__m256 x) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(absX, _mm256_set1_ps(1.0e7f), _CMP_NLE_UQ)) != 0, 0)) {
+    return fusedChainSinCosHuge8Avx2F32_<IsCos, ReturnSquare>(x);
+  }
+  const __m256d xLo = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
+  const __m256d xHi = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
+  const __m256d v2OverPiD = _mm256_set1_pd(0.636619772367581343075535053490057448);
+  const __m256d yLo = _mm256_round_pd(_mm256_mul_pd(xLo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d yHi = _mm256_round_pd(_mm256_mul_pd(xHi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  // 29-bit hi constant makes y*pi2HiD exact without FMA for |y| < 2^23 (|x| <= 1e7).
+  const __m256d pi2HiD = _mm256_set1_pd(1.57079632580280303955078125);
+  const __m256d pi2LoD = _mm256_set1_pd(9.9209357968054044e-10);
+  const __m256d rLo = _mm256_sub_pd(_mm256_sub_pd(xLo, _mm256_mul_pd(yLo, pi2HiD)), _mm256_mul_pd(yLo, pi2LoD));
+  const __m256d rHi = _mm256_sub_pd(_mm256_sub_pd(xHi, _mm256_mul_pd(yHi, pi2HiD)), _mm256_mul_pd(yHi, pi2LoD));
+  const __m256 r = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(rLo)), _mm256_cvtpd_ps(rHi), 1);
+  __m256i q = _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(yLo)), _mm256_cvtpd_epi32(yHi), 1);
+  if constexpr (IsCos) {
+    q = _mm256_add_epi32(q, _mm256_set1_epi32(1));
+  }
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
+  const __m256 sinR = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(r, r2), sp), r);
+  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
+  const __m256 r4 = _mm256_mul_ps(r2, r2);
+  const __m256 cosR = _mm256_add_ps(_mm256_mul_ps(r4, cp),
+                                    _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)));
+  const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(_mm256_slli_epi32(q, 31)));
+  if constexpr (ReturnSquare) {
+    return _mm256_mul_ps(res, res);
+  }
+  const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
+  return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+template <bool IsCos, bool ReturnSquare>
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainSinCos8F32Avx2_(__m256 x) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  // 4096.0f keeps |y| <= 2608 < 4096 so 11-bit dp1/dp2 products are exact without FMA.
+  if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(absX, _mm256_set1_ps(4096.0f), _CMP_NLE_UQ)) != 0, 0)) {
+    return fusedChainSinCosSlow8Avx2F32_<IsCos, ReturnSquare>(x);
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256i q = _mm256_cvtps_epi32(y);
+  if constexpr (IsCos) {
+    q = _mm256_add_epi32(q, _mm256_set1_epi32(1));
+  }
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(y, dp1));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp2));
+  r = _mm256_sub_ps(r, _mm256_mul_ps(y, dp3));
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 sp = _mm256_set1_ps(-1.9515295891e-4f);
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(8.3321608736e-3f));
+  sp = _mm256_add_ps(_mm256_mul_ps(sp, r2), _mm256_set1_ps(-1.6666654611e-1f));
+  const __m256 sinR = _mm256_add_ps(_mm256_mul_ps(_mm256_mul_ps(r, r2), sp), r);
+  __m256 cp = _mm256_set1_ps(2.443315711809948e-5f);
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(-1.388731625493765e-3f));
+  cp = _mm256_add_ps(_mm256_mul_ps(cp, r2), _mm256_set1_ps(4.166664568298827e-2f));
+  const __m256 r4 = _mm256_mul_ps(r2, r2);
+  const __m256 cosR = _mm256_add_ps(_mm256_mul_ps(r4, cp),
+                                    _mm256_sub_ps(_mm256_set1_ps(1.0f), _mm256_mul_ps(_mm256_set1_ps(0.5f), r2)));
+  const __m256 res = _mm256_blendv_ps(sinR, cosR, _mm256_castsi256_ps(_mm256_slli_epi32(q, 31)));
+  if constexpr (ReturnSquare) {
+    return _mm256_mul_ps(res, res);
+  }
+  const __m256i negBit = _mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30);
+  return _mm256_xor_ps(res, _mm256_castsi256_ps(negBit));
+}
+
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainSin8F32Avx2_(__m256 x) {
+  return fusedChainSinCos8F32Avx2_<false, false>(x);
+}
+
+static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainCos8F32Avx2_(__m256 x) {
+  return fusedChainSinCos8F32Avx2_<true, false>(x);
+}
+
+template <bool ReturnSquare>
+static __attribute__((noinline, target("avx2,fma"))) void fusedChainSinLarge2x8Avx2Fma_(
+    __m256 x0, __m256 x1, __m256& out0, __m256& out1) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 vHuge = _mm256_set1_ps(1.0e7f);
+  const __m256 vBad = _mm256_or_ps(_mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x0), vHuge, _CMP_NLE_UQ),
+                                   _mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x1), vHuge, _CMP_NLE_UQ));
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    out0 = fusedChainSinCosHuge8Avx2F32_<false, ReturnSquare>(x0);
+    out1 = fusedChainSinCosHuge8Avx2F32_<false, ReturnSquare>(x1);
+    return;
+  }
+  const __m256d v2OverPiD = _mm256_set1_pd(0.636619772367581343075535053490057448);
+  const __m256d pi2HiD = _mm256_set1_pd(1.570796326734125614166259765625);
+  const __m256d pi2LoD = _mm256_set1_pd(6.07710050650619224932e-11);
+  const __m256d x0Lo = _mm256_cvtps_pd(_mm256_castps256_ps128(x0));
+  const __m256d x0Hi = _mm256_cvtps_pd(_mm256_extractf128_ps(x0, 1));
+  const __m256d x1Lo = _mm256_cvtps_pd(_mm256_castps256_ps128(x1));
+  const __m256d x1Hi = _mm256_cvtps_pd(_mm256_extractf128_ps(x1, 1));
+  const __m256d y0Lo = _mm256_round_pd(_mm256_mul_pd(x0Lo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y0Hi = _mm256_round_pd(_mm256_mul_pd(x0Hi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y1Lo = _mm256_round_pd(_mm256_mul_pd(x1Lo, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d y1Hi = _mm256_round_pd(_mm256_mul_pd(x1Hi, v2OverPiD), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256d r0Lo = _mm256_fnmadd_pd(y0Lo, pi2LoD, _mm256_fnmadd_pd(y0Lo, pi2HiD, x0Lo));
+  const __m256d r0Hi = _mm256_fnmadd_pd(y0Hi, pi2LoD, _mm256_fnmadd_pd(y0Hi, pi2HiD, x0Hi));
+  const __m256d r1Lo = _mm256_fnmadd_pd(y1Lo, pi2LoD, _mm256_fnmadd_pd(y1Lo, pi2HiD, x1Lo));
+  const __m256d r1Hi = _mm256_fnmadd_pd(y1Hi, pi2LoD, _mm256_fnmadd_pd(y1Hi, pi2HiD, x1Hi));
+  const __m256 r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(r0Lo)), _mm256_cvtpd_ps(r0Hi), 1);
+  const __m256 r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(r1Lo)), _mm256_cvtpd_ps(r1Hi), 1);
+  const __m256i q0 =
+      _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(y0Lo)), _mm256_cvtpd_epi32(y0Hi), 1);
+  const __m256i q1 =
+      _mm256_insertf128_si256(_mm256_castsi128_si256(_mm256_cvtpd_epi32(y1Lo)), _mm256_cvtpd_epi32(y1Hi), 1);
+  const __m256 r2_0 = _mm256_mul_ps(r0, r0);
+  const __m256 r2_1 = _mm256_mul_ps(r1, r1);
+  const __m256 r4_0 = _mm256_mul_ps(r2_0, r2_0);
+  const __m256 r4_1 = _mm256_mul_ps(r2_1, r2_1);
+  const __m256 sc1 = _mm256_set1_ps(-1.6666654611e-1f);
+  const __m256 sc2 = _mm256_set1_ps(8.3321608736e-3f);
+  const __m256 sc3 = _mm256_set1_ps(-1.9515295891e-4f);
+  const __m256 sp0 = _mm256_fmadd_ps(r4_0, sc3, _mm256_fmadd_ps(r2_0, sc2, sc1));
+  const __m256 sp1 = _mm256_fmadd_ps(r4_1, sc3, _mm256_fmadd_ps(r2_1, sc2, sc1));
+  const __m256 sinR0 = _mm256_fmadd_ps(_mm256_mul_ps(r0, r2_0), sp0, r0);
+  const __m256 sinR1 = _mm256_fmadd_ps(_mm256_mul_ps(r1, r2_1), sp1, r1);
+  const __m256 cc1 = _mm256_set1_ps(4.166664568298827e-2f);
+  const __m256 cc2 = _mm256_set1_ps(-1.388731625493765e-3f);
+  const __m256 cc3 = _mm256_set1_ps(2.443315711809948e-5f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 cp0 = _mm256_fmadd_ps(r4_0, cc3, _mm256_fmadd_ps(r2_0, cc2, cc1));
+  const __m256 cp1 = _mm256_fmadd_ps(r4_1, cc3, _mm256_fmadd_ps(r2_1, cc2, cc1));
+  const __m256 cosR0 = _mm256_fmadd_ps(r4_0, cp0, _mm256_fnmadd_ps(vHalf, r2_0, vOne));
+  const __m256 cosR1 = _mm256_fmadd_ps(r4_1, cp1, _mm256_fnmadd_ps(vHalf, r2_1, vOne));
+  const __m256 res0 = _mm256_blendv_ps(sinR0, cosR0, _mm256_castsi256_ps(_mm256_slli_epi32(q0, 31)));
+  const __m256 res1 = _mm256_blendv_ps(sinR1, cosR1, _mm256_castsi256_ps(_mm256_slli_epi32(q1, 31)));
+  if constexpr (ReturnSquare) {
+    out0 = _mm256_mul_ps(res0, res0);
+    out1 = _mm256_mul_ps(res1, res1);
+    return;
+  }
+  const __m256i vTwo = _mm256_set1_epi32(2);
+  out0 = _mm256_xor_ps(res0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q0, vTwo), 30)));
+  out1 = _mm256_xor_ps(res1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q1, vTwo), 30)));
+}
+
+template <bool ReturnSquare>
+static SD_INLINE __attribute__((always_inline, target("avx2,fma"))) void fusedChainSinCore2x8Avx2Fma_(
+    __m256 x0, __m256 x1, __m256& out0, __m256& out1) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 vLimit = _mm256_set1_ps(8192.0f);
+  const __m256 vBad = _mm256_or_ps(_mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x0), vLimit, _CMP_NLE_UQ),
+                                   _mm256_cmp_ps(_mm256_andnot_ps(vSignMask, x1), vLimit, _CMP_NLE_UQ));
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    fusedChainSinLarge2x8Avx2Fma_<ReturnSquare>(x0, x1, out0, out1);
+    return;
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y0 = _mm256_round_ps(_mm256_mul_ps(x0, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 y1 = _mm256_round_ps(_mm256_mul_ps(x1, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256i q0 = _mm256_cvtps_epi32(y0);
+  const __m256i q1 = _mm256_cvtps_epi32(y1);
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r0 = _mm256_fnmadd_ps(y0, dp1, x0);
+  __m256 r1 = _mm256_fnmadd_ps(y1, dp1, x1);
+  r0 = _mm256_fnmadd_ps(y0, dp2, r0);
+  r1 = _mm256_fnmadd_ps(y1, dp2, r1);
+  r0 = _mm256_fnmadd_ps(y0, dp3, r0);
+  r1 = _mm256_fnmadd_ps(y1, dp3, r1);
+  const __m256 r2_0 = _mm256_mul_ps(r0, r0);
+  const __m256 r2_1 = _mm256_mul_ps(r1, r1);
+  const __m256 r4_0 = _mm256_mul_ps(r2_0, r2_0);
+  const __m256 r4_1 = _mm256_mul_ps(r2_1, r2_1);
+  const __m256 sc1 = _mm256_set1_ps(-1.6666654611e-1f);
+  const __m256 sc2 = _mm256_set1_ps(8.3321608736e-3f);
+  const __m256 sc3 = _mm256_set1_ps(-1.9515295891e-4f);
+  const __m256 sp0 = _mm256_fmadd_ps(r4_0, sc3, _mm256_fmadd_ps(r2_0, sc2, sc1));
+  const __m256 sp1 = _mm256_fmadd_ps(r4_1, sc3, _mm256_fmadd_ps(r2_1, sc2, sc1));
+  const __m256 sinR0 = _mm256_fmadd_ps(_mm256_mul_ps(r0, r2_0), sp0, r0);
+  const __m256 sinR1 = _mm256_fmadd_ps(_mm256_mul_ps(r1, r2_1), sp1, r1);
+  const __m256 cc1 = _mm256_set1_ps(4.166664568298827e-2f);
+  const __m256 cc2 = _mm256_set1_ps(-1.388731625493765e-3f);
+  const __m256 cc3 = _mm256_set1_ps(2.443315711809948e-5f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 cp0 = _mm256_fmadd_ps(r4_0, cc3, _mm256_fmadd_ps(r2_0, cc2, cc1));
+  const __m256 cp1 = _mm256_fmadd_ps(r4_1, cc3, _mm256_fmadd_ps(r2_1, cc2, cc1));
+  const __m256 cosR0 = _mm256_fmadd_ps(r4_0, cp0, _mm256_fnmadd_ps(vHalf, r2_0, vOne));
+  const __m256 cosR1 = _mm256_fmadd_ps(r4_1, cp1, _mm256_fnmadd_ps(vHalf, r2_1, vOne));
+  const __m256 res0 = _mm256_blendv_ps(sinR0, cosR0, _mm256_castsi256_ps(_mm256_slli_epi32(q0, 31)));
+  const __m256 res1 = _mm256_blendv_ps(sinR1, cosR1, _mm256_castsi256_ps(_mm256_slli_epi32(q1, 31)));
+  if constexpr (ReturnSquare) {
+    out0 = _mm256_mul_ps(res0, res0);
+    out1 = _mm256_mul_ps(res1, res1);
+    return;
+  }
+  const __m256i vTwo = _mm256_set1_epi32(2);
+  out0 = _mm256_xor_ps(res0, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q0, vTwo), 30)));
+  out1 = _mm256_xor_ps(res1, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q1, vTwo), 30)));
+}
+
+// Specialized zero-branch 2x8 AVX2+FMA Snake1D kernels:
+//   mode 0: sin^2(alpha * x)
+//   mode 1: sin^2(alpha * x) * scale
+//   mode 2: sin^2(alpha * x) / scale
+//   mode 3: sin^2(alpha * x) * scale + addSrc
+//   mode 4: sin^2(alpha * x) / scale + addSrc
+//   mode 5: sin^2(x)
+static __attribute__((target("avx2,fma"))) void fusedChainSnakeRangeAvx2Fma_(
+    const float* x, float* z, const float* addSrc, float alpha, float scale, int mode,
+    LongType start, LongType stop) {
+  const __m256 vAlpha = _mm256_set1_ps(alpha);
+  const __m256 vScale = _mm256_set1_ps(scale);
+  LongType i = start;
+  if (mode == 0) {
+    for (; i + 16 <= stop; i += 16) {
+      __m256 r0, r1;
+      fusedChainSinCore2x8Avx2Fma_<true>(
+          _mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha),
+          _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vAlpha), r0, r1);
+      _mm256_storeu_ps(z + i, r0);
+      _mm256_storeu_ps(z + i + 8, r1);
+    }
+    for (; i + 8 <= stop; i += 8) {
+      _mm256_storeu_ps(z + i, fusedChainSinCos8F32Avx2_<false, true>(_mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = s * s;
+    }
+    return;
+  }
+  if (mode == 1) {
+    for (; i + 16 <= stop; i += 16) {
+      __m256 r0, r1;
+      fusedChainSinCore2x8Avx2Fma_<true>(
+          _mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha),
+          _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vAlpha), r0, r1);
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(r0, vScale));
+      _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(r1, vScale));
+    }
+    for (; i + 8 <= stop; i += 8) {
+      const __m256 sq = fusedChainSinCos8F32Avx2_<false, true>(_mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha));
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(sq, vScale));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = (s * s) * scale;
+    }
+    return;
+  }
+  if (mode == 2) {
+    for (; i + 16 <= stop; i += 16) {
+      __m256 r0, r1;
+      fusedChainSinCore2x8Avx2Fma_<true>(
+          _mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha),
+          _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vAlpha), r0, r1);
+      _mm256_storeu_ps(z + i, _mm256_div_ps(r0, vScale));
+      _mm256_storeu_ps(z + i + 8, _mm256_div_ps(r1, vScale));
+    }
+    for (; i + 8 <= stop; i += 8) {
+      const __m256 sq = fusedChainSinCos8F32Avx2_<false, true>(_mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha));
+      _mm256_storeu_ps(z + i, _mm256_div_ps(sq, vScale));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = (s * s) / scale;
+    }
+    return;
+  }
+  if (mode == 3) {
+    for (; i + 16 <= stop; i += 16) {
+      __m256 r0, r1;
+      fusedChainSinCore2x8Avx2Fma_<true>(
+          _mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha),
+          _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vAlpha), r0, r1);
+      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_mul_ps(r0, vScale), _mm256_loadu_ps(addSrc + i)));
+      _mm256_storeu_ps(z + i + 8, _mm256_add_ps(_mm256_mul_ps(r1, vScale), _mm256_loadu_ps(addSrc + i + 8)));
+    }
+    for (; i + 8 <= stop; i += 8) {
+      const __m256 sq = fusedChainSinCos8F32Avx2_<false, true>(_mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha));
+      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_mul_ps(sq, vScale), _mm256_loadu_ps(addSrc + i)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = (s * s) * scale + addSrc[i];
+    }
+    return;
+  }
+  if (mode == 4) {
+    for (; i + 16 <= stop; i += 16) {
+      __m256 r0, r1;
+      fusedChainSinCore2x8Avx2Fma_<true>(
+          _mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha),
+          _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vAlpha), r0, r1);
+      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_div_ps(r0, vScale), _mm256_loadu_ps(addSrc + i)));
+      _mm256_storeu_ps(z + i + 8, _mm256_add_ps(_mm256_div_ps(r1, vScale), _mm256_loadu_ps(addSrc + i + 8)));
+    }
+    for (; i + 8 <= stop; i += 8) {
+      const __m256 sq = fusedChainSinCos8F32Avx2_<false, true>(_mm256_mul_ps(_mm256_loadu_ps(x + i), vAlpha));
+      _mm256_storeu_ps(z + i, _mm256_add_ps(_mm256_div_ps(sq, vScale), _mm256_loadu_ps(addSrc + i)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = (s * s) / scale + addSrc[i];
+    }
+    return;
+  }
+  for (; i + 16 <= stop; i += 16) {
+    __m256 r0, r1;
+    fusedChainSinCore2x8Avx2Fma_<true>(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i + 8), r0, r1);
+    _mm256_storeu_ps(z + i, r0);
+    _mm256_storeu_ps(z + i + 8, r1);
+  }
+  for (; i + 8 <= stop; i += 8) {
+    _mm256_storeu_ps(z + i, fusedChainSinCos8F32Avx2_<false, true>(_mm256_loadu_ps(x + i)));
+  }
+  for (; i < stop; ++i) {
+    const float s = std::sin(x[i]);
+    z[i] = s * s;
   }
 }
 
@@ -503,6 +854,35 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
     return;
   }
 
+  // Specialized zero-branch AVX2+FMA Snake1D chains (Kokoro/BigVGAN hot path:
+  // multiply(x, alpha) -> sin -> square [-> mul|div(scale) [-> add(y)]], or sin -> square).
+  if (fusedChainHasAvx2Fma_()) {
+    if (numOps == 3 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE) {
+      const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+      fusedChainSnakeRangeAvx2Fma_(x, z, nullptr, alpha, 1.0f, 0, start, stop);
+      return;
+    }
+    if (numOps == 4 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE &&
+        (codes[3] == FUSED_MUL || codes[3] == FUSED_DIV) && isScalarOp[3]) {
+      const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+      const float scale = (secondary[3] != nullptr) ? secondary[3][0] : secondaryConstVal[3];
+      fusedChainSnakeRangeAvx2Fma_(x, z, nullptr, alpha, scale, codes[3] == FUSED_MUL ? 1 : 2, start, stop);
+      return;
+    }
+    if (numOps == 5 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE &&
+        (codes[3] == FUSED_MUL || codes[3] == FUSED_DIV) && isScalarOp[3] &&
+        codes[4] == FUSED_ADD && !isScalarOp[4] && secondary[4] != nullptr) {
+      const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+      const float scale = (secondary[3] != nullptr) ? secondary[3][0] : secondaryConstVal[3];
+      fusedChainSnakeRangeAvx2Fma_(x, z, secondary[4], alpha, scale, codes[3] == FUSED_MUL ? 3 : 4, start, stop);
+      return;
+    }
+    if (numOps == 2 && codes[0] == FUSED_SIN && codes[1] == FUSED_SQUARE) {
+      fusedChainSnakeRangeAvx2Fma_(x, z, nullptr, 1.0f, 1.0f, 5, start, stop);
+      return;
+    }
+  }
+
   LongType i = start;
   for (; i + 16 <= stop; i += 16) {
     __m256 v0 = _mm256_loadu_ps(x + i);
@@ -643,6 +1023,14 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
           v0 = fusedChainErfc8F32Avx2_(v0);
           v1 = fusedChainErfc8F32Avx2_(v1);
           break;
+        case FUSED_SIN:
+          v0 = fusedChainSin8F32Avx2_(v0);
+          v1 = fusedChainSin8F32Avx2_(v1);
+          break;
+        case FUSED_COS:
+          v0 = fusedChainCos8F32Avx2_(v0);
+          v1 = fusedChainCos8F32Avx2_(v1);
+          break;
         default:
           break;
       }
@@ -691,6 +1079,8 @@ static __attribute__((target("avx2"))) void fusedChainLinearRangeAvx2F32_(
         case FUSED_RSQRT:       v = _mm256_div_ps(vOne, _mm256_sqrt_ps(v)); break;
         case FUSED_ERF:         v = fusedChainErf8F32Avx2_(v); break;
         case FUSED_ERFC:        v = fusedChainErfc8F32Avx2_(v); break;
+        case FUSED_SIN:         v = fusedChainSin8F32Avx2_(v); break;
+        case FUSED_COS:         v = fusedChainCos8F32Avx2_(v); break;
         case FUSED_CEIL:        v = _mm256_round_ps(v, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC); break;
         case FUSED_FLOOR:       v = _mm256_round_ps(v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC); break;
         case FUSED_ROUND:       v = fusedChainRound8F32Avx2_(v); break;
@@ -749,6 +1139,8 @@ static SD_INLINE __attribute__((target("avx2"))) __m256 fusedChainApplyOp8Avx2F3
     case FUSED_RSQRT:       return _mm256_div_ps(vOne, _mm256_sqrt_ps(v));
     case FUSED_ERF:         return fusedChainErf8F32Avx2_(v);
     case FUSED_ERFC:        return fusedChainErfc8F32Avx2_(v);
+    case FUSED_SIN:         return fusedChainSin8F32Avx2_(v);
+    case FUSED_COS:         return fusedChainCos8F32Avx2_(v);
     case FUSED_CEIL:        return _mm256_round_ps(v, _MM_FROUND_TO_POS_INF | _MM_FROUND_NO_EXC);
     case FUSED_FLOOR:       return _mm256_round_ps(v, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
     case FUSED_ROUND:       return fusedChainRound8F32Avx2_(v);
@@ -947,6 +1339,8 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     case FUSED_RSQRT:
     case FUSED_ERF:
     case FUSED_ERFC:
+    case FUSED_SIN:
+    case FUSED_COS:
     case FUSED_CEIL:
     case FUSED_FLOOR:
     case FUSED_ROUND:
@@ -954,6 +1348,140 @@ static bool fusedChainOpSupportedNeonF32_(int code) {
     default:
       return false;
   }
+}
+
+template <bool IsCos, bool ReturnSquare>
+static SD_INLINE float32x4_t fusedChainSinCos4F32Neon_(float32x4_t x) {
+  const float32x4_t vAbs = vabsq_f32(x);
+  const uint32x4_t vBad = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(8192.0f)), vmvnq_u32(vceqq_f32(x, x)));
+  int32x4_t qInt;
+  float32x4_t r;
+  if (__builtin_expect(vmaxvq_u32(vBad) != 0, 0)) {
+    const uint32x4_t vBadBig = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(1.0e7f)), vmvnq_u32(vceqq_f32(x, x)));
+    if (__builtin_expect(vmaxvq_u32(vBadBig) != 0, 0)) {
+      alignas(16) float in[4], out[4];
+      vst1q_f32(in, x);
+      for (int i = 0; i < 4; ++i) {
+        const float v = IsCos ? std::cos(in[i]) : std::sin(in[i]);
+        out[i] = ReturnSquare ? (v * v) : v;
+      }
+      return vld1q_f32(out);
+    }
+    const float64x2_t xLo = vcvt_f64_f32(vget_low_f32(vAbs));
+    const float64x2_t xHi = vcvt_f64_f32(vget_high_f32(vAbs));
+    const float64x2_t vInvPi2D = vdupq_n_f64(0.636619772367581343075535053490057448);
+    const float64x2_t yLo = vrndnq_f64(vmulq_f64(xLo, vInvPi2D));
+    const float64x2_t yHi = vrndnq_f64(vmulq_f64(xHi, vInvPi2D));
+    const float64x2_t pi2HiD = vdupq_n_f64(1.570796326734125614166259765625);
+    const float64x2_t pi2LoD = vdupq_n_f64(6.07710050650619224932e-11);
+    const float64x2_t rLo = vfmsq_f64(vfmsq_f64(xLo, yLo, pi2HiD), yLo, pi2LoD);
+    const float64x2_t rHi = vfmsq_f64(vfmsq_f64(xHi, yHi, pi2HiD), yHi, pi2LoD);
+    r = vcombine_f32(vcvt_f32_f64(rLo), vcvt_f32_f64(rHi));
+    qInt = vcombine_s32(vmovn_s64(vcvtnq_s64_f64(yLo)), vmovn_s64(vcvtnq_s64_f64(yHi)));
+  } else {
+    const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
+    const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
+    const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
+    const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
+    qInt = vcvtnq_s32_f32(vmulq_f32(vAbs, vInvPi2));
+    const float32x4_t qf = vcvtq_f32_s32(qInt);
+    r = vfmsq_f32(vAbs, qf, vPi2Hi);
+    r = vfmsq_f32(r, qf, vPi2Lo);
+    r = vfmsq_f32(r, qf, vPi2Lo2);
+  }
+  if constexpr (IsCos) {
+    qInt = vaddq_s32(qInt, vdupq_n_s32(1));
+  }
+  const float32x4_t r2 = vmulq_f32(r, r);
+  float32x4_t ps = vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), r2, vdupq_n_f32(-1.9515295891e-4f));
+  ps = vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), r2, ps);
+  const float32x4_t sinPoly = vfmaq_f32(r, vmulq_f32(r, r2), ps);
+  float32x4_t pc = vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), r2, vdupq_n_f32(2.443315711809948e-5f));
+  pc = vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), r2, pc);
+  const float32x4_t cosPoly = vfmaq_f32(vfmsq_f32(vdupq_n_f32(1.0f), r2, vdupq_n_f32(0.5f)), vmulq_f32(r2, r2), pc);
+  const uint32x4_t useCos = vtstq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(1U));
+  const float32x4_t mag = vbslq_f32(useCos, cosPoly, sinPoly);
+  if constexpr (ReturnSquare) {
+    return vmulq_f32(mag, mag);
+  }
+  const uint32x4_t negMask = vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(qInt), vdupq_n_u32(2U)), 30);
+  if constexpr (IsCos) {
+    return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag), negMask));
+  }
+  const uint32x4_t vSign = vandq_u32(vreinterpretq_u32_f32(x), vdupq_n_u32(0x80000000U));
+  return vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag), veorq_u32(vSign, negMask)));
+}
+
+static SD_INLINE float32x4_t fusedChainSin4F32Neon_(float32x4_t x) {
+  return fusedChainSinCos4F32Neon_<false, false>(x);
+}
+
+static SD_INLINE float32x4_t fusedChainCos4F32Neon_(float32x4_t x) {
+  return fusedChainSinCos4F32Neon_<true, false>(x);
+}
+
+template <bool ReturnSquare>
+static SD_INLINE void fusedChainSinCore2x4Neon_(float32x4_t x0, float32x4_t x1, float32x4_t& out0, float32x4_t& out1) {
+  const float32x4_t vAbs0 = vabsq_f32(x0);
+  const float32x4_t vAbs1 = vabsq_f32(x1);
+  const float32x4_t vLim = vdupq_n_f32(8192.0f);
+  const uint32x4_t vBad0 = vorrq_u32(vcgtq_f32(vAbs0, vLim), vmvnq_u32(vceqq_f32(x0, x0)));
+  const uint32x4_t vBad1 = vorrq_u32(vcgtq_f32(vAbs1, vLim), vmvnq_u32(vceqq_f32(x1, x1)));
+  if (__builtin_expect(vmaxvq_u32(vorrq_u32(vBad0, vBad1)) != 0, 0)) {
+    out0 = fusedChainSinCos4F32Neon_<false, ReturnSquare>(x0);
+    out1 = fusedChainSinCos4F32Neon_<false, ReturnSquare>(x1);
+    return;
+  }
+  const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
+  const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
+  const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
+  const float32x4_t vPi2Lo2 = vdupq_n_f32(1.99795946498322e-15f);
+  const int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vAbs0, vInvPi2));
+  const int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vAbs1, vInvPi2));
+  const float32x4_t qf0 = vcvtq_f32_s32(q0);
+  const float32x4_t qf1 = vcvtq_f32_s32(q1);
+  float32x4_t r0 = vfmsq_f32(vAbs0, qf0, vPi2Hi);
+  float32x4_t r1 = vfmsq_f32(vAbs1, qf1, vPi2Hi);
+  r0 = vfmsq_f32(r0, qf0, vPi2Lo);
+  r1 = vfmsq_f32(r1, qf1, vPi2Lo);
+  r0 = vfmsq_f32(r0, qf0, vPi2Lo2);
+  r1 = vfmsq_f32(r1, qf1, vPi2Lo2);
+  const float32x4_t r2_0 = vmulq_f32(r0, r0);
+  const float32x4_t r2_1 = vmulq_f32(r1, r1);
+  const float32x4_t r4_0 = vmulq_f32(r2_0, r2_0);
+  const float32x4_t r4_1 = vmulq_f32(r2_1, r2_1);
+  const float32x4_t sc1 = vdupq_n_f32(-1.6666654611e-1f);
+  const float32x4_t sc2 = vdupq_n_f32(8.3321608736e-3f);
+  const float32x4_t sc3 = vdupq_n_f32(-1.9515295891e-4f);
+  const float32x4_t ps0 = vfmaq_f32(vfmaq_f32(sc1, r2_0, sc2), r4_0, sc3);
+  const float32x4_t ps1 = vfmaq_f32(vfmaq_f32(sc1, r2_1, sc2), r4_1, sc3);
+  const float32x4_t sin0 = vfmaq_f32(r0, vmulq_f32(r0, r2_0), ps0);
+  const float32x4_t sin1 = vfmaq_f32(r1, vmulq_f32(r1, r2_1), ps1);
+  const float32x4_t cc1 = vdupq_n_f32(4.166664568298827e-2f);
+  const float32x4_t cc2 = vdupq_n_f32(-1.388731625493765e-3f);
+  const float32x4_t cc3 = vdupq_n_f32(2.443315711809948e-5f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vHalf = vdupq_n_f32(0.5f);
+  const float32x4_t pc0 = vfmaq_f32(vfmaq_f32(cc1, r2_0, cc2), r4_0, cc3);
+  const float32x4_t pc1 = vfmaq_f32(vfmaq_f32(cc1, r2_1, cc2), r4_1, cc3);
+  const float32x4_t cos0 = vfmaq_f32(vfmsq_f32(vOne, r2_0, vHalf), r4_0, pc0);
+  const float32x4_t cos1 = vfmaq_f32(vfmsq_f32(vOne, r2_1, vHalf), r4_1, pc1);
+  const uint32x4_t uOne = vdupq_n_u32(1U);
+  const float32x4_t mag0 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q0), uOne), cos0, sin0);
+  const float32x4_t mag1 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q1), uOne), cos1, sin1);
+  if constexpr (ReturnSquare) {
+    out0 = vmulq_f32(mag0, mag0);
+    out1 = vmulq_f32(mag1, mag1);
+    return;
+  }
+  const uint32x4_t uSign = vdupq_n_u32(0x80000000U);
+  const uint32x4_t uTwo = vdupq_n_u32(2U);
+  const uint32x4_t neg0 = veorq_u32(vandq_u32(vreinterpretq_u32_f32(x0), uSign),
+                                    vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q0), uTwo), 30));
+  const uint32x4_t neg1 = veorq_u32(vandq_u32(vreinterpretq_u32_f32(x1), uSign),
+                                    vshlq_n_u32(vandq_u32(vreinterpretq_u32_s32(q1), uTwo), 30));
+  out0 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag0), neg0));
+  out1 = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(mag1), neg1));
 }
 
 // 0-ULP bit-exact 4-wide ARM64 NEON erf/erfc wrappers (keeps surrounding chain ops + transpose in NEON registers).
@@ -1125,6 +1653,104 @@ static void fusedChainLinearRangeNeonF32_(
     return;
   }
 
+  // Specialized zero-branch 2x4 ARM64 NEON Snake1D chains (Kokoro/BigVGAN hot path on Pi 4B / ARM64).
+  if (numOps == 3 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE) {
+    const float32x4_t vAlpha = scalarVec[0];
+    const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      __builtin_prefetch(x + i + 64, 0, 0);
+      float32x4_t r0, r1;
+      fusedChainSinCore2x4Neon_<true>(vmulq_f32(vld1q_f32(x + i), vAlpha),
+                                      vmulq_f32(vld1q_f32(x + i + 4), vAlpha), r0, r1);
+      vst1q_f32(z + i, r0);
+      vst1q_f32(z + i + 4, r1);
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, fusedChainSinCos4F32Neon_<false, true>(vmulq_f32(vld1q_f32(x + i), vAlpha)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = s * s;
+    }
+    return;
+  }
+  if (numOps == 4 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE &&
+      (codes[3] == FUSED_MUL || codes[3] == FUSED_DIV) && isScalarOp[3]) {
+    const float32x4_t vAlpha = scalarVec[0];
+    const float32x4_t vScale = scalarVec[3];
+    const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+    const float scale = (secondary[3] != nullptr) ? secondary[3][0] : secondaryConstVal[3];
+    const bool isMul = (codes[3] == FUSED_MUL);
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      __builtin_prefetch(x + i + 64, 0, 0);
+      float32x4_t r0, r1;
+      fusedChainSinCore2x4Neon_<true>(vmulq_f32(vld1q_f32(x + i), vAlpha),
+                                      vmulq_f32(vld1q_f32(x + i + 4), vAlpha), r0, r1);
+      vst1q_f32(z + i, isMul ? vmulq_f32(r0, vScale) : vdivq_f32(r0, vScale));
+      vst1q_f32(z + i + 4, isMul ? vmulq_f32(r1, vScale) : vdivq_f32(r1, vScale));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      const float32x4_t sq = fusedChainSinCos4F32Neon_<false, true>(vmulq_f32(vld1q_f32(x + i), vAlpha));
+      vst1q_f32(z + i, isMul ? vmulq_f32(sq, vScale) : vdivq_f32(sq, vScale));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = isMul ? ((s * s) * scale) : ((s * s) / scale);
+    }
+    return;
+  }
+  if (numOps == 5 && codes[0] == FUSED_MUL && isScalarOp[0] && codes[1] == FUSED_SIN && codes[2] == FUSED_SQUARE &&
+      (codes[3] == FUSED_MUL || codes[3] == FUSED_DIV) && isScalarOp[3] &&
+      codes[4] == FUSED_ADD && !isScalarOp[4] && secondary[4] != nullptr) {
+    const float32x4_t vAlpha = scalarVec[0];
+    const float32x4_t vScale = scalarVec[3];
+    const float alpha = (secondary[0] != nullptr) ? secondary[0][0] : secondaryConstVal[0];
+    const float scale = (secondary[3] != nullptr) ? secondary[3][0] : secondaryConstVal[3];
+    const float* addSrc = secondary[4];
+    const bool isMul = (codes[3] == FUSED_MUL);
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      __builtin_prefetch(x + i + 64, 0, 0);
+      float32x4_t r0, r1;
+      fusedChainSinCore2x4Neon_<true>(vmulq_f32(vld1q_f32(x + i), vAlpha),
+                                      vmulq_f32(vld1q_f32(x + i + 4), vAlpha), r0, r1);
+      r0 = isMul ? vmulq_f32(r0, vScale) : vdivq_f32(r0, vScale);
+      r1 = isMul ? vmulq_f32(r1, vScale) : vdivq_f32(r1, vScale);
+      vst1q_f32(z + i, vaddq_f32(r0, vld1q_f32(addSrc + i)));
+      vst1q_f32(z + i + 4, vaddq_f32(r1, vld1q_f32(addSrc + i + 4)));
+    }
+    for (; i + 4 <= stop; i += 4) {
+      float32x4_t sq = fusedChainSinCos4F32Neon_<false, true>(vmulq_f32(vld1q_f32(x + i), vAlpha));
+      sq = isMul ? vmulq_f32(sq, vScale) : vdivq_f32(sq, vScale);
+      vst1q_f32(z + i, vaddq_f32(sq, vld1q_f32(addSrc + i)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i] * alpha);
+      z[i] = (isMul ? ((s * s) * scale) : ((s * s) / scale)) + addSrc[i];
+    }
+    return;
+  }
+  if (numOps == 2 && codes[0] == FUSED_SIN && codes[1] == FUSED_SQUARE) {
+    LongType i = start;
+    for (; i + 8 <= stop; i += 8) {
+      __builtin_prefetch(x + i + 64, 0, 0);
+      float32x4_t r0, r1;
+      fusedChainSinCore2x4Neon_<true>(vld1q_f32(x + i), vld1q_f32(x + i + 4), r0, r1);
+      vst1q_f32(z + i, r0);
+      vst1q_f32(z + i + 4, r1);
+    }
+    for (; i + 4 <= stop; i += 4) {
+      vst1q_f32(z + i, fusedChainSinCos4F32Neon_<false, true>(vld1q_f32(x + i)));
+    }
+    for (; i < stop; ++i) {
+      const float s = std::sin(x[i]);
+      z[i] = s * s;
+    }
+    return;
+  }
+
   LongType i = start;
   for (; i + 8 <= stop; i += 8) {
     __builtin_prefetch(x + i + 64, 0, 0);
@@ -1265,6 +1891,13 @@ static void fusedChainLinearRangeNeonF32_(
           v0 = fusedChainErfc4F32Neon_(v0);
           v1 = fusedChainErfc4F32Neon_(v1);
           break;
+        case FUSED_SIN:
+          fusedChainSinCore2x4Neon_<false>(v0, v1, v0, v1);
+          break;
+        case FUSED_COS:
+          v0 = fusedChainCos4F32Neon_(v0);
+          v1 = fusedChainCos4F32Neon_(v1);
+          break;
         default:
           break;
       }
@@ -1313,6 +1946,8 @@ static void fusedChainLinearRangeNeonF32_(
         case FUSED_RSQRT:       v = vdivq_f32(vOne, vsqrtq_f32(v)); break;
         case FUSED_ERF:         v = fusedChainErf4F32Neon_(v); break;
         case FUSED_ERFC:        v = fusedChainErfc4F32Neon_(v); break;
+        case FUSED_SIN:         v = fusedChainSin4F32Neon_(v); break;
+        case FUSED_COS:         v = fusedChainCos4F32Neon_(v); break;
         case FUSED_CEIL:        v = vrndpq_f32(v); break;
         case FUSED_FLOOR:       v = vrndmq_f32(v); break;
         case FUSED_ROUND:       v = vrndaq_f32(v); break;
@@ -1371,6 +2006,8 @@ static SD_INLINE float32x4_t fusedChainApplyOp4NeonF32_(
     case FUSED_RSQRT:       return vdivq_f32(vOne, vsqrtq_f32(v));
     case FUSED_ERF:         return fusedChainErf4F32Neon_(v);
     case FUSED_ERFC:        return fusedChainErfc4F32Neon_(v);
+    case FUSED_SIN:         return fusedChainSin4F32Neon_(v);
+    case FUSED_COS:         return fusedChainCos4F32Neon_(v);
     case FUSED_CEIL:        return vrndpq_f32(v);
     case FUSED_FLOOR:       return vrndmq_f32(v);
     case FUSED_ROUND:       return vrndaq_f32(v);
