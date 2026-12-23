@@ -1125,6 +1125,33 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
       !llvm::isa<mlir::FloatType>(cElemTy)) {
     return mlir::failure();
   }
+  const bool hasBias = (d.slot.opName == "xw_plus_b" && a.paramInputs.size() == 1);
+  unsigned biasArgIdx = 0;
+  mlir::Value biasMem;
+  mlir::Type biasElemTy;
+  LongType biasStrideN = 0;
+  if (hasBias) {
+    if (a.paramInputs[0] < 0 || static_cast<size_t>(a.paramInputs[0]) >= d.slot.inputs.size() ||
+        a.params.empty()) {
+      return mlir::failure();
+    }
+    biasArgIdx = static_cast<unsigned>(a.paramInputs[0]);
+    if (biasArgIdx >= func.getNumArguments()) return mlir::failure();
+    biasMem = func.getArgument(biasArgIdx);
+    auto biasMemTy = llvm::dyn_cast<mlir::MemRefType>(biasMem.getType());
+    if (!biasMemTy || biasMemTy.getRank() != 1 || !llvm::isa<mlir::FloatType>(biasMemTy.getElementType())) {
+      return mlir::failure();
+    }
+    biasElemTy = biasMemTy.getElementType();
+    const kernelspec::SlotOperand& biasOp = d.slot.inputs[static_cast<size_t>(biasArgIdx)];
+    if (biasOp.strides.size() != a.params[0].size()) return mlir::failure();
+    for (size_t i = 0; i < a.params[0].size(); ++i) {
+      if (a.params[0][i].component == kernelspec::MatmulDim::N && a.params[0][i].extent > 1) {
+        biasStrideN = biasOp.strides[i];
+        break;
+      }
+    }
+  }
 
   rewriter.setInsertionPoint(op);
   const mlir::Location loc = op.getLoc();
@@ -1198,9 +1225,12 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
     }
   }
 
-  const bool mParallel = (plan.kContiguous && mTile >= 2 && colsPerWg * mTile <= blockSize);
+  const bool kContigWarpGemv = (plan.kContiguous && plan.kLanes > 1);
+  const bool mParallel = (plan.kContiguous && !kContigWarpGemv && mTile >= 2 && colsPerWg * mTile <= blockSize);
   const mlir::Value colLane =
-      mParallel ? remIdx(tid, colsPerWg) : ((plan.kContiguous || plan.kLanes == 1) ? tid : remIdx(tid, colsPerWg));
+      kContigWarpGemv ? divIdx(tid, plan.kLanes)
+                      : (mParallel ? remIdx(tid, colsPerWg)
+                                   : ((plan.kContiguous || plan.kLanes == 1) ? tid : remIdx(tid, colsPerWg)));
   const mlir::Value rowMId = mParallel ? divIdx(tid, colsPerWg) : idxConst(0);
   const mlir::Value nIdx = addIdx(nBase, colLane);
 
@@ -1233,17 +1263,57 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
   const mlir::Value aRowBase = addIdx(loadArgOffset(aArgIdx), dimOffset(a.left, leftOp.strides, false, mTile == 1, true));
   const mlir::Value bBatchBase = addIdx(loadArgOffset(bArgIdx), dimOffset(a.rights[0], rightOp.strides, false, false, true));
   const mlir::Value cElemAddr = addIdx(loadArgOffset(cArgIdx), dimOffset(a.output, storeOutOp.strides, true, mTile == 1, true));
+  mlir::Value biasElemAddr;
+  if (hasBias) {
+    const mlir::Value biasBase = loadArgOffset(biasArgIdx);
+    biasElemAddr = (biasStrideN == 0)
+                       ? biasBase
+                       : addIdx(biasBase, biasStrideN == 1 ? nIdx : mulIdx(nIdx, idxConst(biasStrideN)));
+  }
+  auto loadBiasVal = [&](mlir::OpBuilder& builder) -> mlir::Value {
+    mlir::Value raw = builder.create<mlir::memref::LoadOp>(loc, biasMem, mlir::ValueRange{biasElemAddr});
+    mlir::Value bv = (biasElemTy == f32Ty) ? raw : mlir::Value(builder.create<mlir::arith::ExtFOp>(loc, f32Ty, raw));
+    if (matmulOutOp.type == DataType::HALF) {
+      bv = kernelspec::roundToStoragePrecision(builder, loc, bv, matmulOutMlirTy);
+    }
+    return bv;
+  };
+  auto addBiasVal = [&](mlir::OpBuilder& builder, mlir::Value accVal, mlir::Value bv) -> mlir::Value {
+    mlir::Value val = accVal;
+    if (matmulOutOp.type == DataType::HALF) {
+      val = kernelspec::roundToStoragePrecision(builder, loc, val, matmulOutMlirTy);
+    }
+    mlir::Value safe = builder.create<mlir::arith::AndIOp>(
+        loc, emitIsSafeF32(builder, loc, val, 25u), emitIsSafeF32(builder, loc, bv, 25u));
+    auto addIf = builder.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, safe, /*withElseRegion=*/true);
+    {
+      mlir::OpBuilder::InsertionGuard gB(builder);
+      builder.setInsertionPointToStart(addIf.thenBlock());
+      builder.create<mlir::scf::YieldOp>(
+          loc, mlir::ValueRange{tagSubnormalFree(builder, builder.create<mlir::arith::AddFOp>(exactLoc, val, bv), true)});
+      builder.setInsertionPointToStart(addIf.elseBlock());
+      builder.create<mlir::scf::YieldOp>(
+          loc, mlir::ValueRange{builder.create<mlir::arith::AddFOp>(exactLoc, val, bv)});
+    }
+    return addIf.getResult(0);
+  };
 
-    // High-occupancy N-contiguous ([K, N], bStrideN == 1) TILED_DOT GEMV:
-    // - Large-N (kLanes == 1, e.g. lm_head): 64 cols/WG, 4-way load-first pipelining
-    //   + 4 independent F32 accumulators, zero shared memory and zero barriers.
-    // - Small-N (kLanes > 1): `colsPerWg` coalesced N-lanes x `kLanes` K-reduction lanes,
-    //   4-way load-first pipelining + subgroup XOR shuffle reduction + 1 tiny barrier.
-    if (!plan.kContiguous) {
+    // High-occupancy TILED_DOT GEMV:
+    // - N-contiguous ([K, N], bStrideN == 1):
+    //   - Large-N / V3D (kLanes == 1): 64 cols/WG, 4-way load-first pipelining + 4 F32 accs, zero smem/barriers.
+    //   - Small-N wide-SG (kLanes > 1): `colsPerWg` coalesced N-lanes x `kLanes` K-reduction lanes,
+    //     4-way load-first pipelining + subgroup XOR shuffle + 1 tiny barrier.
+    // - K-contiguous subgroup-per-row ([N, K], bStrideK == 1, kContigWarpGemv):
+    //   - Each subgroup (`kLanes == subgroupSize`, 32 on NVIDIA/AMD, 16 on Pi 4B V3D) cooperatively
+    //     reduces one output column with 100% coalesced `B[n, k]` loads, S_126 HW-FP32 4-way pipelining,
+    //     and pure register `gpu.shuffle xor` reduction (ZERO shared memory, ZERO barriers).
+    if (!plan.kContiguous || kContigWarpGemv) {
       const int64_t kLanes = plan.kLanes;
       const LongType bStrideK = plan.bStrideK;
-      const mlir::Value kLane = kLanes == 1 ? idxConst(0) : divIdx(tid, colsPerWg);
-      const mlir::Value bColBase = addIdx(bBatchBase, nIdx);
+      const mlir::Value kLane = kContigWarpGemv ? remIdx(tid, kLanes)
+                                                : (kLanes == 1 ? idxConst(0) : divIdx(tid, colsPerWg));
+      const mlir::Value bBase =
+          kContigWarpGemv ? addIdx(bBatchBase, mulIdx(nIdx, idxConst(bStrideN))) : addIdx(bBatchBase, nIdx);
       const mlir::Value zeroF32 = rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getFloatAttr(f32Ty, 0.0));
 
       auto emitKAccum = [&](mlir::OpBuilder& builder) -> mlir::Value {
@@ -1256,8 +1326,11 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
                                             loc, kk, kernelspec::spirvIdxConst(inner, loc, aStrideK)))));
         };
         auto computeBOff = [&](mlir::OpBuilder& inner, mlir::Value kk) -> mlir::Value {
+          if (kContigWarpGemv) {
+            return inner.create<mlir::arith::AddIOp>(loc, bBase, kk);
+          }
           return inner.create<mlir::arith::AddIOp>(
-              loc, bColBase,
+              loc, bBase,
               inner.create<mlir::arith::MulIOp>(loc, kk, kernelspec::spirvIdxConst(inner, loc, bStrideK)));
         };
         auto widenA = [&](mlir::OpBuilder& inner, mlir::Value raw) -> mlir::Value {
@@ -1440,10 +1513,35 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
             mlir::OpBuilder::InsertionGuard g(builder);
             builder.setInsertionPointToStart(tailLoop.getBody());
             mlir::Value kk = tailLoop.getInductionVar();
-            mlir::Value aRaw = builder.create<mlir::memref::LoadOp>(loc, aMem, mlir::ValueRange{computeAOff(builder, kk)});
-            mlir::Value bRaw = builder.create<mlir::memref::LoadOp>(loc, bMem, mlir::ValueRange{computeBOff(builder, kk)});
-            mlir::Value prod = builder.create<mlir::arith::MulFOp>(exactLoc, widenA(builder, aRaw), widenB(builder, bRaw));
-            mlir::Value next = builder.create<mlir::arith::AddFOp>(exactLoc, tailLoop.getRegionIterArg(0), prod);
+            mlir::Value aVal = widenA(builder, builder.create<mlir::memref::LoadOp>(loc, aMem, mlir::ValueRange{computeAOff(builder, kk)}));
+            mlir::Value bVal = widenB(builder, builder.create<mlir::memref::LoadOp>(loc, bMem, mlir::ValueRange{computeBOff(builder, kk)}));
+            mlir::Value prev = tailLoop.getRegionIterArg(0);
+            mlir::Value next;
+            if (aElemTy == f32Ty || bElemTy == f32Ty) {
+              mlir::Value safe = emitIsSafeF32(builder, loc, prev, 25u);
+              if (aElemTy == f32Ty) {
+                safe = builder.create<mlir::arith::AndIOp>(loc, safe, emitIsSafeF32(builder, loc, aVal, 76u));
+              }
+              if (bElemTy == f32Ty) {
+                safe = builder.create<mlir::arith::AndIOp>(loc, safe, emitIsSafeF32(builder, loc, bVal, 76u));
+              }
+              auto ifT = builder.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, safe, /*withElseRegion=*/true);
+              {
+                mlir::OpBuilder::InsertionGuard gT(builder);
+                builder.setInsertionPointToStart(ifT.thenBlock());
+                mlir::Value pFast = tagSubnormalFree(builder, builder.create<mlir::arith::MulFOp>(exactLoc, aVal, bVal), true);
+                mlir::Value nFast = tagSubnormalFree(builder, builder.create<mlir::arith::AddFOp>(exactLoc, prev, pFast), true);
+                builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nFast});
+                builder.setInsertionPointToStart(ifT.elseBlock());
+                mlir::Value pSlow = builder.create<mlir::arith::MulFOp>(exactLoc, aVal, bVal);
+                mlir::Value nSlow = builder.create<mlir::arith::AddFOp>(exactLoc, prev, pSlow);
+                builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nSlow});
+              }
+              next = ifT.getResult(0);
+            } else {
+              mlir::Value prod = builder.create<mlir::arith::MulFOp>(exactLoc, aVal, bVal);
+              next = builder.create<mlir::arith::AddFOp>(exactLoc, prev, prod);
+            }
             builder.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
           }
           cur = tailLoop.getResult(0);
@@ -1455,6 +1553,7 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
       if (kLanes == 1) {
         auto emitDirect = [&](mlir::OpBuilder& builder) {
           mlir::Value sum = emitKAccum(builder);
+          if (hasBias) sum = addBiasVal(builder, sum, loadBiasVal(builder));
           builder.create<mlir::memref::StoreOp>(loc, convertMatmulOut(builder, sum), cMem, mlir::ValueRange{cElemAddr});
         };
         if (nExact) {
@@ -1495,30 +1594,54 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
       // reduce across kLanes inside each subgroup via gpu.shuffle xor first so shared
       // memory shrinks by (subgroupSize / colsPerWg)x and final merge does fewer serial adds.
       const int64_t sgSize = d.slot.device.subgroupSize;
-      const bool useWarpShuffle = d.slot.device.subgroups && (sgSize == 16 || sgSize == 32) &&
+      auto emitWarpAdd = [&](mlir::Value lhs, mlir::Value rhs) -> mlir::Value {
+        if (aElemTy != f32Ty && bElemTy != f32Ty) {
+          return rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs);
+        }
+        mlir::Value safe = rewriter.create<mlir::arith::AndIOp>(
+            loc, emitIsSafeF32(rewriter, loc, lhs, 25u), emitIsSafeF32(rewriter, loc, rhs, 25u));
+        auto ifS = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, safe, /*withElseRegion=*/true);
+        {
+          mlir::OpBuilder::InsertionGuard gA(rewriter);
+          rewriter.setInsertionPointToStart(ifS.thenBlock());
+          rewriter.create<mlir::scf::YieldOp>(
+              loc, tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs), true));
+          rewriter.setInsertionPointToStart(ifS.elseBlock());
+          rewriter.create<mlir::scf::YieldOp>(
+              loc, rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs).getResult());
+        }
+        return ifS.getResult(0);
+      };
+
+      const bool useSubgroupRowShuffle =
+          kContigWarpGemv && d.slot.device.subgroups && (sgSize == 16 || sgSize == 32) && kLanes == sgSize;
+      const bool useWarpShuffle = !kContigWarpGemv && d.slot.device.subgroups && (sgSize == 16 || sgSize == 32) &&
                                   colsPerWg < sgSize && (sgSize % colsPerWg) == 0 && (blockSize % sgSize) == 0;
-      if (useWarpShuffle) {
+      if (useSubgroupRowShuffle) {
+        // Pure register subgroup XOR shuffle reduction across all `kLanes == sgSize`
+        // lanes of one row: ZERO shared memory, ZERO workgroup barriers.
+        mlir::Value cur = laneAcc;
+        const mlir::Value wSg = rewriter.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(sgSize), 32);
+        for (int32_t offset = static_cast<int32_t>(sgSize / 2); offset >= 1; offset >>= 1) {
+          mlir::Value offVal = rewriter.create<mlir::arith::ConstantIntOp>(loc, offset, 32);
+          mlir::Value peer =
+              rewriter.create<mlir::gpu::ShuffleOp>(loc, cur, offVal, wSg, mlir::gpu::ShuffleMode::XOR).getShuffleResult();
+          cur = emitWarpAdd(cur, peer);
+        }
+        mlir::Value isLeader = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, kLane, idxConst(0));
+        mlir::Value doWrite =
+            nExact ? isLeader : mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, isLeader, nInBounds));
+        auto ifWrite = rewriter.create<mlir::scf::IfOp>(loc, doWrite, /*withElseRegion=*/false);
+        {
+          mlir::OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPointToStart(ifWrite.thenBlock());
+          mlir::Value sum = hasBias ? addBiasVal(rewriter, cur, loadBiasVal(rewriter)) : cur;
+          rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, sum), cMem, mlir::ValueRange{cElemAddr});
+        }
+      } else if (useWarpShuffle) {
         const int64_t numWarps = blockSize / sgSize;
         mlir::Value cur = laneAcc;
         const mlir::Value wSg = rewriter.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(sgSize), 32);
-        auto emitWarpAdd = [&](mlir::Value lhs, mlir::Value rhs) -> mlir::Value {
-          if (aElemTy != f32Ty && bElemTy != f32Ty) {
-            return rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs);
-          }
-          mlir::Value safe = rewriter.create<mlir::arith::AndIOp>(
-              loc, emitIsSafeF32(rewriter, loc, lhs, 25u), emitIsSafeF32(rewriter, loc, rhs, 25u));
-          auto ifS = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, safe, /*withElseRegion=*/true);
-          {
-            mlir::OpBuilder::InsertionGuard gA(rewriter);
-            rewriter.setInsertionPointToStart(ifS.thenBlock());
-            rewriter.create<mlir::scf::YieldOp>(
-                loc, tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs), true));
-            rewriter.setInsertionPointToStart(ifS.elseBlock());
-            rewriter.create<mlir::scf::YieldOp>(
-                loc, rewriter.create<mlir::arith::AddFOp>(exactLoc, lhs, rhs).getResult());
-          }
-          return ifS.getResult(0);
-        };
         for (int32_t offset = static_cast<int32_t>(sgSize / 2); offset >= static_cast<int32_t>(colsPerWg);
              offset >>= 1) {
           mlir::Value offVal = rewriter.create<mlir::arith::ConstantIntOp>(loc, offset, 32);
@@ -1536,7 +1659,8 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
           auto ifWrite = rewriter.create<mlir::scf::IfOp>(loc, doWrite, /*withElseRegion=*/false);
           mlir::OpBuilder::InsertionGuard g(rewriter);
           rewriter.setInsertionPointToStart(ifWrite.thenBlock());
-          rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, cur), cMem, mlir::ValueRange{cElemAddr});
+          mlir::Value sum = hasBias ? addBiasVal(rewriter, cur, loadBiasVal(rewriter)) : cur;
+          rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, sum), cMem, mlir::ValueRange{cElemAddr});
         } else {
           const mlir::Value kSh = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, numWarps * colsPerWg);
           auto ifStore = rewriter.create<mlir::scf::IfOp>(loc, isWarpColLeader, /*withElseRegion=*/false);
@@ -1561,6 +1685,7 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
               mlir::Value part = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shIdx});
               sum = emitWarpAdd(sum, part);
             }
+            if (hasBias) sum = addBiasVal(rewriter, sum, loadBiasVal(rewriter));
             rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, sum), cMem, mlir::ValueRange{cElemAddr});
           }
         }
@@ -1575,12 +1700,15 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
         {
           mlir::OpBuilder::InsertionGuard g(rewriter);
           rewriter.setInsertionPointToStart(ifWrite.thenBlock());
-          mlir::Value sum = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{colLane});
+          mlir::Value shBase = kContigWarpGemv ? mulIdx(colLane, idxConst(kLanes)) : colLane;
+          const int64_t shStep = kContigWarpGemv ? 1 : colsPerWg;
+          mlir::Value sum = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shBase});
           for (int64_t r = 1; r < kLanes; ++r) {
-            mlir::Value shIdx = rewriter.create<mlir::arith::AddIOp>(loc, colLane, idxConst(r * colsPerWg));
+            mlir::Value shIdx = rewriter.create<mlir::arith::AddIOp>(loc, shBase, idxConst(r * shStep));
             mlir::Value part = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shIdx});
-            sum = rewriter.create<mlir::arith::AddFOp>(exactLoc, sum, part);
+            sum = emitWarpAdd(sum, part);
           }
+          if (hasBias) sum = addBiasVal(rewriter, sum, loadBiasVal(rewriter));
           rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, sum), cMem, mlir::ValueRange{cElemAddr});
         }
       }
@@ -2139,6 +2267,7 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
     }
 
     auto emitStore = [&](mlir::OpBuilder& builder) {
+      const mlir::Value bv = hasBias ? loadBiasVal(builder) : mlir::Value();
       if (mParallel) {
         mlir::Value dstAddr = (cStrideM == 0)
                                   ? cElemAddr
@@ -2146,16 +2275,19 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
                                         loc, cElemAddr,
                                         builder.create<mlir::arith::MulIOp>(
                                             loc, rowMId, kernelspec::spirvIdxConst(builder, loc, cStrideM))));
+        mlir::Value val = hasBias ? addBiasVal(builder, accs[0], bv) : accs[0];
         builder.create<mlir::memref::StoreOp>(
-            loc, convertMatmulOut(builder, accs[0]), cMem, mlir::ValueRange{dstAddr});
+            loc, convertMatmulOut(builder, val), cMem, mlir::ValueRange{dstAddr});
       } else {
         for (int64_t m = 0; m < mTile; ++m) {
           mlir::Value dstAddr = (m == 0 || cStrideM == 0)
                                     ? cElemAddr
                                     : mlir::Value(builder.create<mlir::arith::AddIOp>(
                                           loc, cElemAddr, kernelspec::spirvIdxConst(builder, loc, m * cStrideM)));
+          mlir::Value val = hasBias ? addBiasVal(builder, accs[static_cast<size_t>(m)], bv)
+                                    : accs[static_cast<size_t>(m)];
           builder.create<mlir::memref::StoreOp>(
-              loc, convertMatmulOut(builder, accs[static_cast<size_t>(m)]), cMem, mlir::ValueRange{dstAddr});
+              loc, convertMatmulOut(builder, val), cMem, mlir::ValueRange{dstAddr});
         }
       }
     };
@@ -5029,9 +5161,18 @@ class VulkanGatedDeltaRuleToSpirv final
     const mlir::Value trueI1 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 1, 1);
     const mlir::IntegerType i32Ty = rewriter.getI32Type();
     const mlir::Value zeroI32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
-    const mlir::Value shufW32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 32, 32);
-    const mlir::Value shufOff8 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 8, 32);
-    const mlir::Value shufOff16 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 16, 32);
+    const bool hasSubgroup32 = d.slot.device.subgroups && d.slot.device.subgroupSize == 32;
+    const bool hasSubgroup16 = d.slot.device.subgroups && d.slot.device.subgroupSize == 16;
+    const mlir::Value shWarpSafe =
+        !hasSubgroup32 ? kernelspec::spirvAddWorkgroupScratch(rewriter, loc, i32Ty, hasSubgroup16 ? 2 : 32)
+                       : mlir::Value();
+    const mlir::Value shufW32 =
+        (splitR || hasSubgroup32) ? rewriter.create<mlir::arith::ConstantIntOp>(loc, 32, 32).getResult()
+                                  : mlir::Value();
+    const mlir::Value shufOff8 =
+        splitR ? rewriter.create<mlir::arith::ConstantIntOp>(loc, 8, 32).getResult() : mlir::Value();
+    const mlir::Value shufOff16 =
+        splitR ? rewriter.create<mlir::arith::ConstantIntOp>(loc, 16, 32).getResult() : mlir::Value();
 
     auto mulOpt = [&](mlir::Value a, mlir::Value b, bool fast) -> mlir::Value {
       return tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, a, b), fast);
@@ -5054,13 +5195,58 @@ class VulkanGatedDeltaRuleToSpirv final
     };
     auto andAcrossWarp = [&](mlir::Value flagI1) -> mlir::Value {
       mlir::Value v = rewriter.create<mlir::arith::ExtUIOp>(loc, i32Ty, flagI1);
-      for (int32_t off : {16, 8, 4, 2, 1}) {
-        mlir::Value offV = rewriter.create<mlir::arith::ConstantIntOp>(loc, off, 32);
-        mlir::Value peer = rewriter.create<mlir::gpu::ShuffleOp>(loc, v, offV, shufW32, mlir::gpu::ShuffleMode::XOR)
-                               .getShuffleResult();
-        v = rewriter.create<mlir::arith::AndIOp>(loc, v, peer);
+      if (hasSubgroup32) {
+        for (int32_t off : {16, 8, 4, 2, 1}) {
+          mlir::Value offV = rewriter.create<mlir::arith::ConstantIntOp>(loc, off, 32);
+          mlir::Value peer = rewriter.create<mlir::gpu::ShuffleOp>(loc, v, offV, shufW32, mlir::gpu::ShuffleMode::XOR)
+                                 .getShuffleResult();
+          v = rewriter.create<mlir::arith::AndIOp>(loc, v, peer);
+        }
+        return rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, v, zeroI32);
       }
-      return rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, v, zeroI32);
+      if (hasSubgroup16) {
+        const mlir::Value shufW16 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 16, 32);
+        for (int32_t off : {8, 4, 2, 1}) {
+          mlir::Value offV = rewriter.create<mlir::arith::ConstantIntOp>(loc, off, 32);
+          mlir::Value peer = rewriter.create<mlir::gpu::ShuffleOp>(loc, v, offV, shufW16, mlir::gpu::ShuffleMode::XOR)
+                                 .getShuffleResult();
+          v = rewriter.create<mlir::arith::AndIOp>(loc, v, peer);
+        }
+        const mlir::Value sgLane = rewriter.create<mlir::arith::RemUIOp>(loc, tid, idxConst(16));
+        const mlir::Value sgId = rewriter.create<mlir::arith::DivUIOp>(loc, tid, idxConst(16));
+        const mlir::Value isSgLeader =
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, sgLane, c0);
+        auto ifLeader = rewriter.create<mlir::scf::IfOp>(loc, isSgLeader, /*withElseRegion=*/false);
+        {
+          mlir::OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPointToStart(ifLeader.thenBlock());
+          rewriter.create<mlir::memref::StoreOp>(loc, v, shWarpSafe, mlir::ValueRange{sgId});
+        }
+        rewriter.create<mlir::gpu::BarrierOp>(loc);
+        const mlir::Value sg0 = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{c0});
+        const mlir::Value sg1 = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{c1});
+        const mlir::Value both = rewriter.create<mlir::arith::AndIOp>(loc, sg0, sg1);
+        return rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, both, zeroI32);
+      }
+      rewriter.create<mlir::memref::StoreOp>(loc, v, shWarpSafe, mlir::ValueRange{tid});
+      rewriter.create<mlir::gpu::BarrierOp>(loc);
+      for (int64_t step : {16, 8, 4, 2, 1}) {
+        const mlir::Value stepIdx = idxConst(step);
+        const mlir::Value active = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, stepIdx);
+        auto ifActive = rewriter.create<mlir::scf::IfOp>(loc, active, /*withElseRegion=*/false);
+        {
+          mlir::OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPointToStart(ifActive.thenBlock());
+          const mlir::Value a = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{tid});
+          const mlir::Value b =
+              rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{addIdx(tid, stepIdx)});
+          const mlir::Value merged = rewriter.create<mlir::arith::AndIOp>(loc, a, b);
+          rewriter.create<mlir::memref::StoreOp>(loc, merged, shWarpSafe, mlir::ValueRange{tid});
+        }
+        rewriter.create<mlir::gpu::BarrierOp>(loc);
+      }
+      const mlir::Value all = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{c0});
+      return rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, all, zeroI32);
     };
 
     // Every workgroup covers colTile consecutive columns of ONE (b, h) pair,
@@ -18094,7 +18280,7 @@ namespace {
 // v124 Wave 86: Upgrade VulkanTiledGemmToSpirv to true register-buffered LDG-compute software pipelining, branch-free nextMod3 / bitmask ring-buffer indexing (zero rem%3), unit-stride coalesced transposed-B loading, and desktop small-M tileK=32 tiers (16x16x32 + 16x8x32 blockSize=128 doubling SM occupancy on N=512/768), plus align VulkanSegmentRecorder xw_plus_b canonical buckets with the 96-tile thresholds.
 // v125 Wave 87: (1) Upgrade 32x32x16 deconv1d to true register-buffered LDG-compute software pipelining + branch-free nextMod3 / bitmask ring-buffer indexing (zero rem%3), and (2) route desktop conv1d 129..223-tile 32x64 wave-tail shapes (e.g. Kokoro vocoder oC=256/oW=1260 & oC=512/oW=630 with 160 tiles = 128+32 idle-tail) to standalone 32x32x16 (320 tiles, 25% less bottleneck-SM work & 2x higher occupancy).
 // v127 Wave 90: Parameterize desktop conv1d emitRegBlockedTile by kMult (tileK=32, 2x fewer barriers, 2x longer LDG-compute overlap window) for low-grid/low-register 32x16x32 and 16x16x32 tiers (Kokoro decoder grid=128, text encoder grid=32), keeping 32x32x16 (grid=320) at 9.2 KB smem (5 blocks/SM, 1 wave).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v127";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v129";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -18609,17 +18795,28 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
                                size_t stageIndex, const kernelspec::DeviceProfile& device,
                                VulkanCoalescedMatmulPlan& plan) {
   plan = VulkanCoalescedMatmulPlan{};
+  const bool isMatmul = (d.slot.opName == "matmul");
+  const bool isXwPlusB = (d.slot.opName == "xw_plus_b");
   if (stageIndex != 0 || !d.hasProgram() || d.kind != kernelspec::RowProgramKind::MATMUL ||
-      d.slot.opName != "matmul" || !d.matmulParts.empty() || !d.runtimeState.empty()) {
+      (!isMatmul && !isXwPlusB) || !d.matmulParts.empty() || !d.runtimeState.empty()) {
     return false;
   }
   const kernelspec::MatmulAddressing& a = d.matmulAddressing;
   if (!a.supported() || !d.matmulProgram.passes.empty() || d.matmulProgram.hasLeftPrologue() ||
-      a.rightInputs.size() != 1 || !a.paramInputs.empty() || a.outputScratch >= 0) {
+      a.rightInputs.size() != 1 || a.outputScratch >= 0) {
     return false;
   }
-  if (d.matmul.alpha != 1.0 || d.matmul.beta != 0.0 || d.matmulProgram.epilogue.nodes().size() > 1) {
+  if (d.matmul.alpha != 1.0 || d.matmul.beta != 0.0) {
     return false;
+  }
+  const bool hasBias = isXwPlusB && a.paramInputs.size() == 1;
+  if (isMatmul) {
+    if (!a.paramInputs.empty() || d.matmulProgram.epilogue.nodes().size() > 1) return false;
+  } else {
+    // Complement buildVulkanTiledGemmPlan (which handles xw_plus_b for M >= 8):
+    // route small-M / GEMV xw_plus_b (e.g. Kokoro AdaIN M=1 style projections) here.
+    if (a.m >= 8 || a.paramInputs.size() > 1) return false;
+    if (!hasBias && d.matmulProgram.epilogue.nodes().size() > 1) return false;
   }
   if (d.compute != DataType::FLOAT32) return false;
   if (a.batch < 1 || a.m < 1 || a.k < 32 || a.n < 1) return false;
@@ -18656,6 +18853,31 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
   for (LongType s : leftOp.strides) if (s < 0) return false;
   for (LongType s : rightOp.strides) if (s < 0) return false;
   for (LongType s : outOp.strides) if (s < 0) return false;
+  if (hasBias) {
+    const int biasInput = a.paramInputs[0];
+    if (biasInput < 0 || static_cast<size_t>(biasInput) >= numInputs || a.params.empty()) {
+      return false;
+    }
+    const kernelspec::SlotOperand& biasOp = d.slot.inputs[static_cast<size_t>(biasInput)];
+    if (!isSupportedFloatStorage(biasOp.type) || biasOp.strides.size() != a.params[0].size()) {
+      return false;
+    }
+    for (LongType s : biasOp.strides) if (s < 0) return false;
+    int biasNCount = 0;
+    for (size_t i = 0; i < a.params[0].size(); ++i) {
+      const kernelspec::MatmulDim& dim = a.params[0][i];
+      if (dim.component == kernelspec::MatmulDim::M || dim.component == kernelspec::MatmulDim::K ||
+          dim.component == kernelspec::MatmulDim::BATCH ||
+          (dim.component == kernelspec::MatmulDim::ZERO && dim.at != 0)) {
+        return false;
+      }
+      if (dim.component == kernelspec::MatmulDim::N && dim.extent > 1) {
+        if (dim.divisor != 1 || dim.extent != a.n) return false;
+        ++biasNCount;
+      }
+    }
+    if (biasNCount > 1) return false;
+  }
 
   // Verify B is simple along K and N, either K-contiguous (stride(K)==1, stride(N)>1)
   // or N-contiguous (stride(N)==1, stride(K)>1).
@@ -18737,11 +18959,13 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
   //   2 subgroup XOR shuffles + 3-add warp merge).
   if (bNContig) {
     if (d.matmul.kind != kernelspec::MatmulProgramKind::TILED_DOT) return false;
-    if (!singleRow || a.k < 128) return false;
+    if (!singleRow || a.k < 64) return false;
     int64_t colsPerWg = 8;
     int64_t blockSize = 128;
     int64_t kLanes = 16;
-    if (baseSched.gridX >= 64) {
+    const bool narrowOrNoSubgroup =
+        !device.subgroups || (device.subgroupSize > 0 && device.subgroupSize <= 16);
+    if (baseSched.gridX >= 64 || (narrowOrNoSubgroup && a.n >= 128)) {
       colsPerWg = (device.maxWorkgroupSize > 0 && device.maxWorkgroupSize < 64) ? 32 : 64;
       blockSize = colsPerWg;
       kLanes = 1;
@@ -18766,6 +18990,39 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
     plan.singleRow = true;
     plan.nExact = (a.n % colsPerWg) == 0;
     return true;
+  }
+
+  // Wave 91: High-occupancy K-contiguous ([N, K], bStrideK == 1) single-row TILED_DOT GEMV:
+  // each subgroup (32 lanes on desktop, 16 lanes on Pi 4B V3D) cooperatively reduces one
+  // output column with 100% coalesced B[n, k] loads, S_126 HW-FP32 4-way pipelining, and
+  // pure register subgroup XOR shuffle reduction (ZERO shared memory, ZERO barriers).
+  if (d.matmul.kind == kernelspec::MatmulProgramKind::TILED_DOT && singleRow && a.n <= 16384) {
+    const int64_t sgSize = device.subgroupSize;
+    const bool hasSupportedSg = device.subgroups && (sgSize == 16 || sgSize == 32);
+    const int64_t kLanes = hasSupportedSg ? sgSize : 16;
+    int64_t colsPerWg =
+        (kLanes == 32) ? (a.n <= 128 ? 1 : (a.n <= 256 ? 2 : 4)) : (a.n <= 64 ? 2 : 4);
+    if (device.maxWorkgroupSize > 0) {
+      const int64_t maxCols = device.maxWorkgroupSize / kLanes;
+      if (maxCols < 1) colsPerWg = 0;
+      else if (colsPerWg > maxCols) colsPerWg = maxCols;
+    }
+    const int64_t blockSize = colsPerWg * kLanes;
+    const int64_t gridX = colsPerWg > 0 ? ((a.n + colsPerWg - 1) / colsPerWg) : 0;
+    if (colsPerWg >= 1 && blockSize >= kLanes && gridX >= 1 && gridX <= limits.maxGroupCountX) {
+      plan.gridX = gridX;
+      plan.blockSize = blockSize;
+      plan.colsPerWg = colsPerWg;
+      plan.kLanes = kLanes;
+      plan.mTile = 1;
+      plan.bStrideN = bStrideN;
+      plan.bStrideK = 1;
+      plan.aStrideK = aStrideK;
+      plan.kContiguous = true;
+      plan.singleRow = true;
+      plan.nExact = (a.n % colsPerWg) == 0;
+      return true;
+    }
   }
 
   const bool narrowSubgroupGpu = device.subgroupSize > 0 && device.subgroupSize <= 16;
@@ -20054,7 +20311,10 @@ bool planVulkanGatedDeltaRule(const kernelspec::RowDispatch& d, const kernelspec
   const VulkanRowSchedule sched = vulkanStageSchedule(stage.rows, stage.lanes, device, false);
   if (sched.blockSize != 32 || sched.gridStrides() || sched.gridX * 32 != stage.rows) return false;
   const int64_t chunks = R / 8;
-  const int64_t shBytes = (R * 32 + R + R + chunks * 32) * 4;
+  const int64_t extraSafeBytes =
+      (device.subgroups && device.subgroupSize == 32) ? 0
+      : ((device.subgroups && device.subgroupSize == 16) ? 8 : 128);
+  const int64_t shBytes = (R * 32 + R + R + chunks * 32) * 4 + extraSafeBytes;
   if (shBytes > limitSh) return false;
   plan.gridX = sched.gridX;
   plan.blockSize = 32;
