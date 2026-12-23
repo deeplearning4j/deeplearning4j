@@ -13251,17 +13251,19 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
 #endif
 #if NOT_EXCLUDED(OP_fused_layer_norm)
             } else if (c0 == 'f' && slot.ident.opName == "fused_layer_norm" &&
-                       (slot.wiring.numInputs == 2 || slot.wiring.numInputs == 3)) {
+                       (slot.wiring.numInputs >= 1 && slot.wiring.numInputs <= 3)) {
               NDArray* in0 = resolveSlotInput(0);
-              NDArray* gain = resolveSlotInput(1);
+              NDArray* gain = (slot.wiring.numInputs >= 2) ? resolveSlotInput(1) : nullptr;
               NDArray* bias = (slot.wiring.numInputs == 3) ? resolveSlotInput(2) : nullptr;
               const double eps = (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) ? slot.args.tArgs[0] : 1e-5;
-              if (in0 != nullptr && gain != nullptr && !in0->isEmpty() && !gain->isEmpty() &&
+              if (in0 != nullptr && !in0->isEmpty() &&
                   in0->rankOf() >= 1 && isNativeFloatDt(in0->dataType()) &&
                   outArr->dataType() == in0->dataType() && outArr->isSameShape(in0) &&
-                  isNativeFloatDt(gain->dataType()) && gain->rankOf() == 1 && gain->sizeAt(0) == in0->sizeAt(-1) &&
                   eps >= 0.0 && std::isfinite(eps) &&
-                  (slot.wiring.numInputs == 2 ||
+                  (slot.wiring.numInputs < 2 ||
+                   (gain != nullptr && !gain->isEmpty() && isNativeFloatDt(gain->dataType()) &&
+                    gain->rankOf() == 1 && gain->sizeAt(0) == in0->sizeAt(-1))) &&
+                  (slot.wiring.numInputs < 3 ||
                    (bias != nullptr && !bias->isEmpty() && isNativeFloatDt(bias->dataType()) &&
                     bias->rankOf() == 1 && bias->sizeAt(0) == in0->sizeAt(-1)))) {
                 const std::vector<LongType> axis = {in0->rankOf() - 1};
@@ -15471,17 +15473,19 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 #if NOT_EXCLUDED(OP_fused_layer_norm)
       if (outArr != nullptr && c0 == 'f' && slot.wiring.numOutputs == 1 &&
           slot.ident.opName == "fused_layer_norm" &&
-          (slot.wiring.numInputs == 2 || slot.wiring.numInputs == 3)) {
+          (slot.wiring.numInputs >= 1 && slot.wiring.numInputs <= 3)) {
         NDArray* in0 = resolveSlotInput(0);
-        NDArray* gain = resolveSlotInput(1);
+        NDArray* gain = (slot.wiring.numInputs >= 2) ? resolveSlotInput(1) : nullptr;
         NDArray* bias = (slot.wiring.numInputs == 3) ? resolveSlotInput(2) : nullptr;
         const double eps = (slot.args.numTArgs > 0 && slot.args.tArgs != nullptr) ? slot.args.tArgs[0] : 1e-5;
-        if (in0 != nullptr && gain != nullptr && !in0->isEmpty() && !gain->isEmpty() &&
+        if (in0 != nullptr && !in0->isEmpty() &&
             in0->rankOf() >= 1 && isNativeFloatDt(in0->dataType()) &&
             outArr->dataType() == in0->dataType() && outArr->isSameShape(in0) &&
-            isNativeFloatDt(gain->dataType()) && gain->rankOf() == 1 && gain->sizeAt(0) == in0->sizeAt(-1) &&
             eps >= 0.0 && std::isfinite(eps) &&
-            (slot.wiring.numInputs == 2 ||
+            (slot.wiring.numInputs < 2 ||
+             (gain != nullptr && !gain->isEmpty() && isNativeFloatDt(gain->dataType()) &&
+              gain->rankOf() == 1 && gain->sizeAt(0) == in0->sizeAt(-1))) &&
+            (slot.wiring.numInputs < 3 ||
              (bias != nullptr && !bias->isEmpty() && isNativeFloatDt(bias->dataType()) &&
               bias->rankOf() == 1 && bias->sizeAt(0) == in0->sizeAt(-1)))) {
           const std::vector<LongType> axis = {in0->rankOf() - 1};

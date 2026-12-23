@@ -125,7 +125,7 @@ static bool fusedLayerNormFloating(DataType type) {
     return type == HALF || type == BFLOAT16 || type == FLOAT32 || type == DOUBLE;
 }
 
-// The input is normalized over its last axis; gain and the optional bias are
+// The input is normalized over its last axis; optional gain and bias are
 // floating vectors of that length, each in its own dtype.
 static void validateFusedLayerNormShapes(const char* opName, const LongType* x, const LongType* gain,
                                          const LongType* bias, double epsilon) {
@@ -133,9 +133,11 @@ static void validateFusedLayerNormShapes(const char* opName, const LongType* x, 
                  "%s: input must have rank >= 1 and HALF/BFLOAT16/FLOAT/DOUBLE dtype", opName);
     REQUIRE_TRUE(std::isfinite(epsilon) && epsilon >= 0, 0, "%s: epsilon must be finite and nonnegative", opName);
     const LongType rowLen = shape::sizeAt(x, shape::rank(x) - 1);
-    REQUIRE_TRUE(shape::rank(gain) == 1 && fusedLayerNormFloating(ArrayOptions::dataType(gain)) &&
-                     shape::sizeAt(gain, 0) == rowLen, 0,
-                 "%s: gain must be a floating rank-1 vector of the last input dimension", opName);
+    if (gain != nullptr) {
+        REQUIRE_TRUE(shape::rank(gain) == 1 && fusedLayerNormFloating(ArrayOptions::dataType(gain)) &&
+                         shape::sizeAt(gain, 0) == rowLen, 0,
+                     "%s: gain must be a floating rank-1 vector of the last input dimension", opName);
+    }
     if (bias != nullptr) {
         REQUIRE_TRUE(shape::rank(bias) == 1 && fusedLayerNormFloating(ArrayOptions::dataType(bias)) &&
                          shape::sizeAt(bias, 0) == rowLen, 0,
@@ -150,16 +152,18 @@ static LongType* fusedLayerNormOutputShape(LongType* like) {
         shape::isEmptyConst(like) ? ARRAY_EMPTY : 0);
 }
 
-CUSTOM_OP_IMPL(fused_layer_norm, 2, 1, false, 0, 0) {
+CUSTOM_OP_IMPL(fused_layer_norm, 1, 1, false, 0, 0) {
     auto input = INPUT_VARIABLE(0);
-    auto gain = INPUT_VARIABLE(1);
+    NDArray* gain = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
     NDArray* bias = block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;
     auto output = OUTPUT_VARIABLE(0);
 
     const double epsilon = block.numT() > 0 ? T_ARG(0) : 1e-5;
 
-    REQUIRE_TRUE(block.width() <= 3, 0, "fused_layer_norm: expected input, gain and optional bias");
-    validateFusedLayerNormShapes("fused_layer_norm", input->shapeInfo(), gain->shapeInfo(),
+    REQUIRE_TRUE(block.width() >= 1 && block.width() <= 3, 0,
+                 "fused_layer_norm: expected input, optional gain and optional bias");
+    validateFusedLayerNormShapes("fused_layer_norm", input->shapeInfo(),
+                                 gain != nullptr ? gain->shapeInfo() : nullptr,
                                  bias != nullptr ? bias->shapeInfo() : nullptr, epsilon);
     REQUIRE_TRUE(fusedLayerNormFloating(output->dataType()) && output->isSameShape(input), 0,
                  "fused_layer_norm: output must be a floating array of the input's shape");
@@ -175,9 +179,10 @@ CUSTOM_OP_IMPL(fused_layer_norm, 2, 1, false, 0, 0) {
 
 DECLARE_SHAPE_FN(fused_layer_norm) {
     auto inShape = inputShape->at(0);
-    REQUIRE_TRUE(inputShape->size() == 2 || inputShape->size() == 3, 0,
-                 "fused_layer_norm: expected input, gain and optional bias");
-    validateFusedLayerNormShapes("fused_layer_norm", inShape, inputShape->at(1),
+    REQUIRE_TRUE(inputShape->size() >= 1 && inputShape->size() <= 3, 0,
+                 "fused_layer_norm: expected input, optional gain and optional bias");
+    validateFusedLayerNormShapes("fused_layer_norm", inShape,
+                                 inputShape->size() > 1 ? inputShape->at(1) : nullptr,
                                  inputShape->size() > 2 ? inputShape->at(2) : nullptr,
                                  block.numT() > 0 ? T_ARG(0) : 1e-5);
     return SHAPELIST(fusedLayerNormOutputShape(inShape));

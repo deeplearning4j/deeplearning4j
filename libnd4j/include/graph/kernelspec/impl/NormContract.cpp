@@ -185,6 +185,7 @@ NormProgram fusedLayerNormProgram(int numParams) {
   program.epilogue = exprGraphOf([numParams](ExprGraph& g) {
     const ExprGraphLane lane{g};
     auto normalized = layerNormNormalized(lane, g.input(0), g.input(1), g.input(2));
+    if (numParams == 0) return normalized;
     if (numParams < 2) return layerNormScale(lane, normalized, g.input(3));
     return layerNormScaleShift(lane, normalized, g.input(3), g.input(4));
   });
@@ -968,13 +969,13 @@ int normExpansionMinParams(NormExpansion e) {
     case NormExpansion::L2_NORMALIZE:
     case NormExpansion::LRN:
     case NormExpansion::RMS_NORM:
+    case NormExpansion::FUSED_LAYER_NORM:
     case NormExpansion::ADJUST_CONTRAST:
     case NormExpansion::ADJUST_CONTRAST_V2: return 0;
     case NormExpansion::LAYER_NORM:
     case NormExpansion::LRN_BP:
     case NormExpansion::DISTILLATION_KL:
-    case NormExpansion::DISTILLATION_KL_BP:
-    case NormExpansion::FUSED_LAYER_NORM: return 1;
+    case NormExpansion::DISTILLATION_KL_BP: return 1;
     case NormExpansion::SKIP_RMS_NORM:
     case NormExpansion::LAYER_NORM_BP:
     case NormExpansion::FUSED_LAYER_NORM_BP: return 2;
@@ -1823,8 +1824,8 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     case NormExpansion::FUSED_LAYER_NORM:
     case NormExpansion::RMS_NORM: {
       const bool layer = row->normExpansion == NormExpansion::FUSED_LAYER_NORM;
-      if (layer ? n != 2 && n != 3 : n > 2)
-        return reject(row->name + (layer ? " takes the input, a gain and an optional bias"
+      if (layer ? (n < 1 || n > 3) : n > 2)
+        return reject(row->name + (layer ? " takes the input, an optional gain and an optional bias"
                                          : " takes the input and an optional gamma"));
       c.axes.push_back(rank - 1);
       for (int k = 1; k < n && why.empty(); k++) why = param(k - 1, rank - 1, false);

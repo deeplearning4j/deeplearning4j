@@ -1137,13 +1137,14 @@ void registerAll() {
 #endif
 
 #if NOT_EXCLUDED(OP_fused_layer_norm)
-  // fused_llm_ops.cpp:144,124-129: 2 inputs min -- x rank>=1, gain rank1 of
-  // length x's last dim (optional bias, same shape, omitted here).
+  // fused_llm_ops.cpp:153,128-144: 1 input min -- x rank>=1, optional gain rank1 of
+  // length x's last dim, optional bias of same shape.
   require(KernelSpecBuilder("fused_layer_norm")
               .category(KernelCategory::NORMALIZATION)
               .traits(OP_TRAIT_NORMALIZATION | OP_TRAIT_FULLY_WRITING)
-              .inputs(2)
-              .sampleInputShapes({{4, 8}, {8}})
+              .inputs(1)
+              .sampleInputShapes({{4, 8}})
+              .alternativeSampleInputShapes({{4, 8}, {8}})
               .normExpansion(NormExpansion::FUSED_LAYER_NORM)
               .reduceBlock(layerNormRowBlock())
               .registerSpec(&err));

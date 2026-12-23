@@ -48,8 +48,22 @@ public class FusedLayerNorm extends DynamicCustomOp {
 
     private double epsilon = 1e-5;
 
+    private static SDVariable[] buildArgs(SDVariable input, SDVariable gain, SDVariable bias) {
+        if (gain == null) {
+            return new SDVariable[]{input};
+        }
+        return bias != null ? new SDVariable[]{input, gain, bias} : new SDVariable[]{input, gain};
+    }
+
+    private static INDArray[] buildArrays(INDArray input, INDArray gain, INDArray bias) {
+        if (gain == null) {
+            return new INDArray[]{input};
+        }
+        return bias != null ? new INDArray[]{input, gain, bias} : new INDArray[]{input, gain};
+    }
+
     public FusedLayerNorm(SameDiff sameDiff, SDVariable input, SDVariable gain, SDVariable bias, double epsilon) {
-        super(null, sameDiff, bias != null ? new SDVariable[]{input, gain, bias} : new SDVariable[]{input, gain}, false);
+        super(null, sameDiff, buildArgs(input, gain, bias), false);
         this.epsilon = epsilon;
         addTArgument(epsilon);
     }
@@ -58,12 +72,20 @@ public class FusedLayerNorm extends DynamicCustomOp {
         this(sameDiff, input, gain, null, epsilon);
     }
 
+    public FusedLayerNorm(SameDiff sameDiff, SDVariable input, double epsilon) {
+        this(sameDiff, input, null, null, epsilon);
+    }
+
     public FusedLayerNorm(INDArray input, INDArray gain, INDArray bias, double epsilon) {
         this(input, gain, bias, null, epsilon);
     }
 
+    public FusedLayerNorm(INDArray input, double epsilon) {
+        this(input, null, null, null, epsilon);
+    }
+
     public FusedLayerNorm(INDArray input, INDArray gain, INDArray bias, INDArray output, double epsilon) {
-        super(bias != null ? new INDArray[]{input, gain, bias} : new INDArray[]{input, gain},
+        super(buildArrays(input, gain, bias),
               output != null ? new INDArray[]{output} : null);
         this.epsilon = epsilon;
         addTArgument(epsilon);

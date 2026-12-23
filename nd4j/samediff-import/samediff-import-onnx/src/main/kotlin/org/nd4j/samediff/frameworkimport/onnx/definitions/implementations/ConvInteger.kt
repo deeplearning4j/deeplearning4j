@@ -104,7 +104,8 @@ class ConvInteger : PreImportHook {
             val kW = if (kernelShape.isNotEmpty()) kernelShape[0] else wShape?.get(2)?.toInt() ?: 1
 
             var xIn = xFloat
-            if (!isSame && (pLeft > 0 || pRight > 0)) {
+            val explicitAsym = !isSame && (pLeft != pRight)
+            if (explicitAsym) {
                 val padSpec = sd.constant(Nd4j.createFromArray(
                     0L, 0L, 0L, 0L, pLeft.toLong(), pRight.toLong()
                 ).reshape(3, 2))
@@ -115,7 +116,7 @@ class ConvInteger : PreImportHook {
             val config = Conv1DConfig.builder()
                 .k(kW.toLong())
                 .s(strides.getOrElse(0) { 1 }.toLong())
-                .p(0L)
+                .p(if (isSame || explicitAsym) 0L else pLeft.toLong())
                 .d(dilations.getOrElse(0) { 1 }.toLong())
                 .paddingMode(paddingMode)
                 .dataFormat("NCW")

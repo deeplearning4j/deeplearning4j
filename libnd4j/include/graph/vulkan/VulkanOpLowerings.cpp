@@ -16790,7 +16790,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicNorm(const kernelspec::RowDispatch& d,
       !c.paramOutSlots.empty() || c.scalars.empty()) {
     return false;
   }
-  if (isLayerNorm && (c.params.empty() || c.params.size() > 2 || c.hiddenSlot >= 0)) return false;
+  if (isLayerNorm && (c.params.size() > 2 || c.hiddenSlot >= 0)) return false;
   if (isRms && (c.params.size() > 1 || c.hiddenSlot >= 0)) return false;
   if (isSkip && (c.params.size() < 2 || c.params.size() > 3)) return false;
   const int xIdx = kernelspec::dispatchInputOf(d, c.dataSrc);

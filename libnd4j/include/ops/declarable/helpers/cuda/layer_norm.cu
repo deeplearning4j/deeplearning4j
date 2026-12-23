@@ -243,13 +243,20 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
       auto writeNorm = [&](LongType i, AccT v) {
         if constexpr (STORED) {
           const AccT quotient = kernelspec::layerNormStoredQuotient(storedLane, v, meanVal, scaleVal);
-          const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
-          const AccT value =
-              bias != nullptr
-                  ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g,
-                                                          layerNormParam<AccT>(bias, biasDtype, i * bs))
-                  : kernelspec::layerNormStoredScale(storedLane, quotient, g);
-          outputRow[i * zs] = static_cast<Z>(value);
+          if (gain == nullptr) {
+            outputRow[i * zs] = static_cast<Z>(quotient);
+          } else {
+            const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+            const AccT value =
+                bias != nullptr
+                    ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g,
+                                                            layerNormParam<AccT>(bias, biasDtype, i * bs))
+                    : kernelspec::layerNormStoredScale(storedLane, quotient, g);
+            outputRow[i * zs] = static_cast<Z>(value);
+          }
+        } else if (gain == nullptr) {
+          const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
+          outputRow[i * zs] = static_cast<Z>(normalized);
         } else if (bias != nullptr) {
           const AccT normalized = kernelspec::layerNormNormalized(lane, v, meanVal, scaleVal);
           const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
@@ -296,13 +303,22 @@ static SD_KERNEL __launch_bounds__(LAYER_NORM_MAX_ROW_THREADS) void layerNormKer
       for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
         const AccT quotient =
             kernelspec::layerNormStoredQuotient(storedLane, static_cast<AccT>(inputRow[i * xs]), mean, scale);
-        const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
-        const AccT value =
-            bias != nullptr
-                ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g,
-                                                        layerNormParam<AccT>(bias, biasDtype, i * bs))
-                : kernelspec::layerNormStoredScale(storedLane, quotient, g);
-        outputRow[i * zs] = static_cast<Z>(value);
+        if (gain == nullptr) {
+          outputRow[i * zs] = static_cast<Z>(quotient);
+        } else {
+          const AccT g = layerNormParam<AccT>(gain, gainDtype, i * gs);
+          const AccT value =
+              bias != nullptr
+                  ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, g,
+                                                          layerNormParam<AccT>(bias, biasDtype, i * bs))
+                  : kernelspec::layerNormStoredScale(storedLane, quotient, g);
+          outputRow[i * zs] = static_cast<Z>(value);
+        }
+      }
+    } else if (gain == nullptr) {
+      for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+        const AccT normalized = kernelspec::layerNormNormalized(lane, static_cast<AccT>(inputRow[i * xs]), mean, scale);
+        outputRow[i * zs] = static_cast<Z>(normalized);
       }
     } else if (bias != nullptr) {
       for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
@@ -638,11 +654,13 @@ static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArra
   auto* stream = context->getCudaStream();
   const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
   const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
-  const LongType gs = gain->strideAt(0);
+  const LongType gs = gain != nullptr ? gain->strideAt(0) : 1;
   const LongType bs = bias != nullptr ? bias->strideAt(0) : 1;
   const bool sameParamDtype =
-      (gain->dataType() == input->dataType()) && (bias == nullptr || bias->dataType() == input->dataType());
-  if (xDenseC && zDenseC && gs == 1 && bs == 1 && sameParamDtype && rowLen <= static_cast<LongType>(threads)) {
+      (gain != nullptr && gain->dataType() == input->dataType()) &&
+      (bias == nullptr || bias->dataType() == input->dataType());
+  if (xDenseC && zDenseC && gain != nullptr && gs == 1 && bs == 1 && sameParamDtype &&
+      rowLen <= static_cast<LongType>(threads)) {
     const unsigned int blocks = layerNormRowBlocks(numRows, limits);
     const auto* xPtr = static_cast<const T*>(input->specialBuffer());
     const auto* gPtr = static_cast<const T*>(gain->specialBuffer());
@@ -670,12 +688,14 @@ static void launchLayerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArra
     return;
   }
   auto kernel = value == LayerNormValue::STORED ? layerNormKernel<T, Z, true> : layerNormKernel<T, Z, false>;
+  const int fallbackDtype = static_cast<int>(input->dataType());
   kernel<<<layerNormRowBlocks(numRows, limits), threads, shared, *stream>>>(
-      static_cast<const T*>(input->specialBuffer()), gain->specialBuffer(),
+      static_cast<const T*>(input->specialBuffer()),
+      gain != nullptr ? gain->specialBuffer() : nullptr,
       bias != nullptr ? bias->specialBuffer() : nullptr, static_cast<Z*>(output->specialBuffer()),
       input->specialShapeInfo(), output->specialShapeInfo(), gs,
-      bs, static_cast<int>(gain->dataType()),
-      bias != nullptr ? static_cast<int>(bias->dataType()) : static_cast<int>(gain->dataType()),
+      bs, gain != nullptr ? static_cast<int>(gain->dataType()) : fallbackDtype,
+      bias != nullptr ? static_cast<int>(bias->dataType()) : fallbackDtype,
       numRows, rowLen, static_cast<AccT>(epsilon), xDenseC, zDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("layerNormKernel failed");
 }

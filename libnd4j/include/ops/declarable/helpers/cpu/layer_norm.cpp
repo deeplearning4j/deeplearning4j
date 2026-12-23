@@ -247,10 +247,12 @@ static __attribute__((target("avx2,f16c"))) void layerNormFusedStoreAvx2_(
   LongType i = 0;
   for (; i + 8 <= rowLen; i += 8) {
     __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xF32 + i), vMean);
-    __m256 norm = _mm256_mul_ps(dev, vInvStd);
-    asm("" : "+x"(norm));
-    __m256 out = _mm256_mul_ps(norm, _mm256_loadu_ps(gF32 + i));
+    __m256 out = _mm256_mul_ps(dev, vInvStd);
     asm("" : "+x"(out));
+    if (gF32 != nullptr) {
+      out = _mm256_mul_ps(out, _mm256_loadu_ps(gF32 + i));
+      asm("" : "+x"(out));
+    }
     if (bF32 != nullptr) {
       out = _mm256_add_ps(out, _mm256_loadu_ps(bF32 + i));
       asm("" : "+x"(out));
@@ -269,8 +271,10 @@ static __attribute__((target("avx2,f16c"))) void layerNormFusedStoreAvx2_(
   for (; i < rowLen; ++i) {
     float val = (xF32[i] - mean) * invStd;
     asm("" : "+x"(val));
-    val = val * gF32[i];
-    asm("" : "+x"(val));
+    if (gF32 != nullptr) {
+      val = val * gF32[i];
+      asm("" : "+x"(val));
+    }
     if (bF32 != nullptr) {
       val = val + bF32[i];
       asm("" : "+x"(val));
@@ -421,10 +425,12 @@ static void layerNormFusedStoreNeon_(const float* xF32, const float* gF32, const
   LongType i = 0;
   for (; i + 4 <= rowLen; i += 4) {
     float32x4_t dev = vsubq_f32(vld1q_f32(xF32 + i), vMean);
-    float32x4_t norm = vmulq_f32(dev, vInvStd);
-    asm("" : "+w"(norm));
-    float32x4_t out = vmulq_f32(norm, vld1q_f32(gF32 + i));
+    float32x4_t out = vmulq_f32(dev, vInvStd);
     asm("" : "+w"(out));
+    if (gF32 != nullptr) {
+      out = vmulq_f32(out, vld1q_f32(gF32 + i));
+      asm("" : "+w"(out));
+    }
     if (bF32 != nullptr) {
       out = vaddq_f32(out, vld1q_f32(bF32 + i));
       asm("" : "+w"(out));
@@ -440,8 +446,10 @@ static void layerNormFusedStoreNeon_(const float* xF32, const float* gF32, const
   for (; i < rowLen; ++i) {
     float val = (xF32[i] - mean) * invStd;
     asm("" : "+w"(val));
-    val = val * gF32[i];
-    asm("" : "+w"(val));
+    if (gF32 != nullptr) {
+      val = val * gF32[i];
+      asm("" : "+w"(val));
+    }
     if (bF32 != nullptr) {
       val = val + bF32[i];
       asm("" : "+w"(val));
@@ -548,14 +556,15 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
   static const bool hasAvx2F16c = __builtin_cpu_supports("avx2") && cpuSupportsF16c();
   const bool useAvx2 = std::is_same<AccT, float>::value && hasAvx2F16c && zs == 1 && rowLen <= 8192 &&
-                       gF32 != nullptr &&
-                       (value == LayerNormValue::FUSED || (std::is_same<T, float>::value && std::is_same<Z, float>::value));
+                       (value == LayerNormValue::FUSED ||
+                        (gF32 != nullptr && std::is_same<T, float>::value && std::is_same<Z, float>::value));
 #else
   const bool useAvx2 = false;
 #endif
 #if defined(__aarch64__)
-  const bool useNeon = std::is_same<AccT, float>::value && zs == 1 && rowLen <= 8192 && gF32 != nullptr &&
-                       (value == LayerNormValue::FUSED || (std::is_same<T, float>::value && std::is_same<Z, float>::value));
+  const bool useNeon = std::is_same<AccT, float>::value && zs == 1 && rowLen <= 8192 &&
+                       (value == LayerNormValue::FUSED ||
+                        (gF32 != nullptr && std::is_same<T, float>::value && std::is_same<Z, float>::value));
 #else
   const bool useNeon = false;
 #endif
@@ -661,6 +670,7 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
       (void)useAvx2;
       (void)useNeon;
       // Element i is read before it is written, so output may alias input.
+      const bool hasGain = (g != nullptr || gF32 != nullptr);
       auto readG = [&](LongType i) -> AccT { return g != nullptr ? static_cast<AccT>(g[i]) : static_cast<AccT>(gF32[i]); };
       auto readB = [&](LongType i) -> AccT { return b != nullptr ? static_cast<AccT>(b[i]) : static_cast<AccT>(bF32[i]); };
       const bool hasBias = (b != nullptr || bF32 != nullptr);
@@ -673,8 +683,9 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
           const AccT quotient =
               kernelspec::layerNormStoredQuotient(storedLane, static_cast<AccT>(xRow[i * xs]), mean, stdev);
           zRow[i * zs] = static_cast<Z>(
-              hasBias ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, readG(i), readB(i))
-                      : kernelspec::layerNormStoredScale(storedLane, quotient, readG(i)));
+              !hasGain ? quotient
+                       : (hasBias ? kernelspec::layerNormStoredScaleShift(storedLane, quotient, readG(i), readB(i))
+                                  : kernelspec::layerNormStoredScale(storedLane, quotient, readG(i))));
         }
         continue;
       }
@@ -683,8 +694,9 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
       for (LongType i = 0; i < rowLen; ++i) {
         const AccT normalized = kernelspec::layerNormNormalized(lane, static_cast<AccT>(xRow[i * xs]), mean, invStd);
         zRow[i * zs] = static_cast<Z>(
-            hasBias ? kernelspec::layerNormScaleShift(lane, normalized, readG(i), readB(i))
-                    : kernelspec::layerNormScale(lane, normalized, readG(i)));
+            !hasGain ? normalized
+                     : (hasBias ? kernelspec::layerNormScaleShift(lane, normalized, readG(i), readB(i))
+                                : kernelspec::layerNormScale(lane, normalized, readG(i))));
       }
     }
   };
@@ -733,11 +745,13 @@ void layerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, co
 
   NDArray::preparePrimaryUse({output}, {input, gain, bias});
   if (input->dataType() == DataType::DOUBLE) {
-    const std::vector<double> gainValues = layerNormWidenParam(gain);
+    std::vector<double> gainValues;
+    if (gain != nullptr) gainValues = layerNormWidenParam(gain);
     std::vector<double> biasValues;
     if (bias != nullptr) biasValues = layerNormWidenParam(bias);
     BUILD_DOUBLE_SELECTOR(input->dataType(), output->dataType(), layerNorm_,
-                          (input, gainValues.data(), bias != nullptr ? biasValues.data() : nullptr, nullptr, nullptr,
+                          (input, gain != nullptr ? gainValues.data() : nullptr,
+                           bias != nullptr ? biasValues.data() : nullptr, nullptr, nullptr,
                            output, epsilon, value),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   } else {
@@ -746,12 +760,14 @@ void layerNorm(NDArray* input, NDArray* gain, NDArray* bias, NDArray* output, co
     std::vector<float> gHeap;
     std::vector<float> bHeap;
     const float* gF32 = nullptr;
-    if (gain->dataType() == DataType::FLOAT32 && gain->strideAt(0) == 1) {
-      gF32 = gain->bufferAsT<float>();
-    } else {
-      float* dst = (rowLen <= 8192) ? gStack : (gHeap.resize(static_cast<size_t>(rowLen)), gHeap.data());
-      BUILD_SINGLE_SELECTOR(gain->dataType(), layerNormWidenParamF32_, (gain, dst), SD_FLOAT_TYPES);
-      gF32 = dst;
+    if (gain != nullptr) {
+      if (gain->dataType() == DataType::FLOAT32 && gain->strideAt(0) == 1) {
+        gF32 = gain->bufferAsT<float>();
+      } else {
+        float* dst = (rowLen <= 8192) ? gStack : (gHeap.resize(static_cast<size_t>(rowLen)), gHeap.data());
+        BUILD_SINGLE_SELECTOR(gain->dataType(), layerNormWidenParamF32_, (gain, dst), SD_FLOAT_TYPES);
+        gF32 = dst;
+      }
     }
     const float* bF32 = nullptr;
     if (bias != nullptr) {
