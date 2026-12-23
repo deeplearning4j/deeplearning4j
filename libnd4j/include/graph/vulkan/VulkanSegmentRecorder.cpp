@@ -1890,24 +1890,32 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
     if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
     const bool narrowSubgroup =
-        dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16;
+        (dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16) ||
+        (!dispatch.slot.device.subgroups && dispatch.slot.device.subgroupSize == 0);
     const bool wideOk =
         !narrowSubgroup && (dispatch.slot.device.maxWorkgroupSize == 0 || dispatch.slot.device.maxWorkgroupSize >= 256);
     LongType cMVal = 16, cKVal = 16, cNVal = 16;
     if (wideOk) {
       cKVal = 32;
-      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 32) {
-        cMVal = 64;
-        cNVal = 512;
-      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 32) {
+      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 96) {
+        cMVal = 128;
+        cNVal = 768;
+      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 96) {
         cMVal = 16;
-        cNVal = 2048;
-      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 32) {
+        cNVal = 6144;
+      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 96) {
         cMVal = 16;
-        cNVal = 1024;
-      } else {
+        cNVal = 3072;
+      } else if (((a.m + 15) / 16) * ((a.n + 15) / 16) >= 96) {
+        cMVal = 16;
+        cNVal = 1536;
+      } else if (a.n >= 16) {
         cMVal = 16;
         cNVal = 64;
+      } else {
+        cMVal = 16;
+        cKVal = 16;
+        cNVal = 8;
       }
     }
     auto setDense = [](kernelspec::SlotOperand& op, std::vector<LongType> shape) {
@@ -2832,24 +2840,32 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
     }
     if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
     const bool narrowSubgroup =
-        mm.slot.device.subgroupSize > 0 && mm.slot.device.subgroupSize <= 16;
+        (mm.slot.device.subgroupSize > 0 && mm.slot.device.subgroupSize <= 16) ||
+        (!mm.slot.device.subgroups && mm.slot.device.subgroupSize == 0);
     const bool wideOk =
         !narrowSubgroup && (mm.slot.device.maxWorkgroupSize == 0 || mm.slot.device.maxWorkgroupSize >= 256);
     LongType cMVal = 16, cKVal = 16, cNVal = 16;
     if (wideOk) {
       cKVal = 32;
-      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 32) {
-        cMVal = 64;
-        cNVal = 512;
-      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 32) {
+      if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 96) {
+        cMVal = 128;
+        cNVal = 768;
+      } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 96) {
         cMVal = 16;
-        cNVal = 2048;
-      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 32) {
+        cNVal = 6144;
+      } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 96) {
         cMVal = 16;
-        cNVal = 1024;
-      } else {
+        cNVal = 3072;
+      } else if (((a.m + 15) / 16) * ((a.n + 15) / 16) >= 96) {
+        cMVal = 16;
+        cNVal = 1536;
+      } else if (a.n >= 16) {
         cMVal = 16;
         cNVal = 64;
+      } else {
+        cMVal = 16;
+        cKVal = 16;
+        cNVal = 8;
       }
     }
     auto setDense = [](kernelspec::SlotOperand& op, std::vector<LongType> shape) {
