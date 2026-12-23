@@ -548,13 +548,13 @@ endif()
 if(NOT SD_SANITIZE AND NOT DEFINED CMAKE_JOB_POOL_COMPILE)
     cmake_host_system_information(RESULT TOTAL_MEMORY_MB QUERY TOTAL_PHYSICAL_MEMORY)
     # Conservative estimate: each template instantiation compilation uses ~3GB peak on Linux/macOS.
-    # On Windows CUDA, all 13 double-template .cu TUs (NDArray_tile/repeat, assign, addBias,
-    # image_resize, prefix, where, tileKernel, fused_qk_norm_rope, one_hot, sequence_mask,
-    # transforms, vision_embedding_merge) were trimmed ~8x, so 5GB/job allows 2 concurrent .cu
-    # compiles on 16GB runners while .cpp TUs use light_compile (full NPROC) via Ninja fixup.
+    # On Windows CUDA, MSVC cl.exe (/Zc:preprocessor + nvcc) on double-selector .cu TUs
+    # (NativeOpExecutioner_*, NativeOps_sort_by_*) peaks high enough that 2 concurrent .cu compiles
+    # on 16GB runners trigger fatal error C1060; reserve 10GB/job so 16GB runners serialize .cu
+    # (heavy_compile=1) while .cpp TUs still run at full NPROC in light_compile via Ninja fixup.
     # Reserve 4GB for system + linker.
     if(WIN32 AND SD_CUDA)
-        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 5000")
+        math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 10000")
         if(AVAILABLE_FOR_COMPILE LESS 1)
             set(AVAILABLE_FOR_COMPILE 1)
         endif()

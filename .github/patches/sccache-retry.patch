@@ -204,7 +204,7 @@
 +                        Ok::<_, Error>((marker, out))
 +                    }),
 +                )
-+                .buffered(4)
++                .buffered(if cfg!(windows) { 1 } else { 4 })
 +                .try_collect()
 +                .await?;
 +
@@ -212,7 +212,7 @@
 +                let mut status = None;
 +                let mut stderr = Vec::new();
 +                for (idx, (marker, out)) in results.into_iter().enumerate() {
-+                    if idx == 0 {
++                    if idx == 0 || (!out.status.success() && status.as_ref().map_or(true, |s| s.success())) {
 +                        status = Some(out.status);
 +                        stderr = out.stderr;
 +                    }

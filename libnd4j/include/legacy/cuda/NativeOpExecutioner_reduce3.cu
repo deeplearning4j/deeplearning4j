@@ -37,7 +37,7 @@ void launchReduce3Scalar(sd::DataType xType, sd::DataType zType, dim3 launchDims
   BUILD_DOUBLE_SELECTOR(xType, zType, functions::reduce3::Reduce3,
                         ::execScalar(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, extraParams, dZ,
                                      dZShapeInfo, allocationPointer, reductionPointer, nullptr),
-                        SD_COMMON_TYPES, SD_COMMON_TYPES);
+                        SD_COMMON_TYPES, SD_FLOAT_TYPES);
 }
 
 void launchReduce3Exec(sd::DataType xType, sd::DataType zType, dim3 launchDims, cudaStream_t* stream, int opNum,
@@ -50,7 +50,7 @@ void launchReduce3Exec(sd::DataType xType, sd::DataType zType, dim3 launchDims, 
       xType, zType, functions::reduce3::Reduce3,
       ::exec(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, extraParamsVals, dZ, dZShapeInfo, dimension,
              dimensionLength, 1, allocationPointer, xTadShapeInfo, xTadOffsets, yTadShapeInfo, yTadOffsets),
-      SD_COMMON_TYPES, SD_COMMON_TYPES);
+      SD_COMMON_TYPES, SD_FLOAT_TYPES);
 }
 
 }  // namespace

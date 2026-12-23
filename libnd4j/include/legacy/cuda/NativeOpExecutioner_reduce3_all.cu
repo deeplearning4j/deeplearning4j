@@ -60,7 +60,7 @@ void NativeOpExecutioner::execReduce3All(sd::LaunchContext* lc, int opNum, const
       xType, zType, functions::reduce3::Reduce3,
       ::execAll(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, extraParamsVals, dZ, dZShapeInfo,
                 dimension, dimensionLength, 1, allocationPointer, xTadShapeInfo, xOffsets, yTadShapeInfo, yOffsets),
-      SD_COMMON_TYPES, SD_COMMON_TYPES);
+      SD_COMMON_TYPES, SD_FLOAT_TYPES);
 
   // Non-blocking launch check: nothing on the host reads dZ here (results reach the host through
   // DataBuffer::syncToPrimary), so a stream sync would only stall the pipeline. Capture-aware.
