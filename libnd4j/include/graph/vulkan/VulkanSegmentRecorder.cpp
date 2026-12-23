@@ -2250,10 +2250,17 @@ bool canonicalizeRuntimeExtentsCarrier(
         !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
         origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 96;
+    const LongType tiles32x64 =
+        (origBatch > 0 && origYChannels >= 32 && origOutW >= 64)
+            ? (origBatch * ((origYChannels + 31) / 32) * ((origOutW + 63) / 64))
+            : 0;
+    // Wave 87: Avoid the 1.01-1.74 wave-tail deadzone (129..223 tiles on 128-SM GPUs, e.g. Kokoro
+    // vocoder oC=256/oW=1260 and oC=512/oW=630 with 160 tiles = 128 + 32 idle-tail): route those
+    // to 32x32x16 (320 tiles -> 25% less bottleneck-SM work & 2x higher occupancy) while keeping
+    // 32x64x16 for full single-wave (96..128) and >=2-wave (>=224, e.g. Piper oC=32/oW=25000+) shapes.
     const bool useWideMidConv1dTile =
         !useBigConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
-        canonicalizeChannels && origBatch > 0 && origYChannels >= 32 && origOutW >= 64 &&
-        origBatch * ((origYChannels + 31) / 32) * ((origOutW + 63) / 64) >= 96;
+        canonicalizeChannels && ((tiles32x64 >= 96 && tiles32x64 <= 128) || tiles32x64 >= 224);
     const bool useMid32Conv1dTile =
         !useBigConv1dTile && !useWideMidConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise &&
         spatial == 1 && c.stride[0] >= 1 && canonicalizeChannels && origBatch > 0 && origYChannels >= 32 &&
