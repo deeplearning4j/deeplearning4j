@@ -927,6 +927,14 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
                     val dt = outputDataTypes[i]
                     val varName = node.outputAt(i)
 
+                    // If an earlier PreImportHook created an auto-named internal intermediate (e.g. add_125)
+                    // that collides with this IR node's output tensor name, vacate the internal variable first
+                    // so we do not reuse its consumer edges and create a cycle in the DAG.
+                    val preExisting = sd.variables[varName]
+                    if (preExisting != null && preExisting.outputOfOp != null && preExisting.outputOfOp != nodeName) {
+                        org.nd4j.samediff.frameworkimport.hooks.PreImportHook.vacateVariableNameCollision(sd, varName)
+                    }
+
                     outSDVars[i] = if(sd.hasVariable(varName)) {
                         sd.getVariable(varName)
                     } else {

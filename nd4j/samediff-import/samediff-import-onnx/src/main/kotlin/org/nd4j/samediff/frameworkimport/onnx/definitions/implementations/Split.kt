@@ -78,14 +78,10 @@ class Split : PreImportHook  {
             val splitOutput = sd.splitV(outputNames.toTypedArray(),inputVariable,splitConst,numSplits.size,splitDim.toInt())
             return retOutput(splitOutput)
         } else {
-            // No split sizes given - split evenly based on number of outputs
+            // No split sizes given - split evenly into numOutputs parts along splitDim
             val numOutputs = outputNames.size
-            // Create equal split sizes array
-            val splitSizes = sd.constant(Nd4j.ones(DataType.INT64, numOutputs.toLong()))
-            val splitOutput = sd.splitV(outputNames.toTypedArray(), inputVariable, splitSizes, numOutputs, splitDim.toInt())
-            val retMap = mutableMapOf<String,List<SDVariable>>()
-            splitOutput.toList().forEach { retMap[it.name()] = listOf(it) }
-            return retMap
+            val splitOutput = sd.split(outputNames.toTypedArray(), inputVariable, numOutputs, splitDim.toInt())
+            return retOutput(splitOutput)
         }
     }
 

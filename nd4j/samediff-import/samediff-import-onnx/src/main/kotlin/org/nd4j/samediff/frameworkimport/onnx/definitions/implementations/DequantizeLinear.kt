@@ -57,10 +57,10 @@ class DequantizeLinear : PreImportHook {
 
         val computeType = if (rawScale.dataType().isFPType()) rawScale.dataType() else DataType.FLOAT
         val xFloat = x.castTo(computeType)
-        val scale = QuantizeLinear.alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis)
+        val scale = QuantizeLinear.alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis, rawScale)
 
         val output = if (rawZeroPoint != null) {
-            val zp = QuantizeLinear.alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis)
+            val zp = QuantizeLinear.alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis, rawZeroPoint)
             val shifted = sd.math.sub("${opName}_shift", xFloat, zp)
             sd.math.mul(outputNames[0], shifted, scale)
         } else {

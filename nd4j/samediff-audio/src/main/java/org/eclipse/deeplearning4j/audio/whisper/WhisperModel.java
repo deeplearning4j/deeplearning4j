@@ -496,11 +496,13 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
         // Step 5: Decode. The encoder output feeds the decoder's cross-attention
         // input (encoder_hidden_states) — supplied per-call via DecodeOptions; the
         // ioConfig above only declares the input NAME.
-        log.debug("Running Whisper decoder via GenerationPipeline (encoder-decoder mode)...");
+        int maxTargetPos = config != null && config.getMaxTargetPositions() > 0 ? config.getMaxTargetPositions() : 448;
+        int effectiveMaxTokens = Math.min(maxTokens, Math.max(1, maxTargetPos - promptTokens.length));
+        log.debug("Running Whisper decoder via GenerationPipeline (encoder-decoder mode, maxNewTokens={})...", effectiveMaxTokens);
         DecodeOptions decodeOptions = DecodeOptions.builder()
                 .encoderOutputs(encoderHidden)
                 .build();
-        GenerationResult genResult = pipeline.generate(prefillEmbeddings, promptTokens, maxTokens, decodeOptions);
+        GenerationResult genResult = pipeline.generate(prefillEmbeddings, promptTokens, effectiveMaxTokens, decodeOptions);
 
         // Step 6: Build result
         int[] decodedTokens = genResult.getTokenIds();
@@ -554,10 +556,14 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
      * Detect the language of the audio from encoder output.
      */
     private String detectLanguage(INDArray encoderOutput) {
+        if (tokenizer != null && tokenizer.isEnglishOnly()) {
+            return "en";
+        }
+        int sotId = tokenizer != null ? tokenizer.getBosTokenId() : WhisperTokenizer.SOT;
         Map<String, INDArray> placeholders = new HashMap<>();
         placeholders.put(findEncoderHiddenInputName(), encoderOutput);
         placeholders.put("input_ids",
-                Nd4j.createFromArray(new int[]{WhisperTokenizer.SOT})
+                Nd4j.createFromArray(new int[]{sotId})
                         .reshape(1, 1)
                         .castTo(DataType.INT64));
 
@@ -585,10 +591,12 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
         List<WhisperDecoderResult.Segment> segments = new ArrayList<>();
         List<Integer> currentTokens = new ArrayList<>();
         double segmentStart = 0.0;
+        int eotId = tokenizer != null ? tokenizer.getEosTokenId() : WhisperTokenizer.EOT;
 
         for (int token : tokens) {
-            if (WhisperTokenizer.isTimestampToken(token)) {
-                double time = WhisperTokenizer.timestampToSeconds(token);
+            boolean isTs = tokenizer != null ? tokenizer.isTimestamp(token) : WhisperTokenizer.isTimestampToken(token);
+            if (isTs) {
+                double time = tokenizer != null ? tokenizer.toTimestampSeconds(token) : WhisperTokenizer.timestampToSeconds(token);
 
                 if (currentTokens.isEmpty()) {
                     segmentStart = time;
@@ -606,7 +614,7 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
                     currentTokens.clear();
                     segmentStart = time;
                 }
-            } else if (token != WhisperTokenizer.EOT) {
+            } else if (token != eotId) {
                 currentTokens.add(token);
             }
         }
@@ -660,7 +668,7 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
         synchronized (this) {
             if (this.cachedPipeline == null) {
                 Set<Integer> stopTokens = new HashSet<>();
-                stopTokens.add(WhisperTokenizer.EOT);
+                stopTokens.add(tokenizer != null ? tokenizer.getEosTokenId() : WhisperTokenizer.EOT);
                 this.cachedPipeline = GenerationPipeline.create(
                         GenerationPipelineConfig.builder()
                                 .decoder(decoder)

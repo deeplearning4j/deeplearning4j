@@ -73,6 +73,22 @@ public class WhisperTokenizer implements Tokenizer {
     @Getter
     private final HuggingFaceTokenizer hfTokenizer;
 
+    // Dynamically resolved special token IDs (differ between English-only .en, multilingual v1/v2, and large-v3/turbo)
+    @Getter
+    private final int eotTokenId;
+    @Getter
+    private final int sotTokenId;
+    @Getter
+    private final int translateTokenId;
+    @Getter
+    private final int transcribeTokenId;
+    @Getter
+    private final int noTimestampsTokenId;
+    @Getter
+    private final int timestampBeginTokenId;
+    @Getter
+    private final boolean englishOnly;
+
     private static final Map<String, Integer> LANGUAGE_CODES = new HashMap<>();
 
     static {
@@ -95,6 +111,20 @@ public class WhisperTokenizer implements Tokenizer {
 
     private WhisperTokenizer(HuggingFaceTokenizer hfTokenizer) {
         this.hfTokenizer = hfTokenizer;
+        this.eotTokenId = resolveSpecialToken(hfTokenizer, "<|endoftext|>", EOT);
+        this.sotTokenId = resolveSpecialToken(hfTokenizer, "<|startoftranscript|>", SOT);
+        this.translateTokenId = resolveSpecialToken(hfTokenizer, "<|translate|>", TRANSLATE);
+        this.transcribeTokenId = resolveSpecialToken(hfTokenizer, "<|transcribe|>", TRANSCRIBE);
+        this.noTimestampsTokenId = resolveSpecialToken(hfTokenizer, "<|notimestamps|>", NO_TIMESTAMPS);
+        this.timestampBeginTokenId = resolveSpecialToken(hfTokenizer, "<|0.00|>", TIMESTAMP_BEGIN);
+        // English-only Whisper models (.en, vocab_size=51864) assign <|endoftext|>=50256 and <|startoftranscript|>=50257
+        // and omit language/task tokens from the decoder prompt; multilingual models assign <|endoftext|>=50257.
+        this.englishOnly = (this.eotTokenId == 50256);
+    }
+
+    private static int resolveSpecialToken(HuggingFaceTokenizer hf, String token, int fallback) {
+        Integer id = hf.getTokenId(token);
+        return id != null ? id : fallback;
     }
 
     /**
@@ -165,12 +195,12 @@ public class WhisperTokenizer implements Tokenizer {
 
     @Override
     public int getBosTokenId() {
-        return SOT; // Whisper's SOT is the BOS equivalent
+        return sotTokenId; // Whisper's SOT is the BOS equivalent
     }
 
     @Override
     public int getEosTokenId() {
-        return EOT; // Whisper's EOT is the EOS equivalent
+        return eotTokenId; // Whisper's EOT is the EOS equivalent
     }
 
     @Override
@@ -202,7 +232,7 @@ public class WhisperTokenizer implements Tokenizer {
      */
     public String decodeSkippingSpecial(int[] tokenIds) {
         int[] filtered = Arrays.stream(tokenIds)
-                .filter(id -> id < EOT)
+                .filter(id -> id < eotTokenId)
                 .toArray();
         return hfTokenizer.decode(filtered, true);
     }
@@ -210,12 +240,23 @@ public class WhisperTokenizer implements Tokenizer {
     /**
      * Create the prompt token sequence for Whisper decoding.
      *
+     * <p>For English-only models ({@code .en}, {@code vocab_size=51864}), emits
+     * {@code [SOT, (NO_TIMESTAMPS?)]} without language/task tokens. For multilingual models
+     * (v1/v2 and v3/turbo), emits {@code [SOT, lang?, task, (NO_TIMESTAMPS?)]} using the
+     * tokenizer's actual special token IDs.</p>
+     *
      * @param language   Language code (e.g., "en") or null for auto-detect
      * @param task       "transcribe" or "translate"
      * @param timestamps Whether to include timestamp tokens
-     * @return Prompt token IDs: [SOT, lang?, task, (no_timestamps?)]
+     * @return Prompt token IDs
      */
     public int[] createPromptTokens(String language, String task, boolean timestamps) {
+        if (englishOnly) {
+            return timestamps
+                    ? new int[]{sotTokenId}
+                    : new int[]{sotTokenId, noTimestampsTokenId};
+        }
+
         int size = 1; // SOT
         if (language != null) size++;
         size++; // task
@@ -224,10 +265,14 @@ public class WhisperTokenizer implements Tokenizer {
         int[] prompt = new int[size];
         int idx = 0;
 
-        prompt[idx++] = SOT;
+        prompt[idx++] = sotTokenId;
 
         if (language != null) {
-            Integer langToken = LANGUAGE_CODES.get(language.toLowerCase());
+            String langLower = language.toLowerCase();
+            Integer langToken = hfTokenizer.getTokenId("<|" + langLower + "|>");
+            if (langToken == null) {
+                langToken = LANGUAGE_CODES.get(langLower);
+            }
             if (langToken == null) {
                 throw new IllegalArgumentException("Unsupported language: " + language
                         + ". Supported: " + LANGUAGE_CODES.keySet());
@@ -236,16 +281,33 @@ public class WhisperTokenizer implements Tokenizer {
         }
 
         if ("translate".equalsIgnoreCase(task)) {
-            prompt[idx++] = TRANSLATE;
+            prompt[idx++] = translateTokenId;
         } else {
-            prompt[idx++] = TRANSCRIBE;
+            prompt[idx++] = transcribeTokenId;
         }
 
         if (!timestamps) {
-            prompt[idx++] = NO_TIMESTAMPS;
+            prompt[idx++] = noTimestampsTokenId;
         }
 
         return prompt;
+    }
+
+    /**
+     * Check if a token ID is a timestamp token for this tokenizer.
+     */
+    public boolean isTimestamp(int tokenId) {
+        return tokenId >= timestampBeginTokenId;
+    }
+
+    /**
+     * Convert a timestamp token ID to seconds using this tokenizer's timestamp offset.
+     */
+    public double toTimestampSeconds(int tokenId) {
+        if (!isTimestamp(tokenId)) {
+            throw new IllegalArgumentException("Token " + tokenId + " is not a timestamp token");
+        }
+        return (tokenId - timestampBeginTokenId) * TIMESTAMP_RESOLUTION;
     }
 
     /**

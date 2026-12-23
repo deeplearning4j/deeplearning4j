@@ -68,13 +68,13 @@ class QuantizeLinear : PreImportHook {
         }
 
         val computeType = if (x.dataType().isFPType()) x.dataType() else DataType.FLOAT
-        val scale = alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis)
+        val scale = alignPerAxisParam(sd, "${opName}_scale", rawScale.castTo(computeType), x, axis, rawScale)
 
         val scaled = sd.math.div("${opName}_scaled", x.castTo(computeType), scale)
         val rounded = sd.math.round("${opName}_rounded", scaled)
 
         var result = if (rawZeroPoint != null) {
-            val zp = alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis)
+            val zp = alignPerAxisParam(sd, "${opName}_zp", rawZeroPoint.castTo(computeType), x, axis, rawZeroPoint)
             sd.math.add("${opName}_shifted", rounded, zp)
         } else {
             rounded
@@ -95,13 +95,14 @@ class QuantizeLinear : PreImportHook {
             tag: String,
             param: SDVariable,
             target: SDVariable,
-            axis: Int
+            axis: Int,
+            rawParam: SDVariable = param
         ): SDVariable {
-            val pShape = param.shape
+            val pShape = rawParam.shape ?: rawParam.arr?.shape() ?: param.shape ?: param.arr?.shape()
             if (pShape == null || pShape.size != 1 || pShape[0] <= 1L) {
                 return param
             }
-            val tShape = target.shape
+            val tShape = target.shape ?: target.arr?.shape()
             if (tShape != null && tShape.isNotEmpty()) {
                 val rank = tShape.size
                 val normAxis = if (axis < 0) axis + rank else axis

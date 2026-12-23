@@ -81,15 +81,22 @@ class Concat : PreImportHook {
             return mapOf(outputNames[0] to listOf(result))
         }
 
-        // For axis=0 concat (common for building shape tensors), flatten all inputs to 1D
-        // This handles the case where inputs have different ranks (e.g., [4,1] and [1])
-        // by flattening them to 1D before concatenating
-        if (axis == 0) {
+        // For axis=0 concat of integer shape tensors (e.g. [4,1] + [1] or scalar + 1D INT64),
+        // flatten all inputs to 1D so shape-building concats handle rank-0/rank-1 mismatches cleanly.
+        // Never flatten floating-point tensors or multi-dimensional non-shape tensors (e.g. stacked
+        // LSTM hidden/cell states [1, B, H] + [1, B, H] -> [2, B, H]).
+        val isIntShapeConcat = axis == 0 &&
+            inputVars.all { it.dataType().isIntType() } &&
+            inputVars.none { v ->
+                val s = v.shape ?: v.arr?.shape()
+                s != null && s.size >= 2 && s.count { d -> d != 1L } >= 2
+            }
+        if (isIntShapeConcat) {
             // Determine target datatype - use first input's datatype
             val targetDtype = inputVars[0].dataType()
 
             val flattenedInputs = inputVars.mapIndexed { idx, inputVar ->
-                // Reshape to [-1] flattens any tensor to 1D
+                // Reshape to [-1] flattens 0D/1D shape tensor to 1D
                 val flatShape = sd.constant(Nd4j.createFromArray(-1L))
                 var flattened = sd.reshape("${outputNames[0]}_flat$idx", inputVar, flatShape)
                 // Cast to target datatype if different

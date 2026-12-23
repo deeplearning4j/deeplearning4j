@@ -60,28 +60,44 @@ interface PreImportHook {
             importGraph,dynamicVariables
         ),
             proceedWithInit = false)
-        //override old op
+        //override old op (rename each multi-output creator at most once so sibling outputs never dangle)
+        val renamedCreators = java.util.IdentityHashMap<org.nd4j.autodiff.functions.DifferentialFunction, Boolean>()
         ret.outputVariables.entries.forEach { entry ->
             //relative to each op's creator rename the relevant op to match the output variable name
             //this will compensate for each variable
             val op = entry.value[0].creator
-            val renameOp = sd.ops.remove(op.ownName)
-            val oldName = op.ownName
-            val inputVar = sd.variables[entry.value[0].name()]
-            op.ownName = entry.key
-            renameOp!!.name = entry.key
-            sd.ops[entry.key] = renameOp
-            val opVar = sd.variables[entry.value[0].name()]
-            sd.variables.forEach { name,variable ->
-                if(variable.inputsForOp != null)
-                    while(variable.inputsForOp.contains(oldName)) {
-                        variable.inputsForOp[variable.inputsForOp.indexOf(oldName)] = entry.key
+            if (renamedCreators.putIfAbsent(op, true) == null) {
+                val oldName = op.ownName
+                if (oldName != entry.key) {
+                    if (sd.ops.containsKey(entry.key)) {
+                        PreImportHook.vacateOpNameCollision(sd, entry.key)
                     }
+                    val renameOp = sd.ops.remove(oldName)
+                    op.ownName = entry.key
+                    if (renameOp != null) {
+                        renameOp.name = entry.key
+                        sd.ops[entry.key] = renameOp
+                        renameOp.outputsOfOp?.forEach { outVarName ->
+                            val outV = sd.variables[outVarName]
+                            if (outV != null && outV.outputOfOp == oldName) {
+                                outV.outputOfOp = entry.key
+                            }
+                        }
+                    }
+                    sd.variables.values.forEach { variable ->
+                        val inputsForOp = variable.inputsForOp
+                        if (inputsForOp != null) {
+                            for (i in 0 until inputsForOp.size) {
+                                if (inputsForOp[i] == oldName) {
+                                    inputsForOp[i] = entry.key
+                                }
+                            }
+                        }
+                    }
+                }
             }
-
-            opVar!!.outputOfOp = entry.key
-
-
+            val opVar = sd.variables[entry.value[0].name()]
+            opVar!!.outputOfOp = op.ownName
         }
 
         return ret
@@ -97,15 +113,86 @@ interface PreImportHook {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String,List<SDVariable>> {
         outputNames.forEach { outputVarName ->
-            if(outputVarName != null && sd.hasVariable(outputVarName)) {
-                sd.variables.remove(outputVarName)
-                sd.ops.remove(outputVarName)
+            if (outputVarName != null) {
+                val existingVar = sd.variables[outputVarName]
+                if (existingVar != null && existingVar.outputOfOp != null) {
+                    // Preserve internal intermediates created by earlier PreImportHooks (whose auto-generated
+                    // SameDiff names like add_125/cast_607 can collide with later IR tensor names) by renaming
+                    // them out of the way instead of deleting or overwriting them.
+                    PreImportHook.vacateVariableNameCollision(sd, outputVarName)
+                } else if (existingVar != null) {
+                    sd.variables.remove(outputVarName)
+                }
+                if (sd.ops.containsKey(outputVarName)) {
+                    PreImportHook.vacateOpNameCollision(sd, outputVarName)
+                }
             }
         }
 
         op.outputsOfOp = outputNames
 
         return doImport(sd, attributes, outputNames, op, mappingRegistry, importGraph, dynamicVariables)
+    }
+
+    companion object {
+        private val collisionCounter = java.util.concurrent.atomic.AtomicLong(0)
+
+        /**
+         * Rename a pre-existing op-produced SameDiff variable whose auto-generated name collides with
+         * an upcoming IR graph output tensor name, preserving all producer/consumer graph edges.
+         */
+        @JvmStatic
+        fun vacateVariableNameCollision(sd: SameDiff, targetVarName: String) {
+            val existing = sd.variables[targetVarName] ?: return
+            if (existing.outputOfOp == null) return
+            var altName: String
+            do {
+                altName = "__import_internal_${targetVarName}_${collisionCounter.incrementAndGet()}"
+            } while (sd.variables.containsKey(altName) || sd.ops.containsKey(altName))
+            sd.renameVariable(targetVarName, altName)
+        }
+
+        /**
+         * Rename a pre-existing SameDiff op whose key in {@code sd.ops} collides with an upcoming IR
+         * node or output name, updating all input/output variable back-references.
+         */
+        @JvmStatic
+        fun vacateOpNameCollision(sd: SameDiff, targetOpName: String) {
+            val existingOp = sd.ops.remove(targetOpName) ?: return
+            var altOpName: String
+            do {
+                altOpName = "__import_internal_op_${targetOpName}_${collisionCounter.incrementAndGet()}"
+            } while (sd.ops.containsKey(altOpName) || sd.variables.containsKey(altOpName))
+            existingOp.name = altOpName
+            existingOp.op?.ownName = altOpName
+            sd.ops[altOpName] = existingOp
+            existingOp.inputsToOp?.forEach { inName ->
+                val list = sd.variables[inName]?.inputsForOp
+                if (list != null) {
+                    for (i in 0 until list.size) {
+                        if (list[i] == targetOpName) {
+                            list[i] = altOpName
+                        }
+                    }
+                }
+            }
+            existingOp.controlDeps?.forEach { cdName ->
+                val list = sd.variables[cdName]?.controlDepsForOp
+                if (list != null) {
+                    for (i in 0 until list.size) {
+                        if (list[i] == targetOpName) {
+                            list[i] = altOpName
+                        }
+                    }
+                }
+            }
+            existingOp.outputsOfOp?.forEach { outName ->
+                val outVar = sd.variables[outName]
+                if (outVar != null && outVar.outputOfOp == targetOpName) {
+                    outVar.outputOfOp = altOpName
+                }
+            }
+        }
     }
 
     fun doImport(

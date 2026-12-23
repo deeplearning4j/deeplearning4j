@@ -55,21 +55,22 @@ class Shape : PreImportHook {
         // Get the input tensor whose shape we want to extract
         val inputVariable = sd.getVariable(op.inputsToOp[0])
 
-        // The ONNX Shape operator may have optional 'start' and 'end' attributes
-        val start = attributes["start"] as? Long ?: 0L
-        val end = attributes["end"] as? Long
+        // The ONNX Shape operator may have optional 'start' and 'end' attributes (opset 15+)
+        val start = (attributes["start"] as? Number)?.toLong() ?: 0L
+        val end = (attributes["end"] as? Number)?.toLong()
 
-        val shapeVariable = if (start > 0 || end != null) {
-            // Handle slicing case - use sd.shape() which returns an SDVariable
+        val shapeVariable = if (start != 0L || end != null) {
+            // Handle slicing case - use sd.shape() which returns an SDVariable, then rename the slice to outputNames[0]
             val fullShape = sd.shape("${outputNames[0]}_fullshape", inputVariable)
 
-            if (end != null) {
+            val sliced = if (end != null) {
                 // Slice from start to end using get() with SDIndex interval
                 fullShape.get(org.nd4j.autodiff.samediff.SDIndex.interval(start.toInt(), end.toInt()))
             } else {
                 // Slice from start to end of shape
-                fullShape.get(org.nd4j.autodiff.samediff.SDIndex.interval(start.toInt(), Int.MAX_VALUE))
+                fullShape.get(org.nd4j.autodiff.samediff.SDIndex.interval(start.toInt(), null as Int?))
             }
+            sliced.rename(outputNames[0])
         } else {
             // Default case: get the full shape of the input tensor
             sd.shape(outputNames[0], inputVariable)

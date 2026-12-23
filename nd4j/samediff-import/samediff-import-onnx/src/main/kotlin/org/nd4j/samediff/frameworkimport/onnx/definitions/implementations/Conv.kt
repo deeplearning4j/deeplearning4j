@@ -163,7 +163,7 @@ class Conv : PreImportHook  {
 
         val storageComputeFormat = ImportUtils.getDataFormat(rank)
         val perm = ((2 until rank).toList() + listOf(1,0)).map { input -> input.toLong() }.toLongArray()
-        var weights = sd.permute(inWeights,*perm)
+        var weights = sd.permute("${op.name}_w_perm", inWeights, *perm)
 
         if (isNotSetAutoPad) {
             if (!padsAllZero) {
@@ -235,8 +235,8 @@ class Conv : PreImportHook  {
                 .weightsFormat(WeightsFormat.YXIO)
                 .paddingMode(padModeForName(padMode ?: "NOTSET"))
                 .build()
-            val dwOut = sd.cnn().depthWiseConv2d(xs[0], weightGroupsList[0], dwConfig)
-            convolvedList.add(sd.squeeze(dwOut, 1))
+            val dwOut = sd.cnn().depthWiseConv2d("${op.name}_dwconv1d", xs[0], weightGroupsList[0], dwConfig)
+            convolvedList.add(sd.squeeze("${op.name}_dwconv1d_sq", dwOut, 1))
         } else if(depthWise) {
             if(storageComputeFormat.second == "NHWC") {
                 stridesList.add(1)
@@ -261,7 +261,7 @@ class Conv : PreImportHook  {
                 .build()
 
             for(i in 0 until xs.size) {
-                var depthWiseConv2d = sd.cnn().depthWiseConv2d(xs[i.toInt()], weightGroupsList[i.toInt()], convConfig)
+                var depthWiseConv2d = sd.cnn().depthWiseConv2d("${op.name}_dwconv2d_$i", xs[i.toInt()], weightGroupsList[i.toInt()], convConfig)
                 convolvedList.add(depthWiseConv2d)
             }
         } else {
@@ -284,7 +284,7 @@ class Conv : PreImportHook  {
                         .s(strides[0])
                         .paddingMode(padModeForName(padMode!!))
                         .build()
-                    val convolved = sd.cnn().conv1d(xs[i.toInt()],weightGroupsList[i.toInt()], oneDConfig)
+                    val convolved = sd.cnn().conv1d("${op.name}_conv1d_$i", xs[i.toInt()], weightGroupsList[i.toInt()], oneDConfig)
                     convolvedList.add(convolved)
 
                 } else if(rank == 4) {
@@ -314,7 +314,7 @@ class Conv : PreImportHook  {
                         .weightsFormat(WeightsFormat.YXIO)
                         .paddingMode(padModeForName(padMode!!))
                         .build()
-                    var conv2d = sd.cnn().conv2d(xs[i.toInt()], weightGroupsList[i.toInt()], convConfig)
+                    var conv2d = sd.cnn().conv2d("${op.name}_conv2d_$i", xs[i.toInt()], weightGroupsList[i.toInt()], convConfig)
                     convolvedList.add(conv2d)
 
                 } else if(rank == 5) {
@@ -348,7 +348,7 @@ class Conv : PreImportHook  {
                         .dataFormat("NWHDC")
                         .paddingMode(padModeForName(padMode!!))
                         .build()
-                    var conv3d = sd.cnn().conv3d(xs[i.toInt()],weightGroupsList[i.toInt()], threeDConfig)
+                    var conv3d = sd.cnn().conv3d("${op.name}_conv3d_$i", xs[i.toInt()], weightGroupsList[i.toInt()], threeDConfig)
                     convolvedList.add(conv3d)
 
                 }
@@ -361,11 +361,11 @@ class Conv : PreImportHook  {
         var output = if (convolvedList.size == 1) {
             convolvedList[0]
         } else {
-            sd.concat(-1, *convolvedList.toTypedArray())
+            sd.concat("${op.name}_concat", -1, *convolvedList.toTypedArray())
         }
         if (op.inputsToOp.size > 2) {
             val bias = sd.getVariable(op.inputsToOp[2])
-            output = output.add(bias)
+            output = sd.math.add("${op.name}_bias_add", output, bias)
         }
         val newPermute = ImportUtils.getPermFromFormats(storageComputeFormat.second, storageComputeFormat.first)
         output = sd.permute(outputNames[0], output, *newPermute)

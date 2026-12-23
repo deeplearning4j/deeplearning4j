@@ -138,7 +138,9 @@ public class Zonos3Refcomp implements AutoCloseable {
                     org.nd4j.linalg.indexing.NDArrayIndex.interval(0, half));
             INDArray g = w13Out.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
                     org.nd4j.linalg.indexing.NDArrayIndex.interval(half, 2 * half));
-            INDArray swiglu = ag.mul(silu(g));
+            INDArray gAct = silu(g);
+            INDArray swiglu = ag.mul(gAct);
+            gAct.close();
             w13Out.close();
 
             INDArray w2 = Zac1AudioCodec.linear(swiglu, req(p + "w2.weight"), null);
@@ -272,11 +274,17 @@ public class Zonos3Refcomp implements AutoCloseable {
     }
 
     static INDArray rmsNorm(INDArray x, INDArray weight, float eps) {
-        INDArray sqMean = x.mul(x).mean(true, -1);
-        INDArray rstd = Transforms.pow(sqMean.add(eps), -0.5, false);
+        INDArray sq = x.mul(x);
+        INDArray sqMean = sq.mean(true, -1);
+        INDArray sqEps = sqMean.add(eps);
+        INDArray rstd = Transforms.pow(sqEps, -0.5, false);
         INDArray normed = x.mul(rstd);
+        sq.close();
         sqMean.close();
-        rstd.close();
+        if (rstd != sqEps) {
+            rstd.close();
+        }
+        sqEps.close();
         if (weight != null) {
             normed.muliRowVector(weight);
         }
@@ -284,7 +292,10 @@ public class Zonos3Refcomp implements AutoCloseable {
     }
 
     static INDArray silu(INDArray x) {
-        return x.mul(Transforms.sigmoid(x, true));
+        INDArray sig = Transforms.sigmoid(x, true);
+        INDArray out = x.mul(sig);
+        sig.close();
+        return out;
     }
 
     private INDArray req(String name) {

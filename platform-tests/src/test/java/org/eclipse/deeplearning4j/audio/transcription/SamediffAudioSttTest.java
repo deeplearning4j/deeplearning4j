@@ -20,9 +20,14 @@ import org.eclipse.deeplearning4j.audio.decoding.TdtDecoder;
 import org.eclipse.deeplearning4j.audio.feature.NeMoMelSpectrogram;
 import org.eclipse.deeplearning4j.audio.parakeet.ParakeetTdtModel;
 import org.eclipse.deeplearning4j.audio.synthesis.PcmWavFileWriter;
+import org.eclipse.deeplearning4j.audio.whisper.WhisperTokenizer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.samediff.frameworkimport.onnx.importer.OnnxFrameworkImporter;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -374,6 +379,216 @@ public class SamediffAudioSttTest {
             assertEquals("yes", result.getText());
             assertEquals("parakeet-tdt", result.getMetadata().get("architecture"));
             assertEquals(80, result.getMetadata().get("nMels"));
+        }
+    }
+
+    @Test
+    public void testWhisperTokenizerEnglishOnlyAndMultilingualSpecialTokens(@TempDir Path tempDir) throws Exception {
+        // English-only Whisper (.en): <|endoftext|>=50256, <|startoftranscript|>=50257, <|notimestamps|>=50362, <|0.00|>=50363
+        String enTokJson = "{"
+                + "\"version\":\"1.0\","
+                + "\"added_tokens\":["
+                + "{\"id\":50256,\"content\":\"<|endoftext|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50257,\"content\":\"<|startoftranscript|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50362,\"content\":\"<|notimestamps|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50363,\"content\":\"<|0.00|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}"
+                + "],"
+                + "\"model\":{\"type\":\"BPE\",\"vocab\":{\"hello\":0,\" world\":1},\"merges\":[]}"
+                + "}";
+        Path enPath = tempDir.resolve("whisper-en-tokenizer.json");
+        Files.writeString(enPath, enTokJson, StandardCharsets.UTF_8);
+
+        try (WhisperTokenizer enTok = WhisperTokenizer.fromFile(enPath.toFile())) {
+            assertTrue(enTok.isEnglishOnly());
+            assertEquals(50256, enTok.getEosTokenId());
+            assertEquals(50257, enTok.getBosTokenId());
+            assertArrayEquals(new int[]{50257, 50362}, enTok.createPromptTokens("en", "transcribe", false));
+            assertArrayEquals(new int[]{50257}, enTok.createPromptTokens("en", "transcribe", true));
+            assertTrue(enTok.isTimestamp(50363));
+            assertEquals(0.0, enTok.toTimestampSeconds(50363), 1e-6);
+            assertEquals(1.0, enTok.toTimestampSeconds(50413), 1e-6);
+        }
+
+        // Multilingual Whisper large-v3/turbo: shifted task/timestamp IDs (+1 due to extra language <|yue|>)
+        String v3TokJson = "{"
+                + "\"version\":\"1.0\","
+                + "\"added_tokens\":["
+                + "{\"id\":50257,\"content\":\"<|endoftext|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50258,\"content\":\"<|startoftranscript|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50259,\"content\":\"<|en|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50359,\"content\":\"<|translate|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50360,\"content\":\"<|transcribe|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50364,\"content\":\"<|notimestamps|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true},"
+                + "{\"id\":50365,\"content\":\"<|0.00|>\",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":true}"
+                + "],"
+                + "\"model\":{\"type\":\"BPE\",\"vocab\":{\"hello\":0,\" world\":1},\"merges\":[]}"
+                + "}";
+        Path v3Path = tempDir.resolve("whisper-v3-tokenizer.json");
+        Files.writeString(v3Path, v3TokJson, StandardCharsets.UTF_8);
+
+        try (WhisperTokenizer v3Tok = WhisperTokenizer.fromFile(v3Path.toFile())) {
+            assertFalse(v3Tok.isEnglishOnly());
+            assertEquals(50257, v3Tok.getEosTokenId());
+            assertEquals(50258, v3Tok.getBosTokenId());
+            assertArrayEquals(new int[]{50258, 50259, 50360, 50364}, v3Tok.createPromptTokens("en", "transcribe", false));
+            assertArrayEquals(new int[]{50258, 50259, 50359}, v3Tok.createPromptTokens("en", "translate", true));
+            assertTrue(v3Tok.isTimestamp(50365));
+            assertEquals(0.0, v3Tok.toTimestampSeconds(50365), 1e-6);
+        }
+    }
+
+    @Test
+    public void testOnnxShapeStartEndAttributesRenameOutputForConcat(@TempDir Path tempDir) throws Exception {
+        // Mirrors NVIDIA Parakeet TDT 0.6B v2 encoder-model.int8.onnx:
+        // node_Shape_0(start=0, end=1) -> val_0, node_Shape_1(start=2, end=3) -> val_1, Concat([val_0, val_1]) -> out
+        Onnx.GraphProto graph = Onnx.GraphProto.newBuilder()
+                .setName("parakeet_shape_start_end_test")
+                .addInput(tensorValueInfo("audio_signal", Onnx.TensorProto.DataType.FLOAT, 2, 128, 16))
+                .addOutput(tensorValueInfo("out", Onnx.TensorProto.DataType.INT64, 2))
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Shape_0")
+                        .setOpType("Shape")
+                        .addInput("audio_signal")
+                        .addOutput("val_0")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("start")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(0))
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("end")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(1)))
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Shape_1")
+                        .setOpType("Shape")
+                        .addInput("audio_signal")
+                        .addOutput("val_1")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("start")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(2))
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("end")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(3)))
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Concat_145")
+                        .setOpType("Concat")
+                        .addInput("val_0")
+                        .addInput("val_1")
+                        .addOutput("out")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("axis")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(0)))
+                .build();
+
+        Path onnxPath = tempDir.resolve("shape-start-end.onnx");
+        Files.write(onnxPath, Onnx.ModelProto.newBuilder()
+                .setIrVersion(9)
+                .addOpsetImport(Onnx.OperatorSetIdProto.newBuilder().setVersion(20))
+                .setGraph(graph)
+                .build()
+                .toByteArray());
+
+        SameDiff sd = new OnnxFrameworkImporter().runImport(
+                onnxPath.toString(), java.util.Collections.emptyMap(), false, false);
+        try (INDArray input = Nd4j.zeros(DataType.FLOAT, 2, 128, 16)) {
+            assertTrue(sd.hasVariable("val_0"), "Shape(start=0,end=1) must register variable 'val_0'");
+            assertTrue(sd.hasVariable("val_1"), "Shape(start=2,end=3) must register variable 'val_1'");
+            INDArray out = sd.outputSingle(java.util.Collections.singletonMap("audio_signal", input), "out");
+            try {
+                assertArrayEquals(new long[]{2L, 16L}, out.toLongVector());
+            } finally {
+                out.close();
+            }
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    public void testOnnxSplitEqualConcat3dFloatAndPerAxisDequantize(@TempDir Path tempDir) throws Exception {
+        // 1. Equal-split Split(axis=1) with no split tensor: [1, 8, 3] -> [1, 4, 3] + [1, 4, 3]
+        // 2. Concat(axis=0) on 3D float tensors: [1, 4, 3] + [1, 4, 3] -> [2, 4, 3] (must NOT flatten to 1D!)
+        // 3. Per-axis DequantizeLinear(axis=0) on 3D INT8 [4, 2, 1] with [4] scale/zp -> [4, 2, 1]
+        Onnx.TensorProto dqX = Onnx.TensorProto.newBuilder()
+                .setName("dq_x")
+                .setDataType(Onnx.TensorProto.DataType.INT8.getNumber())
+                .addDims(4).addDims(2).addDims(1)
+                .setRawData(org.nd4j.shade.protobuf.ByteString.copyFrom(new byte[]{10, 20, 30, 40, 50, 60, 70, 80}))
+                .build();
+        Onnx.TensorProto dqScale = Onnx.TensorProto.newBuilder()
+                .setName("dq_scale")
+                .setDataType(Onnx.TensorProto.DataType.FLOAT.getNumber())
+                .addDims(4)
+                .addAllFloatData(toFloatList(new float[]{0.5f, 1.0f, 2.0f, 0.25f}))
+                .build();
+        Onnx.TensorProto dqZp = Onnx.TensorProto.newBuilder()
+                .setName("dq_zp")
+                .setDataType(Onnx.TensorProto.DataType.INT8.getNumber())
+                .addDims(4)
+                .setRawData(org.nd4j.shade.protobuf.ByteString.copyFrom(new byte[]{0, 10, 20, 30}))
+                .build();
+
+        Onnx.GraphProto graph = Onnx.GraphProto.newBuilder()
+                .setName("parakeet_onnx_fixes_test")
+                .addInput(tensorValueInfo("x", Onnx.TensorProto.DataType.FLOAT, 1, 8, 3))
+                .addOutput(tensorValueInfo("stacked", Onnx.TensorProto.DataType.FLOAT, 2, 4, 3))
+                .addOutput(tensorValueInfo("dequant", Onnx.TensorProto.DataType.FLOAT, 4, 2, 1))
+                .addInitializer(dqX)
+                .addInitializer(dqScale)
+                .addInitializer(dqZp)
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Split")
+                        .setOpType("Split")
+                        .addInput("x")
+                        .addOutput("first")
+                        .addOutput("second")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("axis")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(1)))
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Concat_0")
+                        .setOpType("Concat")
+                        .addInput("first")
+                        .addInput("second")
+                        .addOutput("stacked")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("axis")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(0)))
+                .addNode(Onnx.NodeProto.newBuilder()
+                        .setName("node_Dequant")
+                        .setOpType("DequantizeLinear")
+                        .addInput("dq_x")
+                        .addInput("dq_scale")
+                        .addInput("dq_zp")
+                        .addOutput("dequant")
+                        .addAttribute(Onnx.AttributeProto.newBuilder().setName("axis")
+                                .setType(Onnx.AttributeProto.AttributeType.INT).setI(0)))
+                .build();
+
+        Path onnxPath = tempDir.resolve("parakeet-fixes.onnx");
+        Files.write(onnxPath, Onnx.ModelProto.newBuilder()
+                .setIrVersion(9)
+                .addOpsetImport(Onnx.OperatorSetIdProto.newBuilder().setVersion(20))
+                .setGraph(graph)
+                .build()
+                .toByteArray());
+
+        SameDiff sd = new OnnxFrameworkImporter().runImport(
+                onnxPath.toString(), java.util.Collections.emptyMap(), false, false);
+        try (INDArray input = Nd4j.linspace(1, 24, 24, DataType.FLOAT).reshape(1, 8, 3)) {
+            java.util.Map<String, INDArray> outs = sd.output(
+                    java.util.Collections.singletonMap("x", input), "stacked", "dequant");
+            try {
+                INDArray stacked = outs.get("stacked");
+                assertArrayEquals(new long[]{2, 4, 3}, stacked.shape(),
+                        "Concat(axis=0) on 3D float tensors must preserve rank-3 [2, 4, 3]");
+                assertEquals(1.0f, stacked.getFloat(0, 0, 0), 1e-5f);
+                assertEquals(13.0f, stacked.getFloat(1, 0, 0), 1e-5f);
+
+                INDArray dequant = outs.get("dequant");
+                assertArrayEquals(new long[]{4, 2, 1}, dequant.shape(),
+                        "DequantizeLinear(axis=0) must align 1D scale/zp along axis 0 without broadcasting to [4,2,4]");
+                // row 0: (10-0)*0.5 = 5.0, (20-0)*0.5 = 10.0; row 1: (30-10)*1.0 = 20.0; row 2: (50-20)*2.0 = 60.0
+                assertEquals(5.0f, dequant.getFloat(0, 0, 0), 1e-5f);
+                assertEquals(10.0f, dequant.getFloat(0, 1, 0), 1e-5f);
+                assertEquals(20.0f, dequant.getFloat(1, 0, 0), 1e-5f);
+                assertEquals(60.0f, dequant.getFloat(2, 0, 0), 1e-5f);
+            } finally {
+                for (INDArray a : outs.values()) a.close();
+            }
+        } finally {
+            sd.close();
         }
     }
 

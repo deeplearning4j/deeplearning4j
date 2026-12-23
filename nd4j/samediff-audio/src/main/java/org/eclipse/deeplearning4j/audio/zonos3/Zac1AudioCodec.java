@@ -579,7 +579,12 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
     }
 
     static INDArray gelu(INDArray x) {
-        return Nd4j.nn().gelu(x);
+        INDArray copy = x.dup();
+        INDArray res = Nd4j.nn().gelu(copy);
+        if (res != copy) {
+            copy.close();
+        }
+        return res;
     }
 
     static INDArray linear(INDArray x, INDArray weightOutIn, INDArray bias) {
@@ -593,11 +598,19 @@ public class Zac1AudioCodec implements NeuralAudioCodec {
     static INDArray layerNorm(INDArray x, INDArray weight, INDArray bias, float eps) {
         INDArray mean = x.mean(true, -1);
         INDArray centered = x.sub(mean);
-        INDArray var = centered.mul(centered).mean(true, -1);
-        INDArray normed = centered.div(Transforms.sqrt(var.add(eps), false));
+        INDArray sq = centered.mul(centered);
+        INDArray var = sq.mean(true, -1);
+        INDArray varEps = var.add(eps);
+        INDArray denom = Transforms.sqrt(varEps, false);
+        INDArray normed = centered.div(denom);
         mean.close();
         centered.close();
+        sq.close();
         var.close();
+        if (denom != varEps) {
+            denom.close();
+        }
+        varEps.close();
         if (weight != null) normed.muliRowVector(weight);
         if (bias != null) normed.addiRowVector(bias);
         return normed;
