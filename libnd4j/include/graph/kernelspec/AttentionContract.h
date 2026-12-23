@@ -318,6 +318,12 @@ namespace attention_family {
 struct AttentionDeviceFold {
   int threads = 0;
   static constexpr int kWarpWidth = 32;
+  // Minimum hardware subgroup width a SPIR-V SIMT device-block attention fold
+  // (Vulkan SHADER / Level Zero KERNEL) admits: covers 8-wide (Lavapipe / Intel
+  // SIMD8), 16-wide (ARM Mali-G715 / Broadcom V3D / Intel Xe SIMD16), 32-wide
+  // (NVIDIA / MoltenVK / AMD RDNA), and 64-wide (Qualcomm Adreno / AMD CDNA)
+  // while still rejecting profiles with no subgroup width (0) or sub-8 widths.
+  static constexpr int kMinSpirvSubgroupWidth = 8;
   int warps() const { return threads > 0 ? threads / kWarpWidth : 0; }
 };
 AttentionDeviceFold attentionDeviceFoldOrder(const AttentionContract& contract, DataType storageType);

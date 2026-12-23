@@ -334,7 +334,7 @@ inline LaneTypes attentionIndexRegionTypes(const LaneTypes& ambient) {
 // reference to mirror a two-level split against). Either build falls back to
 // the ordinary ReduceBlock sizing (reduceKernelBlock()) only when its own
 // declaration resolves no width (an unresolved CUDA shape/dtype, or a
-// subgroup narrower than kWarpWidth). familyStages (KernelStage::lanes) and
+// subgroup narrower than kMinSpirvSubgroupWidth). familyStages (KernelStage::lanes) and
 // emitDeviceBlockRows (the actual fold) both call this, so admission and
 // emission never disagree about the width a shape resolves to.
 ReduceOrder attentionDeviceFoldOrderFor(const RowDispatch& dispatch, DataType storageType);

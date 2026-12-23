@@ -51,7 +51,7 @@ bool GraphBackendCostModel::clearsAttentionDeviceFloor(int threads) {
 
 bool GraphBackendCostModel::clearsAttentionVulkanSharedMemFloor(int subgroupSize, LongType sharedMemoryBytes,
                                                                   LongType requiredBytes) {
-  if (subgroupSize < sd::kernelspec::attention_family::AttentionDeviceFold::kWarpWidth) return false;
+  if (subgroupSize < sd::kernelspec::attention_family::AttentionDeviceFold::kMinSpirvSubgroupWidth) return false;
   if (sharedMemoryBytes <= 0 || requiredBytes <= 0) return false;
   return requiredBytes <= sharedMemoryBytes;
 }

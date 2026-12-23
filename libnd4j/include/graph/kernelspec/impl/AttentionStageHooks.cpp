@@ -746,7 +746,7 @@ ReduceOrder attentionDeviceFoldOrderFor(const RowDispatch& d, DataType storageTy
     // DeviceProfile's subgroup width. Only device-block programs ask (the declarative table keys on
     // LANE_FOLD_ORDER_DEVICE_BLOCK), and a profile with no subgroup width (0) resolves the default below.
     const int subgroup = d.slot.device.subgroupSize;
-    if (subgroup >= AttentionDeviceFold::kWarpWidth) {
+    if (subgroup >= AttentionDeviceFold::kMinSpirvSubgroupWidth) {
       const int base = static_cast<int>(nextPowerOfTwo(subgroup));
       // Low-row decode (e.g. SmolDocling decoder: batch=1, seqQ=1, qHeads=9, seqK=4608):
       // a single subgroup per head leaves >95% of a discrete GPU idle. Scale to up to
@@ -754,13 +754,15 @@ ReduceOrder attentionDeviceFoldOrderFor(const RowDispatch& d, DataType storageTy
       // high-row vision/prefill (rows >= 10,000) stays at 1 subgroup per row.
       const LongType rows = c.batch * c.seqQ * c.qHeads;
       int lanes = base;
-      if (rows <= 64 && c.seqK >= 64 && base < 256) {
+      const LongType maxWorkgroup =
+          d.slot.device.maxWorkgroupSize > 0 ? std::min<LongType>(256, d.slot.device.maxWorkgroupSize) : 256;
+      if (rows <= 64 && c.seqK >= 64 && base < maxWorkgroup) {
         const LongType maxByShmem =
             d.slot.device.sharedMemoryBytes > 0
                 ? d.slot.device.sharedMemoryBytes / (34 * attentionAccumulatorBytes(storageType))
-                : 256;
+                : maxWorkgroup;
         const LongType maxBySeqK = nextPowerOfTwo(c.seqK);
-        const int target = static_cast<int>(std::min<LongType>(256, std::min<LongType>(maxByShmem, maxBySeqK)));
+        const int target = static_cast<int>(std::min<LongType>(maxWorkgroup, std::min<LongType>(maxByShmem, maxBySeqK)));
         while (lanes * 2 <= target) lanes *= 2;
       }
       return ReduceOrder{lanes, base, 1, 0};

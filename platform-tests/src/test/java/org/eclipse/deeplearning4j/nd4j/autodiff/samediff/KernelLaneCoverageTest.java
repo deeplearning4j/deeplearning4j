@@ -1032,8 +1032,8 @@ public class KernelLaneCoverageTest {
             Arrays.asList(XE_LP_FTZ, XE_LP, XE_HPG_FTZ, XE_HPG, XE_HPC_FTZ, XE_HPC);
     /** floatConversionRejection's subnormal-leg decline (DeviceProfile.cpp). */
     private static final String CONVERSION_LEG_FLUSH = "<-> FLOAT32 conversions, so its";
-    /** AttentionDeviceFold::kWarpWidth: the narrowest subgroup a device-block attention fold is built for. */
-    private static final int ATTENTION_FLOOR_SUBGROUP = 32;
+    /** AttentionDeviceFold::kMinSpirvSubgroupWidth: the narrowest subgroup a SPIR-V device-block attention fold admits. */
+    private static final int ATTENTION_FLOOR_SUBGROUP = 8;
     /** attentionDeviceRowRejection's own guard: a lane whose fold order is the host's never plans the device fold. */
     private static final String HOST_CHUNKS_ROUTING_GUARD = "a host-chunks lane runs the host row kernel";
     /** The lanes that fold in native CPU's association (LaneFoldOrder::HOST_CHUNKS): they plan the host row kernel. */
@@ -1287,10 +1287,9 @@ public class KernelLaneCoverageTest {
     }
 
     /**
-     * Below the floor a device-block lane declines, and says why: every floor decline in the report (the Vulkan
-     * chip's 16-wide 'mali' sample is the canonical one; a Level Zero tier is never below it, and a live device
-     * that reports less than the lowest tier's claims is refused at classification, levelZeroCanonicalProfile)
-     * states a fold the floor really does not clear, never a device that clears it.
+     * Below the floor a device-block lane declines, and says why: every floor decline in the report (if any
+     * profile is below the floor — the Level Zero tiers and all canonical Vulkan profiles including 16-wide
+     * 'mali' now clear it) states a fold the floor really does not clear, never a device that clears it.
      */
     @Test
     public void everyDeviceBlockAttentionFloorDeclineStatesAFoldThatMissesTheFloor() {
@@ -1300,14 +1299,46 @@ public class KernelLaneCoverageTest {
         String report = rowSweepReport(fusedAttentionRows(inventory));
         List<FloorDecline> declines = parseFloorDeclines(report);
         assumeTrue(!declines.isEmpty(), "no lane of this artifact declines an attention row at the device-block "
-                + "floor: the Level Zero tiers all clear it, and the Vulkan chip's 16-wide 'mali' sample is the "
-                + "canonical profile below it");
+                + "floor: the Level Zero tiers and canonical Vulkan profiles all clear it");
         List<String> inconsistent = new ArrayList<>();
         for (FloorDecline decline : declines) {
             if (!decline.isBelowTheFloor()) inconsistent.add(decline.describe());
         }
         assertTrue(inconsistent.isEmpty(), "these declines state a fold the floor clears (a subgroup of at least "
                 + ATTENTION_FLOOR_SUBGROUP + ", workgroup memory the fold state fits): " + inconsistent);
+    }
+
+    /**
+     * ARM Mali (16-wide subgroup, 32 KiB workgroup memory) clears the SPIR-V device-block attention floor
+     * (AttentionDeviceFold::kMinSpirvSubgroupWidth = 8) so mobile Vulkan GPUs such as Pixel 8a Mali-G715 admit
+     * dot_product_attention_v2 through SpirvSimtLane's shared-memory halving fold instead of declining at the floor.
+     */
+    @Test
+    public void vulkanMaliAttentionRowsClearTheDeviceBlockFloor() {
+        String inventory = inventoryReport();
+        List<String> lanes = tableLanes(inventory);
+        assumeTrue(lanes.contains("vulkan"), "the 'vulkan' lane is registered only by a Vulkan build; this artifact registers " + lanes);
+        List<String> attentionRows = fusedAttentionRows(inventory);
+        String report = rowSweepReport(attentionRows);
+
+        Map<String, String> categories = parseRowCategories(report);
+        Map<String, Map<String, CoverageRow>> cells = parseProfileCells(report, "vulkan");
+        Map<String, CoverageRow> maliCells = cells.get("vulkan:mali");
+        assertNotNull(maliCells, "no COVERAGE_PROFILE cells for vulkan:mali");
+        int attention = 0;
+        int admitted = 0;
+        List<String> floorDeclines = new ArrayList<>();
+        for (CoverageRow cell : maliCells.values()) {
+            if (!"FUSED_ATTENTION".equals(categories.get(cell.row))) continue;
+            attention++;
+            if ("CENTRAL_TYPED_ADMISSION".equals(cell.verdict)) admitted++;
+            if (ATTENTION_FLOOR_DECLINE.matcher(cell.reason).find())
+                floorDeclines.add(cell.row + " " + cell.dtype + ": " + cell.reason);
+        }
+        assertTrue(attention > 0, "vulkan:mali is evaluated over no FUSED_ATTENTION cell");
+        assertTrue(floorDeclines.isEmpty(), "vulkan:mali (16-wide subgroup, 32 KiB shared memory) must clear the "
+                + "device-block attention floor, but declines: " + floorDeclines);
+        assertTrue(admitted > 0, "vulkan:mali admits none of its " + attention + " FUSED_ATTENTION cells");
     }
 
     /**
@@ -1411,6 +1442,9 @@ public class KernelLaneCoverageTest {
                 + "COVERAGE_PROFILE levelzero levelzero:xe-lp flash_attention F32 DECLINE TEMPLATE:FUSED_ATTENTION:FLOOR "
                 + "flash_attention: this shape/dtype does not clear the device-block attention floor " + floor
                 + "768 B of fold state against 512 B of workgroup memory, 32-wide subgroup)\n"
+                + "COVERAGE_PROFILE vulkan vulkan:narrow flash_attention F32 DECLINE TEMPLATE:FUSED_ATTENTION:FLOOR "
+                + "flash_attention: this shape/dtype does not clear the device-block attention floor " + floor
+                + "768 B of fold state against 32768 B of workgroup memory, 4-wide subgroup)\n"
                 + "COVERAGE_PROFILE vulkan vulkan:mali flash_attention F32 DECLINE TEMPLATE:FUSED_ATTENTION:FLOOR "
                 + "flash_attention: this shape/dtype does not clear the device-block attention floor " + floor
                 + "768 B of fold state against 32768 B of workgroup memory, 16-wide subgroup)\n"
@@ -1436,14 +1470,17 @@ public class KernelLaneCoverageTest {
         assertFalse(csvContains(legalizations.get(XE_LP)[0], "INT64_WORD_PAIR"));
 
         List<FloorDecline> declines = parseFloorDeclines(report);
-        assertEquals(3, declines.size());
-        // 768 B against 512 B misses the floor; a 16-wide subgroup misses it; 768 B against 48 KiB on a 32-wide
-        // subgroup clears it, so the decline that states it is inconsistent with the floor.
+        assertEquals(4, declines.size());
+        // 768 B against 512 B misses the floor; a 4-wide subgroup (< kMinSpirvSubgroupWidth = 8) misses it;
+        // a 16-wide Mali subgroup against 32 KiB and a 32-wide desktop subgroup against 48 KiB both clear it,
+        // so declines stating them are inconsistent with the floor.
         assertTrue(declines.get(0).isBelowTheFloor(), declines.get(0).describe());
         assertTrue(declines.get(1).isBelowTheFloor(), declines.get(1).describe());
         assertFalse(declines.get(2).isBelowTheFloor(), declines.get(2).describe());
-        assertEquals(16, declines.get(1).subgroup);
-        assertEquals(49152L, declines.get(2).shared);
+        assertFalse(declines.get(3).isBelowTheFloor(), declines.get(3).describe());
+        assertEquals(4, declines.get(1).subgroup);
+        assertEquals(16, declines.get(2).subgroup);
+        assertEquals(49152L, declines.get(3).shared);
     }
 
     /**

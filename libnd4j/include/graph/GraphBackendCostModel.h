@@ -182,13 +182,13 @@ class GraphBackendCostModel {
    * device's own DeviceProfile::subgroupSize (kernelspec/DeviceProfile.h); 0
    * (unknown / not reported) never clears, the same way a 0 CUDA fold never
    * clears clearsAttentionDeviceFloor() -- there is no cooperative width to be
-   * profitable about. A subgroup narrower than one warp-equivalent tile
-   * (attention_family::AttentionDeviceFold::kWarpWidth) also declines, for
-   * the identical reason clearsAttentionDeviceFloor() declines a sub-warp
-   * CUDA fold: the row program's device lane shares the SAME
-   * onlineSoftmaxMergeMax/onlineSoftmaxMergeMass warp-shuffle-shaped tree
-   * with native, which assumes at least that many cooperating lanes folding
-   * one KV tile together. `sharedMemoryBytes` is the device's own
+   * profitable about. A subgroup narrower than
+   * attention_family::AttentionDeviceFold::kMinSpirvSubgroupWidth (8) also
+   * declines, while narrow mobile/portable SPIR-V subgroups (e.g. 16-wide ARM
+   * Mali / V3D, 8-wide Lavapipe / SIMD8) clear when their fold state fits in
+   * `sharedMemoryBytes`, since SpirvSimtLane reduces any power-of-two width >= 2
+   * through shared-memory halving loops when hardware 32-lane shuffles are
+   * unavailable. `sharedMemoryBytes` is the device's own
    * DeviceProfile::sharedMemoryBytes (one workgroup's local-memory budget);
    * `requiredBytes` is the CALLER's own resolved per-workgroup footprint for
    * holding one cooperative tile's query/output row plus the running (max,
