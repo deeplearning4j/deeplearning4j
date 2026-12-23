@@ -412,8 +412,8 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
         return best;
     }
 
-    private static int sampleCodebook(float[] logits, boolean allowEoa, int eoaId, int codebookSize,
-                                      float temperature, float topP, Random rng) {
+    static int sampleCodebook(float[] logits, boolean allowEoa, int eoaId, int codebookSize,
+                              float temperature, float topP, Random rng) {
         int limit = allowEoa ? (eoaId + 1) : codebookSize;
         if (temperature <= 0.05f) {
             int best = 0;
@@ -436,7 +436,39 @@ public class Zonos3SmallModel implements StreamingAudioGenerator, StreamingSpeec
             probs[i] = p;
             sum += p;
         }
-        double r = rng.nextDouble() * sum * topP;
+        if (topP > 0.0f && topP < 1.0f) {
+            // Proper nucleus (top-P) sampling: sort candidates descending by probability so high-index
+            // tokens like EOA (4096) are never artificially truncated by index position.
+            Integer[] order = new Integer[limit];
+            int count = 0;
+            double floor = sum * 1e-7;
+            for (int i = 0; i < limit; i++) {
+                if (probs[i] >= floor) {
+                    order[count++] = i;
+                }
+            }
+            if (count == 0) {
+                for (int i = 0; i < limit; i++) order[count++] = i;
+            }
+            Arrays.sort(order, 0, count, (a, b) -> Double.compare(probs[b], probs[a]));
+            double target = sum * topP;
+            double nucleusMass = 0.0;
+            int cut = 0;
+            while (cut < count) {
+                nucleusMass += probs[order[cut]];
+                cut++;
+                if (nucleusMass >= target) break;
+            }
+            double r = rng.nextDouble() * nucleusMass;
+            double acc = 0.0;
+            for (int k = 0; k < cut; k++) {
+                int idx = order[k];
+                acc += probs[idx];
+                if (acc >= r) return idx;
+            }
+            return order[cut - 1];
+        }
+        double r = rng.nextDouble() * sum;
         double acc = 0.0;
         for (int i = 0; i < limit; i++) {
             acc += probs[i];

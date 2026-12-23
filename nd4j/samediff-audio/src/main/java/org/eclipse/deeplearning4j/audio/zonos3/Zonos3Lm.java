@@ -20,15 +20,21 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * Native ND4J execution engine for the 48-layer Zyphra ZONOS3-Small Audio-Language Model
@@ -83,10 +89,13 @@ public class Zonos3Lm implements AutoCloseable {
     private final Zonos3Config cfg;
     private final Precision precision;
     private final Map<String, INDArray> denseWeights;
+    private final Map<String, float[]> hostFloats;
     private final SafeTensorsHeader expertsHeader;
     private final RandomAccessFile expertsFile;
+    private final FileChannel expertsChannel;
     private final long expertsDataStart;
     private final float[][] ropeCosSin;
+    private final ExecutorService expertPool;
 
     // Reusable per-stream recurrent & KV states (single active request at a time, guarded by caller)
     private final int numGdnLayers;
@@ -112,14 +121,24 @@ public class Zonos3Lm implements AutoCloseable {
     }
 
     private Zonos3Lm(Zonos3Config cfg, Precision precision, Map<String, INDArray> denseWeights,
-                     SafeTensorsHeader expertsHeader, RandomAccessFile expertsFile, long expertsDataStart) {
+                     Map<String, float[]> hostFloats, SafeTensorsHeader expertsHeader,
+                     RandomAccessFile expertsFile, long expertsDataStart) {
         this.cfg = cfg;
         this.precision = precision;
         this.denseWeights = denseWeights;
+        this.hostFloats = hostFloats;
         this.expertsHeader = expertsHeader;
         this.expertsFile = expertsFile;
+        this.expertsChannel = expertsFile.getChannel();
         this.expertsDataStart = expertsDataStart;
         this.ropeCosSin = Zac1AudioCodec.buildRoPE(cfg.getMaxSeqLen(), cfg.getHeadDim(), cfg.getRopeTheta());
+        int threads = Math.min(Math.max(1, cfg.getMoeRouterTopK()),
+                Math.max(1, Runtime.getRuntime().availableProcessors()));
+        this.expertPool = threads > 1 ? Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "zonos3-moe-worker");
+            t.setDaemon(true);
+            return t;
+        }) : null;
 
         this.gdnIndexByLayer = new int[cfg.getNLayers()];
         this.attnIndexByLayer = new int[cfg.getNLayers()];
@@ -160,15 +179,22 @@ public class Zonos3Lm implements AutoCloseable {
 
         log.info("Loading ZONOS3 LM dense weights from {} (experts={} @ {})...", denseFile, prec, expertsPath.getFileName());
         Map<String, INDArray> dense = new HashMap<>();
+        Map<String, float[]> hostFloats = new HashMap<>();
         try (SafeTensorsReader reader = SafeTensorsReader.open(denseFile.toFile())) {
             for (String name : reader.getTensorNames()) {
                 INDArray raw = reader.readTensor(name);
+                INDArray f32;
                 if (raw.dataType() != DataType.FLOAT) {
-                    INDArray f32 = raw.castTo(DataType.FLOAT);
+                    f32 = raw.castTo(DataType.FLOAT);
                     raw.close();
-                    dense.put(name, f32);
                 } else {
-                    dense.put(name, raw);
+                    f32 = raw;
+                }
+                if (shouldCacheOnHost(name)) {
+                    hostFloats.put(name, f32.data().asFloat());
+                    f32.close();
+                } else {
+                    dense.put(name, f32);
                 }
             }
         }
@@ -176,9 +202,25 @@ public class Zonos3Lm implements AutoCloseable {
         RandomAccessFile raf = new RandomAccessFile(expertsPath.toFile(), "r");
         SafeTensorsHeader header = SafeTensorsHeader.fromRandomAccessFile(raf);
         long dataStart = 8L + header.getHeaderSize();
-        log.info("Loaded ZONOS3 LM ({} dense tensors, {} expert tensors, precision={})",
-                dense.size(), header.getTensorCount(), prec);
-        return new Zonos3Lm(cfg, prec, dense, header, raf, dataStart);
+        log.info("Loaded ZONOS3 LM ({} device matrices, {} host tables/vectors, {} expert tensors, precision={})",
+                dense.size(), hostFloats.size(), header.getTensorCount(), prec);
+        return new Zonos3Lm(cfg, prec, dense, hostFloats, header, raf, dataStart);
+    }
+
+    private static boolean shouldCacheOnHost(String name) {
+        return name.equals("emb.audio0")
+                || name.equals("emb.audio1")
+                || name.equals("emb.text")
+                || name.equals("queries")
+                || name.equals("out_norm")
+                || name.endsWith(".attn_norm")
+                || name.endsWith(".ffn_norm")
+                || name.endsWith(".conv")
+                || name.endsWith(".A_log")
+                || name.endsWith(".dt_bias")
+                || name.endsWith(".out_weight")
+                || name.endsWith(".temp_abs")
+                || name.endsWith(".router_bias");
     }
 
     public Zonos3Config getConfig() {
@@ -207,15 +249,12 @@ public class Zonos3Lm implements AutoCloseable {
         if (overrideEmb != null) {
             System.arraycopy(overrideEmb, 0, x, 0, dim);
         } else {
-            INDArray embA0 = req("emb.audio0");
-            INDArray embA1 = req("emb.audio1");
-            INDArray embT = req("emb.text");
-            float[] a0 = getRow(embA0, rowTokens[0]);
-            float[] a1 = getRow(embA1, rowTokens[1]);
-            float[] et = getRow(embT, rowTokens[cfg.getNCodebooks()]);
-            for (int i = 0; i < dim; i++) {
-                x[i] = a0[i] + a1[i] + et[i];
-            }
+            float[] embA0 = reqFloat("emb.audio0");
+            float[] embA1 = reqFloat("emb.audio1");
+            float[] embT = reqFloat("emb.text");
+            addRow(embA0, rowTokens[0], dim, x);
+            addRow(embA1, rowTokens[1], dim, x);
+            addRow(embT, rowTokens[cfg.getNCodebooks()], dim, x);
         }
         rmsNormInPlace(x, eps);
 
@@ -224,7 +263,7 @@ public class Zonos3Lm implements AutoCloseable {
         int nQueries = cfg.getNumQueries();
         float[][] bank = new float[nBlocks][dim];
         float[][] bankLogits = new float[nBlocks][nQueries];
-        float[] queries = req("queries").data().asFloat(); // [nQueries, dim]
+        float[] queries = reqFloat("queries"); // [nQueries, dim]
 
         int pos = state.position;
 
@@ -237,7 +276,7 @@ public class Zonos3Lm implements AutoCloseable {
             }
 
             float[] aIn = mixNorm(x, bank, bankLogits, queries, 2 * l, cfg.bankBeforeAttn(l),
-                    req("l" + l + ".attn_norm").data().asFloat(), eps, null);
+                    reqFloat("l" + l + ".attn_norm"), eps, null);
 
             float[] o;
             if (cfg.isGdn(l)) {
@@ -254,7 +293,7 @@ public class Zonos3Lm implements AutoCloseable {
 
             float[] rstdOut = new float[1];
             float[] fIn = mixNorm(h, bank, bankLogits, queries, 2 * l + 1, cfg.bankBeforeFfn(l),
-                    req("l" + l + ".ffn_norm").data().asFloat(), eps, rstdOut);
+                    reqFloat("l" + l + ".ffn_norm"), eps, rstdOut);
 
             if (cfg.isMoe(l)) {
                 x = stepLatentMoe(l, fIn, rstdOut[0], h);
@@ -267,7 +306,7 @@ public class Zonos3Lm implements AutoCloseable {
 
         // 3. Final AttnRes mix + out_norm
         return mixNorm(x, bank, bankLogits, queries, nQueries - 1, nBlocks,
-                req("out_norm").data().asFloat(), eps, null);
+                reqFloat("out_norm"), eps, null);
     }
 
     /** Compute softcapped text logits {@code float[textVocab]} from final hidden state. */
@@ -308,7 +347,7 @@ public class Zonos3Lm implements AutoCloseable {
         System.arraycopy(mixed, 0, ring[ringSlot], 0, convDim);
 
         // Causal depthwise conv1d (k=4, no bias) + SiLU on first convDim channels
-        float[] convW = req("l" + layer + ".conv").data().asFloat(); // [convDim, 4]
+        float[] convW = reqFloat("l" + layer + ".conv"); // [convDim, 4]
         float[] convOut = new float[convDim];
         for (int ch = 0; ch < convDim; ch++) {
             float acc = 0.0f;
@@ -329,8 +368,8 @@ public class Zonos3Lm implements AutoCloseable {
         }
 
         // Compute per-head alpha and beta
-        float[] aLog = req("l" + layer + ".A_log").data().asFloat();
-        float[] dtBias = req("l" + layer + ".dt_bias").data().asFloat();
+        float[] aLog = reqFloat("l" + layer + ".A_log");
+        float[] dtBias = reqFloat("l" + layer + ".dt_bias");
         int aOff = convDim + vDim;
         int bOff = aOff + vHeads;
         float qScale = (float) (1.0 / Math.sqrt(hd));
@@ -371,7 +410,7 @@ public class Zonos3Lm implements AutoCloseable {
         }
 
         // Per-head RMSNorm * out_weight * silu(z)
-        float[] outW = req("l" + layer + ".out_weight").data().asFloat(); // [hd]
+        float[] outW = reqFloat("l" + layer + ".out_weight"); // [hd]
         int zOff = convDim;
         for (int vh = 0; vh < vHeads; vh++) {
             int base = vh * hd;
@@ -397,7 +436,7 @@ public class Zonos3Lm implements AutoCloseable {
         int groupSize = nHeads / nKv;
 
         float[] raw = matvec(req("l" + layer + ".attn_in"), aIn);
-        float[] tempAbs = req("l" + layer + ".temp_abs").data().asFloat();
+        float[] tempAbs = reqFloat("l" + layer + ".temp_abs");
         float[] ropeCos = ropeCosSin[0];
         float[] ropeSin = ropeCosSin[1];
         int ropeBase = pos * halfHd;
@@ -483,7 +522,7 @@ public class Zonos3Lm implements AutoCloseable {
 
         float[] raw = matvec(req("l" + layer + ".ffn_in"), fIn); // [latent + numExperts]
         float[] xLatent = Arrays.copyOfRange(raw, 0, latent);
-        float[] bias = req("l" + layer + ".router_bias").data().asFloat();
+        float[] bias = reqFloat("l" + layer + ".router_bias");
 
         // Top-k routing: select by logit - bias, softmax over unbiased logits
         float[] biased = new float[numExperts];
@@ -518,13 +557,43 @@ public class Zonos3Lm implements AutoCloseable {
         }
         for (int k = 0; k < topK; k++) topWeights[k] /= sumW;
 
-        // Evaluate ONLY the 8 selected experts on-demand from quantized safetensors
+        // Evaluate ONLY the 8 selected experts on-demand from quantized safetensors (in parallel)
         float[] y = new float[latent];
-        float[] act = new float[expertHidden];
-        for (int k = 0; k < topK; k++) {
-            int e = topIds[k];
-            float w = topWeights[k];
-            evalExpert(layer, e, xLatent, latent, expertHidden, act, y, w);
+        if (expertPool != null && topK > 1) {
+            @SuppressWarnings("unchecked")
+            Future<float[]>[] futures = new Future[topK];
+            for (int k = 0; k < topK; k++) {
+                final int e = topIds[k];
+                final float w = topWeights[k];
+                futures[k] = expertPool.submit(() -> {
+                    float[] act = new float[expertHidden];
+                    float[] partialY = new float[latent];
+                    evalExpert(layer, e, xLatent, latent, expertHidden, act, partialY, w);
+                    return partialY;
+                });
+            }
+            for (int k = 0; k < topK; k++) {
+                try {
+                    float[] partialY = futures[k].get();
+                    for (int m = 0; m < latent; m++) {
+                        y[m] += partialY[m];
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted during ZONOS3 MoE expert evaluation", ie);
+                } catch (ExecutionException ee) {
+                    Throwable cause = ee.getCause();
+                    if (cause instanceof IOException) {
+                        throw (IOException) cause;
+                    }
+                    throw new IOException("ZONOS3 MoE expert evaluation failed", cause);
+                }
+            }
+        } else {
+            float[] act = new float[expertHidden];
+            for (int k = 0; k < topK; k++) {
+                evalExpert(layer, topIds[k], xLatent, latent, expertHidden, act, y, topWeights[k]);
+            }
         }
 
         // latent_up: [dim, latent]
@@ -629,6 +698,18 @@ public class Zonos3Lm implements AutoCloseable {
         return total;
     }
 
+    private void readFullyAt(long offset, byte[] buf) throws IOException {
+        ByteBuffer bb = ByteBuffer.wrap(buf);
+        long pos = offset;
+        while (bb.hasRemaining()) {
+            int r = expertsChannel.read(bb, pos);
+            if (r < 0) {
+                throw new EOFException("Unexpected EOF reading ZONOS3 expert tensor at offset " + pos);
+            }
+            pos += r;
+        }
+    }
+
     private byte[] readExpertSliceBytes(String tensorName, int expertId) throws IOException {
         SafeTensorsHeader.TensorInfo info = requireExpertInfo(tensorName);
         long totalLen = info.getDataLength();
@@ -636,10 +717,7 @@ public class Zonos3Lm implements AutoCloseable {
         int sliceBytes = (int) (totalLen / numExperts);
         byte[] buf = new byte[sliceBytes];
         long offset = expertsDataStart + info.getDataStart() + (long) expertId * sliceBytes;
-        synchronized (expertsFile) {
-            expertsFile.seek(offset);
-            expertsFile.readFully(buf);
-        }
+        readFullyAt(offset, buf);
         return buf;
     }
 
@@ -655,10 +733,7 @@ public class Zonos3Lm implements AutoCloseable {
         SafeTensorsHeader.TensorInfo info = requireExpertInfo(tensorName);
         if (info.getShape().length == 0 || info.getDataLength() == 4) {
             byte[] raw = new byte[4];
-            synchronized (expertsFile) {
-                expertsFile.seek(expertsDataStart + info.getDataStart());
-                expertsFile.readFully(raw);
-            }
+            readFullyAt(expertsDataStart + info.getDataStart(), raw);
             return ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).getFloat();
         }
         float[] arr = readExpertSliceFloats(tensorName, expertId);
@@ -697,9 +772,9 @@ public class Zonos3Lm implements AutoCloseable {
         }
     }
 
-    private static float[] mixNorm(float[] partial, float[][] bank, float[][] bankLogits,
-                                   float[] queries, int qIdx, int nCompleted,
-                                   float[] gain, float eps, float[] rstdOut) {
+    static float[] mixNorm(float[] partial, float[][] bank, float[][] bankLogits,
+                           float[] queries, int qIdx, int nCompleted,
+                           float[] gain, float eps, float[] rstdOut) {
         int dim = partial.length;
         int totalSources = nCompleted + 1;
         float[] logits = new float[totalSources];
@@ -733,9 +808,12 @@ public class Zonos3Lm implements AutoCloseable {
         for (int i = 0; i < dim; i++) mixed[i] += pw * partial[i];
 
         float rstd = rmsInv(mixed, 0, dim, eps);
-        if (rstdOut != null) rstdOut[0] = rstd;
         for (int i = 0; i < dim; i++) {
             mixed[i] = mixed[i] * rstd * gain[i];
+        }
+        // MoE router rstd is the RMS factor of the normalized+gained f_in output (zonos3/kernels/attnres.py)
+        if (rstdOut != null) {
+            rstdOut[0] = rmsInv(mixed, 0, dim, eps);
         }
         return mixed;
     }
@@ -761,10 +839,13 @@ public class Zonos3Lm implements AutoCloseable {
         }
     }
 
-    private static float[] getRow(INDArray table, int rowIdx) {
-        int clamped = Math.max(0, Math.min((int) table.size(0) - 1, rowIdx));
-        INDArray row = table.getRow(clamped);
-        return row.data().asFloat();
+    private static void addRow(float[] flatTable, int rowIdx, int dim, float[] accum) {
+        int numRows = flatTable.length / dim;
+        int clamped = Math.max(0, Math.min(numRows - 1, rowIdx));
+        int off = clamped * dim;
+        for (int i = 0; i < dim; i++) {
+            accum[i] += flatTable[off + i];
+        }
     }
 
     private static void applyInterleavedRope(float[] src, int base, float scale,
@@ -828,12 +909,24 @@ public class Zonos3Lm implements AutoCloseable {
         return w;
     }
 
+    private float[] reqFloat(String name) {
+        float[] w = hostFloats.get(name);
+        if (w == null) {
+            throw new IllegalStateException("Missing ZONOS3 host LM tensor: " + name);
+        }
+        return w;
+    }
+
     @Override
     public void close() throws IOException {
+        if (expertPool != null) {
+            expertPool.shutdownNow();
+        }
         for (INDArray w : denseWeights.values()) {
             try { w.close(); } catch (Exception ignored) { }
         }
         denseWeights.clear();
+        hostFloats.clear();
         expertsFile.close();
     }
 }

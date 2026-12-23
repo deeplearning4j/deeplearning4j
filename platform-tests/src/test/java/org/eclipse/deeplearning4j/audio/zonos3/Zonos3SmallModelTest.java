@@ -162,6 +162,136 @@ public class Zonos3SmallModelTest {
         }
     }
 
+    @Test
+    public void testZonos3MixNormPostGainRstdAndTopPEoaSampling() {
+        // 1. Verify mixNorm writes the post-gain RMS factor (not pre-gain) into rstdOut[0]
+        float[] partial = {1.0f, 1.0f, 1.0f, 1.0f};
+        float[][] bank = new float[1][4];
+        float[][] bankLogits = new float[1][1];
+        float[] queries = {1.0f, 0.0f, 0.0f, 0.0f};
+        float[] gain = {4.0f, 4.0f, 4.0f, 4.0f};
+        float[] rstdOut = new float[1];
+        float[] out = Zonos3Lm.mixNorm(partial, bank, bankLogits, queries, 0, 0, gain, 1e-5f, rstdOut);
+        assertEquals(4.0f, out[0], 1e-3f);
+        // Pre-gain rmsInv(partial) == 1.0; post-gain rmsInv(out) == 0.25!
+        assertEquals(0.25f, rstdOut[0], 1e-3f);
+
+        // 2. Verify top-P nucleus sampling selects EOA at the last index (4096) when it dominates
+        int eoaId = 4096;
+        float[] logits = new float[4098];
+        java.util.Arrays.fill(logits, -10.0f);
+        logits[eoaId] = 10.0f;
+        java.util.Random rng = new java.util.Random(7L);
+        for (int i = 0; i < 10; i++) {
+            int sampled = Zonos3SmallModel.sampleCodebook(logits, true, eoaId, 4096, 0.7f, 0.9f, rng);
+            assertEquals(eoaId, sampled, "EOA token at last index must not be truncated by top-P");
+        }
+    }
+
+    @Test
+    public void testZonos3LmDistinctEmbeddingRows(@TempDir Path tempDir) throws Exception {
+        Zonos3Config cfg = Zonos3Config.builder()
+                .nLayers(2)
+                .dim(16)
+                .headDim(8)
+                .nHeads(2)
+                .nKvHeads(1)
+                .ffnDimMultiplier(2.0)
+                .multipleOf(16)
+                .moeFfnDimMultiplier(1.0)
+                .moeMultipleOf(16)
+                .maxSeqLen(32)
+                .nCodebooks(10)
+                .codebookSize(16)
+                .eoaId(16)
+                .audioPadId(17)
+                .textVocab(32)
+                .blockAttnResBlockSize(4)
+                .moeRouterTopK(2)
+                .moeNumExperts(4)
+                .moeAlpha(1.0)
+                .moeStartFromLayer(1)
+                .gdnInnerDim(8)
+                .gdnHeadDim(8)
+                .gdnVHeads(2)
+                .gdnConvKernel(4)
+                .build();
+
+        Path dir = tempDir.resolve("distinct_emb");
+        Files.createDirectories(dir);
+        writeDenseWeightsWithDistinctTextRows(dir.resolve("lm_dense.safetensors"), cfg);
+        writeNvfp4Experts(dir.resolve("lm_experts_nvfp4.safetensors"), cfg);
+
+        try (Zonos3Lm lm = Zonos3Lm.load(dir, cfg)) {
+            int[] rowA = new int[11];
+            java.util.Arrays.fill(rowA, 0, 10, cfg.getAudioPadId());
+            rowA[10] = 1;
+            int[] rowB = new int[11];
+            java.util.Arrays.fill(rowB, 0, 10, cfg.getAudioPadId());
+            rowB[10] = 15;
+
+            float[] hA = lm.stepRow(lm.newSession(8), rowA, null);
+            float[] hB = lm.stepRow(lm.newSession(8), rowB, null);
+            float maxDiff = 0.0f;
+            for (int i = 0; i < hA.length; i++) {
+                maxDiff = Math.max(maxDiff, Math.abs(hA[i] - hB[i]));
+            }
+            assertTrue(maxDiff > 1e-3f, "Distinct text tokens must index distinct embedding rows (maxDiff=" + maxDiff + ")");
+        }
+    }
+
+    private static void writeDenseWeightsWithDistinctTextRows(Path file, Zonos3Config cfg) throws IOException {
+        Map<String, TensorBlob> blobs = new LinkedHashMap<>();
+        int dim = cfg.getDim();
+        int av = cfg.getAudioVocab();
+        int tv = cfg.getTextVocab();
+        int nCb = cfg.getNCodebooks();
+
+        blobs.put("emb.audio0", f32Tensor(new long[]{av, dim}, 0.0f));
+        blobs.put("emb.audio1", f32Tensor(new long[]{av, dim}, 0.0f));
+        // Distinct per-row patterns in emb.text so row 1 != row 15
+        ByteBuffer embBuf = ByteBuffer.allocate((tv + 1) * dim * 4).order(ByteOrder.LITTLE_ENDIAN);
+        for (int r = 0; r <= tv; r++) {
+            for (int c = 0; c < dim; c++) {
+                embBuf.putFloat((float) Math.sin((r + 1) * 0.7 + c * 0.3));
+            }
+        }
+        blobs.put("emb.text", new TensorBlob("F32", new long[]{tv + 1, dim}, embBuf.array()));
+        blobs.put("out_norm", f32Tensor(new long[]{dim}, 1.0f));
+        blobs.put("head.text", f32Tensor(new long[]{tv, dim}, 0.05f));
+        blobs.put("head.audio", f32Tensor(new long[]{nCb * av, dim}, 0.05f));
+        blobs.put("queries", f32Tensor(new long[]{cfg.getNumQueries(), dim}, 0.05f));
+
+        for (int l = 0; l < cfg.getNLayers(); l++) {
+            String p = "l" + l + ".";
+            blobs.put(p + "attn_norm", f32Tensor(new long[]{dim}, 1.0f));
+            blobs.put(p + "ffn_norm", f32Tensor(new long[]{dim}, 1.0f));
+            if (cfg.isGdn(l)) {
+                int gdnIn = cfg.getGdnConvDim() + cfg.getGdnValueDim() + 2 * cfg.getGdnVHeads();
+                blobs.put(p + "gdn_in", f32Tensor(new long[]{gdnIn, dim}, 0.03f));
+                blobs.put(p + "wo", f32Tensor(new long[]{dim, cfg.getGdnValueDim()}, 0.03f));
+                blobs.put(p + "conv", f32Tensor(new long[]{cfg.getGdnConvDim(), cfg.getGdnConvKernel()}, 0.1f));
+                blobs.put(p + "A_log", f32Tensor(new long[]{cfg.getGdnVHeads()}, -1.0f));
+                blobs.put(p + "dt_bias", f32Tensor(new long[]{cfg.getGdnVHeads()}, 0.1f));
+                blobs.put(p + "out_weight", f32Tensor(new long[]{cfg.getGdnHeadDim()}, 1.0f));
+            } else {
+                int attnIn = (cfg.getNHeads() + 2 * cfg.getNKvHeads()) * cfg.getHeadDim() + cfg.getNHeads();
+                blobs.put(p + "attn_in", f32Tensor(new long[]{attnIn, dim}, 0.03f));
+                blobs.put(p + "wo", f32Tensor(new long[]{dim, cfg.getNHeads() * cfg.getHeadDim()}, 0.03f));
+                blobs.put(p + "temp_abs", f32Tensor(new long[]{cfg.getNHeads()}, 1.0f));
+            }
+            if (cfg.isMoe(l)) {
+                blobs.put(p + "ffn_in", f32Tensor(new long[]{cfg.getRoutedDim() + cfg.getMoeNumExperts(), dim}, 0.03f));
+                blobs.put(p + "latent_up", f32Tensor(new long[]{dim, cfg.getRoutedDim()}, 0.03f));
+                blobs.put(p + "router_bias", f32Tensor(new long[]{cfg.getMoeNumExperts()}, 0.0f));
+            } else {
+                blobs.put(p + "ffn_in", f32Tensor(new long[]{2 * cfg.getFfnHidden(), dim}, 0.03f));
+                blobs.put(p + "ffn_out", f32Tensor(new long[]{dim, cfg.getFfnHidden()}, 0.03f));
+            }
+        }
+        writeSafeTensors(file, blobs);
+    }
+
     private static void writeDenseWeights(Path file, Zonos3Config cfg) throws IOException {
         Map<String, TensorBlob> blobs = new LinkedHashMap<>();
         int dim = cfg.getDim();
