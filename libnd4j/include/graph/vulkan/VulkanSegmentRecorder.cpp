@@ -2008,14 +2008,15 @@ bool canonicalizeRuntimeExtentsCarrier(
         dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16;
     const size_t spAxis0 = c.isNCHW ? 2u : 1u;
     const LongType origOutW = yOp.shape[spAxis0];
-    // Wave 26A-3 / Wave 47: Split 1D forward stride-1 non-depthwise conv on desktop GPUs
-    // into big-tile (64x64x16, totalTiles64 >= 48) vs medium/small-tile (32x32x16+16x64x16
+    // Wave 26A-3 / Wave 47 / Wave 56: Split 1D forward stride-1 non-depthwise conv on desktop GPUs
+    // into big-tile (64x64x16, totalTiles64 >= 96) vs medium/small-tile (32x32x16+16x64x16
     // +16x16x16) so each compiles to its own SPIR-V binary with zero register contamination.
-    // Threshold 48 fills all 48 SMs on RTX 3070 Ti (covering Kokoro oC=512, oW=384..960).
+    // Threshold 96 avoids 50-62.5% SM underutilization on 128-SM GPUs (RTX 4090) and 33-67% tail-wave
+    // waste on 48-SM GPUs (RTX 3070 Ti) for Kokoro decoder (64->256 tiles) & vocoder (80->320 tiles).
     const bool useBigConv1dTile =
         !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] == 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
-        origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 48;
+        origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 96;
     const LongType canonOutC = useBigConv1dTile ? 64 : 2;
 
     xOp.shape[0] = 2;
