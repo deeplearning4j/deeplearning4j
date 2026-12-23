@@ -3745,16 +3745,22 @@ public class DynamicShapePlanExecutor implements Closeable {
         return defaultLeaseCostEstimateBytes() + inputs;
     }
 
-    private boolean isCpuExecutionDevice() {
+    private boolean usesMeasuredLeaseFootprint() {
         AffinityManager affinity = Nd4j.getAffinityManager();
         int device = nativeExecutionDevice >= 0
                 ? nativeExecutionDevice : affinity.getDeviceForCurrentThread();
-        return affinity.getDeviceType(device) == DeviceType.CPU;
+        DeviceType deviceType = affinity.getDeviceType(device);
+        // Only CUDA/ROCm plans hold hidden per-plan capture and cuBLAS workspaces
+        // (~512 MiB) outside getPlanOwnedArrayBytes(). CPU and Vulkan plans have no
+        // such workspaces, so their real owned array bytes + a small metadata floor
+        // reflect actual residency without falsely evicting pooled plans (e.g. multi-shape
+        // TTS on desktop or Pi 4B Vulkan).
+        return deviceType == DeviceType.CPU || deviceType == DeviceType.VULKAN_GPU;
     }
 
     private long defaultLeaseCostEstimateBytes() {
-        return isCpuExecutionDevice()
-                ? DEFAULT_CPU_LEASE_COST_ESTIMATE_BYTES
+        return usesMeasuredLeaseFootprint()
+                ? DEFAULT_LIGHTWEIGHT_LEASE_COST_ESTIMATE_BYTES
                 : DEFAULT_LEASE_COST_ESTIMATE_BYTES;
     }
 
@@ -3779,30 +3785,30 @@ public class DynamicShapePlanExecutor implements Closeable {
         return Math.max(0L, NativeOpsHolder.getInstance().getDeviceNativeOps().getPlanOwnedArrayBytes(handle));
     }
 
-    /** Fallback per-lease cost on discrete GPUs when nothing better is known (0.5 GiB). */
+    /** Fallback per-lease cost on CUDA/ROCm GPUs with hidden capture/cuBLAS workspaces (0.5 GiB). */
     private static final long DEFAULT_LEASE_COST_ESTIMATE_BYTES = 512L * 1024 * 1024;
-    /** Fallback per-lease cost on CPU host backends (no capture/cuBLAS workspaces; 64 MiB). */
-    private static final long DEFAULT_CPU_LEASE_COST_ESTIMATE_BYTES = 64L * 1024 * 1024;
-    /** Floor for measured CPU lease cost after execution (16 MiB). */
-    private static final long MIN_MEASURED_CPU_LEASE_BYTES = 16L * 1024 * 1024;
+    /** Fallback per-lease cost on CPU/Vulkan backends without capture/cuBLAS workspaces (64 MiB). */
+    private static final long DEFAULT_LIGHTWEIGHT_LEASE_COST_ESTIMATE_BYTES = 64L * 1024 * 1024;
+    /** Floor for measured CPU/Vulkan lease cost after execution (16 MiB). */
+    private static final long MIN_MEASURED_LIGHTWEIGHT_LEASE_BYTES = 16L * 1024 * 1024;
 
     /**
      * Refresh every pinned lease's recorded cost from its measured owned array bytes.
      * Costs recorded at lease time cover only the external input buffers; the
      * slot intermediates an executed plan holds (KV caches, fused activations)
      * are the dominant device footprint and only exist after that plan has run.
-     * On discrete GPUs this is monotone above the workspace floor; on CPU host
-     * backends (which have no GPU capture/cuBLAS workspaces), once owned bytes
-     * are measured we record the real measured footprint so pooled plans are not
-     * falsely evicted against a 512 MiB GPU floor.
+     * On CUDA/ROCm GPUs this is monotone above the workspace floor; on CPU and
+     * Vulkan backends (which have no CUDA capture/cuBLAS workspaces), once owned
+     * bytes are measured we record the real measured footprint so pooled plans
+     * are not falsely evicted against a 512 MiB CUDA workspace floor.
      */
     private void refreshPinnedLeaseCosts() {
-        boolean cpuDevice = isCpuExecutionDevice();
+        boolean measuredFootprint = usesMeasuredLeaseFootprint();
         for (PlanLeaseKey identity : pinnedPlanHandlesByIdentity.keySet().toArray(new PlanLeaseKey[0])) {
             long measured = measurePlanOwnedBytes(identity);
             if (measured <= 0) continue;
-            if (cpuDevice) {
-                pinnedLeaseEstimatedBytes.put(identity, Math.max(measured, MIN_MEASURED_CPU_LEASE_BYTES));
+            if (measuredFootprint) {
+                pinnedLeaseEstimatedBytes.put(identity, Math.max(measured, MIN_MEASURED_LIGHTWEIGHT_LEASE_BYTES));
             } else {
                 pinnedLeaseEstimatedBytes.merge(identity, measured, Math::max);
             }

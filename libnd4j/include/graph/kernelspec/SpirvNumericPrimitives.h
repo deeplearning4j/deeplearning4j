@@ -66,11 +66,13 @@
 #include <graph/kernelspec/MlirNarrowing.h>
 
 #include <mlir/Dialect/Arith/IR/Arith.h>
+#include <mlir/Dialect/Func/IR/FuncOps.h>
 #include <mlir/Dialect/Math/IR/Math.h>
 #include <mlir/Dialect/MemRef/IR/MemRef.h>
 #include <mlir/Dialect/SCF/IR/SCF.h>
 #include <mlir/Dialect/Vector/IR/VectorOps.h>
 #include <mlir/IR/Builders.h>
+#include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/BuiltinTypes.h>
 #include <mlir/IR/Location.h>
 #include <mlir/IR/Value.h>
@@ -725,19 +727,146 @@ inline std::pair<mlir::Value, mlir::Value> emitSinCos(mlir::OpBuilder& b,
   return {convertFloat(b, l, wide.first, ft),
           convertFloat(b, l, wide.second, ft)};
 }
+/// Outlines a rare IEEE-754 fallback body into a private `func.func` on the enclosing
+/// `mlir::ModuleOp` with the `__sd_subnormal_` prefix so `KernelCalleeToSpirvPass` marks
+/// it `spirv::FunctionControl::DontInline`, preventing GPU compilers from duplicating
+/// 150-350 instruction cold paths into hot kernel register allocation.
+template <typename BodyBuilder>
+inline mlir::Value callOutlinedSpirvColdHelper(mlir::OpBuilder& b,
+                                               mlir::Location loc,
+                                               llvm::StringRef symbolName,
+                                               mlir::ValueRange operands,
+                                               mlir::Type resultType,
+                                               BodyBuilder&& buildBody) {
+  mlir::Operation* parentOp = b.getInsertionBlock() ? b.getInsertionBlock()->getParentOp() : nullptr;
+  mlir::ModuleOp mod = parentOp ? parentOp->getParentOfType<mlir::ModuleOp>() : mlir::ModuleOp();
+  if (!mod) {
+    return buildBody(b, operands);
+  }
+  mlir::func::FuncOp fn = mod.lookupSymbol<mlir::func::FuncOp>(symbolName);
+  if (!fn) {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToEnd(mod.getBody());
+    llvm::SmallVector<mlir::Type, 4> argTypes;
+    argTypes.reserve(operands.size());
+    for (mlir::Value v : operands) argTypes.push_back(v.getType());
+    const auto fnType = b.getFunctionType(argTypes, mlir::TypeRange{resultType});
+    fn = b.create<mlir::func::FuncOp>(mod.getLoc(), symbolName, fnType);
+    fn.setPrivate();
+    mlir::Block* entry = fn.addEntryBlock();
+    b.setInsertionPointToStart(entry);
+    const mlir::Value res = buildBody(b, entry->getArguments());
+    b.create<mlir::func::ReturnOp>(mod.getLoc(), res);
+  }
+  return b.create<mlir::func::CallOp>(loc, fn, operands).getResult(0);
+}
+
+inline mlir::Value emitSinOrCosF32Fast(mlir::OpBuilder& b,
+                                       mlir::Location l,
+                                       mlir::Value x,
+                                       bool wantCos) {
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto c32 = [&](float val) -> mlir::Value { return floatConst(b, l, f32, static_cast<double>(val)); };
+  auto ci32 = [&](int32_t val) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(val));
+  };
+  auto hw = [&](mlir::Value v) -> mlir::Value {
+    if (auto* def = v.getDefiningOp()) {
+      def->setAttr("nd4j.subnormal_free", b.getUnitAttr());
+    }
+    return v;
+  };
+
+  const mlir::Value xBits = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value mag = b.create<mlir::arith::AndIOp>(l, xBits, ci32(0x7FFFFFFF));
+  const mlir::Value inFastRange = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x45000000));
+
+  auto branch = b.create<mlir::scf::IfOp>(l, mlir::TypeRange{f32}, inFastRange, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    constexpr double kHalfPi = 1.57079632679489661923132169163975144;
+    constexpr float kHalfPi1 = static_cast<float>(0x1.922p+0);
+    constexpr float kHalfPi2 = static_cast<float>(-0x1.2afp-18);
+    constexpr float kHalfPi3 =
+        static_cast<float>((kHalfPi - static_cast<double>(kHalfPi1)) - static_cast<double>(kHalfPi2));
+
+    const mlir::Value scaled = hw(b.create<mlir::arith::MulFOp>(l, x, c32(0x1.45f306p-1f)));
+    const mlir::Value k = hw(b.create<mlir::math::RoundEvenOp>(l, scaled));
+    const mlir::Value negK = b.create<mlir::arith::NegFOp>(l, k);
+    mlir::Value r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi1), x));
+    r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi2), r));
+    r = hw(b.create<mlir::math::FmaOp>(l, negK, c32(kHalfPi3), r));
+    const mlir::Value r2 = hw(b.create<mlir::arith::MulFOp>(l, r, r));
+
+    mlir::Value ps = c32(static_cast<float>(1.0 / 362880.0));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(-1.0 / 5040.0))));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(1.0 / 120.0))));
+    ps = hw(b.create<mlir::math::FmaOp>(l, ps, r2, c32(static_cast<float>(-1.0 / 6.0))));
+    const mlir::Value r3 = hw(b.create<mlir::arith::MulFOp>(l, r2, r));
+    const mlir::Value sinR = hw(b.create<mlir::math::FmaOp>(l, ps, r3, r));
+
+    mlir::Value pc = c32(static_cast<float>(-1.0 / 3628800.0));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(1.0 / 40320.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(-1.0 / 720.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(static_cast<float>(1.0 / 24.0))));
+    pc = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(-0.5f)));
+    const mlir::Value cosR = hw(b.create<mlir::math::FmaOp>(l, pc, r2, c32(1.0f)));
+
+    const mlir::Value q = b.create<mlir::arith::FPToSIOp>(l, i32, k);
+    const mlir::Value zeroI = ci32(0);
+    const mlir::Value swap = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, q, ci32(1)), zeroI);
+    const mlir::Value qSign = wantCos ? mlir::Value(b.create<mlir::arith::AddIOp>(l, q, ci32(1))) : q;
+    const mlir::Value negOut = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ne, b.create<mlir::arith::AndIOp>(l, qSign, ci32(2)), zeroI);
+
+    const mlir::Value base = b.create<mlir::arith::SelectOp>(l, swap, wantCos ? sinR : cosR, wantCos ? cosR : sinR);
+    const mlir::Value signedVal = b.create<mlir::arith::SelectOp>(
+        l, negOut, b.create<mlir::arith::NegFOp>(l, base), base);
+    const mlir::Value isTiny = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x39800000));
+    const mlir::Value outVal = b.create<mlir::arith::SelectOp>(l, isTiny, wantCos ? c32(1.0f) : x, signedVal);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{outVal});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const llvm::StringRef helperName = wantCos ? "__sd_subnormal_cold_cos_f32" : "__sd_subnormal_cold_sin_f32";
+    const mlir::Value coldVal = callOutlinedSpirvColdHelper(
+        b, l, helperName, mlir::ValueRange{x}, f32,
+        [&](mlir::OpBuilder& fb, mlir::ValueRange args) -> mlir::Value {
+          const auto fallback = emitSinCosF32(fb, l, args[0]);
+          return wantCos ? fallback.second : fallback.first;
+        });
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{coldVal});
+  }
+  return branch.getResult(0);
+}
+
 inline mlir::Value emitSin(mlir::OpBuilder& b, mlir::Location l,
                            mlir::Value v, bool fastF64 = false) {
-  if (llvm::cast<mlir::FloatType>(v.getType()).isF64()) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) {
     return b.create<mlir::math::SinOp>(l, v);
   }
-  return emitSinCos(b, l, v, fastF64).first;
+  (void)fastF64;
+  if (ft.isF32()) return emitSinOrCosF32Fast(b, l, v, /*wantCos=*/false);
+  const mlir::Value wideIn = convertFloat(b, l, v, b.getF32Type());
+  return convertFloat(b, l, emitSinOrCosF32Fast(b, l, wideIn, /*wantCos=*/false), ft);
 }
 inline mlir::Value emitCos(mlir::OpBuilder& b, mlir::Location l,
                            mlir::Value v, bool fastF64 = false) {
-  if (llvm::cast<mlir::FloatType>(v.getType()).isF64()) {
+  auto ft = llvm::cast<mlir::FloatType>(v.getType());
+  if (ft.isF64()) {
     return b.create<mlir::math::CosOp>(l, v);
   }
-  return emitSinCos(b, l, v, fastF64).second;
+  (void)fastF64;
+  if (ft.isF32()) return emitSinOrCosF32Fast(b, l, v, /*wantCos=*/true);
+  const mlir::Value wideIn = convertFloat(b, l, v, b.getF32Type());
+  return convertFloat(b, l, emitSinOrCosF32Fast(b, l, wideIn, /*wantCos=*/true), ft);
 }
 
 /// log for f32 to < 1 ulp: KernelExprMath.h's composeLogarithm<32> over
@@ -1037,7 +1166,87 @@ inline mlir::Location spirvSeparatelyRoundedLoc(mlir::Location loc) {
 /// reassociate it returns the plain approximate quotient (observed: 1 / -3.5 one ulp off).
 inline mlir::Value emitRoundedDivide(mlir::OpBuilder& b, mlir::Location loc,
                                      mlir::Value a, mlir::Value c) {
-  return composeRoundedDivideIeee(b, loc, spirvSeparatelyRoundedLoc(loc), a, c);
+  const mlir::Location exactLoc = spirvSeparatelyRoundedLoc(loc);
+  auto ft = llvm::dyn_cast<mlir::FloatType>(a.getType());
+  if (!ft || !ft.isF32()) {
+    return composeRoundedDivideIeee(b, loc, exactLoc, a, c);
+  }
+  // Wave 53: S_safe HW-FP32 (nd4j.subnormal_free) fast path for binary32 division.
+  // When (a == +-0 or 2^-45 <= |a| <= 2^45) and (2^-45 <= |c| <= 2^45), the divisor
+  // is strictly in Vulkan's [2^-126, 2^126] FDiv domain (no scaling multiplies needed),
+  // |q| in [2^-90, 2^90] (or +-0), |residual| >= 2^-69 (or 0), |correction| >= 2^-114
+  // (or 0), |step| >= 2^-115 (or 0), and exp(q) + exp(c) >= 208 >> 176 (FMA spacingFloor).
+  // Every op in the hot arm is provably subnormal-free, eliminating 14 SubnormalRewrite32
+  // scf.if+func.call wrappers, 4 scaling multiplies, and 8 software CmpFOps per division.
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto ci32 = [&](int32_t v) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(loc, i32, b.getI32IntegerAttr(v));
+  };
+  auto hw = [&](mlir::Value v) -> mlir::Value {
+    if (auto* def = v.getDefiningOp()) {
+      def->setAttr("nd4j.subnormal_free", b.getUnitAttr());
+    }
+    return v;
+  };
+  const mlir::Value aBits = b.create<mlir::arith::BitcastOp>(loc, i32, a);
+  const mlir::Value cBits = b.create<mlir::arith::BitcastOp>(loc, i32, c);
+  const mlir::Value aMag = b.create<mlir::arith::AndIOp>(loc, aBits, ci32(0x7FFFFFFF));
+  const mlir::Value cMag = b.create<mlir::arith::AndIOp>(loc, cBits, ci32(0x7FFFFFFF));
+  const mlir::Value loBits = ci32(0x29000000);  // 2^-45 (biased exp 82)
+  const mlir::Value hiBits = ci32(0x56000000);  // 2^45  (biased exp 172)
+  const mlir::Value aIsZero = b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, aMag, ci32(0));
+  const mlir::Value aInRange = b.create<mlir::arith::AndIOp>(
+      loc,
+      b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::uge, aMag, loBits),
+      b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ule, aMag, hiBits));
+  const mlir::Value cInRange = b.create<mlir::arith::AndIOp>(
+      loc,
+      b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::uge, cMag, loBits),
+      b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ule, cMag, hiBits));
+  const mlir::Value fastDiv = b.create<mlir::arith::AndIOp>(
+      loc, b.create<mlir::arith::OrIOp>(loc, aIsZero, aInRange), cInRange);
+
+  auto branch = b.create<mlir::scf::IfOp>(loc, mlir::TypeRange{ft}, fastDiv, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    const mlir::Value quotient = hw(b.create<mlir::arith::DivFOp>(exactLoc, a, c));
+    const mlir::Value negated = b.create<mlir::arith::NegFOp>(exactLoc, quotient);
+    const mlir::Value residual = hw(b.create<mlir::math::FmaOp>(exactLoc, negated, c, a));
+    const mlir::Value correction = hw(b.create<mlir::arith::DivFOp>(exactLoc, residual, c));
+    const mlir::Value nearby = hw(b.create<mlir::arith::AddFOp>(exactLoc, quotient, correction));
+    constexpr double phi = (1.0 / 16777216.0) * (1.0 + (1.0 / 8388608.0));  // 2^-24 * (1 + 2^-23)
+    const mlir::Value phiConst = b.create<mlir::arith::ConstantOp>(loc, b.getFloatAttr(ft, phi));
+    const mlir::Value step = hw(b.create<mlir::arith::MulFOp>(
+        exactLoc, b.create<mlir::math::AbsFOp>(loc, nearby), phiConst));
+    const mlir::Value up = hw(b.create<mlir::arith::AddFOp>(exactLoc, nearby, step));
+    const mlir::Value down = hw(b.create<mlir::arith::SubFOp>(exactLoc, nearby, step));
+    auto resMag = [&](mlir::Value cand) -> mlir::Value {
+      const mlir::Value negCand = b.create<mlir::arith::NegFOp>(exactLoc, cand);
+      return b.create<mlir::math::AbsFOp>(loc, hw(b.create<mlir::math::FmaOp>(exactLoc, negCand, c, a)));
+    };
+    const mlir::Value nearbyRes = resMag(nearby);
+    const mlir::Value upCloser = hw(b.create<mlir::arith::CmpFOp>(
+        loc, mlir::arith::CmpFPredicate::OLT, resMag(up), nearbyRes));
+    const mlir::Value downCloser = hw(b.create<mlir::arith::CmpFOp>(
+        loc, mlir::arith::CmpFPredicate::OLT, resMag(down), nearbyRes));
+    const mlir::Value corrected = b.create<mlir::arith::SelectOp>(
+        loc, upCloser, up, b.create<mlir::arith::SelectOp>(loc, downCloser, down, nearby));
+    // Preserve signed zero (-0.0f / (+c) == -0.0f) bit-for-bit.
+    const mlir::Value result = b.create<mlir::arith::SelectOp>(loc, aIsZero, quotient, corrected);
+    b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{result});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const mlir::Value coldDiv = callOutlinedSpirvColdHelper(
+        b, loc, "__sd_subnormal_cold_div_f32", mlir::ValueRange{a, c}, ft,
+        [&](mlir::OpBuilder& fb, mlir::ValueRange args) -> mlir::Value {
+          return composeRoundedDivideIeee(fb, loc, exactLoc, args[0], args[1]);
+        });
+    b.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{coldDiv});
+  }
+  return branch.getResult(0);
 }
 
 /// The two primitives composeTangent reaches: emitSinCos's libm-accurate pair
