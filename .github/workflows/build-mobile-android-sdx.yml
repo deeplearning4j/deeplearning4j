@@ -335,7 +335,7 @@ jobs:
           set -Eeuo pipefail
           "${{ steps.r2-python.outputs.python-path }}" release/github/r2-cache.py restore \
             --name android-vulkan-mlir \
-            --key "android-vulkan-static-mlir-ndk-${{ env.ANDROID_NDK_REVISION }}-v1" \
+            --key "android-vulkan-static-mlir-ndk-${{ env.ANDROID_NDK_REVISION }}-v2" \
             --destination '~/.libnd4j/dep-cache' \
             --optional-credentials
 

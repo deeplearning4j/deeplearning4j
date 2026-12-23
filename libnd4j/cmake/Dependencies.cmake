@@ -2895,7 +2895,7 @@ function(setup_triton)
         set(_TRITON_LLVM_LINKAGE_CACHE "shared")
         if(_TRITON_MINGW_VULKAN_STATIC)
             if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
-                set(_TRITON_LLVM_LINKAGE_CACHE "android-vulkan-static")
+                set(_TRITON_LLVM_LINKAGE_CACHE "android-vulkan-static-v2")
             else()
                 set(_TRITON_LLVM_LINKAGE_CACHE "mingw-vulkan-static")
             endif()
@@ -3270,8 +3270,10 @@ function(setup_triton)
         if(_TRITON_MINGW_VULKAN_STATIC)
             list(APPEND TRITON_LLVM_CMAKE_ARGS
                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+                -DLLVM_ENABLE_PIC=ON
                 -DLLVM_BUILD_LLVM_DYLIB=OFF
                 -DLLVM_LINK_LLVM_DYLIB=OFF
+                -DMLIR_BUILD_MLIR_DYLIB=OFF
                 -DMLIR_LINK_MLIR_DYLIB=OFF
                 -DMLIR_ENABLE_EXECUTION_ENGINE=OFF
                 -DCMAKE_WINDOWS_EXPORT_ALL_SYMBOLS=OFF

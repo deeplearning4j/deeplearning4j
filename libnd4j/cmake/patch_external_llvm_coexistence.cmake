@@ -147,10 +147,12 @@ endif()
 
 # Android's cross toolchain can cause LLVM's dependent shared-library options
 # to remain disabled even when the external-project cache receives ON values.
-# The Vulkan/SDX consumer requires the monolithic LLVM/MLIR DSOs and the
-# MLIRExecutionEngineShared target, so force the shared-runtime contract in the
-# downloaded LLVM project before its target directories are configured.
-if(_sd_external_project STREQUAL "LLVM")
+# Shared-DSO consumers require the monolithic LLVM/MLIR DSOs, so force the
+# shared-runtime contract unless static MLIR-to-SPIR-V linkage was requested
+# (SD_LLVM_MINGW_STATIC_VULKAN=ON, used by MinGW and Android Vulkan AARs so
+# libnd4jvulkan.so has zero unpackaged libLLVM.so/libMLIR.so DT_NEEDED entries).
+if(_sd_external_project STREQUAL "LLVM" AND
+   NOT SD_LLVM_MINGW_STATIC_VULKAN)
     set(_sd_llvm_options_file "${SOURCE_DIR}/llvm/CMakeLists.txt")
     if(EXISTS "${_sd_llvm_options_file}")
         file(READ "${_sd_llvm_options_file}" _sd_llvm_options_source)
