@@ -92,6 +92,13 @@
             <artifactId>nd4j-ggml</artifactId>
             <version>${project.version}</version>
         </dependency>
+
+        <!-- SafeTensors reader for native neural audio-LMs & codecs (e.g. ZONOS3-Small) -->
+        <dependency>
+            <groupId>org.eclipse.deeplearning4j</groupId>
+            <artifactId>samediff-pipeline-safetensors</artifactId>
+            <version>${project.version}</version>
+        </dependency>
     </dependencies>
 
 </project>

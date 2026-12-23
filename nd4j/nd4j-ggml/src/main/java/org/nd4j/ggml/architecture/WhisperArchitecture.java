@@ -173,11 +173,19 @@ public class WhisperArchitecture implements ModelArchitecture {
             SDVariable tokenEmbVar = sd.constant("decoder.token_embedding.weight", tokenEmbW);
             SDVariable decoderX = sd.gather("decoder.token_embed", tokenEmbVar, inputIds.castTo(DataType.INT64), 0);
 
-            // Add decoder positional embedding
+            // Add decoder positional embedding sliced to [0, seqLen) so any seqLen <= max_target_positions works
             INDArray decPosEmb = weights.get("decoder.positional_embedding");
             if (decPosEmb != null) {
                 SDVariable decPosEmbVar = sd.constant("decoder.positional_embedding", decPosEmb);
-                decoderX = decoderX.add(decPosEmbVar);
+                SDVariable inputShape = sd.shape(inputIds);
+                SDVariable seqLen = inputShape.get(org.nd4j.autodiff.samediff.SDIndex.point(1));
+                SDVariable posIndices = sd.range(
+                        sd.constant(0L),
+                        seqLen.castTo(DataType.INT64),
+                        sd.constant(1L),
+                        DataType.INT64);
+                SDVariable posSlice = sd.gather("decoder.pos_slice", decPosEmbVar, posIndices, 0);
+                decoderX = decoderX.add(posSlice);
             }
 
             // Decoder transformer blocks

@@ -25,6 +25,11 @@ import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.audio.feature.WhisperMelSpectrogram;
 import org.eclipse.deeplearning4j.audio.io.AudioLoader;
+import org.eclipse.deeplearning4j.audio.transcription.AudioChunker;
+import org.eclipse.deeplearning4j.audio.transcription.StreamingSpeechTranscriber;
+import org.eclipse.deeplearning4j.audio.transcription.TranscriptionRequest;
+import org.eclipse.deeplearning4j.audio.transcription.TranscriptionResult;
+import org.eclipse.deeplearning4j.audio.transcription.TranscriptionSegment;
 import org.eclipse.deeplearning4j.audio.transform.AudioPreprocessor;
 import org.eclipse.deeplearning4j.llm.generation.DecodeOptions;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
@@ -53,6 +58,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Main Whisper speech recognition model.
@@ -70,7 +77,7 @@ import java.util.Set;
  */
 @Slf4j
 @Getter
-public class WhisperModel implements Closeable {
+public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
 
     private final SameDiff encoder;
     private final SameDiff decoder;
@@ -83,6 +90,7 @@ public class WhisperModel implements Closeable {
     // marginal audio otherwise ends after a word or two.
     private SamplingConfig samplingConfig = SamplingConfig.greedy().toBuilder().minNewTokens(8).build();
     private int maxTokens = 448;
+    private volatile GenerationPipeline cachedPipeline;
 
     @Builder
     private WhisperModel(SameDiff encoder, SameDiff decoder,
@@ -226,11 +234,40 @@ public class WhisperModel implements Closeable {
             config = detectConfigFromGgmlName(ggmlFile.getName());
         }
 
+        WhisperTokenizer tokenizer = resolveGgmlTokenizer(ggmlFile);
+
         return WhisperModel.builder()
                 .encoder(fullModel)
                 .decoder(fullModel)
+                .tokenizer(tokenizer)
                 .config(config)
                 .build();
+    }
+
+    private static WhisperTokenizer resolveGgmlTokenizer(File ggmlFile) {
+        List<File> candidates = new ArrayList<>();
+        File parent = ggmlFile.getParentFile();
+        if (parent != null) {
+            candidates.add(new File(parent, "tokenizer.json"));
+            candidates.add(new File(parent, "whisper-tokenizer.json"));
+        }
+        String home = System.getProperty("user.home", "");
+        if (!home.isEmpty()) {
+            candidates.add(new File(home, ".kompile/models/tokenizers/whisper/tokenizer.json"));
+            candidates.add(new File(home, ".cache/samediff/whisper/tokenizer.json"));
+        }
+        for (File candidate : candidates) {
+            if (candidate.isFile()) {
+                try {
+                    log.info("Loaded Whisper tokenizer for GGML model from {}", candidate);
+                    return WhisperTokenizer.fromFile(candidate);
+                } catch (IOException e) {
+                    log.warn("Failed to load Whisper tokenizer from {}", candidate, e);
+                }
+            }
+        }
+        log.warn("No tokenizer.json found adjacent to GGML model {}. Place tokenizer.json beside the GGML file for transcription.", ggmlFile);
+        return null;
     }
 
     /**
@@ -248,6 +285,94 @@ public class WhisperModel implements Closeable {
                     "ggml-" + size.getHuggingFaceName() + ".bin");
             return fromGgml(ggmlFile, result.getConfig());
         }
+    }
+
+    @Override
+    public int getExpectedSampleRateHz() {
+        return config != null ? config.getSampleRate() : 16000;
+    }
+
+    @Override
+    public TranscriptionResult transcribe(TranscriptionRequest request) throws Exception {
+        return transcribeStreaming(request, () -> false, null);
+    }
+
+    @Override
+    public TranscriptionResult transcribeStreaming(TranscriptionRequest request,
+                                                   BooleanSupplier cancelled,
+                                                   Consumer<TranscriptionSegment> segmentConsumer) throws Exception {
+        int sr = getExpectedSampleRateHz();
+        float[] samples = AudioChunker.loadAndResample(request, sr);
+        double totalDuration = (double) samples.length / sr;
+        if (samples.length == 0) {
+            return TranscriptionResult.builder()
+                    .text("")
+                    .language(request.getLanguage())
+                    .durationSeconds(0.0)
+                    .build();
+        }
+
+        double maxChunk = Math.min(30.0, request.getChunkLengthSeconds() > 0 ? request.getChunkLengthSeconds() : 30.0);
+        double overlap = Math.max(0.0, Math.min(5.0, request.getChunkOverlapSeconds()));
+        List<AudioChunker.AudioChunkWindow> windows = AudioChunker.split(samples, sr, maxChunk, overlap);
+
+        String mergedText = "";
+        String detectedLanguage = request.getLanguage();
+        List<TranscriptionSegment> allSegments = new ArrayList<>();
+
+        for (AudioChunker.AudioChunkWindow window : windows) {
+            if (cancelled != null && cancelled.getAsBoolean()) {
+                break;
+            }
+            INDArray chunkArr = Nd4j.create(window.getSamples(), new long[]{window.getSamples().length}, DataType.FLOAT);
+            WhisperDecoderResult decRes;
+            try {
+                decRes = transcribe(chunkArr, sr,
+                        request.getLanguage(),
+                        request.getTask() != null ? request.getTask() : "transcribe",
+                        request.isTimestamps());
+            } finally {
+                chunkArr.close();
+            }
+            if (detectedLanguage == null && decRes.getLanguage() != null) {
+                detectedLanguage = decRes.getLanguage();
+            }
+            mergedText = AudioChunker.mergeOverlappingText(mergedText, decRes.getText());
+            if (decRes.getSegments() != null && !decRes.getSegments().isEmpty()) {
+                for (WhisperDecoderResult.Segment s : decRes.getSegments()) {
+                    TranscriptionSegment seg = TranscriptionSegment.builder()
+                            .startSeconds(window.getOffsetSeconds() + s.getStart())
+                            .endSeconds(window.getOffsetSeconds() + s.getEnd())
+                            .text(s.getText())
+                            .tokens(s.getTokens())
+                            .build();
+                    allSegments.add(seg);
+                    if (segmentConsumer != null) {
+                        segmentConsumer.accept(seg);
+                    }
+                }
+            } else if (decRes.getText() != null && !decRes.getText().isBlank()) {
+                TranscriptionSegment seg = TranscriptionSegment.builder()
+                        .startSeconds(window.getOffsetSeconds())
+                        .endSeconds(window.getOffsetSeconds() + window.getDurationSeconds())
+                        .text(decRes.getText().trim())
+                        .build();
+                allSegments.add(seg);
+                if (segmentConsumer != null) {
+                    segmentConsumer.accept(seg);
+                }
+            }
+        }
+
+        TranscriptionResult.TranscriptionResultBuilder rb = TranscriptionResult.builder()
+                .text(mergedText.trim())
+                .language(detectedLanguage != null ? detectedLanguage : "en")
+                .durationSeconds(totalDuration)
+                .metadataEntry("architecture", "whisper");
+        for (TranscriptionSegment seg : allSegments) {
+            rb.segment(seg);
+        }
+        return rb.build();
     }
 
     /**
@@ -347,6 +472,10 @@ public class WhisperModel implements Closeable {
         INDArray encoderHidden = encoderOutput.values().iterator().next();
         log.debug("Encoder output shape: {}", Arrays.toString(encoderHidden.shape()));
 
+        if (tokenizer == null) {
+            throw new IllegalStateException("WhisperTokenizer is not loaded; ensure tokenizer.json exists in the model directory.");
+        }
+
         // Step 2: Create prompt tokens
         int[] promptTokens = tokenizer.createPromptTokens(language, task, timestamps);
 
@@ -361,28 +490,8 @@ public class WhisperModel implements Closeable {
         // For the initial approach, we construct embeddings from the decoder's weight table
         INDArray prefillEmbeddings = buildPrefillEmbeddings(encoderHidden, prefillInputIds);
 
-        // Step 4: Build decode loop with encoder-decoder support
-        Set<Integer> stopTokens = new HashSet<>();
-        stopTokens.add(WhisperTokenizer.EOT);
-
-        // Discover decoder's embedding model (use decoder itself if no separate embed model)
-        SameDiff embedModel = decoder; // Whisper decoder has internal embeddings
-
-        GenerationPipeline pipeline = GenerationPipeline.create(
-                GenerationPipelineConfig.builder()
-                        .decoder(decoder)
-                        .embedTokens(embedModel)
-                        .tokenizer(tokenizer)
-                        .samplingConfig(samplingConfig)
-                        .maxNewTokens(maxTokens)
-                        .kvCacheStrategy(kvCacheStrategy)
-                        .additionalStopTokenIds(stopTokens)
-                        .hiddenSize(encoderHidden.size(2))
-                        .ioConfig(ModelIOConfig.builder()
-                                .encoderDecoder(true)
-                                .encoderHiddenStatesName(findEncoderHiddenInputName())
-                                .build())
-                        .build());
+        // Step 4: Reuse cached GenerationPipeline (avoids re-creating KV cache & DSP plans per chunk)
+        GenerationPipeline pipeline = getOrCreatePipeline((int) encoderHidden.size(2));
 
         // Step 5: Decode. The encoder output feeds the decoder's cross-attention
         // input (encoder_hidden_states) — supplied per-call via DecodeOptions; the
@@ -543,8 +652,41 @@ public class WhisperModel implements Closeable {
         return WhisperConfig.base();
     }
 
+    private GenerationPipeline getOrCreatePipeline(int hiddenSize) throws IOException {
+        GenerationPipeline existing = this.cachedPipeline;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (this) {
+            if (this.cachedPipeline == null) {
+                Set<Integer> stopTokens = new HashSet<>();
+                stopTokens.add(WhisperTokenizer.EOT);
+                this.cachedPipeline = GenerationPipeline.create(
+                        GenerationPipelineConfig.builder()
+                                .decoder(decoder)
+                                .embedTokens(decoder)
+                                .tokenizer(tokenizer)
+                                .samplingConfig(samplingConfig)
+                                .maxNewTokens(maxTokens)
+                                .kvCacheStrategy(kvCacheStrategy)
+                                .additionalStopTokenIds(stopTokens)
+                                .hiddenSize(hiddenSize)
+                                .ioConfig(ModelIOConfig.builder()
+                                        .encoderDecoder(true)
+                                        .encoderHiddenStatesName(findEncoderHiddenInputName())
+                                        .build())
+                                .build());
+            }
+            return this.cachedPipeline;
+        }
+    }
+
     @Override
     public void close() {
+        if (cachedPipeline != null) {
+            try { cachedPipeline.close(); } catch (Exception e) { log.debug("Error closing cached pipeline", e); }
+            cachedPipeline = null;
+        }
         if (encoder != null) {
             try { encoder.close(); } catch (Exception e) { log.debug("Error closing encoder", e); }
         }
