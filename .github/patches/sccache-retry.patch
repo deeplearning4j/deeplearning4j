@@ -209,7 +209,7 @@
 +                .await?;
 +
 +                let mut combined_stdout = Vec::new();
-+                let mut status = None;
++                let mut status: Option<process::ExitStatus> = None;
 +                let mut stderr = Vec::new();
 +                for (idx, (marker, out)) in results.into_iter().enumerate() {
 +                    if idx == 0 || (!out.status.success() && status.as_ref().map_or(true, |s| s.success())) {
