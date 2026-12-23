@@ -684,13 +684,124 @@ inline mlir::Value emitErf(mlir::OpBuilder& b, mlir::Location l, mlir::Value v) 
   return convertFloat(b, l, emitErfF32Fast(b, l, wide), ft);
 }
 
-/// atan in binary32 to < 1 ulp: KernelExprMath.h's composeAtan over F32Ops
-/// (fdlibm s_atanf.c). GLSL.std.450 Atan only promises 4096 ulp on Vulkan,
-/// which asin/acos would inherit.
+/// atan in binary32 to < 1 ulp (fdlibm / FreeBSD-msun s_atanf.c) in pure
+/// hardware FP32 (`nd4j.subnormal_free`, 0 SoftFloat32 ops, 0 FP64 ops):
+/// - |x| < 2^-12 (0x39800000, incl. +-0 and all subnormals): returns x bit-for-bit.
+/// - |x| >= 2^27 (0x4D000000, incl. +-Inf): returns copysign(pi/2, x) (0x3FC90FDB).
+/// - NaN: returns x unchanged.
+/// - 2^-12 <= |x| < 2^27: exact 5-interval reduction (num/den with 1 FMA residual
+///   refinement -> < 0.501 ULP, every intermediate 0 or >= 2^-98 >> 2^-126) +
+///   degree-11 even/odd polynomial (every intermediate 0 or >= 2^-112 >> 2^-126).
 inline mlir::Value emitAtanF32(mlir::OpBuilder& b, mlir::Location l,
                                mlir::Value x) {
-  F32Ops m{b, l};
-  return composeAtan(m, x, 32);
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  const mlir::Location exact = spirvSeparatelyRoundedLoc(l);
+  auto c32 = [&](double val) -> mlir::Value {
+    return floatConst(b, l, f32, static_cast<double>(static_cast<float>(val)));
+  };
+  auto ci32 = [&](int32_t val) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(val));
+  };
+  auto hw = [&](mlir::Value v) -> mlir::Value {
+    if (auto* def = v.getDefiningOp()) {
+      def->setAttr("nd4j.subnormal_free", b.getUnitAttr());
+    }
+    return v;
+  };
+  auto hwAdd = [&](mlir::Value u, mlir::Value v) -> mlir::Value {
+    return hw(b.create<mlir::arith::AddFOp>(exact, u, v));
+  };
+  auto hwSub = [&](mlir::Value u, mlir::Value v) -> mlir::Value {
+    return hw(b.create<mlir::arith::SubFOp>(exact, u, v));
+  };
+  auto hwMul = [&](mlir::Value u, mlir::Value v) -> mlir::Value {
+    return hw(b.create<mlir::arith::MulFOp>(exact, u, v));
+  };
+  auto hwDiv = [&](mlir::Value u, mlir::Value v) -> mlir::Value {
+    const mlir::Value q = hw(b.create<mlir::arith::DivFOp>(exact, u, v));
+    const mlir::Value negQ = b.create<mlir::arith::NegFOp>(exact, q);
+    const mlir::Value rem = hw(b.create<mlir::math::FmaOp>(exact, negQ, v, u));
+    const mlir::Value corr = hw(b.create<mlir::arith::DivFOp>(exact, rem, v));
+    return hwAdd(q, corr);
+  };
+  auto hwLt = [&](mlir::Value u, mlir::Value v) -> mlir::Value {
+    return hw(b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OLT, u, v));
+  };
+
+  const mlir::Value xBits = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value signBit = b.create<mlir::arith::AndIOp>(l, xBits, ci32(static_cast<int32_t>(0x80000000u)));
+  const mlir::Value mag = b.create<mlir::arith::AndIOp>(l, xBits, ci32(0x7FFFFFFF));
+  const mlir::Value geMin = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::uge, mag, ci32(0x39800000));  // 2^-12
+  const mlir::Value ltMax = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::ult, mag, ci32(0x4D000000));  // 2^27
+  const mlir::Value inCore = b.create<mlir::arith::AndIOp>(l, geMin, ltMax);
+
+  auto branch = b.create<mlir::scf::IfOp>(l, mlir::TypeRange{f32}, inCore, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    const mlir::Value ax = b.create<mlir::arith::BitcastOp>(l, f32, mag);
+    const mlir::Value one = c32(1.0);
+    const mlir::Value two = c32(2.0);
+    const mlir::Value oneHalf = c32(1.5);
+    const mlir::Value c0 = hwLt(ax, c32(0.4375));
+    const mlir::Value c1 = hwLt(ax, c32(0.6875));
+    const mlir::Value c2 = hwLt(ax, c32(1.1875));
+    const mlir::Value c3 = hwLt(ax, c32(2.4375));
+    auto pick = [&](const double* v) -> mlir::Value {
+      mlir::Value s = b.create<mlir::arith::SelectOp>(l, c3, c32(v[2]), c32(v[3]));
+      s = b.create<mlir::arith::SelectOp>(l, c2, c32(v[1]), s);
+      s = b.create<mlir::arith::SelectOp>(l, c1, c32(v[0]), s);
+      return b.create<mlir::arith::SelectOp>(l, c0, c32(0.0), s);
+    };
+    mlir::Value num = b.create<mlir::arith::SelectOp>(l, c3, hwSub(ax, oneHalf), c32(-1.0));
+    num = b.create<mlir::arith::SelectOp>(l, c2, hwSub(ax, one), num);
+    num = b.create<mlir::arith::SelectOp>(l, c1, hwSub(hwMul(two, ax), one), num);
+    num = b.create<mlir::arith::SelectOp>(l, c0, ax, num);
+
+    mlir::Value den = b.create<mlir::arith::SelectOp>(l, c3, hwAdd(one, hwMul(oneHalf, ax)), ax);
+    den = b.create<mlir::arith::SelectOp>(l, c2, hwAdd(ax, one), den);
+    den = b.create<mlir::arith::SelectOp>(l, c1, hwAdd(two, ax), den);
+    den = b.create<mlir::arith::SelectOp>(l, c0, one, den);
+
+    const mlir::Value t = hwDiv(num, den);
+    const mlir::Value z = hwMul(t, t);
+    const mlir::Value w = hwMul(z, z);
+
+    const mlir::Value hi = pick(math::kernel::kAtanHiF32);
+    const mlir::Value lo = pick(math::kernel::kAtanLoF32);
+    mlir::Value pEven = c32(math::kernel::kAtanEvenF32[0]);
+    pEven = hwAdd(hwMul(pEven, w), c32(math::kernel::kAtanEvenF32[1]));
+    pEven = hwAdd(hwMul(pEven, w), c32(math::kernel::kAtanEvenF32[2]));
+    const mlir::Value s1 = hwMul(z, pEven);
+    mlir::Value pOdd = c32(math::kernel::kAtanOddF32[0]);
+    pOdd = hwAdd(hwMul(pOdd, w), c32(math::kernel::kAtanOddF32[1]));
+    const mlir::Value s2 = hwMul(w, pOdd);
+    const mlir::Value correction = hwMul(t, hwAdd(s1, s2));
+    const mlir::Value res0 = hwSub(t, correction);
+    const mlir::Value resHi = hwSub(hi, hwSub(hwSub(correction, lo), t));
+    const mlir::Value magRes = b.create<mlir::arith::SelectOp>(l, c0, res0, resHi);
+    const mlir::Value resBits = b.create<mlir::arith::BitcastOp>(l, i32, magRes);
+    const mlir::Value signedRes = b.create<mlir::arith::BitcastOp>(
+        l, f32, b.create<mlir::arith::OrIOp>(l, resBits, signBit));
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{signedRes});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const mlir::Value geMax = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::uge, mag, ci32(0x4D000000));
+    const mlir::Value leInf = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ule, mag, ci32(0x7F800000));
+    const mlir::Value isLargeOrInf = b.create<mlir::arith::AndIOp>(l, geMax, leInf);
+    const mlir::Value halfPiBits = b.create<mlir::arith::OrIOp>(l, signBit, ci32(0x3FC90FDB));
+    const mlir::Value signedHalfPi = b.create<mlir::arith::BitcastOp>(l, f32, halfPiBits);
+    const mlir::Value out = b.create<mlir::arith::SelectOp>(l, isLargeOrInf, signedHalfPi, x);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{out});
+  }
+  return branch.getResult(0);
 }
 
 /// atan at libm accuracy on every float width: f64 through math.atan (the f64
