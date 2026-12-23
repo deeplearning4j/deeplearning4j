@@ -8990,19 +8990,29 @@ class VulkanDynamicConvToSpirv final
     }
 
     if (useSharedTiledDeconv1d || useCompactSharedDeconv1d) {
-      // Wave 19B / Wave 52 / Wave 64: Adaptive 32x32x16 (2x2 register-blocked, double-buffered
-      // kLoop4) + 16x16x16 fallback on >=32-lane GPUs, and standalone LocalSize=(64,1,1)
-      // (4x16 threads, 16x32x16 tile, 4x2=8 acc/thread, 3.20 KB smem) on narrow-subgroup GPUs
-      // (Pi 4B V3D 4.2, subgroupSize==16) for 2.67x fewer TMU reads + subgroup-uniform shW loads.
+      // Wave 19B / Wave 52 / Wave 64 / Wave 94: Standalone 64x64x16 (4x4, 16 outputs/thread, LDS.128,
+      // 17.4 KB double-buf smem) for wide 1D-lifted deconv2d + adaptive 32x32x16 / 16x16x16 on >=32-lane
+      // GPUs, and standalone LocalSize=(64,1,1) (4x16 threads, 16x32x16 tile, 3.20 KB smem) on V3D 4.2.
       constexpr int64_t kTileM = 32;
       constexpr int64_t kTileN = 32;
       constexpr int64_t kTileK = 16;
       constexpr int64_t kPadW = 17;
       constexpr int64_t kPadX = 33;
-      constexpr int64_t kShWSize = kTileM * kPadW;
-      constexpr int64_t kShXSize = kTileK * kPadX;
+      constexpr int64_t kBigPadX = 68;
       constexpr int64_t kSmallTile = 16;
       constexpr int64_t kSmallPad = 17;
+      const int64_t slotBatchD = yOp.shape[0];
+      const int64_t slotOHD = yOp.shape[spAxis[0]];
+      const int64_t slotOCD = yOp.shape[cAxis];
+      const int64_t slotOWD = yOp.shape[spAxis[1]];
+      const int64_t slotSWD = c.stride[1];
+      const int64_t slotQCountD = (slotOWD > 0 && slotSWD > 0) ? ((slotOWD + slotSWD - 1) / slotSWD) : 0;
+      const bool useBigDeconvTileStatic =
+          !useCompactSharedDeconv1d && slotBatchD > 0 && slotOHD > 0 && slotSWD > 0 &&
+          slotOCD >= 64 && slotQCountD >= 64 &&
+          slotBatchD * slotOHD * slotSWD * ((slotOCD + 63) / 64) * ((slotQCountD + 63) / 64) >= 128;
+      const int64_t kShWSize = (useBigDeconvTileStatic ? 64 : kTileM) * kPadW;
+      const int64_t kShXSize = kTileK * (useBigDeconvTileStatic ? kBigPadX : kPadX);
       const bool useDoubleBufDeconv = !useCompactSharedDeconv1d &&
           (d.slot.device.sharedMemoryBytes == 0 ||
            static_cast<int64_t>(d.slot.device.sharedMemoryBytes) >= 2 * (kShWSize + kShXSize) * 4 + 4096);
@@ -9515,29 +9525,24 @@ class VulkanDynamicConvToSpirv final
 
       mlir::scf::IfOp tileModeIf;
       if (!useCompactSharedDeconv1d) {
-      const mlir::Value ocTiles32 = rewriter.create<mlir::arith::DivUIOp>(
-          loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(31)), i32Const(32));
-      const mlir::Value qTiles32 = rewriter.create<mlir::arith::DivUIOp>(
-          loc, rewriter.create<mlir::arith::AddIOp>(loc, qCountI32, i32Const(31)), i32Const(32));
-      mlir::Value totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, oHI32);
-      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, sWI32);
-      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, ocTiles32);
-      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, qTiles32);
-      const mlir::Value useMidTile = rewriter.create<mlir::arith::AndIOp>(
-          loc,
-          rewriter.create<mlir::arith::AndIOp>(
-              loc,
-              rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, oCI32, i32Const(32)),
-              rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, qCountI32, i32Const(32))),
-          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, totalTiles32I32, i32Const(64)));
+      auto emitRegBlockedDeconvTile = [&](int regM, int regN) {
+        const int tileM = regM * 16;
+        const int tileN = regN * 16;
+        const int numAcc = regM * regN;
+        const int numLoadVals = regM + regN;
+        const int64_t padX = (regN == 4) ? kBigPadX : kPadX;
+        const bool useVec4ReadX = (regN == 4);
 
-      tileModeIf = rewriter.create<mlir::scf::IfOp>(loc, useMidTile, /*withElseRegion=*/true);
-
-      // ── Fast path: 32x32x16 (2x2 register-blocked, 4 same-phase outputs/thread) ──
-      rewriter.setInsertionPointToStart(&tileModeIf.getThenRegion().front());
-      {
-        const mlir::Value totalTiles32 = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, totalTiles32I32);
-        auto groupLoop = rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, totalTiles32, launch.getGridSize().x);
+        const mlir::Value ocTilesTile = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(tileM - 1)), i32Const(tileM));
+        const mlir::Value qTilesTile = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, qCountI32, i32Const(tileN - 1)), i32Const(tileN));
+        mlir::Value totalTilesTileI32 = rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, oHI32);
+        totalTilesTileI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTilesTileI32, sWI32);
+        totalTilesTileI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTilesTileI32, ocTilesTile);
+        totalTilesTileI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTilesTileI32, qTilesTile);
+        const mlir::Value totalTilesTile = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, totalTilesTileI32);
+        auto groupLoop = rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, totalTilesTile, launch.getGridSize().x);
         rewriter.setInsertionPointToStart(groupLoop.getBody());
 
         // Wave 76: Initialize non-monotonic per-tile S_76 workgroup safety ring buffer
@@ -9554,17 +9559,17 @@ class VulkanDynamicConvToSpirv final
         rewriter.create<mlir::gpu::BarrierOp>(loc);
 
         mlir::Value remG = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, groupLoop.getInductionVar());
-        const mlir::Value qTileI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, qTiles32);
-        remG = rewriter.create<mlir::arith::DivUIOp>(loc, remG, qTiles32);
-        const mlir::Value ocTileI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, ocTiles32);
-        remG = rewriter.create<mlir::arith::DivUIOp>(loc, remG, ocTiles32);
+        const mlir::Value qTileI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, qTilesTile);
+        remG = rewriter.create<mlir::arith::DivUIOp>(loc, remG, qTilesTile);
+        const mlir::Value ocTileI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, ocTilesTile);
+        remG = rewriter.create<mlir::arith::DivUIOp>(loc, remG, ocTilesTile);
         const mlir::Value phaseI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, sWI32);
         remG = rewriter.create<mlir::arith::DivUIOp>(loc, remG, sWI32);
         const mlir::Value outHI32 = rewriter.create<mlir::arith::RemUIOp>(loc, remG, oHI32);
         const mlir::Value bI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remG, oHI32);
 
-        const mlir::Value oc0I32 = rewriter.create<mlir::arith::MulIOp>(loc, ocTileI32, i32Const(32));
-        const mlir::Value q0I32 = rewriter.create<mlir::arith::MulIOp>(loc, qTileI32, i32Const(32));
+        const mlir::Value oc0I32 = rewriter.create<mlir::arith::MulIOp>(loc, ocTileI32, i32Const(tileM));
+        const mlir::Value q0I32 = rewriter.create<mlir::arith::MulIOp>(loc, qTileI32, i32Const(tileN));
         const mlir::Value bIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, bI32);
         const mlir::Value outHIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outHI32);
         const mlir::Value xHBase = rewriter.create<mlir::arith::AddIOp>(
@@ -9584,9 +9589,9 @@ class VulkanDynamicConvToSpirv final
             rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, remTapI32, kWI32),
             rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, outHI32, inHI32));
 
-        mlir::Value ocI32[2], ocValid[2], ocIdx[2], wYBase[2], shWRowBase[2];
-        mlir::Value qBaseI32[2], owValid[2], owIdx[2], shXColOff[2];
-        for (int r = 0; r < 2; ++r) {
+        mlir::Value ocI32[4], ocValid[4], ocIdx[4], wYBase[4], shWRowBase[4];
+        mlir::Value qLoadBaseI32[4], qOutBaseI32[4], owValid[4], owIdx[4], shXLoadColOff[4], shXReadColOff[4];
+        for (int r = 0; r < regM; ++r) {
           const mlir::Value rOff = i32Const(r * 16);
           ocI32[r] = rewriter.create<mlir::arith::AddIOp>(
               loc, rewriter.create<mlir::arith::AddIOp>(loc, oc0I32, tyI32), rOff);
@@ -9597,37 +9602,55 @@ class VulkanDynamicConvToSpirv final
           shWRowBase[r] = rewriter.create<mlir::arith::MulIOp>(
               loc, rewriter.create<mlir::arith::AddIOp>(loc, ty, idxConst(r * 16)), idxConst(kPadW));
         }
-        for (int cIdx = 0; cIdx < 2; ++cIdx) {
-          const mlir::Value cOff = i32Const(cIdx * 16);
-          const mlir::Value qColI32 = rewriter.create<mlir::arith::AddIOp>(
-              loc, rewriter.create<mlir::arith::AddIOp>(loc, q0I32, txI32), cOff);
+        const mlir::Value tx4I32 = useVec4ReadX
+            ? mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, txI32, i32Const(4)))
+            : mlir::Value();
+        const mlir::Value tx4Idx = useVec4ReadX
+            ? mlir::Value(rewriter.create<mlir::arith::MulIOp>(loc, tx, idxConst(4)))
+            : mlir::Value();
+        for (int cIdx = 0; cIdx < regN; ++cIdx) {
+          const mlir::Value qLoadColI32 = rewriter.create<mlir::arith::AddIOp>(
+              loc, rewriter.create<mlir::arith::AddIOp>(loc, q0I32, txI32), i32Const(cIdx * 16));
+          qLoadBaseI32[cIdx] = rewriter.create<mlir::arith::AddIOp>(loc, qBasePadI32, qLoadColI32);
+          shXLoadColOff[cIdx] = rewriter.create<mlir::arith::AddIOp>(loc, tx, idxConst(cIdx * 16));
+          const mlir::Value qOutColI32 = useVec4ReadX
+              ? mlir::Value(rewriter.create<mlir::arith::AddIOp>(
+                    loc, rewriter.create<mlir::arith::AddIOp>(loc, q0I32, tx4I32), i32Const(cIdx)))
+              : qLoadColI32;
           const mlir::Value outWI32 = rewriter.create<mlir::arith::AddIOp>(
-              loc, phaseI32, rewriter.create<mlir::arith::MulIOp>(loc, qColI32, sWI32));
+              loc, phaseI32, rewriter.create<mlir::arith::MulIOp>(loc, qOutColI32, sWI32));
           owValid[cIdx] =
               rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, outWI32, oWI32);
           owIdx[cIdx] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outWI32);
-          qBaseI32[cIdx] = rewriter.create<mlir::arith::AddIOp>(loc, qBasePadI32, qColI32);
-          shXColOff[cIdx] = rewriter.create<mlir::arith::AddIOp>(loc, tx, idxConst(cIdx * 16));
+          qOutBaseI32[cIdx] = useVec4ReadX
+              ? mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, qBasePadI32, qOutColI32))
+              : qLoadBaseI32[cIdx];
+          shXReadColOff[cIdx] = useVec4ReadX
+              ? mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, tx4Idx, idxConst(cIdx)))
+              : shXLoadColOff[cIdx];
         }
-        const mlir::Value shXStoreRowBase = rewriter.create<mlir::arith::MulIOp>(loc, ty, idxConst(kPadX));
+        const mlir::Value shXStoreRowBase = rewriter.create<mlir::arith::MulIOp>(loc, ty, idxConst(padX));
 
         // Workgroup-uniform interior tile predicates for branchless cooperative tile loads.
         const mlir::Value ocTileFull = rewriter.create<mlir::arith::CmpIOp>(
-            loc, mlir::arith::CmpIPredicate::sle, rewriter.create<mlir::arith::AddIOp>(loc, oc0I32, i32Const(32)), oCI32);
+            loc, mlir::arith::CmpIPredicate::sle, rewriter.create<mlir::arith::AddIOp>(loc, oc0I32, i32Const(tileM)), oCI32);
         const mlir::Value maxOutWI32 = rewriter.create<mlir::arith::AddIOp>(
             loc, phaseI32,
             rewriter.create<mlir::arith::MulIOp>(
-                loc, rewriter.create<mlir::arith::AddIOp>(loc, q0I32, i32Const(31)), sWI32));
+                loc, rewriter.create<mlir::arith::AddIOp>(loc, q0I32, i32Const(tileN - 1)), sWI32));
         const mlir::Value owTileFull = rewriter.create<mlir::arith::CmpIOp>(
             loc, mlir::arith::CmpIPredicate::slt, maxOutWI32, oWI32);
         const mlir::Value shWSizeVal = idxConst(kShWSize);
         const mlir::Value shXSizeVal = idxConst(kShXSize);
 
-        const mlir::Value initAccs[4] = {zeroF32, zeroF32, zeroF32, zeroF32};
-        const mlir::Type accTypes[4] = {f32Ty, f32Ty, f32Ty, f32Ty};
-        const mlir::Type tapAccTypes[5] = {f32Ty, f32Ty, f32Ty, f32Ty, rewriter.getI1Type()};
-        const mlir::Type tapSlotTypes[5] = {f32Ty, f32Ty, f32Ty, f32Ty, idxTy};
-        const mlir::Value initTapAccs[5] = {zeroF32, zeroF32, zeroF32, zeroF32, idxConst(0)};
+        llvm::SmallVector<mlir::Value, 16> zeroAccs(static_cast<size_t>(numAcc), zeroF32);
+        llvm::SmallVector<mlir::Type, 16> accTypes(static_cast<size_t>(numAcc), f32Ty);
+        llvm::SmallVector<mlir::Type, 17> tapAccTypes(static_cast<size_t>(numAcc), f32Ty);
+        tapAccTypes.push_back(rewriter.getI1Type());
+        llvm::SmallVector<mlir::Type, 17> tapSlotTypes(static_cast<size_t>(numAcc), f32Ty);
+        tapSlotTypes.push_back(idxTy);
+        llvm::SmallVector<mlir::Value, 17> initTapAccs(static_cast<size_t>(numAcc), zeroF32);
+        initTapAccs.push_back(idxConst(0));
         auto validTapIf = rewriter.create<mlir::scf::IfOp>(loc, accTypes, hasValidTap, /*withElseRegion=*/true);
 
         rewriter.setInsertionPointToStart(&validTapIf.getThenRegion().front());
@@ -9649,7 +9672,7 @@ class VulkanDynamicConvToSpirv final
                 loc, remTapI32, rewriter.create<mlir::arith::MulIOp>(loc, tI32, sWI32));
             const mlir::Value kwIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, kwI32);
             const mlir::Value iwTileMin = rewriter.create<mlir::arith::SubIOp>(loc, qBase0I32, tI32);
-            const mlir::Value iwTileMax = rewriter.create<mlir::arith::AddIOp>(loc, iwTileMin, i32Const(31));
+            const mlir::Value iwTileMax = rewriter.create<mlir::arith::AddIOp>(loc, iwTileMin, i32Const(tileN - 1));
             const mlir::Value tileAnyIn = rewriter.create<mlir::arith::AndIOp>(
                 loc,
                 rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwTileMax, i32Const(0)),
@@ -9664,31 +9687,44 @@ class VulkanDynamicConvToSpirv final
                     rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwTileMin, i32Const(0)),
                     rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, iwTileMax, inWI32)));
             const mlir::Value ocIwTileFull = rewriter.create<mlir::arith::AndIOp>(loc, ocTileFull, iwTileFull);
-            mlir::Value iwValid[2], xTapColBase[2], wTapBase[2];
-            for (int cIdx = 0; cIdx < 2; ++cIdx) {
-              const mlir::Value iwI32 = rewriter.create<mlir::arith::SubIOp>(loc, qBaseI32[cIdx], tI32);
-              iwValid[cIdx] = rewriter.create<mlir::arith::AndIOp>(
-                  loc, owValid[cIdx],
-                  rewriter.create<mlir::arith::AndIOp>(
-                      loc,
-                      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwI32, i32Const(0)),
-                      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, iwI32, inWI32)));
+            mlir::Value iwLoadValid[4], iwValidOut[4], xTapColBase[4], wTapBase[4];
+            for (int cIdx = 0; cIdx < regN; ++cIdx) {
+              const mlir::Value iwLoadI32 = rewriter.create<mlir::arith::SubIOp>(loc, qLoadBaseI32[cIdx], tI32);
+              const mlir::Value iwLoadIn = rewriter.create<mlir::arith::AndIOp>(
+                  loc,
+                  rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwLoadI32, i32Const(0)),
+                  rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, iwLoadI32, inWI32));
+              iwLoadValid[cIdx] = useVec4ReadX
+                  ? iwLoadIn
+                  : mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, owValid[cIdx], iwLoadIn));
               const mlir::Value safeIwI32 =
-                  rewriter.create<mlir::arith::SelectOp>(loc, iwValid[cIdx], iwI32, i32Const(0));
+                  rewriter.create<mlir::arith::SelectOp>(loc, iwLoadValid[cIdx], iwLoadI32, i32Const(0));
               const mlir::Value safeIwIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, safeIwI32);
               xTapColBase[cIdx] = rewriter.create<mlir::arith::AddIOp>(
                   loc, xHBase, rewriter.create<mlir::arith::MulIOp>(loc, safeIwIdx, xStrW));
+              if (useVec4ReadX) {
+                const mlir::Value iwOutI32 = rewriter.create<mlir::arith::SubIOp>(loc, qOutBaseI32[cIdx], tI32);
+                iwValidOut[cIdx] = rewriter.create<mlir::arith::AndIOp>(
+                    loc, owValid[cIdx],
+                    rewriter.create<mlir::arith::AndIOp>(
+                        loc,
+                        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, iwOutI32, i32Const(0)),
+                        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, iwOutI32, inWI32)));
+              } else {
+                iwValidOut[cIdx] = iwLoadValid[cIdx];
+              }
             }
             const mlir::Value wTapOff = rewriter.create<mlir::arith::MulIOp>(loc, kwIdx, wStrTap);
-            for (int r = 0; r < 2; ++r) {
+            for (int r = 0; r < regM; ++r) {
               wTapBase[r] = rewriter.create<mlir::arith::AddIOp>(loc, wYBase[r], wTapOff);
             }
 
-            // Wave 87: Split deconv1d cooperative loader into register-buffered prefetch
+            // Wave 87 + Wave 94: Split deconv1d cooperative loader into register-buffered prefetch
             // (`emitDeconvLoadToRegs`) + shared store & S_76 vote (`emitDeconvStoreRegsToShared`)
             // so double-buffered icTileLoop overlaps LDG latency with kLoop4 compute.
-            const mlir::Type deconvLoadTypes[4] = {f32Ty, f32Ty, f32Ty, f32Ty};
-            auto emitDeconvLoadToRegs = [&](mlir::Value icBaseVal) -> llvm::SmallVector<mlir::Value, 4> {
+            llvm::SmallVector<mlir::Type, 8> deconvLoadTypes(static_cast<size_t>(numLoadVals), f32Ty);
+            llvm::SmallVector<mlir::Value, 8> zeroLoadVals(static_cast<size_t>(numLoadVals), zeroF32);
+            auto emitDeconvLoadToRegs = [&](mlir::Value icBaseVal) -> llvm::SmallVector<mlir::Value, 8> {
               const mlir::Value icTileFull = rewriter.create<mlir::arith::CmpIOp>(
                   loc, mlir::arith::CmpIPredicate::sle,
                   rewriter.create<mlir::arith::AddIOp>(loc, icBaseVal, i32Const(16)), iCI32);
@@ -9704,12 +9740,12 @@ class VulkanDynamicConvToSpirv final
                                                              /*withElseRegion=*/true);
               rewriter.setInsertionPointToStart(&loadIf.getThenRegion().front());
               {
-                llvm::SmallVector<mlir::Value, 4> vals;
-                for (int r = 0; r < 2; ++r) {
+                llvm::SmallVector<mlir::Value, 8> vals;
+                for (int r = 0; r < regM; ++r) {
                   const mlir::Value wAddr = rewriter.create<mlir::arith::AddIOp>(loc, wTapBase[r], wIcTerm);
                   vals.push_back(widen(rewriter.create<mlir::memref::LoadOp>(loc, wMem, mlir::ValueRange{wAddr}), wElemTy));
                 }
-                for (int cIdx = 0; cIdx < 2; ++cIdx) {
+                for (int cIdx = 0; cIdx < regN; ++cIdx) {
                   const mlir::Value xAddr = rewriter.create<mlir::arith::AddIOp>(loc, xTapColBase[cIdx], xIcTerm);
                   vals.push_back(widen(rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr}), xElemTy));
                 }
@@ -9717,10 +9753,10 @@ class VulkanDynamicConvToSpirv final
               }
               rewriter.setInsertionPointToStart(&loadIf.getElseRegion().front());
               {
-                llvm::SmallVector<mlir::Value, 4> vals;
+                llvm::SmallVector<mlir::Value, 8> vals;
                 const mlir::Value wIcOk =
                     rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, wIcI32, iCI32);
-                for (int r = 0; r < 2; ++r) {
+                for (int r = 0; r < regM; ++r) {
                   const mlir::Value wLoadOk = rewriter.create<mlir::arith::AndIOp>(loc, ocValid[r], wIcOk);
                   auto wIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, wLoadOk, /*withElseRegion=*/true);
                   rewriter.setInsertionPointToStart(&wIf.getThenRegion().front());
@@ -9735,8 +9771,8 @@ class VulkanDynamicConvToSpirv final
                 }
                 const mlir::Value xIcOk =
                     rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::slt, xIcI32, iCI32);
-                for (int cIdx = 0; cIdx < 2; ++cIdx) {
-                  const mlir::Value xLoadOk = rewriter.create<mlir::arith::AndIOp>(loc, iwValid[cIdx], xIcOk);
+                for (int cIdx = 0; cIdx < regN; ++cIdx) {
+                  const mlir::Value xLoadOk = rewriter.create<mlir::arith::AndIOp>(loc, iwLoadValid[cIdx], xIcOk);
                   auto xIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, xLoadOk, /*withElseRegion=*/true);
                   rewriter.setInsertionPointToStart(&xIf.getThenRegion().front());
                   const mlir::Value xAddr = rewriter.create<mlir::arith::AddIOp>(loc, xTapColBase[cIdx], xIcTerm);
@@ -9751,14 +9787,14 @@ class VulkanDynamicConvToSpirv final
                 rewriter.create<mlir::scf::YieldOp>(loc, vals);
               }
               rewriter.setInsertionPointAfter(loadIf);
-              return llvm::SmallVector<mlir::Value, 4>(loadIf.getResults().begin(), loadIf.getResults().end());
+              return llvm::SmallVector<mlir::Value, 8>(loadIf.getResults().begin(), loadIf.getResults().end());
             };
 
             auto emitDeconvStoreRegsToShared = [&](mlir::ValueRange vals, mlir::Value bufIdx, mlir::Value wBufOff,
                                                    mlir::Value xBufOff, mlir::Value prevSafe) {
               const mlir::Value shXBase = rewriter.create<mlir::arith::AddIOp>(loc, xBufOff, shXStoreRowBase);
               mlir::Value localSafe = prevSafe;
-              for (int r = 0; r < 2; ++r) {
+              for (int r = 0; r < regM; ++r) {
                 const mlir::Value loadedW = vals[static_cast<size_t>(r)];
                 localSafe = rewriter.create<mlir::arith::AndIOp>(
                     loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedW, 76u));
@@ -9766,12 +9802,12 @@ class VulkanDynamicConvToSpirv final
                     loc, rewriter.create<mlir::arith::AddIOp>(loc, wBufOff, shWRowBase[r]), tx);
                 rewriter.create<mlir::memref::StoreOp>(loc, loadedW, shW, mlir::ValueRange{shWStoreIdx});
               }
-              for (int cIdx = 0; cIdx < 2; ++cIdx) {
-                const mlir::Value loadedX = vals[static_cast<size_t>(2 + cIdx)];
+              for (int cIdx = 0; cIdx < regN; ++cIdx) {
+                const mlir::Value loadedX = vals[static_cast<size_t>(regM + cIdx)];
                 localSafe = rewriter.create<mlir::arith::AndIOp>(
                     loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedX, 76u));
                 const mlir::Value shXStoreIdx =
-                    rewriter.create<mlir::arith::AddIOp>(loc, shXBase, shXColOff[cIdx]);
+                    rewriter.create<mlir::arith::AddIOp>(loc, shXBase, shXLoadColOff[cIdx]);
                 rewriter.create<mlir::memref::StoreOp>(loc, loadedX, shX, mlir::ValueRange{shXStoreIdx});
               }
               const mlir::Value localUnsafe = rewriter.create<mlir::arith::XOrIOp>(loc, localSafe, trueI1);
@@ -9796,25 +9832,25 @@ class VulkanDynamicConvToSpirv final
               // with 4-way double-pipelined kLoop4 for full K=16 tiles hiding LDS latency.
               rewriter.setInsertionPointToStart(&safeIf.getThenRegion().front());
               {
-                auto loadDeconvKSlice = [&](mlir::Value kVal, mlir::Value wvOut[2], mlir::Value xvOut[2]) {
+                auto loadDeconvKSlice = [&](mlir::Value kVal, mlir::Value wvOut[4], mlir::Value xvOut[4]) {
                   const mlir::Value shXRowBase = rewriter.create<mlir::arith::AddIOp>(
-                      loc, xBufOff, rewriter.create<mlir::arith::MulIOp>(loc, kVal, idxConst(kPadX)));
-                  for (int r = 0; r < 2; ++r) {
+                      loc, xBufOff, rewriter.create<mlir::arith::MulIOp>(loc, kVal, idxConst(padX)));
+                  for (int r = 0; r < regM; ++r) {
                     wvOut[r] = rewriter.create<mlir::memref::LoadOp>(
                         loc, shW,
                         mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(
                             loc, rewriter.create<mlir::arith::AddIOp>(loc, wBufOff, shWRowBase[r]), kVal)});
                   }
-                  for (int cIdx = 0; cIdx < 2; ++cIdx) {
+                  for (int cIdx = 0; cIdx < regN; ++cIdx) {
                     xvOut[cIdx] = rewriter.create<mlir::memref::LoadOp>(
-                        loc, shX, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shXRowBase, shXColOff[cIdx])});
+                        loc, shX, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shXRowBase, shXReadColOff[cIdx])});
                   }
                 };
-                auto computeDeconvKSlice = [&](const mlir::Value wvIn[2], const mlir::Value xvIn[2],
-                                               mlir::Value accs[4]) {
-                  for (int r = 0; r < 2; ++r) {
-                    for (int cIdx = 0; cIdx < 2; ++cIdx) {
-                      const unsigned slot = static_cast<unsigned>(r * 2 + cIdx);
+                auto computeDeconvKSlice = [&](const mlir::Value wvIn[4], const mlir::Value xvIn[4],
+                                               llvm::SmallVector<mlir::Value, 16>& accs) {
+                  for (int r = 0; r < regM; ++r) {
+                    for (int cIdx = 0; cIdx < regN; ++cIdx) {
+                      const size_t slot = static_cast<size_t>(r * regN + cIdx);
                       const mlir::Value prod = tagSubnormalFree(
                           rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xvIn[cIdx], wvIn[r]), true);
                       accs[slot] = tagSubnormalFree(
@@ -9834,9 +9870,9 @@ class VulkanDynamicConvToSpirv final
                   const mlir::Value k1 = rewriter.create<mlir::arith::AddIOp>(loc, k0, idxConst(1));
                   const mlir::Value k2 = rewriter.create<mlir::arith::AddIOp>(loc, k0, idxConst(2));
                   const mlir::Value k3 = rewriter.create<mlir::arith::AddIOp>(loc, k0, idxConst(3));
-                  mlir::Value curAccs[4] = {kLoop4.getRegionIterArg(0), kLoop4.getRegionIterArg(1),
-                                            kLoop4.getRegionIterArg(2), kLoop4.getRegionIterArg(3)};
-                  mlir::Value wA[2], xA[2], wB[2], xB[2];
+                  llvm::SmallVector<mlir::Value, 16> curAccs(kLoop4.getRegionIterArgs().begin(),
+                                                             kLoop4.getRegionIterArgs().end());
+                  mlir::Value wA[4], xA[4], wB[4], xB[4];
                   loadDeconvKSlice(k0, wA, xA);
                   loadDeconvKSlice(k1, wB, xB);
                   computeDeconvKSlice(wA, xA, curAccs);
@@ -9845,8 +9881,7 @@ class VulkanDynamicConvToSpirv final
                   loadDeconvKSlice(k3, wB, xB);
                   computeDeconvKSlice(wA, xA, curAccs);
                   computeDeconvKSlice(wB, xB, curAccs);
-                  rewriter.create<mlir::scf::YieldOp>(
-                      loc, mlir::ValueRange{curAccs[0], curAccs[1], curAccs[2], curAccs[3]});
+                  rewriter.create<mlir::scf::YieldOp>(loc, curAccs);
                   rewriter.setInsertionPointAfter(kLoop4);
                   rewriter.create<mlir::scf::YieldOp>(loc, kLoop4.getResults());
                 }
@@ -9855,23 +9890,22 @@ class VulkanDynamicConvToSpirv final
                   auto kLoopFast = rewriter.create<mlir::scf::ForOp>(
                       loc, idxConst(0), kLimIdx, idxConst(1), accIn);
                   rewriter.setInsertionPointToStart(kLoopFast.getBody());
-                  mlir::Value curAccs[4] = {kLoopFast.getRegionIterArg(0), kLoopFast.getRegionIterArg(1),
-                                            kLoopFast.getRegionIterArg(2), kLoopFast.getRegionIterArg(3)};
-                  mlir::Value wv[2], xv[2];
+                  llvm::SmallVector<mlir::Value, 16> curAccs(kLoopFast.getRegionIterArgs().begin(),
+                                                             kLoopFast.getRegionIterArgs().end());
+                  mlir::Value wv[4], xv[4];
                   loadDeconvKSlice(kLoopFast.getInductionVar(), wv, xv);
                   computeDeconvKSlice(wv, xv, curAccs);
-                  rewriter.create<mlir::scf::YieldOp>(
-                      loc, mlir::ValueRange{curAccs[0], curAccs[1], curAccs[2], curAccs[3]});
+                  rewriter.create<mlir::scf::YieldOp>(loc, curAccs);
                   rewriter.setInsertionPointAfter(kLoopFast);
                   rewriter.create<mlir::scf::YieldOp>(loc, kLoopFast.getResults());
                 }
                 rewriter.setInsertionPointAfter(fullKIf);
-                rewriter.create<mlir::scf::YieldOp>(
-                    loc, mlir::ValueRange{fullKIf.getResult(0), fullKIf.getResult(1), fullKIf.getResult(2),
-                                          fullKIf.getResult(3), trueI1});
+                llvm::SmallVector<mlir::Value, 17> hotYield(fullKIf.getResults().begin(), fullKIf.getResults().end());
+                hotYield.push_back(trueI1);
+                rewriter.create<mlir::scf::YieldOp>(loc, hotYield);
               }
 
-              // Cold arm (exact SoftFloat32): 1 mul + 1 add call site via compact 4-iter slot loop.
+              // Cold arm (exact SoftFloat32): 1 mul + 1 add call site via compact numAcc-iter slot loop.
               rewriter.setInsertionPointToStart(&safeIf.getElseRegion().front());
               {
                 auto kLoopSlow = rewriter.create<mlir::scf::ForOp>(
@@ -9879,60 +9913,65 @@ class VulkanDynamicConvToSpirv final
                 rewriter.setInsertionPointToStart(kLoopSlow.getBody());
                 const mlir::Value k = kLoopSlow.getInductionVar();
                 const mlir::Value shXRowBase = rewriter.create<mlir::arith::AddIOp>(
-                    loc, xBufOff, rewriter.create<mlir::arith::MulIOp>(loc, k, idxConst(kPadX)));
-                mlir::Value wv[2], xv[2];
-                for (int r = 0; r < 2; ++r) {
+                    loc, xBufOff, rewriter.create<mlir::arith::MulIOp>(loc, k, idxConst(padX)));
+                mlir::Value wv[4], xv[4];
+                for (int r = 0; r < regM; ++r) {
                   wv[r] = rewriter.create<mlir::memref::LoadOp>(
                       loc, shW,
                       mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(
                           loc, rewriter.create<mlir::arith::AddIOp>(loc, wBufOff, shWRowBase[r]), k)});
                 }
-                for (int cIdx = 0; cIdx < 2; ++cIdx) {
+                for (int cIdx = 0; cIdx < regN; ++cIdx) {
                   xv[cIdx] = rewriter.create<mlir::memref::LoadOp>(
-                      loc, shX, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shXRowBase, shXColOff[cIdx])});
+                      loc, shX, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, shXRowBase, shXReadColOff[cIdx])});
                 }
                 auto slotLoop = rewriter.create<mlir::scf::ForOp>(
-                    loc, idxConst(0), idxConst(4), idxConst(1), kLoopSlow.getRegionIterArgs());
+                    loc, idxConst(0), idxConst(numAcc), idxConst(1), kLoopSlow.getRegionIterArgs());
                 rewriter.setInsertionPointToStart(slotLoop.getBody());
                 {
                   const mlir::Value s = slotLoop.getInductionVar();
-                  const mlir::Value is0 = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(0));
-                  const mlir::Value is1 = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(1));
-                  const mlir::Value is2 = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(2));
-                  const mlir::Value is3 = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(3));
-                  const mlir::Value rIs1 = rewriter.create<mlir::arith::OrIOp>(loc, is2, is3);
-                  const mlir::Value cIs1 = rewriter.create<mlir::arith::OrIOp>(loc, is1, is3);
-                  const mlir::Value wSel = rewriter.create<mlir::arith::SelectOp>(loc, rIs1, wv[1], wv[0]);
-                  const mlir::Value xSel = rewriter.create<mlir::arith::SelectOp>(loc, cIs1, xv[1], xv[0]);
-                  const mlir::Value iwSel = rewriter.create<mlir::arith::SelectOp>(loc, cIs1, iwValid[1], iwValid[0]);
-                  const mlir::Value a0 = slotLoop.getRegionIterArg(0);
-                  const mlir::Value a1 = slotLoop.getRegionIterArg(1);
-                  const mlir::Value a2 = slotLoop.getRegionIterArg(2);
-                  const mlir::Value a3 = slotLoop.getRegionIterArg(3);
-                  mlir::Value prev = rewriter.create<mlir::arith::SelectOp>(loc, is1, a1, a0);
-                  prev = rewriter.create<mlir::arith::SelectOp>(loc, is2, a2, prev);
-                  prev = rewriter.create<mlir::arith::SelectOp>(loc, is3, a3, prev);
+                  const mlir::Value rIdx = rewriter.create<mlir::arith::DivUIOp>(loc, s, idxConst(regN));
+                  const mlir::Value cIdxVal = rewriter.create<mlir::arith::RemUIOp>(loc, s, idxConst(regN));
+                  mlir::Value wSel = wv[0];
+                  for (int r = 1; r < regM; ++r) {
+                    const mlir::Value isR = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, rIdx, idxConst(r));
+                    wSel = rewriter.create<mlir::arith::SelectOp>(loc, isR, wv[r], wSel);
+                  }
+                  mlir::Value xSel = xv[0];
+                  mlir::Value iwSel = iwValidOut[0];
+                  for (int cIdx = 1; cIdx < regN; ++cIdx) {
+                    const mlir::Value isC = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, cIdxVal, idxConst(cIdx));
+                    xSel = rewriter.create<mlir::arith::SelectOp>(loc, isC, xv[cIdx], xSel);
+                    iwSel = rewriter.create<mlir::arith::SelectOp>(loc, isC, iwValidOut[cIdx], iwSel);
+                  }
+                  mlir::Value prev = slotLoop.getRegionIterArg(0);
+                  for (int slot = 1; slot < numAcc; ++slot) {
+                    const mlir::Value isSlot = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(slot));
+                    prev = rewriter.create<mlir::arith::SelectOp>(loc, isSlot, slotLoop.getRegionIterArg(static_cast<unsigned>(slot)), prev);
+                  }
                   const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xSel, wSel);
                   const mlir::Value sum = rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, prod);
                   const mlir::Value updated = rewriter.create<mlir::arith::SelectOp>(loc, iwSel, sum, prev);
-                  const mlir::Value n0 = rewriter.create<mlir::arith::SelectOp>(loc, is0, updated, a0);
-                  const mlir::Value n1 = rewriter.create<mlir::arith::SelectOp>(loc, is1, updated, a1);
-                  const mlir::Value n2 = rewriter.create<mlir::arith::SelectOp>(loc, is2, updated, a2);
-                  const mlir::Value n3 = rewriter.create<mlir::arith::SelectOp>(loc, is3, updated, a3);
-                  rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{n0, n1, n2, n3});
+                  llvm::SmallVector<mlir::Value, 16> nextAccs(static_cast<size_t>(numAcc));
+                  for (int slot = 0; slot < numAcc; ++slot) {
+                    const mlir::Value isSlot = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(slot));
+                    nextAccs[static_cast<size_t>(slot)] = rewriter.create<mlir::arith::SelectOp>(
+                        loc, isSlot, updated, slotLoop.getRegionIterArg(static_cast<unsigned>(slot)));
+                  }
+                  rewriter.create<mlir::scf::YieldOp>(loc, nextAccs);
                 }
                 rewriter.setInsertionPointAfter(slotLoop);
                 rewriter.create<mlir::scf::YieldOp>(loc, slotLoop.getResults());
                 rewriter.setInsertionPointAfter(kLoopSlow);
                 mlir::Value accSafeOut = trueI1;
-                for (unsigned slot = 0; slot < 4; ++slot) {
+                for (unsigned slot = 0; slot < static_cast<unsigned>(numAcc); ++slot) {
                   accSafeOut = rewriter.create<mlir::arith::AndIOp>(
                       loc, accSafeOut,
                       emitIsPosZeroOrFiniteSafeF32(rewriter, loc, kLoopSlow.getResult(slot), 25u));
                 }
-                rewriter.create<mlir::scf::YieldOp>(
-                    loc, mlir::ValueRange{kLoopSlow.getResult(0), kLoopSlow.getResult(1), kLoopSlow.getResult(2),
-                                          kLoopSlow.getResult(3), accSafeOut});
+                llvm::SmallVector<mlir::Value, 17> coldYield(kLoopSlow.getResults().begin(), kLoopSlow.getResults().end());
+                coldYield.push_back(accSafeOut);
+                rewriter.create<mlir::scf::YieldOp>(loc, coldYield);
               }
 
               rewriter.setInsertionPointAfter(safeIf);
@@ -9940,8 +9979,8 @@ class VulkanDynamicConvToSpirv final
             };
 
             // Per-tap ic reduction starts from +0.0f to preserve exact DECONV_GEMM_COL2IM order.
-            const mlir::Value tapSafeSlot = tapLoop.getRegionIterArg(4);
-            mlir::Value tapCols[4];
+            const mlir::Value tapSafeSlot = tapLoop.getRegionIterArg(static_cast<unsigned>(numAcc));
+            llvm::SmallVector<mlir::Value, 16> tapCols(static_cast<size_t>(numAcc));
             mlir::Value nextTapSafeSlot = tapSafeSlot;
             if (useDoubleBufDeconv) {
               const mlir::Value hasIcTiles = rewriter.create<mlir::arith::CmpIOp>(
@@ -9964,7 +10003,8 @@ class VulkanDynamicConvToSpirv final
                 rewriter.setInsertionPointAfter(proResetIf);
                 rewriter.create<mlir::gpu::BarrierOp>(loc);
 
-                const mlir::Value icInits[5] = {zeroF32, zeroF32, zeroF32, zeroF32, tapSafeSlot};
+                llvm::SmallVector<mlir::Value, 17> icInits(static_cast<size_t>(numAcc), zeroF32);
+                icInits.push_back(tapSafeSlot);
                 auto icTileLoop =
                     rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), numIcTiles, idxConst(1), icInits);
                 rewriter.setInsertionPointToStart(icTileLoop.getBody());
@@ -9984,7 +10024,7 @@ class VulkanDynamicConvToSpirv final
                   const mlir::Value nextXOff =
                       rewriter.create<mlir::arith::SelectOp>(loc, curBufIs0, shXSizeVal, idxConst(0));
 
-                  const mlir::Value curSafeSlot = icTileLoop.getRegionIterArg(4);
+                  const mlir::Value curSafeSlot = icTileLoop.getRegionIterArg(static_cast<unsigned>(numAcc));
                   const mlir::Value nextSafeSlot = nextMod3(curSafeSlot);
                   const mlir::Value resetSafeSlot = nextMod3(nextSafeSlot);
 
@@ -10005,14 +10045,14 @@ class VulkanDynamicConvToSpirv final
                   }
                   rewriter.setInsertionPointToStart(&prefetchIf.getElseRegion().front());
                   {
-                    rewriter.create<mlir::scf::YieldOp>(
-                        loc, mlir::ValueRange{zeroF32, zeroF32, zeroF32, zeroF32});
+                    rewriter.create<mlir::scf::YieldOp>(loc, zeroLoadVals);
                   }
                   rewriter.setInsertionPointAfter(prefetchIf);
 
                   mlir::scf::IfOp safeIf = emitDeconvComputeTile(
-                      icBaseI32, curWOff, curXOff, tileSafe, icTileLoop.getRegionIterArgs().take_front(4));
-                  const mlir::Value accSafeOut = safeIf.getResult(4);
+                      icBaseI32, curWOff, curXOff, tileSafe,
+                      icTileLoop.getRegionIterArgs().take_front(static_cast<size_t>(numAcc)));
+                  const mlir::Value accSafeOut = safeIf.getResult(static_cast<unsigned>(numAcc));
 
                   auto storeNextIf = rewriter.create<mlir::scf::IfOp>(loc, hasNext, /*withElseRegion=*/false);
                   rewriter.setInsertionPointToStart(&storeNextIf.getThenRegion().front());
@@ -10025,34 +10065,38 @@ class VulkanDynamicConvToSpirv final
                   rewriter.setInsertionPointAfter(resetIf);
 
                   rewriter.create<mlir::gpu::BarrierOp>(loc);
-                  rewriter.create<mlir::scf::YieldOp>(
-                      loc, mlir::ValueRange{safeIf.getResult(0), safeIf.getResult(1), safeIf.getResult(2),
-                                            safeIf.getResult(3), nextSafeSlot});
+                  llvm::SmallVector<mlir::Value, 17> icYield(safeIf.getResults().begin(),
+                                                             safeIf.getResults().begin() + numAcc);
+                  icYield.push_back(nextSafeSlot);
+                  rewriter.create<mlir::scf::YieldOp>(loc, icYield);
                 }
                 rewriter.setInsertionPointAfter(icTileLoop);
-                rewriter.create<mlir::scf::YieldOp>(
-                    loc, mlir::ValueRange{icTileLoop.getResult(0), icTileLoop.getResult(1), icTileLoop.getResult(2),
-                                          icTileLoop.getResult(3), icTileLoop.getResult(4)});
+                rewriter.create<mlir::scf::YieldOp>(loc, icTileLoop.getResults());
               }
               rewriter.setInsertionPointToStart(&hasIcIf.getElseRegion().front());
-              rewriter.create<mlir::scf::YieldOp>(
-                  loc, mlir::ValueRange{zeroF32, zeroF32, zeroF32, zeroF32, tapSafeSlot});
-              rewriter.setInsertionPointAfter(hasIcIf);
-              for (unsigned slot = 0; slot < 4; ++slot) {
-                mlir::Value col = hasIcIf.getResult(slot);
-                if (stageIsHalf) col = widen(narrow(col, f16Ty), f16Ty);
-                tapCols[slot] = col;
+              {
+                llvm::SmallVector<mlir::Value, 17> emptyYield(static_cast<size_t>(numAcc), zeroF32);
+                emptyYield.push_back(tapSafeSlot);
+                rewriter.create<mlir::scf::YieldOp>(loc, emptyYield);
               }
-              nextTapSafeSlot = hasIcIf.getResult(4);
+              rewriter.setInsertionPointAfter(hasIcIf);
+              for (int slot = 0; slot < numAcc; ++slot) {
+                mlir::Value col = hasIcIf.getResult(static_cast<unsigned>(slot));
+                if (stageIsHalf) col = widen(narrow(col, f16Ty), f16Ty);
+                tapCols[static_cast<size_t>(slot)] = col;
+              }
+              nextTapSafeSlot = hasIcIf.getResult(static_cast<unsigned>(numAcc));
             } else {
-              const mlir::Value icInits[6] = {zeroF32, zeroF32, zeroF32, zeroF32, trueI1, tapSafeSlot};
+              llvm::SmallVector<mlir::Value, 18> icInits(static_cast<size_t>(numAcc), zeroF32);
+              icInits.push_back(trueI1);
+              icInits.push_back(tapSafeSlot);
               auto icTileLoop = rewriter.create<mlir::scf::ForOp>(loc, idxConst(0), numIcTiles, idxConst(1), icInits);
               rewriter.setInsertionPointToStart(icTileLoop.getBody());
               {
                 const mlir::Value icBaseI32 = rewriter.create<mlir::arith::MulIOp>(
                     loc, rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, icTileLoop.getInductionVar()), i32Const(16));
-                const mlir::Value prevAccSafe = icTileLoop.getRegionIterArg(4);
-                const mlir::Value curSafeSlot = icTileLoop.getRegionIterArg(5);
+                const mlir::Value prevAccSafe = icTileLoop.getRegionIterArg(static_cast<unsigned>(numAcc));
+                const mlir::Value curSafeSlot = icTileLoop.getRegionIterArg(static_cast<unsigned>(numAcc + 1));
                 const mlir::Value curIs0 =
                     rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, curSafeSlot, idxConst(0));
                 const mlir::Value nextSafeSlot =
@@ -10068,59 +10112,98 @@ class VulkanDynamicConvToSpirv final
                     loc, mlir::arith::CmpIPredicate::ne,
                     rewriter.create<mlir::memref::LoadOp>(loc, shSafe, mlir::ValueRange{curSafeSlot}), i32Const(0));
                 mlir::scf::IfOp safeIf = emitDeconvComputeTile(
-                    icBaseI32, idxConst(0), idxConst(0), tileSafe, icTileLoop.getRegionIterArgs().take_front(4));
+                    icBaseI32, idxConst(0), idxConst(0), tileSafe,
+                    icTileLoop.getRegionIterArgs().take_front(static_cast<size_t>(numAcc)));
                 rewriter.create<mlir::gpu::BarrierOp>(loc);
-                rewriter.create<mlir::scf::YieldOp>(
-                    loc, mlir::ValueRange{safeIf.getResult(0), safeIf.getResult(1), safeIf.getResult(2),
-                                          safeIf.getResult(3), safeIf.getResult(4), nextSafeSlot});
+                llvm::SmallVector<mlir::Value, 18> icYield(safeIf.getResults().begin(), safeIf.getResults().end());
+                icYield.push_back(nextSafeSlot);
+                rewriter.create<mlir::scf::YieldOp>(loc, icYield);
               }
               rewriter.setInsertionPointAfter(icTileLoop);
-              for (unsigned slot = 0; slot < 4; ++slot) {
-                mlir::Value col = icTileLoop.getResult(slot);
+              for (int slot = 0; slot < numAcc; ++slot) {
+                mlir::Value col = icTileLoop.getResult(static_cast<unsigned>(slot));
                 if (stageIsHalf) col = widen(narrow(col, f16Ty), f16Ty);
-                tapCols[slot] = col;
+                tapCols[static_cast<size_t>(slot)] = col;
               }
-              nextTapSafeSlot = icTileLoop.getResult(5);
+              nextTapSafeSlot = icTileLoop.getResult(static_cast<unsigned>(numAcc + 1));
             }
             mlir::Value tapAddSafe = trueI1;
-            for (unsigned slot = 0; slot < 4; ++slot) {
+            for (int slot = 0; slot < numAcc; ++slot) {
               tapAddSafe = rewriter.create<mlir::arith::AndIOp>(
-                  loc, tapAddSafe, emitIsPosZeroOrFiniteSafeF32(rewriter, loc, tapLoop.getRegionIterArg(slot), 25u));
+                  loc, tapAddSafe,
+                  emitIsPosZeroOrFiniteSafeF32(rewriter, loc, tapLoop.getRegionIterArg(static_cast<unsigned>(slot)), 25u));
               tapAddSafe = rewriter.create<mlir::arith::AndIOp>(
-                  loc, tapAddSafe, emitIsPosZeroOrFiniteSafeF32(rewriter, loc, tapCols[slot], 25u));
+                  loc, tapAddSafe, emitIsPosZeroOrFiniteSafeF32(rewriter, loc, tapCols[static_cast<size_t>(slot)], 25u));
             }
             auto tapAddIf = rewriter.create<mlir::scf::IfOp>(loc, accTypes, tapAddSafe, /*withElseRegion=*/true);
             rewriter.setInsertionPointToStart(&tapAddIf.getThenRegion().front());
             {
-              mlir::Value updatedS[4];
-              for (int r = 0; r < 2; ++r) {
-                for (int cIdx = 0; cIdx < 2; ++cIdx) {
-                  const unsigned slot = static_cast<unsigned>(r * 2 + cIdx);
+              llvm::SmallVector<mlir::Value, 16> updatedS(static_cast<size_t>(numAcc));
+              for (int r = 0; r < regM; ++r) {
+                for (int cIdx = 0; cIdx < regN; ++cIdx) {
+                  const unsigned slot = static_cast<unsigned>(r * regN + cIdx);
                   const mlir::Value prev = tapLoop.getRegionIterArg(slot);
                   const mlir::Value sum = tagSubnormalFree(
                       rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, tapCols[slot]), true);
-                  updatedS[slot] = rewriter.create<mlir::arith::SelectOp>(loc, iwValid[cIdx], sum, prev);
+                  updatedS[slot] = rewriter.create<mlir::arith::SelectOp>(loc, iwValidOut[cIdx], sum, prev);
                 }
               }
-              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{updatedS[0], updatedS[1], updatedS[2], updatedS[3]});
+              rewriter.create<mlir::scf::YieldOp>(loc, updatedS);
             }
             rewriter.setInsertionPointToStart(&tapAddIf.getElseRegion().front());
             {
-              mlir::Value updatedS[4];
-              for (int r = 0; r < 2; ++r) {
-                for (int cIdx = 0; cIdx < 2; ++cIdx) {
-                  const unsigned slot = static_cast<unsigned>(r * 2 + cIdx);
-                  const mlir::Value prev = tapLoop.getRegionIterArg(slot);
-                  const mlir::Value sum = rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, tapCols[slot]);
-                  updatedS[slot] = rewriter.create<mlir::arith::SelectOp>(loc, iwValid[cIdx], sum, prev);
+              if (numAcc <= 4) {
+                llvm::SmallVector<mlir::Value, 16> updatedS(static_cast<size_t>(numAcc));
+                for (int r = 0; r < regM; ++r) {
+                  for (int cIdx = 0; cIdx < regN; ++cIdx) {
+                    const unsigned slot = static_cast<unsigned>(r * regN + cIdx);
+                    const mlir::Value prev = tapLoop.getRegionIterArg(slot);
+                    const mlir::Value sum = rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, tapCols[slot]);
+                    updatedS[slot] = rewriter.create<mlir::arith::SelectOp>(loc, iwValidOut[cIdx], sum, prev);
+                  }
                 }
+                rewriter.create<mlir::scf::YieldOp>(loc, updatedS);
+              } else {
+                // Compact 1-site SoftFloat32 add loop for 64x64x16 (prevents 16x SoftFloat32 inlining).
+                auto addSlotLoop = rewriter.create<mlir::scf::ForOp>(
+                    loc, idxConst(0), idxConst(numAcc), idxConst(1),
+                    tapLoop.getRegionIterArgs().take_front(static_cast<size_t>(numAcc)));
+                rewriter.setInsertionPointToStart(addSlotLoop.getBody());
+                const mlir::Value s = addSlotLoop.getInductionVar();
+                const mlir::Value cIdxVal = rewriter.create<mlir::arith::RemUIOp>(loc, s, idxConst(regN));
+                mlir::Value prev = addSlotLoop.getRegionIterArg(0);
+                mlir::Value rhs = tapCols[0];
+                for (int slot = 1; slot < numAcc; ++slot) {
+                  const mlir::Value isSlot =
+                      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(slot));
+                  prev = rewriter.create<mlir::arith::SelectOp>(
+                      loc, isSlot, addSlotLoop.getRegionIterArg(static_cast<unsigned>(slot)), prev);
+                  rhs = rewriter.create<mlir::arith::SelectOp>(loc, isSlot, tapCols[static_cast<size_t>(slot)], rhs);
+                }
+                mlir::Value iwSel = iwValidOut[0];
+                for (int cIdx = 1; cIdx < regN; ++cIdx) {
+                  const mlir::Value isC =
+                      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, cIdxVal, idxConst(cIdx));
+                  iwSel = rewriter.create<mlir::arith::SelectOp>(loc, isC, iwValidOut[cIdx], iwSel);
+                }
+                const mlir::Value sum = rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, rhs);
+                const mlir::Value updated = rewriter.create<mlir::arith::SelectOp>(loc, iwSel, sum, prev);
+                llvm::SmallVector<mlir::Value, 16> nextS(static_cast<size_t>(numAcc));
+                for (int slot = 0; slot < numAcc; ++slot) {
+                  const mlir::Value isSlot =
+                      rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, s, idxConst(slot));
+                  nextS[static_cast<size_t>(slot)] = rewriter.create<mlir::arith::SelectOp>(
+                      loc, isSlot, updated, addSlotLoop.getRegionIterArg(static_cast<unsigned>(slot)));
+                }
+                rewriter.create<mlir::scf::YieldOp>(loc, nextS);
+                rewriter.setInsertionPointAfter(addSlotLoop);
+                rewriter.create<mlir::scf::YieldOp>(loc, addSlotLoop.getResults());
               }
-              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{updatedS[0], updatedS[1], updatedS[2], updatedS[3]});
             }
             rewriter.setInsertionPointAfter(tapAddIf);
-            rewriter.create<mlir::scf::YieldOp>(
-                loc, mlir::ValueRange{tapAddIf.getResult(0), tapAddIf.getResult(1), tapAddIf.getResult(2),
-                                      tapAddIf.getResult(3), nextTapSafeSlot});
+            llvm::SmallVector<mlir::Value, 17> tapYield(tapAddIf.getResults().begin(), tapAddIf.getResults().end());
+            tapYield.push_back(nextTapSafeSlot);
+            rewriter.create<mlir::scf::YieldOp>(loc, tapYield);
 
             rewriter.setInsertionPointToStart(&tapIf.getElseRegion().front());
             rewriter.create<mlir::scf::YieldOp>(loc, tapLoop.getRegionIterArgs());
@@ -10128,10 +10211,10 @@ class VulkanDynamicConvToSpirv final
             rewriter.create<mlir::scf::YieldOp>(loc, tapIf.getResults());
           }
           rewriter.setInsertionPointAfter(tapLoop);
-          rewriter.create<mlir::scf::YieldOp>(loc, tapLoop.getResults().take_front(4));
+          rewriter.create<mlir::scf::YieldOp>(loc, tapLoop.getResults().take_front(static_cast<size_t>(numAcc)));
         }
         rewriter.setInsertionPointToStart(&validTapIf.getElseRegion().front());
-        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{zeroF32, zeroF32, zeroF32, zeroF32});
+        rewriter.create<mlir::scf::YieldOp>(loc, zeroAccs);
         rewriter.setInsertionPointAfter(validTapIf);
 
         const mlir::Value yHBase = rewriter.create<mlir::arith::AddIOp>(
@@ -10139,24 +10222,55 @@ class VulkanDynamicConvToSpirv final
             rewriter.create<mlir::arith::AddIOp>(
                 loc, yOff, rewriter.create<mlir::arith::MulIOp>(loc, bIdx, yStrIdx[0])),
             rewriter.create<mlir::arith::MulIOp>(loc, outHIdx, yStrIdx[spAxis[0]]));
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < regM; ++r) {
           auto rowIf = rewriter.create<mlir::scf::IfOp>(loc, ocValid[r], /*withElseRegion=*/false);
           rewriter.setInsertionPointToStart(&rowIf.getThenRegion().front());
           const mlir::Value biasVal = loadBias(ocIdx[r]);
           const mlir::Value yRowBase = rewriter.create<mlir::arith::AddIOp>(
               loc, yHBase, rewriter.create<mlir::arith::MulIOp>(loc, ocIdx[r], yStrIdx[cAxis]));
-          for (int cIdx = 0; cIdx < 2; ++cIdx) {
+          for (int cIdx = 0; cIdx < regN; ++cIdx) {
             auto colIf = rewriter.create<mlir::scf::IfOp>(loc, owValid[cIdx], /*withElseRegion=*/false);
             rewriter.setInsertionPointToStart(&colIf.getThenRegion().front());
             const mlir::Value yAddr = rewriter.create<mlir::arith::AddIOp>(
                 loc, yRowBase, rewriter.create<mlir::arith::MulIOp>(loc, owIdx[cIdx], yStrIdx[spAxis[1]]));
-            finalizeAndStore(validTapIf.getResult(static_cast<unsigned>(r * 2 + cIdx)), yAddr, biasVal);
+            finalizeAndStore(validTapIf.getResult(static_cast<unsigned>(r * regN + cIdx)), yAddr, biasVal);
             rewriter.setInsertionPointAfter(colIf);
           }
           rewriter.setInsertionPointAfter(rowIf);
         }
         rewriter.create<mlir::gpu::BarrierOp>(loc);
+      };
+
+      if (useBigDeconvTileStatic) {
+        // ── Wave 94 standalone 64x64x16 SPIR-V binary (4x4=16 outputs/thread, LDS.128, 17.4 KB double-buf smem) ──
+        emitRegBlockedDeconvTile(/*regM=*/4, /*regN=*/4);
+        rewriter.setInsertionPointToEnd(&body);
+        rewriter.create<mlir::gpu::TerminatorOp>(loc);
+        rewriter.eraseOp(op);
+        return mlir::success();
       }
+
+      const mlir::Value ocTiles32 = rewriter.create<mlir::arith::DivUIOp>(
+          loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(31)), i32Const(32));
+      const mlir::Value qTiles32 = rewriter.create<mlir::arith::DivUIOp>(
+          loc, rewriter.create<mlir::arith::AddIOp>(loc, qCountI32, i32Const(31)), i32Const(32));
+      mlir::Value totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, oHI32);
+      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, sWI32);
+      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, ocTiles32);
+      totalTiles32I32 = rewriter.create<mlir::arith::MulIOp>(loc, totalTiles32I32, qTiles32);
+      const mlir::Value useMidTile = rewriter.create<mlir::arith::AndIOp>(
+          loc,
+          rewriter.create<mlir::arith::AndIOp>(
+              loc,
+              rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, oCI32, i32Const(32)),
+              rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, qCountI32, i32Const(32))),
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::sge, totalTiles32I32, i32Const(64)));
+
+      tileModeIf = rewriter.create<mlir::scf::IfOp>(loc, useMidTile, /*withElseRegion=*/true);
+
+      // ── Fast path: 32x32x16 (2x2 register-blocked, 4 same-phase outputs/thread) ──
+      rewriter.setInsertionPointToStart(&tileModeIf.getThenRegion().front());
+      emitRegBlockedDeconvTile(/*regM=*/2, /*regN=*/2);
 
       // ── Standalone 16x16x16 on V3D narrowSubgroupGpu; fallback for small shapes on >=32-lane GPUs ──
       rewriter.setInsertionPointToStart(&tileModeIf.getElseRegion().front());
@@ -18432,7 +18546,8 @@ namespace {
 // v124 Wave 86: Upgrade VulkanTiledGemmToSpirv to true register-buffered LDG-compute software pipelining, branch-free nextMod3 / bitmask ring-buffer indexing (zero rem%3), unit-stride coalesced transposed-B loading, and desktop small-M tileK=32 tiers (16x16x32 + 16x8x32 blockSize=128 doubling SM occupancy on N=512/768), plus align VulkanSegmentRecorder xw_plus_b canonical buckets with the 96-tile thresholds.
 // v125 Wave 87: (1) Upgrade 32x32x16 deconv1d to true register-buffered LDG-compute software pipelining + branch-free nextMod3 / bitmask ring-buffer indexing (zero rem%3), and (2) route desktop conv1d 129..223-tile 32x64 wave-tail shapes (e.g. Kokoro vocoder oC=256/oW=1260 & oC=512/oW=630 with 160 tiles = 128+32 idle-tail) to standalone 32x32x16 (320 tiles, 25% less bottleneck-SM work & 2x higher occupancy).
 // v127 Wave 90: Parameterize desktop conv1d emitRegBlockedTile by kMult (tileK=32, 2x fewer barriers, 2x longer LDG-compute overlap window) for low-grid/low-register 32x16x32 and 16x16x32 tiers (Kokoro decoder grid=128, text encoder grid=32), keeping 32x32x16 (grid=320) at 9.2 KB smem (5 blocks/SM, 1 wave).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v131";
+// v132 Wave 94: Standalone 64x64x16 (4x4=16 outputs/thread, LDS.128, 17.4 KB double-buf smem) SPIR-V binary for wide 1D-lifted deconv2d upsampling (oC>=64, qCount>=64, totalTiles64>=128).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v132";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -20017,6 +20132,12 @@ SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
     const int64_t sW = c.stride[1];
     if (oH <= 0 || oW <= 0 || sW <= 0) return false;
     const int64_t qCount = (oW + sW - 1) / sW;
+    const int64_t totalTiles64 = B * oH * sW * ((oC + 63) / 64) * ((qCount + 63) / 64);
+    if (oC >= 64 && qCount >= 64 && totalTiles64 >= 128) {
+      outGridX = clampGrid(totalTiles64);
+      outBlockSize = 256;
+      return true;
+    }
     const int64_t totalTiles32 = B * oH * sW * ((oC + 31) / 32) * ((qCount + 31) / 32);
     if (oC >= 32 && qCount >= 32 && totalTiles32 >= 64) {
       outGridX = clampGrid(totalTiles32);

@@ -2265,17 +2265,40 @@ bool canonicalizeRuntimeExtentsCarrier(
         !useBigConv1dTile && !useWideMidConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise &&
         spatial == 1 && c.stride[0] >= 1 && canonicalizeChannels && origBatch > 0 && origYChannels >= 32 &&
         origOutW >= 32 && origBatch * ((origYChannels + 31) / 32) * ((origOutW + 31) / 32) >= 96;
+    // Wave 94: Standalone 64x64x16 (4x4=16 outputs/thread, LDS.128, 17.4 KB double-buf smem) SPIR-V
+    // binary for wide 1D-lifted deconv2d upsampling (Kokoro deconv2d #2/#3 & Piper large stages).
+    const bool is1DLiftedDeconv =
+        isDeconv && spatial == 2 && c.padMode == kernelspec::ConvPadMode::VALID &&
+        c.kernel[0] == 1 && c.stride[0] == 1 && c.dilation[0] == 1 && c.padBefore[0] == 0 &&
+        c.dilation[1] == 1 && (hasDeconv1dRuntimeSP || c.stride[1] > 1) && c.padBefore[1] >= 0;
+    const LongType origOutH = spatial == 2 ? yOp.shape[spAxis0] : 0;
+    const LongType origOutW2 = spatial == 2 ? yOp.shape[spAxis0 + 1] : 0;
+    const LongType origSW = spatial == 2 ? c.stride[1] : 0;
+    const LongType origQCount = (origOutW2 > 0 && origSW > 0) ? ((origOutW2 + origSW - 1) / origSW) : 0;
+    const LongType deconvTiles64 =
+        (is1DLiftedDeconv && origBatch > 0 && origOutH > 0 && origSW > 0 && origYChannels >= 64 && origQCount >= 64)
+            ? (origBatch * origOutH * origSW * ((origYChannels + 63) / 64) * ((origQCount + 63) / 64))
+            : 0;
+    const bool useBigDeconv1dTile =
+        !narrowSubgroupGpu && is1DLiftedDeconv && canonicalizeChannels && deconvTiles64 >= 128;
     const LongType canonOutC =
-        useBigConv1dTile ? 64 : ((useWideMidConv1dTile || useMid32Conv1dTile) ? 32 : 2);
+        (useBigConv1dTile || useBigDeconv1dTile) ? 64 : ((useWideMidConv1dTile || useMid32Conv1dTile) ? 32 : 2);
 
     xOp.shape[0] = 2;
     yOp.shape[0] = 2;
     if (canonicalizeChannels) {
       xOp.shape[cAxis] = 2;
       yOp.shape[cAxis] = canonOutC;
-      wOp.shape[wInAxis] = 2;
-      if (!isDepthwise) {
-        wOp.shape[wOutAxis] = canonOutC;
+      if (isDeconv) {
+        wOp.shape[wInAxis] = canonOutC;
+        if (!isDepthwise) {
+          wOp.shape[wOutAxis] = 2;
+        }
+      } else {
+        wOp.shape[wInAxis] = 2;
+        if (!isDepthwise) {
+          wOp.shape[wOutAxis] = canonOutC;
+        }
       }
       if (b.bias >= 0 && static_cast<size_t>(b.bias) < candidate.inputs.size()) {
         kernelspec::SlotOperand& biasOp = candidate.inputs[static_cast<size_t>(b.bias)];
@@ -2341,10 +2364,10 @@ bool canonicalizeRuntimeExtentsCarrier(
         }
       } else {
         if (c.padMode == kernelspec::ConvPadMode::SAME) {
-          canonIn = 2;
-          canonOut = 2 * usedS;
+          canonIn = (useBigDeconv1dTile && dim == 1) ? 4096 : 2;
+          canonOut = canonIn * usedS;
         } else {
-          canonIn = 2 + 2 * usedPBefore;
+          canonIn = ((useBigDeconv1dTile && dim == 1) ? 4096 : 2) + 2 * usedPBefore;
           const LongType neededOut = (canonIn - 1) * usedS + effK - 2 * usedPBefore;
           canonOut = neededOut > 2 ? neededOut : 2;
         }
