@@ -146,6 +146,20 @@ class Slice : PreImportHook {
         }
 
         if (!hasAxes) {
+            if (startsStatic != null && endsStatic != null && stepsStatic != null &&
+                startsStatic.isNotEmpty() && startsStatic.size == endsStatic.size &&
+                startsStatic.size == stepsStatic.size
+            ) {
+                val result = sd.stridedSlice(
+                    outputNames[0],
+                    inputVariable,
+                    startsStatic,
+                    endsStatic,
+                    stepsStatic,
+                    0, 0, 0, 0, 0
+                )
+                return mapOf(outputNames[0] to listOf(result))
+            }
             val starts = ensure1dInt64(sd, "${op.name}_starts", sd.getVariable(startsName), startsStatic)
             val ends = ensure1dInt64(sd, "${op.name}_ends", sd.getVariable(endsName), endsStatic)
             val steps = if (hasSteps && stepsName != null) {
@@ -184,6 +198,35 @@ class Slice : PreImportHook {
                         mask = mask or (1 shl d)
                     }
                 }
+                val effStepsStatic = if (hasSteps) stepsStatic else LongArray(axesList.size) { 1L }
+
+                // Wave 69: When starts, ends, and steps are all static constants, emit the 1-input
+                // iArgs form of strided_slice so DSP treats it as an argument-shaped capturable view
+                // (argumentShapedSlice=true, runtimeSlice=false) instead of splitting segments and
+                // materializing 3-6 helper constant tensors per Slice node.
+                if (startsStatic != null && endsStatic != null && effStepsStatic != null &&
+                    startsStatic.size == axesList.size && endsStatic.size == axesList.size &&
+                    effStepsStatic.size == axesList.size
+                ) {
+                    val fullStartsArr = LongArray(numSpec) { 0L }
+                    val fullEndsArr = LongArray(numSpec) { 0L }
+                    val fullStepsArr = LongArray(numSpec) { 1L }
+                    for (i in axesList.indices) {
+                        fullStartsArr[axesList[i]] = startsStatic[i]
+                        fullEndsArr[axesList[i]] = endsStatic[i]
+                        fullStepsArr[axesList[i]] = effStepsStatic[i]
+                    }
+                    val result = sd.stridedSlice(
+                        outputNames[0],
+                        inputVariable,
+                        fullStartsArr,
+                        fullEndsArr,
+                        fullStepsArr,
+                        mask, mask, 0, 0, 0
+                    )
+                    return mapOf(outputNames[0] to listOf(result))
+                }
+
                 val starts1d = ensure1dInt64(sd, "${op.name}_starts1d", sd.getVariable(startsName), startsStatic)
                 val ends1d = ensure1dInt64(sd, "${op.name}_ends1d", sd.getVariable(endsName), endsStatic)
                 val steps1d = if (hasSteps && stepsName != null) {
@@ -191,7 +234,6 @@ class Slice : PreImportHook {
                 } else {
                     sd.constant("${op.name}_steps1d", Nd4j.createFromArray(*LongArray(axesList.size) { 1L }))
                 }
-                val effStepsStatic = if (hasSteps) stepsStatic else LongArray(axesList.size) { 1L }
 
                 val fullStarts = buildMaskedAxisVector(sd, "${op.name}_s", axesList, numSpec, 0L, starts1d, startsStatic)
                 val fullEnds = buildMaskedAxisVector(sd, "${op.name}_e", axesList, numSpec, 0L, ends1d, endsStatic)
@@ -211,6 +253,21 @@ class Slice : PreImportHook {
 
             // Fast path 2: single last-axis slice (axes = [-1]) -> leading ellipsisMask = 1.
             if (axesList.size == 1 && axesList[0] == -1) {
+                if (startsStatic != null && startsStatic.size == 1 &&
+                    endsStatic != null && endsStatic.size == 1 &&
+                    (!hasSteps || (stepsStatic != null && stepsStatic.size == 1))
+                ) {
+                    val stepVal = if (!hasSteps) 1L else stepsStatic!![0]
+                    val result = sd.stridedSlice(
+                        outputNames[0],
+                        inputVariable,
+                        longArrayOf(0L, startsStatic[0]),
+                        longArrayOf(0L, endsStatic[0]),
+                        longArrayOf(1L, stepVal),
+                        0, 0, 1, 0, 0
+                    )
+                    return mapOf(outputNames[0] to listOf(result))
+                }
                 val starts1d = ensure1dInt64(sd, "${op.name}_starts1d", sd.getVariable(startsName), startsStatic)
                 val ends1d = ensure1dInt64(sd, "${op.name}_ends1d", sd.getVariable(endsName), endsStatic)
                 val fullStarts = if (startsStatic != null && startsStatic.size == 1) {
