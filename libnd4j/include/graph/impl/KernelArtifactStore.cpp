@@ -48,7 +48,9 @@
 #include <process.h>
 #define SD_ARTIFACT_STORE_PID _getpid()
 #else
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #define SD_ARTIFACT_STORE_PID getpid()
 #endif
@@ -110,15 +112,26 @@ bool isLowerHex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'
 
 bool isTempName(const std::string& name) { return name.find(".tmp.") != std::string::npos; }
 
+bool isTempNameStr(const char* name) { return name != nullptr && std::strstr(name, ".tmp.") != nullptr; }
+
+bool keySpanOfName(const KernelArtifactLayout& layout, const char* name, size_t& outBegin, size_t& outLen) {
+  if (name == nullptr) return false;
+  const size_t prefixLen = layout.filePrefix.size();
+  if (prefixLen > 0 && std::strncmp(name, layout.filePrefix.data(), prefixLen) != 0) return false;
+  size_t end = prefixLen;
+  while (name[end] != '\0' && isLowerHex(name[end])) ++end;
+  if (end - prefixLen < kMinKeyChars || name[end] != '.') return false;
+  outBegin = prefixLen;
+  outLen = end - prefixLen;
+  return true;
+}
+
 // The key of a file this layout writes (<prefix><hex key>.<rest>), or "" for any other file.
 std::string keyOfFile(const KernelArtifactLayout& layout, const std::string& name) {
-  if (name.size() <= layout.filePrefix.size() || name.compare(0, layout.filePrefix.size(), layout.filePrefix) != 0)
-    return "";
-  const size_t begin = layout.filePrefix.size();
-  size_t end = begin;
-  while (end < name.size() && isLowerHex(name[end])) ++end;
-  if (end - begin < kMinKeyChars || end >= name.size() || name[end] != '.') return "";
-  return name.substr(begin, end - begin);
+  size_t begin = 0;
+  size_t len = 0;
+  if (!keySpanOfName(layout, name.c_str(), begin, len)) return "";
+  return name.substr(begin, len);
 }
 
 struct DirFile {
@@ -176,7 +189,105 @@ bool isCacheDirectory(const KernelArtifactLayout& layout, const std::string& dir
 int64_t trimDirectoryToBudget(const KernelArtifactLayout& layout, const std::string& dir, const std::string& keepKey,
                               int64_t budget, size_t& listedFiles) {
   listedFiles = 0;
-  if (budget <= 0) return 0;
+  if (budget <= 0 || dir.empty()) return 0;
+#ifndef _WIN32
+  // Fast POSIX path: single fstatat(dirfd) per regular cache file and zero heap/map allocations
+  // when total <= budget (avoids ~1s first-store stall on 100k+ file cache tiers).
+  DIR* dp = ::opendir(dir.c_str());
+  if (dp == nullptr) return 0;
+  const int dfd = ::dirfd(dp);
+  int64_t total = 0;
+  while (struct dirent* ent = ::readdir(dp)) {
+    const char* name = ent->d_name;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+#ifdef DT_REG
+    if (ent->d_type != DT_REG && ent->d_type != DT_UNKNOWN) continue;
+    const bool knownReg = (ent->d_type == DT_REG);
+#else
+    const bool knownReg = false;
+#endif
+    size_t kBegin = 0;
+    size_t kLen = 0;
+    const bool trackEntry = !isTempNameStr(name) && keySpanOfName(layout, name, kBegin, kLen);
+    if (knownReg) {
+      ++listedFiles;
+      if (!trackEntry) continue;
+    }
+    struct stat st {};
+    if (::fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+    if (!knownReg) {
+      if (!S_ISREG(st.st_mode)) continue;
+      ++listedFiles;
+      if (!trackEntry) continue;
+    }
+    total += static_cast<int64_t>(st.st_size);
+  }
+  if (total <= budget) {
+    ::closedir(dp);
+    return total;
+  }
+
+  struct PosixEntry {
+    int64_t bytes = 0;
+    int64_t lastUseNs = 0;
+    std::vector<std::string> names;
+  };
+  std::unordered_map<std::string, PosixEntry> entries;
+  total = 0;
+  ::rewinddir(dp);
+  while (struct dirent* ent = ::readdir(dp)) {
+    const char* name = ent->d_name;
+    if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
+#ifdef DT_REG
+    if (ent->d_type != DT_REG && ent->d_type != DT_UNKNOWN) continue;
+#endif
+    size_t kBegin = 0;
+    size_t kLen = 0;
+    if (isTempNameStr(name) || !keySpanOfName(layout, name, kBegin, kLen)) continue;
+    struct stat st {};
+    if (::fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode)) continue;
+#if defined(__APPLE__)
+    const int64_t mtimeNs = static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+                            static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    const int64_t mtimeNs = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+                            static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+    const int64_t sz = static_cast<int64_t>(st.st_size);
+    std::string key(name + kBegin, kLen);
+    PosixEntry& e = entries[std::move(key)];
+    if (e.names.empty() || mtimeNs > e.lastUseNs) e.lastUseNs = mtimeNs;
+    e.bytes += sz;
+    e.names.emplace_back(name);
+    total += sz;
+  }
+  if (total <= budget) {
+    ::closedir(dp);
+    return total;
+  }
+  const int64_t headroom = std::min<int64_t>(budget / 8, 256LL * 1024 * 1024);
+  const int64_t target = std::max<int64_t>(0, budget - headroom);
+  std::vector<std::pair<int64_t, std::string>> byAge;
+  byAge.reserve(entries.size());
+  for (const auto& entry : entries)
+    if (entry.first != keepKey) byAge.emplace_back(entry.second.lastUseNs, entry.first);
+  std::sort(byAge.begin(), byAge.end());
+  const int64_t before = total;
+  int64_t removedEntries = 0;
+  for (const auto& aged : byAge) {
+    if (total <= target) break;
+    const PosixEntry& e = entries[aged.second];
+    for (const std::string& fname : e.names) ::unlinkat(dfd, fname.c_str(), 0);
+    total -= e.bytes;
+    ++removedEntries;
+  }
+  ::closedir(dp);
+  DSP_DIAG(JIT, "KernelArtifactStore: %s cache %s held %lld bytes over its %lld-byte budget; removed %lld least "
+           "recently used entries, %lld bytes remain",
+           layout.tier.c_str(), dir.c_str(), static_cast<long long>(before), static_cast<long long>(budget),
+           static_cast<long long>(removedEntries), static_cast<long long>(total));
+  return total;
+#else
   struct Entry {
     int64_t bytes = 0;
     fs::file_time_type lastUse{};
@@ -220,6 +331,7 @@ int64_t trimDirectoryToBudget(const KernelArtifactLayout& layout, const std::str
            layout.tier.c_str(), dir.c_str(), static_cast<long long>(before), static_cast<long long>(budget),
            static_cast<long long>(removedEntries), static_cast<long long>(total));
   return total;
+#endif
 }
 
 // The bytes one cache directory holds, as this process last listed them plus what it stored since. A store adds its

@@ -6507,6 +6507,47 @@ class TokenizerReplay {
     return it == topoIdx_.end() ? -1 : it->second;
   }
 
+  bool orderCacheReady() const { return orderCacheReady_; }
+
+  bool isStaticCandidate(size_t idx) const {
+    return idx < staticCandidate_.size() && staticCandidate_[idx] != 0;
+  }
+
+  // Exact O(|subset|) replay over a closed fusion-group subset (sorted topological indices):
+  // when every decided candidate node carries a non-zero SnippetsFusionGroup, nodes of other
+  // groups cannot merge with or affect cycle/output/register checks of `candidateGroup`.
+  bool trySubset(const std::vector<size_t>& sortedIndices, const std::function<bool(const Body&)>& checkBody) {
+    std::vector<Body> savedBodies;
+    std::unordered_map<const ov::Node*, size_t> savedOwner;
+    savedBodies.swap(bodies_);
+    savedOwner.swap(owner_);
+    const bool savedRecording = recordingUndo_;
+    recordingUndo_ = false;
+    struct RestoreGuard {
+      TokenizerReplay* self;
+      std::vector<Body>* savedBodies;
+      std::unordered_map<const ov::Node*, size_t>* savedOwner;
+      bool savedRecording;
+      ~RestoreGuard() {
+        self->bodies_.swap(*savedBodies);
+        self->owner_.swap(*savedOwner);
+        self->recordingUndo_ = savedRecording;
+      }
+    } guard{this, &savedBodies, &savedOwner, savedRecording};
+
+    for (size_t i : sortedIndices) {
+      if (!staticCandidate_[i]) continue;
+      const ov::Node* node = cachedOrder_[i];
+      if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+      tokenize(node);
+    }
+    for (const Body& body : bodies_) {
+      if (!body.live) continue;
+      if (!checkBody(body)) return false;
+    }
+    return true;
+  }
+
   void advanceCommitted(size_t targetPrefix, const std::vector<uint8_t>& admittedMask) {
     const size_t limit = std::min(targetPrefix, cachedOrder_.size());
     while (committedPrefix_ < limit) {
@@ -7407,6 +7448,21 @@ class OpenVinoIslandTokenizer {
         tokenizer_(noBoundary_),
         replay_(tokenizer_, openvino_register_sweep::snippetsAvailableGprs()) {
     incremental_ = replay_.prepareIncremental(order_);
+    if (replay_.orderCacheReady()) {
+      groupTracked_.assign(order_.size(), 0);
+      for (size_t i = 0; i < order_.size(); ++i) {
+        if (slotNodes_.count(order_[i]) != 0) continue;
+        if (!replay_.isStaticCandidate(i)) continue;
+        if (order_[i]->get_rt_info().count("SnippetsNodeType") != 0) continue;
+        groupTracked_[i] = 1;
+        int64_t g = 0;
+        if (ov::snippets_fusion_group(*order_[i], g) && g != 0) {
+          groupTopoIndices_[g].push_back(i);
+        } else {
+          ++ungroupedCandidates_;
+        }
+      }
+    }
     if (incremental_) {
       admittedMask_.assign(order_.size(), 1);
       for (const ov::Node* node : slotNodes_) {
@@ -7420,7 +7476,48 @@ class OpenVinoIslandTokenizer {
   }
 
   // Whether every replayed Subgraph holding a node of `slot` fits the pool.
-  bool fits(const openvino_register_sweep::NodeSet& slot) {
+  bool fits(const openvino_register_sweep::NodeSet& slot, int64_t candidateGroup = 0) {
+    if (replay_.orderCacheReady() && candidateGroup != 0 && ungroupedCandidates_ == 0) {
+      std::vector<size_t> slotIndices;
+      slotIndices.reserve(slot.size());
+      bool canSubset = true;
+      for (const ov::Node* node : slot) {
+        const int idx = replay_.topoIndexOf(node);
+        if (idx < 0) {
+          canSubset = false;
+          break;
+        }
+        const size_t uidx = static_cast<size_t>(idx);
+        if (!replay_.isStaticCandidate(uidx)) continue;
+        if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+        int64_t ng = 0;
+        if (!ov::snippets_fusion_group(*node, ng) || ng != candidateGroup) {
+          canSubset = false;
+          break;
+        }
+        slotIndices.push_back(uidx);
+      }
+      if (canSubset) {
+        if (slotIndices.empty()) return true;
+        std::sort(slotIndices.begin(), slotIndices.end());
+        slotIndices.erase(std::unique(slotIndices.begin(), slotIndices.end()), slotIndices.end());
+        auto it = groupTopoIndices_.find(candidateGroup);
+        std::vector<size_t> merged;
+        if (it != groupTopoIndices_.end() && !it->second.empty()) {
+          merged.reserve(it->second.size() + slotIndices.size());
+          std::set_union(it->second.begin(), it->second.end(), slotIndices.begin(), slotIndices.end(),
+                         std::back_inserter(merged));
+        } else {
+          merged = std::move(slotIndices);
+        }
+        return replay_.trySubset(merged, [&](const openvino_register_sweep::TokenizerReplay::Body& body) {
+          if (std::none_of(body.members.begin(), body.members.end(),
+                           [&slot](const ov::Node* member) { return slot.count(member) != 0; }))
+            return true;
+          return fitsPool(body);
+        });
+      }
+    }
     if (incremental_) {
       if (++currentSlotStamp_ == 0) {
         std::fill(slotStamp_.begin(), slotStamp_.end(), 0);
@@ -7463,6 +7560,24 @@ class OpenVinoIslandTokenizer {
 
   void decide(const std::vector<const ov::Node*>& nodes) {
     decided_.insert(nodes.begin(), nodes.end());
+    if (replay_.orderCacheReady()) {
+      for (const ov::Node* node : nodes) {
+        const int idx = replay_.topoIndexOf(node);
+        if (idx < 0) continue;
+        const size_t uidx = static_cast<size_t>(idx);
+        if (groupTracked_[uidx] || !replay_.isStaticCandidate(uidx)) continue;
+        if (node->get_rt_info().count("SnippetsNodeType") != 0) continue;
+        groupTracked_[uidx] = 1;
+        int64_t g = 0;
+        if (ov::snippets_fusion_group(*node, g) && g != 0) {
+          auto& vec = groupTopoIndices_[g];
+          auto pos = std::lower_bound(vec.begin(), vec.end(), uidx);
+          if (pos == vec.end() || *pos != uidx) vec.insert(pos, uidx);
+        } else {
+          ++ungroupedCandidates_;
+        }
+      }
+    }
     if (incremental_) {
       for (const ov::Node* node : nodes) {
         const int idx = replay_.topoIndexOf(node);
@@ -7502,6 +7617,9 @@ class OpenVinoIslandTokenizer {
   std::vector<uint8_t> admittedMask_;
   std::vector<uint32_t> slotStamp_;
   uint32_t currentSlotStamp_ = 0;
+  std::vector<uint8_t> groupTracked_;
+  std::unordered_map<int64_t, std::vector<size_t>> groupTopoIndices_;
+  size_t ungroupedCandidates_ = 0;
 
   bool admits(const ov::Node* node) const { return slotNodes_.count(node) == 0 || decided_.count(node) != 0; }
 
@@ -7574,7 +7692,7 @@ int64_t assignOpenVinoFusionGroup(const std::vector<OvValue>& boundary, const st
   for (int64_t group : candidates) {
     // The Subgraphs the tokenizer builds with the slot in `group`, each simulated as the body the plugin lowers.
     mark(group);
-    if (island.fits(slot)) {
+    if (island.fits(slot, group)) {
       chosen = group;
       break;
     }
