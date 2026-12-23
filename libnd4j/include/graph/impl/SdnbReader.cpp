@@ -21,6 +21,7 @@
 #include <graph/FlatStringStorage.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -533,8 +534,37 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
       return nullptr;
     }
     if (fileBackedBytes != nullptr) *fileBackedBytes += bytesNeeded;
-    return new NDArray(const_cast<uint8_t*>(bytes), 'c', shape, dtype,
-                       LaunchContext::defaultContext(), false);
+    auto* arr = new NDArray(const_cast<uint8_t*>(bytes), 'c', shape, dtype,
+                            LaunchContext::defaultContext(), false);
+#if defined(SD_VULKAN) && !defined(_WIN32)
+    // On Vulkan UMA (e.g. Android), DataBuffer::syncToSpecial() copies the
+    // weight tensor into host-mapped VkDeviceMemory, faulting the read-only
+    // MAP_PRIVATE .sdz mmap pages into RSS at the same time (~2x model size).
+    // Advise the kernel to drop the clean interior file pages immediately;
+    // any rare later host read transparently re-faults from disk.
+    constexpr size_t kMadviseMinBytes = 256u * 1024u;
+    if (bytesNeeded >= kMadviseMinBytes && arr != nullptr &&
+        arr->dataBuffer() != nullptr &&
+        arr->dataBuffer()->special() != nullptr &&
+        arr->dataBuffer()->isSpecialActual()) {
+      static const size_t pageSize = []() -> size_t {
+        const long sz = ::sysconf(_SC_PAGESIZE);
+        return sz > 0 ? static_cast<size_t>(sz) : 4096u;
+      }();
+      const uintptr_t rawStart = reinterpret_cast<uintptr_t>(bytes);
+      const uintptr_t rawEnd = rawStart + bytesNeeded;
+      const uintptr_t alignedStart =
+          (rawStart + pageSize - 1u) & ~(static_cast<uintptr_t>(pageSize) - 1u);
+      const uintptr_t alignedEnd =
+          rawEnd & ~(static_cast<uintptr_t>(pageSize) - 1u);
+      if (alignedEnd > alignedStart) {
+        (void)::madvise(reinterpret_cast<void*>(alignedStart),
+                        static_cast<size_t>(alignedEnd - alignedStart),
+                        MADV_DONTNEED);
+      }
+    }
+#endif
+    return arr;
   };
   auto strictCopyRejected = [&]() {
     return requireFileBacked && bytesNeeded >= kLargeTensorBytes;

@@ -24,6 +24,10 @@
 #include <ops/declarable/helpers/decode_token_step.h>
 #include <ops/declarable/helpers/token_sample.h>
 #include <system/common.h>
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <graph/vulkan/VulkanDeviceManager.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -31,6 +35,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -45,6 +50,11 @@ namespace sd {
 namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+namespace graph {
+SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches();
+}  // namespace graph
+#endif
 }  // namespace sd
 
 namespace {
@@ -2001,6 +2011,15 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
       readySegs,
       readyDirectSegs,
       readyReplaySegs);
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  // Fixed decode plan is sealed in REPLAYING; drop compile-time RowDispatch/MLIR
+  // caches and return any empty VulkanMemoryPool slabs to the OS immediately.
+  sd::graph::vulkanSegmentRecorderTrimCompileCaches();
+  const int vulkanDevId = sd::graph::VulkanDeviceManager::currentDeviceId();
+  if (vulkanDevId >= 0) {
+    sd::graph::VulkanMemoryPool::getInstance().trim(vulkanDevId);
+  }
+#endif
   return SDX_STATUS_OK;
 }
 
@@ -2317,6 +2336,82 @@ sdx_status_t continueLocked(
   return SDX_STATUS_OK;
 }
 
+#if defined(__ANDROID__)
+int32_t clampDefaultAndroidContextCapacity(
+    const sdx_generation_session_t* session,
+    int32_t candidate) {
+  if (session == nullptr || candidate <= 2) return candidate;
+
+  int32_t maxDefaultCap = 2048;
+  if (const char* envMax = std::getenv("ND4J_SDX_ANDROID_DEFAULT_MAX_CONTEXT");
+      envMax != nullptr && envMax[0] != '\0') {
+    char* end = nullptr;
+    const long parsed = std::strtol(envMax, &end, 10);
+    if (end != envMax && parsed >= 2 &&
+        parsed <= static_cast<long>(std::numeric_limits<int32_t>::max())) {
+      maxDefaultCap = static_cast<int32_t>(parsed);
+    }
+  }
+
+  uint64_t kvBudgetBytes = 64ULL * 1024ULL * 1024ULL;
+  if (const char* envBudget = std::getenv("ND4J_SDX_ANDROID_KV_BUDGET_MB");
+      envBudget != nullptr && envBudget[0] != '\0') {
+    char* end = nullptr;
+    const long parsed = std::strtol(envBudget, &end, 10);
+    if (end != envBudget && parsed >= 8 && parsed <= 4096) {
+      kvBudgetBytes = static_cast<uint64_t>(parsed) * 1024ULL * 1024ULL;
+    }
+  }
+
+  const auto& metadata = session->metadata;
+  const uint64_t kvElemBytes =
+      static_cast<uint64_t>(sd::DataTypeUtils::sizeOfElement(metadata.kvDataType));
+  uint64_t bytesPerToken =
+      static_cast<uint64_t>(sd::DataTypeUtils::sizeOfElement(metadata.maskDataType));
+
+  auto accumulateKvBytes = [&](const std::vector<std::string>& names,
+                               const std::vector<std::vector<int64_t>>& templates) {
+    if (kvElemBytes == 0) return;
+    for (size_t i = 0; i < names.size(); ++i) {
+      std::vector<int64_t> declaredShape;
+      const std::vector<int64_t>* shape = nullptr;
+      if (i < templates.size()) {
+        shape = &templates[i];
+      } else if (sd::dsp::runtime::detail::modelVariableShape(
+                     session->model, names[i], &declaredShape)) {
+        shape = &declaredShape;
+      }
+      if (shape != nullptr && shape->size() == 4 &&
+          (*shape)[2] > 0 && (*shape)[3] > 0) {
+        const uint64_t heads = static_cast<uint64_t>((*shape)[2]);
+        const uint64_t headDim = static_cast<uint64_t>((*shape)[3]);
+        bytesPerToken += heads * headDim * kvElemBytes;
+      }
+    }
+  };
+  accumulateKvBytes(metadata.kvKeyInputs, metadata.kvKeyShapes);
+  accumulateKvBytes(metadata.kvValueInputs, metadata.kvValueShapes);
+
+  int32_t clamped = std::min(candidate, maxDefaultCap);
+  if (bytesPerToken > 0) {
+    const uint64_t budgetCap = kvBudgetBytes / bytesPerToken;
+    const int32_t floorCap = std::min(clamped, 256);
+    if (budgetCap < static_cast<uint64_t>(clamped)) {
+      clamped = std::max(floorCap, static_cast<int32_t>(budgetCap));
+    }
+  }
+  clamped = std::max<int32_t>(2, std::min(candidate, clamped));
+  if (clamped != candidate) {
+    DSP_DIAG(
+        COMPILE,
+        "SDX_ANDROID_DEFAULT_CONTEXT_CAP raw=%d clamped=%d kv_bytes_per_token=%llu budget_mb=%llu",
+        candidate, clamped, static_cast<unsigned long long>(bytesPerToken),
+        static_cast<unsigned long long>(kvBudgetBytes / (1024ULL * 1024ULL)));
+  }
+  return clamped;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -2372,6 +2467,16 @@ SDX_API sdx_status_t sdxCreateGenerationSession(
       requestedCapacity > 0
           ? requestedCapacity
           : session->metadata.maxPrefillLength);
+#if defined(__ANDROID__)
+  // Mobile providers with fixedTextContextCapacity == 0 (e.g. Android Vulkan)
+  // inherit the raw model context_length (up to 262144 for Qwen3.5), which
+  // would preallocate 3-6+ GiB of fixed KV cache tensors on UMA and trigger an
+  // immediate Android LMKD OOM kill during LOAD_MODEL_BUNDLE.
+  if (requestedCapacity == 0 && session->activeContextCapacity >= 2) {
+    session->activeContextCapacity = clampDefaultAndroidContextCapacity(
+        session.get(), session->activeContextCapacity);
+  }
+#endif
   if (session->activeContextCapacity < 2) {
     sd::dsp::runtime::detail::setModelError(
         model, "fixed generation context capacity must be at least 2");

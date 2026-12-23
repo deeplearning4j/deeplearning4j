@@ -207,12 +207,20 @@ struct VulkanAllocRecord {
 // ---------------------------------------------------------------------------
 class SD_LIB_EXPORT VulkanMemoryPool {
  public:
+#if defined(__ANDROID__)
+  // On Android UMA every block is persistently vkMapMemory'd and charged to
+  // app RSS immediately, while LMKD kills the process before vkAllocateMemory
+  // fails. Use 16 MiB slabs (8 MiB dedicated threshold) to avoid pinning large
+  // partially-empty slabs in physical RAM.
+  static constexpr VkDeviceSize kDefaultBlockSize = 16ull * 1024 * 1024;
+#else
   // Default block size: 64 MiB.
   static constexpr VkDeviceSize kDefaultBlockSize = 64ull * 1024 * 1024;
+#endif
 
   // Dedicated allocation threshold: allocations larger than this bypass
   // block suballocation and get their own vkAllocateMemory call.
-  // Default = block / 2 = 32 MiB.
+  // Default = block / 2 (8 MiB on Android, 32 MiB on desktop).
   static constexpr VkDeviceSize kDefaultDedicatedThreshold = kDefaultBlockSize / 2;
 
   /**

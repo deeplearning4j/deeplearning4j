@@ -165,7 +165,11 @@ struct CachedCanonicalRangeCandidate {
   bool reduceRangeOk = false;
 };
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxCanonicalRangeCandidateCacheEntries = 256u;
+#else
 constexpr size_t kMaxCanonicalRangeCandidateCacheEntries = 2048u;
+#endif
 
 struct CanonicalRangeCandidateCache {
   std::mutex mutex;
@@ -276,7 +280,11 @@ struct CachedCanonicalCandidate {
   bool stagesComputed = false;
 };
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxCanonicalCandidateCacheEntries = 512u;
+#else
 constexpr size_t kMaxCanonicalCandidateCacheEntries = 4096u;
+#endif
 
 struct CanonicalCandidateCache {
   std::mutex mutex;
@@ -289,7 +297,11 @@ CanonicalCandidateCache& canonicalCandidateCache() {
   return *cache;
 }
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxCanonicalCarrierMlirEntries = 512u;
+#else
 constexpr size_t kMaxCanonicalCarrierMlirEntries = 4096u;
+#endif
 
 struct CanonicalCarrierMlirCache {
   std::mutex mutex;
@@ -360,7 +372,11 @@ struct CachedCarriedDispatch {
   kernelspec::DispatchKernel kernel;
 };
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxCarriedDispatchCacheEntries = 512u;
+#else
 constexpr size_t kMaxCarriedDispatchCacheEntries = 4096u;
+#endif
 
 struct CarriedDispatchCache {
   std::mutex mutex;
@@ -383,7 +399,11 @@ struct CachedRecordOpDispatch {
   kernelspec::DispatchKernel kernel;
 };
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxRecordOpDispatchCacheEntries = 512u;
+#else
 constexpr size_t kMaxRecordOpDispatchCacheEntries = 4096u;
+#endif
 
 struct RecordOpDispatchCache {
   std::mutex mutex;
@@ -766,6 +786,34 @@ void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
     }
   }
   retiredScratch.clear();
+}
+
+SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches() {
+  {
+    auto& cache = canonicalRangeCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
+  {
+    auto& cache = canonicalCandidateCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
+  {
+    auto& cache = canonicalCarrierMlirCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
+  {
+    auto& cache = carriedDispatchCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
+  {
+    auto& cache = recordOpDispatchCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
 }
 
 // Wave 16C: per-recorder thread-local evidence deduplication (mirrors

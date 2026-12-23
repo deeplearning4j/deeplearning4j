@@ -145,7 +145,11 @@ std::string pipelineCacheKey(const std::string& mlirModuleStr,
 // Bound the retained SPIR-V table for evicted pipelines so long parity sweeps
 // never accumulate gigabytes of host RAM. Hot reloads stay in-memory up to
 // 64 MiB per device; older entries fall back to VulkanSpirvDiskCache.
+#if defined(__ANDROID__)
+constexpr size_t kMaxEvictedSpirvBytes = 16ULL * 1024 * 1024;
+#else
 constexpr size_t kMaxEvictedSpirvBytes = 64ULL * 1024 * 1024;
+#endif
 
 struct EvictedSpirvTracker {
   std::list<std::pair<std::string, size_t>> order;
@@ -180,7 +184,11 @@ struct SourceKeyMemoEntry {
   bool physicalInterface = false;
 };
 
+#if defined(__ANDROID__)
+constexpr size_t kMaxSourceKeyMemoEntries = 512u;
+#else
 constexpr size_t kMaxSourceKeyMemoEntries = 4096u;
+#endif
 
 struct SourceKeyMemoRegistry {
   std::mutex mutex;
