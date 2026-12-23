@@ -6492,6 +6492,9 @@ class VulkanDynamicConvToSpirv final
       const bool useBigTileStatic =
           !useCompactSharedConv1d && slotBatch > 0 && slotOC >= 64 && slotOW >= 64 &&
           slotBatch * ((slotOC + 63) / 64) * ((slotOW + 63) / 64) >= 96;
+      const bool useWideMidTileStatic =
+          !useCompactSharedConv1d && !useBigTileStatic && slotBatch > 0 && slotOC >= 32 && slotOW >= 64 &&
+          slotBatch * ((slotOC + 31) / 32) * ((slotOW + 63) / 64) >= 96;
       const bool useDoubleBufConv1d =
           !useCompactSharedConv1d &&
           (d.slot.device.sharedMemoryBytes == 0 || d.slot.device.sharedMemoryBytes >= 24576);
@@ -7388,6 +7391,15 @@ class VulkanDynamicConvToSpirv final
         const mlir::Value totalTiles64I32 = rewriter.create<mlir::arith::MulIOp>(
             loc, rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, ocTiles64), owTiles64);
         emitRegBlockedTile(/*regM=*/4, /*regN=*/4, kBigPadM, kBigPadX, ocTiles64, owTiles64, totalTiles64I32);
+      } else if (useWideMidTileStatic) {
+        // ── Wide-mid SPIR-V binary: 32x64x16 (2x4, 8 outputs/thread, 2x fewer tiles & weight loads than 32x32x16) ──
+        const mlir::Value ocTiles32 = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, oCI32, i32Const(31)), i32Const(32));
+        const mlir::Value owTiles64 = rewriter.create<mlir::arith::DivUIOp>(
+            loc, rewriter.create<mlir::arith::AddIOp>(loc, oWI32, i32Const(63)), i32Const(64));
+        const mlir::Value totalTiles32x64I32 = rewriter.create<mlir::arith::MulIOp>(
+            loc, rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, ocTiles32), owTiles64);
+        emitRegBlockedTile(/*regM=*/2, /*regN=*/4, kMidPadM, kBigPadX, ocTiles32, owTiles64, totalTiles32x64I32);
       } else {
         // ── Medium/small SPIR-V binary: 32x32x16 (2x2) + 16x64x16 (1x4) + 16x16x16 ──
         const mlir::Value ocTiles32 = rewriter.create<mlir::arith::DivUIOp>(
@@ -15839,7 +15851,8 @@ namespace {
 // v106 Wave 58: Branchless interior tile loads + double-buffered single-barrier software-pipelined K-tile loop + 4-way double-pipelined kLoop4 in VulkanTiledGemmToSpirv, and branchless interior tile loads + double-buffered single-barrier software-pipelined icTileLoop in 32x32x16 useSharedTiledDeconv1d.
 // v107 Wave 59: Guard FP32 kLoop Q*K dot + warpReduceSum (eliminating SoftFloat32 on short-seqK attention such as Kokoro ALBERT) and numWarps==1 final norm in VulkanFusedDecodeAttentionToSpirv; split A/B branchless interior load predicates in VulkanTiledGemmToSpirv; raise wideOk GEMM hasEnoughTiles threshold 32->96 so Kokoro ALBERT M=15/37 GEMMs saturate all SMs.
 // v108 Wave 60: Accept non-unit feature strides (e.g. Kokoro ALBERT Permute(0,3,1,2) K view where kOp.strides.back()==seqK, plus @F_DENSE/@STRIDED views) in VulkanFusedDecodeAttentionToSpirv so all 12 Kokoro ALBERT attention layers hit the fused warp HW-FP32 kernel instead of falling back to the 57,600-word scalar SoftFloat32 SpirvRowDispatchLowering shader.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v108";
+// v109 Wave 61: Add standalone 32x64x16 (2x4, 8 outputs/thread, LDS.128) intermediate tile SPIR-V binary for 1D forward stride-1 conv1d when totalTiles64 < 96 and totalTiles32x64 >= 96 (Kokoro vocoder Stage 1 oC=256/oW=1260 and Piper HiFi-GAN Stage 4 oC=32/oW=25000+).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v109";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -17262,6 +17275,12 @@ SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
       const int64_t totalTiles64 = B * ((oC + 63) / 64) * ((oW + 63) / 64);
       if (oC >= 64 && oW >= 64 && totalTiles64 >= 96) {
         outGridX = clampGrid(totalTiles64);
+        outBlockSize = 256;
+        return true;
+      }
+      const int64_t totalTiles32x64 = B * ((oC + 31) / 32) * ((oW + 63) / 64);
+      if (oC >= 32 && oW >= 64 && totalTiles32x64 >= 96) {
+        outGridX = clampGrid(totalTiles32x64);
         outBlockSize = 256;
         return true;
       }
