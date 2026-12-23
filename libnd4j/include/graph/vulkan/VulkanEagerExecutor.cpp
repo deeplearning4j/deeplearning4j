@@ -56,7 +56,7 @@ SD_LIB_HIDDEN bool vulkanRecorderLastOpUsedGenerator();
 namespace {
 
 constexpr size_t kMaxPooledEagerHandlesPerDevice = 64u;
-constexpr int kMaxFusedEagerBatchOps = 128;
+constexpr int kMaxFusedEagerBatchOps = 512;
 
 struct EagerHandlePoolState {
   std::mutex mutex;

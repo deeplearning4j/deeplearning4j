@@ -312,10 +312,35 @@ const std::string& cachedCanonicalCarrierMlir(const std::vector<std::string>& ca
 // vulkanCarrierDescriptorFromDispatch / dispatchStages / dispatchKernelOf work
 // (and deep struct copies) across identical dynamic-shape ops in Piper flow /
 // HiFi-GAN blocks and Kokoro/Piper rerecords.
+// Shape-invariant cache keyed by encoded carried SlotDescriptor + compilation
+// policy + oracleStamp. When runtime extents change (new sentence length in
+// Piper/Kokoro), recordOpDispatchCache misses on `described`, but `carried` is
+// identical — reusing (dispatch, stages, kernel) skips dispatchSlot(carried),
+// admitOnRegisteredLane, dispatchStages, and dispatchKernelOf completely.
+struct CachedCarriedDispatch {
+  kernelspec::RowDispatch dispatch;
+  kernelspec::KernelStages stages;
+  kernelspec::DispatchKernel kernel;
+};
+
+constexpr size_t kMaxCarriedDispatchCacheEntries = 4096u;
+
+struct CarriedDispatchCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::shared_ptr<const CachedCarriedDispatch>> entries;
+};
+
+CarriedDispatchCache& carriedDispatchCache() {
+  static auto* cache = new CarriedDispatchCache();
+  return *cache;
+}
+
 struct CachedRecordOpDispatch {
   kernelspec::RowDispatch describedDispatch;
   kernelspec::SlotDescriptor carried;
   kernelspec::RowDispatch dispatch;
+  std::shared_ptr<const CachedCarriedDispatch> carriedRef;
   bool hasStagesAndKernel = false;
   kernelspec::KernelStages stages;
   kernelspec::DispatchKernel kernel;
@@ -3397,7 +3422,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
   }
   std::string dispatchCacheKey;
-  uint64_t dispatchOracleStamp = 0;
+  uint64_t dispatchOracleStamp = kernelspec::emissionOracleStamp();
   std::shared_ptr<const CachedRecordOpDispatch> cachedRecordDispatch;
   if (canCacheRecordDispatch) {
     dispatchCacheKey = vulkanEncodeSlotDescriptor(described);
@@ -3411,7 +3436,6 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       dispatchCacheKey.push_back('|');
       dispatchCacheKey.append(described.compilation.artifactOutputDirectory);
     }
-    dispatchOracleStamp = kernelspec::emissionOracleStamp();
     auto& dCache = recordOpDispatchCache();
     std::lock_guard<std::mutex> lock(dCache.mutex);
     if (dCache.oracleStamp != dispatchOracleStamp) {
@@ -3423,6 +3447,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
   }
   std::shared_ptr<CachedRecordOpDispatch> freshRecordDispatch;
+  bool canCacheCarried = false;
+  std::string carriedCacheKey;
   if (!cachedRecordDispatch) {
     freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
     if (tlsPrecomputedDescribedPtr_ == &described && tlsPrecomputedDispatchPtr_ != nullptr) {
@@ -3434,97 +3460,138 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         vulkanCarrierDescriptorFromDispatch(described, freshRecordDispatch->describedDispatch);
     const auto& dd = freshRecordDispatch->describedDispatch;
     const auto& cd = freshRecordDispatch->carried;
-    const bool carriedPreservesDispatch = [&]() -> bool {
-      if (!dd.hasProgram()) return false;
-      if (cd.opName == "fused_elementwise_chain") return false;
-      if (cd.bArgs != described.bArgs || cd.dArgs != described.dArgs ||
-          cd.sameInputViews != described.sameInputViews) {
-        return false;
-      }
-      if (cd.iArgs != described.iArgs) {
-        // Non-temporal CONVOLUTION with SHAPE_TABLE only scrubs runtime size/pad/dilation iArgs
-        // to their narrow/wide class (0 stays 0, >=1 becomes 1); admission, stages, kernel, and
-        // runtimeState layout are invariant, avoiding a redundant 2nd dispatchSlot(cd) call.
-        bool hasShapeTable = false;
-        if (dd.kind == kernelspec::RowProgramKind::CONVOLUTION &&
-            dd.convolution.supported() && !dd.convolution.temporalHistory &&
-            cd.iArgs.size() == described.iArgs.size()) {
-          for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
-            if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::SHAPE_TABLE) {
-              hasShapeTable = true;
-              break;
-            }
-          }
+    canCacheCarried =
+        cd.resolvedRow == nullptr && cd.rejection.empty() &&
+        cd.opName != "fused_elementwise_chain";
+    if (canCacheCarried) {
+      size_t totalCarriedValues = 0;
+      for (const auto& opIn : cd.inputs) {
+        totalCarriedValues += opIn.values.size();
+        if (totalCarriedValues > 64u) {
+          canCacheCarried = false;
+          break;
         }
-        if (!hasShapeTable) return false;
       }
-      if (cd.tArgs != described.tArgs) {
-        // MAP with BOUND_WORDS only scrubs runtime scalar tArgs to {0.0, 1.0, ...}; live values
-        // flow through runtimeStateBytes(describedDispatch), so dispatch metadata is invariant.
-        bool hasBoundWords = false;
-        if (dd.kind == kernelspec::RowProgramKind::MAP &&
-            cd.tArgs.size() == described.tArgs.size()) {
-          for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
-            if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::BOUND_WORDS) {
-              hasBoundWords = true;
-              break;
-            }
-          }
+    }
+    if (canCacheCarried) {
+      carriedCacheKey = vulkanEncodeSlotDescriptor(cd);
+      carriedCacheKey.push_back('|');
+      carriedCacheKey.push_back(cd.compilation.runtimeCompilationAllowed ? '1' : '0');
+      if (!cd.compilation.runtimeArtifactDirectory.empty()) {
+        carriedCacheKey.push_back('|');
+        carriedCacheKey.append(cd.compilation.runtimeArtifactDirectory);
+      }
+      if (!cd.compilation.artifactOutputDirectory.empty()) {
+        carriedCacheKey.push_back('|');
+        carriedCacheKey.append(cd.compilation.artifactOutputDirectory);
+      }
+      auto& cCache = carriedDispatchCache();
+      std::lock_guard<std::mutex> lock(cCache.mutex);
+      if (cCache.oracleStamp != dispatchOracleStamp) {
+        cCache.entries.clear();
+        cCache.oracleStamp = dispatchOracleStamp;
+      } else {
+        auto it = cCache.entries.find(carriedCacheKey);
+        if (it != cCache.entries.end()) {
+          freshRecordDispatch->carriedRef = it->second;
+          freshRecordDispatch->hasStagesAndKernel = true;
         }
-        if (!hasBoundWords) return false;
       }
-      if (cd.inputs.size() != described.inputs.size() ||
-          cd.outputs.size() != described.outputs.size()) {
-        return false;
-      }
-      if (cd.optionalOutputs != described.optionalOutputs) {
-        if (!cd.optionalOutputs.empty() ||
-            !std::all_of(described.optionalOutputs.begin(), described.optionalOutputs.end(),
-                         [](uint8_t v) { return v == 0; })) {
+    }
+    if (!freshRecordDispatch->carriedRef) {
+      const bool carriedPreservesDispatch = [&]() -> bool {
+        if (!dd.hasProgram()) return false;
+        if (cd.opName == "fused_elementwise_chain") return false;
+        if (cd.bArgs != described.bArgs || cd.dArgs != described.dArgs ||
+            cd.sameInputViews != described.sameInputViews) {
           return false;
         }
-      }
-      auto stridesMatchEffective = [](const kernelspec::SlotOperand& a,
-                                      const kernelspec::SlotOperand& b) -> bool {
-        if (a.strides.size() != b.strides.size()) return false;
-        const size_t rank = a.shape.size();
-        if (a.strides.size() != rank) return a.strides == b.strides;
-        for (size_t d = 0; d < rank; ++d) {
-          if (a.shape[d] > 1 && a.strides[d] != b.strides[d]) return false;
+        if (cd.iArgs != described.iArgs) {
+          // Non-temporal CONVOLUTION with SHAPE_TABLE only scrubs runtime size/pad/dilation iArgs
+          // to their narrow/wide class (0 stays 0, >=1 becomes 1); admission, stages, kernel, and
+          // runtimeState layout are invariant, avoiding a redundant 2nd dispatchSlot(cd) call.
+          bool hasShapeTable = false;
+          if (dd.kind == kernelspec::RowProgramKind::CONVOLUTION &&
+              dd.convolution.supported() && !dd.convolution.temporalHistory &&
+              cd.iArgs.size() == described.iArgs.size()) {
+            for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
+              if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::SHAPE_TABLE) {
+                hasShapeTable = true;
+                break;
+              }
+            }
+          }
+          if (!hasShapeTable) return false;
+        }
+        if (cd.tArgs != described.tArgs) {
+          // MAP with BOUND_WORDS only scrubs runtime scalar tArgs to {0.0, 1.0, ...}; live values
+          // flow through runtimeStateBytes(describedDispatch), so dispatch metadata is invariant.
+          bool hasBoundWords = false;
+          if (dd.kind == kernelspec::RowProgramKind::MAP &&
+              cd.tArgs.size() == described.tArgs.size()) {
+            for (size_t s = 0; s < dd.runtimeState.size(); ++s) {
+              if (kernelspec::runtimeStateContent(dd, s) == kernelspec::RuntimeStateContent::BOUND_WORDS) {
+                hasBoundWords = true;
+                break;
+              }
+            }
+          }
+          if (!hasBoundWords) return false;
+        }
+        if (cd.inputs.size() != described.inputs.size() ||
+            cd.outputs.size() != described.outputs.size()) {
+          return false;
+        }
+        if (cd.optionalOutputs != described.optionalOutputs) {
+          if (!cd.optionalOutputs.empty() ||
+              !std::all_of(described.optionalOutputs.begin(), described.optionalOutputs.end(),
+                           [](uint8_t v) { return v == 0; })) {
+            return false;
+          }
+        }
+        auto stridesMatchEffective = [](const kernelspec::SlotOperand& a,
+                                        const kernelspec::SlotOperand& b) -> bool {
+          if (a.strides.size() != b.strides.size()) return false;
+          const size_t rank = a.shape.size();
+          if (a.strides.size() != rank) return a.strides == b.strides;
+          for (size_t d = 0; d < rank; ++d) {
+            if (a.shape[d] > 1 && a.strides[d] != b.strides[d]) return false;
+          }
+          return true;
+        };
+        for (size_t i = 0; i < described.inputs.size(); ++i) {
+          const auto& a = described.inputs[i];
+          const auto& b = cd.inputs[i];
+          if (a.type != b.type || a.order != b.order ||
+              a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
+              a.shape != b.shape || !stridesMatchEffective(a, b)) {
+            return false;
+          }
+          if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
+            return false;
+          }
+        }
+        for (size_t o = 0; o < described.outputs.size(); ++o) {
+          const auto& a = described.outputs[o];
+          const auto& b = cd.outputs[o];
+          if (a.type != b.type || a.order != b.order || a.shape != b.shape || !stridesMatchEffective(a, b)) {
+            return false;
+          }
         }
         return true;
-      };
-      for (size_t i = 0; i < described.inputs.size(); ++i) {
-        const auto& a = described.inputs[i];
-        const auto& b = cd.inputs[i];
-        if (a.type != b.type || a.order != b.order ||
-            a.inputRole != b.inputRole || a.valuesKeyed != b.valuesKeyed ||
-            a.shape != b.shape || !stridesMatchEffective(a, b)) {
-          return false;
-        }
-        if (!(!a.valuesKeyed && a.inputRole == ::sd::ops::InputRole::DATA) && a.values != b.values) {
-          return false;
-        }
+      }();
+      freshRecordDispatch->dispatch = carriedPreservesDispatch ? dd : kernelspec::dispatchSlot(cd);
+      if (carriedPreservesDispatch) {
+        freshRecordDispatch->dispatch.slot = cd;
       }
-      for (size_t o = 0; o < described.outputs.size(); ++o) {
-        const auto& a = described.outputs[o];
-        const auto& b = cd.outputs[o];
-        if (a.type != b.type || a.order != b.order || a.shape != b.shape || !stridesMatchEffective(a, b)) {
-          return false;
-        }
-      }
-      return true;
-    }();
-    freshRecordDispatch->dispatch = carriedPreservesDispatch ? dd : kernelspec::dispatchSlot(cd);
-    if (carriedPreservesDispatch) {
-      freshRecordDispatch->dispatch.slot = cd;
     }
   }
   const CachedRecordOpDispatch& activeRecordDispatch =
       cachedRecordDispatch ? *cachedRecordDispatch : *freshRecordDispatch;
   const kernelspec::RowDispatch& describedDispatch = activeRecordDispatch.describedDispatch;
   const kernelspec::SlotDescriptor& carried = activeRecordDispatch.carried;
-  const kernelspec::RowDispatch& dispatch = activeRecordDispatch.dispatch;
+  const kernelspec::RowDispatch& dispatch =
+      activeRecordDispatch.carriedRef ? activeRecordDispatch.carriedRef->dispatch : activeRecordDispatch.dispatch;
   // A pure storage transport (layoutRawBytes rows: bitcast, linear_copy) is
   // resolved to explicit DataBuffer bytes by its shared contract
   // (LayoutStorageAction::BUFFER_BYTES, describeLayoutBufferCopy). It is a
@@ -3760,10 +3827,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   const bool fusedStft =
       planVulkanFusedStft(dispatch, carried.device, stftParams, stftGridX, stftBlockSize);
   const bool useCachedStagesAndKernel =
-      !fusedStft && cachedRecordDispatch != nullptr && cachedRecordDispatch->hasStagesAndKernel;
+      !fusedStft &&
+      ((cachedRecordDispatch != nullptr &&
+        (cachedRecordDispatch->hasStagesAndKernel || cachedRecordDispatch->carriedRef != nullptr)) ||
+       (freshRecordDispatch != nullptr && freshRecordDispatch->carriedRef != nullptr));
   // The admission tables every Vulkan build registers, MLIR or not.
-  // Entries in recordOpDispatchCache are populated only after
-  // admitOnRegisteredLane(kEngineVulkan, dispatch) succeeded under the same
+  // Entries in recordOpDispatchCache and carriedDispatchCache are populated only
+  // after admitOnRegisteredLane(kEngineVulkan, dispatch) succeeded under the same
   // emissionOracleStamp(), so a cache hit is already admitted.
   if (!useCachedStagesAndKernel) {
     ensureVulkanKernelLaneMetadata();
@@ -3781,22 +3851,52 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       if (!localStages.ok()) return reject(localStages.rejection);
     }
     localKernel = kernelspec::dispatchKernelOf(dispatch);
-    if (canCacheRecordDispatch && freshRecordDispatch != nullptr && !fusedStft) {
-      freshRecordDispatch->stages = localStages;
-      freshRecordDispatch->kernel = localKernel;
-      freshRecordDispatch->hasStagesAndKernel = true;
-      auto& dCache = recordOpDispatchCache();
-      std::lock_guard<std::mutex> lock(dCache.mutex);
-      if (dCache.oracleStamp == dispatchOracleStamp) {
-        if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
-        dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+    if (!fusedStft && freshRecordDispatch != nullptr) {
+      if (canCacheCarried) {
+        auto freshCarried = std::make_shared<CachedCarriedDispatch>();
+        freshCarried->dispatch = freshRecordDispatch->dispatch;
+        freshCarried->stages = std::move(localStages);
+        freshCarried->kernel = std::move(localKernel);
+        {
+          auto& cCache = carriedDispatchCache();
+          std::lock_guard<std::mutex> lock(cCache.mutex);
+          if (cCache.oracleStamp == dispatchOracleStamp) {
+            if (cCache.entries.size() >= kMaxCarriedDispatchCacheEntries) cCache.entries.clear();
+            cCache.entries.emplace(carriedCacheKey, freshCarried);
+          }
+        }
+        freshRecordDispatch->carriedRef = std::move(freshCarried);
+        freshRecordDispatch->hasStagesAndKernel = true;
+      } else if (canCacheRecordDispatch) {
+        freshRecordDispatch->stages = std::move(localStages);
+        freshRecordDispatch->kernel = std::move(localKernel);
+        freshRecordDispatch->hasStagesAndKernel = true;
       }
+      if (canCacheRecordDispatch) {
+        auto& dCache = recordOpDispatchCache();
+        std::lock_guard<std::mutex> lock(dCache.mutex);
+        if (dCache.oracleStamp == dispatchOracleStamp) {
+          if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
+          dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+        }
+      }
+    }
+  } else if (canCacheRecordDispatch && !cachedRecordDispatch && freshRecordDispatch != nullptr && !fusedStft) {
+    auto& dCache = recordOpDispatchCache();
+    std::lock_guard<std::mutex> lock(dCache.mutex);
+    if (dCache.oracleStamp == dispatchOracleStamp) {
+      if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
+      dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
     }
   }
   const kernelspec::KernelStages& stages =
-      useCachedStagesAndKernel ? cachedRecordDispatch->stages : localStages;
+      activeRecordDispatch.carriedRef
+          ? activeRecordDispatch.carriedRef->stages
+          : (activeRecordDispatch.hasStagesAndKernel ? activeRecordDispatch.stages : localStages);
   const kernelspec::DispatchKernel& kernel =
-      useCachedStagesAndKernel ? cachedRecordDispatch->kernel : localKernel;
+      activeRecordDispatch.carriedRef
+          ? activeRecordDispatch.carriedRef->kernel
+          : (activeRecordDispatch.hasStagesAndKernel ? activeRecordDispatch.kernel : localKernel);
   const size_t stateCount = dispatch.runtimeState.size();
   // The kernel status record (DispatchKernel::statusRecordInput) follows the runtime state.
   const size_t recordCount = kernel.statusRecordInput >= 0 ? 1 : 0;

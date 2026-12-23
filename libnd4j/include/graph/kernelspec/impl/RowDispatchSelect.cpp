@@ -2317,7 +2317,13 @@ void describeReduceFamily(RowDispatch& d, const KernelSpec* row) {
   // keeps the predicate's map, its MAX/MIN fold over the resulting {0.0, 1.0} indicator, and the
   // finalize truthy() all in that one numeric type (reduceAmbientCompute's doc comment explains why
   // this does not need, and must not use, an AccumulatorRegion).
-  bindTypes(d, reduceAmbientCompute(d.reduce), d.reduce.outputType);
+  // Native FP8 WIDEN_COMPUTE legalization (DeclarableOp.cpp Fp8LegalizationGuard) widens FP8 inputs to FLOAT32,
+  // executes the entire reduction in FLOAT32 storage (so intermediate STORAGE_ROUND nodes such as mean_square's
+  // storageRound(x * x) are FLOAT32->FLOAT32 identity), and narrows once at the final output store (contract.outputType).
+  const DataType reduceCompute = reduceAmbientCompute(d.reduce);
+  const bool fp8Widen =
+      isFp8StorageType(d.reduce.outputType) && slotFp8CallMode(d.slot) == kFp8ModeWidenCompute;
+  bindTypes(d, reduceCompute, fp8Widen ? reduceCompute : d.reduce.outputType);
 }
 
 void describeNorm(RowDispatch& d, const KernelSpec* row) {

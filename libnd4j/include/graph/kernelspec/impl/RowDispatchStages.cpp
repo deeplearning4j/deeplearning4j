@@ -3,6 +3,7 @@
  ******************************************************************************/
 
 #include <array/DataTypeUtils.h>
+#include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/kernelspec/IndexWidth.h>
@@ -1296,8 +1297,13 @@ LaneTypes dispatchLaneTypes(const RowDispatch& d, const KernelStage& stage) {
     // accumulatorType: a predicate fold over a non-BOOL input carries BOOL, and a stage bound to
     // that carrier widens each element to its truth before the predicate reads it (IsNegative(x)
     // becomes (x != 0) < 0, IsPositive(-1) becomes true).
-    types.compute = reduceAmbientCompute(c);
-    types.storage = c.outputType;
+    const DataType reduceCompute = reduceAmbientCompute(c);
+    // Match describeReduceFamily: under native FP8 WIDEN_COMPUTE legalization
+    // (DeclarableOp.cpp Fp8LegalizationGuard), intermediate STORAGE_ROUND nodes
+    // execute in FLOAT32 storage while the final NARROW still writes c.outputType.
+    const bool fp8Widen = isFp8StorageType(c.outputType) && slotFp8CallMode(d.slot) == kFp8ModeWidenCompute;
+    types.compute = reduceCompute;
+    types.storage = fp8Widen ? reduceCompute : c.outputType;
     types.scalars = c.scalars;
   } else if (d.kind == RowProgramKind::NORM && stage.part > 0 && !d.normProgram.windowed &&
              !d.normProgram.hasRowFolds() && !d.normProgram.positionInput) {
