@@ -978,17 +978,40 @@ struct OpenVinoCompileConfig {
 // compiled with 16 threads. Running them with inference_num_threads=1 executes inline on the
 // caller thread with zero TBB worker wakeups, zero spin-pool parking, and exact config keying
 // via dl4j_ov_compile_config.
-static bool isLightweightSingleThreadOvModel(const std::shared_ptr<ov::Model>& model) {
+static bool isLightweightSingleThreadOvModel(const std::shared_ptr<ov::Model>& model, int baseThreads) {
   if (!model) return false;
   const auto ops = model->get_ordered_ops();
   if (ops.size() > 64u) return false;
   auto isStr = [](const char* s, const char* lit) { return s != nullptr && std::strcmp(s, lit) == 0; };
-  constexpr size_t kMaxStaticElements = 524288u;  // 2 MB FP32 (~50 us single-thread memcpy/pad)
+  constexpr size_t kMaxStaticElements = 524288u;    // 2 MB FP32 (~50 us single-thread memcpy/pad)
+  constexpr size_t kMaxSingleThreadMatMulMacs = 16777216u;  // 16M MACs (~300 us 1T vs ~115 us + 1000 us TBB spin-down)
+  size_t totalMatMulMacs = 0;
   for (const auto& op : ops) {
     if (!op) continue;
     const char* t = op->get_type_info().name;
     if (isStr(t, "Parameter") || isStr(t, "Constant") || isStr(t, "Result")) continue;
-    if (isStr(t, "MatMul") || isStr(t, "Convolution") || isStr(t, "GroupConvolution") ||
+    if (isStr(t, "MatMul")) {
+      // Only fold small static MatMuls into single-threaded execution on wide multi-core CPUs
+      // (baseThreads >= 8) where waking oneTBB incurs ~1 ms spin-down contention on the next
+      // MmulM1SpinPool_ spin_sgemm; keep 4-core ARM64 (Pi 4B) MatMuls multi-threaded.
+      if (baseThreads < 8 || op->get_input_size() < 2u || op->get_output_size() < 1u) return false;
+      const ov::PartialShape& psA = op->get_input_partial_shape(0);
+      const ov::PartialShape& psB = op->get_input_partial_shape(1);
+      const ov::PartialShape& psOut = op->get_output_partial_shape(0);
+      if (!psA.is_static() || !psB.is_static() || !psOut.is_static()) return false;
+      const ov::Shape shA = psA.to_shape();
+      const ov::Shape shOut = psOut.to_shape();
+      if (shA.size() < 2u || shOut.size() < 2u) return false;
+      const size_t mDim = shOut[shOut.size() - 2u];
+      if (mDim == 0u) continue;
+      const size_t kDim = (shA[shA.size() - 2u] * shA[shA.size() - 1u]) / mDim;
+      const size_t outElems = ov::shape_size(shOut);
+      if (kDim > 0u && outElems > kMaxSingleThreadMatMulMacs / kDim) return false;
+      totalMatMulMacs += outElems * kDim;
+      if (totalMatMulMacs > kMaxSingleThreadMatMulMacs) return false;
+      continue;
+    }
+    if (isStr(t, "Convolution") || isStr(t, "GroupConvolution") ||
         isStr(t, "ConvolutionBackpropData") || isStr(t, "GroupConvolutionBackpropData") ||
         isStr(t, "LSTMSequence") || isStr(t, "GRUSequence") || isStr(t, "RNNSequence") ||
         isStr(t, "LSTMCell") || isStr(t, "GRUCell") || isStr(t, "RNNCell") ||
@@ -1716,7 +1739,7 @@ ov::CompiledModel OpenVinoGraphBackend::compileIslandModel(const std::shared_ptr
   }
   requireNoStorageExactSelect(model, modelLabel != nullptr ? modelLabel : "model");
   OpenVinoCompileConfig config = openVinoCompileConfig(precision);
-  if (isLightweightSingleThreadOvModel(model)) {
+  if (isLightweightSingleThreadOvModel(model, config.numThreads)) {
     config.numThreads = 1;
   }
   ov::AnyMap options = openVinoCompileOptions(config);

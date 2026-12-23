@@ -35,6 +35,14 @@
 #include <string>
 #include <utility>
 
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+namespace sd {
+namespace detail {
+bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+}  // namespace detail
+}  // namespace sd
+#endif
+
 namespace samediff {
 
 // parallel_long / parallel_double keep one partial result per chunk on the stack.
@@ -180,6 +188,23 @@ void runChunks(sd::LongType chunks, const Body& body, int maxTeam = 0) {
       }
     }
   };
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  // Wave 75: Dispatch through the unified physical-core MmulM1SpinPool_ first so slot-by-slot
+  // and eager CPU elementwise/broadcast/copy ops share the same worker pool as oneDNN conv1d,
+  // MmulHelper spin_sgemm, and Triton CPU — eliminating 2x core contention (32 threads on 16
+  // physical cores) and ThreadPool CV wakeups while preserving bit-identical chunking.
+  // Nested or concurrent calls automatically return false from tryRunCpuWideSpinTasks and fall
+  // back to ThreadPool below with zero deadlock risk.
+  {
+    using MemberFn = decltype(member);
+    auto spinTask = [](int, void* raw) { (*static_cast<const MemberFn*>(raw))(); };
+    if (sd::detail::tryRunCpuWideSpinTasks(targetMembers, spinTask, const_cast<void*>(static_cast<const void*>(&member)))) {
+      if (failed.load()) std::rethrow_exception(failure);
+      return;
+    }
+  }
+#endif
 
   int workers = 0;
   Ticket* ticket = ThreadPool::getInstance().tryAcquireTeam(targetMembers, workers);
