@@ -306,7 +306,7 @@ constexpr size_t kMaxCanonicalCarrierMlirEntries = 4096u;
 struct CanonicalCarrierMlirCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
-  std::unordered_map<std::string, std::string> entries;
+  std::unordered_map<std::string, std::shared_ptr<const std::string>> entries;
 };
 
 CanonicalCarrierMlirCache& canonicalCarrierMlirCache() {
@@ -314,10 +314,9 @@ CanonicalCarrierMlirCache& canonicalCarrierMlirCache() {
   return *cache;
 }
 
-const std::string& cachedCanonicalCarrierMlir(const std::vector<std::string>& carrierTypes,
-                                              const std::string& carrierEncodedSlot,
-                                              size_t stageIndex,
-                                              std::string& outScratch) {
+std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<std::string>& carrierTypes,
+                                                              const std::string& carrierEncodedSlot,
+                                                              size_t stageIndex) {
   const uint64_t stamp = kernelspec::emissionOracleStamp();
   std::string key;
   key.reserve(carrierEncodedSlot.size() + carrierTypes.size() * 24u + 16u);
@@ -339,20 +338,20 @@ const std::string& cachedCanonicalCarrierMlir(const std::vector<std::string>& ca
     } else {
       auto it = cache.entries.find(key);
       if (it != cache.entries.end()) {
-        outScratch = it->second;
-        return outScratch;
+        return it->second;
       }
     }
   }
-  outScratch = kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, stageIndex);
-  if (!outScratch.empty()) {
+  auto built = std::make_shared<std::string>(
+      kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, stageIndex));
+  if (!built->empty()) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (cache.oracleStamp == stamp) {
       if (cache.entries.size() >= kMaxCanonicalCarrierMlirEntries) cache.entries.clear();
-      cache.entries.emplace(std::move(key), outScratch);
+      cache.entries.emplace(std::move(key), built);
     }
   }
-  return outScratch;
+  return built;
 }
 
 // Cache the immutable (describedDispatch, carried, dispatch, stages, kernel)
@@ -4969,10 +4968,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       continue;
     }
 
+    std::shared_ptr<const std::string> canonicalModulePtr;
     std::string canonicalModuleStorage;
-    const std::string& module = useCanonicalCarrier
-        ? cachedCanonicalCarrierMlir(carrierTypes, carrierEncodedSlot, s, canonicalModuleStorage)
-        : (canonicalModuleStorage = vulkanRowDispatchCarrier(types, carried, s));
+    if (useCanonicalCarrier) {
+      canonicalModulePtr = cachedCanonicalCarrierMlir(carrierTypes, carrierEncodedSlot, s);
+    } else {
+      canonicalModuleStorage = vulkanRowDispatchCarrier(types, carried, s);
+    }
+    const std::string& module = useCanonicalCarrier ? *canonicalModulePtr : canonicalModuleStorage;
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
     VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
     VulkanCoalescedMatmulPlan coalescedPlan;
@@ -5900,14 +5903,21 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
 
   // Check if the generation bands covering all previously validated captured
   // bindings & staged buffers are untouched since our last full validation pass.
+  // Also track per-band intactness so a free/quarantine in one band (e.g. from a
+  // dynamic segment in the same plan) only re-validates bindings in that band
+  // instead of locking VulkanMemoryPool::queryRecord() for every static binding.
   bool poolBandsIntact = false;
-  if (poolValidationCached_ && pool.registryClearEpoch() == validatedClearEpoch_) {
+  bool hasPerBandIntact = false;
+  bool bandIntact[VulkanMemoryPool::kGenerationBandCount] = {};
+  const bool clearEpochUnchanged = (pool.registryClearEpoch() == validatedClearEpoch_);
+  if (poolValidationCached_ && clearEpochUnchanged) {
     poolBandsIntact = true;
+    hasPerBandIntact = true;
     for (size_t i = 0; i < validatedBands_.size(); ++i) {
-      if (pool.generationBandEpoch(validatedBands_[i]) != validatedBandEpochs_[i]) {
-        poolBandsIntact = false;
-        break;
-      }
+      const size_t band = validatedBands_[i];
+      const bool ok = (pool.generationBandEpoch(band) == validatedBandEpochs_[i]);
+      bandIntact[band] = ok;
+      if (!ok) poolBandsIntact = false;
     }
   }
   // On the very first replay after capture (!poolValidationCached_), every
@@ -5918,15 +5928,14 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
   bool captureBandsIntact = false;
   if (!poolValidationCached_ && validatedBands_.empty() &&
       validatedBandEpochs_.size() == VulkanMemoryPool::kGenerationBandCount &&
-      pool.registryClearEpoch() == validatedClearEpoch_) {
+      clearEpochUnchanged) {
     captureBandsIntact = true;
+    hasPerBandIntact = true;
+    for (size_t b = 0; b < VulkanMemoryPool::kGenerationBandCount; ++b) {
+      bandIntact[b] = (pool.generationBandEpoch(b) == validatedBandEpochs_[b]);
+    }
     for (const auto& binding : bindings_) {
-      if (binding.generation == 0) {
-        captureBandsIntact = false;
-        break;
-      }
-      const size_t band = VulkanMemoryPool::generationBand(binding.generation);
-      if (pool.generationBandEpoch(band) != validatedBandEpochs_[band]) {
+      if (binding.generation == 0 || !bandIntact[VulkanMemoryPool::generationBand(binding.generation)]) {
         captureBandsIntact = false;
         break;
       }
@@ -6115,11 +6124,15 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
   };
 
   for (auto& binding : bindings_) {
-    // Zero-lock steady-state fast path: when every generation band covering our
-    // captured bindings is intact and this DataBuffer still points to the exact
+    // Zero-lock steady-state fast path: when this binding's generation band is
+    // intact since last validation and this DataBuffer still points to the exact
     // captured specialToken with device-current data, pool.queryRecord() is
     // mathematically guaranteed to return the identical live record.
-    if ((poolBandsIntact || captureBandsIntact) && binding.dataBuffer != nullptr &&
+    const bool bindingBandOk =
+        poolBandsIntact || captureBandsIntact ||
+        (hasPerBandIntact && binding.generation != 0 &&
+         bandIntact[VulkanMemoryPool::generationBand(binding.generation)]);
+    if (bindingBandOk && binding.dataBuffer != nullptr &&
         binding.dataBuffer->special() == binding.specialToken &&
         binding.dataBuffer->getLenInBytes() == binding.exactLenBytes &&
         binding.dataBuffer->isSpecialActual()) {
@@ -6441,14 +6454,19 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     std::vector<PendingInlineUpdate> pendingInline;
     pendingInline.reserve(stagedBuffers_.size());
     for (StagedBuffer& staged : stagedBuffers_) {
-      if (poolBandsIntact && staged.uploaded && !staged.dirty) {
+      const bool stagedBandOk =
+          poolBandsIntact ||
+          (poolValidationCached_ && hasPerBandIntact && staged.uploaded &&
+           staged.uploadedGeneration != 0 &&
+           bandIntact[VulkanMemoryPool::generationBand(staged.uploadedGeneration)]);
+      if (stagedBandOk && staged.uploaded && !staged.dirty) {
         continue;
       }
       const bool sameBytes = staged.uploaded &&
                              staged.uploadedBytes.size() == staged.bytes.size() &&
                              (staged.bytes.empty() ||
                               std::memcmp(staged.uploadedBytes.data(), staged.bytes.data(), staged.bytes.size()) == 0);
-      if (poolBandsIntact && sameBytes) {
+      if (stagedBandOk && sameBytes) {
         staged.dirty = false;
         continue;
       }

@@ -30,29 +30,118 @@ namespace kernelspec {
 
 namespace {
 const char* const kHexDigits = "0123456789abcdef";
+
+inline bool sameDoubleBits(double a, double b) {
+  uint64_t ba = 0;
+  uint64_t bb = 0;
+  std::memcpy(&ba, &a, sizeof(ba));
+  std::memcpy(&bb, &b, sizeof(bb));
+  return ba == bb;
+}
+
+inline bool isDefaultFusedChain(const graph::FusedChain& chain) {
+  static const graph::FusedChain kDef{};
+  if (chain.isFusedChainHead != kDef.isFusedChainHead ||
+      chain.fusedChainHasClip != kDef.fusedChainHasClip ||
+      chain.isFusedChainTail != kDef.isFusedChainTail ||
+      chain.fusedChainLength != kDef.fusedChainLength ||
+      !sameDoubleBits(chain.fusedChainClipMin, kDef.fusedChainClipMin) ||
+      !sameDoubleBits(chain.fusedChainClipMax, kDef.fusedChainClipMax)) {
+    return false;
+  }
+  for (int m = 0; m < graph::MAX_FUSED_CHAIN; ++m) {
+    if (chain.fusedChainOpCodes[m] != kDef.fusedChainOpCodes[m] ||
+        chain.fusedChainSlots[m] != kDef.fusedChainSlots[m] ||
+        chain.fusedChainSecondaryInputSources[m] != kDef.fusedChainSecondaryInputSources[m] ||
+        chain.fusedChainSecondaryPolicy[m] != kDef.fusedChainSecondaryPolicy[m] ||
+        !sameDoubleBits(chain.fusedChainSecondaryConstant[m], kDef.fusedChainSecondaryConstant[m])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool deviceProfileTextEqual(const DeviceProfile& a, const DeviceProfile& b) {
+  if (a.ordinal != b.ordinal ||
+      a.fp16 != b.fp16 || a.bf16 != b.bf16 || a.fp8 != b.fp8 || a.fp64 != b.fp64 ||
+      a.int64 != b.int64 || a.int8 != b.int8 || a.storage16 != b.storage16 ||
+      a.storage8 != b.storage8 || a.int8Dot != b.int8Dot || a.subgroups != b.subgroups ||
+      a.atomics != b.atomics || a.hostMemory != b.hostMemory ||
+      a.mapExtentsFromShapeTable != b.mapExtentsFromShapeTable ||
+      a.subgroupSize != b.subgroupSize || a.maxWorkgroupSize != b.maxWorkgroupSize ||
+      a.maxGroupCountX != b.maxGroupCountX || a.sharedMemoryBytes != b.sharedMemoryBytes ||
+      a.fusedWorkingSetBytes != b.fusedWorkingSetBytes || a.registerFileBytes != b.registerFileBytes ||
+      a.maxScanTileWidth != b.maxScanTileWidth ||
+      a.floatEnvironment.arithmeticPreservesSubnormals != b.floatEnvironment.arithmeticPreservesSubnormals ||
+      a.floatEnvironment.comparisonsPreserveSubnormals != b.floatEnvironment.comparisonsPreserveSubnormals ||
+      a.floatEnvironment.conversionsPreserveSubnormals != b.floatEnvironment.conversionsPreserveSubnormals ||
+      a.floatEnvironment.halfConversionsPreserveSubnormals != b.floatEnvironment.halfConversionsPreserveSubnormals ||
+      a.floatEnvironment.bfloat16ConversionsPreserveSubnormals != b.floatEnvironment.bfloat16ConversionsPreserveSubnormals ||
+      a.floatEnvironment.preservesSignedZero != b.floatEnvironment.preservesSignedZero ||
+      a.floatEnvironment.preservesInfNan != b.floatEnvironment.preservesInfNan ||
+      a.engine != b.engine || a.deviceId != b.deviceId || a.acceleratorName != b.acceleratorName ||
+      a.storageTypes != b.storageTypes || a.computeTypes != b.computeTypes ||
+      a.matrixUnitTypes != b.matrixUnitTypes || a.atomicTypes != b.atomicTypes ||
+      a.quantizedFormats != b.quantizedFormats || a.apis.size() != b.apis.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.apis.size(); ++i) {
+    if (a.apis[i].revision != b.apis[i].revision || a.apis[i].name != b.apis[i].name) return false;
+  }
+  return true;
+}
 }  // namespace
 
 // ── ValueTextWriter ─────────────────────────────────────────────────────────
 
 void ValueTextWriter::integer(long long value) {
-  _out += std::to_string(value);
-  _out += ' ';
+  if (value >= 0 && value < 10) {
+    char buf[2] = {static_cast<char>('0' + value), ' '};
+    _out.append(buf, 2);
+    return;
+  }
+  char buf[24];
+  char* end = buf + sizeof(buf);
+  char* p = end;
+  *--p = ' ';
+  uint64_t mag = 0;
+  const bool neg = value < 0;
+  if (neg) {
+    mag = static_cast<uint64_t>(-(value + 1)) + 1ULL;
+  } else {
+    mag = static_cast<uint64_t>(value);
+  }
+  do {
+    *--p = static_cast<char>('0' + (mag % 10ULL));
+    mag /= 10ULL;
+  } while (mag != 0ULL);
+  if (neg) *--p = '-';
+  _out.append(p, static_cast<size_t>(end - p));
 }
 
 void ValueTextWriter::real(double value) {
   uint64_t bits = 0;
   std::memcpy(&bits, &value, sizeof(bits));
-  for (int shift = 60; shift >= 0; shift -= 4) _out += kHexDigits[(bits >> shift) & 0xF];
-  _out += ' ';
+  char buf[17];
+  for (int i = 0; i < 16; ++i) {
+    buf[i] = kHexDigits[(bits >> ((15 - i) * 4)) & 0xF];
+  }
+  buf[16] = ' ';
+  _out.append(buf, 17);
 }
 
 void ValueTextWriter::text(const std::string& value) {
-  _out += 's';
-  for (unsigned char c : value) {
-    _out += kHexDigits[c >> 4];
-    _out += kHexDigits[c & 0xF];
+  const size_t n = value.size();
+  const size_t base = _out.size();
+  _out.resize(base + n * 2 + 2);
+  char* dst = &_out[base];
+  *dst++ = 's';
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char c = static_cast<unsigned char>(value[i]);
+    *dst++ = kHexDigits[c >> 4];
+    *dst++ = kHexDigits[c & 0xF];
   }
-  _out += ' ';
+  *dst++ = ' ';
 }
 
 void ValueTextWriter::types(const std::vector<DataType>& values) {
@@ -121,6 +210,28 @@ void ValueTextWriter::flags(const graph::SlotFlags& flags) {
 
 // Every member entry, not just the chain's length: the descriptor round-trips exactly.
 void ValueTextWriter::fusedChain(const graph::FusedChain& chain) {
+  if (isDefaultFusedChain(chain)) {
+    static const std::string kDefaultFusedChainText = []() {
+      ValueTextWriter w;
+      const graph::FusedChain def{};
+      for (bool value : {def.isFusedChainHead, def.fusedChainHasClip, def.isFusedChainTail}) w.flag(value);
+      w.integer(def.fusedChainLength);
+      for (int member = 0; member < graph::MAX_FUSED_CHAIN; ++member) {
+        w.integer(def.fusedChainOpCodes[member]);
+        w.integer(def.fusedChainSlots[member]);
+        w.integer(def.fusedChainSecondaryInputSources[member]);
+        w.integer(def.fusedChainSecondaryPolicy[member]);
+        w.real(def.fusedChainSecondaryConstant[member]);
+      }
+      w.real(def.fusedChainClipMin);
+      w.real(def.fusedChainClipMax);
+      std::string out = w.str();
+      out.push_back(' ');
+      return out;
+    }();
+    _out.append(kDefaultFusedChainText);
+    return;
+  }
   for (bool value : {chain.isFusedChainHead, chain.fusedChainHasClip, chain.isFusedChainTail}) flag(value);
   integer(chain.fusedChainLength);
   for (int member = 0; member < graph::MAX_FUSED_CHAIN; ++member) {
@@ -135,6 +246,20 @@ void ValueTextWriter::fusedChain(const graph::FusedChain& chain) {
 }
 
 void ValueTextWriter::device(const DeviceProfile& device) {
+  struct CachedDeviceText {
+    bool valid = false;
+    DeviceProfile profile;
+    std::string encoded;
+  };
+  thread_local CachedDeviceText cache[4];
+  thread_local size_t nextSlot = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    if (cache[i].valid && deviceProfileTextEqual(cache[i].profile, device)) {
+      _out.append(cache[i].encoded);
+      return;
+    }
+  }
+  const size_t startPos = _out.size();
   text(device.engine);
   text(device.deviceId);
   text(device.acceleratorName);
@@ -167,9 +292,15 @@ void ValueTextWriter::device(const DeviceProfile& device) {
     text(api.name);
     integer(api.revision);
   }
+  CachedDeviceText& dst = cache[nextSlot & 3u];
+  ++nextSlot;
+  dst.profile = device;
+  dst.encoded.assign(_out.data() + startPos, _out.size() - startPos);
+  dst.valid = true;
 }
 
 void ValueTextWriter::slot(const SlotDescriptor& slot) {
+  if (_out.capacity() < _out.size() + 1024u) _out.reserve(_out.size() + 1024u);
   integer(slot.opHash);
   integer(slot.legacyFamily);
   integer(slot.legacyOpNum);

@@ -629,6 +629,10 @@ bool isKnownFullOverwriteDenseOp(const std::string& opName, int outputIdx) {
          opName == "dot_product_attention_v2" || opName == "causal_conv1d" ||
          opName == "gated_delta_rule" || opName == "gated_delta_rule_with_prefix" ||
          opName == "split_v" || opName == "randomnormal" || opName == "zeroslike" ||
+         opName == "oneslike" || opName == "zeros_as" || opName == "ones_as" ||
+         opName == "gather_nd" || opName == "cumprod" || opName == "cumsum" || opName == "range" ||
+         opName == "abs" || opName == "log" || opName == "ceil" || opName == "floor" ||
+         opName == "clipbyvalue" || opName == "maximum" || opName == "minimum" ||
          opName == "floordiv" || opName == "floormod" || opName == "less" || opName == "greater" ||
          opName == "less_equal" || opName == "greater_equal" || opName == "not_equals" ||
          opName == "not" || opName == "boolean_and" || opName == "sin" || opName == "cos" ||
