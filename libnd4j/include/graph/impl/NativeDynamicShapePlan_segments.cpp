@@ -18884,7 +18884,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
          (!seg.def.isCapturable || seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
           seg.exec.compilationFailed));
     if ((executeCount_ == 0 && !noGraphCompile) || hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ ||
-        maxAllowedSlots < 5 || sMean < seg.def.startSlot || sMean + 4 > seg.def.endSlot ||
+        maxAllowedSlots < 3 || sMean < seg.def.startSlot || sMean + 2 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
         sd::ops::platforms::KernelSelectionEnvironment::hasForcedEngine() ||
         sd::ops::platforms::KernelSelectionEnvironment::isEngineDisabled(DEFAULT_ENGINE) ||
@@ -18974,6 +18974,226 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
     };
+
+    // Fused `fused_layer_norm(x, eps)` (bare InstanceNorm/LayerNorm) + Affine [+ Snake1D | LeakyReLU]:
+    //   8-slot fused:layernorm_affine_snake1d:  fused_layer_norm(x) -> mul(gamma) -> add(beta) -> mul(alpha) -> sin -> square -> div/mul(invAlpha) -> add(y)
+    //   4-slot fused:layernorm_affine_leakyrelu: fused_layer_norm(x) -> mul(gamma) -> add(beta) -> leakyrelu
+    //   3-slot fused:layernorm_affine:          fused_layer_norm(x) -> mul(gamma) -> add(beta)
+    // Eliminates the multi-MB intermediate norm output DRAM write+read on Kokoro AdaIN1d blocks (x86_64 AVX2+FMA & ARM64 NEON).
+    if (slots_[sMean].ident.opName == "fused_layer_norm") {
+      if (slots_[sMean].fusedChain.isFusedChainTail || !slotEligible(sMean)) return false;
+      const auto& wLn = slots_[sMean].wiring;
+      if (wLn.numInputs != 1 || wLn.numOutputs != 1) return false;
+      const float epsVal =
+          (slots_[sMean].args.numTArgs > 0 && slots_[sMean].args.tArgs != nullptr)
+              ? static_cast<float>(slots_[sMean].args.tArgs[0])
+              : 1e-5f;
+      if (!(epsVal >= 0.0f) || !std::isfinite(epsVal)) return false;
+      if (maxAllowedSlots < 3 || sMean + 2 > seg.def.endSlot ||
+          slots_[sMean + 1].ident.opName != "multiply" ||
+          slots_[sMean + 2].ident.opName != "add" ||
+          !slotEligible(sMean + 1) || !slotEligible(sMean + 2)) {
+        return false;
+      }
+      const int xSrc = wLn.inputSourceIndices[0];
+      const int normOut = wLn.outputSlotIndices[0];
+      const auto& wMulG = slots_[sMean + 1].wiring;
+      const auto& wAddB = slots_[sMean + 2].wiring;
+      if (wMulG.numInputs != 2 || wAddB.numInputs != 2) return false;
+      int gammaSrc = -1;
+      if (wMulG.inputSourceIndices[0] == normOut) gammaSrc = wMulG.inputSourceIndices[1];
+      else if (wMulG.inputSourceIndices[1] == normOut) gammaSrc = wMulG.inputSourceIndices[0];
+      const int t1Out = wMulG.outputSlotIndices[0];
+      int betaSrc = -1;
+      if (wAddB.inputSourceIndices[0] == t1Out) betaSrc = wAddB.inputSourceIndices[1];
+      else if (wAddB.inputSourceIndices[1] == t1Out) betaSrc = wAddB.inputSourceIndices[0];
+      if (gammaSrc == -1 || betaSrc == -1) return false;
+
+      ensureNormUseCount();
+      if (tlNormUse.useCount[static_cast<size_t>(normOut)] != 1 ||
+          tlNormUse.useCount[static_cast<size_t>(t1Out)] != 1) {
+        return false;
+      }
+
+      NDArray* xArr = planSourceArray(xSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (xArr == nullptr || xArr->isEmpty() || xArr->dataType() != DataType::FLOAT32 ||
+          xArr->dataBuffer() == nullptr || xArr->dataBuffer()->primary() == nullptr ||
+          xArr->rankOf() < 2 || !shape::isDenseRowMajor(xArr->shapeInfo())) {
+        return false;
+      }
+      const LongType rowLen = xArr->sizeAt(-1);
+      const LongType totalElems = xArr->lengthOf();
+      if (rowLen <= 0 || totalElems <= 0 || (totalElems % rowLen) != 0) return false;
+      const LongType numRows = totalElems / rowLen;
+
+      NDArray* gammaArr = planSourceArray(gammaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* betaArr = planSourceArray(betaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      SbsNormParamMode gammaMode = SbsNormParamMode::SCALAR;
+      SbsNormParamMode betaMode = SbsNormParamMode::SCALAR;
+      if (!sbsClassifyNormParam(gammaArr, xArr, numRows, rowLen, gammaMode) ||
+          !sbsClassifyNormParam(betaArr, xArr, numRows, rowLen, betaMode)) {
+        return false;
+      }
+
+      const int yOut = wAddB.outputSlotIndices[0];
+      SbsNormEpilogueKind epKind = SbsNormEpilogueKind::AFFINE;
+      int consumed = 3;
+      int finalOutSlot = yOut;
+      NDArray* alphaArr = nullptr;
+      NDArray* invAlphaArr = nullptr;
+      SbsNormParamMode alphaMode = SbsNormParamMode::SCALAR;
+      SbsNormParamMode invAlphaMode = SbsNormParamMode::SCALAR;
+      bool snakeDiv = false;
+      float leakyAlpha = 0.01f;
+
+      // Try 8-slot fused_layer_norm -> mul(gamma) -> add(beta) -> Snake1D
+      if (maxAllowedSlots >= 8 && sMean + 7 <= seg.def.endSlot &&
+          tlNormUse.useCount[static_cast<size_t>(yOut)] == 2 &&
+          slots_[sMean + 3].ident.opName == "multiply" &&
+          slots_[sMean + 4].ident.opName == "sin" &&
+          (slots_[sMean + 6].ident.opName == "divide" || slots_[sMean + 6].ident.opName == "realdiv" ||
+           slots_[sMean + 6].ident.opName == "multiply") &&
+          slots_[sMean + 7].ident.opName == "add" &&
+          slotEligible(sMean + 3) && slotEligible(sMean + 4) && slotEligible(sMean + 5) &&
+          slotEligible(sMean + 6) && slotEligible(sMean + 7)) {
+        const auto& wMulA = slots_[sMean + 3].wiring;
+        const auto& wSin = slots_[sMean + 4].wiring;
+        const auto& wSinSq = slots_[sMean + 5].wiring;
+        const auto& wTerm = slots_[sMean + 6].wiring;
+        const auto& wAddF = slots_[sMean + 7].wiring;
+        if (wMulA.numInputs == 2 && wSin.numInputs == 1 && wTerm.numInputs == 2 && wAddF.numInputs == 2) {
+          int alphaSrc = -1;
+          if (wMulA.inputSourceIndices[0] == yOut) alphaSrc = wMulA.inputSourceIndices[1];
+          else if (wMulA.inputSourceIndices[1] == yOut) alphaSrc = wMulA.inputSourceIndices[0];
+          const int ayOut = wMulA.outputSlotIndices[0];
+          const int sOut = wSin.outputSlotIndices[0];
+          const int s2Out = wSinSq.outputSlotIndices[0];
+          const int termOut = wTerm.outputSlotIndices[0];
+          int sInternalUses = 0;
+          const bool termIsMul = (slots_[sMean + 6].ident.opName == "multiply");
+          int invAlphaSrc = -1;
+          if (termIsMul) {
+            if (wTerm.inputSourceIndices[0] == s2Out) invAlphaSrc = wTerm.inputSourceIndices[1];
+            else if (wTerm.inputSourceIndices[1] == s2Out) invAlphaSrc = wTerm.inputSourceIndices[0];
+          } else if (wTerm.inputSourceIndices[0] == s2Out) {
+            invAlphaSrc = wTerm.inputSourceIndices[1];
+          }
+          const bool finalAddOk =
+              (wAddF.inputSourceIndices[0] == yOut && wAddF.inputSourceIndices[1] == termOut) ||
+              (wAddF.inputSourceIndices[1] == yOut && wAddF.inputSourceIndices[0] == termOut);
+          if (alphaSrc != -1 && invAlphaSrc != -1 && finalAddOk &&
+              wSin.inputSourceIndices[0] == ayOut &&
+              matchSquare(slots_[sMean + 5], sOut, sInternalUses) &&
+              tlNormUse.useCount[static_cast<size_t>(ayOut)] == 1 &&
+              tlNormUse.useCount[static_cast<size_t>(sOut)] == static_cast<uint32_t>(sInternalUses) &&
+              tlNormUse.useCount[static_cast<size_t>(s2Out)] == 1 &&
+              tlNormUse.useCount[static_cast<size_t>(termOut)] == 1) {
+            NDArray* aCand = planSourceArray(alphaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+            NDArray* iaCand = planSourceArray(invAlphaSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+            SbsNormParamMode aMode = SbsNormParamMode::SCALAR;
+            SbsNormParamMode iaMode = SbsNormParamMode::SCALAR;
+            if (sbsClassifyNormParam(aCand, xArr, numRows, rowLen, aMode) &&
+                sbsClassifyNormParam(iaCand, xArr, numRows, rowLen, iaMode)) {
+              epKind = SbsNormEpilogueKind::AFFINE_SNAKE1D;
+              consumed = 8;
+              finalOutSlot = wAddF.outputSlotIndices[0];
+              alphaArr = aCand;
+              invAlphaArr = iaCand;
+              alphaMode = aMode;
+              invAlphaMode = iaMode;
+              snakeDiv = !termIsMul;
+            }
+          }
+        }
+      } else if (maxAllowedSlots >= 4 && sMean + 3 <= seg.def.endSlot &&
+                 tlNormUse.useCount[static_cast<size_t>(yOut)] == 1 &&
+                 slots_[sMean + 3].ident.opName == "leakyrelu" && slotEligible(sMean + 3)) {
+        const auto& wAct = slots_[sMean + 3].wiring;
+        if (wAct.numInputs == 1 && wAct.inputSourceIndices[0] == yOut) {
+          if (slots_[sMean + 3].args.numTArgs >= 1 && slots_[sMean + 3].args.tArgs != nullptr) {
+            leakyAlpha = static_cast<float>(slots_[sMean + 3].args.tArgs[0]);
+          }
+          epKind = SbsNormEpilogueKind::AFFINE_LEAKY_RELU;
+          consumed = 4;
+          finalOutSlot = wAct.outputSlotIndices[0];
+        }
+      }
+
+      if (sMean + consumed <= seg.def.endSlot && slots_[sMean + consumed].fusedChain.isFusedChainTail) {
+        return false;
+      }
+      if (!reclaimCpuIntermediates) {
+        for (int s = sMean; s < sMean + consumed; ++s) {
+          const int osi = slots_[s].wiring.outputSlotIndices[0];
+          if (osi != finalOutSlot && osi >= 0 && osi < totalOutputSlots_ && outputSlots_[osi] == nullptr) {
+            return false;
+          }
+        }
+      }
+
+      NDArray* finalOutArr = outputSlots_[finalOutSlot];
+      if (finalOutArr != nullptr) {
+        if (finalOutArr->dataType() != DataType::FLOAT32 ||
+            finalOutArr->dataBuffer() == nullptr || finalOutArr->dataBuffer()->primary() == nullptr ||
+            !finalOutArr->isSameShape(xArr) ||
+            !shape::isDenseRowMajor(finalOutArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const LongType* wantOutShape = xArr->shapeInfo();
+        if (ArrayOptions::isView(wantOutShape)) {
+          LongType xDims[SD_MAX_RANK];
+          const int xr = xArr->rankOf();
+          for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
+          wantOutShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xr, xDims);
+        }
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          finalOutArr = cpuSbsReusePoolGuard.pool()->take(wantOutShape, DataType::FLOAT32, false);
+        }
+        if (finalOutArr == nullptr) {
+          finalOutArr = new NDArray(const_cast<LongType*>(wantOutShape), /*initialize=*/false, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(finalOutSlot, finalOutArr, "sbs-fused-layernorm-epilogue");
+        if (slotOwnership_ != nullptr && finalOutArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, finalOutSlot);
+          auto& info = slotOwnership_[finalOutSlot];
+          info.deviceId = finalOutArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = finalOutArr->dataBuffer();
+        }
+      }
+      const DataBuffer* fDb = finalOutArr->dataBuffer();
+      if (fDb == nullptr || fDb == xArr->dataBuffer() ||
+          fDb == gammaArr->dataBuffer() || fDb == betaArr->dataBuffer() ||
+          (alphaArr != nullptr && fDb == alphaArr->dataBuffer()) ||
+          (invAlphaArr != nullptr && fDb == invAlphaArr->dataBuffer())) {
+        return false;
+      }
+
+      runSbsFusedNormEpilogueF32(
+          static_cast<const float*>(xArr->bufferWithOffset(0)),
+          nullptr, nullptr, nullptr,
+          static_cast<float*>(finalOutArr->buffer()),
+          static_cast<const float*>(gammaArr->buffer()), gammaMode,
+          static_cast<const float*>(betaArr->buffer()), betaMode,
+          alphaArr != nullptr ? static_cast<const float*>(alphaArr->buffer()) : nullptr, alphaMode,
+          invAlphaArr != nullptr ? static_cast<const float*>(invAlphaArr->buffer()) : nullptr, invAlphaMode,
+          snakeDiv, epsVal, leakyAlpha, epKind, numRows, rowLen);
+
+      finalOutArr->tickWriteHost();
+      dirtySlotGenerations_[finalOutSlot] = currentDirtyGeneration_;
+      for (int s = sMean; s < sMean + consumed; ++s) slots_[s].bumpGeneration();
+      if (outConsumedSlots != nullptr) *outConsumedSlots = consumed;
+      if (outLabel != nullptr) {
+        *outLabel = (epKind == SbsNormEpilogueKind::AFFINE_SNAKE1D)
+                        ? "fused:layernorm_affine_snake1d"
+                        : (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU
+                               ? "fused:layernorm_affine_leakyrelu"
+                               : "fused:layernorm_affine");
+      }
+      return true;
+    }
 
     // Standalone [Affine +] Snake1D fusion (e.g. Kokoro CSE-shared InstanceNorm feeding 3 parallel ResBlocks):
     //   7-slot fused:affine_snake1d: mul(x, gamma) -> add(beta) -> mul(alpha) -> sin -> square -> div/mul(invAlpha) -> add(y)
@@ -19852,7 +20072,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               break;
             }
           }
-          if (call->commands != nullptr && myCmdIdx + 4 < call->commands->size()) {
+          if (call->commands != nullptr && myCmdIdx + 2 < call->commands->size()) {
             int maxContig = 1;
             const size_t cap = std::min<size_t>(14, call->commands->size() - myCmdIdx);
             for (size_t k = 1; k < cap; ++k) {
@@ -19863,10 +20083,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
               }
               ++maxContig;
             }
-            if (maxContig >= 5) {
+            if (maxContig >= 3) {
               int consumedNorm = 0;
               const char* normTag = "fused:norm_affine";
-              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 5) {
+              if ((*call->tryFusedNormEp)(command.slotIndex, maxContig, &consumedNorm, &normTag) && consumedNorm >= 3) {
                 const int endSlot = command.slotIndex + consumedNorm - 1;
                 call->skipUntilSlot = endSlot;
                 if (opSanityEnabled(plan->diagnosticExecuteCount())) {
@@ -20427,11 +20647,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     // ── Fused CPU InstanceNorm/LayerNorm/Affine + [LeakyReLU | Snake1D] (exec >= 0 SBS / capture) ─
-    if (stepIdx + 4 <= seg.def.endSlot) {
+    if (stepIdx + 2 <= seg.def.endSlot) {
       int consumedNorm = 0;
       const char* sbsFusedNormTag = "fused:norm_affine";
       if (tryRunSbsFusedNormEpilogue(stepIdx, seg.def.endSlot - stepIdx + 1, &consumedNorm, &sbsFusedNormTag) &&
-          consumedNorm >= 5) {
+          consumedNorm >= 3) {
         for (int k = 0; k < consumedNorm; ++k) {
           if (!recordFunctionalCommand(FunctionalReplayCommandType::EXECUTE_SLOT, stepIdx + k)) {
             DSP_DIAG(EXECUTE,
