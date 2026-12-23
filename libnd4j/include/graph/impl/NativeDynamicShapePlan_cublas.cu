@@ -44,9 +44,10 @@ namespace {
 // The atomics call is first because it is the one that can throw: a failure leaves the handle as it was.
 void configurePlanCublasNumerics(cublasHandle_t handle, bool deterministic) {
   if (zluda::supportsCublasAtomicsMode()) {
-    const cublasStatus_t status = cublasSetAtomicsMode(handle, CUBLAS_ATOMICS_NOT_ALLOWED);
+    const cublasStatus_t status = cublasSetAtomicsMode(
+        handle, deterministic ? CUBLAS_ATOMICS_NOT_ALLOWED : CUBLAS_ATOMICS_ALLOWED);
     if (status != CUBLAS_STATUS_SUCCESS) {
-      DSP_THROW(EXECUTE, "DSP plan could not disallow cuBLAS atomics; cublasSetAtomicsMode status [%d]",
+      DSP_THROW(EXECUTE, "DSP plan could not configure cuBLAS atomics; cublasSetAtomicsMode status [%d]",
                 static_cast<int>(status));
     }
   }

@@ -345,6 +345,17 @@ void NativeDynamicShapePlan::detectBatchedGemmGroups(NDArray** externalArrays, i
         outerProductRejected++;
         continue;
       }
+      // Large compute-bound HALF/BFLOAT16 prefill GEMMs already saturate all SMs individually
+      // via MmulHelper's cublasGemmEx / cublasLt heuristics (e.g. Blackwell nvjet TMA kernels).
+      // Routing them through cublasGemmBatchedEx loses single-GEMM heuristics and can fall back
+      // to slow legacy WMMA kernels (measured 5.7x slower on GB10 SM121 for [2048,6656]x[19968,6656]^T).
+      // Keep batched-GEMM grouping for small-M decode/speculative-decode and small-matrix graphs.
+      const bool isLowPrec = (aType == BFLOAT16 || bType == BFLOAT16 || cType == BFLOAT16 ||
+                              aType == HALF || bType == HALF || cType == HALF);
+      const int64_t macs = static_cast<int64_t>(M) * static_cast<int64_t>(N) * static_cast<int64_t>(K);
+      if (isLowPrec && M >= 64 && macs >= (1LL << 24)) {
+        continue;
+      }
       BatchedMatmulSig sig{M, N, K, transA, transB, aType, bType, cType, alpha, beta};
       sigBuckets[sig].push_back(i);
       segmentOfSlot[i] = static_cast<int>(segIdx);

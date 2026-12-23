@@ -38,6 +38,7 @@ import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.reduce.TensorMmul;
+import org.nd4j.linalg.api.ops.impl.shape.Reshape;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
@@ -247,13 +248,14 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 return false;
             }
 
-            // For SERIAL_FMA, CUDA's coalesced shared-memory K-slab PTX emitter (emitCudaSerialMatmulPtx)
-            // requires B stored K-contiguous ([N, K], stride(K)==1, stride(N)>1) via transposeB=true.
-            // Preserve K-contiguous [sum(N), K] storage whenever any SERIAL_FMA sibling is already
-            // K-contiguous (e.g. GGUF permute(W,1,0) or transposeB=true) so all fused matmuls stay on
-            // the 16-byte coalesced PTX kernel with zero permute ops.
+            // Preserve K-contiguous [sum(N), K] storage (transposeB=true) whenever all siblings are
+            // already K-contiguous (or any SERIAL_FMA sibling is K-contiguous):
+            //  - Avoids multi-GB weight transposes during staging
+            //  - Keeps cuBLAS TN layout (CUBLAS_OP_T, CUBLAS_OP_N) for prefill and coalesced
+            //    K-contiguous OP_T reads for M=1 decode via CUDA's zero-copy col-major weight view
+            //  - Keeps SERIAL_FMA on CUDA's coalesced shared-memory K-slab PTX emitter
             boolean fusedTransposeB = (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA && anyKContig)
-                    || (allKContig && totalOutputWidth <= SERIAL_K_CONTIGUOUS_MAX_OUTPUTS);
+                    || allKContig;
 
             // All checks passed — apply the fusion
             log.debug("Horizontal fusion: fusing {} parallel {} matmuls (transposeB={}, outWidth={}) on shared input '{}'",
@@ -323,7 +325,7 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
             } else {
                 MMulTranspose fusedMt = MMulTranspose.builder().transposeB(fusedTransposeB).build();
                 SDVariable fusedOut;
-                if (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA && anchorOutputDtype != null) {
+                if (anchorOutputDtype != null) {
                     fusedOut = new Mmul(sd, actSdVar, weightSdVar, fusedMt, anchorArithmetic, anchorOutputDtype)
                             .outputVariable();
                 } else if (anchorArithmetic == Mmul.Arithmetic.SERIAL_FMA) {
@@ -663,8 +665,36 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                     case "concat":
                     case "fused_gemm_swiglu":
                     case "rms_norm_linear":
+                    case "rms_norm_gated":
+                    case "dot_product_attention_v2":
+                    case "scaled_dot_product_attention":
+                    case "sdpa":
+                    case "fused_qk_norm_rope":
+                    case "fused_elementwise_chain":
                         result = resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
                         return result;
+
+                    case "reshape":
+                    case "reshape_no_copy": {
+                        if (inputs.size() >= 2) {
+                            result = resolveStaticShapeVectorLength(sd, constantArrays, variablesArrays,
+                                    inputs.get(1), visiting, memo, depth + 1);
+                            return result;
+                        }
+                        DifferentialFunction fn = producer.getOp();
+                        if (fn instanceof CustomOp) {
+                            long[] iArgs = ((CustomOp) fn).iArgs();
+                            if (iArgs != null && iArgs.length > 0) {
+                                int start = (iArgs[0] == Reshape.C_ORDER || iArgs[0] == Reshape.F_ORDER) ? 1 : 0;
+                                int dims = iArgs.length - start;
+                                if (dims > 0) {
+                                    result = dims;
+                                    return result;
+                                }
+                            }
+                        }
+                        return -1;
+                    }
 
                     case "strided_slice": {
                         DifferentialFunction fn = producer.getOp();
@@ -733,6 +763,114 @@ public class HorizontalFusionOptimizations extends BaseOptimizerSet {
                 visiting.remove(varName);
                 memo.put(varName, result);
             }
+        }
+
+        /**
+         * Sound static length resolution for a 1D shape-vector tensor passed to {@code reshape(x, shape)}.
+         * Returns the exact number of output dimensions when provable (known 1D shape, 1D constant array,
+         * {@code stack(0, scalar...)} of scalar dimension expressions such as {@code size_at}, or
+         * {@code shape_of(t)}), and -1 otherwise. Never guesses.
+         */
+        private int resolveStaticShapeVectorLength(SameDiff sd, ArrayHolder constantArrays,
+                                                   ArrayHolder variablesArrays, String shapeVarName,
+                                                   Set<String> visiting, Map<String, Integer> memo, int depth) {
+            if (shapeVarName == null || depth > 4096) {
+                return -1;
+            }
+            SDVariable sv = sd.getVariable(shapeVarName);
+            if (sv != null) {
+                long[] shape = sv.getShape();
+                if (shape != null && shape.length == 1 && shape[0] > 0) {
+                    return (int) shape[0];
+                }
+                VariableType vt = sv.getVariableType();
+                if (vt == VariableType.CONSTANT || vt == VariableType.VARIABLE) {
+                    INDArray arr = getWeightArray(sd, constantArrays, variablesArrays, shapeVarName);
+                    if (arr != null && arr.rank() == 1 && arr.length() > 0) {
+                        return (int) arr.length();
+                    }
+                }
+            }
+            Variable internal = sd.getVariables().get(shapeVarName);
+            if (internal == null || internal.getOutputOfOp() == null) {
+                return -1;
+            }
+            SameDiffOp producer = sd.getOps().get(internal.getOutputOfOp());
+            if (producer == null || producer.getOp() == null) {
+                return -1;
+            }
+            List<String> inputs = producer.getInputsToOp();
+            if (inputs == null || inputs.isEmpty()) {
+                return -1;
+            }
+            String opName = producer.getOp().opName();
+            if ("stack".equals(opName) || "pack".equals(opName)) {
+                if (producer.getOp() instanceof CustomOp) {
+                    long[] iArgs = ((CustomOp) producer.getOp()).iArgs();
+                    if (iArgs != null && iArgs.length > 0 && iArgs[0] != 0) {
+                        return -1;
+                    }
+                }
+                for (String elem : inputs) {
+                    if (!isProvablyScalarDim(sd, constantArrays, variablesArrays, elem, depth + 1)) {
+                        return -1;
+                    }
+                }
+                return inputs.size();
+            }
+            if ("shape_of".equals(opName)) {
+                return resolveRank(sd, constantArrays, variablesArrays, inputs.get(0), visiting, memo, depth + 1);
+            }
+            if ("identity".equals(opName) || "cast".equals(opName)) {
+                return resolveStaticShapeVectorLength(sd, constantArrays, variablesArrays,
+                        inputs.get(0), visiting, memo, depth + 1);
+            }
+            return -1;
+        }
+
+        private boolean isProvablyScalarDim(SameDiff sd, ArrayHolder constantArrays,
+                                            ArrayHolder variablesArrays, String varName, int depth) {
+            if (varName == null || depth > 64) {
+                return false;
+            }
+            SDVariable v = sd.getVariable(varName);
+            if (v != null) {
+                long[] shape = v.getShape();
+                if (shape != null && shape.length == 0) {
+                    return true;
+                }
+                VariableType vt = v.getVariableType();
+                if (vt == VariableType.CONSTANT || vt == VariableType.VARIABLE) {
+                    INDArray arr = getWeightArray(sd, constantArrays, variablesArrays, varName);
+                    if (arr != null && arr.rank() == 0) {
+                        return true;
+                    }
+                }
+            }
+            Variable internal = sd.getVariables().get(varName);
+            if (internal == null || internal.getOutputOfOp() == null) {
+                return false;
+            }
+            SameDiffOp producer = sd.getOps().get(internal.getOutputOfOp());
+            if (producer == null || producer.getOp() == null) {
+                return false;
+            }
+            String opName = producer.getOp().opName();
+            if ("size_at".equals(opName) || "rank".equals(opName)) {
+                return true;
+            }
+            List<String> inputs = producer.getInputsToOp();
+            if (inputs != null && !inputs.isEmpty()) {
+                if ("identity".equals(opName) || "cast".equals(opName)) {
+                    return isProvablyScalarDim(sd, constantArrays, variablesArrays, inputs.get(0), depth + 1);
+                }
+                if (("add".equals(opName) || "subtract".equals(opName) || "multiply".equals(opName))
+                        && inputs.size() == 2) {
+                    return isProvablyScalarDim(sd, constantArrays, variablesArrays, inputs.get(0), depth + 1)
+                            && isProvablyScalarDim(sd, constantArrays, variablesArrays, inputs.get(1), depth + 1);
+                }
+            }
+            return false;
         }
 
         /**

@@ -28,6 +28,7 @@ import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
+import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.ggml.architecture.Gemma4Architecture;
 import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
 import org.nd4j.ggml.architecture.QuantizedLinear;
@@ -37,6 +38,9 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.LinkedHashMap;
@@ -199,6 +203,104 @@ class DenseLinearTensorCoreContractTest {
                             speedupFloat, legacyFloatMs, serialMs));
         } finally {
             Nd4j.getEnvironment().setCublasTf32Enabled(prevTf32);
+        }
+    }
+
+    @Test
+    @DisplayName("CUDA SM80+ BF16 row-major (transB=false) prefill [2048, 6656] x [6656, 19968] bypasses slow CUTLASS SM80 tile and hits cuBLAS Tensor Cores")
+    void cudaBf16RowMajorNoTransBTensorCoreSpeedupGate() {
+        if (!Nd4j.getBackend().getClass().getSimpleName().toLowerCase().contains("jcublas")) {
+            return; // CUDA-only throughput gate
+        }
+        int m = 2048;
+        int k = 6656;
+        int n = 19968;
+        boolean prevTf32 = Nd4j.getEnvironment().cublasTf32Enabled();
+        Nd4j.getEnvironment().setCublasTf32Enabled(true);
+        try (INDArray x = Nd4j.randn(DataType.BFLOAT16, 1, m, k).muli(0.02f);
+             INDArray wRowMajor = Nd4j.randn(DataType.BFLOAT16, k, n).muli(0.02f);
+             INDArray wTrans = Nd4j.randn(DataType.BFLOAT16, n, k).muli(0.02f)) {
+            MMulTranspose noTrans = MMulTranspose.builder().transposeB(false).build();
+            MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
+
+            double rowMajorMs = benchDspMatmul(x, wRowMajor, noTrans, Mmul.Arithmetic.LEGACY, null);
+            double transBMs = benchDspMatmul(x, wTrans, transB, Mmul.Arithmetic.LEGACY, null);
+            double serialMs = benchDspMatmul(x, wTrans, transB, Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT);
+
+            double speedup = serialMs / Math.max(0.001, rowMajorMs);
+            System.out.printf(
+                    "[DenseLinearTensorCoreContractTest] BF16 row-major (transB=false) [2048x6656]x[6656x19968]: "
+                            + "rowMajor=%.2fms (%.2fx vs SERIAL_FMA=%.2fms), transB=%.2fms%n",
+                    rowMajorMs, speedup, serialMs, transBMs);
+
+            assertTrue(speedup >= 3.0,
+                    String.format("Expected row-major LEGACY BF16->BF16 Tensor Core prefill >=3x faster than SERIAL_FMA (must not regress into slow CUTLASS GemmBF16), got %.2fx (%.2fms vs %.2fms)",
+                            speedup, rowMajorMs, serialMs));
+        } finally {
+            Nd4j.getEnvironment().setCublasTf32Enabled(prevTf32);
+        }
+    }
+
+    @Test
+    @DisplayName("GraphOptimizer horizontally fuses ALL Muse-Glimmer layers (Q+K+V+gate and ffn_gate+up) with K-contiguous transB=true, SkipRmsNorm, and SwishMul")
+    void museGlimmerGraphOptimizerFusesAllLayersHorizontallyAndSkipRmsNorm() {
+        SameDiff sd = buildTinyMuseGlimmer(DataType.BFLOAT16);
+        int rawMatmuls = countLegacyMatmulOps(sd);
+        assertEquals(18, rawMatmuls, "2-layer raw Muse-Glimmer should have 2*8 + 2 = 18 matmuls before optimization");
+
+        SameDiff opt = GraphOptimizer.optimize(sd);
+        assertNoSerialFmaOps(opt, "Optimized Muse-Glimmer BFLOAT16");
+
+        int optMatmuls = 0;
+        int transBMatmuls = 0;
+        int skipRmsNorms = 0;
+        int swishMuls = 0;
+        int casts = 0;
+        for (DifferentialFunction fn : opt.ops()) {
+            if (fn instanceof Mmul) {
+                Mmul m = (Mmul) fn;
+                optMatmuls++;
+                if (m.numIArguments() > 1 && m.getIArgument(1) > 0) {
+                    transBMatmuls++;
+                }
+            } else if (fn instanceof SkipRmsNorm) {
+                skipRmsNorms++;
+            } else if (fn instanceof SwishMul) {
+                swishMuls++;
+            } else if (fn instanceof Cast) {
+                casts++;
+            }
+        }
+        // Per layer: 4 matmuls (fused Q+K+V+attn_gate, attn_output, fused ffn_gate+ffn_up, ffn_down) + 2 logits = 10
+        assertEquals(10, optMatmuls,
+                "Expected ALL 2 layers' Q+K+V+attn_gate and ffn_gate+ffn_up to horizontally fuse (18 -> 10 matmuls)");
+        assertEquals(10, transBMatmuls,
+                "All fused and unfused dense Muse-Glimmer matmuls must stay K-contiguous (transposeB=true)");
+        assertEquals(4, skipRmsNorms,
+                "Expected all 4 residual add + rms_norm pairs in 2-layer Muse-Glimmer to fuse into SkipRmsNorm");
+        assertEquals(2, swishMuls,
+                "Expected 2 fused SwishMul ops (1 per layer)");
+        assertTrue(casts <= 4,
+                "Expected minimal BF16<->FP32 Cast ops after removing outer norm/SwiGLU/gate casts, found " + casts);
+
+        // Verify optimized fused graph executes cleanly and matches unoptimized logits
+        Map<String, INDArray> feed = new LinkedHashMap<>();
+        feed.put("input_ids", Nd4j.createFromArray(new long[][]{{1L, 5L, 12L, 3L}}));
+        feed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 4L));
+        feed.put("_causal_mask", Nd4j.zeros(DataType.FLOAT, 1, 1, 4, 4));
+        for (int l = 0; l < 2; l++) {
+            feed.put("past_key_values." + l + ".key", Nd4j.zeros(DataType.BFLOAT16, 1, 0, 2, 16));
+            feed.put("past_key_values." + l + ".value", Nd4j.zeros(DataType.BFLOAT16, 1, 0, 2, 16));
+        }
+        try (INDArray rawLogits = sd.outputSingle(feed, "lm_logits_last");
+             INDArray optLogits = opt.outputSingle(feed, "lm_logits_last")) {
+            double diff = maxAbsDiff(rawLogits.castTo(DataType.FLOAT), optLogits.castTo(DataType.FLOAT));
+            assertTrue(diff < 5e-2,
+                    "Optimized fused Muse-Glimmer logits diverged from unoptimized graph: maxAbsDiff=" + diff);
+        } finally {
+            feed.values().forEach(INDArray::close);
         }
     }
 

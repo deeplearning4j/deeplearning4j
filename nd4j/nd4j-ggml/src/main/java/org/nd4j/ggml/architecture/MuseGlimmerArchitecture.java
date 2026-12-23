@@ -285,9 +285,11 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
             attn = sd.reshape("attn_flat_" + l, attn, shape(sd, batchSeqRef, qDim));
 
             // Attention output gate: sigmoid(gate_proj(attn_inp)) * attn_out before o_proj.
+            // Keep sigmoid/mul in storage dtype (internal FP32 math) so attn_gate has no trailing
+            // Cast and fuses horizontally with Q/K/V into a single 4-way projection on attnInp.
             SDVariable attnGate = linear(sd, weights, "attn_gate_" + l, attnInp, p + "attn_gate.weight", dtype);
-            SDVariable attnGateSig = sd.nn().sigmoid("attn_gate_sig_" + l, cast(attnGate, DataType.FLOAT));
-            attn = sd.identity("attn_gated_" + l, cast(cast(attn, DataType.FLOAT).mul(attnGateSig), dtype));
+            SDVariable attnGateSig = sd.nn().sigmoid("attn_gate_sig_" + l, attnGate);
+            attn = sd.identity("attn_gated_" + l, attn.mul(attnGateSig));
 
             attn = linear(sd, weights, "attn_projection_" + l, attn, p + "attn_output.weight", dtype);
             attn = rmsNorm(sd, "post_attention_norm_" + l, attn,
@@ -295,14 +297,13 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
             hidden = hidden.add("post_attn_" + l, attn);
 
             // Pre-FFN RMSNorm + SwiGLU dense FFN + post-FFN RMSNorm (eps = postNormEps).
+            // Keep silu/mul in storage dtype (swish_mul computes sigmoid & multiply in FP32 internally)
+            // to avoid materializing [B, S, 2*intermediate] FP32 cast buffers on every layer.
             SDVariable ffnIn = rmsNorm(sd, "ffn_norm_" + l, hidden,
                     weight(sd, weights, p + "ffn_norm.weight"), c.rmsNormEps);
             SDVariable ffnGate = linear(sd, weights, "ffn_gate_" + l, ffnIn, p + "ffn_gate.weight", dtype);
             SDVariable ffnUp = linear(sd, weights, "ffn_up_" + l, ffnIn, p + "ffn_up.weight", dtype);
-            SDVariable ffnAct = cast(
-                    sd.nn().silu("ffn_silu_" + l, cast(ffnGate, DataType.FLOAT))
-                            .mul(cast(ffnUp, DataType.FLOAT)),
-                    dtype);
+            SDVariable ffnAct = sd.nn().swishMul("ffn_act_" + l, ffnGate, ffnUp);
             SDVariable ffnOut = linear(sd, weights, "ffn_down_" + l, ffnAct, p + "ffn_down.weight", dtype);
             ffnOut = rmsNorm(sd, "post_ffw_norm_" + l, ffnOut,
                     weight(sd, weights, p + "post_ffw_norm.weight"), c.postNormEps);
@@ -374,10 +375,12 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
     }
 
     private static SDVariable rmsNorm(SameDiff sd, String name, SDVariable x, SDVariable gamma, double epsilon) {
-        SDVariable f = cast(x, DataType.FLOAT);
+        // Native RmsNorm (CUDA, CPU, and direct Triton PTX) accumulates variance and scaling in FP32
+        // internally on HALF/BFLOAT16 inputs with FLOAT32 gamma. Avoiding outer Cast wrappers
+        // eliminates 416 full-activation BF16<->FP32 casts and unlocks skip_rms_norm residual fusion.
         SDVariable normalized = new RmsNorm(
-                sd, f, gamma == null ? null : cast(gamma, DataType.FLOAT), epsilon).outputVariable();
-        return sd.identity(name, cast(normalized, x.dataType()));
+                sd, x, gamma == null ? null : cast(gamma, DataType.FLOAT), epsilon).outputVariable();
+        return sd.identity(name, normalized);
     }
 
     private static SDVariable qNormWeight(SameDiff sd, Map<String, INDArray> weights, String key,

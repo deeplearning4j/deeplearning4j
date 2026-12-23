@@ -20,6 +20,7 @@
 #include <helpers/CutlassHelper.h>
 #include <memory/cuda/CudaMemoryPool.h>
 #include <helpers/DebugHelper.h>
+#include <system/Environment.h>
 #include <config.h>
 
 #if HAVE_CUTLASS
@@ -184,14 +185,20 @@ bool CutlassGemmHelper::shouldUseCutlass(LongType M, LongType N, LongType K,
   // Only support matching types for now
   if (aType != bType) return false;
 
-  // Supported type combinations
+  // Supported type combinations.
+  // Do NOT preempt cuBLAS/cuBLASLt for HALF or BFLOAT16: the single hardcoded SM80
+  // 128x128x32 unswizzled CUTLASS tile (GemmIdentityThreadblockSwizzle<>) is 5x-9x slower
+  // than cuBLAS Tensor Cores on Ada (SM89) and Blackwell (SM120/SM121), especially on wide
+  // horizontally-fused LLM projections (e.g. [2048, 6656] x [6656, 39936]).
+  // For FLOAT32, also defer to cuBLAS when TF32 Tensor Cores are opted in, since GemmFP32
+  // uses OpClassSimt (plain CUDA cores).
   switch (aType) {
     case DataType::FLOAT32:
+      return !sd::Environment::getInstance().cublasTf32Enabled();
     case DataType::HALF:
     case DataType::BFLOAT16:
-      return true;
     case DataType::FLOAT8:
-      return smVersion >= 89;
+      return false;
     default:
       return false;
   }

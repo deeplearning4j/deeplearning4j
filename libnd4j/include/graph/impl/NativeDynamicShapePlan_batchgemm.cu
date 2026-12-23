@@ -569,11 +569,12 @@ Status NativeDynamicShapePlan::executeBatchedGemmGroup(
     // uniform-dtype case), all of which compute in CUBLAS_COMPUTE_32F.
     float alpha = static_cast<float>(group.alpha), beta = static_cast<float>(group.beta);
     const bool usesBfloat = group.aType == BFLOAT16 || group.bType == BFLOAT16 || group.cType == BFLOAT16;
-    // Same tl_cublasLtDisabled gate as doubleFloatAlgo above: a mixed HALF/
-    // FLOAT32/BFLOAT16 group must stay deterministic (CUBLAS_GEMM_DEFAULT)
-    // whenever the single-GEMM path would, not just when BFLOAT16 is present.
+    // Match MmulHelper's tl_cublasLtDisabled gate: keep CUBLAS_GEMM_DEFAULT when deterministic
+    // cuBLAS is active, and allow CUBLAS_GEMM_DEFAULT_TENSOR_OP otherwise (including BFLOAT16
+    // with CUBLAS_COMPUTE_32F — forcing CUBLAS_GEMM_DEFAULT on BF16 falls back to slow SM80
+    // 1-warp WMMA kernels on Blackwell SM121).
     cublasGemmAlgo_t algo =
-        (usesBfloat || tl_cublasLtDisabled) ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
+        tl_cublasLtDisabled ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
 
     // cublasGemmBatchedEx with CUBLAS_COMPUTE_32F supports HALF×HALF→FLOAT32 but
     // NOT mixed FLOAT32×HALF (returns CUBLAS_STATUS_NOT_SUPPORTED=15). For mixed

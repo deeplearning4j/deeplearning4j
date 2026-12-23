@@ -897,6 +897,20 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
                     || (!(func instanceof Mmul) && !(func instanceof TensorMmul))) {
                 return false;
             }
+            if (func instanceof Mmul) {
+                // rms_norm_linear computes rms_norm(x, gamma) @ W with untransposed W ([K, N]),
+                // alpha=1.0, beta=0.0, and output dtype equal to input dtype. Never fuse transposed
+                // (e.g. K-contiguous [N, K] with transposeB=true), scaled, or mixed-output matmuls —
+                // doing so passes a [N, K] weight into [K, N] rms_norm_linear and fails shape validation.
+                Mmul mmul = (Mmul) func;
+                if (mmul.numIArguments() > 0 && mmul.getIArgument(0) > 0) return false;  // transposeA
+                if (mmul.numIArguments() > 1 && mmul.getIArgument(1) > 0) return false;  // transposeB
+                if (mmul.numIArguments() > 2 && mmul.getIArgument(2) > 0) return false;  // transposeResult
+                if (mmul.numTArguments() > 0 && mmul.getTArgument(0) != 1.0) return false;
+                if (mmul.numTArguments() > 1 && mmul.getTArgument(1) != 0.0) return false;
+                DataType[] dArgs = mmul.dArgs();
+                if (dArgs != null && dArgs.length > 0 && dArgs[0] != null) return false;
+            }
 
             List<String> matmulInputs = op.getInputsToOp();
             List<String> matmulOutputs = op.getOutputsOfOp();
@@ -1477,7 +1491,8 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
                 if (LINEAR_PROJECTION_OPS.contains(opName)) {
                     return true;
                 }
-                if (("cast".equals(opName) || "identity".equals(opName))
+                if (("cast".equals(opName) || "identity".equals(opName)
+                        || "rms_norm".equals(opName) || "layer_norm".equals(opName))
                         && producer.getInputsToOp() != null && !producer.getInputsToOp().isEmpty()) {
                     cur = producer.getInputsToOp().get(0);
                     continue;
