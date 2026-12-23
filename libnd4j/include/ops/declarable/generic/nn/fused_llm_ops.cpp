@@ -122,7 +122,7 @@ DECLARE_TYPES(fused_gelu_bp) {
 //////////////////////////////////////////////////////////////////////////
 #if NOT_EXCLUDED(OP_fused_layer_norm)
 static bool fusedLayerNormFloating(DataType type) {
-    return type == HALF || type == BFLOAT16 || type == FLOAT32 || type == DOUBLE;
+    return DataTypeUtils::isR(type);
 }
 
 // The input is normalized over its last axis; optional gain and bias are
@@ -130,7 +130,7 @@ static bool fusedLayerNormFloating(DataType type) {
 static void validateFusedLayerNormShapes(const char* opName, const LongType* x, const LongType* gain,
                                          const LongType* bias, double epsilon) {
     REQUIRE_TRUE(shape::rank(x) >= 1 && fusedLayerNormFloating(ArrayOptions::dataType(x)), 0,
-                 "%s: input must have rank >= 1 and HALF/BFLOAT16/FLOAT/DOUBLE dtype", opName);
+                 "%s: input must have rank >= 1 and floating dtype", opName);
     REQUIRE_TRUE(std::isfinite(epsilon) && epsilon >= 0, 0, "%s: epsilon must be finite and nonnegative", opName);
     const LongType rowLen = shape::sizeAt(x, shape::rank(x) - 1);
     if (gain != nullptr) {
@@ -557,14 +557,14 @@ DECLARE_TYPES(fused_bias_dropout_residual) {
 //////////////////////////////////////////////////////////////////////////
 #if NOT_EXCLUDED(OP_fused_rms_norm_swiglu)
 static bool fusedSwiGLUFloating(DataType type) {
-    return type == HALF || type == BFLOAT16 || type == FLOAT32 || type == DOUBLE;
+    return DataTypeUtils::isR(type);
 }
 
 // input [..., H] (rank >= 2), gamma [H], wGate and wUp [H, I]; output [..., I].
 static void validateFusedSwiGLUShapes(const char* opName, const LongType* x, const LongType* gamma,
                                       const LongType* wGate, const LongType* wUp, double epsilon) {
     REQUIRE_TRUE(shape::rank(x) >= 2 && fusedSwiGLUFloating(ArrayOptions::dataType(x)), 0,
-                 "%s: input must have rank >= 2 and HALF/BFLOAT16/FLOAT/DOUBLE dtype", opName);
+                 "%s: input must have rank >= 2 and floating dtype", opName);
     REQUIRE_TRUE(std::isfinite(epsilon) && epsilon >= 0, 0, "%s: epsilon must be finite and nonnegative", opName);
     const LongType hidden = shape::sizeAt(x, shape::rank(x) - 1);
     REQUIRE_TRUE(shape::rank(gamma) == 1 && fusedSwiGLUFloating(ArrayOptions::dataType(gamma)) &&

@@ -27,8 +27,12 @@ import org.nd4j.common.tests.BaseND4JTest;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.shape.SizeAt;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPEBp;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
@@ -97,6 +101,53 @@ public class CustomOpArgsRoundTripTest extends BaseND4JTest {
         op.configureFromArguments();
 
         assertArrayEquals(new long[]{FusedRoPE.ROPE_TYPE_GPTJ}, op.iArgs());
+    }
+
+    @Test
+    void llmCustomOpsRoundTripDescriptorNamedPropertiesAndFp8RmsNorm() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.var("x", Nd4j.linspace(-1.0, 1.0, 16, DataType.FLOAT).reshape(2, 8));
+        SDVariable skip = sd.var("skip", Nd4j.linspace(0.5, -0.5, 16, DataType.FLOAT).reshape(2, 8));
+        SDVariable gamma = sd.constant("gamma", Nd4j.ones(DataType.FLOAT, 8));
+
+        RmsNorm rms = new RmsNorm(sd, x, gamma, 1e-6);
+        String rmsOutName = rms.outputVariable().name();
+        SkipRmsNorm skipRms = new SkipRmsNorm(sd, x, skip, gamma, 1e-6);
+        String skipRmsOutName = skipRms.outputVariable().name();
+        SizeAt sizeAt = new SizeAt(sd, x, 1);
+        String sizeAtOutName = sizeAt.outputVariable().name();
+
+        SDVariable q = sd.var("q", Nd4j.linspace(-0.5, 0.5, 16, DataType.FLOAT).reshape(1, 2, 2, 4));
+        SDVariable k = sd.var("k", Nd4j.linspace(-0.25, 0.25, 16, DataType.FLOAT).reshape(1, 2, 2, 4));
+        SDVariable v = sd.var("v", Nd4j.linspace(0.1, 0.9, 16, DataType.FLOAT).reshape(1, 2, 2, 4));
+        DotProductAttentionV2 attn = new DotProductAttentionV2(
+                sd, q, v, k, null, null, null, null, null, null, 0.5, 0.0, true, false);
+        String attnOutName = attn.outputVariables()[0].name();
+
+        SameDiff copy = sd.dup();
+
+        RmsNorm loadedRms = (RmsNorm) copy.getVariableOutputOp(rmsOutName);
+        SkipRmsNorm loadedSkipRms = (SkipRmsNorm) copy.getVariableOutputOp(skipRmsOutName);
+        SizeAt loadedSizeAt = (SizeAt) copy.getVariableOutputOp(sizeAtOutName);
+        DotProductAttentionV2 loadedAttn = (DotProductAttentionV2) copy.getVariableOutputOp(attnOutName);
+
+        assertArrayEquals(new double[]{1e-6}, loadedRms.tArgs(), 1e-12);
+        assertArrayEquals(new double[]{1e-6}, loadedSkipRms.tArgs(), 1e-12);
+        assertArrayEquals(new long[]{1L}, loadedSizeAt.iArgs());
+        assertEquals(0.5, loadedAttn.tArgs()[0], 1e-12);
+
+        // Verify rms_norm and skip_rms_norm succeed under WIDEN_COMPUTE FP8 shape inference & execution
+        for (DataType fp8 : new DataType[]{DataType.FLOAT8, DataType.FLOAT8_E5M2}) {
+            INDArray fx = Nd4j.linspace(-1.0, 1.0, 16, DataType.FLOAT).reshape(2, 8).castTo(fp8);
+            INDArray fskip = Nd4j.linspace(0.25, -0.25, 16, DataType.FLOAT).reshape(2, 8).castTo(fp8);
+            INDArray fgamma = Nd4j.ones(fp8, 8);
+            INDArray rmsOut = Nd4j.exec(new RmsNorm(fx, fgamma, null, 1e-6))[0];
+            assertEquals(fp8, rmsOut.dataType());
+            assertArrayEquals(new long[]{2, 8}, rmsOut.shape());
+            INDArray skipOut = Nd4j.exec(new SkipRmsNorm(fx, fskip, fgamma, null, 1e-6))[0];
+            assertEquals(fp8, skipOut.dataType());
+            assertArrayEquals(new long[]{2, 8}, skipOut.shape());
+        }
     }
 
     private static void assertArgumentsStartWith(long[] original, long[] loaded) {

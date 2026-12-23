@@ -72,12 +72,12 @@ namespace ops {
 #if NOT_EXCLUDED(OP_rms_norm) || NOT_EXCLUDED(OP_rms_norm_bp) || NOT_EXCLUDED(OP_skip_rms_norm) || \
     NOT_EXCLUDED(OP_rms_norm_linear)
 static bool rmsFloatingType(DataType type) {
-    return type == HALF || type == BFLOAT16 || type == FLOAT32 || type == DOUBLE;
+    return DataTypeUtils::isR(type);
 }
 
 static void validateRmsShapes(const LongType* x, const LongType* gamma, double epsilon) {
     REQUIRE_TRUE(shape::rank(x) >= 1 && rmsFloatingType(ArrayOptions::dataType(x)), 0,
-                 "RMS normalization: input must have rank >= 1 and HALF/BFLOAT16/FLOAT/DOUBLE dtype");
+                 "RMS normalization: input must have rank >= 1 and floating dtype");
     REQUIRE_TRUE(std::isfinite(epsilon) && epsilon >= 0, 0,
                  "RMS normalization: epsilon must be finite and nonnegative");
     if (gamma != nullptr) {

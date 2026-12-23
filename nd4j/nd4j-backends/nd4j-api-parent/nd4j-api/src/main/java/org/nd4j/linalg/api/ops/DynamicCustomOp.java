@@ -34,6 +34,7 @@ import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.eclipse.deeplearning4j.nd4j.autodiff.samediff.OpTraits;
 import org.nd4j.common.util.ArrayUtil;
 import org.nd4j.imports.NoOpNameFoundException;
+import org.nd4j.imports.converters.DifferentialFunctionClassHolder;
 import org.nd4j.imports.descriptors.properties.PropertyMapping;
 import org.nd4j.ir.OpDescriptorHolder;
 import org.nd4j.ir.OpNamespace;
@@ -1726,10 +1727,31 @@ public class DynamicCustomOp extends DifferentialFunction implements CustomOp {
 
     @Override
     public void setPropertiesForFunction(Map<String, Object> properties) {
-        super.setPropertiesForFunction(properties);
         OpNamespace.OpDescriptor opDescriptor = OpDescriptorHolder.descriptorForOpName(opName());
         if (opDescriptor == null) {
+            super.setPropertiesForFunction(properties);
             return;
+        }
+
+        // Properties backed only by an OpDescriptor ArgDescriptor (e.g. "eps" on RmsNorm/SkipRmsNorm,
+        // "dimensions" on SizeAt, "scaleArg" on DotProductAttentionV2) are restored into the native
+        // argument lists below; skip DifferentialFunction's reflection lookup for those so deserialization
+        // does not emit spurious "No fields found for property name ..." warnings, while still restoring
+        // any property that matches a Java field and warning on genuinely unknown properties.
+        Set<String> descriptorArgNames = new HashSet<>();
+        for (OpNamespace.ArgDescriptor argDescriptor : opDescriptor.getArgDescriptorList()) {
+            descriptorArgNames.add(argDescriptor.getName());
+        }
+        Map<String, Field> fields = DifferentialFunctionClassHolder.getInstance().getFieldsForFunction(this);
+        Map<String, Object> fieldOrUnknownProperties = new LinkedHashMap<>();
+        for (Map.Entry<String, Object> entry : properties.entrySet()) {
+            String key = entry.getKey();
+            if ((fields != null && fields.containsKey(key)) || !descriptorArgNames.contains(key)) {
+                fieldOrUnknownProperties.put(key, entry.getValue());
+            }
+        }
+        if (!fieldOrUnknownProperties.isEmpty()) {
+            super.setPropertiesForFunction(fieldOrUnknownProperties);
         }
 
         Map<Integer, String> stringValues = new TreeMap<>();
