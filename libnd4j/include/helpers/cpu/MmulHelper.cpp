@@ -3610,12 +3610,24 @@ static NDArray* mmulMxMImpl( NDArray* A,  NDArray* B, NDArray* C, const double a
   const auto bType = B->dataType();
   const auto cType = C->dataType();
 
-  // One output row or column of mixed float storage: the mixed GEMV reads every operand in place
-  // instead of widening it.
+  // One output row or column of mixed float storage (or ARM64 low-precision/non-row-major
+  // decode GEMV): mixedGemv reads every operand in place with NEON/AVX2 instead of widening
+  // or falling back to scalar usualGemm.
   if (M == 1 || N == 1) {
     NDArray* matrix = M == 1 ? B : A;
     NDArray* vector = M == 1 ? A : B;
-    if (mixedFloatStorage(matrix->dataType(), vector->dataType(), cType)) {
+    const auto mType = matrix->dataType();
+    const auto vType = vector->dataType();
+    bool useMixedGemv = mixedFloatStorage(mType, vType, cType);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (!useMixedGemv && mType == vType && mType == cType &&
+        (mType == DataType::HALF || mType == DataType::BFLOAT16 ||
+         (mType == DataType::FLOAT32 &&
+          !((N <= 1 || B->strideAt(1) == 1) && (K <= 1 || B->strideAt(0) == N))))) {
+      useMixedGemv = true;
+    }
+#endif
+    if (useMixedGemv) {
       mixedGemv(matrix, vector, C, ops::helpers::mixedGemvLayoutOfGemm(A, B, C), alpha, beta);
       return C;
     }

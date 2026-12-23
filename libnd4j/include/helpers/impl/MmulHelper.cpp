@@ -1748,7 +1748,7 @@ class MmulM1SpinPool_ {
       if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire) &&
           !earlyPark_.load(std::memory_order_acquire)) {
 #if defined(__aarch64__)
-        constexpr auto kIdleSpinWindow = std::chrono::microseconds(25);
+        constexpr auto kIdleSpinWindow = std::chrono::microseconds(500);
 #else
         constexpr auto kIdleSpinWindow = std::chrono::microseconds(1500);
 #endif
@@ -2539,7 +2539,7 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
         }
       }
 #endif
-      if (x->dataType() == DataType::FLOAT32 && yRank == 2) {
+      if (M > 1 && x->dataType() == DataType::FLOAT32 && yRank == 2) {
         if (!transY) {
           mmulNxN(x, y, z, 1.0, 0.0, z->ordering());
           return;
@@ -3033,12 +3033,18 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
       // (rowOpB=CUBLAS_OP_T / rowVectorFastPath OP_T / cuBLASLt bColMajor=true), avoiding an
       // O(K*N) device allocation and transpose copy on every linear projection (prefill & decode)
       // and preventing CUDA graph capture from recording per-projection weight transpose copies.
-      const bool yDense2d = yRank == 2 && xRank <= 2 &&
+      const bool singleBatchM1 =
+          xRank == 3 && x->sizeAt(0) == 1 && x->sizeAt(1) == 1 &&
+          z->rankOf() == 3 && z->sizeAt(0) == 1 && z->sizeAt(1) == 1;
+      const bool yDense2d = yRank == 2 &&
+                            (xRank <= 2 || (!sd::graph::dspHasDeviceMemory() && singleBatchM1)) &&
                             (y->sizeAt(1) <= 1 || y->strideAt(1) == 1) &&
                             (y->sizeAt(0) <= 1 || y->strideAt(0) == y->sizeAt(1));
       const bool cpuZeroCopyWeightView =
           !sd::graph::dspHasDeviceMemory() && yDense2d && !transX &&
-          (y->dataType() == DataType::HALF || y->dataType() == DataType::FLOAT32);
+          y->dataBuffer() != z->dataBuffer() &&
+          (y->dataType() == DataType::HALF || y->dataType() == DataType::BFLOAT16 ||
+           y->dataType() == DataType::FLOAT32);
       const bool cudaZeroCopyWeightView =
           sd::graph::dspIsCudaBuild() && yDense2d && !y->hasPaddedBuffer() &&
           y->dataBuffer() != z->dataBuffer();
@@ -3083,6 +3089,27 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
       delete xReshaped;
       xT = x;
     }
+  } else if (!sd::graph::dspHasDeviceMemory() &&
+             xT->rankOf() == 3 && yT->rankOf() == 2 && zT->rankOf() == 3 &&
+             xT->sizeAt(0) == 1 && xT->sizeAt(1) == 1 &&
+             zT->sizeAt(0) == 1 && zT->sizeAt(1) == 1 &&
+             xT->dataBuffer() != nullptr && zT->dataBuffer() != nullptr &&
+             !xT->hasPaddedBuffer() && !zT->hasPaddedBuffer()) {
+    // Zero-copy 2D squeeze for CPU single-token [1, 1, K] x [K, N] -> [1, 1, N] decode
+    // (notably tied BFLOAT16/HALF lm_head [1, 1, 1024] x [248320, 1024]^T -> FLOAT32).
+    // Dispatches directly into mmulMxM -> mixedGemv (NEON/AVX2) without allocating a
+    // full-weight transpose dup or FLOAT32 cast or falling into batchedGemm INDEX2COORDS.
+    const LongType xK = xT->sizeAt(2);
+    const LongType xS = xT->strideAt(2);
+    const LongType zN = zT->sizeAt(2);
+    const LongType zS = zT->strideAt(2);
+    ShapeDescriptor xDesc(xT->dataType(), 'c', std::vector<LongType>{1, xK},
+                          std::vector<LongType>{xK * xS, xS});
+    ShapeDescriptor zDesc(zT->dataType(), 'c', std::vector<LongType>{1, zN},
+                          std::vector<LongType>{zN * zS, zS});
+    NDArray x2d(xT->dataBuffer(), &xDesc, xT->getContext(), xT->offset());
+    NDArray z2d(zT->dataBuffer(), &zDesc, zT->getContext(), zT->offset());
+    mmul(&x2d, yT, &z2d, alpha, beta);
   } else {
     // Batched matmul - use unified dispatch.
     // For batch-broadcasted operands (e.g. [1,2,17,96] @ [1,1,96,33] or 4D @ 3D), build a

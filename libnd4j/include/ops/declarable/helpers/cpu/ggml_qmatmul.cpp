@@ -2729,6 +2729,27 @@ static void qmatmul_(sd::NDArray* activations,
       }
     }
 #endif
+#elif defined(SD_GGML_QMATMUL_ARM64_NEON)
+#if defined(HAS_BFLOAT16)
+    if constexpr (std::is_same<X, bfloat16>::value) {
+      const auto* raw = reinterpret_cast<const uint16_t*>(act);
+      sd::LongType i = 0;
+      for (; i + 8 <= totalAct; i += 8) {
+        const uint16x8_t u16 = vld1q_u16(raw + i);
+        const float32x4_t lo = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(u16)), 16));
+        const float32x4_t hi = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(u16)), 16));
+        vst1q_f32(actF32 + i, lo);
+        vst1q_f32(actF32 + i + 4, hi);
+      }
+      for (; i < totalAct; ++i) {
+        const uint32_t bits = static_cast<uint32_t>(raw[i]) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(float));
+        actF32[i] = f;
+      }
+      converted = true;
+    }
+#endif
 #endif
     if (!converted) {
       for (sd::LongType i = 0; i < totalAct; ++i) actF32[i] = static_cast<float>(act[i]);
