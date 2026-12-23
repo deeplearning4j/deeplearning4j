@@ -1187,12 +1187,98 @@ inline mlir::Value emitCos(mlir::OpBuilder& b, mlir::Location l,
   return convertFloat(b, l, emitSinOrCosF32Fast(b, l, wideIn, /*wantCos=*/true), ft);
 }
 
+/// Pure hardware-f32 (`nd4j.subnormal_free`, NoContraction) counterpart to F32Ops
+/// for transcendental compositions whose intermediates are mathematically proven
+/// subnormal-free (0 or >= 2^-112 >> 2^-126). Uses 1-FMA residual-refined HW-FP32
+/// division (< 0.501 ULP even when Vulkan OpFDiv allows 2.5 ULP) so outputs match
+/// ADR-0196 native compositions bit-for-bit with zero SoftFloat32 and zero FP64 ops.
+struct HwF32Ops {
+  mlir::OpBuilder& b;
+  mlir::Location l;
+  mlir::Location exact;
+  mlir::FloatType f32() const { return b.getF32Type(); }
+  mlir::Type i32() const { return b.getI32Type(); }
+  mlir::Value tag(mlir::Value v) const {
+    if (auto* def = v.getDefiningOp()) {
+      def->setAttr("nd4j.subnormal_free", b.getUnitAttr());
+    }
+    return v;
+  }
+  mlir::Value c(double value) const {
+    return floatConst(b, l, llvm::cast<mlir::FloatType>(f32()), value);
+  }
+  mlir::Value ci(int32_t value) const {
+    return b.create<mlir::arith::ConstantOp>(l, i32(), b.getI32IntegerAttr(value));
+  }
+  mlir::Value add(mlir::Value x, mlir::Value y) const {
+    return tag(b.create<mlir::arith::AddFOp>(exact, x, y));
+  }
+  mlir::Value sub(mlir::Value x, mlir::Value y) const {
+    return tag(b.create<mlir::arith::SubFOp>(exact, x, y));
+  }
+  mlir::Value mul(mlir::Value x, mlir::Value y) const {
+    return tag(b.create<mlir::arith::MulFOp>(exact, x, y));
+  }
+  mlir::Value div(mlir::Value x, mlir::Value y) const {
+    const mlir::Value q = tag(b.create<mlir::arith::DivFOp>(exact, x, y));
+    const mlir::Value negQ = b.create<mlir::arith::NegFOp>(exact, q);
+    const mlir::Value rem = tag(b.create<mlir::math::FmaOp>(exact, negQ, y, x));
+    const mlir::Value corr = tag(b.create<mlir::arith::DivFOp>(exact, rem, y));
+    return add(q, corr);
+  }
+  mlir::Value neg(mlir::Value x) const { return b.create<mlir::arith::NegFOp>(l, x); }
+  mlir::Value abs(mlir::Value x) const { return b.create<mlir::math::AbsFOp>(l, x); }
+  mlir::Value sel(mlir::Value condition, mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::SelectOp>(l, condition, x, y);
+  }
+  mlir::Value select(mlir::Value p, mlir::Value x, mlir::Value y) const { return sel(p, x, y); }
+  mlir::Value lt(mlir::Value x, mlir::Value y) const {
+    return tag(b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OLT, x, y));
+  }
+  mlir::Value eq(mlir::Value x, mlir::Value y) const {
+    return tag(b.create<mlir::arith::CmpFOp>(l, mlir::arith::CmpFPredicate::OEQ, x, y));
+  }
+  mlir::Value bits(mlir::Value x) const { return b.create<mlir::arith::BitcastOp>(l, i32(), x); }
+  mlir::Value fromBits(mlir::Value x) const { return b.create<mlir::arith::BitcastOp>(l, f32(), x); }
+  mlir::Value andi(mlir::Value x, int32_t mask) const {
+    return b.create<mlir::arith::AndIOp>(l, x, ci(mask));
+  }
+  mlir::Value cmpi(mlir::arith::CmpIPredicate predicate, mlir::Value x, mlir::Value y) const {
+    return b.create<mlir::arith::CmpIOp>(l, predicate, x, y);
+  }
+  mlir::Value isNan(mlir::Value x) const {
+    return cmpi(mlir::arith::CmpIPredicate::sgt, andi(bits(x), 0x7fffffff), ci(0x7f800000));
+  }
+  mlir::Value fma(mlir::Value x, mlir::Value y, mlir::Value z) const { return add(mul(x, y), z); }
+  mlir::Value cu(uint64_t x) const { return ci(static_cast<int32_t>(x)); }
+  mlir::Value iadd(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::AddIOp>(l, x, y); }
+  mlir::Value isub(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::SubIOp>(l, x, y); }
+  mlir::Value imul(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::MulIOp>(l, x, y); }
+  mlir::Value iand(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::AndIOp>(l, x, y); }
+  mlir::Value ior(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::OrIOp>(l, x, y); }
+  mlir::Value ixor(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::XOrIOp>(l, x, y); }
+  mlir::Value ishl(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShLIOp>(l, x, y); }
+  mlir::Value ishr(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShRSIOp>(l, x, y); }
+  mlir::Value ishru(mlir::Value x, mlir::Value y) const { return b.create<mlir::arith::ShRUIOp>(l, x, y); }
+  mlir::Value ieq(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::eq, x, y); }
+  mlir::Value iult(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::ult, x, y); }
+  mlir::Value islt(mlir::Value x, mlir::Value y) const { return cmpi(mlir::arith::CmpIPredicate::slt, x, y); }
+  mlir::Value toUnsignedFloat(mlir::Value x) const { return b.create<mlir::arith::UIToFPOp>(l, f32(), x); }
+  mlir::Value toFloat(mlir::Value x) const { return b.create<mlir::arith::SIToFPOp>(l, f32(), x); }
+  mlir::Value toInt(mlir::Value x) const { return b.create<mlir::arith::FPToSIOp>(l, i32(), x); }
+  mlir::Value roundEven(mlir::Value x) const { return b.create<mlir::math::RoundEvenOp>(l, x); }
+  mlir::Value both(mlir::Value p, mlir::Value q) const { return b.create<mlir::arith::AndIOp>(l, p, q); }
+  mlir::Value either(mlir::Value p, mlir::Value q) const { return b.create<mlir::arith::OrIOp>(l, p, q); }
+};
+
 /// log for f32 to < 1 ulp: KernelExprMath.h's composeLogarithm<32> over
-/// F32Ops (FreeBSD/musl e_logf.c, classified on the bits). GLSL.std.450 Log
-/// only promises 3 ulp (2^-21 absolute near 1).
+/// HwF32Ops (FreeBSD/musl e_logf.c, classified on the bits). Unconditionally
+/// subnormal-free across all 2^32 binary32 inputs (subnormal inputs are reduced
+/// via integer uitofp to [1, 2^23); f is 0 or >= 2^-24, so all kernel intermediates
+/// are 0 or >= 2^-107 >> 2^-126). Zero SoftFloat32 ops, zero FP64 ops.
 inline mlir::Value emitLogF32(mlir::OpBuilder& b, mlir::Location l,
                               mlir::Value x) {
-  F32Ops m{b, l};
+  HwF32Ops m{b, l, spirvSeparatelyRoundedLoc(l)};
   return composeLogarithm<32>(m, x);
 }
 
@@ -1218,14 +1304,71 @@ inline mlir::Value emitLogBaseF32(mlir::OpBuilder& b, mlir::Location l,
   return composeLogarithmInBase<32>(m, x, base);
 }
 
+/// ADR-0196 binary32 exp in pure HW-FP32 (nd4j.subnormal_free, 0 SoftFloat32, 0 FP64):
+/// Outside the subnormal-output sliver x in (-103.97208f, -86.5f), masking |x| < 2^-25
+/// (where exp(x) == 1.0f bit-for-bit) to 0.0f guarantees every intermediate and output
+/// of composeExpF32 is 0 or >= 2^-107 (output >= 2^-125). The tiny subnormal-output
+/// sliver delegates to an outlined cold SoftFloat32 helper.
 inline mlir::Value emitExpF32Project(mlir::OpBuilder& b, mlir::Location l, mlir::Value x) {
-  F32Ops m{b, l};
-  return sd::math::kernel::composeExpF32(m, x);
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto ci32 = [&](uint32_t v) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(static_cast<int32_t>(v)));
+  };
+  const mlir::Value xb = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value absBits = b.create<mlir::arith::AndIOp>(l, xb, ci32(0x7fffffffu));
+  const mlir::Value signBits = b.create<mlir::arith::AndIOp>(l, xb, ci32(0x80000000u));
+  const mlir::Value isNeg = b.create<mlir::arith::CmpIOp>(l, mlir::arith::CmpIPredicate::eq, signBits, ci32(0x80000000u));
+  const mlir::Value gtLo = b.create<mlir::arith::CmpIOp>(l, mlir::arith::CmpIPredicate::ugt, absBits, ci32(0x42ad0000u));  // |x| > 86.5f
+  const mlir::Value leHi = b.create<mlir::arith::CmpIOp>(l, mlir::arith::CmpIPredicate::ule, absBits, ci32(0x42cff1b4u));  // |x| <= 103.972f
+  const mlir::Value isSubnormalOut = b.create<mlir::arith::AndIOp>(
+      l, isNeg, b.create<mlir::arith::AndIOp>(l, gtLo, leHi));
+  const mlir::Value trueI1 = b.create<mlir::arith::ConstantIntOp>(l, 1, 1);
+  const mlir::Value isFast = b.create<mlir::arith::XOrIOp>(l, isSubnormalOut, trueI1);
+
+  auto branch = b.create<mlir::scf::IfOp>(l, mlir::TypeRange{f32}, isFast, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.thenBlock());
+    const mlir::Value isTiny = b.create<mlir::arith::CmpIOp>(
+        l, mlir::arith::CmpIPredicate::ult, absBits, ci32(0x33000000u));  // |x| < 2^-25
+    const mlir::Value xSafe = b.create<mlir::arith::SelectOp>(l, isTiny, floatConst(b, l, f32, 0.0), x);
+    HwF32Ops m{b, l, spirvSeparatelyRoundedLoc(l)};
+    const mlir::Value res = sd::math::kernel::composeExpF32(m, xSafe);
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{res});
+  }
+  {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(branch.elseBlock());
+    const mlir::Value coldVal = callOutlinedSpirvColdHelper(
+        b, l, "__sd_subnormal_cold_exp_f32", mlir::ValueRange{x}, f32,
+        [&](mlir::OpBuilder& fb, mlir::ValueRange args) -> mlir::Value {
+          F32Ops fm{fb, l};
+          return sd::math::kernel::composeExpF32(fm, args[0]);
+        });
+    b.create<mlir::scf::YieldOp>(l, mlir::ValueRange{coldVal});
+  }
+  return branch.getResult(0);
 }
 
+/// ADR-0196 binary32 tanh in pure HW-FP32 (nd4j.subnormal_free, 0 SoftFloat32, 0 FP64):
+/// Unconditionally subnormal-free across all 2^32 binary32 inputs — masking |x| < 2^-12
+/// (where tanh(x) == x bit-for-bit, preserving -0.0f and every subnormal) to 0.0f ensures
+/// every small-branch intermediate is 0 or >= 2^-40 and mid-branch eArg lies in [-18.022, -1.25].
 inline mlir::Value emitTanhF32Project(mlir::OpBuilder& b, mlir::Location l, mlir::Value x) {
-  F32Ops m{b, l};
-  return sd::math::kernel::composeTanhF32(m, x);
+  const mlir::FloatType f32 = b.getF32Type();
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto ci32 = [&](uint32_t v) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(l, i32, b.getI32IntegerAttr(static_cast<int32_t>(v)));
+  };
+  const mlir::Value xb = b.create<mlir::arith::BitcastOp>(l, i32, x);
+  const mlir::Value absBits = b.create<mlir::arith::AndIOp>(l, xb, ci32(0x7fffffffu));
+  const mlir::Value isTiny = b.create<mlir::arith::CmpIOp>(
+      l, mlir::arith::CmpIPredicate::ult, absBits, ci32(0x39800000u));  // |x| < 2^-12
+  const mlir::Value xSafe = b.create<mlir::arith::SelectOp>(l, isTiny, floatConst(b, l, f32, 0.0), x);
+  HwF32Ops m{b, l, spirvSeparatelyRoundedLoc(l)};
+  const mlir::Value res = sd::math::kernel::composeTanhF32(m, xSafe);
+  return b.create<mlir::arith::SelectOp>(l, isTiny, x, res);
 }
 
 /// TANH, native's bits on every float width (ADR-0196): f64 through math.tanh

@@ -16679,7 +16679,8 @@ namespace {
 // v110 Wave 62: Map ExprOp::ERF to piecewise-branched HW-FP32 emitErfF32Fast (exact fdlibm s_erff.c, 0 FP64, subnormal-safe via untagged |x|<2^-14 branch), eliminating ~100 SoftFloat32 ops + 5 SoftFloat32 divides per erf in Piper VITS DDSConv exact-GELU layers.
 // v111 Wave 64: Upgrade Pi 4B V3D (narrowSubgroupGpu) conv1d & deconv1d kernels from LocalSize=(256,1,1) 1x1 to LocalSize=(64,1,1) (4x16 threads, 16x32x16 tile, 4x2=8 acc/thread, 3.20 KB smem, subgroup-uniform shW broadcast) + route direct mixed FLOAT32/HALF forward deconv2d to single-stage SHAPE_TABLE CONVOLUTION instead of 2-kernel COMPOSED cast fallback.
 // v112 Wave 65: Upgrade Pi 4B V3D VulkanTiledGemmToSpirv to subgroup-aligned 4x16 threads (16x32x16, tileK=16, 2x fewer barriers, uniform shA broadcast, low-register kLoop2), enable hoisted shWhSafe/shHSafe 64-thread 4-way mLoop4 lstmLayer:recur for V3D, and replace SoftFloat32 emitAtanF32 with pure HW-FP32 fdlibm s_atanf.c.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v112";
+// v113 Wave 66: Upgrade SpirvExprLane emitExpF32Project, emitTanhF32Project, and emitLogF32 to pure HW-FP32 HwF32Ops (nd4j.subnormal_free, 0 SoftFloat32, 0 FP64, 0-ULP ADR-0196 native parity) with outlined __sd_subnormal_cold_exp_f32 only for (-103.972, -86.5).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v113";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
