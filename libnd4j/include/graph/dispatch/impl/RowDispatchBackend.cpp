@@ -179,6 +179,17 @@ struct BuildSegmentsPrefixDef {
   std::string compactPrefix;
 };
 
+struct BuildSegmentsInputShapeReachability {
+  bool valid = false;
+  int nSlots = 0;
+  const LongType* const* externalInputShapeInfos = nullptr;
+  int numExternalInputShapeInfos = 0;
+  NDArray* const* liveOutputSlots = nullptr;
+  int numLiveOutputSlots = 0;
+  std::vector<uint8_t> slotInputsShaped;
+  std::vector<std::pair<int, int>> slotFirstUnshapedInput;
+};
+
 struct BuildSegmentsAdmissionMemo {
   const NativeSlot* slots = nullptr;
   int depth = 0;
@@ -208,6 +219,11 @@ struct BuildSegmentsAdmissionMemo {
   // both provisional and pre-warmup buildSegments().
   std::unordered_map<BuildSegmentsMissingShapeKey, std::string,
                      BuildSegmentsMissingShapeKeyHash> missingShapeRejections;
+  // Exact O(N) forward input-shape reachability for the active (slots, externalInputShapeInfos,
+  // liveOutputSlots) snapshot. Shared by Triton mixed-segment placement and delegation lanes
+  // (oneDNN Graph, OpenVINO) so unshaped downstream slots fail fast in O(1) without invoking
+  // describeSlot/dispatchSlot on every slot during provisional or post-prepass place_ms.
+  BuildSegmentsInputShapeReachability inputShapeReachability;
   // Scoped structural memos for Pass-1/Pass-2 admission and slot dispatch across
   // identical slots/layers within a single buildSegments / coloring / precompile pass.
   // Keyed by (4-byte compactPrefix + content descriptor key).
@@ -1061,15 +1077,126 @@ std::string checkIncrementalWorkingSet_(const kernelspec::RowDispatch& d, const 
 // is guaranteed to fail with "has no recorded shape". Rejecting before walking
 // 100+ static-shape constant prefix slots cuts provisional multi-engine admission
 // from ~27 ms to <0.02 ms.
+const BuildSegmentsInputShapeReachability* ensureBuildSegmentsInputShapeReachability_(
+    const NativeSlot* slots, int nSlots, const GraphBackendRequest& request) {
+  if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots || slots == nullptr || nSlots <= 0 ||
+      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+    return nullptr;
+  }
+  auto& reach = gBuildSegmentsMemo.inputShapeReachability;
+  if (reach.valid && reach.nSlots == nSlots &&
+      reach.externalInputShapeInfos == request.externalInputShapeInfos &&
+      reach.numExternalInputShapeInfos == request.numExternalInputShapeInfos &&
+      reach.liveOutputSlots == request.liveOutputSlots &&
+      reach.numLiveOutputSlots == request.numLiveOutputSlots &&
+      reach.slotInputsShaped.size() == static_cast<size_t>(nSlots)) {
+    return &reach;
+  }
+  int maxOutSlot = -1;
+  for (int s = 0; s < nSlots; ++s) {
+    const auto& w = slots[s].wiring;
+    if (w.outputSlotIndices == nullptr) continue;
+    for (int o = 0; o < w.numOutputs; ++o) {
+      if (w.outputSlotIndices[o] > maxOutSlot) maxOutSlot = w.outputSlotIndices[o];
+    }
+  }
+  std::vector<uint8_t> outHasShape(static_cast<size_t>(maxOutSlot + 1), 0);
+  std::vector<int> outProducer(static_cast<size_t>(maxOutSlot + 1), -1);
+  for (int s = 0; s < nSlots; ++s) {
+    const auto& w = slots[s].wiring;
+    if (w.outputSlotIndices == nullptr) continue;
+    for (int o = 0; o < w.numOutputs; ++o) {
+      const int outId = w.outputSlotIndices[o];
+      if (outId >= 0 && outId <= maxOutSlot && s > outProducer[static_cast<size_t>(outId)]) {
+        outProducer[static_cast<size_t>(outId)] = s;
+      }
+    }
+  }
+  if (request.liveOutputSlots != nullptr && request.numLiveOutputSlots > 0) {
+    const int lim = std::min(maxOutSlot + 1, request.numLiveOutputSlots);
+    for (int outId = 0; outId < lim; ++outId) {
+      NDArray* arr = request.liveOutputSlots[outId];
+      if (arr != nullptr && arr->hasValidShapeInfo()) {
+        outHasShape[static_cast<size_t>(outId)] = 1;
+      }
+    }
+  }
+  reach.slotInputsShaped.assign(static_cast<size_t>(nSlots), 0);
+  reach.slotFirstUnshapedInput.assign(static_cast<size_t>(nSlots), {-1, 0});
+  for (int s = 0; s < nSlots; ++s) {
+    const NativeSlot& sl = slots[s];
+    bool allIn = true;
+    int badIn = -1;
+    int badSrc = 0;
+    for (int i = 0; i < sl.wiring.numInputs; ++i) {
+      const int src = sl.wiring.inputSourceIndices != nullptr ? sl.wiring.inputSourceIndices[i] : 0;
+      bool shaped = false;
+      if (src < 0) {
+        const int extIdx = -(src + 1);
+        shaped = request.externalInputShapeInfos != nullptr && extIdx >= 0 &&
+                 extIdx < request.numExternalInputShapeInfos &&
+                 request.externalInputShapeInfos[extIdx] != nullptr;
+      } else if (request.liveOutputSlots != nullptr && src < request.numLiveOutputSlots &&
+                 request.liveOutputSlots[src] != nullptr && request.liveOutputSlots[src]->hasValidShapeInfo()) {
+        shaped = true;
+      } else if (src <= maxOutSlot) {
+        // Sound over-approximation for non-topological/loop back-edges: if any producer has
+        // index >= s, treat as shaped so we never falsely skip a slot whose shape resolves.
+        shaped = outHasShape[static_cast<size_t>(src)] != 0 || outProducer[static_cast<size_t>(src)] >= s;
+      }
+      if (!shaped) {
+        allIn = false;
+        badIn = i;
+        badSrc = src;
+        break;
+      }
+    }
+    reach.slotInputsShaped[static_cast<size_t>(s)] = allIn ? 1 : 0;
+    reach.slotFirstUnshapedInput[static_cast<size_t>(s)] = {badIn, badSrc};
+    if (sl.wiring.outputSlotIndices != nullptr) {
+      const bool hasStaticAll =
+          sl.shapeCache.staticOutputShapeInfos.size() >= static_cast<size_t>(sl.wiring.numOutputs);
+      const bool canInfer = allIn && sl.ident.op != nullptr && !sl.hasValueDependentShape();
+      for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+        const int outId = sl.wiring.outputSlotIndices[o];
+        if (outId < 0 || outId > maxOutSlot || outHasShape[static_cast<size_t>(outId)] != 0) continue;
+        const bool hasCached = static_cast<size_t>(o) < sl.shapeCache.cachedOutputShapes.size() &&
+                               sl.shapeCache.cachedOutputShapes[static_cast<size_t>(o)] != nullptr;
+        const bool hasStatic = hasStaticAll && !sl.shapeCache.staticOutputShapeInfos[static_cast<size_t>(o)].empty();
+        if (hasCached || hasStatic || canInfer) outHasShape[static_cast<size_t>(outId)] = 1;
+      }
+    }
+  }
+  reach.nSlots = nSlots;
+  reach.externalInputShapeInfos = request.externalInputShapeInfos;
+  reach.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+  reach.liveOutputSlots = request.liveOutputSlots;
+  reach.numLiveOutputSlots = request.numLiveOutputSlots;
+  reach.valid = true;
+  return &reach;
+}
+
 std::string firstUnrecordedExternalInputRejection(const GraphBackendRequest& request,
                                                   const kernelspec::DeviceProfile& device,
                                                   const NativeSlot* slots, int first, int end,
                                                   int& outRejectSlot) {
   outRejectSlot = -1;
+  const int nSlots = request.totalSlots > 0 ? request.totalSlots : (end + 1);
+  const BuildSegmentsInputShapeReachability* reach =
+      ensureBuildSegmentsInputShapeReachability_(slots, nSlots, request);
   for (int s = first; s <= end; ++s) {
     if (slots[s].targetDeviceId >= 0 && slots[s].targetDeviceId != device.ordinal) {
       outRejectSlot = s;
       return "slot " + std::to_string(s) + " is placed on another device";
+    }
+    if (reach != nullptr && static_cast<size_t>(s) < reach->slotInputsShaped.size()) {
+      if (!reach->slotInputsShaped[static_cast<size_t>(s)]) {
+        const auto bad = reach->slotFirstUnshapedInput[static_cast<size_t>(s)];
+        outRejectSlot = s;
+        return "slot " + std::to_string(s) + ": input " + std::to_string(bad.first) + " (source " +
+               std::to_string(bad.second) + ") has no recorded shape";
+      }
+      continue;
     }
     const auto& w = slots[s].wiring;
     if (w.inputSourceIndices == nullptr) continue;
@@ -2202,6 +2329,16 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
     if (gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
         request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty()) {
+      if (!request.explicitSegmentOverride && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
+        const BuildSegmentsInputShapeReachability* reach =
+            ensureBuildSegmentsInputShapeReachability_(slots, total, request);
+        if (reach != nullptr && static_cast<size_t>(slotIndex) < reach->slotInputsShaped.size() &&
+            !reach->slotInputsShaped[static_cast<size_t>(slotIndex)]) {
+          const auto bad = reach->slotFirstUnshapedInput[static_cast<size_t>(slotIndex)];
+          return "input " + std::to_string(bad.first) + " (source " + std::to_string(bad.second) +
+                 ") has no recorded shape";
+        }
+      }
       const bool slotHasLive = slotHasAnyLiveOutputSlot_(
           slots, slotIndex, total, request.liveOutputSlots, request.numLiveOutputSlots);
       GraphBackendRequest normalizedReq = request;
@@ -2306,7 +2443,7 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
         try {
           const ErrorContextProbeGuard callerError;
           const int firstToCheck = st.lastValidatedEnd < start ? start : (st.lastValidatedEnd + 1);
-          if (end > firstToCheck && !request.explicitSegmentOverride &&
+          if (end >= firstToCheck && !request.explicitSegmentOverride &&
               !kernelspec::kernelSpecCensusAbsorbsDefect()) {
             int missingSlot = -1;
             const std::string missingWhy =
@@ -2316,6 +2453,9 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
               st.rejection = missingWhy;
               return st.rejection;
             }
+          }
+          if (end > firstToCheck && !request.explicitSegmentOverride &&
+              !kernelspec::kernelSpecCensusAbsorbsDefect()) {
             bool witnessNeedsProbe = false;
             const int witness = findRejectWitnessCandidate(slots, engine, firstToCheck, end, witnessNeedsProbe);
             if (witness >= firstToCheck && witness <= end) {
@@ -2835,6 +2975,7 @@ void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots) {
     gBuildSegmentsMemo.recordedBackendNames.clear();
     gBuildSegmentsMemo.describedSlots.clear();
     gBuildSegmentsMemo.missingShapeRejections.clear();
+    gBuildSegmentsMemo.inputShapeReachability.valid = false;
     gBuildSegmentsMemo.pass1StructuralEntries.clear();
     gBuildSegmentsMemo.probeStructuralEntries.clear();
     gBuildSegmentsMemo.dispatchStructuralEntries.clear();
@@ -2859,6 +3000,7 @@ void endBuildSegmentsAdmissionMemo() {
       gBuildSegmentsMemo.recordedBackendNames.clear();
       gBuildSegmentsMemo.describedSlots.clear();
       gBuildSegmentsMemo.missingShapeRejections.clear();
+      gBuildSegmentsMemo.inputShapeReachability.valid = false;
       gBuildSegmentsMemo.pass1StructuralEntries.clear();
       gBuildSegmentsMemo.probeStructuralEntries.clear();
       gBuildSegmentsMemo.dispatchStructuralEntries.clear();
@@ -2876,6 +3018,7 @@ void resetBuildSegmentsLiveMemoEntries() {
     gBuildSegmentsMemo.mixedRanges.clear();
     gBuildSegmentsMemo.describedSlots.clear();
     gBuildSegmentsMemo.missingShapeRejections.clear();
+    gBuildSegmentsMemo.inputShapeReachability.valid = false;
     ++gBuildSegmentsMemo.epoch;
     // Preserve probeStructuralEntries (content-keyed on exact live SlotDescriptor),
     // deviceProfiles / prefixDefs / recordedBackendNames, and producerByOutSlot.
@@ -2884,6 +3027,21 @@ void resetBuildSegmentsLiveMemoEntries() {
 }
 
 uint64_t buildSegmentsAdmissionMemoEpoch() { return gBuildSegmentsMemo.epoch; }
+
+bool lookupBuildSegmentsInputShapeReachability(const NativeSlot* slots, const GraphBackendRequest& request,
+                                               int minSlots, const std::vector<uint8_t>*& slotInputsShapedOut,
+                                               const std::vector<std::pair<int, int>>*& slotFirstUnshapedInputOut) {
+  slotInputsShapedOut = nullptr;
+  slotFirstUnshapedInputOut = nullptr;
+  if (request.explicitSegmentOverride || kernelspec::kernelSpecCensusAbsorbsDefect()) return false;
+  const int nSlots = request.totalSlots > 0 ? request.totalSlots : minSlots;
+  const BuildSegmentsInputShapeReachability* reach =
+      ensureBuildSegmentsInputShapeReachability_(slots, nSlots, request);
+  if (reach == nullptr) return false;
+  slotInputsShapedOut = &reach->slotInputsShaped;
+  slotFirstUnshapedInputOut = &reach->slotFirstUnshapedInput;
+  return true;
+}
 
 const kernelspec::DeviceProfile* resolveBuildSegmentsDeviceProfile(const NativeSlot* slots, const char* engine,
                                                                    int slotDeviceId, std::string& errorOut,

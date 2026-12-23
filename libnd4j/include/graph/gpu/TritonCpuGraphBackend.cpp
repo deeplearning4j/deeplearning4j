@@ -1852,6 +1852,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     std::vector<CompiledStage> stages;  // TENSOR slotIndex = canonical ID; SCRATCH scratchIndex = relative
     std::vector<size_t> scratchBytes;
     std::vector<size_t> launchOrder;
+    int compactionTotalScratchRel = -1;
+    size_t compactionTotalByteOffset = 0;
   };
   static std::mutex rangeTemplateCacheMtx;
   static uint64_t rangeTemplateCacheEpoch = 0;
@@ -1866,7 +1868,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     }
   }
   static const std::string kTmplDiskCompilerVersion =
-      sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt3";
+      sd::mlir_runtime::strictFusionCompilerVersion() + ":" + LIBND4J_TRITON_LOWERING_ABI + ":rt4";
   static const std::string kTmplDiskTargetArch = sd::mlir_runtime::hostStrictFusionArchKey();
   const std::string cachedDeviceProfileKey = device.profileKey();
   auto buildRangeTemplateKey = [&](const TritonCompileRange& range,
@@ -1938,7 +1940,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       if (m.randomDrawCount != 0 ||
           m.movementOverride != nullptr ||
           (m.programSpec != nullptr && m.programSpec != m.row) ||
-          m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE)
+          (m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE && range.members.size() != 1))
         return false;
       for (size_t rs = 0; rs < m.runtimeState.size(); ++rs) {
         if (kernelspec::runtimeStateContent(m, rs) != kernelspec::RuntimeStateContent::SHAPE_TABLE)
@@ -1960,6 +1962,61 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         appendPod(m.row->descriptorHash);
         appendPod(m.row->legacyFamily);
         appendPod(m.row->legacyOpNum);
+      }
+      appendPod(m.compaction.kind);
+      if (m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+        const auto& c = m.compaction;
+        appendPod(c.rank);
+        const size_t nCondSh = c.conditionShape.size();
+        appendPod(nCondSh);
+        if (nCondSh > 0) appendBytes(c.conditionShape.data(), nCondSh * sizeof(LongType));
+        appendPod(c.conditionLength);
+        appendPod(c.coordinateBound);
+        appendPod(c.coordinateMatrixLength);
+        appendPod(c.fitsInt32Carrier);
+        appendPod(c.coordinateType);
+        auto appendShapeList = [&](const std::vector<std::vector<LongType>>& shapes) {
+          const size_t n = shapes.size();
+          appendPod(n);
+          for (const auto& sh : shapes) {
+            const size_t mLen = sh.size();
+            appendPod(mLen);
+            if (mLen > 0) appendBytes(sh.data(), mLen * sizeof(LongType));
+          }
+        };
+        appendShapeList(c.inputShapes);
+        appendShapeList(c.outputShapes);
+        const size_t nInLen = c.inputLengths.size();
+        appendPod(nInLen);
+        if (nInLen > 0) appendBytes(c.inputLengths.data(), nInLen * sizeof(LongType));
+        const size_t nOutLen = c.outputLengths.size();
+        appendPod(nOutLen);
+        if (nOutLen > 0) appendBytes(c.outputLengths.data(), nOutLen * sizeof(LongType));
+        const size_t nInDt = c.inputTypes.size();
+        appendPod(nInDt);
+        if (nInDt > 0) appendBytes(c.inputTypes.data(), nInDt * sizeof(DataType));
+        const size_t nOutDt = c.outputTypes.size();
+        appendPod(nOutDt);
+        if (nOutDt > 0) appendBytes(c.outputTypes.data(), nOutDt * sizeof(DataType));
+        appendPod(c.replacement);
+        appendPod(c.rowSelection);
+        appendPod(c.broadcastSelection);
+        appendPod(c.scalarReplacement);
+        appendPod(c.countOnly);
+        appendPod(c.k);
+        appendPod(c.nmsVariant);
+        appendPod(c.nmsMaxOut);
+        appendDouble(c.nmsOverlapThreshold);
+        appendDouble(c.nmsScoreThreshold);
+        appendPod(c.nmsMaxOutFromInput);
+        appendPod(c.nmsOverlapFromInput);
+        appendPod(c.nmsScoreFromInput);
+        const size_t nDd = c.outputIsDataDependentLength.size();
+        appendPod(nDd);
+        for (bool dd : c.outputIsDataDependentLength) {
+          const uint8_t b = dd ? 1u : 0u;
+          appendPod(b);
+        }
       }
       const size_t nShifted = m.shiftedReads.size();
       appendPod(nShifted);
@@ -2183,6 +2240,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     std::vector<size_t> launchOrder;
     TritonStagedDispatch staged;
     bool hitTemplate = false;
+    int compactionTotalScratchRel = -1;
+    size_t compactionTotalByteOffset = 0;
 
     if (templateEligible) {
       std::shared_ptr<const RangeTemplateEntry> cachedPtr;
@@ -2199,7 +2258,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
         tmplReq.engine = "triton-cpu";
         tmplReq.compilerVersion = kTmplDiskCompilerVersion;
         tmplReq.targetArch = kTmplDiskTargetArch;
-        tmplReq.options = {"kind=range_template_v1", "opt=2"};
+        tmplReq.options = {"kind=range_template_v2", "opt=2"};
         tmplReq.source = &templateKey;
         std::vector<char> tmplBlob;
         const auto tDisk0 = profileObtain ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2217,11 +2276,18 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
           uint32_t nScratch = 0;
           uint32_t nOrder = 0;
           uint32_t nStages = 0;
-          bool ok = readPod(magic) && readPod(ver) && magic == 0x54524354u && ver == 1u &&
+          int32_t compScratchRel = -1;
+          uint64_t compByteOff = 0;
+          bool ok = readPod(magic) && readPod(ver) && magic == 0x54524354u && ver == 2u &&
                     readPod(nScratch) && readPod(nOrder) && readPod(nStages) &&
-                    nScratch <= 1024u && nOrder <= 1024u && nStages > 0u && nStages <= 256u;
+                    readPod(compScratchRel) && readPod(compByteOff) &&
+                    nScratch <= 1024u && nOrder <= 1024u && nStages > 0u && nStages <= 256u &&
+                    (compScratchRel == -1 ||
+                     (compScratchRel >= 0 && static_cast<uint32_t>(compScratchRel) < nScratch));
           auto loadedTmpl = std::make_shared<RangeTemplateEntry>();
           if (ok) {
+            loadedTmpl->compactionTotalScratchRel = static_cast<int>(compScratchRel);
+            loadedTmpl->compactionTotalByteOffset = static_cast<size_t>(compByteOff);
             loadedTmpl->scratchBytes.resize(nScratch);
             for (uint32_t i = 0; ok && i < nScratch; ++i) {
               uint64_t sb = 0;
@@ -2316,6 +2382,8 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
       if (hitTemplate) {
         scratchBytes = cachedPtr->scratchBytes;
         launchOrder = cachedPtr->launchOrder;
+        compactionTotalScratchRel = cachedPtr->compactionTotalScratchRel;
+        compactionTotalByteOffset = cachedPtr->compactionTotalByteOffset;
         compiledStages.reserve(cachedPtr->stages.size());
         for (const CompiledStage& srcStage : cachedPtr->stages) {
           CompiledStage inst = srcStage;
@@ -2456,10 +2524,23 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
                            true);
       }
       launchOrder = staged.launchOrder;
+      if (range.members.size() == 1 &&
+          range.members.front().compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+        const kernelspec::CompactionTotalScratch total =
+            kernelspec::compactionTotalScratch(range.members.front().compaction);
+        if (total.valid && total.buffer >= 0 && static_cast<size_t>(total.buffer) < staged.scratch.size()) {
+          compactionTotalScratchRel = total.buffer;
+          compactionTotalByteOffset =
+              static_cast<size_t>(total.element) *
+              DataTypeUtils::sizeOfElement(staged.scratch[static_cast<size_t>(total.buffer)].type);
+        }
+      }
       if (canCacheTemplate && !launchOrder.empty()) {
         auto tmpl = std::make_shared<RangeTemplateEntry>();
         tmpl->scratchBytes = scratchBytes;
         tmpl->launchOrder = launchOrder;
+        tmpl->compactionTotalScratchRel = compactionTotalScratchRel;
+        tmpl->compactionTotalByteOffset = compactionTotalByteOffset;
         tmpl->stages.reserve(compiledStages.size());
         bool mapOk = true;
         for (const CompiledStage& cs : compiledStages) {
@@ -2509,15 +2590,19 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
             };
             auto writePod = [&](const auto& v) { writeBytes(&v, sizeof(v)); };
             const uint32_t magic = 0x54524354u;
-            const uint32_t ver = 1u;
+            const uint32_t ver = 2u;
             const uint32_t nScratch = static_cast<uint32_t>(tmpl->scratchBytes.size());
             const uint32_t nOrder = static_cast<uint32_t>(tmpl->launchOrder.size());
             const uint32_t nStages = static_cast<uint32_t>(tmpl->stages.size());
+            const int32_t compScratchRel = static_cast<int32_t>(tmpl->compactionTotalScratchRel);
+            const uint64_t compByteOff = static_cast<uint64_t>(tmpl->compactionTotalByteOffset);
             writePod(magic);
             writePod(ver);
             writePod(nScratch);
             writePod(nOrder);
             writePod(nStages);
+            writePod(compScratchRel);
+            writePod(compByteOff);
             for (size_t sb : tmpl->scratchBytes) {
               const uint64_t sb64 = static_cast<uint64_t>(sb);
               writePod(sb64);
@@ -2573,7 +2658,7 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
             tmplReq.engine = "triton-cpu";
             tmplReq.compilerVersion = kTmplDiskCompilerVersion;
             tmplReq.targetArch = kTmplDiskTargetArch;
-            tmplReq.options = {"kind=range_template_v1", "opt=2"};
+            tmplReq.options = {"kind=range_template_v2", "opt=2"};
             tmplReq.source = &templateKey;
             JitArtifactDiskCache::store(tmplReq, tmplBlob);
           }
@@ -2626,16 +2711,9 @@ std::shared_ptr<const TritonCpuGraphBackend::CompiledSegment> TritonCpuGraphBack
     // single-member range and this step's one slot owns the count. The index is
     // the segment-wide scratch index (this range's scratch starts at
     // scratchBase) and the offset is in bytes of that buffer's element type.
-    if (!hitTemplate && range.members.size() == 1 &&
-        range.members.front().compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
-      const kernelspec::CompactionTotalScratch total =
-          kernelspec::compactionTotalScratch(range.members.front().compaction);
-      if (total.valid && total.buffer >= 0 && static_cast<size_t>(total.buffer) < staged.scratch.size()) {
-        compiledStep.compactionTotalScratch = scratchBase + total.buffer;
-        compiledStep.compactionTotalByteOffset =
-            static_cast<size_t>(total.element) *
-            DataTypeUtils::sizeOfElement(staged.scratch[static_cast<size_t>(total.buffer)].type);
-      }
+    if (compactionTotalScratchRel >= 0) {
+      compiledStep.compactionTotalScratch = scratchBase + compactionTotalScratchRel;
+      compiledStep.compactionTotalByteOffset = compactionTotalByteOffset;
     }
     for (auto& m : range.members) {
       appendEvidenceMemberUnique(std::move(m));

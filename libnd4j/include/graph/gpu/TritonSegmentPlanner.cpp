@@ -199,6 +199,9 @@ struct DispatchShapeMemoGuard {
 }  // namespace
 
 uint64_t buildSegmentsAdmissionMemoEpoch();
+bool lookupBuildSegmentsInputShapeReachability(const NativeSlot* slots, const GraphBackendRequest& request,
+                                               int minSlots, const std::vector<uint8_t>*& slotInputsShapedOut,
+                                               const std::vector<std::pair<int, int>>*& slotFirstUnshapedInputOut);
 const kernelspec::DeviceProfile* resolveBuildSegmentsDeviceProfile(const NativeSlot* slots, const char* engine,
                                                                    int slotDeviceId, std::string& errorOut,
                                                                    const std::string** profileKeyOut);
@@ -1319,31 +1322,23 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
              "] (first: " + firstRejection + ")";
     }
   }
-  // Provisional fast-path: when neither externalInputShapeInfos nor liveOutputSlots
-  // are available, any slot that depends directly or transitively on an external input
-  // (and has no cached/static output shapes) is guaranteed to fail describeSlot with
-  // "has no recorded shape". Precompute shape reachability once per (slots, nSlots, epoch)
-  // in O(N) (~5 us) instead of re-allocating and re-scanning all N slots on every range.
-  struct ProvisionalReachabilityCache {
-    const NativeSlot* slots = nullptr;
-    int nSlots = 0;
-    uint64_t epoch = 0;
-    std::vector<uint8_t> slotInputsShaped;
-    std::vector<std::pair<int, int>> slotFirstUnshapedInput;
-  };
-  static thread_local ProvisionalReachabilityCache tl_provReach;
+  // Exact O(N) input-shape reachability fast-path: any slot whose inputs cannot resolve
+  // a shape from (externalInputShapeInfos, liveOutputSlots, cachedOutputShapes,
+  // staticOutputShapeInfos, or non-value-dependent shape inference) is guaranteed to fail
+  // describeSlot with "has no recorded shape". Reuses the shared buildSegments memo table
+  // across Triton, oneDNN Graph, and OpenVINO for both provisional=1 and post-prepass
+  // provisional=0 builds (cutting place_ms on Kokoro/Piper from 30-71 ms to <1 ms).
   const std::vector<uint8_t>* slotInputsShapedPtr = nullptr;
   const std::vector<std::pair<int, int>>* slotFirstUnshapedInputPtr = nullptr;
   std::vector<uint8_t> localSlotInputsShaped;
   std::vector<std::pair<int, int>> localSlotFirstUnshapedInput;
-  if (request.externalInputShapeInfos == nullptr && request.liveOutputSlots == nullptr && end > start) {
+  if (end > start) {
     const int nSlots = request.totalSlots > 0 ? request.totalSlots : (end + 1);
-    const uint64_t memoEpoch = memoActive ? buildSegmentsAdmissionMemoEpoch() : 0;
-    const bool useTlCache = memoActive && memoEpoch != 0;
-    const bool cacheHit = useTlCache && tl_provReach.slots == slots && tl_provReach.nSlots == nSlots &&
-                          tl_provReach.epoch == memoEpoch &&
-                          tl_provReach.slotInputsShaped.size() == static_cast<size_t>(nSlots);
-    if (!cacheHit) {
+    const bool sharedHit =
+        memoActive &&
+        lookupBuildSegmentsInputShapeReachability(slots, request, nSlots, slotInputsShapedPtr,
+                                                  slotFirstUnshapedInputPtr);
+    if (!sharedHit && request.externalInputShapeInfos == nullptr && request.liveOutputSlots == nullptr) {
       int maxOutSlot = -1;
       for (int s = 0; s < nSlots; ++s) {
         const auto& w = slots[s].wiring;
@@ -1353,10 +1348,8 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
         }
       }
       std::vector<uint8_t> outHasShape(static_cast<size_t>(maxOutSlot + 1), 0);
-      auto& shapedVec = useTlCache ? tl_provReach.slotInputsShaped : localSlotInputsShaped;
-      auto& firstUnshapedVec = useTlCache ? tl_provReach.slotFirstUnshapedInput : localSlotFirstUnshapedInput;
-      shapedVec.assign(static_cast<size_t>(nSlots), 0);
-      firstUnshapedVec.assign(static_cast<size_t>(nSlots), {-1, 0});
+      localSlotInputsShaped.assign(static_cast<size_t>(nSlots), 0);
+      localSlotFirstUnshapedInput.assign(static_cast<size_t>(nSlots), {-1, 0});
       for (int s = 0; s < nSlots; ++s) {
         const NativeSlot& sl = slots[s];
         bool allIn = true;
@@ -1371,8 +1364,8 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
             break;
           }
         }
-        shapedVec[static_cast<size_t>(s)] = allIn ? 1 : 0;
-        firstUnshapedVec[static_cast<size_t>(s)] = {badIn, badSrc};
+        localSlotInputsShaped[static_cast<size_t>(s)] = allIn ? 1 : 0;
+        localSlotFirstUnshapedInput[static_cast<size_t>(s)] = {badIn, badSrc};
         if (sl.wiring.outputSlotIndices != nullptr) {
           const bool hasStaticAll =
               sl.shapeCache.staticOutputShapeInfos.size() >= static_cast<size_t>(sl.wiring.numOutputs);
@@ -1387,14 +1380,9 @@ std::string tritonMixedSegmentRejection(GraphBackend& backend, const GraphBacken
           }
         }
       }
-      if (useTlCache) {
-        tl_provReach.slots = slots;
-        tl_provReach.nSlots = nSlots;
-        tl_provReach.epoch = memoEpoch;
-      }
+      slotInputsShapedPtr = &localSlotInputsShaped;
+      slotFirstUnshapedInputPtr = &localSlotFirstUnshapedInput;
     }
-    slotInputsShapedPtr = useTlCache ? &tl_provReach.slotInputsShaped : &localSlotInputsShaped;
-    slotFirstUnshapedInputPtr = useTlCache ? &tl_provReach.slotFirstUnshapedInput : &localSlotFirstUnshapedInput;
   }
   DispatchShapeMemoGuard shapeMemoGuard(slots, request.totalSlots);
   for (int s = checkFrom; s <= end; ++s) {
