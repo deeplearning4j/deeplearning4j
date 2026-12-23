@@ -3282,6 +3282,17 @@ function(setup_triton)
                 -DLLVM_ENABLE_LIBXML2=OFF
                 -DLLVM_ENABLE_CURL=OFF
                 -DLLVM_ENABLE_TERMINFO=OFF)
+            if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Android")
+                # Android Vulkan cross-builds static MLIR-to-SPIR-V archives only;
+                # host tablegen runs in triton_llvm_host_tools_external. Target CLI
+                # binaries and loadable pass plugins (e.g. BugpointPasses.so) cannot
+                # run on the host and fail Bionic's -Wl,--no-undefined without libLLVM.so.
+                list(APPEND TRITON_LLVM_CMAKE_ARGS
+                    -DLLVM_BUILD_TOOLS=OFF
+                    -DLLVM_ENABLE_PLUGINS=OFF
+                    -DMLIR_BUILD_MLIR_C_DYLIB=OFF
+                    -DMLIR_ENABLE_SPIRV_CPU_RUNNER=OFF)
+            endif()
         # MSVC-specific flags for LLVM build
         elseif(MSVC)
             list(APPEND TRITON_LLVM_CMAKE_ARGS
