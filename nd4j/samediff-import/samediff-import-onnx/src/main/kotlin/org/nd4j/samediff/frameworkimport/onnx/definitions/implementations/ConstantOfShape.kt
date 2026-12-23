@@ -53,7 +53,7 @@ class ConstantOfShape : PreImportHook  {
         dynamicVariables: Map<String, GeneratedMessageV3>
     ): Map<String, List<SDVariable>> {
         val outputVarName = outputNames[0]
-        var outputVar: SDVariable? = null
+        var outputVar: SDVariable
         val inputShape = sd.getVariable(op.inputsToOp[0])
 
         // Fast path: ConstantOfShape(Shape(x), value) is semantically zeros_like/ones_like/full_like(x).
@@ -73,29 +73,30 @@ class ConstantOfShape : PreImportHook  {
             (srcDtype.isFPType || srcDtype.isIntType || srcDtype == DataType.BOOL)
 
         if (canUseLikeOp) {
+            val srcVar = shapeSourceVar!!
             val firstVal = attributes["value"] as? INDArray
             val targetDtype = firstVal?.dataType() ?: DataType.FLOAT
             val firstValue = firstVal?.getDouble(0) ?: 0.0
             outputVar = when {
                 firstValue == 0.0 -> {
                     if (srcDtype == targetDtype) {
-                        sd.zerosLike(outputVarName, shapeSourceVar!!)
+                        sd.zerosLike(outputVarName, srcVar)
                     } else {
-                        sd.zerosLike("${outputVarName}_z", shapeSourceVar!!).castTo(outputVarName, targetDtype)
+                        sd.zerosLike("${outputVarName}_z", srcVar).castTo(outputVarName, targetDtype)
                     }
                 }
                 firstValue == 1.0 || targetDtype == DataType.BOOL -> {
                     if (srcDtype == targetDtype) {
-                        sd.onesLike(outputVarName, shapeSourceVar!!)
+                        sd.onesLike(outputVarName, srcVar)
                     } else {
-                        sd.onesLike("${outputVarName}_o", shapeSourceVar!!).castTo(outputVarName, targetDtype)
+                        sd.onesLike("${outputVarName}_o", srcVar).castTo(outputVarName, targetDtype)
                     }
                 }
                 else -> {
                     val zeros = if (srcDtype == targetDtype) {
-                        sd.zerosLike("${outputVarName}_z", shapeSourceVar!!)
+                        sd.zerosLike("${outputVarName}_z", srcVar)
                     } else {
-                        sd.zerosLike("${outputVarName}_z", shapeSourceVar!!).castTo("${outputVarName}_zc", targetDtype)
+                        sd.zerosLike("${outputVarName}_z", srcVar).castTo("${outputVarName}_zc", targetDtype)
                     }
                     val scalarArr = if (targetDtype.isIntType && firstVal != null) {
                         Nd4j.scalar(targetDtype, firstVal.getLong(0))

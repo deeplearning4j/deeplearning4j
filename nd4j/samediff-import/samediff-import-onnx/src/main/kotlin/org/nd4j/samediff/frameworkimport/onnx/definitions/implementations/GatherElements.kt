@@ -91,13 +91,17 @@ class GatherElements : PreImportHook {
             sd.constant("${opName}_axis_const", axis)
         }
 
-        // ONNX: index i < 0 addresses i + data.shape[axis] (valid range [-dim, dim-1]). The native
-        // kernels never wrap negatives, so wrap here: idx' = idx + (idx < 0) * dim.
-        val axisDim = sd.gather("${opName}_axis_dim", dataShape, axisIndex, 0)
-        val isNegative = sd.castTo("${opName}_idx_negative",
-            sd.lt("${opName}_idx_lt_zero", indices, 0.0), DataType.INT64)
-        val wrapped = indices.add("${opName}_idx_wrapped",
-            isNegative.mul("${opName}_idx_offset", axisDim))
+        // ONNX: index i < 0 addresses i + data.shape[axis] (valid range [-dim, dim-1]). When
+        // indices are provably non-negative, skip the 5-op runtime negative-wrapping subgraph.
+        val wrapped = if (isProvablyNonNegative(sd, indices)) {
+            indices
+        } else {
+            val axisDim = sd.gather("${opName}_axis_dim", dataShape, axisIndex, 0)
+            val isNegative = sd.castTo("${opName}_idx_negative",
+                sd.lt("${opName}_idx_lt_zero", indices, 0.0), DataType.INT64)
+            indices.add("${opName}_idx_wrapped",
+                isNegative.mul("${opName}_idx_offset", axisDim))
+        }
         val flatIdx = sd.reshape("${opName}_idx_flat", wrapped, -1L)
 
         // output[p] = data[coords(p) with coordinate `axis` replaced by idx'(p)], where coords(p) is
@@ -133,12 +137,10 @@ class GatherElements : PreImportHook {
 
     /**
      * Row-major (C-order) strides of a shape vector: stride[k] = prod(shape[k+1..r-1]), the
-     * exclusive reverse cumulative product. The cumprod runs in DOUBLE (exact for any addressable
-     * size) and is cast back to INT64.
+     * exclusive reverse cumulative product. Native cumprod supports INT64 directly across CPU,
+     * CUDA, and Vulkan, avoiding DOUBLE casts and software-emulated FP64 on V3D/mobile GPUs.
      */
     private fun rowMajorStrides(sd: SameDiff, prefix: String, shape: SDVariable): SDVariable {
-        val shapeF64 = sd.castTo("${prefix}_shape_f64", shape, DataType.DOUBLE)
-        val stridesF64 = sd.cumprod("${prefix}_strides_f64", shapeF64, true, true, 0L)
-        return sd.castTo("${prefix}_strides", stridesF64, DataType.INT64)
+        return sd.cumprod("${prefix}_strides", shape, true, true, 0L)
     }
 }

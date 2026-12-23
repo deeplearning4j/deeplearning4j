@@ -127,12 +127,8 @@ class GatherND : PreImportHook {
             isNegative.mul("${opName}_idx_offset", indexedDims))
 
         // Row-major (C-order) strides over the indexed dims: stride[k] = prod(dims[k+1..Q-1]),
-        // i.e. the exclusive reverse cumulative product. Linear offset = sum_k c'_k * stride[k].
-        // The cumprod runs in DOUBLE (exact for any addressable size) and is cast back to INT64.
-        val strides = sd.castTo("${opName}_strides",
-            sd.cumprod("${opName}_strides_f64",
-                sd.castTo("${opName}_indexed_dims_f64", indexedDims, DataType.DOUBLE), true, true, 0L),
-            DataType.INT64)
+        // i.e. the exclusive reverse cumulative product directly in INT64 (no DOUBLE cast/soft-FP64).
+        val strides = sd.cumprod("${opName}_strides", indexedDims, true, true, 0L)
         val localLinear = sd.sum("${opName}_local_linear",
             wrapped.mul("${opName}_idx_weighted", strides), -1L)
 
