@@ -195,6 +195,45 @@ public class KvPrefixBlockPool implements AutoCloseable {
     /** Lock for all pool state. */
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
+    /** Optional L3 content-addressed disk chunk store (survives restarts and VRAM evictions). */
+    private volatile KvChunkDiskStore diskStore;
+
+    /** Result of querying both VRAM and optional L3 disk store for the longest valid prefix match. */
+    public static final class BestPrefixMatch {
+        public static final BestPrefixMatch NONE = new BestPrefixMatch(0, false, false, null);
+
+        @Getter private final int matchedTokenCount;
+        @Getter private final boolean fromDisk;
+        @Getter private final boolean hasRecurrentSnapshot;
+        final KvChunkDiskStore.DiskMatch diskMatch;
+
+        BestPrefixMatch(int matchedTokenCount, boolean fromDisk, boolean hasRecurrentSnapshot,
+                        KvChunkDiskStore.DiskMatch diskMatch) {
+            this.matchedTokenCount = matchedTokenCount;
+            this.fromDisk = fromDisk;
+            this.hasRecurrentSnapshot = hasRecurrentSnapshot;
+            this.diskMatch = diskMatch;
+        }
+
+        public boolean hasMatch() {
+            return matchedTokenCount > 0;
+        }
+    }
+
+    /**
+     * Attach an L3 content-addressed disk chunk store to this pool.
+     */
+    public void attachDiskStore(KvChunkDiskStore diskStore) {
+        this.diskStore = diskStore;
+    }
+
+    /**
+     * Return the attached L3 disk chunk store, or {@code null} when disk persistence is disabled.
+     */
+    public KvChunkDiskStore getDiskStore() {
+        return diskStore;
+    }
+
     /**
      * Default block size: 16 tokens. Matches fine-grained hit rates for typical
      * system prompts while keeping per-block overhead manageable.
@@ -321,14 +360,117 @@ public class KvPrefixBlockPool implements AutoCloseable {
      *                         matching the iteration order of staticKvBuffers)
      * @return number of tokens successfully restored from cache (0 if no hit)
      */
+    /**
+     * Query both the in-VRAM radix cache and the optional L3 disk chunk store for the longest
+     * mathematically valid prefix match (respecting SWA and recurrent-state invariants).
+     * Ties prefer VRAM to avoid disk I/O.
+     */
+    public BestPrefixMatch lookupBestPrefix(int[] tokenIds, boolean requireRecurrent) {
+        if (tokenIds == null || tokenIds.length < blockSize) {
+            return BestPrefixMatch.NONE;
+        }
+        PrefixLookupResult vramLookup = radixCache.lookup(tokenIds);
+        int vramMatched = 0;
+        boolean vramHasRecurrent = false;
+        if (vramLookup.hasMatch() && vramLookup.getMatchedTokenCount() > 0) {
+            int candidate = vramLookup.getMatchedTokenCount();
+            if (!requireRecurrent || getRecurrentSnapshot(candidate) != null) {
+                vramMatched = candidate;
+                vramHasRecurrent = requireRecurrent;
+            }
+        }
+
+        KvChunkDiskStore disk = this.diskStore;
+        KvChunkDiskStore.DiskMatch diskMatch = disk != null
+                ? disk.lookupLongestMatch(tokenIds, requireRecurrent)
+                : KvChunkDiskStore.DiskMatch.NONE;
+        int diskMatched = diskMatch.hasMatch() ? diskMatch.getMatchedTokenCount() : 0;
+
+        totalLookups.incrementAndGet();
+        if (vramMatched >= diskMatched && vramMatched > 0) {
+            totalHits.incrementAndGet();
+            totalHitTokens.addAndGet(vramMatched);
+            return new BestPrefixMatch(vramMatched, false, vramHasRecurrent, null);
+        }
+        if (diskMatched > 0) {
+            totalHits.incrementAndGet();
+            totalHitTokens.addAndGet(diskMatched);
+            return new BestPrefixMatch(diskMatched, true, diskMatch.isHasRecurrentState(), diskMatch);
+        }
+        return BestPrefixMatch.NONE;
+    }
+
+    /**
+     * Restore the best matched prefix (from VRAM or L3 disk store) directly into
+     * {@code staticKvBuffers} and optional {@code recurrentOut}.
+     *
+     * @return number of tokens restored (0 if no valid hit or restore failed)
+     */
+    public int restoreBestPrefix(BestPrefixMatch match,
+                                 int[] tokenIds,
+                                 Map<String, INDArray> staticKvBuffers,
+                                 List<String> layerNames,
+                                 Map<String, INDArray> recurrentOut) {
+        if (match == null || !match.hasMatch()) {
+            return 0;
+        }
+        if (match.isFromDisk()) {
+            KvChunkDiskStore disk = this.diskStore;
+            if (disk != null && match.diskMatch != null) {
+                int loaded = disk.loadPrefixChunks(match.diskMatch, staticKvBuffers, layerNames, recurrentOut);
+                if (loaded > 0) {
+                    return loaded;
+                }
+            }
+            // Fall back to VRAM if disk chunk became unavailable/corrupt.
+            int vramRestored = restoreBlocksFromVramOnly(tokenIds, staticKvBuffers, layerNames);
+            if (vramRestored > 0 && recurrentOut != null) {
+                Map<String, INDArray> snap = getRecurrentSnapshot(vramRestored);
+                if (snap != null) {
+                    copyRecurrentSnapshot(snap, recurrentOut);
+                }
+            }
+            return vramRestored;
+        }
+
+        int vramRestored = restoreBlocksFromVramOnly(tokenIds, staticKvBuffers, layerNames);
+        if (vramRestored > 0 && recurrentOut != null) {
+            Map<String, INDArray> snap = getRecurrentSnapshot(vramRestored);
+            if (snap != null) {
+                copyRecurrentSnapshot(snap, recurrentOut);
+            }
+        }
+        return vramRestored;
+    }
+
+    private static void copyRecurrentSnapshot(Map<String, INDArray> snap, Map<String, INDArray> recurrentOut) {
+        for (Map.Entry<String, INDArray> e : snap.entrySet()) {
+            INDArray src = e.getValue();
+            if (src == null || src.wasClosed()) continue;
+            INDArray dst = recurrentOut.get(e.getKey());
+            if (dst != null && !dst.wasClosed()) {
+                dst.assign(src);
+            } else {
+                recurrentOut.put(e.getKey(), src);
+            }
+        }
+    }
+
     public int restoreBlocks(int[] tokenIds, Map<String, INDArray> staticKvBuffers,
                              List<String> layerNames) {
-        PrefixLookupResult result = radixCache.lookup(tokenIds);
-        totalLookups.incrementAndGet();
-        if (result.hasMatch() && result.getMatchedTokenCount() > 0) {
-            totalHits.incrementAndGet();
-            totalHitTokens.addAndGet(result.getMatchedTokenCount());
+        BestPrefixMatch best = lookupBestPrefix(tokenIds, false);
+        if (best.isFromDisk()) {
+            return restoreBestPrefix(best, tokenIds, staticKvBuffers, layerNames, null);
         }
+        if (!best.hasMatch()) {
+            return 0;
+        }
+        return restoreBlocksFromVramOnly(tokenIds, staticKvBuffers, layerNames);
+    }
+
+    private int restoreBlocksFromVramOnly(int[] tokenIds, Map<String, INDArray> staticKvBuffers,
+                                          List<String> layerNames) {
+        PrefixLookupResult result = radixCache.lookup(tokenIds);
         if (!result.hasMatch()) return 0;
 
         // Write lock guards access-order LinkedHashMap mutations on blockData.get(blockId).
@@ -496,6 +638,12 @@ public class KvPrefixBlockPool implements AutoCloseable {
             log.debug("[KvPrefixBlockPool] skipping store for recurrent model: prefillLen={} is not block-aligned (blockSize={})",
                     prefillLen, blockSize);
             return;
+        }
+        // Persist the FULL block-aligned prefix to the optional L3 disk store BEFORE applying the
+        // smaller VRAM budget clamp so long conversations (e.g. 48K+) survive restarts completely.
+        KvChunkDiskStore disk = this.diskStore;
+        if (disk != null) {
+            disk.submitPrefixChunks(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState);
         }
         long bytesPerBlockActual = 0L;
         for (String layerName : layerNames) {
@@ -684,6 +832,12 @@ public class KvPrefixBlockPool implements AutoCloseable {
         stats.put("hitRate", getHitRate());
         stats.put("totalHitTokens", getTotalHitTokens());
         stats.put("totalStoredTokens", getTotalStoredTokens());
+        KvChunkDiskStore disk = this.diskStore;
+        if (disk != null) {
+            stats.putAll(disk.toStatsMap());
+        } else {
+            stats.put("diskEnabled", false);
+        }
         return stats;
     }
 
@@ -728,6 +882,15 @@ public class KvPrefixBlockPool implements AutoCloseable {
 
     @Override
     public void close() {
+        // Flush and close disk store first (preserves on-disk chunks across restarts).
+        KvChunkDiskStore disk = this.diskStore;
+        if (disk != null) {
+            try {
+                disk.close();
+            } catch (Exception e) {
+                log.debug("[KvPrefixBlockPool] error closing disk store: {}", e.getMessage());
+            }
+        }
         clear();
     }
 

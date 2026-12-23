@@ -1,0 +1,1454 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.eclipse.deeplearning4j.llm.generation.kvcache;
+
+import lombok.Getter;
+import lombok.extern.slf4j.Slf4j;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.FileTime;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.zip.CRC32;
+
+/**
+ * Content-addressed, SWA- and recurrent-state-aware on-disk KV prefix chunk store (L3 tier).
+ *
+ * <p>Persists coarse prefill KV slabs across process restarts and VRAM evictions. Chunks are
+ * keyed by chained SHA-256 hashes incorporating a strict runtime compatibility salt (model
+ * artifact fingerprint, KV layer names/shapes/dtypes, per-layer sliding window sizes, and
+ * recurrent state descriptors) so any change to model weights, architecture, dtype, or attention
+ * geometry cleanly misses rather than loading incompatible KV state.</p>
+ *
+ * <h2>Sliding Window Attention (SWA) awareness</h2>
+ * <p>Each KV layer declares a sliding window width ({@code 0} for full/global attention,
+ * {@code > 0} for SWA). On write, global layers are stored in every chunk, while SWA layers are
+ * stored only in chunks overlapping the active tail window {@code [coveredTokens - window, coveredTokens)}
+ * plus chunk 0 (preserving system-prompt reuse across new sessions). On lookup, a candidate prefix
+ * of {@code M} tokens is accepted only when every global layer is present across all chunks and
+ * every SWA layer is present in every chunk overlapping {@code [max(0, M - window), M)}. If an
+ * interior mid-conversation split lacks SWA layers, lookup backs off to the longest valid boundary
+ * rather than restoring zeroed/stale KV.</p>
+ *
+ * <h2>Crash safety &amp; bounded async I/O</h2>
+ * <p>Writes execute asynchronously on a single bounded daemon writer thread (never stalling
+ * generation), use write-to-temp + atomic rename with CRC32 payload verification and owner-only
+ * POSIX permissions ({@code 0700}/{@code 0600}), and enforce a global LRU disk byte cap across
+ * {@code storageDir}. Corrupt or truncated files are deleted and treated as clean cache misses.</p>
+ */
+@Slf4j
+public class KvChunkDiskStore implements AutoCloseable {
+
+    /** Binary header magic ("KVKC"). */
+    public static final int MAGIC = 0x4B564B43;
+    /** Binary format version. */
+    public static final int FORMAT_VERSION = 1;
+    /** Default maximum on-disk cache size across all models in storageDir: 16 GiB. */
+    public static final long DEFAULT_MAX_DISK_BYTES = 16L * 1024L * 1024L * 1024L;
+    /** Default minimum prefix length worth persisting/loading from disk (matches llama.cpp). */
+    public static final int DEFAULT_MIN_TOKENS = 1024;
+    /** Maximum queued async chunk writes before shedding load to protect host RAM. */
+    private static final int MAX_PENDING_WRITES = 32;
+    /** Maximum queued host bytes across pending async writes before shedding load: 2 GiB. */
+    private static final long MAX_QUEUED_WRITE_BYTES = 2L * 1024L * 1024L * 1024L;
+    /** File extension for finalized chunk files. */
+    private static final String CHUNK_EXT = ".kvchunk";
+    private static final int FLAG_BIG_ENDIAN = 1;
+
+    private static final Set<PosixFilePermission> DIR_PERMS = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> FILE_PERMS = PosixFilePermissions.fromString("rw-------");
+
+    /** Immutable schema describing the exact KV and recurrent state layout of one loaded model. */
+    public static final class ModelKvSchema {
+        @Getter private final String modelFingerprint;
+        @Getter private final int blockSize;
+        @Getter private final int chunkTokens;
+        @Getter private final List<String> layerNames;
+        @Getter private final DataType[] layerDtypes;
+        @Getter private final long[] layerKvHeads;
+        @Getter private final long[] layerHeadDims;
+        @Getter private final int[] layerWindowSizes;
+        @Getter private final List<String> recurrentStateNames;
+
+        public ModelKvSchema(String modelFingerprint,
+                             int blockSize,
+                             int chunkTokens,
+                             List<String> layerNames,
+                             DataType[] layerDtypes,
+                             long[] layerKvHeads,
+                             long[] layerHeadDims,
+                             int[] layerWindowSizes,
+                             List<String> recurrentStateNames) {
+            if (blockSize < 1) throw new IllegalArgumentException("blockSize must be >= 1");
+            if (chunkTokens < blockSize || (chunkTokens % blockSize) != 0) {
+                throw new IllegalArgumentException(
+                        "chunkTokens (" + chunkTokens + ") must be a positive multiple of blockSize (" + blockSize + ")");
+            }
+            if (layerNames == null || layerNames.isEmpty()) {
+                throw new IllegalArgumentException("layerNames must be non-empty");
+            }
+            int n = layerNames.size();
+            if (layerDtypes == null || layerDtypes.length != n
+                    || layerKvHeads == null || layerKvHeads.length != n
+                    || layerHeadDims == null || layerHeadDims.length != n) {
+                throw new IllegalArgumentException("layer metadata arrays must match layerNames.size()=" + n);
+            }
+            this.modelFingerprint = modelFingerprint == null ? "" : modelFingerprint;
+            this.blockSize = blockSize;
+            this.chunkTokens = chunkTokens;
+            this.layerNames = Collections.unmodifiableList(new ArrayList<>(layerNames));
+            this.layerDtypes = Arrays.copyOf(layerDtypes, n);
+            this.layerKvHeads = Arrays.copyOf(layerKvHeads, n);
+            this.layerHeadDims = Arrays.copyOf(layerHeadDims, n);
+            this.layerWindowSizes = new int[n];
+            if (layerWindowSizes != null) {
+                for (int i = 0; i < Math.min(n, layerWindowSizes.length); i++) {
+                    this.layerWindowSizes[i] = Math.max(0, layerWindowSizes[i]);
+                }
+            }
+            this.recurrentStateNames = recurrentStateNames == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(recurrentStateNames));
+        }
+
+        public int getNumLayers() {
+            return layerNames.size();
+        }
+
+        public int getSwaLayerCount() {
+            int count = 0;
+            for (int w : layerWindowSizes) {
+                if (w > 0) count++;
+            }
+            return count;
+        }
+    }
+
+    /** Result of a disk prefix lookup (pure in-memory metadata check; zero file I/O). */
+    public static final class DiskMatch {
+        public static final DiskMatch NONE = new DiskMatch(0, Collections.emptyList(), false);
+
+        @Getter private final int matchedTokenCount;
+        private final List<ChunkMeta> chunks;
+        @Getter private final boolean hasRecurrentState;
+
+        DiskMatch(int matchedTokenCount, List<ChunkMeta> chunks, boolean hasRecurrentState) {
+            this.matchedTokenCount = matchedTokenCount;
+            this.chunks = chunks;
+            this.hasRecurrentState = hasRecurrentState;
+        }
+
+        public boolean hasMatch() {
+            return matchedTokenCount > 0 && !chunks.isEmpty();
+        }
+
+        public int getChunkCount() {
+            return chunks.size();
+        }
+    }
+
+    private static final class ChunkMeta {
+        final String chunkKey;
+        final String prevKey;
+        final byte[] chunkHash;
+        final byte[] prevHash;
+        final int tokenCount;
+        final BitSet storedLayers;
+        final boolean hasRecurrentState;
+        final long fileBytes;
+        final Path filePath;
+        volatile long lastAccessMs;
+
+        ChunkMeta(String chunkKey, String prevKey, byte[] chunkHash, byte[] prevHash,
+                  int tokenCount, BitSet storedLayers, boolean hasRecurrentState,
+                  long fileBytes, Path filePath, long lastAccessMs) {
+            this.chunkKey = chunkKey;
+            this.prevKey = prevKey;
+            this.chunkHash = chunkHash;
+            this.prevHash = prevHash;
+            this.tokenCount = tokenCount;
+            this.storedLayers = storedLayers;
+            this.hasRecurrentState = hasRecurrentState;
+            this.fileBytes = fileBytes;
+            this.filePath = filePath;
+            this.lastAccessMs = lastAccessMs;
+        }
+
+        boolean coversAllLayersOf(BitSet required) {
+            for (int i = required.nextSetBit(0); i >= 0; i = required.nextSetBit(i + 1)) {
+                if (!storedLayers.get(i)) return false;
+            }
+            return true;
+        }
+    }
+
+    private static final class LayerPayload {
+        final int layerIndex;
+        final DataType dtype;
+        final long[] shape;
+        final byte[] bytes;
+
+        LayerPayload(int layerIndex, DataType dtype, long[] shape, byte[] bytes) {
+            this.layerIndex = layerIndex;
+            this.dtype = dtype;
+            this.shape = shape;
+            this.bytes = bytes;
+        }
+    }
+
+    private static final class RecurrentPayload {
+        final String name;
+        final DataType dtype;
+        final long[] shape;
+        final byte[] bytes;
+
+        RecurrentPayload(String name, DataType dtype, long[] shape, byte[] bytes) {
+            this.name = name;
+            this.dtype = dtype;
+            this.shape = shape;
+            this.bytes = bytes;
+        }
+    }
+
+    private static final class PendingChunkWrite {
+        final String chunkKey;
+        final String prevKey;
+        final byte[] chunkHash;
+        final byte[] prevHash;
+        final int tokenCount;
+        final BitSet storedLayers;
+        final List<LayerPayload> layers;
+        final List<RecurrentPayload> recurrentPayloads;
+        final long estimatedBytes;
+
+        PendingChunkWrite(String chunkKey, String prevKey, byte[] chunkHash, byte[] prevHash,
+                          int tokenCount, BitSet storedLayers,
+                          List<LayerPayload> layers, List<RecurrentPayload> recurrentPayloads,
+                          long estimatedBytes) {
+            this.chunkKey = chunkKey;
+            this.prevKey = prevKey;
+            this.chunkHash = chunkHash;
+            this.prevHash = prevHash;
+            this.tokenCount = tokenCount;
+            this.storedLayers = storedLayers;
+            this.layers = layers;
+            this.recurrentPayloads = recurrentPayloads;
+            this.estimatedBytes = estimatedBytes;
+        }
+    }
+
+    @Getter private final Path storageDir;
+    @Getter private final Path namespaceDir;
+    @Getter private final long maxDiskBytes;
+    @Getter private final int minTokens;
+    @Getter private final ModelKvSchema schema;
+
+    private final byte[] runtimeSalt;
+    private final String saltPrefix;
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+    /** Chunks belonging to this model's runtimeSalt: chunkKey -> ChunkMeta (access-order LRU). */
+    private final LinkedHashMap<String, ChunkMeta> chunksByKey = new LinkedHashMap<>(64, 0.75f, true);
+    /** Partial (non-chunkTokens) tail chunks indexed by their predecessor hash key. */
+    private final Map<String, List<ChunkMeta>> partialTailsByPrevKey = new HashMap<>();
+    /** Global LRU of all .kvchunk files across storageDir (including other models) for shared quota enforcement. */
+    private final LinkedHashMap<Path, Long> globalFileBytesLru = new LinkedHashMap<>(64, 0.75f, true);
+    private long totalNamespaceBytes = 0L;
+    private long totalGlobalBytes = 0L;
+
+    private final ExecutorService writeExecutor;
+    private final AtomicLong queuedWriteBytes = new AtomicLong(0L);
+    private final AtomicLong tmpSeq = new AtomicLong(0L);
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+
+    // Observability stats
+    private final AtomicLong diskHits = new AtomicLong(0L);
+    private final AtomicLong diskHitTokens = new AtomicLong(0L);
+    private final AtomicLong diskWrites = new AtomicLong(0L);
+    private final AtomicLong diskWriteBytes = new AtomicLong(0L);
+    private final AtomicLong diskDroppedWrites = new AtomicLong(0L);
+    private final AtomicLong diskEvictions = new AtomicLong(0L);
+    private final AtomicLong diskCorruptions = new AtomicLong(0L);
+    private final AtomicLong diskLoadTimeMs = new AtomicLong(0L);
+
+    public KvChunkDiskStore(Path storageDir,
+                            long maxDiskBytes,
+                            int minTokens,
+                            ModelKvSchema schema) throws IOException {
+        if (storageDir == null) throw new IllegalArgumentException("storageDir must be non-null");
+        if (schema == null) throw new IllegalArgumentException("schema must be non-null");
+        this.storageDir = storageDir.toAbsolutePath().normalize();
+        this.maxDiskBytes = maxDiskBytes > 0 ? maxDiskBytes : DEFAULT_MAX_DISK_BYTES;
+        this.minTokens = Math.max(0, minTokens);
+        this.schema = schema;
+        this.runtimeSalt = computeRuntimeSalt(schema);
+        this.saltPrefix = toHex(runtimeSalt, 8);
+        this.namespaceDir = this.storageDir.resolve(saltPrefix);
+
+        createRestrictedDirectory(this.storageDir);
+        createRestrictedDirectory(this.namespaceDir);
+
+        this.writeExecutor = new ThreadPoolExecutor(
+                1, 1, 0L, TimeUnit.MILLISECONDS,
+                new ArrayBlockingQueue<>(MAX_PENDING_WRITES),
+                r -> {
+                    Thread t = new Thread(r, "kv-chunk-disk-writer-" + saltPrefix);
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy());
+
+        scanExistingStorage();
+        log.info("[KvChunkDiskStore] initialized dir={} namespace={} maxBytes={}MB minTokens={} "
+                        + "chunkTokens={} layers={} (swa={}) existingChunks={} ({}MB)",
+                this.storageDir, saltPrefix, this.maxDiskBytes / (1024L * 1024L), this.minTokens,
+                schema.getChunkTokens(), schema.getNumLayers(), schema.getSwaLayerCount(),
+                getChunkCount(), getNamespaceBytes() / (1024L * 1024L));
+    }
+
+    /**
+     * Find the longest mathematically valid prefix match stored on disk for {@code tokenIds}.
+     * Pure in-memory hash/metadata check (zero file I/O).
+     */
+    public DiskMatch lookupLongestMatch(int[] tokenIds, boolean requireRecurrent) {
+        if (closed.get() || tokenIds == null || tokenIds.length < schema.getBlockSize()) {
+            return DiskMatch.NONE;
+        }
+        int blockSize = schema.getBlockSize();
+        int chunkTokens = schema.getChunkTokens();
+        int alignedLen = (tokenIds.length / blockSize) * blockSize;
+        if (alignedLen < minTokens && minTokens > 0) {
+            // Still allow matching if disk has chunks shorter than minTokens (e.g., minTokens lowered/changed),
+            // otherwise fast-return when below blockSize.
+        }
+
+        lock.readLock().lock();
+        try {
+            if (chunksByKey.isEmpty()) {
+                return DiskMatch.NONE;
+            }
+            List<ChunkMeta> chain = new ArrayList<>();
+            byte[] prevHash = runtimeSalt;
+            String prevKey = saltPrefix;
+            int offset = 0;
+
+            // 1. Walk full chunkTokens-sized chunks.
+            while (offset + chunkTokens <= alignedLen) {
+                byte[] nextHash = hashChunk(prevHash, tokenIds, offset, chunkTokens);
+                String nextKey = toHex(nextHash, 16);
+                ChunkMeta meta = chunksByKey.get(nextKey);
+                if (meta == null || meta.tokenCount != chunkTokens) {
+                    break;
+                }
+                chain.add(meta);
+                prevHash = nextHash;
+                prevKey = nextKey;
+                offset += chunkTokens;
+            }
+
+            // 2. Check if a block-aligned partial tail chunk extends the matched chain.
+            int remaining = alignedLen - offset;
+            if (remaining >= blockSize) {
+                List<ChunkMeta> candidates = partialTailsByPrevKey.get(prevKey);
+                if (candidates != null && !candidates.isEmpty()) {
+                    ChunkMeta bestTail = null;
+                    for (ChunkMeta cand : candidates) {
+                        if (cand.tokenCount <= remaining && (bestTail == null || cand.tokenCount > bestTail.tokenCount)) {
+                            byte[] tailHash = hashChunk(prevHash, tokenIds, offset, cand.tokenCount);
+                            if (Arrays.equals(tailHash, cand.chunkHash)) {
+                                bestTail = cand;
+                            }
+                        }
+                    }
+                    if (bestTail != null) {
+                        chain.add(bestTail);
+                    }
+                }
+            }
+
+            if (chain.isEmpty()) {
+                return DiskMatch.NONE;
+            }
+
+            // 3. Validate SWA & recurrent invariants from longest chain backwards to ensure 100% soundness.
+            int totalTokens = 0;
+            int[] chunkEnds = new int[chain.size()];
+            for (int i = 0; i < chain.size(); i++) {
+                totalTokens += chain.get(i).tokenCount;
+                chunkEnds[i] = totalTokens;
+            }
+
+            for (int endIdx = chain.size() - 1; endIdx >= 0; endIdx--) {
+                int candidateTokens = chunkEnds[endIdx];
+                ChunkMeta terminal = chain.get(endIdx);
+                if (requireRecurrent && !terminal.hasRecurrentState) {
+                    continue;
+                }
+                if (isChainSwaValid(chain, chunkEnds, endIdx, candidateTokens)) {
+                    List<ChunkMeta> validChain = new ArrayList<>(chain.subList(0, endIdx + 1));
+                    return new DiskMatch(candidateTokens, validChain, terminal.hasRecurrentState);
+                }
+            }
+            return DiskMatch.NONE;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
+     * Load a matched disk prefix directly into pre-allocated {@code staticKvBuffers}
+     * (and optional {@code recurrentOut}). Returns the number of restored tokens, or {@code 0}
+     * on any I/O / corruption / mismatch error (corrupt files are deleted automatically).
+     */
+    public int loadPrefixChunks(DiskMatch match,
+                                Map<String, INDArray> staticKvBuffers,
+                                List<String> layerNames,
+                                Map<String, INDArray> recurrentOut) {
+        if (closed.get() || match == null || !match.hasMatch()
+                || staticKvBuffers == null || layerNames == null) {
+            return 0;
+        }
+        if (layerNames.size() != schema.getNumLayers()) {
+            return 0;
+        }
+        long startMs = System.currentTimeMillis();
+        int targetTokens = match.getMatchedTokenCount();
+        int numLayers = schema.getNumLayers();
+        INDArray[] dstBuffers = new INDArray[numLayers];
+        for (int li = 0; li < numLayers; li++) {
+            INDArray dst = staticKvBuffers.get(layerNames.get(li));
+            if (dst == null || dst.wasClosed() || dst.rank() < 4 || dst.size(1) < targetTokens) {
+                return 0;
+            }
+            dstBuffers[li] = dst;
+        }
+
+        int tokenOffset = 0;
+        int chunkCount = match.chunks.size();
+        for (int ci = 0; ci < chunkCount; ci++) {
+            ChunkMeta meta = match.chunks.get(ci);
+            int chunkEnd = tokenOffset + meta.tokenCount;
+            boolean isTerminal = (ci == chunkCount - 1);
+            BitSet neededLayers = computeNeededLayersForRead(chunkEnd, targetTokens);
+            boolean loadRecurrent = isTerminal && recurrentOut != null && match.hasRecurrentState;
+
+            if (!readChunkIntoBuffers(meta, tokenOffset, neededLayers, dstBuffers, loadRecurrent ? recurrentOut : null)) {
+                return 0;
+            }
+            touchChunkLru(meta);
+            tokenOffset = chunkEnd;
+        }
+
+        long elapsedMs = System.currentTimeMillis() - startMs;
+        diskHits.incrementAndGet();
+        diskHitTokens.addAndGet(targetTokens);
+        diskLoadTimeMs.addAndGet(elapsedMs);
+        log.info("[KvChunkDiskStore] loaded {} tokens across {} chunk(s) in {}ms (namespace={})",
+                targetTokens, chunkCount, elapsedMs, saltPrefix);
+        return targetTokens;
+    }
+
+    /**
+     * Asynchronously persist a completed block-aligned prefix to disk.
+     *
+     * <p>Skips prompts shorter than {@code minTokens}, deduplicates chunks already on disk with a
+     * superset layer mask + recurrent state, trims SWA layers on interior chunks outside the tail
+     * sliding window (while preserving chunk 0 with all layers for system-prompt reuse), and writes
+     * on the background writer thread without blocking generation.</p>
+     */
+    public void submitPrefixChunks(int[] tokenIds,
+                                   int prefillLen,
+                                   Map<String, INDArray> staticKvBuffers,
+                                   List<String> layerNames,
+                                   Map<String, INDArray> recurrentState) {
+        if (closed.get() || tokenIds == null || staticKvBuffers == null || layerNames == null) {
+            return;
+        }
+        if (layerNames.size() != schema.getNumLayers()) {
+            return;
+        }
+        int blockSize = schema.getBlockSize();
+        int coveredTokens = (Math.min(prefillLen, tokenIds.length) / blockSize) * blockSize;
+        if (coveredTokens < blockSize || coveredTokens < minTokens) {
+            return;
+        }
+        boolean hasRecurrent = recurrentState != null && !recurrentState.isEmpty()
+                && coveredTokens == prefillLen;
+
+        int numLayers = schema.getNumLayers();
+        INDArray[] srcBuffers = new INDArray[numLayers];
+        for (int li = 0; li < numLayers; li++) {
+            INDArray buf = staticKvBuffers.get(layerNames.get(li));
+            if (buf == null || buf.wasClosed() || buf.rank() < 4 || buf.size(1) < coveredTokens) {
+                return;
+            }
+            srcBuffers[li] = buf;
+        }
+
+        int chunkTokens = schema.getChunkTokens();
+        byte[] prevHash = runtimeSalt;
+        String prevKey = saltPrefix;
+        int offset = 0;
+        int chunkIdx = 0;
+
+        while (offset < coveredTokens) {
+            int len = Math.min(chunkTokens, coveredTokens - offset);
+            int chunkEnd = offset + len;
+            boolean isTerminal = (chunkEnd == coveredTokens);
+            byte[] chunkHash = hashChunk(prevHash, tokenIds, offset, len);
+            String chunkKey = toHex(chunkHash, 16);
+
+            BitSet layersToStore = computeLayersToStore(chunkIdx, chunkEnd, coveredTokens);
+            boolean storeRecurrent = isTerminal && hasRecurrent;
+
+            boolean alreadyCovered;
+            lock.readLock().lock();
+            try {
+                ChunkMeta existing = chunksByKey.get(chunkKey);
+                alreadyCovered = existing != null
+                        && existing.tokenCount == len
+                        && existing.coversAllLayersOf(layersToStore)
+                        && (!storeRecurrent || existing.hasRecurrentState);
+                if (alreadyCovered) {
+                    existing.lastAccessMs = System.currentTimeMillis();
+                }
+            } finally {
+                lock.readLock().unlock();
+            }
+
+            if (!alreadyCovered) {
+                PendingChunkWrite pending = extractChunkWrite(
+                        chunkKey, prevKey, chunkHash, prevHash, offset, len,
+                        layersToStore, srcBuffers, storeRecurrent ? recurrentState : null);
+                if (pending != null) {
+                    enqueueWrite(pending);
+                }
+            }
+
+            prevHash = chunkHash;
+            prevKey = chunkKey;
+            offset = chunkEnd;
+            chunkIdx++;
+        }
+    }
+
+    /**
+     * Wait for all currently queued background disk writes to finish (for graceful shutdown or tests).
+     */
+    public boolean flush(long timeout, TimeUnit unit) {
+        if (closed.get()) return true;
+        try {
+            writeExecutor.submit(() -> { /* barrier */ }).get(timeout, unit);
+            return true;
+        } catch (Exception e) {
+            log.debug("[KvChunkDiskStore] flush timed out or interrupted: {}", e.getMessage());
+            return false;
+        }
+    }
+
+    /** Delete all chunks in this model's namespace from disk and clear the in-memory index. */
+    public void clearNamespace() {
+        flush(5, TimeUnit.SECONDS);
+        lock.writeLock().lock();
+        try {
+            for (ChunkMeta meta : chunksByKey.values()) {
+                deleteQuietly(meta.filePath);
+                Long globalBytes = globalFileBytesLru.remove(meta.filePath);
+                if (globalBytes != null) {
+                    totalGlobalBytes = Math.max(0L, totalGlobalBytes - globalBytes);
+                }
+            }
+            chunksByKey.clear();
+            partialTailsByPrevKey.clear();
+            totalNamespaceBytes = 0L;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public int getChunkCount() {
+        lock.readLock().lock();
+        try {
+            return chunksByKey.size();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public long getNamespaceBytes() {
+        lock.readLock().lock();
+        try {
+            return totalNamespaceBytes;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public long getTotalGlobalBytes() {
+        lock.readLock().lock();
+        try {
+            return totalGlobalBytes;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public long getDiskHits() { return diskHits.get(); }
+    public long getDiskHitTokens() { return diskHitTokens.get(); }
+    public long getDiskWrites() { return diskWrites.get(); }
+    public long getDiskWriteBytes() { return diskWriteBytes.get(); }
+    public long getDiskDroppedWrites() { return diskDroppedWrites.get(); }
+    public long getDiskEvictions() { return diskEvictions.get(); }
+    public long getDiskCorruptions() { return diskCorruptions.get(); }
+    public long getDiskLoadTimeMs() { return diskLoadTimeMs.get(); }
+
+    public Map<String, Object> toStatsMap() {
+        Map<String, Object> map = new LinkedHashMap<>();
+        map.put("diskEnabled", true);
+        map.put("diskDir", storageDir.toString());
+        map.put("diskNamespace", saltPrefix);
+        map.put("diskChunks", getChunkCount());
+        map.put("diskBytes", getNamespaceBytes());
+        map.put("diskGlobalBytes", getTotalGlobalBytes());
+        map.put("diskMaxBytes", maxDiskBytes);
+        map.put("diskMinTokens", minTokens);
+        map.put("diskSwaLayers", schema.getSwaLayerCount());
+        map.put("diskHits", getDiskHits());
+        map.put("diskHitTokens", getDiskHitTokens());
+        map.put("diskWrites", getDiskWrites());
+        map.put("diskWriteBytes", getDiskWriteBytes());
+        map.put("diskDroppedWrites", getDiskDroppedWrites());
+        map.put("diskEvictions", getDiskEvictions());
+        map.put("diskCorruptions", getDiskCorruptions());
+        map.put("diskLoadTimeMs", getDiskLoadTimeMs());
+        return map;
+    }
+
+    @Override
+    public void close() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        // Gracefully drain in-flight writes so cached prefixes survive shutdown/restart.
+        writeExecutor.shutdown();
+        try {
+            if (!writeExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
+                writeExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            writeExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    // ── SWA layer coverage math ──────────────────────────────────────────────────
+
+    private BitSet computeLayersToStore(int chunkIdx, int chunkEnd, int coveredTokens) {
+        int numLayers = schema.getNumLayers();
+        int[] windows = schema.getLayerWindowSizes();
+        BitSet bits = new BitSet(numLayers);
+        for (int li = 0; li < numLayers; li++) {
+            int w = windows[li];
+            if (w <= 0 || chunkIdx == 0 || chunkEnd > coveredTokens - w) {
+                bits.set(li);
+            }
+        }
+        return bits;
+    }
+
+    private BitSet computeNeededLayersForRead(int chunkEnd, int targetTokens) {
+        int numLayers = schema.getNumLayers();
+        int[] windows = schema.getLayerWindowSizes();
+        BitSet bits = new BitSet(numLayers);
+        for (int li = 0; li < numLayers; li++) {
+            int w = windows[li];
+            if (w <= 0 || chunkEnd > targetTokens - w) {
+                bits.set(li);
+            }
+        }
+        return bits;
+    }
+
+    private boolean isChainSwaValid(List<ChunkMeta> chain, int[] chunkEnds, int endIdx, int targetTokens) {
+        int numLayers = schema.getNumLayers();
+        int[] windows = schema.getLayerWindowSizes();
+        for (int ci = 0; ci <= endIdx; ci++) {
+            ChunkMeta meta = chain.get(ci);
+            int chunkEnd = chunkEnds[ci];
+            for (int li = 0; li < numLayers; li++) {
+                int w = windows[li];
+                if (w <= 0 || chunkEnd > targetTokens - w) {
+                    if (!meta.storedLayers.get(li)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    // ── Extraction, serialization, and reading ──────────────────────────────────
+
+    private PendingChunkWrite extractChunkWrite(String chunkKey,
+                                                String prevKey,
+                                                byte[] chunkHash,
+                                                byte[] prevHash,
+                                                int tokenStart,
+                                                int tokenLen,
+                                                BitSet layersToStore,
+                                                INDArray[] srcBuffers,
+                                                Map<String, INDArray> recurrentState) {
+        long estimated = 0L;
+        int numLayers = schema.getNumLayers();
+        for (int li = layersToStore.nextSetBit(0); li >= 0; li = layersToStore.nextSetBit(li + 1)) {
+            estimated += (long) tokenLen * schema.getLayerKvHeads()[li] * schema.getLayerHeadDims()[li]
+                    * schema.getLayerDtypes()[li].width();
+        }
+        if (queuedWriteBytes.get() + estimated > MAX_QUEUED_WRITE_BYTES) {
+            diskDroppedWrites.incrementAndGet();
+            log.debug("[KvChunkDiskStore] dropping async write for chunk {} (queuedBytes={}MB + {}MB > {}MB)",
+                    chunkKey, queuedWriteBytes.get() / (1024L * 1024L),
+                    estimated / (1024L * 1024L), MAX_QUEUED_WRITE_BYTES / (1024L * 1024L));
+            return null;
+        }
+
+        List<LayerPayload> layerPayloads = new ArrayList<>(layersToStore.cardinality());
+        long actualBytes = 0L;
+        for (int li = layersToStore.nextSetBit(0); li >= 0; li = layersToStore.nextSetBit(li + 1)) {
+            INDArray src = srcBuffers[li];
+            INDArray slice = src.get(
+                    NDArrayIndex.all(),
+                    NDArrayIndex.interval(tokenStart, tokenStart + tokenLen),
+                    NDArrayIndex.all(),
+                    NDArrayIndex.all());
+            byte[] raw = extractRawBytes(slice);
+            layerPayloads.add(new LayerPayload(li, src.dataType(), slice.shape().clone(), raw));
+            actualBytes += raw.length;
+        }
+
+        List<RecurrentPayload> recurrentPayloads = Collections.emptyList();
+        if (recurrentState != null && !recurrentState.isEmpty()) {
+            recurrentPayloads = new ArrayList<>(recurrentState.size());
+            for (Map.Entry<String, INDArray> entry : recurrentState.entrySet()) {
+                INDArray arr = entry.getValue();
+                if (arr == null || arr.wasClosed()) continue;
+                byte[] raw = extractRawBytes(arr);
+                recurrentPayloads.add(new RecurrentPayload(
+                        entry.getKey(), arr.dataType(), arr.shape().clone(), raw));
+                actualBytes += raw.length;
+            }
+        }
+
+        return new PendingChunkWrite(chunkKey, prevKey, chunkHash, prevHash, tokenLen,
+                layersToStore, layerPayloads, recurrentPayloads, actualBytes);
+    }
+
+    private void enqueueWrite(PendingChunkWrite pending) {
+        queuedWriteBytes.addAndGet(pending.estimatedBytes);
+        try {
+            writeExecutor.execute(() -> {
+                try {
+                    writeChunkToDisk(pending);
+                } catch (Throwable t) {
+                    log.warn("[KvChunkDiskStore] failed to persist chunk {}: {}", pending.chunkKey, t.getMessage());
+                } finally {
+                    queuedWriteBytes.addAndGet(-pending.estimatedBytes);
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            queuedWriteBytes.addAndGet(-pending.estimatedBytes);
+            diskDroppedWrites.incrementAndGet();
+            log.debug("[KvChunkDiskStore] write queue full; dropped chunk {}", pending.chunkKey);
+        }
+    }
+
+    private void writeChunkToDisk(PendingChunkWrite pending) throws IOException {
+        Path finalFile = namespaceDir.resolve(pending.chunkKey + CHUNK_EXT);
+        Path tmpFile = namespaceDir.resolve(
+                pending.chunkKey + ".tmp." + ProcessHandle.current().pid() + "." + tmpSeq.incrementAndGet());
+
+        CRC32 crc = new CRC32();
+        long payloadBytes = 0L;
+        for (LayerPayload lp : pending.layers) {
+            crc.update(lp.bytes);
+            payloadBytes += lp.bytes.length;
+        }
+        for (RecurrentPayload rp : pending.recurrentPayloads) {
+            crc.update(rp.bytes);
+            payloadBytes += rp.bytes.length;
+        }
+        int payloadCrc32 = (int) crc.getValue();
+        int flags = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN ? FLAG_BIG_ENDIAN : 0;
+
+        try {
+            try (DataOutputStream dos = new DataOutputStream(
+                    new BufferedOutputStream(Files.newOutputStream(tmpFile), 256 * 1024))) {
+                dos.writeInt(MAGIC);
+                dos.writeInt(FORMAT_VERSION);
+                dos.write(runtimeSalt);
+                dos.write(pending.chunkHash);
+                dos.write(pending.prevHash);
+                dos.writeInt(pending.tokenCount);
+                dos.writeInt(schema.getNumLayers());
+                dos.writeInt(pending.layers.size());
+                dos.writeInt(pending.recurrentPayloads.size());
+                dos.writeInt(flags);
+                dos.writeLong(payloadBytes);
+                dos.writeInt(payloadCrc32);
+
+                long offset = 0L;
+                for (LayerPayload lp : pending.layers) {
+                    dos.writeInt(lp.layerIndex);
+                    dos.writeInt(lp.dtype.ordinal());
+                    dos.writeInt(lp.shape.length);
+                    for (long dim : lp.shape) {
+                        dos.writeLong(dim);
+                    }
+                    dos.writeLong(offset);
+                    dos.writeLong(lp.bytes.length);
+                    offset += lp.bytes.length;
+                }
+                for (RecurrentPayload rp : pending.recurrentPayloads) {
+                    dos.writeUTF(rp.name);
+                    dos.writeInt(rp.dtype.ordinal());
+                    dos.writeInt(rp.shape.length);
+                    for (long dim : rp.shape) {
+                        dos.writeLong(dim);
+                    }
+                    dos.writeLong(offset);
+                    dos.writeLong(rp.bytes.length);
+                    offset += rp.bytes.length;
+                }
+
+                for (LayerPayload lp : pending.layers) {
+                    dos.write(lp.bytes);
+                }
+                for (RecurrentPayload rp : pending.recurrentPayloads) {
+                    dos.write(rp.bytes);
+                }
+                dos.flush();
+            }
+
+            setRestrictedFilePermissions(tmpFile);
+            try {
+                Files.move(tmpFile, finalFile, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmpFile, finalFile, StandardCopyOption.REPLACE_EXISTING);
+            }
+            setRestrictedFilePermissions(finalFile);
+
+            long fileSize = Files.size(finalFile);
+            long now = System.currentTimeMillis();
+            ChunkMeta meta = new ChunkMeta(
+                    pending.chunkKey,
+                    pending.prevKey,
+                    pending.chunkHash,
+                    pending.prevHash,
+                    pending.tokenCount,
+                    pending.storedLayers,
+                    !pending.recurrentPayloads.isEmpty(),
+                    fileSize,
+                    finalFile,
+                    now);
+
+            lock.writeLock().lock();
+            try {
+                registerChunkLocked(meta);
+                enforceGlobalBudgetLocked(finalFile);
+            } finally {
+                lock.writeLock().unlock();
+            }
+
+            diskWrites.incrementAndGet();
+            diskWriteBytes.addAndGet(fileSize);
+        } catch (IOException | RuntimeException e) {
+            deleteQuietly(tmpFile);
+            throw e;
+        }
+    }
+
+    private boolean readChunkIntoBuffers(ChunkMeta meta,
+                                         int dstTokenOffset,
+                                         BitSet neededLayers,
+                                         INDArray[] dstBuffers,
+                                         Map<String, INDArray> recurrentOut) {
+        if (!Files.isRegularFile(meta.filePath)) {
+            removeCorruptOrMissing(meta, false);
+            return false;
+        }
+        try (DataInputStream dis = new DataInputStream(
+                new BufferedInputStream(Files.newInputStream(meta.filePath), 256 * 1024))) {
+            int magic = dis.readInt();
+            int version = dis.readInt();
+            if (magic != MAGIC || version != FORMAT_VERSION) {
+                removeCorruptOrMissing(meta, true);
+                return false;
+            }
+            byte[] fileSalt = new byte[32];
+            byte[] fileChunkHash = new byte[32];
+            byte[] filePrevHash = new byte[32];
+            dis.readFully(fileSalt);
+            dis.readFully(fileChunkHash);
+            dis.readFully(filePrevHash);
+            if (!Arrays.equals(fileSalt, runtimeSalt) || !Arrays.equals(fileChunkHash, meta.chunkHash)) {
+                removeCorruptOrMissing(meta, true);
+                return false;
+            }
+            int tokenCount = dis.readInt();
+            int totalLayers = dis.readInt();
+            int storedLayerCount = dis.readInt();
+            int recurrentCount = dis.readInt();
+            int flags = dis.readInt();
+            long payloadBytes = dis.readLong();
+            int expectedCrc32 = dis.readInt();
+
+            int expectedEndianFlag = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN ? FLAG_BIG_ENDIAN : 0;
+            if (tokenCount != meta.tokenCount
+                    || totalLayers != schema.getNumLayers()
+                    || (flags & FLAG_BIG_ENDIAN) != expectedEndianFlag
+                    || payloadBytes < 0L) {
+                removeCorruptOrMissing(meta, true);
+                return false;
+            }
+
+            int[] layerIndices = new int[storedLayerCount];
+            DataType[] layerDtypes = new DataType[storedLayerCount];
+            long[][] layerShapes = new long[storedLayerCount][];
+            long[] layerByteLens = new long[storedLayerCount];
+            DataType[] allDtypes = DataType.values();
+            long accounted = 0L;
+
+            for (int i = 0; i < storedLayerCount; i++) {
+                int li = dis.readInt();
+                int dtypeOrd = dis.readInt();
+                int rank = dis.readInt();
+                if (li < 0 || li >= totalLayers || dtypeOrd < 0 || dtypeOrd >= allDtypes.length || rank < 1 || rank > 8) {
+                    removeCorruptOrMissing(meta, true);
+                    return false;
+                }
+                long[] shape = new long[rank];
+                for (int d = 0; d < rank; d++) {
+                    shape[d] = dis.readLong();
+                }
+                long offsetInPayload = dis.readLong();
+                long byteLen = dis.readLong();
+                if (offsetInPayload != accounted || byteLen < 0 || byteLen > Integer.MAX_VALUE) {
+                    removeCorruptOrMissing(meta, true);
+                    return false;
+                }
+                layerIndices[i] = li;
+                layerDtypes[i] = allDtypes[dtypeOrd];
+                layerShapes[i] = shape;
+                layerByteLens[i] = byteLen;
+                accounted += byteLen;
+            }
+
+            String[] recNames = new String[recurrentCount];
+            DataType[] recDtypes = new DataType[recurrentCount];
+            long[][] recShapes = new long[recurrentCount][];
+            long[] recByteLens = new long[recurrentCount];
+            for (int i = 0; i < recurrentCount; i++) {
+                recNames[i] = dis.readUTF();
+                int dtypeOrd = dis.readInt();
+                int rank = dis.readInt();
+                if (dtypeOrd < 0 || dtypeOrd >= allDtypes.length || rank < 0 || rank > 8) {
+                    removeCorruptOrMissing(meta, true);
+                    return false;
+                }
+                long[] shape = new long[rank];
+                for (int d = 0; d < rank; d++) {
+                    shape[d] = dis.readLong();
+                }
+                long offsetInPayload = dis.readLong();
+                long byteLen = dis.readLong();
+                if (offsetInPayload != accounted || byteLen < 0 || byteLen > Integer.MAX_VALUE) {
+                    removeCorruptOrMissing(meta, true);
+                    return false;
+                }
+                recDtypes[i] = allDtypes[dtypeOrd];
+                recShapes[i] = shape;
+                recByteLens[i] = byteLen;
+                accounted += byteLen;
+            }
+            if (accounted != payloadBytes) {
+                removeCorruptOrMissing(meta, true);
+                return false;
+            }
+
+            // Stream through payload sequentially while verifying CRC32; only materialize layers needed for this read.
+            CRC32 crc = new CRC32();
+            List<LayerPayload> loadedLayers = new ArrayList<>(neededLayers.cardinality());
+            for (int i = 0; i < storedLayerCount; i++) {
+                byte[] buf = new byte[(int) layerByteLens[i]];
+                dis.readFully(buf);
+                crc.update(buf);
+                if (neededLayers.get(layerIndices[i])) {
+                    loadedLayers.add(new LayerPayload(layerIndices[i], layerDtypes[i], layerShapes[i], buf));
+                }
+            }
+            List<RecurrentPayload> loadedRecurrent = Collections.emptyList();
+            if (recurrentCount > 0) {
+                loadedRecurrent = recurrentOut != null ? new ArrayList<>(recurrentCount) : Collections.emptyList();
+                for (int i = 0; i < recurrentCount; i++) {
+                    byte[] buf = new byte[(int) recByteLens[i]];
+                    dis.readFully(buf);
+                    crc.update(buf);
+                    if (recurrentOut != null) {
+                        loadedRecurrent.add(new RecurrentPayload(recNames[i], recDtypes[i], recShapes[i], buf));
+                    }
+                }
+            }
+
+            if ((int) crc.getValue() != expectedCrc32) {
+                log.warn("[KvChunkDiskStore] CRC32 mismatch on {}; deleting corrupt chunk", meta.filePath);
+                removeCorruptOrMissing(meta, true);
+                return false;
+            }
+
+            // Copy verified tensors into destination GPU/CPU static KV buffers.
+            for (LayerPayload lp : loadedLayers) {
+                INDArray dstBuf = dstBuffers[lp.layerIndex];
+                if (dstBuf.dataType() != lp.dtype) {
+                    removeCorruptOrMissing(meta, true);
+                    return false;
+                }
+                INDArray dstSlice = dstBuf.get(
+                        NDArrayIndex.all(),
+                        NDArrayIndex.interval(dstTokenOffset, dstTokenOffset + tokenCount),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all());
+                restoreRawBytes(lp.bytes, lp.dtype, lp.shape, dstSlice);
+            }
+
+            if (recurrentOut != null && !loadedRecurrent.isEmpty()) {
+                for (RecurrentPayload rp : loadedRecurrent) {
+                    INDArray dst = recurrentOut.get(rp.name);
+                    if (dst != null && !dst.wasClosed()) {
+                        restoreRawBytes(rp.bytes, rp.dtype, rp.shape, dst);
+                    } else {
+                        INDArray created = createArrayFromBytes(rp.bytes, rp.dtype, rp.shape);
+                        recurrentOut.put(rp.name, created);
+                    }
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            log.warn("[KvChunkDiskStore] failed reading chunk {}: {}", meta.filePath, e.getMessage());
+            removeCorruptOrMissing(meta, true);
+            return false;
+        }
+    }
+
+    // ── Startup scan, index maintenance, and LRU eviction ───────────────────────
+
+    private void scanExistingStorage() {
+        List<Path> allGlobalFiles = new ArrayList<>();
+        try (DirectoryStream<Path> dirs = Files.newDirectoryStream(storageDir)) {
+            for (Path sub : dirs) {
+                if (!Files.isDirectory(sub)) continue;
+                boolean isOurs = sub.equals(namespaceDir);
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(sub)) {
+                    for (Path f : files) {
+                        if (!Files.isRegularFile(f)) continue;
+                        String name = f.getFileName().toString();
+                        if (name.contains(".tmp.")) {
+                            if (isOurs) deleteQuietly(f);
+                            continue;
+                        }
+                        if (!name.endsWith(CHUNK_EXT)) continue;
+                        allGlobalFiles.add(f);
+                    }
+                } catch (IOException e) {
+                    log.debug("[KvChunkDiskStore] skipping unreadable subdir {}: {}", sub, e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            log.warn("[KvChunkDiskStore] failed scanning {}: {}", storageDir, e.getMessage());
+            return;
+        }
+
+        // Order oldest-modified first so LinkedHashMap iteration order matches LRU.
+        allGlobalFiles.sort(Comparator.comparingLong(KvChunkDiskStore::safeLastModifiedMs));
+
+        lock.writeLock().lock();
+        try {
+            for (Path f : allGlobalFiles) {
+                long size = safeFileSize(f);
+                if (size <= 0L) continue;
+                if (f.getParent() != null && f.getParent().equals(namespaceDir)) {
+                    ChunkMeta meta = readHeaderOnly(f, size);
+                    if (meta != null) {
+                        registerChunkLocked(meta);
+                    } else {
+                        deleteQuietly(f);
+                        diskCorruptions.incrementAndGet();
+                    }
+                } else {
+                    globalFileBytesLru.put(f, size);
+                    totalGlobalBytes += size;
+                }
+            }
+            enforceGlobalBudgetLocked(null);
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private ChunkMeta readHeaderOnly(Path file, long fileSize) {
+        try (DataInputStream dis = new DataInputStream(
+                new BufferedInputStream(Files.newInputStream(file), 8192))) {
+            int magic = dis.readInt();
+            int version = dis.readInt();
+            if (magic != MAGIC || version != FORMAT_VERSION) {
+                return null;
+            }
+            byte[] fileSalt = new byte[32];
+            byte[] fileChunkHash = new byte[32];
+            byte[] filePrevHash = new byte[32];
+            dis.readFully(fileSalt);
+            dis.readFully(fileChunkHash);
+            dis.readFully(filePrevHash);
+            if (!Arrays.equals(fileSalt, runtimeSalt)) {
+                return null;
+            }
+            int tokenCount = dis.readInt();
+            int totalLayers = dis.readInt();
+            int storedLayerCount = dis.readInt();
+            int recurrentCount = dis.readInt();
+            int flags = dis.readInt();
+            long payloadBytes = dis.readLong();
+            dis.readInt(); // crc32
+
+            int expectedEndianFlag = ByteOrder.nativeOrder() == ByteOrder.BIG_ENDIAN ? FLAG_BIG_ENDIAN : 0;
+            if (tokenCount < schema.getBlockSize()
+                    || tokenCount > schema.getChunkTokens()
+                    || (tokenCount % schema.getBlockSize()) != 0
+                    || totalLayers != schema.getNumLayers()
+                    || storedLayerCount < 0 || storedLayerCount > totalLayers
+                    || recurrentCount < 0
+                    || (flags & FLAG_BIG_ENDIAN) != expectedEndianFlag
+                    || payloadBytes < 0L || payloadBytes > fileSize) {
+                return null;
+            }
+
+            BitSet storedLayers = new BitSet(totalLayers);
+            for (int i = 0; i < storedLayerCount; i++) {
+                int li = dis.readInt();
+                dis.readInt(); // dtype
+                int rank = dis.readInt();
+                if (li < 0 || li >= totalLayers || rank < 1 || rank > 8) return null;
+                for (int d = 0; d < rank; d++) dis.readLong();
+                dis.readLong(); // offset
+                dis.readLong(); // len
+                storedLayers.set(li);
+            }
+
+            String chunkKey = toHex(fileChunkHash, 16);
+            String prevKey = Arrays.equals(filePrevHash, runtimeSalt) ? saltPrefix : toHex(filePrevHash, 16);
+            return new ChunkMeta(chunkKey, prevKey, fileChunkHash, filePrevHash,
+                    tokenCount, storedLayers, recurrentCount > 0, fileSize, file, safeLastModifiedMs(file));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void registerChunkLocked(ChunkMeta meta) {
+        ChunkMeta prev = chunksByKey.put(meta.chunkKey, meta);
+        if (prev != null) {
+            totalNamespaceBytes = Math.max(0L, totalNamespaceBytes - prev.fileBytes);
+            removeFromPartialTailIndexLocked(prev);
+        }
+        totalNamespaceBytes += meta.fileBytes;
+
+        if (meta.tokenCount < schema.getChunkTokens()) {
+            partialTailsByPrevKey
+                    .computeIfAbsent(meta.prevKey, k -> new ArrayList<>())
+                    .add(meta);
+        }
+
+        Long oldGlobal = globalFileBytesLru.put(meta.filePath, meta.fileBytes);
+        if (oldGlobal != null) {
+            totalGlobalBytes = Math.max(0L, totalGlobalBytes - oldGlobal);
+        }
+        totalGlobalBytes += meta.fileBytes;
+    }
+
+    private void removeFromPartialTailIndexLocked(ChunkMeta meta) {
+        if (meta.tokenCount >= schema.getChunkTokens()) return;
+        List<ChunkMeta> list = partialTailsByPrevKey.get(meta.prevKey);
+        if (list != null) {
+            list.removeIf(c -> c.chunkKey.equals(meta.chunkKey));
+            if (list.isEmpty()) {
+                partialTailsByPrevKey.remove(meta.prevKey);
+            }
+        }
+    }
+
+    private void touchChunkLru(ChunkMeta meta) {
+        long now = System.currentTimeMillis();
+        meta.lastAccessMs = now;
+        lock.writeLock().lock();
+        try {
+            chunksByKey.get(meta.chunkKey);
+            globalFileBytesLru.get(meta.filePath);
+        } finally {
+            lock.writeLock().unlock();
+        }
+        try {
+            Files.setLastModifiedTime(meta.filePath, FileTime.fromMillis(now));
+        } catch (IOException ignore) {
+            // Best-effort mtime refresh for cross-restart LRU ordering.
+        }
+    }
+
+    private void removeCorruptOrMissing(ChunkMeta meta, boolean corrupt) {
+        if (corrupt) {
+            diskCorruptions.incrementAndGet();
+            deleteQuietly(meta.filePath);
+        }
+        lock.writeLock().lock();
+        try {
+            ChunkMeta removed = chunksByKey.remove(meta.chunkKey);
+            if (removed != null) {
+                totalNamespaceBytes = Math.max(0L, totalNamespaceBytes - removed.fileBytes);
+                removeFromPartialTailIndexLocked(removed);
+            }
+            Long globalRemoved = globalFileBytesLru.remove(meta.filePath);
+            if (globalRemoved != null) {
+                totalGlobalBytes = Math.max(0L, totalGlobalBytes - globalRemoved);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    private void enforceGlobalBudgetLocked(Path protectedFile) {
+        if (maxDiskBytes <= 0L) return;
+        while (totalGlobalBytes > maxDiskBytes && !globalFileBytesLru.isEmpty()) {
+            Path victim = null;
+            Long victimSize = null;
+            for (Map.Entry<Path, Long> entry : globalFileBytesLru.entrySet()) {
+                if (protectedFile != null && protectedFile.equals(entry.getKey())) {
+                    continue;
+                }
+                victim = entry.getKey();
+                victimSize = entry.getValue();
+                break;
+            }
+            if (victim == null) break;
+
+            globalFileBytesLru.remove(victim);
+            totalGlobalBytes = Math.max(0L, totalGlobalBytes - victimSize);
+            if (victim.getParent() != null && victim.getParent().equals(namespaceDir)) {
+                String fn = victim.getFileName().toString();
+                if (fn.endsWith(CHUNK_EXT)) {
+                    String key = fn.substring(0, fn.length() - CHUNK_EXT.length());
+                    ChunkMeta removed = chunksByKey.remove(key);
+                    if (removed != null) {
+                        totalNamespaceBytes = Math.max(0L, totalNamespaceBytes - removed.fileBytes);
+                        removeFromPartialTailIndexLocked(removed);
+                    }
+                }
+            }
+            deleteQuietly(victim);
+            diskEvictions.incrementAndGet();
+        }
+    }
+
+    // ── Low-level ND4J bulk byte helpers & hashing ──────────────────────────────
+
+    private static byte[] extractRawBytes(INDArray array) {
+        INDArray contig = (array.isView() || array.ordering() != 'c') ? array.dup('c') : array;
+        try {
+            Nd4j.getAffinityManager().ensureLocation(contig, AffinityManager.Location.HOST);
+            long expectedLong = contig.length() * (long) contig.dataType().width();
+            if (expectedLong > Integer.MAX_VALUE) {
+                throw new IllegalStateException("Tensor byte length exceeds 2GB limit: " + expectedLong);
+            }
+            int expected = (int) expectedLong;
+            ByteBuffer src = contig.data().asNio().duplicate();
+            src.clear();
+            src.limit(expected);
+            byte[] out = new byte[expected];
+            src.get(out);
+            return out;
+        } finally {
+            if (contig != array && !contig.wasClosed()) {
+                contig.close();
+            }
+        }
+    }
+
+    private static void restoreRawBytes(byte[] bytes, DataType dtype, long[] shape, INDArray dstSlice) {
+        INDArray tmp = createArrayFromBytes(bytes, dtype, shape);
+        try {
+            dstSlice.assign(tmp);
+        } finally {
+            if (!tmp.wasClosed()) {
+                tmp.close();
+            }
+        }
+    }
+
+    private static INDArray createArrayFromBytes(byte[] bytes, DataType dtype, long[] shape) {
+        INDArray arr = Nd4j.createUninitialized(dtype, shape, 'c');
+        ByteBuffer dst = arr.data().asNio().duplicate();
+        dst.clear();
+        dst.put(bytes);
+        Nd4j.getAffinityManager().tagLocation(arr, AffinityManager.Location.HOST);
+        return arr;
+    }
+
+    private static byte[] computeRuntimeSalt(ModelKvSchema schema) {
+        try {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(2048);
+            DataOutputStream dos = new DataOutputStream(baos);
+            dos.writeUTF("KVKC-v" + FORMAT_VERSION);
+            dos.writeUTF(schema.getModelFingerprint());
+            dos.writeInt(schema.getBlockSize());
+            dos.writeInt(schema.getChunkTokens());
+            dos.writeInt(schema.getNumLayers());
+            for (int i = 0; i < schema.getNumLayers(); i++) {
+                dos.writeUTF(schema.getLayerNames().get(i));
+                dos.writeUTF(schema.getLayerDtypes()[i].name());
+                dos.writeLong(schema.getLayerKvHeads()[i]);
+                dos.writeLong(schema.getLayerHeadDims()[i]);
+                dos.writeInt(schema.getLayerWindowSizes()[i]);
+            }
+            dos.writeInt(schema.getRecurrentStateNames().size());
+            for (String rec : schema.getRecurrentStateNames()) {
+                dos.writeUTF(rec);
+            }
+            dos.flush();
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return md.digest(baos.toByteArray());
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Unable to compute KV disk cache runtime salt", e);
+        }
+    }
+
+    private static byte[] hashChunk(byte[] prevHash, int[] tokenIds, int offset, int length) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(prevHash);
+            ByteBuffer buf = ByteBuffer.allocate(4 + length * 4).order(ByteOrder.LITTLE_ENDIAN);
+            buf.putInt(length);
+            for (int i = 0; i < length; i++) {
+                buf.putInt(tokenIds[offset + i]);
+            }
+            md.update(buf.array());
+            return md.digest();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    private static String toHex(byte[] bytes, int numBytes) {
+        int n = Math.min(numBytes, bytes.length);
+        char[] hex = new char[n * 2];
+        final char[] digits = "0123456789abcdef".toCharArray();
+        for (int i = 0; i < n; i++) {
+            int v = bytes[i] & 0xFF;
+            hex[i * 2] = digits[v >>> 4];
+            hex[i * 2 + 1] = digits[v & 0x0F];
+        }
+        return new String(hex);
+    }
+
+    private static void createRestrictedDirectory(Path dir) throws IOException {
+        Files.createDirectories(dir);
+        try {
+            Files.setPosixFilePermissions(dir, DIR_PERMS);
+        } catch (UnsupportedOperationException | IOException ignore) {
+            // Non-POSIX filesystem (e.g. Windows)
+        }
+    }
+
+    private static void setRestrictedFilePermissions(Path file) {
+        try {
+            Files.setPosixFilePermissions(file, FILE_PERMS);
+        } catch (UnsupportedOperationException | IOException ignore) {
+            // Non-POSIX filesystem
+        }
+    }
+
+    private static void deleteQuietly(Path path) {
+        if (path == null) return;
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException ignore) {
+            // best effort
+        }
+    }
+
+    private static long safeFileSize(Path path) {
+        try {
+            return Files.size(path);
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    private static long safeLastModifiedMs(Path path) {
+        try {
+            return Files.getLastModifiedTime(path).toMillis();
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+}

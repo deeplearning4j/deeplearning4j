@@ -27,12 +27,14 @@ import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
 import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvChunkDiskStore;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.generation.speculative.Speculator;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.eclipse.deeplearning4j.model.benchmark.BenchmarkConfig;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -491,4 +493,36 @@ public class GenerationPipelineConfig {
      */
     @Builder.Default
     private final int prefixCacheBlockSize = 0;   // 0 → resolved to DEFAULT_BLOCK_SIZE
+
+    /**
+     * Enable L3 content-addressed disk persistence for the KV prefix cache (SWA- and recurrent-aware).
+     * Active whenever {@link #prefixCacheEnabled} is {@code true} and {@link #prefixCacheDiskDir} is non-null.
+     */
+    @Builder.Default
+    private final boolean prefixCacheDiskEnabled = true;
+
+    /**
+     * Directory for L3 on-disk KV prefix chunks (null disables disk persistence unless configured by host).
+     */
+    @Builder.Default
+    private final Path prefixCacheDiskDir = null;
+
+    /**
+     * Maximum disk bytes across all cached KV chunks in {@link #prefixCacheDiskDir} (0 = default 16 GiB).
+     */
+    @Builder.Default
+    private final long prefixCacheDiskMaxBytes = KvChunkDiskStore.DEFAULT_MAX_DISK_BYTES;
+
+    /**
+     * Minimum block-aligned prefix length (tokens) worth persisting to disk ({@code < 0} = default 1024; {@code 0} = allow any).
+     */
+    @Builder.Default
+    private final int prefixCacheDiskMinTokens = KvChunkDiskStore.DEFAULT_MIN_TOKENS;
+
+    /**
+     * Optional model artifact fingerprint (e.g. model ID + file path/size/mtime) mixed into the disk
+     * cache compatibility salt so re-staged or updated weights never hit stale KV chunks.
+     */
+    @Builder.Default
+    private final String prefixCacheModelFingerprint = null;
 }

@@ -58,6 +58,7 @@ import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvChunkDiskStore;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
 import org.nd4j.autodiff.functions.DifferentialFunction;
@@ -1157,6 +1158,8 @@ public class GenerationPipeline implements AutoCloseable {
             log.info("KvPrefixBlockPool created: blockSize={} maxBytes={}MB (est {}KB/block)",
                     resolvedBlockSize, resolvedMaxBytes / (1024L * 1024L),
                     Math.max(1L, bytesPerBlockEstimate / 1024L));
+            attachPrefixCacheDiskStoreIfConfigured(
+                    prefixBlockPool, config, decoder, ioConfig, runtimeEnvelope, resolvedBlockSize);
         }
         GenerationPipelineConfig effectiveConfig = config;
         if (config.isAutoSizeRuntimeEnvelope()) {
@@ -4948,42 +4951,161 @@ public class GenerationPipeline implements AutoCloseable {
      * @param recurrentStates the recurrent state pairs discovered from the model graph
      * @return hit context or null
      */
+    private static void attachPrefixCacheDiskStoreIfConfigured(
+            KvPrefixBlockPool prefixBlockPool,
+            GenerationPipelineConfig config,
+            SameDiff decoder,
+            ModelIOConfig ioConfig,
+            GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope,
+            int resolvedBlockSize) {
+        if (prefixBlockPool == null || config == null || !config.isPrefixCacheDiskEnabled()
+                || config.getPrefixCacheDiskDir() == null || decoder == null) {
+            return;
+        }
+        ModelIOConfig.KVCacheNames kvNames = ioConfig != null && ioConfig.getKvCacheNames() != null
+                ? ioConfig.getKvCacheNames()
+                : ModelIOConfig.findKVCacheInputNames(decoder);
+        if (kvNames == null || kvNames.keyNames == null || kvNames.valueNames == null
+                || kvNames.keyNames.isEmpty() || kvNames.keyNames.size() != kvNames.valueNames.size()) {
+            return;
+        }
+        List<String> allLayerNames = new ArrayList<>(kvNames.keyNames.size() + kvNames.valueNames.size());
+        allLayerNames.addAll(kvNames.keyNames);
+        allLayerNames.addAll(kvNames.valueNames);
+        int numLayers = allLayerNames.size();
+        DataType[] layerDtypes = new DataType[numLayers];
+        long[] layerKvHeads = new long[numLayers];
+        long[] layerHeadDims = new long[numLayers];
+        for (int i = 0; i < numLayers; i++) {
+            String name = allLayerNames.get(i);
+            if (!decoder.hasVariable(name)) {
+                return;
+            }
+            SDVariable v = decoder.getVariable(name);
+            long[] shape = v.getShape();
+            if (shape == null || shape.length < 4 || shape[2] <= 0 || shape[3] <= 0) {
+                return;
+            }
+            layerDtypes[i] = v.dataType();
+            layerKvHeads[i] = shape[2];
+            layerHeadDims[i] = shape[3];
+        }
+        int[] layerWindowSizes = discoverLayerSlidingWindows(decoder, allLayerNames);
+        List<String> recurrentNames = new ArrayList<>();
+        for (ModelIOConfig.RecurrentStatePair pair : ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig)) {
+            if (pair != null && pair.inputName != null) {
+                recurrentNames.add(pair.inputName);
+            }
+        }
+        int preferredChunk = runtimeEnvelope != null && runtimeEnvelope.getPrefillChunkSize() > 0
+                ? runtimeEnvelope.getPrefillChunkSize()
+                : (config.getPrefillChunkSize() > 0
+                        ? config.getPrefillChunkSize()
+                        : 128 * resolvedBlockSize);
+        int chunkTokens = Math.max(resolvedBlockSize, (preferredChunk / resolvedBlockSize) * resolvedBlockSize);
+        String fingerprint = resolvePrefixCacheModelFingerprint(config, decoder);
+        KvChunkDiskStore.ModelKvSchema schema = new KvChunkDiskStore.ModelKvSchema(
+                fingerprint,
+                resolvedBlockSize,
+                chunkTokens,
+                allLayerNames,
+                layerDtypes,
+                layerKvHeads,
+                layerHeadDims,
+                layerWindowSizes,
+                recurrentNames);
+        try {
+            KvChunkDiskStore diskStore = new KvChunkDiskStore(
+                    config.getPrefixCacheDiskDir(),
+                    config.getPrefixCacheDiskMaxBytes(),
+                    config.getPrefixCacheDiskMinTokens(),
+                    schema);
+            prefixBlockPool.attachDiskStore(diskStore);
+        } catch (IOException e) {
+            log.warn("Failed to initialize KvChunkDiskStore at {} — continuing with VRAM-only prefix cache: {}",
+                    config.getPrefixCacheDiskDir(), e.getMessage());
+        }
+    }
+
+    static int[] discoverLayerSlidingWindows(SameDiff decoder, List<String> allLayerNames) {
+        int[] windows = new int[allLayerNames.size()];
+        if (decoder == null || allLayerNames.isEmpty()) {
+            return windows;
+        }
+        Map<String, Integer> windowByLayerName = new HashMap<>();
+        for (SameDiffOp samediffOp : decoder.getOps().values()) {
+            if (!(samediffOp.getOp() instanceof DotProductAttentionV2)) {
+                continue;
+            }
+            DotProductAttentionV2 attn = (DotProductAttentionV2) samediffOp.getOp();
+            int windowSize = attn.getWindowSize();
+            if (windowSize <= 0) {
+                continue;
+            }
+            List<String> inputs = samediffOp.getInputsToOp();
+            if (inputs != null && inputs.size() >= 7) {
+                windowByLayerName.put(inputs.get(5), windowSize);
+                windowByLayerName.put(inputs.get(6), windowSize);
+            }
+        }
+        for (int i = 0; i < allLayerNames.size(); i++) {
+            Integer w = windowByLayerName.get(allLayerNames.get(i));
+            windows[i] = w != null && w > 0 ? w : 0;
+        }
+        return windows;
+    }
+
+    private static String resolvePrefixCacheModelFingerprint(GenerationPipelineConfig config, SameDiff decoder) {
+        if (config.getPrefixCacheModelFingerprint() != null && !config.getPrefixCacheModelFingerprint().isBlank()) {
+            return config.getPrefixCacheModelFingerprint().trim();
+        }
+        StringBuilder sb = new StringBuilder();
+        String decoderPath = config.getDecoderPath();
+        if (decoderPath != null && !decoderPath.isBlank()) {
+            java.nio.file.Path p = java.nio.file.Path.of(decoderPath).toAbsolutePath().normalize();
+            sb.append("path=").append(p);
+            try {
+                if (Files.exists(p)) {
+                    sb.append("|size=").append(Files.size(p))
+                            .append("|mtime=").append(Files.getLastModifiedTime(p).toMillis());
+                }
+            } catch (IOException ignore) {
+                // best effort
+            }
+        } else {
+            sb.append("in-memory");
+        }
+        sb.append("|ops=").append(decoder.getOps().size())
+                .append("|vars=").append(decoder.variables().size());
+        return sb.toString();
+    }
+
     private PrefixHitContext attemptPrefixCacheHit(int[] promptTokenIds,
                                                     ModelIOConfig.KVCacheNames kvInputNames,
                                                     long maxKvLen,
                                                     List<ModelIOConfig.RecurrentStatePair> recurrentStates) {
         if (prefixBlockPool == null) return null;
 
-        PrefixLookupResult lookup = prefixBlockPool.getRadixCache().lookup(promptTokenIds);
-        prefixBlockPool.recordLookup(lookup);
-        if (!lookup.hasMatch()) return null;
+        boolean hasRecurrentState = recurrentStates != null && !recurrentStates.isEmpty();
+        KvPrefixBlockPool.BestPrefixMatch bestMatch =
+                prefixBlockPool.lookupBestPrefix(promptTokenIds, hasRecurrentState);
+        if (!bestMatch.hasMatch()) return null;
 
-        int matchedTokenCount = lookup.getMatchedTokenCount();
+        int matchedTokenCount = bestMatch.getMatchedTokenCount();
         if (matchedTokenCount <= 0) return null;
 
-        log.info("[PrefixCache] HIT: {} tokens matched ({} blocks saved), prompt={} tokens",
-                matchedTokenCount, lookup.getSharedBlockIds().length, promptTokenIds.length);
+        log.info("[PrefixCache] HIT ({}): {} tokens matched, prompt={} tokens",
+                bestMatch.isFromDisk() ? "DISK" : "VRAM", matchedTokenCount, promptTokenIds.length);
 
-        // --- GDN guard: if the model has recurrent state and we do NOT have an exact-boundary
-        // snapshot, fall back to full prefill to avoid producing wrong recurrent state.
-        boolean hasRecurrentState = recurrentStates != null && !recurrentStates.isEmpty();
-        Map<String, INDArray> recurrentSnapshot = null;
-        if (hasRecurrentState) {
-            recurrentSnapshot = prefixBlockPool.getRecurrentSnapshot(matchedTokenCount);
-            if (recurrentSnapshot == null) {
-                // No exact-boundary snapshot — we cannot safely continue with partial hit for GDN.
-                log.warn("[PrefixCache] GDN model with partial-boundary prefix hit (matched={} tokens, "
-                        + "no recurrent snapshot) — falling back to full prefill. "
-                        + "To get prefix reuse for this model, ensure the cached prefix is exactly "
-                        + "block-aligned AND the previous prefill stored a recurrent snapshot.",
-                        matchedTokenCount);
-                return null;
-            }
+        if (hasRecurrentState && !bestMatch.isHasRecurrentSnapshot()) {
+            log.warn("[PrefixCache] GDN model with partial-boundary prefix hit (matched={} tokens, "
+                    + "no recurrent snapshot) — falling back to full prefill.",
+                    matchedTokenCount);
+            return null;
         }
 
         // Allocate fresh static KV buffers (zero-initialized) and restore the cached blocks.
         // Buffer shape is inferred from the decoder variable shapes (same as in prefillWarmupAndFreeze).
-        int numLayers = kvInputNames.keyNames.size();
         List<String> allLayerNames = new ArrayList<>();
         allLayerNames.addAll(kvInputNames.keyNames);
         allLayerNames.addAll(kvInputNames.valueNames);
@@ -4998,8 +5120,6 @@ public class GenerationPipeline implements AutoCloseable {
                 allocFailed = true;
                 break;
             }
-            // varShape is [batch, maxKvLen (placeholder), kvH, headDim] from the model variable
-            // The actual maxKvLen is our computed value.
             long batch = varShape[0] > 0 ? varShape[0] : 1L;
             long kvH = varShape[2];
             long headDim = varShape[3];
@@ -5008,17 +5128,17 @@ public class GenerationPipeline implements AutoCloseable {
         }
 
         if (allocFailed) {
-            // Clean up partially allocated buffers
             for (INDArray buf : restoredKvBuffers.values()) {
                 if (buf != null && !buf.wasClosed()) buf.close();
             }
             return null;
         }
 
-        // Restore blocks from the pool into the allocated buffers
-        int restoredTokens = prefixBlockPool.restoreBlocks(promptTokenIds, restoredKvBuffers, allLayerNames);
-        if (restoredTokens <= 0) {
-            log.warn("[PrefixCache] restoreBlocks returned 0 (eviction race?) — falling back to full prefill");
+        Map<String, INDArray> recurrentSnapshot = hasRecurrentState ? new LinkedHashMap<>() : null;
+        int restoredTokens = prefixBlockPool.restoreBestPrefix(
+                bestMatch, promptTokenIds, restoredKvBuffers, allLayerNames, recurrentSnapshot);
+        if (restoredTokens <= 0 || (hasRecurrentState && (recurrentSnapshot == null || recurrentSnapshot.isEmpty()))) {
+            log.warn("[PrefixCache] restoreBestPrefix returned {} — falling back to full prefill", restoredTokens);
             for (INDArray buf : restoredKvBuffers.values()) {
                 if (buf != null && !buf.wasClosed()) buf.close();
             }
@@ -5059,12 +5179,13 @@ public class GenerationPipeline implements AutoCloseable {
         }
         // Leave at least 1 suffix token so the final chunk always computes prefill logits.
         int[] lookupIds = Arrays.copyOf(promptTokenIds, actualPrefillLen - 1);
-        PrefixLookupResult lookup = prefixBlockPool.getRadixCache().lookup(lookupIds);
-        prefixBlockPool.recordLookup(lookup);
-        if (!lookup.hasMatch()) {
+        boolean hasRecurrent = recurrentStates != null && !recurrentStates.isEmpty();
+        KvPrefixBlockPool.BestPrefixMatch bestMatch =
+                prefixBlockPool.lookupBestPrefix(lookupIds, hasRecurrent);
+        if (!bestMatch.hasMatch()) {
             return 0;
         }
-        int matched = lookup.getMatchedTokenCount();
+        int matched = bestMatch.getMatchedTokenCount();
         if (matched <= 0 || matched >= actualPrefillLen) {
             return 0;
         }
@@ -5073,23 +5194,28 @@ public class GenerationPipeline implements AutoCloseable {
         if (lastChunkStart + prefillSeqLen > maxKvLen) {
             return 0;
         }
-        boolean hasRecurrent = recurrentStates != null && !recurrentStates.isEmpty();
-        Map<String, INDArray> recurrentSnapshot = null;
-        if (hasRecurrent) {
-            recurrentSnapshot = prefixBlockPool.getRecurrentSnapshot(matched);
-            if (recurrentSnapshot == null) {
-                return 0;
-            }
+        if (hasRecurrent && !bestMatch.isHasRecurrentSnapshot()) {
+            return 0;
         }
         List<String> allLayerNames = new ArrayList<>(kvInputNames.keyNames.size() + kvInputNames.valueNames.size());
         allLayerNames.addAll(kvInputNames.keyNames);
         allLayerNames.addAll(kvInputNames.valueNames);
-        int restored = prefixBlockPool.restoreBlocks(lookupIds, staticKvBuffers, allLayerNames);
+        int restored = prefixBlockPool.restoreBestPrefix(
+                bestMatch,
+                lookupIds,
+                staticKvBuffers,
+                allLayerNames,
+                hasRecurrent ? recurrentStateBuffers : null);
         if (restored <= 0 || restored >= actualPrefillLen
                 || (hasRecurrent && restored != matched)) {
             if (restored > 0) {
                 for (INDArray buf : staticKvBuffers.values()) {
                     if (buf != null && !buf.wasClosed()) buf.assign(0);
+                }
+                if (hasRecurrent && recurrentStateBuffers != null) {
+                    for (INDArray st : recurrentStateBuffers.values()) {
+                        if (st != null && !st.wasClosed()) st.assign(0);
+                    }
                 }
             }
             return 0;
@@ -5100,26 +5226,26 @@ public class GenerationPipeline implements AutoCloseable {
             for (INDArray buf : staticKvBuffers.values()) {
                 if (buf != null && !buf.wasClosed()) buf.assign(0);
             }
+            if (hasRecurrent && recurrentStateBuffers != null) {
+                for (INDArray st : recurrentStateBuffers.values()) {
+                    if (st != null && !st.wasClosed()) st.assign(0);
+                }
+            }
             return 0;
         }
-        if (recurrentSnapshot != null) {
-            for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-                INDArray snap = recurrentSnapshot.get(pair.inputName);
-                INDArray target = recurrentStateBuffers.get(pair.inputName);
-                if (snap == null || target == null || snap.wasClosed() || target.wasClosed()) {
-                    for (INDArray buf : staticKvBuffers.values()) {
-                        if (buf != null && !buf.wasClosed()) buf.assign(0);
-                    }
-                    for (INDArray st : recurrentStateBuffers.values()) {
-                        if (st != null && !st.wasClosed()) st.assign(0);
-                    }
-                    return 0;
+        if (bestMatch.isFromDisk()) {
+            Nd4j.getExecutioner().commit();
+            for (INDArray buf : staticKvBuffers.values()) {
+                if (buf != null && !buf.isEmpty()) buf.syncToDevice();
+            }
+            if (hasRecurrent && recurrentStateBuffers != null) {
+                for (INDArray st : recurrentStateBuffers.values()) {
+                    if (st != null && !st.isEmpty()) st.syncToDevice();
                 }
-                target.assign(snap);
             }
         }
-        log.info("[PrefixCache] Restored {} prefix tokens into fixed-buffer chunked KV (chunkSize={} maxKvLen={} recurrent={})",
-                restored, prefillSeqLen, maxKvLen, recurrentSnapshot != null);
+        log.info("[PrefixCache] Restored {} prefix tokens ({}) into fixed-buffer chunked KV (chunkSize={} maxKvLen={} recurrent={})",
+                restored, bestMatch.isFromDisk() ? "DISK" : "VRAM", prefillSeqLen, maxKvLen, hasRecurrent);
         return restored;
     }
 
