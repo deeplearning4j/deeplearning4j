@@ -128,10 +128,12 @@
 #include <mlir/IR/BuiltinOps.h>
 #include <mlir/IR/OwningOpRef.h>
 #include <mlir/IR/BuiltinTypes.h>
+#include <mlir/IR/IRMapping.h>
 #include <mlir/IR/Matchers.h>
 #include <mlir/IR/SymbolTable.h>
 #include <mlir/Interfaces/InferIntRangeInterface.h>
 #include <mlir/Interfaces/LoopLikeInterface.h>
+#include <mlir/Interfaces/SideEffectInterfaces.h>
 #include <mlir/Pass/Pass.h>
 #include <mlir/Transforms/DialectConversion.h>
 
@@ -2200,6 +2202,400 @@ bool opPreservedByHardware(mlir::Operation* op, const Format& fmt, uint32_t hwOp
   return false;
 }
 
+// Wave 55B: Region-level S_safe cluster hoisting for pure straight-line f32 arithmetic blocks.
+// Replaces N per-op SubnormalRewrite32 guards (N scf.ifs + N*10 bit-check ops) with ONE
+// S_safe check over the cluster's external f32 inputs, a pure branch-free HW-FP32 (nd4j.subnormal_free)
+// hot arm, and a straight-line DontInline SoftF32 cold arm (zero nested scf.ifs, zero VGPR bloat).
+//
+// Soundness proof via exact abstract domain (e_min, g):
+// Every finite nonzero value of v satisfies |v| >= 2^(e_min - 127) AND v is an exact integer
+// multiple of 2^(g - 127) (with +-0, +-Inf, NaN preserved identically by HW FP32).
+//   - Guarded input (E_guard): (E_guard, E_guard - 23)
+//   - F16/Int widened input:   (103, 103) (no runtime check needed)
+//   - Finite constant c:       (exp, exp - 23 + ctz(mant)); zero/Inf/NaN => (254, 254)
+//   - addf/subf(a, b):         requires e_min(a)>=1, e_min(b)>=1, g_out = min(g_a, g_b) >= 1 => (g_out, g_out)
+//   - mulf(a, b):              requires e_min(a)>=1, e_min(b)>=1, e_prod = e_a + e_b - 127 >= 1
+//                              => (min(e_prod, 253), max(min(e_prod, 253) - 23, g_a + g_b - 127))
+//   - fma(a, b, c):            requires e_min(a,b,c)>=1, min(g_a + g_b - 127, g_c) >= 1 => (g_out, g_out)
+//   - cmpf(a, b):              requires e_min(a)>=1, e_min(b)>=1
+//   - negf/absf/copysign(a):   (e_a, g_a)
+//   - select(cond, t, f):      (min(e_t, e_f), min(g_t, g_f))
+struct SafeF32Bounds {
+  int eMin;  // biased exponent lower bound for finite nonzero values (>= 1 => normal; 254 => zero/Inf/NaN)
+  int g;     // granularity biased exponent: finite nonzero values are exact multiples of 2^(g - 127)
+};
+
+bool isInsideHandGuardedColdElse(mlir::Block* block) {
+  for (mlir::Operation* parent = block->getParentOp(); parent != nullptr; parent = parent->getParentOp()) {
+    auto ifOp = llvm::dyn_cast<mlir::scf::IfOp>(parent);
+    if (!ifOp || ifOp.getElseRegion().empty()) continue;
+    // Check if `block` is inside `ifOp`'s else region.
+    bool inElse = false;
+    for (mlir::Region* r = block->getParent(); r != nullptr; r = r->getParentRegion()) {
+      if (r == &ifOp.getElseRegion()) {
+        inElse = true;
+        break;
+      }
+      if (r == &ifOp.getThenRegion()) break;
+    }
+    if (!inElse) continue;
+    bool thenHasSubnormalFree = false;
+    ifOp.getThenRegion().walk([&](mlir::Operation* op) {
+      if (op->hasAttr("nd4j.subnormal_free")) {
+        thenHasSubnormalFree = true;
+        return mlir::WalkResult::interrupt();
+      }
+      return mlir::WalkResult::advance();
+    });
+    if (thenHasSubnormalFree) return true;
+  }
+  return false;
+}
+
+bool isF32ClusterTargetOp(mlir::Operation* op, uint32_t hwOps) {
+  if (op->getNumRegions() != 0 || op->getNumResults() != 1) return false;
+  if (opPreservedByHardware(op, kF32, hwOps)) return false;
+  if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp>(op)) {
+    return op->getResult(0).getType().isF32();
+  }
+  if (auto cmp = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
+    return cmp.getLhs().getType().isF32() && ((hwOps & kernelspec::kSpirvHwDenormF32Cmp) == 0);
+  }
+  return false;
+}
+
+bool isF32ClusterEligibleOp(mlir::Operation* op, uint32_t hwOps) {
+  if (op->getNumRegions() != 0 || op->getNumResults() != 1) return false;
+  if (isF32ClusterTargetOp(op, hwOps)) return true;
+  if (op->hasAttr("nd4j.subnormal_free")) return false;
+  if (llvm::isa<mlir::arith::NegFOp, mlir::math::AbsFOp, mlir::math::CopySignOp>(op)) {
+    return op->getResult(0).getType().isF32();
+  }
+  if (auto sel = llvm::dyn_cast<mlir::arith::SelectOp>(op)) {
+    return sel.getType().isF32();
+  }
+  if (auto cmp = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
+    return cmp.getLhs().getType().isF32();
+  }
+  return false;
+}
+
+std::optional<SafeF32Bounds> constantF32Bounds(mlir::Value v) {
+  auto cst = v.getDefiningOp<mlir::arith::ConstantOp>();
+  if (!cst) return std::nullopt;
+  auto flt = llvm::dyn_cast<mlir::FloatAttr>(cst.getValue());
+  if (!flt || !flt.getType().isF32()) return std::nullopt;
+  const uint32_t bits = static_cast<uint32_t>(flt.getValue().bitcastToAPInt().getZExtValue());
+  const uint32_t mag = bits & 0x7FFFFFFFu;
+  const uint32_t exp = (mag >> 23u) & 0xFFu;
+  if (mag == 0u || exp == 255u) return SafeF32Bounds{254, 254};
+  if (exp == 0u) return SafeF32Bounds{0, -100};  // subnormal constant => never safe
+  const uint32_t mant = mag & 0x7FFFFFu;
+  int tz = 0;
+  if (mant == 0u) {
+    tz = 23;
+  } else {
+    while (((mant >> static_cast<unsigned>(tz)) & 1u) == 0u) ++tz;
+  }
+  return SafeF32Bounds{static_cast<int>(exp), static_cast<int>(exp) - 23 + tz};
+}
+
+mlir::Value emitIsSafeF32Guard(mlir::OpBuilder& b, mlir::Location loc, mlir::Value v, uint32_t minBiasedExp) {
+  const mlir::IntegerType i32 = b.getI32Type();
+  auto ci32 = [&](uint32_t c) -> mlir::Value {
+    return b.create<mlir::arith::ConstantOp>(loc, i32, b.getI32IntegerAttr(static_cast<int32_t>(c)));
+  };
+  const mlir::Value bits = b.create<mlir::arith::BitcastOp>(loc, i32, v);
+  const mlir::Value mag = b.create<mlir::arith::AndIOp>(loc, bits, ci32(0x7FFFFFFFu));
+  const mlir::Value magMinus1 = b.create<mlir::arith::SubIOp>(loc, mag, ci32(1u));
+  return b.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::uge, magMinus1, ci32((minBiasedExp << 23u) - 1u));
+}
+
+void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster, uint32_t hwOps,
+                                       SoftArmFunctions& softArms) {
+  if (cluster.size() < 2) return;
+
+  auto tryPrefix = [&](uint32_t guardExp, size_t& outEndIdx,
+                       llvm::SmallVectorImpl<mlir::Value>& outGuardInputs) -> int {
+    outGuardInputs.clear();
+    llvm::DenseMap<mlir::Value, SafeF32Bounds> bounds;
+    llvm::SmallPtrSet<mlir::Value, 16> guardSet;
+
+    auto lookupOrInit = [&](mlir::Value v) -> std::optional<SafeF32Bounds> {
+      if (!v.getType().isF32()) return std::nullopt;
+      auto it = bounds.find(v);
+      if (it != bounds.end()) return it->second;
+      if (auto cb = constantF32Bounds(v)) {
+        if (cb->eMin < 1) return std::nullopt;
+        bounds.try_emplace(v, *cb);
+        return *cb;
+      }
+      if (isF16WidenedOrZeroF32(v)) {
+        const SafeF32Bounds b{103, 103};
+        bounds.try_emplace(v, b);
+        return b;
+      }
+      if (guardSet.size() >= 8) return std::nullopt;
+      guardSet.insert(v);
+      outGuardInputs.push_back(v);
+      const SafeF32Bounds b{static_cast<int>(guardExp), static_cast<int>(guardExp) - 23};
+      bounds.try_emplace(v, b);
+      return b;
+    };
+
+    size_t bestEnd = 0;
+    int bestTargets = 0;
+    int curTargets = 0;
+    size_t bestGuardCount = 0;
+    const size_t cap = std::min<size_t>(cluster.size(), 40u);
+
+    for (size_t i = 0; i < cap; ++i) {
+      mlir::Operation* op = cluster[i];
+      if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp>(op)) {
+        auto ba = lookupOrInit(op->getOperand(0));
+        auto bb = lookupOrInit(op->getOperand(1));
+        if (!ba || !bb || ba->eMin < 1 || bb->eMin < 1) break;
+        const int gOut = std::min(ba->g, bb->g);
+        if (gOut < 1) break;
+        bounds.try_emplace(op->getResult(0), SafeF32Bounds{gOut, gOut});
+        if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
+      } else if (llvm::isa<mlir::arith::MulFOp>(op)) {
+        auto ba = lookupOrInit(op->getOperand(0));
+        auto bb = lookupOrInit(op->getOperand(1));
+        if (!ba || !bb || ba->eMin < 1 || bb->eMin < 1) break;
+        if (ba->eMin == 254 || bb->eMin == 254) {
+          bounds.try_emplace(op->getResult(0), SafeF32Bounds{254, 254});
+        } else {
+          const int eProd = ba->eMin + bb->eMin - 127;
+          if (eProd < 1) break;
+          const int eOut = std::min(eProd, 253);
+          const int gOut = std::max(eOut - 23, ba->g + bb->g - 127);
+          bounds.try_emplace(op->getResult(0), SafeF32Bounds{eOut, gOut});
+        }
+        if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
+      } else if (auto fma = llvm::dyn_cast<mlir::math::FmaOp>(op)) {
+        auto ba = lookupOrInit(fma.getA());
+        auto bb = lookupOrInit(fma.getB());
+        auto bc = lookupOrInit(fma.getC());
+        if (!ba || !bb || !bc || ba->eMin < 1 || bb->eMin < 1 || bc->eMin < 1) break;
+        const int gProd = (ba->eMin == 254 || bb->eMin == 254) ? 254 : (ba->g + bb->g - 127);
+        const int gOut = std::min(gProd, bc->g);
+        if (gOut < 1) break;
+        bounds.try_emplace(op->getResult(0), SafeF32Bounds{gOut, gOut});
+        if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
+      } else if (auto cmp = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
+        auto ba = lookupOrInit(cmp.getLhs());
+        auto bb = lookupOrInit(cmp.getRhs());
+        if (!ba || !bb || ba->eMin < 1 || bb->eMin < 1) break;
+        if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
+      } else if (llvm::isa<mlir::arith::NegFOp, mlir::math::AbsFOp>(op)) {
+        auto ba = lookupOrInit(op->getOperand(0));
+        if (!ba || ba->eMin < 1) break;
+        bounds.try_emplace(op->getResult(0), *ba);
+      } else if (auto cs = llvm::dyn_cast<mlir::math::CopySignOp>(op)) {
+        auto ba = lookupOrInit(cs.getLhs());
+        auto bb = lookupOrInit(cs.getRhs());
+        if (!ba || !bb || ba->eMin < 1 || bb->eMin < 1) break;
+        bounds.try_emplace(op->getResult(0), *ba);
+      } else if (auto sel = llvm::dyn_cast<mlir::arith::SelectOp>(op)) {
+        auto bt = lookupOrInit(sel.getTrueValue());
+        auto bf = lookupOrInit(sel.getFalseValue());
+        if (!bt || !bf || bt->eMin < 1 || bf->eMin < 1) break;
+        bounds.try_emplace(op->getResult(0), SafeF32Bounds{std::min(bt->eMin, bf->eMin), std::min(bt->g, bf->g)});
+      } else {
+        break;
+      }
+      if (curTargets >= 2) {
+        bestEnd = i + 1;
+        bestTargets = curTargets;
+        bestGuardCount = outGuardInputs.size();
+      }
+    }
+    outEndIdx = bestEnd;
+    outGuardInputs.resize(bestGuardCount);
+    return bestTargets;
+  };
+
+  size_t endIdx = 0;
+  uint32_t chosenGuardExp = 96u;
+  llvm::SmallVector<mlir::Value, 8> guardInputs;
+  int targets = tryPrefix(96u, endIdx, guardInputs);
+  if (targets < 2) {
+    targets = tryPrefix(104u, endIdx, guardInputs);
+    chosenGuardExp = 104u;
+  }
+  if (targets < 2 || endIdx < 2) {
+    if (cluster.size() > 2) hoistSubnormalSafeF32ClusterSlice(cluster.drop_front(1), hwOps, softArms);
+    return;
+  }
+
+  llvm::ArrayRef<mlir::Operation*> prefix = cluster.take_front(endIdx);
+  llvm::DenseSet<mlir::Operation*> prefixSet(prefix.begin(), prefix.end());
+
+  llvm::SmallVector<mlir::Value, 4> liveOuts;
+  llvm::SmallVector<mlir::Type, 4> liveOutTypes;
+  for (mlir::Operation* op : prefix) {
+    mlir::Value res = op->getResult(0);
+    bool usedOutside = false;
+    for (mlir::Operation* user : res.getUsers()) {
+      if (!prefixSet.contains(user)) {
+        usedOutside = true;
+        break;
+      }
+    }
+    if (usedOutside) {
+      liveOuts.push_back(res);
+      liveOutTypes.push_back(res.getType());
+    }
+  }
+  if (liveOuts.empty() || liveOuts.size() > 4) {
+    if (cluster.size() > 2) hoistSubnormalSafeF32ClusterSlice(cluster.drop_front(1), hwOps, softArms);
+    return;
+  }
+
+  // Recompute exact guardInputs used only by ops in `prefix` (in case dead ops trailed).
+  // Already bounded by bestGuardCount above; verify SoftArmFunctions handles all cold ops.
+  mlir::Operation* anchor = prefix.back();
+  mlir::OpBuilder builder(anchor->getContext());
+  builder.setInsertionPointAfter(anchor);
+  const mlir::Location loc = anchor->getLoc();
+
+  mlir::Value allSafe = builder.create<mlir::arith::ConstantIntOp>(loc, 1, 1);
+  for (mlir::Value v : guardInputs) {
+    allSafe = builder.create<mlir::arith::AndIOp>(loc, allSafe, emitIsSafeF32Guard(builder, loc, v, chosenGuardExp));
+  }
+
+  auto ifOp = builder.create<mlir::scf::IfOp>(loc, liveOutTypes, allSafe, /*withElseRegion=*/true);
+
+  // Hot arm: exact cloned hardware FP32 ops tagged nd4j.subnormal_free (preserving NoContraction loc).
+  {
+    mlir::OpBuilder::InsertionGuard g(builder);
+    builder.setInsertionPointToStart(ifOp.thenBlock());
+    mlir::IRMapping hotMap;
+    for (mlir::Operation* op : prefix) {
+      mlir::Operation* cloned = builder.clone(*op, hotMap);
+      if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp,
+                    mlir::arith::CmpFOp>(cloned)) {
+        cloned->setAttr("nd4j.subnormal_free", builder.getUnitAttr());
+      }
+    }
+    llvm::SmallVector<mlir::Value, 4> hotYields;
+    for (mlir::Value out : liveOuts) hotYields.push_back(hotMap.lookup(out));
+    builder.create<mlir::scf::YieldOp>(loc, hotYields);
+  }
+
+  // Cold arm: direct DontInline SoftF32 calls (no nested scf.ifs, zero VGPR bloat).
+  {
+    mlir::OpBuilder::InsertionGuard g(builder);
+    builder.setInsertionPointToStart(ifOp.elseBlock());
+    mlir::IRMapping coldMap;
+    const mlir::IntegerType i32 = builder.getI32Type();
+    const mlir::FloatType f32 = builder.getF32Type();
+    auto toBits = [&](mlir::Location opLoc, mlir::Value v) -> mlir::Value {
+      return builder.create<mlir::arith::BitcastOp>(opLoc, i32, coldMap.lookupOrDefault(v));
+    };
+    for (mlir::Operation* op : prefix) {
+      const mlir::Location opLoc = op->getLoc();
+      if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp>(op)) {
+        SoftArm arm = SoftArm::ADD;
+        llvm::SmallVector<mlir::Value, 3> args;
+        if (llvm::isa<mlir::arith::AddFOp>(op)) {
+          arm = SoftArm::ADD;
+          args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1))};
+        } else if (llvm::isa<mlir::arith::SubFOp>(op)) {
+          arm = SoftArm::SUB;
+          args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1))};
+        } else if (llvm::isa<mlir::arith::MulFOp>(op)) {
+          arm = SoftArm::MUL;
+          args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1))};
+        } else {
+          arm = SoftArm::FMA;
+          args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1)),
+                  toBits(opLoc, op->getOperand(2))};
+        }
+        mlir::func::FuncOp fn = softArms.get(arm, kF32);
+        mlir::Value resBits = builder.create<mlir::func::CallOp>(opLoc, fn, mlir::ValueRange(args)).getResult(0);
+        mlir::Value resF32 = builder.create<mlir::arith::BitcastOp>(opLoc, f32, resBits);
+        coldMap.map(op->getResult(0), resF32);
+      } else {
+        // cmpf, negf, absf, copysign, select: cloned cleanly; Phase 2 lowers cmpf/negf/absf/copysign
+        // to branch-free integer ops (zero nested scf.ifs).
+        builder.clone(*op, coldMap);
+      }
+    }
+    llvm::SmallVector<mlir::Value, 4> coldYields;
+    for (mlir::Value out : liveOuts) coldYields.push_back(coldMap.lookup(out));
+    builder.create<mlir::scf::YieldOp>(loc, coldYields);
+  }
+
+  for (size_t i = 0; i < liveOuts.size(); ++i) {
+    liveOuts[i].replaceAllUsesWith(ifOp.getResult(static_cast<unsigned>(i)));
+  }
+  for (auto it = prefix.rbegin(); it != prefix.rend(); ++it) {
+    (*it)->erase();
+  }
+
+  if (endIdx < cluster.size()) {
+    hoistSubnormalSafeF32ClusterSlice(cluster.drop_front(endIdx), hwOps, softArms);
+  }
+}
+
+void hoistSubnormalSafeF32Clusters(mlir::ModuleOp module, uint32_t hwOps, SoftArmFunctions& softArms) {
+  if ((hwOps & kernelspec::kSpirvHwDenormF32BasicArith) != 0) return;
+  llvm::SmallVector<mlir::Block*, 32> blocks;
+  module.walk([&](mlir::gpu::LaunchOp launch) {
+    launch.getBody().walk([&](mlir::Block* block) {
+      if (!isInsideHandGuardedColdElse(block)) blocks.push_back(block);
+    });
+  });
+
+  for (mlir::Block* block : blocks) {
+    llvm::SmallVector<mlir::Operation*, 64> ops;
+    for (mlir::Operation& op : block->without_terminator()) ops.push_back(&op);
+
+    llvm::SmallVector<mlir::Operation*, 32> curCluster;
+    llvm::DenseSet<mlir::Operation*> inCluster;
+    auto flushCluster = [&]() {
+      if (curCluster.size() >= 2) {
+        hoistSubnormalSafeF32ClusterSlice(curCluster, hwOps, softArms);
+      }
+      curCluster.clear();
+      inCluster.clear();
+    };
+
+    for (mlir::Operation* op : ops) {
+      if (isF32ClusterEligibleOp(op, hwOps)) {
+        curCluster.push_back(op);
+        inCluster.insert(op);
+        continue;
+      }
+      if (curCluster.empty()) continue;
+
+      // Allow pure read-only ops (e.g. memref.load, index arithmetic, constants) to stay before
+      // the hoisted scf.if as long as they do not depend on any op in the current cluster.
+      const bool readOnlyNoRegion =
+          op->getNumRegions() == 0 && !llvm::isa<mlir::func::CallOp, mlir::gpu::BarrierOp>(op) &&
+          (mlir::isPure(op) || llvm::isa<mlir::memref::LoadOp>(op));
+      bool dependsOnCluster = false;
+      if (readOnlyNoRegion) {
+        for (mlir::Value operand : op->getOperands()) {
+          if (mlir::Operation* def = operand.getDefiningOp()) {
+            if (inCluster.contains(def)) {
+              dependsOnCluster = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!readOnlyNoRegion || dependsOnCluster) {
+        flushCluster();
+      }
+    }
+    flushCluster();
+  }
+}
+
 struct VulkanSubnormalArithmeticPass
     : public mlir::PassWrapper<VulkanSubnormalArithmeticPass, mlir::OperationPass<mlir::ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(VulkanSubnormalArithmeticPass)
@@ -2223,6 +2619,14 @@ struct VulkanSubnormalArithmeticPass
     mlir::ModuleOp module = getOperation();
     mlir::spirv::TargetEnv targetEnv(mlir::spirv::lookupTargetEnvOrDefault(module.getOperation()));
     const bool hasInt64 = targetEnv.allows(mlir::spirv::Capability::Int64);
+
+    // Wave 55B: Hoist region-level S_safe guards across straight-line f32 arithmetic clusters
+    // before per-op rewriting. SoftArmFunctions builds pure i32 helpers so the walk below never
+    // collects any op inside them.
+    SoftArmFunctions softArms(module);
+    if (flushingFormat(mlir::Float32Type::get(module.getContext()), flushingWidths).has_value()) {
+      hoistSubnormalSafeF32Clusters(module, hardwarePreservedOps, softArms);
+    }
 
     // Collected before any rewrite: the hardware operation each guarded rewrite keeps in its else branch is a clone
     // this walk never sees.
@@ -2250,8 +2654,6 @@ struct VulkanSubnormalArithmeticPass
     }
     if (worklist.empty()) return;
 
-    // Created after the walk above, so the arms' own integer bodies are never collected.
-    SoftArmFunctions softArms(module);
     for (const auto& [op, format] : worklist) {
       mlir::OpBuilder builder(op);
       mlir::Value replacement;
