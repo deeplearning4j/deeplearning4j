@@ -4951,7 +4951,7 @@ public class GenerationPipeline implements AutoCloseable {
      * @param recurrentStates the recurrent state pairs discovered from the model graph
      * @return hit context or null
      */
-    private static void attachPrefixCacheDiskStoreIfConfigured(
+    static void attachPrefixCacheDiskStoreIfConfigured(
             KvPrefixBlockPool prefixBlockPool,
             GenerationPipelineConfig config,
             SameDiff decoder,
@@ -4962,11 +4962,20 @@ public class GenerationPipeline implements AutoCloseable {
                 || config.getPrefixCacheDiskDir() == null || decoder == null) {
             return;
         }
-        ModelIOConfig.KVCacheNames kvNames = ioConfig != null && ioConfig.getKvCacheNames() != null
-                ? ioConfig.getKvCacheNames()
-                : ModelIOConfig.findKVCacheInputNames(decoder);
+        // Prefix block pools key KV layers by input placeholder names (past_key_values.N.{key,value}).
+        // For in-graph KV decoders (GGUF/Muse-Glimmer/Gemma/Qwen/Llama), ioConfig.getKvCacheNames()
+        // holds present_* output names and is non-null with empty lists — so always check input KV
+        // names first and fall back to non-empty ioConfig names only if no input placeholders exist.
+        ModelIOConfig.KVCacheNames kvNames = ModelIOConfig.findKVCacheInputNames(decoder);
+        if ((kvNames == null || kvNames.keyNames == null || kvNames.keyNames.isEmpty())
+                && ioConfig != null && ioConfig.getKvCacheNames() != null
+                && ioConfig.getKvCacheNames().keyNames != null
+                && !ioConfig.getKvCacheNames().keyNames.isEmpty()) {
+            kvNames = ioConfig.getKvCacheNames();
+        }
         if (kvNames == null || kvNames.keyNames == null || kvNames.valueNames == null
                 || kvNames.keyNames.isEmpty() || kvNames.keyNames.size() != kvNames.valueNames.size()) {
+            log.warn("Skipping KvChunkDiskStore attachment: no matching KV cache layer placeholders found");
             return;
         }
         List<String> allLayerNames = new ArrayList<>(kvNames.keyNames.size() + kvNames.valueNames.size());
@@ -4979,11 +4988,14 @@ public class GenerationPipeline implements AutoCloseable {
         for (int i = 0; i < numLayers; i++) {
             String name = allLayerNames.get(i);
             if (!decoder.hasVariable(name)) {
+                log.warn("Skipping KvChunkDiskStore attachment: decoder missing KV variable '{}'", name);
                 return;
             }
             SDVariable v = decoder.getVariable(name);
             long[] shape = v.getShape();
             if (shape == null || shape.length < 4 || shape[2] <= 0 || shape[3] <= 0) {
+                log.warn("Skipping KvChunkDiskStore attachment: unsupported KV placeholder shape for '{}': {}",
+                        name, shape != null ? Arrays.toString(shape) : "null");
                 return;
             }
             layerDtypes[i] = v.dataType();

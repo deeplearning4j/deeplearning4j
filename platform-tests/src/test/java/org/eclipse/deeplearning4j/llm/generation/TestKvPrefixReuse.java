@@ -35,16 +35,21 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.optimize.GraphOptimizer;
 import org.nd4j.autodiff.samediff.optimize.OptimizerSet;
 import org.nd4j.autodiff.samediff.optimize.optimizations.QuantizationOptimizations;
 import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.linalg.api.buffer.DataType;
 
 import java.io.File;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -394,6 +399,137 @@ public class TestKvPrefixReuse {
                     + "\nfirst =" + Arrays.toString(Arrays.copyOf(firstTokens, n))
                     + "\nsecond=" + Arrays.toString(Arrays.copyOf(secondTokens, n)));
             log.info("SESSION PREFIX CACHE HIT OK: {} tokens matched between session 1 and 2", n);
+        }
+    }
+
+    // ── Test 6: In-graph KV disk attachment + SWA window discovery ───────────────────────────────
+
+    @Test
+    @DisplayName("attachPrefixCacheDiskStoreIfConfigured attaches for in-graph KV decoders (empty ioConfig.kvCacheNames) and discovers SWA windows")
+    public void testAttachDiskStoreDiscoversInGraphKvAndSwaWindows(@TempDir Path diskDir) {
+        SameDiff sd = SameDiff.create();
+        SDVariable q = sd.placeHolder("q", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable k = sd.placeHolder("k", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable v = sd.placeHolder("v", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable cachePos = sd.placeHolder("cache_position", DataType.INT64, 1);
+        SDVariable mask = sd.placeHolder("causal_mask", DataType.FLOAT, 1, -1, -1);
+
+        SDVariable kc0 = sd.placeHolder("past_key_values.0.key", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable vc0 = sd.placeHolder("past_key_values.0.value", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable a0 = sd.nn().dotProductAttentionV2(
+                "attn0", q, v, k, null, null, kc0, vc0, cachePos,
+                mask, 0.0, 0.0, true, false, 0, 0);
+
+        SDVariable kc1 = sd.placeHolder("past_key_values.1.key", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable vc1 = sd.placeHolder("past_key_values.1.value", DataType.FLOAT, 1, -1, 2, 4);
+        SDVariable a1 = sd.nn().dotProductAttentionV2(
+                "attn1", a0, v, k, null, null, kc1, vc1, cachePos,
+                mask, 0.0, 0.0, true, false, 0, 32);
+        sd.renameVariable(a1.name(), "lm_logits");
+
+        ModelIOConfig discovered = ModelIOConfig.discover(sd);
+        // Confirm the exact in-graph KV shape: discovered output kvCacheNames is non-null & empty.
+        assertNotNull(discovered.getKvCacheNames());
+        assertTrue(discovered.getKvCacheNames().keyNames.isEmpty(),
+                "In-graph KV decoders have no present_* output names");
+
+        GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
+                .decoder(sd)
+                .prefixCacheEnabled(true)
+                .prefixCacheDiskEnabled(true)
+                .prefixCacheDiskDir(diskDir)
+                .prefixCacheDiskMaxBytes(64L * 1024 * 1024)
+                .prefixCacheDiskMinTokens(0)
+                .prefixCacheModelFingerprint("test-in-graph-swa")
+                .prefillChunkSize(32)
+                .build();
+
+        try (KvPrefixBlockPool pool = new KvPrefixBlockPool(16, 64L * 1024 * 1024, 1024, 64)) {
+            GenerationPipeline.attachPrefixCacheDiskStoreIfConfigured(pool, cfg, sd, discovered, null, 16);
+            assertNotNull(pool.getDiskStore(),
+                    "Disk store must attach for in-graph KV decoders even when ioConfig.getKvCacheNames() is empty");
+            Map<String, Object> stats = pool.toStatsMap();
+            assertEquals(Boolean.TRUE, stats.get("diskEnabled"));
+            assertEquals(2, stats.get("diskSwaLayers"),
+                    "Layer 1 K+V should be discovered as 2 SWA tensors with window=32");
+        } finally {
+            sd.close();
+        }
+    }
+
+    // ── Test 7: End-to-end GenerationPipeline L3 disk KV persistence across pipeline restart ─────
+
+    @Test
+    @DisplayName("L3 disk KV prefix cache persists across full GenerationPipeline close + recreate and reproduces tokens")
+    public void testDiskPrefixCacheAcrossPipelineRestart(@TempDir Path diskDir) throws Exception {
+        String promptA = COMMON_PREFIX + SUFFIX_A;
+        int[] firstTokens;
+
+        GenerationPipelineConfig cfg1 = GenerationPipelineConfig.builder()
+                .decoder(optimizedModel)
+                .tokenizer(tokenizer)
+                .samplingConfig(SamplingConfig.greedy())
+                .maxNewTokens(16)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .prefixCacheEnabled(true)
+                .prefixCacheMaxBytes(64L * 1024 * 1024)
+                .prefixCacheBlockSize(16)
+                .prefixCacheDiskEnabled(true)
+                .prefixCacheDiskDir(diskDir)
+                .prefixCacheDiskMaxBytes(64L * 1024 * 1024)
+                .prefixCacheDiskMinTokens(0)
+                .prefixCacheModelFingerprint("test-kv-prefix-reuse-restart")
+                .build();
+        try (GenerationPipeline p1 = GenerationPipeline.create(cfg1)) {
+            assertNotNull(p1.getPrefixCacheStats());
+            Map<String, Object> initStats = p1.getPrefixCacheStats().toStatsMap();
+            assertEquals(Boolean.TRUE, initStats.get("diskEnabled"),
+                    "Pipeline 1 must have L3 disk store attached: " + initStats);
+            GenerationResult r1 = p1.generate(promptA, 16);
+            firstTokens = r1.getTokenIds();
+            assertTrue(firstTokens.length > 0);
+        }
+
+        // Fresh pipeline instance (empty VRAM pool, same disk dir & model fingerprint)
+        GenerationPipelineConfig cfg2 = GenerationPipelineConfig.builder()
+                .decoder(optimizedModel)
+                .tokenizer(tokenizer)
+                .samplingConfig(SamplingConfig.greedy())
+                .maxNewTokens(16)
+                .graphOptimizerEnabled(false)
+                .dspEnabled(true)
+                .prefixCacheEnabled(true)
+                .prefixCacheMaxBytes(64L * 1024 * 1024)
+                .prefixCacheBlockSize(16)
+                .prefixCacheDiskEnabled(true)
+                .prefixCacheDiskDir(diskDir)
+                .prefixCacheDiskMaxBytes(64L * 1024 * 1024)
+                .prefixCacheDiskMinTokens(0)
+                .prefixCacheModelFingerprint("test-kv-prefix-reuse-restart")
+                .build();
+        try (GenerationPipeline p2 = GenerationPipeline.create(cfg2)) {
+            assertNotNull(p2.getPrefixCacheStats());
+            Map<String, Object> beforeStats = p2.getPrefixCacheStats().toStatsMap();
+            assertEquals(Boolean.TRUE, beforeStats.get("diskEnabled"));
+            assertEquals(0, ((Number) beforeStats.get("residentBlocks")).intValue(),
+                    "Fresh pipeline VRAM pool must start empty");
+            assertTrue(((Number) beforeStats.get("diskChunks")).intValue() > 0,
+                    "Fresh pipeline must discover persisted disk KV chunks: " + beforeStats);
+
+            GenerationResult r2 = p2.generate(promptA, 16);
+            int[] secondTokens = r2.getTokenIds();
+            Map<String, Object> afterStats = p2.getPrefixCacheStats().toStatsMap();
+            assertTrue(((Number) afterStats.get("diskHits")).longValue() >= 1L,
+                    "Restarted pipeline must record an L3 disk KV hit: " + afterStats);
+            assertTrue(((Number) afterStats.get("diskHitTokens")).longValue() > 0L,
+                    "Restarted pipeline must restore >0 tokens from disk: " + afterStats);
+
+            int n = Math.min(firstTokens.length, secondTokens.length);
+            assertArrayEquals(
+                    Arrays.copyOf(firstTokens, n),
+                    Arrays.copyOf(secondTokens, n),
+                    "Tokens after L3 disk restore across restart must match cold generation exactly");
         }
     }
 }
