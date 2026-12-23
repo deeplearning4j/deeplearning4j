@@ -2261,6 +2261,9 @@ bool isF32ClusterTargetOp(mlir::Operation* op, uint32_t hwOps) {
   if (auto cmp = llvm::dyn_cast<mlir::arith::CmpFOp>(op)) {
     return cmp.getLhs().getType().isF32() && ((hwOps & kernelspec::kSpirvHwDenormF32Cmp) == 0);
   }
+  if (llvm::isa<mlir::math::SqrtOp, mlir::math::RsqrtOp>(op)) {
+    return op->getResult(0).getType().isF32() && ((hwOps & kernelspec::kSpirvHwDenormF32Sqrt) == 0);
+  }
   return false;
 }
 
@@ -2389,6 +2392,16 @@ void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster,
         auto bb = lookupOrInit(cmp.getRhs());
         if (!ba || !bb || ba->eMin < 1 || bb->eMin < 1) break;
         if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
+      } else if (llvm::isa<mlir::math::SqrtOp, mlir::math::RsqrtOp>(op)) {
+        auto ba = lookupOrInit(op->getOperand(0));
+        if (!ba || ba->eMin < 1) break;
+        // For finite x >= 2^(e_min - 127) with e_min >= 1:
+        //   sqrt(x)  >= 2^((e_min - 127)/2) => e_out = floor((e_min + 127)/2) >= 64 (never subnormal)
+        //   rsqrt(x) >  2^-64               => e_out = 63 (never subnormal)
+        // Zero, negative (NaN), +Inf, and NaN are handled identically by hardware sqrt/rsqrt.
+        const int eOut = llvm::isa<mlir::math::SqrtOp>(op) ? ((ba->eMin + 127) / 2) : 63;
+        bounds.try_emplace(op->getResult(0), SafeF32Bounds{eOut, eOut - 23});
+        if (isF32ClusterTargetOp(op, hwOps)) ++curTargets;
       } else if (llvm::isa<mlir::arith::NegFOp, mlir::math::AbsFOp>(op)) {
         auto ba = lookupOrInit(op->getOperand(0));
         if (!ba || ba->eMin < 1) break;
@@ -2476,7 +2489,7 @@ void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster,
     for (mlir::Operation* op : prefix) {
       mlir::Operation* cloned = builder.clone(*op, hotMap);
       if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp,
-                    mlir::arith::CmpFOp>(cloned)) {
+                    mlir::arith::CmpFOp, mlir::math::SqrtOp, mlir::math::RsqrtOp>(cloned)) {
         cloned->setAttr("nd4j.subnormal_free", builder.getUnitAttr());
       }
     }
@@ -2497,7 +2510,8 @@ void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster,
     };
     for (mlir::Operation* op : prefix) {
       const mlir::Location opLoc = op->getLoc();
-      if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp>(op)) {
+      if (llvm::isa<mlir::arith::AddFOp, mlir::arith::SubFOp, mlir::arith::MulFOp, mlir::math::FmaOp,
+                    mlir::math::SqrtOp, mlir::math::RsqrtOp>(op)) {
         SoftArm arm = SoftArm::ADD;
         llvm::SmallVector<mlir::Value, 3> args;
         if (llvm::isa<mlir::arith::AddFOp>(op)) {
@@ -2509,6 +2523,12 @@ void hoistSubnormalSafeF32ClusterSlice(llvm::ArrayRef<mlir::Operation*> cluster,
         } else if (llvm::isa<mlir::arith::MulFOp>(op)) {
           arm = SoftArm::MUL;
           args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1))};
+        } else if (llvm::isa<mlir::math::SqrtOp>(op)) {
+          arm = SoftArm::SQRT;
+          args = {toBits(opLoc, op->getOperand(0))};
+        } else if (llvm::isa<mlir::math::RsqrtOp>(op)) {
+          arm = SoftArm::RSQRT;
+          args = {toBits(opLoc, op->getOperand(0))};
         } else {
           arm = SoftArm::FMA;
           args = {toBits(opLoc, op->getOperand(0)), toBits(opLoc, op->getOperand(1)),
