@@ -259,10 +259,21 @@ public static class sdx_generation_session_options_t extends Pointer {
   public native @Cast("uint32_t") int struct_size(); public native sdx_generation_session_options_t struct_size(int setter);
   /** One physical plan/buffer capacity. Zero uses limits.maxPrefillLength. */
   public native @Cast("int32_t") int fixed_context_capacity(); public native sdx_generation_session_options_t fixed_context_capacity(int setter);
+  /**
+   * Optional app-owned writable directory for content-addressed L3 on-disk
+   * KV+recurrent prefix cache snapshots. Copied during session creation.
+   * When NULL on mobile builds with a model device compilation cache directory,
+   * defaults to <device_compilation_cache_directory>/kv-prefix-cache unless
+   * kv_prefix_cache_enabled < 0.
+   */
   public native @Cast("const char*") BytePointer kv_prefix_cache_directory(); public native sdx_generation_session_options_t kv_prefix_cache_directory(BytePointer setter);
+  /** Maximum disk cache bytes (0 = default 512 MiB). */
   public native @Cast("uint64_t") long kv_prefix_cache_max_bytes(); public native sdx_generation_session_options_t kv_prefix_cache_max_bytes(long setter);
+  /** Minimum prefix length in tokens eligible for L3 disk persistence (0 = default 64). */
   public native @Cast("int32_t") int kv_prefix_cache_min_tokens(); public native sdx_generation_session_options_t kv_prefix_cache_min_tokens(int setter);
+  /** 0 = auto (enabled when directory available), >0 = force enable, <0 = disable. */
   public native @Cast("int32_t") int kv_prefix_cache_enabled(); public native sdx_generation_session_options_t kv_prefix_cache_enabled(int setter);
+  /** Optional model artifact fingerprint mixed into the L3 compatibility salt. */
   public native @Cast("const char*") BytePointer kv_prefix_cache_model_fingerprint(); public native sdx_generation_session_options_t kv_prefix_cache_model_fingerprint(BytePointer setter);
 }
 
@@ -387,8 +398,11 @@ public static class sdx_generation_report_t extends Pointer {
   public native @Cast("int32_t") int applied_gpu_target(); public native sdx_generation_report_t applied_gpu_target(int setter);
   public native @Cast("int32_t") int plan_phase(); public native sdx_generation_report_t plan_phase(int setter);
   public native @Cast("int32_t") int execution_count(); public native sdx_generation_report_t execution_count(int setter);
+  /** Tokens skipped via KV/recurrent prefix cache reuse (L1 live or L3 disk). */
   public native @Cast("int32_t") int prefix_cache_hit_tokens(); public native sdx_generation_report_t prefix_cache_hit_tokens(int setter);
+  /** 0 = miss, 1 = L1 live session reuse, 2 = L3 disk snapshot restore. */
   public native @Cast("int32_t") int prefix_cache_hit_tier(); public native sdx_generation_report_t prefix_cache_hit_tier(int setter);
+  /** Nanoseconds spent restoring a prefix snapshot from L3 disk (0 on miss/L1). */
   public native @Cast("uint64_t") long prefix_cache_load_time_ns(); public native sdx_generation_report_t prefix_cache_load_time_ns(long setter);
 }
 
