@@ -187,6 +187,8 @@ uint64_t nextUniqueStreamId() {
 constexpr VkDeviceSize kMinStagingBytes = 4096;
 constexpr VkDeviceSize kMaxPoolableStagingBytes = 16ull << 20;
 constexpr VkDeviceSize kMaxPooledStagingBytes = 64ull << 20;
+constexpr VkDeviceSize kMaxInFlightStagingBytes = 32ull << 20;
+constexpr VkDeviceSize kUmaDirectUploadThreshold = 1ull << 20;
 constexpr VkDeviceSize kIdleRetainStagingBytes = 4ull << 20;
 // A pooled buffer is only an idle-trim candidate once it has gone unused this
 // long. Trimming on every idle synchronize released the buffers a chunked or
@@ -1397,32 +1399,110 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
         bytes > (dstRecord.logicalSize - dstInterior) - dstOffset) {
       return false;
     }
-    // Bulk uploads are staged in poolable chunks, so a repeated large upload
-    // reuses pooled staging instead of allocating and freeing a whole-size
-    // host-visible buffer each time.
-    for (VkDeviceSize done = 0; done < commandBytes;) {
-      const VkDeviceSize count = std::min(commandBytes - done, kMaxPoolableStagingBytes);
-      StagingAllocation upload;
-      if (!createStaging(count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) {
-        for (auto& allocation : staging) destroyStaging(allocation);
+    // UMA direct-write fast path for large host-to-device uploads (>= 1 MiB,
+    // e.g. model weight loading on Android Mali/Adreno): the destination
+    // DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT allocation is already mapped in
+    // unified physical RAM, so copying directly avoids doubling peak GPU RAM
+    // with temporary staging VkDeviceMemory and eliminates the GPU copy pass.
+    if (commandBytes >= kUmaDirectUploadThreshold &&
+        context_ != nullptr && context_->caps().uma &&
+        dstRecord.hostVisible && dstRecord.mappedPtr != nullptr &&
+        (dstRecord.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
+      if (!pending_.empty() && !collectCompleted(true, nextSequence_ - 1)) {
         return false;
       }
-      std::memcpy(upload.mapped,
-                  static_cast<const uint8_t*>(src) + srcOffset + done,
-                  static_cast<size_t>(count));
-      if (!flushStaging(upload)) {
-        destroyStaging(upload);
-        for (auto& allocation : staging) destroyStaging(allocation);
+      const VkResult flushRes = context_->flushDeferredSubmission();
+      if (flushRes != VK_SUCCESS) {
+        if (flushRes == VK_ERROR_DEVICE_LOST) context_->markLost();
         return false;
       }
-      VkBufferCopy region{};
-      region.srcOffset = 0;
-      region.dstOffset = dstInterior + dstOffset + done;
-      region.size = count;
-      chunks.push_back({upload.buffer, dstRecord.buffer, region});
-      staging.emplace_back(std::move(upload));
-      done += count;
+      const VkResult idleRes = context_->waitComputeIdle();
+      if (idleRes != VK_SUCCESS) {
+        if (idleRes == VK_ERROR_DEVICE_LOST) context_->markLost();
+        return false;
+      }
+      std::memcpy(static_cast<uint8_t*>(dstRecord.mappedPtr) + dstInterior + dstOffset,
+                  static_cast<const uint8_t*>(src) + srcOffset,
+                  static_cast<size_t>(commandBytes));
+      return true;
     }
+
+    auto waitForStagingHeadroom = [&](VkDeviceSize needed) -> bool {
+      while (!pending_.empty()) {
+        VkDeviceSize inFlight = 0;
+        for (const auto& entry : pending_) {
+          for (const auto& alloc : entry.staging) inFlight += alloc.capacity;
+        }
+        if (inFlight + needed <= kMaxInFlightStagingBytes) return true;
+        if (!collectCompleted(true, pending_.front().sequence)) return false;
+      }
+      return true;
+    };
+
+    // Large non-UMA uploads (> 16 MiB) stream one bounded chunk per submission
+    // with in-flight staging backpressure so uploading hundreds of megabytes of
+    // weights never holds the entire tensor (or entire model) simultaneously in
+    // unswappable staging VkDeviceMemory.
+    if (commandBytes > kMaxPoolableStagingBytes) {
+      for (VkDeviceSize done = 0; done < commandBytes;) {
+        const VkDeviceSize count = std::min(commandBytes - done, kMaxPoolableStagingBytes);
+        if (!waitForStagingHeadroom(count)) return false;
+        StagingAllocation upload;
+        if (!createStaging(count, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) {
+          return false;
+        }
+        std::memcpy(upload.mapped,
+                    static_cast<const uint8_t*>(src) + srcOffset + done,
+                    static_cast<size_t>(count));
+        if (!flushStaging(upload)) {
+          destroyStaging(upload);
+          return false;
+        }
+        VkCommandBuffer chunkCmd = beginOneShot();
+        if (chunkCmd == VK_NULL_HANDLE) {
+          destroyStaging(upload);
+          return false;
+        }
+        recordTransferBarriers(chunkCmd, true);
+        VkBufferCopy region{};
+        region.srcOffset = 0;
+        region.dstOffset = dstInterior + dstOffset + done;
+        region.size = count;
+        vkCmdCopyBuffer(chunkCmd, upload.buffer, dstRecord.buffer, 1, &region);
+        recordTransferBarriers(chunkCmd, false);
+        if (!endOneShot(chunkCmd)) {
+          vkFreeCommandBuffers(device_, commandPool_, 1, &chunkCmd);
+          destroyStaging(upload);
+          return false;
+        }
+        std::vector<StagingAllocation> chunkStaging;
+        chunkStaging.emplace_back(std::move(upload));
+        if (submit(chunkCmd, true, std::move(chunkStaging), {}, {}) == 0) {
+          return false;
+        }
+        done += count;
+      }
+      return true;
+    }
+
+    if (!waitForStagingHeadroom(commandBytes)) return false;
+    StagingAllocation upload;
+    if (!createStaging(commandBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) {
+      return false;
+    }
+    std::memcpy(upload.mapped,
+                static_cast<const uint8_t*>(src) + srcOffset,
+                static_cast<size_t>(commandBytes));
+    if (!flushStaging(upload)) {
+      destroyStaging(upload);
+      return false;
+    }
+    VkBufferCopy region{};
+    region.srcOffset = 0;
+    region.dstOffset = dstInterior + dstOffset;
+    region.size = commandBytes;
+    chunks.push_back({upload.buffer, dstRecord.buffer, region});
+    staging.emplace_back(std::move(upload));
   } else if (direction == 2) {
     if (!pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
         srcRecord.deviceId != deviceId_ ||

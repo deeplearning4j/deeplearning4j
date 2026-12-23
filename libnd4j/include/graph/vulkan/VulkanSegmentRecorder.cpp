@@ -180,6 +180,43 @@ CanonicalRangeCandidateCache& canonicalRangeCandidateCache() {
 
 constexpr size_t kMaxRecycledDescriptorPoolsPerDevice = 64u;
 
+}  // namespace
+
+struct VulkanSharedScratchEntry {
+  VkDevice logicalDevice = VK_NULL_HANDLE;
+  int deviceId = -1;
+  void* specialToken = nullptr;
+  uint64_t generation = 0;
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceSize capacityBytes = 0;
+
+  ~VulkanSharedScratchEntry() {
+    if (specialToken == nullptr) return;
+    if (!VulkanDeviceManager::getInstance().isInitialized()) return;
+    VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
+    if (generation != 0) {
+      pool.freeImmediateIfGeneration(specialToken, generation);
+    } else {
+      pool.freeImmediate(specialToken);
+    }
+  }
+};
+
+namespace {
+
+constexpr VkDeviceSize kSharedScratchMinBytes = 64ull << 10;     // 64 KiB
+constexpr VkDeviceSize kSharedScratchRoundStep = 4ull << 20;     // 4 MiB
+
+struct SharedScratchPoolState {
+  std::mutex mutex;
+  std::unordered_map<VkDevice, std::vector<std::shared_ptr<VulkanSharedScratchEntry>>> slotsByDevice;
+};
+
+SharedScratchPoolState& sharedScratchPool() {
+  static auto* state = new SharedScratchPoolState();
+  return *state;
+}
+
 struct DescriptorPoolCacheState {
   std::mutex mutex;
   std::unordered_map<VkDevice, std::vector<VkDescriptorPool>> freePools;
@@ -718,6 +755,17 @@ void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
   for (VkDescriptorPool pool : toDestroy) {
     if (pool != VK_NULL_HANDLE) vkDestroyDescriptorPool(dev, pool, nullptr);
   }
+  std::vector<std::shared_ptr<VulkanSharedScratchEntry>> retiredScratch;
+  {
+    auto& scratchCache = sharedScratchPool();
+    std::lock_guard<std::mutex> lock(scratchCache.mutex);
+    auto it = scratchCache.slotsByDevice.find(dev);
+    if (it != scratchCache.slotsByDevice.end()) {
+      retiredScratch = std::move(it->second);
+      scratchCache.slotsByDevice.erase(it);
+    }
+  }
+  retiredScratch.clear();
 }
 
 // Wave 16C: per-recorder thread-local evidence deduplication (mirrors
@@ -971,9 +1019,12 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   runtimeConsumers_.clear();
   rangeShapeTables_.clear();
   for (auto& binding : scratchBindings_) {
-    reclaimRecorderPrivate(binding);
+    if (binding.ownsAllocation) {
+      reclaimRecorderPrivate(binding);
+    }
   }
   scratchBindings_.clear();
+  sharedScratchRefs_.clear();
   if (placeholderBinding_.specialToken != nullptr) {
     reclaimRecorderPrivate(placeholderBinding_);
     placeholderBinding_ = OperandBinding{};
@@ -1252,6 +1303,129 @@ int VulkanSegmentRecorder::allocateScratchBuffer(VkDeviceSize bytes,
   resolved.exactLenBytes = bytes;
   resolved.readBeforeWrite = readBeforeWrite;
   resolved.writtenBySegment = !readBeforeWrite;
+  resolved.ownsAllocation = true;
+  return static_cast<int>(newIndex);
+}
+
+int VulkanSegmentRecorder::allocateReusableScratchBuffer(size_t slotIndex,
+                                                         VkDeviceSize bytes,
+                                                         bool readBeforeWrite) {
+  if (bytes < kSharedScratchMinBytes) {
+    return allocateScratchBuffer(bytes, readBeforeWrite);
+  }
+  if (handle_ == nullptr) {
+    lastRecordFailureReason_ = "no replay handle";
+    return -1;
+  }
+  const VkDevice dev = handle_->getDevice();
+  const int deviceId = handle_->getDeviceId();
+  if (dev == VK_NULL_HANDLE || deviceId < 0) {
+    return allocateScratchBuffer(bytes, readBeforeWrite);
+  }
+
+  VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
+  auto entryMatches = [&](const std::shared_ptr<VulkanSharedScratchEntry>& entry,
+                          VulkanAllocRecord& outRecord) -> bool {
+    if (!entry || entry->specialToken == nullptr || entry->logicalDevice != dev ||
+        entry->deviceId != deviceId || entry->capacityBytes < bytes) {
+      return false;
+    }
+    return pool.queryRecord(entry->specialToken, outRecord) &&
+           outRecord.generation == entry->generation &&
+           outRecord.buffer == entry->buffer &&
+           outRecord.buffer != VK_NULL_HANDLE &&
+           outRecord.logicalDevice == dev &&
+           outRecord.deviceId == deviceId &&
+           outRecord.logicalSize >= bytes;
+  };
+
+  std::shared_ptr<VulkanSharedScratchEntry> chosen;
+  VulkanAllocRecord chosenRecord{};
+  {
+    auto& scratchCache = sharedScratchPool();
+    std::lock_guard<std::mutex> lock(scratchCache.mutex);
+    auto& slots = scratchCache.slotsByDevice[dev];
+    if (slotIndex < slots.size() && entryMatches(slots[slotIndex], chosenRecord)) {
+      chosen = slots[slotIndex];
+    }
+  }
+
+  if (!chosen) {
+    VkDeviceSize allocBytes = bytes;
+    if (allocBytes >= kSharedScratchRoundStep) {
+      const VkDeviceSize rem = allocBytes % kSharedScratchRoundStep;
+      if (rem != 0 && allocBytes <= std::numeric_limits<VkDeviceSize>::max() - (kSharedScratchRoundStep - rem)) {
+        allocBytes += (kSharedScratchRoundStep - rem);
+      }
+      const auto* caps = handle_->getDeviceCaps();
+      if (caps != nullptr && caps->maxStorageBufferRange != 0 && allocBytes > caps->maxStorageBufferRange) {
+        allocBytes = bytes;
+      }
+    }
+
+    void* token = nullptr;
+    try {
+      token = pool.allocate(deviceId, allocBytes);
+    } catch (const std::exception& error) {
+      safeSetErrorContext(1, error.what());
+      lastRecordFailureReason_ =
+          std::string("shared scratch buffer allocation failed: ") + error.what();
+      return -1;
+    }
+    VulkanAllocRecord freshRecord{};
+    if (token == nullptr || !pool.queryRecord(token, freshRecord) ||
+        freshRecord.buffer == VK_NULL_HANDLE ||
+        freshRecord.logicalDevice != dev ||
+        freshRecord.deviceId != deviceId ||
+        freshRecord.logicalSize < bytes) {
+      if (token != nullptr) pool.freeImmediate(token);
+      lastRecordFailureReason_ =
+          "shared scratch buffer is incompatible with replay device " + std::to_string(deviceId);
+      return -1;
+    }
+
+    auto fresh = std::make_shared<VulkanSharedScratchEntry>();
+    fresh->logicalDevice = dev;
+    fresh->deviceId = deviceId;
+    fresh->specialToken = token;
+    fresh->generation = freshRecord.generation;
+    fresh->buffer = freshRecord.buffer;
+    fresh->capacityBytes = freshRecord.logicalSize;
+
+    std::shared_ptr<VulkanSharedScratchEntry> displaced;
+    {
+      auto& scratchCache = sharedScratchPool();
+      std::lock_guard<std::mutex> lock(scratchCache.mutex);
+      auto& slots = scratchCache.slotsByDevice[dev];
+      if (slotIndex >= slots.size()) slots.resize(slotIndex + 1);
+      if (entryMatches(slots[slotIndex], chosenRecord)) {
+        chosen = slots[slotIndex];
+        displaced = std::move(fresh);
+      } else {
+        displaced = std::move(slots[slotIndex]);
+        slots[slotIndex] = fresh;
+        chosen = std::move(fresh);
+        chosenRecord = freshRecord;
+      }
+    }
+    // `displaced` drops outside the cache lock; if any live recorder still
+    // references it via sharedScratchRefs_, it stays alive until that recorder
+    // resets after waitForReplayIdle().
+    displaced.reset();
+  }
+
+  scratchBindings_.emplace_back();
+  const size_t newIndex = scratchBindings_.size() - 1;
+  OperandBinding& resolved = scratchBindings_[newIndex];
+  resolved.specialToken = chosen->specialToken;
+  resolved.generation = chosen->generation;
+  resolved.buffer = chosen->buffer;
+  resolved.bytes = bytes;
+  resolved.exactLenBytes = bytes;
+  resolved.readBeforeWrite = readBeforeWrite;
+  resolved.writtenBySegment = !readBeforeWrite;
+  resolved.ownsAllocation = false;
+  sharedScratchRefs_.push_back(std::move(chosen));
   return static_cast<int>(newIndex);
 }
 
@@ -4413,7 +4587,11 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       if (scratch.elements == 0) continue;
       const VkDeviceSize bytes =
           static_cast<VkDeviceSize>(scratch.elements) * static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(scratch.type));
-      scratchIndices[b] = allocateScratchBuffer(bytes, /*readBeforeWrite=*/false);
+      const bool keepPrivateForCompaction =
+          dispatch.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE;
+      scratchIndices[b] = keepPrivateForCompaction
+          ? allocateScratchBuffer(bytes, /*readBeforeWrite=*/false)
+          : allocateReusableScratchBuffer(b, bytes, /*readBeforeWrite=*/false);
       if (scratchIndices[b] < 0) return fail("scratch " + std::to_string(b) + " allocation failed: " +
                                              lastRecordFailureReason_);
     }
@@ -5264,7 +5442,7 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     if (scratch.elements == 0) continue;
     const VkDeviceSize bytes =
         static_cast<VkDeviceSize>(scratch.elements) * static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(scratch.type));
-    scratchIndices[b] = allocateScratchBuffer(bytes, /*readBeforeWrite=*/false);
+    scratchIndices[b] = allocateReusableScratchBuffer(b, bytes, /*readBeforeWrite=*/false);
     if (scratchIndices[b] < 0) return fail("scratch " + std::to_string(b) + " allocation failed: " +
                                            lastRecordFailureReason_);
   }

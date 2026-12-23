@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -47,6 +48,8 @@ namespace sd {
 class DataBuffer;
 class NDArray;
 namespace graph {
+
+struct VulkanSharedScratchEntry;
 
 struct NativeSlot;
 class VulkanExecutionStream;
@@ -384,6 +387,9 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
     VkDeviceSize exactLenBytes     = 0;
     bool         readBeforeWrite   = false;
     bool         writtenBySegment  = false;
+    // False when this scratch binding borrows a device-shared transient scratch
+    // buffer kept alive via sharedScratchRefs_ rather than owned directly.
+    bool         ownsAllocation    = true;
     // Index into the segment's externalInputs[] when this binding was created
     // from a direct external input (a negative wiring source, "-(source+1) ==
     // external index"); -1 otherwise. refreshExternalInputBindings() re-resolves
@@ -560,6 +566,17 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   int allocateScratchBuffer(VkDeviceSize bytes, bool readBeforeWrite);
 
   /**
+   * Allocate or reuse a device-shared transient stage scratch buffer for
+   * non-compaction RowGraph stages (e.g. ggml_qmatmul dequantized weight
+   * scratch). Slot `slotIndex` isolates concurrent scratch buffers within one
+   * op/range while allowing sequential ops and segments on the same serialized
+   * compute queue to share one VkBuffer instead of multiplying peak VRAM by
+   * layer count. Small buffers (< 64 KiB) remain private to preserve wavefront
+   * parallelism across independent tiny ops.
+   */
+  int allocateReusableScratchBuffer(size_t slotIndex, VkDeviceSize bytes, bool readBeforeWrite);
+
+  /**
    * Allocate a recorder-owned StagedBuffer of `bytes.size()` bytes holding
    * `bytes` (uploaded by prepareReplayInputs, never here). Returns its index
    * into stagedBuffers_, or -1 on allocation failure.
@@ -642,8 +659,10 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   std::vector<ProgramEvidence> programEvidence_;
   EvidencePublication* evidencePublication_ = nullptr;
 
-  // Recorder-owned stage scratch (allocateScratchBuffer).
+  // Recorder-owned stage scratch (allocateScratchBuffer) and non-owning views
+  // onto device-shared transient scratch buffers kept alive by sharedScratchRefs_.
   std::vector<OperandBinding> scratchBindings_;
+  std::vector<std::shared_ptr<VulkanSharedScratchEntry>> sharedScratchRefs_;
 
   // ADR-0144/G1: slotIndex -> (scratchBindings_ index, byte offset) of that
   // slot's compaction-total count element, populated by recordOp when
