@@ -104,6 +104,18 @@ inline bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray*, NDArray*, NDArr
 }
 #endif
 }  // namespace platforms
+#if NOT_EXCLUDED(OP_fused_elementwise_chain)
+namespace helpers {
+SD_LIB_HIDDEN void fusedUnaryTanhF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySigmoidF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryExpF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryNegF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryPreciseGeluF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySqrtF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnaryRsqrtF32(const float* x, float* z, LongType len);
+SD_LIB_HIDDEN void fusedUnarySquareF32(const float* x, float* z, LongType len);
+}  // namespace helpers
+#endif
 }  // namespace ops
 namespace detail {
 int cpuWideSpinPoolMaxThreads();
@@ -2265,6 +2277,76 @@ static void runFastLeakyReluF32(const float* x, float* z, LongType n, bool isRel
     }
   }
   runSlice(0, n);
+}
+
+static void tritonCpuTranspose2dSliceF32(const float* src, float* dst, LongType rows, LongType cols,
+                                         LongType colStride) {
+  constexpr LongType kTile = 8;
+  for (LongType r0 = 0; r0 < rows; r0 += kTile) {
+    const LongType rEnd = std::min(rows, r0 + kTile);
+    for (LongType c0 = 0; c0 < cols; c0 += kTile) {
+      const LongType cEnd = std::min(cols, c0 + kTile);
+      for (LongType r = r0; r < rEnd; ++r) {
+        float* dp = dst + r * cols;
+        for (LongType c = c0; c < cEnd; ++c) {
+          dp[c] = src[c * colStride + r];
+        }
+      }
+    }
+  }
+}
+
+static void tritonCpuCopyStridedToDenseF32(NDArray* src, float* dst) {
+  const int rank = src->rankOf();
+  const LongType* dims = shape::shapeOf(src->shapeInfo());
+  const LongType* strides = shape::stride(src->shapeInfo());
+  const auto* base = static_cast<const float*>(src->bufferWithOffset(0));
+  if (rank <= 0) {
+    dst[0] = base[0];
+    return;
+  }
+  const LongType lastDim = dims[rank - 1];
+  const LongType lastStride = strides[rank - 1];
+  if (rank >= 2 && strides[rank - 2] == 1 && lastStride >= dims[rank - 2]) {
+    const LongType rows = dims[rank - 2];
+    const LongType cols = lastDim;
+    const LongType sliceElems = rows * cols;
+    LongType outer = 1;
+    for (int d = 0; d < rank - 2; ++d) outer *= dims[d];
+    if (outer == 1) {
+      tritonCpuTranspose2dSliceF32(base, dst, rows, cols, lastStride);
+      return;
+    }
+    LongType coords[SD_MAX_RANK] = {};
+    for (LongType o = 0; o < outer; ++o) {
+      LongType off = 0;
+      for (int d = 0; d < rank - 2; ++d) off += coords[d] * strides[d];
+      tritonCpuTranspose2dSliceF32(base + off, dst + o * sliceElems, rows, cols, lastStride);
+      for (int d = rank - 3; d >= 0; --d) {
+        if (++coords[d] < dims[d]) break;
+        coords[d] = 0;
+      }
+    }
+    return;
+  }
+  LongType numRows = 1;
+  for (int d = 0; d < rank - 1; ++d) numRows *= dims[d];
+  LongType coords[SD_MAX_RANK] = {};
+  for (LongType r = 0; r < numRows; ++r) {
+    LongType rowOff = 0;
+    for (int d = 0; d < rank - 1; ++d) rowOff += coords[d] * strides[d];
+    const float* sp = base + rowOff;
+    float* dp = dst + r * lastDim;
+    if (lastStride == 1) {
+      std::memcpy(dp, sp, static_cast<size_t>(lastDim) * sizeof(float));
+    } else {
+      for (LongType c = 0; c < lastDim; ++c) dp[c] = sp[c * lastStride];
+    }
+    for (int d = rank - 2; d >= 0; --d) {
+      if (++coords[d] < dims[d]) break;
+      coords[d] = 0;
+    }
+  }
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -5835,32 +5917,92 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                 continue;
               }
             }
-          } else if (w0.numInputs == 1 && (opName == "relu" || opName == "leakyrelu")) {
-            NDArray* xArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
-                                            outputSlots, totalOutputSlots);
-            if (xArr != nullptr && xArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(xArr) &&
-                xArr->isSameShape(zArr) && xArr->buffer() != nullptr &&
-                (zArr->dataBuffer() != xArr->dataBuffer() ||
-                 zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) {
-              const bool isRelu = (opName == "relu");
-              float alpha = 0.01f;
-              if (!isRelu && s0.args.numTArgs >= 1 && s0.args.tArgs != nullptr) {
-                alpha = static_cast<float>(s0.args.tArgs[0]);
+          } else if (w0.numInputs == 1 && s0.args.numIArgs == 0 && s0.args.numDArgs == 0 &&
+                     !zArr->hasPaddedBuffer()) {
+            const bool isRelu =
+                (opName == "relu" &&
+                 (s0.args.numTArgs == 0 ||
+                  (s0.args.numTArgs == 1 && s0.args.tArgs != nullptr && s0.args.tArgs[0] == 0.0)));
+            const bool isLeakyRelu =
+                (opName == "leakyrelu" &&
+                 (s0.args.numTArgs == 0 || (s0.args.numTArgs == 1 && s0.args.tArgs != nullptr)));
+#if NOT_EXCLUDED(OP_fused_elementwise_chain)
+            const bool noTArgs = (s0.args.numTArgs == 0);
+            const bool isPreciseGelu = noTArgs && (opName == "precise_gelu" || opName == "PreciseGELU");
+            const bool isTanh = noTArgs && (opName == "tanh");
+            const bool isSigmoid = noTArgs && (opName == "sigmoid");
+            const bool isExp = noTArgs && (opName == "exp");
+            const bool isSqrt = noTArgs && (opName == "sqrt");
+            const bool isRsqrt = noTArgs && (opName == "rsqrt");
+            const bool isSquare = noTArgs && (opName == "square");
+            const bool isNeg = noTArgs && (opName == "neg");
+            const bool isFastChainUnary =
+                isPreciseGelu || isTanh || isSigmoid || isExp || isSqrt || isRsqrt || isSquare || isNeg;
+#else
+            constexpr bool isFastChainUnary = false;
+#endif
+            if (isRelu || isLeakyRelu || isFastChainUnary) {
+              NDArray* xArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                              outputSlots, totalOutputSlots);
+              if (xArr != nullptr && xArr->dataType() == DataType::FLOAT32 && xArr->isSameShape(zArr) &&
+                  xArr->buffer() != nullptr && !xArr->hasPaddedBuffer()) {
+                float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                const float* xPtr = nullptr;
+                bool inputReady = false;
+                if (tritonCpuIsDenseC(xArr)) {
+                  if (zArr->dataBuffer() != xArr->dataBuffer() ||
+                      zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0)) {
+                    xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+                    inputReady = true;
+                  }
+                } else if (zArr->dataBuffer() != xArr->dataBuffer() && xArr->rankOf() >= 0 &&
+                           xArr->rankOf() <= SD_MAX_RANK) {
+                  tritonCpuCopyStridedToDenseF32(xArr, zPtr);
+                  xPtr = zPtr;
+                  inputReady = true;
+                }
+                if (inputReady) {
+                  const LongType zLen = zArr->lengthOf();
+                  if (isRelu || isLeakyRelu) {
+                    float alpha = 0.01f;
+                    if (!isRelu && s0.args.numTArgs >= 1 && s0.args.tArgs != nullptr) {
+                      alpha = static_cast<float>(s0.args.tArgs[0]);
+                    }
+                    runFastLeakyReluF32(xPtr, zPtr, zLen, isRelu, alpha);
+                  }
+#if NOT_EXCLUDED(OP_fused_elementwise_chain)
+                  else if (isPreciseGelu) {
+                    sd::ops::helpers::fusedUnaryPreciseGeluF32(xPtr, zPtr, zLen);
+                  } else if (isTanh) {
+                    sd::ops::helpers::fusedUnaryTanhF32(xPtr, zPtr, zLen);
+                  } else if (isSigmoid) {
+                    sd::ops::helpers::fusedUnarySigmoidF32(xPtr, zPtr, zLen);
+                  } else if (isExp) {
+                    sd::ops::helpers::fusedUnaryExpF32(xPtr, zPtr, zLen);
+                  } else if (isSqrt) {
+                    sd::ops::helpers::fusedUnarySqrtF32(xPtr, zPtr, zLen);
+                  } else if (isRsqrt) {
+                    sd::ops::helpers::fusedUnaryRsqrtF32(xPtr, zPtr, zLen);
+                  } else if (isSquare) {
+                    sd::ops::helpers::fusedUnarySquareF32(xPtr, zPtr, zLen);
+                  } else {
+                    sd::ops::helpers::fusedUnaryNegF32(xPtr, zPtr, zLen);
+                  }
+#endif
+                  if (recordProfile) {
+                    const double us =
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                    totalCompiledUs += us;
+                    const std::string label = "fused:fast_" + opName;
+                    auto& agg = opAgg[label];
+                    agg.totalUs += us;
+                    if (us > agg.maxUs) agg.maxUs = us;
+                    ++agg.count;
+                    topSteps.push_back({label, step.first, step.last, us});
+                  }
+                  continue;
+                }
               }
-              runFastLeakyReluF32(static_cast<const float*>(xArr->bufferWithOffset(0)),
-                                  static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), isRelu, alpha);
-              if (recordProfile) {
-                const double us =
-                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                totalCompiledUs += us;
-                const std::string label = "fused:fast_" + opName;
-                auto& agg = opAgg[label];
-                agg.totalUs += us;
-                if (us > agg.maxUs) agg.maxUs = us;
-                ++agg.count;
-                topSteps.push_back({label, step.first, step.last, us});
-              }
-              continue;
             }
           }
         }
