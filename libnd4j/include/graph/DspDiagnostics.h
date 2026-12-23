@@ -710,7 +710,7 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 // General throw — logs to category CAT then throws.
 #define DSP_THROW(CAT, FMT, ...) \
   do { \
-    char _dsp_throw_buf[512]; \
+    char _dsp_throw_buf[2048]; \
     snprintf(_dsp_throw_buf, sizeof(_dsp_throw_buf), FMT, ##__VA_ARGS__); \
     if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
       sd::graph::DspDiagnostics::getInstance().recordEvent( \
@@ -722,7 +722,7 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 // Segment-tagged throw — embeds seg=[startSlot-endSlot] in the diagnostic event.
 #define DSP_THROW_SEG(CAT, SEG_START, FMT, ...) \
   do { \
-    char _dsp_throw_buf[512]; \
+    char _dsp_throw_buf[2048]; \
     snprintf(_dsp_throw_buf, sizeof(_dsp_throw_buf), FMT, ##__VA_ARGS__); \
     if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \
       sd::graph::DspDiagnostics::getInstance().recordEvent( \
@@ -738,7 +738,7 @@ inline DspLifecycleTracker& tl_lifecycleTracker() {
 #include <helpers/DebugHelper.h>
 #define DSP_THROW_CUDA(CAT, ERR, FMT, ...) \
   do { \
-    char _dsp_throw_buf[512]; \
+    char _dsp_throw_buf[2048]; \
     snprintf(_dsp_throw_buf, sizeof(_dsp_throw_buf), FMT ": %s", \
              ##__VA_ARGS__, cudaGetErrorString(ERR)); \
     if (sd::graph::DspDiagnostics::getInstance().isEnabled(sd::graph::DSP_DIAG_##CAT)) { \

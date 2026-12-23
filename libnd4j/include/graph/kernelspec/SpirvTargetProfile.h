@@ -122,6 +122,11 @@ struct SpirvTargetProfile {
   // in compute stage, enabling OpGroupNonUniformShuffle / OpGroupNonUniformShuffleXor for subgroup
   // halving reductions and broadcasts without workgroup shared memory or barriers.
   bool subgroupShuffle = false;
+  // Physical subgroup size (0 = keep MLIR's default 32). Propagated into
+  // spirv::ResourceLimitsAttr::subgroup_size so GPUToSPIRV's GPUShuffleConversion
+  // (which requires shuffle width == target subgroup_size) lowers 16-lane (Mali/V3D)
+  // and 64-lane (Adreno/AMD) shuffles instead of rejecting them against default 32.
+  uint32_t subgroupSize = 0;
   uint8_t denormPreserveMask = 0;            // bits 0/1/2 = 16/32/64-bit driver-declared DenormPreserve
   uint8_t hardwareDenormPreserveMask = 0;    // bits 0/1/2 = 16/32/64-bit hardware-probed denorm preservation
   uint32_t hardwareDenormPreserveOps = 0;    // kSpirvHwDenorm* fine-grained hardware-probed op preservation

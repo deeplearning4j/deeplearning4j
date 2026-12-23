@@ -328,7 +328,7 @@ static int executePlanContext(sd::Pointer planHandle, OpaqueContext* opContext,
     if (status != Status::OK) {
       const char* detail =
           sd::LaunchContext::defaultContext()->errorReference()->errorMessage();
-      char message[512];
+      char message[4096];
       if (detail != nullptr && detail[0] != '\0') {
         // Root detail precedes wrapper metadata so ErrorReference truncation cannot
         // hide the Vulkan operation that actually failed.

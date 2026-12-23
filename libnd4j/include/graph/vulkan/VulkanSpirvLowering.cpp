@@ -930,6 +930,7 @@ VulkanSpirvModule vulkanLowerMlirToSpirv(
   spirvProfile.subgroupShuffle = targetVersion >= mlir::spirv::Version::V_1_3 && caps.subgroupSize > 0 &&
                                  (caps.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
                                  (caps.subgroupSupportedOperations & kShuffleOps) == kShuffleOps;
+  spirvProfile.subgroupSize = caps.subgroupSize;
   spirvProfile.denormPreserveMask = caps.denormPreserveMask;
   spirvProfile.hardwareDenormPreserveMask = caps.hardwareDenormPreserveMask;
   spirvProfile.hardwareDenormPreserveOps = caps.hardwareDenormPreserveOps;

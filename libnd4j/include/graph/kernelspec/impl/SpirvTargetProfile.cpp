@@ -107,7 +107,15 @@ mlir::spirv::TargetEnvAttr buildSpirvTargetEnv(mlir::MLIRContext& ctx, const Spi
 
   auto targetTriple =
       mlir::spirv::VerCapExtAttr::get(profile.version, targetCapabilities, targetExtensions, &ctx);
-  return mlir::spirv::TargetEnvAttr::get(targetTriple, mlir::spirv::getDefaultResourceLimits(&ctx), clientApi);
+  auto limits = mlir::spirv::getDefaultResourceLimits(&ctx);
+  if (profile.subgroupSize > 0 && static_cast<int>(profile.subgroupSize) != limits.getSubgroupSize()) {
+    limits = mlir::spirv::ResourceLimitsAttr::get(
+        &ctx, limits.getMaxComputeSharedMemorySize(), limits.getMaxComputeWorkgroupInvocations(),
+        limits.getMaxComputeWorkgroupSize(), static_cast<int>(profile.subgroupSize), limits.getMinSubgroupSize(),
+        limits.getMaxSubgroupSize(), limits.getCooperativeMatrixPropertiesKhr(),
+        limits.getCooperativeMatrixPropertiesNv());
+  }
+  return mlir::spirv::TargetEnvAttr::get(targetTriple, limits, clientApi);
 }
 
 // spirvLaneTableTraits() lives in SpirvFlavor.cpp (pure C++, no MLIR
