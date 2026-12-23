@@ -3147,19 +3147,23 @@ class VulkanFusedDecodeAttentionToSpirv final
     }
     const bool normalizeBeforePv = kernelspec::attentionNormalizeBeforePv(qOp.type);
 
-    auto validContigStrides = [](const std::vector<LongType>& strides, size_t expectedRank) {
+    auto validStrides = [](const std::vector<LongType>& strides, size_t expectedRank) {
       if (strides.size() != expectedRank || expectedRank == 0) return false;
       for (LongType s : strides) if (s < 0) return false;
-      return strides.back() == 1;
+      return true;
     };
     if (operands.queryRank < 3 || operands.keyRank < 3) return mlir::failure();
     const size_t kExpectedRank = c.cacheBhsd ? 4u : static_cast<size_t>(operands.keyRank);
-    if (!validContigStrides(qOp.strides, static_cast<size_t>(operands.queryRank)) ||
-        !validContigStrides(kOp.strides, kExpectedRank) ||
-        !validContigStrides(vOp.strides, kExpectedRank) ||
-        !validContigStrides(outOp.strides, static_cast<size_t>(operands.queryRank))) {
+    if (!validStrides(qOp.strides, static_cast<size_t>(operands.queryRank)) ||
+        !validStrides(kOp.strides, kExpectedRank) ||
+        !validStrides(vOp.strides, kExpectedRank) ||
+        !validStrides(outOp.strides, static_cast<size_t>(operands.queryRank))) {
       return mlir::failure();
     }
+    const LongType qFeatStride = qOp.strides.back();
+    const LongType kFeatStride = kOp.strides.back();
+    const LongType vFeatStride = vOp.strides.back();
+    const LongType outFeatStride = outOp.strides.back();
     if (operands.bias >= 0) {
       const kernelspec::SlotOperand& biasOp = d.slot.inputs[static_cast<size_t>(operands.bias)];
       if (!isF16OrF32(biasOp.type) || c.biasShape.empty() || c.biasShape.size() > 4 ||
@@ -3344,6 +3348,10 @@ class VulkanFusedDecodeAttentionToSpirv final
       return addr;
     };
 
+    auto scaleFeat = [&](mlir::Value feat, LongType fStride) -> mlir::Value {
+      if (fStride == 0) return idxConst(0);
+      return fStride == 1 ? feat : mulIdx(feat, idxConst(fStride));
+    };
     const int64_t qRegs = D / 32;
     const int64_t vRegs = DV / 32;
     const mlir::Value zeroF = f32Const(0.0);
@@ -3520,7 +3528,8 @@ class VulkanFusedDecodeAttentionToSpirv final
           mlir::Value feat = j == 0 ? tid : addIdx(tid, idxConst(32 * j));
           mlir::Value accVal = sLoop.getResult(static_cast<unsigned>(j));
           mlir::Value outVal = narrowFromF32(rewriter, accVal, outElemTy);
-          rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+          rewriter.create<mlir::memref::StoreOp>(
+              loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
         }
       } else {
         mlir::Value invSafe = emitIsSafeF32(rewriter, loc, invMass, 76u);
@@ -3539,7 +3548,8 @@ class VulkanFusedDecodeAttentionToSpirv final
                 loc, rewriter.create<mlir::arith::MulFOp>(loc, accVal, invMass).getResult());
           }
           mlir::Value outVal = narrowFromF32(rewriter, ifN.getResult(0), outElemTy);
-          rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+          rewriter.create<mlir::memref::StoreOp>(
+              loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
         }
       }
       rewriter.create<mlir::gpu::TerminatorOp>(loc);
@@ -3738,7 +3748,8 @@ class VulkanFusedDecodeAttentionToSpirv final
       mlir::Value qSafeLane = rewriter.create<mlir::arith::ConstantIntOp>(loc, 1, 1);
       for (int64_t j = 0; j < qRegs; ++j) {
         mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
-        mlir::Value qRaw = rewriter.create<mlir::memref::LoadOp>(loc, qMem, mlir::ValueRange{addIdx(qBase, feat)});
+        mlir::Value qRaw = rewriter.create<mlir::memref::LoadOp>(
+            loc, qMem, mlir::ValueRange{addIdx(qBase, scaleFeat(feat, qFeatStride))});
         mlir::Value qF32 = widenToF32(rewriter, qRaw, qElemTy);
         qVals.push_back(qF32);
         if (qElemTy == f32Ty) {
@@ -3785,7 +3796,8 @@ class VulkanFusedDecodeAttentionToSpirv final
                                  : addIdx(kBase, kKeyStride == 1 ? ks[u] : mulIdx(ks[u], idxConst(kKeyStride)));
           for (int64_t j = 0; j < qRegs; ++j) {
             mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
-            mlir::Value kRaw = rewriter.create<mlir::memref::LoadOp>(loc, kMem, mlir::ValueRange{addIdx(kRowBase, feat)});
+            mlir::Value kRaw = rewriter.create<mlir::memref::LoadOp>(
+                loc, kMem, mlir::ValueRange{addIdx(kRowBase, scaleFeat(feat, kFeatStride))});
             kVals[u].push_back(widenToF32(rewriter, kRaw, qElemTy));
           }
         }
@@ -3984,7 +3996,8 @@ class VulkanFusedDecodeAttentionToSpirv final
                                  : addIdx(vBase, vKeyStride == 1 ? ks[u] : mulIdx(ks[u], idxConst(vKeyStride)));
           for (int64_t j = 0; j < vRegs; ++j) {
             mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
-            mlir::Value vRaw = rewriter.create<mlir::memref::LoadOp>(loc, vMem, mlir::ValueRange{addIdx(vRowBase, feat)});
+            mlir::Value vRaw = rewriter.create<mlir::memref::LoadOp>(
+                loc, vMem, mlir::ValueRange{addIdx(vRowBase, scaleFeat(feat, vFeatStride))});
             vVals[u].push_back(widenToF32(rewriter, vRaw, qElemTy));
           }
         }
@@ -4076,7 +4089,8 @@ class VulkanFusedDecodeAttentionToSpirv final
         mlir::Value qkSafeS = qSafeLane;
         for (int64_t j = 0; j < qRegs; ++j) {
           mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
-          mlir::Value kRaw = rewriter.create<mlir::memref::LoadOp>(loc, kMem, mlir::ValueRange{addIdx(kRowBase, feat)});
+          mlir::Value kRaw = rewriter.create<mlir::memref::LoadOp>(
+              loc, kMem, mlir::ValueRange{addIdx(kRowBase, scaleFeat(feat, kFeatStride))});
           mlir::Value kF32 = widenToF32(rewriter, kRaw, qElemTy);
           kValsS.push_back(kF32);
           if (!qkIsF16) {
@@ -4217,7 +4231,8 @@ class VulkanFusedDecodeAttentionToSpirv final
         vVals.reserve(static_cast<size_t>(vRegs));
         for (int64_t j = 0; j < vRegs; ++j) {
           mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
-          mlir::Value vRaw = rewriter.create<mlir::memref::LoadOp>(loc, vMem, mlir::ValueRange{addIdx(vRowBase, feat)});
+          mlir::Value vRaw = rewriter.create<mlir::memref::LoadOp>(
+              loc, vMem, mlir::ValueRange{addIdx(vRowBase, scaleFeat(feat, vFeatStride))});
           vVals.push_back(widenToF32(rewriter, vRaw, qElemTy));
         }
         mlir::Value kAccSafe = rewriter.create<mlir::arith::AndIOp>(
@@ -4301,7 +4316,8 @@ class VulkanFusedDecodeAttentionToSpirv final
         for (int64_t j = 0; j < vRegs; ++j) {
           mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
           mlir::Value outVal = narrowFromF32(rewriter, ifHasWork.getResult(static_cast<unsigned>(2 + j)), outElemTy);
-          rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+          rewriter.create<mlir::memref::StoreOp>(
+              loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
         }
       } else {
         const mlir::Value massPos = rewriter.create<mlir::arith::CmpFOp>(
@@ -4342,7 +4358,8 @@ class VulkanFusedDecodeAttentionToSpirv final
                 loc, rewriter.create<mlir::arith::MulFOp>(loc, accVal, invMass).getResult());
           }
           mlir::Value outVal = narrowFromF32(rewriter, ifN1.getResult(0), outElemTy);
-          rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+          rewriter.create<mlir::memref::StoreOp>(
+              loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
         }
       }
     } else {
@@ -4507,7 +4524,8 @@ class VulkanFusedDecodeAttentionToSpirv final
             mlir::Value feat = j == 0 ? laneId : addIdx(laneId, idxConst(32 * j));
             mlir::Value accVal = combLoop.getResult(static_cast<unsigned>(1 + j));
             mlir::Value outVal = narrowFromF32(rewriter, accVal, outElemTy);
-            rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+            rewriter.create<mlir::memref::StoreOp>(
+                loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
           }
         } else {
           const mlir::Value massPos = rewriter.create<mlir::arith::CmpFOp>(
@@ -4548,7 +4566,8 @@ class VulkanFusedDecodeAttentionToSpirv final
                   loc, rewriter.create<mlir::arith::MulFOp>(loc, accVal, invMass).getResult());
             }
             mlir::Value outVal = narrowFromF32(rewriter, ifNW.getResult(0), outElemTy);
-            rewriter.create<mlir::memref::StoreOp>(loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, feat)});
+            rewriter.create<mlir::memref::StoreOp>(
+                loc, outVal, outMem, mlir::ValueRange{addIdx(outBase, scaleFeat(feat, outFeatStride))});
           }
         }
       }
@@ -15819,7 +15838,8 @@ namespace {
 // v105 Wave 57: Admit HALF operands via TypeLegalization::FP16_WIDEN_NARROW across all Vulkan SHAPE_TABLE dynamic kernels (conv1d/deconv2d/matmul/norm/reduce/lstm/stft/map) so fp16=no devices (Pi 4B V3D 4.2) run 16x16x16 shared-memory tiled conv/deconv/gemm (16x fewer FP16 unpacks, 0 inner-loop unpacks), plus 4-way pipelined kLoop4 in compact 16x16x16 deconv1d.
 // v106 Wave 58: Branchless interior tile loads + double-buffered single-barrier software-pipelined K-tile loop + 4-way double-pipelined kLoop4 in VulkanTiledGemmToSpirv, and branchless interior tile loads + double-buffered single-barrier software-pipelined icTileLoop in 32x32x16 useSharedTiledDeconv1d.
 // v107 Wave 59: Guard FP32 kLoop Q*K dot + warpReduceSum (eliminating SoftFloat32 on short-seqK attention such as Kokoro ALBERT) and numWarps==1 final norm in VulkanFusedDecodeAttentionToSpirv; split A/B branchless interior load predicates in VulkanTiledGemmToSpirv; raise wideOk GEMM hasEnoughTiles threshold 32->96 so Kokoro ALBERT M=15/37 GEMMs saturate all SMs.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v107";
+// v108 Wave 60: Accept non-unit feature strides (e.g. Kokoro ALBERT Permute(0,3,1,2) K view where kOp.strides.back()==seqK, plus @F_DENSE/@STRIDED views) in VulkanFusedDecodeAttentionToSpirv so all 12 Kokoro ALBERT attention layers hit the fused warp HW-FP32 kernel instead of falling back to the 57,600-word scalar SoftFloat32 SpirvRowDispatchLowering shader.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v108";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
