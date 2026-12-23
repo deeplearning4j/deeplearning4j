@@ -84,8 +84,7 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
                 throw new IOException("tokenizer_config.json is required beside " + tokenizerFile);
             }
             tokenizer = HuggingFaceTokenizer.fromFile(tokenizerFile.toFile());
-            session = model.createTextSession(
-                    target.platformProvider().fixedTextContextCapacity());
+            session = model.createTextSession(sessionOptions(target, bundlePath, options));
             int defaultMaxNewTokens = positive(options.path("maxNewTokens").asInt(128), "maxNewTokens");
             return new SdxCompiledLlmCore(runtime, model, session, tokenizer,
                     target, defaultMaxNewTokens, session.fixedContextCapacity());
@@ -119,7 +118,6 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
         lastPromptTokenIds = promptIds.clone();
         lastGeneratedTokenIds = new long[0];
 
-        session.reset();
         HuggingFaceTokenizer.DecodeStream decoder =
                 onChunk == null ? null : tokenizer.newDecodeStream(true);
         try {
@@ -226,6 +224,9 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
         result.put("appliedGpuTarget", report.appliedGpuTarget());
         result.put("planPhase", report.planPhase());
         result.put("executionCount", report.executionCount());
+        result.put("prefixCacheHitTokens", report.prefixCacheHitTokens());
+        result.put("prefixCacheHitTier", report.prefixCacheHitTier());
+        result.put("prefixCacheLoadTimeNanos", report.prefixCacheLoadTimeNanos());
         for (long tokenId : lastPromptTokenIds) result.withArray("promptTokenIds").add(tokenId);
         for (long tokenId : lastGeneratedTokenIds) result.withArray("generatedTokenIds").add(tokenId);
         return result.toString();
@@ -263,6 +264,67 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
         failure = close(failure, model);
         failure = close(failure, runtime);
         if (failure != null) throw failure;
+    }
+
+    static final long DEFAULT_MOBILE_KV_PREFIX_CACHE_MAX_BYTES = 512L * 1024L * 1024L;
+    static final int DEFAULT_MOBILE_KV_PREFIX_CACHE_MIN_TOKENS = 64;
+
+    static SdxTextSession.SessionOptions sessionOptions(
+            SdxTargetProfile target, String bundlePath, JsonNode options) {
+        JsonNode opts = options == null ? MAPPER.createObjectNode() : options;
+        SdxTextSession.SessionOptions sessionOpts = new SdxTextSession.SessionOptions()
+                .fixedContextCapacity(target.platformProvider().fixedTextContextCapacity());
+
+        boolean diskEnabled = opts.path("prefixCacheDiskEnabled").asBoolean(true);
+        sessionOpts.kvPrefixCacheEnabled(diskEnabled);
+        if (!diskEnabled) {
+            return sessionOpts;
+        }
+
+        String kvDir = textOrNull(opts, "prefixCacheDiskDir");
+        if (kvDir == null) {
+            kvDir = textOrNull(opts, "kvPrefixCacheDirectory");
+        }
+        if (kvDir == null) {
+            String deviceCache = textOrNull(opts, "deviceCompilationCacheDirectory");
+            if (deviceCache != null) {
+                kvDir = Path.of(deviceCache).resolve("kv-prefix-cache").toString();
+            }
+        }
+        if (kvDir != null) {
+            sessionOpts.kvPrefixCacheDirectory(kvDir);
+        }
+
+        long maxBytes = opts.path("prefixCacheDiskMaxBytes")
+                .asLong(DEFAULT_MOBILE_KV_PREFIX_CACHE_MAX_BYTES);
+        if (maxBytes > 0L) {
+            sessionOpts.kvPrefixCacheMaxBytes(maxBytes);
+        }
+        int minTokens = opts.path("prefixCacheDiskMinTokens")
+                .asInt(DEFAULT_MOBILE_KV_PREFIX_CACHE_MIN_TOKENS);
+        if (minTokens > 0) {
+            sessionOpts.kvPrefixCacheMinTokens(minTokens);
+        }
+
+        String fingerprint = textOrNull(opts, "prefixCacheModelFingerprint");
+        if (fingerprint == null && bundlePath != null && !bundlePath.isBlank()) {
+            Path p = Path.of(bundlePath).toAbsolutePath().normalize();
+            long size = 0L;
+            long mtime = 0L;
+            try {
+                if (Files.isRegularFile(p)) {
+                    size = Files.size(p);
+                    mtime = Files.getLastModifiedTime(p).toMillis();
+                }
+            } catch (IOException ignored) {
+                // best effort
+            }
+            fingerprint = "target=" + target.id() + "|bundle=" + p + "|size=" + size + "|mtime=" + mtime;
+        }
+        if (fingerprint != null) {
+            sessionOpts.kvPrefixCacheModelFingerprint(fingerprint);
+        }
+        return sessionOpts;
     }
 
     static SdxRuntime.ModelOptions runtimeOptions(SdxTargetProfile target) {

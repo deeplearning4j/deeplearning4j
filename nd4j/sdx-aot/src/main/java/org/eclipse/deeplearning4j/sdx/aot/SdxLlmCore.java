@@ -92,18 +92,69 @@ public final class SdxLlmCore implements SdxLlmModel {
         SamplingConfig sampling = parseSampling(opts.path("sampling"));
         boolean graphOptimizer = opts.path("graphOptimizer").asBoolean(true);
 
-        GenerationPipelineConfig config = GenerationPipelineConfig.builder()
-                .decoder(decoder)
-                .tokenizer(tokenizer)
-                .samplingConfig(sampling)
-                .maxNewTokens(maxNewTokens)
-                .graphOptimizerEnabled(graphOptimizer)
-                .build();
+        GenerationPipelineConfig.GenerationPipelineConfigBuilder configBuilder =
+                GenerationPipelineConfig.builder()
+                        .decoder(decoder)
+                        .tokenizer(tokenizer)
+                        .samplingConfig(sampling)
+                        .maxNewTokens(maxNewTokens)
+                        .graphOptimizerEnabled(graphOptimizer);
+        configurePrefixCache(configBuilder, modelPath, opts);
+        GenerationPipelineConfig config = configBuilder.build();
 
         GenerationPipeline pipeline = GenerationPipeline.create(config);
         log.info("sdx-llm loaded model={} tokenizer={} maxNewTokens={}", modelPath,
                 tokenizerPath == null ? "(model dir)" : tokenizerPath, maxNewTokens);
         return new SdxLlmCore(decoder, tokenizer, pipeline, maxNewTokens, sampling);
+    }
+
+    static void configurePrefixCache(
+            GenerationPipelineConfig.GenerationPipelineConfigBuilder builder,
+            String modelPath,
+            JsonNode opts) {
+        JsonNode options = opts == null ? MAPPER.createObjectNode() : opts;
+        boolean prefixCacheEnabled = options.path("prefixCacheEnabled").asBoolean(true);
+        builder.prefixCacheEnabled(prefixCacheEnabled);
+        if (!prefixCacheEnabled) {
+            builder.prefixCacheDiskEnabled(false);
+            return;
+        }
+
+        boolean diskEnabled = options.path("prefixCacheDiskEnabled").asBoolean(true);
+        String diskDirText = null;
+        if (options.path("prefixCacheDiskDir").isTextual()) {
+            diskDirText = options.path("prefixCacheDiskDir").asText().trim();
+        } else if (options.path("kvPrefixCacheDirectory").isTextual()) {
+            diskDirText = options.path("kvPrefixCacheDirectory").asText().trim();
+        }
+        if (diskDirText != null && diskDirText.isEmpty()) {
+            diskDirText = null;
+        }
+        builder.prefixCacheDiskEnabled(diskEnabled);
+        if (diskEnabled) {
+            if (diskDirText != null) {
+                builder.prefixCacheDiskDir(java.nio.file.Path.of(diskDirText));
+            }
+            long defaultMaxBytes = diskDirText != null
+                    ? SdxCompiledLlmCore.DEFAULT_MOBILE_KV_PREFIX_CACHE_MAX_BYTES
+                    : 16L * 1024L * 1024L * 1024L;
+            long maxBytes = Math.max(0L, options.path("prefixCacheDiskMaxBytes").asLong(defaultMaxBytes));
+            int minTokens = Math.max(0, options.path("prefixCacheDiskMinTokens")
+                    .asInt(SdxCompiledLlmCore.DEFAULT_MOBILE_KV_PREFIX_CACHE_MIN_TOKENS));
+            builder.prefixCacheDiskMaxBytes(maxBytes);
+            builder.prefixCacheDiskMinTokens(minTokens);
+
+            String fingerprint = options.path("prefixCacheModelFingerprint").isTextual()
+                    ? options.path("prefixCacheModelFingerprint").asText().trim()
+                    : "";
+            if (fingerprint.isEmpty() && modelPath != null && !modelPath.isBlank()) {
+                File f = new File(modelPath).getAbsoluteFile();
+                fingerprint = "file=" + f.getPath() + "|size=" + f.length() + "|mtime=" + f.lastModified();
+            }
+            if (!fingerprint.isEmpty()) {
+                builder.prefixCacheModelFingerprint(fingerprint);
+            }
+        }
     }
 
     /** Load a decoder graph from GGUF (via nd4j-ggml) or a native SameDiff format. */

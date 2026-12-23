@@ -441,4 +441,74 @@ class SdxLlmCoreTokenizerTest {
         assertEquals(0, options.allow_runtime_jit);
         assertEquals(SdxRuntime.SDX_GPU_TARGET_AUTO, options.gpu_target);
     }
+
+    @Test
+    void compiledSessionOptionsDeriveMobileKvPrefixCacheDefaults() throws Exception {
+        org.nd4j.shade.jackson.databind.ObjectMapper om =
+                new org.nd4j.shade.jackson.databind.ObjectMapper();
+        org.nd4j.shade.jackson.databind.node.ObjectNode opts = om.createObjectNode();
+        opts.put("deviceCompilationCacheDirectory", "/tmp/mobile-dsp-cache");
+
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions sessionOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_VULKAN,
+                        "/tmp/model.sdz",
+                        opts);
+        assertEquals(0, sessionOpts.fixedContextCapacity());
+        assertEquals(1, sessionOpts.kvPrefixCacheEnabledMode());
+        assertEquals("/tmp/mobile-dsp-cache/kv-prefix-cache",
+                sessionOpts.kvPrefixCacheDirectory());
+        assertEquals(SdxCompiledLlmCore.DEFAULT_MOBILE_KV_PREFIX_CACHE_MAX_BYTES,
+                sessionOpts.kvPrefixCacheMaxBytes());
+        assertEquals(SdxCompiledLlmCore.DEFAULT_MOBILE_KV_PREFIX_CACHE_MIN_TOKENS,
+                sessionOpts.kvPrefixCacheMinTokens());
+        assertTrue(sessionOpts.kvPrefixCacheModelFingerprint().contains("android-arm64-vulkan"));
+
+        opts.put("prefixCacheDiskDir", "/tmp/explicit-kv");
+        opts.put("prefixCacheDiskMaxBytes", 128L * 1024L * 1024L);
+        opts.put("prefixCacheDiskMinTokens", 32);
+        opts.put("prefixCacheModelFingerprint", "fp-custom-1");
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions explicitOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR,
+                        "/tmp/model.sdz",
+                        opts);
+        assertEquals(256, explicitOpts.fixedContextCapacity());
+        assertEquals("/tmp/explicit-kv", explicitOpts.kvPrefixCacheDirectory());
+        assertEquals(128L * 1024L * 1024L, explicitOpts.kvPrefixCacheMaxBytes());
+        assertEquals(32, explicitOpts.kvPrefixCacheMinTokens());
+        assertEquals("fp-custom-1", explicitOpts.kvPrefixCacheModelFingerprint());
+
+        opts.put("prefixCacheDiskEnabled", false);
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions disabledOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_VULKAN,
+                        "/tmp/model.sdz",
+                        opts);
+        assertEquals(-1, disabledOpts.kvPrefixCacheEnabledMode());
+        assertNull(disabledOpts.kvPrefixCacheDirectory());
+    }
+
+    @Test
+    void sdxLlmCoreConfiguresDiskPrefixCacheFromOptions() {
+        org.nd4j.shade.jackson.databind.ObjectMapper om =
+                new org.nd4j.shade.jackson.databind.ObjectMapper();
+        org.nd4j.shade.jackson.databind.node.ObjectNode opts = om.createObjectNode();
+        opts.put("prefixCacheDiskDir", "/tmp/ios-kv-cache");
+        opts.put("prefixCacheDiskMaxBytes", 256L * 1024L * 1024L);
+        opts.put("prefixCacheDiskMinTokens", 48);
+        opts.put("prefixCacheModelFingerprint", "ios-model-v1");
+
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.GenerationPipelineConfigBuilder builder =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder();
+        SdxLlmCore.configurePrefixCache(builder, "/tmp/model.sdz", opts);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig cfg = builder.build();
+
+        assertTrue(cfg.isPrefixCacheEnabled());
+        assertTrue(cfg.isPrefixCacheDiskEnabled());
+        assertEquals(Path.of("/tmp/ios-kv-cache"), cfg.getPrefixCacheDiskDir());
+        assertEquals(256L * 1024L * 1024L, cfg.getPrefixCacheDiskMaxBytes());
+        assertEquals(48, cfg.getPrefixCacheDiskMinTokens());
+        assertEquals("ios-model-v1", cfg.getPrefixCacheModelFingerprint());
+    }
 }

@@ -44,6 +44,12 @@ bool modelVariableShape(
     const std::string& variableName,
     std::vector<int64_t>* shape);
 
+/** App-owned writable device compilation cache directory configured on the model. */
+std::string modelDeviceCompilationCacheDirectory(const sdx_model_t* model);
+
+/** Stable model identity key suitable for salting on-disk KV prefix snapshots. */
+std::string modelCacheFingerprint(const sdx_model_t* model);
+
 sdx_status_t runOwnedArrays(
     sdx_context_t* context,
     const std::vector<NDArray*>& publicInputs);

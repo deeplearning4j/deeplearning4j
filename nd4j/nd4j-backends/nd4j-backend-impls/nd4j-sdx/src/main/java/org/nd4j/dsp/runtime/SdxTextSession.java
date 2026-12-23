@@ -11,6 +11,7 @@
 
 package org.nd4j.dsp.runtime;
 
+import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.IntPointer;
 import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
@@ -70,6 +71,79 @@ public final class SdxTextSession implements AutoCloseable {
                 default:
                     return UNKNOWN;
             }
+        }
+    }
+
+    /** Session creation options including fixed capacity and L3 on-disk KV prefix caching. */
+    public static final class SessionOptions {
+        private int fixedContextCapacity;
+        private String kvPrefixCacheDirectory;
+        private long kvPrefixCacheMaxBytes;
+        private int kvPrefixCacheMinTokens;
+        private int kvPrefixCacheEnabled; // 0 = auto, 1 = enable, -1 = disable
+        private String kvPrefixCacheModelFingerprint;
+
+        public SessionOptions fixedContextCapacity(int value) {
+            if (value < 0) {
+                throw new IllegalArgumentException("fixedContextCapacity must not be negative");
+            }
+            fixedContextCapacity = value;
+            return this;
+        }
+
+        public SessionOptions kvPrefixCacheDirectory(String value) {
+            kvPrefixCacheDirectory = value;
+            return this;
+        }
+
+        public SessionOptions kvPrefixCacheMaxBytes(long value) {
+            if (value < 0L) {
+                throw new IllegalArgumentException("kvPrefixCacheMaxBytes must not be negative");
+            }
+            kvPrefixCacheMaxBytes = value;
+            return this;
+        }
+
+        public SessionOptions kvPrefixCacheMinTokens(int value) {
+            if (value < 0) {
+                throw new IllegalArgumentException("kvPrefixCacheMinTokens must not be negative");
+            }
+            kvPrefixCacheMinTokens = value;
+            return this;
+        }
+
+        public SessionOptions kvPrefixCacheEnabled(boolean enabled) {
+            kvPrefixCacheEnabled = enabled ? 1 : -1;
+            return this;
+        }
+
+        public SessionOptions kvPrefixCacheModelFingerprint(String value) {
+            kvPrefixCacheModelFingerprint = value;
+            return this;
+        }
+
+        public int fixedContextCapacity() {
+            return fixedContextCapacity;
+        }
+
+        public String kvPrefixCacheDirectory() {
+            return kvPrefixCacheDirectory;
+        }
+
+        public long kvPrefixCacheMaxBytes() {
+            return kvPrefixCacheMaxBytes;
+        }
+
+        public int kvPrefixCacheMinTokens() {
+            return kvPrefixCacheMinTokens;
+        }
+
+        public int kvPrefixCacheEnabledMode() {
+            return kvPrefixCacheEnabled;
+        }
+
+        public String kvPrefixCacheModelFingerprint() {
+            return kvPrefixCacheModelFingerprint;
         }
     }
 
@@ -210,6 +284,9 @@ public final class SdxTextSession implements AutoCloseable {
         private final int appliedGpuTarget;
         private final int planPhase;
         private final int executionCount;
+        private final int prefixCacheHitTokens;
+        private final int prefixCacheHitTier;
+        private final long prefixCacheLoadTimeNanos;
 
         private GenerationReport(sdx_generation_report_t source) {
             nativeFinishReason = source.finish_reason();
@@ -231,6 +308,9 @@ public final class SdxTextSession implements AutoCloseable {
             appliedGpuTarget = source.applied_gpu_target();
             planPhase = source.plan_phase();
             executionCount = source.execution_count();
+            prefixCacheHitTokens = source.prefix_cache_hit_tokens();
+            prefixCacheHitTier = source.prefix_cache_hit_tier();
+            prefixCacheLoadTimeNanos = source.prefix_cache_load_time_ns();
         }
 
         public FinishReason finishReason() {
@@ -310,6 +390,19 @@ public final class SdxTextSession implements AutoCloseable {
         public int executionCount() {
             return executionCount;
         }
+
+        public int prefixCacheHitTokens() {
+            return prefixCacheHitTokens;
+        }
+
+        /** 0 = miss, 1 = L1 live session reuse, 2 = L3 disk snapshot restore. */
+        public int prefixCacheHitTier() {
+            return prefixCacheHitTier;
+        }
+
+        public long prefixCacheLoadTimeNanos() {
+            return prefixCacheLoadTimeNanos;
+        }
     }
 
     public static final class GenerationResult {
@@ -355,14 +448,34 @@ public final class SdxTextSession implements AutoCloseable {
             SdxRuntime runtime,
             SdxRuntime.SdxModel modelOwner,
             sdx_model_t modelHandle,
-            int fixedContextCapacity) {
+            SessionOptions sessionOptions) {
         Objects.requireNonNull(runtime, "runtime");
         Objects.requireNonNull(modelOwner, "modelOwner");
+        SessionOptions effective = sessionOptions == null ? new SessionOptions() : sessionOptions;
 
+        BytePointer kvCacheDirPtr = null;
+        BytePointer fingerprintPtr = null;
         try (sdx_generation_session_options_t options =
                      new sdx_generation_session_options_t()) {
             options.struct_size(options.sizeof());
-            options.fixed_context_capacity(fixedContextCapacity);
+            options.fixed_context_capacity(effective.fixedContextCapacity);
+            if (effective.kvPrefixCacheDirectory != null
+                    && !effective.kvPrefixCacheDirectory.isBlank()) {
+                kvCacheDirPtr = new BytePointer(effective.kvPrefixCacheDirectory);
+                options.kv_prefix_cache_directory(kvCacheDirPtr);
+            } else {
+                options.kv_prefix_cache_directory((BytePointer) null);
+            }
+            options.kv_prefix_cache_max_bytes(effective.kvPrefixCacheMaxBytes);
+            options.kv_prefix_cache_min_tokens(effective.kvPrefixCacheMinTokens);
+            options.kv_prefix_cache_enabled(effective.kvPrefixCacheEnabled);
+            if (effective.kvPrefixCacheModelFingerprint != null
+                    && !effective.kvPrefixCacheModelFingerprint.isBlank()) {
+                fingerprintPtr = new BytePointer(effective.kvPrefixCacheModelFingerprint);
+                options.kv_prefix_cache_model_fingerprint(fingerprintPtr);
+            } else {
+                options.kv_prefix_cache_model_fingerprint((BytePointer) null);
+            }
             sdx_generation_session_t outSession =
                     new sdx_generation_session_t();
             int status = SdxNative.sdxCreateGenerationSession(
@@ -382,6 +495,13 @@ public final class SdxTextSession implements AutoCloseable {
             }
             return new SdxTextSession(
                     runtime, modelOwner, outSession, effectiveCapacity);
+        } finally {
+            if (fingerprintPtr != null) {
+                fingerprintPtr.close();
+            }
+            if (kvCacheDirPtr != null) {
+                kvCacheDirPtr.close();
+            }
         }
     }
 

@@ -475,9 +475,17 @@ public final class SdxRuntime implements AutoCloseable {
 
         /** Create and precompile one session-owned plan at the requested capacity. */
         public synchronized SdxTextSession createTextSession(int fixedContextCapacity) {
+            return createTextSession(
+                    new SdxTextSession.SessionOptions()
+                            .fixedContextCapacity(fixedContextCapacity));
+        }
+
+        /** Create and precompile one session-owned plan with explicit session/KV cache options. */
+        public synchronized SdxTextSession createTextSession(
+                SdxTextSession.SessionOptions options) {
             ensureModelOpen();
             SdxTextSession session = SdxTextSession.create(
-                    SdxRuntime.this, this, modelHandle, fixedContextCapacity);
+                    SdxRuntime.this, this, modelHandle, options);
             openTextSessions++;
             return session;
         }

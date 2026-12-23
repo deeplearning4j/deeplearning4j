@@ -2566,6 +2566,32 @@ NDArray* contextPlanInputArray(
   return context->graph_context->array(planInputIndex);
 }
 
+std::string modelDeviceCompilationCacheDirectory(const sdx_model_t* model) {
+  if (model == nullptr) return {};
+  return model->device_compilation_cache_directory;
+}
+
+std::string modelCacheFingerprint(const sdx_model_t* model) {
+  if (model == nullptr) return {};
+  if (!model->device_compilation_cache_model_key.empty()) {
+    return model->device_compilation_cache_model_key;
+  }
+  std::string fp = model->model_path;
+#if HAS_FILESYSTEM
+  std::error_code ec;
+  const auto sz = std::filesystem::file_size(model->model_path, ec);
+  if (!ec) {
+    fp += "|size=" + std::to_string(static_cast<unsigned long long>(sz));
+  }
+  const auto mt = std::filesystem::last_write_time(model->model_path, ec);
+  if (!ec) {
+    fp += "|mtime=" +
+          std::to_string(static_cast<long long>(mt.time_since_epoch().count()));
+  }
+#endif
+  return fp;
+}
+
 }  // namespace detail
 }  // namespace runtime
 }  // namespace dsp

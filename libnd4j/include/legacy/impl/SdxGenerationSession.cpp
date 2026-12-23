@@ -20,6 +20,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/GraphBackend.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <helpers/ContentDigest.h>
 #include <ops/declarable/helpers/autoregressive_decode.h>
 #include <ops/declarable/helpers/decode_token_step.h>
 #include <ops/declarable/helpers/token_sample.h>
@@ -30,6 +31,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -37,14 +39,33 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if defined(__has_include)
+#if __has_include(<filesystem>)
+#include <filesystem>
+#define SDX_SESSION_HAS_FILESYSTEM 1
+#else
+#define SDX_SESSION_HAS_FILESYSTEM 0
+#endif
+#else
+#define SDX_SESSION_HAS_FILESYSTEM 0
+#endif
+
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace sd {
 namespace detail {
@@ -789,6 +810,20 @@ struct sdx_generation_session {
   LongType lastToken = -1;
   int32_t totalGenerated = 0;
   std::vector<LongType> history;
+  // Exact token sequence currently coherent inside the live KV + recurrent
+  // state buffers (committedTokens.size() == cachePosition whenever coherent).
+  std::vector<LongType> committedTokens;
+
+  // Content-addressed L3 on-disk KV + recurrent prefix cache configuration.
+  bool kvPrefixCacheEnabled = false;
+  std::string kvPrefixCacheDir;
+  uint64_t kvPrefixCacheMaxBytes = 512ULL * 1024ULL * 1024ULL;
+  int32_t kvPrefixCacheMinTokens = 64;
+  std::string kvPrefixCacheSalt;
+
+  int32_t lastPrefixCacheHitTokens = 0;
+  int32_t lastPrefixCacheHitTier = 0;  // 0 = miss, 1 = L1 live, 2 = L3 disk
+  uint64_t lastPrefixCacheLoadNanos = 0;
 
   uint64_t lastPrefillNanos = 0;
   bool hasExecutionReport = false;
@@ -849,7 +884,11 @@ void destroyExecutionState(sdx_generation_session_t* session) {
   session->lastToken = -1;
   session->totalGenerated = 0;
   session->history.clear();
+  session->committedTokens.clear();
   session->lastPrefillNanos = 0;
+  session->lastPrefixCacheHitTokens = 0;
+  session->lastPrefixCacheHitTier = 0;
+  session->lastPrefixCacheLoadNanos = 0;
   session->hasExecutionReport = false;
   session->lastExecutionReport = {};
 }
@@ -931,6 +970,9 @@ void fillReport(
   report.applied_gpu_target = static_cast<int32_t>(SDX_GPU_TARGET_AUTO);
   report.plan_phase = -1;
   report.execution_count = 0;
+  report.prefix_cache_hit_tokens = session->lastPrefixCacheHitTokens;
+  report.prefix_cache_hit_tier = session->lastPrefixCacheHitTier;
+  report.prefix_cache_load_time_ns = session->lastPrefixCacheLoadNanos;
 
   // A route name or requested model option is not proof of execution. The
   // report is captured immediately after native execution and retained even
@@ -1197,12 +1239,14 @@ bool tryRunPrefillDirectPlan(
     sdx_generation_session_t* session,
     const int64_t* prompt,
     int32_t promptCount,
+    int32_t startIndex,
     const GenerationPolicy& policy,
     const sdx_generation_callbacks_t* callbacks,
     LongType* firstTokenOut,
     sdx_status_t* statusOut,
     std::string* error) {
   if (session == nullptr || !session->decodeReady || promptCount <= 0 ||
+      startIndex < 0 || startIndex >= promptCount ||
       promptCount > session->activeContextCapacity) {
     return false;
   }
@@ -1261,10 +1305,12 @@ bool tryRunPrefillDirectPlan(
     deliverOutputs[static_cast<size_t>(outIdx)] = true;
   }
 
-  // Ensure the plan's causal mask starts completely masked before token 0.
-  // resetFixedExecutionState resets decodeOwned's mask, which may be distinct from
-  // the plan's bound input array until runOwnedArrays runs.
+  // Prepare the plan's causal mask: unmask reused prefix [0..startIndex-1] and
+  // mask [startIndex..activeContextCapacity-1] before stepping the suffix.
   assignScalar(mask, maskFillValue(session->metadata.maskDataType));
+  for (int32_t i = 0; i < startIndex; ++i) {
+    mask->p(static_cast<LongType>(i), 0.0);
+  }
   mask->syncToDevice();
 
   std::vector<NDArray*> planOutputs(static_cast<size_t>(numOutputs), nullptr);
@@ -1281,7 +1327,7 @@ bool tryRunPrefillDirectPlan(
   std::vector<DirectCopyJob> copyJobs;
   copyJobs.reserve(recurrentPairs.size());
 
-  for (int32_t index = 0; index < promptCount; ++index) {
+  for (int32_t index = startIndex; index < promptCount; ++index) {
     if (cancellationRequested(session, callbacks)) break;
     const bool isLastToken = (index + 1 == promptCount);
     inputIds->p(0, static_cast<LongType>(prompt[index]));
@@ -1397,6 +1443,7 @@ bool tryRunPrefillDirectPlan(
     }
 
     session->cachePosition = index + 1;
+    session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
 
     if (isLastToken && firstTokenOut != nullptr) {
       NDArray* logits = planOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)];
@@ -1429,6 +1476,7 @@ sdx_status_t runPrefill(
     sdx_generation_session_t* session,
     const int64_t* prompt,
     int32_t promptCount,
+    int32_t startIndex,
     const GenerationPolicy& policy,
     const sdx_generation_callbacks_t* callbacks,
     int64_t* output,
@@ -1437,18 +1485,30 @@ sdx_status_t runPrefill(
   const auto start = Clock::now();
   DSP_DIAG(
       TIMING,
-      "SDX_PHASE_BEGIN phase=prefill prompt_tokens=%d cache_capacity=%d",
+      "SDX_PHASE_BEGIN phase=prefill prompt_tokens=%d reused_prefix=%d suffix_tokens=%d cache_capacity=%d",
       promptCount,
+      startIndex,
+      promptCount - startIndex,
       session->activeContextCapacity);
   std::string error;
   LongType firstToken = -1;
   sdx_status_t directStatus = SDX_STATUS_OK;
   if (tryRunPrefillDirectPlan(
-          session, prompt, promptCount, policy, callbacks, &firstToken,
+          session, prompt, promptCount, startIndex, policy, callbacks, &firstToken,
           &directStatus, &error)) {
-    if (directStatus != SDX_STATUS_OK) return fail(session, directStatus, error);
+    if (directStatus != SDX_STATUS_OK) {
+      session->committedTokens.clear();
+      return fail(session, directStatus, error);
+    }
   } else {
-    for (int32_t index = 0; index < promptCount; ++index) {
+    if (NDArray* ownedMask = findNamed(session->decodeOwned, session->metadata.causalMask)) {
+      assignScalar(ownedMask, maskFillValue(session->metadata.maskDataType));
+      for (int32_t i = 0; i < startIndex; ++i) {
+        ownedMask->p(static_cast<LongType>(i), 0.0);
+      }
+      ownedMask->syncToDevice();
+    }
+    for (int32_t index = startIndex; index < promptCount; ++index) {
       if (cancellationRequested(session, callbacks)) break;
       const GenerationPolicy* samplePolicy =
           index + 1 == promptCount ? &policy : nullptr;
@@ -1456,8 +1516,12 @@ sdx_status_t runPrefill(
       const sdx_status_t status = executeFixedStep(
           session, static_cast<LongType>(prompt[index]), index,
           samplePolicy, sampleOutput, &error);
-      if (status != SDX_STATUS_OK) return fail(session, status, error);
+      if (status != SDX_STATUS_OK) {
+        session->committedTokens.clear();
+        return fail(session, status, error);
+      }
       session->cachePosition = index + 1;
+      session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
     }
   }
 
@@ -1752,7 +1816,11 @@ bool resetFixedExecutionState(
   session->lastToken = -1;
   session->totalGenerated = 0;
   session->history.clear();
+  session->committedTokens.clear();
   session->lastPrefillNanos = 0;
+  session->lastPrefixCacheHitTokens = 0;
+  session->lastPrefixCacheHitTier = 0;
+  session->lastPrefixCacheLoadNanos = 0;
   session->hasExecutionReport = false;
   session->lastExecutionReport = {};
   return true;
@@ -2199,6 +2267,7 @@ sdx_status_t runNativeDecode(
   } catch (const std::exception& e) {
     safeSetErrorContext(1, e.what());
     session->cachePosition += *count - before;
+    session->committedTokens.clear();
     return fail(
         session,
         SDX_STATUS_EXECUTION_FAILED,
@@ -2206,6 +2275,7 @@ sdx_status_t runNativeDecode(
   } catch (...) {
     safeSetErrorContext(1, "native autoregressive decode failed");
     session->cachePosition += *count - before;
+    session->committedTokens.clear();
     return fail(
         session,
         SDX_STATUS_EXECUTION_FAILED,
@@ -2216,12 +2286,21 @@ sdx_status_t runNativeDecode(
   const int32_t emitted =
       static_cast<int32_t>(tokenCount->e<LongType>(0));
   if (emitted != *count - before) {
+    session->committedTokens.clear();
     return fail(
         session,
         SDX_STATUS_EXECUTION_FAILED,
         "native decode callback count does not match token count");
   }
   session->cachePosition += emitted;
+  if (session->cachePosition >= 0 &&
+      static_cast<size_t>(session->cachePosition) <= session->history.size()) {
+    session->committedTokens.assign(
+        session->history.begin(),
+        session->history.begin() + static_cast<ptrdiff_t>(session->cachePosition));
+  } else {
+    session->committedTokens.clear();
+  }
   const uint64_t nativeDecodeNanos = elapsedNanos(start, Clock::now());
   if (decodeNanos != nullptr) {
     *decodeNanos += nativeDecodeNanos;
@@ -2412,6 +2491,633 @@ int32_t clampDefaultAndroidContextCapacity(
 }
 #endif
 
+// ── Content-addressed L3 on-disk KV + recurrent prefix cache (SDXK v1) ───────
+
+constexpr uint32_t kSdxkMagic = 0x4B584453u;  // "SDXK"
+constexpr uint32_t kSdxkVersion = 1u;
+constexpr uint64_t kDefaultMobileKvPrefixCacheMaxBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr int32_t kDefaultMobileKvPrefixCacheMinTokens = 64;
+
+struct SdxkHeader {
+  uint32_t magic = kSdxkMagic;
+  uint32_t version = kSdxkVersion;
+  int32_t prefixLen = 0;
+  uint32_t numKvTensors = 0;
+  uint32_t numRecurrentTensors = 0;
+  uint32_t kvElemBytes = 0;
+  char saltHex[64]{};
+  char tokenHashHex[64]{};
+};
+
+uint32_t sdxkCrc32Update(uint32_t crc, const void* data, size_t len) {
+  static const std::array<uint32_t, 256> table = []() {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int bit = 0; bit < 8; ++bit) {
+        c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+      }
+      t[i] = c;
+    }
+    return t;
+  }();
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  uint32_t c = ~crc;
+  for (size_t i = 0; i < len; ++i) {
+    c = table[(c ^ bytes[i]) & 0xFFu] ^ (c >> 8);
+  }
+  return ~c;
+}
+
+std::string computeKvPrefixTokenHash(
+    const std::string& saltHex,
+    const int64_t* tokens,
+    int32_t length) {
+  std::vector<uint8_t> buf;
+  buf.reserve(saltHex.size() + 1 + static_cast<size_t>(length) * sizeof(int64_t));
+  buf.insert(buf.end(), saltHex.begin(), saltHex.end());
+  buf.push_back(static_cast<uint8_t>('|'));
+  for (int32_t i = 0; i < length; ++i) {
+    uint64_t v = static_cast<uint64_t>(tokens[i]);
+    for (int b = 0; b < 8; ++b) {
+      buf.push_back(static_cast<uint8_t>((v >> (b * 8)) & 0xFFu));
+    }
+  }
+  return sd::sha256Hex(buf.data(), buf.size());
+}
+
+std::string computeKvPrefixCacheSalt(
+    const sdx_generation_session_t* session,
+    const std::string& modelFingerprint) {
+  std::string material = "SDXK-v1|fp=" + modelFingerprint +
+                         "|profile=" + session->metadata.profile +
+                         "|kvLayout=" + session->metadata.kvLayout +
+                         "|kvDtype=" + std::to_string(static_cast<int>(session->metadata.kvDataType)) +
+                         "|maskDtype=" + std::to_string(static_cast<int>(session->metadata.maskDataType));
+  auto appendKv = [&](const char* tag,
+                      const std::vector<std::string>& names,
+                      const std::vector<std::vector<int64_t>>& templates) {
+    material += "|";
+    material += tag;
+    material += "=" + std::to_string(names.size());
+    for (size_t i = 0; i < names.size(); ++i) {
+      material += "," + names[i];
+      if (i < templates.size()) {
+        for (int64_t d : templates[i]) {
+          material += ":" + std::to_string(static_cast<long long>(d));
+        }
+      }
+    }
+  };
+  appendKv("kvK", session->metadata.kvKeyInputs, session->metadata.kvKeyShapes);
+  appendKv("kvV", session->metadata.kvValueInputs, session->metadata.kvValueShapes);
+  material += "|rec=" + std::to_string(session->metadata.recurrentStates.size());
+  for (const auto& state : session->metadata.recurrentStates) {
+    material += "," + state.input + ":" +
+                std::to_string(static_cast<int>(state.kind)) + ":" +
+                std::to_string(static_cast<int>(state.dataType));
+    for (int64_t d : state.shape) {
+      material += ":" + std::to_string(static_cast<long long>(d));
+    }
+  }
+  return sd::sha256Hex(material.data(), material.size());
+}
+
+void configureKvPrefixCache(
+    sdx_generation_session_t* session,
+    const sdx_generation_session_options_t* options) {
+  if (session == nullptr) return;
+  if (const char* envDisable = std::getenv("ND4J_SDX_KV_PREFIX_CACHE");
+      envDisable != nullptr && envDisable[0] == '0') {
+    session->kvPrefixCacheEnabled = false;
+    return;
+  }
+
+  std::string dir;
+  uint64_t maxBytes = kDefaultMobileKvPrefixCacheMaxBytes;
+  int32_t minTokens = kDefaultMobileKvPrefixCacheMinTokens;
+  int32_t enabledMode = 0;  // 0 = auto, >0 = enable, <0 = disable
+  std::string fingerprint;
+
+  if (options != nullptr) {
+    const size_t sz = options->struct_size == 0
+                          ? sizeof(sdx_generation_session_options_t)
+                          : static_cast<size_t>(options->struct_size);
+    if (sz >= offsetof(sdx_generation_session_options_t, kv_prefix_cache_directory) +
+                  sizeof(options->kv_prefix_cache_directory) &&
+        options->kv_prefix_cache_directory != nullptr &&
+        options->kv_prefix_cache_directory[0] != '\0') {
+      dir = options->kv_prefix_cache_directory;
+    }
+    if (sz >= offsetof(sdx_generation_session_options_t, kv_prefix_cache_max_bytes) +
+                  sizeof(options->kv_prefix_cache_max_bytes) &&
+        options->kv_prefix_cache_max_bytes > 0) {
+      maxBytes = options->kv_prefix_cache_max_bytes;
+    }
+    if (sz >= offsetof(sdx_generation_session_options_t, kv_prefix_cache_min_tokens) +
+                  sizeof(options->kv_prefix_cache_min_tokens) &&
+        options->kv_prefix_cache_min_tokens > 0) {
+      minTokens = options->kv_prefix_cache_min_tokens;
+    }
+    if (sz >= offsetof(sdx_generation_session_options_t, kv_prefix_cache_enabled) +
+                  sizeof(options->kv_prefix_cache_enabled)) {
+      enabledMode = options->kv_prefix_cache_enabled;
+    }
+    if (sz >= offsetof(sdx_generation_session_options_t, kv_prefix_cache_model_fingerprint) +
+                  sizeof(options->kv_prefix_cache_model_fingerprint) &&
+        options->kv_prefix_cache_model_fingerprint != nullptr &&
+        options->kv_prefix_cache_model_fingerprint[0] != '\0') {
+      fingerprint = options->kv_prefix_cache_model_fingerprint;
+    }
+  }
+
+  if (enabledMode < 0) {
+    session->kvPrefixCacheEnabled = false;
+    return;
+  }
+
+  if (dir.empty()) {
+#if defined(__ANDROID__) || defined(__APPLE__)
+    const std::string deviceCache =
+        sd::dsp::runtime::detail::modelDeviceCompilationCacheDirectory(session->model);
+    if (!deviceCache.empty()) {
+      dir = deviceCache + "/kv-prefix-cache";
+    }
+#endif
+  }
+  if (dir.empty()) {
+    session->kvPrefixCacheEnabled = false;
+    return;
+  }
+
+  if (fingerprint.empty()) {
+    fingerprint = sd::dsp::runtime::detail::modelCacheFingerprint(session->model);
+  }
+
+#if SDX_SESSION_HAS_FILESYSTEM
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) {
+    session->kvPrefixCacheEnabled = false;
+    return;
+  }
+#if !defined(_WIN32)
+  (void)::chmod(dir.c_str(), 0700);
+#endif
+  session->kvPrefixCacheEnabled = true;
+  session->kvPrefixCacheDir = std::move(dir);
+  session->kvPrefixCacheMaxBytes = maxBytes;
+  session->kvPrefixCacheMinTokens = std::max<int32_t>(1, minTokens);
+  session->kvPrefixCacheSalt = computeKvPrefixCacheSalt(session, fingerprint);
+  DSP_DIAG(
+      COMPILE,
+      "SDX_KV_PREFIX_CACHE_INIT enabled=1 dir=%s max_mb=%llu min_tokens=%d salt=%.16s",
+      session->kvPrefixCacheDir.c_str(),
+      static_cast<unsigned long long>(session->kvPrefixCacheMaxBytes / (1024ULL * 1024ULL)),
+      session->kvPrefixCacheMinTokens,
+      session->kvPrefixCacheSalt.c_str());
+#else
+  session->kvPrefixCacheEnabled = false;
+#endif
+}
+
+#if SDX_SESSION_HAS_FILESYSTEM
+std::string sdxkSnapshotFilename(
+    const std::string& saltHex,
+    const std::string& tokenHashHex,
+    int32_t prefixLen) {
+  return "sdxk_" + saltHex.substr(0, 16) + "_" + tokenHashHex.substr(0, 32) + "_" +
+         std::to_string(prefixLen) + ".kvk";
+}
+
+void evictKvDiskCacheIfNeeded(const std::string& dir, uint64_t maxBytes) {
+  if (dir.empty() || maxBytes == 0) return;
+  struct Entry {
+    std::filesystem::path path;
+    uint64_t bytes = 0;
+    std::filesystem::file_time_type mtime{};
+  };
+  std::vector<Entry> entries;
+  uint64_t totalBytes = 0;
+  std::error_code ec;
+  for (const auto& it : std::filesystem::directory_iterator(dir, ec)) {
+    if (ec) break;
+    if (!it.is_regular_file(ec)) continue;
+    const std::string name = it.path().filename().string();
+    if (name.size() < 5 || name.rfind("sdxk_", 0) != 0 ||
+        name.compare(name.size() - 4, 4, ".kvk") != 0) {
+      continue;
+    }
+    const uint64_t sz = static_cast<uint64_t>(it.file_size(ec));
+    if (ec) continue;
+    const auto mt = it.last_write_time(ec);
+    if (ec) continue;
+    entries.push_back(Entry{it.path(), sz, mt});
+    totalBytes += sz;
+  }
+  if (totalBytes <= maxBytes) return;
+  std::sort(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) { return a.mtime < b.mtime; });
+  for (const auto& e : entries) {
+    if (totalBytes <= maxBytes) break;
+    std::error_code rmEc;
+    if (std::filesystem::remove(e.path, rmEc)) {
+      totalBytes = totalBytes >= e.bytes ? (totalBytes - e.bytes) : 0;
+    }
+  }
+}
+
+bool savePrefixSnapshotToDisk(
+    sdx_generation_session_t* session,
+    int32_t prefixLen) {
+  if (session == nullptr || !session->kvPrefixCacheEnabled ||
+      session->kvPrefixCacheDir.empty() ||
+      prefixLen < session->kvPrefixCacheMinTokens ||
+      prefixLen > session->activeContextCapacity ||
+      static_cast<int32_t>(session->committedTokens.size()) != prefixLen ||
+      session->kvPrefixCacheSalt.size() != 64) {
+    return false;
+  }
+
+  std::vector<int64_t> tokens64(static_cast<size_t>(prefixLen));
+  for (int32_t i = 0; i < prefixLen; ++i) {
+    tokens64[static_cast<size_t>(i)] = static_cast<int64_t>(session->committedTokens[static_cast<size_t>(i)]);
+  }
+  const std::string tokHash =
+      computeKvPrefixTokenHash(session->kvPrefixCacheSalt, tokens64.data(), prefixLen);
+  if (tokHash.size() != 64) return false;
+
+  const std::filesystem::path finalPath =
+      std::filesystem::path(session->kvPrefixCacheDir) /
+      sdxkSnapshotFilename(session->kvPrefixCacheSalt, tokHash, prefixLen);
+  std::error_code existsEc;
+  if (std::filesystem::is_regular_file(finalPath, existsEc) && !existsEc) {
+    std::error_code touchEc;
+    std::filesystem::last_write_time(
+        finalPath, std::filesystem::file_time_type::clock::now(), touchEc);
+    return true;
+  }
+
+  if (sd::graph::dspHasDeviceMemory()) {
+    void* stream = sd::graph::dspGetExecutionStream();
+    if (stream != nullptr) {
+      sd::graph::dspSynchronizeStream(stream);
+    }
+  }
+
+  const size_t kvElemBytes = sd::DataTypeUtils::sizeOfElement(session->metadata.kvDataType);
+  if (kvElemBytes == 0 && !session->decodeKvPlanArrays.empty()) return false;
+
+  SdxkHeader header{};
+  header.magic = kSdxkMagic;
+  header.version = kSdxkVersion;
+  header.prefixLen = prefixLen;
+  header.numKvTensors = static_cast<uint32_t>(session->decodeKvPlanArrays.size());
+  header.numRecurrentTensors = static_cast<uint32_t>(session->metadata.recurrentStates.size());
+  header.kvElemBytes = static_cast<uint32_t>(kvElemBytes);
+  std::memcpy(header.saltHex, session->kvPrefixCacheSalt.data(), 64);
+  std::memcpy(header.tokenHashHex, tokHash.data(), 64);
+
+  static std::atomic<uint64_t> sTmpSeq{0};
+  const uint64_t seq = sTmpSeq.fetch_add(1, std::memory_order_relaxed);
+#if !defined(_WIN32)
+  const long pid = static_cast<long>(::getpid());
+#else
+  const long pid = 0;
+#endif
+  const std::filesystem::path tmpPath =
+      std::filesystem::path(session->kvPrefixCacheDir) /
+      (".sdxk_" + std::to_string(pid) + "_" + std::to_string(seq) + ".tmp");
+
+  std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) return false;
+
+  uint32_t crc = 0;
+  auto writeChecked = [&](const void* ptr, size_t bytes) -> bool {
+    if (bytes == 0) return true;
+    out.write(reinterpret_cast<const char*>(ptr), static_cast<std::streamsize>(bytes));
+    if (!out.good()) return false;
+    crc = sdxkCrc32Update(crc, ptr, bytes);
+    return true;
+  };
+
+  bool ok = writeChecked(&header, sizeof(header));
+  for (size_t i = 0; ok && i < session->decodeKvPlanArrays.size(); ++i) {
+    NDArray* kvArr = session->decodeKvPlanArrays[i];
+    if (kvArr == nullptr || kvArr->rankOf() != 4 || kvArr->ordering() != 'c' ||
+        kvArr->sizeAt(0) != 1 || kvArr->sizeAt(1) < prefixLen) {
+      ok = false;
+      break;
+    }
+    kvArr->syncToHost();
+    const void* src = kvArr->dataBuffer() != nullptr ? kvArr->dataBuffer()->primary() : nullptr;
+    const uint64_t sliceBytes =
+        static_cast<uint64_t>(prefixLen) *
+        static_cast<uint64_t>(kvArr->sizeAt(2)) *
+        static_cast<uint64_t>(kvArr->sizeAt(3)) *
+        static_cast<uint64_t>(kvElemBytes);
+    if (src == nullptr || kvArr->dataBuffer()->getLenInBytes() < sliceBytes) {
+      ok = false;
+      break;
+    }
+    ok = writeChecked(&sliceBytes, sizeof(sliceBytes)) &&
+         writeChecked(src, static_cast<size_t>(sliceBytes));
+  }
+
+  for (size_t i = 0; ok && i < session->metadata.recurrentStates.size(); ++i) {
+    const auto& state = session->metadata.recurrentStates[i];
+    const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
+        session->decodeContext, state.input);
+    NDArray* recArr = inIdx >= 0
+                          ? sd::dsp::runtime::detail::contextPlanInputArray(
+                                session->decodeContext, inIdx)
+                          : findNamed(session->decodeOwned, state.input);
+    if (recArr == nullptr || recArr->dataBuffer() == nullptr) {
+      ok = false;
+      break;
+    }
+    recArr->syncToHost();
+    const void* src = recArr->dataBuffer()->primary();
+    const uint64_t stateBytes = static_cast<uint64_t>(recArr->dataBuffer()->getLenInBytes());
+    if (src == nullptr || stateBytes == 0) {
+      ok = false;
+      break;
+    }
+    ok = writeChecked(&stateBytes, sizeof(stateBytes)) &&
+         writeChecked(src, static_cast<size_t>(stateBytes));
+  }
+
+  if (ok) {
+    out.write(reinterpret_cast<const char*>(&crc), sizeof(crc));
+    out.flush();
+    ok = out.good();
+  }
+  out.close();
+
+  if (!ok) {
+    std::error_code rmEc;
+    std::filesystem::remove(tmpPath, rmEc);
+    return false;
+  }
+#if !defined(_WIN32)
+  (void)::chmod(tmpPath.c_str(), 0600);
+#endif
+  std::error_code renameEc;
+  std::filesystem::rename(tmpPath, finalPath, renameEc);
+  if (renameEc) {
+    std::error_code rmEc;
+    std::filesystem::remove(tmpPath, rmEc);
+    return false;
+  }
+  evictKvDiskCacheIfNeeded(session->kvPrefixCacheDir, session->kvPrefixCacheMaxBytes);
+  DSP_DIAG(
+      TIMING,
+      "SDX_KV_PREFIX_CACHE_SAVE prefix_tokens=%d file=%s",
+      prefixLen,
+      finalPath.filename().string().c_str());
+  return true;
+}
+
+int32_t tryRestorePrefixFromDisk(
+    sdx_generation_session_t* session,
+    const int64_t* prompt,
+    int32_t minExclusiveLen,
+    int32_t maxInclusiveLen,
+    uint64_t* loadNanosOut) {
+  if (session == nullptr || !session->kvPrefixCacheEnabled ||
+      session->kvPrefixCacheDir.empty() ||
+      session->kvPrefixCacheSalt.size() != 64 ||
+      prompt == nullptr || maxInclusiveLen <= minExclusiveLen) {
+    return 0;
+  }
+
+  const std::string saltPrefix = "sdxk_" + session->kvPrefixCacheSalt.substr(0, 16) + "_";
+  std::set<int32_t, std::greater<int32_t>> candidateLengths;
+  std::error_code ec;
+  for (const auto& entry : std::filesystem::directory_iterator(session->kvPrefixCacheDir, ec)) {
+    if (ec) break;
+    if (!entry.is_regular_file(ec)) continue;
+    const std::string name = entry.path().filename().string();
+    if (name.rfind(saltPrefix, 0) != 0 || name.size() < 5 ||
+        name.compare(name.size() - 4, 4, ".kvk") != 0) {
+      continue;
+    }
+    const size_t lastUnderscore = name.rfind('_');
+    if (lastUnderscore == std::string::npos || lastUnderscore + 1 >= name.size() - 4) {
+      continue;
+    }
+    const std::string lenStr =
+        name.substr(lastUnderscore + 1, name.size() - 4 - (lastUnderscore + 1));
+    char* end = nullptr;
+    const long parsed = std::strtol(lenStr.c_str(), &end, 10);
+    if (end != lenStr.c_str() && *end == '\0' &&
+        parsed > minExclusiveLen && parsed <= maxInclusiveLen &&
+        parsed < session->activeContextCapacity) {
+      candidateLengths.insert(static_cast<int32_t>(parsed));
+    }
+  }
+  if (candidateLengths.empty()) return 0;
+
+  const size_t kvElemBytes = sd::DataTypeUtils::sizeOfElement(session->metadata.kvDataType);
+
+  for (int32_t candLen : candidateLengths) {
+    const std::string tokHash =
+        computeKvPrefixTokenHash(session->kvPrefixCacheSalt, prompt, candLen);
+    if (tokHash.size() != 64) continue;
+    const std::filesystem::path candidatePath =
+        std::filesystem::path(session->kvPrefixCacheDir) /
+        sdxkSnapshotFilename(session->kvPrefixCacheSalt, tokHash, candLen);
+    std::error_code existEc;
+    if (!std::filesystem::is_regular_file(candidatePath, existEc) || existEc) {
+      continue;
+    }
+
+    const auto loadStart = Clock::now();
+    std::ifstream in(candidatePath, std::ios::binary);
+    if (!in.is_open()) continue;
+
+    SdxkHeader header{};
+    in.read(reinterpret_cast<char*>(&header), sizeof(header));
+    bool valid =
+        in.good() &&
+        header.magic == kSdxkMagic &&
+        header.version == kSdxkVersion &&
+        header.prefixLen == candLen &&
+        header.numKvTensors == session->decodeKvPlanArrays.size() &&
+        header.numRecurrentTensors == session->metadata.recurrentStates.size() &&
+        header.kvElemBytes == kvElemBytes &&
+        std::memcmp(header.saltHex, session->kvPrefixCacheSalt.data(), 64) == 0 &&
+        std::memcmp(header.tokenHashHex, tokHash.data(), 64) == 0;
+
+    std::vector<std::vector<uint8_t>> kvPayloads;
+    std::vector<std::vector<uint8_t>> recPayloads;
+    uint32_t computedCrc = valid ? sdxkCrc32Update(0, &header, sizeof(header)) : 0;
+
+    if (valid) {
+      kvPayloads.resize(header.numKvTensors);
+      for (size_t i = 0; valid && i < header.numKvTensors; ++i) {
+        NDArray* kvArr = session->decodeKvPlanArrays[i];
+        if (kvArr == nullptr || kvArr->rankOf() != 4 || kvArr->ordering() != 'c' ||
+            kvArr->sizeAt(0) != 1 || kvArr->sizeAt(1) < candLen) {
+          valid = false;
+          break;
+        }
+        const uint64_t expectedBytes =
+            static_cast<uint64_t>(candLen) *
+            static_cast<uint64_t>(kvArr->sizeAt(2)) *
+            static_cast<uint64_t>(kvArr->sizeAt(3)) *
+            static_cast<uint64_t>(kvElemBytes);
+        uint64_t storedBytes = 0;
+        in.read(reinterpret_cast<char*>(&storedBytes), sizeof(storedBytes));
+        if (!in.good() || storedBytes != expectedBytes) {
+          valid = false;
+          break;
+        }
+        computedCrc = sdxkCrc32Update(computedCrc, &storedBytes, sizeof(storedBytes));
+        kvPayloads[i].resize(static_cast<size_t>(storedBytes));
+        if (storedBytes > 0) {
+          in.read(reinterpret_cast<char*>(kvPayloads[i].data()),
+                  static_cast<std::streamsize>(storedBytes));
+          if (!in.good()) {
+            valid = false;
+            break;
+          }
+          computedCrc = sdxkCrc32Update(computedCrc, kvPayloads[i].data(), kvPayloads[i].size());
+        }
+      }
+    }
+
+    if (valid) {
+      recPayloads.resize(header.numRecurrentTensors);
+      for (size_t i = 0; valid && i < header.numRecurrentTensors; ++i) {
+        const auto& state = session->metadata.recurrentStates[i];
+        const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
+            session->decodeContext, state.input);
+        NDArray* recArr = inIdx >= 0
+                              ? sd::dsp::runtime::detail::contextPlanInputArray(
+                                    session->decodeContext, inIdx)
+                              : findNamed(session->decodeOwned, state.input);
+        if (recArr == nullptr || recArr->dataBuffer() == nullptr) {
+          valid = false;
+          break;
+        }
+        const uint64_t expectedBytes =
+            static_cast<uint64_t>(recArr->dataBuffer()->getLenInBytes());
+        uint64_t storedBytes = 0;
+        in.read(reinterpret_cast<char*>(&storedBytes), sizeof(storedBytes));
+        if (!in.good() || storedBytes != expectedBytes) {
+          valid = false;
+          break;
+        }
+        computedCrc = sdxkCrc32Update(computedCrc, &storedBytes, sizeof(storedBytes));
+        recPayloads[i].resize(static_cast<size_t>(storedBytes));
+        if (storedBytes > 0) {
+          in.read(reinterpret_cast<char*>(recPayloads[i].data()),
+                  static_cast<std::streamsize>(storedBytes));
+          if (!in.good()) {
+            valid = false;
+            break;
+          }
+          computedCrc = sdxkCrc32Update(computedCrc, recPayloads[i].data(), recPayloads[i].size());
+        }
+      }
+    }
+
+    if (valid) {
+      uint32_t storedCrc = 0;
+      in.read(reinterpret_cast<char*>(&storedCrc), sizeof(storedCrc));
+      valid = in.good() && storedCrc == computedCrc;
+    }
+    in.close();
+
+    if (!valid) {
+      // Auto-purge corrupt/truncated snapshot and continue searching shorter prefixes.
+      std::error_code rmEc;
+      std::filesystem::remove(candidatePath, rmEc);
+      continue;
+    }
+
+    // Apply verified KV slices and recurrent states into the session buffers.
+    if (sd::graph::dspHasDeviceMemory()) {
+      void* stream = sd::graph::dspGetExecutionStream();
+      if (stream != nullptr) {
+        sd::graph::dspSynchronizeStream(stream);
+      }
+    }
+
+    const size_t numKeys = session->metadata.kvKeyInputs.size();
+    for (size_t i = 0; i < session->decodeKvPlanArrays.size(); ++i) {
+      NDArray* planKv = session->decodeKvPlanArrays[i];
+      planKv->dataBuffer()->allocatePrimary();
+      if (void* dst = planKv->dataBuffer()->primary(); dst != nullptr && !kvPayloads[i].empty()) {
+        std::memcpy(dst, kvPayloads[i].data(), kvPayloads[i].size());
+        planKv->tickWriteHost();
+        planKv->syncToDevice();
+      }
+      const std::string& name =
+          i < numKeys ? session->metadata.kvKeyInputs[i]
+                      : session->metadata.kvValueInputs[i - numKeys];
+      if (NDArray* ownedKv = findNamed(session->decodeOwned, name);
+          ownedKv != nullptr && ownedKv != planKv && !kvPayloads[i].empty()) {
+        ownedKv->dataBuffer()->allocatePrimary();
+        if (void* dst = ownedKv->dataBuffer()->primary(); dst != nullptr) {
+          std::memcpy(dst, kvPayloads[i].data(), kvPayloads[i].size());
+          ownedKv->tickWriteHost();
+          ownedKv->syncToDevice();
+        }
+      }
+    }
+
+    for (size_t i = 0; i < session->metadata.recurrentStates.size(); ++i) {
+      const auto& state = session->metadata.recurrentStates[i];
+      const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
+          session->decodeContext, state.input);
+      NDArray* planRec = inIdx >= 0
+                             ? sd::dsp::runtime::detail::contextPlanInputArray(
+                                   session->decodeContext, inIdx)
+                             : nullptr;
+      if (planRec != nullptr && !recPayloads[i].empty()) {
+        planRec->dataBuffer()->allocatePrimary();
+        if (void* dst = planRec->dataBuffer()->primary(); dst != nullptr) {
+          std::memcpy(dst, recPayloads[i].data(), recPayloads[i].size());
+          planRec->tickWriteHost();
+          planRec->syncToDevice();
+        }
+      }
+      if (NDArray* ownedRec = findNamed(session->decodeOwned, state.input);
+          ownedRec != nullptr && ownedRec != planRec && !recPayloads[i].empty()) {
+        ownedRec->dataBuffer()->allocatePrimary();
+        if (void* dst = ownedRec->dataBuffer()->primary(); dst != nullptr) {
+          std::memcpy(dst, recPayloads[i].data(), recPayloads[i].size());
+          ownedRec->tickWriteHost();
+          ownedRec->syncToDevice();
+        }
+      }
+    }
+
+    std::error_code touchEc;
+    std::filesystem::last_write_time(
+        candidatePath, std::filesystem::file_time_type::clock::now(), touchEc);
+
+    session->cachePosition = candLen;
+    session->committedTokens.resize(static_cast<size_t>(candLen));
+    for (int32_t i = 0; i < candLen; ++i) {
+      session->committedTokens[static_cast<size_t>(i)] = static_cast<LongType>(prompt[i]);
+    }
+    const uint64_t loadNanos = elapsedNanos(loadStart, Clock::now());
+    if (loadNanosOut != nullptr) *loadNanosOut = loadNanos;
+    DSP_DIAG(
+        TIMING,
+        "SDX_KV_PREFIX_CACHE_HIT tier=L3_DISK restored_tokens=%d load_us=%llu file=%s",
+        candLen,
+        static_cast<unsigned long long>(loadNanos / 1000ULL),
+        candidatePath.filename().string().c_str());
+    return candLen;
+  }
+  return 0;
+}
+#endif
+
 }  // namespace
 
 extern "C" {
@@ -2424,8 +3130,11 @@ SDX_API sdx_status_t sdxCreateGenerationSession(
     return SDX_STATUS_INVALID_ARGUMENT;
   }
   *outSession = nullptr;
+  constexpr size_t kMinSessionOptionsSize =
+      offsetof(sdx_generation_session_options_t, fixed_context_capacity) +
+      sizeof(int32_t);
   if (options != nullptr &&
-      !compatibleStructSize(options->struct_size, sizeof(*options))) {
+      !compatibleStructSize(options->struct_size, kMinSessionOptionsSize)) {
     sd::dsp::runtime::detail::setModelError(
         model,
         "sdx_generation_session_options_t is smaller than this ABI requires");
@@ -2487,6 +3196,7 @@ SDX_API sdx_status_t sdxCreateGenerationSession(
     destroyExecutionState(session.get());
     return initializeStatus;
   }
+  configureKvPrefixCache(session.get(), options);
   sd::dsp::runtime::detail::setModelError(model, "");
   *outSession = session.release();
   return SDX_STATUS_OK;
@@ -2576,17 +3286,79 @@ SDX_API sdx_status_t sdxGenerationGenerate(
       outReport);
   if (status != SDX_STATUS_OK) return status;
 
-  if (!resetFixedExecutionState(session, &error)) {
-    return fail(session, SDX_STATUS_EXECUTION_FAILED, error);
+  // Resolve L1 (in-session live KV+recurrent) and L3 (content-addressed disk)
+  // prefix reuse. Always leave at least the final prompt token to prefill so
+  // fresh logits are computed for sampling.
+  const int32_t maxReusable = std::max<int32_t>(0, effectivePromptCount - 1);
+  int32_t reuseLen = 0;
+  int32_t hitTier = 0;
+  uint64_t diskLoadNanos = 0;
+
+  if (session->decodeReady && maxReusable > 0 &&
+      !session->committedTokens.empty() &&
+      session->cachePosition == static_cast<int32_t>(session->committedTokens.size())) {
+    const int32_t liveLen = static_cast<int32_t>(session->committedTokens.size());
+    int32_t common = 0;
+    while (common < liveLen && common < maxReusable &&
+           session->committedTokens[static_cast<size_t>(common)] ==
+               static_cast<LongType>(effectivePrompt[common])) {
+      ++common;
+    }
+    const bool pureKv = session->metadata.recurrentStates.empty();
+    if (pureKv && common > 0) {
+      reuseLen = common;
+      hitTier = 1;
+    } else if (!pureKv && common == liveLen && common > 0) {
+      // Hybrid recurrent models (GDN/Conv1D) can reuse live state directly at
+      // the exact committed recurrent checkpoint.
+      reuseLen = liveLen;
+      hitTier = 1;
+    }
   }
+
+#if SDX_SESSION_HAS_FILESYSTEM
+  if (session->kvPrefixCacheEnabled && reuseLen < maxReusable) {
+    uint64_t restoredLoadNanos = 0;
+    const int32_t diskRestored = tryRestorePrefixFromDisk(
+        session, effectivePrompt, reuseLen, maxReusable, &restoredLoadNanos);
+    if (diskRestored > reuseLen) {
+      reuseLen = diskRestored;
+      hitTier = 2;
+      diskLoadNanos = restoredLoadNanos;
+    }
+  }
+#endif
+
+  if (reuseLen == 0) {
+    if (!resetFixedExecutionState(session, &error)) {
+      return fail(session, SDX_STATUS_EXECUTION_FAILED, error);
+    }
+  } else {
+    session->hasPrompt = false;
+    session->reachedEos = false;
+    session->promptTokenCount = 0;
+    session->cachePosition = reuseLen;
+    session->committedTokens.resize(static_cast<size_t>(reuseLen));
+    session->lastToken = -1;
+    session->totalGenerated = 0;
+    session->history.clear();
+    session->lastPrefillNanos = 0;
+    session->hasExecutionReport = false;
+    session->lastExecutionReport = {};
+  }
+  session->lastPrefixCacheHitTokens = reuseLen;
+  session->lastPrefixCacheHitTier = hitTier;
+  session->lastPrefixCacheLoadNanos = diskLoadNanos;
   session->decodeReady = true;
   session->cancelRequested.store(false, std::memory_order_release);
   DSP_DIAG(
       TIMING,
-      "SDX_FIXED_CONTEXT prompt_tokens=%d effective_prompt_tokens=%d dropped_prompt_tokens=%d generation_capacity=%d active=%d model_context=%d",
+      "SDX_FIXED_CONTEXT prompt_tokens=%d effective_prompt_tokens=%d dropped_prompt_tokens=%d reused_prefix=%d hit_tier=%d generation_capacity=%d active=%d model_context=%d",
       numPromptTokens,
       effectivePromptCount,
       droppedPromptTokens,
+      reuseLen,
+      hitTier,
       policy.maxNewTokens,
       session->activeContextCapacity,
       session->metadata.contextLength);
@@ -2601,12 +3373,25 @@ SDX_API sdx_status_t sdxGenerationGenerate(
       session,
       effectivePrompt,
       effectivePromptCount,
+      reuseLen,
       policy,
       callbacks,
       outTokenIds,
       outCapacity,
       outCount);
   if (status != SDX_STATUS_OK) return status;
+
+#if SDX_SESSION_HAS_FILESYSTEM
+  // Persist prompt-boundary snapshot (system prompt + conversation prefix) if
+  // new tokens were prefilled so subsequent regenerations/restarts skip prefill.
+  if (!cancellationRequested(session, callbacks) &&
+      session->kvPrefixCacheEnabled &&
+      effectivePromptCount > reuseLen &&
+      effectivePromptCount >= session->kvPrefixCacheMinTokens &&
+      static_cast<int32_t>(session->committedTokens.size()) == effectivePromptCount) {
+    (void)savePrefixSnapshotToDisk(session, effectivePromptCount);
+  }
+#endif
 
   if (session->reachedEos ||
       cancellationRequested(session, callbacks) ||
@@ -2626,7 +3411,7 @@ SDX_API sdx_status_t sdxGenerationGenerate(
     return SDX_STATUS_OK;
   }
 
-  return continueLocked(
+  const sdx_status_t decodeStatus = continueLocked(
       session,
       policy,
       callbacks,
@@ -2635,6 +3420,18 @@ SDX_API sdx_status_t sdxGenerationGenerate(
       outCount,
       outReport,
       true);
+#if SDX_SESSION_HAS_FILESYSTEM
+  // Persist end-of-turn snapshot (prompt + committed decode tokens) so the next
+  // turn survives app restart/LMKD kill with zero re-prefill of prior turns.
+  if (decodeStatus == SDX_STATUS_OK &&
+      session->kvPrefixCacheEnabled &&
+      session->cachePosition > effectivePromptCount &&
+      session->cachePosition >= session->kvPrefixCacheMinTokens &&
+      static_cast<int32_t>(session->committedTokens.size()) == session->cachePosition) {
+    (void)savePrefixSnapshotToDisk(session, session->cachePosition);
+  }
+#endif
+  return decodeStatus;
 }
 
 SDX_API sdx_status_t sdxGenerationContinue(

@@ -147,6 +147,22 @@ typedef struct {
   uint32_t struct_size;
   /** One physical plan/buffer capacity. Zero uses limits.maxPrefillLength. */
   int32_t fixed_context_capacity;
+  /**
+   * Optional app-owned writable directory for content-addressed L3 on-disk
+   * KV+recurrent prefix cache snapshots. Copied during session creation.
+   * When NULL on mobile builds with a model device compilation cache directory,
+   * defaults to <device_compilation_cache_directory>/kv-prefix-cache unless
+   * kv_prefix_cache_enabled < 0.
+   */
+  const char* kv_prefix_cache_directory;
+  /** Maximum disk cache bytes (0 = default 512 MiB). */
+  uint64_t kv_prefix_cache_max_bytes;
+  /** Minimum prefix length in tokens eligible for L3 disk persistence (0 = default 64). */
+  int32_t kv_prefix_cache_min_tokens;
+  /** 0 = auto (enabled when directory available), >0 = force enable, <0 = disable. */
+  int32_t kv_prefix_cache_enabled;
+  /** Optional model artifact fingerprint mixed into the L3 compatibility salt. */
+  const char* kv_prefix_cache_model_fingerprint;
 } sdx_generation_session_options_t;
 
 /**
@@ -208,6 +224,12 @@ typedef struct {
   int32_t applied_gpu_target;
   int32_t plan_phase;
   int32_t execution_count;
+  /** Tokens skipped via KV/recurrent prefix cache reuse (L1 live or L3 disk). */
+  int32_t prefix_cache_hit_tokens;
+  /** 0 = miss, 1 = L1 live session reuse, 2 = L3 disk snapshot restore. */
+  int32_t prefix_cache_hit_tier;
+  /** Nanoseconds spent restoring a prefix snapshot from L3 disk (0 on miss/L1). */
+  uint64_t prefix_cache_load_time_ns;
 } sdx_generation_report_t;
 
 typedef struct {
