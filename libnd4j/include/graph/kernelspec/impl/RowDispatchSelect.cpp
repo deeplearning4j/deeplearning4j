@@ -7483,12 +7483,26 @@ bool describeSpecializedRowCall(RowDispatch& d, const KernelSpec* row) {
   // Compute in the promotion join of all value inputs and outputs, then round each output once to its target type.
   // Exclude quantized forward deconv2d ((UINT8|INT8) x INT8 -> float) so describeQuantizedConvolution enforces the
   // int32 accumulation term bound and FLOAT32 output/bias contract.
+  // Also exclude direct mixed FLOAT32/HALF forward deconv2d (whose output equals matmulOutputType(x, w)):
+  // deconvolutionScheduleOf (ConvolutionSchedule.cpp) and VulkanDynamicConvToSpirv already handle mixed
+  // FLOAT32/HALF x/w/bias directly in a single scratch-free CONVOLUTION stage with SHAPE_TABLE and tiled
+  // shared memory (avoiding a 2-kernel cast-to-scratch + un-tiled fallback).
   const bool quantizedForwardDeconv2d =
       row->name == "deconv2d" && s.inputs.size() >= 2 &&
       isQuantizedConvolutionPair(s.inputs[0].type, s.inputs[1].type);
+  const bool directFloatForwardDeconv2d =
+      row->name == "deconv2d" && s.inputs.size() >= 2 && s.inputs.size() <= 3 && s.outputs.size() == 1 &&
+      (s.inputs[0].type == DataType::FLOAT32 || s.inputs[0].type == DataType::HALF) &&
+      (s.inputs[1].type == DataType::FLOAT32 || s.inputs[1].type == DataType::HALF) &&
+      (s.inputs.size() < 3 || s.inputs[2].type == DataType::FLOAT32 || s.inputs[2].type == DataType::HALF) &&
+      (s.outputs[0].type == DataType::FLOAT32 || s.outputs[0].type == DataType::HALF) &&
+      s.outputs[0].type ==
+          ((s.inputs[0].type == DataType::FLOAT32 || s.inputs[1].type == DataType::FLOAT32)
+               ? DataType::FLOAT32
+               : DataType::HALF);
   if ((row->name == "conv1d_bp" || row->name == "conv2d_bp" || row->name == "conv2d_input_bp" ||
        row->name == "conv3dnew_bp" || row->name == "depthwise_conv2d_bp" ||
-       (row->name == "deconv2d" && !quantizedForwardDeconv2d) ||
+       (row->name == "deconv2d" && !quantizedForwardDeconv2d && !directFloatForwardDeconv2d) ||
        row->name == "deconv2d_bp" || row->name == "deconv2d_tf" || row->name == "deconv3d_bp" ||
        row->name == "deconv3d_tf") &&
       !s.inputs.empty() && !s.outputs.empty() && s.dArgs.empty() && s.sArgs.empty()) {

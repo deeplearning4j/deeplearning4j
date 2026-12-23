@@ -2179,7 +2179,8 @@ bool canonicalizeRuntimeExtentsCarrier(
     const LongType origYChannels = yOp.shape[cAxis];
     const bool canonicalizeChannels = !isDepthwise || (origXChannels > 0 && origXChannels == origYChannels);
     const bool narrowSubgroupGpu =
-        dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16;
+        (dispatch.slot.device.subgroupSize > 0 && dispatch.slot.device.subgroupSize <= 16) ||
+        (!dispatch.slot.device.subgroups && dispatch.slot.device.subgroupSize == 0);
     const size_t spAxis0 = c.isNCHW ? 2u : 1u;
     const LongType origOutW = yOp.shape[spAxis0];
     // Wave 26A-3 / Wave 47 / Wave 56 / Wave 61: Split 1D forward stride-1 non-depthwise conv on
