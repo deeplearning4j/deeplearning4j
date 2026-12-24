@@ -4225,11 +4225,13 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         const int maxOcTiles = std::min(maxThreads, static_cast<int>(nPanels / 4));
         const int maxWtByWidth = static_cast<int>(std::max<LongType>(1, oW / 60));
 #if defined(__aarch64__)
-        const size_t xStripMinBytes = static_cast<size_t>(iC) * static_cast<size_t>(16 + maxSpan) * sizeof(float);
+        const size_t l1MinBytes =
+            static_cast<size_t>(iC) * static_cast<size_t>(16 + maxSpan + kW * kConv1dDirect4MR) * sizeof(float);
 #else
-        const size_t xStripMinBytes = static_cast<size_t>(iC) * static_cast<size_t>(24 + maxSpan) * sizeof(float);
+        const size_t l1MinBytes =
+            static_cast<size_t>(iC) * static_cast<size_t>(24 + maxSpan + kW * kConv1dDirect4MR) * sizeof(float);
 #endif
-        const bool xFitsL1 = (xStripMinBytes <= 24ULL * 1024ULL);
+        const bool xFitsL1 = (l1MinBytes <= 28ULL * 1024ULL);
         int bestOc = 1;
         int bestW = 1;
         int bestScore = -1;
@@ -4304,14 +4306,19 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         static_cast<size_t>(ocPerTask) * static_cast<size_t>(iC) * static_cast<size_t>(kW) * sizeof(float);
     if (iC > 64) {
       const size_t xRowBytes = static_cast<size_t>(jBlock + maxSpan) * sizeof(float);
+      const size_t wPanelRowBytes = static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR) * sizeof(float);
+      const size_t l1RowBytes = xRowBytes + wPanelRowBytes;
       const size_t wPerIcBytes = static_cast<size_t>(ocPerTask) * static_cast<size_t>(kW) * sizeof(float);
       const size_t fullXBytes = static_cast<size_t>(iC) * xRowBytes;
-      // Wave 124 CPU: Keep 1-pass (zero cSub buffer) only when X_strip <= 24 KB (L1D) AND worker weights
-      // <= 256 KB (leaving >= 256 KB of private 512 KB L2 for inTile + stack). Larger weights (e.g. Kokoro
-      // [1,128,7561] k=11 d=1: fullWBytes = 352 KB) otherwise spill L2 (352 + 192 = 544 KB > 512 KB) and run
-      // +0.25-0.49 ms slower than 2-pass icBlock=64 (W_block = 176 KB -> 2.04 ms, 1,334 GF/s).
-      if (fullXBytes > 24ULL * 1024ULL || fullWBytes > 256ULL * 1024ULL) {
-        const LongType maxIcL1 = static_cast<LongType>((24ULL * 1024ULL) / std::max<size_t>(1u, xRowBytes));
+      const size_t fullL1Bytes = static_cast<size_t>(iC) * l1RowBytes;
+      const size_t l1CombinedCap = (dW >= 4) ? (30ULL * 1024ULL) : (28ULL * 1024ULL);
+      // Wave 124 + Wave 126 CPU: Keep 1-pass only when X_strip <= 24 KB, X_strip + wPanel <= 28 KB
+      // (preventing wPanel from evicting X_strip out of 32 KB L1D on Piper Flow 192->384 k=5, Piper FFN
+      // 192->768 k=3, and Kokoro 128ch k=7), AND worker weights <= 256 KB (L2 fit).
+      if (fullXBytes > 24ULL * 1024ULL || fullL1Bytes > l1CombinedCap || fullWBytes > 256ULL * 1024ULL) {
+        const LongType maxIcL1X = static_cast<LongType>((24ULL * 1024ULL) / std::max<size_t>(1u, xRowBytes));
+        const LongType maxIcL1XW = static_cast<LongType>(l1CombinedCap / std::max<size_t>(1u, l1RowBytes));
+        const LongType maxIcL1 = std::min<LongType>(maxIcL1X, maxIcL1XW);
         const LongType maxIcL2 = static_cast<LongType>((288ULL * 1024ULL) / std::max<size_t>(1u, wPerIcBytes));
         LongType lim = std::min<LongType>(iC, std::min<LongType>(maxIcL1, maxIcL2));
         if (lim >= iC) {
