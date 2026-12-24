@@ -23,12 +23,18 @@
 #include <helpers/ContentDigest.h>
 #include <ops/declarable/helpers/autoregressive_decode.h>
 #include <ops/declarable/helpers/decode_token_step.h>
+#include <ops/declarable/helpers/sampling_penalties.h>
 #include <ops/declarable/helpers/token_sample.h>
 #include <system/common.h>
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <execution/vulkan/VulkanExecutionStream.h>
+#include <execution/vulkan/VulkanLaunchContext.h>
+#include <graph/Context.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
+#include <graph/vulkan/VulkanEagerExecutor.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
+#include <ops/declarable/headers/nn.h>
 #endif
 
 #include <algorithm>
@@ -657,52 +663,155 @@ bool sampleFromLogits(
           baseProbe.minNewTokens = 0;
           baseProbe.stopTokenIds = nullptr;
           baseProbe.stopTokenCount = 0;
+          const double probeTemp = config.temperature > 0.0 ? config.temperature : 0.7;
+          const int probeTopK = config.topK > 0 ? config.topK : 40;
+          const double probeTopP = (config.topP > 0.0 && config.topP < 1.0) ? config.topP : 0.9;
           {
             TokenSampleConfig p = baseProbe;
+            p.strategy = sd::ops::helpers::TOKEN_SAMPLE_GREEDY;
             p.temperature = 0.0; p.topK = 0; p.topP = 0.0;
             runProbe("pGreedy", logitsForSample, p);
           }
           {
             TokenSampleConfig p = baseProbe;
-            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
-            p.topK = 0; p.topP = 0.0;
-            runProbe("pTemp", logitsForSample, p);
+            p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+            p.temperature = probeTemp; p.topK = 0; p.topP = 0.0;
+            runProbe("pSamplePure", logitsForSample, p);
           }
           {
             TokenSampleConfig p = baseProbe;
-            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
-            p.topK = config.topK > 0 ? config.topK : 40;
-            p.topP = 0.0;
+            p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+            p.temperature = 1.0; p.topK = 0; p.topP = 0.0;
+            runProbe("pSampleT1", logitsForSample, p);
+          }
+          {
+            TokenSampleConfig p = baseProbe;
+            p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+            p.temperature = probeTemp; p.topK = probeTopK; p.topP = 0.0;
             runProbe("pTopK", logitsForSample, p);
           }
           {
             TokenSampleConfig p = baseProbe;
-            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
-            p.topK = 0;
-            p.topP = (config.topP > 0.0 && config.topP < 1.0) ? config.topP : 0.9;
+            p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+            p.temperature = probeTemp; p.topK = 0; p.topP = probeTopP;
             runProbe("pTopP", logitsForSample, p);
           }
-          {
-            TokenSampleConfig p = config;
-            if (p.seed <= 0) p.seed = 1;
-            runProbe("pRetry", logitsForSample, p);
-          }
+          std::unique_ptr<NDArray> fresh16;
           try {
-            auto fresh = createArray({1, sampleLen}, logitsForSample->dataType());
-            if (logitsForSample->dataType() == DataType::FLOAT32 && fresh->buffer() != nullptr) {
-              auto* dst = static_cast<float*>(fresh->buffer());
-              for (LongType i = 0; i < sampleLen; ++i) {
-                dst[i] = logitsForSample->e<float>(i);
+            fresh16 = createArray({1, 16}, DataType::FLOAT32);
+            for (LongType i = 0; i < 16; ++i) {
+              fresh16->p<float>(i, static_cast<float>(i));
+            }
+            fresh16->syncToDevice();
+            {
+              TokenSampleConfig p = baseProbe;
+              p.strategy = sd::ops::helpers::TOKEN_SAMPLE_GREEDY;
+              p.temperature = 0.0; p.topK = 0; p.topP = 0.0;
+              runProbe("p16Greedy", fresh16.get(), p);
+            }
+            {
+              TokenSampleConfig p = baseProbe;
+              p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+              p.temperature = probeTemp; p.topK = 0; p.topP = 0.0;
+              runProbe("p16Pure", fresh16.get(), p);
+            }
+            {
+              TokenSampleConfig p = baseProbe;
+              p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+              p.temperature = probeTemp; p.topK = 4; p.topP = 0.0;
+              runProbe("p16TopK", fresh16.get(), p);
+            }
+            {
+              TokenSampleConfig p = baseProbe;
+              p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+              p.temperature = probeTemp; p.topK = 0; p.topP = probeTopP;
+              runProbe("p16TopP", fresh16.get(), p);
+            }
+            try {
+              auto pen16 = createArray({1, 16}, DataType::FLOAT32);
+              for (LongType i = 0; i < 16; ++i) {
+                pen16->p<float>(i, static_cast<float>(i));
               }
-              fresh->tickWriteHost();
-              fresh->syncToDevice();
-              TokenSampleConfig p = config;
-              if (p.seed <= 0) p.seed = 1;
-              runProbe("pFresh", fresh.get(), p);
+              pen16->syncToDevice();
+              auto hist1 = createArray({1, 1}, DataType::INT64);
+              hist1->p<LongType>(0, 15);
+              hist1->syncToDevice();
+              sd::ops::helpers::applyLogitPenalties(
+                  pen16.get(), hist1.get(), 2.0, 0.0, 0.0, launchContext);
+              pen16->syncToHost();
+              char pBuf[48];
+              std::snprintf(pBuf, sizeof(pBuf), " pen15=%.3f", static_cast<double>(pen16->e<float>(15)));
+              diag += pBuf;
+            } catch (const std::exception& ex) {
+              diag += std::string(" pen15=ERR(") + ex.what() + ")";
             }
           } catch (const std::exception& ex) {
-            diag += std::string(" pFresh=ERR(") + ex.what() + ")";
+            diag += std::string(" p16=ERR(") + ex.what() + ")";
           }
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN && NOT_EXCLUDED(OP_token_sample_probabilities)
+          auto runProbsProbe = [&](const char* label, NDArray* srcLogits, LongType expectedMaxIdx,
+                                   double temp, int topK, double topP) {
+            try {
+              const LongType vLen = srcLogits->sizeAt(srcLogits->rankOf() - 1);
+              auto probs = createArray({1, vLen}, DataType::FLOAT32);
+              NDArray::prepareSpecialUse({probs.get()}, {srcLogits});
+              sd::graph::Context opCtx(0);
+              NDArray* inArrs[1] = {srcLogits};
+              NDArray* outArrs[1] = {probs.get()};
+              opCtx.setInputArrays(1, inArrs, false);
+              opCtx.setOutputArrays(1, outArrs, false);
+              opCtx.setIArguments({static_cast<LongType>(topK)});
+              opCtx.setTArguments({temp, topP});
+              const int devId = srcLogits->getDataBuffer()->deviceId();
+              const auto ctxStream =
+                  launchContext == nullptr ? nullptr : sd::graph::vulkanExecutionStream(launchContext);
+              auto* vkStream = ctxStream == nullptr
+                                   ? sd::graph::VulkanExecutionStream::defaultExecution(devId)
+                                   : sd::graph::VulkanExecutionStream::fromOpaque(ctxStream, false);
+              if (vkStream == nullptr || !vkStream->isActive()) {
+                diag += std::string(" ") + label + "=ERR(noStream)";
+                return;
+              }
+              sd::ops::token_sample_probabilities desc;
+              std::string pErr;
+              const sd::Status st = sd::graph::VulkanEagerExecutor::execute(
+                  desc.getOpHash(), opCtx, *vkStream, compilationPolicy, &pErr);
+              if (st != sd::Status::OK) {
+                diag += std::string(" ") + label + "=ERR(" + pErr + ")";
+                return;
+              }
+              NDArray::registerSpecialUse({probs.get()}, {srcLogits});
+              probs->syncToHost();
+              LongType nz = 0, nans = 0;
+              double sum = 0.0;
+              double pMax = -1.0;
+              for (LongType i = 0; i < vLen; ++i) {
+                const double pv = static_cast<double>(probs->e<float>(i));
+                if (std::isnan(pv)) ++nans;
+                else {
+                  if (pv > 0.0) ++nz;
+                  if (std::isfinite(pv)) sum += pv;
+                }
+                if (i == expectedMaxIdx) pMax = pv;
+              }
+              char prBuf[96];
+              std::snprintf(prBuf, sizeof(prBuf), " %s=%lld/%lld/%.3f/%.3f",
+                            label, static_cast<long long>(nz), static_cast<long long>(nans), sum, pMax);
+              diag += prBuf;
+            } catch (const std::exception& ex) {
+              diag += std::string(" ") + label + "=ERR(" + ex.what() + ")";
+            }
+          };
+          if (fresh16 != nullptr) {
+            runProbsProbe("pr16G", fresh16.get(), 15, 0.0, 0, 0.0);
+            runProbsProbe("pr16Pure", fresh16.get(), 15, probeTemp, 0, 0.0);
+            runProbsProbe("pr16K", fresh16.get(), 15, probeTemp, 4, 0.0);
+            runProbsProbe("pr16P", fresh16.get(), 15, probeTemp, 0, probeTopP);
+          }
+          runProbsProbe("prFullPure", logitsForSample, hostArgMax, probeTemp, 0, 0.0);
+          runProbsProbe("prFullK", logitsForSample, hostArgMax, probeTemp, probeTopK, 0.0);
+          runProbsProbe("prFullP", logitsForSample, hostArgMax, probeTemp, 0, probeTopP);
+#endif
         }
         diag += "]";
       }
