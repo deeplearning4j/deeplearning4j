@@ -39,6 +39,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SamplingPenalties;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSampleProbabilities;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TypicalPFilter;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.XtcFilter;
 import org.nd4j.linalg.factory.Environment;
@@ -2579,6 +2580,96 @@ public class VulkanTokenSamplerParityTest {
             if (Math.abs(Math.exp(x - rowMax) / sum - threshold) < margin) return true;
         }
         return false;
+    }
+
+    @Test
+    @DisplayName("Qwen3.5 vocab=248320 top-k + top-p sampling and probabilities match reference (including rank-3 slice)")
+    void qwen248320TopKTopPAndProbabilitiesMatchReference() {
+        int vocab = 248320;
+        float[] row0 = peakedRows(777L, 1, vocab);
+        for (int i = 0; i < vocab; i++) row0[i] = row0[i] * 2.5f;
+        long seed = 1L;
+        long resolved = TokenSampleReference.resolveSeed(seed);
+        int expected = TokenSampleReference.sample(row0, 0.7, 40, 0.9, resolved, 0L);
+
+        long[] sampled = nativeSample(row0, 1, vocab, DataType.FLOAT, 0.7, 40, 0.9, seed);
+        assertEquals(expected, sampled[0], "vocab=248320 temp=0.7 topK=40 topP=0.9 must match reference (not return V)");
+
+        // Exercise rank-3 [1, seq, vocab] sliced to rank-1 view at non-zero offset (SdxGenerationSession path).
+        int seq = 3;
+        float[] seqBuf = new float[seq * vocab];
+        Arrays.fill(seqBuf, -12.0f);
+        System.arraycopy(row0, 0, seqBuf, (seq - 1) * vocab, vocab);
+        try (INDArray full3d = Nd4j.create(seqBuf, new long[]{1, seq, vocab}, DataType.FLOAT);
+             INDArray slice1d = full3d.get(
+                     org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                     org.nd4j.linalg.indexing.NDArrayIndex.point(seq - 1),
+                     org.nd4j.linalg.indexing.NDArrayIndex.all())) {
+            INDArray[] sliceOut = Nd4j.getExecutioner().exec(new TokenSample(slice1d, 0.7, 40, 0.9, seed));
+            try {
+                assertEquals(expected, readTokens(sliceOut[0], 1)[0],
+                        "rank-3 last-position slice view of vocab=248320 must match reference");
+            } finally {
+                closeAll(sliceOut);
+            }
+        }
+
+        // TokenSampleProbabilities on vocab=248320 must preserve all surviving tail chunks and sum to 1.0.
+        try (INDArray in248 = logitsArray(row0, 1, vocab, DataType.FLOAT)) {
+            INDArray[] pOut = Nd4j.getExecutioner().exec(new TokenSampleProbabilities(in248, 0.7, 40, 0.9));
+            try {
+                float[] probs = pOut[0].toFloatVector();
+                double sum = 0.0;
+                int nz = 0;
+                for (float p : probs) {
+                    assertTrue(Float.isFinite(p) && p >= 0.0f, "probabilities must be finite and non-negative");
+                    if (p > 0.0f) nz++;
+                    sum += p;
+                }
+                assertTrue(nz > 0, "at least one token must have positive probability");
+                assertEquals(1.0, sum, 1e-4, "vocab=248320 filtered probabilities must sum to 1.0");
+                assertTrue(probs[expected] > 0.0f, "sampled token must have positive probability");
+            } finally {
+                closeAll(pOut);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("SamplingPenalties with stop suppression, min-p, and 1M padded history matches reference")
+    void penaltiesWithStopSuppressionMinPAndLargePaddedHistoryMatchesReference() {
+        int vocab = 1009;
+        float[] logits = peakedRows(101L, 1, vocab);
+        logits[PROMPT_TOKEN] = 3.5f;
+        logits[500] = 4.5f;
+
+        float[] ref = logits.clone();
+        ref[500] = Float.NEGATIVE_INFINITY;
+        int[] counts = new int[vocab];
+        counts[PROMPT_TOKEN] = 1;
+        TokenSampleReference.applyPenalties(ref, counts, 2.0, 0.125, 0.25);
+        TokenSampleReference.applyMinP(ref, 0.02);
+
+        long[][] bigIds = new long[1][1 << 20];
+        Arrays.fill(bigIds[0], -1L);
+        bigIds[0][0] = PROMPT_TOKEN;
+
+        try (INDArray lIn = logitsArray(logits, 1, vocab, DataType.FLOAT);
+             INDArray idsBig = Nd4j.create(bigIds)) {
+            SamplingPenalties op = new SamplingPenalties(lIn, idsBig, 2.0, 0.125, 0.25, 0.02);
+            op.addIArgument(2L, 0L, 1L, 500L);
+            INDArray[] out = Nd4j.getExecutioner().exec(op);
+            try {
+                float[] actual = out[0].toFloatVector();
+                assertEquals(Float.NEGATIVE_INFINITY, actual[500], "stop id 500 must be suppressed when generatedOffset < minNewTokens");
+                for (int i = 0; i < vocab; i++) {
+                    assertEquals(ref[i], actual[i], 1e-5f,
+                            "SamplingPenalties mismatch at col=" + i + " with 1M padded history + stop suppression + min-p");
+                }
+            } finally {
+                closeAll(out);
+            }
+        }
     }
 
     private static void closeAll(INDArray... arrays) {

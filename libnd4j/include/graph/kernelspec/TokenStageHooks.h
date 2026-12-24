@@ -353,6 +353,8 @@ void emitTokenStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispatc
     if (!stops.ids.empty() && minimum > 0) {
       const auto offset = ix.widen(scalar(RuntimeStateContent::GENERATED_OFFSET), DataType::INT32);
       stops.idsGate = Gate::runtime(ix.map(tokenBelowGraph(), {offset, ix.fill({1}, minimum)}, {1}));
+      stops.idsGateW = ix.broadcast(stops.idsGate.value, {stage.lanes});
+      stops.hasIdsGateW = true;
     }
     const auto draw = [&]() {
       TokenDraw<Value> result;

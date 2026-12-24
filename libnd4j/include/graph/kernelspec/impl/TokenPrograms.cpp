@@ -230,6 +230,23 @@ ExprGraph tokenNucleusStepGraph() {
   return g;
 }
 
+ExprGraph tokenNucleusStep4Graph() {
+  ExprGraph g;
+  const Expr lo = g.input(0), hi = g.input(1), threshold = g.input(2), s1 = g.input(3), s2 = g.input(4),
+             s3 = g.input(5), topP = g.input(6), sumK = g.input(7);
+  const Expr q2 = (lo + hi) * 0.5;
+  const Expr q1 = (lo + q2) * 0.5;
+  const Expr q3 = (q2 + hi) * 0.5;
+  const Expr target = topP * sumK;
+  const Expr take1 = s1 >= target;
+  const Expr take2 = s2 >= target;
+  const Expr take3 = s3 >= target;
+  g.setRoot(select(take2, select(take3, q3, q2), select(take1, q1, threshold)));
+  g.addOutput(select(take2, select(take3, q3, q2), select(take1, q1, lo)));
+  g.addOutput(select(take2, select(take3, hi, q3), select(take1, q2, q1)));
+  return g;
+}
+
 ExprGraph tokenUniformScaleGraph() {
   // (0x3f800000 | m) as float - 1 is exactly m * 2^-23 (Sterbenz).
   return exprGraphOf([](ExprGraph& g) { return g.input(0) * 1.1920928955078125e-07; });
@@ -345,6 +362,17 @@ std::vector<kernel_templates::PassGraphs> tokenSumFoldGraphs(ExprGraph step) {
   return {graphs};
 }
 
+std::vector<kernel_templates::PassGraphs> tokenSumFoldGraphsN(int slots) {
+  std::vector<kernel_templates::PassGraphs> graphs(static_cast<size_t>(slots));
+  for (int s = 0; s < slots; ++s) {
+    graphs[static_cast<size_t>(s)].step =
+        exprGraphOf([s, slots](ExprGraph& g) { return g.input(s) + g.input(slots + s); });
+    graphs[static_cast<size_t>(s)].merge =
+        exprGraphOf([s, slots](ExprGraph& g) { return g.input(s) + g.input(slots + s); });
+  }
+  return graphs;
+}
+
 // ── key domain ─────────────────────────────────────────────────────────────
 
 ExprGraph tokenKeyAtLeastGraph(int keyBits) {
@@ -366,6 +394,20 @@ ExprGraph tokenKeyCandidateGraph() {
 
 ExprGraph tokenKeyHalfGraph() {
   return exprGraphOf([](ExprGraph& g) { return shiftRight(g.input(0), g.c(1.0)); });
+}
+
+ExprGraph tokenKeyCandidates4Graph() {
+  ExprGraph g;
+  const Expr base = g.input(0), bit = g.input(1);
+  const Expr hi = shiftLeft(bit, g.c(1.0));
+  g.setRoot(bitOr(base, bit));
+  g.addOutput(bitOr(base, hi));
+  g.addOutput(bitOr(bitOr(base, hi), bit));
+  return g;
+}
+
+ExprGraph tokenKeyQuarterGraph() {
+  return exprGraphOf([](ExprGraph& g) { return shiftRight(g.input(0), g.c(2.0)); });
 }
 
 // ── word domain ────────────────────────────────────────────────────────────
@@ -502,6 +544,14 @@ ExprGraph tokenHistoryOwnedGraph(LongType vocab, LongType lanes) {
   });
 }
 
+ExprGraph tokenHistoryValidGraph(LongType vocab) {
+  const double v = static_cast<double>(vocab);
+  return exprGraphOf([v](ExprGraph& g) {
+    const Expr id = g.input(0);
+    return logicalAnd(id >= 0.0, id < v);
+  });
+}
+
 // ── the graphs a program's admission asks (admitTokenProgram, TokenStageHooks.h) ─
 
 std::string tokenProgramGeometryRejection(LongType vocab, LongType laneWidth) {
@@ -522,9 +572,10 @@ void addCheck(std::vector<TokenProgramCheck>& checks, TokenDomainKind domain, co
 // A fold's step then its merge, per pass.
 void addFolds(std::vector<TokenProgramCheck>& checks, const char* what,
               const std::vector<kernel_templates::PassGraphs>& graphs) {
+  const int tupleInputs = std::max<int>(2, static_cast<int>(graphs.size()) * 2);
   for (const kernel_templates::PassGraphs& g : graphs) {
-    addCheck(checks, TokenDomainKind::ACC, what, g.step, g.step.inputArity(), false);
-    addCheck(checks, TokenDomainKind::ACC, what, g.merge, 2, false);
+    addCheck(checks, TokenDomainKind::ACC, what, g.step, std::max<int>(g.step.inputArity(), tupleInputs), false);
+    addCheck(checks, TokenDomainKind::ACC, what, g.merge, tupleInputs, false);
   }
 }
 
@@ -578,21 +629,22 @@ std::vector<TokenProgramCheck> tokenProgramChecks(TokenSamplerExpansion kind, To
       addCheck(checks, accDomain, "weight", tokenWeightGraph(storage), 3, false);
       addCheck(checks, accDomain, "top-k count", tokenAtLeastGraph(), 2, true);
       addCheck(checks, keyDomain, "top-k key", tokenKeyAtLeastGraph(keyBits), 2, true, tokenKeyAtLeastInputs(accType));
-      addCheck(checks, keyDomain, "top-k key", tokenKeyCandidateGraph(), 2, false);
-      addCheck(checks, keyDomain, "top-k key", tokenKeyHalfGraph(), 1, false);
+      addCheck(checks, keyDomain, "top-k key", tokenKeyCandidates4Graph(), 2, false);
+      addCheck(checks, keyDomain, "top-k key", tokenKeyQuarterGraph(), 1, false);
       addCheck(checks, accDomain, "nucleus", tokenPositiveGraph(), 1, true);
       addCheck(checks, accDomain, "nucleus", tokenMidpointGraph(), 2, false);
       addCheck(checks, accDomain, "nucleus", tokenWeightAtLeastGraph(), 2, false);
-      addCheck(checks, accDomain, "nucleus", tokenNucleusStepGraph(), 7, false);
+      addCheck(checks, accDomain, "nucleus", tokenNucleusStep4Graph(), 8, false);
       addCheck(checks, accDomain, "kept", tokenKeptGraph(storage), 3, true);
       addCheck(checks, accDomain, "kept", tokenKeptWeightGraph(storage), 3, false);
       addCheck(checks, accDomain, "draw", tokenProductGraph(), 2, false);
-      addCheck(checks, accDomain, "draw", tokenGreaterGraph(), 2, true);
+      addCheck(checks, accDomain, "draw", tokenPresentGraph(), 1, true);
       addCheck(checks, accDomain, "draw", tokenAddGraph(), 2, false);
       addCheck(checks, indexDomain, "draw", tokenEqualGraph(), 2, true);
-      addCheck(checks, indexDomain, "draw", tokenNotEqualGraph(), 2, true);
       addFolds(checks, "row max", tokenMaxFoldGraphs());
       addFolds(checks, "row sum", tokenSumFoldGraphs());
+      addFolds(checks, "row sum 2", tokenSumFoldGraphsN(2));
+      addFolds(checks, "row sum 3", tokenSumFoldGraphsN(3));
       // emitTokenSampleProgram: uniformDraw(d, p.draw, ops::helpers::kTokenSampleDrawTarget).
       addDraws(checks, ops::helpers::kTokenSampleDrawTarget);
     }
@@ -613,17 +665,18 @@ std::vector<TokenProgramCheck> tokenProgramChecks(TokenSamplerExpansion kind, To
       addCheck(checks, accDomain, "weight", tokenWeightGraph(storage), 3, false);
       addCheck(checks, accDomain, "top-k count", tokenAtLeastGraph(), 2, true);
       addCheck(checks, keyDomain, "top-k key", tokenKeyAtLeastGraph(keyBits), 2, true, tokenKeyAtLeastInputs(accType));
-      addCheck(checks, keyDomain, "top-k key", tokenKeyCandidateGraph(), 2, false);
-      addCheck(checks, keyDomain, "top-k key", tokenKeyHalfGraph(), 1, false);
+      addCheck(checks, keyDomain, "top-k key", tokenKeyCandidates4Graph(), 2, false);
+      addCheck(checks, keyDomain, "top-k key", tokenKeyQuarterGraph(), 1, false);
       addCheck(checks, accDomain, "nucleus", tokenPositiveGraph(), 1, true);
       addCheck(checks, accDomain, "nucleus", tokenMidpointGraph(), 2, false);
       addCheck(checks, accDomain, "nucleus", tokenWeightAtLeastGraph(), 2, false);
-      addCheck(checks, accDomain, "nucleus", tokenNucleusStepGraph(), 7, false);
+      addCheck(checks, accDomain, "nucleus", tokenNucleusStep4Graph(), 8, false);
       addCheck(checks, accDomain, "kept", tokenKeptGraph(storage), 3, true);
       addCheck(checks, accDomain, "kept", tokenKeptWeightGraph(storage), 3, false);
       addCheck(checks, accDomain, "store", tokenProbabilityStoreGraph(), 2, false);
       addFolds(checks, "row max", tokenMaxFoldGraphs());
       addFolds(checks, "row sum", tokenSumFoldGraphs());
+      addFolds(checks, "row sum 3", tokenSumFoldGraphsN(3));
     }
   } else if (kind == TokenSamplerExpansion::PROBABILITY_ROW_SAMPLE ||
              kind == TokenSamplerExpansion::SPECULATIVE_VERIFY) {
@@ -663,8 +716,11 @@ std::vector<TokenProgramCheck> tokenProgramChecks(TokenSamplerExpansion kind, To
     addFolds(checks, "row max", tokenMaxFoldGraphs());
     if (history) {
       // emitTokenFilterProgram builds, in this order, tokenClampGraph(p.historyCapacity) (the id read),
-      // tokenHistoryOwnedGraph, tokenClampGraph(d.vocab) (the count slot) and tokenIncrementGraph.
+      // tokenHistoryValidGraph (parallel block pre-scan), tokenPositiveGraph, tokenHistoryOwnedGraph,
+      // tokenClampGraph(d.vocab) (the count slot) and tokenIncrementGraph.
       addCheck(checks, indexDomain, "history", tokenClampGraph(historyCapacity), 1, false);
+      addCheck(checks, indexDomain, "history", tokenHistoryValidGraph(vocab), 1, true);
+      addCheck(checks, accDomain, "history", tokenPositiveGraph(), 1, true);
       addCheck(checks, indexDomain, "history", tokenHistoryOwnedGraph(vocab, laneWidth), 2, true);
       addCheck(checks, indexDomain, "history", tokenClampGraph(vocab), 1, false);
       addCheck(checks, indexDomain, "history", tokenIncrementGraph(), 1, false);

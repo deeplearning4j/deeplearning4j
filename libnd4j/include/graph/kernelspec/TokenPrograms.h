@@ -144,6 +144,9 @@ ExprGraph tokenPositiveAtLeastGraph();
 // lo, hi, pThr, surviving, topP, sumK, mid -> (pThr', lo', hi'), take =
 // surviving >= topP * sumK: (mid, mid, hi) when taken, else (pThr, lo, mid).
 ExprGraph tokenNucleusStepGraph();
+// lo, hi, pThr, s1, s2, s3, topP, sumK -> (pThr', lo', hi'): exact 2-step (4-way)
+// composition of tokenNucleusStepGraph over quarter-points q2=(lo+hi)/2, q1=(lo+q2)/2, q3=(q2+hi)/2.
+ExprGraph tokenNucleusStep4Graph();
 ExprGraph tokenUniformScaleGraph();                  // m -> m * 2^-23 (m the draw's 23-bit integer)
 // x, count, repetition, frequency, presence -> output 0: the penalized logit
 // (tokenSamplePenalize, in AccT) clamped to the store range
@@ -170,6 +173,7 @@ ExprGraph tokenXtcCandidateGraph(DataType storage);  // x, p, threshold -> quali
 std::vector<kernel_templates::PassGraphs> tokenMaxFoldGraphs();
 std::vector<kernel_templates::PassGraphs> tokenSumFoldGraphs();
 std::vector<kernel_templates::PassGraphs> tokenSumFoldGraphs(ExprGraph step);
+std::vector<kernel_templates::PassGraphs> tokenSumFoldGraphsN(int slots);
 
 // key domain (unsigned, keyBits wide).
 ExprGraph tokenKeyAtLeastGraph(int keyBits);         // tv (an acc value), k -> key(tv) >= k (bool)
@@ -180,6 +184,8 @@ ExprGraph tokenKeyAtLeastGraph(int keyBits);         // tv (an acc value), k -> 
 ExprInputTypes tokenKeyAtLeastInputs(DataType accType);
 ExprGraph tokenKeyCandidateGraph();                  // k, bit -> k | bit
 ExprGraph tokenKeyHalfGraph();                       // bit -> bit >> 1
+ExprGraph tokenKeyCandidates4Graph();                // k, bit -> (k | bit, k | (bit << 1), k | (bit << 1) | bit)
+ExprGraph tokenKeyQuarterGraph();                    // bit -> bit >> 2
 
 // word domain (UINT32).
 // rowLo, rowHi, rootLo, rootHi -> word0 >> 9 of the row's draw `draw`
@@ -220,6 +226,8 @@ ExprGraph tokenSpeculativeEmitGraph();
 // id, lane -> 0 <= id < V && (id & (W - 1)) == lane (bool): the lane owning
 // column id's count.
 ExprGraph tokenHistoryOwnedGraph(LongType vocab, LongType lanes);
+// id -> 0 <= id < V (bool): whether a history slot holds a valid vocabulary id.
+ExprGraph tokenHistoryValidGraph(LongType vocab);
 
 // ── the programs ───────────────────────────────────────────────────────────
 
@@ -373,6 +381,8 @@ template <typename Value>
 struct TokenStops {
   std::vector<int32_t> ids;
   TokenGate<Value> idsGate = TokenGate<Value>::fixed(true);
+  Value idsGateW;
+  bool hasIdsGateW = false;
   TokenGate<Value> search;
   Value stopCount;  // index [1]
   LongType capacity = 0;
@@ -514,9 +524,18 @@ template <typename Lane>
 V<Lane> suppressed(const TokenDomains<Lane>& d, const TokenStops<V<Lane>>& stops, const V<Lane>& col,
                    const std::vector<LongType>& shape) {
   const Emitter<Lane>& ix = d.index;
-  V<Lane> hit = (stops.ids.empty() || stops.idsGate.off())
-                    ? ix.map(tokenFalseGraph(), {col}, shape)
-                    : gateMask(ix, stops.idsGate, ix.map(tokenStopSetGraph(stops.ids), {col}, shape), shape);
+  V<Lane> hit;
+  if (stops.ids.empty() || stops.idsGate.off()) {
+    hit = ix.map(tokenFalseGraph(), {col}, shape);
+  } else {
+    const V<Lane> matched = ix.map(tokenStopSetGraph(stops.ids), {col}, shape);
+    if (stops.idsGate.kind == TokenGate<V<Lane>>::Kind::RUNTIME && stops.hasIdsGateW &&
+        shape.size() == 1 && shape[0] == d.lanes) {
+      hit = both(ix, stops.idsGateW, matched);
+    } else {
+      hit = gateMask(ix, stops.idsGate, matched, shape);
+    }
+  }
   if (stops.search.off()) return hit;
   LongType steps = 0;
   while ((LongType{1} << steps) < stops.capacity) ++steps;
@@ -580,6 +599,12 @@ V<Lane> inRow(const TokenDomains<Lane>& d, const V<Lane>& col, const std::vector
 inline ReducePass tokenPass(ReduceMonoid monoid, double start) {
   return reducePass(monoid, start, exprGraphOf([](ExprGraph& g) { return g.input(0); }),
                     exprGraphOf([](ExprGraph& g) { return g.input(0); }));
+}
+
+inline ReducePass tokenSumPassN(int slots) {
+  ReducePass pass = tokenPass(ReduceMonoid::SUM, 0.0);
+  for (int s = 1; s < slots; ++s) pass.extras.push_back(ReduceExtra{ReduceMonoid::SUM, 0.0, {}});
+  return pass;
 }
 
 // -DataTypeUtils::max<AccT>(): the native row max's start. accType here is
@@ -698,20 +723,33 @@ void tokenSampleDistributionPhases(const TokenDomains<Lane>& d, const TokenSampl
   });
   out.maxW = acc.broadcast(out.max, lanes);
 
-  // Phase 2: the exact top-k key threshold, bit by bit from the top: the
-  // largest K with count(key(tv) >= K) >= topK. Inactive, K stays 0, which
-  // every key reaches.
+  // Phase 2: the exact top-k key threshold, 2 bits at a time from the top (4-way
+  // radix): bit-identical to bit-by-bit radix with half as many full-vocab passes.
+  // Inactive, K stays 0, which every key reaches.
+  const ReducePass sum3Pass = tokenSumPassN(3);
+  const std::vector<PassGraphs> sum3Graphs = tokenSumFoldGraphsN(3);
   const Value threshold = gated(acc, p.topKActive, {key.fill(one, 0.0)}, [&](const Carried<Lane>& carried) {
-    Carried<Lane> radix{carried[0], key.fill(one, std::ldexp(1.0, keyBits - 1))};
-    radix = acc.loop(keyBits, std::move(radix), [&](const Carried<Lane>& r, const Value&) {
-      const Value candidate = key.map(tokenKeyCandidateGraph(), {r[0], r[1]}, one);
-      const Value candidateW = key.broadcast(candidate, lanes);
-      const Value total = rowSum(d, [&](const Affine<Value>& at) {
+    Carried<Lane> radix{carried[0], key.fill(one, std::ldexp(1.0, keyBits - 2))};
+    radix = acc.loop(keyBits / 2, std::move(radix), [&](const Carried<Lane>& r, const Value&) {
+      std::vector<uint8_t> candBool;
+      const Carried<Lane> cands = key.mapAll(tokenKeyCandidates4Graph(), {r[0], r[1]}, one, candBool);
+      const Value c1W = key.broadcast(cands[0], lanes);
+      const Value c2W = key.broadcast(cands[1], lanes);
+      const Value c3W = key.broadcast(cands[2], lanes);
+      const FoldState<Value> totals = rowFold(d, sum3Pass, sum3Graphs, [&](const Affine<Value>& at) {
         const Value tv = out.tvOf(staged(at, d.lanes).x, invT, lanes);
-        return Carried<Lane>{acc.select(out.keyAtLeast(tv, candidateW, lanes), oneW, zeroW)};
+        return Carried<Lane>{
+            acc.select(out.keyAtLeast(tv, c1W, lanes), oneW, zeroW),
+            acc.select(out.keyAtLeast(tv, c2W, lanes), oneW, zeroW),
+            acc.select(out.keyAtLeast(tv, c3W, lanes), oneW, zeroW),
+        };
       });
-      const Value counted = acc.map(tokenAtLeastGraph(), {total, p.topK}, one);
-      return Carried<Lane>{key.select(counted, candidate, r[0]), key.map(tokenKeyHalfGraph(), {r[1]}, one)};
+      const Value ok1 = acc.map(tokenAtLeastGraph(), {totals[0], p.topK}, one);
+      const Value ok2 = acc.map(tokenAtLeastGraph(), {totals[1], p.topK}, one);
+      const Value ok3 = acc.map(tokenAtLeastGraph(), {totals[2], p.topK}, one);
+      const Value hiBranch = key.select(ok3, cands[2], cands[1]);
+      const Value loBranch = key.select(ok1, cands[0], r[0]);
+      return Carried<Lane>{key.select(ok2, hiBranch, loBranch), key.map(tokenKeyQuarterGraph(), {r[1]}, one)};
     });
     return Carried<Lane>{radix[0]};
   })[0];
@@ -725,25 +763,33 @@ void tokenSampleDistributionPhases(const TokenDomains<Lane>& d, const TokenSampl
     return Carried<Lane>{out.topKOnly(tv, out.weightOf(c, tv))};
   });
 
-  // Phase 3: the nucleus weight threshold over the top-k survivors, 32
-  // bisection steps over [0, 1].
+  // Phase 3: the nucleus weight threshold over the top-k survivors, 16 4-way
+  // bisection steps over [0, 1] (bit-identical to 32 binary steps, half the passes).
   const Value pThreshold =
       gatedWhen(acc, p.topPActive, acc.map(tokenPositiveGraph(), {out.sumK}, one), {acc.fill(one, 0.0)},
                 [&](const Carried<Lane>& carried) {
                   Carried<Lane> bisect{acc.fill(one, 0.0), acc.fill(one, 1.0), carried[0]};
-                  bisect = acc.loop(32, std::move(bisect), [&](const Carried<Lane>& b, const Value&) {
-                    const Value mid = acc.map(tokenMidpointGraph(), {b[0], b[1]}, one);
-                    const Value midW = acc.broadcast(mid, lanes);
-                    const Value surviving = rowSum(d, [&](const Affine<Value>& at) {
+                  bisect = acc.loop(16, std::move(bisect), [&](const Carried<Lane>& b, const Value&) {
+                    const Value q2 = acc.map(tokenMidpointGraph(), {b[0], b[1]}, one);
+                    const Value q1 = acc.map(tokenMidpointGraph(), {b[0], q2}, one);
+                    const Value q3 = acc.map(tokenMidpointGraph(), {q2, b[1]}, one);
+                    const Value q1W = acc.broadcast(q1, lanes);
+                    const Value q2W = acc.broadcast(q2, lanes);
+                    const Value q3W = acc.broadcast(q3, lanes);
+                    const FoldState<Value> surviving = rowFold(d, sum3Pass, sum3Graphs, [&](const Affine<Value>& at) {
                       const TokenChunk<Lane> c = staged(at, d.lanes);
                       const Value tv = out.tvOf(c.x, invT, lanes);
+                      const Value w = out.weightOf(c, tv);
                       return Carried<Lane>{
-                          out.topKOnly(tv, acc.map(tokenWeightAtLeastGraph(), {out.weightOf(c, tv), midW}, lanes))};
+                          out.topKOnly(tv, acc.map(tokenWeightAtLeastGraph(), {w, q1W}, lanes)),
+                          out.topKOnly(tv, acc.map(tokenWeightAtLeastGraph(), {w, q2W}, lanes)),
+                          out.topKOnly(tv, acc.map(tokenWeightAtLeastGraph(), {w, q3W}, lanes)),
+                      };
                     });
                     std::vector<uint8_t> boolean;
-                    const Carried<Lane> next = acc.mapAll(tokenNucleusStepGraph(),
-                                                          {b[0], b[1], b[2], surviving, p.topP, out.sumK, mid}, one,
-                                                          boolean);
+                    const Carried<Lane> next = acc.mapAll(
+                        tokenNucleusStep4Graph(),
+                        {b[0], b[1], b[2], surviving[0], surviving[1], surviving[2], p.topP, out.sumK}, one, boolean);
                     return Carried<Lane>{next[1], next[2], next[0]};
                   });
                   return Carried<Lane>{bisect[2]};
@@ -862,30 +908,83 @@ TokenSampleResult<typename Lane::Value> emitTokenSampleProgram(const TokenDomain
   const std::function<TokenChunk<Lane>(const Affine<Value>&, LongType)> stagedFn = staged;
   tokenSampleDistributionPhases(d, p, stagedFn, dist);
 
-  // Phase 4: target = u * mass; the first kept column, in index order, whose
-  // running mass reaches it, else the kept argmax (greedyTakeOther: the
-  // columns ascend, so a later column takes only a strictly larger weight; a
-  // kept weight is at least 0, above the start).
+  // Phase 4: target = u * mass; parallel chunked scan in index order (mirrors
+  // cuda/token_sample.cu's block-prefix scan): each chunk folds its kept mass
+  // and kept count across all W lanes in parallel, and only the crossing chunk
+  // runs an ascending <=W-step scan to pick the exact first column reaching
+  // target. If rounding or zero mass leaves no pick, a parallel ARGMAX fallback
+  // selects the kept argmax (ties to the lower column), else V.
   const Value target =
       acc.map(tokenProductGraph(), {uniformDraw(d, p.draw, ops::helpers::kTokenSampleDrawTarget), dist.mass}, one);
-  // cumulative, best weight, best column, best score, picked column, picked score
-  Carried<Lane> scan{acc.fill(one, 0.0), acc.fill(one, accLowest(d.accType)), none, acc.fill(one, -inf), none,
-                     acc.fill(one, -inf)};
-  scan = acc.loop(d.vocab, std::move(scan), [&](const Carried<Lane>& s, const Value& round) {
-    const TokenChunk<Lane> c = staged(Affine<Value>::at(0).plus(round, 1), 1);
-    const Value tv = dist.tvOf(c.x, p.invTemperature, one);
-    const Value w = acc.map(tokenWeightGraph(d.storage), {c.x, tv, dist.max}, one);
-    Value kept = acc.map(tokenKeptGraph(d.storage), {c.x, w, dist.pThreshold}, one);
-    if (!p.topKActive.off()) kept = both(acc, kept, dist.keyAtLeast(tv, dist.threshold, one));
-    const Value take = both(acc, kept, acc.map(tokenGreaterGraph(), {w, s[1]}, one));
-    const Value cumulative = acc.select(kept, acc.map(tokenAddGraph(), {s[0], w}, one), s[0]);
-    const Value reaches = both(acc, kept, acc.map(tokenAtLeastGraph(), {cumulative, target}, one));
-    const Value pick = both(acc, ix.map(tokenEqualGraph(), {s[4], none}, one), reaches);
-    return Carried<Lane>{cumulative,          acc.select(take, w, s[1]),  ix.select(take, c.col, s[2]),
-                         acc.select(take, tv, s[3]), ix.select(pick, c.col, s[4]), acc.select(pick, tv, s[5])};
+  const LongType chunks = (d.vocab + d.lanes - 1) / d.lanes;
+  const ReducePass chunkPass = tokenSumPassN(2);
+  const std::vector<PassGraphs> chunkGraphs = tokenSumFoldGraphsN(2);
+  const FoldShape chunkFold{{}, d.lanes};
+  const ReduceOrder chunkOrder{static_cast<int>(d.lanes), static_cast<int>(d.lanes), 1, 0};
+  const Value invT = acc.broadcast(p.invTemperature, lanes);
+  const Value zeroW = acc.fill(lanes, 0.0);
+  const Value oneW = acc.fill(lanes, 1.0);
+  const Value negInf = acc.fill(one, -inf);
+  const Value negInfW = acc.fill(lanes, -inf);
+  // cumulative, picked column, picked score
+  Carried<Lane> scan{acc.fill(one, 0.0), none, negInf};
+  scan = acc.loop(chunks, std::move(scan), [&](const Carried<Lane>& s, const Value& chunkRound) {
+    const Value notPicked = ix.map(tokenEqualGraph(), {s[1], none}, one);
+    return acc.when(notPicked, s, [&](const Carried<Lane>& cur, const Value&) {
+      const Affine<Value> start = Affine<Value>::at(0).plus(chunkRound, d.lanes);
+      const TokenChunk<Lane> c = staged(start, d.lanes);
+      const Value inside = inRow(d, c.col, lanes);
+      const Value tv = dist.tvOf(c.x, invT, lanes);
+      const Value w = acc.map(tokenWeightGraph(d.storage), {c.x, tv, dist.maxW}, lanes);
+      Value kept = both(acc, inside, acc.map(tokenKeptGraph(d.storage), {c.x, w, dist.pThresholdW}, lanes));
+      if (!p.topKActive.off()) kept = both(acc, kept, dist.keyAtLeast(tv, dist.thresholdW, lanes));
+      const FoldState<Value> folded = foldTrees(acc(), chunkPass, chunkGraphs, chunkFold, chunkOrder,
+                                                {acc.select(kept, w, zeroW), acc.select(kept, oneW, zeroW)});
+      const Value nextCum = acc.map(tokenAddGraph(), {cur[0], folded[0]}, one);
+      const Value crosses = both(acc, acc.map(tokenPositiveGraph(), {folded[1]}, one),
+                                 acc.map(tokenAtLeastGraph(), {nextCum, target}, one));
+      const Carried<Lane> inner = acc.when(crosses, cur, [&](const Carried<Lane>& insideCur, const Value&) {
+        return acc.loop(d.lanes, insideCur, [&](const Carried<Lane>& r, const Value& step) {
+          const Value stillOpen = ix.map(tokenEqualGraph(), {r[1], none}, one);
+          return acc.when(stillOpen, r, [&](const Carried<Lane>& sr, const Value&) {
+            const TokenChunk<Lane> sc = staged(start.plus(step, 1), 1);
+            const Value scInside = inRow(d, sc.col, one);
+            const Value scTv = dist.tvOf(sc.x, p.invTemperature, one);
+            const Value scW = acc.map(tokenWeightGraph(d.storage), {sc.x, scTv, dist.max}, one);
+            Value scKept = both(acc, scInside, acc.map(tokenKeptGraph(d.storage), {sc.x, scW, dist.pThreshold}, one));
+            if (!p.topKActive.off()) scKept = both(acc, scKept, dist.keyAtLeast(scTv, dist.threshold, one));
+            const Value cum = acc.select(scKept, acc.map(tokenAddGraph(), {sr[0], scW}, one), sr[0]);
+            const Value reaches = both(acc, scKept, acc.map(tokenAtLeastGraph(), {cum, target}, one));
+            return Carried<Lane>{cum, ix.select(reaches, sc.col, sr[1]), acc.select(reaches, scTv, sr[2])};
+          });
+        });
+      });
+      return Carried<Lane>{acc.select(crosses, inner[0], nextCum), inner[1], inner[2]};
+    });
   });
-  const Value picked = ix.map(tokenNotEqualGraph(), {scan[4], none}, one);
-  return {ix.select(picked, scan[4], scan[2]), acc.select(picked, scan[5], scan[3])};
+  const Value unresolved = ix.map(tokenEqualGraph(), {scan[1], none}, one);
+  const Carried<Lane> resolved = acc.when(unresolved, {scan[1], scan[2]}, [&](const Carried<Lane>&, const Value&) {
+    const FoldState<Value> best = rowFold(d, tokenPass(ReduceMonoid::ARGMAX, -inf), {}, [&](const Affine<Value>& at) {
+      const TokenChunk<Lane> c = staged(at, d.lanes);
+      const Value tv = dist.tvOf(c.x, invT, lanes);
+      const Value w = acc.map(tokenWeightGraph(d.storage), {c.x, tv, dist.maxW}, lanes);
+      Value kept = acc.map(tokenKeptGraph(d.storage), {c.x, w, dist.pThresholdW}, lanes);
+      if (!p.topKActive.off()) kept = both(acc, kept, dist.keyAtLeast(tv, dist.thresholdW, lanes));
+      return Carried<Lane>{acc.select(kept, w, negInfW)};
+    });
+    const Value hasBest = acc.map(tokenPresentGraph(), {best[0]}, one);
+    const Value bestCol = ix.select(hasBest, ix.widen(best[1], d.indexType), none);
+    const Value bestColW = ix.broadcast(bestCol, lanes);
+    const Value bestScore = rowFold(d, tokenPass(ReduceMonoid::MAX, -inf), tokenMaxFoldGraphs(),
+                                    [&](const Affine<Value>& at) {
+                                      const TokenChunk<Lane> c = staged(at, d.lanes);
+                                      const Value tv = dist.tvOf(c.x, invT, lanes);
+                                      return Carried<Lane>{
+                                          acc.select(ix.map(tokenEqualGraph(), {c.col, bestColW}, lanes), tv, negInfW)};
+                                    })[0];
+    return Carried<Lane>{bestCol, acc.select(hasBest, bestScore, negInf)};
+  });
+  return {resolved[0], resolved[1]};
 }
 
 // The token_sample_probabilities program: the shared distribution phases,
@@ -1186,26 +1285,63 @@ void emitTokenFilterProgram(const TokenDomains<Lane>& d, TokenSamplerExpansion k
         const LongType block = std::min<LongType>(p.historyCapacity, kTokenHistoryBlock);
         const LongType blocks = (p.historyCapacity + block - 1) / block;
         const Value capacity = ix.fill(one, static_cast<double>(p.historyCapacity));
+        const Value capacityW = ix.fill(lanes, static_cast<double>(p.historyCapacity));
+        const Value historyLenW = ix.broadcast(p.historyLength, lanes);
+        const Value oneW = acc.fill(lanes, 1.0);
+        const Value zeroW = acc.fill(lanes, 0.0);
+        const ReducePass validPass = tokenPass(ReduceMonoid::MAX, 0.0);
+        const std::vector<PassGraphs> validGraphs = tokenMaxFoldGraphs();
+        const FoldShape validFold{{}, d.lanes};
+        const ReduceOrder validOrder{static_cast<int>(d.lanes), static_cast<int>(d.lanes), 1, 0};
+        const LongType subFull = block / d.lanes;
+        const LongType subRest = block % d.lanes;
         ix.loop(blocks, {}, [&](const Carried<Lane>&, const Value& outer) {
           const Affine<Value> start = Affine<Value>::at(0).plus(outer, block);
           const Value open = ix.map(tokenBelowGraph(), {ix.positions(start, one), p.historyLength}, one);
           ix.when(open, {}, [&](const Carried<Lane>&, const Value&) {
-            ix.loop(block, {}, [&](const Carried<Lane>&, const Value& round) {
-              const Value t = ix.positions(start.plus(round, 1), one);
-              const Value live = both(ix, ix.map(tokenBelowGraph(), {t, p.historyLength}, one),
-                                      ix.map(tokenBelowGraph(), {t, capacity}, one));
-              const Value read = ix.map(tokenClampGraph(p.historyCapacity), {t}, one);
-              const Value id = ix.widen(ix.take(kTokenHistoryStream, read, one, p.historyType), p.historyType);
-              const Value idW = ix.broadcast(id, lanes);
-              const Value owned = both(ix, ix.broadcast(live, lanes),
-                                       ix.map(tokenHistoryOwnedGraph(d.vocab, d.lanes), {idW, lane}, lanes));
-              const Value slot = ix.map(tokenClampGraph(d.vocab), {idW}, lanes);
-              const Value count =
-                  ix.widen(ix.take(kTokenCountsStream, slot, lanes, DataType::INT32), DataType::INT32);
-              store(kTokenCountsStream, slot,
-                    ix.narrow(ix.map(tokenIncrementGraph(), {count}, lanes), DataType::INT32), owned, d.lanes);
-              return Carried<Lane>{};
-            });
+            auto runBlock = [&]() {
+              ix.loop(block, {}, [&](const Carried<Lane>&, const Value& round) {
+                const Value t = ix.positions(start.plus(round, 1), one);
+                const Value live = both(ix, ix.map(tokenBelowGraph(), {t, p.historyLength}, one),
+                                        ix.map(tokenBelowGraph(), {t, capacity}, one));
+                const Value read = ix.map(tokenClampGraph(p.historyCapacity), {t}, one);
+                const Value id = ix.widen(ix.take(kTokenHistoryStream, read, one, p.historyType), p.historyType);
+                const Value idW = ix.broadcast(id, lanes);
+                const Value owned = both(ix, ix.broadcast(live, lanes),
+                                         ix.map(tokenHistoryOwnedGraph(d.vocab, d.lanes), {idW, lane}, lanes));
+                const Value slot = ix.map(tokenClampGraph(d.vocab), {idW}, lanes);
+                const Value count =
+                    ix.widen(ix.take(kTokenCountsStream, slot, lanes, DataType::INT32), DataType::INT32);
+                store(kTokenCountsStream, slot,
+                      ix.narrow(ix.map(tokenIncrementGraph(), {count}, lanes), DataType::INT32), owned, d.lanes);
+                return Carried<Lane>{};
+              });
+            };
+            if (blocks > 1) {
+              // Parallel pre-scan over the block: a fixed-capacity history buffer padded
+              // with -1 skips empty trailing blocks in ceil(block / W) coalesced loads
+              // instead of running block scalar iterations per empty block.
+              FoldState<Value> st = foldStart(acc(), validPass, validFold);
+              const ChunkElements<Lane> subElements = [&](const Affine<Value>& subStart) {
+                const Value col = ix.positions(subStart, lanes);
+                const Value liveW = both(ix, ix.map(tokenBelowGraph(), {col, historyLenW}, lanes),
+                                         ix.map(tokenBelowGraph(), {col, capacityW}, lanes));
+                const Value readW = ix.map(tokenClampGraph(p.historyCapacity), {col}, lanes);
+                const Value idW = ix.widen(ix.take(kTokenHistoryStream, readW, lanes, p.historyType), p.historyType);
+                const Value validW = both(ix, liveW, ix.map(tokenHistoryValidGraph(d.vocab), {idW}, lanes));
+                return Carried<Lane>{acc.select(validW, oneW, zeroW)};
+              };
+              st = streamedFold(acc(), validPass, validGraphs, validFold, subElements, {}, std::move(st), start,
+                                d.lanes, subFull, subRest, Affine<Value>::at(subRest));
+              const Value blockMax = foldTrees(acc(), validPass, validGraphs, validFold, validOrder, std::move(st))[0];
+              const Value anyValid = acc.map(tokenPositiveGraph(), {blockMax}, one);
+              ix.when(anyValid, {}, [&](const Carried<Lane>&, const Value&) {
+                runBlock();
+                return Carried<Lane>{};
+              });
+            } else {
+              runBlock();
+            }
             return Carried<Lane>{};
           });
           return Carried<Lane>{};

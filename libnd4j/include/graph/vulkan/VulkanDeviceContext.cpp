@@ -1781,6 +1781,84 @@ bool VulkanDeviceContext::initialize() {
       sd_printf("VulkanDeviceContext: device %d enabled buffer addresses but has no address entry point\n", deviceId_);
       return false;
     }
+    // Verify that vkGetBufferDeviceAddress reflects the VkBindBufferMemory offset
+    // for suballocated buffers. Drivers that return the VkDeviceMemory base without
+    // adding memoryOffset (e.g. Mesa 22.1.x lavapipe) corrupt every suballocated BDA
+    // read/write; disable BDA so dispatch cleanly uses storage buffer descriptors.
+    VkBufferCreateInfo probeCI = {};
+    probeCI.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    probeCI.size = 64;
+    probeCI.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    probeCI.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer probeBuf0 = VK_NULL_HANDLE;
+    VkBuffer probeBuf1 = VK_NULL_HANDLE;
+    VkDeviceMemory probeMem = VK_NULL_HANDLE;
+    bool bdaSuballocOk = false;
+    if (vkCreateBuffer(device_, &probeCI, nullptr, &probeBuf0) == VK_SUCCESS &&
+        vkCreateBuffer(device_, &probeCI, nullptr, &probeBuf1) == VK_SUCCESS) {
+      VkMemoryRequirements req = {};
+      vkGetBufferMemoryRequirements(device_, probeBuf0, &req);
+      const VkDeviceSize align = std::max<VkDeviceSize>(
+          256, std::max<VkDeviceSize>(req.alignment, caps_.minStorageBufferOffsetAlignment));
+      const VkDeviceSize offset1 = ((req.size + align - 1) / align) * align;
+      const VkDeviceSize totalSize = offset1 + req.size;
+      VkPhysicalDeviceMemoryProperties memProps = {};
+      vkGetPhysicalDeviceMemoryProperties(physicalDevice_, &memProps);
+      uint32_t memTypeIndex = UINT32_MAX;
+      for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+        if ((req.memoryTypeBits & (1u << i)) != 0 &&
+            (memProps.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) {
+          memTypeIndex = i;
+          break;
+        }
+      }
+      if (memTypeIndex == UINT32_MAX) {
+        for (uint32_t i = 0; i < memProps.memoryTypeCount; ++i) {
+          if ((req.memoryTypeBits & (1u << i)) != 0) {
+            memTypeIndex = i;
+            break;
+          }
+        }
+      }
+      if (memTypeIndex != UINT32_MAX) {
+        VkMemoryAllocateFlagsInfo flagsInfo = {};
+        flagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        flagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo allocInfo = {};
+        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        allocInfo.pNext = &flagsInfo;
+        allocInfo.allocationSize = totalSize;
+        allocInfo.memoryTypeIndex = memTypeIndex;
+        if (vkAllocateMemory(device_, &allocInfo, nullptr, &probeMem) == VK_SUCCESS &&
+            vkBindBufferMemory(device_, probeBuf0, probeMem, 0) == VK_SUCCESS &&
+            vkBindBufferMemory(device_, probeBuf1, probeMem, offset1) == VK_SUCCESS) {
+          VkBufferDeviceAddressInfo addrInfo0 = {};
+          addrInfo0.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+          addrInfo0.buffer = probeBuf0;
+          VkBufferDeviceAddressInfo addrInfo1 = {};
+          addrInfo1.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+          addrInfo1.buffer = probeBuf1;
+          const VkDeviceAddress addr0 = bufferDeviceAddressFn_(device_, &addrInfo0);
+          const VkDeviceAddress addr1 = bufferDeviceAddressFn_(device_, &addrInfo1);
+          if (addr0 != 0 && addr1 == addr0 + offset1) {
+            bdaSuballocOk = true;
+          } else {
+            sd_printf(
+                "VulkanDeviceContext: device %d vkGetBufferDeviceAddress ignores suballocation offset "
+                "(addr0=0x%llx addr1=0x%llx expectedOffset=%llu); disabling bufferDeviceAddress\n",
+                deviceId_, static_cast<unsigned long long>(addr0), static_cast<unsigned long long>(addr1),
+                static_cast<unsigned long long>(offset1));
+          }
+        }
+      }
+    }
+    if (probeBuf1 != VK_NULL_HANDLE) vkDestroyBuffer(device_, probeBuf1, nullptr);
+    if (probeBuf0 != VK_NULL_HANDLE) vkDestroyBuffer(device_, probeBuf0, nullptr);
+    if (probeMem != VK_NULL_HANDLE) vkFreeMemory(device_, probeMem, nullptr);
+    if (!bdaSuballocOk) {
+      caps_.bufferDeviceAddress = false;
+      bufferDeviceAddressFn_ = nullptr;
+    }
   }
 
   // Resolve timeline entry points through the exact capability enabled above.
