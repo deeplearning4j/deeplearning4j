@@ -4525,17 +4525,34 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       subW = std::max<LongType>(jBlock * 2, std::min<LongType>(capSubW, rawSubW));
     } else {
       // Reserve private L2 for W_block + inTile(icBlock) + cSub(ocPerTask).
-      const size_t wBlockBytes =
-          static_cast<size_t>(ocPerTask) * static_cast<size_t>(icBlock) * static_cast<size_t>(kW) * sizeof(float);
-      const size_t remL2Bytes = (wBlockBytes < 416ULL * 1024ULL)
-                                    ? std::min<size_t>(192ULL * 1024ULL, 416ULL * 1024ULL - wBlockBytes)
-                                    : (96ULL * 1024ULL);
-      const size_t perColBytes = static_cast<size_t>(icBlock + ocPerTask) * sizeof(float);
-      const size_t spanOverhead = static_cast<size_t>(icBlock) * static_cast<size_t>(maxSpan) * sizeof(float);
-      const size_t availColBytes = (remL2Bytes > spanOverhead) ? (remL2Bytes - spanOverhead) : (remL2Bytes / 2u);
-      LongType rawSubW = static_cast<LongType>(availColBytes / std::max<size_t>(1u, perColBytes));
-      rawSubW = (rawSubW / jBlock) * jBlock;
-      subW = std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
+      auto computeMpSubW = [&](LongType icb) -> LongType {
+        const size_t wBlockBytes =
+            static_cast<size_t>(ocPerTask) * static_cast<size_t>(icb) * static_cast<size_t>(kW) * sizeof(float);
+        const size_t remL2Bytes = (wBlockBytes < 416ULL * 1024ULL)
+                                      ? std::min<size_t>(192ULL * 1024ULL, 416ULL * 1024ULL - wBlockBytes)
+                                      : (96ULL * 1024ULL);
+        const size_t perColBytes = static_cast<size_t>(icb + ocPerTask) * sizeof(float);
+        const size_t spanOverhead = static_cast<size_t>(icb) * static_cast<size_t>(maxSpan) * sizeof(float);
+        const size_t availColBytes = (remL2Bytes > spanOverhead) ? (remL2Bytes - spanOverhead) : (remL2Bytes / 2u);
+        LongType rawSubW = static_cast<LongType>(availColBytes / std::max<size_t>(1u, perColBytes));
+        rawSubW = (rawSubW / jBlock) * jBlock;
+        return std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
+      };
+      subW = computeMpSubW(icBlock);
+      // Wave 128 CPU: When a multi-pass wide worker splits into 2+ subtiles (e.g. Kokoro [256,1260]
+      // k=7 d=1/3 with icBlock=96 -> subW=288 < wSpan=315 -> nSub=2, streaming 448 KB of weights
+      // twice from L3), dropping icBlock to 64 collapses to nSub=1 (subW=360 >= 315), makes iC
+      // passes even (4x64 instead of 96+96+64), and drops X_strip+wPanel to 15-18 KB inside L1D.
+      if (llcBytes > 2ULL * 1024ULL * 1024ULL && icBlock > 64 && (iC % 64 == 0) && kW >= 5) {
+        const LongType maxWPerTask = (oW + nWTiles - 1) / nWTiles;
+        if (maxWPerTask > subW && maxWPerTask <= kMaxSubW) {
+          const LongType subW64 = computeMpSubW(64);
+          if (subW64 >= maxWPerTask) {
+            icBlock = 64;
+            subW = subW64;
+          }
+        }
+      }
     }
 
     for (LongType b = 0; b < bS; ++b) {
