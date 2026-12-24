@@ -7538,18 +7538,26 @@ class VulkanDynamicConvToSpirv final
       const bool useDoubleBufConv1d =
           !useCompactSharedConv1d &&
           (d.slot.device.sharedMemoryBytes == 0 || d.slot.device.sharedMemoryBytes >= 24576);
-      // Wave 90: Enable double-depth tileK=32 (2x fewer barriers, 2x longer LDG-hide window) on
-      // low-grid/low-register 32x16 and 16x16 desktop conv1d binaries (hits Kokoro decoder grid=128
-      // and Kokoro text encoder grid=32). Keep 32x32 (useMid32TileStatic, grid=320) at tileK=16
-      // (9.2 KB smem -> 5 blocks/SM -> 1 wave) because tileK=32 (18.4 KB) drops occupancy to
-      // 2 blocks/SM (256+64 wave split, +55% tail penalty on grid=320).
+      // Wave 90 + Wave 109: Enable deeper tileK on low-grid/low-register 32x16 and 16x16 desktop
+      // conv1d binaries (Kokoro decoder grid=128 = 1.0 block/SM, text encoder grid=32, Piper grid=96):
+      //  - tileK=64 (kMult=4, 26.5 KB double-buf smem with tilePadX=17 matching 16x64x16's 1088-float
+      //    shXPlane) on >=36 KB smem desktop GPUs: 2x fewer barriers vs tileK=32 (96->48 on iC=1024,
+      //    48->24 on iC=512) and 2x longer LDG-compute overlap window.
+      //  - tileK=32 (kMult=2, 18 KB) on 24..36 KB smem GPUs.
+      // Keep 32x32 (useMid32TileStatic, grid=320) at tileK=16 (9.2 KB smem -> 5 blocks/SM -> 1 wave)
+      // because tileK=32 (18.4 KB) drops occupancy to 2 blocks/SM (256+64 wave split, +55% tail).
+      const bool useConv1dTileK64 =
+          !useCompactSharedConv1d && !useBigTileStatic && !useWideMidTileStatic && !useMid32TileStatic &&
+          (d.slot.device.sharedMemoryBytes == 0 || d.slot.device.sharedMemoryBytes >= 36864);
       const bool useConv1dTileK32 =
+          !useConv1dTileK64 &&
           !useCompactSharedConv1d && !useBigTileStatic && !useWideMidTileStatic && !useMid32TileStatic &&
           (d.slot.device.sharedMemoryBytes == 0 || d.slot.device.sharedMemoryBytes >= 24576);
+      const int conv1dSmallKMult = useConv1dTileK64 ? 4 : (useConv1dTileK32 ? 2 : 1);
       const int64_t shWPlane = useCompactSharedConv1d
           ? (kSmallTile * kSmallPad)
-          : (useConv1dTileK32
-                 ? (2 * kTileK * kMidPadM)
+          : (conv1dSmallKMult > 1
+                 ? (static_cast<int64_t>(conv1dSmallKMult) * kTileK * kMidPadM)
                  : (kTileK * (useBigTileStatic ? kBigPadM : kMidPadM)));
       const int64_t shXPlane = useCompactSharedConv1d
           ? (kSmallTile * kV3dPadX)
@@ -9229,17 +9237,21 @@ class VulkanDynamicConvToSpirv final
           auto tallSmallIf = rewriter.create<mlir::scf::IfOp>(loc, useTallSmallTile, /*withElseRegion=*/true);
 
           rewriter.setInsertionPointToStart(&tallSmallIf.getThenRegion().front());
-          emitRegBlockedTile(/*regM=*/2, /*regN=*/1, kMidPadM, kSmallPad20,
+          emitRegBlockedTile(/*regM=*/2, /*regN=*/1, kMidPadM,
+                             useConv1dTileK64 ? kSmallPad : kSmallPad20,
                              ocTiles32, owTiles16, totalTiles32x16I32,
-                             /*kMult=*/useConv1dTileK32 ? 2 : 1);
+                             /*kMult=*/conv1dSmallKMult);
 
-          // Double-buffered 16x16x32 fallback (1 barrier/K-tile, branchless interior, kLoop4, 3-slot shSafe[3]).
+          // Double-buffered 16x16x{64,32,16} fallback (1 barrier/K-tile, branchless interior, kLoop4, 3-slot shSafe[3]).
           rewriter.setInsertionPointToStart(&tallSmallIf.getElseRegion().front());
           {
             const mlir::Value totalTiles16I32 = rewriter.create<mlir::arith::MulIOp>(
                 loc, rewriter.create<mlir::arith::MulIOp>(loc, bExtI32, ocTiles16Narrow), owTiles16);
-            emitRegBlockedTile(/*regM=*/1, /*regN=*/1, kSmallPad20, kSmallPad20, ocTiles16Narrow, owTiles16, totalTiles16I32,
-                               /*kMult=*/useConv1dTileK32 ? 2 : 1);
+            emitRegBlockedTile(/*regM=*/1, /*regN=*/1,
+                               useConv1dTileK64 ? kSmallPad : kSmallPad20,
+                               useConv1dTileK64 ? kSmallPad : kSmallPad20,
+                               ocTiles16Narrow, owTiles16, totalTiles16I32,
+                               /*kMult=*/conv1dSmallKMult);
           }
         }
         (void)emitCompact16x16Conv1d;
@@ -20386,7 +20398,9 @@ namespace {
 // FMUL/FADD latency hiding in computeKSlice, and hoisted wIcBase0/xIcBase0/xTapColBaseTap in emitLoadTapTileToRegs.
 // v148 Wave 108: Upgrade desktop small-M VulkanTiledGemm (16x16 and 16x8, Kokoro ALBERT xw_plus_b) to tileK=64
 // when K>=64 (2x fewer K-tile barriers, 2x longer LDG-compute overlap window) + hoisted constant-offset LDS kLoop4.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v148";
+// v150 Wave 109 v2: Upgrade desktop low-grid conv1d:packed 32x16 and 16x16 tiers (Kokoro decoder grid=128,
+// text encoder grid=32, Piper grid=96) to tileK=64 (kMult=4, 26.5 KB double-buf smem with padX=17, 2x fewer barriers).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v150";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
