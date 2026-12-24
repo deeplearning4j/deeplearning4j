@@ -2281,19 +2281,44 @@ static void runFastLeakyReluF32(const float* x, float* z, LongType n, bool isRel
 
 static void tritonCpuTranspose2dSliceF32(const float* src, float* dst, LongType rows, LongType cols,
                                          LongType colStride) {
-  constexpr LongType kTile = 8;
-  for (LongType r0 = 0; r0 < rows; r0 += kTile) {
-    const LongType rEnd = std::min(rows, r0 + kTile);
-    for (LongType c0 = 0; c0 < cols; c0 += kTile) {
-      const LongType cEnd = std::min(cols, c0 + kTile);
-      for (LongType r = r0; r < rEnd; ++r) {
-        float* dp = dst + r * cols;
-        for (LongType c = c0; c < cEnd; ++c) {
-          dp[c] = src[c * colStride + r];
+  auto runRows = [&](LongType rBegin, LongType rFinish) {
+    constexpr LongType kTile = 8;
+    for (LongType r0 = rBegin; r0 < rFinish; r0 += kTile) {
+      const LongType rEnd = std::min(rFinish, r0 + kTile);
+      for (LongType c0 = 0; c0 < cols; c0 += kTile) {
+        const LongType cEnd = std::min(cols, c0 + kTile);
+        for (LongType r = r0; r < rEnd; ++r) {
+          float* dp = dst + r * cols;
+          for (LongType c = c0; c < cEnd; ++c) {
+            dp[c] = src[c * colStride + r];
+          }
         }
       }
     }
+  };
+  if (rows >= 32 && rows * cols >= 16384) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(
+        maxT, std::min<LongType>(rows / 8, std::max<LongType>(1, (rows * cols) / 8192))));
+    if (nTasks >= 2) {
+      struct TspCtx {
+        decltype(runRows)* fn;
+        LongType rows;
+        int nTasks;
+      } ctx{&runRows, rows, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<TspCtx*>(vctx);
+        const LongType r0 =
+            (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
+        const LongType r1 = (tid + 1 == c->nTasks)
+                                ? c->rows
+                                : (((static_cast<LongType>(tid + 1) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
+        if (r0 < r1) (*(c->fn))(r0, r1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
   }
+  runRows(0, rows);
 }
 
 static void tritonCpuCopyStridedToDenseF32(NDArray* src, float* dst) {
@@ -2347,6 +2372,536 @@ static void tritonCpuCopyStridedToDenseF32(NDArray* src, float* dst) {
       coords[d] = 0;
     }
   }
+}
+
+// Vectorized exact Erf-GELU: c2 * x * (c1 + erf(x * c0)) with optional fused (res + gelu) * mask.
+// Uses Abramowitz & Stegun 7.1.26 (max abs error <= 1.5e-7) + Cody-Waite range-reduced exp(-y^2).
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 fastErfGeluVecAvx2Fma(
+    __m256 vx, __m256 vc0, __m256 vc1, __m256 vc2) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vP = _mm256_set1_ps(0.3275911f);
+  const __m256 vA1 = _mm256_set1_ps(0.254829592f);
+  const __m256 vA2 = _mm256_set1_ps(-0.284496736f);
+  const __m256 vA3 = _mm256_set1_ps(1.421413741f);
+  const __m256 vA4 = _mm256_set1_ps(-1.453152027f);
+  const __m256 vA5 = _mm256_set1_ps(1.061405429f);
+  const __m256 vLog2E = _mm256_set1_ps(1.4426950408889634f);
+  const __m256 vNegLn2Hi = _mm256_set1_ps(-0.693359375f);
+  const __m256 vLn2Lo = _mm256_set1_ps(0.00021219444005469058f);
+  const __m256 vMinZ = _mm256_set1_ps(-87.3f);
+  const __m256 vE2 = _mm256_set1_ps(0.5f);
+  const __m256 vE3 = _mm256_set1_ps(0.1666666716f);
+  const __m256 vE4 = _mm256_set1_ps(0.0416666679f);
+  const __m256 vE5 = _mm256_set1_ps(0.00833333377f);
+  const __m256i vBias = _mm256_set1_epi32(127);
+
+  const __m256 vu = _mm256_mul_ps(vx, vc0);
+  const __m256 vSign = _mm256_and_ps(vu, vSignMask);
+  const __m256 vy = _mm256_andnot_ps(vSignMask, vu);
+
+  const __m256 vt = _mm256_div_ps(vOne, _mm256_fmadd_ps(vP, vy, vOne));
+  __m256 vPoly = _mm256_fmadd_ps(vA5, vt, vA4);
+  vPoly = _mm256_fmadd_ps(vPoly, vt, vA3);
+  vPoly = _mm256_fmadd_ps(vPoly, vt, vA2);
+  vPoly = _mm256_fmadd_ps(vPoly, vt, vA1);
+  vPoly = _mm256_mul_ps(vPoly, vt);
+
+  const __m256 vz = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(vy, vy));
+  const __m256 vzClamped = _mm256_max_ps(vz, vMinZ);
+  const __m256 vKf = _mm256_round_ps(_mm256_mul_ps(vzClamped, vLog2E), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 vr = _mm256_fmadd_ps(vKf, vNegLn2Hi, vzClamped);
+  vr = _mm256_fmadd_ps(vKf, vLn2Lo, vr);
+  __m256 vExpP = _mm256_fmadd_ps(vE5, vr, vE4);
+  vExpP = _mm256_fmadd_ps(vExpP, vr, vE3);
+  vExpP = _mm256_fmadd_ps(vExpP, vr, vE2);
+  vExpP = _mm256_fmadd_ps(vExpP, vr, vOne);
+  vExpP = _mm256_fmadd_ps(vExpP, vr, vOne);
+  const __m256i vKi = _mm256_cvtps_epi32(vKf);
+  const __m256 vScale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(vKi, vBias), 23));
+  const __m256 vExp = _mm256_and_ps(_mm256_mul_ps(vExpP, vScale), _mm256_cmp_ps(vz, vMinZ, _CMP_GT_OQ));
+
+  const __m256 vErfAbs = _mm256_max_ps(_mm256_setzero_ps(), _mm256_fnmadd_ps(vPoly, vExp, vOne));
+  const __m256 vErf = _mm256_xor_ps(vErfAbs, vSign);
+  return _mm256_mul_ps(_mm256_mul_ps(vc2, vx), _mm256_add_ps(vc1, vErf));
+}
+
+__attribute__((target("avx2,fma"))) static void fastErfGeluPlainAvx2Fma(
+    const float* x, float* z, LongType n, float c0, float c1, float c2) {
+  const __m256 vc0 = _mm256_set1_ps(c0);
+  const __m256 vc1 = _mm256_set1_ps(c1);
+  const __m256 vc2 = _mm256_set1_ps(c2);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    _mm256_storeu_ps(z + i, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2));
+    _mm256_storeu_ps(z + i + 8, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2));
+  }
+  for (; i + 8 <= n; i += 8) {
+    _mm256_storeu_ps(z + i, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2));
+  }
+  for (; i < n; ++i) {
+    z[i] = c2 * x[i] * (c1 + std::erff(x[i] * c0));
+  }
+}
+
+template <bool WriteAddOut>
+__attribute__((target("avx2,fma"))) static void fastErfGeluResMaskVecAvx2Fma(
+    const float* x, const float* res, const float* mask, float* addOut, float* z, LongType n, float c0, float c1,
+    float c2) {
+  const __m256 vc0 = _mm256_set1_ps(c0);
+  const __m256 vc1 = _mm256_set1_ps(c1);
+  const __m256 vc2 = _mm256_set1_ps(c2);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
+    const __m256 g1 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2);
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
+    const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(res + i + 8), g1);
+    if constexpr (WriteAddOut) {
+      _mm256_storeu_ps(addOut + i, s0);
+      _mm256_storeu_ps(addOut + i + 8, s1);
+    }
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, _mm256_loadu_ps(mask + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(s1, _mm256_loadu_ps(mask + i + 8)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
+    if constexpr (WriteAddOut) _mm256_storeu_ps(addOut + i, s0);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, _mm256_loadu_ps(mask + i)));
+  }
+  for (; i < n; ++i) {
+    const float sum = res[i] + c2 * x[i] * (c1 + std::erff(x[i] * c0));
+    if constexpr (WriteAddOut) addOut[i] = sum;
+    z[i] = sum * mask[i];
+  }
+}
+
+template <bool WriteAddOut>
+__attribute__((target("avx2,fma"))) static void fastErfGeluResMaskScalarAvx2Fma(
+    const float* x, const float* res, float maskS, float* addOut, float* z, LongType n, float c0, float c1, float c2) {
+  const __m256 vc0 = _mm256_set1_ps(c0);
+  const __m256 vc1 = _mm256_set1_ps(c1);
+  const __m256 vc2 = _mm256_set1_ps(c2);
+  const __m256 vm = _mm256_set1_ps(maskS);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
+    const __m256 g1 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2);
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
+    const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(res + i + 8), g1);
+    if constexpr (WriteAddOut) {
+      _mm256_storeu_ps(addOut + i, s0);
+      _mm256_storeu_ps(addOut + i + 8, s1);
+    }
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, vm));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(s1, vm));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
+    const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
+    if constexpr (WriteAddOut) _mm256_storeu_ps(addOut + i, s0);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, vm));
+  }
+  for (; i < n; ++i) {
+    const float sum = res[i] + c2 * x[i] * (c1 + std::erff(x[i] * c0));
+    if constexpr (WriteAddOut) addOut[i] = sum;
+    z[i] = sum * maskS;
+  }
+}
+
+template <bool XScalar, bool YScalar>
+__attribute__((target("avx2"))) static void fastWhereRangeAvx2(
+    const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z, LongType start, LongType stop) {
+  const __m256i vZeroI = _mm256_setzero_si256();
+  const __m256 vXS = _mm256_set1_ps(xS);
+  const __m256 vYS = _mm256_set1_ps(yS);
+  LongType i = start;
+  for (; i + 16 <= stop; i += 16) {
+    const __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cond + i));
+    const __m128i b1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cond + i + 8));
+    const __m256i f0 = _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(b0), vZeroI);
+    const __m256i f1 = _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(b1), vZeroI);
+    const __m256 x0 = XScalar ? vXS : _mm256_loadu_ps(x + i);
+    const __m256 y0 = YScalar ? vYS : _mm256_loadu_ps(y + i);
+    const __m256 x1 = XScalar ? vXS : _mm256_loadu_ps(x + i + 8);
+    const __m256 y1 = YScalar ? vYS : _mm256_loadu_ps(y + i + 8);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(x0, y0, _mm256_castsi256_ps(f0)));
+    _mm256_storeu_ps(z + i + 8, _mm256_blendv_ps(x1, y1, _mm256_castsi256_ps(f1)));
+  }
+  for (; i + 8 <= stop; i += 8) {
+    const __m128i b0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cond + i));
+    const __m256i f0 = _mm256_cmpeq_epi32(_mm256_cvtepu8_epi32(b0), vZeroI);
+    const __m256 x0 = XScalar ? vXS : _mm256_loadu_ps(x + i);
+    const __m256 y0 = YScalar ? vYS : _mm256_loadu_ps(y + i);
+    _mm256_storeu_ps(z + i, _mm256_blendv_ps(x0, y0, _mm256_castsi256_ps(f0)));
+  }
+  for (; i < stop; ++i) {
+    z[i] = (cond[i] != 0) ? (XScalar ? xS : x[i]) : (YScalar ? yS : y[i]);
+  }
+}
+#elif defined(__aarch64__)
+static inline float32x4_t fastErfGeluVecNeon(float32x4_t vx, float32x4_t vc0, float32x4_t vc1, float32x4_t vc2) {
+  const uint32x4_t vSignMask = vdupq_n_u32(0x80000000u);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vP = vdupq_n_f32(0.3275911f);
+  const float32x4_t vA1 = vdupq_n_f32(0.254829592f);
+  const float32x4_t vA2 = vdupq_n_f32(-0.284496736f);
+  const float32x4_t vA3 = vdupq_n_f32(1.421413741f);
+  const float32x4_t vA4 = vdupq_n_f32(-1.453152027f);
+  const float32x4_t vA5 = vdupq_n_f32(1.061405429f);
+  const float32x4_t vLog2E = vdupq_n_f32(1.4426950408889634f);
+  const float32x4_t vNegLn2Hi = vdupq_n_f32(-0.693359375f);
+  const float32x4_t vLn2Lo = vdupq_n_f32(0.00021219444005469058f);
+  const float32x4_t vMinZ = vdupq_n_f32(-87.3f);
+  const float32x4_t vE2 = vdupq_n_f32(0.5f);
+  const float32x4_t vE3 = vdupq_n_f32(0.1666666716f);
+  const float32x4_t vE4 = vdupq_n_f32(0.0416666679f);
+  const float32x4_t vE5 = vdupq_n_f32(0.00833333377f);
+  const int32x4_t vBias = vdupq_n_s32(127);
+
+  const float32x4_t vu = vmulq_f32(vx, vc0);
+  const uint32x4_t vSign = vandq_u32(vreinterpretq_u32_f32(vu), vSignMask);
+  const float32x4_t vy = vabsq_f32(vu);
+
+  const float32x4_t vt = vdivq_f32(vOne, vfmaq_f32(vOne, vP, vy));
+  float32x4_t vPoly = vfmaq_f32(vA4, vA5, vt);
+  vPoly = vfmaq_f32(vA3, vPoly, vt);
+  vPoly = vfmaq_f32(vA2, vPoly, vt);
+  vPoly = vfmaq_f32(vA1, vPoly, vt);
+  vPoly = vmulq_f32(vPoly, vt);
+
+  const float32x4_t vz = vnegq_f32(vmulq_f32(vy, vy));
+  const float32x4_t vzClamped = vmaxq_f32(vz, vMinZ);
+  const float32x4_t vKf = vrndnq_f32(vmulq_f32(vzClamped, vLog2E));
+  float32x4_t vr = vfmaq_f32(vzClamped, vKf, vNegLn2Hi);
+  vr = vfmaq_f32(vr, vKf, vLn2Lo);
+  float32x4_t vExpP = vfmaq_f32(vE4, vE5, vr);
+  vExpP = vfmaq_f32(vE3, vExpP, vr);
+  vExpP = vfmaq_f32(vE2, vExpP, vr);
+  vExpP = vfmaq_f32(vOne, vExpP, vr);
+  vExpP = vfmaq_f32(vOne, vExpP, vr);
+  const int32x4_t vKi = vcvtq_s32_f32(vKf);
+  const float32x4_t vScale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vKi, vBias), 23));
+  const float32x4_t vExp = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(vExpP, vScale)),
+                                                           vcgtq_f32(vz, vMinZ)));
+
+  const float32x4_t vErfAbs = vmaxq_f32(vZero, vfmsq_f32(vOne, vPoly, vExp));
+  const float32x4_t vErf = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(vErfAbs), vSign));
+  return vmulq_f32(vmulq_f32(vc2, vx), vaddq_f32(vc1, vErf));
+}
+
+static void fastErfGeluPlainNeon(const float* x, float* z, LongType n, float c0, float c1, float c2) {
+  const float32x4_t vc0 = vdupq_n_f32(c0);
+  const float32x4_t vc1 = vdupq_n_f32(c1);
+  const float32x4_t vc2 = vdupq_n_f32(c2);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    vst1q_f32(z + i, fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2));
+    vst1q_f32(z + i + 4, fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2));
+  }
+  for (; i + 4 <= n; i += 4) {
+    vst1q_f32(z + i, fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2));
+  }
+  for (; i < n; ++i) z[i] = c2 * x[i] * (c1 + std::erff(x[i] * c0));
+}
+
+template <bool WriteAddOut>
+static void fastErfGeluResMaskVecNeon(const float* x, const float* res, const float* mask, float* addOut, float* z,
+                                      LongType n, float c0, float c1, float c2) {
+  const float32x4_t vc0 = vdupq_n_f32(c0);
+  const float32x4_t vc1 = vdupq_n_f32(c1);
+  const float32x4_t vc2 = vdupq_n_f32(c2);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
+    const float32x4_t g1 = fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2);
+    const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
+    const float32x4_t s1 = vaddq_f32(vld1q_f32(res + i + 4), g1);
+    if constexpr (WriteAddOut) {
+      vst1q_f32(addOut + i, s0);
+      vst1q_f32(addOut + i + 4, s1);
+    }
+    vst1q_f32(z + i, vmulq_f32(s0, vld1q_f32(mask + i)));
+    vst1q_f32(z + i + 4, vmulq_f32(s1, vld1q_f32(mask + i + 4)));
+  }
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
+    const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
+    if constexpr (WriteAddOut) vst1q_f32(addOut + i, s0);
+    vst1q_f32(z + i, vmulq_f32(s0, vld1q_f32(mask + i)));
+  }
+  for (; i < n; ++i) {
+    const float sum = res[i] + c2 * x[i] * (c1 + std::erff(x[i] * c0));
+    if constexpr (WriteAddOut) addOut[i] = sum;
+    z[i] = sum * mask[i];
+  }
+}
+
+template <bool WriteAddOut>
+static void fastErfGeluResMaskScalarNeon(const float* x, const float* res, float maskS, float* addOut, float* z,
+                                         LongType n, float c0, float c1, float c2) {
+  const float32x4_t vc0 = vdupq_n_f32(c0);
+  const float32x4_t vc1 = vdupq_n_f32(c1);
+  const float32x4_t vc2 = vdupq_n_f32(c2);
+  const float32x4_t vm = vdupq_n_f32(maskS);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
+    const float32x4_t g1 = fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2);
+    const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
+    const float32x4_t s1 = vaddq_f32(vld1q_f32(res + i + 4), g1);
+    if constexpr (WriteAddOut) {
+      vst1q_f32(addOut + i, s0);
+      vst1q_f32(addOut + i + 4, s1);
+    }
+    vst1q_f32(z + i, vmulq_f32(s0, vm));
+    vst1q_f32(z + i + 4, vmulq_f32(s1, vm));
+  }
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
+    const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
+    if constexpr (WriteAddOut) vst1q_f32(addOut + i, s0);
+    vst1q_f32(z + i, vmulq_f32(s0, vm));
+  }
+  for (; i < n; ++i) {
+    const float sum = res[i] + c2 * x[i] * (c1 + std::erff(x[i] * c0));
+    if constexpr (WriteAddOut) addOut[i] = sum;
+    z[i] = sum * maskS;
+  }
+}
+
+template <bool XScalar, bool YScalar>
+static void fastWhereRangeNeon(const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z,
+                               LongType start, LongType stop) {
+  const uint32x4_t vZero = vdupq_n_u32(0);
+  const float32x4_t vXS = vdupq_n_f32(xS);
+  const float32x4_t vYS = vdupq_n_f32(yS);
+  LongType i = start;
+  for (; i + 8 <= stop; i += 8) {
+    const uint16x8_t u16 = vmovl_u8(vld1_u8(cond + i));
+    const uint32x4_t m0 = vtstq_u32(vmovl_u16(vget_low_u16(u16)), vdupq_n_u32(0xFFu));
+    const uint32x4_t m1 = vtstq_u32(vmovl_u16(vget_high_u16(u16)), vdupq_n_u32(0xFFu));
+    (void)vZero;
+    const float32x4_t x0 = XScalar ? vXS : vld1q_f32(x + i);
+    const float32x4_t y0 = YScalar ? vYS : vld1q_f32(y + i);
+    const float32x4_t x1 = XScalar ? vXS : vld1q_f32(x + i + 4);
+    const float32x4_t y1 = YScalar ? vYS : vld1q_f32(y + i + 4);
+    vst1q_f32(z + i, vbslq_f32(m0, x0, y0));
+    vst1q_f32(z + i + 4, vbslq_f32(m1, x1, y1));
+  }
+  for (; i < stop; ++i) {
+    z[i] = (cond[i] != 0) ? (XScalar ? xS : x[i]) : (YScalar ? yS : y[i]);
+  }
+}
+#endif
+
+static void runFastErfGeluF32(const float* x, const float* res, const float* mask, float* addOut, float* z,
+                              LongType zLen, float c0, float c1, float c2, bool hasResMask, FastBinMode maskMode,
+                              LongType mid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto runPlainSlice = [&](LongType s0, LongType s1) {
+    const LongType len = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastErfGeluPlainAvx2Fma(x + s0, z + s0, len, c0, c1, c2);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastErfGeluPlainNeon(x + s0, z + s0, len, c0, c1, c2);
+    return;
+#endif
+    for (LongType i = s0; i < s1; ++i) z[i] = c2 * x[i] * (c1 + std::erff(x[i] * c0));
+  };
+
+  if (!hasResMask) {
+    if (zLen >= 8192) {
+      const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+      const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, zLen / 4096)));
+      if (nTasks >= 2) {
+        struct GeluCtx {
+          decltype(runPlainSlice)* fn;
+          LongType zLen;
+          int nTasks;
+        } ctx{&runPlainSlice, zLen, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<GeluCtx*>(vctx);
+          const LongType p0 =
+              (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
+          const LongType p1 = (tid + 1 == c->nTasks)
+                                  ? c->zLen
+                                  : (((static_cast<LongType>(tid + 1) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
+          if (p0 < p1) (*(c->fn))(p0, p1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    }
+    runPlainSlice(0, zLen);
+    return;
+  }
+
+  const bool writeAdd = (addOut != nullptr);
+  auto runResMaskVec = [&](const float* xp, const float* rp, const float* mp, float* ap, float* zp, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      if (writeAdd) fastErfGeluResMaskVecAvx2Fma<true>(xp, rp, mp, ap, zp, len, c0, c1, c2);
+      else fastErfGeluResMaskVecAvx2Fma<false>(xp, rp, mp, ap, zp, len, c0, c1, c2);
+      return;
+    }
+#elif defined(__aarch64__)
+    if (writeAdd) fastErfGeluResMaskVecNeon<true>(xp, rp, mp, ap, zp, len, c0, c1, c2);
+    else fastErfGeluResMaskVecNeon<false>(xp, rp, mp, ap, zp, len, c0, c1, c2);
+    return;
+#endif
+    for (LongType i = 0; i < len; ++i) {
+      const float sum = rp[i] + c2 * xp[i] * (c1 + std::erff(xp[i] * c0));
+      if (writeAdd) ap[i] = sum;
+      zp[i] = sum * mp[i];
+    }
+  };
+  auto runResMaskScalar = [&](const float* xp, const float* rp, float mS, float* ap, float* zp, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      if (writeAdd) fastErfGeluResMaskScalarAvx2Fma<true>(xp, rp, mS, ap, zp, len, c0, c1, c2);
+      else fastErfGeluResMaskScalarAvx2Fma<false>(xp, rp, mS, ap, zp, len, c0, c1, c2);
+      return;
+    }
+#elif defined(__aarch64__)
+    if (writeAdd) fastErfGeluResMaskScalarNeon<true>(xp, rp, mS, ap, zp, len, c0, c1, c2);
+    else fastErfGeluResMaskScalarNeon<false>(xp, rp, mS, ap, zp, len, c0, c1, c2);
+    return;
+#endif
+    for (LongType i = 0; i < len; ++i) {
+      const float sum = rp[i] + c2 * xp[i] * (c1 + std::erff(xp[i] * c0));
+      if (writeAdd) ap[i] = sum;
+      zp[i] = sum * mS;
+    }
+  };
+
+  if (maskMode == FastBinMode::FLAT || maskMode == FastBinMode::SCALAR_B) {
+    const bool scalarMask = (maskMode == FastBinMode::SCALAR_B);
+    const float mS = scalarMask ? mask[0] : 1.0f;
+    auto runFlatSlice = [&](LongType s0, LongType s1) {
+      const LongType len = s1 - s0;
+      float* ap = writeAdd ? (addOut + s0) : nullptr;
+      if (scalarMask) runResMaskScalar(x + s0, res + s0, mS, ap, z + s0, len);
+      else runResMaskVec(x + s0, res + s0, mask + s0, ap, z + s0, len);
+    };
+    if (zLen >= 8192) {
+      const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+      const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, zLen / 4096)));
+      if (nTasks >= 2) {
+        struct FlatCtx {
+          decltype(runFlatSlice)* fn;
+          LongType zLen;
+          int nTasks;
+        } ctx{&runFlatSlice, zLen, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<FlatCtx*>(vctx);
+          const LongType p0 =
+              (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
+          const LongType p1 = (tid + 1 == c->nTasks)
+                                  ? c->zLen
+                                  : (((static_cast<LongType>(tid + 1) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
+          if (p0 < p1) (*(c->fn))(p0, p1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    }
+    runFlatSlice(0, zLen);
+    return;
+  }
+
+  const LongType numRows = zLen / inner;
+  auto runRows = [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      float* ap = writeAdd ? (addOut + off) : nullptr;
+      if (maskMode == FastBinMode::ROW_CONST_B) {
+        runResMaskScalar(x + off, res + off, mask[r % mid], ap, z + off, inner);
+      } else {
+        runResMaskVec(x + off, res + off, mask, ap, z + off, inner);
+      }
+    }
+  };
+  if (numRows >= 2 && zLen >= 8192) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::min<LongType>(numRows, std::max<LongType>(1, zLen / 4096))));
+    if (nTasks >= 2) {
+      struct RowCtx {
+        decltype(runRows)* fn;
+        LongType numRows;
+        int nTasks;
+      } ctx{&runRows, numRows, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<RowCtx*>(vctx);
+        const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->nTasks;
+        const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->nTasks;
+        if (r0 < r1) (*(c->fn))(r0, r1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  runRows(0, numRows);
+}
+
+static void runFastWhereF32(const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z,
+                            LongType len, bool xScalar, bool yScalar) {
+  if (len <= 0) return;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#endif
+  auto runRange = [&](LongType s, LongType e) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2 && (e - s) >= 8) {
+      if (!xScalar && !yScalar) fastWhereRangeAvx2<false, false>(cond, x, y, xS, yS, z, s, e);
+      else if (xScalar && !yScalar) fastWhereRangeAvx2<true, false>(cond, x, y, xS, yS, z, s, e);
+      else if (!xScalar && yScalar) fastWhereRangeAvx2<false, true>(cond, x, y, xS, yS, z, s, e);
+      else fastWhereRangeAvx2<true, true>(cond, x, y, xS, yS, z, s, e);
+      return;
+    }
+#elif defined(__aarch64__)
+    if ((e - s) >= 8) {
+      if (!xScalar && !yScalar) fastWhereRangeNeon<false, false>(cond, x, y, xS, yS, z, s, e);
+      else if (xScalar && !yScalar) fastWhereRangeNeon<true, false>(cond, x, y, xS, yS, z, s, e);
+      else if (!xScalar && yScalar) fastWhereRangeNeon<false, true>(cond, x, y, xS, yS, z, s, e);
+      else fastWhereRangeNeon<true, true>(cond, x, y, xS, yS, z, s, e);
+      return;
+    }
+#endif
+    for (LongType i = s; i < e; ++i) {
+      z[i] = (cond[i] != 0) ? (xScalar ? xS : x[i]) : (yScalar ? yS : y[i]);
+    }
+  };
+  if (len >= 32768) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, len / 16384)));
+    if (nTasks >= 2) {
+      struct WhereCtx {
+        decltype(runRange)* fn;
+        LongType len;
+        int nTasks;
+      } ctx{&runRange, len, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<WhereCtx*>(vctx);
+        const LongType p0 =
+            (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->len) / c->nTasks) & ~static_cast<LongType>(15));
+        const LongType p1 = (tid + 1 == c->nTasks)
+                                ? c->len
+                                : (((static_cast<LongType>(tid + 1) * c->len) / c->nTasks) & ~static_cast<LongType>(15));
+        if (p0 < p1) (*(c->fn))(p0, p1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  runRange(0, len);
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -5851,8 +6406,223 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       }
     }
 
-    // Direct AVX2/NEON fast path for single-slot compiled FP32 binary (add/subtract/multiply)
-    // and unary (relu/leakyrelu) ops: avoids rangeShapeTableBytes allocation & strided JIT decoding.
+    // Fused AVX2+FMA / ARM64 NEON exact Erf-GELU fast path:
+    //   5-op: mul|div(x, c0) -> erf -> add(., c1) -> mul(x, .) -> mul(., c2)  (Piper DDSConv GELU)
+    //   7-op: ... -> add(res, .) -> mul(., mask)                              (Piper DDSConv residual+mask)
+    if (!step.native && (step.last - step.first + 1 == 5 || step.last - step.first + 1 == 7) &&
+        slots != nullptr && outputSlots != nullptr) {
+      const int stepLen = step.last - step.first + 1;
+      bool shapeOk = true;
+      for (int s = step.first; s <= step.last; ++s) {
+        const auto& sl = slots[s];
+        if (isSlotFrozenValid(s) || sl.hasDynamicOutputSize() || sl.wiring.numOutputs != 1 ||
+            sl.wiring.inputSourceIndices == nullptr || sl.wiring.outputSlotIndices == nullptr ||
+            sl.args.numIArgs != 0 || sl.args.numTArgs != 0 || sl.args.numDArgs != 0) {
+          shapeOk = false;
+          break;
+        }
+      }
+      if (shapeOk) {
+        auto readScalarF32 = [&](int srcIdx, float& outVal) -> bool {
+          NDArray* arr = planSourceArray(srcIdx, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+          if (arr == nullptr || arr->dataType() != DataType::FLOAT32 || arr->lengthOf() != 1 ||
+              arr->buffer() == nullptr || arr->hasPaddedBuffer()) {
+            return false;
+          }
+          outVal = static_cast<const float*>(arr->bufferWithOffset(0))[0];
+          return true;
+        };
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        const NativeSlot& s2 = slots[step.first + 2];
+        const NativeSlot& s3 = slots[step.first + 3];
+        const NativeSlot& s4 = slots[step.first + 4];
+        const int s0Out = s0.wiring.outputSlotIndices[0];
+        const int s1Out = s1.wiring.outputSlotIndices[0];
+        const int s2Out = s2.wiring.outputSlotIndices[0];
+        const int s3Out = s3.wiring.outputSlotIndices[0];
+        const int s4Out = s4.wiring.outputSlotIndices[0];
+        if (s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 && s1.ident.opName == "erf" &&
+            s1.wiring.inputSourceIndices[0] == s0Out && s2.wiring.numInputs == 2 && s2.ident.opName == "add" &&
+            s3.wiring.numInputs == 2 && s3.ident.opName == "multiply" &&
+            s4.wiring.numInputs == 2 && s4.ident.opName == "multiply") {
+          int xSrc = -1;
+          float c0 = 0.0f;
+          bool s0Ok = false;
+          if (s0.ident.opName == "multiply") {
+            if (readScalarF32(s0.wiring.inputSourceIndices[1], c0)) {
+              xSrc = s0.wiring.inputSourceIndices[0];
+              s0Ok = true;
+            } else if (readScalarF32(s0.wiring.inputSourceIndices[0], c0)) {
+              xSrc = s0.wiring.inputSourceIndices[1];
+              s0Ok = true;
+            }
+          } else if (s0.ident.opName == "divide" || s0.ident.opName == "realdiv") {
+            float denom = 0.0f;
+            if (readScalarF32(s0.wiring.inputSourceIndices[1], denom) && denom != 0.0f) {
+              xSrc = s0.wiring.inputSourceIndices[0];
+              c0 = 1.0f / denom;
+              s0Ok = true;
+            }
+          }
+          float c1 = 0.0f;
+          bool s2Ok = false;
+          if (s0Ok) {
+            if (s2.wiring.inputSourceIndices[0] == s1Out && readScalarF32(s2.wiring.inputSourceIndices[1], c1)) {
+              s2Ok = true;
+            } else if (s2.wiring.inputSourceIndices[1] == s1Out && readScalarF32(s2.wiring.inputSourceIndices[0], c1)) {
+              s2Ok = true;
+            }
+          }
+          float c2 = 0.0f;
+          bool s34Ok = false;
+          if (s2Ok) {
+            const int s3a = s3.wiring.inputSourceIndices[0];
+            const int s3b = s3.wiring.inputSourceIndices[1];
+            const int s4a = s4.wiring.inputSourceIndices[0];
+            const int s4b = s4.wiring.inputSourceIndices[1];
+            // Form A: mul(x, addOut) -> mul(., c2)
+            if ((s3a == xSrc && s3b == s2Out) || (s3a == s2Out && s3b == xSrc)) {
+              if (s4a == s3Out && readScalarF32(s4b, c2)) s34Ok = true;
+              else if (s4b == s3Out && readScalarF32(s4a, c2)) s34Ok = true;
+            } else if (s3a == s2Out && readScalarF32(s3b, c2)) {
+              // Form B: mul(addOut, c2) -> mul(x, .)
+              if ((s4a == xSrc && s4b == s3Out) || (s4a == s3Out && s4b == xSrc)) s34Ok = true;
+            } else if (s3b == s2Out && readScalarF32(s3a, c2)) {
+              if ((s4a == xSrc && s4b == s3Out) || (s4a == s3Out && s4b == xSrc)) s34Ok = true;
+            }
+          }
+          if (s34Ok && s0Out >= 0 && s0Out < totalOutputSlots && s1Out >= 0 && s1Out < totalOutputSlots &&
+              s2Out >= 0 && s2Out < totalOutputSlots && s3Out >= 0 && s3Out < totalOutputSlots &&
+              s4Out >= 0 && s4Out < totalOutputSlots) {
+            bool tailOk = true;
+            int resSrc = -1;
+            int maskSrc = -1;
+            int finalOut = s4Out;
+            int s5Out = -1;
+            if (stepLen == 7) {
+              const NativeSlot& s5 = slots[step.first + 5];
+              const NativeSlot& s6 = slots[step.first + 6];
+              s5Out = s5.wiring.outputSlotIndices[0];
+              finalOut = s6.wiring.outputSlotIndices[0];
+              tailOk = (s5.wiring.numInputs == 2 && s5.ident.opName == "add" &&
+                        s6.wiring.numInputs == 2 && s6.ident.opName == "multiply" &&
+                        s5Out >= 0 && s5Out < totalOutputSlots && finalOut >= 0 && finalOut < totalOutputSlots);
+              if (tailOk) {
+                if (s5.wiring.inputSourceIndices[0] == s4Out) resSrc = s5.wiring.inputSourceIndices[1];
+                else if (s5.wiring.inputSourceIndices[1] == s4Out) resSrc = s5.wiring.inputSourceIndices[0];
+                else tailOk = false;
+              }
+              if (tailOk) {
+                if (s6.wiring.inputSourceIndices[0] == s5Out) maskSrc = s6.wiring.inputSourceIndices[1];
+                else if (s6.wiring.inputSourceIndices[1] == s5Out) maskSrc = s6.wiring.inputSourceIndices[0];
+                else tailOk = false;
+              }
+            }
+            if (tailOk) {
+              ensurePlanSlotUseCount();
+              const bool needAddOut = (stepLen == 7 && planSlotUseCount[static_cast<size_t>(s5Out)] > 1);
+              const bool intermediatesDead =
+                  planSlotUseCount[static_cast<size_t>(s0Out)] == 1 &&
+                  planSlotUseCount[static_cast<size_t>(s1Out)] == 1 &&
+                  planSlotUseCount[static_cast<size_t>(s2Out)] == 1 &&
+                  planSlotUseCount[static_cast<size_t>(s3Out)] == 1 &&
+                  (stepLen == 5 || planSlotUseCount[static_cast<size_t>(s4Out)] == 1);
+              NDArray* zArr = outputSlots[finalOut];
+              NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+              if (intermediatesDead && zArr != nullptr && xArr != nullptr &&
+                  zArr->dataType() == DataType::FLOAT32 && xArr->dataType() == DataType::FLOAT32 &&
+                  tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && !xArr->hasPaddedBuffer() &&
+                  zArr->lengthOf() > 0 && xArr->isSameShape(zArr) &&
+                  zArr->buffer() != nullptr && xArr->buffer() != nullptr) {
+                const bool xDenseC = tritonCpuIsDenseC(xArr);
+                bool arraysOk = xDenseC
+                                    ? (zArr->dataBuffer() != xArr->dataBuffer() ||
+                                       zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))
+                                    : (zArr->dataBuffer() != xArr->dataBuffer() && xArr->rankOf() >= 0 &&
+                                       xArr->rankOf() <= SD_MAX_RANK);
+                NDArray* resArr = nullptr;
+                NDArray* maskArr = nullptr;
+                NDArray* addOutArr = nullptr;
+                FastBinMode maskMode = FastBinMode::FLAT;
+                LongType mid = 1;
+                LongType inner = zArr->lengthOf();
+                if (arraysOk && stepLen == 7) {
+                  resArr = planSourceArray(resSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  maskArr = planSourceArray(maskSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  arraysOk = (resArr != nullptr && maskArr != nullptr &&
+                              resArr->dataType() == DataType::FLOAT32 && maskArr->dataType() == DataType::FLOAT32 &&
+                              tritonCpuIsDenseC(resArr) && tritonCpuIsDenseC(maskArr) &&
+                              !resArr->hasPaddedBuffer() && !maskArr->hasPaddedBuffer() &&
+                              resArr->isSameShape(zArr) && resArr->buffer() != nullptr && maskArr->buffer() != nullptr);
+                  if (arraysOk && needAddOut) {
+                    addOutArr = outputSlots[s5Out];
+                    arraysOk = (addOutArr != nullptr && addOutArr->dataType() == DataType::FLOAT32 &&
+                                tritonCpuIsDenseC(addOutArr) && !addOutArr->hasPaddedBuffer() &&
+                                addOutArr->isSameShape(zArr) && addOutArr->buffer() != nullptr &&
+                                addOutArr->dataBuffer() != zArr->dataBuffer() &&
+                                addOutArr->dataBuffer() != xArr->dataBuffer() &&
+                                addOutArr->dataBuffer() != resArr->dataBuffer() &&
+                                addOutArr->dataBuffer() != maskArr->dataBuffer());
+                  }
+                  if (arraysOk) {
+                    if (maskArr->isSameShape(zArr)) {
+                      maskMode = FastBinMode::FLAT;
+                    } else if (!matchFastBroadcastSmallToFull(maskArr, zArr, /*smallIsB=*/true, maskMode, mid, inner)) {
+                      arraysOk = false;
+                    }
+                  }
+                  if (arraysOk) {
+                    if (!xDenseC) {
+                      arraysOk = (zArr->dataBuffer() != resArr->dataBuffer() &&
+                                  zArr->dataBuffer() != maskArr->dataBuffer());
+                    } else {
+                      arraysOk = (zArr->dataBuffer() != resArr->dataBuffer() ||
+                                  zArr->bufferWithOffset(0) == resArr->bufferWithOffset(0)) &&
+                                 (zArr->dataBuffer() != maskArr->dataBuffer() ||
+                                  (maskMode == FastBinMode::FLAT &&
+                                   zArr->bufferWithOffset(0) == maskArr->bufferWithOffset(0)));
+                    }
+                  }
+                }
+                if (arraysOk) {
+                  float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                  const float* xPtr = nullptr;
+                  if (xDenseC) {
+                    xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+                  } else {
+                    tritonCpuCopyStridedToDenseF32(xArr, zPtr);
+                    xPtr = zPtr;
+                  }
+                  const float* resPtr = (stepLen == 7) ? static_cast<const float*>(resArr->bufferWithOffset(0)) : nullptr;
+                  const float* maskPtr =
+                      (stepLen == 7) ? static_cast<const float*>(maskArr->bufferWithOffset(0)) : nullptr;
+                  float* addOutPtr =
+                      (addOutArr != nullptr) ? static_cast<float*>(addOutArr->bufferWithOffset(0)) : nullptr;
+                  runFastErfGeluF32(xPtr, resPtr, maskPtr, addOutPtr, zPtr, zArr->lengthOf(), c0, c1, c2, stepLen == 7,
+                                    maskMode, mid, inner);
+                  if (recordProfile) {
+                    const double us =
+                        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                    totalCompiledUs += us;
+                    const std::string label = (stepLen == 7) ? "fused:fast_erf_gelu_add_mul" : "fused:fast_erf_gelu";
+                    auto& agg = opAgg[label];
+                    agg.totalUs += us;
+                    if (us > agg.maxUs) agg.maxUs = us;
+                    ++agg.count;
+                    topSteps.push_back({label, step.first, step.last, us});
+                  }
+                  continue;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Direct AVX2/NEON fast path for single-slot compiled binary (add/subtract/multiply),
+    // Where(cond_bool, x, y), and unary ops: avoids rangeShapeTableBytes allocation & strided JIT decoding.
     if (!step.native && step.first == step.last && slots != nullptr && outputSlots != nullptr &&
         !isSlotFrozenValid(step.first)) {
       const NativeSlot& s0 = slots[step.first];
@@ -5861,6 +6631,72 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       if (w0.numOutputs == 1 && w0.inputSourceIndices != nullptr && w0.outputSlotIndices != nullptr) {
         const int outSlot = w0.outputSlotIndices[0];
         NDArray* zArr = (outSlot >= 0 && outSlot < totalOutputSlots) ? outputSlots[outSlot] : nullptr;
+        if (zArr != nullptr && tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() &&
+            zArr->lengthOf() > 0 && zArr->buffer() != nullptr && w0.numInputs == 3 &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            (opName == "Where" || opName == "where")) {
+          const DataType dt = zArr->dataType();
+          if (dt == DataType::FLOAT32 || dt == DataType::INT64 || dt == DataType::INT32) {
+            NDArray* condArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                               outputSlots, totalOutputSlots);
+            NDArray* xArr = planSourceArray(w0.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* yArr = planSourceArray(w0.inputSourceIndices[2], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (condArr != nullptr && xArr != nullptr && yArr != nullptr &&
+                condArr->dataType() == DataType::BOOL && xArr->dataType() == dt && yArr->dataType() == dt &&
+                tritonCpuIsDenseC(condArr) && tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(yArr) &&
+                !condArr->hasPaddedBuffer() && !xArr->hasPaddedBuffer() && !yArr->hasPaddedBuffer() &&
+                condArr->buffer() != nullptr && xArr->buffer() != nullptr && yArr->buffer() != nullptr &&
+                condArr->isSameShape(zArr) && zArr->dataBuffer() != condArr->dataBuffer()) {
+              const bool xSame = xArr->isSameShape(zArr);
+              const bool xScalar = !xSame && xArr->lengthOf() == 1 && xArr->rankOf() <= zArr->rankOf();
+              const bool ySame = yArr->isSameShape(zArr);
+              const bool yScalar = !ySame && yArr->lengthOf() == 1 && yArr->rankOf() <= zArr->rankOf();
+              const bool aliasOk =
+                  (zArr->dataBuffer() != xArr->dataBuffer() ||
+                   (xSame && zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) &&
+                  (zArr->dataBuffer() != yArr->dataBuffer() ||
+                   (ySame && zArr->bufferWithOffset(0) == yArr->bufferWithOffset(0)));
+              if ((xSame || xScalar) && (ySame || yScalar) && aliasOk) {
+                const auto* cp = static_cast<const uint8_t*>(condArr->bufferWithOffset(0));
+                const LongType len = zArr->lengthOf();
+                if (dt == DataType::FLOAT32) {
+                  const auto* xp = static_cast<const float*>(xArr->bufferWithOffset(0));
+                  const auto* yp = static_cast<const float*>(yArr->bufferWithOffset(0));
+                  auto* zp = static_cast<float*>(zArr->bufferWithOffset(0));
+                  runFastWhereF32(cp, xp, yp, xScalar ? xp[0] : 0.0f, yScalar ? yp[0] : 0.0f, zp, len, xScalar, yScalar);
+                } else if (dt == DataType::INT64) {
+                  const auto* xp = static_cast<const int64_t*>(xArr->bufferWithOffset(0));
+                  const auto* yp = static_cast<const int64_t*>(yArr->bufferWithOffset(0));
+                  auto* zp = static_cast<int64_t*>(zArr->bufferWithOffset(0));
+                  const int64_t xs = xScalar ? xp[0] : 0;
+                  const int64_t ys = yScalar ? yp[0] : 0;
+                  for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+                } else {
+                  const auto* xp = static_cast<const int32_t*>(xArr->bufferWithOffset(0));
+                  const auto* yp = static_cast<const int32_t*>(yArr->bufferWithOffset(0));
+                  auto* zp = static_cast<int32_t*>(zArr->bufferWithOffset(0));
+                  const int32_t xs = xScalar ? xp[0] : 0;
+                  const int32_t ys = yScalar ? yp[0] : 0;
+                  for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+                }
+                if (recordProfile) {
+                  const double us =
+                      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                  totalCompiledUs += us;
+                  const std::string label = "fused:fast_where";
+                  auto& agg = opAgg[label];
+                  agg.totalUs += us;
+                  if (us > agg.maxUs) agg.maxUs = us;
+                  ++agg.count;
+                  topSteps.push_back({label, step.first, step.last, us});
+                }
+                continue;
+              }
+            }
+          }
+        }
         if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
             zArr->lengthOf() > 0 && zArr->buffer() != nullptr) {
           if (w0.numInputs == 2 && (opName == "add" || opName == "subtract" || opName == "multiply")) {
