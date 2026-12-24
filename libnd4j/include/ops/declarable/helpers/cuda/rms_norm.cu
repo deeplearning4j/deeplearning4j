@@ -148,15 +148,19 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     }
 }
 
-// Bit-exact 0-barrier 1-warp-per-row kernel for dense-C RMS normalization when
-// cols <= 256 and dims.y == 256 (matching rmsNormRowBlock() / device::blockReduceSum
+// Bit-exact 0-barrier 1-warp-per-row kernel for dense-C or 2-level strided RMS
+// normalization (e.g. Qwen3.6 GDN Q/K views [1, L, 16, 128] sliced from [1, L, 10240])
+// when cols <= 256 and dims.y == 256 (matching rmsNormRowBlock() / device::blockReduceSum
 // raw bits). Each warp processes one full row using MAX_SLICES coalesced 32-lane
 // slices, holds gamma in registers across the warp's grid-stride loop, and folds
 // the slice sums in the exact 8-warp tree order of device::blockReduceSum with
 // zero shared memory and zero __syncthreads() barriers.
 template <typename T, typename G, typename Z, int MAX_SLICES>
 SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z* z,
-                                         LongType gs, LongType rows, LongType cols, double epsilon) {
+                                         LongType gs, LongType rows, LongType cols,
+                                         LongType xInnerRows, LongType xOuterStride, bool xDense,
+                                         LongType zInnerRows, LongType zOuterStride, bool zDense,
+                                         double epsilon) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
     const int lane = static_cast<int>(threadIdx.x & 31u);
     const unsigned int warpInBlock = threadIdx.x >> 5;
@@ -172,8 +176,14 @@ SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z*
     }
 
     for (LongType row = globalWarp; row < rows; row += totalWarps) {
-        const T* xRow = x + row * cols;
-        Z* zRow = z + row * cols;
+        const LongType xOff = xDense
+            ? (row * cols)
+            : ((row / xInnerRows) * xOuterStride + (row % xInnerRows) * cols);
+        const LongType zOff = zDense
+            ? (row * cols)
+            : ((row / zInnerRows) * zOuterStride + (row % zInnerRows) * cols);
+        const T* xRow = x + xOff;
+        Z* zRow = z + zOff;
         AccT v[MAX_SLICES];
         AccT w[MAX_SLICES];
 #pragma unroll
@@ -203,6 +213,43 @@ SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z*
     }
 }
 
+static bool rmsDetect2LevelStrided(NDArray* arr, LongType rows, LongType cols, bool denseC,
+                                   LongType& innerRowsOut, LongType& outerStrideOut, bool& denseOut) {
+    if (denseC) {
+        innerRowsOut = rows;
+        outerStrideOut = rows * cols;
+        denseOut = true;
+        return true;
+    }
+    const int r = arr->rankOf();
+    if (r < 2 || arr->strideAt(-1) != 1) return false;
+    LongType expected = cols;
+    LongType inner = 1;
+    int splitDim = r - 2;
+    while (splitDim >= 0 && (arr->sizeAt(splitDim) == 1 || arr->strideAt(splitDim) == expected)) {
+        inner *= arr->sizeAt(splitDim);
+        expected *= arr->sizeAt(splitDim);
+        --splitDim;
+    }
+    if (splitDim < 0) {
+        innerRowsOut = rows;
+        outerStrideOut = rows * cols;
+        denseOut = true;
+        return true;
+    }
+    const LongType outerS = arr->strideAt(splitDim);
+    if (outerS <= 0 || inner <= 0) return false;
+    LongType expOuter = outerS * arr->sizeAt(splitDim);
+    for (int d = splitDim - 1; d >= 0; --d) {
+        if (arr->sizeAt(d) != 1 && arr->strideAt(d) != expOuter) return false;
+        expOuter *= arr->sizeAt(d);
+    }
+    innerRowsOut = inner;
+    outerStrideOut = outerS;
+    denseOut = false;
+    return true;
+}
+
 template <typename T, typename G, typename Z = T>
 static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output,
                           NDArray* skip, NDArray* bias, NDArray* hidden, double epsilon) {
@@ -212,8 +259,13 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
     const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
     auto* stream = context->getCudaStream();
+    LongType xInnerRows = rows, xOuterStride = rows * cols;
+    LongType zInnerRows = rows, zOuterStride = rows * cols;
+    bool xDenseEff = xDenseC, zDenseEff = zDenseC;
     if (skip == nullptr && bias == nullptr && hidden == nullptr &&
-        xDenseC && zDenseC && dims.y == 256 && cols > 0 && cols <= 256) {
+        dims.y == 256 && cols > 0 && cols <= 256 &&
+        rmsDetect2LevelStrided(input, rows, cols, xDenseC, xInnerRows, xOuterStride, xDenseEff) &&
+        rmsDetect2LevelStrided(output, rows, cols, zDenseC, zInnerRows, zOuterStride, zDenseEff)) {
         const unsigned int warpsPerBlock = (rows <= 128) ? 1u : 8u;
         const unsigned int threads = warpsPerBlock * 32u;
         const unsigned int neededBlocks =
@@ -225,10 +277,12 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         const LongType gs = gamma != nullptr ? gamma->strideAt(0) : 1;
         if (cols <= 128) {
             rmsNormWarpBitExactKernel<T, G, Z, 4><<<blocks, threads, 0, *stream>>>(
-                xPtr, gPtr, zPtr, gs, rows, cols, epsilon);
+                xPtr, gPtr, zPtr, gs, rows, cols,
+                xInnerRows, xOuterStride, xDenseEff, zInnerRows, zOuterStride, zDenseEff, epsilon);
         } else {
             rmsNormWarpBitExactKernel<T, G, Z, 8><<<blocks, threads, 0, *stream>>>(
-                xPtr, gPtr, zPtr, gs, rows, cols, epsilon);
+                xPtr, gPtr, zPtr, gs, rows, cols,
+                xInnerRows, xOuterStride, xDenseEff, zInnerRows, zOuterStride, zDenseEff, epsilon);
         }
         if (!DebugHelper::streamIsBeingCaptured(stream)) {
             DebugHelper::checkGlobalErrorCode("rmsNormWarpBitExactKernel failed");

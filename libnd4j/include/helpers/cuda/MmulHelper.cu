@@ -482,6 +482,121 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
   }
 }
 
+// Bit-exact narrow-N 16x16x64 tiled serial-FMA kernel for tall-skinny matrices
+// (e.g. M=256..1024, N=48, K=5120 in Qwen3.6 in_proj_a/in_proj_b). Splits N into
+// 16-col tiles and M into 16-row tiles (48..192 CTAs on 48 SMs instead of 8..32),
+// loads aTile and bTile simultaneously in one uint4 __ldg wave per 64-K step
+// (2x fewer __syncthreads), and accumulates k = 0..K-1 in exact matmulFma order.
+template <typename X, typename Y, typename Z>
+static SD_KERNEL __launch_bounds__(256, 4) void serialGemmTiled2DNarrowKernel(
+    const X* __restrict__ x, const Y* __restrict__ y, Z* __restrict__ z,
+    SerialTileLayout layout, double alpha, double beta) {
+  using AccT = typename simdOps::AggregateType<Z>::type;
+  constexpr int kTileM = 16;
+  constexpr int kTileN = 16;
+  constexpr int kTileK = 64;
+  constexpr int kStride = 17;  // 16 + 1 bank-conflict-free padding (2 * 64 * 17 * 4 = 8704B <= 16896B)
+  extern __shared__ unsigned char sharedStorage[];
+  auto* aTile = reinterpret_cast<AccT*>(sharedStorage);
+  AccT* bTile = aTile + kTileK * kStride;
+  const LongType nTiles = (layout.n - 1) / kTileN + 1;
+  const LongType mTiles = (layout.m - 1) / kTileM + 1;
+  const LongType tiles = mTiles * nTiles;
+  const int tid = threadIdx.x;
+  const int ty = tid >> 4;
+  const int tx = tid & 15;
+  const int halfRow = (tid & 127) >> 3;  // 0..15
+  const int halfK0  = (tid & 7) << 3;    // 0, 8, ..., 56
+
+  for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const LongType firstRow = (tile / nTiles) * kTileM;
+    const LongType firstCol = (tile % nTiles) * kTileN;
+    AccT sum = static_cast<AccT>(0);
+    for (LongType firstK = 0; firstK < layout.k;) {
+      const int activeK = static_cast<int>(layout.k - firstK < kTileK ? layout.k - firstK : kTileK);
+      if constexpr ((std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) &&
+                    (std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) &&
+                    std::is_same<AccT, float>::value) {
+        if (activeK == kTileK) {
+          if (tid < 128) {
+            if (firstRow + halfRow < layout.m) {
+              const X* xPtr = x + (firstRow + halfRow) * layout.aRow + firstK + halfK0;
+              if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(xPtr));
+                float xv[8];
+                serialUnpack8ToFloat<X>(raw, xv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) aTile[(halfK0 + j) * kStride + halfRow] = xv[j];
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) aTile[(halfK0 + j) * kStride + halfRow] = static_cast<float>(xPtr[j]);
+              }
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) aTile[(halfK0 + j) * kStride + halfRow] = 0.0f;
+            }
+          } else {
+            if (firstCol + halfRow < layout.n) {
+              const Y* yPtr = y + (firstCol + halfRow) * layout.k + firstK + halfK0;
+              if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(yPtr));
+                float yv[8];
+                serialUnpack8ToFloat<Y>(raw, yv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) bTile[(halfK0 + j) * kStride + halfRow] = yv[j];
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) bTile[(halfK0 + j) * kStride + halfRow] = static_cast<float>(yPtr[j]);
+              }
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) bTile[(halfK0 + j) * kStride + halfRow] = 0.0f;
+            }
+          }
+        } else {
+          for (int i = tid; i < kTileM * activeK; i += 256) {
+            const int r = i / activeK, k = i % activeK;
+            aTile[k * kStride + r] = (firstRow + r < layout.m)
+                ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
+          }
+          for (int i = tid; i < kTileN * activeK; i += 256) {
+            const int n = i / activeK, k = i % activeK;
+            bTile[k * kStride + n] = (firstCol + n < layout.n)
+                ? static_cast<float>(y[(firstCol + n) * layout.k + firstK + k]) : 0.0f;
+          }
+        }
+      } else {
+        for (int i = tid; i < kTileM * activeK; i += 256) {
+          const int r = i / activeK, k = i % activeK;
+          aTile[k * kStride + r] = (firstRow + r < layout.m)
+              ? static_cast<AccT>(x[(firstRow + r) * layout.aRow + firstK + k]) : static_cast<AccT>(0);
+        }
+        for (int i = tid; i < kTileN * activeK; i += 256) {
+          const int n = i / activeK, k = i % activeK;
+          bTile[k * kStride + n] = (firstCol + n < layout.n)
+              ? static_cast<AccT>(y[(firstCol + n) * layout.k + firstK + k]) : static_cast<AccT>(0);
+        }
+      }
+      __syncthreads();
+      #pragma unroll 8
+      for (int k = 0; k < activeK; ++k) {
+        sum = ops::helpers::matmulFma(aTile[k * kStride + ty], bTile[k * kStride + tx], sum);
+      }
+      __syncthreads();
+      firstK += activeK;
+    }
+    const LongType row = firstRow + ty;
+    const LongType col = firstCol + tx;
+    if (row < layout.m && col < layout.n) {
+      const LongType offset = row * layout.cRow + col * layout.cCol;
+      AccT result = ops::helpers::matmulMultiply(static_cast<AccT>(alpha), sum);
+      if (beta != 0.0)
+        result = ops::helpers::matmulFma(static_cast<AccT>(beta), static_cast<AccT>(z[offset]), result);
+      z[offset] = static_cast<Z>(result);
+    }
+  }
+}
+
 template <typename X, typename Y, typename Z>
 static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x, NDArray* y, NDArray* z,
                                     SerialTileLayout layout, double alpha, double beta) {
@@ -494,9 +609,10 @@ static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x,
   const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
   const LongType tiles64 = nTiles * ((layout.m - 1) / serialTile2DM + 1);
   if (layout.n <= serialTile2DN && layout.m >= 64 && tiles64 < 48) {
-    const LongType tiles32 = nTiles * ((layout.m - 1) / 32 + 1);
-    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles32));
-    serialGemmTiled2DKernel<X, Y, Z, 32><<<blocks, dims.y, dims.z, *stream>>>(a, b, c, layout, alpha, beta);
+    const LongType narrowNTiles = (layout.n - 1) / 16 + 1;
+    const LongType narrowTiles = narrowNTiles * ((layout.m - 1) / 16 + 1);
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, narrowTiles));
+    serialGemmTiled2DNarrowKernel<X, Y, Z><<<blocks, dims.y, dims.z, *stream>>>(a, b, c, layout, alpha, beta);
     return;
   }
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles64));
