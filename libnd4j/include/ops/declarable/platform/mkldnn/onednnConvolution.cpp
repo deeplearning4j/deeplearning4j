@@ -2655,9 +2655,27 @@ static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float*
       conv1dDirect4x8Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 8;
     }
-    if (j + 4 <= tw) {
+    const LongType remNeon = tw - j;
+    if (remNeon >= 5) {
+      // Wave 125 CPU: padded 4x8 tail (5..7 cols) in 1 vectorized pass (inTile has >= 7 zero tail floats).
+      alignas(16) float tmp4x8[4 * 8];
+      conv1dDirect4x8Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x8, 8, 0);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(c4 + static_cast<LongType>(r) * cStride + j, tmp4x8 + r * 8,
+                    static_cast<size_t>(remNeon) * sizeof(float));
+      }
+      j = tw;
+    } else if (remNeon == 4) {
       conv1dDirect4x4Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
-      j += 4;
+      j = tw;
+    } else if (remNeon > 0) {
+      alignas(16) float tmp4x4[4 * 4];
+      conv1dDirect4x4Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x4, 4, 0);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(c4 + static_cast<LongType>(r) * cStride + j, tmp4x4 + r * 4,
+                    static_cast<size_t>(remNeon) * sizeof(float));
+      }
+      j = tw;
     }
   } else {
     if (kW == 3) {
@@ -2675,9 +2693,28 @@ static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float*
       conv1dDirect4x8Neon_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 8;
     }
-    if (j + 4 <= tw) {
+    const LongType remNeon = tw - j;
+    if (remNeon >= 5) {
+      alignas(16) float tmp4x8[4 * 8];
+      conv1dDirect4x8Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x8, 8, 0);
+      for (int r = 0; r < 4; ++r) {
+        float* dst = c4 + static_cast<LongType>(r) * cStride + j;
+        const float* src = tmp4x8 + r * 8;
+        for (LongType c = 0; c < remNeon; ++c) dst[c] += src[c];
+      }
+      j = tw;
+    } else if (remNeon == 4) {
       conv1dDirect4x4Neon_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
-      j += 4;
+      j = tw;
+    } else if (remNeon > 0) {
+      alignas(16) float tmp4x4[4 * 4];
+      conv1dDirect4x4Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x4, 4, 0);
+      for (int r = 0; r < 4; ++r) {
+        float* dst = c4 + static_cast<LongType>(r) * cStride + j;
+        const float* src = tmp4x4 + r * 4;
+        for (LongType c = 0; c < remNeon; ++c) dst[c] += src[c];
+      }
+      j = tw;
     }
   }
   for (; j < tw; ++j) {
@@ -2882,9 +2919,29 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 16;
     }
-    if (j + 8 <= tw) {
+    const LongType remAvx = tw - j;
+    if (remAvx >= 9) {
+      // Wave 125 CPU: padded 4x16 tail (9..15 cols, e.g. Kokoro oW=63 -> 24+24+15) in 1 AVX2 pass
+      // instead of 4x8 + 1..7 scalar 4x1 passes (inTile is guaranteed >= 7 zero tail floats past needLen).
+      alignas(32) float tmp4x16[4 * 16];
+      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(c4 + static_cast<LongType>(r) * cStride + j, tmp4x16 + r * 16,
+                    static_cast<size_t>(remAvx) * sizeof(float));
+      }
+      j = tw;
+    } else if (remAvx == 8) {
       conv1dDirect4x8Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
-      j += 8;
+      j = tw;
+    } else if (remAvx > 0) {
+      // Padded 4x8 tail (1..7 cols, e.g. oW=126 -> 5*24+6) in 1 AVX2 pass.
+      alignas(32) float tmp4x8[4 * 8];
+      conv1dDirect4x8Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x8, 8, 0);
+      for (int r = 0; r < 4; ++r) {
+        std::memcpy(c4 + static_cast<LongType>(r) * cStride + j, tmp4x8 + r * 8,
+                    static_cast<size_t>(remAvx) * sizeof(float));
+      }
+      j = tw;
     }
   } else {
     if (kW == 3) {
@@ -2902,9 +2959,28 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       conv1dDirect4x16Avx2Fma_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 16;
     }
-    if (j + 8 <= tw) {
+    const LongType remAvx = tw - j;
+    if (remAvx >= 9) {
+      alignas(32) float tmp4x16[4 * 16];
+      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
+      for (int r = 0; r < 4; ++r) {
+        float* dst = c4 + static_cast<LongType>(r) * cStride + j;
+        const float* src = tmp4x16 + r * 16;
+        for (LongType c = 0; c < remAvx; ++c) dst[c] += src[c];
+      }
+      j = tw;
+    } else if (remAvx == 8) {
       conv1dDirect4x8Avx2Fma_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
-      j += 8;
+      j = tw;
+    } else if (remAvx > 0) {
+      alignas(32) float tmp4x8[4 * 8];
+      conv1dDirect4x8Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x8, 8, 0);
+      for (int r = 0; r < 4; ++r) {
+        float* dst = c4 + static_cast<LongType>(r) * cStride + j;
+        const float* src = tmp4x8 + r * 8;
+        for (LongType c = 0; c < remAvx; ++c) dst[c] += src[c];
+      }
+      j = tw;
     }
   }
   for (; j < tw; ++j) {
@@ -3684,13 +3760,37 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   }
   const bool stridedIm2ColPath =
       !applyInputLeakyRelu && (sW > 1) && isContigOcIcKw && im2colBytes <= 4ULL * 1024ULL * 1024ULL && oW <= 4096;
+#if defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)))
+  const DataBuffer* wBufDirect = w->dataBuffer();
+  const bool wIsConstDirect =
+      (wBufDirect != nullptr &&
+       (wBufDirect->isConstant ||
+        sd::graph::isSealedFrozenConstantBuffer(wBufDirect, wBufDirect->contentGeneration())));
+  const size_t llcBytesRoute = sd::detail::cpuLastLevelCacheBytes();
+  // Wave 125 CPU: Route constant-weight medium-width desktop stride-1 conv1ds (oW in [48, 1024),
+  // e.g. Piper Flow [192,457]->[384,457] k=5, Piper FFN [192,256]<->[768,256] k=3, Kokoro decoder
+  // [1024/1090,63]->[1024,63] k=3 & [512/1090,126]->[512,126] k=3) through Path 2A's ic-blocked
+  // zero-im2col, zero-A/B-pack direct 4x24 AVX2+FMA / 4x16 NEON multi-tap kernel.
+  const bool preferDirectMediumConv1d =
+      !applyInputLeakyRelu && (sW == 1) && !xDenseNwcView && wIsConstDirect &&
+      (llcBytesRoute > 2ULL * 1024ULL * 1024ULL) &&
+#if !defined(__aarch64__)
+      oneDnnConvCpuHasAvx2Fma() &&
+#endif
+      (kW >= 3 && kW <= 15) && (iC >= 16 && iC <= 1280) && (oC >= 64 && oC <= 1024) &&
+      (oW >= 48 && oW < 1024) && (macs >= 2097152ULL) &&
+      oneDnnConvIsDenseContiguousOrPermuted(w);
+#else
+  const bool preferDirectMediumConv1d = false;
+#endif
   const bool preferZeroPackChannelParallel =
-      !applyInputLeakyRelu &&
+      !applyInputLeakyRelu && !preferDirectMediumConv1d &&
       (stridedIm2ColPath ||
        ((sW == 1) && isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
         im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
         (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64)));
   const bool widePath =
+      preferDirectMediumConv1d ||
       (sW == 1 && !xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
   const bool channelParallelPath =
       !applyInputLeakyRelu &&
@@ -4101,7 +4201,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   const bool directSmallShape = (iC <= 64 && oC <= 64 && oW >= 2048);
   const bool directMediumShape =
       (llcBytesDirect > 2ULL * 1024ULL * 1024ULL) && (iC <= 256 && oC <= 256 && oW >= 1024);
-  if ((directSmallShape || directMediumShape) && kW >= 3 && kW <= 15 && oC >= 16 && iC >= 16 &&
+  if ((directSmallShape || directMediumShape || preferDirectMediumConv1d) && kW >= 3 && kW <= 15 && oC >= 16 &&
+      iC >= 16 &&
 #if !defined(__aarch64__)
       oneDnnConvCpuHasAvx2Fma() &&
 #endif
@@ -4112,39 +4213,76 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     const size_t panelElems =
         static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR);
     const size_t llcBytes = llcBytesDirect;
+    const LongType maxSpan = (kW - 1) * dW;
     int nOcTiles = 1;
     int nWTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oW / 64))));
     if (llcBytes > 2ULL * 1024ULL * 1024ULL && maxThreads >= 4 && nPanels >= 8) {
-      const bool preferOcL2Split = (oC >= 128);
-      const int maxOcTiles = preferOcL2Split
-                                 ? std::min(maxThreads, static_cast<int>(oC / 64))
-                                 : std::min(maxThreads, static_cast<int>(nPanels / 4));
-      int bestOc = 1;
-      int bestW = nWTiles;
-      int bestScore = -1;
-      for (int oct = maxOcTiles; oct >= 1; --oct) {
-        const int maxWtByThreads = maxThreads / oct;
-        const int maxWtByWidth = static_cast<int>(std::max<LongType>(1, oW / 192));
-        const int wt = std::min(maxWtByThreads, maxWtByWidth);
-        if (wt < 1) continue;
-        const int tot = oct * wt;
-        const bool evenPanels = (nPanels % oct == 0);
-        // For oC <= 64 (Piper [1,32,*] & [1,64,*]): prefer LOWER oct (1x16) to minimize redundant inTile copies.
-        // For oC >= 128 (Kokoro [1,128,7561] & [1,256,1260], Piper [1,128,3576]): prefer HIGHER oct up to oC/64
-        // (2x8 for oC=128, 4x4 for oC=256 -> ocPerTask=64) so per-worker weights fit inside private 512 KB L2.
-        const int tieBreak = preferOcL2Split ? oct : (maxOcTiles - oct);
-        const int score = tot * 1024 + (evenPanels ? 256 : 0) + tieBreak;
-        if (score > bestScore) {
-          bestScore = score;
-          bestOc = oct;
-          bestW = wt;
+      if (oW < 1024) {
+        // Wave 125 CPU: Medium-width 2D (oC x oW) tiling for oW in [48, 1024).
+        // Maximize active workers, prefer even panel splits, prefer 1-pass L2-resident weights when
+        // X_strip fits in 24 KB L1D, and tie-break by smaller oct (larger wt) to minimize redundant
+        // inTile copies and maximize X_strip reuse across output panels.
+        const int maxOcTiles = std::min(maxThreads, static_cast<int>(nPanels / 4));
+        const int maxWtByWidth = static_cast<int>(std::max<LongType>(1, oW / 60));
+#if defined(__aarch64__)
+        const size_t xStripMinBytes = static_cast<size_t>(iC) * static_cast<size_t>(16 + maxSpan) * sizeof(float);
+#else
+        const size_t xStripMinBytes = static_cast<size_t>(iC) * static_cast<size_t>(24 + maxSpan) * sizeof(float);
+#endif
+        const bool xFitsL1 = (xStripMinBytes <= 24ULL * 1024ULL);
+        int bestOc = 1;
+        int bestW = 1;
+        int bestScore = -1;
+        for (int oct = maxOcTiles; oct >= 1; --oct) {
+          const int maxWtByThreads = maxThreads / oct;
+          const int wt = std::min(maxWtByThreads, maxWtByWidth);
+          if (wt < 1) continue;
+          const int tot = oct * wt;
+          const bool evenPanels = (nPanels % oct == 0);
+          const LongType ocPerT = ((nPanels + oct - 1) / oct) * kConv1dDirect4MR;
+          const size_t wBytesOct =
+              static_cast<size_t>(ocPerT) * static_cast<size_t>(iC) * static_cast<size_t>(kW) * sizeof(float);
+          const bool fits1Pass = xFitsL1 && (wBytesOct <= 256ULL * 1024ULL);
+          const int score = tot * 16384 + (evenPanels ? 2048 : 0) + (fits1Pass ? 1024 : 0) + (maxOcTiles - oct);
+          if (score > bestScore) {
+            bestScore = score;
+            bestOc = oct;
+            bestW = wt;
+          }
         }
+        nOcTiles = bestOc;
+        nWTiles = bestW;
+      } else {
+        const bool preferOcL2Split = (oC >= 128);
+        const int maxOcTiles = preferOcL2Split
+                                   ? std::min(maxThreads, static_cast<int>(oC / 64))
+                                   : std::min(maxThreads, static_cast<int>(nPanels / 4));
+        int bestOc = 1;
+        int bestW = nWTiles;
+        int bestScore = -1;
+        for (int oct = maxOcTiles; oct >= 1; --oct) {
+          const int maxWtByThreads = maxThreads / oct;
+          const int maxWtByWidth = static_cast<int>(std::max<LongType>(1, oW / 192));
+          const int wt = std::min(maxWtByThreads, maxWtByWidth);
+          if (wt < 1) continue;
+          const int tot = oct * wt;
+          const bool evenPanels = (nPanels % oct == 0);
+          // For oC <= 64 (Piper [1,32,*] & [1,64,*]): prefer LOWER oct (1x16) to minimize redundant inTile copies.
+          // For oC >= 128 (Kokoro [1,128,7561] & [1,256,1260], Piper [1,128,3576]): prefer HIGHER oct up to oC/64
+          // (2x8 for oC=128, 4x4 for oC=256 -> ocPerTask=64) so per-worker weights fit inside private 512 KB L2.
+          const int tieBreak = preferOcL2Split ? oct : (maxOcTiles - oct);
+          const int score = tot * 1024 + (evenPanels ? 256 : 0) + tieBreak;
+          if (score > bestScore) {
+            bestScore = score;
+            bestOc = oct;
+            bestW = wt;
+          }
+        }
+        nOcTiles = bestOc;
+        nWTiles = bestW;
       }
-      nOcTiles = bestOc;
-      nWTiles = bestW;
     }
     const int totalTasks = nOcTiles * nWTiles;
-    const LongType maxSpan = (kW - 1) * dW;
     const LongType maxPanelsPerTask = (nPanels + nOcTiles - 1) / nOcTiles;
     const LongType ocPerTask = maxPanelsPerTask * kConv1dDirect4MR;
     constexpr LongType kMaxSubW = 384;
@@ -4242,7 +4380,9 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
           const LongType tw = std::min<LongType>(balSubW, wEnd - t0);
           const LongType needLen = tw + maxSpan;
-          LongType tileStride = (needLen + 15) & ~static_cast<LongType>(15);
+          constexpr LongType kExtraTailZeros = 7;  // Guarantees >= 7 finite 0.0f floats past needLen for padded 4x16/4x8 tails
+          const LongType padLen = needLen + kExtraTailZeros;
+          LongType tileStride = (padLen + 15) & ~static_cast<LongType>(15);
           if ((tileStride & 31) == 0) tileStride += 16;  // Guarantee 64B mod 128B (zero 4K/1K/512B aliasing)
 
           const LongType inNeedLo = t0 - pW;
@@ -4251,21 +4391,26 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           const LongType validHi = std::min<LongType>(iW, inNeedHi);
           const LongType validLen = (validHi > validLo) ? (validHi - validLo) : 0;
           const LongType leadZeros = (validLen > 0) ? (validLo - inNeedLo) : needLen;
-          const LongType trailZeros = needLen - leadZeros - validLen;
+          const LongType rawTrailZeros = needLen - leadZeros - validLen;
           const size_t leadBytes = static_cast<size_t>(leadZeros) * sizeof(float);
           const size_t validBytes = static_cast<size_t>(validLen) * sizeof(float);
-          const size_t trailBytes = static_cast<size_t>(trailZeros) * sizeof(float);
+          const size_t extraTailBytes = static_cast<size_t>(kExtraTailZeros) * sizeof(float);
+          const size_t trailBytes = static_cast<size_t>(rawTrailZeros + kExtraTailZeros) * sizeof(float);
 
           auto fillInTile = [&](float* inTileDst, LongType icStart, LongType icLen) {
-            if (leadZeros == 0 && trailZeros == 0) {
+            if (leadZeros == 0 && rawTrailZeros == 0) {
               if (applyInputLeakyRelu) {
                 for (LongType ic = 0; ic < icLen; ++ic) {
-                  applyInputLeakyReluSliceF32(inBatch + (icStart + ic) * iW + validLo, inTileDst + ic * tileStride,
-                                              validLen, inputLeakyAlpha);
+                  float* dstRow = inTileDst + ic * tileStride;
+                  applyInputLeakyReluSliceF32(inBatch + (icStart + ic) * iW + validLo, dstRow, validLen,
+                                              inputLeakyAlpha);
+                  std::memset(dstRow + validLen, 0, extraTailBytes);
                 }
               } else {
                 for (LongType ic = 0; ic < icLen; ++ic) {
-                  std::memcpy(inTileDst + ic * tileStride, inBatch + (icStart + ic) * iW + validLo, validBytes);
+                  float* dstRow = inTileDst + ic * tileStride;
+                  std::memcpy(dstRow, inBatch + (icStart + ic) * iW + validLo, validBytes);
+                  std::memset(dstRow + validLen, 0, extraTailBytes);
                 }
               }
             } else {
@@ -4356,6 +4501,12 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 
       bool ranParallel = false;
       if (totalTasks > 1) {
+#if defined(__aarch64__)
+        constexpr LongType kFineWUnit = 4;
+#else
+        constexpr LongType kFineWUnit = 8;
+#endif
+        const LongType wUnit = (nWTiles > 1 && oW < static_cast<LongType>(nWTiles) * jBlock * 12) ? kFineWUnit : jBlock;
         struct DirectConvCtx {
           decltype(runDirectRange)* fn;
           LongType nPanels;
@@ -4363,7 +4514,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           LongType wUnit;
           int nOcTiles;
           int nWTiles;
-        } ctx{&runDirectRange, nPanels, oW, jBlock, nOcTiles, nWTiles};
+        } ctx{&runDirectRange, nPanels, oW, wUnit, nOcTiles, nWTiles};
         auto taskFn = [](int tid, void* vctx) {
           auto* c = static_cast<DirectConvCtx*>(vctx);
           const int ocTid = tid / c->nWTiles;
