@@ -24,9 +24,11 @@
 #if NOT_EXCLUDED(OP_scatter_nd_update)
 
 #include <ops/declarable/headers/parity_ops.h>
+#include <graph/DspDeviceDispatch.h>
 #include <helpers/ShapeUtils.h>
 #include <helpers/StringMovement.h>
 #include <ops/declarable/generic/helpers/ScatterHelper.h>
+#include <cstring>
 
 namespace sd {
 namespace ops {
@@ -71,21 +73,35 @@ OP_IMPL(scatter_nd_update, 3, 1, true) {
       "be true for input arrays, but got instead: updates_rank = %i, indices_rank = %i, last_indices_dimension = %i !",
       updRank, indRank, indLastDim);
 
-  auto* inShapePtr = input->getShapeAsVector();
-  std::vector<LongType> inShape = *inShapePtr;
-  delete inShapePtr;
-  auto* updShapePtr = updates->getShapeAsVector();
-  std::vector<LongType> updShape = *updShapePtr;
-  delete updShapePtr;
-  auto* indShapePtr = indices->getShapeAsVector();
-  std::vector<LongType> indShape = *indShapePtr;
-  delete indShapePtr;
-  std::vector<LongType> expectedUpdShape(std::begin(indShape), std::end(indShape) - 1);
-  if (inRank > indLastDim)
-    std::move(std::begin(inShape) + indLastDim, std::end(inShape), std::back_inserter(expectedUpdShape));
-  REQUIRE_TRUE(expectedUpdShape == updShape, 0,
-               "SCATTER_ND_UPDATE OP: wrong shape of updates array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expectedUpdShape).c_str(), ShapeUtils::shapeAsString(updShape).c_str());
+  const LongType* inDims = shape::shapeOf(input->shapeInfo());
+  const LongType* updDims = shape::shapeOf(updates->shapeInfo());
+  const LongType* indDims = shape::shapeOf(indices->shapeInfo());
+  bool updShapeOk = true;
+  for (int d = 0; d < indRank - 1; ++d) {
+    if (updDims[d] != indDims[d]) {
+      updShapeOk = false;
+      break;
+    }
+  }
+  if (updShapeOk) {
+    const int tailOffset = indRank - 1;
+    for (int d = static_cast<int>(indLastDim); d < inRank; ++d) {
+      if (updDims[tailOffset + (d - static_cast<int>(indLastDim))] != inDims[d]) {
+        updShapeOk = false;
+        break;
+      }
+    }
+  }
+  if (!updShapeOk) {
+    std::vector<LongType> expectedUpdShape;
+    expectedUpdShape.reserve(static_cast<size_t>(updRank));
+    for (int d = 0; d < indRank - 1; ++d) expectedUpdShape.push_back(indDims[d]);
+    for (int d = static_cast<int>(indLastDim); d < inRank; ++d) expectedUpdShape.push_back(inDims[d]);
+    std::vector<LongType> updShape(updDims, updDims + updRank);
+    REQUIRE_TRUE(false, 0,
+                 "SCATTER_ND_UPDATE OP: wrong shape of updates array, expected is %s, but got %s instead !",
+                 ShapeUtils::shapeAsString(expectedUpdShape).c_str(), ShapeUtils::shapeAsString(updShape).c_str());
+  }
 
   // Host-actual indices are checked here; device-resident ones by the kernel, which records an
   // out-of-range coordinate without a sync (helpers/scatter.h).
@@ -107,7 +123,7 @@ OP_IMPL(scatter_nd_update, 3, 1, true) {
                  ShapeUtils::shapeAsString(output).c_str(), ShapeUtils::shapeAsString(input).c_str());
     const LongType count = output->lengthOf();
     LongType sliceLength = 1;
-    for (LongType d = indLastDim; d < inRank; ++d) sliceLength *= inShape[static_cast<size_t>(d)];
+    for (LongType d = indLastDim; d < inRank; ++d) sliceLength *= inDims[d];
     const LongType entries = indices->lengthOf() / indLastDim;
     NDArray::preparePrimaryUse({}, {indices});
     std::vector<LongType> tuples(static_cast<size_t>(indices->lengthOf()));
@@ -124,8 +140,8 @@ OP_IMPL(scatter_nd_update, 3, 1, true) {
       bool inside = true;
       for (LongType k = 0; k < indLastDim; ++k) {
         const LongType c = tuples[static_cast<size_t>(e * indLastDim + k)];
-        inside = inside && c >= 0 && c < inShape[static_cast<size_t>(k)];
-        slice = slice * inShape[static_cast<size_t>(k)] + c;
+        inside = inside && c >= 0 && c < inDims[k];
+        slice = slice * inDims[k] + c;
       }
       if (!inside) {
         bad++;
@@ -143,7 +159,23 @@ OP_IMPL(scatter_nd_update, 3, 1, true) {
     return Status::OK;
   }
 
-  if (!block.isInplace()) output->assign(input);
+  if (!block.isInplace()) {
+    const bool fastCpuDenseCopy =
+        !sd::graph::dspHasDeviceMemory() && input->dataType() == output->dataType() &&
+        input->lengthOf() == output->lengthOf() && input->isSameShape(output) &&
+        !input->hasPaddedBuffer() && !output->hasPaddedBuffer() &&
+        shape::isDenseRowMajor(input->shapeInfo()) && shape::isDenseRowMajor(output->shapeInfo());
+    if (fastCpuDenseCopy) {
+      if (input->buffer() != output->buffer()) {
+        NDArray::preparePrimaryUse({output}, {input});
+        std::memcpy(output->buffer(), input->buffer(),
+                    static_cast<size_t>(input->lengthOf()) * DataTypeUtils::sizeOf(input->dataType()));
+        NDArray::registerPrimaryUse({output}, {input});
+      }
+    } else {
+      output->assign(input);
+    }
+  }
 
   helpers::scatterND(block.launchContext(), pairwise::CopyPws, *indices, *updates, *output, lock, checkIndices);
 

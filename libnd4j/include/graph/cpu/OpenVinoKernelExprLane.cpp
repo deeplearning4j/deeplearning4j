@@ -1910,6 +1910,158 @@ class StorageSelectOp : public ov::op::Op {
     const auto* f = static_cast<const uint8_t*>(inputs.at(2).data());
     auto* out = static_cast<uint8_t*>(outputs.at(0).data());
     const size_t elements = ov::shape_size(shape);
+    if (elements == 0) return true;
+
+    // Fast path 1: all three inputs have identical shape (zero broadcasting, zero divisions).
+    if (maskShape == shape && tShape == shape && fShape == shape && maskWidth == 1) {
+      if (width == 4) {
+        const auto* t32 = reinterpret_cast<const uint32_t*>(t);
+        const auto* f32 = reinterpret_cast<const uint32_t*>(f);
+        auto* o32 = reinterpret_cast<uint32_t*>(out);
+        for (size_t i = 0; i < elements; ++i) o32[i] = mask[i] ? t32[i] : f32[i];
+        return true;
+      }
+      if (width == 8) {
+        const auto* t64 = reinterpret_cast<const uint64_t*>(t);
+        const auto* f64 = reinterpret_cast<const uint64_t*>(f);
+        auto* o64 = reinterpret_cast<uint64_t*>(out);
+        for (size_t i = 0; i < elements; ++i) o64[i] = mask[i] ? t64[i] : f64[i];
+        return true;
+      }
+      if (width == 1) {
+        for (size_t i = 0; i < elements; ++i) out[i] = mask[i] ? t[i] : f[i];
+        return true;
+      }
+      if (width == 2) {
+        const auto* t16 = reinterpret_cast<const uint16_t*>(t);
+        const auto* f16 = reinterpret_cast<const uint16_t*>(f);
+        auto* o16 = reinterpret_cast<uint16_t*>(out);
+        for (size_t i = 0; i < elements; ++i) o16[i] = mask[i] ? t16[i] : f16[i];
+        return true;
+      }
+    }
+
+    // Fast path 2: general NumPy broadcast using precomputed element strides + odometer carry
+    // (eliminates 2x per-element nested integer division/modulo loops in broadcastIndex).
+    const size_t rank = shape.size();
+    if (rank > 0 && rank <= 16) {
+      size_t mStrides[16], tStrides[16], fStrides[16];
+      auto buildBroadcastStrides = [&](const ov::Shape& inShape, size_t* dst) {
+        const size_t inRank = inShape.size();
+        const size_t pad = rank - inRank;
+        size_t s = 1;
+        for (size_t k = 0; k < inRank; ++k) {
+          const size_t inAxis = inRank - 1 - k;
+          const size_t outAxis = pad + inAxis;
+          const size_t dim = inShape[inAxis];
+          dst[outAxis] = (dim == 1) ? 0 : s;
+          s *= dim;
+        }
+        for (size_t a = 0; a < pad; ++a) dst[a] = 0;
+      };
+      buildBroadcastStrides(maskShape, mStrides);
+      buildBroadcastStrides(tShape, tStrides);
+      buildBroadcastStrides(fShape, fStrides);
+
+      const size_t innerLen = shape[rank - 1];
+      const size_t outerCount = elements / innerLen;
+      const size_t mInner = mStrides[rank - 1];
+      const size_t tInner = tStrides[rank - 1];
+      const size_t fInner = fStrides[rank - 1];
+      size_t coords[16] = {};
+      size_t mBase = 0, tBase = 0, fBase = 0;
+
+      for (size_t outer = 0; outer < outerCount; ++outer) {
+        const size_t outBase = outer * innerLen;
+        if (maskWidth == 1 && width == 4) {
+          const uint8_t* mp = mask + mBase;
+          const auto* tp = reinterpret_cast<const uint32_t*>(t) + tBase;
+          const auto* fp = reinterpret_cast<const uint32_t*>(f) + fBase;
+          auto* op = reinterpret_cast<uint32_t*>(out) + outBase;
+          if (mInner == 1 && tInner == 1 && fInner == 1) {
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tp[j] : fp[j];
+          } else if (mInner == 0 && tInner == 1 && fInner == 1) {
+            std::memcpy(op, mp[0] ? tp : fp, innerLen * sizeof(uint32_t));
+          } else if (mInner == 1 && tInner == 0 && fInner == 0) {
+            const uint32_t tv = tp[0];
+            const uint32_t fv = fp[0];
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tv : fv;
+          } else if (mInner == 1 && tInner == 1 && fInner == 0) {
+            const uint32_t fv = fp[0];
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tp[j] : fv;
+          } else if (mInner == 1 && tInner == 0 && fInner == 1) {
+            const uint32_t tv = tp[0];
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tv : fp[j];
+          } else {
+            for (size_t j = 0; j < innerLen; ++j) {
+              op[j] = mp[j * mInner] ? tp[j * tInner] : fp[j * fInner];
+            }
+          }
+        } else if (maskWidth == 1 && width == 8) {
+          const uint8_t* mp = mask + mBase;
+          const auto* tp = reinterpret_cast<const uint64_t*>(t) + tBase;
+          const auto* fp = reinterpret_cast<const uint64_t*>(f) + fBase;
+          auto* op = reinterpret_cast<uint64_t*>(out) + outBase;
+          if (mInner == 1 && tInner == 1 && fInner == 1) {
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tp[j] : fp[j];
+          } else if (mInner == 0 && tInner == 1 && fInner == 1) {
+            std::memcpy(op, mp[0] ? tp : fp, innerLen * sizeof(uint64_t));
+          } else {
+            for (size_t j = 0; j < innerLen; ++j) {
+              op[j] = mp[j * mInner] ? tp[j * tInner] : fp[j * fInner];
+            }
+          }
+        } else if (maskWidth == 1 && width == 1) {
+          const uint8_t* mp = mask + mBase;
+          const uint8_t* tp = t + tBase;
+          const uint8_t* fp = f + fBase;
+          uint8_t* op = out + outBase;
+          if (mInner == 1 && tInner == 1 && fInner == 1) {
+            for (size_t j = 0; j < innerLen; ++j) op[j] = mp[j] ? tp[j] : fp[j];
+          } else if (mInner == 0 && tInner == 1 && fInner == 1) {
+            std::memcpy(op, mp[0] ? tp : fp, innerLen);
+          } else {
+            for (size_t j = 0; j < innerLen; ++j) {
+              op[j] = mp[j * mInner] ? tp[j * tInner] : fp[j * fInner];
+            }
+          }
+        } else if (maskWidth == 1 && width == 2) {
+          const uint8_t* mp = mask + mBase;
+          const auto* tp = reinterpret_cast<const uint16_t*>(t) + tBase;
+          const auto* fp = reinterpret_cast<const uint16_t*>(f) + fBase;
+          auto* op = reinterpret_cast<uint16_t*>(out) + outBase;
+          for (size_t j = 0; j < innerLen; ++j) {
+            op[j] = mp[j * mInner] ? tp[j * tInner] : fp[j * fInner];
+          }
+        } else {
+          for (size_t j = 0; j < innerLen; ++j) {
+            const uint8_t* at = mask + (mBase + j * mInner) * maskWidth;
+            bool chosen = false;
+            for (size_t b = 0; b < maskWidth; ++b) chosen = chosen || at[b] != 0;
+            const uint8_t* source =
+                chosen ? (t + (tBase + j * tInner) * width) : (f + (fBase + j * fInner) * width);
+            std::memcpy(out + (outBase + j) * width, source, width);
+          }
+        }
+        // Odometer advance on outer dimensions [0 .. rank-2] without divisions.
+        for (size_t a = rank - 1; a > 0; --a) {
+          const size_t ax = a - 1;
+          ++coords[ax];
+          if (coords[ax] < shape[ax]) {
+            mBase += mStrides[ax];
+            tBase += tStrides[ax];
+            fBase += fStrides[ax];
+            break;
+          }
+          mBase -= (shape[ax] - 1) * mStrides[ax];
+          tBase -= (shape[ax] - 1) * tStrides[ax];
+          fBase -= (shape[ax] - 1) * fStrides[ax];
+          coords[ax] = 0;
+        }
+      }
+      return true;
+    }
+
     for (size_t i = 0; i < elements; ++i) {
       const uint8_t* at = mask + broadcastIndex(shape, maskShape, i) * maskWidth;
       bool chosen = false;

@@ -604,9 +604,23 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
 
     bool uniqueIndices = false;
     if (tryParallelUnique) {
+      struct ThreadSeenBitset_ {
+        std::atomic<uint64_t>* data = nullptr;
+        size_t cap = 0;
+        ~ThreadSeenBitset_() { delete[] data; }
+        std::atomic<uint64_t>* acquire(size_t need) {
+          if (need > cap) {
+            delete[] data;
+            data = new std::atomic<uint64_t>[need];
+            cap = need;
+          }
+          for (size_t w = 0; w < need; ++w) data[w].store(0, std::memory_order_relaxed);
+          return data;
+        }
+      };
+      thread_local ThreadSeenBitset_ s_seenBuf;
       const size_t words = static_cast<size_t>((targetRows + 63) / 64);
-      auto* seen = new std::atomic<uint64_t>[words];
-      for (size_t w = 0; w < words; ++w) seen[w].store(0, std::memory_order_relaxed);
+      std::atomic<uint64_t>* seen = s_seenBuf.acquire(words);
       std::atomic<bool> hasDuplicate{false};
       scatterRunSpinOrParallel_(numRows, numRows * std::max<LongType>(1, depth),
                                 [x, depth, zShape, seen, &hasDuplicate](LongType start, LongType stop) {
@@ -617,7 +631,7 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
                                     bool valid = true;
                                     for (LongType j = 0; j < depth; ++j) {
                                       const LongType target = xRow[j];
-                                      if (target < 0 || target >= zShape[j]) {
+                                      if (static_cast<uint64_t>(target) >= static_cast<uint64_t>(zShape[j])) {
                                         valid = false;
                                         break;
                                       }
@@ -633,7 +647,6 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
                                     }
                                   }
                                 });
-      delete[] seen;
       uniqueIndices = !hasDuplicate.load(std::memory_order_relaxed);
     }
 
@@ -687,6 +700,57 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
     }
 
     if (isCopy) {
+      if (denseY && sliceLen == 1) {
+        if (depth == 1) {
+          const LongType d0 = zShape[0], s0 = zStride[0];
+          for (LongType u = 0; u < numRows; ++u) {
+            const LongType i0 = x[u];
+            if (static_cast<uint64_t>(i0) < static_cast<uint64_t>(d0)) z[i0 * s0] = y[u];
+          }
+          return;
+        }
+        if (depth == 2) {
+          const LongType d0 = zShape[0], d1 = zShape[1];
+          const LongType s0 = zStride[0], s1 = zStride[1];
+          for (LongType u = 0; u < numRows; ++u) {
+            const LongType i0 = x[u * 2 + 0], i1 = x[u * 2 + 1];
+            if (static_cast<uint64_t>(i0) < static_cast<uint64_t>(d0) &&
+                static_cast<uint64_t>(i1) < static_cast<uint64_t>(d1)) {
+              z[i0 * s0 + i1 * s1] = y[u];
+            }
+          }
+          return;
+        }
+        if (depth == 3) {
+          const LongType d0 = zShape[0], d1 = zShape[1], d2 = zShape[2];
+          const LongType s0 = zStride[0], s1 = zStride[1], s2 = zStride[2];
+          for (LongType u = 0; u < numRows; ++u) {
+            const LongType* xRow = x + u * 3;
+            const LongType i0 = xRow[0], i1 = xRow[1], i2 = xRow[2];
+            if (static_cast<uint64_t>(i0) < static_cast<uint64_t>(d0) &&
+                static_cast<uint64_t>(i1) < static_cast<uint64_t>(d1) &&
+                static_cast<uint64_t>(i2) < static_cast<uint64_t>(d2)) {
+              z[i0 * s0 + i1 * s1 + i2 * s2] = y[u];
+            }
+          }
+          return;
+        }
+        if (depth == 4) {
+          const LongType d0 = zShape[0], d1 = zShape[1], d2 = zShape[2], d3 = zShape[3];
+          const LongType s0 = zStride[0], s1 = zStride[1], s2 = zStride[2], s3 = zStride[3];
+          for (LongType u = 0; u < numRows; ++u) {
+            const LongType* xRow = x + u * 4;
+            const LongType i0 = xRow[0], i1 = xRow[1], i2 = xRow[2], i3 = xRow[3];
+            if (static_cast<uint64_t>(i0) < static_cast<uint64_t>(d0) &&
+                static_cast<uint64_t>(i1) < static_cast<uint64_t>(d1) &&
+                static_cast<uint64_t>(i2) < static_cast<uint64_t>(d2) &&
+                static_cast<uint64_t>(i3) < static_cast<uint64_t>(d3)) {
+              z[i0 * s0 + i1 * s1 + i2 * s2 + i3 * s3] = y[u];
+            }
+          }
+          return;
+        }
+      }
       LongType xCoords[SD_MAX_RANK];
       for (LongType u = 0; u < numRows; ++u) {
         const LongType* xRow = x + u * depth;
@@ -694,7 +758,7 @@ static void scatterND_(pairwise::Ops op, const LongType* x, const LongType* xSha
         bool valid = true;
         for (LongType j = 0; j < depth; ++j) {
           const LongType target = xRow[j];
-          if (target < 0 || target >= zShape[j]) {
+          if (static_cast<uint64_t>(target) >= static_cast<uint64_t>(zShape[j])) {
             valid = false;
             break;
           }
