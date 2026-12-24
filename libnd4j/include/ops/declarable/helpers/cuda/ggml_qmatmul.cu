@@ -1597,7 +1597,10 @@ static SD_DEVICE SD_INLINE uint8_t ggmlFloatToE4m3(float v) {
 #endif
 }
 
-// 1 block (256 threads = 8 warps) per output row n: L1-hot 2-pass Q4_K -> FP8 E4M3 + per-row scale.
+// 1 block (256 threads = 8 warps) per output row n: header-only Pass 1 scale bound (16 B/block,
+// 9x less traffic than scanning qs[]) + 1-pass Q4_K -> FP8 E4M3 quantization.
+// Because Q4_K val(q) = d*sc*q - dmin*m is monotonic over q in [0, 15], max(|-dmin*m|, |15*d*sc - dmin*m|)
+// is a guaranteed non-clipping tight upper bound on max(|val|) for every 32-element sub-block.
 SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
@@ -1616,33 +1619,22 @@ SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
         const uint8_t* wRow = wBytes + n * numBlocks * 144;
         float localMax = 0.0f;
 
-        for (LongType b = warp; b < numBlocks; b += numWarps) {
+        // Pass 1: 32 blocks per step (8 threads per block = 1 thread per sub-block), header-only.
+        const int s = tid & 7;
+        for (LongType b = static_cast<LongType>(tid >> 3); b < numBlocks; b += 32) {
             const uint8_t* blk = wRow + b * 144;
-            float myDScale = 0.0f;
-            float myDMin = 0.0f;
-            if (lane < 8) {
-                kernelspec::ggml::ScalarAccess access{blk};
-                const int s = lane;
-                const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
-                const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
-                const int packed   = static_cast<int>(blk[12 + (s & 3)]);
-                const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
-                const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
-                myDScale = static_cast<float>(access.half(0)) * static_cast<float>(scale);
-                myDMin   = static_cast<float>(access.half(2)) * static_cast<float>(minV);
-            }
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float ds0 = __shfl_sync(0xffffffffu, myDScale, 2 * p);
-                const float dm0 = __shfl_sync(0xffffffffu, myDMin,   2 * p);
-                const float ds1 = __shfl_sync(0xffffffffu, myDScale, 2 * p + 1);
-                const float dm1 = __shfl_sync(0xffffffffu, myDMin,   2 * p + 1);
-                const uint8_t qs = blk[16 + p * 32 + lane];
-                const float a0 = fabsf(ds0 * static_cast<float>(qs & 15) - dm0);
-                const float a1 = fabsf(ds1 * static_cast<float>(qs >> 4) - dm1);
-                if (isfinite(a0) && a0 > localMax) localMax = a0;
-                if (isfinite(a1) && a1 > localMax) localMax = a1;
-            }
+            kernelspec::ggml::ScalarAccess access{blk};
+            const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
+            const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
+            const int packed   = static_cast<int>(blk[12 + (s & 3)]);
+            const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+            const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
+            const float dScale = static_cast<float>(access.half(0)) * static_cast<float>(scale);
+            const float dMin   = static_cast<float>(access.half(2)) * static_cast<float>(minV);
+            const float lo = fabsf(dMin);
+            const float hi = fabsf(dScale * 15.0f - dMin);
+            if (isfinite(lo) && lo > localMax) localMax = lo;
+            if (isfinite(hi) && hi > localMax) localMax = hi;
         }
 
         #pragma unroll
@@ -1700,7 +1692,9 @@ SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
     }
 }
 
-// 1 block (256 threads = 8 warps) per output row n: L1-hot 2-pass Q6_K -> FP8 E4M3 + per-row scale.
+// 1 block (256 threads = 8 warps) per output row n: header-only Pass 1 scale bound (18 B/block,
+// 11.7x less traffic than scanning ql[]/qh[]) + 1-pass Q6_K -> FP8 E4M3 quantization.
+// Because Q6_K val(q) = d * sc * (q - 32) with q in [0, 63], |val(q)| <= |d * sc| * 32.
 SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
@@ -1720,25 +1714,14 @@ SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
         const uint8_t* wRow = wBytes + n * numBlocks * 210;
         float localMax = 0.0f;
 
-        for (LongType b = warp; b < numBlocks; b += numWarps) {
+        // Pass 1: 16 blocks per step (16 threads per block = 1 thread per sub-block), header-only.
+        const int s = tid & 15;
+        for (LongType b = static_cast<LongType>(tid >> 4); b < numBlocks; b += 16) {
             const uint8_t* blk = wRow + b * 210;
             kernelspec::ggml::ScalarAccess access{blk};
             const float d = static_cast<float>(access.half(208));
-            #pragma unroll
-            for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
-                const uint8_t ql0 = blk[halfIdx * 64 + lane];
-                const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
-                const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
-                const int scBase  = 192 + halfIdx * 8 + is;
-                const float a0 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase]))     * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
-                const float a1 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 2])) * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
-                const float a2 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 4])) * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
-                const float a3 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 6])) * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
-                if (isfinite(a0) && a0 > localMax) localMax = a0;
-                if (isfinite(a1) && a1 > localMax) localMax = a1;
-                if (isfinite(a2) && a2 > localMax) localMax = a2;
-                if (isfinite(a3) && a3 > localMax) localMax = a3;
-            }
+            const float a = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[192 + s]))) * 32.0f;
+            if (isfinite(a) && a > localMax) localMax = a;
         }
 
         #pragma unroll

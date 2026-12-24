@@ -118,6 +118,22 @@ class InGraphKvState implements AutoCloseable {
     Map<String, INDArray> prefillInputMap;
 
     /**
+     * Per-chunk-length stable-address prefill input maps (e.g. full chunk [1, 2048] and compact
+     * short-tail bucket [1, 256]). All maps share {@link #staticKvBuffers} and
+     * {@link #recurrentStateBuffers} while owning their bucket-specific {@code input_ids},
+     * position/cache scalars, and causal mask. Closed safely (idempotently) in {@link #close()}.
+     */
+    final Map<Integer, Map<String, INDArray>> prefillInputMapsBySeqLen = new HashMap<>();
+
+    /**
+     * Deferred prefix-cache registration for non-recurrent sessions: storing KV blocks/disk chunks
+     * at session close (after all response tokens have streamed) keeps prefix-cache D2H copies off
+     * the TTFT critical path while preserving full cross-turn reuse.
+     */
+    int[] deferredPrefixCachePromptIds;
+    int deferredPrefixCachePrefillLen;
+
+    /**
      * Reusable host-side scratch for the per-sample re-prefill temporaries (fresh
      * input-ids array, fresh causal-mask array). Each one-shot {@code generate()}
      * call builds these fresh and drops them right after {@code assign} into the
@@ -134,6 +150,8 @@ class InGraphKvState implements AutoCloseable {
     Map<String, INDArray> mtpKvBuffers;
     /** Stable-address MTP prefill inputs retained for fixed-buffer plan replay. */
     Map<String, INDArray> mtpPrefillInputMap;
+    /** Per-chunk-length stable-address MTP prefill inputs (full chunk and short-tail bucket). */
+    final Map<Integer, Map<String, INDArray>> mtpPrefillInputMapsBySeqLen = new HashMap<>();
     /** Scalar decode inputs retained at stable addresses for the native MTP loop. */
     INDArray mtpInputIds;
     INDArray mtpTargetHiddenStates;
@@ -525,10 +543,16 @@ class InGraphKvState implements AutoCloseable {
         residentChunkCheckpointTokenIds = null;
         closeAll(mtpKvBuffers);
         closeAll(mtpPrefillInputMap);
+        for (Map<String, INDArray> m : mtpPrefillInputMapsBySeqLen.values()) closeAll(m);
+        mtpPrefillInputMapsBySeqLen.clear();
         closeAll(recurrentStateBuffers);
         closeAll(staticKvBuffers);
         closeAll(quantizedKvBuffers);
         closeAll(prefillInputMap);
+        for (Map<String, INDArray> m : prefillInputMapsBySeqLen.values()) closeAll(m);
+        prefillInputMapsBySeqLen.clear();
+        deferredPrefixCachePromptIds = null;
+        deferredPrefixCachePrefillLen = 0;
         closeAll(reusedScratch);
     }
 

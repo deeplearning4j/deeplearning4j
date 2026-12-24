@@ -427,11 +427,11 @@ public class DynamicShapePlanExecutor implements Closeable {
         }
     }
 
-    /** Bounded retention: the fixed-buffer pipeline alternates exactly two plans.
+    /** Bounded retention: fixed-buffer pipelines alternate decode + full prefill + short-tail prefill plans.
      *  Keyed by serialized-bytes hash — each generate builds FRESH Java plan objects,
      *  so identity keys never match across generates (proc-013: parks fired 3x,
      *  restores 0x). The serialized bytes are the stable cross-generate identity. */
-    private static final int RETAINED_FROZEN_PLAN_LIMIT = 2;
+    private static final int RETAINED_FROZEN_PLAN_LIMIT = 3;
     final Map<Integer, RetainedFrozenPlan> retainedFrozenPlans = new LinkedHashMap<>();
     private DynamicShapePlan completedExecutionPlan;
     private INDArray[] completedExecutionInputs;

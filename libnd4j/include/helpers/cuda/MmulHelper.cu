@@ -1564,7 +1564,11 @@ bool MmulHelper::ltMatmulFp8OuterVec(LaunchContext* context, const void* xFp8, c
   LtMatmulDescriptors launch;
   LtMatmulAlgoCacheEntry entry;
   bool selected = false;
-  for (int8_t fastAccum = 0; fastAccum <= 1 && !selected; ++fastAccum) {
+  // Prefer fastAccum=1 on sm_100+/Hopper FP8 Tensor Cores (up to 2x throughput vs FP32 accum),
+  // falling back to fastAccum=0 if cuBLASLt lacks a fast-accum heuristic for the shape/dtype.
+  constexpr int8_t kFastAccumOrder[2] = {1, 0};
+  for (int i = 0; i < 2 && !selected; ++i) {
+    const int8_t fastAccum = kFastAccumOrder[i];
     LtMatmulDescriptors candidate;
     if (!buildDesc(candidate, fastAccum)) {
       DSP_DIAG(BACKEND, "MmulHelper::ltMatmulFp8OuterVec descriptor failed: status=%d fastAccum=%d rows=%lld cols=%lld depth=%lld out=%d",

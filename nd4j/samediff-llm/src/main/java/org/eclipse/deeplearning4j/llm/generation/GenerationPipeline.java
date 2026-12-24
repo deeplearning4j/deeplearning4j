@@ -552,7 +552,7 @@ public class GenerationPipeline implements AutoCloseable {
      */
     static final int FROZEN_EXECUTIONS_TO_REACH_CAPTURE = 16;
 
-    private enum DecodePolicyKind {
+    enum DecodePolicyKind {
         GREEDY,
         SAMPLE,
         SPECULATIVE,
@@ -560,7 +560,7 @@ public class GenerationPipeline implements AutoCloseable {
         BEAM
     }
 
-    private static final class DecodePolicy {
+    static final class DecodePolicy {
         final DecodePolicyKind kind;
         final int batchMax;
         final int windowMax;
@@ -1566,6 +1566,29 @@ public class GenerationPipeline implements AutoCloseable {
         };
     }
 
+    /** Compact short-tail prefill bucket for short prompts and multi-turn/tool-call suffixes. */
+    static final int SHORT_TAIL_PREFILL_BUCKET = 256;
+
+    /**
+     * Choose the active chunk sequence length for fixed-buffer chunked prefill.
+     *
+     * <p>When a large chunk size (&gt;= 1024) is configured but only a short suffix
+     * ({@code remainingPrefillLen <= 256}) needs prefilling — typical for multi-turn follow-ups,
+     * tool-call iterations, and short cold prompts — using a compact {@code [1, 256]} bucket avoids
+     * wasting 85–99% of prefill GEMM FLOPs on right-padding while keeping the fixed-buffer envelope
+     * ({@code maxKvLen}, {@code state.prefillSeqLen}) unchanged for plan reuse.</p>
+     */
+    static int resolveChunkedPrefillBucket(
+            int configuredChunkSize, int remainingPrefillLen, int reusePrefixLen, long maxKvLen) {
+        if (configuredChunkSize >= 1024
+                && remainingPrefillLen > 0
+                && remainingPrefillLen <= SHORT_TAIL_PREFILL_BUCKET
+                && (long) reusePrefixLen + SHORT_TAIL_PREFILL_BUCKET <= maxKvLen) {
+            return SHORT_TAIL_PREFILL_BUCKET;
+        }
+        return configuredChunkSize;
+    }
+
     private GenerationResult generateIncrementalInSession(
             int[] promptTokenIds,
             int maxNewTokens,
@@ -1579,12 +1602,21 @@ public class GenerationPipeline implements AutoCloseable {
                         session, promptTokenIds.length, 0L, startedAt,
                         GenerationResult.FinishReason.CANCELLED);
             }
+            // Tokens #0 and #1 are already sampled during startSessionFromTokenIds; emit them
+            // immediately instead of buffering behind the first steady-state decode chunk.
+            if (maxNewTokens >= 2
+                    && session.state.terminalResult == null
+                    && !session.state.closed) {
+                previousDecoded = emitIncrementalDelta(session, previousDecoded, tokenCallback);
+            }
             int activeSpecK = effectiveStreamSpeculativeK(session.state);
             int chunkTokens = resolvedStreamChunkTokens(maxNewTokens, activeSpecK);
+            int firstChunkTokens = Math.min(chunkTokens, activeSpecK > 0 ? 8 : 4);
             int rem = session.getRemainingCapacity();
-            boolean firstSoftStop = activeSpecK > 0 && rem > chunkTokens + activeSpecK;
-            int firstBudget = firstSoftStop ? (chunkTokens + activeSpecK)
-                    : (activeSpecK > 0 && rem <= chunkTokens + activeSpecK ? rem : Math.min(chunkTokens, rem));
+            boolean firstSoftStop = activeSpecK > 0 && rem > firstChunkTokens + activeSpecK;
+            int firstBudget = firstSoftStop ? (firstChunkTokens + activeSpecK)
+                    : (activeSpecK > 0 && rem <= firstChunkTokens + activeSpecK
+                            ? rem : Math.min(firstChunkTokens, rem));
             GenerationResult first = session.generateChunk(firstBudget, firstSoftStop);
             GenerationResult last = first;
             long firstTokenLatencyMs = first.getFirstTokenLatencyMs();
@@ -2280,8 +2312,8 @@ public class GenerationPipeline implements AutoCloseable {
         return resolveDecodePolicy(effectiveSampling(), config, hasBundledMtpGraph());
     }
 
-    private static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig,
-                                                    boolean hasBundledMtp) {
+    static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig,
+                                            boolean hasBundledMtp) {
         if (sampling == null) sampling = SamplingConfig.defaultConfig();
         SamplingConfig.DecodeStrategy strategy = sampling.getDecodeStrategy();
         if (strategy == null) strategy = SamplingConfig.DecodeStrategy.AUTO;
@@ -2294,6 +2326,12 @@ public class GenerationPipeline implements AutoCloseable {
 
         switch (strategy) {
             case GREEDY:
+                if (mtpAuto && hasBundledMtp && effectiveSpecWidth > 0
+                        && !sampling.hasConstraint()
+                        && sampling.getXtcProbability() <= 0.0
+                        && sampling.getNativeRepetitionLoopMaxPeriod() <= 0) {
+                    return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, effectiveSpecWidth + 1, false);
+                }
                 return new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false);
             case SAMPLE:
                 if (sampling.getTemperature() <= 0.0) {
@@ -3016,6 +3054,7 @@ public class GenerationPipeline implements AutoCloseable {
         MtpPreparedState chunkedMtp = null;
         int chunkedMtpLastChunkOffset = 0;
         int chunkedMtpLastChunkLen = 0;
+        int chunkedMtpChunkSeqLen = prefillSeqLen;
         boolean chunkedMtpClearOnLast = false;
         int logitsSamplePos = 0;
         Map<String, INDArray> staticKvBuffers = null;
@@ -3130,11 +3169,24 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
-            if (reuseState != null && reuseState.prefillInputMap != null) {
-                prefillInputMap = reuseState.prefillInputMap;
+            int remainingPrefillLen = actualPrefillLen - reusePrefixLen;
+            int activeChunkSeqLen = resolveChunkedPrefillBucket(
+                    prefillSeqLen, remainingPrefillLen, reusePrefixLen, maxKvLen);
+            chunkedMtpChunkSeqLen = activeChunkSeqLen;
+
+            Map<String, INDArray> reusedBucketMap = reuseState != null
+                    ? reuseState.prefillInputMapsBySeqLen.get(activeChunkSeqLen) : null;
+            if (reusedBucketMap == null && reuseState != null && reuseState.prefillInputMap != null) {
+                INDArray existingIds = reuseState.prefillInputMap.get(inputIdsName);
+                if (existingIds != null && !existingIds.wasClosed() && existingIds.size(1) == activeChunkSeqLen) {
+                    reusedBucketMap = reuseState.prefillInputMap;
+                }
+            }
+            if (reusedBucketMap != null) {
+                prefillInputMap = reusedBucketMap;
                 prefillInputIds = prefillInputMap.get(inputIdsName);
             } else {
-                prefillInputIds = Nd4j.zeros(DataType.INT64, 1, prefillSeqLen);
+                prefillInputIds = Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen);
                 prefillInputMap = new HashMap<>();
                 prefillInputMap.put(inputIdsName, prefillInputIds);
                 if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
@@ -3149,7 +3201,7 @@ public class GenerationPipeline implements AutoCloseable {
                 if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
                     prefillInputMap.put(causalMaskName, elidePrefillCausalMask
                             ? Nd4j.empty(maskDtype)
-                            : Nd4j.zeros(maskDtype, 1, 1, prefillSeqLen, maxKvLen));
+                            : Nd4j.zeros(maskDtype, 1, 1, activeChunkSeqLen, maxKvLen));
                 }
                 for (String keyName : kvInputNames.keyNames) {
                     INDArray buf = staticKvBuffers.get(keyName);
@@ -3169,6 +3221,9 @@ public class GenerationPipeline implements AutoCloseable {
                         prefillInputMap.put(pair.inputName, st);
                     }
                 }
+                if (reuseState != null) {
+                    reuseState.prefillInputMapsBySeqLen.put(activeChunkSeqLen, prefillInputMap);
+                }
             }
             Nd4j.getExecutioner().commit();
             for (INDArray buf : staticKvBuffers.values()) {
@@ -3178,11 +3233,11 @@ public class GenerationPipeline implements AutoCloseable {
                 if (st != null && !st.wasClosed() && st.length() > 0) st.syncToDevice();
             }
 
-            String idsScratchKey = "ids:" + prefillSeqLen;
+            String idsScratchKey = "ids:" + activeChunkSeqLen;
             INDArray chunkIdsScratch = reuseState != null ? reuseState.reusedScratch.get(idsScratchKey) : null;
             boolean ownsChunkIdsScratch = false;
             if (chunkIdsScratch == null) {
-                chunkIdsScratch = Nd4j.zeros(DataType.INT64, 1, prefillSeqLen);
+                chunkIdsScratch = Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen);
                 if (reuseState != null) {
                     reuseState.reusedScratch.put(idsScratchKey, chunkIdsScratch);
                 } else {
@@ -3190,29 +3245,39 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
-            int remainingPrefillLen = actualPrefillLen - reusePrefixLen;
-            int totalChunks = (remainingPrefillLen + prefillSeqLen - 1) / prefillSeqLen;
-            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} reusedPrefix={} suffixLen={} chunkSize={} chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={} mtp={}",
-                    actualPrefillLen, reusePrefixLen, remainingPrefillLen, prefillSeqLen, totalChunks, maxKvLen,
+            int totalChunks = (remainingPrefillLen + activeChunkSeqLen - 1) / activeChunkSeqLen;
+            log.info("[GGUF-KV] Chunked fixed-buffer prefill: actualPrefillLen={} reusedPrefix={} suffixLen={} chunkSize={} (envelope={}) chunks={} maxKvLen={} elideCausalMask={} skipKvReadback={} mtp={}",
+                    actualPrefillLen, reusePrefixLen, remainingPrefillLen, activeChunkSeqLen, prefillSeqLen, totalChunks, maxKvLen,
                     elidePrefillCausalMask, skipChunkedKvReadback, useNativeMtp);
 
             if (useNativeMtp) {
                 chunkedMtp = new MtpPreparedState();
                 chunkedMtp.session = reuseState != null && reuseState.mtpSession != null
                         ? reuseState.mtpSession : decoder.getInferenceFactory().create(decoder);
-                chunkedMtp.prefillInputMap = reuseState != null && reuseState.mtpPrefillInputMap != null
-                        ? reuseState.mtpPrefillInputMap : new LinkedHashMap<>();
+                Map<String, INDArray> reusedMtpMap = reuseState != null
+                        ? reuseState.mtpPrefillInputMapsBySeqLen.get(activeChunkSeqLen) : null;
+                if (reusedMtpMap == null && reuseState != null && reuseState.mtpPrefillInputMap != null) {
+                    INDArray existingMtpIds = reuseState.mtpPrefillInputMap.get(MTP_INPUT_IDS_NAME);
+                    if (existingMtpIds != null && !existingMtpIds.wasClosed()
+                            && existingMtpIds.size(1) == activeChunkSeqLen) {
+                        reusedMtpMap = reuseState.mtpPrefillInputMap;
+                    }
+                }
+                chunkedMtp.prefillInputMap = reusedMtpMap != null ? reusedMtpMap : new LinkedHashMap<>();
+                if (reuseState != null) {
+                    reuseState.mtpPrefillInputMapsBySeqLen.put(activeChunkSeqLen, chunkedMtp.prefillInputMap);
+                }
                 chunkedMtp.kvBuffers = reuseState != null && reuseState.mtpKvBuffers != null
                         ? reuseState.mtpKvBuffers : new LinkedHashMap<>();
             }
 
-            long[] chunkTokenBuf = new long[prefillSeqLen];
+            long[] chunkTokenBuf = new long[activeChunkSeqLen];
             long prefillProgressStartMs = System.currentTimeMillis();
             int chunkNumber = 0;
             try {
-                for (int chunkOffset = reusePrefixLen; chunkOffset < actualPrefillLen; chunkOffset += prefillSeqLen) {
+                for (int chunkOffset = reusePrefixLen; chunkOffset < actualPrefillLen; chunkOffset += activeChunkSeqLen) {
                     chunkNumber++;
-                    int actualChunkLen = Math.min(prefillSeqLen, actualPrefillLen - chunkOffset);
+                    int actualChunkLen = Math.min(activeChunkSeqLen, actualPrefillLen - chunkOffset);
                     boolean isLastChunk = (chunkOffset + actualChunkLen >= actualPrefillLen);
                     publishPrefillProgress(new PrefillProgress(
                             chunkNumber, totalChunks, chunkOffset, actualPrefillLen,
@@ -3221,11 +3286,11 @@ public class GenerationPipeline implements AutoCloseable {
                     for (int i = 0; i < actualChunkLen; i++) {
                         chunkTokenBuf[i] = promptTokenIds[chunkOffset + i];
                     }
-                    if (actualChunkLen < prefillSeqLen) {
-                        Arrays.fill(chunkTokenBuf, actualChunkLen, prefillSeqLen, 0L);
+                    if (actualChunkLen < activeChunkSeqLen) {
+                        Arrays.fill(chunkTokenBuf, actualChunkLen, activeChunkSeqLen, 0L);
                     }
                     Nd4j.getAffinityManager().tagLocation(chunkIdsScratch, AffinityManager.Location.HOST);
-                    new LongPointer(chunkIdsScratch.data().addressPointer()).put(chunkTokenBuf, 0, prefillSeqLen);
+                    new LongPointer(chunkIdsScratch.data().addressPointer()).put(chunkTokenBuf, 0, activeChunkSeqLen);
                     prefillInputIds.assign(chunkIdsScratch);
                     if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
                         prefillInputMap.get(posOffsetName).assign((long) chunkOffset);
@@ -3239,7 +3304,7 @@ public class GenerationPipeline implements AutoCloseable {
                     INDArray builtMask = null;
                     if (!elidePrefillCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
                         builtMask = buildChunkedPrefillCausalMask(
-                                chunkOffset, actualChunkLen, prefillSeqLen, maxKvLen, maskDtype);
+                                chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen, maskDtype);
                         prefillInputMap.get(causalMaskName).assign(builtMask);
                     }
                     Nd4j.getExecutioner().commit();
@@ -3287,10 +3352,10 @@ public class GenerationPipeline implements AutoCloseable {
                             INDArray valBuf = staticKvBuffers.get(valName);
                             INDArray k4d = kRoped.rank() == 4
                                     ? kRoped
-                                    : kRoped.reshape(kRoped.size(0), prefillSeqLen, keyBuf.size(2), keyBuf.size(3));
+                                    : kRoped.reshape(kRoped.size(0), activeChunkSeqLen, keyBuf.size(2), keyBuf.size(3));
                             INDArray v4d = vHeads.rank() == 4
                                     ? vHeads
-                                    : vHeads.reshape(vHeads.size(0), prefillSeqLen, valBuf.size(2), valBuf.size(3));
+                                    : vHeads.reshape(vHeads.size(0), activeChunkSeqLen, valBuf.size(2), valBuf.size(3));
                             keyBuf.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
                                     NDArrayIndex.all(), NDArrayIndex.all())
                                     .assign(k4d.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen),
@@ -3326,7 +3391,7 @@ public class GenerationPipeline implements AutoCloseable {
                     // subsequent prompt sharing the system prefix can skip straight to the final chunk.
                     if (!isLastChunk && !recurrentStates.isEmpty() && !useNativeDraft
                             && !config.isRotatingKvEnabled() && !isQuantizedV2
-                            && (chunkOffset + actualChunkLen + prefillSeqLen >= actualPrefillLen)) {
+                            && (chunkOffset + actualChunkLen + activeChunkSeqLen >= actualPrefillLen)) {
                         chunkRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
                                 recurrentStateBuffers, chunkRecurrentSnapshot);
                         chunkCheckpointTokenIds = Arrays.copyOf(promptTokenIds, chunkOffset + actualChunkLen);
@@ -3352,7 +3417,7 @@ public class GenerationPipeline implements AutoCloseable {
                             }
                             runMtpPrefillChunk(
                                     chunkedMtp, promptTokenIds, -1, chunkHidden,
-                                    chunkOffset, actualChunkLen, prefillSeqLen, maxKvLen,
+                                    chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen,
                                     reusePrefixLen == 0 && chunkOffset == 0);
                         }
                         for (INDArray out : chunkOutputs.values()) {
@@ -4456,13 +4521,13 @@ public class GenerationPipeline implements AutoCloseable {
                             targetPrefillHidden,
                             chunkedMtpLastChunkOffset,
                             chunkedMtpLastChunkLen,
-                            prefillSeqLen,
+                            chunkedMtpChunkSeqLen,
                             maxKvLen,
                             chunkedMtpClearOnLast);
                     prepareBundledMtpDecodeFromPrefilled(
                             preparedMtp,
                             reuseState,
-                            prefillSeqLen,
+                            chunkedMtpChunkSeqLen,
                             actualPrefillLen,
                             maxKvLen,
                             firstTokenId,
@@ -4584,6 +4649,9 @@ public class GenerationPipeline implements AutoCloseable {
         if (preparedMtp != null) {
             state.mtpKvBuffers = preparedMtp.kvBuffers;
             state.mtpPrefillInputMap = preparedMtp.prefillInputMap;
+            if (chunkedPrefill && preparedMtp.prefillInputMap != null) {
+                state.mtpPrefillInputMapsBySeqLen.put(chunkedMtpChunkSeqLen, preparedMtp.prefillInputMap);
+            }
             state.mtpInputIds = preparedMtp.inputIds;
             state.mtpTargetHiddenStates = preparedMtp.targetHiddenStates;
             state.mtpCausalMask = preparedMtp.causalMask;
@@ -4684,6 +4752,9 @@ public class GenerationPipeline implements AutoCloseable {
         state.cachePosName = cachePosName;
         state.actualSeqLenName = decoder.hasVariable(ACTUAL_SEQUENCE_LENGTH_NAME) ? ACTUAL_SEQUENCE_LENGTH_NAME : null;
         state.prefillInputMap = prefillInputMap;
+        if (chunkedPrefill && prefillInputMap != null) {
+            state.prefillInputMapsBySeqLen.put(chunkedMtpChunkSeqLen, prefillInputMap);
+        }
         state.retainRecurrentCopyDonors(warmupRecurrentCopyDonors);
         // Accepted-prefix state selection: resolve the mode and the deterministic
         // checkpoint-output binding (GDN-first then conv, same order as the
@@ -6226,8 +6297,10 @@ public class GenerationPipeline implements AutoCloseable {
             return state.terminalResult;
         }
         if (fixedBuffers) {
-            // Store the completed prefill in the prefix cache before returning
-            if (prefixBlockPool != null && state.staticKvBuffers != null) {
+            // Store the completed prefill in the prefix cache before returning (skip MTP/draft
+            // pipelines whose fixed-buffer prefill does not restore from prefixBlockPool).
+            if (prefixBlockPool != null && state.staticKvBuffers != null
+                    && state.mtpSession == null && state.draftModel == null) {
                 List<ModelIOConfig.RecurrentStatePair> recurrentStates =
                         ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
                 storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
@@ -6253,8 +6326,9 @@ public class GenerationPipeline implements AutoCloseable {
             SameDiffMemoryUtils.trimAllDevicePools();
             return result;
         }
-        // Store the completed prefill in the prefix cache
-        if (prefixBlockPool != null && state.staticKvBuffers != null) {
+        // Store the completed prefill in the prefix cache (skip MTP/draft pipelines)
+        if (prefixBlockPool != null && state.staticKvBuffers != null
+                && state.mtpSession == null && state.draftModel == null) {
             List<ModelIOConfig.RecurrentStatePair> recurrentStates =
                     ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
             storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
@@ -7257,12 +7331,21 @@ public class GenerationPipeline implements AutoCloseable {
                 if (state.terminalResult != null && reuseState != null && state != reuseState) {
                     reuseState.close();
                 }
-                // Store completed prefill in prefix cache for future reuse
-                if (prefixBlockPool != null && state.staticKvBuffers != null && state.terminalResult == null) {
+                // Store completed prefill in prefix cache for future reuse.
+                // Skip MTP/draft pipelines (fixed-buffer restore excludes them), and defer
+                // non-recurrent sessions until session close so D2H/disk KV copies never delay TTFT
+                // (decode only appends at >= actualPrefillLen, leaving [0..actualPrefillLen) intact).
+                if (prefixBlockPool != null && state.staticKvBuffers != null && state.terminalResult == null
+                        && state.mtpSession == null && state.draftModel == null) {
                     List<ModelIOConfig.RecurrentStatePair> recurrentStates =
                             ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
-                    storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
-                            state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStates);
+                    if (recurrentStates.isEmpty()) {
+                        state.deferredPrefixCachePromptIds = Arrays.copyOf(promptTokenIds, state.actualPrefillLen);
+                        state.deferredPrefixCachePrefillLen = state.actualPrefillLen;
+                    } else {
+                        storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
+                                state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStates);
+                    }
                 }
             }
             state.sessionId = SESSION_ID_COUNTER.incrementAndGet();
@@ -7585,6 +7668,20 @@ public class GenerationPipeline implements AutoCloseable {
         clearActiveSession(session);
         int restoreDevice = switchToDecoderDevice("session-close");
         try {
+            if (prefixBlockPool != null && state.deferredPrefixCachePromptIds != null
+                    && !state.closed && state.terminalResult == null && state.staticKvBuffers != null) {
+                int[] deferredIds = state.deferredPrefixCachePromptIds;
+                int deferredLen = state.deferredPrefixCachePrefillLen;
+                state.deferredPrefixCachePromptIds = null;
+                state.deferredPrefixCachePrefillLen = 0;
+                try {
+                    storePrefillInPrefixCache(deferredIds, deferredLen,
+                            state.staticKvBuffers, state.kvInputNames,
+                            state.recurrentStateBuffers, Collections.emptyList());
+                } catch (Exception e) {
+                    log.warn("[KvPrefixBlockPool] deferred store on session close failed: {}", e.getMessage());
+                }
+            }
             if (config.getMaxPrefillLength() > 0
                     && !state.closed
                     && state.terminalResult == null) {

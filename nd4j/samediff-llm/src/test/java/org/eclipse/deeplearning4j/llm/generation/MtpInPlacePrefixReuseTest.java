@@ -4,6 +4,7 @@
  */
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -138,5 +139,55 @@ class MtpInPlacePrefixReuseTest {
         Consumer<String> raw = s -> {};
         assertSame(raw, GenerationPipeline.wrapCallbackForPrefilledBlocks(raw, Collections.emptyList()));
         assertNull(GenerationPipeline.wrapCallbackForPrefilledBlocks(null, qwenPrefilled));
+    }
+
+    @Test
+    void resolveChunkedPrefillBucketSelectsCompactShortTailWhenEligible() {
+        // Warm follow-ups / tool calls with <= 256 new tokens shrink to 256-token bucket.
+        assertEquals(256, GenerationPipeline.resolveChunkedPrefillBucket(2048, 20, 3684, 65536));
+        assertEquals(256, GenerationPipeline.resolveChunkedPrefillBucket(1024, 66, 3560, 32768));
+        assertEquals(256, GenerationPipeline.resolveChunkedPrefillBucket(2048, 256, 0, 65536));
+
+        // Larger suffixes stay on the configured full chunk size.
+        assertEquals(2048, GenerationPipeline.resolveChunkedPrefillBucket(2048, 257, 0, 65536));
+        assertEquals(1024, GenerationPipeline.resolveChunkedPrefillBucket(1024, 512, 0, 32768));
+
+        // Small configured chunks (< 1024) or tail exceeding maxKvLen stay unchanged.
+        assertEquals(512, GenerationPipeline.resolveChunkedPrefillBucket(512, 20, 0, 65536));
+        assertEquals(2048, GenerationPipeline.resolveChunkedPrefillBucket(2048, 20, 65400, 65536));
+        assertEquals(2048, GenerationPipeline.resolveChunkedPrefillBucket(2048, 0, 0, 65536));
+    }
+
+    @Test
+    void resolveDecodePolicyEnablesBundledMtpForExplicitGreedyStrategy() {
+        GenerationPipelineConfig mtpAutoCfg = GenerationPipelineConfig.builder()
+                .speculativeDrafter(SpeculativeDrafter.MTP_AUTO)
+                .maxSpeculativeTokens(4)
+                .build();
+        SamplingConfig explicitGreedy = SamplingConfig.greedy();
+        assertEquals(SamplingConfig.DecodeStrategy.GREEDY, explicitGreedy.getDecodeStrategy());
+
+        // With bundled MTP, explicit GREEDY (e.g. temperature=0.0 override) uses bit-identical
+        // greedy speculative verification (W = K + 1 = 5, sampledVerification = false).
+        GenerationPipeline.DecodePolicy withMtp =
+                GenerationPipeline.resolveDecodePolicy(explicitGreedy, mtpAutoCfg, true);
+        assertEquals(GenerationPipeline.DecodePolicyKind.SPECULATIVE, withMtp.kind);
+        assertEquals(5, withMtp.windowMax);
+        assertFalse(withMtp.sampledVerification);
+
+        // Without bundled MTP, falls back to scalar GREEDY.
+        GenerationPipeline.DecodePolicy withoutMtp =
+                GenerationPipeline.resolveDecodePolicy(explicitGreedy, mtpAutoCfg, false);
+        assertEquals(GenerationPipeline.DecodePolicyKind.GREEDY, withoutMtp.kind);
+        assertEquals(1, withoutMtp.windowMax);
+
+        // Scalar-only features (native repetition loop termination) still keep scalar GREEDY.
+        SamplingConfig withRepLoop = explicitGreedy.toBuilder()
+                .nativeRepetitionLoopMaxPeriod(8)
+                .build();
+        GenerationPipeline.DecodePolicy repLoopPolicy =
+                GenerationPipeline.resolveDecodePolicy(withRepLoop, mtpAutoCfg, true);
+        assertEquals(GenerationPipeline.DecodePolicyKind.GREEDY, repLoopPolicy.kind);
+        assertEquals(1, repLoopPolicy.windowMax);
     }
 }
