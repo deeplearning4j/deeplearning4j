@@ -2998,23 +2998,13 @@ public class GenerationPipeline implements AutoCloseable {
             // pre-allocated staticKvBuffers [1, maxKvLen, kvH, headDim] and recurrentStateBuffers.
             // When reuseState already holds a matching leading prefix in place (KV + exact recurrent
             // state boundary when recurrent ops are present), skip straight to the suffix chunks.
-            InPlacePrefixReuse inPlaceReuse = (!useNativeDraft)
-                    ? resolveInPlaceChunkedReuse(reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty())
+            boolean hasMtpKv = !useNativeMtp || (reuseState != null && reuseState.mtpKvBuffers != null
+                    && reuseState.mtpKvBuffers.containsKey(MTP_KEY_CACHE_NAME)
+                    && reuseState.mtpKvBuffers.containsKey(MTP_VALUE_CACHE_NAME));
+            InPlacePrefixReuse inPlaceReuse = (!useNativeDraft && hasMtpKv)
+                    ? resolveInPlaceChunkedReuse(
+                            reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty(), useNativeMtp)
                     : InPlacePrefixReuse.NONE;
-            if (useNativeMtp && inPlaceReuse.reusePrefixLen > 0) {
-                boolean hasMtpKv = reuseState != null && reuseState.mtpKvBuffers != null
-                        && reuseState.mtpKvBuffers.containsKey(MTP_KEY_CACHE_NAME)
-                        && reuseState.mtpKvBuffers.containsKey(MTP_VALUE_CACHE_NAME);
-                // MTP row (reusePrefixLen - 1) pairs (token[reusePrefixLen], h[reusePrefixLen - 1]),
-                // so the token AT reusePrefixLen must also match the previous prompt for exact MTP KV reuse.
-                int[] prevFull = reuseState != null ? reuseState.residentPrefillTokenIds : null;
-                boolean shiftBoundaryMatches = prevFull != null
-                        && inPlaceReuse.reusePrefixLen < prevFull.length
-                        && prevFull[inPlaceReuse.reusePrefixLen] == promptTokenIds[inPlaceReuse.reusePrefixLen];
-                if (!hasMtpKv || !shiftBoundaryMatches) {
-                    inPlaceReuse = InPlacePrefixReuse.NONE;
-                }
-            }
             int reusePrefixLen = inPlaceReuse.reusePrefixLen;
             if (reuseState != null) {
                 reuseState.residentTokenIds = null;
@@ -8246,8 +8236,21 @@ public class GenerationPipeline implements AutoCloseable {
         return i;
     }
 
+    private static boolean mtpShiftBoundaryMatches(int[] fullTokens, int reuseLen, int[] promptTokenIds) {
+        return fullTokens != null && reuseLen > 0
+                && reuseLen < fullTokens.length
+                && reuseLen < promptTokenIds.length
+                && fullTokens[reuseLen] == promptTokenIds[reuseLen];
+    }
+
     static InPlacePrefixReuse resolveInPlaceChunkedReuse(
             InGraphKvState reuseState, int[] promptTokenIds, int actualPrefillLen, boolean hasRecurrentStates) {
+        return resolveInPlaceChunkedReuse(reuseState, promptTokenIds, actualPrefillLen, hasRecurrentStates, false);
+    }
+
+    static InPlacePrefixReuse resolveInPlaceChunkedReuse(
+            InGraphKvState reuseState, int[] promptTokenIds, int actualPrefillLen,
+            boolean hasRecurrentStates, boolean requireMtpShiftBoundary) {
         if (reuseState == null || reuseState.staticKvBuffers == null
                 || reuseState.isRotatingKvEnabled() || reuseState.isQuantizedV2
                 || promptTokenIds == null || actualPrefillLen <= 1) {
@@ -8255,35 +8258,59 @@ public class GenerationPipeline implements AutoCloseable {
         }
         // Always leave at least 1 suffix token for the final chunk so prefill logits are produced.
         int maxReusable = actualPrefillLen - 1;
+        int[] live = reuseState.residentTokenIds;
+        int[] pre = reuseState.residentPrefillTokenIds;
         if (!hasRecurrentStates) {
-            int lcp = commonPrefixLength(reuseState.residentTokenIds, promptTokenIds, maxReusable);
+            if (requireMtpShiftBoundary) {
+                // MTP row (reusePrefixLen - 1) pairs (token[reusePrefixLen], h[reusePrefixLen - 1]).
+                // Restrict to prefill-populated MTP rows [0, pre.length) and require the token AT
+                // reusePrefixLen to match the shifted token that was paired during the prior turn.
+                if (pre == null || pre.length == 0) {
+                    return InPlacePrefixReuse.NONE;
+                }
+                int lcp = commonPrefixLength(pre, promptTokenIds, Math.min(maxReusable, pre.length));
+                if (lcp <= 0) {
+                    return InPlacePrefixReuse.NONE;
+                }
+                int[] shiftRef = (live != null && live.length > pre.length) ? live : pre;
+                if (mtpShiftBoundaryMatches(shiftRef, lcp, promptTokenIds)) {
+                    return new InPlacePrefixReuse(lcp, false);
+                }
+                return lcp > 1 ? new InPlacePrefixReuse(lcp - 1, false) : InPlacePrefixReuse.NONE;
+            }
+            int lcp = commonPrefixLength(live, promptTokenIds, maxReusable);
             if (lcp <= 0) {
-                lcp = commonPrefixLength(reuseState.residentPrefillTokenIds, promptTokenIds, maxReusable);
+                lcp = commonPrefixLength(pre, promptTokenIds, maxReusable);
             }
             return lcp > 0 ? new InPlacePrefixReuse(lcp, false) : InPlacePrefixReuse.NONE;
         }
         // Hybrid recurrent/conv models require an exact sequential state boundary:
-        // 1. Live post-decode state (zero copy: recurrentStateBuffers already sit at residentTokenIds.length)
-        int[] live = reuseState.residentTokenIds;
-        if (live != null && live.length > 0 && live.length <= maxReusable
+        // 1. Live post-decode state (zero copy: recurrentStateBuffers already sit at residentTokenIds.length).
+        //    Skipped when requireMtpShiftBoundary=true because MTP KV row (live.length - 1) pairs the
+        //    next token after live, which was not yet known/committed during decode; fall through to #2/#3.
+        if (!requireMtpShiftBoundary
+                && live != null && live.length > 0 && live.length <= maxReusable
                 && commonPrefixLength(live, promptTokenIds, live.length) == live.length) {
             return new InPlacePrefixReuse(live.length, false);
         }
-        // 2. Post-prefill recurrent snapshot (tiny restore: handles reply re-tokenization/edits)
-        int[] pre = reuseState.residentPrefillTokenIds;
+        // 2. Post-prefill recurrent snapshot (tiny restore: handles reply re-tokenization/edits and
+        //    tool-call continuations; for MTP, row pre.length - 1 paired tailFirstTokenId == live[pre.length]).
         if (pre != null && pre.length > 0 && pre.length <= maxReusable
                 && reuseState.residentPrefillRecurrentSnapshot != null
                 && !reuseState.residentPrefillRecurrentSnapshot.isEmpty()
-                && commonPrefixLength(pre, promptTokenIds, pre.length) == pre.length) {
+                && commonPrefixLength(pre, promptTokenIds, pre.length) == pre.length
+                && (!requireMtpShiftBoundary || mtpShiftBoundaryMatches(live, pre.length, promptTokenIds))) {
             return new InPlacePrefixReuse(pre.length, true, false);
         }
         // 3. Penultimate chunk-boundary recurrent snapshot (handles new prompts sharing a long
-        //    system prompt whose divergence falls inside the final chunk)
+        //    system prompt whose divergence falls inside the final chunk; for MTP, row chunk.length - 1
+        //    paired pre[chunk.length]).
         int[] chunk = reuseState.residentChunkCheckpointTokenIds;
         if (chunk != null && chunk.length > 0 && chunk.length <= maxReusable
                 && reuseState.residentChunkRecurrentSnapshot != null
                 && !reuseState.residentChunkRecurrentSnapshot.isEmpty()
-                && commonPrefixLength(chunk, promptTokenIds, chunk.length) == chunk.length) {
+                && commonPrefixLength(chunk, promptTokenIds, chunk.length) == chunk.length
+                && (!requireMtpShiftBoundary || mtpShiftBoundaryMatches(pre, chunk.length, promptTokenIds))) {
             return new InPlacePrefixReuse(chunk.length, false, true);
         }
         return InPlacePrefixReuse.NONE;

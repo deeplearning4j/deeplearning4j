@@ -4,13 +4,13 @@
  */
 package org.nd4j.ggml.architecture;
 
-import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -94,7 +94,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
         }
 
         SDVariable positions = sd.range(sd.constant(0L), sd.sizeAt(ids, 1), sd.constant(1L), DataType.INT64)
-                .add(position).castTo(DataType.FLOAT).reshape(1, -1, 1, 1);
+                .add(position).castTo(DataType.FLOAT).reshape(-1, 1);
         SDVariable[][] trig = new SDVariable[2][];
         for (int l = 0; l < c.layers; l++) {
             String p = "blk." + l + ".";
@@ -109,7 +109,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
                 if (!c.local[l]) {
                     inv = inv.div(cast(weight(sd, weights, "rope_freqs.weight"), DataType.FLOAT));
                 }
-                SDVariable angle = positions.mul(inv.reshape(1, 1, 1, d / 2));
+                SDVariable angle = positions.mul(inv.reshape(1, d / 2));
                 trig[type] = new SDVariable[]{sd.math().cos(angle), sd.math().sin(angle)};
             }
             SDVariable normed = rmsNorm(sd, "attn_norm_" + l, hidden,
@@ -117,7 +117,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
             SDVariable q = linear(sd, weights, "q_proj_" + l, normed, p + "attn_q.weight", dtype);
             q = sd.reshape("q_heads_" + l, q, shape(sd, ids, c.heads[l], d));
             q = rmsNorm(sd, "q_norm_" + l, q, weight(sd, weights, p + "attn_q_norm.weight"), c.epsilon);
-            q = rope(sd, "q_rope_" + l, q, trig[type], d);
+            q = rope(sd, "q_rope_" + l, q, trig[type]);
             if (c.donor[l] == l) {
                 SDVariable kProj = linear(sd, weights, "k_proj_" + l, normed, p + "attn_k.weight", dtype);
                 SDVariable vProj = weights.containsKey(p + "attn_v.weight")
@@ -126,7 +126,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
                 SDVariable k = sd.reshape("k_heads_" + l, kProj, shape(sd, ids, c.kvHeads[l], d));
                 SDVariable v = sd.reshape("v_projected_heads_" + l, vProj, shape(sd, ids, c.kvHeads[l], d));
                 k = rmsNorm(sd, "k_norm_" + l, k, weight(sd, weights, p + "attn_k_norm.weight"), c.epsilon);
-                keys[l] = rope(sd, "k_rope_" + l, k, trig[type], d);
+                keys[l] = rope(sd, "k_rope_" + l, k, trig[type]);
                 values[l] = rmsNorm(sd, "v_heads_" + l, v, null, c.epsilon);
             } else {
                 // Real identity nodes: merely listing output names does not create aliases.
@@ -164,8 +164,8 @@ public final class Gemma4Architecture implements ModelArchitecture {
                         weight(sd, weights, p + "post_norm.weight"), c.epsilon);
                 hidden = hidden.add("post_ple_" + l, correction);
             }
-            hidden = sd.identity("layer_out_" + l, cast(cast(hidden, DataType.FLOAT).mul(
-                    cast(weight(sd, weights, p + "layer_output_scale.weight"), DataType.FLOAT)), dtype));
+            hidden = hidden.mul("layer_out_" + l,
+                    cast(weight(sd, weights, p + "layer_output_scale.weight"), dtype));
             outputs.add(keys[l].name());
             outputs.add(values[l].name());
         }
@@ -204,28 +204,22 @@ public final class Gemma4Architecture implements ModelArchitecture {
         }
     }
 
-    /** Direct gamma, not Gemma 1-3's gamma+1. Never square low-precision storage. */
+    /** Direct gamma, not Gemma 1-3's gamma+1. RmsNorm natively accumulates in FP32 on BF16/HALF inputs. */
     static SDVariable rmsNorm(SameDiff sd, String name, SDVariable x, SDVariable gamma, double epsilon) {
-        SDVariable f = cast(x, DataType.FLOAT);
-        // Keep the FP32 boundary, but avoid retaining square/scale intermediates
-        // for every normalization during the first DSP prefill warmup.
-        SDVariable normalized = new RmsNorm(sd, f,
-                gamma == null ? null : cast(gamma, DataType.FLOAT), epsilon).outputVariable();
-        return sd.identity(name, cast(normalized, x.dataType()));
+        SDVariable g = gamma == null ? null : cast(gamma, DataType.FLOAT);
+        SDVariable normalized = new RmsNorm(sd, x, g, epsilon).outputVariable();
+        return sd.updateVariableNameAndReference(normalized, name);
     }
 
     /** PreciseGELU is the tanh formula in libnd4j; SDNN.gelu is x*sigmoid(1.702*x). */
     static SDVariable gelu(SameDiff sd, String name, SDVariable x) {
-        return sd.identity(name, cast(sd.nn().preciseGelu(cast(x, DataType.FLOAT)), x.dataType()));
+        return sd.updateVariableNameAndReference(
+                cast(sd.nn().preciseGelu(cast(x, DataType.FLOAT)), x.dataType()), name);
     }
 
-    private static SDVariable rope(SameDiff sd, String name, SDVariable x, SDVariable[] trig, int dim) {
-        SDVariable f = cast(x, DataType.FLOAT);
-        SDVariable a = f.get(SDIndex.all(), SDIndex.all(), SDIndex.all(), SDIndex.interval(0, dim / 2));
-        SDVariable b = f.get(SDIndex.all(), SDIndex.all(), SDIndex.all(), SDIndex.interval(dim / 2, dim));
-        SDVariable rotated = sd.concat(3, a.mul(trig[0]).sub(b.mul(trig[1])),
-                b.mul(trig[0]).add(a.mul(trig[1])));
-        return sd.identity(name, cast(rotated, x.dataType()));
+    private static SDVariable rope(SameDiff sd, String name, SDVariable x, SDVariable[] trig) {
+        SDVariable rotated = new FusedRoPE(sd, x, trig[0], trig[1], FusedRoPE.ROPE_TYPE_STANDARD).outputVariable();
+        return sd.updateVariableNameAndReference(rotated, name);
     }
 
     private static SDVariable shape(SameDiff sd, SDVariable ids, int... tail) {
@@ -242,10 +236,14 @@ public final class Gemma4Architecture implements ModelArchitecture {
 
     private static SDVariable linear(SameDiff sd, Map<String, INDArray> weights, String name,
                                      SDVariable x, String key, DataType dtype) {
-        // Dense BF16/FP16 projections stay in storage dtype (FP32-accumulated on Tensor Cores),
-        // while packed GGML projections (which return FP32) cast cleanly back to storage dtype.
-        return sd.identity(name, cast(QuantizedLinear.matMul(sd, name + "_fp32", x,
-                weight(sd, weights, key), weights, key, dtype), dtype));
+        // Dense BF16/FP16 and packed BF16 GGML projections return storage dtype directly (FP32-accumulated);
+        // packed HALF GGML projections (which return FP32 to avoid +/-Inf) cast back to storage dtype.
+        SDVariable out = QuantizedLinear.matMul(sd, name + "_mm", x,
+                weight(sd, weights, key), weights, key, dtype);
+        if (out.dataType() != dtype) {
+            out = cast(out, dtype);
+        }
+        return sd.updateVariableNameAndReference(out, name);
     }
 
     private static SDVariable weight(SameDiff sd, Map<String, INDArray> weights, String key) {

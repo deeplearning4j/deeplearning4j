@@ -1,0 +1,114 @@
+/*
+ * Copyright (c) Eclipse Deeplearning4j Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.eclipse.deeplearning4j.llm.generation;
+
+import org.junit.jupiter.api.Test;
+import org.nd4j.linalg.api.ndarray.INDArray;
+
+import java.util.Collections;
+import java.util.HashMap;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Verifies {@link GenerationPipeline#resolveInPlaceChunkedReuse} shift-boundary fallthrough
+ * when native MTP is enabled (e.g. Qwen3.6-27B hybrid GDN + Attention with bundled MTP).
+ */
+class MtpInPlacePrefixReuseTest {
+
+    private static InGraphKvState makeHybridState(
+            int[] chunkTokens, int[] prefillTokens, int[] liveTokens) {
+        InGraphKvState state = new InGraphKvState();
+        state.staticKvBuffers = new HashMap<>();
+        state.residentChunkCheckpointTokenIds = chunkTokens;
+        state.residentPrefillTokenIds = prefillTokens;
+        state.residentTokenIds = liveTokens;
+        // Non-empty maps suffice: resolveInPlaceChunkedReuse checks emptiness only.
+        state.residentPrefillRecurrentSnapshot = Collections.singletonMap("s", (INDArray) null);
+        state.residentChunkRecurrentSnapshot = Collections.singletonMap("s", (INDArray) null);
+        return state;
+    }
+
+    @Test
+    void hybridMtpFallsThroughFromLiveToPrefillSnapshotWhenFirstGenTokenMatches() {
+        // Turn 1: chunk checkpoint [1,2,3], prefill [1,2,3,4,5], live after decode [1,2,3,4,5, 10,11]
+        InGraphKvState state = makeHybridState(
+                new int[]{1, 2, 3},
+                new int[]{1, 2, 3, 4, 5},
+                new int[]{1, 2, 3, 4, 5, 10, 11});
+        // Tool-call Iteration 2 prompt extends live with tool result [12, 13]
+        int[] nextPrompt = new int[]{1, 2, 3, 4, 5, 10, 11, 12, 13};
+
+        // Without MTP, live post-decode state (len 7) is reused directly.
+        GenerationPipeline.InPlacePrefixReuse nonMtp = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, nextPrompt, nextPrompt.length, true, false);
+        assertEquals(7, nonMtp.reusePrefixLen);
+        assertFalse(nonMtp.restorePrefillRecurrentSnapshot);
+        assertFalse(nonMtp.restoreChunkRecurrentSnapshot);
+
+        // With MTP, live is skipped (row 6 has no paired token[7] yet) and falls through to
+        // prefill snapshot (len 5) because live[5] == 10 == nextPrompt[5].
+        GenerationPipeline.InPlacePrefixReuse mtp = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, nextPrompt, nextPrompt.length, true, true);
+        assertEquals(5, mtp.reusePrefixLen);
+        assertTrue(mtp.restorePrefillRecurrentSnapshot);
+        assertFalse(mtp.restoreChunkRecurrentSnapshot);
+    }
+
+    @Test
+    void hybridMtpFallsThroughToChunkCheckpointWhenFirstGenTokenDiverges() {
+        // Turn 1: chunk checkpoint [1,2,3], prefill [1,2,3,4,5], live [1,2,3,4,5, 10,11]
+        InGraphKvState state = makeHybridState(
+                new int[]{1, 2, 3},
+                new int[]{1, 2, 3, 4, 5},
+                new int[]{1, 2, 3, 4, 5, 10, 11});
+        // Turn 2 shares prefill [1,2,3,4,5] but diverges at index 5 (99 != 10)
+        int[] nextPrompt = new int[]{1, 2, 3, 4, 5, 99, 100};
+
+        // Case #2 prefill snapshot fails MTP shift boundary (live[5]=10 != 99),
+        // so it must fall through to Case #3 chunk checkpoint (len 3) because pre[3]=4 == nextPrompt[3]!
+        GenerationPipeline.InPlacePrefixReuse mtp = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, nextPrompt, nextPrompt.length, true, true);
+        assertEquals(3, mtp.reusePrefixLen);
+        assertFalse(mtp.restorePrefillRecurrentSnapshot);
+        assertTrue(mtp.restoreChunkRecurrentSnapshot);
+    }
+
+    @Test
+    void hybridMtpRejectsChunkCheckpointWhenShiftBoundaryTokenDiverges() {
+        InGraphKvState state = makeHybridState(
+                new int[]{1, 2, 3},
+                new int[]{1, 2, 3, 4, 5},
+                new int[]{1, 2, 3, 4, 5, 10});
+        // Matches chunk [1,2,3] but diverges immediately at index 3 (88 != pre[3]=4)
+        int[] nextPrompt = new int[]{1, 2, 3, 88, 89};
+
+        GenerationPipeline.InPlacePrefixReuse mtp = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, nextPrompt, nextPrompt.length, true, true);
+        assertEquals(0, mtp.reusePrefixLen);
+    }
+
+    @Test
+    void pureTransformerMtpBacksOffOneTokenWhenDivergingInsidePrefill() {
+        InGraphKvState state = new InGraphKvState();
+        state.staticKvBuffers = new HashMap<>();
+        state.residentPrefillTokenIds = new int[]{1, 2, 3, 4, 5};
+        state.residentTokenIds = new int[]{1, 2, 3, 4, 5, 10};
+
+        // Matches [1,2,3,4] and diverges at index 4 (99 != 5):
+        // MTP row 3 paired (5, h_3), which does NOT match 99; row 2 paired (4, h_2), which DOES match.
+        int[] diverging = new int[]{1, 2, 3, 4, 99, 100};
+        GenerationPipeline.InPlacePrefixReuse backOff = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, diverging, diverging.length, false, true);
+        assertEquals(3, backOff.reusePrefixLen);
+
+        // Matches all of prefill [1,2,3,4,5] AND next token 10 == live[5]:
+        // MTP row 4 paired (10, h_4), so all 5 rows are reusable.
+        int[] continuing = new int[]{1, 2, 3, 4, 5, 10, 11};
+        GenerationPipeline.InPlacePrefixReuse exact = GenerationPipeline.resolveInPlaceChunkedReuse(
+                state, continuing, continuing.length, false, true);
+        assertEquals(5, exact.reusePrefixLen);
+    }
+}

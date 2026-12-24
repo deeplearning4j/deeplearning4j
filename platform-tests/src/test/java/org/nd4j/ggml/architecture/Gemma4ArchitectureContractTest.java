@@ -405,7 +405,10 @@ class Gemma4ArchitectureContractTest {
         try (SameDiff sd = new GemmaArchitecture().buildGraph(tinyMetadata(32), w,
                 ConversionOptions.builder().targetDataType(DataType.HALF).build())) {
             for (String prefix : new String[]{"q", "k", "v"}) {
-                SameDiffOp op = producer(sd, prefix + "_proj_0_fp32");
+                SameDiffOp op = producer(sd, prefix + "_proj_0");
+                if ("cast".equals(op.getOp().opName())) {
+                    op = producer(sd, op.getInputsToOp().get(0));
+                }
                 assertEquals("ggml_qmatmul", op.getOp().opName());
                 SDVariable packed = sd.getVariable(op.getInputsToOp().get(1));
                 assertEquals(DataType.BYTE, packed.dataType());
@@ -413,6 +416,24 @@ class Gemma4ArchitectureContractTest {
             }
             assertArrayEquals(new long[]{-1, -1, 1, 2}, sd.getVariable("past_key_values.0.key").getShape());
             assertArrayEquals(new long[]{-1, -1, 1, 4}, sd.getVariable("past_key_values.1.key").getShape());
+        }
+        // BFLOAT16 emits ggml_qmatmul directly in BFLOAT16 with no intermediate FP32 cast.
+        Map<String, INDArray> wBf16 = weights(32);
+        for (String projection : new String[]{"attn_q", "attn_k", "attn_v"}) {
+            String key = "blk.0." + projection + ".weight";
+            int out = projection.equals("attn_q") ? 4 : 2;
+            wBf16.put(key, Nd4j.createFromArray(new byte[out * 34]));
+            wBf16.put(key + ".__q__", Nd4j.createFromArray(8L, (long)out, 32L));
+        }
+        try (SameDiff sd = new GemmaArchitecture().buildGraph(tinyMetadata(32), wBf16,
+                ConversionOptions.builder().targetDataType(DataType.BFLOAT16).build())) {
+            for (String prefix : new String[]{"q", "k", "v"}) {
+                SameDiffOp op = producer(sd, prefix + "_proj_0");
+                assertEquals("ggml_qmatmul", op.getOp().opName());
+                SDVariable packed = sd.getVariable(op.getInputsToOp().get(1));
+                assertEquals(DataType.BYTE, packed.dataType());
+                assertEquals(DataType.BFLOAT16, sd.getVariable(prefix + "_proj_0").dataType());
+            }
         }
     }
 

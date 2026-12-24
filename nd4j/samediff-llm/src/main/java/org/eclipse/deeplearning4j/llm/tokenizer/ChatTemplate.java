@@ -327,16 +327,24 @@ public class ChatTemplate {
             value = value.substring(end + definition.getClosingDelimiter().length()).trim();
         }
 
-        if (definitions.isEmpty() && toolCallFormat() == ToolCallFormat.GEMMA
-                && value.startsWith(GEMMA_THOUGHT_START)) {
-            int end = value.indexOf(GEMMA_CHANNEL_END, GEMMA_THOUGHT_START.length());
-            if (end < 0) {
-                errors.add("incomplete model output block: think");
-                return new AssistantOutput(raw, "", blocks, errors);
+        if (definitions.isEmpty() && toolCallFormat() == ToolCallFormat.GEMMA) {
+            final String gemmaThoughtPrefix = "<|channel>thought";
+            while (value.startsWith(gemmaThoughtPrefix)) {
+                int bodyStart = gemmaThoughtPrefix.length();
+                if (value.startsWith("\r\n", bodyStart)) {
+                    bodyStart += 2;
+                } else if (value.startsWith("\n", bodyStart)) {
+                    bodyStart += 1;
+                }
+                int end = value.indexOf(GEMMA_CHANNEL_END, bodyStart);
+                if (end < 0) {
+                    errors.add("incomplete model output block: think");
+                    return new AssistantOutput(raw, "", blocks, errors);
+                }
+                blocks.add(new OutputBlock("think",
+                        value.substring(bodyStart, end).trim()));
+                value = value.substring(end + GEMMA_CHANNEL_END.length()).trim();
             }
-            blocks.add(new OutputBlock("think",
-                    value.substring(GEMMA_THOUGHT_START.length(), end).trim()));
-            value = value.substring(end + GEMMA_CHANNEL_END.length()).trim();
         }
 
         // Meta Muse Glimmer multi-recipient framing:

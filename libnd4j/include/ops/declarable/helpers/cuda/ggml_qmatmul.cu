@@ -58,6 +58,7 @@
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
 #include <climits>
+#include <cstdlib>
 #include <vector>
 
 // Defined (global scope) in NativeDynamicShapePlan_batchgemm.cu — true when DSP's
@@ -1537,6 +1538,316 @@ SD_KERNEL static void ggmlQ4KDequantDenseBlockKernel(
     }
 }
 
+// Warp-cooperative Q6_K dense dequantization: 1 warp (32 lanes) per 256-element (210-byte) block.
+// Eliminates the 256x redundant header/scale decode of the generic 1-thread-per-element kernel on
+// Q6_K layers (e.g. ~18% of Gemma-4-31B Q4_K_M weights).
+template <typename W>
+SD_KERNEL static void ggmlQ6KDequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int is = lane >> 4;
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 210;
+        kernelspec::ggml::ScalarAccess access{blk};
+        const float d = static_cast<float>(access.half(208));
+        W* dstBlk = out + (b << 8);
+
+        #pragma unroll
+        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+            const uint8_t ql0 = blk[halfIdx * 64 + lane];
+            const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
+            const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
+            const int scBase  = 192 + halfIdx * 8 + is;
+            const float sc0 = d * static_cast<float>(static_cast<int8_t>(blk[scBase]));
+            const float sc1 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 2]));
+            const float sc2 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 4]));
+            const float sc3 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 6]));
+
+            const float w0 = sc0 * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32);
+            const float w1 = sc1 * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32);
+            const float w2 = sc2 * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32);
+            const float w3 = sc3 * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32);
+
+            W* hDst = dstBlk + halfIdx * 128 + lane;
+            hDst[0]  = static_cast<W>(w0);
+            hDst[32] = static_cast<W>(w1);
+            hDst[64] = static_cast<W>(w2);
+            hDst[96] = static_cast<W>(w3);
+        }
+    }
+}
+
+// ─── Blackwell (sm_100+) FP8 W8A8 prefill helpers ────────────────────────────
+// On Blackwell (e.g. DGX Spark GB10 sm_121), FP8 E4M3 Tensor Cores deliver 2x
+// the TFLOPS of BF16 and half the dequantized weight-scratch DRAM bandwidth
+// (1 byte/elem vs 2 bytes/elem), with zero epilogue via cuBLASLt OUTER_VEC_32F.
+static SD_DEVICE SD_INLINE uint8_t ggmlFloatToE4m3(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t packed = 0u;
+    asm("{cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;}" : "=h"(packed) : "f"(v), "f"(0.0f));
+    return static_cast<uint8_t>(packed & 0xFFu);
+#else
+    (void)v;
+    return 0u;
+#endif
+}
+
+// 1 block (256 threads = 8 warps) per output row n: L1-hot 2-pass Q4_K -> FP8 E4M3 + per-row scale.
+SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
+    const uint8_t* __restrict__ wBytes,
+    uint8_t* __restrict__ wFp8Out,
+    float* __restrict__ wRowScaleOut,
+    LongType N,
+    LongType K,
+    LongType numBlocks) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int numWarps = static_cast<int>(blockDim.x) >> 5;
+    __shared__ float warpMax[8];
+    __shared__ float sInvScale;
+
+    for (LongType n = static_cast<LongType>(blockIdx.x); n < N; n += static_cast<LongType>(gridDim.x)) {
+        const uint8_t* wRow = wBytes + n * numBlocks * 144;
+        float localMax = 0.0f;
+
+        for (LongType b = warp; b < numBlocks; b += numWarps) {
+            const uint8_t* blk = wRow + b * 144;
+            float myDScale = 0.0f;
+            float myDMin = 0.0f;
+            if (lane < 8) {
+                kernelspec::ggml::ScalarAccess access{blk};
+                const int s = lane;
+                const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
+                const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
+                const int packed   = static_cast<int>(blk[12 + (s & 3)]);
+                const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+                const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
+                myDScale = static_cast<float>(access.half(0)) * static_cast<float>(scale);
+                myDMin   = static_cast<float>(access.half(2)) * static_cast<float>(minV);
+            }
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float ds0 = __shfl_sync(0xffffffffu, myDScale, 2 * p);
+                const float dm0 = __shfl_sync(0xffffffffu, myDMin,   2 * p);
+                const float ds1 = __shfl_sync(0xffffffffu, myDScale, 2 * p + 1);
+                const float dm1 = __shfl_sync(0xffffffffu, myDMin,   2 * p + 1);
+                const uint8_t qs = blk[16 + p * 32 + lane];
+                const float a0 = fabsf(ds0 * static_cast<float>(qs & 15) - dm0);
+                const float a1 = fabsf(ds1 * static_cast<float>(qs >> 4) - dm1);
+                if (isfinite(a0) && a0 > localMax) localMax = a0;
+                if (isfinite(a1) && a1 > localMax) localMax = a1;
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        if (lane == 0) warpMax[warp] = localMax;
+        __syncthreads();
+        if (warp == 0) {
+            float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                const float other = __shfl_down_sync(0xffffffffu, bMax, offset);
+                if (other > bMax) bMax = other;
+            }
+            if (lane == 0) {
+                const bool valid = bMax > 0.0f && isfinite(bMax);
+                wRowScaleOut[n] = valid ? (bMax / 448.0f) : 1.0f;
+                sInvScale = valid ? (448.0f / bMax) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const float invScale = sInvScale;
+        uint8_t* dstRow = wFp8Out + n * K;
+        for (LongType b = warp; b < numBlocks; b += numWarps) {
+            const uint8_t* blk = wRow + b * 144;
+            float myDScale = 0.0f;
+            float myDMin = 0.0f;
+            if (lane < 8) {
+                kernelspec::ggml::ScalarAccess access{blk};
+                const int s = lane;
+                const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
+                const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
+                const int packed   = static_cast<int>(blk[12 + (s & 3)]);
+                const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+                const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
+                myDScale = static_cast<float>(access.half(0)) * static_cast<float>(scale) * invScale;
+                myDMin   = static_cast<float>(access.half(2)) * static_cast<float>(minV) * invScale;
+            }
+            uint8_t* dstBlk = dstRow + (b << 8);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float ds0 = __shfl_sync(0xffffffffu, myDScale, 2 * p);
+                const float dm0 = __shfl_sync(0xffffffffu, myDMin,   2 * p);
+                const float ds1 = __shfl_sync(0xffffffffu, myDScale, 2 * p + 1);
+                const float dm1 = __shfl_sync(0xffffffffu, myDMin,   2 * p + 1);
+                const uint8_t qs = blk[16 + p * 32 + lane];
+                dstBlk[(2 * p) * 32 + lane]     = ggmlFloatToE4m3(ds0 * static_cast<float>(qs & 15) - dm0);
+                dstBlk[(2 * p + 1) * 32 + lane] = ggmlFloatToE4m3(ds1 * static_cast<float>(qs >> 4) - dm1);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// 1 block (256 threads = 8 warps) per output row n: L1-hot 2-pass Q6_K -> FP8 E4M3 + per-row scale.
+SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
+    const uint8_t* __restrict__ wBytes,
+    uint8_t* __restrict__ wFp8Out,
+    float* __restrict__ wRowScaleOut,
+    LongType N,
+    LongType K,
+    LongType numBlocks) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int is = lane >> 4;
+    const int warp = tid >> 5;
+    const int numWarps = static_cast<int>(blockDim.x) >> 5;
+    __shared__ float warpMax[8];
+    __shared__ float sInvScale;
+
+    for (LongType n = static_cast<LongType>(blockIdx.x); n < N; n += static_cast<LongType>(gridDim.x)) {
+        const uint8_t* wRow = wBytes + n * numBlocks * 210;
+        float localMax = 0.0f;
+
+        for (LongType b = warp; b < numBlocks; b += numWarps) {
+            const uint8_t* blk = wRow + b * 210;
+            kernelspec::ggml::ScalarAccess access{blk};
+            const float d = static_cast<float>(access.half(208));
+            #pragma unroll
+            for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+                const uint8_t ql0 = blk[halfIdx * 64 + lane];
+                const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
+                const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
+                const int scBase  = 192 + halfIdx * 8 + is;
+                const float a0 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase]))     * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
+                const float a1 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 2])) * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
+                const float a2 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 4])) * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
+                const float a3 = fabsf(d * static_cast<float>(static_cast<int8_t>(blk[scBase + 6])) * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
+                if (isfinite(a0) && a0 > localMax) localMax = a0;
+                if (isfinite(a1) && a1 > localMax) localMax = a1;
+                if (isfinite(a2) && a2 > localMax) localMax = a2;
+                if (isfinite(a3) && a3 > localMax) localMax = a3;
+            }
+        }
+
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        if (lane == 0) warpMax[warp] = localMax;
+        __syncthreads();
+        if (warp == 0) {
+            float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                const float other = __shfl_down_sync(0xffffffffu, bMax, offset);
+                if (other > bMax) bMax = other;
+            }
+            if (lane == 0) {
+                const bool valid = bMax > 0.0f && isfinite(bMax);
+                wRowScaleOut[n] = valid ? (bMax / 448.0f) : 1.0f;
+                sInvScale = valid ? (448.0f / bMax) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const float invScale = sInvScale;
+        uint8_t* dstRow = wFp8Out + n * K;
+        for (LongType b = warp; b < numBlocks; b += numWarps) {
+            const uint8_t* blk = wRow + b * 210;
+            kernelspec::ggml::ScalarAccess access{blk};
+            const float dScaled = static_cast<float>(access.half(208)) * invScale;
+            uint8_t* dstBlk = dstRow + (b << 8);
+            #pragma unroll
+            for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+                const uint8_t ql0 = blk[halfIdx * 64 + lane];
+                const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
+                const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
+                const int scBase  = 192 + halfIdx * 8 + is;
+                uint8_t* hDst = dstBlk + halfIdx * 128 + lane;
+                hDst[0]  = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase]))     * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
+                hDst[32] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 2])) * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
+                hDst[64] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 4])) * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
+                hDst[96] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 6])) * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// 1 block (256 threads) per token row m: quantize dense activations to FP8 E4M3 + per-row scale.
+template <typename ActT>
+SD_KERNEL static void ggmlQuantizeActToFp8PerRowKernel(
+    const ActT* __restrict__ act,
+    uint8_t* __restrict__ actFp8Out,
+    float* __restrict__ xRowScaleOut,
+    LongType M,
+    LongType K) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int numWarps = static_cast<int>(blockDim.x) >> 5;
+    __shared__ float warpMax[8];
+    __shared__ float sInvScale;
+
+    for (LongType m = static_cast<LongType>(blockIdx.x); m < M; m += static_cast<LongType>(gridDim.x)) {
+        const ActT* srcRow = act + m * K;
+        float localMax = 0.0f;
+        for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
+            const float a = fabsf(static_cast<float>(srcRow[k]));
+            if (isfinite(a) && a > localMax) localMax = a;
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        if (lane == 0) warpMax[warp] = localMax;
+        __syncthreads();
+        if (warp == 0) {
+            float bMax = lane < numWarps ? warpMax[lane] : 0.0f;
+            #pragma unroll
+            for (int offset = 4; offset > 0; offset >>= 1) {
+                const float other = __shfl_down_sync(0xffffffffu, bMax, offset);
+                if (other > bMax) bMax = other;
+            }
+            if (lane == 0) {
+                const bool valid = bMax > 0.0f && isfinite(bMax);
+                xRowScaleOut[m] = valid ? (bMax / 448.0f) : 1.0f;
+                sInvScale = valid ? (448.0f / bMax) : 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const float invScale = sInvScale;
+        uint8_t* dstRow = actFp8Out + m * K;
+        for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
+            dstRow[k] = ggmlFloatToE4m3(static_cast<float>(srcRow[k]) * invScale);
+        }
+        __syncthreads();
+    }
+}
+
+template <typename ActT>
+static void launchQuantizeActToFp8PerRow(const void* actBuf, uint8_t* actFp8Out, float* xRowScaleOut,
+                                         LongType M, LongType K, cudaStream_t stream) {
+    const unsigned int blocks = M < 4096 ? static_cast<unsigned int>(M) : 4096u;
+    ggmlQuantizeActToFp8PerRowKernel<ActT><<<blocks, 256, 0, stream>>>(
+        reinterpret_cast<const ActT*>(actBuf), actFp8Out, xRowScaleOut, M, K);
+}
+
 template <typename SrcT, typename DstT>
 SD_KERNEL static void ggmlCastDenseKernel(const SrcT* __restrict__ src,
                                           DstT* __restrict__ dst,
@@ -1626,8 +1937,19 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q5_K, 256, 176><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 256, 176);
     } else if (quantType == GGML_QUANT_Q6_K) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q6_K, 256, 210><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 256, 210);
+        if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 8;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ6KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q6_K, 256, 210><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 256, 210);
+        }
     } else if (quantType == GGML_QUANT_Q8_K) {
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q8_K, 256, 292><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 256, 292);
@@ -1650,8 +1972,42 @@ struct QMatMulDequantScratchSlot {
 
 static constexpr long long kQMatMulCublasMinM = 16;
 static constexpr long long kQMatMulFp16TensorCoreMinM = 64;
-static constexpr size_t kQMatMulMaxScratchBytes = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kQMatMulMaxScratchBytesSmall = 64ULL * 1024ULL * 1024ULL;
+static constexpr size_t kQMatMulMaxScratchBytesMid   = 128ULL * 1024ULL * 1024ULL;
+static constexpr size_t kQMatMulMaxScratchBytesLarge = 256ULL * 1024ULL * 1024ULL;
 static constexpr size_t kQMatMulActHalfMinAllocBytes = 16ULL * 1024ULL * 1024ULL;
+
+static size_t qmatmulMaxScratchBytes(int device) {
+    static size_t cachedLimit[16] = {};
+    if (device < 0 || device >= 16) return kQMatMulMaxScratchBytesSmall;
+    size_t limit = cachedLimit[device];
+    if (limit == 0) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
+            if (prop.totalGlobalMem >= (48ULL << 30)) {
+                limit = kQMatMulMaxScratchBytesLarge;
+            } else if (prop.totalGlobalMem >= (24ULL << 30)) {
+                limit = kQMatMulMaxScratchBytesMid;
+            } else {
+                limit = kQMatMulMaxScratchBytesSmall;
+            }
+        } else {
+            DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "qmatmulMaxScratchBytes");
+            limit = kQMatMulMaxScratchBytesSmall;
+        }
+        cachedLimit[device] = limit;
+    }
+    return limit;
+}
+
+static bool qmatmulFp8PrefillEnabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("ND4J_GGML_QMATMUL_FP8_PREFILL");
+        if (env == nullptr || env[0] == '\0') return true;
+        return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N');
+    }();
+    return enabled;
+}
 
 static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t desiredBytes,
                                          cudaStream_t* stream, bool capturing, size_t* availBytes) {
@@ -1688,7 +2044,7 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
 static void* ensureQMatMulActHalfScratch(int device, size_t neededBytes,
                                          cudaStream_t* stream, bool capturing) {
     static thread_local QMatMulDequantScratchSlot tl_actScratch[16] = {};
-    if (device < 0 || device >= 16 || neededBytes == 0 || neededBytes > kQMatMulMaxScratchBytes) return nullptr;
+    if (device < 0 || device >= 16 || neededBytes == 0 || neededBytes > qmatmulMaxScratchBytes(device)) return nullptr;
     if (tl_actScratch[device].ptr != nullptr && tl_actScratch[device].bytes >= neededBytes) {
         return tl_actScratch[device].ptr;
     }
@@ -1814,13 +2170,14 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
     }
 #endif
 
+    const size_t maxScratchBytes = qmatmulMaxScratchBytes(context->getDeviceID());
     const size_t wElemBytes = DataTypeUtils::sizeOf(dequantType);
     const size_t outElemBytes = DataTypeUtils::sizeOf(outType);
     const size_t rowBytesOut = static_cast<size_t>(K) * wElemBytes;
-    if (rowBytesOut == 0 || rowBytesOut > kQMatMulMaxScratchBytes) return false;
+    if (rowBytesOut == 0 || rowBytesOut > maxScratchBytes) return false;
 
     const size_t fullWeightBytes = static_cast<size_t>(N) * rowBytesOut;
-    const size_t desiredBytes = fullWeightBytes < kQMatMulMaxScratchBytes ? fullWeightBytes : kQMatMulMaxScratchBytes;
+    const size_t desiredBytes = fullWeightBytes < maxScratchBytes ? fullWeightBytes : maxScratchBytes;
     size_t availBytes = 0;
     void* scratchBuf = ensureQMatMulDequantScratch(context->getDeviceID(), rowBytesOut, desiredBytes,
                                                    stream, capturing, &availBytes);
@@ -1892,6 +2249,91 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
         }
     }
     return true;
+}
+
+// Blackwell (sm_100+) FP8 W8A8 prefill path: fuses Q4_K/Q6_K -> FP8 E4M3 + per-row scale
+// and activation -> FP8 E4M3 + per-token scale into the reusable per-device scratch slab,
+// then executes a single zero-epilogue cuBLASLt OUTER_VEC_32F GEMM directly into result.
+static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, const uint8_t* wDev,
+                                         NDArray* result, long long M, long long N, long long K,
+                                         int quantType, cudaStream_t* stream, bool capturing) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!qmatmulFp8PrefillEnabled()) return false;
+    if (quantType != GGML_QUANT_Q4_K && quantType != GGML_QUANT_Q6_K) return false;
+    if (M < kQMatMulFp16TensorCoreMinM || N <= 0 || K <= 0) return false;
+    if (M > INT_MAX || N > INT_MAX || K > INT_MAX) return false;
+    if ((K & 255) != 0 || (N & 15) != 0) return false;
+    if (CublasHelper::inDeterministicWindow() || zluda::isZludaRuntimeAvailable()) return false;
+
+    const int device = context->getDeviceID();
+    if (qmatmulDeviceSmMajor(device) < 10) return false;
+
+    const DataType actType = act->dataType();
+    const DataType outType = result->dataType();
+    if ((actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) ||
+        (outType != DataType::BFLOAT16 && outType != DataType::HALF && outType != DataType::FLOAT32)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(result->specialBuffer()) & 15u) != 0u) return false;
+
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t wFp8Bytes = align256(static_cast<size_t>(N) * static_cast<size_t>(K));
+    const size_t wScaleBytes = align256(static_cast<size_t>(N) * sizeof(float));
+    const size_t xFp8Bytes = align256(static_cast<size_t>(M) * static_cast<size_t>(K));
+    const size_t xScaleBytes = align256(static_cast<size_t>(M) * sizeof(float));
+    constexpr size_t kMinLtWsBytes = 8ULL * 1024ULL * 1024ULL;
+    constexpr size_t kTargetLtWsBytes = 16ULL * 1024ULL * 1024ULL;
+
+    const size_t dataBytes = wFp8Bytes + wScaleBytes + xFp8Bytes + xScaleBytes;
+    const size_t maxScratchBytes = qmatmulMaxScratchBytes(device);
+    if (dataBytes + kMinLtWsBytes > maxScratchBytes) return false;
+
+    const size_t desiredBytes = (dataBytes + kTargetLtWsBytes) <= maxScratchBytes
+        ? (dataBytes + kTargetLtWsBytes) : maxScratchBytes;
+    size_t availBytes = 0;
+    void* scratchBuf = ensureQMatMulDequantScratch(device, dataBytes + kMinLtWsBytes, desiredBytes,
+                                                   stream, capturing, &availBytes);
+    if (scratchBuf == nullptr || availBytes < dataBytes + kMinLtWsBytes) return false;
+
+    auto* base = static_cast<uint8_t*>(scratchBuf);
+    uint8_t* wFp8Ptr = base;
+    float* wRowScalePtr = reinterpret_cast<float*>(base + wFp8Bytes);
+    uint8_t* xFp8Ptr = base + wFp8Bytes + wScaleBytes;
+    float* xRowScalePtr = reinterpret_cast<float*>(base + wFp8Bytes + wScaleBytes + xFp8Bytes);
+    void* ltWsPtr = base + dataBytes;
+    const size_t rawWsBytes = (availBytes - dataBytes) & ~static_cast<size_t>(255ULL);
+    const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
+
+    const unsigned int wBlocks = N < 65535 ? static_cast<unsigned int>(N) : 65535u;
+    const LongType numBlocks = static_cast<LongType>(K >> 8);
+    if (quantType == GGML_QUANT_Q4_K) {
+        ggmlQ4KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
+            wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
+    } else {
+        ggmlQ6KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
+            wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
+    }
+
+    if (actType == DataType::BFLOAT16) {
+        launchQuantizeActToFp8PerRow<bfloat16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                               static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+    } else if (actType == DataType::HALF) {
+        launchQuantizeActToFp8PerRow<float16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                              static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+    } else {
+        launchQuantizeActToFp8PerRow<float>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                            static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+    }
+
+    return MmulHelper::ltMatmulFp8OuterVec(
+        context, xFp8Ptr, wFp8Ptr, result->specialBuffer(), xRowScalePtr, wRowScalePtr,
+        static_cast<LongType>(M), static_cast<LongType>(N), static_cast<LongType>(K),
+        outType, ltWsPtr, ltWsBytes);
+#else
+    (void)context; (void)act; (void)wDev; (void)result; (void)M; (void)N; (void)K;
+    (void)quantType; (void)stream; (void)capturing;
+    return false;
+#endif
 }
 
 // ─── template dispatch launcher ──────────────────────────────────────────────
@@ -2184,7 +2626,10 @@ void ggmlQMatMul(sd::LaunchContext* context,
 
     bool handledByCublas = false;
     if (!exactSerialOrder) {
-        handledByCublas = tryLaunchQMatMulCublas(context, act, wDev, result, M, N, K, quantType, stream, capturing);
+        handledByCublas = tryLaunchQMatMulFp8Blackwell(context, act, wDev, result, M, N, K, quantType, stream, capturing);
+        if (!handledByCublas) {
+            handledByCublas = tryLaunchQMatMulCublas(context, act, wDev, result, M, N, K, quantType, stream, capturing);
+        }
     }
     if (!handledByCublas) {
         BUILD_DOUBLE_SELECTOR(act->dataType(), result->dataType(), launchQMatMul,

@@ -215,11 +215,13 @@ public final class QuantizedLinear {
             int quantType = (int) meta.getLong(0);
             long n = meta.getLong(1);
             long k = meta.getLong(2);
-            // Runtime-quantized matmul accumulates in fp32 (fp64 for DOUBLE activations). Keep that
-            // result in the accumulator's dtype instead of truncating to HALF; downstream
-            // norms/residuals and QLoRA zero-delta paths must not see saturated +/-Inf activations
-            // from large packed-weight projections.
-            DataType ggmlOutputType = DataType.doubleOrFloat32Accumulator(activation.dataType());
+            // Runtime-quantized matmul accumulates in fp32 (fp64 for DOUBLE activations). For HALF
+            // activations keep the output in fp32 so downstream norms/residuals never saturate +/-Inf;
+            // BFLOAT16 shares FP32's 8-bit exponent range (+/-3.4e38) and ggml_qmatmul writes BF16
+            // directly from FP32 accumulators, avoiding 400+ redundant FP32 buffers & cast ops.
+            DataType ggmlOutputType = (activation.dataType() == DataType.BFLOAT16 && outputDtype == DataType.BFLOAT16)
+                    ? DataType.BFLOAT16
+                    : DataType.doubleOrFloat32Accumulator(activation.dataType());
             int ggmlOutputDtype = GGMLDequantize.outputCode(ggmlOutputType);
             // Use the generated namespace so validation and naming stay consistent with other
             // SameDiff importer operations. The packed weight keeps its own name for PEFT matching.

@@ -203,9 +203,15 @@ public final class ToolCallParser {
             return new ParseResult(raw, raw.trim(), List.of(), List.of("Gemma output exceeds codec bounds"));
         }
         String payload = raw.trim();
-        if (payload.startsWith(ChatTemplate.GEMMA_THOUGHT_START)) {
-            int end = payload.indexOf(ChatTemplate.GEMMA_CHANNEL_END,
-                    ChatTemplate.GEMMA_THOUGHT_START.length());
+        final String gemmaThoughtPrefix = "<|channel>thought";
+        while (payload.startsWith(gemmaThoughtPrefix)) {
+            int bodyStart = gemmaThoughtPrefix.length();
+            if (payload.startsWith("\r\n", bodyStart)) {
+                bodyStart += 2;
+            } else if (payload.startsWith("\n", bodyStart)) {
+                bodyStart += 1;
+            }
+            int end = payload.indexOf(ChatTemplate.GEMMA_CHANNEL_END, bodyStart);
             if (end < 0) {
                 return new ParseResult(raw, "", List.of(), List.of("incomplete Gemma thought channel"));
             }
