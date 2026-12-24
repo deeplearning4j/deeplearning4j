@@ -2071,7 +2071,7 @@ static bool modelOptLinearNvfp4Lt(LaunchContext* context, NDArray* x, NDArray* w
     if (mode == 0) return false;
     const LongType depth = x->sizeAt(-1);
     const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
-    const LongType minRows = mode == 1 ? 16 : 512;
+    const LongType minRows = mode == 1 ? 16 : 128;
     if (rows < minRows) return false;
     const DataType zType = z->dataType();
     if (zType != DataType::BFLOAT16 && zType != DataType::HALF && zType != DataType::FLOAT32) return false;
@@ -2093,13 +2093,13 @@ static bool modelOptLinearNvfp4Lt(LaunchContext* context, NDArray* x, NDArray* w
 // per-channel FP8-WO; broadcasts per-tensor scalar into scratch when scaleStride == 0).
 // All temporaries + up to 32 MiB cuBLASLt workspace reuse the existing capture-safe
 // prefill scratch slab (zero extra VRAM). Controlled by ND4J_MODELOPT_FP8_PREFILL_W8A8:
-//   unset / auto : enabled on sm_100+ (Blackwell) for prefill rows >= 512
+//   unset / auto : enabled on sm_100+ (Blackwell) for prefill rows >= 128
 //   "0" / "off"  : disabled (always use exact W8A16 BF16/FP16 path)
 //   "1" / "on"   : enabled on sm_89+ for rows >= 16 (allows RTX 4090 / unit testing)
 static int modelOptFp8PrefillW8a8Mode() {
   static const int mode = []() -> int {
     const char* env = std::getenv("ND4J_MODELOPT_FP8_PREFILL_W8A8");
-    if (env == nullptr || env[0] == '\0') return 2;  // auto: sm_100+ & rows >= 512
+    if (env == nullptr || env[0] == '\0') return 2;  // auto: sm_100+ & rows >= 128
     if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
         (env[0] == 'o' && env[1] == 'f')) {
       return 0;
@@ -2371,7 +2371,7 @@ static bool modelOptLinearFp8W8a8Lt(LaunchContext* context, NDArray* x, NDArray*
     if (mode == 1 && (prop.major < 8 || (prop.major == 8 && prop.minor < 9))) return false;
     const LongType depth = x->sizeAt(-1);
     const LongType rows = depth > 0 ? x->lengthOf() / depth : 0;
-    const LongType minRows = mode == 1 ? 16 : 512;
+    const LongType minRows = mode == 1 ? 16 : 128;
     if (rows < minRows) return false;
     const DataType zType = z->dataType();
     if (zType != DataType::BFLOAT16 && zType != DataType::HALF && zType != DataType::FLOAT32) return false;

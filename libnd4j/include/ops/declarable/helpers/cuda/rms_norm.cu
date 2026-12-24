@@ -148,12 +148,93 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     }
 }
 
+// Bit-exact 0-barrier 1-warp-per-row kernel for dense-C RMS normalization when
+// cols <= 256 and dims.y == 256 (matching rmsNormRowBlock() / device::blockReduceSum
+// raw bits). Each warp processes one full row using MAX_SLICES coalesced 32-lane
+// slices, holds gamma in registers across the warp's grid-stride loop, and folds
+// the slice sums in the exact 8-warp tree order of device::blockReduceSum with
+// zero shared memory and zero __syncthreads() barriers.
+template <typename T, typename G, typename Z, int MAX_SLICES>
+SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z* z,
+                                         LongType gs, LongType rows, LongType cols, double epsilon) {
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
+    const int lane = static_cast<int>(threadIdx.x & 31u);
+    const unsigned int warpInBlock = threadIdx.x >> 5;
+    const unsigned int warpsPerBlock = blockDim.x >> 5;
+    const LongType globalWarp = static_cast<LongType>(blockIdx.x) * warpsPerBlock + warpInBlock;
+    const LongType totalWarps = static_cast<LongType>(gridDim.x) * warpsPerBlock;
+
+    AccT gReg[MAX_SLICES];
+#pragma unroll
+    for (int s = 0; s < MAX_SLICES; ++s) {
+        const LongType c = static_cast<LongType>(s * 32 + lane);
+        gReg[s] = (g != nullptr && c < cols) ? rmsLoadGamma<G, AccT>(g + c * gs) : AccT(1);
+    }
+
+    for (LongType row = globalWarp; row < rows; row += totalWarps) {
+        const T* xRow = x + row * cols;
+        Z* zRow = z + row * cols;
+        AccT v[MAX_SLICES];
+        AccT w[MAX_SLICES];
+#pragma unroll
+        for (int s = 0; s < MAX_SLICES; ++s) {
+            const LongType c = static_cast<LongType>(s * 32 + lane);
+            v[s] = (c < cols) ? static_cast<AccT>(xRow[c]) : AccT(0);
+            w[s] = sd::device::warpReduceSum<AccT>(v[s] * v[s]);
+        }
+        AccT invVal = AccT(0);
+        if (lane == 0) {
+            AccT total;
+            if constexpr (MAX_SLICES == 4) {
+                total = (w[0] + w[2]) + (w[1] + w[3]);
+            } else {
+                total = ((w[0] + w[4]) + (w[2] + w[6])) + ((w[1] + w[5]) + (w[3] + w[7]));
+            }
+            invVal = AccT(1) / math::sd_sqrt<AccT, AccT>(total / AccT(cols) + AccT(epsilon));
+        }
+        invVal = __shfl_sync(0xffffffffu, invVal, 0);
+#pragma unroll
+        for (int s = 0; s < MAX_SLICES; ++s) {
+            const LongType c = static_cast<LongType>(s * 32 + lane);
+            if (c < cols) {
+                zRow[c] = static_cast<Z>(v[s] * invVal * gReg[s]);
+            }
+        }
+    }
+}
+
 template <typename T, typename G, typename Z = T>
 static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* output,
                           NDArray* skip, NDArray* bias, NDArray* hidden, double epsilon) {
     const LongType cols = input->sizeAt(-1), rows = input->lengthOf() / cols;
     const dim3 dims = rmsLaunchDims(context, cols);
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
+    const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+    const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
+    auto* stream = context->getCudaStream();
+    if (skip == nullptr && bias == nullptr && hidden == nullptr &&
+        xDenseC && zDenseC && dims.y == 256 && cols > 0 && cols <= 256) {
+        const unsigned int warpsPerBlock = (rows <= 128) ? 1u : 8u;
+        const unsigned int threads = warpsPerBlock * 32u;
+        const unsigned int neededBlocks =
+            static_cast<unsigned int>((rows + warpsPerBlock - 1) / warpsPerBlock);
+        const unsigned int blocks = std::min<unsigned int>(dims.x, std::max<unsigned int>(1u, neededBlocks));
+        const auto* xPtr = static_cast<const T*>(input->specialBuffer());
+        const auto* gPtr = gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr;
+        auto* zPtr = static_cast<Z*>(output->specialBuffer());
+        const LongType gs = gamma != nullptr ? gamma->strideAt(0) : 1;
+        if (cols <= 128) {
+            rmsNormWarpBitExactKernel<T, G, Z, 4><<<blocks, threads, 0, *stream>>>(
+                xPtr, gPtr, zPtr, gs, rows, cols, epsilon);
+        } else {
+            rmsNormWarpBitExactKernel<T, G, Z, 8><<<blocks, threads, 0, *stream>>>(
+                xPtr, gPtr, zPtr, gs, rows, cols, epsilon);
+        }
+        if (!DebugHelper::streamIsBeingCaptured(stream)) {
+            DebugHelper::checkGlobalErrorCode("rmsNormWarpBitExactKernel failed");
+        }
+        return;
+    }
     const size_t reduceElems = ((dims.y / RMS_WARP_SIZE) + 3u) & ~static_cast<size_t>(3u);
     const size_t reduceBytes = reduceElems * sizeof(AccT);
     const size_t maxShared = rmsSharedMemoryPerBlock(context);
@@ -167,13 +248,10 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const auto* zInfo = output->specialShapeInfo();
     const auto* sInfo = skip != nullptr ? skip->specialShapeInfo() : nullptr;
     const auto* hInfo = hidden != nullptr ? hidden->specialShapeInfo() : nullptr;
-    const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
-    const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
     const bool sDenseC =
         skip != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(skip->shapeInfo()).isDenseC();
     const bool hDenseC =
         hidden != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(hidden->shapeInfo()).isDenseC();
-    auto* stream = context->getCudaStream();
     const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
     rmsNormKernel<T, G, Z><<<blocks, dims.y, shared, *stream>>>(
         static_cast<const T*>(input->specialBuffer()), gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
