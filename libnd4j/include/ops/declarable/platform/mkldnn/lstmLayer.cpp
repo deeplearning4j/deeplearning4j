@@ -752,6 +752,137 @@ static __attribute__((target("avx2,fma"))) void lstmGemvPackedTiles64Avx2_(
     _mm256_storeu_ps(yt + 56, a7);
   }
 }
+
+template <int MR>
+static SD_INLINE __attribute__((target("avx2,fma"))) void lstmSmallMNNKernelMRx16Avx2Fma_(
+    const float* __restrict aBase, sd::LongType lda,
+    const float* __restrict bStrip, sd::LongType ldb,
+    float* __restrict bBlk, bool packFromB,
+    float* __restrict cBlk, sd::LongType kc, bool firstK) {
+  __m256 c0[MR];
+  __m256 c1[MR];
+  if (firstK) {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = _mm256_setzero_ps();
+      c1[r] = _mm256_setzero_ps();
+    }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = _mm256_load_ps(cBlk + r * 16);
+      c1[r] = _mm256_load_ps(cBlk + r * 16 + 8);
+    }
+  }
+  if (packFromB) {
+    for (sd::LongType kk = 0; kk < kc; ++kk) {
+      const float* bRow = bStrip + kk * ldb;
+      if (kk + 4 < kc) {
+        _mm_prefetch(reinterpret_cast<const char*>(bRow + 4 * ldb), _MM_HINT_T0);
+      }
+      const __m256 b0 = _mm256_loadu_ps(bRow);
+      const __m256 b1 = _mm256_loadu_ps(bRow + 8);
+      if (bBlk != nullptr) {
+        _mm256_store_ps(bBlk + kk * 16, b0);
+        _mm256_store_ps(bBlk + kk * 16 + 8, b1);
+      }
+      for (int r = 0; r < MR; ++r) {
+        const __m256 ar = _mm256_broadcast_ss(aBase + r * lda + kk);
+        c0[r] = _mm256_fmadd_ps(ar, b0, c0[r]);
+        c1[r] = _mm256_fmadd_ps(ar, b1, c1[r]);
+      }
+    }
+  } else {
+    for (sd::LongType kk = 0; kk < kc; ++kk) {
+      const __m256 b0 = _mm256_load_ps(bBlk + kk * 16);
+      const __m256 b1 = _mm256_load_ps(bBlk + kk * 16 + 8);
+      for (int r = 0; r < MR; ++r) {
+        const __m256 ar = _mm256_broadcast_ss(aBase + r * lda + kk);
+        c0[r] = _mm256_fmadd_ps(ar, b0, c0[r]);
+        c1[r] = _mm256_fmadd_ps(ar, b1, c1[r]);
+      }
+    }
+  }
+  for (int r = 0; r < MR; ++r) {
+    _mm256_store_ps(cBlk + r * 16, c0[r]);
+    _mm256_store_ps(cBlk + r * 16 + 8, c1[r]);
+  }
+}
+
+// Wave 111 CPU: L1-tiled AVX2+FMA 6x16 small-M row-major NN Wx projection + fused bias.
+// Eliminates 4 KB L1D aliasing on power-of-2 ldWx=4*nOut (e.g. 1024 floats = 4096 B) and
+// eliminates oneDNN sgemm B-packing + the separate bias pass over gatesDir.
+static __attribute__((target("avx2,fma"))) void lstmSmallMNNTile16StripsBiasAvx2FmaF32_(
+    const float* __restrict aBase, sd::LongType lda,
+    const float* __restrict bTile, sd::LongType ldb,
+    const float* __restrict biasTile,
+    float* __restrict cBase, sd::LongType ldc,
+    sd::LongType totalM, sd::LongType nFull16, sd::LongType K) {
+  constexpr sd::LongType kKC = 64;
+  constexpr sd::LongType kMC = 64;
+  alignas(32) float bBlk[kKC * 16];
+  alignas(32) float cBlk[kMC * 16];
+
+  for (sd::LongType m0 = 0; m0 < totalM; m0 += kMC) {
+    const sd::LongType mLen = std::min<sd::LongType>(kMC, totalM - m0);
+    const float* aTile = aBase + m0 * lda;
+    float* cTile = cBase + m0 * ldc;
+    const bool needPackB = (mLen > 6);
+
+    for (sd::LongType j0 = 0; j0 < nFull16; j0 += 16) {
+      for (sd::LongType k0 = 0; k0 < K; k0 += kKC) {
+        const sd::LongType kc = std::min<sd::LongType>(kKC, K - k0);
+        const bool firstK = (k0 == 0);
+        const float* bStrip = bTile + k0 * ldb + j0;
+        sd::LongType m = 0;
+        for (; m + 6 <= mLen; m += 6) {
+          const bool packNow = (m == 0);
+          lstmSmallMNNKernelMRx16Avx2Fma_<6>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+        }
+        const sd::LongType mRem = mLen - m;
+        if (mRem > 0) {
+          const bool packNow = (m == 0);
+          switch (mRem) {
+            case 5:
+              lstmSmallMNNKernelMRx16Avx2Fma_<5>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              break;
+            case 4:
+              lstmSmallMNNKernelMRx16Avx2Fma_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              break;
+            case 3:
+              lstmSmallMNNKernelMRx16Avx2Fma_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              break;
+            case 2:
+              lstmSmallMNNKernelMRx16Avx2Fma_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              break;
+            default:
+              lstmSmallMNNKernelMRx16Avx2Fma_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              break;
+          }
+        }
+      }
+      if (biasTile != nullptr) {
+        const __m256 b0 = _mm256_loadu_ps(biasTile + j0);
+        const __m256 b1 = _mm256_loadu_ps(biasTile + j0 + 8);
+        for (sd::LongType m = 0; m < mLen; ++m) {
+          float* cRow = cTile + m * ldc + j0;
+          _mm256_storeu_ps(cRow, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16), b0));
+          _mm256_storeu_ps(cRow + 8, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16 + 8), b1));
+        }
+      } else {
+        for (sd::LongType m = 0; m < mLen; ++m) {
+          float* cRow = cTile + m * ldc + j0;
+          _mm256_storeu_ps(cRow, _mm256_load_ps(cBlk + m * 16));
+          _mm256_storeu_ps(cRow + 8, _mm256_load_ps(cBlk + m * 16 + 8));
+        }
+      }
+    }
+  }
+}
 #elif defined(__aarch64__)
 static void lstmGemvTransRangeNeon_(
     const float* __restrict x, const float* __restrict w, float* __restrict y,
@@ -900,6 +1031,127 @@ static void lstmGemvPackedTiles32Neon_(
     vst1q_f32(yt + 20, a5);
     vst1q_f32(yt + 24, a6);
     vst1q_f32(yt + 28, a7);
+  }
+}
+
+template <int MR>
+static SD_INLINE void lstmSmallMNNKernelMRx8Neon_(
+    const float* __restrict aBase, sd::LongType lda,
+    const float* __restrict bStrip, sd::LongType ldb,
+    float* __restrict bBlk, bool packFromB,
+    float* __restrict cBlk, sd::LongType kc, bool firstK) {
+  float32x4_t c0[MR];
+  float32x4_t c1[MR];
+  if (firstK) {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = vdupq_n_f32(0.0f);
+      c1[r] = vdupq_n_f32(0.0f);
+    }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = vld1q_f32(cBlk + r * 8);
+      c1[r] = vld1q_f32(cBlk + r * 8 + 4);
+    }
+  }
+  if (packFromB) {
+    for (sd::LongType kk = 0; kk < kc; ++kk) {
+      const float* bRow = bStrip + kk * ldb;
+      if (kk + 4 < kc) {
+        __builtin_prefetch(bRow + 4 * ldb, 0, 3);
+      }
+      const float32x4_t b0 = vld1q_f32(bRow);
+      const float32x4_t b1 = vld1q_f32(bRow + 4);
+      if (bBlk != nullptr) {
+        vst1q_f32(bBlk + kk * 8, b0);
+        vst1q_f32(bBlk + kk * 8 + 4, b1);
+      }
+      for (int r = 0; r < MR; ++r) {
+        const float32x4_t ar = vdupq_n_f32(aBase[r * lda + kk]);
+        c0[r] = vfmaq_f32(c0[r], ar, b0);
+        c1[r] = vfmaq_f32(c1[r], ar, b1);
+      }
+    }
+  } else {
+    for (sd::LongType kk = 0; kk < kc; ++kk) {
+      const float32x4_t b0 = vld1q_f32(bBlk + kk * 8);
+      const float32x4_t b1 = vld1q_f32(bBlk + kk * 8 + 4);
+      for (int r = 0; r < MR; ++r) {
+        const float32x4_t ar = vdupq_n_f32(aBase[r * lda + kk]);
+        c0[r] = vfmaq_f32(c0[r], ar, b0);
+        c1[r] = vfmaq_f32(c1[r], ar, b1);
+      }
+    }
+  }
+  for (int r = 0; r < MR; ++r) {
+    vst1q_f32(cBlk + r * 8, c0[r]);
+    vst1q_f32(cBlk + r * 8 + 4, c1[r]);
+  }
+}
+
+// Wave 111 CPU: L1-tiled ARM64 NEON 4x8 small-M row-major NN Wx projection + fused bias.
+static void lstmSmallMNNTile8StripsBiasNeonF32_(
+    const float* __restrict aBase, sd::LongType lda,
+    const float* __restrict bTile, sd::LongType ldb,
+    const float* __restrict biasTile,
+    float* __restrict cBase, sd::LongType ldc,
+    sd::LongType totalM, sd::LongType nFull8, sd::LongType K) {
+  constexpr sd::LongType kKC = 64;
+  constexpr sd::LongType kMC = 64;
+  alignas(16) float bBlk[kKC * 8];
+  alignas(16) float cBlk[kMC * 8];
+
+  for (sd::LongType m0 = 0; m0 < totalM; m0 += kMC) {
+    const sd::LongType mLen = std::min<sd::LongType>(kMC, totalM - m0);
+    const float* aTile = aBase + m0 * lda;
+    float* cTile = cBase + m0 * ldc;
+    const bool needPackB = (mLen > 4);
+
+    for (sd::LongType j0 = 0; j0 < nFull8; j0 += 8) {
+      for (sd::LongType k0 = 0; k0 < K; k0 += kKC) {
+        const sd::LongType kc = std::min<sd::LongType>(kKC, K - k0);
+        const bool firstK = (k0 == 0);
+        const float* bStrip = bTile + k0 * ldb + j0;
+        sd::LongType m = 0;
+        for (; m + 4 <= mLen; m += 4) {
+          const bool packNow = (m == 0);
+          lstmSmallMNNKernelMRx8Neon_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                         needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+        }
+        const sd::LongType mRem = mLen - m;
+        if (mRem > 0) {
+          const bool packNow = (m == 0);
+          switch (mRem) {
+            case 3:
+              lstmSmallMNNKernelMRx8Neon_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              break;
+            case 2:
+              lstmSmallMNNKernelMRx8Neon_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              break;
+            default:
+              lstmSmallMNNKernelMRx8Neon_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              break;
+          }
+        }
+      }
+      if (biasTile != nullptr) {
+        const float32x4_t b0 = vld1q_f32(biasTile + j0);
+        const float32x4_t b1 = vld1q_f32(biasTile + j0 + 4);
+        for (sd::LongType m = 0; m < mLen; ++m) {
+          float* cRow = cTile + m * ldc + j0;
+          vst1q_f32(cRow, vaddq_f32(vld1q_f32(cBlk + m * 8), b0));
+          vst1q_f32(cRow + 4, vaddq_f32(vld1q_f32(cBlk + m * 8 + 4), b1));
+        }
+      } else {
+        for (sd::LongType m = 0; m < mLen; ++m) {
+          float* cRow = cTile + m * ldc + j0;
+          vst1q_f32(cRow, vld1q_f32(cBlk + m * 8));
+          vst1q_f32(cRow + 4, vld1q_f32(cBlk + m * 8 + 4));
+        }
+      }
+    }
   }
 }
 #endif
@@ -1246,6 +1498,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   static thread_local std::vector<float> s_hCur;
   static thread_local std::vector<float> s_cCur;
   static thread_local std::vector<float> s_wrPacked;
+  static thread_local std::vector<float> s_xContig;
   const size_t gatesDirStride = static_cast<size_t>(sL) * static_cast<size_t>(fourOut);
   const size_t gatesNeed = static_cast<size_t>(dirDim) * gatesDirStride;
   if (s_gates.size() < gatesNeed) s_gates.resize(gatesNeed);
@@ -1283,6 +1536,37 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   // Step 1: Batched input projection + fused bias add across all directions in one parallel wave.
   {
     const auto tw0 = diagLstm ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const float* effXPtr = xPtr;
+    sd::LongType effLdX = ldX;
+    bool effXTrans = xTrans;
+    char effTransXChar = transXChar;
+    // Wave 111 CPU: When x is a transposed [nIn, sL] view (e.g. Kokoro conv1d [1,C,sL] -> permute(0,2,1))
+    // and Wx is row-major [nIn, 4*nOut] with sL <= 64 (single-pass Wx streaming, avoiding DRAM re-reads
+    // when sL > kMC=64), materialize contiguous [sL, nIn] once (38-160 KB, <2 us) so all workers execute
+    // the L1-tiled zero-pack AVX2/NEON NN+bias microkernel instead of 16x oneDNN B-packing.
+    if (xTrans && !wxTrans && sL <= 64 && tileC > 0 && fourOut >= 16 &&
+        static_cast<size_t>(sL) * static_cast<size_t>(nIn) <= 1048576u) {
+      const size_t xElems = static_cast<size_t>(sL) * static_cast<size_t>(nIn);
+      if (s_xContig.size() < xElems) s_xContig.resize(xElems);
+      float* xDst = s_xContig.data();
+      constexpr sd::LongType kTB = 16;
+      for (sd::LongType k0 = 0; k0 < nIn; k0 += kTB) {
+        const sd::LongType k1 = std::min<sd::LongType>(k0 + kTB, nIn);
+        for (sd::LongType t0 = 0; t0 < sL; t0 += kTB) {
+          const sd::LongType t1 = std::min<sd::LongType>(t0 + kTB, sL);
+          for (sd::LongType k = k0; k < k1; ++k) {
+            const float* srcRow = xPtr + k * sL;
+            for (sd::LongType t = t0; t < t1; ++t) {
+              xDst[t * nIn + k] = srcRow[t];
+            }
+          }
+        }
+      }
+      effXPtr = xDst;
+      effLdX = nIn;
+      effXTrans = false;
+      effTransXChar = 'N';
+    }
     const sd::LongType wxOpsTotal = static_cast<sd::LongType>(dirDim) * sL * fourOut * nIn;
     const bool useWideWxPool = (wxOpsTotal >= 4194304);
     const int wxPoolCap = useWideWxPool ? maxThreads : std::min(maxThreads, 8);
@@ -1298,17 +1582,39 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
       const float* bPtr = bBase != nullptr ? (bBase + static_cast<sd::LongType>(d) * fourOut) : nullptr;
       float* gatesDir = gatesBase + static_cast<size_t>(d) * gatesDirStride;
       const float* wxSlice = wxTrans ? (wxPtr + gBegin * nIn) : (wxPtr + gBegin);
-      if (!sd::detail::fastSingleThreadSgemmF32(transXChar, transWxChar, sL, gLen, nIn, 1.0f, xPtr, ldX,
-                                                wxSlice, ldWx, 0.0f, gatesDir + gBegin, fourOut)) {
+      sd::LongType doneCols = 0;
+      if (!effXTrans && !wxTrans && sL <= 64) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2Fma && gLen >= 16) {
+          const sd::LongType nFull16 = gLen & ~static_cast<sd::LongType>(15);
+          lstmSmallMNNTile16StripsBiasAvx2FmaF32_(effXPtr, effLdX, wxSlice, ldWx, bPtr ? (bPtr + gBegin) : nullptr,
+                                                  gatesDir + gBegin, fourOut, sL, nFull16, nIn);
+          doneCols = nFull16;
+        }
+#elif defined(__aarch64__)
+        if (gLen >= 8) {
+          const sd::LongType nFull8 = gLen & ~static_cast<sd::LongType>(7);
+          lstmSmallMNNTile8StripsBiasNeonF32_(effXPtr, effLdX, wxSlice, ldWx, bPtr ? (bPtr + gBegin) : nullptr,
+                                              gatesDir + gBegin, fourOut, sL, nFull8, nIn);
+          doneCols = nFull8;
+        }
+#endif
+      }
+      const sd::LongType remCols = gLen - doneCols;
+      if (remCols <= 0) return;
+      const sd::LongType colOff = gBegin + doneCols;
+      const float* wxRem = wxTrans ? (wxPtr + colOff * nIn) : (wxPtr + colOff);
+      if (!sd::detail::fastSingleThreadSgemmF32(effTransXChar, transWxChar, sL, remCols, nIn, 1.0f, effXPtr, effLdX,
+                                                wxRem, ldWx, 0.0f, gatesDir + colOff, fourOut)) {
         failed.store(true, std::memory_order_relaxed);
         return;
       }
       if (bPtr != nullptr) {
-        const float* bSlice = bPtr + gBegin;
+        const float* bSlice = bPtr + colOff;
         for (sd::LongType t = 0; t < sL; ++t) {
-          float* row = gatesDir + t * fourOut + gBegin;
+          float* row = gatesDir + t * fourOut + colOff;
           PRAGMA_OMP_SIMD
-          for (sd::LongType g = 0; g < gLen; ++g) row[g] += bSlice[g];
+          for (sd::LongType g = 0; g < remCols; ++g) row[g] += bSlice[g];
         }
       }
     };
@@ -1748,10 +2054,11 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     const auto tEnd = std::chrono::steady_clock::now();
     const double totalUs = std::chrono::duration<double, std::micro>(tEnd - t0).count();
     DSP_DIAG(TIMING,
-             "onednn_lstm_detail sL=%lld bS=%lld nIn=%lld nOut=%lld dir=%d impl=direct_f32_b1 trans=(%d,%d) "
+             "onednn_lstm_detail sL=%lld bS=%lld nIn=%lld nOut=%lld dir=%d impl=direct_f32_b1 trans=(%d,%d) xT=%d "
              "total_us=%.1f (wx=%.1f rec=%.1f)",
              static_cast<long long>(sL), static_cast<long long>(bS), static_cast<long long>(nIn),
-             static_cast<long long>(nOut), directionMode, wxTrans ? 1 : 0, wrTrans ? 1 : 0, totalUs, wxUs, recUs);
+             static_cast<long long>(nOut), directionMode, wxTrans ? 1 : 0, wrTrans ? 1 : 0, xTrans ? 1 : 0, totalUs,
+             wxUs, recUs);
   }
   return true;
 }

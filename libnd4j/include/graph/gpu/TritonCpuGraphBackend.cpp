@@ -9605,96 +9605,6 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
           }
         }
-        // Wave 110 CPU: 3-op cmp -> boolean_and -> cast (e.g. Kokoro alignment matrix greater_equal+cast(3) [1,15,63])
-        FastCmpOp cmpOp3 = FastCmpOp::LT;
-        if (!matchedWave102 && zArr != nullptr &&
-            (zArr->dataType() == DataType::FLOAT32 || zArr->dataType() == DataType::INT64 ||
-             zArr->dataType() == DataType::INT32) &&
-            tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
-            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
-            s1.args.numIArgs == 0 && s1.args.numTArgs == 0 && s1.args.numDArgs == 0 &&
-            s2.args.numTArgs == 0 && s2.args.numIArgs <= 1 && s2.args.numDArgs <= 1 &&
-            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
-            o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
-            (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
-            (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
-            parseFastCmpOp(s0.ident.opName, cmpOp3) && s1.ident.opName == "boolean_and" &&
-            s2.ident.opName == "cast" && s2.wiring.inputSourceIndices[0] == o1 &&
-            (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
-          const int maskSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
-                                                                      : s1.wiring.inputSourceIndices[0];
-          NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
-                                          outputSlots, totalOutputSlots);
-          NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
-                                          outputSlots, totalOutputSlots);
-          NDArray* mArr = planSourceArray(maskSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
-          if (aArr != nullptr && bArr != nullptr && mArr != nullptr &&
-              mArr->dataType() == DataType::BOOL && mArr->isSameShape(zArr) &&
-              aArr->dataType() == bArr->dataType() &&
-              (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
-               aArr->dataType() == DataType::INT32) &&
-              tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) && tritonCpuIsDenseC(mArr) &&
-              !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() && !mArr->hasPaddedBuffer() &&
-              aArr->buffer() != nullptr && bArr->buffer() != nullptr && mArr->buffer() != nullptr &&
-              zArr->dataBuffer() != aArr->dataBuffer() && zArr->dataBuffer() != bArr->dataBuffer() &&
-              zArr->dataBuffer() != mArr->dataBuffer()) {
-            FastBinMode mA = FastBinMode::FLAT, mB = FastBinMode::FLAT;
-            LongType midA = 1, innA = zArr->lengthOf(), midB = 1, innB = zArr->lengthOf();
-            const bool aFull = aArr->isSameShape(zArr);
-            const bool bFull = bArr->isSameShape(zArr);
-            const bool okA = aFull || matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/true, mA, midA, innA);
-            const bool okB = bFull || matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mB, midB, innB);
-            const bool aNeedsRow = (mA == FastBinMode::ROW_CONST_B || mA == FastBinMode::LAST_AXIS_B);
-            const bool bNeedsRow = (mB == FastBinMode::ROW_CONST_B || mB == FastBinMode::LAST_AXIS_B);
-            if (okA && okB && (!aNeedsRow || !bNeedsRow || innA == innB)) {
-              const LongType zLen = zArr->lengthOf();
-              const LongType effInner = aNeedsRow ? innA : (bNeedsRow ? innB : zLen);
-              if (effInner > 0 && (zLen % effInner) == 0) {
-                const LongType numRows = zLen / effInner;
-                const uint8_t* mp = static_cast<const uint8_t*>(mArr->bufferWithOffset(0));
-                auto execCmpAndCast = [&](auto* ap, auto* bp, auto* zp) {
-                  using InT = typename std::remove_const<typename std::remove_pointer<decltype(ap)>::type>::type;
-                  using OutT = typename std::remove_pointer<decltype(zp)>::type;
-                  auto getV = [](const InT* p, FastBinMode m, LongType mid, LongType r, LongType j, LongType off) -> InT {
-                    if (m == FastBinMode::FLAT) return p[off + j];
-                    if (m == FastBinMode::SCALAR_B) return p[0];
-                    if (m == FastBinMode::ROW_CONST_B) return p[r % mid];
-                    return p[j];
-                  };
-                  runFastRowsParallel(numRows, zLen, 16384, 16384, [&](LongType r0, LongType r1) {
-                    for (LongType r = r0; r < r1; ++r) {
-                      const LongType off = r * effInner;
-                      for (LongType j = 0; j < effInner; ++j) {
-                        const uint8_t bit = mp[off + j]
-                                                ? evalFastCmpScalar<InT>(getV(ap, mA, midA, r, j, off),
-                                                                         getV(bp, mB, midB, r, j, off), cmpOp3)
-                                                : static_cast<uint8_t>(0);
-                        zp[off + j] = static_cast<OutT>(bit);
-                      }
-                    }
-                  });
-                };
-                auto dispatchIn = [&](auto* zp) {
-                  if (aArr->dataType() == DataType::FLOAT32) {
-                    execCmpAndCast(static_cast<const float*>(aArr->bufferWithOffset(0)),
-                                   static_cast<const float*>(bArr->bufferWithOffset(0)), zp);
-                  } else if (aArr->dataType() == DataType::INT64) {
-                    execCmpAndCast(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
-                                   static_cast<const int64_t*>(bArr->bufferWithOffset(0)), zp);
-                  } else {
-                    execCmpAndCast(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
-                                   static_cast<const int32_t*>(bArr->bufferWithOffset(0)), zp);
-                  }
-                };
-                if (zArr->dataType() == DataType::FLOAT32) dispatchIn(static_cast<float*>(zArr->bufferWithOffset(0)));
-                else if (zArr->dataType() == DataType::INT64) dispatchIn(static_cast<int64_t*>(zArr->bufferWithOffset(0)));
-                else dispatchIn(static_cast<int32_t*>(zArr->bufferWithOffset(0)));
-                recordFastStep("fused:fast_cmp_and_cast");
-                matchedWave102 = true;
-              }
-            }
-          }
-        }
       } else if (stepLen == 2 && allStepSlotsEligible()) {
         const NativeSlot& s0 = slots[step.first];
         const NativeSlot& s1 = slots[step.first + 1];
@@ -9839,7 +9749,8 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             NDArray* cArr = planSourceArray(cSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
             if (in0 != nullptr && in1 != nullptr && cArr != nullptr &&
                 in0->dataType() == DataType::FLOAT32 && in1->dataType() == DataType::FLOAT32 &&
-                cArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(cArr) &&
+                cArr->dataType() == DataType::FLOAT32 &&
+                (tritonCpuIsDenseC(cArr) || cArr->isSameShape(zArr)) &&
                 !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() && !cArr->hasPaddedBuffer() &&
                 in0->buffer() != nullptr && in1->buffer() != nullptr && cArr->buffer() != nullptr) {
               NDArray* aArr = nullptr;
@@ -9870,28 +9781,41 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                   const LongType inner = bNeedsRow ? bInner : (cNeedsRow ? cInner : zArr->lengthOf());
                   float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
                   const float* aPtr = nullptr;
-                  bool aOk = false;
+                  const float* cPtr = nullptr;
+                  bool acOk = false;
+                  const bool aDense = tritonCpuIsDenseC(aArr);
+                  const bool cDense = tritonCpuIsDenseC(cArr);
                   const bool bcAliasOk =
                       (zArr->dataBuffer() != bArr->dataBuffer() ||
                        (bMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) &&
                       (zArr->dataBuffer() != cArr->dataBuffer() ||
                        (cMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)));
-                  if (tritonCpuIsDenseC(aArr) && bcAliasOk &&
+                  if (aDense && cDense && bcAliasOk &&
                       (zArr->dataBuffer() != aArr->dataBuffer() ||
                        zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
                     aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
-                    aOk = true;
-                  } else if (!tritonCpuIsDenseC(aArr) && zArr->dataBuffer() != aArr->dataBuffer() &&
+                    cPtr = static_cast<const float*>(cArr->bufferWithOffset(0));
+                    acOk = true;
+                  } else if (!aDense && cDense && zArr->dataBuffer() != aArr->dataBuffer() &&
                              zArr->dataBuffer() != bArr->dataBuffer() && zArr->dataBuffer() != cArr->dataBuffer() &&
                              aArr->rankOf() >= 0 && aArr->rankOf() <= SD_MAX_RANK) {
                     tritonCpuCopyStridedToDenseF32(aArr, zPtr);
                     aPtr = zPtr;
-                    aOk = true;
+                    cPtr = static_cast<const float*>(cArr->bufferWithOffset(0));
+                    acOk = true;
+                  } else if (aDense && !cDense && cMode == FastBinMode::FLAT &&
+                             zArr->dataBuffer() != aArr->dataBuffer() && zArr->dataBuffer() != bArr->dataBuffer() &&
+                             zArr->dataBuffer() != cArr->dataBuffer() &&
+                             cArr->rankOf() >= 0 && cArr->rankOf() <= SD_MAX_RANK) {
+                    // Wave 111 CPU: strided same-shape cArr (e.g. permuted residual in Piper multiply+add(2))
+                    tritonCpuCopyStridedToDenseF32(cArr, zPtr);
+                    aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                    cPtr = zPtr;
+                    acOk = true;
                   }
-                  if (aOk) {
-                    runFastBinBinF32(aPtr, static_cast<const float*>(bArr->bufferWithOffset(0)),
-                                     static_cast<const float*>(cArr->bufferWithOffset(0)), zPtr, zArr->lengthOf(), op0,
-                                     op1, bRight, cRight, bMode, bMid, cMode, cMid, inner);
+                  if (acOk) {
+                    runFastBinBinF32(aPtr, static_cast<const float*>(bArr->bufferWithOffset(0)), cPtr, zPtr,
+                                     zArr->lengthOf(), op0, op1, bRight, cRight, bMode, bMid, cMode, cMid, inner);
                     recordFastStep("fused:fast_bin2");
                     matchedWave102 = true;
                   }
@@ -9899,14 +9823,16 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               }
             }
           }
-          // Wave 105 v2 CPU: 2-op FP32 binary + binary ONLY when o0 is genuinely small (o0Len*4 <= zLen)
-          // so we avoid 2-pass memory-traffic overhead on full-shape live intermediates.
+          // Wave 105 v2 / Wave 111 CPU: 2-op FP32 binary + binary when o0 is either small (o0Len*4 <= zLen)
+          // or has multiple downstream consumers (useCount(o0) > 1, e.g. Piper add+multiply(2) / multiply+add(2)).
           if (!matchedWave102 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
               s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && o0 >= 0 && o0 < totalOutputSlots &&
               parseFastBinOp(s0.ident.opName, op0) && parseFastBinOp(s1.ident.opName, op1) &&
               (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
             NDArray* o0Arr = outputSlots[o0];
-            if (o0Arr != nullptr && o0Arr->lengthOf() > 0 && o0Arr->lengthOf() * 4 <= zArr->lengthOf()) {
+            if (o0Arr != nullptr && o0Arr->lengthOf() > 0 &&
+                (o0Arr->lengthOf() * 4 <= zArr->lengthOf() ||
+                 (*planSlotUseCountPtr)[static_cast<size_t>(o0)] > 1)) {
               const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
               const int cSrc = cRight ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
               NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
@@ -10321,6 +10247,115 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                         zArr->lengthOf(), idt, iop1, m1, mid1, inn1);
               recordFastStep("fused:fast_bin2");
               matchedWave102 = true;
+            }
+          }
+        }
+      } else if (stepLen == 3) {
+        // Wave 111 CPU: 3-op cmp -> boolean_and -> cast (cast has numIArgs/numDArgs == 1 so it skips allStepSlotsEligible;
+        // matches Kokoro alignment matrix greater_equal+boolean_and+cast [1,15,63])
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        const NativeSlot& s2 = slots[step.first + 2];
+        FastCmpOp cmpOp3 = FastCmpOp::LT;
+        if (!isSlotFrozenValid(step.first) && !isSlotFrozenValid(step.first + 1) && !isSlotFrozenValid(step.first + 2) &&
+            !s0.hasDynamicOutputSize() && !s1.hasDynamicOutputSize() && !s2.hasDynamicOutputSize() &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            s1.args.numIArgs == 0 && s1.args.numTArgs == 0 && s1.args.numDArgs == 0 &&
+            s2.args.numTArgs == 0 && s2.args.numIArgs <= 1 && s2.args.numDArgs <= 1 &&
+            s0.wiring.numOutputs == 1 && s1.wiring.numOutputs == 1 && s2.wiring.numOutputs == 1 &&
+            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
+            s0.wiring.inputSourceIndices != nullptr && s0.wiring.outputSlotIndices != nullptr &&
+            s1.wiring.inputSourceIndices != nullptr && s1.wiring.outputSlotIndices != nullptr &&
+            s2.wiring.inputSourceIndices != nullptr && s2.wiring.outputSlotIndices != nullptr &&
+            parseFastCmpOp(s0.ident.opName, cmpOp3) && s1.ident.opName == "boolean_and" &&
+            s2.ident.opName == "cast") {
+          ensurePlanSlotUseCount();
+          const int o0 = s0.wiring.outputSlotIndices[0];
+          const int o1 = s1.wiring.outputSlotIndices[0];
+          const int o2 = s2.wiring.outputSlotIndices[0];
+          if (o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+              o2 >= 0 && o2 < totalOutputSlots &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
+              s2.wiring.inputSourceIndices[0] == o1 &&
+              (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+            const int maskSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
+                                                                        : s1.wiring.inputSourceIndices[0];
+            NDArray* zArr = outputSlots[o2];
+            NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* mArr = planSourceArray(maskSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            if (zArr != nullptr && aArr != nullptr && bArr != nullptr && mArr != nullptr &&
+                (zArr->dataType() == DataType::FLOAT32 || zArr->dataType() == DataType::INT64 ||
+                 zArr->dataType() == DataType::INT32) &&
+                mArr->dataType() == DataType::BOOL && mArr->isSameShape(zArr) &&
+                aArr->dataType() == bArr->dataType() &&
+                (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
+                 aArr->dataType() == DataType::INT32) &&
+                tritonCpuIsDenseC(zArr) && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+                tritonCpuIsDenseC(mArr) && !zArr->hasPaddedBuffer() && !aArr->hasPaddedBuffer() &&
+                !bArr->hasPaddedBuffer() && !mArr->hasPaddedBuffer() &&
+                zArr->buffer() != nullptr && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+                mArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
+                zArr->dataBuffer() != aArr->dataBuffer() && zArr->dataBuffer() != bArr->dataBuffer() &&
+                zArr->dataBuffer() != mArr->dataBuffer()) {
+              FastBinMode mA = FastBinMode::FLAT, mB = FastBinMode::FLAT;
+              LongType midA = 1, innA = zArr->lengthOf(), midB = 1, innB = zArr->lengthOf();
+              const bool aFull = aArr->isSameShape(zArr);
+              const bool bFull = bArr->isSameShape(zArr);
+              const bool okA = aFull || matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/true, mA, midA, innA);
+              const bool okB = bFull || matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mB, midB, innB);
+              const bool aNeedsRow = (mA == FastBinMode::ROW_CONST_B || mA == FastBinMode::LAST_AXIS_B);
+              const bool bNeedsRow = (mB == FastBinMode::ROW_CONST_B || mB == FastBinMode::LAST_AXIS_B);
+              if (okA && okB && (!aNeedsRow || !bNeedsRow || innA == innB)) {
+                const LongType zLen = zArr->lengthOf();
+                const LongType effInner = aNeedsRow ? innA : (bNeedsRow ? innB : zLen);
+                if (effInner > 0 && (zLen % effInner) == 0) {
+                  const LongType numRows = zLen / effInner;
+                  const uint8_t* mp = static_cast<const uint8_t*>(mArr->bufferWithOffset(0));
+                  auto execCmpAndCast = [&](auto* ap, auto* bp, auto* zp) {
+                    using InT = typename std::remove_const<typename std::remove_pointer<decltype(ap)>::type>::type;
+                    using OutT = typename std::remove_pointer<decltype(zp)>::type;
+                    auto getV = [](const InT* p, FastBinMode m, LongType mid, LongType r, LongType j, LongType off) -> InT {
+                      if (m == FastBinMode::FLAT) return p[off + j];
+                      if (m == FastBinMode::SCALAR_B) return p[0];
+                      if (m == FastBinMode::ROW_CONST_B) return p[r % mid];
+                      return p[j];
+                    };
+                    runFastRowsParallel(numRows, zLen, 16384, 16384, [&](LongType r0, LongType r1) {
+                      for (LongType r = r0; r < r1; ++r) {
+                        const LongType off = r * effInner;
+                        for (LongType j = 0; j < effInner; ++j) {
+                          const uint8_t bit = mp[off + j]
+                                                  ? evalFastCmpScalar<InT>(getV(ap, mA, midA, r, j, off),
+                                                                           getV(bp, mB, midB, r, j, off), cmpOp3)
+                                                  : static_cast<uint8_t>(0);
+                          zp[off + j] = static_cast<OutT>(bit);
+                        }
+                      }
+                    });
+                  };
+                  auto dispatchIn = [&](auto* zp) {
+                    if (aArr->dataType() == DataType::FLOAT32) {
+                      execCmpAndCast(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                     static_cast<const float*>(bArr->bufferWithOffset(0)), zp);
+                    } else if (aArr->dataType() == DataType::INT64) {
+                      execCmpAndCast(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                     static_cast<const int64_t*>(bArr->bufferWithOffset(0)), zp);
+                    } else {
+                      execCmpAndCast(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                     static_cast<const int32_t*>(bArr->bufferWithOffset(0)), zp);
+                    }
+                  };
+                  if (zArr->dataType() == DataType::FLOAT32) dispatchIn(static_cast<float*>(zArr->bufferWithOffset(0)));
+                  else if (zArr->dataType() == DataType::INT64) dispatchIn(static_cast<int64_t*>(zArr->bufferWithOffset(0)));
+                  else dispatchIn(static_cast<int32_t*>(zArr->bufferWithOffset(0)));
+                  recordFastStep("fused:fast_cmp_and_cast");
+                  matchedWave102 = true;
+                }
+              }
             }
           }
         }
