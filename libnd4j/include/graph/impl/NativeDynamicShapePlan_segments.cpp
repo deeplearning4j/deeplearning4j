@@ -8629,9 +8629,11 @@ static bool tryExecuteCpuInlineElemFastSlot(
   };
 
 #if NOT_EXCLUDED(OP_softmax)
-  // Wave 115 CPU: Fast inline CPU last-axis dense FP32 softmax calling softmaxnumerics::boundedRow
-  // directly (100% bit-for-bit identical to helpers::softmax, eliminating executeSlot + Context +
-  // SHAPE_FN + 2x ConstantTadHelper + thread-pool wakeups on small tensors like Piper [256, 10]).
+  // Wave 115 / Wave 120 CPU: Fast inline CPU last-axis dense FP32 softmax.
+  // For rowLen <= 32 with group == 32 (e.g. Piper Duration Predictor's 6x [256, 10]),
+  // runs a 0-ULP bit-exact 32-lane fold resolving softmaxRowBlock() ONCE per op instead of
+  // 256x resolveReduceBlock() + std::getenv("BLOCK_SIZE_SOFTMAX") + 2x 8 KB stack arrays +
+  // 8 empty 32-lane group merges, and avoids spin-pool wakeups on tiny (< 16K) tensors.
   if (c0 == 's' && slot.ident.opName == "softmax" && slot.wiring.numInputs == 1 &&
       slot.args.numIArgs <= 1 && slot.args.numTArgs == 0 && slot.args.numDArgs == 0 &&
       slot.args.numBArgs == 0) {
@@ -8654,39 +8656,80 @@ static bool tryExecuteCpuInlineElemFastSlot(
           if (outArr != nullptr && outArr->dataBuffer() != in0->dataBuffer()) {
             const auto* src = static_cast<const float*>(in0->bufferWithOffset(0));
             auto* dst = static_cast<float*>(outArr->bufferWithOffset(0));
+            const kernelspec::ReduceBlock softBlock =
+                kernelspec::resolveReduceBlock(kernelspec::softmaxRowBlock(), rowLen);
+            const bool useFastSmall32 = (rowLen <= 32 && softBlock.lanes >= rowLen && softBlock.group == 32);
+            auto runSmallRow32 = [](const float* input, float* output, LongType len) {
+              const kernelspec::ScalarRowSoftmaxLane<float> lane{};
+              const float negInf = lane.negativeInfinity();
+              float p[32];
+              for (int i = 0; i < 32; ++i) p[i] = negInf;
+              for (LongType j = 0; j < len; ++j) {
+                const float cand = kernelspec::rowSoftmaxMaxCandidate(lane, input[j]);
+                p[j] = kernelspec::rowSoftmaxMaxCombine(lane, p[j], cand);
+              }
+              for (int w = 16; w > 0; w /= 2) {
+                for (int i = 0; i < w; ++i) p[i] = kernelspec::rowSoftmaxMaxCombine(lane, p[i], p[i + w]);
+              }
+              const float maximum = kernelspec::rowSoftmaxMax(lane, p[0]);
+              for (int i = 0; i < 32; ++i) p[i] = 0.0f;
+              for (LongType j = 0; j < len; ++j) {
+                const float value = input[j];
+                float e;
+                if (value == negInf) {
+                  e = 0.0f;
+                } else {
+                  const float shift = value - maximum;
+                  if (shift < static_cast<float>(-kernelspec::kSoftmaxExpDomain)) e = 0.0f;
+                  else if (value == maximum) e = 1.0f;
+                  else e = kernelspec::rowSoftmaxExponential(lane, value, maximum);
+                }
+                output[j] = e;
+                p[j] = p[j] + e;
+              }
+              for (int w = 16; w > 0; w /= 2) {
+                for (int i = 0; i < w; ++i) p[i] = p[i] + p[i + w];
+              }
+              const float sum = kernelspec::rowSoftmaxSumFloor(lane, p[0]);
+              PRAGMA_OMP_SIMD
+              for (LongType j = 0; j < len; ++j) {
+                output[j] = output[j] / sum;
+              }
+            };
             auto runRows = [&](LongType rStart, LongType rStop) {
-              for (LongType r = rStart; r < rStop; ++r) {
-                sd::ops::helpers::softmaxnumerics::boundedRow<float>(
-                    src + r * rowLen, 1, dst + r * rowLen, 1, rowLen, false);
+              if (useFastSmall32) {
+                for (LongType r = rStart; r < rStop; ++r) {
+                  runSmallRow32(src + r * rowLen, dst + r * rowLen, rowLen);
+                }
+              } else {
+                for (LongType r = rStart; r < rStop; ++r) {
+                  sd::ops::helpers::softmaxnumerics::boundedRow<float>(
+                      src + r * rowLen, 1, dst + r * rowLen, 1, rowLen, false);
+                }
               }
             };
             bool dispatched = false;
-            if (numRows >= 8 && totalElems > 1024) {
+            if (numRows >= 8 && totalElems >= 16384) {
               const int maxThreads = std::min<int>(16, std::max<int>(1, sd::Environment::getInstance().maxMasterThreads()));
               const int cap = (totalElems <= 262144)
                                   ? std::min(maxThreads, std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads()))
                                   : std::min(maxThreads, std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()));
-              const LongType workUnits = std::max<LongType>(numRows / 32, totalElems / 1024);
+              const LongType workUnits = std::max<LongType>(numRows / 32, totalElems / 4096);
               const int workers = static_cast<int>(std::min<LongType>(
                   {numRows, static_cast<LongType>(cap), std::max<LongType>(2, workUnits)}));
               if (workers > 1) {
                 struct SoftmaxInlineCtx {
-                  const float* src;
-                  float* dst;
-                  LongType rowLen;
+                  decltype(&runRows) fn;
                   LongType numRows;
                   int workers;
-                } ctx{src, dst, rowLen, numRows, workers};
+                } ctx{&runRows, numRows, workers};
                 auto spinFn = +[](int tid, void* raw) {
                   const auto* c = static_cast<const SoftmaxInlineCtx*>(raw);
                   const LongType base = c->numRows / c->workers;
                   const LongType rem = c->numRows % c->workers;
                   const LongType st = tid * base + (tid < rem ? tid : rem);
                   const LongType en = st + base + (tid < rem ? 1 : 0);
-                  for (LongType r = st; r < en; ++r) {
-                    sd::ops::helpers::softmaxnumerics::boundedRow<float>(
-                        c->src + r * c->rowLen, 1, c->dst + r * c->rowLen, 1, c->rowLen, false);
-                  }
+                  (*c->fn)(st, en);
                 };
                 dispatched = (totalElems <= 262144)
                                  ? sd::detail::tryRunCpuDecodeSpinTasks(workers, spinFn, &ctx)
