@@ -1728,6 +1728,15 @@ bool tryRunPrefillDirectPlan(
 
     session->cachePosition = index + 1;
     session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
+    {
+      sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+      upd.phase = "prefill";
+      upd.detail = "Evaluating prompt tokens on accelerator";
+      upd.promptTokens = promptCount;
+      upd.prefillDone = index + 1;
+      upd.force = isLastToken;
+      sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+    }
 
     if (isLastToken && firstTokenOut != nullptr) {
       NDArray* logits = planOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)];
@@ -1774,6 +1783,16 @@ sdx_status_t runPrefill(
       startIndex,
       promptCount - startIndex,
       session->activeContextCapacity);
+  {
+    sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+    upd.phase = "prefill";
+    upd.detail = startIndex > 0 ? "Reused KV prefix; evaluating prompt suffix"
+                                : "Evaluating prompt tokens on accelerator";
+    upd.promptTokens = promptCount;
+    upd.prefillDone = startIndex;
+    upd.force = true;
+    sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+  }
   std::string error;
   LongType firstToken = -1;
   sdx_status_t directStatus = SDX_STATUS_OK;
@@ -1806,6 +1825,15 @@ sdx_status_t runPrefill(
       }
       session->cachePosition = index + 1;
       session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
+      {
+        sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+        upd.phase = "prefill";
+        upd.detail = "Evaluating prompt tokens on accelerator";
+        upd.promptTokens = promptCount;
+        upd.prefillDone = index + 1;
+        upd.force = (index + 1 == promptCount);
+        sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+      }
     }
   }
 
@@ -2188,6 +2216,16 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
       COMPILE,
       "SDX_FIXED_PLAN_INIT capacity=%d public_inputs=%zu",
       session->activeContextCapacity, session->decodePublic.size());
+  sd::graph::DspDiagnostics::getInstance().resetLiveCompileCounters();
+  {
+    sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+    upd.phase = "plan_warmup";
+    upd.detail = "Precompiling & warming fixed decode plan";
+    upd.pass = 0;
+    upd.totalPasses = kMaxFixedPlanConvergencePasses;
+    upd.force = true;
+    sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+  }
   const LongType warmupToken = session->metadata.bosId >= 0
                                    ? session->metadata.bosId
                                    : session->metadata.padId;
@@ -2237,6 +2275,18 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
         session->hasExecutionReport
             ? session->lastExecutionReport.execution_count
             : -1);
+    {
+      sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+      upd.phase = "plan_warmup";
+      upd.detail = "Freezing shapes & capturing replay graph";
+      upd.pass = convergencePasses;
+      upd.totalPasses = kMaxFixedPlanConvergencePasses;
+      upd.planPhase = session->hasExecutionReport
+                          ? session->lastExecutionReport.plan_phase
+                          : -1;
+      upd.force = true;
+      sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+    }
   }
   if (!resolveDecodePlanBindings(session, &error)) {
     return fail(session, SDX_STATUS_EXECUTION_FAILED, error);
@@ -2523,6 +2573,16 @@ sdx_status_t runNativeDecode(
       steps,
       session->cachePosition,
       session->activeContextCapacity);
+  {
+    sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+    upd.phase = "decode";
+    upd.detail = "Running autoregressive decode on accelerator";
+    upd.promptTokens = session->promptTokenCount;
+    upd.emittedTokens = before;
+    upd.maxTokens = steps;
+    upd.force = true;
+    sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+  }
   try {
     sd::ops::helpers::autoregressiveDecode(
         session->dummyEmbedding.get(),
@@ -2594,6 +2654,14 @@ sdx_status_t runNativeDecode(
       "SDX_PHASE_END phase=native_decode elapsed_us=%llu emitted_tokens=%d",
       static_cast<unsigned long long>(nativeDecodeNanos / 1000ULL),
       emitted);
+  {
+    sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+    upd.phase = "idle";
+    upd.promptTokens = session->promptTokenCount;
+    upd.emittedTokens = emitted;
+    upd.force = true;
+    sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+  }
   return SDX_STATUS_OK;
 }
 

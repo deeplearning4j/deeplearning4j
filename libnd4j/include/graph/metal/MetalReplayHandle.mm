@@ -239,6 +239,8 @@ bool MetalReplayHandle::beginCapture(void* /*stream*/) {
              "MetalReplayHandle::beginCapture: started, maxCommands=%d "
              "deviceId=%d",
              maxCommands_, deviceId_);
+    sd::graph::DspDiagnostics::getInstance().recordLiveCompileProgress(
+        "Metal ICB replay capture", false);
     return true;
   }
 }

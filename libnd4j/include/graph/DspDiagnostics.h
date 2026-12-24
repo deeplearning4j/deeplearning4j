@@ -207,6 +207,27 @@ class SD_LIB_EXPORT DspDiagnostics {
 
   // ── Misc ──
   void clear();
+
+  // ── Always-on live phase status (ND4J_SDX_LIVE_PHASE_FILE) ──
+  // Low-overhead atomic JSON snapshot for mobile/desktop UI observability even when
+  // verbose DSP diagnostics are OFF. Complete no-op when ND4J_SDX_LIVE_PHASE_FILE is unset.
+  struct LivePhaseUpdate {
+    const char* phase = nullptr;     // "dsp_compile", "plan_warmup", "prefill", "decode", "idle"
+    const char* detail = nullptr;
+    int compiled = -1;               // -1 => use accumulated liveCompiledCount_
+    int cached = -1;                 // -1 => use accumulated liveCachedCount_
+    int pass = 0;
+    int totalPasses = 0;
+    int promptTokens = 0;
+    int prefillDone = 0;
+    int emittedTokens = 0;
+    int maxTokens = 0;
+    int planPhase = -1;
+    bool force = false;              // true on phase transitions; false allows 250ms throttling
+  };
+  void publishLivePhase(const LivePhaseUpdate& update);
+  void recordLiveCompileProgress(const char* detail, bool cacheHit);
+  void resetLiveCompileCounters();
   void applyDspConfig();
   uint64_t epoch() const { return epoch_.load(std::memory_order_relaxed); }
 

@@ -1497,5 +1497,119 @@ void DspDiagnostics::recordGraphStateDump(const char* tag, const char* jsonSumma
               jsonSummary ? jsonSummary : "{}");
 }
 
+namespace {
+
+struct LivePhaseWriterState {
+  std::mutex mtx;
+  std::atomic<int> initialized{0};  // 0=uninit, 1=disabled, 2=enabled
+  std::string path;
+  std::string tmpPath;
+  std::string lastPhase;
+  int64_t lastWriteUs = 0;
+  std::atomic<int> compiledCount{0};
+  std::atomic<int> cachedCount{0};
+
+  bool ensureInitialized() {
+    int state = initialized.load(std::memory_order_acquire);
+    if (state != 0) return state == 2;
+    std::lock_guard<std::mutex> lock(mtx);
+    state = initialized.load(std::memory_order_relaxed);
+    if (state != 0) return state == 2;
+    const char* env = std::getenv("ND4J_SDX_LIVE_PHASE_FILE");
+    if (env != nullptr && env[0] != '\0') {
+      path = env;
+      tmpPath = path + ".tmp";
+      initialized.store(2, std::memory_order_release);
+      return true;
+    }
+    initialized.store(1, std::memory_order_release);
+    return false;
+  }
+};
+
+LivePhaseWriterState& livePhaseState() {
+  static LivePhaseWriterState state;
+  return state;
+}
+
+}  // namespace
+
+void DspDiagnostics::resetLiveCompileCounters() {
+  auto& st = livePhaseState();
+  st.compiledCount.store(0, std::memory_order_relaxed);
+  st.cachedCount.store(0, std::memory_order_relaxed);
+}
+
+void DspDiagnostics::recordLiveCompileProgress(const char* detail, bool cacheHit) {
+  auto& st = livePhaseState();
+  if (!st.ensureInitialized()) return;
+  if (cacheHit) {
+    st.cachedCount.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    st.compiledCount.fetch_add(1, std::memory_order_relaxed);
+  }
+  LivePhaseUpdate update;
+  update.phase = "dsp_compile";
+  update.detail = detail;
+  update.force = !cacheHit && st.compiledCount.load(std::memory_order_relaxed) == 1;
+  publishLivePhase(update);
+}
+
+void DspDiagnostics::publishLivePhase(const LivePhaseUpdate& update) {
+  if (update.phase == nullptr || update.phase[0] == '\0') return;
+  auto& st = livePhaseState();
+  if (!st.ensureInitialized()) return;
+
+  const int64_t nowMicros = nowUs();
+  std::lock_guard<std::mutex> lock(st.mtx);
+  const bool phaseChanged = (st.lastPhase != update.phase);
+  if (!update.force && !phaseChanged && (nowMicros - st.lastWriteUs) < 250000LL) {
+    return;
+  }
+  st.lastPhase = update.phase;
+  st.lastWriteUs = nowMicros;
+
+  const int compiled = update.compiled >= 0
+      ? update.compiled
+      : st.compiledCount.load(std::memory_order_relaxed);
+  const int cached = update.cached >= 0
+      ? update.cached
+      : st.cachedCount.load(std::memory_order_relaxed);
+
+  std::ostringstream os;
+  os << "{\"phase\":";
+  writeJsonString(os, update.phase);
+  os << ",\"source\":\"native\"";
+  if (update.detail != nullptr && update.detail[0] != '\0') {
+    os << ",\"detail\":";
+    writeJsonString(os, update.detail);
+  }
+  if (compiled > 0) os << ",\"compiled\":" << compiled;
+  if (cached > 0) os << ",\"cached\":" << cached;
+  if (update.pass > 0) os << ",\"pass\":" << update.pass;
+  if (update.totalPasses > 0) os << ",\"total_passes\":" << update.totalPasses;
+  if (update.promptTokens > 0) os << ",\"prompt_tokens\":" << update.promptTokens;
+  if (update.prefillDone > 0) os << ",\"prefill_done\":" << update.prefillDone;
+  if (update.emittedTokens > 0) os << ",\"emitted_tokens\":" << update.emittedTokens;
+  if (update.maxTokens > 0) os << ",\"max_tokens\":" << update.maxTokens;
+  if (update.planPhase >= 0) os << ",\"plan_phase\":" << update.planPhase;
+  os << ",\"ts_ms\":" << (nowMicros / 1000LL) << "}";
+
+  const std::string payload = os.str();
+  std::ofstream ofs(st.tmpPath, std::ios::out | std::ios::trunc | std::ios::binary);
+  if (ofs.is_open()) {
+    ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    ofs.close();
+    if (std::rename(st.tmpPath.c_str(), st.path.c_str()) == 0) {
+      return;
+    }
+  }
+  std::ofstream direct(st.path, std::ios::out | std::ios::trunc | std::ios::binary);
+  if (direct.is_open()) {
+    direct.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    direct.close();
+  }
+}
+
 }  // namespace graph
 }  // namespace sd

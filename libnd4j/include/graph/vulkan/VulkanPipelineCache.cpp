@@ -190,36 +190,83 @@ constexpr size_t kMaxSourceKeyMemoEntries = 512u;
 constexpr size_t kMaxSourceKeyMemoEntries = 4096u;
 #endif
 
+struct SourceKeyMemoBucket {
+  std::string overrideKey;
+  std::unordered_map<std::string, SourceKeyMemoEntry> entries;
+};
+
 struct SourceKeyMemoRegistry {
   std::mutex mutex;
-  std::unordered_map<const VulkanPipelineCache*, std::unordered_map<std::string, SourceKeyMemoEntry>> byCache;
+  std::unordered_map<const VulkanPipelineCache*, SourceKeyMemoBucket> byCache;
 };
+
+std::atomic<uint64_t> gSourceKeyMemoEpoch{1};
 
 SourceKeyMemoRegistry& sourceKeyMemos() {
   static auto* reg = new SourceKeyMemoRegistry();
   return *reg;
 }
 
-bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& source,
+struct TlsSourceKeyMemo {
+  const VulkanPipelineCache* cache = nullptr;
+  uint64_t epoch = 0;
+  std::string overrideKey;
+  std::unordered_map<std::string, SourceKeyMemoEntry> entries;
+};
+
+thread_local TlsSourceKeyMemo tlsSourceKeyMemo;
+
+bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
+                         const std::string& source,
                          std::string& outKey, bool& outPhysical) {
+  const uint64_t epoch = gSourceKeyMemoEpoch.load(std::memory_order_acquire);
+  if (tlsSourceKeyMemo.cache != cache || tlsSourceKeyMemo.epoch != epoch ||
+      tlsSourceKeyMemo.overrideKey != overrideKey) {
+    tlsSourceKeyMemo.entries.clear();
+    tlsSourceKeyMemo.cache = cache;
+    tlsSourceKeyMemo.epoch = epoch;
+    tlsSourceKeyMemo.overrideKey = overrideKey;
+  } else {
+    auto tlsIt = tlsSourceKeyMemo.entries.find(source);
+    if (tlsIt != tlsSourceKeyMemo.entries.end()) {
+      outKey = tlsIt->second.cacheKey;
+      outPhysical = tlsIt->second.physicalInterface;
+      return true;
+    }
+  }
   auto& reg = sourceKeyMemos();
   std::lock_guard<std::mutex> lock(reg.mutex);
   auto cit = reg.byCache.find(cache);
-  if (cit == reg.byCache.end()) return false;
-  auto it = cit->second.find(source);
-  if (it == cit->second.end()) return false;
+  if (cit == reg.byCache.end() || cit->second.overrideKey != overrideKey) return false;
+  auto it = cit->second.entries.find(source);
+  if (it == cit->second.entries.end()) return false;
   outKey = it->second.cacheKey;
   outPhysical = it->second.physicalInterface;
+  if (tlsSourceKeyMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsSourceKeyMemo.entries.clear();
+  tlsSourceKeyMemo.entries.emplace(source, it->second);
   return true;
 }
 
-void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& source,
+void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
+                        const std::string& source,
                         const std::string& cacheKey, bool physicalInterface) {
-  auto& reg = sourceKeyMemos();
-  std::lock_guard<std::mutex> lock(reg.mutex);
-  auto& map = reg.byCache[cache];
-  if (map.size() >= kMaxSourceKeyMemoEntries) map.clear();
-  map.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+  const uint64_t epoch = gSourceKeyMemoEpoch.load(std::memory_order_acquire);
+  {
+    auto& reg = sourceKeyMemos();
+    std::lock_guard<std::mutex> lock(reg.mutex);
+    auto& bucket = reg.byCache[cache];
+    if (bucket.overrideKey != overrideKey) {
+      bucket.entries.clear();
+      bucket.overrideKey = overrideKey;
+    }
+    if (bucket.entries.size() >= kMaxSourceKeyMemoEntries) bucket.entries.clear();
+    bucket.entries.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+  }
+  if (tlsSourceKeyMemo.cache == cache && tlsSourceKeyMemo.epoch == epoch &&
+      tlsSourceKeyMemo.overrideKey == overrideKey) {
+    if (tlsSourceKeyMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsSourceKeyMemo.entries.clear();
+    tlsSourceKeyMemo.entries.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+  }
 }
 
 void clearSourceKeyMemo(const VulkanPipelineCache* cache, bool dropCache = false) {
@@ -227,10 +274,11 @@ void clearSourceKeyMemo(const VulkanPipelineCache* cache, bool dropCache = false
   std::lock_guard<std::mutex> lock(reg.mutex);
   if (dropCache) {
     reg.byCache.erase(cache);
-    return;
+  } else {
+    auto cit = reg.byCache.find(cache);
+    if (cit != reg.byCache.end()) cit->second.entries.clear();
   }
-  auto cit = reg.byCache.find(cache);
-  if (cit != reg.byCache.end()) cit->second.clear();
+  gSourceKeyMemoEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void trackEvictedClear(const VulkanPipelineCache* cache, bool dropCache = false) {
@@ -904,12 +952,15 @@ bool VulkanPipelineCache::acquire(
     return mlirModuleStrStorage;
   };
 
-  const bool memoEligible =
-      pushConstantBytes == 0 && !kernelspec::deviceProfileOverrideActive();
+  const bool memoEligible = (pushConstantBytes == 0);
+  const std::string overrideKey =
+      memoEligible && kernelspec::deviceProfileOverrideActive()
+          ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
+          : std::string();
   std::string cacheKey;
   bool physicalInterface = false;
   const bool memoHit = memoEligible &&
-      lookupSourceKeyMemo(this, source, cacheKey, physicalInterface);
+      lookupSourceKeyMemo(this, overrideKey, source, cacheKey, physicalInterface);
   if (!memoHit) {
     const std::string& full = ensureMlirModuleStr();
     physicalInterface = full.find("nd4j.buffer_device_address") != std::string::npos;
@@ -919,7 +970,7 @@ bool VulkanPipelineCache::acquire(
     // comment).
     cacheKey = pipelineCacheKey(full, pushConstantBytes);
     if (memoEligible) {
-      storeSourceKeyMemo(this, source, cacheKey, physicalInterface);
+      storeSourceKeyMemo(this, overrideKey, source, cacheKey, physicalInterface);
     }
   }
   if (physicalInterface && !bufferDeviceAddress_) {
@@ -928,30 +979,33 @@ bool VulkanPipelineCache::acquire(
   }
 
   // Named fields, never aggregate order: the key carries every input vulkanLowerMlirToSpirv lowers against,
-  // the float-controls masks included (INC-35b88cdc0bb9).
-  const VulkanSpirvDiskCache::DeviceCapsKey capsKey = [&] {
-    // The features mlirToSpirv lowers against: the snapshot minus what the device-profile override removes, so a
-    // shader built for the reduced device is keyed (and shared) as the shader such a device builds.
-    VulkanDeviceCaps seen;
-    seen.fp16 = fp16_;
-    seen.storage16 = storage16_;
-    seen.fp64 = fp64_;
-    seen.int64 = int64_;
-    seen.int8 = int8_;
-    seen.int16 = int16_;
-    applyDeviceProfileOverride(seen);
-    VulkanSpirvDiskCache::DeviceCapsKey key;
-    key.apiVersion = apiVersion_;
-    key.fp16 = seen.fp16;
-    key.storage16 = seen.storage16;
-    key.fp64 = seen.fp64;
-    key.int64 = seen.int64;
-    key.int8 = seen.int8;
-    key.int16 = seen.int16;
-    key.denormPreserveMask = denormPreserveMask_;
-    key.signedZeroInfNanPreserveMask = signedZeroInfNanPreserveMask_;
-    return key;
-  }();
+  // the float-controls masks included (INC-35b88cdc0bb9). Built lazily on cache misses so in-memory hits
+  // pay zero override/caps-snapshot overhead.
+  bool capsKeyBuilt = false;
+  VulkanSpirvDiskCache::DeviceCapsKey capsKeyStorage{};
+  auto ensureCapsKey = [&]() -> const VulkanSpirvDiskCache::DeviceCapsKey& {
+    if (!capsKeyBuilt) {
+      VulkanDeviceCaps seen;
+      seen.fp16 = fp16_;
+      seen.storage16 = storage16_;
+      seen.fp64 = fp64_;
+      seen.int64 = int64_;
+      seen.int8 = int8_;
+      seen.int16 = int16_;
+      applyDeviceProfileOverride(seen);
+      capsKeyStorage.apiVersion = apiVersion_;
+      capsKeyStorage.fp16 = seen.fp16;
+      capsKeyStorage.storage16 = seen.storage16;
+      capsKeyStorage.fp64 = seen.fp64;
+      capsKeyStorage.int64 = seen.int64;
+      capsKeyStorage.int8 = seen.int8;
+      capsKeyStorage.int16 = seen.int16;
+      capsKeyStorage.denormPreserveMask = denormPreserveMask_;
+      capsKeyStorage.signedZeroInfNanPreserveMask = signedZeroInfNanPreserveMask_;
+      capsKeyBuilt = true;
+    }
+    return capsKeyStorage;
+  };
   const bool allowRuntimeCompilation =
       compilationPolicy.runtimeCompilationAllowed;
   const std::string& artifactDirectory =
@@ -1009,6 +1063,7 @@ bool VulkanPipelineCache::acquire(
     if (verified == verifiedBundleArtifacts_.end()) {
       VerifiedBundleArtifact artifact;
       const std::string& mlirModuleStr = ensureMlirModuleStr();
+      const auto& capsKey = ensureCapsKey();
       if (!VulkanSpirvDiskCache::loadCompatibleFromDirectory(
               artifactDirectory, mlirModuleStr, pushConstantBytes, capsKey,
               opName, artifact.spirv.bytecode,
@@ -1138,6 +1193,7 @@ bool VulkanPipelineCache::acquire(
       sd::kernelspec::witnessContentAddressedLookup(sd::kernelspec::kEngineVulkan, true,
                                                     sd::kernelspec::ArtifactCacheTier::MEMORY, cacheKey);
       DSP_DIAG(COMPILE, "VulkanPipelineCache: cache HIT for op '%s'", opName.c_str());
+      DspDiagnostics::getInstance().recordLiveCompileProgress(opName.c_str(), true);
       touchLocked(live);
       return publish(live, true, "memory");
     }
@@ -1151,6 +1207,7 @@ bool VulkanPipelineCache::acquire(
                                                 sd::kernelspec::ArtifactCacheTier::MEMORY, cacheKey,
                                                 memoryMissReason.empty() ? nullptr : memoryMissReason.c_str());
   DSP_DIAG(COMPILE, "VulkanPipelineCache: cache MISS for op '%s'", opName.c_str());
+  DspDiagnostics::getInstance().recordLiveCompileProgress(opName.c_str(), false);
   totalPipelineCompiles_.fetch_add(1, std::memory_order_relaxed);
 
   // Evicted under the residency budget: rebuild from the exact words this
@@ -1199,6 +1256,7 @@ bool VulkanPipelineCache::acquire(
   // caps follow the words actually used, so an export republishes a compatible
   // (lower-target) bundle artifact under its own target, never the device's.
   const std::string& mlirModuleStr = ensureMlirModuleStr();
+  const auto& capsKey = ensureCapsKey();
   SpirvModule spirv;
   std::string artifactKey;
   VulkanSpirvDiskCache::DeviceCapsKey targetCaps = capsKey;
