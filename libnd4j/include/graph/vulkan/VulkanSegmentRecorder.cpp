@@ -978,11 +978,14 @@ RecordOpDispatchCache& recordOpDispatchCache() {
   return *cache;
 }
 
-// Per-active-recorder thread-local fast index for O(1) DataBuffer->binding lookup
-// and shared zero-offset operand offset table on single-use eager captures.
+// Per-active-recorder thread-local fast index for O(1) DataBuffer->binding lookup,
+// shared zero-offset operand offset table, and suballocated 64 KiB eager staged
+// arena (Wave 126: replaces per-op VulkanMemoryPool::allocate + vkCmdUpdateBuffer
+// + vkCmdPipelineBarrier + wavefront flush with O(1) slice append + 1 batched
+// upload in prepareReplayInputs).
 // NOTE: A VulkanSegmentRecorder may be constructed on thread A and destroyed on
 // thread B (e.g. GC/finalizer retiring a stream fence). Both the constructor and
-// destructor clear matching entries, and firstBindingBuffer / zeroOffsetToken
+// destructor clear matching entries, and firstBindingBuffer / buffer+generation
 // guard against cross-thread pointer-reuse (ABA) even if a stale TLS entry survives.
 struct RecorderFastState {
   const VulkanSegmentRecorder* recorder = nullptr;
@@ -990,19 +993,54 @@ struct RecorderFastState {
   const DataBuffer* firstBindingBuffer = nullptr;
   std::unordered_map<const DataBuffer*, size_t> bindingIndexByBuffer;
   int zeroOffsetStagedIndex = -1;
-  void* zeroOffsetToken = nullptr;
+  VkBuffer zeroOffsetBuffer = VK_NULL_HANDLE;
+  uint64_t zeroOffsetGeneration = 0;
+  size_t eagerArenaOwnerIndex = SIZE_MAX;
+  VkBuffer eagerArenaBuffer = VK_NULL_HANDLE;
+  uint64_t eagerArenaGeneration = 0;
+  VkDeviceSize eagerArenaCapacity = 0;
+  VkDeviceSize eagerArenaCursor = 0;
 };
 
 thread_local RecorderFastState tlsRecorderFastState;
+thread_local bool tlsAllowEagerStagedArena = true;
+
+struct ScopedDisableEagerStagedArena {
+  bool prev;
+  explicit ScopedDisableEagerStagedArena(bool disable) : prev(tlsAllowEagerStagedArena) {
+    if (disable) tlsAllowEagerStagedArena = false;
+  }
+  ~ScopedDisableEagerStagedArena() { tlsAllowEagerStagedArena = prev; }
+};
+
+template <typename BindingT>
+inline bool isEagerArenaSlice(const BindingT* op) {
+  return op != nullptr && op->dataBuffer == nullptr && op->specialToken == nullptr && !op->ownsAllocation;
+}
+
+template <typename BindingT>
+inline VkDeviceSize operandSliceByteOffset(const BindingT* op) {
+  return isEagerArenaSlice(op) ? op->exactLenBytes : 0u;
+}
+
+void resetRecorderFastState(const VulkanSegmentRecorder* rec) {
+  tlsRecorderFastState.recorder = rec;
+  tlsRecorderFastState.indexedBindings = 0;
+  tlsRecorderFastState.firstBindingBuffer = nullptr;
+  tlsRecorderFastState.bindingIndexByBuffer.clear();
+  tlsRecorderFastState.zeroOffsetStagedIndex = -1;
+  tlsRecorderFastState.zeroOffsetBuffer = VK_NULL_HANDLE;
+  tlsRecorderFastState.zeroOffsetGeneration = 0;
+  tlsRecorderFastState.eagerArenaOwnerIndex = SIZE_MAX;
+  tlsRecorderFastState.eagerArenaBuffer = VK_NULL_HANDLE;
+  tlsRecorderFastState.eagerArenaGeneration = 0;
+  tlsRecorderFastState.eagerArenaCapacity = 0;
+  tlsRecorderFastState.eagerArenaCursor = 0;
+}
 
 void clearRecorderFastStateIfMatch(const VulkanSegmentRecorder* rec) {
   if (tlsRecorderFastState.recorder == rec) {
-    tlsRecorderFastState.recorder = nullptr;
-    tlsRecorderFastState.indexedBindings = 0;
-    tlsRecorderFastState.firstBindingBuffer = nullptr;
-    tlsRecorderFastState.bindingIndexByBuffer.clear();
-    tlsRecorderFastState.zeroOffsetStagedIndex = -1;
-    tlsRecorderFastState.zeroOffsetToken = nullptr;
+    resetRecorderFastState(nullptr);
   }
 }
 
@@ -1263,13 +1301,14 @@ void extractOperandsHazardRanges(
     const auto* operand = operands[i];
     if (operand == nullptr || operand->buffer == VK_NULL_HANDLE) continue;
     const uint64_t bufHandle = reinterpret_cast<uint64_t>(operand->buffer);
-    VkDeviceSize start = 0u;
-    VkDeviceSize end = operand->bytes > 0u ? operand->bytes : 1u;
+    const VkDeviceSize baseOff = operandSliceByteOffset(operand);
+    VkDeviceSize start = baseOff;
+    VkDeviceSize end = baseOff + (operand->bytes > 0u ? operand->bytes : 1u);
     if (hasRanges) {
       const auto& r = (*declaredRanges)[i];
       if (r.second > r.first) {
-        start = r.first;
-        end = r.second;
+        start = baseOff + r.first;
+        end = baseOff + r.second;
       }
     }
     const VulkanHazardTracker::Range range{bufHandle, static_cast<uint64_t>(start), static_cast<uint64_t>(end)};
@@ -4016,6 +4055,108 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
     return -1;
   }
   const VkDeviceSize size = static_cast<VkDeviceSize>(bytes.size());
+  // Wave 126: Suballocated 64 KiB eager staged arena. In single-use eager capture
+  // batches, pack small immutable payloads (SHAPE_TABLE, BOUND_WORDS, offsetTable,
+  // stftParams, bufferAddresses) into a single 64 KiB slab uploaded ONCE in
+  // prepareReplayInputs() (1 memcpy on UMA / 1 vkCmdUpdateBuffer + 1 barrier on
+  // discrete GPUs), eliminating per-op VulkanMemoryPool::allocate/queryRecord/
+  // freeImmediate, per-op TRANSFER->COMPUTE pipeline barriers, and per-op
+  // wavefront queue flushes.
+  constexpr VkDeviceSize kEagerArenaSlabBytes = 65536u;
+  constexpr VkDeviceSize kEagerArenaMaxSliceBytes = 16384u;
+  if (vulkanIsEagerCaptureHint() && tlsAllowEagerStagedArena &&
+      size <= kEagerArenaMaxSliceBytes &&
+      handle_->getState() == ReplayState::CAPTURING &&
+      handle_->getCommandBuffer() != VK_NULL_HANDLE) {
+    const auto* caps = handle_->getDeviceCaps();
+    const VkDeviceSize align =
+        (caps != nullptr && caps->minStorageBufferOffsetAlignment > 0u)
+            ? std::max<VkDeviceSize>(4u, caps->minStorageBufferOffsetAlignment)
+            : 256u;
+    const VkDeviceSize paddedSize = (size + 3u) & ~static_cast<VkDeviceSize>(3u);
+    const VkDeviceSize step = ((paddedSize + align - 1u) / align) * align;
+    if (step <= kEagerArenaSlabBytes) {
+      if (tlsRecorderFastState.recorder != this ||
+          tlsRecorderFastState.indexedBindings > bindings_.size() ||
+          (tlsRecorderFastState.indexedBindings > 0 &&
+           bindings_[0].dataBuffer != tlsRecorderFastState.firstBindingBuffer)) {
+        resetRecorderFastState(this);
+      }
+      const bool hasValidSlab =
+          tlsRecorderFastState.eagerArenaOwnerIndex < stagedBuffers_.size() &&
+          tlsRecorderFastState.eagerArenaBuffer != VK_NULL_HANDLE &&
+          stagedBuffers_[tlsRecorderFastState.eagerArenaOwnerIndex].operand.buffer ==
+              tlsRecorderFastState.eagerArenaBuffer &&
+          stagedBuffers_[tlsRecorderFastState.eagerArenaOwnerIndex].operand.generation ==
+              tlsRecorderFastState.eagerArenaGeneration &&
+          stagedBuffers_[tlsRecorderFastState.eagerArenaOwnerIndex].operand.ownsAllocation &&
+          stagedBuffers_[tlsRecorderFastState.eagerArenaOwnerIndex].operand.specialToken != nullptr &&
+          tlsRecorderFastState.eagerArenaCursor + step <= tlsRecorderFastState.eagerArenaCapacity;
+      if (!hasValidSlab) {
+        VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
+        void* slabToken = nullptr;
+        try {
+          slabToken = pool.allocate(handle_->getDeviceId(), kEagerArenaSlabBytes);
+        } catch (const std::exception& error) {
+          safeSetErrorContext(1, error.what());
+          lastRecordFailureReason_ = std::string("staged arena allocation failed: ") + error.what();
+          return -1;
+        }
+        VulkanAllocRecord slabRecord;
+        if (slabToken == nullptr || !pool.queryRecord(slabToken, slabRecord) ||
+            slabRecord.buffer == VK_NULL_HANDLE ||
+            slabRecord.logicalDevice != handle_->getDevice() ||
+            slabRecord.deviceId != handle_->getDeviceId() ||
+            slabRecord.logicalSize < kEagerArenaSlabBytes) {
+          if (slabToken != nullptr) pool.freeImmediate(slabToken);
+          lastRecordFailureReason_ =
+              "staged arena is incompatible with replay device " + std::to_string(handle_->getDeviceId());
+          return -1;
+        }
+        stagedBuffers_.emplace_back();
+        StagedBuffer& owner = stagedBuffers_.back();
+        owner.operand.specialToken = slabToken;
+        owner.operand.generation = slabRecord.generation;
+        owner.operand.buffer = slabRecord.buffer;
+        owner.operand.bytes = kEagerArenaSlabBytes;
+        owner.operand.exactLenBytes = kEagerArenaSlabBytes;
+        owner.operand.ownsAllocation = true;
+        owner.operand.readBeforeWrite = true;
+        owner.operand.writtenBySegment = false;
+        owner.bytes.reserve(static_cast<size_t>(kEagerArenaSlabBytes));
+        owner.uploaded = false;
+        owner.dirty = true;
+        tlsRecorderFastState.eagerArenaOwnerIndex = stagedBuffers_.size() - 1u;
+        tlsRecorderFastState.eagerArenaBuffer = slabRecord.buffer;
+        tlsRecorderFastState.eagerArenaGeneration = slabRecord.generation;
+        tlsRecorderFastState.eagerArenaCapacity = kEagerArenaSlabBytes;
+        tlsRecorderFastState.eagerArenaCursor = 0u;
+      }
+      const size_t ownerIdx = tlsRecorderFastState.eagerArenaOwnerIndex;
+      const VkDeviceSize sliceOffset = tlsRecorderFastState.eagerArenaCursor;
+      StagedBuffer& owner = stagedBuffers_[ownerIdx];
+      owner.bytes.resize(static_cast<size_t>(sliceOffset + step), 0u);
+      std::memcpy(owner.bytes.data() + sliceOffset, bytes.data(), bytes.size());
+      owner.dirty = true;
+      tlsRecorderFastState.eagerArenaCursor = sliceOffset + step;
+
+      stagedBuffers_.emplace_back();
+      StagedBuffer& slice = stagedBuffers_.back();
+      slice.operand.dataBuffer = nullptr;
+      slice.operand.specialToken = nullptr;
+      slice.operand.ownsAllocation = false;
+      slice.operand.buffer = tlsRecorderFastState.eagerArenaBuffer;
+      slice.operand.generation = tlsRecorderFastState.eagerArenaGeneration;
+      slice.operand.bytes = paddedSize;
+      slice.operand.exactLenBytes = sliceOffset;
+      slice.operand.readBeforeWrite = true;
+      slice.operand.writtenBySegment = false;
+      slice.uploadedGeneration = tlsRecorderFastState.eagerArenaGeneration;
+      slice.uploaded = true;
+      slice.dirty = false;
+      return static_cast<int>(stagedBuffers_.size() - 1u);
+    }
+  }
   VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
   void* token = nullptr;
   try {
@@ -4141,8 +4282,9 @@ bool VulkanSegmentRecorder::recordDispatch(
     // One (lo, hi) 32-bit word pair per operand, little-endian.
     std::vector<uint8_t> table(static_cast<size_t>(tableBytes));
     for (size_t i = 0; i < operands.size(); ++i) {
-      const VkDeviceAddress address = operands[i] != nullptr ? context->bufferAddress(operands[i]->buffer) : 0;
-      if (address == 0) { lastRecordFailureReason_ = "operand has no bound GPU buffer address"; return false; }
+      const VkDeviceAddress baseAddress = operands[i] != nullptr ? context->bufferAddress(operands[i]->buffer) : 0;
+      if (baseAddress == 0) { lastRecordFailureReason_ = "operand has no bound GPU buffer address"; return false; }
+      const VkDeviceAddress address = baseAddress + operandSliceByteOffset(operands[i]);
       const uint32_t words[2] = {static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32)};
       std::memcpy(table.data() + i * sizeof(words), words, sizeof(words));
     }
@@ -4174,7 +4316,8 @@ bool VulkanSegmentRecorder::recordDispatch(
       const VkDeviceSize paddedRange =
           (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
       cacheKey.parts[i] = DescriptorBindingPart{
-          deviceBindings[i], deviceOperands[i]->buffer, deviceOperands[i]->generation, 0u, paddedRange};
+          deviceBindings[i], deviceOperands[i]->buffer, deviceOperands[i]->generation,
+          operandSliceByteOffset(deviceOperands[i]), paddedRange};
     }
     auto cacheIt = descriptorSetCache_.find(cacheKey);
     if (cacheIt != descriptorSetCache_.end()) {
@@ -4207,7 +4350,7 @@ bool VulkanSegmentRecorder::recordDispatch(
         const VkDeviceSize paddedRange =
             (deviceOperands[i]->bytes + 3u) & ~static_cast<VkDeviceSize>(3u);
         bufInfos[i].buffer = deviceOperands[i]->buffer;
-        bufInfos[i].offset = 0u;
+        bufInfos[i].offset = operandSliceByteOffset(deviceOperands[i]);
         bufInfos[i].range = paddedRange;
 
         writes[i] = {};
@@ -5117,12 +5260,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size() ||
         (tlsRecorderFastState.indexedBindings > 0 &&
          bindings_[0].dataBuffer != tlsRecorderFastState.firstBindingBuffer)) {
-      tlsRecorderFastState.recorder = this;
-      tlsRecorderFastState.indexedBindings = 0;
-      tlsRecorderFastState.firstBindingBuffer = nullptr;
-      tlsRecorderFastState.bindingIndexByBuffer.clear();
-      tlsRecorderFastState.zeroOffsetStagedIndex = -1;
-      tlsRecorderFastState.zeroOffsetToken = nullptr;
+      resetRecorderFastState(this);
     }
     while (tlsRecorderFastState.indexedBindings < bindings_.size()) {
       const size_t idx = tlsRecorderFastState.indexedBindings++;
@@ -5309,6 +5447,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   if (stateCount > 0) {
     const bool eagerInlineCandidate =
         vulkanIsEagerCaptureHint() && !hasGenerator && runtimeSlotIndex < 0;
+    ScopedDisableEagerStagedArena arenaGuard(!eagerInlineCandidate);
     std::vector<size_t> allocatedStateIndices;
     allocatedStateIndices.reserve(stateCount);
     bool allInlineUploaded = eagerInlineCandidate;
@@ -5476,25 +5615,26 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     if (tlsRecorderFastState.recorder != this || tlsRecorderFastState.indexedBindings > bindings_.size() ||
         (tlsRecorderFastState.indexedBindings > 0 &&
          bindings_[0].dataBuffer != tlsRecorderFastState.firstBindingBuffer)) {
-      tlsRecorderFastState.recorder = this;
-      tlsRecorderFastState.indexedBindings = 0;
-      tlsRecorderFastState.firstBindingBuffer = nullptr;
-      tlsRecorderFastState.bindingIndexByBuffer.clear();
-      tlsRecorderFastState.zeroOffsetStagedIndex = -1;
-      tlsRecorderFastState.zeroOffsetToken = nullptr;
+      resetRecorderFastState(this);
     }
     if (tlsRecorderFastState.zeroOffsetStagedIndex < 0 ||
         static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) >= stagedBuffers_.size() ||
-        tlsRecorderFastState.zeroOffsetToken == nullptr ||
-        stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.specialToken !=
-            tlsRecorderFastState.zeroOffsetToken) {
+        tlsRecorderFastState.zeroOffsetBuffer == VK_NULL_HANDLE ||
+        stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.buffer !=
+            tlsRecorderFastState.zeroOffsetBuffer ||
+        stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.generation !=
+            tlsRecorderFastState.zeroOffsetGeneration) {
       std::vector<uint8_t> sharedZeroBytes(kSharedZeroOffsetSlots * sizeof(int64_t), 0);
       tlsRecorderFastState.zeroOffsetStagedIndex = allocateStagedBuffer(std::move(sharedZeroBytes));
-      tlsRecorderFastState.zeroOffsetToken =
-          (tlsRecorderFastState.zeroOffsetStagedIndex >= 0 &&
-           static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) < stagedBuffers_.size())
-              ? stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand.specialToken
-              : nullptr;
+      if (tlsRecorderFastState.zeroOffsetStagedIndex >= 0 &&
+          static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex) < stagedBuffers_.size()) {
+        const auto& zOp = stagedBuffers_[static_cast<size_t>(tlsRecorderFastState.zeroOffsetStagedIndex)].operand;
+        tlsRecorderFastState.zeroOffsetBuffer = zOp.buffer;
+        tlsRecorderFastState.zeroOffsetGeneration = zOp.generation;
+      } else {
+        tlsRecorderFastState.zeroOffsetBuffer = VK_NULL_HANDLE;
+        tlsRecorderFastState.zeroOffsetGeneration = 0;
+      }
     }
     offsetTableIndex = tlsRecorderFastState.zeroOffsetStagedIndex;
     if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
@@ -5508,10 +5648,12 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
     offsetTableIndex = allocateStagedBuffer(std::move(offsetTableBytes));
     if (offsetTableIndex < 0) return fail("operand element-offset table allocation failed: " + lastRecordFailureReason_);
-    OperandOffsetTable offsetTable;
-    offsetTable.stagedBufferIndex = static_cast<size_t>(offsetTableIndex);
-    offsetTable.sources = std::move(argumentOffsetSources);
-    offsetTables_.push_back(std::move(offsetTable));
+    if (!vulkanIsEagerCaptureHint()) {
+      OperandOffsetTable offsetTable;
+      offsetTable.stagedBufferIndex = static_cast<size_t>(offsetTableIndex);
+      offsetTable.sources = std::move(argumentOffsetSources);
+      offsetTables_.push_back(std::move(offsetTable));
+    }
   }
 
   int stftParamsStagedIndex = -1;
@@ -7946,6 +8088,9 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     std::vector<PendingInlineUpdate> pendingInline;
     pendingInline.reserve(stagedBuffers_.size());
     for (StagedBuffer& staged : stagedBuffers_) {
+      if (isEagerArenaSlice(&staged.operand)) {
+        continue;
+      }
       const bool stagedBandOk =
           poolBandsIntact ||
           (poolValidationCached_ && hasPerBandIntact && staged.uploaded &&
