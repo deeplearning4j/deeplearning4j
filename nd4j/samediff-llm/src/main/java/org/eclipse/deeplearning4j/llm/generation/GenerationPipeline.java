@@ -440,6 +440,58 @@ public class GenerationPipeline implements AutoCloseable {
         return config.getPrefillChunkSize();
     }
 
+    /** Immutable snapshot of live chunked-prefill progress for UI/serving status telemetry. */
+    public static final class PrefillProgress {
+        private final int chunkIndex;
+        private final int totalChunks;
+        private final int processedTokens;
+        private final int totalTokens;
+        private final int reusedPrefixTokens;
+        private final long startedAtMs;
+
+        public PrefillProgress(int chunkIndex, int totalChunks, int processedTokens,
+                               int totalTokens, int reusedPrefixTokens, long startedAtMs) {
+            this.chunkIndex = chunkIndex;
+            this.totalChunks = totalChunks;
+            this.processedTokens = processedTokens;
+            this.totalTokens = totalTokens;
+            this.reusedPrefixTokens = reusedPrefixTokens;
+            this.startedAtMs = startedAtMs;
+        }
+
+        public int getChunkIndex() { return chunkIndex; }
+        public int getTotalChunks() { return totalChunks; }
+        public int getProcessedTokens() { return processedTokens; }
+        public int getTotalTokens() { return totalTokens; }
+        public int getReusedPrefixTokens() { return reusedPrefixTokens; }
+        public long getStartedAtMs() { return startedAtMs; }
+    }
+
+    private volatile PrefillProgress activePrefillProgress;
+    private volatile java.util.function.Consumer<PrefillProgress> prefillProgressListener;
+
+    /** Live chunked-prefill progress snapshot while chunked prefill is running, or {@code null} otherwise. */
+    public PrefillProgress getActivePrefillProgress() {
+        return activePrefillProgress;
+    }
+
+    /** Optional listener notified as chunked prefill advances across chunks (or {@code null} to clear). */
+    public void setPrefillProgressListener(java.util.function.Consumer<PrefillProgress> listener) {
+        this.prefillProgressListener = listener;
+    }
+
+    private void publishPrefillProgress(PrefillProgress progress) {
+        this.activePrefillProgress = progress;
+        java.util.function.Consumer<PrefillProgress> listener = this.prefillProgressListener;
+        if (listener != null && progress != null) {
+            try {
+                listener.accept(progress);
+            } catch (RuntimeException ignored) {
+                // Telemetry listeners must never abort prefill.
+            }
+        }
+    }
+
     /**
      * The active sampling configuration, applied to every subsequent {@code generate} / {@code startSession}
      * call. Initialized from {@link GenerationPipelineConfig#getSamplingConfig()} and mutable at runtime via
@@ -3126,10 +3178,16 @@ public class GenerationPipeline implements AutoCloseable {
             }
 
             long[] chunkTokenBuf = new long[prefillSeqLen];
+            long prefillProgressStartMs = System.currentTimeMillis();
+            int chunkNumber = 0;
             try {
                 for (int chunkOffset = reusePrefixLen; chunkOffset < actualPrefillLen; chunkOffset += prefillSeqLen) {
+                    chunkNumber++;
                     int actualChunkLen = Math.min(prefillSeqLen, actualPrefillLen - chunkOffset);
                     boolean isLastChunk = (chunkOffset + actualChunkLen >= actualPrefillLen);
+                    publishPrefillProgress(new PrefillProgress(
+                            chunkNumber, totalChunks, chunkOffset, actualPrefillLen,
+                            reusePrefixLen, prefillProgressStartMs));
 
                     for (int i = 0; i < actualChunkLen; i++) {
                         chunkTokenBuf[i] = promptTokenIds[chunkOffset + i];
@@ -3305,8 +3363,12 @@ public class GenerationPipeline implements AutoCloseable {
                         retainedLastChunkOutputs.addAll(prefillRecurrentCopyDonors);
                         closeOutputsExcept(chunkOutputs, retainedLastChunkOutputs);
                     }
+                    publishPrefillProgress(new PrefillProgress(
+                            chunkNumber, totalChunks, chunkOffset + actualChunkLen, actualPrefillLen,
+                            reusePrefixLen, prefillProgressStartMs));
                 }
             } finally {
+                this.activePrefillProgress = null;
                 if (ownsChunkIdsScratch && !chunkIdsScratch.wasClosed()) {
                     chunkIdsScratch.close();
                 }
