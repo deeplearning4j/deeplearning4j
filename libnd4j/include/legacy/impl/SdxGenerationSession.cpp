@@ -26,6 +26,7 @@
 #include <ops/declarable/helpers/token_sample.h>
 #include <system/common.h>
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+#include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 #endif
@@ -37,6 +38,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -529,19 +531,22 @@ bool sampleFromLogits(
   sd::LaunchContext* launchContext = sd::LaunchContext::defaultContext();
   // One step submission, as in the native decode loop: the sampler stages and
   // the readback join one queue submit, flushed by the readback's single wait.
-  sd::ops::helpers::DecodeSubmissionScope submissionScope(launchContext);
-  sd::ops::helpers::tokenSamplePolicy(
-      logitsForSample,
-      sampled.get(),
-      prior.get(),
-      config,
-      &result,
-      launchContext,
-      compilationPolicy);
-  // The one unavoidable per-call host readback: 8 bytes, not a logits row.
-  // Routed through decode_token_step.h so CPU/CUDA/Vulkan share one call
-  // site instead of each needing their own syncToHost()-shaped idiom here.
-  const LongType token = sd::ops::helpers::readSampledTokenId(sampled.get(), launchContext);
+  LongType token = -1;
+  {
+    sd::ops::helpers::DecodeSubmissionScope submissionScope(launchContext);
+    sd::ops::helpers::tokenSamplePolicy(
+        logitsForSample,
+        sampled.get(),
+        prior.get(),
+        config,
+        &result,
+        launchContext,
+        compilationPolicy);
+    // The one unavoidable per-call host readback: 8 bytes, not a logits row.
+    // Routed through decode_token_step.h so CPU/CUDA/Vulkan share one call
+    // site instead of each needing their own syncToHost()-shaped idiom here.
+    token = sd::ops::helpers::readSampledTokenId(sampled.get(), launchContext);
+  }
   // NO-CANDIDATE TERMINAL (token_sample_semantics.h), same contract as the
   // native autoregressive_decode readback check: token_sample yields V (the
   // vocabulary size) when every logit of the row is masked. Fail the step with
@@ -553,8 +558,14 @@ bool sampleFromLogits(
     if (error != nullptr) {
       std::string diag;
       if (token == vocabulary && logitsForSample != nullptr && logitsForSample->lengthOf() > 0) {
+        const bool wasDevActual = logitsForSample->isActualOnDeviceSide();
+        const bool wasHostActual = logitsForSample->isActualOnHostSide();
+        const LongType logitsOffset = logitsForSample->offset();
+        const LongType logitsLastStride =
+            logitsForSample->rankOf() > 0 ? logitsForSample->stridesOf()[logitsForSample->rankOf() - 1] : 0;
         logitsForSample->syncToHost();
         LongType nanCount = 0, negInfCount = 0, posInfCount = 0, finiteCount = 0;
+        LongType hostArgMax = -1;
         double minFin = std::numeric_limits<double>::infinity();
         double maxFin = -std::numeric_limits<double>::infinity();
         const LongType sampleLen = logitsForSample->lengthOf();
@@ -567,7 +578,10 @@ bool sampleFromLogits(
           } else {
             ++finiteCount;
             if (v < minFin) minFin = v;
-            if (v > maxFin) maxFin = v;
+            if (v > maxFin) {
+              maxFin = v;
+              hostArgMax = i;
+            }
           }
         }
         diag = " [logits dtype=" + sd::DataTypeUtils::asString(logitsForSample->dataType()) +
@@ -578,7 +592,119 @@ bool sampleFromLogits(
                " finite=" + std::to_string(finiteCount) +
                " min=" + std::to_string(minFin) +
                " max=" + std::to_string(maxFin) +
-               " stopCount=" + std::to_string(config.stopTokenCount) + "]";
+               " hostArgMax=" + std::to_string(hostArgMax) +
+               " stopCount=" + std::to_string(config.stopTokenCount) +
+               " cfg(t=" + std::to_string(config.temperature) +
+               " k=" + std::to_string(config.topK) +
+               " p=" + std::to_string(config.topP) +
+               " mp=" + std::to_string(config.minP) +
+               " rep=" + std::to_string(config.repPenalty) +
+               " typ=" + std::to_string(config.typicalP) +
+               " xtc=" + std::to_string(config.xtcProbability) +
+               " minNew=" + std::to_string(config.minNewTokens) +
+               " genOff=" + std::to_string(config.generatedTokenOffset) +
+               " seed=" + std::to_string(config.seed) + ")" +
+               " arr(r=" + std::to_string(logitsForSample->rankOf()) +
+               " off=" + std::to_string(logitsOffset) +
+               " st=" + std::to_string(logitsLastStride) +
+               " dev=" + std::to_string(wasDevActual ? 1 : 0) +
+               " host=" + std::to_string(wasHostActual ? 1 : 0) + ")";
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+        if (auto* vkCtx = sd::graph::VulkanDeviceContext::existingContext(launchContext->getDeviceID())) {
+          const auto& c = vkCtx->caps();
+          char vkBuf[384];
+          unsigned memFlags = 0;
+          int memHostVis = -1;
+          sd::graph::VulkanAllocRecord sRec;
+          if (sampled->specialBuffer() != nullptr &&
+              sd::graph::VulkanMemoryPool::getInstance().queryRecord(sampled->specialBuffer(), sRec)) {
+            memFlags = static_cast<unsigned>(sRec.memoryPropertyFlags);
+            memHostVis = sRec.hostVisible ? 1 : 0;
+          }
+          std::snprintf(
+              vkBuf, sizeof(vkBuf),
+              " vk(api=%u.%u uma=%d fp16=%d fp64=%d i64=%d bda=%d sg=%u sgs=0x%x wg=%u smem=%u dn=0x%x hwdn=0x%x hwops=0x%x sz=0x%x mem=0x%x hv=%d jit=%d)",
+              VK_API_VERSION_MAJOR(c.apiVersion), VK_API_VERSION_MINOR(c.apiVersion),
+              c.uma ? 1 : 0, c.fp16 ? 1 : 0, c.fp64 ? 1 : 0, c.int64 ? 1 : 0,
+              c.bufferDeviceAddress ? 1 : 0, c.subgroupSize, c.subgroupSupportedOperations,
+              c.maxComputeWorkGroupInvocations, c.maxComputeSharedMemorySize,
+              static_cast<unsigned>(c.denormPreserveMask),
+              static_cast<unsigned>(c.hardwareDenormPreserveMask),
+              static_cast<unsigned>(c.hardwareDenormPreserveOps),
+              static_cast<unsigned>(c.signedZeroInfNanPreserveMask),
+              memFlags, memHostVis,
+              compilationPolicy.runtimeCompilationAllowed ? 1 : 0);
+          diag += vkBuf;
+        }
+#endif
+        const bool allSuppressedByStops =
+            config.minNewTokens > config.generatedTokenOffset && config.stopTokenCount >= vocabulary;
+        if (finiteCount > 0 && !allSuppressedByStops) {
+          auto runProbe = [&](const char* label, NDArray* srcLogits, TokenSampleConfig pCfg) {
+            try {
+              auto pOut = createArray({1}, DataType::INT64);
+              TokenSampleResult pRes;
+              sd::ops::helpers::tokenSamplePolicy(
+                  srcLogits, pOut.get(), nullptr, pCfg, &pRes, launchContext, compilationPolicy);
+              const LongType pid = sd::ops::helpers::readSampledTokenId(pOut.get(), launchContext);
+              diag += std::string(" ") + label + "=" + std::to_string(pid);
+            } catch (const std::exception& ex) {
+              diag += std::string(" ") + label + "=ERR(" + ex.what() + ")";
+            }
+          };
+          TokenSampleConfig baseProbe;
+          baseProbe.seed = config.seed > 0 ? config.seed : 1;
+          baseProbe.minNewTokens = 0;
+          baseProbe.stopTokenIds = nullptr;
+          baseProbe.stopTokenCount = 0;
+          {
+            TokenSampleConfig p = baseProbe;
+            p.temperature = 0.0; p.topK = 0; p.topP = 0.0;
+            runProbe("pGreedy", logitsForSample, p);
+          }
+          {
+            TokenSampleConfig p = baseProbe;
+            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
+            p.topK = 0; p.topP = 0.0;
+            runProbe("pTemp", logitsForSample, p);
+          }
+          {
+            TokenSampleConfig p = baseProbe;
+            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
+            p.topK = config.topK > 0 ? config.topK : 40;
+            p.topP = 0.0;
+            runProbe("pTopK", logitsForSample, p);
+          }
+          {
+            TokenSampleConfig p = baseProbe;
+            p.temperature = config.temperature > 0.0 ? config.temperature : 0.7;
+            p.topK = 0;
+            p.topP = (config.topP > 0.0 && config.topP < 1.0) ? config.topP : 0.9;
+            runProbe("pTopP", logitsForSample, p);
+          }
+          {
+            TokenSampleConfig p = config;
+            if (p.seed <= 0) p.seed = 1;
+            runProbe("pRetry", logitsForSample, p);
+          }
+          try {
+            auto fresh = createArray({1, sampleLen}, logitsForSample->dataType());
+            if (logitsForSample->dataType() == DataType::FLOAT32 && fresh->buffer() != nullptr) {
+              auto* dst = static_cast<float*>(fresh->buffer());
+              for (LongType i = 0; i < sampleLen; ++i) {
+                dst[i] = logitsForSample->e<float>(i);
+              }
+              fresh->tickWriteHost();
+              fresh->syncToDevice();
+              TokenSampleConfig p = config;
+              if (p.seed <= 0) p.seed = 1;
+              runProbe("pFresh", fresh.get(), p);
+            }
+          } catch (const std::exception& ex) {
+            diag += std::string(" pFresh=ERR(") + ex.what() + ")";
+          }
+        }
+        diag += "]";
       }
       *error = "token_sample returned token " + std::to_string(token) +
                ", outside [0," + std::to_string(vocabulary) + "). " +
