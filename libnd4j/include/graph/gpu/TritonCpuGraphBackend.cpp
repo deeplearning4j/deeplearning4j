@@ -118,7 +118,9 @@ SD_LIB_HIDDEN void fusedUnarySquareF32(const float* x, float* z, LongType len);
 #endif
 }  // namespace ops
 namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
 int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
 namespace graph {
@@ -2422,6 +2424,7 @@ __attribute__((always_inline, target("avx2,fma"))) static inline __m256 fastErfG
     __m256 vx, __m256 vc0, __m256 vc1, __m256 vc2) {
   const __m256 vSignMask = _mm256_set1_ps(-0.0f);
   const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vTwo = _mm256_set1_ps(2.0f);
   const __m256 vP = _mm256_set1_ps(0.3275911f);
   const __m256 vA1 = _mm256_set1_ps(0.254829592f);
   const __m256 vA2 = _mm256_set1_ps(-0.284496736f);
@@ -2442,23 +2445,27 @@ __attribute__((always_inline, target("avx2,fma"))) static inline __m256 fastErfG
   const __m256 vSign = _mm256_and_ps(vu, vSignMask);
   const __m256 vy = _mm256_andnot_ps(vSignMask, vu);
 
-  const __m256 vt = _mm256_div_ps(vOne, _mm256_fmadd_ps(vP, vy, vOne));
-  __m256 vPoly = _mm256_fmadd_ps(vA5, vt, vA4);
-  vPoly = _mm256_fmadd_ps(vPoly, vt, vA3);
-  vPoly = _mm256_fmadd_ps(vPoly, vt, vA2);
-  vPoly = _mm256_fmadd_ps(vPoly, vt, vA1);
-  vPoly = _mm256_mul_ps(vPoly, vt);
+  // 1-NR rcp for 1 / (1 + p * |u|): denom >= 1.0 always, < 1.5e-7 rel err (matches A&S erf), eliminates vdivps.
+  const __m256 vDenom = _mm256_fmadd_ps(vP, vy, vOne);
+  __m256 vt = _mm256_rcp_ps(vDenom);
+  vt = _mm256_mul_ps(vt, _mm256_fnmadd_ps(vDenom, vt, vTwo));
+  const __m256 vt2 = _mm256_mul_ps(vt, vt);
+  const __m256 vt4 = _mm256_mul_ps(vt2, vt2);
+  const __m256 vp01 = _mm256_fmadd_ps(vA2, vt, vA1);
+  const __m256 vp23 = _mm256_fmadd_ps(vA4, vt, vA3);
+  const __m256 vPoly = _mm256_mul_ps(vt, _mm256_fmadd_ps(vt4, vA5, _mm256_fmadd_ps(vt2, vp23, vp01)));
 
   const __m256 vz = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_mul_ps(vy, vy));
   const __m256 vzClamped = _mm256_max_ps(vz, vMinZ);
   const __m256 vKf = _mm256_round_ps(_mm256_mul_ps(vzClamped, vLog2E), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
   __m256 vr = _mm256_fmadd_ps(vKf, vNegLn2Hi, vzClamped);
   vr = _mm256_fmadd_ps(vKf, vLn2Lo, vr);
-  __m256 vExpP = _mm256_fmadd_ps(vE5, vr, vE4);
-  vExpP = _mm256_fmadd_ps(vExpP, vr, vE3);
-  vExpP = _mm256_fmadd_ps(vExpP, vr, vE2);
-  vExpP = _mm256_fmadd_ps(vExpP, vr, vOne);
-  vExpP = _mm256_fmadd_ps(vExpP, vr, vOne);
+  const __m256 vr2 = _mm256_mul_ps(vr, vr);
+  const __m256 vr4 = _mm256_mul_ps(vr2, vr2);
+  const __m256 ve01 = _mm256_add_ps(vOne, vr);
+  const __m256 ve23 = _mm256_fmadd_ps(vE3, vr, vE2);
+  const __m256 ve45 = _mm256_fmadd_ps(vE5, vr, vE4);
+  const __m256 vExpP = _mm256_fmadd_ps(vr4, ve45, _mm256_fmadd_ps(vr2, ve23, ve01));
   const __m256i vKi = _mm256_cvtps_epi32(vKf);
   const __m256 vScale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(vKi, vBias), 23));
   const __m256 vExp = _mm256_and_ps(_mm256_mul_ps(vExpP, vScale), _mm256_cmp_ps(vz, vMinZ, _CMP_GT_OQ));
@@ -2468,6 +2475,89 @@ __attribute__((always_inline, target("avx2,fma"))) static inline __m256 fastErfG
   return _mm256_mul_ps(_mm256_mul_ps(vc2, vx), _mm256_add_ps(vc1, vErf));
 }
 
+// 2x-interleaved AVX2+FMA erf-GELU (16 floats/iter) with 1-NR rcp + Estrin polynomials for dual-FMA saturation.
+__attribute__((always_inline, target("avx2,fma"))) static inline void fastErfGeluVec2Avx2Fma(
+    __m256 vx0, __m256 vx1, __m256 vc0, __m256 vc1, __m256 vc2, __m256& out0, __m256& out1) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vTwo = _mm256_set1_ps(2.0f);
+  const __m256 vP = _mm256_set1_ps(0.3275911f);
+  const __m256 vA1 = _mm256_set1_ps(0.254829592f);
+  const __m256 vA2 = _mm256_set1_ps(-0.284496736f);
+  const __m256 vA3 = _mm256_set1_ps(1.421413741f);
+  const __m256 vA4 = _mm256_set1_ps(-1.453152027f);
+  const __m256 vA5 = _mm256_set1_ps(1.061405429f);
+  const __m256 vLog2E = _mm256_set1_ps(1.4426950408889634f);
+  const __m256 vNegLn2Hi = _mm256_set1_ps(-0.693359375f);
+  const __m256 vLn2Lo = _mm256_set1_ps(0.00021219444005469058f);
+  const __m256 vMinZ = _mm256_set1_ps(-87.3f);
+  const __m256 vE2 = _mm256_set1_ps(0.5f);
+  const __m256 vE3 = _mm256_set1_ps(0.1666666716f);
+  const __m256 vE4 = _mm256_set1_ps(0.0416666679f);
+  const __m256 vE5 = _mm256_set1_ps(0.00833333377f);
+  const __m256i vBias = _mm256_set1_epi32(127);
+
+  const __m256 vu0 = _mm256_mul_ps(vx0, vc0);
+  const __m256 vu1 = _mm256_mul_ps(vx1, vc0);
+  const __m256 vSign0 = _mm256_and_ps(vu0, vSignMask);
+  const __m256 vSign1 = _mm256_and_ps(vu1, vSignMask);
+  const __m256 vy0 = _mm256_andnot_ps(vSignMask, vu0);
+  const __m256 vy1 = _mm256_andnot_ps(vSignMask, vu1);
+
+  const __m256 vd0 = _mm256_fmadd_ps(vP, vy0, vOne);
+  const __m256 vd1 = _mm256_fmadd_ps(vP, vy1, vOne);
+  __m256 vt0 = _mm256_rcp_ps(vd0);
+  __m256 vt1 = _mm256_rcp_ps(vd1);
+  vt0 = _mm256_mul_ps(vt0, _mm256_fnmadd_ps(vd0, vt0, vTwo));
+  vt1 = _mm256_mul_ps(vt1, _mm256_fnmadd_ps(vd1, vt1, vTwo));
+
+  const __m256 vt20 = _mm256_mul_ps(vt0, vt0);
+  const __m256 vt21 = _mm256_mul_ps(vt1, vt1);
+  const __m256 vt40 = _mm256_mul_ps(vt20, vt20);
+  const __m256 vt41 = _mm256_mul_ps(vt21, vt21);
+  const __m256 vp01_0 = _mm256_fmadd_ps(vA2, vt0, vA1);
+  const __m256 vp01_1 = _mm256_fmadd_ps(vA2, vt1, vA1);
+  const __m256 vp23_0 = _mm256_fmadd_ps(vA4, vt0, vA3);
+  const __m256 vp23_1 = _mm256_fmadd_ps(vA4, vt1, vA3);
+  const __m256 vPoly0 = _mm256_mul_ps(vt0, _mm256_fmadd_ps(vt40, vA5, _mm256_fmadd_ps(vt20, vp23_0, vp01_0)));
+  const __m256 vPoly1 = _mm256_mul_ps(vt1, _mm256_fmadd_ps(vt41, vA5, _mm256_fmadd_ps(vt21, vp23_1, vp01_1)));
+
+  const __m256 vz0 = _mm256_sub_ps(vZero, _mm256_mul_ps(vy0, vy0));
+  const __m256 vz1 = _mm256_sub_ps(vZero, _mm256_mul_ps(vy1, vy1));
+  const __m256 vzC0 = _mm256_max_ps(vz0, vMinZ);
+  const __m256 vzC1 = _mm256_max_ps(vz1, vMinZ);
+  const __m256 vKf0 = _mm256_round_ps(_mm256_mul_ps(vzC0, vLog2E), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256 vKf1 = _mm256_round_ps(_mm256_mul_ps(vzC1, vLog2E), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 vr0 = _mm256_fmadd_ps(vKf0, vNegLn2Hi, vzC0);
+  __m256 vr1 = _mm256_fmadd_ps(vKf1, vNegLn2Hi, vzC1);
+  vr0 = _mm256_fmadd_ps(vKf0, vLn2Lo, vr0);
+  vr1 = _mm256_fmadd_ps(vKf1, vLn2Lo, vr1);
+
+  const __m256 vr20 = _mm256_mul_ps(vr0, vr0);
+  const __m256 vr21 = _mm256_mul_ps(vr1, vr1);
+  const __m256 vr40 = _mm256_mul_ps(vr20, vr20);
+  const __m256 vr41 = _mm256_mul_ps(vr21, vr21);
+  const __m256 ve01_0 = _mm256_add_ps(vOne, vr0);
+  const __m256 ve01_1 = _mm256_add_ps(vOne, vr1);
+  const __m256 ve23_0 = _mm256_fmadd_ps(vE3, vr0, vE2);
+  const __m256 ve23_1 = _mm256_fmadd_ps(vE3, vr1, vE2);
+  const __m256 ve45_0 = _mm256_fmadd_ps(vE5, vr0, vE4);
+  const __m256 ve45_1 = _mm256_fmadd_ps(vE5, vr1, vE4);
+  const __m256 vExpP0 = _mm256_fmadd_ps(vr40, ve45_0, _mm256_fmadd_ps(vr20, ve23_0, ve01_0));
+  const __m256 vExpP1 = _mm256_fmadd_ps(vr41, ve45_1, _mm256_fmadd_ps(vr21, ve23_1, ve01_1));
+
+  const __m256 vScale0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(vKf0), vBias), 23));
+  const __m256 vScale1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(vKf1), vBias), 23));
+  const __m256 vExp0 = _mm256_and_ps(_mm256_mul_ps(vExpP0, vScale0), _mm256_cmp_ps(vz0, vMinZ, _CMP_GT_OQ));
+  const __m256 vExp1 = _mm256_and_ps(_mm256_mul_ps(vExpP1, vScale1), _mm256_cmp_ps(vz1, vMinZ, _CMP_GT_OQ));
+
+  const __m256 vErf0 = _mm256_xor_ps(_mm256_max_ps(vZero, _mm256_fnmadd_ps(vPoly0, vExp0, vOne)), vSign0);
+  const __m256 vErf1 = _mm256_xor_ps(_mm256_max_ps(vZero, _mm256_fnmadd_ps(vPoly1, vExp1, vOne)), vSign1);
+  out0 = _mm256_mul_ps(_mm256_mul_ps(vc2, vx0), _mm256_add_ps(vc1, vErf0));
+  out1 = _mm256_mul_ps(_mm256_mul_ps(vc2, vx1), _mm256_add_ps(vc1, vErf1));
+}
+
 __attribute__((target("avx2,fma"))) static void fastErfGeluPlainAvx2Fma(
     const float* x, float* z, LongType n, float c0, float c1, float c2) {
   const __m256 vc0 = _mm256_set1_ps(c0);
@@ -2475,8 +2565,10 @@ __attribute__((target("avx2,fma"))) static void fastErfGeluPlainAvx2Fma(
   const __m256 vc2 = _mm256_set1_ps(c2);
   LongType i = 0;
   for (; i + 16 <= n; i += 16) {
-    _mm256_storeu_ps(z + i, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2));
-    _mm256_storeu_ps(z + i + 8, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2));
+    __m256 g0, g1;
+    fastErfGeluVec2Avx2Fma(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i + 8), vc0, vc1, vc2, g0, g1);
+    _mm256_storeu_ps(z + i, g0);
+    _mm256_storeu_ps(z + i + 8, g1);
   }
   for (; i + 8 <= n; i += 8) {
     _mm256_storeu_ps(z + i, fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2));
@@ -2495,8 +2587,8 @@ __attribute__((target("avx2,fma"))) static void fastErfGeluResMaskVecAvx2Fma(
   const __m256 vc2 = _mm256_set1_ps(c2);
   LongType i = 0;
   for (; i + 16 <= n; i += 16) {
-    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
-    const __m256 g1 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2);
+    __m256 g0, g1;
+    fastErfGeluVec2Avx2Fma(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i + 8), vc0, vc1, vc2, g0, g1);
     const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
     const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(res + i + 8), g1);
     if constexpr (WriteAddOut) {
@@ -2528,8 +2620,8 @@ __attribute__((target("avx2,fma"))) static void fastErfGeluResMaskScalarAvx2Fma(
   const __m256 vm = _mm256_set1_ps(maskS);
   LongType i = 0;
   for (; i + 16 <= n; i += 16) {
-    const __m256 g0 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i), vc0, vc1, vc2);
-    const __m256 g1 = fastErfGeluVecAvx2Fma(_mm256_loadu_ps(x + i + 8), vc0, vc1, vc2);
+    __m256 g0, g1;
+    fastErfGeluVec2Avx2Fma(_mm256_loadu_ps(x + i), _mm256_loadu_ps(x + i + 8), vc0, vc1, vc2, g0, g1);
     const __m256 s0 = _mm256_add_ps(_mm256_loadu_ps(res + i), g0);
     const __m256 s1 = _mm256_add_ps(_mm256_loadu_ps(res + i + 8), g1);
     if constexpr (WriteAddOut) {
@@ -2607,23 +2699,28 @@ static inline float32x4_t fastErfGeluVecNeon(float32x4_t vx, float32x4_t vc0, fl
   const uint32x4_t vSign = vandq_u32(vreinterpretq_u32_f32(vu), vSignMask);
   const float32x4_t vy = vabsq_f32(vu);
 
-  const float32x4_t vt = vdivq_f32(vOne, vfmaq_f32(vOne, vP, vy));
-  float32x4_t vPoly = vfmaq_f32(vA4, vA5, vt);
-  vPoly = vfmaq_f32(vA3, vPoly, vt);
-  vPoly = vfmaq_f32(vA2, vPoly, vt);
-  vPoly = vfmaq_f32(vA1, vPoly, vt);
-  vPoly = vmulq_f32(vPoly, vt);
+  // 2-NR NEON reciprocal (24-bit FP32 exact, avoids slow Cortex-A72 vdivq_f32).
+  const float32x4_t vDenom = vfmaq_f32(vOne, vP, vy);
+  float32x4_t vt = vrecpeq_f32(vDenom);
+  vt = vmulq_f32(vt, vrecpsq_f32(vDenom, vt));
+  vt = vmulq_f32(vt, vrecpsq_f32(vDenom, vt));
+  const float32x4_t vt2 = vmulq_f32(vt, vt);
+  const float32x4_t vt4 = vmulq_f32(vt2, vt2);
+  const float32x4_t vp01 = vfmaq_f32(vA1, vA2, vt);
+  const float32x4_t vp23 = vfmaq_f32(vA3, vA4, vt);
+  const float32x4_t vPoly = vmulq_f32(vt, vfmaq_f32(vfmaq_f32(vp01, vt2, vp23), vt4, vA5));
 
   const float32x4_t vz = vnegq_f32(vmulq_f32(vy, vy));
   const float32x4_t vzClamped = vmaxq_f32(vz, vMinZ);
   const float32x4_t vKf = vrndnq_f32(vmulq_f32(vzClamped, vLog2E));
   float32x4_t vr = vfmaq_f32(vzClamped, vKf, vNegLn2Hi);
   vr = vfmaq_f32(vr, vKf, vLn2Lo);
-  float32x4_t vExpP = vfmaq_f32(vE4, vE5, vr);
-  vExpP = vfmaq_f32(vE3, vExpP, vr);
-  vExpP = vfmaq_f32(vE2, vExpP, vr);
-  vExpP = vfmaq_f32(vOne, vExpP, vr);
-  vExpP = vfmaq_f32(vOne, vExpP, vr);
+  const float32x4_t vr2 = vmulq_f32(vr, vr);
+  const float32x4_t vr4 = vmulq_f32(vr2, vr2);
+  const float32x4_t ve01 = vaddq_f32(vOne, vr);
+  const float32x4_t ve23 = vfmaq_f32(vE2, vE3, vr);
+  const float32x4_t ve45 = vfmaq_f32(vE4, vE5, vr);
+  const float32x4_t vExpP = vfmaq_f32(vfmaq_f32(ve01, vr2, ve23), vr4, ve45);
   const int32x4_t vKi = vcvtq_s32_f32(vKf);
   const float32x4_t vScale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vKi, vBias), 23));
   const float32x4_t vExp = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(vExpP, vScale)),
@@ -2634,14 +2731,103 @@ static inline float32x4_t fastErfGeluVecNeon(float32x4_t vx, float32x4_t vc0, fl
   return vmulq_f32(vmulq_f32(vc2, vx), vaddq_f32(vc1, vErf));
 }
 
+static inline void fastErfGeluVec2Neon(float32x4_t vx0, float32x4_t vx1, float32x4_t vc0, float32x4_t vc1,
+                                       float32x4_t vc2, float32x4_t& out0, float32x4_t& out1) {
+  const uint32x4_t vSignMask = vdupq_n_u32(0x80000000u);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vP = vdupq_n_f32(0.3275911f);
+  const float32x4_t vA1 = vdupq_n_f32(0.254829592f);
+  const float32x4_t vA2 = vdupq_n_f32(-0.284496736f);
+  const float32x4_t vA3 = vdupq_n_f32(1.421413741f);
+  const float32x4_t vA4 = vdupq_n_f32(-1.453152027f);
+  const float32x4_t vA5 = vdupq_n_f32(1.061405429f);
+  const float32x4_t vLog2E = vdupq_n_f32(1.4426950408889634f);
+  const float32x4_t vNegLn2Hi = vdupq_n_f32(-0.693359375f);
+  const float32x4_t vLn2Lo = vdupq_n_f32(0.00021219444005469058f);
+  const float32x4_t vMinZ = vdupq_n_f32(-87.3f);
+  const float32x4_t vE2 = vdupq_n_f32(0.5f);
+  const float32x4_t vE3 = vdupq_n_f32(0.1666666716f);
+  const float32x4_t vE4 = vdupq_n_f32(0.0416666679f);
+  const float32x4_t vE5 = vdupq_n_f32(0.00833333377f);
+  const int32x4_t vBias = vdupq_n_s32(127);
+
+  const float32x4_t vu0 = vmulq_f32(vx0, vc0);
+  const float32x4_t vu1 = vmulq_f32(vx1, vc0);
+  const uint32x4_t vSign0 = vandq_u32(vreinterpretq_u32_f32(vu0), vSignMask);
+  const uint32x4_t vSign1 = vandq_u32(vreinterpretq_u32_f32(vu1), vSignMask);
+  const float32x4_t vy0 = vabsq_f32(vu0);
+  const float32x4_t vy1 = vabsq_f32(vu1);
+
+  const float32x4_t vd0 = vfmaq_f32(vOne, vP, vy0);
+  const float32x4_t vd1 = vfmaq_f32(vOne, vP, vy1);
+  float32x4_t vt0 = vrecpeq_f32(vd0);
+  float32x4_t vt1 = vrecpeq_f32(vd1);
+  vt0 = vmulq_f32(vt0, vrecpsq_f32(vd0, vt0));
+  vt1 = vmulq_f32(vt1, vrecpsq_f32(vd1, vt1));
+  vt0 = vmulq_f32(vt0, vrecpsq_f32(vd0, vt0));
+  vt1 = vmulq_f32(vt1, vrecpsq_f32(vd1, vt1));
+
+  const float32x4_t vt20 = vmulq_f32(vt0, vt0);
+  const float32x4_t vt21 = vmulq_f32(vt1, vt1);
+  const float32x4_t vt40 = vmulq_f32(vt20, vt20);
+  const float32x4_t vt41 = vmulq_f32(vt21, vt21);
+  const float32x4_t vp01_0 = vfmaq_f32(vA1, vA2, vt0);
+  const float32x4_t vp01_1 = vfmaq_f32(vA1, vA2, vt1);
+  const float32x4_t vp23_0 = vfmaq_f32(vA3, vA4, vt0);
+  const float32x4_t vp23_1 = vfmaq_f32(vA3, vA4, vt1);
+  const float32x4_t vPoly0 = vmulq_f32(vt0, vfmaq_f32(vfmaq_f32(vp01_0, vt20, vp23_0), vt40, vA5));
+  const float32x4_t vPoly1 = vmulq_f32(vt1, vfmaq_f32(vfmaq_f32(vp01_1, vt21, vp23_1), vt41, vA5));
+
+  const float32x4_t vz0 = vnegq_f32(vmulq_f32(vy0, vy0));
+  const float32x4_t vz1 = vnegq_f32(vmulq_f32(vy1, vy1));
+  const float32x4_t vzC0 = vmaxq_f32(vz0, vMinZ);
+  const float32x4_t vzC1 = vmaxq_f32(vz1, vMinZ);
+  const float32x4_t vKf0 = vrndnq_f32(vmulq_f32(vzC0, vLog2E));
+  const float32x4_t vKf1 = vrndnq_f32(vmulq_f32(vzC1, vLog2E));
+  float32x4_t vr0 = vfmaq_f32(vzC0, vKf0, vNegLn2Hi);
+  float32x4_t vr1 = vfmaq_f32(vzC1, vKf1, vNegLn2Hi);
+  vr0 = vfmaq_f32(vr0, vKf0, vLn2Lo);
+  vr1 = vfmaq_f32(vr1, vKf1, vLn2Lo);
+
+  const float32x4_t vr20 = vmulq_f32(vr0, vr0);
+  const float32x4_t vr21 = vmulq_f32(vr1, vr1);
+  const float32x4_t vr40 = vmulq_f32(vr20, vr20);
+  const float32x4_t vr41 = vmulq_f32(vr21, vr21);
+  const float32x4_t ve01_0 = vaddq_f32(vOne, vr0);
+  const float32x4_t ve01_1 = vaddq_f32(vOne, vr1);
+  const float32x4_t ve23_0 = vfmaq_f32(vE2, vE3, vr0);
+  const float32x4_t ve23_1 = vfmaq_f32(vE2, vE3, vr1);
+  const float32x4_t ve45_0 = vfmaq_f32(vE4, vE5, vr0);
+  const float32x4_t ve45_1 = vfmaq_f32(vE4, vE5, vr1);
+  const float32x4_t vExpP0 = vfmaq_f32(vfmaq_f32(ve01_0, vr20, ve23_0), vr40, ve45_0);
+  const float32x4_t vExpP1 = vfmaq_f32(vfmaq_f32(ve01_1, vr21, ve23_1), vr41, ve45_1);
+
+  const float32x4_t vScale0 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(vKf0), vBias), 23));
+  const float32x4_t vScale1 = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(vKf1), vBias), 23));
+  const float32x4_t vExp0 = vreinterpretq_f32_u32(
+      vandq_u32(vreinterpretq_u32_f32(vmulq_f32(vExpP0, vScale0)), vcgtq_f32(vz0, vMinZ)));
+  const float32x4_t vExp1 = vreinterpretq_f32_u32(
+      vandq_u32(vreinterpretq_u32_f32(vmulq_f32(vExpP1, vScale1)), vcgtq_f32(vz1, vMinZ)));
+
+  const float32x4_t vErf0 = vreinterpretq_f32_u32(
+      veorq_u32(vreinterpretq_u32_f32(vmaxq_f32(vZero, vfmsq_f32(vOne, vPoly0, vExp0))), vSign0));
+  const float32x4_t vErf1 = vreinterpretq_f32_u32(
+      veorq_u32(vreinterpretq_u32_f32(vmaxq_f32(vZero, vfmsq_f32(vOne, vPoly1, vExp1))), vSign1));
+  out0 = vmulq_f32(vmulq_f32(vc2, vx0), vaddq_f32(vc1, vErf0));
+  out1 = vmulq_f32(vmulq_f32(vc2, vx1), vaddq_f32(vc1, vErf1));
+}
+
 static void fastErfGeluPlainNeon(const float* x, float* z, LongType n, float c0, float c1, float c2) {
   const float32x4_t vc0 = vdupq_n_f32(c0);
   const float32x4_t vc1 = vdupq_n_f32(c1);
   const float32x4_t vc2 = vdupq_n_f32(c2);
   LongType i = 0;
   for (; i + 8 <= n; i += 8) {
-    vst1q_f32(z + i, fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2));
-    vst1q_f32(z + i + 4, fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2));
+    float32x4_t g0, g1;
+    fastErfGeluVec2Neon(vld1q_f32(x + i), vld1q_f32(x + i + 4), vc0, vc1, vc2, g0, g1);
+    vst1q_f32(z + i, g0);
+    vst1q_f32(z + i + 4, g1);
   }
   for (; i + 4 <= n; i += 4) {
     vst1q_f32(z + i, fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2));
@@ -2657,8 +2843,8 @@ static void fastErfGeluResMaskVecNeon(const float* x, const float* res, const fl
   const float32x4_t vc2 = vdupq_n_f32(c2);
   LongType i = 0;
   for (; i + 8 <= n; i += 8) {
-    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
-    const float32x4_t g1 = fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2);
+    float32x4_t g0, g1;
+    fastErfGeluVec2Neon(vld1q_f32(x + i), vld1q_f32(x + i + 4), vc0, vc1, vc2, g0, g1);
     const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
     const float32x4_t s1 = vaddq_f32(vld1q_f32(res + i + 4), g1);
     if constexpr (WriteAddOut) {
@@ -2690,8 +2876,8 @@ static void fastErfGeluResMaskScalarNeon(const float* x, const float* res, float
   const float32x4_t vm = vdupq_n_f32(maskS);
   LongType i = 0;
   for (; i + 8 <= n; i += 8) {
-    const float32x4_t g0 = fastErfGeluVecNeon(vld1q_f32(x + i), vc0, vc1, vc2);
-    const float32x4_t g1 = fastErfGeluVecNeon(vld1q_f32(x + i + 4), vc0, vc1, vc2);
+    float32x4_t g0, g1;
+    fastErfGeluVec2Neon(vld1q_f32(x + i), vld1q_f32(x + i + 4), vc0, vc1, vc2, g0, g1);
     const float32x4_t s0 = vaddq_f32(vld1q_f32(res + i), g0);
     const float32x4_t s1 = vaddq_f32(vld1q_f32(res + i + 4), g1);
     if constexpr (WriteAddOut) {
@@ -2764,7 +2950,8 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
 
   if (!hasResMask) {
     if (zLen >= 8192) {
-      const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+      const bool useDecode = (zLen <= 32768);
+      const int maxT = useDecode ? sd::detail::cpuDecodeSpinPoolMaxThreads() : sd::detail::cpuWideSpinPoolMaxThreads();
       const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, zLen / 4096)));
       if (nTasks >= 2) {
         struct GeluCtx {
@@ -2781,7 +2968,10 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
                                   : (((static_cast<LongType>(tid + 1) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
           if (p0 < p1) (*(c->fn))(p0, p1);
         };
-        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+        if (useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx)
+                      : sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) {
+          return;
+        }
       }
     }
     runPlainSlice(0, zLen);
@@ -2836,7 +3026,8 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
       else runResMaskVec(x + s0, res + s0, mask + s0, ap, z + s0, len);
     };
     if (zLen >= 8192) {
-      const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+      const bool useDecode = (zLen <= 32768);
+      const int maxT = useDecode ? sd::detail::cpuDecodeSpinPoolMaxThreads() : sd::detail::cpuWideSpinPoolMaxThreads();
       const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, zLen / 4096)));
       if (nTasks >= 2) {
         struct FlatCtx {
@@ -2853,7 +3044,10 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
                                   : (((static_cast<LongType>(tid + 1) * c->zLen) / c->nTasks) & ~static_cast<LongType>(15));
           if (p0 < p1) (*(c->fn))(p0, p1);
         };
-        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+        if (useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx)
+                      : sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) {
+          return;
+        }
       }
     }
     runFlatSlice(0, zLen);
@@ -2873,7 +3067,8 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
     }
   };
   if (numRows >= 2 && zLen >= 8192) {
-    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const bool useDecode = (zLen <= 32768);
+    const int maxT = useDecode ? sd::detail::cpuDecodeSpinPoolMaxThreads() : sd::detail::cpuWideSpinPoolMaxThreads();
     const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::min<LongType>(numRows, std::max<LongType>(1, zLen / 4096))));
     if (nTasks >= 2) {
       struct RowCtx {
@@ -2887,7 +3082,10 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
         const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->nTasks;
         if (r0 < r1) (*(c->fn))(r0, r1);
       };
-      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      if (useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx)
+                    : sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) {
+        return;
+      }
     }
   }
   runRows(0, numRows);
@@ -9407,6 +9605,96 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
           }
         }
+        // Wave 110 CPU: 3-op cmp -> boolean_and -> cast (e.g. Kokoro alignment matrix greater_equal+cast(3) [1,15,63])
+        FastCmpOp cmpOp3 = FastCmpOp::LT;
+        if (!matchedWave102 && zArr != nullptr &&
+            (zArr->dataType() == DataType::FLOAT32 || zArr->dataType() == DataType::INT64 ||
+             zArr->dataType() == DataType::INT32) &&
+            tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            s1.args.numIArgs == 0 && s1.args.numTArgs == 0 && s1.args.numDArgs == 0 &&
+            s2.args.numTArgs == 0 && s2.args.numIArgs <= 1 && s2.args.numDArgs <= 1 &&
+            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
+            o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+            (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
+            (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
+            parseFastCmpOp(s0.ident.opName, cmpOp3) && s1.ident.opName == "boolean_and" &&
+            s2.ident.opName == "cast" && s2.wiring.inputSourceIndices[0] == o1 &&
+            (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+          const int maskSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
+                                                                      : s1.wiring.inputSourceIndices[0];
+          NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* mArr = planSourceArray(maskSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+          if (aArr != nullptr && bArr != nullptr && mArr != nullptr &&
+              mArr->dataType() == DataType::BOOL && mArr->isSameShape(zArr) &&
+              aArr->dataType() == bArr->dataType() &&
+              (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
+               aArr->dataType() == DataType::INT32) &&
+              tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) && tritonCpuIsDenseC(mArr) &&
+              !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() && !mArr->hasPaddedBuffer() &&
+              aArr->buffer() != nullptr && bArr->buffer() != nullptr && mArr->buffer() != nullptr &&
+              zArr->dataBuffer() != aArr->dataBuffer() && zArr->dataBuffer() != bArr->dataBuffer() &&
+              zArr->dataBuffer() != mArr->dataBuffer()) {
+            FastBinMode mA = FastBinMode::FLAT, mB = FastBinMode::FLAT;
+            LongType midA = 1, innA = zArr->lengthOf(), midB = 1, innB = zArr->lengthOf();
+            const bool aFull = aArr->isSameShape(zArr);
+            const bool bFull = bArr->isSameShape(zArr);
+            const bool okA = aFull || matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/true, mA, midA, innA);
+            const bool okB = bFull || matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mB, midB, innB);
+            const bool aNeedsRow = (mA == FastBinMode::ROW_CONST_B || mA == FastBinMode::LAST_AXIS_B);
+            const bool bNeedsRow = (mB == FastBinMode::ROW_CONST_B || mB == FastBinMode::LAST_AXIS_B);
+            if (okA && okB && (!aNeedsRow || !bNeedsRow || innA == innB)) {
+              const LongType zLen = zArr->lengthOf();
+              const LongType effInner = aNeedsRow ? innA : (bNeedsRow ? innB : zLen);
+              if (effInner > 0 && (zLen % effInner) == 0) {
+                const LongType numRows = zLen / effInner;
+                const uint8_t* mp = static_cast<const uint8_t*>(mArr->bufferWithOffset(0));
+                auto execCmpAndCast = [&](auto* ap, auto* bp, auto* zp) {
+                  using InT = typename std::remove_const<typename std::remove_pointer<decltype(ap)>::type>::type;
+                  using OutT = typename std::remove_pointer<decltype(zp)>::type;
+                  auto getV = [](const InT* p, FastBinMode m, LongType mid, LongType r, LongType j, LongType off) -> InT {
+                    if (m == FastBinMode::FLAT) return p[off + j];
+                    if (m == FastBinMode::SCALAR_B) return p[0];
+                    if (m == FastBinMode::ROW_CONST_B) return p[r % mid];
+                    return p[j];
+                  };
+                  runFastRowsParallel(numRows, zLen, 16384, 16384, [&](LongType r0, LongType r1) {
+                    for (LongType r = r0; r < r1; ++r) {
+                      const LongType off = r * effInner;
+                      for (LongType j = 0; j < effInner; ++j) {
+                        const uint8_t bit = mp[off + j]
+                                                ? evalFastCmpScalar<InT>(getV(ap, mA, midA, r, j, off),
+                                                                         getV(bp, mB, midB, r, j, off), cmpOp3)
+                                                : static_cast<uint8_t>(0);
+                        zp[off + j] = static_cast<OutT>(bit);
+                      }
+                    }
+                  });
+                };
+                auto dispatchIn = [&](auto* zp) {
+                  if (aArr->dataType() == DataType::FLOAT32) {
+                    execCmpAndCast(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                   static_cast<const float*>(bArr->bufferWithOffset(0)), zp);
+                  } else if (aArr->dataType() == DataType::INT64) {
+                    execCmpAndCast(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                   static_cast<const int64_t*>(bArr->bufferWithOffset(0)), zp);
+                  } else {
+                    execCmpAndCast(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                   static_cast<const int32_t*>(bArr->bufferWithOffset(0)), zp);
+                  }
+                };
+                if (zArr->dataType() == DataType::FLOAT32) dispatchIn(static_cast<float*>(zArr->bufferWithOffset(0)));
+                else if (zArr->dataType() == DataType::INT64) dispatchIn(static_cast<int64_t*>(zArr->bufferWithOffset(0)));
+                else dispatchIn(static_cast<int32_t*>(zArr->bufferWithOffset(0)));
+                recordFastStep("fused:fast_cmp_and_cast");
+                matchedWave102 = true;
+              }
+            }
+          }
+        }
       } else if (stepLen == 2 && allStepSlotsEligible()) {
         const NativeSlot& s0 = slots[step.first];
         const NativeSlot& s1 = slots[step.first + 1];
@@ -10226,6 +10514,59 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               }
               recordSingleFast("fused:fast_cmp");
               continue;
+            }
+            // Wave 110 CPU: 2D outer-product broadcast cmp (e.g. Kokoro alignment matrix [1,1,63] < [1,15,1] -> [1,15,63])
+            FastBinMode mA = FastBinMode::FLAT, mB = FastBinMode::FLAT;
+            LongType midA = 1, innA = zArr->lengthOf(), midB = 1, innB = zArr->lengthOf();
+            if (matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/true, mA, midA, innA) &&
+                matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mB, midB, innB)) {
+              const bool aRow = (mA == FastBinMode::ROW_CONST_B || mA == FastBinMode::LAST_AXIS_B);
+              const bool bRow = (mB == FastBinMode::ROW_CONST_B || mB == FastBinMode::LAST_AXIS_B);
+              if (!aRow || !bRow || innA == innB) {
+                const LongType zLen = zArr->lengthOf();
+                const LongType effInner = aRow ? innA : (bRow ? innB : zLen);
+                if (effInner > 0 && (zLen % effInner) == 0) {
+                  const LongType numRows = zLen / effInner;
+                  auto* zp = static_cast<uint8_t*>(zArr->bufferWithOffset(0));
+                  auto execOuterCmp = [&](auto* ap, auto* bp) {
+                    using InT = typename std::remove_const<typename std::remove_pointer<decltype(ap)>::type>::type;
+                    runFastRowsParallel(numRows, zLen, 16384, 16384, [&](LongType r0, LongType r1) {
+                      for (LongType r = r0; r < r1; ++r) {
+                        uint8_t* zRow = zp + r * effInner;
+                        if (mA == FastBinMode::ROW_CONST_B && mB == FastBinMode::LAST_AXIS_B) {
+                          const InT sA = ap[r % midA];
+                          runFastCmpOutTyped<InT, uint8_t, false>(&sA, bp, zRow, effInner, singleCmpOp,
+                                                                  FastBinMode::SCALAR_A, 1, effInner);
+                        } else if (mB == FastBinMode::ROW_CONST_B && mA == FastBinMode::LAST_AXIS_B) {
+                          const InT sB = bp[r % midB];
+                          runFastCmpOutTyped<InT, uint8_t, false>(ap, &sB, zRow, effInner, singleCmpOp,
+                                                                  FastBinMode::SCALAR_B, 1, effInner);
+                        } else {
+                          const InT* aPtr = (mA == FastBinMode::LAST_AXIS_B) ? ap : (mA == FastBinMode::ROW_CONST_B ? (ap + (r % midA)) : ap);
+                          const InT* bPtr = (mB == FastBinMode::LAST_AXIS_B) ? bp : (mB == FastBinMode::ROW_CONST_B ? (bp + (r % midB)) : bp);
+                          const bool aSc = (mA == FastBinMode::SCALAR_B || mA == FastBinMode::ROW_CONST_B);
+                          const bool bSc = (mB == FastBinMode::SCALAR_B || mB == FastBinMode::ROW_CONST_B);
+                          for (LongType j = 0; j < effInner; ++j) {
+                            zRow[j] = evalFastCmpScalar<InT>(aSc ? aPtr[0] : aPtr[j], bSc ? bPtr[0] : bPtr[j], singleCmpOp);
+                          }
+                        }
+                      }
+                    });
+                  };
+                  if (aArr->dataType() == DataType::FLOAT32) {
+                    execOuterCmp(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                 static_cast<const float*>(bArr->bufferWithOffset(0)));
+                  } else if (aArr->dataType() == DataType::INT64) {
+                    execOuterCmp(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                 static_cast<const int64_t*>(bArr->bufferWithOffset(0)));
+                  } else {
+                    execOuterCmp(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                 static_cast<const int32_t*>(bArr->bufferWithOffset(0)));
+                  }
+                  recordSingleFast("fused:fast_cmp");
+                  continue;
+                }
+              }
             }
           }
         }

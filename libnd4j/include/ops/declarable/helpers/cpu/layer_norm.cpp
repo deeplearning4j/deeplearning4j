@@ -40,7 +40,9 @@
 
 namespace sd {
 namespace detail {
+int cpuDecodeSpinPoolMaxThreads();
 int cpuWideSpinPoolMaxThreads();
+bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 }  // namespace detail
 namespace ops {
@@ -110,15 +112,21 @@ static void layerNormWidenParamF32_(NDArray* param, float* dst) {
 #if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 static SD_INLINE float layerNormAddF32_(float a, float b) { return a + b; }
 
-// 0-ULP bit-exact AVX2 tree merge for a single 32-lane group: exact binary pairing
-// p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
-static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormTreeMerge32Avx2_(const float* p) {
-  const __m256 a0 = _mm256_add_ps(_mm256_load_ps(p + 0), _mm256_load_ps(p + 16));
-  const __m256 a1 = _mm256_add_ps(_mm256_load_ps(p + 8), _mm256_load_ps(p + 24));
+static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormTreeMerge4RegsAvx2_(
+    __m256 p0, __m256 p1, __m256 p2, __m256 p3) {
+  const __m256 a0 = _mm256_add_ps(p0, p2);
+  const __m256 a1 = _mm256_add_ps(p1, p3);
   const __m256 b = _mm256_add_ps(a0, a1);
   const __m128 c = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
   const __m128 d = _mm_add_ps(c, _mm_movehl_ps(c, c));
   return _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps(d, d, 1)));
+}
+
+// 0-ULP bit-exact AVX2 tree merge for a single 32-lane group: exact binary pairing
+// p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
+static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormTreeMerge32Avx2_(const float* p) {
+  return layerNormTreeMerge4RegsAvx2_(_mm256_load_ps(p + 0), _mm256_load_ps(p + 8),
+                                      _mm256_load_ps(p + 16), _mm256_load_ps(p + 24));
 }
 
 static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormFinishPartialsAvx2_(
@@ -143,8 +151,72 @@ static __attribute__((target("avx2,f16c"))) SD_INLINE float layerNormFinishParti
 // matches rowBlockFold identically, then folds lanes in strictly ascending k order.
 static __attribute__((target("avx2,f16c"))) float layerNormRowBlockSumAvx2_(
     const float* xF32, LongType rowLen, int lanes, int group) {
-  alignas(32) float partials[kRowBlockFoldMaxLanes];
   const __m256 zero = _mm256_setzero_ps();
+  // Register-only 32-lane group fold: eliminates the stack partials[1024] memset, stores, and reloads
+  // (e.g. Piper rowLen=192 -> 6 groups, Kokoro rowLen=768 -> 24 groups) while preserving 0-ULP bit-exact order.
+  if (group == 32 && (lanes & 31) == 0 && lanes <= kRowBlockFoldMaxLanes) {
+    alignas(32) float groupTotals[32];
+    _mm256_store_ps(groupTotals + 0, zero);
+    _mm256_store_ps(groupTotals + 8, zero);
+    _mm256_store_ps(groupTotals + 16, zero);
+    _mm256_store_ps(groupTotals + 24, zero);
+    if (rowLen <= lanes) {
+      const int fullGroups = static_cast<int>(rowLen / 32);
+      for (int g = 0; g < fullGroups; ++g) {
+        const float* xp = xF32 + g * 32;
+        const __m256 p0 = _mm256_add_ps(zero, _mm256_loadu_ps(xp + 0));
+        const __m256 p1 = _mm256_add_ps(zero, _mm256_loadu_ps(xp + 8));
+        const __m256 p2 = _mm256_add_ps(zero, _mm256_loadu_ps(xp + 16));
+        const __m256 p3 = _mm256_add_ps(zero, _mm256_loadu_ps(xp + 24));
+        groupTotals[g] = layerNormTreeMerge4RegsAvx2_(p0, p1, p2, p3);
+      }
+      const int rem = static_cast<int>(rowLen - static_cast<LongType>(fullGroups) * 32);
+      if (rem > 0) {
+        alignas(32) float tail[32];
+        _mm256_store_ps(tail + 0, zero);
+        _mm256_store_ps(tail + 8, zero);
+        _mm256_store_ps(tail + 16, zero);
+        _mm256_store_ps(tail + 24, zero);
+        const float* xp = xF32 + static_cast<LongType>(fullGroups) * 32;
+        int j = 0;
+        for (; j + 8 <= rem; j += 8) _mm256_store_ps(tail + j, _mm256_add_ps(zero, _mm256_loadu_ps(xp + j)));
+        for (; j < rem; ++j) tail[j] = 0.0f + xp[j];
+        groupTotals[fullGroups] = layerNormTreeMerge32Avx2_(tail);
+      }
+      return layerNormTreeMerge32Avx2_(groupTotals);
+    }
+    const int groups = lanes / 32;
+    for (int g = 0; g < groups; ++g) {
+      __m256 p0 = zero, p1 = zero, p2 = zero, p3 = zero;
+      LongType base = static_cast<LongType>(g) * 32;
+      for (; base + 32 <= rowLen; base += lanes) {
+        const float* xp = xF32 + base;
+        p0 = _mm256_add_ps(p0, _mm256_loadu_ps(xp + 0));
+        p1 = _mm256_add_ps(p1, _mm256_loadu_ps(xp + 8));
+        p2 = _mm256_add_ps(p2, _mm256_loadu_ps(xp + 16));
+        p3 = _mm256_add_ps(p3, _mm256_loadu_ps(xp + 24));
+      }
+      if (base < rowLen) {
+        alignas(32) float tail[32];
+        _mm256_store_ps(tail + 0, p0);
+        _mm256_store_ps(tail + 8, p1);
+        _mm256_store_ps(tail + 16, p2);
+        _mm256_store_ps(tail + 24, p3);
+        const int rem = static_cast<int>(rowLen - base);
+        const float* xp = xF32 + base;
+        int j = 0;
+        for (; j + 8 <= rem; j += 8) {
+          _mm256_store_ps(tail + j, _mm256_add_ps(_mm256_load_ps(tail + j), _mm256_loadu_ps(xp + j)));
+        }
+        for (; j < rem; ++j) tail[j] = tail[j] + xp[j];
+        groupTotals[g] = layerNormTreeMerge32Avx2_(tail);
+      } else {
+        groupTotals[g] = layerNormTreeMerge4RegsAvx2_(p0, p1, p2, p3);
+      }
+    }
+    return layerNormTreeMerge32Avx2_(groupTotals);
+  }
+  alignas(32) float partials[kRowBlockFoldMaxLanes];
   for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
   LongType base = 0;
   for (; base + lanes <= rowLen; base += lanes) {
@@ -175,8 +247,94 @@ static __attribute__((target("avx2,f16c"))) float layerNormRowBlockSumAvx2_(
 // (x - mean)^2 and partials[l] + sq round separately, matching ScalarLayerNormLane's LayerNormProductSum.
 static __attribute__((target("avx2,f16c"))) float layerNormRowBlockVarSumAvx2_(
     const float* xF32, LongType rowLen, float mean, int lanes, int group) {
-  alignas(32) float partials[kRowBlockFoldMaxLanes];
   const __m256 vMean = _mm256_set1_ps(mean);
+  const __m256 zero = _mm256_setzero_ps();
+  if (group == 32 && (lanes & 31) == 0 && lanes <= kRowBlockFoldMaxLanes) {
+    alignas(32) float groupTotals[32];
+    _mm256_store_ps(groupTotals + 0, zero);
+    _mm256_store_ps(groupTotals + 8, zero);
+    _mm256_store_ps(groupTotals + 16, zero);
+    _mm256_store_ps(groupTotals + 24, zero);
+    if (rowLen <= lanes) {
+      const int fullGroups = static_cast<int>(rowLen / 32);
+      for (int g = 0; g < fullGroups; ++g) {
+        const float* xp = xF32 + g * 32;
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xp + 0), vMean);
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xp + 8), vMean);
+        const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xp + 16), vMean);
+        const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xp + 24), vMean);
+        groupTotals[g] = layerNormTreeMerge4RegsAvx2_(_mm256_mul_ps(d0, d0), _mm256_mul_ps(d1, d1),
+                                                      _mm256_mul_ps(d2, d2), _mm256_mul_ps(d3, d3));
+      }
+      const int rem = static_cast<int>(rowLen - static_cast<LongType>(fullGroups) * 32);
+      if (rem > 0) {
+        alignas(32) float tail[32];
+        _mm256_store_ps(tail + 0, zero);
+        _mm256_store_ps(tail + 8, zero);
+        _mm256_store_ps(tail + 16, zero);
+        _mm256_store_ps(tail + 24, zero);
+        const float* xp = xF32 + static_cast<LongType>(fullGroups) * 32;
+        int j = 0;
+        for (; j + 8 <= rem; j += 8) {
+          const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(xp + j), vMean);
+          _mm256_store_ps(tail + j, _mm256_mul_ps(d, d));
+        }
+        for (; j < rem; ++j) {
+          const float dev = xp[j] - mean;
+          tail[j] = dev * dev;
+        }
+        groupTotals[fullGroups] = layerNormTreeMerge32Avx2_(tail);
+      }
+      return layerNormTreeMerge32Avx2_(groupTotals);
+    }
+    const int groups = lanes / 32;
+    for (int g = 0; g < groups; ++g) {
+      const float* xp0 = xF32 + static_cast<LongType>(g) * 32;
+      const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(xp0 + 0), vMean);
+      const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(xp0 + 8), vMean);
+      const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(xp0 + 16), vMean);
+      const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(xp0 + 24), vMean);
+      __m256 p0 = _mm256_mul_ps(d0, d0);
+      __m256 p1 = _mm256_mul_ps(d1, d1);
+      __m256 p2 = _mm256_mul_ps(d2, d2);
+      __m256 p3 = _mm256_mul_ps(d3, d3);
+      LongType base = static_cast<LongType>(g) * 32 + lanes;
+      for (; base + 32 <= rowLen; base += lanes) {
+        const float* xp = xF32 + base;
+        const __m256 e0 = _mm256_sub_ps(_mm256_loadu_ps(xp + 0), vMean);
+        const __m256 e1 = _mm256_sub_ps(_mm256_loadu_ps(xp + 8), vMean);
+        const __m256 e2 = _mm256_sub_ps(_mm256_loadu_ps(xp + 16), vMean);
+        const __m256 e3 = _mm256_sub_ps(_mm256_loadu_ps(xp + 24), vMean);
+        p0 = _mm256_add_ps(p0, _mm256_mul_ps(e0, e0));
+        p1 = _mm256_add_ps(p1, _mm256_mul_ps(e1, e1));
+        p2 = _mm256_add_ps(p2, _mm256_mul_ps(e2, e2));
+        p3 = _mm256_add_ps(p3, _mm256_mul_ps(e3, e3));
+      }
+      if (base < rowLen) {
+        alignas(32) float tail[32];
+        _mm256_store_ps(tail + 0, p0);
+        _mm256_store_ps(tail + 8, p1);
+        _mm256_store_ps(tail + 16, p2);
+        _mm256_store_ps(tail + 24, p3);
+        const int rem = static_cast<int>(rowLen - base);
+        const float* xp = xF32 + base;
+        int j = 0;
+        for (; j + 8 <= rem; j += 8) {
+          const __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xp + j), vMean);
+          _mm256_store_ps(tail + j, _mm256_add_ps(_mm256_load_ps(tail + j), _mm256_mul_ps(dev, dev)));
+        }
+        for (; j < rem; ++j) {
+          const float dev = xp[j] - mean;
+          tail[j] = tail[j] + (dev * dev);
+        }
+        groupTotals[g] = layerNormTreeMerge32Avx2_(tail);
+      } else {
+        groupTotals[g] = layerNormTreeMerge4RegsAvx2_(p0, p1, p2, p3);
+      }
+    }
+    return layerNormTreeMerge32Avx2_(groupTotals);
+  }
+  alignas(32) float partials[kRowBlockFoldMaxLanes];
   LongType base = 0;
   if (rowLen >= lanes) {
     for (int l = 0; l < lanes; l += 8) {
@@ -185,7 +343,6 @@ static __attribute__((target("avx2,f16c"))) float layerNormRowBlockVarSumAvx2_(
     }
     base = lanes;
   } else {
-    const __m256 zero = _mm256_setzero_ps();
     for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, zero);
   }
   for (; base + lanes <= rowLen; base += lanes) {
@@ -245,6 +402,31 @@ static __attribute__((target("avx2,f16c"))) void layerNormFusedStoreAvx2_(
   const __m256 vMean = _mm256_set1_ps(mean);
   const __m256 vInvStd = _mm256_set1_ps(invStd);
   LongType i = 0;
+  if constexpr (std::is_same<Z, float>::value) {
+    if (gF32 != nullptr && bF32 != nullptr) {
+      for (; i + 32 <= rowLen; i += 32) {
+        __m256 o0 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xF32 + i + 0), vMean), vInvStd);
+        __m256 o1 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xF32 + i + 8), vMean), vInvStd);
+        __m256 o2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xF32 + i + 16), vMean), vInvStd);
+        __m256 o3 = _mm256_mul_ps(_mm256_sub_ps(_mm256_loadu_ps(xF32 + i + 24), vMean), vInvStd);
+        asm("" : "+x"(o0), "+x"(o1), "+x"(o2), "+x"(o3));
+        o0 = _mm256_mul_ps(o0, _mm256_loadu_ps(gF32 + i + 0));
+        o1 = _mm256_mul_ps(o1, _mm256_loadu_ps(gF32 + i + 8));
+        o2 = _mm256_mul_ps(o2, _mm256_loadu_ps(gF32 + i + 16));
+        o3 = _mm256_mul_ps(o3, _mm256_loadu_ps(gF32 + i + 24));
+        asm("" : "+x"(o0), "+x"(o1), "+x"(o2), "+x"(o3));
+        o0 = _mm256_add_ps(o0, _mm256_loadu_ps(bF32 + i + 0));
+        o1 = _mm256_add_ps(o1, _mm256_loadu_ps(bF32 + i + 8));
+        o2 = _mm256_add_ps(o2, _mm256_loadu_ps(bF32 + i + 16));
+        o3 = _mm256_add_ps(o3, _mm256_loadu_ps(bF32 + i + 24));
+        asm("" : "+x"(o0), "+x"(o1), "+x"(o2), "+x"(o3));
+        _mm256_storeu_ps(z + i + 0, o0);
+        _mm256_storeu_ps(z + i + 8, o1);
+        _mm256_storeu_ps(z + i + 16, o2);
+        _mm256_storeu_ps(z + i + 24, o3);
+      }
+    }
+  }
   for (; i + 8 <= rowLen; i += 8) {
     __m256 dev = _mm256_sub_ps(_mm256_loadu_ps(xF32 + i), vMean);
     __m256 out = _mm256_mul_ps(dev, vInvStd);
@@ -320,18 +502,25 @@ static __attribute__((target("avx2,f16c"))) void layerNormStoredF32Avx2_(
 #elif defined(__aarch64__)
 static SD_INLINE float layerNormAddF32Neon_(float a, float b) { return a + b; }
 
-// 0-ULP bit-exact ARM64 NEON tree merge for a 32-lane group (no FMA contraction):
-// exact binary pairing p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
-static SD_INLINE float layerNormTreeMerge32Neon_(const float* p) {
-  const float32x4_t a0 = vaddq_f32(vld1q_f32(p + 0), vld1q_f32(p + 16));
-  const float32x4_t a1 = vaddq_f32(vld1q_f32(p + 4), vld1q_f32(p + 20));
-  const float32x4_t a2 = vaddq_f32(vld1q_f32(p + 8), vld1q_f32(p + 24));
-  const float32x4_t a3 = vaddq_f32(vld1q_f32(p + 12), vld1q_f32(p + 28));
+static SD_INLINE float layerNormTreeMerge8RegsNeon_(
+    float32x4_t p0, float32x4_t p1, float32x4_t p2, float32x4_t p3,
+    float32x4_t p4, float32x4_t p5, float32x4_t p6, float32x4_t p7) {
+  const float32x4_t a0 = vaddq_f32(p0, p4);
+  const float32x4_t a1 = vaddq_f32(p1, p5);
+  const float32x4_t a2 = vaddq_f32(p2, p6);
+  const float32x4_t a3 = vaddq_f32(p3, p7);
   const float32x4_t b0 = vaddq_f32(a0, a2);
   const float32x4_t b1 = vaddq_f32(a1, a3);
   const float32x4_t c = vaddq_f32(b0, b1);
   const float32x2_t d = vadd_f32(vget_low_f32(c), vget_high_f32(c));
   return vget_lane_f32(d, 0) + vget_lane_f32(d, 1);
+}
+
+// 0-ULP bit-exact ARM64 NEON tree merge for a 32-lane group (no FMA contraction):
+// exact binary pairing p[0..15]+p[16..31] -> p[0..7]+p[8..15] -> p[0..3]+p[4..7] -> p[0..1]+p[2..3] -> p[0]+p[1].
+static SD_INLINE float layerNormTreeMerge32Neon_(const float* p) {
+  return layerNormTreeMerge8RegsNeon_(vld1q_f32(p + 0), vld1q_f32(p + 4), vld1q_f32(p + 8), vld1q_f32(p + 12),
+                                      vld1q_f32(p + 16), vld1q_f32(p + 20), vld1q_f32(p + 24), vld1q_f32(p + 28));
 }
 
 static SD_INLINE float layerNormFinishPartialsNeon_(float* partials, int lanes, int group) {
@@ -352,8 +541,65 @@ static SD_INLINE float layerNormFinishPartialsNeon_(float* partials, int lanes, 
 }
 
 static float layerNormRowBlockSumNeon_(const float* xF32, LongType rowLen, int lanes, int group) {
-  alignas(16) float partials[kRowBlockFoldMaxLanes];
   const float32x4_t zero = vdupq_n_f32(0.0f);
+  if (group == 32 && (lanes & 31) == 0 && lanes <= kRowBlockFoldMaxLanes) {
+    alignas(16) float groupTotals[32];
+    for (int g = 0; g < 32; g += 4) vst1q_f32(groupTotals + g, zero);
+    if (rowLen <= lanes) {
+      const int fullGroups = static_cast<int>(rowLen / 32);
+      for (int g = 0; g < fullGroups; ++g) {
+        const float* xp = xF32 + g * 32;
+        groupTotals[g] = layerNormTreeMerge8RegsNeon_(
+            vaddq_f32(zero, vld1q_f32(xp + 0)), vaddq_f32(zero, vld1q_f32(xp + 4)),
+            vaddq_f32(zero, vld1q_f32(xp + 8)), vaddq_f32(zero, vld1q_f32(xp + 12)),
+            vaddq_f32(zero, vld1q_f32(xp + 16)), vaddq_f32(zero, vld1q_f32(xp + 20)),
+            vaddq_f32(zero, vld1q_f32(xp + 24)), vaddq_f32(zero, vld1q_f32(xp + 28)));
+      }
+      const int rem = static_cast<int>(rowLen - static_cast<LongType>(fullGroups) * 32);
+      if (rem > 0) {
+        alignas(16) float tail[32];
+        for (int k = 0; k < 32; k += 4) vst1q_f32(tail + k, zero);
+        const float* xp = xF32 + static_cast<LongType>(fullGroups) * 32;
+        int j = 0;
+        for (; j + 4 <= rem; j += 4) vst1q_f32(tail + j, vaddq_f32(zero, vld1q_f32(xp + j)));
+        for (; j < rem; ++j) tail[j] = 0.0f + xp[j];
+        groupTotals[fullGroups] = layerNormTreeMerge32Neon_(tail);
+      }
+      return layerNormTreeMerge32Neon_(groupTotals);
+    }
+    const int groups = lanes / 32;
+    for (int g = 0; g < groups; ++g) {
+      float32x4_t p0 = zero, p1 = zero, p2 = zero, p3 = zero;
+      float32x4_t p4 = zero, p5 = zero, p6 = zero, p7 = zero;
+      LongType base = static_cast<LongType>(g) * 32;
+      for (; base + 32 <= rowLen; base += lanes) {
+        const float* xp = xF32 + base;
+        p0 = vaddq_f32(p0, vld1q_f32(xp + 0));
+        p1 = vaddq_f32(p1, vld1q_f32(xp + 4));
+        p2 = vaddq_f32(p2, vld1q_f32(xp + 8));
+        p3 = vaddq_f32(p3, vld1q_f32(xp + 12));
+        p4 = vaddq_f32(p4, vld1q_f32(xp + 16));
+        p5 = vaddq_f32(p5, vld1q_f32(xp + 20));
+        p6 = vaddq_f32(p6, vld1q_f32(xp + 24));
+        p7 = vaddq_f32(p7, vld1q_f32(xp + 28));
+      }
+      if (base < rowLen) {
+        alignas(16) float tail[32];
+        vst1q_f32(tail + 0, p0); vst1q_f32(tail + 4, p1); vst1q_f32(tail + 8, p2); vst1q_f32(tail + 12, p3);
+        vst1q_f32(tail + 16, p4); vst1q_f32(tail + 20, p5); vst1q_f32(tail + 24, p6); vst1q_f32(tail + 28, p7);
+        const int rem = static_cast<int>(rowLen - base);
+        const float* xp = xF32 + base;
+        int j = 0;
+        for (; j + 4 <= rem; j += 4) vst1q_f32(tail + j, vaddq_f32(vld1q_f32(tail + j), vld1q_f32(xp + j)));
+        for (; j < rem; ++j) tail[j] = tail[j] + xp[j];
+        groupTotals[g] = layerNormTreeMerge32Neon_(tail);
+      } else {
+        groupTotals[g] = layerNormTreeMerge8RegsNeon_(p0, p1, p2, p3, p4, p5, p6, p7);
+      }
+    }
+    return layerNormTreeMerge32Neon_(groupTotals);
+  }
+  alignas(16) float partials[kRowBlockFoldMaxLanes];
   for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
   LongType base = 0;
   for (; base + lanes <= rowLen; base += lanes) {
@@ -375,8 +621,104 @@ static float layerNormRowBlockSumNeon_(const float* xF32, LongType rowLen, int l
 }
 
 static float layerNormRowBlockVarSumNeon_(const float* xF32, LongType rowLen, float mean, int lanes, int group) {
-  alignas(16) float partials[kRowBlockFoldMaxLanes];
   const float32x4_t vMean = vdupq_n_f32(mean);
+  const float32x4_t zero = vdupq_n_f32(0.0f);
+  if (group == 32 && (lanes & 31) == 0 && lanes <= kRowBlockFoldMaxLanes) {
+    alignas(16) float groupTotals[32];
+    for (int g = 0; g < 32; g += 4) vst1q_f32(groupTotals + g, zero);
+    if (rowLen <= lanes) {
+      const int fullGroups = static_cast<int>(rowLen / 32);
+      for (int g = 0; g < fullGroups; ++g) {
+        const float* xp = xF32 + g * 32;
+        const float32x4_t d0 = vsubq_f32(vld1q_f32(xp + 0), vMean);
+        const float32x4_t d1 = vsubq_f32(vld1q_f32(xp + 4), vMean);
+        const float32x4_t d2 = vsubq_f32(vld1q_f32(xp + 8), vMean);
+        const float32x4_t d3 = vsubq_f32(vld1q_f32(xp + 12), vMean);
+        const float32x4_t d4 = vsubq_f32(vld1q_f32(xp + 16), vMean);
+        const float32x4_t d5 = vsubq_f32(vld1q_f32(xp + 20), vMean);
+        const float32x4_t d6 = vsubq_f32(vld1q_f32(xp + 24), vMean);
+        const float32x4_t d7 = vsubq_f32(vld1q_f32(xp + 28), vMean);
+        float32x4_t q0 = vmulq_f32(d0, d0), q1 = vmulq_f32(d1, d1), q2 = vmulq_f32(d2, d2), q3 = vmulq_f32(d3, d3);
+        float32x4_t q4 = vmulq_f32(d4, d4), q5 = vmulq_f32(d5, d5), q6 = vmulq_f32(d6, d6), q7 = vmulq_f32(d7, d7);
+        asm("" : "+w"(q0), "+w"(q1), "+w"(q2), "+w"(q3), "+w"(q4), "+w"(q5), "+w"(q6), "+w"(q7));
+        groupTotals[g] = layerNormTreeMerge8RegsNeon_(q0, q1, q2, q3, q4, q5, q6, q7);
+      }
+      const int rem = static_cast<int>(rowLen - static_cast<LongType>(fullGroups) * 32);
+      if (rem > 0) {
+        alignas(16) float tail[32];
+        for (int k = 0; k < 32; k += 4) vst1q_f32(tail + k, zero);
+        const float* xp = xF32 + static_cast<LongType>(fullGroups) * 32;
+        int j = 0;
+        for (; j + 4 <= rem; j += 4) {
+          const float32x4_t d = vsubq_f32(vld1q_f32(xp + j), vMean);
+          vst1q_f32(tail + j, vmulq_f32(d, d));
+        }
+        for (; j < rem; ++j) {
+          const float dev = xp[j] - mean;
+          tail[j] = dev * dev;
+        }
+        groupTotals[fullGroups] = layerNormTreeMerge32Neon_(tail);
+      }
+      return layerNormTreeMerge32Neon_(groupTotals);
+    }
+    const int groups = lanes / 32;
+    for (int g = 0; g < groups; ++g) {
+      const float* xp0 = xF32 + static_cast<LongType>(g) * 32;
+      const float32x4_t d0 = vsubq_f32(vld1q_f32(xp0 + 0), vMean);
+      const float32x4_t d1 = vsubq_f32(vld1q_f32(xp0 + 4), vMean);
+      const float32x4_t d2 = vsubq_f32(vld1q_f32(xp0 + 8), vMean);
+      const float32x4_t d3 = vsubq_f32(vld1q_f32(xp0 + 12), vMean);
+      const float32x4_t d4 = vsubq_f32(vld1q_f32(xp0 + 16), vMean);
+      const float32x4_t d5 = vsubq_f32(vld1q_f32(xp0 + 20), vMean);
+      const float32x4_t d6 = vsubq_f32(vld1q_f32(xp0 + 24), vMean);
+      const float32x4_t d7 = vsubq_f32(vld1q_f32(xp0 + 28), vMean);
+      float32x4_t p0 = vmulq_f32(d0, d0), p1 = vmulq_f32(d1, d1), p2 = vmulq_f32(d2, d2), p3 = vmulq_f32(d3, d3);
+      float32x4_t p4 = vmulq_f32(d4, d4), p5 = vmulq_f32(d5, d5), p6 = vmulq_f32(d6, d6), p7 = vmulq_f32(d7, d7);
+      asm("" : "+w"(p0), "+w"(p1), "+w"(p2), "+w"(p3), "+w"(p4), "+w"(p5), "+w"(p6), "+w"(p7));
+      LongType base = static_cast<LongType>(g) * 32 + lanes;
+      for (; base + 32 <= rowLen; base += lanes) {
+        const float* xp = xF32 + base;
+        const float32x4_t e0 = vsubq_f32(vld1q_f32(xp + 0), vMean);
+        const float32x4_t e1 = vsubq_f32(vld1q_f32(xp + 4), vMean);
+        const float32x4_t e2 = vsubq_f32(vld1q_f32(xp + 8), vMean);
+        const float32x4_t e3 = vsubq_f32(vld1q_f32(xp + 12), vMean);
+        const float32x4_t e4 = vsubq_f32(vld1q_f32(xp + 16), vMean);
+        const float32x4_t e5 = vsubq_f32(vld1q_f32(xp + 20), vMean);
+        const float32x4_t e6 = vsubq_f32(vld1q_f32(xp + 24), vMean);
+        const float32x4_t e7 = vsubq_f32(vld1q_f32(xp + 28), vMean);
+        float32x4_t s0 = vmulq_f32(e0, e0), s1 = vmulq_f32(e1, e1), s2 = vmulq_f32(e2, e2), s3 = vmulq_f32(e3, e3);
+        float32x4_t s4 = vmulq_f32(e4, e4), s5 = vmulq_f32(e5, e5), s6 = vmulq_f32(e6, e6), s7 = vmulq_f32(e7, e7);
+        asm("" : "+w"(s0), "+w"(s1), "+w"(s2), "+w"(s3), "+w"(s4), "+w"(s5), "+w"(s6), "+w"(s7));
+        p0 = vaddq_f32(p0, s0); p1 = vaddq_f32(p1, s1); p2 = vaddq_f32(p2, s2); p3 = vaddq_f32(p3, s3);
+        p4 = vaddq_f32(p4, s4); p5 = vaddq_f32(p5, s5); p6 = vaddq_f32(p6, s6); p7 = vaddq_f32(p7, s7);
+      }
+      if (base < rowLen) {
+        alignas(16) float tail[32];
+        vst1q_f32(tail + 0, p0); vst1q_f32(tail + 4, p1); vst1q_f32(tail + 8, p2); vst1q_f32(tail + 12, p3);
+        vst1q_f32(tail + 16, p4); vst1q_f32(tail + 20, p5); vst1q_f32(tail + 24, p6); vst1q_f32(tail + 28, p7);
+        const int rem = static_cast<int>(rowLen - base);
+        const float* xp = xF32 + base;
+        int j = 0;
+        for (; j + 4 <= rem; j += 4) {
+          const float32x4_t dev = vsubq_f32(vld1q_f32(xp + j), vMean);
+          float32x4_t sq = vmulq_f32(dev, dev);
+          asm("" : "+w"(sq));
+          vst1q_f32(tail + j, vaddq_f32(vld1q_f32(tail + j), sq));
+        }
+        for (; j < rem; ++j) {
+          const float dev = xp[j] - mean;
+          float sq = dev * dev;
+          asm("" : "+w"(sq));
+          tail[j] = tail[j] + sq;
+        }
+        groupTotals[g] = layerNormTreeMerge32Neon_(tail);
+      } else {
+        groupTotals[g] = layerNormTreeMerge8RegsNeon_(p0, p1, p2, p3, p4, p5, p6, p7);
+      }
+    }
+    return layerNormTreeMerge32Neon_(groupTotals);
+  }
+  alignas(16) float partials[kRowBlockFoldMaxLanes];
   LongType base = 0;
   if (rowLen >= lanes) {
     for (int l = 0; l < lanes; l += 4) {
@@ -385,7 +727,6 @@ static float layerNormRowBlockVarSumNeon_(const float* xF32, LongType rowLen, fl
     }
     base = lanes;
   } else {
-    const float32x4_t zero = vdupq_n_f32(0.0f);
     for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, zero);
   }
   for (; base + lanes <= rowLen; base += lanes) {
@@ -423,6 +764,31 @@ static void layerNormFusedStoreNeon_(const float* xF32, const float* gF32, const
   const float32x4_t vMean = vdupq_n_f32(mean);
   const float32x4_t vInvStd = vdupq_n_f32(invStd);
   LongType i = 0;
+  if constexpr (std::is_same<Z, float>::value) {
+    if (gF32 != nullptr && bF32 != nullptr) {
+      for (; i + 16 <= rowLen; i += 16) {
+        float32x4_t o0 = vmulq_f32(vsubq_f32(vld1q_f32(xF32 + i + 0), vMean), vInvStd);
+        float32x4_t o1 = vmulq_f32(vsubq_f32(vld1q_f32(xF32 + i + 4), vMean), vInvStd);
+        float32x4_t o2 = vmulq_f32(vsubq_f32(vld1q_f32(xF32 + i + 8), vMean), vInvStd);
+        float32x4_t o3 = vmulq_f32(vsubq_f32(vld1q_f32(xF32 + i + 12), vMean), vInvStd);
+        asm("" : "+w"(o0), "+w"(o1), "+w"(o2), "+w"(o3));
+        o0 = vmulq_f32(o0, vld1q_f32(gF32 + i + 0));
+        o1 = vmulq_f32(o1, vld1q_f32(gF32 + i + 4));
+        o2 = vmulq_f32(o2, vld1q_f32(gF32 + i + 8));
+        o3 = vmulq_f32(o3, vld1q_f32(gF32 + i + 12));
+        asm("" : "+w"(o0), "+w"(o1), "+w"(o2), "+w"(o3));
+        o0 = vaddq_f32(o0, vld1q_f32(bF32 + i + 0));
+        o1 = vaddq_f32(o1, vld1q_f32(bF32 + i + 4));
+        o2 = vaddq_f32(o2, vld1q_f32(bF32 + i + 8));
+        o3 = vaddq_f32(o3, vld1q_f32(bF32 + i + 12));
+        asm("" : "+w"(o0), "+w"(o1), "+w"(o2), "+w"(o3));
+        vst1q_f32(z + i + 0, o0);
+        vst1q_f32(z + i + 4, o1);
+        vst1q_f32(z + i + 8, o2);
+        vst1q_f32(z + i + 12, o3);
+      }
+    }
+  }
   for (; i + 4 <= rowLen; i += 4) {
     float32x4_t dev = vsubq_f32(vld1q_f32(xF32 + i), vMean);
     float32x4_t out = vmulq_f32(dev, vInvStd);
@@ -701,14 +1067,21 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
     }
   };
 
-  if (numRows <= 1 || numRows * rowLen < 2048) {
+  const LongType totalElems = numRows * rowLen;
+  if (numRows <= 1 || totalElems < 4096) {
     runRange(0, numRows, 1);
   } else {
     const LongType physThreads = std::min<LongType>(
         16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
-    const int nW = static_cast<int>(std::min<LongType>(physThreads, numRows));
+    const bool useDecodePool = (totalElems <= 32768);
+    const LongType poolCap = std::min<LongType>(
+        physThreads,
+        std::max<LongType>(1, static_cast<LongType>(useDecodePool ? sd::detail::cpuDecodeSpinPoolMaxThreads()
+                                                                  : sd::detail::cpuWideSpinPoolMaxThreads())));
+    const LongType workCap = std::max<LongType>(1, totalElems / 4096);
+    const int nW = static_cast<int>(std::min<LongType>({poolCap, numRows, workCap}));
     bool ranSpin = false;
-    if (nW >= 2 && nW <= sd::detail::cpuWideSpinPoolMaxThreads()) {
+    if (nW >= 2) {
       struct LnSpinCtx {
         decltype(&runRange) fn;
         LongType numRows;
@@ -720,11 +1093,16 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
         const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->workers;
         if (r0 < r1) (*c->fn)(r0, r1, 1);
       };
-      ranSpin = sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx);
+      ranSpin = useDecodePool ? sd::detail::tryRunCpuDecodeSpinTasks(nW, spinTask, &sctx)
+                              : sd::detail::tryRunCpuWideSpinTasks(nW, spinTask, &sctx);
     }
     if (!ranSpin) {
-      auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
-      samediff::Threads::parallel_tad(func, 0, numRows, 1, physThreads);
+      if (nW <= 1) {
+        runRange(0, numRows, 1);
+      } else {
+        auto func = PRAGMA_THREADS_FOR { runRange(start, stop, increment); };
+        samediff::Threads::parallel_tad(func, 0, numRows, 1, static_cast<LongType>(nW));
+      }
     }
   }
 }
