@@ -727,6 +727,13 @@ bool sampleFromLogits(
               p.temperature = probeTemp; p.topK = 0; p.topP = probeTopP;
               runProbe("p16TopP", fresh16.get(), p);
             }
+            {
+              TokenSampleConfig p = baseProbe;
+              p.strategy = sd::ops::helpers::TOKEN_SAMPLE_SAMPLE;
+              p.seed = 0;
+              p.temperature = probeTemp; p.topK = 0; p.topP = 0.0;
+              runProbe("p16Seed0", fresh16.get(), p);
+            }
             try {
               auto pen16 = createArray({1, 16}, DataType::FLOAT32);
               for (LongType i = 0; i < 16; ++i) {
@@ -744,6 +751,50 @@ bool sampleFromLogits(
               diag += pBuf;
             } catch (const std::exception& ex) {
               diag += std::string(" pen15=ERR(") + ex.what() + ")";
+            }
+            try {
+              auto penP = createArray({1, 16}, DataType::FLOAT32);
+              for (LongType i = 0; i < 16; ++i) {
+                penP->p<float>(i, static_cast<float>(i));
+              }
+              penP->syncToDevice();
+              auto hist1 = createArray({1, 1}, DataType::INT64);
+              hist1->p<LongType>(0, 15);
+              hist1->syncToDevice();
+              sd::ops::helpers::applyLogitPenalties(
+                  penP.get(), hist1.get(), 1.0, 0.0, 5.0, launchContext);
+              penP->syncToHost();
+              char pBuf[48];
+              std::snprintf(pBuf, sizeof(pBuf), " penPres=%.3f", static_cast<double>(penP->e<float>(15)));
+              diag += pBuf;
+            } catch (const std::exception& ex) {
+              diag += std::string(" penPres=ERR(") + ex.what() + ")";
+            }
+            try {
+              auto mp16 = createArray({1, 16}, DataType::FLOAT32);
+              for (LongType i = 0; i < 16; ++i) {
+                mp16->p<float>(i, static_cast<float>(i));
+              }
+              mp16->syncToDevice();
+              sd::ops::helpers::applyMinPFilter(mp16.get(), 0.5, launchContext);
+              mp16->syncToHost();
+              char pBuf[64];
+              std::snprintf(pBuf, sizeof(pBuf), " minp16=%.3f,%.3f",
+                            static_cast<double>(mp16->e<float>(0)),
+                            static_cast<double>(mp16->e<float>(15)));
+              diag += pBuf;
+            } catch (const std::exception& ex) {
+              diag += std::string(" minp16=ERR(") + ex.what() + ")";
+            }
+            try {
+              auto addOut = createArray({1, 16}, DataType::FLOAT32);
+              fresh16->applyScalar(sd::scalar::Add, 2.0f, addOut.get());
+              addOut->syncToHost();
+              char pBuf[48];
+              std::snprintf(pBuf, sizeof(pBuf), " add15=%.3f", static_cast<double>(addOut->e<float>(15)));
+              diag += pBuf;
+            } catch (const std::exception& ex) {
+              diag += std::string(" add15=ERR(") + ex.what() + ")";
             }
           } catch (const std::exception& ex) {
             diag += std::string(" p16=ERR(") + ex.what() + ")";
@@ -795,7 +846,7 @@ bool sampleFromLogits(
                 if (i == expectedMaxIdx) pMax = pv;
               }
               char prBuf[96];
-              std::snprintf(prBuf, sizeof(prBuf), " %s=%lld/%lld/%.3f/%.3f",
+              std::snprintf(prBuf, sizeof(prBuf), " %s=%lld,%lld,%.3f,%.3f",
                             label, static_cast<long long>(nz), static_cast<long long>(nans), sum, pMax);
               diag += prBuf;
             } catch (const std::exception& ex) {
@@ -809,8 +860,6 @@ bool sampleFromLogits(
             runProbsProbe("pr16P", fresh16.get(), 15, probeTemp, 0, probeTopP);
           }
           runProbsProbe("prFullPure", logitsForSample, hostArgMax, probeTemp, 0, 0.0);
-          runProbsProbe("prFullK", logitsForSample, hostArgMax, probeTemp, probeTopK, 0.0);
-          runProbsProbe("prFullP", logitsForSample, hostArgMax, probeTemp, 0, probeTopP);
 #endif
         }
         diag += "]";

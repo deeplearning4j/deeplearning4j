@@ -3390,17 +3390,15 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
   staged.operand.writtenBySegment = false;
   staged.bytes = std::move(bytes);
   if (vulkanIsEagerCaptureHint()) {
-    if (record.hostVisible && record.mappedPtr != nullptr &&
-        (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
-        pool.isHostAddressable(token)) {
-      std::memcpy(token, staged.bytes.data(), static_cast<size_t>(size));
-      staged.uploadedBytes = staged.bytes;
-      staged.uploadedGeneration = record.generation;
-      staged.uploaded = true;
-      staged.dirty = false;
-    } else if (!record.hostVisible && size <= 65536u && (size & 3u) == 0u &&
-               handle_->getState() == ReplayState::CAPTURING &&
-               handle_->getCommandBuffer() != VK_NULL_HANDLE) {
+    // Prefer GPU-side vkCmdUpdateBuffer + TRANSFER_WRITE->SHADER_READ barrier
+    // for small 4-byte-aligned staged payloads (TOKEN_PARAMS, STEP_SEED,
+    // BOUND_WORDS, SHAPE_TABLE, offsetTable) on BOTH UMA and discrete devices.
+    // Recording inline into the active compute command buffer adds zero submits
+    // and zero staging allocations, and avoids ARM Mali Android UMA coherency /
+    // recycled-buffer L2-cache hazards with raw CPU memcpy into mapped memory.
+    if (size <= 65536u && (size & 3u) == 0u &&
+        handle_->getState() == ReplayState::CAPTURING &&
+        handle_->getCommandBuffer() != VK_NULL_HANDLE) {
       if (tlsVulkanWavefront.recorder == this) flushTlsVulkanWavefrontQueue();
       VkCommandBuffer cmd = handle_->getCommandBuffer();
       vkCmdUpdateBuffer(cmd, record.buffer, 0, size, staged.bytes.data());
@@ -3415,6 +3413,14 @@ int VulkanSegmentRecorder::allocateStagedBuffer(std::vector<uint8_t> bytes) {
       barrier.size = size;
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, 0, nullptr, 1, &barrier, 0, nullptr);
+      staged.uploadedBytes = staged.bytes;
+      staged.uploadedGeneration = record.generation;
+      staged.uploaded = true;
+      staged.dirty = false;
+    } else if (record.hostVisible && record.mappedPtr != nullptr &&
+               (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
+               pool.isHostAddressable(token)) {
+      std::memcpy(token, staged.bytes.data(), static_cast<size_t>(size));
       staged.uploadedBytes = staged.bytes;
       staged.uploadedGeneration = record.generation;
       staged.uploaded = true;
@@ -6945,7 +6951,12 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
         continue;
       }
       const VkDeviceSize byteSize = static_cast<VkDeviceSize>(staged.bytes.size());
-      if (record.hostVisible && record.mappedPtr != nullptr &&
+#if defined(__ANDROID__)
+      const bool preferInlineUpdate = byteSize > 0 && byteSize <= 65536u && (byteSize & 3u) == 0u;
+#else
+      const bool preferInlineUpdate = false;
+#endif
+      if (!preferInlineUpdate && record.hostVisible && record.mappedPtr != nullptr &&
           (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
           pool.isHostAddressable(staged.operand.specialToken) &&
           handle_->isReplayComplete()) {
