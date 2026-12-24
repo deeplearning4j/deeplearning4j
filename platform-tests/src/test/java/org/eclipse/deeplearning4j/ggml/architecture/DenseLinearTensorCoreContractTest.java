@@ -170,6 +170,50 @@ class DenseLinearTensorCoreContractTest {
     }
 
     @Test
+    @DisplayName("M=1 row-vector dense GEMV fast path (N>=2048, K=5376/6656) matches FP32 reference across HALF & BFLOAT16")
+    void denseRowVecGemv128Parity() {
+        MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
+        int[][] shapes = {{4096, 5376}, {4096, 6656}};
+        for (int[] nk : shapes) {
+            int n = nk[0];
+            int k = nk[1];
+            for (DataType dtype : new DataType[]{DataType.HALF, DataType.BFLOAT16}) {
+                try (INDArray x = Nd4j.randn(dtype, 1, k).muli(0.05f);
+                     INDArray w = Nd4j.randn(dtype, n, k).muli(0.05f);
+                     INDArray expected = x.castTo(DataType.FLOAT).mmul(w.castTo(DataType.FLOAT).transpose())) {
+                    // Same-dtype output (HALF->HALF / BFLOAT16->BFLOAT16)
+                    try (SameDiff sdSame = SameDiff.create()) {
+                        SDVariable vx = sdSame.placeHolder("x", dtype, 1, k);
+                        SDVariable vw = sdSame.var("w", w.dup());
+                        new Mmul(sdSame, vx, vw, transB, Mmul.Arithmetic.LEGACY)
+                                .outputVariable().rename("out");
+                        try (INDArray out = sdSame.outputSingle(Map.of("x", x), "out");
+                             INDArray outF32 = out.castTo(DataType.FLOAT)) {
+                            assertEquals(dtype, out.dataType());
+                            double maxErr = maxAbsDiff(expected, outF32);
+                            double tol = dtype == DataType.BFLOAT16 ? 0.05 : 0.015;
+                            assertTrue(maxErr < tol, dtype + " N=" + n + " K=" + k + " same-out maxErr=" + maxErr);
+                        }
+                    }
+                    // FLOAT output (lm_head: HALF->FLOAT / BFLOAT16->FLOAT)
+                    try (SameDiff sdFloat = SameDiff.create()) {
+                        SDVariable vx = sdFloat.placeHolder("x", dtype, 1, k);
+                        SDVariable vw = sdFloat.var("w", w.dup());
+                        new Mmul(sdFloat, vx, vw, transB, Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                                .outputVariable().rename("out");
+                        try (INDArray out = sdFloat.outputSingle(Map.of("x", x), "out")) {
+                            assertEquals(DataType.FLOAT, out.dataType());
+                            double maxErr = maxAbsDiff(expected, out);
+                            double tol = dtype == DataType.BFLOAT16 ? 0.05 : 0.015;
+                            assertTrue(maxErr < tol, dtype + " N=" + n + " K=" + k + " float-out maxErr=" + maxErr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     @DisplayName("CUDA SM80+ BF16 prefill [2048, 6656] x [19968, 6656]^T runs on Tensor Cores (>=3x faster than SERIAL_FMA)")
     void cudaBf16PrefillTensorCoreSpeedupGate() {
         if (!Nd4j.getBackend().getClass().getSimpleName().toLowerCase().contains("jcublas")) {

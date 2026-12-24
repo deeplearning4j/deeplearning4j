@@ -117,6 +117,89 @@ static constexpr LongType serialTile2DThreads =
 static constexpr LongType serialTile2DSharedElements =
     serialTile2DM * (serialTile2DK + 1) + serialTile2DN * (serialTile2DK + 1);
 
+// Vectorized 128-bit warp-per-row dense GEMV for M=1 decode projections ([1,K] x [N,K]^T -> [1,N]):
+// 4 warps/block (128 threads = 4 output rows/block), 8 FP16/BF16 elements per lane per load (uint4 __ldg),
+// 2x K-unrolled (1 KB in flight per warp) with dual FP32 accumulators. Replaces cuBLAS gemvx blk=16
+// slowpaths on large-N lm_head (HALF/BF16 -> FLOAT) and medium-N decode projections.
+template <typename InT>
+SD_DEVICE SD_INLINE float denseRowVecDot8(const uint4 a, const uint4 b, float acc) {
+#if defined(HAS_FLOAT16)
+  if constexpr (std::is_same<InT, float16>::value) {
+    const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&a.x));
+    const float2 b01 = __half22float2(*reinterpret_cast<const __half2*>(&b.x));
+    acc = fmaf(a01.x, b01.x, acc);
+    acc = fmaf(a01.y, b01.y, acc);
+    const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&a.y));
+    const float2 b23 = __half22float2(*reinterpret_cast<const __half2*>(&b.y));
+    acc = fmaf(a23.x, b23.x, acc);
+    acc = fmaf(a23.y, b23.y, acc);
+    const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&a.z));
+    const float2 b45 = __half22float2(*reinterpret_cast<const __half2*>(&b.z));
+    acc = fmaf(a45.x, b45.x, acc);
+    acc = fmaf(a45.y, b45.y, acc);
+    const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&a.w));
+    const float2 b67 = __half22float2(*reinterpret_cast<const __half2*>(&b.w));
+    acc = fmaf(a67.x, b67.x, acc);
+    acc = fmaf(a67.y, b67.y, acc);
+    return acc;
+  }
+#endif
+#if defined(HAS_BFLOAT16)
+  if constexpr (std::is_same<InT, bfloat16>::value) {
+    acc = fmaf(__uint_as_float((a.x & 0xFFFFu) << 16), __uint_as_float((b.x & 0xFFFFu) << 16), acc);
+    acc = fmaf(__uint_as_float(a.x & 0xFFFF0000u),      __uint_as_float(b.x & 0xFFFF0000u),      acc);
+    acc = fmaf(__uint_as_float((a.y & 0xFFFFu) << 16), __uint_as_float((b.y & 0xFFFFu) << 16), acc);
+    acc = fmaf(__uint_as_float(a.y & 0xFFFF0000u),      __uint_as_float(b.y & 0xFFFF0000u),      acc);
+    acc = fmaf(__uint_as_float((a.z & 0xFFFFu) << 16), __uint_as_float((b.z & 0xFFFFu) << 16), acc);
+    acc = fmaf(__uint_as_float(a.z & 0xFFFF0000u),      __uint_as_float(b.z & 0xFFFF0000u),      acc);
+    acc = fmaf(__uint_as_float((a.w & 0xFFFFu) << 16), __uint_as_float((b.w & 0xFFFFu) << 16), acc);
+    acc = fmaf(__uint_as_float(a.w & 0xFFFF0000u),      __uint_as_float(b.w & 0xFFFF0000u),      acc);
+    return acc;
+  }
+#endif
+  return acc;
+}
+
+template <typename InT, typename OutT>
+SD_KERNEL __launch_bounds__(128, 4) void denseRowVecGemv128Kernel(
+    const InT* __restrict__ a,
+    const InT* __restrict__ b,
+    OutT* __restrict__ c,
+    LongType N,
+    LongType K,
+    LongType lda) {
+  const int warpId = static_cast<int>(threadIdx.x) >> 5;
+  const int laneId = static_cast<int>(threadIdx.x) & 31;
+  const LongType n = static_cast<LongType>(blockIdx.x) * 4 + warpId;
+  if (n >= N) return;
+
+  const uint4* aVec = reinterpret_cast<const uint4*>(a);
+  const uint4* bVec = reinterpret_cast<const uint4*>(b + n * lda);
+  const LongType kVec = K >> 3;
+
+  float acc0 = 0.0f;
+  float acc1 = 0.0f;
+  LongType kv = 0;
+  for (; kv + 64 <= kVec; kv += 64) {
+    const uint4 av0 = __ldg(aVec + kv + laneId);
+    const uint4 bv0 = __ldg(bVec + kv + laneId);
+    const uint4 av1 = __ldg(aVec + kv + 32 + laneId);
+    const uint4 bv1 = __ldg(bVec + kv + 32 + laneId);
+    acc0 = denseRowVecDot8<InT>(av0, bv0, acc0);
+    acc1 = denseRowVecDot8<InT>(av1, bv1, acc1);
+  }
+  for (; kv + laneId < kVec; kv += 32) {
+    const uint4 av = __ldg(aVec + kv + laneId);
+    const uint4 bv = __ldg(bVec + kv + laneId);
+    acc0 = denseRowVecDot8<InT>(av, bv, acc0);
+  }
+
+  const float sum = sd::device::warpReduceSum<float>(acc0 + acc1);
+  if (laneId == 0) {
+    c[n] = static_cast<OutT>(sum);
+  }
+}
+
 using SerialTileLayout = kernelspec::MatmulSerialTileLayout;
 
 static bool serialTileLayout(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty,
@@ -3545,7 +3628,57 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      const int ldbFast = K;
      const int ldcFast = N;
 
-     if (typeDouble) {
+     const bool alignedRowVec16 =
+         ((reinterpret_cast<uintptr_t>(pA->specialBuffer()) & 15u) == 0) &&
+         ((reinterpret_cast<uintptr_t>(pB->specialBuffer()) & 15u) == 0);
+     const bool useDenseGemv128 =
+         bColFast && alpha == 1.0 && beta == 0.0 && alignedRowVec16 &&
+         K >= 256 && (K & 7) == 0 && (ldaFast & 7) == 0 && N >= 2048 &&
+         (typeHalfFloat || typeBfloatFloat || ((typeHalf || typeBfloat) && N <= 8192));
+
+     if (useDenseGemv128) {
+       cudaStream_t gemvStream = *stream;
+       if (DebugHelper::currentCaptureStream() != nullptr) {
+         gemvStream = DebugHelper::currentCaptureStream();
+       } else if (tl_cublasGapStreamReady) {
+         cublasGetStream_v2(*handle, &gemvStream);
+       }
+       const dim3 gemvGrid(static_cast<unsigned int>((N + 3) / 4), 1, 1);
+       const dim3 gemvBlock(128, 1, 1);
+#if defined(HAS_FLOAT16)
+       if (typeHalfFloat) {
+         denseRowVecGemv128Kernel<float16, float><<<gemvGrid, gemvBlock, 0, gemvStream>>>(
+             static_cast<const float16*>(pA->specialBuffer()),
+             static_cast<const float16*>(pB->specialBuffer()),
+             static_cast<float*>(pC->specialBuffer()),
+             N, K, ldaFast);
+       } else if (typeHalf) {
+         denseRowVecGemv128Kernel<float16, float16><<<gemvGrid, gemvBlock, 0, gemvStream>>>(
+             static_cast<const float16*>(pA->specialBuffer()),
+             static_cast<const float16*>(pB->specialBuffer()),
+             static_cast<float16*>(pC->specialBuffer()),
+             N, K, ldaFast);
+       } else
+#endif
+#if defined(HAS_BFLOAT16)
+       if (typeBfloatFloat) {
+         denseRowVecGemv128Kernel<bfloat16, float><<<gemvGrid, gemvBlock, 0, gemvStream>>>(
+             static_cast<const bfloat16*>(pA->specialBuffer()),
+             static_cast<const bfloat16*>(pB->specialBuffer()),
+             static_cast<float*>(pC->specialBuffer()),
+             N, K, ldaFast);
+       } else if (typeBfloat) {
+         denseRowVecGemv128Kernel<bfloat16, bfloat16><<<gemvGrid, gemvBlock, 0, gemvStream>>>(
+             static_cast<const bfloat16*>(pA->specialBuffer()),
+             static_cast<const bfloat16*>(pB->specialBuffer()),
+             static_cast<bfloat16*>(pC->specialBuffer()),
+             N, K, ldaFast);
+       } else
+#endif
+       {
+         status = CUBLAS_STATUS_NOT_SUPPORTED;
+       }
+     } else if (typeDouble) {
        getCublasScalars()->alphaD = alpha;
        getCublasScalars()->betaD  = beta;
        status = cublasGemmEx(*handle, opBFast, CUBLAS_OP_N, N, 1, K, &getCublasScalars()->alphaD,

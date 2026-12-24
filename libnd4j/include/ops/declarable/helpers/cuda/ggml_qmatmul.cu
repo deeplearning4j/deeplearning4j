@@ -450,7 +450,7 @@ SD_KERNEL static void ggmlQMatMulQ4KKernel(
 // continuous batching M=2..15). Each lane processes 8 elements per 256-element Q4_K super-block
 // (4 low nibbles in sub-block 2*pairIdx and 4 high nibbles in sub-block 2*pairIdx+1).
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL static void ggmlQMatMulQ4KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 4) static void ggmlQMatMulQ4KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -477,6 +477,85 @@ SD_KERNEL static void ggmlQMatMulQ4KWarpKernel(
     const uint8_t* wRow = wBytes + n * numBlocks * 144;
     const bool alignedBlock = ((reinterpret_cast<uintptr_t>(wBytes) & 15u) == 0);
     const bool alignedAct   = ((reinterpret_cast<uintptr_t>(act) & 15u) == 0);
+
+    // M == 1 decode fast path: hoist alignment checks outside the K loop and unroll 2x across
+    // super-blocks so two 144B blocks (288B) are in flight per warp to hide LPDDR5X/HBM latency.
+    if constexpr (BM == 1) {
+        if (M == 1 && blockIdx.y == 0 && alignedBlock && alignedAct) {
+            AccT acc0 = static_cast<AccT>(0);
+            AccT acc1 = static_cast<AccT>(0);
+            long long b = 0;
+            for (; b + 1 < numBlocks; b += 2) {
+                const uint8_t* blk0 = wRow + b * 144;
+                const uint8_t* blk1 = blk0 + 144;
+                AccT dSc0_0, dMin0_0, dSc1_0, dMin1_0;
+                AccT dSc0_1, dMin0_1, dSc1_1, dMin1_1;
+                uint32_t q4_0, q4_1;
+                qmmLoadQ4KHeaderAndQs<AccT>(blk0, true, pairIdx, s0, s1, qsOff,
+                                            dSc0_0, dMin0_0, dSc1_0, dMin1_0, q4_0);
+                qmmLoadQ4KHeaderAndQs<AccT>(blk1, true, pairIdx, s0, s1, qsOff,
+                                            dSc0_1, dMin0_1, dSc1_1, dMin1_1, q4_1);
+
+                const long long kBase0 = b * 256;
+                AccT a0, a1, a2, a3, b0, b1, b2, b3;
+                qmmLoad4<ActT, AccT>(act + kBase0 + elem0, true, a0, a1, a2, a3);
+                qmmLoad4<ActT, AccT>(act + kBase0 + elem1, true, b0, b1, b2, b3);
+                const AccT dot0_0 = a0 * static_cast<AccT>(q4_0 & 0x0Fu)
+                                  + a1 * static_cast<AccT>((q4_0 >> 8) & 0x0Fu)
+                                  + a2 * static_cast<AccT>((q4_0 >> 16) & 0x0Fu)
+                                  + a3 * static_cast<AccT>((q4_0 >> 24) & 0x0Fu);
+                const AccT sum0_0 = a0 + a1 + a2 + a3;
+                const AccT dot1_0 = b0 * static_cast<AccT>((q4_0 >> 4) & 0x0Fu)
+                                  + b1 * static_cast<AccT>((q4_0 >> 12) & 0x0Fu)
+                                  + b2 * static_cast<AccT>((q4_0 >> 20) & 0x0Fu)
+                                  + b3 * static_cast<AccT>(q4_0 >> 28);
+                const AccT sum1_0 = b0 + b1 + b2 + b3;
+                acc0 += (dSc0_0 * dot0_0 - dMin0_0 * sum0_0) + (dSc1_0 * dot1_0 - dMin1_0 * sum1_0);
+
+                const long long kBase1 = kBase0 + 256;
+                qmmLoad4<ActT, AccT>(act + kBase1 + elem0, true, a0, a1, a2, a3);
+                qmmLoad4<ActT, AccT>(act + kBase1 + elem1, true, b0, b1, b2, b3);
+                const AccT dot0_1 = a0 * static_cast<AccT>(q4_1 & 0x0Fu)
+                                  + a1 * static_cast<AccT>((q4_1 >> 8) & 0x0Fu)
+                                  + a2 * static_cast<AccT>((q4_1 >> 16) & 0x0Fu)
+                                  + a3 * static_cast<AccT>((q4_1 >> 24) & 0x0Fu);
+                const AccT sum0_1 = a0 + a1 + a2 + a3;
+                const AccT dot1_1 = b0 * static_cast<AccT>((q4_1 >> 4) & 0x0Fu)
+                                  + b1 * static_cast<AccT>((q4_1 >> 12) & 0x0Fu)
+                                  + b2 * static_cast<AccT>((q4_1 >> 20) & 0x0Fu)
+                                  + b3 * static_cast<AccT>(q4_1 >> 28);
+                const AccT sum1_1 = b0 + b1 + b2 + b3;
+                acc1 += (dSc0_1 * dot0_1 - dMin0_1 * sum0_1) + (dSc1_1 * dot1_1 - dMin1_1 * sum1_1);
+            }
+            if (b < numBlocks) {
+                const uint8_t* blk = wRow + b * 144;
+                AccT dSc0, dMin0, dSc1, dMin1;
+                uint32_t q4;
+                qmmLoadQ4KHeaderAndQs<AccT>(blk, true, pairIdx, s0, s1, qsOff,
+                                            dSc0, dMin0, dSc1, dMin1, q4);
+                const long long kBase = b * 256;
+                AccT a0, a1, a2, a3, b0, b1, b2, b3;
+                qmmLoad4<ActT, AccT>(act + kBase + elem0, true, a0, a1, a2, a3);
+                qmmLoad4<ActT, AccT>(act + kBase + elem1, true, b0, b1, b2, b3);
+                const AccT dot0 = a0 * static_cast<AccT>(q4 & 0x0Fu)
+                                + a1 * static_cast<AccT>((q4 >> 8) & 0x0Fu)
+                                + a2 * static_cast<AccT>((q4 >> 16) & 0x0Fu)
+                                + a3 * static_cast<AccT>((q4 >> 24) & 0x0Fu);
+                const AccT sum0 = a0 + a1 + a2 + a3;
+                const AccT dot1 = b0 * static_cast<AccT>((q4 >> 4) & 0x0Fu)
+                                + b1 * static_cast<AccT>((q4 >> 12) & 0x0Fu)
+                                + b2 * static_cast<AccT>((q4 >> 20) & 0x0Fu)
+                                + b3 * static_cast<AccT>(q4 >> 28);
+                const AccT sum1 = b0 + b1 + b2 + b3;
+                acc0 += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+            }
+            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
+            if (laneId == 0) {
+                out[n] = static_cast<OutT>(sum);
+            }
+            return;
+        }
+    }
 
     for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
          mBase < M;
@@ -793,8 +872,72 @@ SD_KERNEL static void ggmlQMatMulQ6KKernel(
 //   256 elements / 210-byte super-block: ql[128], qh[64], scales[16] (int8), d (fp16 at 208).
 // Streams packed weights ONCE per BM activation rows (2x-4x VRAM bandwidth reduction for
 // continuous batching M=2..15).
+// Coalesced Q6_K tail (scales[16] + d[2] = 18 bytes at offset 192, always 2-byte aligned when
+// wBytes is 2-byte aligned since block stride is 210): lanes 0..8 each load one uint16_t via __ldg
+// and broadcast across the warp with __shfl_sync + hardware __half2float for d.
+template <typename AccT>
+SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMeta(
+    const uint8_t* __restrict__ block,
+    bool aligned2,
+    int laneId,
+    int is,
+    AccT& dOut,
+    int (&scH0)[4],
+    int (&scH1)[4])
+{
+    if (aligned2) {
+        const uint16_t* tail16 = reinterpret_cast<const uint16_t*>(block + 192);
+        const unsigned int raw = (laneId < 9) ? static_cast<unsigned int>(__ldg(tail16 + laneId)) : 0u;
+        const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
+        dOut = static_cast<AccT>(__half2float(__ushort_as_half(static_cast<unsigned short>(dBits))));
+        const int shift = is * 8;
+        const unsigned int p0 = __shfl_sync(0xFFFFFFFFu, raw, 0);
+        const unsigned int p1 = __shfl_sync(0xFFFFFFFFu, raw, 1);
+        const unsigned int p2 = __shfl_sync(0xFFFFFFFFu, raw, 2);
+        const unsigned int p3 = __shfl_sync(0xFFFFFFFFu, raw, 3);
+        const unsigned int p4 = __shfl_sync(0xFFFFFFFFu, raw, 4);
+        const unsigned int p5 = __shfl_sync(0xFFFFFFFFu, raw, 5);
+        const unsigned int p6 = __shfl_sync(0xFFFFFFFFu, raw, 6);
+        const unsigned int p7 = __shfl_sync(0xFFFFFFFFu, raw, 7);
+        scH0[0] = static_cast<int>(static_cast<int8_t>((p0 >> shift) & 0xFFu));
+        scH0[1] = static_cast<int>(static_cast<int8_t>((p1 >> shift) & 0xFFu));
+        scH0[2] = static_cast<int>(static_cast<int8_t>((p2 >> shift) & 0xFFu));
+        scH0[3] = static_cast<int>(static_cast<int8_t>((p3 >> shift) & 0xFFu));
+        scH1[0] = static_cast<int>(static_cast<int8_t>((p4 >> shift) & 0xFFu));
+        scH1[1] = static_cast<int>(static_cast<int8_t>((p5 >> shift) & 0xFFu));
+        scH1[2] = static_cast<int>(static_cast<int8_t>((p6 >> shift) & 0xFFu));
+        scH1[3] = static_cast<int>(static_cast<int8_t>((p7 >> shift) & 0xFFu));
+    } else {
+        kernelspec::ggml::ScalarAccess access{block};
+        dOut = static_cast<AccT>(static_cast<float>(access.half(208)));
+        scH0[0] = static_cast<int>(static_cast<int8_t>(__ldg(block + 192 + is)));
+        scH0[1] = static_cast<int>(static_cast<int8_t>(__ldg(block + 194 + is)));
+        scH0[2] = static_cast<int>(static_cast<int8_t>(__ldg(block + 196 + is)));
+        scH0[3] = static_cast<int>(static_cast<int8_t>(__ldg(block + 198 + is)));
+        scH1[0] = static_cast<int>(static_cast<int8_t>(__ldg(block + 200 + is)));
+        scH1[1] = static_cast<int>(static_cast<int8_t>(__ldg(block + 202 + is)));
+        scH1[2] = static_cast<int>(static_cast<int8_t>(__ldg(block + 204 + is)));
+        scH1[3] = static_cast<int>(static_cast<int8_t>(__ldg(block + 206 + is)));
+    }
+}
+
+template <typename ActT, typename AccT>
+SD_DEVICE SD_INLINE AccT qmmLoadAct1(const ActT* __restrict__ ptr) {
+    if constexpr (std::is_same<ActT, float>::value) {
+        return static_cast<AccT>(__ldg(ptr));
+    } else if constexpr (std::is_same<ActT, float16>::value) {
+        const unsigned short bits = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__half2float(__ushort_as_half(bits)));
+    } else if constexpr (std::is_same<ActT, bfloat16>::value) {
+        const unsigned short bits = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__uint_as_float(static_cast<unsigned int>(bits) << 16));
+    } else {
+        return static_cast<AccT>(*ptr);
+    }
+}
+
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 4) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -812,6 +955,96 @@ SD_KERNEL static void ggmlQMatMulQ6KWarpKernel(
 
     const int is = laneId >> 4;  // 0 for lanes 0..15, 1 for lanes 16..31
     const uint8_t* wRow = wBytes + n * numBlocks * 210;
+    const bool aligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0);
+
+    // M == 1 decode fast path: coalesced uint16_t scales+d via warp shuffle, hardware __half2float,
+    // __ldg on every byte/activation, and 2x K-block unroll (420B in flight per warp).
+    if constexpr (BM == 1) {
+        if (M == 1 && blockIdx.y == 0 && aligned2) {
+            AccT acc0 = static_cast<AccT>(0);
+            AccT acc1 = static_cast<AccT>(0);
+            long long b = 0;
+            for (; b + 1 < numBlocks; b += 2) {
+                const uint8_t* blk0 = wRow + b * 210;
+                const uint8_t* blk1 = blk0 + 210;
+
+                AccT d0, d1;
+                int sc0_h0[4], sc0_h1[4], sc1_h0[4], sc1_h1[4];
+                qmmLoadQ6KBlockMeta<AccT>(blk0, true, laneId, is, d0, sc0_h0, sc0_h1);
+                qmmLoadQ6KBlockMeta<AccT>(blk1, true, laneId, is, d1, sc1_h0, sc1_h1);
+
+                // Prefetch block 0 + block 1 quantized bytes before FP math to hide LPDDR5X latency.
+                const uint8_t ql0_0a = __ldg(blk0 + laneId);
+                const uint8_t ql0_1a = __ldg(blk0 + 32 + laneId);
+                const uint8_t qh0_a  = __ldg(blk0 + 128 + laneId);
+                const uint8_t ql0_0b = __ldg(blk0 + 64 + laneId);
+                const uint8_t ql0_1b = __ldg(blk0 + 96 + laneId);
+                const uint8_t qh0_b  = __ldg(blk0 + 160 + laneId);
+
+                const uint8_t ql1_0a = __ldg(blk1 + laneId);
+                const uint8_t ql1_1a = __ldg(blk1 + 32 + laneId);
+                const uint8_t qh1_a  = __ldg(blk1 + 128 + laneId);
+                const uint8_t ql1_0b = __ldg(blk1 + 64 + laneId);
+                const uint8_t ql1_1b = __ldg(blk1 + 96 + laneId);
+                const uint8_t qh1_b  = __ldg(blk1 + 160 + laneId);
+
+                const long long h0a = b * 256 + laneId;
+                const long long h0b = h0a + 128;
+                AccT bs0 =
+                    static_cast<AccT>(sc0_h0[0] * ((static_cast<int>(ql0_0a & 0xF) | (static_cast<int>(qh0_a & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0a) +
+                    static_cast<AccT>(sc0_h0[1] * ((static_cast<int>(ql0_1a & 0xF) | (static_cast<int>((qh0_a >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0a + 32) +
+                    static_cast<AccT>(sc0_h0[2] * ((static_cast<int>(ql0_0a >> 4)  | (static_cast<int>((qh0_a >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0a + 64) +
+                    static_cast<AccT>(sc0_h0[3] * ((static_cast<int>(ql0_1a >> 4)  | (static_cast<int>((qh0_a >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0a + 96) +
+                    static_cast<AccT>(sc0_h1[0] * ((static_cast<int>(ql0_0b & 0xF) | (static_cast<int>(qh0_b & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0b) +
+                    static_cast<AccT>(sc0_h1[1] * ((static_cast<int>(ql0_1b & 0xF) | (static_cast<int>((qh0_b >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0b + 32) +
+                    static_cast<AccT>(sc0_h1[2] * ((static_cast<int>(ql0_0b >> 4)  | (static_cast<int>((qh0_b >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0b + 64) +
+                    static_cast<AccT>(sc0_h1[3] * ((static_cast<int>(ql0_1b >> 4)  | (static_cast<int>((qh0_b >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h0b + 96);
+                acc0 += d0 * bs0;
+
+                const long long h1a = h0a + 256;
+                const long long h1b = h1a + 128;
+                AccT bs1 =
+                    static_cast<AccT>(sc1_h0[0] * ((static_cast<int>(ql1_0a & 0xF) | (static_cast<int>(qh1_a & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1a) +
+                    static_cast<AccT>(sc1_h0[1] * ((static_cast<int>(ql1_1a & 0xF) | (static_cast<int>((qh1_a >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1a + 32) +
+                    static_cast<AccT>(sc1_h0[2] * ((static_cast<int>(ql1_0a >> 4)  | (static_cast<int>((qh1_a >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1a + 64) +
+                    static_cast<AccT>(sc1_h0[3] * ((static_cast<int>(ql1_1a >> 4)  | (static_cast<int>((qh1_a >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1a + 96) +
+                    static_cast<AccT>(sc1_h1[0] * ((static_cast<int>(ql1_0b & 0xF) | (static_cast<int>(qh1_b & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1b) +
+                    static_cast<AccT>(sc1_h1[1] * ((static_cast<int>(ql1_1b & 0xF) | (static_cast<int>((qh1_b >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1b + 32) +
+                    static_cast<AccT>(sc1_h1[2] * ((static_cast<int>(ql1_0b >> 4)  | (static_cast<int>((qh1_b >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1b + 64) +
+                    static_cast<AccT>(sc1_h1[3] * ((static_cast<int>(ql1_1b >> 4)  | (static_cast<int>((qh1_b >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + h1b + 96);
+                acc1 += d1 * bs1;
+            }
+            if (b < numBlocks) {
+                const uint8_t* blk = wRow + b * 210;
+                AccT d;
+                int scH0[4], scH1[4];
+                qmmLoadQ6KBlockMeta<AccT>(blk, true, laneId, is, d, scH0, scH1);
+                const uint8_t ql0a = __ldg(blk + laneId);
+                const uint8_t ql1a = __ldg(blk + 32 + laneId);
+                const uint8_t qha  = __ldg(blk + 128 + laneId);
+                const uint8_t ql0b = __ldg(blk + 64 + laneId);
+                const uint8_t ql1b = __ldg(blk + 96 + laneId);
+                const uint8_t qhb  = __ldg(blk + 160 + laneId);
+                const long long ha = b * 256 + laneId;
+                const long long hb = ha + 128;
+                AccT bs =
+                    static_cast<AccT>(scH0[0] * ((static_cast<int>(ql0a & 0xF) | (static_cast<int>(qha & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + ha) +
+                    static_cast<AccT>(scH0[1] * ((static_cast<int>(ql1a & 0xF) | (static_cast<int>((qha >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + ha + 32) +
+                    static_cast<AccT>(scH0[2] * ((static_cast<int>(ql0a >> 4)  | (static_cast<int>((qha >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + ha + 64) +
+                    static_cast<AccT>(scH0[3] * ((static_cast<int>(ql1a >> 4)  | (static_cast<int>((qha >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + ha + 96) +
+                    static_cast<AccT>(scH1[0] * ((static_cast<int>(ql0b & 0xF) | (static_cast<int>(qhb & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + hb) +
+                    static_cast<AccT>(scH1[1] * ((static_cast<int>(ql1b & 0xF) | (static_cast<int>((qhb >> 2) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + hb + 32) +
+                    static_cast<AccT>(scH1[2] * ((static_cast<int>(ql0b >> 4)  | (static_cast<int>((qhb >> 4) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + hb + 64) +
+                    static_cast<AccT>(scH1[3] * ((static_cast<int>(ql1b >> 4)  | (static_cast<int>((qhb >> 6) & 3) << 4)) - 32)) * qmmLoadAct1<ActT, AccT>(act + hb + 96);
+                acc0 += d * bs;
+            }
+            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
+            if (laneId == 0) {
+                out[n] = static_cast<OutT>(sum);
+            }
+            return;
+        }
+    }
 
     for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
          mBase < M;
