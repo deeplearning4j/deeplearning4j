@@ -2354,7 +2354,7 @@ class OneDnnConv1dTapWeightCache {
     const LongType nPanels = (oC + kConv1dDirect4MR - 1) / kConv1dDirect4MR;
     const size_t panelElems = static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR);
     const size_t total = static_cast<size_t>(nPanels) * panelElems;
-    const bool contigRows = (sKw == 1) && (iC == 1 || sIc == kW);
+    const bool contigRows = (kW == 1 || sKw == 1) && (iC == 1 || sIc == kW);
     const LongType flatK = iC * kW;
 #if !defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     const bool hasAvx2 = oneDnnConvCpuHasAvx2Fma();
@@ -2392,7 +2392,7 @@ class OneDnnConv1dTapWeightCache {
             pOut += 4;
           }
 #endif
-        } else if (mr == 4 && sKw == 1) {
+        } else if (mr == 4 && (kW == 1 || sKw == 1)) {
           const float* r0 = src + (ocBase + 0) * sOc;
           const float* r1 = src + (ocBase + 1) * sOc;
           const float* r2 = src + (ocBase + 2) * sOc;
@@ -2899,7 +2899,9 @@ static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float*
                                     LongType cStride, bool accum = false) {
   LongType j = 0;
   if (!accum) {
-    if (kW == 3) {
+    if (kW == 1) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<1, false>(wPanel, inTile + j, inStride, iC, 1, dW, c4, cStride, j);
+    } else if (kW == 3) {
       for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<3, false>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
     } else if (kW == 5) {
       for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<5, false>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
@@ -2937,7 +2939,9 @@ static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float*
       j = tw;
     }
   } else {
-    if (kW == 3) {
+    if (kW == 1) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<1, true>(wPanel, inTile + j, inStride, iC, 1, dW, c4, cStride, j);
+    } else if (kW == 3) {
       for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<3, true>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
     } else if (kW == 5) {
       for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<5, true>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
@@ -3130,7 +3134,9 @@ template <bool Accum>
 static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2FmaDispatch_(
     const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
     LongType dW, float* __restrict c4, LongType cStride, LongType j) {
-  if (kW == 3) {
+  if (kW == 1) {
+    conv1dDirect4x16Avx2Fma_<1, Accum>(wPanel, inAtJ, inStride, iC, 1, dW, c4, cStride, j);
+  } else if (kW == 3) {
     conv1dDirect4x16Avx2Fma_<3, Accum>(wPanel, inAtJ, inStride, iC, 3, dW, c4, cStride, j);
   } else if (kW == 5) {
     conv1dDirect4x16Avx2Fma_<5, Accum>(wPanel, inAtJ, inStride, iC, 5, dW, c4, cStride, j);
@@ -3181,7 +3187,9 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
     LongType dW, LongType tw, float* __restrict c4, LongType cStride, bool accum = false) {
   LongType j = 0;
   if (!accum) {
-    if (kW == 3) {
+    if (kW == 1) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<1, false>(wPanel, inTile + j, inStride, iC, 1, dW, c4, cStride, j);
+    } else if (kW == 3) {
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3, false>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
     } else if (kW == 5) {
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5, false>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
@@ -3221,7 +3229,9 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       j = tw;
     }
   } else {
-    if (kW == 3) {
+    if (kW == 1) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<1, true>(wPanel, inTile + j, inStride, iC, 1, dW, c4, cStride, j);
+    } else if (kW == 3) {
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3, true>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
     } else if (kW == 5) {
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5, true>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
@@ -3629,6 +3639,43 @@ static inline void resolveConv1dWeightAxes(int weightLayout, int& axOc, int& axI
   }
 }
 
+// Wave 131 CPU: Constant-weight dense-NCW pointwise (kW=1, sW=1, dW=1, pW=0) conv1ds eligible for Path 2A's
+// cached-weight, zero-B-pack direct 4x24 AVX2+FMA / 4x16 NEON engine (e.g. Piper Flow [192,445]->[384,445] k=1,
+// Piper Encoder dense k=1, Kokoro [1090/514,63]->[1024,63] k=1). Keeps NWC views, small-oC (<16), and dynamic
+// weights on fastSingleThreadSgemmF32.
+static inline bool oneDnnConvPreferDirectPointwiseF32_(NDArray* w, LongType iC, LongType oC, LongType iW, LongType oW,
+                                                       LongType kW, LongType sW, LongType pW, LongType dW,
+                                                       bool xDenseNwcView, bool applyInputLeakyRelu) {
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL && \
+    (defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))))
+  if (applyInputLeakyRelu || xDenseNwcView || kW != 1 || sW != 1 || dW != 1 || pW != 0 || iW != oW) return false;
+  if (iC < 16 || iC > 1280 || oC < 16 || oC > 1024 || oW < 48) return false;
+  const uint64_t macs = static_cast<uint64_t>(oC) * static_cast<uint64_t>(iC) * static_cast<uint64_t>(oW);
+  if (macs < 262144ULL) return false;
+#if !defined(__aarch64__)
+  if (!oneDnnConvCpuHasAvx2Fma()) return false;
+#endif
+  const DataBuffer* wBuf = w->dataBuffer();
+  const bool wIsConst =
+      (wBuf != nullptr &&
+       (wBuf->isConstant || sd::graph::isSealedFrozenConstantBuffer(wBuf, wBuf->contentGeneration())));
+  return wIsConst && oneDnnConvIsDenseContiguousOrPermuted(w);
+#else
+  (void)w;
+  (void)iC;
+  (void)oC;
+  (void)iW;
+  (void)oW;
+  (void)kW;
+  (void)sW;
+  (void)pW;
+  (void)dW;
+  (void)xDenseNwcView;
+  (void)applyInputLeakyRelu;
+  return false;
+#endif
+}
+
 bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                             LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
                                             int weightLayout, bool applyLeakyRelu = false, float leakyAlpha = 0.0f,
@@ -3677,6 +3724,9 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
   if ((!xDenseNcw && !xDenseNwcView) || w->hasPaddedBuffer() || !oneDnnConvIsDenseC(z)) return false;
   if (bias != nullptr && !oneDnnConvIsDenseC(bias)) return false;
   if (x->buffer() == z->buffer()) return false;
+  if (oneDnnConvPreferDirectPointwiseF32_(w, iC, oC, iW, oW, kW, sW, pW, dW, xDenseNwcView, false)) {
+    return false;  // Hand off to Path 2A zero-B-pack cached-weight direct 4x24 AVX2 / 4x16 NEON.
+  }
   const char transB = xDenseNwcView ? 'T' : 'N';
   const dnnl_dim_t ldb = static_cast<dnnl_dim_t>(xDenseNwcView ? iC : iW);
   const LongType inColStep = xDenseNwcView ? iC : 1;
@@ -3963,7 +4013,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   if (x->rankOf() != 3 || z->rankOf() != 3 || w->rankOf() != 3) return false;
   const LongType iW = x->sizeAt(2);
   const LongType oW = z->sizeAt(2);
-  if (sW < 1 || kW < 2 || kW > 15 || dW < 1 || pW < 0 || iW < 1 || oW < 8) return false;
+  if (sW < 1 || kW < 1 || kW > 15 || dW < 1 || pW < 0 || iW < 1 || oW < 8) return false;
   if (x->dataType() != DataType::FLOAT32 || w->dataType() != DataType::FLOAT32 || z->dataType() != DataType::FLOAT32) {
     return false;
   }
@@ -4060,17 +4110,20 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 #else
   const bool preferDirectMediumConv1d = false;
 #endif
+  const bool preferDirectPointwiseConv1d =
+      oneDnnConvPreferDirectPointwiseF32_(w, iC, oC, iW, oW, kW, sW, pW, dW, xDenseNwcView, applyInputLeakyRelu);
+  if (kW == 1 && !preferDirectPointwiseConv1d) return false;
   const bool preferZeroPackChannelParallel =
-      !applyInputLeakyRelu && !preferDirectMediumConv1d &&
+      !applyInputLeakyRelu && !preferDirectMediumConv1d && !preferDirectPointwiseConv1d &&
       (stridedIm2ColPath ||
        ((sW == 1) && isContigOcIcKw && oW <= 1024 && oC >= 64 && macs >= 262144ULL &&
         im2colBytes <= 4ULL * 1024ULL * 1024ULL &&
         (xDenseNwcView || oW < 512 || oW < static_cast<LongType>(maxThreads) * 64)));
   const bool widePath =
-      preferDirectMediumConv1d ||
+      preferDirectPointwiseConv1d || preferDirectMediumConv1d ||
       (sW == 1 && !xDenseNwcView && !preferZeroPackChannelParallel && oW >= 512 && iC <= 512 && oC <= 512);
   const bool channelParallelPath =
-      !applyInputLeakyRelu &&
+      !applyInputLeakyRelu && (kW > 1) &&
       (preferZeroPackChannelParallel ||
        (sW == 1 && !xDenseNwcView && !widePath && oW <= 1024 && oC >= 64 && macs >= 262144ULL));
   if (!widePath && !channelParallelPath) return false;
@@ -4478,8 +4531,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
   const bool directSmallShape = (iC <= 64 && oC <= 64 && oW >= 2048);
   const bool directMediumShape =
       (llcBytesDirect > 2ULL * 1024ULL * 1024ULL) && (iC <= 256 && oC <= 256 && oW >= 1024);
-  if ((directSmallShape || directMediumShape || preferDirectMediumConv1d) && kW >= 3 && kW <= 15 && oC >= 16 &&
-      iC >= 16 &&
+  if ((directSmallShape || directMediumShape || preferDirectMediumConv1d || preferDirectPointwiseConv1d) &&
+      (kW == 1 || (kW >= 3 && kW <= 15)) && oC >= 16 && iC >= 16 &&
 #if !defined(__aarch64__)
       oneDnnConvCpuHasAvx2Fma() &&
 #endif
@@ -4560,6 +4613,12 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         nOcTiles = bestOc;
         nWTiles = bestW;
       }
+    } else if (oW < static_cast<LongType>(maxThreads) * 64 && maxThreads >= 2 && nPanels >= 4) {
+      // Wave 131 CPU (ARM64 Pi 4B small-LLC): when oW < maxThreads * 64 (e.g. Kokoro oW=63/126),
+      // split across oC panels so all cores stay saturated instead of collapsing to nWTiles=1.
+      const int maxOcByPanels = std::min(maxThreads, static_cast<int>(nPanels / 4));
+      const int maxOcByThreads = std::max(1, maxThreads / std::max(1, nWTiles));
+      nOcTiles = std::max(1, std::min(maxOcByPanels, maxOcByThreads));
     }
     const int totalTasks = nOcTiles * nWTiles;
     const LongType maxPanelsPerTask = (nPanels + nOcTiles - 1) / nOcTiles;
@@ -4731,25 +4790,68 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           };
 
+          // Wave 131 v2 CPU: For kW=1 (pW=0, dW=1, iW==oW, no input LeakyReLU) on non-power-of-2 widths <= 512
+          // (e.g. Piper Flow oW=445..459, Kokoro Decoder oW=63/126), read inBatch directly with ZERO inTile memcpy
+          // whenever (bw & kDirectSafeMask) == 0 (100% of interior tiles, since kFineWUnit is 8 on AVX2 / 4 on NEON).
+          // Only a final non-multiple-of-8/4 remainder strip copies <= 23 floats/channel for padded-tail bounds safety.
+          const bool zeroCopyDirectIn =
+              (kW == 1) && (pW == 0) && (dW == 1) && !applyInputLeakyRelu && (iW == oW) &&
+              ((iW & 63) != 0) && (iW <= 512);
+#if defined(__aarch64__)
+          constexpr LongType kDirectSafeMask = 3;
+#else
+          constexpr LongType kDirectSafeMask = 7;
+#endif
+          auto fillTailStrip = [&](LongType icStart, LongType icLen, LongType colOff, LongType bw,
+                                   LongType& outStride) -> const float* {
+            const LongType padTail = bw + kExtraTailZeros;
+            LongType tStride = (padTail + 15) & ~static_cast<LongType>(15);
+            if ((tStride & 31) == 0) tStride += 16;
+            const size_t tailNeed = static_cast<size_t>(icLen) * static_cast<size_t>(tStride);
+            if (s_inTile.size() < tailNeed) s_inTile.resize(tailNeed);
+            float* dst = s_inTile.data();
+            const size_t copyBytes = static_cast<size_t>(bw) * sizeof(float);
+            for (LongType ic = 0; ic < icLen; ++ic) {
+              float* dstRow = dst + ic * tStride;
+              std::memcpy(dstRow, inBatch + (icStart + ic) * iW + colOff, copyBytes);
+              std::memset(dstRow + bw, 0, extraTailBytes);
+            }
+            outStride = tStride;
+            return dst;
+          };
+
           if (!multiPassIc) {
-            const size_t inNeed = static_cast<size_t>(iC) * static_cast<size_t>(tileStride);
-            if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
-            float* inTile = s_inTile.data();
-            fillInTile(inTile, 0, iC);
+            float* inTile = nullptr;
+            if (!zeroCopyDirectIn) {
+              const size_t inNeed = static_cast<size_t>(iC) * static_cast<size_t>(tileStride);
+              if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
+              inTile = s_inTile.data();
+              fillInTile(inTile, 0, iC);
+            }
 
             // Wave 103 + Wave 106 CPU: j-outer, p-inner blocking with L1D-aware jBlock keeps
             // inTile[:, j0..j0+jBlock+maxSpan] 100% L1D-resident across all 8-16 output panels
             // even on high-dilation k=7,d=12 (maxSpan=72) while wPanel streams from L2.
             for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
               const LongType bw = std::min<LongType>(jBlock, tw - j0);
+              const float* inPtr = nullptr;
+              LongType inRowStride = tileStride;
+              if (!zeroCopyDirectIn) {
+                inPtr = inTile + j0;
+              } else if ((bw & kDirectSafeMask) == 0) {
+                inPtr = inBatch + (t0 + j0);
+                inRowStride = iW;
+              } else {
+                inPtr = fillTailStrip(0, iC, t0 + j0, bw, inRowStride);
+              }
               for (LongType p = pBegin; p < pEnd; ++p) {
                 const LongType ocBase = p * kConv1dDirect4MR;
                 const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
 #if defined(__aarch64__)
-                conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
+                conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inPtr, inRowStride, iC,
                                         kW, dW, bw, c4, bw, false);
 #else
-                conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
+                conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inPtr, inRowStride, iC,
                                            kW, dW, bw, c4, bw, false);
 #endif
                 conv1dEpilogueTileDispatchF32_(c4, bw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0 + j0, bw,
@@ -4761,9 +4863,12 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             // Wave 123 CPU: ic-outer, j-middle, p-inner L1D/L2-blocked direct multi-tap conv1d.
             // Keeps W_block (<= 224 KB) + inTile(icBlock) + cSub(ocPerTask, tw) 100% L2-resident
             // and X_strip(icBlock, jBlock+maxSpan) <= 24 KB L1D-resident across all output panels.
-            const size_t inNeed = static_cast<size_t>(icBlock) * static_cast<size_t>(tileStride);
-            if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
-            float* inTile = s_inTile.data();
+            float* inTile = nullptr;
+            if (!zeroCopyDirectIn) {
+              const size_t inNeed = static_cast<size_t>(icBlock) * static_cast<size_t>(tileStride);
+              if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
+              inTile = s_inTile.data();
+            }
             const size_t cSubNeed = static_cast<size_t>(pCount) * 4u * static_cast<size_t>(tw);
             if (s_cSub.size() < cSubNeed) s_cSub.resize(cSubNeed);
             float* cSubBase = s_cSub.data();
@@ -4773,18 +4878,30 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
               const LongType icLen = std::min<LongType>(icBlock, iC - ic0);
               const bool accum = (ic0 > 0);
               const bool lastIc = (ic0 + icLen >= iC);
-              fillInTile(inTile, ic0, icLen);
+              if (!zeroCopyDirectIn) {
+                fillInTile(inTile, ic0, icLen);
+              }
               const size_t wIcOff = static_cast<size_t>(ic0) * kPanelStep;
 
               for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
                 const LongType bw = std::min<LongType>(jBlock, tw - j0);
+                const float* inPtr = nullptr;
+                LongType inRowStride = tileStride;
+                if (!zeroCopyDirectIn) {
+                  inPtr = inTile + j0;
+                } else if ((bw & kDirectSafeMask) == 0) {
+                  inPtr = inBatch + ic0 * iW + (t0 + j0);
+                  inRowStride = iW;
+                } else {
+                  inPtr = fillTailStrip(ic0, icLen, t0 + j0, bw, inRowStride);
+                }
                 for (LongType p = pBegin; p < pEnd; ++p) {
                   float* cPanel = cSubBase + static_cast<size_t>(p - pBegin) * (4u * static_cast<size_t>(tw)) + j0;
                   const float* wpBlock = wMicroPtr + static_cast<size_t>(p) * panelElems + wIcOff;
 #if defined(__aarch64__)
-                  conv1dDirectTile4xNeon_(wpBlock, inTile + j0, tileStride, icLen, kW, dW, bw, cPanel, tw, accum);
+                  conv1dDirectTile4xNeon_(wpBlock, inPtr, inRowStride, icLen, kW, dW, bw, cPanel, tw, accum);
 #else
-                  conv1dDirectTile4xAvx2Fma_(wpBlock, inTile + j0, tileStride, icLen, kW, dW, bw, cPanel, tw, accum);
+                  conv1dDirectTile4xAvx2Fma_(wpBlock, inPtr, inRowStride, icLen, kW, dW, bw, cPanel, tw, accum);
 #endif
                   if (lastIc) {
                     const LongType ocBase = p * kConv1dDirect4MR;
@@ -6317,9 +6434,11 @@ bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray*
                                                int postScaleMode, float postScaleVal) {
   if (kW == 1) {
     if (applyInputLeakyRelu) return false;
-    return tryRunOneDnnFast1dConvPointwiseF32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
-                                                  applyLeakyRelu, leakyReluAlpha, postScaleMode, postScaleVal,
-                                                  residual2, residual3);
+    if (tryRunOneDnnFast1dConvPointwiseF32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
+                                               applyLeakyRelu, leakyReluAlpha, postScaleMode, postScaleVal,
+                                               residual2, residual3)) {
+      return true;
+    }
   }
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   return tryRunOneDnnFast1dConvS1F32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
