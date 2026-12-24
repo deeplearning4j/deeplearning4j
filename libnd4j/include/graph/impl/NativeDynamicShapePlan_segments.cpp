@@ -5730,7 +5730,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           }
         }
       } else if (c0 == 's' && slot.ident.opName == "squeeze" &&
-                 !in0->hasPaddedBuffer() && in0->rankOf() >= 1 && in0->lengthOf() > 1) {
+                 !in0->hasPaddedBuffer() && in0->rankOf() >= 1 && in0->lengthOf() >= 1) {
         const int inRank = in0->rankOf();
         uint32_t dropMask = 0;
         bool axesOk = true;
@@ -5738,7 +5738,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           for (int k = 0; k < slot.args.numIArgs; ++k) {
             LongType a = slot.args.iArgs[k];
             if (a < 0) a += inRank;
-            if (a < 0 || a >= inRank) { axesOk = false; break; }
+            if (a < 0 || a >= inRank || in0->sizeAt(static_cast<int>(a)) != 1) { axesOk = false; break; }
             dropMask |= (1u << a);
           }
         } else if (slot.wiring.numInputs >= 2) {
@@ -5750,7 +5750,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             for (int k = 0; k < nAx; ++k) {
               LongType a = axStack[k];
               if (a < 0) a += inRank;
-              if (a < 0 || a >= inRank) { axesOk = false; break; }
+              if (a < 0 || a >= inRank || in0->sizeAt(static_cast<int>(a)) != 1) { axesOk = false; break; }
               dropMask |= (1u << a);
             }
           }
@@ -5769,9 +5769,9 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             outStrides[outRank] = in0->strideAt(d);
             ++outRank;
           }
-          if (outRank >= 1) {
-            bool outIsDenseC = (in0->ordering() == 'c');
-            if (outIsDenseC) {
+          if (outRank >= 0) {
+            bool outIsDenseC = (outRank == 0) || (in0->ordering() == 'c');
+            if (outIsDenseC && outRank > 0) {
               LongType expected = 1;
               for (int d = outRank - 1; d >= 0; --d) {
                 if (outDims[d] > 1 && outStrides[d] != expected) {
@@ -8155,27 +8155,46 @@ static bool tryExecuteCpuInlineSplitSlot(
       }
     }
   } else if (outer == 1) {
-    if (totalBytes >= 262144u) {
-      for (int e = 0; e < numSplits; ++e) {
-        const size_t cb = chunkBytes[e];
-        const uint8_t* sPtr = srcBase + chunkOffs[e];
-        uint8_t* dPtr = dstPtrs[e];
-        if (cb >= 262144u) {
-          const int maxW = std::min(std::max(1, sd::detail::cpuWideSpinPoolMaxThreads()),
-                                    std::max(1, Environment::getInstance().maxMasterThreads()));
-          const int nTasks = std::min(maxW, static_cast<int>(cb / 65536u));
-          if (nTasks > 1) {
-            struct CopyCtx { const uint8_t* s; uint8_t* d; size_t cb; int nTasks; } ctx{sPtr, dPtr, cb, nTasks};
-            auto fn = [](int tid, void* raw) {
-              const auto* c = static_cast<const CopyCtx*>(raw);
-              const size_t b0 = (c->cb * static_cast<size_t>(tid)) / static_cast<size_t>(c->nTasks);
-              const size_t b1 = (c->cb * static_cast<size_t>(tid + 1)) / static_cast<size_t>(c->nTasks);
-              if (b1 > b0) std::memcpy(c->d + b0, c->s + b0, b1 - b0);
-            };
-            if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) continue;
+    if (totalBytes >= 131072u) {
+      const bool useWide = (totalBytes > 1048576u);
+      const int maxPoolW = useWide ? sd::detail::cpuWideSpinPoolMaxThreads()
+                                   : sd::detail::cpuDecodeSpinPoolMaxThreads();
+      const int maxW = std::min(std::max(1, maxPoolW),
+                                std::max(1, Environment::getInstance().maxMasterThreads()));
+      const int nTasks = std::min(maxW, static_cast<int>(totalBytes / 65536u));
+      bool ranPar = false;
+      if (nTasks > 1) {
+        struct FlatSplitCtx {
+          const uint8_t* srcBase;
+          uint8_t* const* dstPtrs;
+          const size_t* chunkOffs;
+          const size_t* chunkBytes;
+          int numSplits;
+          size_t totalBytes;
+          int nTasks;
+        } ctx{srcBase, dstPtrs, chunkOffs, chunkBytes, numSplits, totalBytes, nTasks};
+        auto fn = [](int tid, void* raw) {
+          const auto* c = static_cast<const FlatSplitCtx*>(raw);
+          const size_t t0 = (c->totalBytes * static_cast<size_t>(tid)) / static_cast<size_t>(c->nTasks);
+          const size_t t1 = (c->totalBytes * static_cast<size_t>(tid + 1)) / static_cast<size_t>(c->nTasks);
+          if (t1 <= t0) return;
+          for (int e = 0; e < c->numSplits; ++e) {
+            const size_t cStart = c->chunkOffs[e];
+            const size_t cEnd = cStart + c->chunkBytes[e];
+            const size_t lo = std::max(t0, cStart);
+            const size_t hi = std::min(t1, cEnd);
+            if (hi > lo) {
+              std::memcpy(c->dstPtrs[e] + (lo - cStart), c->srcBase + lo, hi - lo);
+            }
           }
+        };
+        ranPar = useWide ? sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)
+                         : sd::detail::tryRunCpuDecodeSpinTasks(nTasks, fn, &ctx);
+      }
+      if (!ranPar) {
+        for (int e = 0; e < numSplits; ++e) {
+          std::memcpy(dstPtrs[e], srcBase + chunkOffs[e], chunkBytes[e]);
         }
-        std::memcpy(dPtr, sPtr, cb);
       }
     } else {
       for (int e = 0; e < numSplits; ++e) {
@@ -14024,7 +14043,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
             (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
              slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy" ||
              slot.ident.opName == "range" || slot.ident.opName == "gather" ||
-             slot.ident.opName == "pad" || slot.ident.opName == "slice");
+             slot.ident.opName == "pad" || slot.ident.opName == "slice" ||
+             slot.ident.opName == "squeeze");
         const bool slotMetaBase =
             allowMetadataBypass && (!slot.hasDynamicOutputSize() || replayDynViewOp || slot.ident.opName == "split_v") &&
             !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
@@ -15974,7 +15994,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
          slot.ident.opName == "reshape" || slot.ident.opName == "reshape_no_copy" ||
          slot.ident.opName == "range" || slot.ident.opName == "gather" ||
-         slot.ident.opName == "pad" || slot.ident.opName == "slice");
+         slot.ident.opName == "pad" || slot.ident.opName == "slice" ||
+         slot.ident.opName == "squeeze");
     const bool cpuInlineMultiEligible =
         (noGraphCompileInline ||
          planLifecycle_.isInFrozenOrReplayState() ||

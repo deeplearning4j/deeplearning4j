@@ -2417,6 +2417,84 @@ static void tritonCpuCopyStridedToDenseF32(NDArray* src, float* dst) {
   }
 }
 
+static void runFastBinaryElemOpF32(const float* a, const float* b, float* z, LongType zLen, FastBinOp op,
+                                   FastBinMode mode, LongType mid, LongType inner) {
+  if (op == FastBinOp::ADD) {
+    runFastBinaryElemTypedF32<FastBinOp::ADD>(a, b, z, zLen, mode, mid, inner);
+  } else if (op == FastBinOp::SUB) {
+    runFastBinaryElemTypedF32<FastBinOp::SUB>(a, b, z, zLen, mode, mid, inner);
+  } else if (op == FastBinOp::MUL) {
+    runFastBinaryElemTypedF32<FastBinOp::MUL>(a, b, z, zLen, mode, mid, inner);
+  } else {
+    runFastBinaryElemTypedF32<FastBinOp::DIV>(a, b, z, zLen, mode, mid, inner);
+  }
+}
+
+// Wave 119 CPU: direct F32 binary op when BOTH same-shape inputs are non-dense strided views
+// (e.g. Piper Duration Predictor spline [256, 10]{strides=[11, 1]} subtract & subtract+divide(2)).
+static void runFastBinaryBothStridedF32(NDArray* aArr, NDArray* bArr, float* zPtr, FastBinOp op) {
+  const int rank = aArr->rankOf();
+  const LongType zLen = aArr->lengthOf();
+  if (zLen <= 0) return;
+  const LongType* dims = shape::shapeOf(aArr->shapeInfo());
+  const LongType* aStrides = shape::stride(aArr->shapeInfo());
+  const LongType* bStrides = shape::stride(bArr->shapeInfo());
+  if (rank >= 1 && aStrides[rank - 1] == 1 && bStrides[rank - 1] == 1) {
+    const auto* aBase = static_cast<const float*>(aArr->bufferWithOffset(0));
+    const auto* bBase = static_cast<const float*>(bArr->bufferWithOffset(0));
+    const LongType lastDim = dims[rank - 1];
+    const LongType numRows = zLen / lastDim;
+    auto applyRow = [&](const float* ap, const float* bp, float* zp) {
+      if (op == FastBinOp::ADD) {
+        for (LongType c = 0; c < lastDim; ++c) zp[c] = ap[c] + bp[c];
+      } else if (op == FastBinOp::SUB) {
+        for (LongType c = 0; c < lastDim; ++c) zp[c] = ap[c] - bp[c];
+      } else if (op == FastBinOp::MUL) {
+        for (LongType c = 0; c < lastDim; ++c) zp[c] = ap[c] * bp[c];
+      } else {
+        for (LongType c = 0; c < lastDim; ++c) zp[c] = ap[c] / bp[c];
+      }
+    };
+    if (rank == 1) {
+      applyRow(aBase, bBase, zPtr);
+      return;
+    }
+    if (rank == 2 || numRows == dims[rank - 2]) {
+      const LongType sA = aStrides[rank - 2];
+      const LongType sB = bStrides[rank - 2];
+      for (LongType r = 0; r < numRows; ++r) {
+        applyRow(aBase + r * sA, bBase + r * sB, zPtr + r * lastDim);
+      }
+      return;
+    }
+    LongType coords[SD_MAX_RANK] = {};
+    for (LongType r = 0; r < numRows; ++r) {
+      LongType aOff = 0, bOff = 0;
+      for (int d = 0; d < rank - 1; ++d) {
+        aOff += coords[d] * aStrides[d];
+        bOff += coords[d] * bStrides[d];
+      }
+      applyRow(aBase + aOff, bBase + bOff, zPtr + r * lastDim);
+      for (int d = rank - 2; d >= 0; --d) {
+        if (++coords[d] < dims[d]) break;
+        coords[d] = 0;
+      }
+    }
+    return;
+  }
+  tritonCpuCopyStridedToDenseF32(aArr, zPtr);
+  if (zLen <= 4096) {
+    float bStack[4096];
+    tritonCpuCopyStridedToDenseF32(bArr, bStack);
+    runFastBinaryElemOpF32(zPtr, bStack, zPtr, zLen, op, FastBinMode::FLAT, 1, zLen);
+  } else {
+    thread_local std::vector<float> bScratch;
+    if (static_cast<LongType>(bScratch.size()) < zLen) bScratch.resize(static_cast<size_t>(zLen));
+    tritonCpuCopyStridedToDenseF32(bArr, bScratch.data());
+    runFastBinaryElemOpF32(zPtr, bScratch.data(), zPtr, zLen, op, FastBinMode::FLAT, 1, zLen);
+  }
+}
+
 // Vectorized exact Erf-GELU: c2 * x * (c1 + erf(x * c0)) with optional fused (res + gelu) * mask.
 // Uses Abramowitz & Stegun 7.1.26 (max abs error <= 1.5e-7) + Cody-Waite range-reduced exp(-y^2).
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -9946,7 +10024,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               if (in0 != nullptr && in1 != nullptr && cArr != nullptr &&
                   o0Arr->dataType() == DataType::FLOAT32 && in0->dataType() == DataType::FLOAT32 &&
                   in1->dataType() == DataType::FLOAT32 && cArr->dataType() == DataType::FLOAT32 &&
-                  tritonCpuIsDenseC(o0Arr) && tritonCpuIsDenseC(in0) && tritonCpuIsDenseC(in1) && tritonCpuIsDenseC(cArr) &&
+                  tritonCpuIsDenseC(o0Arr) && tritonCpuIsDenseC(cArr) &&
                   !o0Arr->hasPaddedBuffer() && !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() &&
                   !cArr->hasPaddedBuffer() && o0Arr->buffer() != nullptr && in0->buffer() != nullptr &&
                   in1->buffer() != nullptr && cArr->buffer() != nullptr &&
@@ -9962,29 +10040,52 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                   if (rFull) return matchFastBroadcastSmallToFull(lhs, dst, /*smallIsB=*/false, m, mid, inn);
                   return false;
                 };
-                auto execF32Bin = [](const float* a, const float* b, float* z, LongType len, FastBinOp op,
-                                     FastBinMode m, LongType mid, LongType inn) {
-                  if (op == FastBinOp::ADD) runFastBinaryElemTypedF32<FastBinOp::ADD>(a, b, z, len, m, mid, inn);
-                  else if (op == FastBinOp::SUB) runFastBinaryElemTypedF32<FastBinOp::SUB>(a, b, z, len, m, mid, inn);
-                  else if (op == FastBinOp::MUL) runFastBinaryElemTypedF32<FastBinOp::MUL>(a, b, z, len, m, mid, inn);
-                  else runFastBinaryElemTypedF32<FastBinOp::DIV>(a, b, z, len, m, mid, inn);
-                };
                 FastBinMode m0 = FastBinMode::FLAT, m1 = FastBinMode::FLAT;
                 LongType mid0 = 1, inn0 = o0Arr->lengthOf(), mid1 = 1, inn1 = zArr->lengthOf();
                 NDArray* s1Lhs = cRight ? o0Arr : cArr;
                 NDArray* s1Rhs = cRight ? cArr : o0Arr;
-                if (matchBinMode(in0, in1, o0Arr, m0, mid0, inn0) &&
+                const bool in0Dense = tritonCpuIsDenseC(in0);
+                const bool in1Dense = tritonCpuIsDenseC(in1);
+                const bool s1Ok =
                     matchBinMode(s1Lhs, s1Rhs, zArr, m1, mid1, inn1) &&
                     (zArr->dataBuffer() != cArr->dataBuffer() ||
-                     (cArr->isSameShape(zArr) && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)))) {
-                  execF32Bin(static_cast<const float*>(in0->bufferWithOffset(0)),
-                             static_cast<const float*>(in1->bufferWithOffset(0)),
-                             static_cast<float*>(o0Arr->bufferWithOffset(0)), o0Arr->lengthOf(), op0, m0, mid0, inn0);
-                  execF32Bin(static_cast<const float*>(s1Lhs->bufferWithOffset(0)),
-                             static_cast<const float*>(s1Rhs->bufferWithOffset(0)),
-                             static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), op1, m1, mid1, inn1);
-                  recordFastStep("fused:fast_bin2");
-                  matchedWave102 = true;
+                     (cArr->isSameShape(zArr) && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)));
+                if (s1Ok) {
+                  float* o0Ptr = static_cast<float*>(o0Arr->bufferWithOffset(0));
+                  bool s0Ran = false;
+                  if (in0Dense && in1Dense && matchBinMode(in0, in1, o0Arr, m0, mid0, inn0)) {
+                    runFastBinaryElemOpF32(static_cast<const float*>(in0->bufferWithOffset(0)),
+                                           static_cast<const float*>(in1->bufferWithOffset(0)),
+                                           o0Ptr, o0Arr->lengthOf(), op0, m0, mid0, inn0);
+                    s0Ran = true;
+                  } else if (!in0Dense && !in1Dense && in0->isSameShape(o0Arr) && in1->isSameShape(o0Arr) &&
+                             in0->rankOf() >= 1 && in0->rankOf() <= SD_MAX_RANK &&
+                             in1->rankOf() == in0->rankOf()) {
+                    runFastBinaryBothStridedF32(in0, in1, o0Ptr, op0);
+                    s0Ran = true;
+                  } else if (!in0Dense && in1Dense && in0->isSameShape(o0Arr) &&
+                             in0->rankOf() >= 0 && in0->rankOf() <= SD_MAX_RANK &&
+                             matchBinMode(o0Arr, in1, o0Arr, m0, mid0, inn0)) {
+                    tritonCpuCopyStridedToDenseF32(in0, o0Ptr);
+                    runFastBinaryElemOpF32(o0Ptr, static_cast<const float*>(in1->bufferWithOffset(0)),
+                                           o0Ptr, o0Arr->lengthOf(), op0, m0, mid0, inn0);
+                    s0Ran = true;
+                  } else if (in0Dense && !in1Dense && in1->isSameShape(o0Arr) &&
+                             in1->rankOf() >= 0 && in1->rankOf() <= SD_MAX_RANK &&
+                             matchBinMode(in0, o0Arr, o0Arr, m0, mid0, inn0)) {
+                    tritonCpuCopyStridedToDenseF32(in1, o0Ptr);
+                    runFastBinaryElemOpF32(static_cast<const float*>(in0->bufferWithOffset(0)), o0Ptr,
+                                           o0Ptr, o0Arr->lengthOf(), op0, m0, mid0, inn0);
+                    s0Ran = true;
+                  }
+                  if (s0Ran) {
+                    runFastBinaryElemOpF32(static_cast<const float*>(s1Lhs->bufferWithOffset(0)),
+                                           static_cast<const float*>(s1Rhs->bufferWithOffset(0)),
+                                           static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                           op1, m1, mid1, inn1);
+                    recordFastStep("fused:fast_bin2");
+                    matchedWave102 = true;
+                  }
                 }
               }
             }
@@ -10807,6 +10908,63 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
           }
         }
+        // Wave 119 CPU: Single-slot 1-input Where(cond) coordinate compaction fast path
+        // (Piper Duration Predictor slots 1596, 2317: [1, 1, 256] BOOL -> [K, 3] INT64).
+        if (zArr != nullptr && zArr->dataType() == DataType::INT64 && tritonCpuIsDenseC(zArr) &&
+            !zArr->hasPaddedBuffer() && zArr->rankOf() == 2 && zArr->buffer() != nullptr &&
+            w0.numInputs == 1 && s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            (opName == "Where" || opName == "where") && s0.hasDynamicOutputSize() &&
+            step.compactionTotalScratch >= 0 &&
+            static_cast<size_t>(step.compactionTotalScratch) < scratch.size() &&
+            step.compactionTotalByteOffset <= scratch[static_cast<size_t>(step.compactionTotalScratch)].size() &&
+            scratch[static_cast<size_t>(step.compactionTotalScratch)].size() - step.compactionTotalByteOffset >= sizeof(LongType)) {
+          NDArray* condArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots);
+          if (condArr != nullptr && condArr->dataType() == DataType::BOOL && tritonCpuIsDenseC(condArr) &&
+              !condArr->hasPaddedBuffer() && condArr->buffer() != nullptr &&
+              condArr->rankOf() >= 1 && condArr->rankOf() <= SD_MAX_RANK &&
+              condArr->lengthOf() > 0 && zArr->sizeAt(0) >= condArr->lengthOf() &&
+              zArr->sizeAt(1) == condArr->rankOf() && zArr->dataBuffer() != condArr->dataBuffer()) {
+            const int rank = condArr->rankOf();
+            const LongType* dims = shape::shapeOf(condArr->shapeInfo());
+            const auto* cp = static_cast<const uint8_t*>(condArr->bufferWithOffset(0));
+            auto* zp = static_cast<int64_t*>(zArr->bufferWithOffset(0));
+            LongType kept = 0;
+            if (rank == 1) {
+              const LongType n = dims[0];
+              for (LongType i = 0; i < n; ++i) {
+                if (cp[i] != 0) zp[kept++] = static_cast<int64_t>(i);
+              }
+            } else {
+              const LongType lastDim = dims[rank - 1];
+              const LongType numRows = condArr->lengthOf() / lastDim;
+              LongType coords[SD_MAX_RANK] = {};
+              for (LongType r = 0; r < numRows; ++r) {
+                const uint8_t* rowPtr = cp + r * lastDim;
+                for (LongType c = 0; c < lastDim; ++c) {
+                  if (rowPtr[c] != 0) {
+                    int64_t* dst = zp + kept * rank;
+                    for (int d = 0; d < rank - 1; ++d) dst[d] = static_cast<int64_t>(coords[d]);
+                    dst[rank - 1] = static_cast<int64_t>(c);
+                    ++kept;
+                  }
+                }
+                for (int d = rank - 2; d >= 0; --d) {
+                  if (++coords[d] < dims[d]) break;
+                  coords[d] = 0;
+                }
+              }
+            }
+            auto& compBytes = scratch[static_cast<size_t>(step.compactionTotalScratch)];
+            std::memcpy(compBytes.data() + step.compactionTotalByteOffset, &kept, sizeof(LongType));
+            if (dynamicOutputResizer != nullptr) {
+              const Status narrowStatus = narrowStepOutputs(step);
+              if (narrowStatus != Status::OK) return narrowStatus;
+            }
+            recordSingleFast("fused:fast_where_coords");
+            continue;
+          }
+        }
         // Single-slot Where(cond_bool, x, y) with general broadcast on cond, x, and y
         if (zArr != nullptr && tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() &&
             zArr->lengthOf() > 0 && zArr->buffer() != nullptr && w0.numInputs == 3 &&
@@ -11036,6 +11194,20 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                   matched = true;
                   copyB = true;
                 }
+              } else if (!aDense && !bDense && aFull && bFull &&
+                         zArr->dataBuffer() != aArr->dataBuffer() &&
+                         zArr->dataBuffer() != bArr->dataBuffer() &&
+                         aArr->rankOf() >= 1 && aArr->rankOf() <= SD_MAX_RANK &&
+                         bArr->rankOf() == aArr->rankOf()) {
+                const FastBinOp binOp =
+                    (opName == "add") ? FastBinOp::ADD
+                    : (opName == "subtract") ? FastBinOp::SUB
+                    : (opName == "multiply") ? FastBinOp::MUL
+                    : FastBinOp::DIV;
+                float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                runFastBinaryBothStridedF32(aArr, bArr, zPtr, binOp);
+                recordSingleFast("fused:fast_" + opName);
+                continue;
               }
               if (matched) {
                 float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
