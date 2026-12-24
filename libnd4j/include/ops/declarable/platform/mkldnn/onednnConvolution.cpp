@@ -3956,12 +3956,22 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     const LongType targetFloats = static_cast<LongType>(targetInBytes / sizeof(float));
     LongType rawSubW = (targetFloats / std::max<LongType>(1, iC)) - maxSpan;
 #if defined(__aarch64__)
-    rawSubW = (rawSubW / 16) * 16;
+    constexpr LongType kMaxJBlock = 32;  // 2x16 NEON
+    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
+                             panelElems * sizeof(float) > 28ULL * 1024ULL)
+                                ? 16
+                                : 32;
+    rawSubW = (rawSubW / jBlock) * jBlock;
     const LongType capSubW = (llcBytes <= 2ULL * 1024ULL * 1024ULL) ? 192 : kMaxSubW;
-    const LongType subW = std::max<LongType>(48, std::min<LongType>(capSubW, rawSubW));
+    const LongType subW = std::max<LongType>(jBlock * 2, std::min<LongType>(capSubW, rawSubW));
 #else
-    rawSubW = (rawSubW / 24) * 24;
-    const LongType subW = std::max<LongType>(48, std::min<LongType>(kMaxSubW, rawSubW));
+    constexpr LongType kMaxJBlock = 48;  // 2x24 AVX2
+    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
+                             panelElems * sizeof(float) > 28ULL * 1024ULL)
+                                ? 24
+                                : 48;
+    rawSubW = (rawSubW / jBlock) * jBlock;
+    const LongType subW = std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
 #endif
 
     for (LongType b = 0; b < bS; ++b) {
@@ -3975,14 +3985,13 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         const LongType wSpan = wEnd - wBegin;
         if (pBegin >= pEnd || wSpan <= 0) return;
         static thread_local std::vector<float> s_inTile;
-#if defined(__aarch64__)
-        constexpr LongType kJBlock = 32;  // 2x16 NEON: keeps inTile[:, j..j+32+maxSpan] <= 26 KB in 32 KB L1d
-#else
-        constexpr LongType kJBlock = 48;  // 2x24 AVX2: keeps inTile[:, j..j+48+maxSpan] <= 30 KB in 32 KB L1d
-#endif
-        alignas(64) float c4[4 * kJBlock];
+        alignas(64) float c4[4 * kMaxJBlock];
         const LongType nSub = (wSpan + subW - 1) / subW;
-        const LongType balSubW = std::min<LongType>(kMaxSubW, std::max<LongType>(1, (wSpan + nSub - 1) / nSub));
+        LongType balSubW = std::max<LongType>(1, (wSpan + nSub - 1) / nSub);
+        if (nSub > 1) {
+          balSubW = ((balSubW + jBlock - 1) / jBlock) * jBlock;
+        }
+        balSubW = std::min<LongType>(kMaxSubW, balSubW);
         for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
           const LongType tw = std::min<LongType>(balSubW, wEnd - t0);
           const LongType needLen = tw + maxSpan;
@@ -4030,10 +4039,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
 
-          // Wave 103 CPU: j-outer, p-inner blocking keeps inTile[:, j0..j0+kJBlock+maxSpan] (12-30 KB)
-          // 100% L1D-resident across all 8-16 output panels while wPanel (1.33 B/FMA) streams from L2.
-          for (LongType j0 = 0; j0 < tw; j0 += kJBlock) {
-            const LongType bw = std::min<LongType>(kJBlock, tw - j0);
+          // Wave 103 + Wave 106 CPU: j-outer, p-inner blocking with L1D-aware jBlock keeps
+          // inTile[:, j0..j0+jBlock+maxSpan] 100% L1D-resident across all 8-16 output panels
+          // even on high-dilation k=7,d=12 (maxSpan=72) while wPanel streams from L2.
+          for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
+            const LongType bw = std::min<LongType>(jBlock, tw - j0);
             for (LongType p = pBegin; p < pEnd; ++p) {
               const LongType ocBase = p * kConv1dDirect4MR;
               const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
@@ -4058,17 +4068,21 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           decltype(runDirectRange)* fn;
           LongType nPanels;
           LongType oW;
+          LongType wUnit;
           int nOcTiles;
           int nWTiles;
-        } ctx{&runDirectRange, nPanels, oW, nOcTiles, nWTiles};
+        } ctx{&runDirectRange, nPanels, oW, jBlock, nOcTiles, nWTiles};
         auto taskFn = [](int tid, void* vctx) {
           auto* c = static_cast<DirectConvCtx*>(vctx);
           const int ocTid = tid / c->nWTiles;
           const int wTid = tid % c->nWTiles;
           const LongType pb = (static_cast<LongType>(ocTid) * c->nPanels) / c->nOcTiles;
           const LongType pe = (static_cast<LongType>(ocTid + 1) * c->nPanels) / c->nOcTiles;
-          const LongType wb = (static_cast<LongType>(wTid) * c->oW) / c->nWTiles;
-          const LongType we = (static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles;
+          const LongType nUnits = (c->oW + c->wUnit - 1) / c->wUnit;
+          const LongType ub = (static_cast<LongType>(wTid) * nUnits) / c->nWTiles;
+          const LongType ue = (static_cast<LongType>(wTid + 1) * nUnits) / c->nWTiles;
+          const LongType wb = std::min<LongType>(c->oW, ub * c->wUnit);
+          const LongType we = std::min<LongType>(c->oW, ue * c->wUnit);
           if (pb < pe && wb < we) (*(c->fn))(pb, pe, wb, we);
         };
         ranParallel = sd::detail::tryRunCpuWideSpinTasks(totalTasks, taskFn, &ctx);
@@ -4414,10 +4428,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
-  // Wave 81 + Wave 95: On desktop/server CPUs with large LLC (> 2 MB, excludes Pi 4B's 1 MB shared L2),
-  // use 2D (nOcTiles x nWTiles) tiling with ocLen >= 64 (oC / 64 maxOcTiles):
-  // Kokoro [1,256,1260] -> 4x4 (ocLen=64, tw=315, nSub=1: cuts B-packing 2x and sgemm calls 3x vs 8x2),
-  // [1,128,7561] -> 2x8 (ocLen=64, tw=315, nSub=3: cuts B-packing 2x and doubles N_col amortization vs 4x4).
+  // Wave 81 + Wave 95 + Wave 106: On desktop/server CPUs with large LLC (> 2 MB, excludes Pi 4B's 1 MB shared L2),
+  // use 2D (nOcTiles x nWTiles) tiling with ocLen >= 64 (oC / 64 maxOcTiles) and min width tile 128:
+  // Kokoro [1,256,1260] -> 2x8 (ocLen=128, tw=160, nSub=1: cuts B-packing 2x, doubles M amortization, and drops
+  // per-core L2 working set from 788 KB spill to ~426-530 KB vs 4x4!),
+  // [1,128,7561] -> 2x8 (ocLen=64, 16-aligned tw=944/960, 16-aligned balSubW=320/304: zero false sharing & clean tails).
   int nOcTiles = 1;
   int nWTiles = nTasks;
   if (llcBytes > 2ULL * 1024ULL * 1024ULL && kW >= 3 && oC >= 128 && iC >= 32 && maxThreads >= 4) {
@@ -4427,7 +4442,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     int bestScore = -1;
     for (int oct = maxOcTiles; oct >= 2; --oct) {
       const int maxWtByThreads = maxThreads / oct;
-      const int maxWtByWidth = static_cast<int>(oW / 192);
+      const int maxWtByWidth = static_cast<int>(oW / 128);
       const int wt = std::min(maxWtByThreads, maxWtByWidth);
       if (wt < 1) continue;
       const int tot = oct * wt;
@@ -4479,9 +4494,13 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       static thread_local std::vector<float> s_inLeakyTile;
       static thread_local std::vector<float> s_cPanel;
       const LongType maxSpan = (kW - 1) * dW;
-      // Balance subtiles evenly across wSpan so we never emit a tiny remainder tile (e.g. 64 + 14).
+      // Balance subtiles evenly across wSpan and align to 16 floats (64B) when nSub > 1 so SGEMM & scatterPanel
+      // never emit odd-width remainder loops on interior subtiles (e.g. Kokoro 944 -> 320/320/304 vs 315/315/315).
       const LongType nSub = (wSpan <= (subTileW * 5) / 4) ? 1 : ((wSpan + subTileW - 1) / subTileW);
-      const LongType balSubW = std::max<LongType>(1, (wSpan + nSub - 1) / nSub);
+      LongType balSubW = std::max<LongType>(1, (wSpan + nSub - 1) / nSub);
+      if (nSub > 1) {
+        balSubW = std::min<LongType>(wSpan, ((balSubW + 15) & ~static_cast<LongType>(15)));
+      }
       const bool useCPanel =
           (kW >= 3) && (static_cast<size_t>(ocLen) * static_cast<size_t>(balSubW) * sizeof(float) <= 192ULL * 1024ULL);
       for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
@@ -4639,8 +4658,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             ce = (static_cast<LongType>(ocTid + 1) * c->oC) / c->nOcTiles;
           }
         }
-        const LongType wb = (static_cast<LongType>(wTid) * c->oW) / c->nWTiles;
-        const LongType we = (static_cast<LongType>(wTid + 1) * c->oW) / c->nWTiles;
+        const LongType nBlocks16 = (c->oW + 15) / 16;
+        const LongType b0 = (static_cast<LongType>(wTid) * nBlocks16) / c->nWTiles;
+        const LongType b1 = (static_cast<LongType>(wTid + 1) * nBlocks16) / c->nWTiles;
+        const LongType wb = std::min<LongType>(c->oW, b0 * 16);
+        const LongType we = std::min<LongType>(c->oW, b1 * 16);
         if (cb < ce && wb < we) (*(c->fn))(cb, ce, wb, we);
       };
       ranParallel = sd::detail::tryRunCpuWideSpinTasks(totalTasks, taskFn, &ctx);
