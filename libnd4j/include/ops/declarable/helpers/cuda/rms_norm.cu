@@ -43,6 +43,15 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
+template <typename G, typename AccT>
+SD_DEVICE SD_INLINE AccT rmsLoadGamma(const G* __restrict__ ptr) {
+    if constexpr (std::is_same<G, float>::value || std::is_same<G, double>::value) {
+        return static_cast<AccT>(__ldg(ptr));
+    } else {
+        return static_cast<AccT>(*ptr);
+    }
+}
+
 // Optional skip/bias/hidden operands fuse the residual addition without an
 // intermediate low-precision store. Each operand keeps its own view strides;
 // dense-C operands bypass per-row INDEX2COORDS/COORDS2INDEX completely.
@@ -52,7 +61,8 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
                             const LongType* xInfo, const LongType* zInfo,
                             const LongType* sInfo, const LongType* hInfo,
                             LongType gs, LongType bs, LongType rows, LongType cols, double epsilon,
-                            bool xDenseC, bool zDenseC, bool sDenseC, bool hDenseC) {
+                            bool xDenseC, bool zDenseC, bool sDenseC, bool hDenseC,
+                            bool useSharedRow) {
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
     extern __shared__ double rmsShared[];
     AccT* scratch = reinterpret_cast<AccT*>(rmsShared);
@@ -61,12 +71,13 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
     const LongType zs = zDenseC ? 1 : shape::stride(zInfo)[shape::rank(zInfo) - 1];
     const LongType ss = skip != nullptr ? (sDenseC ? 1 : shape::stride(sInfo)[shape::rank(sInfo) - 1]) : 0;
     const LongType hs = hidden != nullptr ? (hDenseC ? 1 : shape::stride(hInfo)[shape::rank(hInfo) - 1]) : 0;
-    // Cache x (+ skip + bias) in up to 4 explicit scalar registers during Pass 1 so Pass 2
-    // avoids a second global read without local-memory array spills (runtime-indexed regV[16]
-    // previously spilled 64-128B/thread to local memory). At blockDim.x=256 this covers all
-    // hidden widths up to 1024 in pure registers at STACK:0; wider rows reload from L1/L2.
+    // Cache x (+ skip + bias) in up to 4 explicit scalar registers for cols <= 4*bd, or in
+    // bank-conflict-free shared memory (sRow) for wide LLM rows (e.g. 4096..6656) so Pass 2
+    // eliminates the second global DRAM read of x/skip while keeping Pass-1 reduction order bit-exact.
     const LongType bd = static_cast<LongType>(blockDim.x);
     const LongType tid = static_cast<LongType>(threadIdx.x);
+    const LongType reduceElems = ((bd / RMS_WARP_SIZE) + 3) & ~static_cast<LongType>(3);
+    AccT* sRow = useSharedRow ? (scratch + reduceElems) : nullptr;
     const bool useReg1 = cols <= bd;
     const bool useReg4 = (!useReg1) && (cols <= bd * 4);
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
@@ -83,7 +94,7 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
             return v;
         };
         auto storeElem = [&](LongType i, AccT v, AccT invVal) {
-            const AccT scale = g != nullptr ? static_cast<AccT>(g[i * gs]) : AccT(1);
+            const AccT scale = g != nullptr ? rmsLoadGamma<G, AccT>(g + i * gs) : AccT(1);
             z[zo + i * zs] = static_cast<Z>(v * invVal * scale);
             if (hidden != nullptr) hidden[ho + i * hs] = static_cast<T>(v);
         };
@@ -106,6 +117,7 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
         } else {
             for (LongType i = tid; i < cols; i += bd) {
                 const AccT v = loadElem(i);
+                if (useSharedRow) sRow[i] = v;
                 sumSq += v * v;
             }
         }
@@ -127,10 +139,11 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
             if (i3 < cols) storeElem(i3, v3, invVal);
         } else {
             for (LongType i = tid; i < cols; i += bd) {
-                storeElem(i, loadElem(i), invVal);
+                const AccT v = useSharedRow ? sRow[i] : loadElem(i);
+                storeElem(i, v, invVal);
             }
         }
-        // Shared inv/scratch must not be reused until every lane finishes.
+        // Shared inv/scratch/sRow must not be reused until every lane finishes.
         if (row + gridDim.x < rows) __syncthreads();
     }
 }
@@ -141,7 +154,15 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const LongType cols = input->sizeAt(-1), rows = input->lengthOf() / cols;
     const dim3 dims = rmsLaunchDims(context, cols);
     using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
-    const size_t shared = (dims.y / RMS_WARP_SIZE) * sizeof(AccT);
+    const size_t reduceElems = ((dims.y / RMS_WARP_SIZE) + 3u) & ~static_cast<size_t>(3u);
+    const size_t reduceBytes = reduceElems * sizeof(AccT);
+    const size_t maxShared = rmsSharedMemoryPerBlock(context);
+    const size_t rowCacheBytes = static_cast<size_t>(cols) * sizeof(AccT);
+    const bool useSharedRow = (cols > static_cast<LongType>(dims.y) * 4) &&
+                              (rows >= 8) &&
+                              (rowCacheBytes <= 32768u) &&
+                              (reduceBytes + rowCacheBytes <= maxShared);
+    const size_t shared = reduceBytes + (useSharedRow ? rowCacheBytes : 0u);
     const auto* xInfo = input->specialShapeInfo();
     const auto* zInfo = output->specialShapeInfo();
     const auto* sInfo = skip != nullptr ? skip->specialShapeInfo() : nullptr;
@@ -161,7 +182,7 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         hidden != nullptr ? static_cast<T*>(hidden->specialBuffer()) : nullptr,
         xInfo, zInfo, sInfo, hInfo, gamma != nullptr ? gamma->strideAt(0) : 1,
         bias != nullptr ? bias->strideAt(0) : 1, rows, cols, epsilon,
-        xDenseC, zDenseC, sDenseC, hDenseC);
+        xDenseC, zDenseC, sDenseC, hDenseC, useSharedRow);
     if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("rmsNormKernel failed");
 }
 

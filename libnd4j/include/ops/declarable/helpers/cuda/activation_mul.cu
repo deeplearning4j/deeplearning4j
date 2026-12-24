@@ -394,8 +394,34 @@ SD_DEVICE SD_INLINE X geluGateValue(const X gate) {
                            sd::math::sd_erf<AccX, AccX>(g * static_cast<AccX>(0.7071067811865476))));
 }
 
+template <typename T>
+SD_DEVICE SD_INLINE void geluMulLoad4(const T* __restrict__ ptr, T (&vals)[4]) {
+    if constexpr (std::is_same<T, float>::value) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(ptr));
+        vals[0] = v.x; vals[1] = v.y; vals[2] = v.z; vals[3] = v.w;
+    } else if constexpr (sizeof(T) == 2) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+        memcpy(vals, &v, 8);
+    } else {
+        vals[0] = ptr[0]; vals[1] = ptr[1]; vals[2] = ptr[2]; vals[3] = ptr[3];
+    }
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void geluMulStore4(Z* __restrict__ ptr, const Z (&vals)[4]) {
+    if constexpr (std::is_same<Z, float>::value) {
+        *reinterpret_cast<float4*>(ptr) = make_float4(vals[0], vals[1], vals[2], vals[3]);
+    } else if constexpr (sizeof(Z) == 2) {
+        uint2 packed;
+        memcpy(&packed, vals, 8);
+        *reinterpret_cast<uint2*>(ptr) = packed;
+    } else {
+        ptr[0] = vals[0]; ptr[1] = vals[1]; ptr[2] = vals[2]; ptr[3] = vals[3];
+    }
+}
+
 template <typename X, typename Y, typename Z>
-static SD_KERNEL __launch_bounds__(256, 2) void geluAndMulKernel(const X* gate, const Y* up, Z* output,
+static SD_KERNEL __launch_bounds__(256, 4) void geluAndMulKernel(const X* gate, const Y* up, Z* output,
                                         const LongType* gateShape, const LongType* upShape,
                                         const LongType* outShape, const LongType len,
                                         const bool contiguous) {
@@ -405,6 +431,33 @@ static SD_KERNEL __launch_bounds__(256, 2) void geluAndMulKernel(const X* gate, 
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     if (contiguous) {
+        if constexpr ((sizeof(X) == 2 || sizeof(X) == 4) &&
+                      (sizeof(Y) == 2 || sizeof(Y) == 4) &&
+                      (sizeof(Z) == 2 || sizeof(Z) == 4)) {
+            const bool aligned4 =
+                ((len & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(gate) & (sizeof(X) * 4 - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(up) & (sizeof(Y) * 4 - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(output) & (sizeof(Z) * 4 - 1)) == 0);
+            if (aligned4) {
+                const LongType vecLen = len >> 2;
+                for (LongType i = first; i < vecLen; i += stride) {
+                    const LongType base = i << 2;
+                    X g4[4];
+                    Y u4[4];
+                    Z o4[4];
+                    geluMulLoad4<X>(gate + base, g4);
+                    geluMulLoad4<Y>(up + base, u4);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const X gelu = geluGateValue<X>(g4[k]);
+                        o4[k] = static_cast<Z>(static_cast<AccT>(gelu) * static_cast<AccT>(u4[k]));
+                    }
+                    geluMulStore4<Z>(output + base, o4);
+                }
+                return;
+            }
+        }
         for (LongType i = first; i < len; i += stride) {
             const X gelu = geluGateValue<X>(gate[i]);
             const AccT u = static_cast<AccT>(up[i]);
@@ -470,7 +523,7 @@ SD_DEVICE SD_INLINE X geluTanhGateValue(const X gate) {
 }
 
 template <typename X, typename Y, typename Z>
-static SD_KERNEL __launch_bounds__(256, 2) void geluTanhAndMulKernel(const X* gate, const Y* up, Z* output,
+static SD_KERNEL __launch_bounds__(256, 4) void geluTanhAndMulKernel(const X* gate, const Y* up, Z* output,
                                             const LongType* gateShape, const LongType* upShape,
                                             const LongType* outShape, const LongType len,
                                             const bool contiguous) {
@@ -480,6 +533,33 @@ static SD_KERNEL __launch_bounds__(256, 2) void geluTanhAndMulKernel(const X* ga
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     if (contiguous) {
+        if constexpr ((sizeof(X) == 2 || sizeof(X) == 4) &&
+                      (sizeof(Y) == 2 || sizeof(Y) == 4) &&
+                      (sizeof(Z) == 2 || sizeof(Z) == 4)) {
+            const bool aligned4 =
+                ((len & 3) == 0) &&
+                ((reinterpret_cast<uintptr_t>(gate) & (sizeof(X) * 4 - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(up) & (sizeof(Y) * 4 - 1)) == 0) &&
+                ((reinterpret_cast<uintptr_t>(output) & (sizeof(Z) * 4 - 1)) == 0);
+            if (aligned4) {
+                const LongType vecLen = len >> 2;
+                for (LongType i = first; i < vecLen; i += stride) {
+                    const LongType base = i << 2;
+                    X g4[4];
+                    Y u4[4];
+                    Z o4[4];
+                    geluMulLoad4<X>(gate + base, g4);
+                    geluMulLoad4<Y>(up + base, u4);
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const X gelu = geluTanhGateValue<X>(g4[k]);
+                        o4[k] = static_cast<Z>(static_cast<AccT>(gelu) * static_cast<AccT>(u4[k]));
+                    }
+                    geluMulStore4<Z>(output + base, o4);
+                }
+                return;
+            }
+        }
         for (LongType i = first; i < len; i += stride) {
             const X gelu = geluTanhGateValue<X>(gate[i]);
             const AccT u = static_cast<AccT>(up[i]);

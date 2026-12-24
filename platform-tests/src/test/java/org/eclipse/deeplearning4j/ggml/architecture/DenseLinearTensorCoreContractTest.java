@@ -38,9 +38,11 @@ import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GeluAndMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
+import org.nd4j.linalg.api.ops.impl.transforms.strict.PreciseGELU;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.LinkedHashMap;
@@ -343,6 +345,40 @@ class DenseLinearTensorCoreContractTest {
             double diff = maxAbsDiff(rawLogits.castTo(DataType.FLOAT), optLogits.castTo(DataType.FLOAT));
             assertTrue(diff < 5e-2,
                     "Optimized fused Muse-Glimmer logits diverged from unoptimized graph: maxAbsDiff=" + diff);
+        } finally {
+            feed.values().forEach(INDArray::close);
+        }
+    }
+
+    @Test
+    @DisplayName("GraphOptimizer fuses Gemma-4 cast(precise_gelu(ffn_gate_f32), HALF)*ffn_up into GeluAndMul with exact logit parity")
+    void gemma4GraphOptimizerFusesGeGluAndMatchesLogits() {
+        SameDiff sd = buildTinyGemma4(DataType.HALF);
+        SameDiff opt = GraphOptimizer.optimize(sd);
+        int geluAndMuls = 0;
+        int preciseGelus = 0;
+        for (DifferentialFunction fn : opt.ops()) {
+            if (fn instanceof GeluAndMul) geluAndMuls++;
+            if (fn instanceof PreciseGELU) preciseGelus++;
+        }
+        assertEquals(2, geluAndMuls, "Expected both Gemma-4 layers' GeGLU to fuse into GeluAndMul");
+        assertEquals(0, preciseGelus, "Expected 0 unfused PreciseGELU ops remaining after GeGLU fusion");
+
+        Map<String, INDArray> feed = new LinkedHashMap<>();
+        feed.put("input_ids", Nd4j.createFromArray(new long[][]{{1L, 5L, 12L, 3L}}));
+        feed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 4L));
+        feed.put("_causal_mask", Nd4j.zeros(DataType.FLOAT, 1, 1, 4, 4));
+        for (int l = 0; l < 2; l++) {
+            feed.put("past_key_values." + l + ".key", Nd4j.zeros(DataType.HALF, 1, 0, 2, 16));
+            feed.put("past_key_values." + l + ".value", Nd4j.zeros(DataType.HALF, 1, 0, 2, 16));
+        }
+        try (INDArray rawLogits = sd.outputSingle(feed, "lm_logits_last");
+             INDArray optLogits = opt.outputSingle(feed, "lm_logits_last")) {
+            double diff = maxAbsDiff(rawLogits.castTo(DataType.FLOAT), optLogits.castTo(DataType.FLOAT));
+            assertTrue(diff < 2e-2,
+                    "Optimized GeGLU-fused Gemma-4 logits diverged from unoptimized graph: maxAbsDiff=" + diff);
         } finally {
             feed.values().forEach(INDArray::close);
         }

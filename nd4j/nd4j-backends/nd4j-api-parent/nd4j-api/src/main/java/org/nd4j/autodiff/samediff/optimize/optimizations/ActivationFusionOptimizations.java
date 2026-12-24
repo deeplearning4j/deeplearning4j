@@ -30,6 +30,7 @@ import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.OptimizationHelper;
 import org.nd4j.autodiff.samediff.optimize.Optimizer;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.BaseReduceOp;
 import org.nd4j.linalg.api.ops.BaseScalarOp;
@@ -37,8 +38,10 @@ import org.nd4j.linalg.api.ops.impl.reduce.same.Max;
 import org.nd4j.linalg.api.ops.impl.reduce.same.Sum;
 import org.nd4j.linalg.api.ops.impl.scalar.ScalarAdd;
 import org.nd4j.linalg.api.ops.impl.scalar.ScalarMultiplication;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GeluAndMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SoftMax;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SwishMul;
+import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.DivOp;
 import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
@@ -308,6 +311,149 @@ public class ActivationFusionOptimizations extends BaseOptimizerSet {
                 log.warn("Failed to fuse SwiGLU pattern: {}", e.getMessage());
                 return false;
             }
+        }
+    }
+
+    /**
+     * Fuses GeGLU pattern: {@code cast?(precise_gelu(gate)) * up -> gelu_and_mul(gate, up, useTanhApprox=1, outDtype)}.
+     *
+     * <p>Gemma-2/3/4 and other GeGLU transformers emit {@code cast(precise_gelu(ffn_gate_f32), HALF) * ffn_up_half}
+     * (and PLE gate*input). Fusing all three ops into a single {@link GeluAndMul} with explicit {@code D_ARG(0)}
+     * eliminates two full {@code [seq, intermediate]} DRAM intermediates per layer while computing GELU in
+     * {@code gate}'s precision (FP32) and writing directly in {@code outDtype}.</p>
+     */
+    public static class FuseGeGLUPattern implements Optimizer {
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            if (!(op.getOp() instanceof MulOp)) {
+                return false;
+            }
+            List<String> inputs = op.getInputsToOp();
+            if (inputs == null || inputs.size() != 2) {
+                return false;
+            }
+            List<String> outputs = op.getOutputsOfOp();
+            if (outputs == null || outputs.isEmpty()) {
+                return false;
+            }
+            String mulOutputVar = outputs.get(0);
+            SDVariable mulOutSdv = sd.getVariable(mulOutputVar);
+            if (mulOutSdv == null || mulOutSdv.dataType() == null || !mulOutSdv.dataType().isFPType()) {
+                return false;
+            }
+
+            List<String> graphOutputs = sd.outputs();
+            String castOutputVar = null;
+            SameDiffOp castOp = null;
+            String geluOutputVar = null;
+            SameDiffOp geluOp = null;
+            String upVarName = null;
+
+            for (int i = 0; i < 2; i++) {
+                String candVar = inputs.get(i);
+                Variable v = helper != null ? helper.getVariable(candVar) : sd.getVariables().get(candVar);
+                if (v == null || v.getOutputOfOp() == null) continue;
+                SameDiffOp prod = sd.getOps().get(v.getOutputOfOp());
+                if (prod == null) continue;
+
+                if (prod.getOp() instanceof PreciseGELU) {
+                    if (isSingleConsumerNonOutput(v, graphOutputs)) {
+                        geluOutputVar = candVar;
+                        geluOp = prod;
+                        upVarName = inputs.get(1 - i);
+                        break;
+                    }
+                } else if (prod.getOp() instanceof Cast) {
+                    if (!isSingleConsumerNonOutput(v, graphOutputs)) continue;
+                    List<String> castIns = prod.getInputsToOp();
+                    if (castIns == null || castIns.size() != 1) continue;
+                    String innerVar = castIns.get(0);
+                    Variable innerV = helper != null ? helper.getVariable(innerVar) : sd.getVariables().get(innerVar);
+                    if (innerV == null || innerV.getOutputOfOp() == null) continue;
+                    SameDiffOp innerProd = sd.getOps().get(innerV.getOutputOfOp());
+                    if (innerProd != null && innerProd.getOp() instanceof PreciseGELU
+                            && isSingleConsumerNonOutput(innerV, graphOutputs)) {
+                        castOutputVar = candVar;
+                        castOp = prod;
+                        geluOutputVar = innerVar;
+                        geluOp = innerProd;
+                        upVarName = inputs.get(1 - i);
+                        break;
+                    }
+                }
+            }
+
+            if (geluOp == null || upVarName == null) {
+                return false;
+            }
+            List<String> geluInputs = geluOp.getInputsToOp();
+            if (geluInputs == null || geluInputs.size() != 1) {
+                return false;
+            }
+            String gateVarName = geluInputs.get(0);
+            SDVariable gateVar = sd.getVariable(gateVarName);
+            SDVariable upVar = sd.getVariable(upVarName);
+            if (gateVar == null || upVar == null) {
+                return false;
+            }
+            if (gateVar.dataType() == null || !gateVar.dataType().isFPType()
+                    || upVar.dataType() == null || !upVar.dataType().isFPType()) {
+                return false;
+            }
+            // gelu_and_mul requires exact same shape (no scalar/1D broadcast like layer_output_scale).
+            if (upVar.getVariableType() != VariableType.ARRAY || gateVar.getVariableType() != VariableType.ARRAY) {
+                return false;
+            }
+            long[] gShape = gateVar.getShape();
+            long[] uShape = upVar.getShape();
+            if (gShape != null && uShape != null) {
+                if (gShape.length != uShape.length) return false;
+                for (int d = 0; d < gShape.length; d++) {
+                    if (gShape[d] > 0 && uShape[d] > 0 && gShape[d] != uShape[d]) return false;
+                }
+            }
+
+            DataType outDtype = mulOutSdv.dataType();
+            DataType explicitOutDtype = outDtype != gateVar.dataType() ? outDtype : null;
+            try {
+                SDVariable fused = new GeluAndMul(sd, gateVar, upVar, true, explicitOutDtype).outputVariable();
+                String fusedName = fused.name();
+
+                OptimizationUtils.replaceOpInputsWith(sd, helper, mulOutputVar, fusedName);
+
+                boolean wasOutput = graphOutputs != null && graphOutputs.remove(mulOutputVar);
+
+                OptimizationUtils.removeOp(sd, helper, op.getName());
+                if (castOp != null) {
+                    OptimizationUtils.removeOp(sd, helper, castOp.getName());
+                }
+                OptimizationUtils.removeOp(sd, helper, geluOp.getName());
+
+                if (castOutputVar != null) {
+                    OptimizationUtils.removeVariable(sd, helper, castOutputVar);
+                }
+                OptimizationUtils.removeVariable(sd, helper, geluOutputVar);
+                OptimizationUtils.removeVariable(sd, helper, mulOutputVar);
+
+                if (!fusedName.equals(mulOutputVar)) {
+                    sd.renameVariable(fusedName, mulOutputVar);
+                }
+                if (wasOutput) {
+                    graphOutputs.add(mulOutputVar);
+                }
+                return true;
+            } catch (Exception e) {
+                log.warn("Failed to fuse GeGLU pattern: {}", e.getMessage());
+                return false;
+            }
+        }
+
+        private static boolean isSingleConsumerNonOutput(Variable v, List<String> graphOutputs) {
+            if (v == null) return false;
+            if (graphOutputs != null && graphOutputs.contains(v.getName())) return false;
+            List<String> users = v.getInputsForOp();
+            return users != null && users.size() == 1;
         }
     }
 

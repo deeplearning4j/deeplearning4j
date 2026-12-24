@@ -65,9 +65,16 @@ public class GeluAndMul extends DynamicCustomOp {
     }
 
     public GeluAndMul(SameDiff sd, SDVariable gate, SDVariable up, boolean useTanhApprox) {
+        this(sd, gate, up, useTanhApprox, null);
+    }
+
+    public GeluAndMul(SameDiff sd, SDVariable gate, SDVariable up, boolean useTanhApprox, DataType outputDataType) {
         super(null, sd, new SDVariable[]{gate, up}, false);
         this.useTanhApprox = useTanhApprox ? 1 : 0;
         addIArgument((long) this.useTanhApprox);
+        if (outputDataType != null) {
+            addDArgument(outputDataType);
+        }
     }
 
     @Override
@@ -83,6 +90,9 @@ public class GeluAndMul extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        if (dArguments != null && !dArguments.isEmpty()) {
+            return Collections.singletonList(dArguments.get(0));
+        }
         return Collections.singletonList(inputDataTypes.get(0));
     }
 
