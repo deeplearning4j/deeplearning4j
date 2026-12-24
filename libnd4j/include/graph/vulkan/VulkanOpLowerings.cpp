@@ -6177,18 +6177,37 @@ class VulkanGatedDeltaRuleToSpirv final
       }
       rewriter.create<mlir::memref::StoreOp>(loc, v, shWarpSafe, mlir::ValueRange{tid});
       rewriter.create<mlir::gpu::BarrierOp>(loc);
-      for (int64_t step : {16, 8, 4, 2, 1}) {
-        const mlir::Value stepIdx = idxConst(step);
-        const mlir::Value active = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, stepIdx);
-        auto ifActive = rewriter.create<mlir::scf::IfOp>(loc, active, /*withElseRegion=*/false);
+      // Wave 131: 2-stage Radix-8 (tid < 4, stride 4) + Radix-4 (tid == 0) reduction
+      // (3 barriers instead of 6 on no-subgroup GPUs such as Pi 4B V3D -SUBGROUP).
+      {
+        const mlir::Value active4 =
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, idxConst(4));
+        auto ifA4 = rewriter.create<mlir::scf::IfOp>(loc, active4, /*withElseRegion=*/false);
         {
           mlir::OpBuilder::InsertionGuard g(rewriter);
-          rewriter.setInsertionPointToStart(ifActive.thenBlock());
-          const mlir::Value a = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{tid});
-          const mlir::Value b =
-              rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{addIdx(tid, stepIdx)});
-          const mlir::Value merged = rewriter.create<mlir::arith::AndIOp>(loc, a, b);
-          rewriter.create<mlir::memref::StoreOp>(loc, merged, shWarpSafe, mlir::ValueRange{tid});
+          rewriter.setInsertionPointToStart(ifA4.thenBlock());
+          mlir::Value acc = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{tid});
+          for (int64_t k = 1; k < 8; ++k) {
+            const mlir::Value peer = rewriter.create<mlir::memref::LoadOp>(
+                loc, shWarpSafe, mlir::ValueRange{addIdx(tid, idxConst(k * 4))});
+            acc = rewriter.create<mlir::arith::AndIOp>(loc, acc, peer);
+          }
+          rewriter.create<mlir::memref::StoreOp>(loc, acc, shWarpSafe, mlir::ValueRange{tid});
+        }
+        rewriter.create<mlir::gpu::BarrierOp>(loc);
+        const mlir::Value isT0 =
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, tid, c0);
+        auto ifT0 = rewriter.create<mlir::scf::IfOp>(loc, isT0, /*withElseRegion=*/false);
+        {
+          mlir::OpBuilder::InsertionGuard g(rewriter);
+          rewriter.setInsertionPointToStart(ifT0.thenBlock());
+          mlir::Value acc = rewriter.create<mlir::memref::LoadOp>(loc, shWarpSafe, mlir::ValueRange{c0});
+          for (int64_t k = 1; k < 4; ++k) {
+            const mlir::Value peer = rewriter.create<mlir::memref::LoadOp>(
+                loc, shWarpSafe, mlir::ValueRange{idxConst(k)});
+            acc = rewriter.create<mlir::arith::AndIOp>(loc, acc, peer);
+          }
+          rewriter.create<mlir::memref::StoreOp>(loc, acc, shWarpSafe, mlir::ValueRange{c0});
         }
         rewriter.create<mlir::gpu::BarrierOp>(loc);
       }
@@ -13576,12 +13595,33 @@ class VulkanDynamicConvToSpirv final
 
       auto emitInnerChannelLoop = [&](mlir::Value xTapBase, mlir::Value wTapBase, mlir::Value curAcc) -> mlir::Value {
         if (isDepthwise) {
+          // Wave 131: Guarded HW-FP32 fast path (76u operands, 25u accumulator) with exact
+          // SoftFloat32 fallback — eliminates unconditional SoftFloat32 on depthwise_conv2d.
           const mlir::Value xv =
               widen(rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xTapBase}), xElemTy);
           const mlir::Value wv =
               widen(rewriter.create<mlir::memref::LoadOp>(loc, wMem, mlir::ValueRange{wTapBase}), wElemTy);
-          const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv);
-          return rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, prod);
+          const mlir::Value tapSafe = rewriter.create<mlir::arith::AndIOp>(
+              loc, emitIsSafeF32(rewriter, loc, curAcc, 25u),
+              rewriter.create<mlir::arith::AndIOp>(
+                  loc, emitIsSafeF32(rewriter, loc, xv, 76u), emitIsSafeF32(rewriter, loc, wv, 76u)));
+          auto safeIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, tapSafe, /*withElseRegion=*/true);
+          rewriter.setInsertionPointToStart(&safeIf.getThenRegion().front());
+          {
+            const mlir::Value prod =
+                tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv), true);
+            const mlir::Value next =
+                tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, prod), true);
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+          }
+          rewriter.setInsertionPointToStart(&safeIf.getElseRegion().front());
+          {
+            const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv);
+            const mlir::Value next = rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, prod);
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+          }
+          rewriter.setInsertionPointAfter(safeIf);
+          return safeIf.getResult(0);
         }
         const mlir::Value initSafe = emitIsSafeF32(rewriter, loc, curAcc, 1u);
         auto icLoop = rewriter.create<mlir::scf::ForOp>(
@@ -13743,6 +13783,8 @@ class VulkanDynamicConvToSpirv final
       };
 
       auto emitDeconvChannelLoop = [&](mlir::Value xTapBase, mlir::Value wTapBase, mlir::Value curAcc) -> mlir::Value {
+        // Wave 131: Guarded HW-FP32 fast path (76u operands, 25u accumulator) with exact
+        // SoftFloat32 fallback for generic 2D deconv2d channel accumulation.
         auto xcLoop = rewriter.create<mlir::scf::ForOp>(
             loc, idxConst(0), xChannelsIdx, idxConst(1), mlir::ValueRange{f32Const(0.0f)});
         rewriter.setInsertionPointToStart(xcLoop.getBody());
@@ -13755,13 +13797,42 @@ class VulkanDynamicConvToSpirv final
             widen(rewriter.create<mlir::memref::LoadOp>(loc, xMem, mlir::ValueRange{xAddr}), xElemTy);
         const mlir::Value wv =
             widen(rewriter.create<mlir::memref::LoadOp>(loc, wMem, mlir::ValueRange{wAddr}), wElemTy);
-        const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv);
-        const mlir::Value next = rewriter.create<mlir::arith::AddFOp>(exactLoc, xcLoop.getRegionIterArg(0), prod);
-        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+        const mlir::Value prev = xcLoop.getRegionIterArg(0);
+        const mlir::Value stepSafe = rewriter.create<mlir::arith::AndIOp>(
+            loc, emitIsSafeF32(rewriter, loc, prev, 25u),
+            rewriter.create<mlir::arith::AndIOp>(
+                loc, emitIsSafeF32(rewriter, loc, xv, 76u), emitIsSafeF32(rewriter, loc, wv, 76u)));
+        auto safeIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, stepSafe, /*withElseRegion=*/true);
+        rewriter.setInsertionPointToStart(&safeIf.getThenRegion().front());
+        {
+          const mlir::Value prod =
+              tagSubnormalFree(rewriter, rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv), true);
+          const mlir::Value next =
+              tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, prod), true);
+          rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+        }
+        rewriter.setInsertionPointToStart(&safeIf.getElseRegion().front());
+        {
+          const mlir::Value prod = rewriter.create<mlir::arith::MulFOp>(exactLoc, xv, wv);
+          const mlir::Value next = rewriter.create<mlir::arith::AddFOp>(exactLoc, prev, prod);
+          rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{next});
+        }
+        rewriter.setInsertionPointAfter(safeIf);
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{safeIf.getResult(0)});
         rewriter.setInsertionPointAfter(xcLoop);
         mlir::Value col = xcLoop.getResult(0);
         if (stageIsHalf) col = widen(narrow(col, f16Ty), f16Ty);
-        return rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, col);
+        const mlir::Value addSafe = rewriter.create<mlir::arith::AndIOp>(
+            loc, emitIsSafeF32(rewriter, loc, curAcc, 25u), emitIsSafeF32(rewriter, loc, col, 25u));
+        auto addIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, addSafe, /*withElseRegion=*/true);
+        rewriter.setInsertionPointToStart(&addIf.getThenRegion().front());
+        rewriter.create<mlir::scf::YieldOp>(
+            loc, mlir::ValueRange{tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, col), true)});
+        rewriter.setInsertionPointToStart(&addIf.getElseRegion().front());
+        rewriter.create<mlir::scf::YieldOp>(
+            loc, mlir::ValueRange{rewriter.create<mlir::arith::AddFOp>(exactLoc, curAcc, col)});
+        rewriter.setInsertionPointAfter(addIf);
+        return addIf.getResult(0);
       };
 
       if (spatial == 1) {
@@ -15939,39 +16010,99 @@ mlir::LogicalResult emitVulkanDynamicReduce(
     }
   }
 
+  // Wave 131: Radix-8/4 exact pairwise binary-tree reduction in emitVulkanDynamicReduce.
+  // Preserves bit-for-bit identical IEEE-754 association to the scalar binary-halving tree
+  // while cutting barriers 4x on Desktop (256->32 radix-8 fused directly into warp 0: 4 -> 1 barrier)
+  // and 3.5x on Pi 4B V3D -SUBGROUP (64->8->1: 7 -> 2 barriers; 256->32->4->1: 9 -> 3 barriers).
+  auto emitExactPairwiseReduce = [&](const mlir::Value* vals, int radix) -> mlir::Value {
+    if (isBool) {
+      mlir::Value acc = vals[0];
+      for (int k = 1; k < radix; ++k) {
+        acc = isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, acc, vals[k]))
+                    : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, acc, vals[k]));
+      }
+      return acc;
+    }
+    const uint32_t minExp = (radix == 2) ? 25u : 76u;
+    const mlir::Value absMask = i32Const(static_cast<int32_t>(0x7FFFFFFFu));
+    const mlir::Value one = i32Const(1);
+    mlir::Value minNz;
+    for (int k = 0; k < radix; ++k) {
+      const mlir::Value bits = rewriter.create<mlir::arith::BitcastOp>(loc, i32Ty, vals[k]);
+      const mlir::Value mag = rewriter.create<mlir::arith::AndIOp>(loc, bits, absMask);
+      const mlir::Value nz = rewriter.create<mlir::arith::SubIOp>(loc, mag, one);
+      minNz = (k == 0) ? nz : mlir::Value(rewriter.create<mlir::arith::MinUIOp>(loc, minNz, nz));
+    }
+    const mlir::Value batchSafe = rewriter.create<mlir::arith::CmpIOp>(
+        loc, mlir::arith::CmpIPredicate::uge, minNz,
+        i32Const(static_cast<int32_t>((minExp << 23) - 1u)));
+    auto ifFast = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, batchSafe, /*withElseRegion=*/true);
+    {
+      mlir::OpBuilder::InsertionGuard g(rewriter);
+      for (int arm = 0; arm < 2; ++arm) {
+        rewriter.setInsertionPointToStart(arm == 0 ? ifFast.thenBlock() : ifFast.elseBlock());
+        const bool fast = (arm == 0);
+        mlir::Value res;
+        if (radix == 8) {
+          const mlir::Value s4_0 = addOpt(vals[0], vals[4], fast);
+          const mlir::Value s4_1 = addOpt(vals[1], vals[5], fast);
+          const mlir::Value s4_2 = addOpt(vals[2], vals[6], fast);
+          const mlir::Value s4_3 = addOpt(vals[3], vals[7], fast);
+          const mlir::Value s2_0 = addOpt(s4_0, s4_2, fast);
+          const mlir::Value s2_1 = addOpt(s4_1, s4_3, fast);
+          res = addOpt(s2_0, s2_1, fast);
+        } else if (radix == 4) {
+          const mlir::Value s2_0 = addOpt(vals[0], vals[2], fast);
+          const mlir::Value s2_1 = addOpt(vals[1], vals[3], fast);
+          res = addOpt(s2_0, s2_1, fast);
+        } else {
+          res = addOpt(vals[0], vals[1], fast);
+        }
+        rewriter.create<mlir::scf::YieldOp>(loc, res);
+      }
+    }
+    return ifFast.getResult(0);
+  };
+
+  int finalSharedRadix = 1;
+  int64_t finalSharedStride = 1;
   if (useSharedBuf) {
     rewriter.create<mlir::memref::StoreOp>(loc, threadAcc, shBuf, mlir::ValueRange{tid});
     rewriter.create<mlir::gpu::BarrierOp>(loc);
 
-    const int64_t minSharedStep = hasSubgroupShuffle ? sgSize : 1;
-    for (int64_t step = blockSize / 2; step >= minSharedStep; step /= 2) {
+    const int64_t targetN = hasSubgroupShuffle ? sgSize : 1;
+    int64_t curN = blockSize;
+    while (curN > targetN) {
+      int radix = 2;
+      if ((curN % 8) == 0 && (curN / 8) >= targetN) {
+        radix = 8;
+      } else if ((curN % 4) == 0 && (curN / 4) >= targetN) {
+        radix = 4;
+      }
+      const int64_t nextN = curN / radix;
+      if (nextN == targetN) {
+        // Fuse the final radix stage directly into warpIf (tid < sgSize) or storeIf (tid == 0)
+        // in registers, eliminating an extra SMEM roundtrip and workgroup barrier.
+        finalSharedRadix = radix;
+        finalSharedStride = nextN;
+        break;
+      }
       const mlir::Value active =
-          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, idxConst(step));
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, tid, idxConst(nextN));
       auto stepIf = rewriter.create<mlir::scf::IfOp>(loc, active, /*withElseRegion=*/false);
       rewriter.setInsertionPointToStart(&stepIf.getThenRegion().front());
-      const mlir::Value peerIdx = rewriter.create<mlir::arith::AddIOp>(loc, tid, idxConst(step));
-      const mlir::Value lhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{tid});
-      const mlir::Value rhs = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{peerIdx});
-      mlir::Value merged;
-      if (isBool) {
-        merged = isAll ? mlir::Value(rewriter.create<mlir::arith::AndIOp>(loc, lhs, rhs))
-                       : mlir::Value(rewriter.create<mlir::arith::OrIOp>(loc, lhs, rhs));
-      } else {
-        const mlir::Value pairSafe = rewriter.create<mlir::arith::AndIOp>(
-            loc, emitIsSafeF32(rewriter, loc, lhs, 25u), emitIsSafeF32(rewriter, loc, rhs, 25u));
-        auto ifAdd = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, pairSafe, /*withElseRegion=*/true);
-        {
-          mlir::OpBuilder::InsertionGuard g(rewriter);
-          rewriter.setInsertionPointToStart(ifAdd.thenBlock());
-          rewriter.create<mlir::scf::YieldOp>(loc, addOpt(lhs, rhs, true));
-          rewriter.setInsertionPointToStart(ifAdd.elseBlock());
-          rewriter.create<mlir::scf::YieldOp>(loc, addOpt(lhs, rhs, false));
-        }
-        merged = ifAdd.getResult(0);
+      mlir::Value vals[8];
+      for (int k = 0; k < radix; ++k) {
+        const mlir::Value idx = (k == 0)
+            ? tid
+            : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, tid, idxConst(k * nextN)));
+        vals[k] = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idx});
       }
+      const mlir::Value merged = emitExactPairwiseReduce(vals, radix);
       rewriter.create<mlir::memref::StoreOp>(loc, merged, shBuf, mlir::ValueRange{tid});
       rewriter.setInsertionPointAfter(stepIf);
       rewriter.create<mlir::gpu::BarrierOp>(loc);
+      curN = nextN;
     }
   }
 
@@ -16089,9 +16220,21 @@ mlir::LogicalResult emitVulkanDynamicReduce(
     auto warpIf = rewriter.create<mlir::scf::IfOp>(loc, inWarp0, /*withElseRegion=*/false);
     rewriter.setInsertionPointToStart(&warpIf.getThenRegion().front());
     const mlir::Value wSg = i32Const(static_cast<int32_t>(sgSize));
-    mlir::Value wVal = useSharedBuf
-                           ? mlir::Value(rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{tid}))
-                           : threadAcc;
+    mlir::Value wVal;
+    if (!useSharedBuf) {
+      wVal = threadAcc;
+    } else if (finalSharedRadix > 1) {
+      mlir::Value vals[8];
+      for (int k = 0; k < finalSharedRadix; ++k) {
+        const mlir::Value idx = (k == 0)
+            ? tid
+            : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, tid, idxConst(k * finalSharedStride)));
+        vals[k] = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idx});
+      }
+      wVal = emitExactPairwiseReduce(vals, finalSharedRadix);
+    } else {
+      wVal = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{tid});
+    }
     if (isBool) {
       for (int32_t s = static_cast<int32_t>(sgSize / 2); s >= 1; s /= 2) {
         const mlir::Value peer = rewriter.create<mlir::gpu::ShuffleOp>(
@@ -16136,8 +16279,16 @@ mlir::LogicalResult emitVulkanDynamicReduce(
         rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, tid, idxConst(0));
     auto storeIf = rewriter.create<mlir::scf::IfOp>(loc, isTid0, /*withElseRegion=*/false);
     rewriter.setInsertionPointToStart(&storeIf.getThenRegion().front());
-    const mlir::Value reducedVal =
-        rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idxConst(0)});
+    mlir::Value reducedVal;
+    if (finalSharedRadix > 1) {
+      mlir::Value vals[8];
+      for (int k = 0; k < finalSharedRadix; ++k) {
+        vals[k] = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idxConst(k * finalSharedStride)});
+      }
+      reducedVal = emitExactPairwiseReduce(vals, finalSharedRadix);
+    } else {
+      reducedVal = rewriter.create<mlir::memref::LoadOp>(loc, shBuf, mlir::ValueRange{idxConst(0)});
+    }
     emitFinalStore(reducedVal);
     rewriter.setInsertionPointAfter(storeIf);
   }
@@ -24190,7 +24341,13 @@ namespace {
 // 8 individual finite-safe checks) to double-buffered 16x16x16 (4.36 KB SMEM = 3 WGs/slice, 1 barrier/K-tile
 // via 3-slot shSafe[3], branchless interior TMU loads, FiniteSafeBatchTracker, staggered dual-issue 2x-unrolled
 // constant-offset LDS dLoop2 at <=9 live FP regs). Desktop SPIR-V unchanged.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v176";
+// v177 Wave 131: (1) Guarded HW-FP32 fast path (76u/25u + SoftFloat32 fallback) in VulkanDynamicConvToSpirv
+// `depthwise_conv2d` and generic 2D `deconv2d` channel loops (eliminates unconditional SoftFloat32 on Kokoro
+// Vocoder depthwise_conv2d & 2D deconv2d on both Desktop and Pi 4B V3D); (2) Radix-8/4 exact pairwise
+// binary-tree reduction in emitVulkanDynamicReduce with direct register handoff into warp 0 / tid==0 (Desktop
+// 256->32: 4->1 barrier; Pi 4B V3D -SUBGROUP 64->8->1: 7->2 barriers; 256->32->4->1: 9->3 barriers);
+// (3) 2-stage Radix-8+Radix-4 no-subgroup `andAcrossWarp` in GDN/attention (6->3 barriers on V3D -SUBGROUP).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v177";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
