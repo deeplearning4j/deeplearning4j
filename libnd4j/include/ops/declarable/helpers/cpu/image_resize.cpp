@@ -400,17 +400,51 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
     const T* srcRow = input + inY * inH;
     Z* dstRow = target;
     imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
-      if (unitChan) {
+      const sd::LongType runHint = (inWidth > 0) ? std::max<sd::LongType>(1, outWidth / inWidth) : 1;
+      auto findRunEnd = [&](sd::LongType x, sd::LongType idx) -> sd::LongType {
+        sd::LongType xEnd = x + 1;
+        if (xEnd >= xStop) return xStop;
+        const sd::LongType probe = std::min<sd::LongType>(xStop, x + runHint);
+        if (resizeNearestAxisIndex<Scaler>(probe - 1, st.widthScale, nearestMode, inWidth) == idx) {
+          xEnd = probe;
+          while (xEnd < xStop && resizeNearestAxisIndex<Scaler>(xEnd, st.widthScale, nearestMode, inWidth) == idx) {
+            ++xEnd;
+          }
+        } else {
+          sd::LongType lo = x + 1;
+          sd::LongType hi = probe - 1;
+          while (lo < hi) {
+            const sd::LongType mid = lo + ((hi - lo) >> 1);
+            if (resizeNearestAxisIndex<Scaler>(mid, st.widthScale, nearestMode, inWidth) == idx) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          xEnd = lo;
+        }
+        return xEnd;
+      };
+      if (channels == 1 && outW == 1) {
         if constexpr (std::is_same<T, Z>::value) {
-          if (channels == 1 && outW == 1) {
-            for (sd::LongType x = xStart; x < xStop; ++x) {
-              const sd::LongType inXOff =
-                  resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
-              dstRow[x] = srcRow[inXOff];
+          if (runHint >= 2) {
+            for (sd::LongType x = xStart; x < xStop;) {
+              const sd::LongType idx = resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth);
+              const sd::LongType xEnd = findRunEnd(x, idx);
+              std::fill_n(dstRow + x, xEnd - x, srcRow[idx * inW]);
+              x = xEnd;
             }
             return;
           }
+          for (sd::LongType x = xStart; x < xStop; ++x) {
+            const sd::LongType inXOff =
+                resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+            dstRow[x] = srcRow[inXOff];
+          }
+          return;
         }
+      }
+      if (unitChan) {
         for (sd::LongType x = xStart; x < xStop; ++x) {
           const sd::LongType inXOff =
               resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
@@ -420,6 +454,35 @@ void resizeNeighborImpl(ImageResizerStateT<C> const& st, NDArray * images, Neare
             std::memcpy(dstPix, srcPix, static_cast<size_t>(channels) * sizeof(T));
           } else {
             for (sd::LongType e = 0; e < channels; ++e) dstPix[e] = static_cast<Z>(srcPix[e]);
+          }
+        }
+      } else if (outC == 1) {
+        if constexpr (std::is_same<T, Z>::value) {
+          if (runHint >= 2) {
+            const size_t chanBytes = static_cast<size_t>(channels) * sizeof(Z);
+            for (sd::LongType x = xStart; x < xStop;) {
+              const sd::LongType idx = resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth);
+              const sd::LongType xEnd = findRunEnd(x, idx);
+              const T* srcPix = srcRow + idx * inW;
+              Z* firstDst = dstRow + x * outW;
+              for (sd::LongType e = 0; e < channels; ++e) {
+                firstDst[e] = srcPix[e * inC];
+              }
+              for (sd::LongType xr = x + 1; xr < xEnd; ++xr) {
+                std::memcpy(dstRow + xr * outW, firstDst, chanBytes);
+              }
+              x = xEnd;
+            }
+            return;
+          }
+        }
+        for (sd::LongType x = xStart; x < xStop; ++x) {
+          const sd::LongType inXOff =
+              resizeNearestAxisIndex<Scaler>(x, st.widthScale, nearestMode, inWidth) * inW;
+          const T* srcPix = srcRow + inXOff;
+          Z* dstPix = dstRow + x * outW;
+          for (sd::LongType e = 0; e < channels; ++e) {
+            dstPix[e] = static_cast<Z>(srcPix[e * inC]);
           }
         }
       } else {
@@ -1116,6 +1179,25 @@ static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, ND
               const X* base = imagePtr + b * inB;
               outPtr[b * outB + x * outW] =
                   static_cast<Z>(w0 * static_cast<C>(base[i0 * inW]) + frac * static_cast<C>(base[i1 * inW]));
+            }
+          } else if (inC == 1 && outC == 1) {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              const X* in0 = imagePtr + b * inB + i0 * inW;
+              const X* in1 = imagePtr + b * inB + i1 * inW;
+              Z* outPix = outPtr + b * outB + x * outW;
+              PRAGMA_OMP_SIMD
+              for (sd::LongType c = 0; c < channels; ++c) {
+                outPix[c] = static_cast<Z>(w0 * static_cast<C>(in0[c]) + frac * static_cast<C>(in1[c]));
+              }
+            }
+          } else if (outC == 1) {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              const X* in0 = imagePtr + b * inB + i0 * inW;
+              const X* in1 = imagePtr + b * inB + i1 * inW;
+              Z* outPix = outPtr + b * outB + x * outW;
+              for (sd::LongType c = 0; c < channels; ++c) {
+                outPix[c] = static_cast<Z>(w0 * static_cast<C>(in0[c * inC]) + frac * static_cast<C>(in1[c * inC]));
+              }
             }
           } else {
             for (sd::LongType b = 0; b < batchSize; ++b) {

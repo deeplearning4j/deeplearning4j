@@ -347,6 +347,22 @@ void pad_(const int mode, NDArray& input, NDArray& paddings, NDArray& output, ND
       const sd::LongType midEnd = std::min<sd::LongType>(zLast, leftLast + xLast);
       const size_t midBytes = midEnd > midStart ? static_cast<size_t>(midEnd - midStart) * sizeof(T) : 0;
 
+      // Wave 113 CPU: Single-row large REFLECT/SYMMETRIC pad (e.g. Kokoro iSTFTNet 1D audio reflect pad):
+      // parallelize the contiguous middle span copy across CPU spin pools instead of running single-threaded.
+      if (numRows == 1 && !lastUnpadded && midBytes > 65536u && x != z) {
+        for (sd::LongType c = 0; c < midStart; ++c) {
+          z[c] = x[leftLast - c - shift1];
+        }
+        const sd::LongType midElems = midEnd - midStart;
+        padRunSpinOrParallel_(midElems, midBytes * 2, [=](sd::LongType start, sd::LongType stop) {
+          std::memcpy(z + midStart + start, x + start, static_cast<size_t>(stop - start) * sizeof(T));
+        });
+        for (sd::LongType c = midEnd; c < zLast; ++c) {
+          z[c] = x[2 * xLast - (c - leftLast) - shift2];
+        }
+        return;
+      }
+
       padRunSpinOrParallel_(numRows, zTotalBytes, [=](sd::LongType start, sd::LongType stop) {
         sd::LongType zCoords[SD_MAX_RANK], xCoords[SD_MAX_RANK];
         for (sd::LongType r = start; r < stop; ++r) {

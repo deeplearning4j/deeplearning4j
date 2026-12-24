@@ -52,19 +52,29 @@ CUSTOM_OP_IMPL(pad, 2, 1, false, 0, 1) {
 
   const int rank = input->rankOf();
 
-  // input validation
-  std::vector<sd::LongType> expectedPaddingsShape = {rank, 2};
-  std::vector<sd::LongType> *currentPaddingsShape = paddings->getShapeAsVector();
-  REQUIRE_TRUE(expectedPaddingsShape == *currentPaddingsShape, 0,
-               "PAD op: wrong shape of paddings array, expected is %s, but got %s instead !",
-               ShapeUtils::shapeAsString(expectedPaddingsShape).c_str(),
-               ShapeUtils::shapeAsString(*currentPaddingsShape).c_str());
+  // input validation (zero heap allocation on hot path)
+  if (paddings->rankOf() != 2 || paddings->sizeAt(0) != rank || paddings->sizeAt(1) != 2) {
+    std::vector<sd::LongType> expectedPaddingsShape = {rank, 2};
+    std::vector<sd::LongType>* currentPaddingsShape = paddings->getShapeAsVector();
+    const std::string expStr = ShapeUtils::shapeAsString(expectedPaddingsShape);
+    const std::string curStr = ShapeUtils::shapeAsString(*currentPaddingsShape);
+    delete currentPaddingsShape;
+    REQUIRE_TRUE(false, 0,
+                 "PAD op: wrong shape of paddings array, expected is %s, but got %s instead !",
+                 expStr.c_str(), curStr.c_str());
+  }
 
+  // Validate mode before touching padValue
+  const int mode = INT_ARG(0);
+  REQUIRE_TRUE(
+      mode >= 0 && mode <= 2, 0,
+      "PAD op: unknown padding mode, there are only three possible legal values -> 0,1,2, but got %i instead !",
+      mode);
 
   NDArray padValue(input->dataType(), block.launchContext());
 
   // in case of REFLECT and SYMMETRIC modes paddings must obey additional shape requirements
-  if (INT_ARG(0) == 0) {  // CONSTANT mode
+  if (mode == 0) {  // CONSTANT mode
     if (block.width() > 2) {
       REQUIRE_TRUE(
           input->dataType() == INPUT_VARIABLE(2)->dataType(), 0,
@@ -80,31 +90,23 @@ CUSTOM_OP_IMPL(pad, 2, 1, false, 0, 1) {
                    DataTypeUtils::asString(input->dataType()).c_str());
       padValue = T_ARG(0);
     }
-  } else if (INT_ARG(0) == 1) {  // REFLECT mode
+  } else if (mode == 1) {  // REFLECT mode
     for (int dim = 0; dim < rank; ++dim)
     REQUIRE_TRUE(paddings->e<sd::LongType>(dim, 0) <= (input->shapeOf()[dim] - 1) &&
                  paddings->e<sd::LongType>(dim, 1) <= (input->shapeOf()[dim] - 1),
                  0, "PAD op: wrong content of paddings array for REFLECT mode !");
-  }
-  if (INT_ARG(0) == 2) {  // SYMMETRIC mode
+  } else if (mode == 2) {  // SYMMETRIC mode
     for (int dim = 0; dim < rank; ++dim)
     REQUIRE_TRUE(paddings->e<sd::LongType>(dim, 0) <= input->shapeOf()[dim] &&
                  paddings->e<sd::LongType>(dim, 1) <= input->shapeOf()[dim],
                  0, "PAD op: wrong content of paddings array for SYMMETRIC mode !");
   }
 
-  // CONSTANT->0, REFLECT->1, SYMMETRIC->2
-  REQUIRE_TRUE(
-      INT_ARG(0) >= 0 && INT_ARG(0) <= 2, 0,
-      "PAD op: unknown padding mode, there are only three possible legal values -> 0,1,2, but got %i instead !",
-      INT_ARG(0));
-
   if (input->isS() || output->isS()) {
     // Strings move element by element (helpers/StringMovement.h). Output coordinate c on axis d reads input
     // coordinate c - before_d; outside the input, CONSTANT takes the fill (input 2's first string, "" without one),
     // REFLECT mirrors without repeating the edge and SYMMETRIC mirrors repeating it (the bounds checked above keep one
     // reflection within the input).
-    const int mode = INT_ARG(0);
     NDArray* fill = mode == 0 && block.width() > 2 ? INPUT_VARIABLE(2) : nullptr;
     REQUIRE_TRUE(output->rankOf() == rank, 0, "PAD op: a rank-%i input pads into a rank-%i output, got rank %i", rank,
                  rank, output->rankOf());
@@ -135,14 +137,12 @@ CUSTOM_OP_IMPL(pad, 2, 1, false, 0, 1) {
       map[static_cast<size_t>(o)].source = 0;
       map[static_cast<size_t>(o)].index = strings::cIndexOf(rank, extents, coords);
     }
-    delete currentPaddingsShape;
     strings::writeMapped("pad (strings)", std::vector<NDArray*>{input}, *output, map, fill);
     return sd::Status::OK;
   }
 
-  helpers::pad(block.launchContext(), INT_ARG(0), *input, *paddings, *output, padValue);
+  helpers::pad(block.launchContext(), mode, *input, *paddings, *output, padValue);
 
-  delete currentPaddingsShape;
   return sd::Status::OK;
 }
 

@@ -80,6 +80,31 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   auto inRank = image->rankOf();
   REQUIRE_TRUE(inRank >= 3 && inRank <= 4, 0, "image_resize: Input rank should be 4 or 3, but %i given.",
                image->rankOf());
+  // inform the user about the current state of the implementation
+  if (antialias && method != helpers::ImageResizeMethods::kResizeNearest) {
+    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
+                 "antialiasing is effective only with HALF_PIXEL and exclude_outside being set true");
+  }
+  //
+  if ((method != helpers::ImageResizeMethods::kResizeBicubic &&
+       method != helpers::ImageResizeMethods::kResizeNearest)) {
+    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
+                 "this method supports only HALF_PIXEL and exclude_outside being set true");
+  }
+
+#if !defined(__CUDACC__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  // Wave 113 CPU: every CPU image_resize helper uses explicit strideAt(0..3) and handles views/arbitrary
+  // layouts safely (resizeArea explicitly stages non-dense outputs). Passing rank-4 image & output directly
+  // avoids 4 std::vector allocs, 2 reshape() NDArray allocs, ConstantShapeHelper locks, and full-buffer
+  // strided copies of permuted NCHW->NHWC views on every ONNX Resize call.
+  if (inRank == 4 && output->rankOf() == 4) {
+    width = output->sizeAt(2);
+    height = output->sizeAt(1);
+    return resizeFunctor(block.launchContext(), image, width, height, method, coorMode, exclude_outside,
+                         nearestMode, bicubicCoefficient, antialias, output);
+  }
+#endif
+
   std::vector<sd::LongType> imageShape1(image->shapeOf(), image->shapeOf() + inRank);
   std::vector<sd::LongType> imageShape2 = {1, image->sizeAt(0), image->sizeAt(1), image->sizeAt(2)};
   auto source =
@@ -95,18 +120,6 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
           ? output->reshape(output->ordering(),
                             outputShape1, false)
           : output->reshape(output->ordering(), outputShape2, false);
-
-  // inform the user about the current state of the implementation
-  if (antialias && method != helpers::ImageResizeMethods::kResizeNearest) {
-    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
-                 "antialiasing is effective only with HALF_PIXEL and exclude_outside being set true");
-  }
-  //
-  if ((method != helpers::ImageResizeMethods::kResizeBicubic &&
-       method != helpers::ImageResizeMethods::kResizeNearest)) {
-    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
-                 "this method supports only HALF_PIXEL and exclude_outside being set true");
-  }
 
   width = target->sizeAt(2);
   height = target->sizeAt(1);

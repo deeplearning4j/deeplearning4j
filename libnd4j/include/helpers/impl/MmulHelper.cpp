@@ -57,6 +57,8 @@
 #if defined(__x86_64__)
 #include <helpers/cpu/x86_cpu_features.h>
 #include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 #if defined(__linux__)
 #include <pthread.h>
@@ -3392,6 +3394,134 @@ static __attribute__((target("avx2,fma"))) void mmulSmallMNNTile16StripsAvx2FmaF
     }
   }
 }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+// Wave 113 ARM64: L1-tiled NEON 4x8 small-M (1 <= M <= 64) row-major NN matmul + bias + optional activation.
+// Mirrors x86_64 AVX2 6x16 small-M NN kernel: streams each 8-col strip of B once into a contiguous 2KB stack
+// block, accumulates into a contiguous 2KB stack cBlk, and fuses bias + GELU/ReLU before writing C once.
+template <int MR>
+static SD_INLINE void mmulSmallMNNKernelMRx8Neon_(
+    const float* __restrict aBase, LongType lda,
+    const float* __restrict bStrip, LongType ldb,
+    float* __restrict bBlk, bool packFromB,
+    float* __restrict cBlk, LongType kc, bool firstK) {
+  float32x4_t c0[MR];
+  float32x4_t c1[MR];
+  if (firstK) {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = vdupq_n_f32(0.0f);
+      c1[r] = vdupq_n_f32(0.0f);
+    }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      c0[r] = vld1q_f32(cBlk + r * 8);
+      c1[r] = vld1q_f32(cBlk + r * 8 + 4);
+    }
+  }
+  if (packFromB) {
+    for (LongType kk = 0; kk < kc; ++kk) {
+      const float* bRow = bStrip + kk * ldb;
+      const float32x4_t b0 = vld1q_f32(bRow);
+      const float32x4_t b1 = vld1q_f32(bRow + 4);
+      if (bBlk != nullptr) {
+        vst1q_f32(bBlk + kk * 8, b0);
+        vst1q_f32(bBlk + kk * 8 + 4, b1);
+      }
+      for (int r = 0; r < MR; ++r) {
+        const float32x4_t ar = vdupq_n_f32(aBase[r * lda + kk]);
+        c0[r] = vfmaq_f32(c0[r], ar, b0);
+        c1[r] = vfmaq_f32(c1[r], ar, b1);
+      }
+    }
+  } else {
+    for (LongType kk = 0; kk < kc; ++kk) {
+      const float32x4_t b0 = vld1q_f32(bBlk + kk * 8);
+      const float32x4_t b1 = vld1q_f32(bBlk + kk * 8 + 4);
+      for (int r = 0; r < MR; ++r) {
+        const float32x4_t ar = vdupq_n_f32(aBase[r * lda + kk]);
+        c0[r] = vfmaq_f32(c0[r], ar, b0);
+        c1[r] = vfmaq_f32(c1[r], ar, b1);
+      }
+    }
+  }
+  for (int r = 0; r < MR; ++r) {
+    vst1q_f32(cBlk + r * 8, c0[r]);
+    vst1q_f32(cBlk + r * 8 + 4, c1[r]);
+  }
+}
+
+static void mmulSmallMNNTile8StripsNeonF32_(
+    const float* __restrict aTile, LongType lda,
+    const float* __restrict bTile, LongType ldb,
+    const float* __restrict biasTile,
+    float* __restrict cTile, LongType ldc,
+    LongType mLen, LongType nFull8, LongType K, int postAct) {
+  constexpr LongType kKC = 64;
+  alignas(16) float bBlk[kKC * 8];
+  alignas(16) float cBlk[64 * 8];
+  const bool needPackB = (mLen > 4);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+
+  for (LongType j0 = 0; j0 < nFull8; j0 += 8) {
+    for (LongType k0 = 0; k0 < K; k0 += kKC) {
+      const LongType kc = std::min<LongType>(kKC, K - k0);
+      const bool firstK = (k0 == 0);
+      const float* bStrip = bTile + k0 * ldb + j0;
+      LongType m = 0;
+      for (; m + 4 <= mLen; m += 4) {
+        const bool packNow = (m == 0);
+        mmulSmallMNNKernelMRx8Neon_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                       needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+      }
+      const LongType mRem = mLen - m;
+      if (mRem > 0) {
+        const bool packNow = (m == 0);
+        switch (mRem) {
+          case 3:
+            mmulSmallMNNKernelMRx8Neon_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                           needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+            break;
+          case 2:
+            mmulSmallMNNKernelMRx8Neon_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                           needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+            break;
+          default:
+            mmulSmallMNNKernelMRx8Neon_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
+                                           needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+            break;
+        }
+      }
+    }
+
+    const float32x4_t b0 = vld1q_f32(biasTile + j0);
+    const float32x4_t b1 = vld1q_f32(biasTile + j0 + 4);
+    if (postAct == 0) {
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        vst1q_f32(cRow, vaddq_f32(vld1q_f32(cBlk + m * 8), b0));
+        vst1q_f32(cRow + 4, vaddq_f32(vld1q_f32(cBlk + m * 8 + 4), b1));
+      }
+    } else if (postAct == 2) {
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        const float32x4_t v0 = vaddq_f32(vld1q_f32(cBlk + m * 8), b0);
+        const float32x4_t v1 = vaddq_f32(vld1q_f32(cBlk + m * 8 + 4), b1);
+        vst1q_f32(cRow, vbslq_f32(vcltq_f32(v0, vZero), vZero, v0));
+        vst1q_f32(cRow + 4, vbslq_f32(vcltq_f32(v1, vZero), vZero, v1));
+      }
+    } else {
+      for (LongType m = 0; m < mLen; ++m) {
+        vst1q_f32(cBlk + m * 8, vaddq_f32(vld1q_f32(cBlk + m * 8), b0));
+        vst1q_f32(cBlk + m * 8 + 4, vaddq_f32(vld1q_f32(cBlk + m * 8 + 4), b1));
+      }
+      sd::ops::helpers::fusedUnaryPreciseGeluRangeF32(cBlk, cBlk, 0, mLen * 8);
+      for (LongType m = 0; m < mLen; ++m) {
+        float* cRow = cTile + m * ldc + j0;
+        vst1q_f32(cRow, vld1q_f32(cBlk + m * 8));
+        vst1q_f32(cRow + 4, vld1q_f32(cBlk + m * 8 + 4));
+      }
+    }
+  }
+}
 #endif
 
 static void mmulAddBiasTileF32_(
@@ -3662,8 +3792,13 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
   static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   const bool useAvx2SmallMNN = hasAvx2Fma && effTransA == 'N' && effTransB == 'N' && mTile >= 1 && mTile <= 64 && N >= 16;
+  const bool useNeonSmallMNN = false;
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+  const bool useAvx2SmallMNN = false;
+  const bool useNeonSmallMNN = effTransA == 'N' && effTransB == 'N' && mTile >= 1 && mTile <= 64 && N >= 8;
 #else
   const bool useAvx2SmallMNN = false;
+  const bool useNeonSmallMNN = false;
 #endif
 
   auto runTaskRange = [&](LongType tStart, LongType tStop) {
@@ -3691,6 +3826,22 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
           }
           mmulAddBiasTileF32_(cTile + nFull16, ldc, biasPtr + n0 + nFull16, mLen, nRem);
           if (postAct != 0) mmulApplyPostActTileF32_(cTile + nFull16, ldc, mLen, nRem, postAct);
+        }
+        continue;
+      }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+      if (useNeonSmallMNN && mLen <= 64 && nLen >= 8) {
+        const LongType nFull8 = nLen & ~static_cast<LongType>(7);
+        mmulSmallMNNTile8StripsNeonF32_(aTile, lda, bTile, ldb, biasPtr + n0, cTile, ldc, mLen, nFull8, K, postAct);
+        const LongType nRem = nLen - nFull8;
+        if (nRem > 0) {
+          if (!fastSingleThreadSgemmF32(effTransA, effTransB, mLen, nRem, K, 1.0f, aTile, lda, bTile + nFull8, ldb,
+                                        0.0f, cTile + nFull8, ldc)) {
+            anyFailed.store(true, std::memory_order_relaxed);
+            return;
+          }
+          mmulAddBiasTileF32_(cTile + nFull8, ldc, biasPtr + n0 + nFull8, mLen, nRem);
+          if (postAct != 0) mmulApplyPostActTileF32_(cTile + nFull8, ldc, mLen, nRem, postAct);
         }
         continue;
       }
@@ -3734,8 +3885,11 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
     const char* pathTag = useAvx2SmallMNN
                               ? (postAct == 1 ? "spin_avx2_nn_bias_gelu"
                                               : (postAct == 2 ? "spin_avx2_nn_bias_relu" : "spin_avx2_nn_bias"))
-                              : (postAct == 1 ? "spin_sgemm_bias_gelu"
-                                              : (postAct == 2 ? "spin_sgemm_bias_relu" : "spin_sgemm_bias"));
+                              : (useNeonSmallMNN
+                                     ? (postAct == 1 ? "spin_neon_nn_bias_gelu"
+                                                     : (postAct == 2 ? "spin_neon_nn_bias_relu" : "spin_neon_nn_bias"))
+                                     : (postAct == 1 ? "spin_sgemm_bias_gelu"
+                                                     : (postAct == 2 ? "spin_sgemm_bias_relu" : "spin_sgemm_bias")));
     DSP_DIAG(TIMING,
              "mmul_matmul_detail path=%s trans=(%c,%c) B=1 M=%lld N=%lld K=%lld "
              "ld=(%lld,%lld,%lld) mTile=%lld tasks=%lld wide=%d total_us=%.1f",
