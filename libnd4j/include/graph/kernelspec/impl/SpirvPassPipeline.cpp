@@ -404,6 +404,76 @@ void decorateSpirvNoContraction(mlir::spirv::ModuleOp module) {
   });
 }
 
+void rewriteSpirvLogicalEquality(mlir::spirv::ModuleOp module) {
+  auto isBoolConstant = [](mlir::Value value, bool expected) -> bool {
+    auto constant = value.getDefiningOp<mlir::spirv::ConstantOp>();
+    if (!constant) return false;
+    mlir::Attribute attr = constant.getValue();
+    if (auto boolAttr = llvm::dyn_cast<mlir::BoolAttr>(attr)) {
+      return boolAttr.getValue() == expected;
+    }
+    if (auto denseAttr = llvm::dyn_cast<mlir::DenseElementsAttr>(attr)) {
+      if (denseAttr.isSplat() && denseAttr.getElementType().isInteger(1)) {
+        return denseAttr.getSplatValue<bool>() == expected;
+      }
+    }
+    return false;
+  };
+
+  llvm::SmallVector<mlir::Operation*, 16> ops;
+  module.walk([&](mlir::Operation* op) {
+    if (llvm::isa<mlir::spirv::LogicalNotEqualOp, mlir::spirv::LogicalEqualOp>(op)) {
+      ops.push_back(op);
+    }
+  });
+
+  for (mlir::Operation* op : ops) {
+    mlir::OpBuilder builder(op);
+    mlir::Location loc = op->getLoc();
+    mlir::Value lhs = op->getOperand(0);
+    mlir::Value rhs = op->getOperand(1);
+    mlir::Type resultType = op->getResult(0).getType();
+    mlir::Value replacement;
+
+    if (llvm::isa<mlir::spirv::LogicalNotEqualOp>(op)) {
+      if (isBoolConstant(rhs, true)) {
+        replacement = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, lhs);
+      } else if (isBoolConstant(lhs, true)) {
+        replacement = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, rhs);
+      } else if (isBoolConstant(rhs, false)) {
+        replacement = lhs;
+      } else if (isBoolConstant(lhs, false)) {
+        replacement = rhs;
+      } else {
+        mlir::Value notLhs = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, lhs);
+        mlir::Value notRhs = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, rhs);
+        mlir::Value lhsOnly = builder.create<mlir::spirv::LogicalAndOp>(loc, resultType, lhs, notRhs);
+        mlir::Value rhsOnly = builder.create<mlir::spirv::LogicalAndOp>(loc, resultType, notLhs, rhs);
+        replacement = builder.create<mlir::spirv::LogicalOrOp>(loc, resultType, lhsOnly, rhsOnly);
+      }
+    } else {
+      if (isBoolConstant(rhs, false)) {
+        replacement = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, lhs);
+      } else if (isBoolConstant(lhs, false)) {
+        replacement = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, rhs);
+      } else if (isBoolConstant(rhs, true)) {
+        replacement = lhs;
+      } else if (isBoolConstant(lhs, true)) {
+        replacement = rhs;
+      } else {
+        mlir::Value notLhs = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, lhs);
+        mlir::Value notRhs = builder.create<mlir::spirv::LogicalNotOp>(loc, resultType, rhs);
+        mlir::Value bothTrue = builder.create<mlir::spirv::LogicalAndOp>(loc, resultType, lhs, rhs);
+        mlir::Value bothFalse = builder.create<mlir::spirv::LogicalAndOp>(loc, resultType, notLhs, notRhs);
+        replacement = builder.create<mlir::spirv::LogicalOrOp>(loc, resultType, bothTrue, bothFalse);
+      }
+    }
+
+    op->getResult(0).replaceAllUsesWith(replacement);
+    op->erase();
+  }
+}
+
 bool addSpirvFloatControlsExecutionModes(mlir::spirv::ModuleOp module, const SpirvTargetProfile& profile) {
   // Each queried mode for each float width the module actually uses (NoContraction is not one of them).
   uint8_t usedFloatWidths = 0;

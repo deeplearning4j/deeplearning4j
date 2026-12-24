@@ -1097,6 +1097,7 @@ VulkanSpirvModule vulkanLowerMlirToSpirv(
     // libm leaf row (TransientElementwiseRow), so the same composition
     // returned different bits in the two shaders. The walk is the one every SPIR-V producer runs
     // (kernelspec::decorateSpirvNoContraction, SpirvPassPipeline.h).
+    kernelspec::rewriteSpirvLogicalEquality(spvModule);
     kernelspec::decorateSpirvNoContraction(spvModule);
 
     spvModule.walk([&](mlir::spirv::GlobalVariableOp global) {

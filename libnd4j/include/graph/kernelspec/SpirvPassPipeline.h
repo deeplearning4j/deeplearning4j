@@ -127,6 +127,15 @@ bool spirvSubgroupBitMover(mlir::Operation* op);
 // a shared composition's rounding depend on its caller, so every such operation is marked.
 void decorateSpirvNoContraction(mlir::spirv::ModuleOp module);
 
+// Rewrites every spirv.LogicalNotEqual and spirv.LogicalEqual in `module` into
+// spirv.LogicalNot / spirv.LogicalAnd / spirv.LogicalOr. MLIR's arith-to-spirv
+// lowers `arith.xori %b, true : i1` to `spirv.LogicalNotEqual %b, true`, which
+// ARM Mali-G715 Vulkan drivers (e.g. driver 0xd803000) miscompile to `false`
+// when `%b` is a compound boolean such as `OpLogicalOr` (breaking `!masked(x)`
+// in token_sample, token_sample_probabilities, and sampling_penalties). Run
+// after final canonicalisation and before serialization.
+void rewriteSpirvLogicalEquality(mlir::spirv::ModuleOp module);
+
 // Declares, on every entry point of `module`, the DenormPreserve / SignedZeroInfNanPreserve execution modes of each
 // float width the module uses and the profile preserves, and adds the capabilities (and SPV_KHR_float_controls before
 // SPIR-V 1.4) to the module's vce_triple. Run after UpdateVCE, before serialization. Returns false when the module has
