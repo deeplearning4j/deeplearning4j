@@ -341,7 +341,7 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
   SerialTileLayout layout{};
   const bool tiled = serialTileLayout(x, y, z, tx, ty, layout);
   const size_t accBytes = (z->dataType() == DataType::DOUBLE) ? sizeof(double) : sizeof(float);
-  const bool tiled2d = tiled && layout.m >= 16 && layout.n >= 64 && accBytes == sizeof(float);
+  const bool tiled2d = tiled && layout.m >= 16 && layout.n >= 16 && accBytes == sizeof(float);
   const auto dims = getLaunchDims(tiled2d ? "matmul_serial_fma_tiled_2d"
                                           : (tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma"));
   // All paths use only existing device buffers and the supplied stream.

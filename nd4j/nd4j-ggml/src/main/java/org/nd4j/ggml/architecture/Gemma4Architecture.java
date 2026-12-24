@@ -147,7 +147,9 @@ public final class Gemma4Architecture implements ModelArchitecture {
             SDVariable ffn = rmsNorm(sd, "ffn_norm_" + l, hidden,
                     weight(sd, weights, p + "ffn_norm.weight"), c.epsilon);
             SDVariable gate = gelu(sd, "ffn_gelu_" + l,
-                    linear(sd, weights, "ffn_gate_" + l, ffn, p + "ffn_gate.weight", dtype));
+                    QuantizedLinear.matMulFloatOutput(sd, "ffn_gate_" + l, ffn,
+                            weight(sd, weights, p + "ffn_gate.weight"), weights, p + "ffn_gate.weight", dtype),
+                    dtype);
             SDVariable up = linear(sd, weights, "ffn_up_" + l, ffn, p + "ffn_up.weight", dtype);
             ffn = linear(sd, weights, "ffn_down_" + l, gate.mul(up), p + "ffn_down.weight", dtype);
             ffn = rmsNorm(sd, "post_ffw_norm_" + l, ffn,
@@ -157,7 +159,9 @@ public final class Gemma4Architecture implements ModelArchitecture {
                 SDVariable layerPle = sd.gather(ple, new int[]{l}, 2);
                 layerPle = sd.reshape("ple_input_" + l, layerPle, shape(sd, ids, c.ple));
                 SDVariable pleGate = gelu(sd, "ple_gelu_" + l,
-                        linear(sd, weights, "ple_gate_" + l, hidden, p + "inp_gate.weight", dtype));
+                        QuantizedLinear.matMulFloatOutput(sd, "ple_gate_" + l, hidden,
+                                weight(sd, weights, p + "inp_gate.weight"), weights, p + "inp_gate.weight", dtype),
+                        dtype);
                 SDVariable correction = linear(sd, weights, "ple_back_projection_" + l,
                         pleGate.mul(layerPle), p + "proj.weight", dtype);
                 correction = rmsNorm(sd, "post_norm_" + l, correction,
@@ -213,8 +217,12 @@ public final class Gemma4Architecture implements ModelArchitecture {
 
     /** PreciseGELU is the tanh formula in libnd4j; SDNN.gelu is x*sigmoid(1.702*x). */
     static SDVariable gelu(SameDiff sd, String name, SDVariable x) {
+        return gelu(sd, name, x, x.dataType());
+    }
+
+    static SDVariable gelu(SameDiff sd, String name, SDVariable x, DataType outputDtype) {
         return sd.updateVariableNameAndReference(
-                cast(sd.nn().preciseGelu(cast(x, DataType.FLOAT)), x.dataType()), name);
+                cast(sd.nn().preciseGelu(cast(x, DataType.FLOAT)), outputDtype), name);
     }
 
     private static SDVariable rope(SameDiff sd, String name, SDVariable x, SDVariable[] trig) {
@@ -236,9 +244,9 @@ public final class Gemma4Architecture implements ModelArchitecture {
 
     private static SDVariable linear(SameDiff sd, Map<String, INDArray> weights, String name,
                                      SDVariable x, String key, DataType dtype) {
-        // Dense BF16/FP16 and packed BF16 GGML projections return storage dtype directly (FP32-accumulated);
-        // packed HALF GGML projections (which return FP32 to avoid +/-Inf) cast back to storage dtype.
-        SDVariable out = QuantizedLinear.matMul(sd, name + "_mm", x,
+        // Dense and packed HALF/BF16 GGML projections write storage dtype directly from FP32
+        // accumulators with no redundant FP32 intermediate buffer or cast op.
+        SDVariable out = QuantizedLinear.matMulDirect(sd, name + "_mm", x,
                 weight(sd, weights, key), weights, key, dtype);
         if (out.dataType() != dtype) {
             out = cast(out, dtype);

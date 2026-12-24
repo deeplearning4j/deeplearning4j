@@ -333,6 +333,15 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Pure HALF/BFLOAT16 GQA Split-KV regQ decode G=2 D=256 (Gemma-4-31B SWA geometry)")
+    public void pureHalfAndBf16GqaSplitDecodeG2Dim256(Nd4jBackend backend) {
+        // Exercises specialized fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 8, false> (32 Q heads, 16 KV heads, D=256).
+        runDirectSameDtype(DataType.HALF, 1, 1, 2048, 32, 16, 256, true, 1.5e-2, 4741L, "pure_half_g2_d256_seq1_kv2048");
+        runDirectSameDtype(DataType.BFLOAT16, 1, 1, 2048, 32, 16, 256, true, 4.0e-2, 4742L, "pure_bf16_g2_d256_seq1_kv2048");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("In-place windowed OnnxMultiHeadAttention chunked prefill with BFLOAT16 KV cache D=256")
     public void inPlaceBf16KvChunkedPrefillDim256(Nd4jBackend backend) {
         final int batch = 1;

@@ -7484,6 +7484,7 @@ void fusedGQADecodeImplLauncher(
          (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) ||
          (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) ||
          (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) ||
+         (headsPerKvHead == 2 && headDim == 256 && valueDim == 256) ||
          (headsPerKvHead == 4 && headDim == 256 && valueDim == 256);
      const size_t gqaSmem = (headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP)
          ? static_cast<size_t>(
@@ -7514,13 +7515,18 @@ void fusedGQADecodeImplLauncher(
                  static_cast<size_t>(GQA_MULTIQ_TILE_KV) * sizeof(AccT) <= 48 * 1024;
      if (!preferMultiQGroupedForSeq1) {
      const LongType workUnits = useGqaGroupedSplit ? (numKvHeads * batch) : totalHeads;
+     const LongType maxActiveKV = (windowSize > 0)
+         ? (isCausal ? static_cast<LongType>(windowSize)
+                     : static_cast<LongType>(2) * static_cast<LongType>(windowSize) - 1)
+         : seqKV;
+     const LongType effectiveSeqKV = (maxActiveKV < seqKV) ? maxActiveKV : seqKV;
      const int maxSplitCap = (useGqaGroupedSplit && workUnits * 32 <= smCount) ? 128 : 64;
      const int targetBlocks = smCount * 8 > 128 ? smCount * 8 : 128;
-     const int baseMaxBySeq = static_cast<int>(seqKV / 64 < maxSplitCap ? seqKV / 64 : maxSplitCap);
+     const int baseMaxBySeq = static_cast<int>(effectiveSeqKV / 64 < maxSplitCap ? effectiveSeqKV / 64 : maxSplitCap);
      const int maxBySeq = (maxSplitCap == 128 && workUnits * baseMaxBySeq < static_cast<LongType>(smCount) * 2)
-         ? static_cast<int>(seqKV / 32 < maxSplitCap ? seqKV / 32 : maxSplitCap)
+         ? static_cast<int>(effectiveSeqKV / 32 < maxSplitCap ? effectiveSeqKV / 32 : maxSplitCap)
          : ((workUnits * baseMaxBySeq < smCount)
-                ? static_cast<int>(seqKV / 32 < maxSplitCap ? seqKV / 32 : maxSplitCap)
+                ? static_cast<int>(effectiveSeqKV / 32 < maxSplitCap ? effectiveSeqKV / 32 : maxSplitCap)
                 : baseMaxBySeq);
      const int desired = static_cast<int>(targetBlocks / workUnits);
      int numSplits = desired < maxBySeq ? desired : maxBySeq;
@@ -7553,11 +7559,11 @@ void fusedGQADecodeImplLauncher(
          AccT* partialMax = partialOut + outElems;
          AccT* partialSum = partialMax + totalPartials;
          if (useGqaGroupedSplit) {
-           // writtenKV <= seqKV always, so when ceil(seqKV / numSplits) <= GQA_SPLITK_TILE_KV
+           // activeKV <= effectiveSeqKV always, so when ceil(effectiveSeqKV / numSplits) <= GQA_SPLITK_TILE_KV
            // (and kMinRowsPerSplit = 16 <= GQA_SPLITK_TILE_KV), every split executes the
            // singleTile fast path and never accesses runOutSmem.
            const bool guaranteedSingleTile =
-               ((seqKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits)) <=
+               ((effectiveSeqKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits)) <=
                static_cast<LongType>(GQA_SPLITK_TILE_KV);
            const size_t launchGqaSmem = guaranteedSingleTile
                ? (gqaSmem - static_cast<size_t>(headsPerKvHead * valueDim) * sizeof(AccT))
@@ -7592,6 +7598,8 @@ void fusedGQADecodeImplLauncher(
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4, kRope>);
              } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4, kRope>);
+             } else if (headsPerKvHead == 2 && headDim == 256 && valueDim == 256) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 8, kRope>);
              } else if (headsPerKvHead == 4 && headDim == 256 && valueDim == 256) {
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 8, kRope>);
              } else {
@@ -7706,9 +7714,14 @@ void fusedGQADecodeImplLauncher(
      const int targetBlocks = useMultiQMma
          ? (smCount * 2 > 64 ? smCount * 2 : 64)
          : (smCount * 4 > 64 ? smCount * 4 : 64);
-     const int baseMaxBySeq = static_cast<int>(seqKV / 64 < 64 ? seqKV / 64 : 64);
+     const LongType maxActiveKVMq = (windowSize > 0)
+         ? (isCausal ? static_cast<LongType>(windowSize)
+                     : static_cast<LongType>(2) * static_cast<LongType>(windowSize) - 1)
+         : seqKV;
+     const LongType effectiveSeqKVMq = (maxActiveKVMq < seqKV) ? maxActiveKVMq : seqKV;
+     const int baseMaxBySeq = static_cast<int>(effectiveSeqKVMq / 64 < 64 ? effectiveSeqKVMq / 64 : 64);
      const int maxBySeq = (workUnits * baseMaxBySeq < smCount)
-         ? static_cast<int>(seqKV / 32 < 64 ? seqKV / 32 : 64)
+         ? static_cast<int>(effectiveSeqKVMq / 32 < 64 ? effectiveSeqKVMq / 32 : 64)
          : baseMaxBySeq;
      const int desired = static_cast<int>(targetBlocks / workUnits);
      int numSplits = desired < maxBySeq ? desired : maxBySeq;

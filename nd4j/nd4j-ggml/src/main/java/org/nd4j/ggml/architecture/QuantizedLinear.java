@@ -141,7 +141,17 @@ public final class QuantizedLinear {
      */
     public static SDVariable matMul(SameDiff sd, String name, SDVariable activation, SDVariable weightVar,
                                     Map<String, INDArray> weights, String ggufWeightName, DataType dtype) {
-        return matMul(sd, name, activation, weightVar, weights, ggufWeightName, dtype, dtype);
+        return matMul(sd, name, activation, weightVar, weights, ggufWeightName, dtype, dtype, false);
+    }
+
+    /**
+     * Quantized-aware linear projection that writes directly to {@code dtype} (including {@code HALF}
+     * and {@code BFLOAT16}) from FP32 accumulators when the caller already truncates the projection to
+     * storage dtype before downstream ops. Eliminates redundant FP32 intermediate buffers and casts.
+     */
+    public static SDVariable matMulDirect(SameDiff sd, String name, SDVariable activation, SDVariable weightVar,
+                                          Map<String, INDArray> weights, String ggufWeightName, DataType dtype) {
+        return matMul(sd, name, activation, weightVar, weights, ggufWeightName, dtype, dtype, true);
     }
 
     /**
@@ -152,12 +162,13 @@ public final class QuantizedLinear {
      */
     public static SDVariable matMulFloatOutput(SameDiff sd, String name, SDVariable activation, SDVariable weightVar,
                                                Map<String, INDArray> weights, String ggufWeightName, DataType computeDtype) {
-        return matMul(sd, name, activation, weightVar, weights, ggufWeightName, computeDtype, DataType.FLOAT);
+        return matMul(sd, name, activation, weightVar, weights, ggufWeightName, computeDtype, DataType.FLOAT, false);
     }
 
     private static SDVariable matMul(SameDiff sd, String name, SDVariable activation, SDVariable weightVar,
                                      Map<String, INDArray> weights, String ggufWeightName,
-                                     DataType computeDtype, DataType outputDtype) {
+                                     DataType computeDtype, DataType outputDtype,
+                                     boolean directStorageOutput) {
         if (weights != null && ggufWeightName != null) {
             boolean nvfp4 = weights.containsKey(ggufWeightName + MODELOPT_BLOCK_SCALE);
             boolean fp8 = weights.containsKey(ggufWeightName + MODELOPT_FP8_SCALE);
@@ -216,11 +227,15 @@ public final class QuantizedLinear {
             long n = meta.getLong(1);
             long k = meta.getLong(2);
             // Runtime-quantized matmul accumulates in fp32 (fp64 for DOUBLE activations). For HALF
-            // activations keep the output in fp32 so downstream norms/residuals never saturate +/-Inf;
-            // BFLOAT16 shares FP32's 8-bit exponent range (+/-3.4e38) and ggml_qmatmul writes BF16
-            // directly from FP32 accumulators, avoiding 400+ redundant FP32 buffers & cast ops.
-            DataType ggmlOutputType = (activation.dataType() == DataType.BFLOAT16 && outputDtype == DataType.BFLOAT16)
-                    ? DataType.BFLOAT16
+            // activations keep the output in fp32 by default so downstream norms/residuals never
+            // saturate +/-Inf; BFLOAT16 (and explicit directStorageOutput callers that immediately
+            // cast back to storage dtype) write the storage dtype directly from FP32 accumulators,
+            // avoiding hundreds of redundant FP32 buffers & cast ops.
+            boolean directLowPrec = activation.dataType() == outputDtype
+                    && (outputDtype == DataType.BFLOAT16
+                        || (directStorageOutput && outputDtype == DataType.HALF));
+            DataType ggmlOutputType = directLowPrec
+                    ? outputDtype
                     : DataType.doubleOrFloat32Accumulator(activation.dataType());
             int ggmlOutputDtype = GGMLDequantize.outputCode(ggmlOutputType);
             // Use the generated namespace so validation and naming stay consistent with other

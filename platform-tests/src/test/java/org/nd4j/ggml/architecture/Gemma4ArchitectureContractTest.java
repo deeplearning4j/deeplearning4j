@@ -406,9 +406,6 @@ class Gemma4ArchitectureContractTest {
                 ConversionOptions.builder().targetDataType(DataType.HALF).build())) {
             for (String prefix : new String[]{"q", "k", "v"}) {
                 SameDiffOp op = producer(sd, prefix + "_proj_0");
-                if ("cast".equals(op.getOp().opName())) {
-                    op = producer(sd, op.getInputsToOp().get(0));
-                }
                 assertEquals("ggml_qmatmul", op.getOp().opName());
                 SDVariable packed = sd.getVariable(op.getInputsToOp().get(1));
                 assertEquals(DataType.BYTE, packed.dataType());
