@@ -3799,8 +3799,10 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         if (wt < 1) continue;
         const int tot = oct * wt;
         const bool evenPanels = (nPanels % oct == 0);
-        // Prefer full thread utilization, even 4-row panel split, and higher oct (smaller W / shared L3 X).
-        const int score = tot * 1024 + (evenPanels ? 256 : 0) + oct;
+        // Wave 103 CPU: Path 2A copies inTile per (ocTile, wTile) task, so prefer LOWER oct (1x16 on
+        // Piper [1,32,113152] & [1,64,28288]) to eliminate 2x-4x redundant inTile memcpy & DRAM reads
+        // and maximize panel reuse per copied inTile while still saturating all physical cores.
+        const int score = tot * 1024 + (evenPanels ? 256 : 0) + (maxOcTiles - oct);
         if (score > bestScore) {
           bestScore = score;
           bestOc = oct;
@@ -3839,7 +3841,12 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         const LongType wSpan = wEnd - wBegin;
         if (pBegin >= pEnd || wSpan <= 0) return;
         static thread_local std::vector<float> s_inTile;
-        alignas(64) float c4[4 * kMaxSubW];
+#if defined(__aarch64__)
+        constexpr LongType kJBlock = 32;  // 2x16 NEON: keeps inTile[:, j..j+32+maxSpan] <= 26 KB in 32 KB L1d
+#else
+        constexpr LongType kJBlock = 48;  // 2x24 AVX2: keeps inTile[:, j..j+48+maxSpan] <= 30 KB in 32 KB L1d
+#endif
+        alignas(64) float c4[4 * kJBlock];
         const LongType nSub = (wSpan + subW - 1) / subW;
         const LongType balSubW = std::min<LongType>(kMaxSubW, std::max<LongType>(1, (wSpan + nSub - 1) / nSub));
         for (LongType t0 = wBegin; t0 < wEnd; t0 += balSubW) {
@@ -3889,19 +3896,24 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             }
           }
 
-          for (LongType p = pBegin; p < pEnd; ++p) {
-            const LongType ocBase = p * kConv1dDirect4MR;
-            const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
+          // Wave 103 CPU: j-outer, p-inner blocking keeps inTile[:, j0..j0+kJBlock+maxSpan] (12-30 KB)
+          // 100% L1D-resident across all 8-16 output panels while wPanel (1.33 B/FMA) streams from L2.
+          for (LongType j0 = 0; j0 < tw; j0 += kJBlock) {
+            const LongType bw = std::min<LongType>(kJBlock, tw - j0);
+            for (LongType p = pBegin; p < pEnd; ++p) {
+              const LongType ocBase = p * kConv1dDirect4MR;
+              const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
 #if defined(__aarch64__)
-            conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile, tileStride, iC, kW, dW, tw,
-                                    c4);
+              conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC, kW,
+                                      dW, bw, c4);
 #else
-            conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile, tileStride, iC, kW, dW,
-                                       tw, c4);
+              conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
+                                         kW, dW, bw, c4);
 #endif
-            conv1dEpilogueTileDispatchF32_(c4, tw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0, tw,
-                                           applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
-                                           resBatch3);
+              conv1dEpilogueTileDispatchF32_(c4, bw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0 + j0, bw,
+                                             applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
+                                             resBatch3);
+            }
           }
         }
       };
