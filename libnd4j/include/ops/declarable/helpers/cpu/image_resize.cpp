@@ -229,6 +229,119 @@ static void imgResize1dLinearUpsampleCh1Neon_(
   }
 }
 #endif
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2,fma"))) void imgResize1dLinearUpsampleMultiChAvx2_(
+    const float* __restrict inBatch, float* __restrict outBatch, sd::LongType inputWidth,
+    sd::LongType channels, sd::LongType inW, sd::LongType inC, sd::LongType outW,
+    sd::LongType xStart, sd::LongType xStop, float invScale) {
+  const float maxU = static_cast<float>(inputWidth - 1);
+  float v0[64];
+  float v1[64];
+  sd::LongType curI0 = -1;
+  sd::LongType curI1 = -1;
+  for (sd::LongType x = xStart; x < xStop; ++x) {
+    const float u = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    sd::LongType i0 = 0;
+    sd::LongType i1 = 0;
+    float frac = 0.0f;
+    if (u <= 0.0f) {
+      i0 = 0;
+      i1 = 0;
+    } else if (u >= maxU) {
+      i0 = inputWidth - 1;
+      i1 = inputWidth - 1;
+    } else {
+      i0 = static_cast<sd::LongType>(std::floor(u));
+      i1 = i0 + 1;
+      frac = u - static_cast<float>(i0);
+    }
+    if (i0 != curI0 || i1 != curI1) {
+      const float* p0 = inBatch + i0 * inW;
+      const float* p1 = inBatch + i1 * inW;
+      if (inC == 1) {
+        std::memcpy(v0, p0, static_cast<size_t>(channels) * sizeof(float));
+        std::memcpy(v1, p1, static_cast<size_t>(channels) * sizeof(float));
+      } else {
+        for (sd::LongType c = 0; c < channels; ++c) {
+          v0[c] = p0[c * inC];
+          v1[c] = p1[c * inC];
+        }
+      }
+      curI0 = i0;
+      curI1 = i1;
+    }
+    const float w0 = 1.0f - frac;
+    float* outPix = outBatch + x * outW;
+    const __m256 vw0 = _mm256_set1_ps(w0);
+    const __m256 vf = _mm256_set1_ps(frac);
+    sd::LongType c = 0;
+    for (; c + 8 <= channels; c += 8) {
+      const __m256 a0 = _mm256_loadu_ps(v0 + c);
+      const __m256 a1 = _mm256_loadu_ps(v1 + c);
+      _mm256_storeu_ps(outPix + c, _mm256_add_ps(_mm256_mul_ps(vw0, a0), _mm256_mul_ps(vf, a1)));
+    }
+    for (; c < channels; ++c) {
+      outPix[c] = w0 * v0[c] + frac * v1[c];
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void imgResize1dLinearUpsampleMultiChNeon_(
+    const float* __restrict inBatch, float* __restrict outBatch, sd::LongType inputWidth,
+    sd::LongType channels, sd::LongType inW, sd::LongType inC, sd::LongType outW,
+    sd::LongType xStart, sd::LongType xStop, float invScale) {
+  const float maxU = static_cast<float>(inputWidth - 1);
+  float v0[64];
+  float v1[64];
+  sd::LongType curI0 = -1;
+  sd::LongType curI1 = -1;
+  for (sd::LongType x = xStart; x < xStop; ++x) {
+    const float u = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    sd::LongType i0 = 0;
+    sd::LongType i1 = 0;
+    float frac = 0.0f;
+    if (u <= 0.0f) {
+      i0 = 0;
+      i1 = 0;
+    } else if (u >= maxU) {
+      i0 = inputWidth - 1;
+      i1 = inputWidth - 1;
+    } else {
+      i0 = static_cast<sd::LongType>(std::floor(u));
+      i1 = i0 + 1;
+      frac = u - static_cast<float>(i0);
+    }
+    if (i0 != curI0 || i1 != curI1) {
+      const float* p0 = inBatch + i0 * inW;
+      const float* p1 = inBatch + i1 * inW;
+      if (inC == 1) {
+        std::memcpy(v0, p0, static_cast<size_t>(channels) * sizeof(float));
+        std::memcpy(v1, p1, static_cast<size_t>(channels) * sizeof(float));
+      } else {
+        for (sd::LongType c = 0; c < channels; ++c) {
+          v0[c] = p0[c * inC];
+          v1[c] = p1[c * inC];
+        }
+      }
+      curI0 = i0;
+      curI1 = i1;
+    }
+    const float w0 = 1.0f - frac;
+    float* outPix = outBatch + x * outW;
+    const float32x4_t vw0 = vdupq_n_f32(w0);
+    const float32x4_t vf = vdupq_n_f32(frac);
+    sd::LongType c = 0;
+    for (; c + 4 <= channels; c += 4) {
+      const float32x4_t a0 = vld1q_f32(v0 + c);
+      const float32x4_t a1 = vld1q_f32(v1 + c);
+      vst1q_f32(outPix + c, vaddq_f32(vmulq_f32(vw0, a0), vmulq_f32(vf, a1)));
+    }
+    for (; c < channels; ++c) {
+      outPix[c] = w0 * v0[c] + frac * v1[c];
+    }
+  }
+}
+#endif
 }  // namespace
 
 template <class Scaler, typename C>
@@ -1149,6 +1262,29 @@ static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, ND
             for (sd::LongType b = 0; b < batchSize; ++b) {
               imgResize1dLinearUpsampleCh1Neon_(imagePtr + b * inB, outPtr + b * outB, inputWidth,
                                                 xStart, xStop, invScaleF);
+            }
+          });
+          return sd::Status::OK;
+#endif
+        } else if (channels > 1 && channels <= 64 && outC == 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+          if (hasAvx2Fma) {
+            const float invScaleF = static_cast<float>(invScale);
+            imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+              for (sd::LongType b = 0; b < batchSize; ++b) {
+                imgResize1dLinearUpsampleMultiChAvx2_(imagePtr + b * inB, outPtr + b * outB, inputWidth,
+                                                      channels, inW, inC, outW, xStart, xStop, invScaleF);
+              }
+            });
+            return sd::Status::OK;
+          }
+#elif defined(__aarch64__)
+          const float invScaleF = static_cast<float>(invScale);
+          imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              imgResize1dLinearUpsampleMultiChNeon_(imagePtr + b * inB, outPtr + b * outB, inputWidth,
+                                                    channels, inW, inC, outW, xStart, xStop, invScaleF);
             }
           });
           return sd::Status::OK;
