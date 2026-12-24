@@ -1783,10 +1783,52 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
           mlir::Value shBase = kContigWarpGemv ? mulIdx(colLane, idxConst(kLanes)) : colLane;
           const int64_t shStep = kContigWarpGemv ? 1 : colsPerWg;
           mlir::Value sum = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shBase});
-          for (int64_t r = 1; r < kLanes; ++r) {
-            mlir::Value shIdx = rewriter.create<mlir::arith::AddIOp>(loc, shBase, idxConst(r * shStep));
-            mlir::Value part = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shIdx});
-            sum = emitWarpAdd(sum, part);
+          // Wave 132: Batch 4-element M_98 (|v|==0 || |v|>=2^-29) minui checks over exact left-to-right
+          // accumulation (4 sequential adds stay >= 2^-121 > FLT_MIN): cuts branches & SoftFloat32
+          // callsites from 15 -> 4 (3.75x fewer) on kLanes=16 Pi 4B V3D -SUBGROUP GEMV / AdaIN projections.
+          const mlir::Type i32TyRed = rewriter.getI32Type();
+          const mlir::Value absMaskRed = rewriter.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>(0x7FFFFFFFu), 32);
+          const mlir::Value oneI32Red = rewriter.create<mlir::arith::ConstantIntOp>(loc, 1, 32);
+          const mlir::Value thresh98Red = rewriter.create<mlir::arith::ConstantIntOp>(loc, static_cast<int32_t>((98u << 23) - 1u), 32);
+          for (int64_t r = 1; r < kLanes; r += 4) {
+            const int64_t chunk = std::min<int64_t>(4, kLanes - r);
+            mlir::Value parts[4];
+            for (int64_t u = 0; u < chunk; ++u) {
+              mlir::Value shIdx = rewriter.create<mlir::arith::AddIOp>(loc, shBase, idxConst((r + u) * shStep));
+              parts[u] = rewriter.create<mlir::memref::LoadOp>(loc, kSh, mlir::ValueRange{shIdx});
+            }
+            if (chunk == 1) {
+              sum = emitWarpAdd(sum, parts[0]);
+            } else {
+              auto nzOf = [&](mlir::Value fv) -> mlir::Value {
+                mlir::Value bits = rewriter.create<mlir::arith::BitcastOp>(loc, i32TyRed, fv);
+                mlir::Value mag = rewriter.create<mlir::arith::AndIOp>(loc, bits, absMaskRed);
+                return rewriter.create<mlir::arith::SubIOp>(loc, mag, oneI32Red);
+              };
+              mlir::Value minNz = nzOf(sum);
+              for (int64_t u = 0; u < chunk; ++u) {
+                minNz = rewriter.create<mlir::arith::MinUIOp>(loc, minNz, nzOf(parts[u]));
+              }
+              mlir::Value chunkSafe = rewriter.create<mlir::arith::CmpIOp>(
+                  loc, mlir::arith::CmpIPredicate::uge, minNz, thresh98Red);
+              auto ifChunk = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, chunkSafe, /*withElseRegion=*/true);
+              {
+                mlir::OpBuilder::InsertionGuard gc(rewriter);
+                rewriter.setInsertionPointToStart(ifChunk.thenBlock());
+                mlir::Value accFast = sum;
+                for (int64_t u = 0; u < chunk; ++u) {
+                  accFast = tagSubnormalFree(rewriter, rewriter.create<mlir::arith::AddFOp>(exactLoc, accFast, parts[u]), true);
+                }
+                rewriter.create<mlir::scf::YieldOp>(loc, accFast);
+                rewriter.setInsertionPointToStart(ifChunk.elseBlock());
+                mlir::Value accSlow = sum;
+                for (int64_t u = 0; u < chunk; ++u) {
+                  accSlow = emitWarpAdd(accSlow, parts[u]);
+                }
+                rewriter.create<mlir::scf::YieldOp>(loc, accSlow);
+              }
+              sum = ifChunk.getResult(0);
+            }
           }
           if (hasBias) sum = addBiasVal(rewriter, sum, loadBiasVal(rewriter));
           rewriter.create<mlir::memref::StoreOp>(loc, convertMatmulOut(rewriter, sum), cMem, mlir::ValueRange{cElemAddr});
@@ -19309,19 +19351,25 @@ class VulkanDynamicNormToSpirv final
                   ifSum.getResult(0), myXSafe, /*scratchBase=*/0, bcastSlot0, emitDivByCols);
               const mlir::Value meanSafe = emitIsSafeF32(rewriter, loc, mean, 26u);
 
+              const mlir::Value subSafe = rewriter.create<mlir::arith::AndIOp>(loc, myXSafe, meanSafe);
+              const mlir::Type f32x4Types[4] = {f32Ty, f32Ty, f32Ty, f32Ty};
+              auto ifD4 = rewriter.create<mlir::scf::IfOp>(loc, f32x4Types, subSafe, /*withElseRegion=*/true);
+              {
+                mlir::OpBuilder::InsertionGuard g(rewriter);
+                for (int arm = 0; arm < 2; ++arm) {
+                  rewriter.setInsertionPointToStart(arm == 0 ? ifD4.thenBlock() : ifD4.elseBlock());
+                  mlir::Value ds[4];
+                  for (int64_t k = 0; k < 4; ++k) {
+                    ds[k] = rewriter.create<mlir::arith::SelectOp>(
+                        loc, inB[k], subOpt(xRegs[k], mean, /*fast=*/(arm == 0)), zeroF);
+                  }
+                  rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{ds[0], ds[1], ds[2], ds[3]});
+                }
+              }
               mlir::Value devRegs[4];
               mlir::Value myDevSafe = trueI1;
-              const mlir::Value subSafe = rewriter.create<mlir::arith::AndIOp>(loc, myXSafe, meanSafe);
               for (int64_t k = 0; k < 4; ++k) {
-                auto ifD = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, subSafe, /*withElseRegion=*/true);
-                {
-                  mlir::OpBuilder::InsertionGuard g(rewriter);
-                  rewriter.setInsertionPointToStart(ifD.thenBlock());
-                  rewriter.create<mlir::scf::YieldOp>(loc, subOpt(xRegs[k], mean, /*fast=*/true));
-                  rewriter.setInsertionPointToStart(ifD.elseBlock());
-                  rewriter.create<mlir::scf::YieldOp>(loc, subOpt(xRegs[k], mean, /*fast=*/false));
-                }
-                devRegs[k] = rewriter.create<mlir::arith::SelectOp>(loc, inB[k], ifD.getResult(0), zeroF);
+                devRegs[k] = ifD4.getResult(static_cast<unsigned>(k));
                 myDevSafe =
                     rewriter.create<mlir::arith::AndIOp>(loc, myDevSafe, emitIsSafeF32(rewriter, loc, devRegs[k], 64u));
               }
@@ -24347,7 +24395,12 @@ namespace {
 // binary-tree reduction in emitVulkanDynamicReduce with direct register handoff into warp 0 / tid==0 (Desktop
 // 256->32: 4->1 barrier; Pi 4B V3D -SUBGROUP 64->8->1: 7->2 barriers; 256->32->4->1: 9->3 barriers);
 // (3) 2-stage Radix-8+Radix-4 no-subgroup `andAcrossWarp` in GDN/attention (6->3 barriers on V3D -SUBGROUP).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v177";
+// v178 Wave 132: (1) Hoist the 4 loop-invariant ifD(subSafe) branches inside VulkanDynamicNormToSpirv
+// register-cached fast path into 1 single ifD4 branch (4x fewer branches & SoftFloat32 callsites on Desktop
+// cols <= 1024 fused_layer_norm while keeping Pi 4B V3D -SUBGROUP compact at 2 emitTreeScalar callsites);
+// (2) 4-way batched M_98 minui reduction in emitVulkanCoalescedMatmul no-subgroup kLanes loop (15 -> 4
+// branches on Pi 4B V3D -SUBGROUP AdaIN GEMVs).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v178";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
