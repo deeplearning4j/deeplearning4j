@@ -2286,9 +2286,183 @@ static void runFastLeakyReluF32(const float* x, float* z, LongType n, bool isRel
   runSlice(0, n);
 }
 
+// Wave 121 CPU: AVX2 8x8 & ARM64 NEON 4x4 in-register 2D transpose kernels for tritonCpuTranspose2dSliceF32
+// and single-pass fused transposed-input fast_erf_gelu / fast_erf_gelu_add_mul.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((always_inline, target("avx2"))) static inline void transpose8x8Avx2(
+    const float* src, LongType colStride, LongType r0, LongType c0,
+    __m256& o0, __m256& o1, __m256& o2, __m256& o3, __m256& o4, __m256& o5, __m256& o6, __m256& o7) {
+  const __m256 s0 = _mm256_loadu_ps(src + (c0 + 0) * colStride + r0);
+  const __m256 s1 = _mm256_loadu_ps(src + (c0 + 1) * colStride + r0);
+  const __m256 s2 = _mm256_loadu_ps(src + (c0 + 2) * colStride + r0);
+  const __m256 s3 = _mm256_loadu_ps(src + (c0 + 3) * colStride + r0);
+  const __m256 s4 = _mm256_loadu_ps(src + (c0 + 4) * colStride + r0);
+  const __m256 s5 = _mm256_loadu_ps(src + (c0 + 5) * colStride + r0);
+  const __m256 s6 = _mm256_loadu_ps(src + (c0 + 6) * colStride + r0);
+  const __m256 s7 = _mm256_loadu_ps(src + (c0 + 7) * colStride + r0);
+  const __m256 t0 = _mm256_unpacklo_ps(s0, s1);
+  const __m256 t1 = _mm256_unpackhi_ps(s0, s1);
+  const __m256 t2 = _mm256_unpacklo_ps(s2, s3);
+  const __m256 t3 = _mm256_unpackhi_ps(s2, s3);
+  const __m256 t4 = _mm256_unpacklo_ps(s4, s5);
+  const __m256 t5 = _mm256_unpackhi_ps(s4, s5);
+  const __m256 t6 = _mm256_unpacklo_ps(s6, s7);
+  const __m256 t7 = _mm256_unpackhi_ps(s6, s7);
+  const __m256 u0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 u1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 u2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 u3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 u4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 u5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+  const __m256 u6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+  const __m256 u7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+  o0 = _mm256_permute2f128_ps(u0, u4, 0x20);
+  o1 = _mm256_permute2f128_ps(u1, u5, 0x20);
+  o2 = _mm256_permute2f128_ps(u2, u6, 0x20);
+  o3 = _mm256_permute2f128_ps(u3, u7, 0x20);
+  o4 = _mm256_permute2f128_ps(u0, u4, 0x31);
+  o5 = _mm256_permute2f128_ps(u1, u5, 0x31);
+  o6 = _mm256_permute2f128_ps(u2, u6, 0x31);
+  o7 = _mm256_permute2f128_ps(u3, u7, 0x31);
+}
+
+__attribute__((target("avx2"))) static void tritonCpuTranspose2dRowsAvx2(
+    const float* src, float* dst, LongType rBegin, LongType rFinish, LongType cols, LongType colStride) {
+  LongType r0 = rBegin;
+  for (; r0 + 8 <= rFinish; r0 += 8) {
+    LongType c0 = 0;
+    for (; c0 + 8 <= cols; c0 += 8) {
+      __m256 o0, o1, o2, o3, o4, o5, o6, o7;
+      transpose8x8Avx2(src, colStride, r0, c0, o0, o1, o2, o3, o4, o5, o6, o7);
+      _mm256_storeu_ps(dst + (r0 + 0) * cols + c0, o0);
+      _mm256_storeu_ps(dst + (r0 + 1) * cols + c0, o1);
+      _mm256_storeu_ps(dst + (r0 + 2) * cols + c0, o2);
+      _mm256_storeu_ps(dst + (r0 + 3) * cols + c0, o3);
+      _mm256_storeu_ps(dst + (r0 + 4) * cols + c0, o4);
+      _mm256_storeu_ps(dst + (r0 + 5) * cols + c0, o5);
+      _mm256_storeu_ps(dst + (r0 + 6) * cols + c0, o6);
+      _mm256_storeu_ps(dst + (r0 + 7) * cols + c0, o7);
+    }
+    for (LongType r = r0; r < r0 + 8; ++r) {
+      float* dp = dst + r * cols;
+      for (LongType c = c0; c < cols; ++c) dp[c] = src[c * colStride + r];
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* dp = dst + r * cols;
+    for (LongType c = 0; c < cols; ++c) dp[c] = src[c * colStride + r];
+  }
+}
+
+__attribute__((target("avx2"))) static void tritonCpuTranspose2dColsAvx2(
+    const float* src, float* dst, LongType rows, LongType cols, LongType cBegin, LongType cFinish, LongType colStride) {
+  LongType c0 = cBegin;
+  for (; c0 + 8 <= cFinish; c0 += 8) {
+    LongType r0 = 0;
+    for (; r0 + 8 <= rows; r0 += 8) {
+      __m256 o0, o1, o2, o3, o4, o5, o6, o7;
+      transpose8x8Avx2(src, colStride, r0, c0, o0, o1, o2, o3, o4, o5, o6, o7);
+      _mm256_storeu_ps(dst + (r0 + 0) * cols + c0, o0);
+      _mm256_storeu_ps(dst + (r0 + 1) * cols + c0, o1);
+      _mm256_storeu_ps(dst + (r0 + 2) * cols + c0, o2);
+      _mm256_storeu_ps(dst + (r0 + 3) * cols + c0, o3);
+      _mm256_storeu_ps(dst + (r0 + 4) * cols + c0, o4);
+      _mm256_storeu_ps(dst + (r0 + 5) * cols + c0, o5);
+      _mm256_storeu_ps(dst + (r0 + 6) * cols + c0, o6);
+      _mm256_storeu_ps(dst + (r0 + 7) * cols + c0, o7);
+    }
+    for (LongType r = r0; r < rows; ++r) {
+      float* dp = dst + r * cols;
+      for (LongType c = c0; c < c0 + 8; ++c) dp[c] = src[c * colStride + r];
+    }
+  }
+  for (LongType r = 0; r < rows; ++r) {
+    float* dp = dst + r * cols;
+    for (LongType c = c0; c < cFinish; ++c) dp[c] = src[c * colStride + r];
+  }
+}
+#elif defined(__aarch64__)
+static inline void transpose4x4Neon(
+    const float* src, LongType colStride, LongType r0, LongType c0,
+    float32x4_t& o0, float32x4_t& o1, float32x4_t& o2, float32x4_t& o3) {
+  const float32x4_t s0 = vld1q_f32(src + (c0 + 0) * colStride + r0);
+  const float32x4_t s1 = vld1q_f32(src + (c0 + 1) * colStride + r0);
+  const float32x4_t s2 = vld1q_f32(src + (c0 + 2) * colStride + r0);
+  const float32x4_t s3 = vld1q_f32(src + (c0 + 3) * colStride + r0);
+  const float32x4_t t0 = vtrn1q_f32(s0, s1);
+  const float32x4_t t1 = vtrn2q_f32(s0, s1);
+  const float32x4_t t2 = vtrn1q_f32(s2, s3);
+  const float32x4_t t3 = vtrn2q_f32(s2, s3);
+  o0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+  o1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+  o2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+  o3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+}
+
+static void tritonCpuTranspose2dRowsNeon(
+    const float* src, float* dst, LongType rBegin, LongType rFinish, LongType cols, LongType colStride) {
+  LongType r0 = rBegin;
+  for (; r0 + 4 <= rFinish; r0 += 4) {
+    LongType c0 = 0;
+    for (; c0 + 4 <= cols; c0 += 4) {
+      float32x4_t o0, o1, o2, o3;
+      transpose4x4Neon(src, colStride, r0, c0, o0, o1, o2, o3);
+      vst1q_f32(dst + (r0 + 0) * cols + c0, o0);
+      vst1q_f32(dst + (r0 + 1) * cols + c0, o1);
+      vst1q_f32(dst + (r0 + 2) * cols + c0, o2);
+      vst1q_f32(dst + (r0 + 3) * cols + c0, o3);
+    }
+    for (LongType r = r0; r < r0 + 4; ++r) {
+      float* dp = dst + r * cols;
+      for (LongType c = c0; c < cols; ++c) dp[c] = src[c * colStride + r];
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* dp = dst + r * cols;
+    for (LongType c = 0; c < cols; ++c) dp[c] = src[c * colStride + r];
+  }
+}
+
+static void tritonCpuTranspose2dColsNeon(
+    const float* src, float* dst, LongType rows, LongType cols, LongType cBegin, LongType cFinish, LongType colStride) {
+  LongType c0 = cBegin;
+  for (; c0 + 4 <= cFinish; c0 += 4) {
+    LongType r0 = 0;
+    for (; r0 + 4 <= rows; r0 += 4) {
+      float32x4_t o0, o1, o2, o3;
+      transpose4x4Neon(src, colStride, r0, c0, o0, o1, o2, o3);
+      vst1q_f32(dst + (r0 + 0) * cols + c0, o0);
+      vst1q_f32(dst + (r0 + 1) * cols + c0, o1);
+      vst1q_f32(dst + (r0 + 2) * cols + c0, o2);
+      vst1q_f32(dst + (r0 + 3) * cols + c0, o3);
+    }
+    for (LongType r = r0; r < rows; ++r) {
+      float* dp = dst + r * cols;
+      for (LongType c = c0; c < c0 + 4; ++c) dp[c] = src[c * colStride + r];
+    }
+  }
+  for (LongType r = 0; r < rows; ++r) {
+    float* dp = dst + r * cols;
+    for (LongType c = c0; c < cFinish; ++c) dp[c] = src[c * colStride + r];
+  }
+}
+#endif
+
 static void tritonCpuTranspose2dSliceF32(const float* src, float* dst, LongType rows, LongType cols,
                                          LongType colStride) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#endif
   auto runRows = [&](LongType rBegin, LongType rFinish) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      tritonCpuTranspose2dRowsAvx2(src, dst, rBegin, rFinish, cols, colStride);
+      return;
+    }
+#elif defined(__aarch64__)
+    tritonCpuTranspose2dRowsNeon(src, dst, rBegin, rFinish, cols, colStride);
+    return;
+#endif
     constexpr LongType kTile = 8;
     for (LongType r0 = rBegin; r0 < rFinish; r0 += kTile) {
       const LongType rEnd = std::min(rFinish, r0 + kTile);
@@ -2328,6 +2502,15 @@ static void tritonCpuTranspose2dSliceF32(const float* src, float* dst, LongType 
       }
     } else if (cols >= 32) {
       auto runCols = [&](LongType cBegin, LongType cFinish) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) {
+          tritonCpuTranspose2dColsAvx2(src, dst, rows, cols, cBegin, cFinish, colStride);
+          return;
+        }
+#elif defined(__aarch64__)
+        tritonCpuTranspose2dColsNeon(src, dst, rows, cols, cBegin, cFinish, colStride);
+        return;
+#endif
         constexpr LongType kTile = 8;
         for (LongType c0 = cBegin; c0 < cFinish; c0 += kTile) {
           const LongType cEnd = std::min(cFinish, c0 + kTile);
@@ -3167,6 +3350,287 @@ static void runFastErfGeluF32(const float* x, const float* res, const float* mas
     }
   }
   runRows(0, numRows);
+}
+
+// Wave 121 CPU: single-pass fused 2D-transposed-input Erf-GELU (+ optional residual add + mask mul).
+// Eliminates the separate transpose spin-dispatch + 196 KB intermediate write/read on Piper's 24x
+// permute([0,2,1]) -> fast_erf_gelu / fast_erf_gelu_add_mul calls ([1, 192, 256]{strides=[49152,1,192]}).
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2,fma"))) static void fastErfGeluTransposedPlainAvx2Fma(
+    const float* src, float* z, LongType rBegin, LongType rFinish, LongType cols, LongType colStride,
+    float c0, float c1, float c2) {
+  const __m256 vc0 = _mm256_set1_ps(c0);
+  const __m256 vc1 = _mm256_set1_ps(c1);
+  const __m256 vc2 = _mm256_set1_ps(c2);
+  LongType r0 = rBegin;
+  for (; r0 + 8 <= rFinish; r0 += 8) {
+    LongType col0 = 0;
+    for (; col0 + 8 <= cols; col0 += 8) {
+      __m256 x0, x1, x2, x3, x4, x5, x6, x7;
+      transpose8x8Avx2(src, colStride, r0, col0, x0, x1, x2, x3, x4, x5, x6, x7);
+      __m256 g0, g1, g2, g3, g4, g5, g6, g7;
+      fastErfGeluVec2Avx2Fma(x0, x1, vc0, vc1, vc2, g0, g1);
+      fastErfGeluVec2Avx2Fma(x2, x3, vc0, vc1, vc2, g2, g3);
+      fastErfGeluVec2Avx2Fma(x4, x5, vc0, vc1, vc2, g4, g5);
+      fastErfGeluVec2Avx2Fma(x6, x7, vc0, vc1, vc2, g6, g7);
+      _mm256_storeu_ps(z + (r0 + 0) * cols + col0, g0);
+      _mm256_storeu_ps(z + (r0 + 1) * cols + col0, g1);
+      _mm256_storeu_ps(z + (r0 + 2) * cols + col0, g2);
+      _mm256_storeu_ps(z + (r0 + 3) * cols + col0, g3);
+      _mm256_storeu_ps(z + (r0 + 4) * cols + col0, g4);
+      _mm256_storeu_ps(z + (r0 + 5) * cols + col0, g5);
+      _mm256_storeu_ps(z + (r0 + 6) * cols + col0, g6);
+      _mm256_storeu_ps(z + (r0 + 7) * cols + col0, g7);
+    }
+    for (LongType r = r0; r < r0 + 8; ++r) {
+      float* zp = z + r * cols;
+      for (LongType c = col0; c < cols; ++c) {
+        const float xv = src[c * colStride + r];
+        zp[c] = c2 * xv * (c1 + std::erff(xv * c0));
+      }
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* zp = z + r * cols;
+    for (LongType c = 0; c < cols; ++c) {
+      const float xv = src[c * colStride + r];
+      zp[c] = c2 * xv * (c1 + std::erff(xv * c0));
+    }
+  }
+}
+
+template <bool WriteAddOut, int MaskKind>
+__attribute__((target("avx2,fma"))) static void fastErfGeluTransposedResMaskAvx2Fma(
+    const float* src, const float* res, const float* mask, float* addOut, float* z,
+    LongType rBegin, LongType rFinish, LongType cols, LongType colStride, float c0, float c1, float c2) {
+  // MaskKind: 0 = FLAT, 1 = LAST_AXIS_B (mask[cols]), 2 = SCALAR_B (mask[0])
+  const __m256 vc0 = _mm256_set1_ps(c0);
+  const __m256 vc1 = _mm256_set1_ps(c1);
+  const __m256 vc2 = _mm256_set1_ps(c2);
+  const __m256 vmScalar = (MaskKind == 2) ? _mm256_set1_ps(mask[0]) : _mm256_setzero_ps();
+  LongType r0 = rBegin;
+  for (; r0 + 8 <= rFinish; r0 += 8) {
+    LongType col0 = 0;
+    for (; col0 + 8 <= cols; col0 += 8) {
+      __m256 x0, x1, x2, x3, x4, x5, x6, x7;
+      transpose8x8Avx2(src, colStride, r0, col0, x0, x1, x2, x3, x4, x5, x6, x7);
+      __m256 g[8];
+      fastErfGeluVec2Avx2Fma(x0, x1, vc0, vc1, vc2, g[0], g[1]);
+      fastErfGeluVec2Avx2Fma(x2, x3, vc0, vc1, vc2, g[2], g[3]);
+      fastErfGeluVec2Avx2Fma(x4, x5, vc0, vc1, vc2, g[4], g[5]);
+      fastErfGeluVec2Avx2Fma(x6, x7, vc0, vc1, vc2, g[6], g[7]);
+      const __m256 vmShared = (MaskKind == 1) ? _mm256_loadu_ps(mask + col0) : vmScalar;
+      for (int k = 0; k < 8; ++k) {
+        const LongType off = (r0 + k) * cols + col0;
+        const __m256 s = _mm256_add_ps(_mm256_loadu_ps(res + off), g[k]);
+        if constexpr (WriteAddOut) _mm256_storeu_ps(addOut + off, s);
+        const __m256 vm = (MaskKind == 0) ? _mm256_loadu_ps(mask + off) : vmShared;
+        _mm256_storeu_ps(z + off, _mm256_mul_ps(s, vm));
+      }
+    }
+    for (LongType r = r0; r < r0 + 8; ++r) {
+      const LongType rowOff = r * cols;
+      for (LongType c = col0; c < cols; ++c) {
+        const float xv = src[c * colStride + r];
+        const float sum = res[rowOff + c] + c2 * xv * (c1 + std::erff(xv * c0));
+        if constexpr (WriteAddOut) addOut[rowOff + c] = sum;
+        const float mv = (MaskKind == 0) ? mask[rowOff + c] : ((MaskKind == 1) ? mask[c] : mask[0]);
+        z[rowOff + c] = sum * mv;
+      }
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    const LongType rowOff = r * cols;
+    for (LongType c = 0; c < cols; ++c) {
+      const float xv = src[c * colStride + r];
+      const float sum = res[rowOff + c] + c2 * xv * (c1 + std::erff(xv * c0));
+      if constexpr (WriteAddOut) addOut[rowOff + c] = sum;
+      const float mv = (MaskKind == 0) ? mask[rowOff + c] : ((MaskKind == 1) ? mask[c] : mask[0]);
+      z[rowOff + c] = sum * mv;
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void fastErfGeluTransposedPlainNeon(
+    const float* src, float* z, LongType rBegin, LongType rFinish, LongType cols, LongType colStride,
+    float c0, float c1, float c2) {
+  const float32x4_t vc0 = vdupq_n_f32(c0);
+  const float32x4_t vc1 = vdupq_n_f32(c1);
+  const float32x4_t vc2 = vdupq_n_f32(c2);
+  LongType r0 = rBegin;
+  for (; r0 + 4 <= rFinish; r0 += 4) {
+    LongType col0 = 0;
+    for (; col0 + 4 <= cols; col0 += 4) {
+      float32x4_t x0, x1, x2, x3;
+      transpose4x4Neon(src, colStride, r0, col0, x0, x1, x2, x3);
+      float32x4_t g0, g1, g2, g3;
+      fastErfGeluVec2Neon(x0, x1, vc0, vc1, vc2, g0, g1);
+      fastErfGeluVec2Neon(x2, x3, vc0, vc1, vc2, g2, g3);
+      vst1q_f32(z + (r0 + 0) * cols + col0, g0);
+      vst1q_f32(z + (r0 + 1) * cols + col0, g1);
+      vst1q_f32(z + (r0 + 2) * cols + col0, g2);
+      vst1q_f32(z + (r0 + 3) * cols + col0, g3);
+    }
+    for (LongType r = r0; r < r0 + 4; ++r) {
+      float* zp = z + r * cols;
+      for (LongType c = col0; c < cols; ++c) {
+        const float xv = src[c * colStride + r];
+        zp[c] = c2 * xv * (c1 + std::erff(xv * c0));
+      }
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* zp = z + r * cols;
+    for (LongType c = 0; c < cols; ++c) {
+      const float xv = src[c * colStride + r];
+      zp[c] = c2 * xv * (c1 + std::erff(xv * c0));
+    }
+  }
+}
+
+template <bool WriteAddOut, int MaskKind>
+static void fastErfGeluTransposedResMaskNeon(
+    const float* src, const float* res, const float* mask, float* addOut, float* z,
+    LongType rBegin, LongType rFinish, LongType cols, LongType colStride, float c0, float c1, float c2) {
+  const float32x4_t vc0 = vdupq_n_f32(c0);
+  const float32x4_t vc1 = vdupq_n_f32(c1);
+  const float32x4_t vc2 = vdupq_n_f32(c2);
+  const float32x4_t vmScalar = (MaskKind == 2) ? vdupq_n_f32(mask[0]) : vdupq_n_f32(0.0f);
+  LongType r0 = rBegin;
+  for (; r0 + 4 <= rFinish; r0 += 4) {
+    LongType col0 = 0;
+    for (; col0 + 4 <= cols; col0 += 4) {
+      float32x4_t x0, x1, x2, x3;
+      transpose4x4Neon(src, colStride, r0, col0, x0, x1, x2, x3);
+      float32x4_t g[4];
+      fastErfGeluVec2Neon(x0, x1, vc0, vc1, vc2, g[0], g[1]);
+      fastErfGeluVec2Neon(x2, x3, vc0, vc1, vc2, g[2], g[3]);
+      const float32x4_t vmShared = (MaskKind == 1) ? vld1q_f32(mask + col0) : vmScalar;
+      for (int k = 0; k < 4; ++k) {
+        const LongType off = (r0 + k) * cols + col0;
+        const float32x4_t s = vaddq_f32(vld1q_f32(res + off), g[k]);
+        if constexpr (WriteAddOut) vst1q_f32(addOut + off, s);
+        const float32x4_t vm = (MaskKind == 0) ? vld1q_f32(mask + off) : vmShared;
+        const float32x4_t prod = vmulq_f32(s, vm);
+        vst1q_f32(z + off, prod);
+      }
+    }
+    for (LongType r = r0; r < r0 + 4; ++r) {
+      const LongType rowOff = r * cols;
+      for (LongType c = col0; c < cols; ++c) {
+        const float xv = src[c * colStride + r];
+        const float sum = res[rowOff + c] + c2 * xv * (c1 + std::erff(xv * c0));
+        if constexpr (WriteAddOut) addOut[rowOff + c] = sum;
+        const float mv = (MaskKind == 0) ? mask[rowOff + c] : ((MaskKind == 1) ? mask[c] : mask[0]);
+        z[rowOff + c] = sum * mv;
+      }
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    const LongType rowOff = r * cols;
+    for (LongType c = 0; c < cols; ++c) {
+      const float xv = src[c * colStride + r];
+      const float sum = res[rowOff + c] + c2 * xv * (c1 + std::erff(xv * c0));
+      if constexpr (WriteAddOut) addOut[rowOff + c] = sum;
+      const float mv = (MaskKind == 0) ? mask[rowOff + c] : ((MaskKind == 1) ? mask[c] : mask[0]);
+      z[rowOff + c] = sum * mv;
+    }
+  }
+}
+#endif
+
+static bool tryRunFastErfGeluTransposed2dF32(NDArray* xArr, const float* res, const float* mask, float* addOut,
+                                             float* z, float c0, float c1, float c2, bool hasResMask,
+                                             FastBinMode maskMode, LongType inner) {
+  const int rank = xArr->rankOf();
+  if (rank < 2) return false;
+  const LongType* dims = shape::shapeOf(xArr->shapeInfo());
+  const LongType* strides = shape::stride(xArr->shapeInfo());
+  if (strides[rank - 2] != 1 || strides[rank - 1] < dims[rank - 2]) return false;
+  for (int d = 0; d < rank - 2; ++d) {
+    if (dims[d] != 1) return false;
+  }
+  const LongType rows = dims[rank - 2];
+  const LongType cols = dims[rank - 1];
+  const LongType colStride = strides[rank - 1];
+  if (rows <= 0 || cols <= 0) return false;
+  int maskKind = -1;
+  if (hasResMask) {
+    if (maskMode == FastBinMode::FLAT) maskKind = 0;
+    else if (maskMode == FastBinMode::LAST_AXIS_B && inner == cols) maskKind = 1;
+    else if (maskMode == FastBinMode::SCALAR_B) maskKind = 2;
+    else return false;
+  }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+  if (!useAvx2Fma) return false;
+  constexpr LongType kAlign = 8;
+#elif defined(__aarch64__)
+  constexpr LongType kAlign = 4;
+#else
+  return false;
+#endif
+  const auto* src = static_cast<const float*>(xArr->bufferWithOffset(0));
+  const bool writeAdd = (addOut != nullptr);
+  auto runRange = [&](LongType r0, LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (!hasResMask) {
+      fastErfGeluTransposedPlainAvx2Fma(src, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else if (maskKind == 0) {
+      if (writeAdd) fastErfGeluTransposedResMaskAvx2Fma<true, 0>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskAvx2Fma<false, 0>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else if (maskKind == 1) {
+      if (writeAdd) fastErfGeluTransposedResMaskAvx2Fma<true, 1>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskAvx2Fma<false, 1>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else {
+      if (writeAdd) fastErfGeluTransposedResMaskAvx2Fma<true, 2>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskAvx2Fma<false, 2>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    }
+#elif defined(__aarch64__)
+    if (!hasResMask) {
+      fastErfGeluTransposedPlainNeon(src, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else if (maskKind == 0) {
+      if (writeAdd) fastErfGeluTransposedResMaskNeon<true, 0>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskNeon<false, 0>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else if (maskKind == 1) {
+      if (writeAdd) fastErfGeluTransposedResMaskNeon<true, 1>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskNeon<false, 1>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    } else {
+      if (writeAdd) fastErfGeluTransposedResMaskNeon<true, 2>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+      else fastErfGeluTransposedResMaskNeon<false, 2>(src, res, mask, addOut, z, r0, r1, cols, colStride, c0, c1, c2);
+    }
+#endif
+  };
+  const LongType totalElems = rows * cols;
+  if (rows >= kAlign * 2 && totalElems >= 8192) {
+    const bool useDecode = (totalElems <= 32768);
+    const int maxT = useDecode ? sd::detail::cpuDecodeSpinPoolMaxThreads() : sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(
+        std::min<LongType>(maxT, std::min<LongType>(rows / kAlign, std::max<LongType>(1, totalElems / 4096))));
+    if (nTasks >= 2) {
+      struct TspGeluCtx {
+        decltype(runRange)* fn;
+        LongType rows;
+        int nTasks;
+      } ctx{&runRange, rows, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<TspGeluCtx*>(vctx);
+        const LongType r0 =
+            (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->rows) / c->nTasks) & ~(kAlign - 1));
+        const LongType r1 =
+            (tid + 1 == c->nTasks)
+                ? c->rows
+                : (((static_cast<LongType>(tid + 1) * c->rows) / c->nTasks) & ~(kAlign - 1));
+        if (r0 < r1) (*(c->fn))(r0, r1);
+      };
+      if (useDecode ? sd::detail::tryRunCpuDecodeSpinTasks(nTasks, taskFn, &ctx)
+                    : sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) {
+        return true;
+      }
+    }
+  }
+  runRange(0, rows);
+  return true;
 }
 
 static void runFastWhereF32(const uint8_t* cond, const float* x, const float* y, float xS, float yS, float* z,
@@ -9157,20 +9621,26 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                 }
                 if (arraysOk) {
                   float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
-                  const float* xPtr = nullptr;
-                  if (xDenseC) {
-                    xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
-                  } else {
-                    tritonCpuCopyStridedToDenseF32(xArr, zPtr);
-                    xPtr = zPtr;
-                  }
                   const float* resPtr = (stepLen == 7) ? static_cast<const float*>(resArr->bufferWithOffset(0)) : nullptr;
                   const float* maskPtr =
                       (stepLen == 7) ? static_cast<const float*>(maskArr->bufferWithOffset(0)) : nullptr;
                   float* addOutPtr =
                       (addOutArr != nullptr) ? static_cast<float*>(addOutArr->bufferWithOffset(0)) : nullptr;
-                  runFastErfGeluF32(xPtr, resPtr, maskPtr, addOutPtr, zPtr, zArr->lengthOf(), c0, c1, c2, stepLen == 7,
-                                    maskMode, mid, inner);
+                  if (!xDenseC &&
+                      tryRunFastErfGeluTransposed2dF32(xArr, resPtr, maskPtr, addOutPtr, zPtr, c0, c1, c2,
+                                                       stepLen == 7, maskMode, inner)) {
+                    // Single-pass fused transpose + Erf-GELU (+ residual add + mask mul) completed.
+                  } else {
+                    const float* xPtr = nullptr;
+                    if (xDenseC) {
+                      xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+                    } else {
+                      tritonCpuCopyStridedToDenseF32(xArr, zPtr);
+                      xPtr = zPtr;
+                    }
+                    runFastErfGeluF32(xPtr, resPtr, maskPtr, addOutPtr, zPtr, zArr->lengthOf(), c0, c1, c2, stepLen == 7,
+                                      maskMode, mid, inner);
+                  }
                   if (recordProfile) {
                     const double us =
                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
