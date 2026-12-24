@@ -7575,7 +7575,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
                : ((src < totalOutputSlots) ? outputSlots[src] : nullptr);
   };
 
-  auto acquireDenseF32OutputLike = [&](NDArray* shapeRef) -> NDArray* {
+  auto acquireDenseF32OutputLike = [&](NDArray* shapeRef, bool allowInPlaceAlias = false) -> NDArray* {
     if (shapeRef == nullptr || shapeRef->isEmpty() || shapeRef->dataType() != DataType::FLOAT32) {
       return nullptr;
     }
@@ -7584,11 +7584,19 @@ static bool tryExecuteCpuInlineElemFastSlot(
       existing = nullptr;
     }
     if (existing != nullptr) {
+      const bool inPlaceWritable =
+          allowInPlaceAlias && slot.isInPlaceFused() &&
+          slot.inPlaceFusedInputIdx() >= 0 && slot.inPlaceFusedInputIdx() < slot.wiring.numInputs &&
+          existing == resolveInput(slot.inPlaceFusedInputIdx()) &&
+          (slotOwnership == nullptr ||
+           slotOwnership[outSi].ownership == BufferOwnership::VIEW_OF_SLOT ||
+           slotOwnership[outSi].ownership == BufferOwnership::UNSET);
       const bool ownWritable =
           !existing->isView() &&
           (slotOwnership == nullptr ||
            slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
-           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE ||
+           inPlaceWritable);
       if (ownWritable && !existing->isEmpty() && existing->dataType() == DataType::FLOAT32 &&
           existing->dataBuffer() != nullptr && existing->dataBuffer()->primary() != nullptr &&
           existing->isSameShape(shapeRef) && shape::isDenseRowMajor(existing->shapeInfo())) {
@@ -7620,7 +7628,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
     return fresh;
   };
 
-  auto acquireDenseIntOutputLike = [&](NDArray* shapeRef, DataType dt) -> NDArray* {
+  auto acquireDenseIntOutputLike = [&](NDArray* shapeRef, DataType dt, bool allowInPlaceAlias = false) -> NDArray* {
     if (shapeRef == nullptr || shapeRef->isEmpty() || shapeRef->dataType() != dt ||
         (dt != DataType::INT64 && dt != DataType::INT32)) {
       return nullptr;
@@ -7630,11 +7638,19 @@ static bool tryExecuteCpuInlineElemFastSlot(
       existing = nullptr;
     }
     if (existing != nullptr) {
+      const bool inPlaceWritable =
+          allowInPlaceAlias && slot.isInPlaceFused() &&
+          slot.inPlaceFusedInputIdx() >= 0 && slot.inPlaceFusedInputIdx() < slot.wiring.numInputs &&
+          existing == resolveInput(slot.inPlaceFusedInputIdx()) &&
+          (slotOwnership == nullptr ||
+           slotOwnership[outSi].ownership == BufferOwnership::VIEW_OF_SLOT ||
+           slotOwnership[outSi].ownership == BufferOwnership::UNSET);
       const bool ownWritable =
           !existing->isView() &&
           (slotOwnership == nullptr ||
            slotOwnership[outSi].ownership == BufferOwnership::SLOT_OWNED ||
-           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE);
+           slotOwnership[outSi].ownership == BufferOwnership::WORKSPACE ||
+           inPlaceWritable);
       if (ownWritable && !existing->isEmpty() && existing->dataType() == dt &&
           existing->dataBuffer() != nullptr && existing->dataBuffer()->primary() != nullptr &&
           existing->isSameShape(shapeRef) && shape::isDenseRowMajor(existing->shapeInfo())) {
@@ -8246,7 +8262,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
           return true;
         };
         if (x->isSameShape(y) && (xDense || hasNonNegStrides(x)) && (yDense || hasNonNegStrides(y))) {
-          NDArray* outArr = acquireDenseF32OutputLike(x);
+          NDArray* outArr = acquireDenseF32OutputLike(x, /*allowInPlaceAlias=*/xDense && yDense);
           if (outArr != nullptr) {
             if (isAdd) sd::ops::helpers::fusedAddContiguous(*x, *y, *outArr);
             else if (isMul) sd::ops::helpers::fusedMultiplyContiguous(*x, *y, *outArr);
@@ -8260,7 +8276,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
         } else if ((xDense || hasNonNegStrides(x)) && (yDense || hasNonNegStrides(y))) {
           // Scalar broadcast (rank-0 or all-1 shape of length 1), including strided/transposed full operands.
           if (y->lengthOf() == 1 && y->rankOf() <= x->rankOf()) {
-            NDArray* outArr = acquireDenseF32OutputLike(x);
+            NDArray* outArr = acquireDenseF32OutputLike(x, /*allowInPlaceAlias=*/xDense);
             if (outArr != nullptr) {
               const float sv = *static_cast<const float*>(y->bufferWithOffset(0));
               if (xDense) {
@@ -8279,7 +8295,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
               return true;
             }
           } else if (x->lengthOf() == 1 && x->rankOf() <= y->rankOf()) {
-            NDArray* outArr = acquireDenseF32OutputLike(y);
+            NDArray* outArr = acquireDenseF32OutputLike(y, /*allowInPlaceAlias=*/yDense);
             if (outArr != nullptr) {
               const float sv = *static_cast<const float*>(x->bufferWithOffset(0));
               if (yDense) {
@@ -8427,7 +8443,7 @@ static bool tryExecuteCpuInlineElemFastSlot(
         const bool xScalar = !sameShape && !yScalar && x->lengthOf() == 1 && x->rankOf() <= y->rankOf();
         if (sameShape || yScalar || xScalar) {
           NDArray* shapeRef = xScalar ? y : x;
-          NDArray* outArr = acquireDenseIntOutputLike(shapeRef, dt);
+          NDArray* outArr = acquireDenseIntOutputLike(shapeRef, dt, /*allowInPlaceAlias=*/true);
           if (outArr != nullptr) {
             const LongType len = shapeRef->lengthOf();
             if (dt == DataType::INT64) {

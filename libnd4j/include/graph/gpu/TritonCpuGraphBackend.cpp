@@ -7539,6 +7539,50 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           break;
         }
       }
+      if (!allFrozenValid && !step.native && step.first < step.last &&
+          step.stageBegin < step.stageEnd && step.compactionTotalScratch < 0) {
+        // Multi-op compiled step whose internal fused-chain intermediates were skipped by
+        // freezeConstantSlots (fusedChainBypassed) while every escaping stage output slot
+        // is already a valid sealed frozen constant (e.g. Kokoro ONNX Resize cast+mul+floor+cast).
+        bool anyDyn = false;
+        for (int s = step.first; s <= step.last; ++s) {
+          if (slots[s].hasDynamicOutputSize()) {
+            anyDyn = true;
+            break;
+          }
+        }
+        int numStageOutputs = 0;
+        bool allStageOutputsFrozen = !anyDyn;
+        for (size_t stageIndex = step.stageBegin; allStageOutputsFrozen && stageIndex < step.stageEnd; ++stageIndex) {
+          const CompiledStage& st = compiledSeg->stages[stageIndex];
+          for (const TritonKernelArg& arg : st.args) {
+            if (arg.isRuntimeState() && !arg.rangeShapeTable) {
+              allStageOutputsFrozen = false;
+              break;
+            }
+            if (!arg.isOutput || arg.isScratch() || arg.isRuntimeState() || arg.isStatusRecord()) continue;
+            ++numStageOutputs;
+            int ownerSlot = -1;
+            for (int s = step.first; s <= step.last && ownerSlot < 0; ++s) {
+              const NativeSlot& sl = slots[s];
+              if (sl.wiring.outputSlotIndices == nullptr) continue;
+              for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+                if (sl.wiring.outputSlotIndices[o] == arg.slotIndex) {
+                  ownerSlot = s;
+                  break;
+                }
+              }
+            }
+            if (ownerSlot < 0 || !isSlotFrozenValid(ownerSlot)) {
+              allStageOutputsFrozen = false;
+              break;
+            }
+          }
+        }
+        if (allStageOutputsFrozen && numStageOutputs > 0) {
+          allFrozenValid = true;
+        }
+      }
       if (allFrozenValid) {
         continue;
       }
