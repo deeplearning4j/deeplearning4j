@@ -150,6 +150,50 @@ static void gatherND_(NDArray& input, NDArray& indices, NDArray& output) {
     }
   }
 
+  // Wave 115 CPU: Strided-input, dense-C indices & output tuple-wise fast path for scalar
+  // (yLastDim == xRank) or 1D-tail (yLastDim == xRank - 1) gathers (e.g. Piper gather_nd after
+  // strided_slice [1,1,256,10]{strides=[7424,7424,1,256]}). Resolves each index tuple once
+  // instead of running INDEX2COORDS + COORDS2INDEX + memcpy per output element.
+  if (yLastDim > 0 && yLastDim <= xRank && (xRank - yLastDim <= 1) &&
+      gatherTfmDenseC_(indices.shapeInfo()) && gatherTfmDenseC_(output.shapeInfo())) {
+    const sd::LongType numTuples = indices.lengthOf() / yLastDim;
+    const sd::LongType sliceLen = (yLastDim == xRank) ? 1 : inputShape[xRank - 1];
+    if (numTuples * sliceLen == zLen) {
+      const sd::LongType tailStride = (yLastDim == xRank) ? 1 : inputStride[xRank - 1];
+      const size_t sliceBytes = static_cast<size_t>(sliceLen) * sizeof(X);
+      const X zero = static_cast<X>(0);
+      gatherTfmRunSpinOrParallel_(numTuples, totalBytes, [=](sd::LongType start, sd::LongType stop) {
+        for (sd::LongType t = start; t < stop; ++t) {
+          const Y* tup = y + t * yLastDim;
+          bool outOfRange = false;
+          sd::LongType xBase = 0;
+          for (sd::LongType j = 0; j < yLastDim; ++j) {
+            const sd::LongType idx = static_cast<sd::LongType>(tup[j]);
+            if (static_cast<uint64_t>(idx) >= static_cast<uint64_t>(inputShape[j])) {
+              outOfRange = true;
+              break;
+            }
+            xBase += idx * inputStride[j];
+          }
+          X* dst = z + t * sliceLen;
+          if (outOfRange) {
+            std::fill_n(dst, sliceLen, zero);
+          } else if (sliceLen == 1) {
+            dst[0] = x[xBase];
+          } else if (tailStride == 1) {
+            std::memcpy(dst, x + xBase, sliceBytes);
+          } else {
+            const X* src = x + xBase;
+            for (sd::LongType k = 0; k < sliceLen; ++k) {
+              dst[k] = src[k * tailStride];
+            }
+          }
+        }
+      });
+      return;
+    }
+  }
+
   const int diff = zRank - xRank;
   const bool bEqual = yLastDim == xRank;
 
