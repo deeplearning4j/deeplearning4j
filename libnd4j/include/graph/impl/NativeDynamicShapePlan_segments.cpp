@@ -4535,6 +4535,13 @@ static void sbsRunFusedDivRoundF32(const float* x, float* dst, sd::LongType len,
 }
 
 }  // namespace
+#else
+namespace {
+static void sbsZeroBytes(void* dst, size_t nbytes) {
+  if (dst == nullptr || nbytes == 0) return;
+  std::memset(dst, 0, nbytes);
+}
+}  // namespace
 #endif
 
 // GraphSegment static methods (moved from header to avoid Environment.h in NativeDynamicShapePlan.h)

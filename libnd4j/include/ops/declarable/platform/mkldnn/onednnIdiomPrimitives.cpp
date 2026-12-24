@@ -34,6 +34,7 @@
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <graph/kernelspec/VendorTensorLayoutSlot.h>
 #include <helpers/MKLDNNStream.h>
+#include <helpers/cpu/x86_cpu_features.h>
 #include <helpers/shape.h>
 #include <ops/declarable/helpers/broadcastableFused.h>
 #include <ops/declarable/platform/VendorNativeFixup.h>
@@ -221,7 +222,7 @@ static bool idiomHasAvx2_() {
 }
 
 static bool idiomHasAvx2F16c_() {
-  static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+  static const bool supported = __builtin_cpu_supports("avx2") && sd::cpuSupportsF16c();
   return supported;
 }
 

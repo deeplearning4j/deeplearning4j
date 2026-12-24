@@ -37,5 +37,19 @@ endif (WIN32)
 
 # __ANDROID_API__ comes from the -target triple's built-in __ANDROID_MIN_SDK_VERSION__
 # (NDK r26+); a command-line redefinition trips -Werror -Wmacro-redefined in
-# third-party builds such as Triton.
-add_definitions(-DANDROID -fPIC -ffunction-sections -funwind-tables -fstack-protector-strong -target x86_64-none-linux-android)
+# third-party builds such as Triton. Always include the resolved API level in the
+# -target triple so a bare triple never overrides --target=x86_64-none-linux-android<api>
+# with __ANDROID_API_FUTURE__ (which emits API 24+ fortify symbols like __fwrite_chk
+# when linking against API 23 libc).
+if(DEFINED ANDROID_PLATFORM AND NOT "${ANDROID_PLATFORM}" STREQUAL "")
+   string(REGEX REPLACE "^android-" "" _sd_android_x86_64_api "${ANDROID_PLATFORM}")
+elseif(DEFINED ANDROID_NATIVE_API_LEVEL AND NOT "${ANDROID_NATIVE_API_LEVEL}" STREQUAL "")
+   set(_sd_android_x86_64_api "${ANDROID_NATIVE_API_LEVEL}")
+elseif(DEFINED CMAKE_SYSTEM_VERSION AND NOT "${CMAKE_SYSTEM_VERSION}" STREQUAL "")
+   set(_sd_android_x86_64_api "${CMAKE_SYSTEM_VERSION}")
+elseif(DEFINED ENV{ANDROID_VERSION} AND NOT "$ENV{ANDROID_VERSION}" STREQUAL "")
+   set(_sd_android_x86_64_api "$ENV{ANDROID_VERSION}")
+else()
+   set(_sd_android_x86_64_api "23")
+endif()
+add_definitions(-DANDROID -fPIC -ffunction-sections -funwind-tables -fstack-protector-strong -target x86_64-none-linux-android${_sd_android_x86_64_api})

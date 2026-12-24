@@ -321,8 +321,12 @@ function(setup_modern_cudnn)
             add_library(CUDNN::cudnn UNKNOWN IMPORTED)
             set_target_properties(CUDNN::cudnn PROPERTIES
                     IMPORTED_LOCATION "${CUDNN_LIBRARY}"
-                    INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}"
             )
+            if(CUDNN_INCLUDE_DIR AND NOT CUDNN_INCLUDE_DIR STREQUAL "/usr/include")
+                set_target_properties(CUDNN::cudnn PROPERTIES
+                        INTERFACE_INCLUDE_DIRECTORIES "${CUDNN_INCLUDE_DIR}"
+                )
+            endif()
         endif()
 
         message(STATUS "cuDNN: ${CUDNN_VERSION_STRING} (${CUDNN_LIBRARY})")
@@ -545,10 +549,14 @@ function(configure_cuda_linking main_target_name)
         target_compile_definitions(${main_target_name} PUBLIC HAVE_CUDNN=1)
     elseif(HAVE_CUDNN AND CUDNN_LIBRARIES)
         target_link_libraries(${main_target_name} PUBLIC ${CUDNN_LIBRARIES})
-        target_include_directories(${main_target_name} PUBLIC ${CUDNN_INCLUDE_DIR})
+        if(CUDNN_INCLUDE_DIR AND NOT CUDNN_INCLUDE_DIR STREQUAL "/usr/include")
+            target_include_directories(${main_target_name} PUBLIC ${CUDNN_INCLUDE_DIR})
+        endif()
         target_compile_definitions(${main_target_name} PUBLIC HAVE_CUDNN=1)
     elseif(HAVE_CUDNN AND CUDNN_INCLUDE_DIR)
-        target_include_directories(${main_target_name} PUBLIC ${CUDNN_INCLUDE_DIR})
+        if(NOT CUDNN_INCLUDE_DIR STREQUAL "/usr/include")
+            target_include_directories(${main_target_name} PUBLIC ${CUDNN_INCLUDE_DIR})
+        endif()
         target_compile_definitions(${main_target_name} PUBLIC HAVE_CUDNN=1)
     else()
         target_compile_definitions(${main_target_name} PUBLIC HAVE_CUDNN=0)

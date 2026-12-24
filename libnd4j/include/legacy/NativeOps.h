@@ -87,7 +87,7 @@ SD_LIB_EXPORT bool opShapeDependsOnInputValues(const char* opName, int numInputs
 /**
  * Whether input `inputIndex` of this invocation is a shape-value control input whose
  * values shape caches key on (OpDescriptor::isShapeValueControlInput, the predicate
- * DSP plans use). Bit i of `bArgMask` is B-argument i (`numBArgs <= 64`); `dtype`
+ * DSP plans use). Bit i of `bArgMask` is B-argument i (`numBArgs &lt;= 64`); `dtype`
  * is the sd::DataType value; an unknown op gets the small-integral answer.
  */
 SD_LIB_EXPORT bool opInputIsShapeValueControl(const char* opName, int inputIndex, int numInputs, int numIArgs,
@@ -190,11 +190,11 @@ SD_LIB_EXPORT void inspectArray(sd::Pointer *extraPointers, sd::Pointer buffer, 
 /**
  * ArrayOptions flag self-check: pure bit arithmetic over host shape words, no registry and no device. On a plain
  * [3, 4] FLOAT32 shape, every flag ArrayOptions.hXX's ARRAY_ALL_FLAGS lists is set, read, unset and read again, with
- * the raw 64-bit extra word checked beside each reader (one `"ARRAY_OPTIONS_FLAG <name> bit=<n> ok|FAIL <why>"` line
- * each); hasCopyOffset/toggleCopyOffset run for inputs 0..10 (`"ARRAY_OPTIONS_COPY_OFFSET input=<i> bit=<n> ..."` );
+ * the raw 64-bit extra word checked beside each reader (one `"ARRAY_OPTIONS_FLAG &lt;name&gt; bit=&lt;n&gt; ok|FAIL &lt;why&gt;"` line
+ * each); hasCopyOffset/toggleCopyOffset run for inputs 0..10 (`"ARRAY_OPTIONS_COPY_OFFSET input=&lt;i&gt; bit=&lt;n&gt; ..."` );
  * the plain shape must read neither padded nor elided, and flagAsPaddedBuffer must set ARRAY_HAS_PADDED_BUFFER
- * (`"ARRAY_OPTIONS_PLAIN ..."` / `"ARRAY_OPTIONS_PADDED ..."`). Ends with `"ARRAY_OPTIONS_SELF_CHECK passed=<n> failed=<n>"`;
- * a throw is one `"ARRAY_OPTIONS_SELF_CHECK_ERROR <what>"` line before it. The pointer is thread-local and valid until
+ * (`"ARRAY_OPTIONS_PLAIN ..."` / `"ARRAY_OPTIONS_PADDED ..."`). Ends with `"ARRAY_OPTIONS_SELF_CHECK passed=&lt;n&gt; failed=&lt;n&gt;"`;
+ * a throw is one `"ARRAY_OPTIONS_SELF_CHECK_ERROR &lt;what&gt;"` line before it. The pointer is thread-local and valid until
  * the calling thread's next call.
  */
 SD_LIB_EXPORT const char* arrayOptionsFlagSelfCheckReport();
@@ -682,7 +682,7 @@ SD_LIB_EXPORT void dbCloseResetDiagnostics() ;
 /**
  * Backend-neutral host-read counter (sd::DataBuffer::recordHostRead): every device-to-host
  * refresh of a DataBuffer's host copy, its byte total, and the reads of at least the
- * configured element count ("wide" reads; `<= 0` switches wide counting off). The CPU backend
+ * configured element count ("wide" reads; `&lt;= 0` switches wide counting off). The CPU backend
  * has no device copy and never records a read.
  */
 SD_LIB_EXPORT sd::LongType dbHostReadCount() ;
@@ -804,7 +804,7 @@ SD_LIB_EXPORT OpaqueNDArray pipelineSchedulerHandoff(OpaqueNDArray source, int s
  * ordinal: 0 GPIPE, 1 ONE_F_ONE_B, 2 INTERLEAVED_1F1B, 3 ZERO_BUBBLE, 4 ASYNC) and writes the first
  * min(count, capacity) entries in list order to `out`, four ints each: timeStep, stageId, microBatchId, isForward
  * (1 forward, 0 backward). Returns the entry count. On failure (numStages or numMicroBatches below 1, an unknown
- * schedule, a negative capacity, a null `out` with `capacity > 0`) returns -1 and sets the error context.
+ * schedule, a negative capacity, a null `out` with `capacity &gt; 0`) returns -1 and sets the error context.
  */
 SD_LIB_EXPORT int pipelineSchedulerSchedule(int numStages, int numMicroBatches, int schedule, int* out, int capacity) ;
 

@@ -25,9 +25,11 @@
 #include <functional>
 #include <vector>
 
-#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+#if HAVE_ONEDNN
 #include <dnnl.hpp>
+#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
+#endif
 #endif
 
 #if defined(__aarch64__)
@@ -402,14 +404,14 @@ static bool sgemmSingleThreadF32(char transA, char transB, sd::LongType M, sd::L
 }  // namespace arm64_sgemm
 #endif  // defined(__aarch64__)
 
-#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+#if HAVE_ONEDNN
 static SD_INLINE bool fastSingleThreadSgemmF32(char transA, char transB, sd::LongType M, sd::LongType N,
                                                sd::LongType K, float alpha, const float* A, sd::LongType lda,
                                                const float* B, sd::LongType ldb, float beta, float* C,
                                                sd::LongType ldc) {
 #if defined(__aarch64__)
   return arm64_sgemm::sgemmSingleThreadF32(transA, transB, M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
-#else
+#elif DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
   class SingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
    public:
     int get_num_threads() const override { return 1; }
@@ -424,6 +426,10 @@ static SD_INLINE bool fastSingleThreadSgemmF32(char transA, char transB, sd::Lon
                                          static_cast<dnnl_dim_t>(K), alpha, A, static_cast<dnnl_dim_t>(lda), B,
                                          static_cast<dnnl_dim_t>(ldb), beta, C, static_cast<dnnl_dim_t>(ldc),
                                          &s_singlePool) == dnnl::status::success;
+#else
+  return dnnl_sgemm(transA, transB, static_cast<dnnl_dim_t>(M), static_cast<dnnl_dim_t>(N),
+                    static_cast<dnnl_dim_t>(K), alpha, A, static_cast<dnnl_dim_t>(lda), B,
+                    static_cast<dnnl_dim_t>(ldb), beta, C, static_cast<dnnl_dim_t>(ldc)) == dnnl_success;
 #endif
 }
 #endif
