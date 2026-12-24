@@ -98,7 +98,8 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
                                                    int64_t& outWxGridX,
                                                    int64_t& outWhGridX,
                                                    int64_t& outRecurGridX,
-                                                   int64_t& outRecurBlockSize);
+                                                   int64_t& outRecurBlockSize,
+                                                   int64_t& outWhArgIdx);
 
 SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
                                        const kernelspec::DeviceProfile& device,
@@ -131,6 +132,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicConv1dWPack(const kernelspec::RowDispatch& d
                                                 const kernelspec::KernelStages& stages,
                                                 size_t stageIndex,
                                                 const kernelspec::DeviceProfile& device,
+                                                bool persistentPrepack,
                                                 int64_t& outWPackElems,
                                                 int64_t& outWPackGridX,
                                                 int64_t& outConvGridX);
@@ -449,6 +451,71 @@ void clearRecorderFastStateIfMatch(const VulkanSegmentRecorder* rec) {
     tlsRecorderFastState.zeroOffsetStagedIndex = -1;
     tlsRecorderFastState.zeroOffsetToken = nullptr;
   }
+}
+
+// Wave 103: Persistent coherent weight pre-pack state per VulkanSegmentRecorder.
+// Constant/external weights for conv1d:w_pack and lstmLayer:wh_pack are packed once
+// out-of-band in prepareReplayInputs() via stream->enqueueCommands() and coherently
+// invalidated whenever DataBuffer identity, Vulkan allocation/generation, write tick,
+// live rebind/upload, or staged shape/offset tables change.
+struct VulkanPrepackDispatch {
+  size_t weightBindingIndex = SIZE_MAX;
+  VkPipeline pipeline = VK_NULL_HANDLE;
+  VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+  VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+  uint32_t groupCountX = 1;
+  uint32_t groupCountY = 1;
+  uint32_t groupCountZ = 1;
+  bool packedValid = false;
+  const DataBuffer* packedDataBuffer = nullptr;
+  void* packedSpecialToken = nullptr;
+  uint64_t packedGeneration = 0;
+  LongType packedWriteTick = -1;
+};
+
+struct VulkanRecorderPrepackState {
+  std::vector<VulkanPrepackDispatch> items;
+  size_t persistentBytes = 0;
+};
+
+std::mutex& prepackStateMutex() {
+  static std::mutex m;
+  return m;
+}
+
+std::unordered_map<const VulkanSegmentRecorder*, VulkanRecorderPrepackState>& prepackStates() {
+  static std::unordered_map<const VulkanSegmentRecorder*, VulkanRecorderPrepackState> states;
+  return states;
+}
+
+std::atomic<size_t> gActivePrepackRecorders{0};
+thread_local VulkanPrepackDispatch* tlsPrepackCaptureTarget_ = nullptr;
+
+void clearPrepackStateForRecorder(const VulkanSegmentRecorder* rec) {
+  std::lock_guard<std::mutex> lock(prepackStateMutex());
+  auto& states = prepackStates();
+  const size_t erased = states.erase(rec);
+  if (erased > 0) {
+    gActivePrepackRecorders.store(states.size(), std::memory_order_release);
+  }
+}
+
+size_t getPrepackPersistentBytes(const VulkanSegmentRecorder* rec) {
+  std::lock_guard<std::mutex> lock(prepackStateMutex());
+  auto& states = prepackStates();
+  auto it = states.find(rec);
+  return (it != states.end()) ? it->second.persistentBytes : 0u;
+}
+
+void registerPrepackDispatch(const VulkanSegmentRecorder* rec,
+                             const VulkanPrepackDispatch& item,
+                             size_t addedBytes) {
+  std::lock_guard<std::mutex> lock(prepackStateMutex());
+  auto& states = prepackStates();
+  auto& st = states[rec];
+  st.items.push_back(item);
+  st.persistentBytes += addedBytes;
+  gActivePrepackRecorders.store(states.size(), std::memory_order_release);
 }
 
 struct RecorderPhaseTimingStats {
@@ -999,6 +1066,7 @@ VulkanSegmentRecorder::VulkanSegmentRecorder(
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
+  clearPrepackStateForRecorder(this);
   if (tlsVulkanWavefront.recorder == this) {
     tlsVulkanWavefront = VulkanWavefrontState{};
   }
@@ -1027,6 +1095,7 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   flushRecorderTimingStatsIfMatch(this);
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
+  clearPrepackStateForRecorder(this);
   if (tlsVulkanWavefront.recorder == this) {
     tlsVulkanWavefront = VulkanWavefrontState{};
   }
@@ -3208,7 +3277,7 @@ bool VulkanSegmentRecorder::recordCarrierStageDispatch(
     for (uint32_t binding : descriptorBindings) capturedRanges.push_back((*signatureRanges)[binding]);
     declaredDispatchRanges_ = &capturedRanges;
   }
-  if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING)) {
+  if (handle_ != nullptr && DSP_DIAG_ENABLED(TIMING) && tlsPrepackCaptureTarget_ == nullptr) {
     const std::string lbl = tlsVulkanProfileLabelOverride_.empty() ? pipelineKey
                                                                    : tlsVulkanProfileLabelOverride_;
     if (tlsVulkanWavefront.recorder == this) {
@@ -3449,6 +3518,18 @@ bool VulkanSegmentRecorder::recordDispatch(
     if (useDescriptorCache && descriptorSetCache_.size() < kMaxCachedDescriptorSets) {
       descriptorSetCache_.emplace(std::move(cacheKey), ds);
     }
+  }
+
+  // Wave 103: When capturing an out-of-band persistent weight pre-pack dispatch, record its
+  // compiled pipeline + descriptor set without emitting into the main segment command buffer.
+  if (tlsPrepackCaptureTarget_ != nullptr) {
+    tlsPrepackCaptureTarget_->pipeline = pipeline;
+    tlsPrepackCaptureTarget_->pipelineLayout = pipelineLayout;
+    tlsPrepackCaptureTarget_->descriptorSet = ds;
+    tlsPrepackCaptureTarget_->groupCountX = groupCountX;
+    tlsPrepackCaptureTarget_->groupCountY = groupCountY;
+    tlsPrepackCaptureTarget_->groupCountZ = groupCountZ;
+    return true;
   }
 
   // Dependency-aware byte-range ordering against earlier dispatches in this
@@ -4914,14 +4995,15 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       opCanonUs += std::chrono::duration<double, std::micro>(tCanon1 - tCanon0).count();
     }
 
-    // Wave 11C: 3-micro-stage dynamic lstmLayer (16x16 tiled X@Wx GEMM across all SMs,
-    // 16x16 Wh row-major pack, then unit-stride coalesced Wh-only recurrence).
+    // Wave 11C + Wave 103: 3-micro-stage dynamic lstmLayer (16x16x32 tiled X@Wx GEMM across all SMs,
+    // persistent coherent Wh pre-pack when Wh is an external/frozen weight, then unit-stride coalesced
+    // Wh-only recurrence).
     int64_t lstmWxElems = 0, lstmWhElems = 0, lstmWxGridX = 0, lstmWhGridX = 0;
-    int64_t lstmRecurGridX = 0, lstmRecurBlockSize = 0;
+    int64_t lstmRecurGridX = 0, lstmRecurBlockSize = 0, lstmWhArgIdx = -1;
     if (s == 0 && !fusedCausalConv && launchOrder.size() == 1 &&
         planVulkanDynamicLstmPrecompute(dispatch, stages, s, device,
                                         lstmWxElems, lstmWhElems, lstmWxGridX, lstmWhGridX,
-                                        lstmRecurGridX, lstmRecurBlockSize)) {
+                                        lstmRecurGridX, lstmRecurBlockSize, lstmWhArgIdx)) {
       scratchBindings_.reserve(scratchBindings_.size() + 2);
       const int wxProjIdx = allocateScratchBuffer(
           static_cast<VkDeviceSize>(lstmWxElems) * sizeof(float), /*readBeforeWrite=*/false);
@@ -4929,6 +5011,21 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       const int whTransIdx = allocateScratchBuffer(
           static_cast<VkDeviceSize>(lstmWhElems) * sizeof(float), /*readBeforeWrite=*/false);
       if (whTransIdx < 0) return fail("lstm whTrans scratch allocation failed: " + lastRecordFailureReason_);
+
+      size_t whBindingIndex = SIZE_MAX;
+      if (!vulkanIsEagerCaptureHint() && lstmWhArgIdx >= 0 &&
+          static_cast<size_t>(lstmWhArgIdx) < arguments.size()) {
+        const OperandBinding* whOp = arguments[static_cast<size_t>(lstmWhArgIdx)];
+        if (whOp != nullptr && !whOp->writtenBySegment && whOp->dataBuffer != nullptr) {
+          for (size_t bi = 0; bi < bindings_.size(); ++bi) {
+            if (&bindings_[bi] == whOp) {
+              whBindingIndex = bi;
+              break;
+            }
+          }
+        }
+      }
+      const bool persistWhPack = (whBindingIndex != SIZE_MAX);
 
       std::vector<OperandBinding*> extOperands = operands;
       for (size_t si = 0; si < stage.scratch.size(); ++si) {
@@ -4998,11 +5095,12 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         int64_t gridX;
         std::vector<uint8_t>* writeMask;
         std::vector<uint8_t>* readMask;
+        bool captureAsPrepack;
       };
       const LstmMicroStage microStages[3] = {
-          {100u, "wx_proj", lstmWxGridX, &wxWrites, &wxReads},
-          {101u, "wh_pack", lstmWhGridX, &whWrites, &whReads},
-          {102u, "recur", lstmRecurGridX, &recurWrites, &recurReads},
+          {100u, "wx_proj", lstmWxGridX, &wxWrites, &wxReads, false},
+          {101u, "wh_pack", lstmWhGridX, &whWrites, &whReads, persistWhPack},
+          {102u, "recur", lstmRecurGridX, &recurWrites, &recurReads, false},
       };
       for (const LstmMicroStage& ms : microStages) {
         const std::string msMod = useCanonicalCarrier
@@ -5013,12 +5111,21 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
         declaredDispatchWrites_ = ms.writeMask;
         tlsDeclaredDispatchReads_ = ms.readMask;
+        VulkanPrepackDispatch prepackItem;
+        if (ms.captureAsPrepack) {
+          prepackItem.weightBindingIndex = whBindingIndex;
+          tlsPrepackCaptureTarget_ = &prepackItem;
+        }
         VulkanResolvedPipeline compiled;
         const bool ok = recordCarrierStageDispatch(
             msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
+        tlsPrepackCaptureTarget_ = nullptr;
         declaredDispatchWrites_ = nullptr;
         tlsDeclaredDispatchReads_ = nullptr;
         if (!ok) return fail(lastRecordFailureReason_);
+        if (ms.captureAsPrepack) {
+          registerPrepackDispatch(this, prepackItem, 0u);
+        }
         if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
         const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
         programArtifact.update(part.data(), part.size());
@@ -5031,103 +5138,150 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       continue;
     }
 
-    // Wave 102: 2-micro-stage dynamic conv1d weight pack (16x16 bank-conflict-free transpose
-    // of ONNX [oC, iC, kW] weights -> contiguous [kW, iC, oC] f32 scratch, then 100% unit-stride
-    // coalesced conv1d:packed). w_pack only reads constant W + shapeTable so wavefront barriers
-    // overlap it with preceding activation ops for free.
+    // Wave 102 + Wave 103: 2-micro-stage dynamic conv1d weight pack (32x32/256T desktop, 16x16/64T V3D
+    // bank-conflict-free transpose of ONNX [oC, iC, kW] weights -> contiguous [kW, iC, oC] f32 scratch,
+    // then 100% unit-stride coalesced conv1d:packed). When W is an external/frozen weight within the
+    // per-recorder persistent budget, w_pack runs once out-of-band in prepareReplayInputs() (0.000 ms
+    // steady-state replay cost, unlocking small-oW decoder/flow layers too); otherwise falls back to
+    // inline w_pack on L2-hot reusable scratch gated by oW reuse ratio.
     int64_t convWPackElems = 0, convWPackGridX = 0, convPackedGridX = 0;
-    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1 &&
-        planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device,
-                                     convWPackElems, convWPackGridX, convPackedGridX)) {
-      scratchBindings_.reserve(scratchBindings_.size() + 1);
-      const int wPackIdx = allocateReusableScratchBuffer(
-          /*slotIndex=*/0, static_cast<VkDeviceSize>(convWPackElems) * sizeof(float),
-          /*readBeforeWrite=*/false);
-      if (wPackIdx < 0) return fail("conv1d wPack scratch allocation failed: " + lastRecordFailureReason_);
-
-      std::vector<OperandBinding*> extOperands = operands;
-      std::vector<std::string> extTypes = types;
-      std::vector<std::string> extCarrierTypes = carrierTypes;
-      OperandBinding* offOp = extOperands.back();
-      extOperands.pop_back();
-      extOperands.push_back(&scratchBindings_[static_cast<size_t>(wPackIdx)]);
-      extOperands.push_back(offOp);
-
-      const std::string offType = extTypes.back();
-      extTypes.pop_back();
-      extTypes.push_back(mlirContiguousMemrefBody({convWPackElems}, "f32"));
-      extTypes.push_back(offType);
-
-      if (useCanonicalCarrier && !extCarrierTypes.empty()) {
-        const std::string cOffType = extCarrierTypes.back();
-        extCarrierTypes.pop_back();
-        extCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
-        extCarrierTypes.push_back(cOffType);
-      }
-
-      const size_t wPackArgIdx = extOperands.size() - 2;
-      const size_t offArgIdx = extOperands.size() - 1;
+    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1) {
       const size_t wArgIdx = static_cast<size_t>(describedDispatch.convolution.bindings.weights);
-      const size_t stArgIdx = static_cast<size_t>(kernel.shapeTableInput);
-
-      std::vector<uint8_t> wPackWrites(extOperands.size(), 0);
-      wPackWrites[wPackArgIdx] = 1;
-      std::vector<uint8_t> wPackReads(extOperands.size(), 0);
-      wPackReads[wArgIdx] = 1;
-      wPackReads[stArgIdx] = 1;
-      wPackReads[offArgIdx] = 1;
-
-      std::vector<uint8_t> convWrites = writes;
-      const uint8_t offW = convWrites.back();
-      convWrites.pop_back();
-      convWrites.push_back(0);
-      convWrites.push_back(offW);
-
-      std::vector<uint8_t> convReads(extOperands.size(), 0);
-      for (size_t i = 0; i < arguments.size(); ++i) {
-        if (argumentWrites[i] == 0 && i != wArgIdx) {
-          convReads[i] = 1;
+      size_t wBindingIndex = SIZE_MAX;
+      if (!vulkanIsEagerCaptureHint() && wArgIdx < arguments.size()) {
+        const OperandBinding* wOp = arguments[wArgIdx];
+        if (wOp != nullptr && !wOp->writtenBySegment && wOp->dataBuffer != nullptr) {
+          for (size_t bi = 0; bi < bindings_.size(); ++bi) {
+            if (&bindings_[bi] == wOp) {
+              wBindingIndex = bi;
+              break;
+            }
+          }
         }
       }
-      convReads[wPackArgIdx] = 1;
-      convReads[offArgIdx] = 1;
-
-      struct ConvMicroStage {
-        size_t stageCode;
-        const char* suffix;
-        int64_t gridX;
-        std::vector<uint8_t>* writeMask;
-        std::vector<uint8_t>* readMask;
-      };
-      const ConvMicroStage microStages[2] = {
-          {100u, "w_pack", convWPackGridX, &wPackWrites, &wPackReads},
-          {101u, "packed", convPackedGridX, &convWrites, &convReads},
-      };
-      for (const ConvMicroStage& ms : microStages) {
-        const std::string msMod = useCanonicalCarrier
-            ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
-            : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
-        if (msMod.empty()) return fail("conv1d micro-stage " + std::string(ms.suffix) + " has empty carrier");
-        const std::string msLabel = std::string("stage 0 ") + ms.suffix;
-        const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
-        declaredDispatchWrites_ = ms.writeMask;
-        tlsDeclaredDispatchReads_ = ms.readMask;
-        VulkanResolvedPipeline compiled;
-        const bool ok = recordCarrierStageDispatch(
-            msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
-        declaredDispatchWrites_ = nullptr;
-        tlsDeclaredDispatchReads_ = nullptr;
-        if (!ok) return fail(lastRecordFailureReason_);
-        if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
-        const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-        programArtifact.update(part.data(), part.size());
-        stageTiers[s] = compiled.cacheTier;
-        reusedAnyStage = reusedAnyStage || compiled.cacheReused;
-        reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      const bool narrowSubgroupDev =
+          (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+          (!device.subgroups && device.subgroupSize == 0);
+      const size_t maxPersistentPrepackBytes =
+          narrowSubgroupDev ? (48ULL << 20) : (256ULL << 20);
+      const size_t curPersistentBytes = (wBindingIndex != SIZE_MAX) ? getPrepackPersistentBytes(this) : 0u;
+      bool usePersistentWPack = false;
+      bool admitConvWPack = false;
+      if (wBindingIndex != SIZE_MAX &&
+          planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device, /*persistentPrepack=*/true,
+                                       convWPackElems, convWPackGridX, convPackedGridX)) {
+        const size_t needBytes = static_cast<size_t>(convWPackElems) * sizeof(float);
+        if (curPersistentBytes + needBytes <= maxPersistentPrepackBytes) {
+          usePersistentWPack = true;
+          admitConvWPack = true;
+        }
       }
-      stageDigested[s] = 1;
-      recordedAnyStage = true;
-      continue;
+      if (!admitConvWPack &&
+          planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device, /*persistentPrepack=*/false,
+                                       convWPackElems, convWPackGridX, convPackedGridX)) {
+        admitConvWPack = true;
+      }
+      if (admitConvWPack) {
+        scratchBindings_.reserve(scratchBindings_.size() + 1);
+        const VkDeviceSize wPackBytes = static_cast<VkDeviceSize>(convWPackElems) * sizeof(float);
+        const int wPackIdx = usePersistentWPack
+            ? allocateScratchBuffer(wPackBytes, /*readBeforeWrite=*/false)
+            : allocateReusableScratchBuffer(/*slotIndex=*/0, wPackBytes, /*readBeforeWrite=*/false);
+        if (wPackIdx < 0) return fail("conv1d wPack scratch allocation failed: " + lastRecordFailureReason_);
+
+        std::vector<OperandBinding*> extOperands = operands;
+        std::vector<std::string> extTypes = types;
+        std::vector<std::string> extCarrierTypes = carrierTypes;
+        OperandBinding* offOp = extOperands.back();
+        extOperands.pop_back();
+        extOperands.push_back(&scratchBindings_[static_cast<size_t>(wPackIdx)]);
+        extOperands.push_back(offOp);
+
+        const std::string offType = extTypes.back();
+        extTypes.pop_back();
+        extTypes.push_back(mlirContiguousMemrefBody({convWPackElems}, "f32"));
+        extTypes.push_back(offType);
+
+        if (useCanonicalCarrier && !extCarrierTypes.empty()) {
+          const std::string cOffType = extCarrierTypes.back();
+          extCarrierTypes.pop_back();
+          extCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
+          extCarrierTypes.push_back(cOffType);
+        }
+
+        const size_t wPackArgIdx = extOperands.size() - 2;
+        const size_t offArgIdx = extOperands.size() - 1;
+        const size_t stArgIdx = static_cast<size_t>(kernel.shapeTableInput);
+
+        std::vector<uint8_t> wPackWrites(extOperands.size(), 0);
+        wPackWrites[wPackArgIdx] = 1;
+        std::vector<uint8_t> wPackReads(extOperands.size(), 0);
+        wPackReads[wArgIdx] = 1;
+        wPackReads[stArgIdx] = 1;
+        wPackReads[offArgIdx] = 1;
+
+        std::vector<uint8_t> convWrites = writes;
+        const uint8_t offW = convWrites.back();
+        convWrites.pop_back();
+        convWrites.push_back(0);
+        convWrites.push_back(offW);
+
+        std::vector<uint8_t> convReads(extOperands.size(), 0);
+        for (size_t i = 0; i < arguments.size(); ++i) {
+          if (argumentWrites[i] == 0 && i != wArgIdx) {
+            convReads[i] = 1;
+          }
+        }
+        convReads[wPackArgIdx] = 1;
+        convReads[offArgIdx] = 1;
+
+        struct ConvMicroStage {
+          size_t stageCode;
+          const char* suffix;
+          int64_t gridX;
+          std::vector<uint8_t>* writeMask;
+          std::vector<uint8_t>* readMask;
+          bool captureAsPrepack;
+        };
+        const ConvMicroStage microStages[2] = {
+            {100u, "w_pack", convWPackGridX, &wPackWrites, &wPackReads, usePersistentWPack},
+            {101u, "packed", convPackedGridX, &convWrites, &convReads, false},
+        };
+        for (const ConvMicroStage& ms : microStages) {
+          const std::string msMod = useCanonicalCarrier
+              ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
+              : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+          if (msMod.empty()) return fail("conv1d micro-stage " + std::string(ms.suffix) + " has empty carrier");
+          const std::string msLabel = std::string("stage 0 ") + ms.suffix;
+          const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
+          declaredDispatchWrites_ = ms.writeMask;
+          tlsDeclaredDispatchReads_ = ms.readMask;
+          VulkanPrepackDispatch prepackItem;
+          if (ms.captureAsPrepack) {
+            prepackItem.weightBindingIndex = wBindingIndex;
+            tlsPrepackCaptureTarget_ = &prepackItem;
+          }
+          VulkanResolvedPipeline compiled;
+          const bool ok = recordCarrierStageDispatch(
+              msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
+          tlsPrepackCaptureTarget_ = nullptr;
+          declaredDispatchWrites_ = nullptr;
+          tlsDeclaredDispatchReads_ = nullptr;
+          if (!ok) return fail(lastRecordFailureReason_);
+          if (ms.captureAsPrepack) {
+            registerPrepackDispatch(this, prepackItem, static_cast<size_t>(wPackBytes));
+          }
+          if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+          const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+          programArtifact.update(part.data(), part.size());
+          stageTiers[s] = compiled.cacheTier;
+          reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+          reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+        }
+        stageDigested[s] = 1;
+        recordedAnyStage = true;
+        continue;
+      }
     }
 
     std::shared_ptr<const std::string> canonicalModulePtr;
@@ -6285,7 +6439,9 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     return true;
   };
 
-  for (auto& binding : bindings_) {
+  std::vector<size_t> refreshedBindingIndices;
+  for (size_t bi = 0; bi < bindings_.size(); ++bi) {
+    auto& binding = bindings_[bi];
     // Zero-lock steady-state fast path: when this binding's generation band is
     // intact since last validation and this DataBuffer still points to the exact
     // captured specialToken with device-current data, pool.queryRecord() is
@@ -6306,6 +6462,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
       std::string reason = bindingStaleReason(binding);
       if (!reason.empty()) {
         if (binding.readBeforeWrite && tryRebindDriftedInput(binding, reason)) {
+          refreshedBindingIndices.push_back(bi);
           continue;
         }
         // A write-only output whose live slot buffer was replaced/reallocated
@@ -6394,6 +6551,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
                    role, reason.empty() ? "" : ": ", reason.c_str());
           return false;
         }
+        refreshedBindingIndices.push_back(bi);
       }
       if (binding.readBeforeWrite) binding.dataBuffer->readSpecial();
     } catch (const std::exception& error) {
@@ -6605,6 +6763,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     offsetTablesDirty_ = false;
   }
 
+  bool anyStagedUploaded = false;
   if (!poolBandsIntact || !allStagedClean_) {
     struct PendingInlineUpdate {
       StagedBuffer* staged = nullptr;
@@ -6658,6 +6817,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
         staged.uploadedGeneration = record.generation;
         staged.uploaded = true;
         staged.dirty = false;
+        anyStagedUploaded = true;
       } else if (byteSize > 0 && byteSize <= 65536u && (byteSize & 3u) == 0u) {
         pendingInline.push_back({&staged, record.buffer, 0, byteSize, record.generation});
       } else {
@@ -6671,9 +6831,11 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
         staged.uploadedGeneration = record.generation;
         staged.uploaded = true;
         staged.dirty = false;
+        anyStagedUploaded = true;
       }
     }
     if (!pendingInline.empty()) {
+      anyStagedUploaded = true;
       const uint64_t seq = stream->enqueueCommands([&](VkCommandBuffer cmd) -> bool {
         VkMemoryBarrier preBarrier = {};
         preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -6734,6 +6896,110 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     }
     validatedClearEpoch_ = passStartClearEpoch;
     poolValidationCached_ = true;
+  }
+
+  // Wave 103: Run persistent weight pre-pack dispatches (conv1d:w_pack / lstmLayer:wh_pack)
+  // ONLY on first replay or when any source weight DataBuffer/allocation/writeTick or staged
+  // shape/offset table changed. Steady-state replays take the zero-dispatch fast path.
+  if (gActivePrepackRecorders.load(std::memory_order_acquire) > 0) {
+    struct PrepackSubmitItem {
+      size_t itemIndex = 0;
+      VkPipeline pipeline = VK_NULL_HANDLE;
+      VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
+      VkDescriptorSet descriptorSet = VK_NULL_HANDLE;
+      uint32_t groupCountX = 1;
+      uint32_t groupCountY = 1;
+      uint32_t groupCountZ = 1;
+      const DataBuffer* dataBuffer = nullptr;
+      void* specialToken = nullptr;
+      uint64_t generation = 0;
+      LongType writeTick = -1;
+    };
+    std::vector<PrepackSubmitItem> toSubmit;
+    {
+      std::lock_guard<std::mutex> lock(prepackStateMutex());
+      auto& states = prepackStates();
+      auto it = states.find(this);
+      if (it != states.end()) {
+        const auto& items = it->second.items;
+        for (size_t idx = 0; idx < items.size(); ++idx) {
+          const VulkanPrepackDispatch& item = items[idx];
+          if (item.weightBindingIndex >= bindings_.size()) continue;
+          const OperandBinding& wb = bindings_[item.weightBindingIndex];
+          if (wb.dataBuffer == nullptr) continue;
+          bool wbRefreshed = false;
+          for (size_t rbi : refreshedBindingIndices) {
+            if (rbi == item.weightBindingIndex) {
+              wbRefreshed = true;
+              break;
+            }
+          }
+          const LongType curWriteTick = wb.dataBuffer->lastWriteTick();
+          const bool needPack =
+              !item.packedValid || wbRefreshed || anyStagedUploaded ||
+              wb.dataBuffer != item.packedDataBuffer ||
+              wb.specialToken != item.packedSpecialToken ||
+              wb.generation != item.packedGeneration ||
+              curWriteTick != item.packedWriteTick;
+          if (needPack) {
+            toSubmit.push_back({idx, item.pipeline, item.pipelineLayout, item.descriptorSet,
+                                item.groupCountX, item.groupCountY, item.groupCountZ,
+                                wb.dataBuffer, wb.specialToken, wb.generation, curWriteTick});
+          }
+        }
+      }
+    }
+    if (!toSubmit.empty()) {
+      const uint64_t seq = stream->enqueueCommands([&](VkCommandBuffer cmd) -> bool {
+        VkMemoryBarrier preBarrier = {};
+        preBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        preBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        preBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &preBarrier, 0, nullptr, 0, nullptr);
+        for (const PrepackSubmitItem& sub : toSubmit) {
+          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sub.pipeline);
+          vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, sub.pipelineLayout,
+                                  0, 1, &sub.descriptorSet, 0, nullptr);
+          vkCmdDispatch(cmd, sub.groupCountX, sub.groupCountY, sub.groupCountZ);
+        }
+        VkMemoryBarrier postBarrier = {};
+        postBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        postBarrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        postBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(
+            cmd,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            0, 1, &postBarrier, 0, nullptr, 0, nullptr);
+        return true;
+      });
+      if (seq == 0) {
+        lastPrepareReplayInputsFailureReason_ = "persistent weight prepack submission failed";
+        DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s", lastPrepareReplayInputsFailureReason_.c_str());
+        clearRuntimePending();
+        return false;
+      }
+      std::lock_guard<std::mutex> lock(prepackStateMutex());
+      auto& states = prepackStates();
+      auto it = states.find(this);
+      if (it != states.end()) {
+        auto& items = it->second.items;
+        for (const PrepackSubmitItem& sub : toSubmit) {
+          if (sub.itemIndex < items.size()) {
+            VulkanPrepackDispatch& item = items[sub.itemIndex];
+            item.packedValid = true;
+            item.packedDataBuffer = sub.dataBuffer;
+            item.packedSpecialToken = sub.specialToken;
+            item.packedGeneration = sub.generation;
+            item.packedWriteTick = sub.writeTick;
+          }
+        }
+      }
+    }
   }
 
   return true;

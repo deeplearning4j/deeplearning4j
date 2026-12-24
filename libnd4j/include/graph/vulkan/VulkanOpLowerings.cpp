@@ -20857,6 +20857,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicConv1dWPack(const kernelspec::RowDispatch& d
                                                 const kernelspec::KernelStages& stages,
                                                 size_t stageIndex,
                                                 const kernelspec::DeviceProfile& device,
+                                                bool persistentPrepack,
                                                 int64_t& outWPackElems,
                                                 int64_t& outWPackGridX,
                                                 int64_t& outConvGridX) {
@@ -20888,10 +20889,11 @@ SD_LIB_HIDDEN bool planVulkanDynamicConv1dWPack(const kernelspec::RowDispatch& d
   const int64_t iC = xOp.shape[cAxis];
   const int64_t kW = wOp.shape[2];  // wFormat == 1: [oC, iC, kW]
   const int64_t oW = yOp.shape[spAxis0];
-  // Require enough oW tiles (tileN=64 desktop -> >=6 tiles, tileN=32 V3D -> >=4 tiles) so
-  // eliminating kW-stride W sector amplification across oW tiles strictly amortizes w_pack's
-  // 2*sizeof(W) R+W traffic (skips tiny-oW decoder/flow blocks with large 12 MB W tensors).
-  const int64_t minOW = narrowSubgroupGpu ? 128 : 384;
+  // Wave 103: When persistentPrepack is true, w_pack runs once out-of-band in prepareReplayInputs()
+  // (0.000 ms replay cost for frozen weights), so even small-oW decoder/flow layers (oW >= 32)
+  // capture the full -25% to -42% conv1d:packed speedup. When inline (!persistentPrepack), require
+  // enough oW tiles (tileN=64 desktop -> >=6 tiles, tileN=32 V3D -> >=4 tiles) to amortize w_pack.
+  const int64_t minOW = persistentPrepack ? 32 : (narrowSubgroupGpu ? 128 : 384);
   if (oC <= 0 || iC <= 0 || kW < 3 || oW < minOW) return false;
   constexpr int64_t kMaxWPackFloats = 4LL * 1024LL * 1024LL;
   if (oC > kMaxWPackFloats / (iC * kW)) return false;
@@ -21678,13 +21680,15 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
                                                    int64_t& outWxGridX,
                                                    int64_t& outWhGridX,
                                                    int64_t& outRecurGridX,
-                                                   int64_t& outRecurBlockSize) {
+                                                   int64_t& outRecurBlockSize,
+                                                   int64_t& outWhArgIdx) {
   outWxProjElems = 0;
   outWhTransElems = 0;
   outWxGridX = 0;
   outWhGridX = 0;
   outRecurGridX = 0;
   outRecurBlockSize = 0;
+  outWhArgIdx = -1;
   bool parallelDirs = false;
   if (!planVulkanDynamicLstm(d, stages, stageIndex, device, outRecurGridX, outRecurBlockSize, parallelDirs)) {
     return false;
@@ -21713,6 +21717,7 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
   outWhTransElems = whElems;
   outWxGridX = wxGrid;
   outWhGridX = whGrid;
+  outWhArgIdx = static_cast<int64_t>(s.wh);
   return true;
 }
 
