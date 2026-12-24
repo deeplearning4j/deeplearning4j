@@ -397,10 +397,363 @@ std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<
 // Piper/Kokoro), recordOpDispatchCache misses on `described`, but `carried` is
 // identical — reusing (dispatch, stages, kernel) skips dispatchSlot(carried),
 // admitOnRegisteredLane, dispatchStages, and dispatchKernelOf completely.
+// Wave 123: Fast zero-locale binary key for internal in-memory VulkanSegmentRecorder
+// dispatch caches (replaces ValueTextWriter text formatting on hot recordOp() lookups).
+// Covers every field serialized by ValueTextWriter::slot() plus compilation policy.
+void appendSlotDescriptorBinaryKey(std::string& out, const kernelspec::SlotDescriptor& slot,
+                                   bool scrubDynamicExtents) {
+  auto appendBytes = [&](const void* ptr, size_t n) {
+    out.append(static_cast<const char*>(ptr), n);
+  };
+  auto appendPod = [&](auto v) {
+    appendBytes(&v, sizeof(v));
+  };
+  auto appendStr = [&](const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(s.size());
+    appendPod(len);
+    if (len > 0) out.append(s.data(), len);
+  };
+  auto appendTypes = [&](const std::vector<DataType>& ts) {
+    const uint32_t n = static_cast<uint32_t>(ts.size());
+    appendPod(n);
+    for (DataType t : ts) appendPod(static_cast<int32_t>(t));
+  };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+
+  if (out.capacity() < out.size() + 512u) out.reserve(out.size() + 512u);
+  appendPod(static_cast<int64_t>(slot.opHash));
+  appendPod(static_cast<int32_t>(slot.legacyFamily));
+  appendPod(static_cast<int32_t>(slot.legacyOpNum));
+  appendStr(slot.opName);
+  appendStr(slot.resolvedRow != nullptr ? slot.resolvedRow->name : std::string());
+
+  auto appendOperands = [&](const std::vector<kernelspec::SlotOperand>& ops) {
+    const uint32_t n = static_cast<uint32_t>(ops.size());
+    appendPod(n);
+    for (const auto& op : ops) {
+      appendPod(static_cast<int32_t>(op.type));
+      appendPod(static_cast<int32_t>(op.inputRole));
+      const uint32_t rank = static_cast<uint32_t>(op.shape.size());
+      appendPod(rank);
+      if (scrubDynamicExtents) {
+        for (LongType ext : op.shape) appendPod(static_cast<uint8_t>(ext > 1 ? 2u : static_cast<uint8_t>(ext)));
+      } else {
+        for (LongType ext : op.shape) appendPod(static_cast<int64_t>(ext));
+        const uint32_t srank = static_cast<uint32_t>(op.strides.size());
+        appendPod(srank);
+        for (LongType st : op.strides) appendPod(static_cast<int64_t>(st));
+      }
+      appendPod(static_cast<uint8_t>(op.order));
+      appendPod(static_cast<int32_t>(op.quantFormat));
+      const uint8_t boolBits =
+          (op.flaggedEmpty ? 1u : 0u) | (op.valuesKnown ? 2u : 0u) | (op.valuesKeyed ? 4u : 0u) |
+          (op.valuesPending ? 8u : 0u) | (op.keyedRangeKnown ? 16u : 0u);
+      appendPod(boolBits);
+      if (op.keyedRangeKnown) {
+        appendDouble(op.keyedMin);
+        appendDouble(op.keyedMax);
+      }
+      const uint32_t vcnt = static_cast<uint32_t>(op.values.size());
+      appendPod(vcnt);
+      for (double v : op.values) appendDouble(v);
+      appendPod(static_cast<int64_t>(scrubDynamicExtents ? kernelspec::SlotOperand::kUnwiredOperand : op.id));
+    }
+  };
+  appendOperands(slot.inputs);
+  appendOperands(slot.outputs);
+
+  if (!scrubDynamicExtents) {
+    appendPod(static_cast<uint32_t>(slot.optionalOutputs.size()));
+    if (!slot.optionalOutputs.empty()) appendBytes(slot.optionalOutputs.data(), slot.optionalOutputs.size());
+    appendPod(static_cast<uint32_t>(slot.sameInputViews.size()));
+    for (const auto& views : slot.sameInputViews) {
+      appendPod(static_cast<int32_t>(views.first));
+      appendPod(static_cast<int32_t>(views.second));
+    }
+  }
+  appendPod(static_cast<uint32_t>(slot.iArgs.size()));
+  for (LongType v : slot.iArgs) appendPod(static_cast<int64_t>(v));
+  appendPod(static_cast<uint32_t>(slot.tArgs.size()));
+  for (double v : slot.tArgs) appendDouble(v);
+  appendPod(static_cast<uint32_t>(slot.bArgs.size()));
+  if (!slot.bArgs.empty()) appendBytes(slot.bArgs.data(), slot.bArgs.size());
+  appendTypes(slot.dArgs);
+  appendPod(static_cast<uint32_t>(slot.sArgs.size()));
+  for (const std::string& s : slot.sArgs) appendStr(s);
+
+  const auto& f = slot.flags;
+  if (scrubDynamicExtents) {
+    appendPod(static_cast<uint8_t>(f.outputShapeDependsOnInputValues ? 1u : 0u));
+    appendPod(static_cast<int32_t>(f.priorOutputInputs));
+    appendPod(static_cast<int32_t>(f.structuralIArgCount));
+    appendPod(static_cast<int32_t>(f.ltEpilogueType));
+    appendPod(static_cast<int32_t>(f.ltEpilogue.producer));
+    appendPod(static_cast<int32_t>(f.ltEpilogue.bias));
+    appendPod(static_cast<int32_t>(f.ltEpilogue.activation));
+    appendPod(static_cast<int32_t>(f.ltEpilogue.residual));
+  } else {
+    const uint8_t fbits =
+        (f.outputShapeDependsOnInputValues ? 1u : 0u) | (f.needsIntLongSync ? 2u : 0u) |
+        (f.isCustomOp ? 4u : 0u) | (f.inPlaceFused ? 8u : 0u) | (f.isDynamicShape ? 16u : 0u);
+    appendPod(fbits);
+    appendPod(static_cast<int32_t>(f.inPlaceFusedInputIdx));
+    appendPod(static_cast<int32_t>(f.priorOutputInputs));
+    appendPod(static_cast<int32_t>(f.ltEpilogueType));
+    appendPod(static_cast<int32_t>(f.ltEpilogueBiasSourceIdx));
+    appendPod(static_cast<int32_t>(f.structuralIArgCount));
+    appendPod(static_cast<int32_t>(f.ltEpilogueResidualSourceIdx));
+    appendPod(static_cast<int32_t>(f.ltEpilogueMember));
+    const auto& e = f.ltEpilogue;
+    appendPod(static_cast<int32_t>(e.producer));
+    appendPod(static_cast<int32_t>(e.bias));
+    appendPod(static_cast<int32_t>(e.activation));
+    appendPod(static_cast<int32_t>(e.residual));
+    appendPod(static_cast<int32_t>(e.clampNan));
+    appendPod(static_cast<uint8_t>(e.hasBetaTerm ? 1u : 0u));
+    appendPod(static_cast<int32_t>(e.numerics));
+    appendPod(static_cast<int32_t>(e.activationNumerics));
+    appendPod(static_cast<int32_t>(e.residualNumerics));
+    appendPod(static_cast<int32_t>(e.pickHazards));
+    appendPod(static_cast<int32_t>(e.pickNanWinner));
+    appendPod(static_cast<int32_t>(e.pickTieWinner));
+    appendDouble(e.alpha);
+    appendDouble(e.betaTerm);
+    appendDouble(e.activationScale);
+    appendDouble(e.activationAlpha);
+    appendDouble(e.clampLow);
+    appendDouble(e.clampHigh);
+    appendDouble(e.clampLowCompare);
+    appendDouble(e.clampHighCompare);
+    appendPod(static_cast<int32_t>(e.activationPending));
+    appendPod(static_cast<int32_t>(e.activationPendingSlot));
+    appendPod(static_cast<int32_t>(e.residualPendingSlot));
+    appendPod(static_cast<int32_t>(e.residualPendingOperand));
+    const auto& c = slot.fusedChain;
+    const uint8_t cbits = (c.isFusedChainHead ? 1u : 0u) | (c.fusedChainHasClip ? 2u : 0u) |
+                          (c.isFusedChainTail ? 4u : 0u);
+    appendPod(cbits);
+    appendPod(static_cast<int32_t>(c.fusedChainLength));
+    if (cbits != 0 || c.fusedChainLength != 0) {
+      for (int m = 0; m < graph::MAX_FUSED_CHAIN; ++m) {
+        appendPod(static_cast<int32_t>(c.fusedChainOpCodes[m]));
+        appendPod(static_cast<int32_t>(c.fusedChainSlots[m]));
+        appendPod(static_cast<int32_t>(c.fusedChainSecondaryInputSources[m]));
+        appendPod(static_cast<int32_t>(c.fusedChainSecondaryPolicy[m]));
+        appendDouble(c.fusedChainSecondaryConstant[m]);
+      }
+      appendDouble(c.fusedChainClipMin);
+      appendDouble(c.fusedChainClipMax);
+    }
+  }
+  appendPod(static_cast<int64_t>(slot.opTraits));
+
+  // DeviceProfile (thread-local memoized binary encoding, 4-entry cache).
+  const auto& dev = slot.device;
+  struct CachedDevBin {
+    bool valid = false;
+    bool scrubbedOrdinal = false;
+    kernelspec::DeviceProfile profile;
+    std::string encoded;
+  };
+  thread_local CachedDevBin devCache[4];
+  thread_local size_t devNext = 0;
+  auto devEqual = [](const kernelspec::DeviceProfile& a, const kernelspec::DeviceProfile& b, bool ignoreOrd) {
+    return a.engine == b.engine && a.deviceId == b.deviceId && a.acceleratorName == b.acceleratorName &&
+           (ignoreOrd || a.ordinal == b.ordinal) &&
+           a.fp16 == b.fp16 && a.bf16 == b.bf16 && a.fp8 == b.fp8 && a.fp64 == b.fp64 &&
+           a.int64 == b.int64 && a.int8 == b.int8 && a.storage16 == b.storage16 && a.storage8 == b.storage8 &&
+           a.int8Dot == b.int8Dot && a.subgroups == b.subgroups && a.atomics == b.atomics &&
+           a.hostMemory == b.hostMemory && a.mapExtentsFromShapeTable == b.mapExtentsFromShapeTable &&
+           a.subgroupSize == b.subgroupSize && a.maxWorkgroupSize == b.maxWorkgroupSize &&
+           a.maxGroupCountX == b.maxGroupCountX && a.sharedMemoryBytes == b.sharedMemoryBytes &&
+           a.fusedWorkingSetBytes == b.fusedWorkingSetBytes && a.registerFileBytes == b.registerFileBytes &&
+           a.maxScanTileWidth == b.maxScanTileWidth &&
+           a.floatEnvironment.arithmeticPreservesSubnormals == b.floatEnvironment.arithmeticPreservesSubnormals &&
+           a.floatEnvironment.comparisonsPreserveSubnormals == b.floatEnvironment.comparisonsPreserveSubnormals &&
+           a.floatEnvironment.conversionsPreserveSubnormals == b.floatEnvironment.conversionsPreserveSubnormals &&
+           a.floatEnvironment.halfConversionsPreserveSubnormals == b.floatEnvironment.halfConversionsPreserveSubnormals &&
+           a.floatEnvironment.bfloat16ConversionsPreserveSubnormals == b.floatEnvironment.bfloat16ConversionsPreserveSubnormals &&
+           a.floatEnvironment.preservesSignedZero == b.floatEnvironment.preservesSignedZero &&
+           a.floatEnvironment.preservesInfNan == b.floatEnvironment.preservesInfNan &&
+           a.storageTypes == b.storageTypes && a.computeTypes == b.computeTypes &&
+           a.matrixUnitTypes == b.matrixUnitTypes && a.atomicTypes == b.atomicTypes &&
+           a.quantizedFormats == b.quantizedFormats && a.apis.size() == b.apis.size();
+  };
+  bool devHit = false;
+  for (size_t i = 0; i < 4; ++i) {
+    if (devCache[i].valid && devCache[i].scrubbedOrdinal == scrubDynamicExtents &&
+        devEqual(devCache[i].profile, dev, scrubDynamicExtents)) {
+      bool apisMatch = true;
+      for (size_t k = 0; k < dev.apis.size(); ++k) {
+        if (devCache[i].profile.apis[k].name != dev.apis[k].name ||
+            devCache[i].profile.apis[k].revision != dev.apis[k].revision) {
+          apisMatch = false;
+          break;
+        }
+      }
+      if (apisMatch) {
+        out.append(devCache[i].encoded);
+        devHit = true;
+        break;
+      }
+    }
+  }
+  if (!devHit) {
+    const size_t startPos = out.size();
+    appendStr(dev.engine);
+    appendStr(dev.deviceId);
+    appendStr(dev.acceleratorName);
+    appendPod(static_cast<int32_t>(scrubDynamicExtents ? -1 : dev.ordinal));
+    appendTypes(dev.storageTypes);
+    appendTypes(dev.computeTypes);
+    const uint32_t capBits =
+        (dev.fp16 ? 1u : 0u) | (dev.bf16 ? 2u : 0u) | (dev.fp8 ? 4u : 0u) | (dev.fp64 ? 8u : 0u) |
+        (dev.int64 ? 16u : 0u) | (dev.int8 ? 32u : 0u) | (dev.storage16 ? 64u : 0u) | (dev.storage8 ? 128u : 0u) |
+        (dev.int8Dot ? 256u : 0u) | (dev.subgroups ? 512u : 0u) | (dev.atomics ? 1024u : 0u) |
+        (dev.hostMemory ? 2048u : 0u) | (dev.mapExtentsFromShapeTable ? 4096u : 0u);
+    appendPod(capBits);
+    const auto& fl = dev.floatEnvironment;
+    const uint8_t flBits =
+        (fl.arithmeticPreservesSubnormals ? 1u : 0u) | (fl.comparisonsPreserveSubnormals ? 2u : 0u) |
+        (fl.conversionsPreserveSubnormals ? 4u : 0u) | (fl.halfConversionsPreserveSubnormals ? 8u : 0u) |
+        (fl.bfloat16ConversionsPreserveSubnormals ? 16u : 0u) | (fl.preservesSignedZero ? 32u : 0u) |
+        (fl.preservesInfNan ? 64u : 0u);
+    appendPod(flBits);
+    appendPod(static_cast<int32_t>(dev.subgroupSize));
+    appendPod(static_cast<int32_t>(dev.maxWorkgroupSize));
+    appendPod(static_cast<int32_t>(dev.maxGroupCountX));
+    appendPod(static_cast<int64_t>(dev.sharedMemoryBytes));
+    appendPod(static_cast<int64_t>(dev.fusedWorkingSetBytes));
+    appendPod(static_cast<int64_t>(dev.registerFileBytes));
+    appendPod(static_cast<int32_t>(dev.maxScanTileWidth));
+    appendTypes(dev.matrixUnitTypes);
+    appendTypes(dev.atomicTypes);
+    appendPod(static_cast<uint32_t>(dev.quantizedFormats.size()));
+    for (auto qf : dev.quantizedFormats) appendPod(static_cast<int32_t>(qf));
+    appendPod(static_cast<uint32_t>(dev.apis.size()));
+    for (const auto& api : dev.apis) {
+      appendStr(api.name);
+      appendPod(static_cast<int32_t>(api.revision));
+    }
+    CachedDevBin& dst = devCache[devNext++ & 3u];
+    dst.profile = dev;
+    dst.scrubbedOrdinal = scrubDynamicExtents;
+    dst.encoded.assign(out.data() + startPos, out.size() - startPos);
+    dst.valid = true;
+  }
+  appendStr(slot.rejection);
+  appendPod(static_cast<uint8_t>(slot.compilation.runtimeCompilationAllowed ? 1u : 0u));
+  appendStr(slot.compilation.runtimeArtifactDirectory);
+  appendStr(slot.compilation.artifactOutputDirectory);
+}
+
+bool rowMayHaveHostRuntimeGuard(const kernelspec::KernelSpec* row) {
+  if (row == nullptr) return true;
+  if (row->category == kernelspec::KernelCategory::DATA_MOVEMENT &&
+      row->sourceCoordKind == kernelspec::SourceCoordKind::INDIRECT &&
+      row->indexMovement.indexOperand >= 0 &&
+      !row->indexMovement.zeroFillOutOfRange && !row->indexMovement.clampOutOfRange &&
+      !row->indexMovement.tadIArgs) {
+    return true;
+  }
+  if (row->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE) return true;
+  if (row->layoutExpansion == kernelspec::LayoutExpansion::BAND_MASK) return true;
+  const std::string& n = row->name;
+  if (n == "onnx_multi_head_attention" || n == "dot_product_attention_v2" ||
+      n == "polygamma" || n == "invert_permutation" || n == "confusion_matrix" ||
+      n == "compat_sparse_to_dense" || n == "modelopt_fp8_linear" || n == "modelopt_nvfp4_linear" ||
+      n == "matmul" || n == "gru" || n == "gru_bp" || n == "reverse_sequence") {
+    return true;
+  }
+  return false;
+}
+
+bool isDenseNarrowDynamicTemplateOperand(const kernelspec::SlotOperand& op, LongType& outTotalRows) {
+  if (op.shape.empty() || op.order != 'c' || op.flaggedEmpty ||
+      op.quantFormat != kernelspec::QuantFormat::NONE ||
+      !op.values.empty() || op.valuesKnown || op.valuesKeyed || op.valuesPending || op.keyedRangeKnown ||
+      op.strides.size() != op.shape.size()) {
+    return false;
+  }
+  LongType running = 1;
+  for (size_t d = op.shape.size(); d-- > 0;) {
+    const LongType ext = op.shape[d];
+    if (ext <= 0) return false;
+    if (ext > 1 && op.strides[d] != running) return false;
+    if (ext > 0 && running > static_cast<LongType>(std::numeric_limits<int32_t>::max()) / ext) return false;
+    running *= ext;
+  }
+  outTotalRows = running;
+  return running > 0;
+}
+
+bool canUseDynamicExtentTemplate(const kernelspec::SlotDescriptor& described, LongType& outTotalRows) {
+  if (described.resolvedRow != nullptr || !described.rejection.empty() ||
+      described.opName == "fused_elementwise_chain" ||
+      !described.sameInputViews.empty() || !described.sArgs.empty() ||
+      described.outputs.size() != 1u) {
+    return false;
+  }
+  for (uint8_t opt : described.optionalOutputs) {
+    if (opt != 0) return false;
+  }
+  LongType dummy = 0;
+  for (const auto& inp : described.inputs) {
+    if (!isDenseNarrowDynamicTemplateOperand(inp, dummy)) return false;
+  }
+  return isDenseNarrowDynamicTemplateOperand(described.outputs[0], outTotalRows);
+}
+
+void normalizeSizeOneStridesC(kernelspec::SlotOperand& op) {
+  const size_t rank = op.shape.size();
+  if (rank == 0 || op.strides.size() != rank) return;
+  for (size_t i = rank; i-- > 0;) {
+    if (op.shape[i] == 1) {
+      op.strides[i] = (i + 1 == rank) ? 1 : op.strides[i + 1] * op.shape[i + 1];
+    }
+  }
+}
+
+void applyCanonicalizedCarrierTypes(const std::vector<std::string>& types,
+                                    const std::vector<uint8_t>& canonicalizableArg,
+                                    bool canonicalizeScratchArg,
+                                    std::vector<std::string>& outTypes) {
+  outTypes = types;
+  for (size_t a = 0; a < outTypes.size() && a < canonicalizableArg.size(); ++a) {
+    if (canonicalizableArg[a] == 0) continue;
+    const size_t xPos = outTypes[a].find('x');
+    if (xPos != std::string::npos) {
+      outTypes[a] = "2" + outTypes[a].substr(xPos);
+    }
+  }
+  if (canonicalizeScratchArg && outTypes.size() >= 2u) {
+    const size_t scratchArgIdx = outTypes.size() - 2u;
+    const size_t xPos = outTypes[scratchArgIdx].find('x');
+    if (xPos != std::string::npos) {
+      outTypes[scratchArgIdx] = "2" + outTypes[scratchArgIdx].substr(xPos);
+    }
+  }
+}
+
+struct CachedCanonicalStage {
+  size_t stageIndex = 0;
+  bool allBackingNarrow = false;
+  bool eligible = false;
+  bool canonicalizeScratchArg = false;
+  kernelspec::SlotDescriptor slot;
+  std::string encodedSlot;
+};
+
 struct CachedCarriedDispatch {
   kernelspec::RowDispatch dispatch;
   kernelspec::KernelStages stages;
   kernelspec::DispatchKernel kernel;
+  mutable std::mutex canonicalMutex;
+  mutable std::vector<CachedCanonicalStage> canonicalStages;
 };
 
 #if defined(__ANDROID__)
@@ -420,6 +773,28 @@ CarriedDispatchCache& carriedDispatchCache() {
   return *cache;
 }
 
+struct CachedDynamicExtentTemplate {
+  kernelspec::RowDispatch describedDispatch;
+  kernelspec::SlotDescriptor carried;
+  kernelspec::RowDispatch dispatch;
+  kernelspec::KernelStages stages;
+  kernelspec::DispatchKernel kernel;
+  bool hasCanonical = false;
+  kernelspec::SlotDescriptor canonicalSlot;
+  std::string canonicalEncodedSlot;
+};
+
+struct DynamicExtentTemplateCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, std::shared_ptr<const CachedDynamicExtentTemplate>> entries;
+};
+
+DynamicExtentTemplateCache& dynamicExtentTemplateCache() {
+  static auto* cache = new DynamicExtentTemplateCache();
+  return *cache;
+}
+
 struct CachedRecordOpDispatch {
   kernelspec::RowDispatch describedDispatch;
   kernelspec::SlotDescriptor carried;
@@ -428,6 +803,9 @@ struct CachedRecordOpDispatch {
   bool hasStagesAndKernel = false;
   kernelspec::KernelStages stages;
   kernelspec::DispatchKernel kernel;
+  bool hasDynamicCanonical = false;
+  kernelspec::SlotDescriptor dynamicCanonicalSlot;
+  std::string dynamicCanonicalEncodedSlot;
 };
 
 #if defined(__ANDROID__)
@@ -3844,17 +4222,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   uint64_t dispatchOracleStamp = kernelspec::emissionOracleStamp();
   std::shared_ptr<const CachedRecordOpDispatch> cachedRecordDispatch;
   if (canCacheRecordDispatch) {
-    dispatchCacheKey = vulkanEncodeSlotDescriptor(described);
-    dispatchCacheKey.push_back('|');
-    dispatchCacheKey.push_back(described.compilation.runtimeCompilationAllowed ? '1' : '0');
-    if (!described.compilation.runtimeArtifactDirectory.empty()) {
-      dispatchCacheKey.push_back('|');
-      dispatchCacheKey.append(described.compilation.runtimeArtifactDirectory);
-    }
-    if (!described.compilation.artifactOutputDirectory.empty()) {
-      dispatchCacheKey.push_back('|');
-      dispatchCacheKey.append(described.compilation.artifactOutputDirectory);
-    }
+    appendSlotDescriptorBinaryKey(dispatchCacheKey, described, /*scrubDynamicExtents=*/false);
     auto& dCache = recordOpDispatchCache();
     std::lock_guard<std::mutex> lock(dCache.mutex);
     if (dCache.oracleStamp != dispatchOracleStamp) {
@@ -3868,7 +4236,67 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   std::shared_ptr<CachedRecordOpDispatch> freshRecordDispatch;
   bool canCacheCarried = false;
   std::string carriedCacheKey;
-  if (!cachedRecordDispatch) {
+  bool canUseDynTemplate = false;
+  LongType dynTemplateOutRows = 0;
+  std::string dynTemplateKey;
+  if (!cachedRecordDispatch && canCacheRecordDispatch && !kernelspec::kernelSpecCensusProbeActive() &&
+      canUseDynamicExtentTemplate(described, dynTemplateOutRows)) {
+    canUseDynTemplate = true;
+    appendSlotDescriptorBinaryKey(dynTemplateKey, described, /*scrubDynamicExtents=*/true);
+    std::shared_ptr<const CachedDynamicExtentTemplate> tmpl;
+    {
+      auto& tCache = dynamicExtentTemplateCache();
+      std::lock_guard<std::mutex> lock(tCache.mutex);
+      if (tCache.oracleStamp != dispatchOracleStamp) {
+        tCache.entries.clear();
+        tCache.oracleStamp = dispatchOracleStamp;
+      } else {
+        auto it = tCache.entries.find(dynTemplateKey);
+        if (it != tCache.entries.end()) tmpl = it->second;
+      }
+    }
+    if (tmpl) {
+      freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
+      freshRecordDispatch->describedDispatch = tmpl->describedDispatch;
+      freshRecordDispatch->describedDispatch.slot = described;
+      if (freshRecordDispatch->describedDispatch.kind == kernelspec::RowProgramKind::MAP) {
+        freshRecordDispatch->describedDispatch.map.space = described.outputs[0].shape;
+      }
+      freshRecordDispatch->carried = tmpl->carried;
+      for (size_t i = 0; i < described.inputs.size(); ++i) {
+        freshRecordDispatch->carried.inputs[i].shape = described.inputs[i].shape;
+        freshRecordDispatch->carried.inputs[i].strides = described.inputs[i].strides;
+        normalizeSizeOneStridesC(freshRecordDispatch->carried.inputs[i]);
+      }
+      freshRecordDispatch->carried.outputs[0].shape = described.outputs[0].shape;
+      freshRecordDispatch->carried.outputs[0].strides = described.outputs[0].strides;
+      normalizeSizeOneStridesC(freshRecordDispatch->carried.outputs[0]);
+      freshRecordDispatch->dispatch = tmpl->dispatch;
+      freshRecordDispatch->dispatch.slot = freshRecordDispatch->carried;
+      if (freshRecordDispatch->dispatch.kind == kernelspec::RowProgramKind::MAP) {
+        freshRecordDispatch->dispatch.map.space = freshRecordDispatch->carried.outputs[0].shape;
+      }
+      freshRecordDispatch->stages = tmpl->stages;
+      if (!freshRecordDispatch->stages.stages[0].space.empty()) {
+        freshRecordDispatch->stages.stages[0].space = described.outputs[0].shape;
+      }
+      freshRecordDispatch->stages.stages[0].rows = dynTemplateOutRows;
+      freshRecordDispatch->kernel = tmpl->kernel;
+      for (size_t i = 0; i < described.inputs.size(); ++i) {
+        freshRecordDispatch->kernel.inputs[i].shape = freshRecordDispatch->carried.inputs[i].shape;
+        freshRecordDispatch->kernel.inputs[i].strides = freshRecordDispatch->carried.inputs[i].strides;
+      }
+      freshRecordDispatch->kernel.outputs[0].shape = freshRecordDispatch->carried.outputs[0].shape;
+      freshRecordDispatch->kernel.outputs[0].strides = freshRecordDispatch->carried.outputs[0].strides;
+      freshRecordDispatch->hasStagesAndKernel = true;
+      if (tmpl->hasCanonical) {
+        freshRecordDispatch->hasDynamicCanonical = true;
+        freshRecordDispatch->dynamicCanonicalSlot = tmpl->canonicalSlot;
+        freshRecordDispatch->dynamicCanonicalEncodedSlot = tmpl->canonicalEncodedSlot;
+      }
+    }
+  }
+  if (!cachedRecordDispatch && !freshRecordDispatch) {
     freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
     if (tlsPrecomputedDescribedPtr_ == &described && tlsPrecomputedDispatchPtr_ != nullptr) {
       freshRecordDispatch->describedDispatch = *tlsPrecomputedDispatchPtr_;
@@ -3893,17 +4321,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       }
     }
     if (canCacheCarried) {
-      carriedCacheKey = vulkanEncodeSlotDescriptor(cd);
-      carriedCacheKey.push_back('|');
-      carriedCacheKey.push_back(cd.compilation.runtimeCompilationAllowed ? '1' : '0');
-      if (!cd.compilation.runtimeArtifactDirectory.empty()) {
-        carriedCacheKey.push_back('|');
-        carriedCacheKey.append(cd.compilation.runtimeArtifactDirectory);
-      }
-      if (!cd.compilation.artifactOutputDirectory.empty()) {
-        carriedCacheKey.push_back('|');
-        carriedCacheKey.append(cd.compilation.artifactOutputDirectory);
-      }
+      appendSlotDescriptorBinaryKey(carriedCacheKey, cd, /*scrubDynamicExtents=*/false);
       auto& cCache = carriedDispatchCache();
       std::lock_guard<std::mutex> lock(cCache.mutex);
       if (cCache.oracleStamp != dispatchOracleStamp) {
@@ -4249,7 +4667,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       !fusedStft &&
       ((cachedRecordDispatch != nullptr &&
         (cachedRecordDispatch->hasStagesAndKernel || cachedRecordDispatch->carriedRef != nullptr)) ||
-       (freshRecordDispatch != nullptr && freshRecordDispatch->carriedRef != nullptr));
+       (freshRecordDispatch != nullptr &&
+        (freshRecordDispatch->hasStagesAndKernel || freshRecordDispatch->carriedRef != nullptr)));
   // The admission tables every Vulkan build registers, MLIR or not.
   // Entries in recordOpDispatchCache and carriedDispatchCache are populated only
   // after admitOnRegisteredLane(kEngineVulkan, dispatch) succeeded under the same
@@ -4345,7 +4764,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // recording, so a rejected call never runs. A device-resident operand is not
   // read on the host (no sync); the call records and the consuming kernel's
   // device record holds the operand.
-  if (hostGuards != nullptr) {
+  if (hostGuards != nullptr && rowMayHaveHostRuntimeGuard(dispatch.row)) {
     const kernelspec::HostGuardVerdict verdict = kernelspec::checkSlotRuntimeGuardsOnHost(
         &slot, 0, 1, hostGuards->outputSlots, hostGuards->numOutputSlots, hostGuards->externalInputs,
         hostGuards->numExternalInputs);
@@ -5034,9 +5453,101 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     std::vector<std::string> carrierTypes;
     std::string carrierEncodedSlot;
     const auto tCanon0 = timingDiag ? RecClock::now() : RecClock::time_point{};
-    const bool useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
-        carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
-        argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes, &carrierEncodedSlot);
+    bool useCanonicalCarrier = false;
+    bool hitCanonicalCache = false;
+    if (s == 0 && allBackingNarrow && activeRecordDispatch.hasDynamicCanonical) {
+      useCanonicalCarrier = true;
+      carrierSlot = activeRecordDispatch.dynamicCanonicalSlot;
+      carrierEncodedSlot = activeRecordDispatch.dynamicCanonicalEncodedSlot;
+      applyCanonicalizedCarrierTypes(types, argumentCanonicalizable, /*canonicalizeScratchArg=*/false, carrierTypes);
+      hitCanonicalCache = true;
+    } else if (activeRecordDispatch.carriedRef != nullptr) {
+      const auto& cref = *activeRecordDispatch.carriedRef;
+      std::lock_guard<std::mutex> cl(cref.canonicalMutex);
+      for (const auto& ce : cref.canonicalStages) {
+        if (ce.stageIndex == s && ce.allBackingNarrow == allBackingNarrow) {
+          useCanonicalCarrier = ce.eligible;
+          if (ce.eligible) {
+            carrierSlot = ce.slot;
+            carrierEncodedSlot = ce.encodedSlot;
+            applyCanonicalizedCarrierTypes(types, argumentCanonicalizable, ce.canonicalizeScratchArg, carrierTypes);
+          }
+          hitCanonicalCache = true;
+          break;
+        }
+      }
+    }
+    if (!hitCanonicalCache) {
+      useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
+          carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
+          argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes, &carrierEncodedSlot);
+      if (activeRecordDispatch.carriedRef != nullptr) {
+        const auto& cref = *activeRecordDispatch.carriedRef;
+        CachedCanonicalStage ce;
+        ce.stageIndex = s;
+        ce.allBackingNarrow = allBackingNarrow;
+        ce.eligible = useCanonicalCarrier;
+        ce.canonicalizeScratchArg =
+            useCanonicalCarrier && dispatch.kind == kernelspec::RowProgramKind::DENSE_RECURRENCE &&
+            !stage.scratch.empty();
+        if (useCanonicalCarrier) {
+          ce.slot = carrierSlot;
+          ce.encodedSlot = carrierEncodedSlot;
+        }
+        std::lock_guard<std::mutex> cl(cref.canonicalMutex);
+        bool exists = false;
+        for (const auto& prev : cref.canonicalStages) {
+          if (prev.stageIndex == s && prev.allBackingNarrow == allBackingNarrow) {
+            exists = true;
+            break;
+          }
+        }
+        if (!exists && cref.canonicalStages.size() < 8u) {
+          cref.canonicalStages.push_back(std::move(ce));
+        }
+      }
+      if (s == 0 && allBackingNarrow && useCanonicalCarrier && canUseDynTemplate &&
+          !dynTemplateKey.empty() && !activeRecordDispatch.hasDynamicCanonical &&
+          describedDispatch.hasProgram() && describedDispatch.kernelStatusCode == 0 &&
+          describedDispatch.randomDrawCount == 0 && describedDispatch.shiftedReads.empty() &&
+          describedDispatch.integralScalarSources.empty() && describedDispatch.shapeTableIArgs.empty() &&
+          stages.stages.size() == 1u && stages.stages[0].lanes == 0 && stages.stages[0].scratch.empty() &&
+          !stages.stages[0].rowExtents.empty() && kernel.shapeTableInput >= 0 &&
+          kernel.statusRecordInput < 0 && kernel.outputs.size() == 1u &&
+          kernel.inputs.size() == described.inputs.size() + describedDispatch.runtimeState.size() &&
+          ((describedDispatch.kind == kernelspec::RowProgramKind::MAP &&
+            describedDispatch.mapReadsShapeTableExtents && describedDispatch.map.admitted() &&
+            !describedDispatch.map.indexRead.present && describedDispatch.map.outputs.size() == 1u) ||
+           (describedDispatch.kind == kernelspec::RowProgramKind::FILL &&
+            describedDispatch.fill.ok() && describedDispatch.fill.hasDefinedValue))) {
+        bool stateOk = true;
+        for (size_t rs = 0; rs < describedDispatch.runtimeState.size(); ++rs) {
+          const auto rc = kernelspec::runtimeStateContent(describedDispatch, rs);
+          if (rc != kernelspec::RuntimeStateContent::SHAPE_TABLE &&
+              rc != kernelspec::RuntimeStateContent::BOUND_WORDS) {
+            stateOk = false;
+            break;
+          }
+        }
+        if (stateOk) {
+          auto tmpl = std::make_shared<CachedDynamicExtentTemplate>();
+          tmpl->describedDispatch = describedDispatch;
+          tmpl->carried = carried;
+          tmpl->dispatch = dispatch;
+          tmpl->stages = stages;
+          tmpl->kernel = kernel;
+          tmpl->hasCanonical = true;
+          tmpl->canonicalSlot = carrierSlot;
+          tmpl->canonicalEncodedSlot = carrierEncodedSlot;
+          auto& tCache = dynamicExtentTemplateCache();
+          std::lock_guard<std::mutex> lock(tCache.mutex);
+          if (tCache.oracleStamp == dispatchOracleStamp) {
+            if (tCache.entries.size() >= kMaxCarriedDispatchCacheEntries) tCache.entries.clear();
+            tCache.entries.emplace(dynTemplateKey, std::move(tmpl));
+          }
+        }
+      }
+    }
     const auto tCanon1 = timingDiag ? RecClock::now() : RecClock::time_point{};
     if (timingDiag) {
       opCanonUs += std::chrono::duration<double, std::micro>(tCanon1 - tCanon0).count();

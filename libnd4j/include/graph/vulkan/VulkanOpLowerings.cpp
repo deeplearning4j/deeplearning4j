@@ -23668,7 +23668,7 @@ void vulkanCarrierRange(const std::vector<kernelspec::RowDispatch>& members, con
   carriedMembers.clear();
   carriedMembers.reserve(members.size());
   for (const kernelspec::RowDispatch& member : members) {
-    kernelspec::SlotDescriptor carried = vulkanCarrierDescriptor(member.slot);
+    kernelspec::SlotDescriptor carried = vulkanCarrierDescriptorFromDispatch(member.slot, member);
     if (carried.inputs.size() != member.slot.inputs.size() || carried.outputs.size() != member.slot.outputs.size())
       THROW_EXCEPTION("vulkanCarrierRange: the carrier descriptor changed a member's operand count");
     for (size_t i = 0; i < carried.inputs.size(); ++i) carried.inputs[i].id = canonical(member.slot.inputs[i].id);
@@ -25314,17 +25314,17 @@ SD_LIB_HIDDEN bool planVulkanDynamicPureMap(const kernelspec::RowDispatch& d,
   if (!stages.ok() || stages.stages.size() != 1) return false;
   const kernelspec::KernelStage& stage = stages.stages[0];
   if (stage.lanes != 0 || stage.rowExtents.empty() || !stage.scratch.empty() || stage.rows < 1) return false;
+  const bool narrowSubgroupGpu =
+      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+      (!device.subgroups && device.subgroupSize == 0);
+  const int64_t min4xRows = narrowSubgroupGpu ? 4096 : 262144;
+  if (stage.rows < min4xRows) return false;
   const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
   if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
       kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32 ||
       kernel.outputs.empty() || kernel.outputs[0].shape.empty()) {
     return false;
   }
-  const bool narrowSubgroupGpu =
-      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
-      (!device.subgroups && device.subgroupSize == 0);
-  const int64_t min4xRows = narrowSubgroupGpu ? 4096 : 262144;
-  if (stage.rows < min4xRows) return false;
   const kernelspec::StageSchedule sched =
       kernelspec::spirvStageSchedule(stage.rows, stage.lanes, /*dynamicRows=*/true, device);
   const int64_t wgElems = 4 * sched.rowsPerGroup;
