@@ -2295,6 +2295,58 @@ class OneDnnConv1dTapWeightCache {
            static_cast<size_t>(kConv1dDirect4MR);
   }
 
+#if defined(__aarch64__)
+  static void packDirect4RowsNeon_(const float* __restrict r0, const float* __restrict r1,
+                                   const float* __restrict r2, const float* __restrict r3, LongType K,
+                                   float* __restrict out) {
+    LongType k = 0;
+    for (; k + 4 <= K; k += 4) {
+      float32x4x4_t v;
+      v.val[0] = vld1q_f32(r0 + k);
+      v.val[1] = vld1q_f32(r1 + k);
+      v.val[2] = vld1q_f32(r2 + k);
+      v.val[3] = vld1q_f32(r3 + k);
+      vst4q_f32(out + k * 4, v);
+    }
+    for (; k < K; ++k) {
+      out[k * 4 + 0] = r0[k];
+      out[k * 4 + 1] = r1[k];
+      out[k * 4 + 2] = r2[k];
+      out[k * 4 + 3] = r3[k];
+    }
+  }
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static __attribute__((target("avx2,fma"))) void packDirect4RowsAvx2_(
+      const float* __restrict r0, const float* __restrict r1, const float* __restrict r2,
+      const float* __restrict r3, LongType K, float* __restrict out) {
+    LongType k = 0;
+    for (; k + 8 <= K; k += 8) {
+      const __m256 a0 = _mm256_loadu_ps(r0 + k);
+      const __m256 a1 = _mm256_loadu_ps(r1 + k);
+      const __m256 a2 = _mm256_loadu_ps(r2 + k);
+      const __m256 a3 = _mm256_loadu_ps(r3 + k);
+      const __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 q0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 q1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 q2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 q3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      _mm256_storeu_ps(out + k * 4 + 0, _mm256_permute2f128_ps(q0, q1, 0x20));
+      _mm256_storeu_ps(out + k * 4 + 8, _mm256_permute2f128_ps(q2, q3, 0x20));
+      _mm256_storeu_ps(out + k * 4 + 16, _mm256_permute2f128_ps(q0, q1, 0x31));
+      _mm256_storeu_ps(out + k * 4 + 24, _mm256_permute2f128_ps(q2, q3, 0x31));
+    }
+    for (; k < K; ++k) {
+      out[k * 4 + 0] = r0[k];
+      out[k * 4 + 1] = r1[k];
+      out[k * 4 + 2] = r2[k];
+      out[k * 4 + 3] = r3[k];
+    }
+  }
+#endif
+
   // Pack [oC, iC, kW] weights into [panel = ceil(oC/4)][iC][kW][4] for zero-B-pack direct conv1d (AVX2+FMA 4x24 & NEON 4x16).
   // Uses caller-owned uninitialized buffer so all spin-pool workers first-touch their pages in parallel (zero 1T memset).
   static void packTapsDirect4Into(const float* src, LongType iC, LongType oC, LongType kW, LongType sOc, LongType sIc,
@@ -2302,12 +2354,45 @@ class OneDnnConv1dTapWeightCache {
     const LongType nPanels = (oC + kConv1dDirect4MR - 1) / kConv1dDirect4MR;
     const size_t panelElems = static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR);
     const size_t total = static_cast<size_t>(nPanels) * panelElems;
+    const bool contigRows = (sKw == 1) && (iC == 1 || sIc == kW);
+    const LongType flatK = iC * kW;
+#if !defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    const bool hasAvx2 = oneDnnConvCpuHasAvx2Fma();
+#endif
     auto runPanelRange = [&](LongType pBegin, LongType pEnd) {
       for (LongType p = pBegin; p < pEnd; ++p) {
         const LongType ocBase = p * kConv1dDirect4MR;
         const LongType mr = std::min<LongType>(kConv1dDirect4MR, oC - ocBase);
         float* pOut = out + static_cast<size_t>(p) * panelElems;
-        if (mr == 4 && sKw == 1) {
+        if (mr == 4 && contigRows) {
+          const float* r0 = src + (ocBase + 0) * sOc;
+          const float* r1 = src + (ocBase + 1) * sOc;
+          const float* r2 = src + (ocBase + 2) * sOc;
+          const float* r3 = src + (ocBase + 3) * sOc;
+#if defined(__aarch64__)
+          packDirect4RowsNeon_(r0, r1, r2, r3, flatK, pOut);
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (hasAvx2) {
+            packDirect4RowsAvx2_(r0, r1, r2, r3, flatK, pOut);
+          } else {
+            for (LongType k = 0; k < flatK; ++k) {
+              pOut[0] = r0[k];
+              pOut[1] = r1[k];
+              pOut[2] = r2[k];
+              pOut[3] = r3[k];
+              pOut += 4;
+            }
+          }
+#else
+          for (LongType k = 0; k < flatK; ++k) {
+            pOut[0] = r0[k];
+            pOut[1] = r1[k];
+            pOut[2] = r2[k];
+            pOut[3] = r3[k];
+            pOut += 4;
+          }
+#endif
+        } else if (mr == 4 && sKw == 1) {
           const float* r0 = src + (ocBase + 0) * sOc;
           const float* r1 = src + (ocBase + 1) * sOc;
           const float* r2 = src + (ocBase + 2) * sOc;
@@ -2990,7 +3075,7 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x24Avx2Fma_(
   _mm256_storeu_ps(r3 + 16, c32);
 }
 
-template <bool Accum>
+template <int StaticKW, bool Accum>
 static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
     const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
     LongType dW, float* __restrict c4, LongType cStride, LongType j) {
@@ -3006,11 +3091,12 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
   __m256 c21 = Accum ? _mm256_loadu_ps(r2 + 8) : _mm256_setzero_ps();
   __m256 c30 = Accum ? _mm256_loadu_ps(r3) : _mm256_setzero_ps();
   __m256 c31 = Accum ? _mm256_loadu_ps(r3 + 8) : _mm256_setzero_ps();
+  const LongType kCount = (StaticKW > 0) ? StaticKW : kW;
   const float* wp = wPanel;
   const float* inRow = inAtJ;
   for (LongType ic = 0; ic < iC; ++ic) {
     const float* xp = inRow;
-    for (LongType k = 0; k < kW; ++k) {
+    for (LongType k = 0; k < kCount; ++k) {
       const __m256 b0 = _mm256_loadu_ps(xp);
       const __m256 b1 = _mm256_loadu_ps(xp + 8);
       __m256 a = _mm256_broadcast_ss(wp + 0);
@@ -3038,6 +3124,23 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
   _mm256_storeu_ps(r2 + 8, c21);
   _mm256_storeu_ps(r3, c30);
   _mm256_storeu_ps(r3 + 8, c31);
+}
+
+template <bool Accum>
+static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2FmaDispatch_(
+    const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
+    LongType dW, float* __restrict c4, LongType cStride, LongType j) {
+  if (kW == 3) {
+    conv1dDirect4x16Avx2Fma_<3, Accum>(wPanel, inAtJ, inStride, iC, 3, dW, c4, cStride, j);
+  } else if (kW == 5) {
+    conv1dDirect4x16Avx2Fma_<5, Accum>(wPanel, inAtJ, inStride, iC, 5, dW, c4, cStride, j);
+  } else if (kW == 7) {
+    conv1dDirect4x16Avx2Fma_<7, Accum>(wPanel, inAtJ, inStride, iC, 7, dW, c4, cStride, j);
+  } else if (kW == 11) {
+    conv1dDirect4x16Avx2Fma_<11, Accum>(wPanel, inAtJ, inStride, iC, 11, dW, c4, cStride, j);
+  } else {
+    conv1dDirect4x16Avx2Fma_<0, Accum>(wPanel, inAtJ, inStride, iC, kW, dW, c4, cStride, j);
+  }
 }
 
 template <bool Accum>
@@ -3090,7 +3193,7 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0, false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
     }
     if (j + 16 <= tw) {
-      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      conv1dDirect4x16Avx2FmaDispatch_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 16;
     }
     const LongType remAvx = tw - j;
@@ -3098,7 +3201,7 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       // Wave 125 CPU: padded 4x16 tail (9..15 cols, e.g. Kokoro oW=63 -> 24+24+15) in 1 AVX2 pass
       // instead of 4x8 + 1..7 scalar 4x1 passes (inTile is guaranteed >= 7 zero tail floats past needLen).
       alignas(32) float tmp4x16[4 * 16];
-      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
+      conv1dDirect4x16Avx2FmaDispatch_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
       for (int r = 0; r < 4; ++r) {
         std::memcpy(c4 + static_cast<LongType>(r) * cStride + j, tmp4x16 + r * 16,
                     static_cast<size_t>(remAvx) * sizeof(float));
@@ -3130,13 +3233,13 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
       for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0, true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
     }
     if (j + 16 <= tw) {
-      conv1dDirect4x16Avx2Fma_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      conv1dDirect4x16Avx2FmaDispatch_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
       j += 16;
     }
     const LongType remAvx = tw - j;
     if (remAvx >= 9) {
       alignas(32) float tmp4x16[4 * 16];
-      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
+      conv1dDirect4x16Avx2FmaDispatch_<false>(wPanel, inTile + j, inStride, iC, kW, dW, tmp4x16, 16, 0);
       for (int r = 0; r < 4; ++r) {
         float* dst = c4 + static_cast<LongType>(r) * cStride + j;
         const float* src = tmp4x16 + r * 16;
@@ -4539,11 +4642,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         return std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
       };
       subW = computeMpSubW(icBlock);
-      // Wave 128 CPU: When a multi-pass wide worker splits into 2+ subtiles (e.g. Kokoro [256,1260]
-      // k=7 d=1/3 with icBlock=96 -> subW=288 < wSpan=315 -> nSub=2, streaming 448 KB of weights
-      // twice from L3), dropping icBlock to 64 collapses to nSub=1 (subW=360 >= 315), makes iC
-      // passes even (4x64 instead of 96+96+64), and drops X_strip+wPanel to 15-18 KB inside L1D.
-      if (llcBytes > 2ULL * 1024ULL * 1024ULL && icBlock > 64 && (iC % 64 == 0) && kW >= 5) {
+      // Wave 128 + Wave 129 CPU: When a multi-pass wide worker splits into 2+ subtiles (e.g. Kokoro
+      // [256,1260] k=3/7 d=1/3 with icBlock=96/128 -> subW < wSpan -> nSub=2, streaming weights twice
+      // from L3), dropping icBlock to 64 collapses to nSub=1 (subW=360 >= 315), makes iC passes even
+      // (4x64), and drops X_strip+wPanel to 10-18 KB inside L1D.
+      if (llcBytes > 2ULL * 1024ULL * 1024ULL && icBlock > 64 && (iC % 64 == 0) && kW >= 3) {
         const LongType maxWPerTask = (oW + nWTiles - 1) / nWTiles;
         if (maxWPerTask > subW && maxWPerTask <= kMaxSubW) {
           const LongType subW64 = computeMpSubW(64);
