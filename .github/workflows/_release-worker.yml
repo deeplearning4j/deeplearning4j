@@ -382,7 +382,7 @@ jobs:
         if: inputs.workflow == 'all'
         uses: actions/setup-java@v5
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           overwrite-settings: false
       - name: Download staged worker results
@@ -608,7 +608,7 @@ jobs:
         if: ${{ steps.staged.outputs.publish == 'true' && steps.staged.outputs['publication-mode'] == 'snapshot' }}
         uses: actions/setup-java@v5
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "11"
           server-id: central-portal-snapshots
           server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
@@ -632,7 +632,7 @@ jobs:
         if: ${{ steps.staged.outputs.publish == 'true' && steps.staged.outputs['publication-mode'] == 'release' }}
         uses: actions/setup-java@v5
         with:
-          distribution: temurin
+          distribution: corretto
           java-version: "21"
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           gpg-passphrase: MAVEN_GPG_PASSPHRASE

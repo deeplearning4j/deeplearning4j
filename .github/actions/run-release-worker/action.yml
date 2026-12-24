@@ -61,7 +61,7 @@ runs:
       if: inputs.build-aot != '1'
       uses: actions/setup-java@v5
       with:
-        distribution: temurin
+        distribution: corretto
         java-version: "11"
 
     - name: Set up GraalVM for AOT

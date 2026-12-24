@@ -521,9 +521,77 @@ SD_KERNEL static void modelOptQuantizeKernel(const X* x, const LongType* xShapeI
 }
 
 template <typename X, typename Format>
+SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeDenseVec8Kernel(
+    const X* __restrict__ x, typename Format::Activation* __restrict__ quantized, LongType length,
+    const typename Format::Scale* __restrict__ inputScale,
+    const typename Format::ScaleStorage* __restrict__ weightScale) {
+  using AccT = ModelOptAcc<X>;
+  using Q = typename Format::Activation;
+  const AccT scale = static_cast<AccT>(inputScale[0]);
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    modelOptScaleChecked(inputScale[0]);
+    Format::weightScale(weightScale, inputScale[0]);  // the per-tensor weight factor, checked
+  }
+  const auto quantizer = ModelOptQuantizer<Q, AccT>::of(scale);
+  const auto* srcVec = reinterpret_cast<const uint4*>(x);
+  auto* dstVec = reinterpret_cast<uint2*>(quantized);
+  const LongType vecCount = length >> 3;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vecCount;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const uint4 raw = __ldg(srcVec + i);
+    AccT vals[8];
+#if defined(HAS_FLOAT16)
+    if constexpr (std::is_same<X, float16>::value) {
+      const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+      const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+      const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+      const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+      vals[0] = static_cast<AccT>(a01.x); vals[1] = static_cast<AccT>(a01.y);
+      vals[2] = static_cast<AccT>(a23.x); vals[3] = static_cast<AccT>(a23.y);
+      vals[4] = static_cast<AccT>(a45.x); vals[5] = static_cast<AccT>(a45.y);
+      vals[6] = static_cast<AccT>(a67.x); vals[7] = static_cast<AccT>(a67.y);
+    }
+#endif
+#if defined(HAS_BFLOAT16)
+    if constexpr (std::is_same<X, bfloat16>::value) {
+      vals[0] = static_cast<AccT>(__uint_as_float((raw.x & 0xFFFFu) << 16));
+      vals[1] = static_cast<AccT>(__uint_as_float(raw.x & 0xFFFF0000u));
+      vals[2] = static_cast<AccT>(__uint_as_float((raw.y & 0xFFFFu) << 16));
+      vals[3] = static_cast<AccT>(__uint_as_float(raw.y & 0xFFFF0000u));
+      vals[4] = static_cast<AccT>(__uint_as_float((raw.z & 0xFFFFu) << 16));
+      vals[5] = static_cast<AccT>(__uint_as_float(raw.z & 0xFFFF0000u));
+      vals[6] = static_cast<AccT>(__uint_as_float((raw.w & 0xFFFFu) << 16));
+      vals[7] = static_cast<AccT>(__uint_as_float(raw.w & 0xFFFF0000u));
+    }
+#endif
+    Q codes[8];
+    quantizer.template quantize<8>(vals, codes);
+    uint2 packed;
+    memcpy(&packed, codes, sizeof(uint2));
+    dstVec[i] = packed;
+  }
+}
+
+template <typename X, typename Format>
 static void modelOptQuantize_(Format, LaunchContext* context, NDArray* x, typename Format::Activation* quantized,
                               NDArray* scale, NDArray* secondScale, dim3 dims) {
   const LongType length = x->lengthOf();
+  if constexpr (sizeof(typename Format::Activation) == 1 &&
+                (std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value)) {
+    if (length > 0 && (length & 7) == 0 && shape::isDenseRowMajor(x->shapeInfo()) &&
+        (reinterpret_cast<uintptr_t>(x->specialBuffer()) & 15u) == 0u &&
+        (reinterpret_cast<uintptr_t>(quantized) & 7u) == 0u) {
+      const LongType vecCount = length >> 3;
+      const LongType needed = (vecCount - 1) / dims.y + 1;
+      const unsigned int maxBlocks = dims.x < 512u ? 512u : dims.x;
+      const unsigned int blocks = needed < maxBlocks ? static_cast<unsigned int>(needed) : maxBlocks;
+      modelOptQuantizeDenseVec8Kernel<X, Format><<<blocks, dims.y, dims.z, *context->getCudaStream()>>>(
+          static_cast<const X*>(x->specialBuffer()), quantized, length,
+          static_cast<const typename Format::Scale*>(secondScale->specialBuffer()),
+          static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()));
+      return;
+    }
+  }
   const LongType needed = (length - 1) / dims.y + 1;
   const unsigned int blocks = needed < dims.x ? static_cast<unsigned int>(needed) : dims.x;
   modelOptQuantizeKernel<X, Format><<<blocks, dims.y, dims.z, *context->getCudaStream()>>>(

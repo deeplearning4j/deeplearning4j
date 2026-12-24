@@ -1012,50 +1012,68 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
                 const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
                 const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
                 const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
+                const AccT ds0 = d * static_cast<AccT>(sc0);
+                const AccT ds1 = d * static_cast<AccT>(sc1);
+                const AccT ds2 = d * static_cast<AccT>(sc2);
+                const AccT ds3 = d * static_cast<AccT>(sc3);
                 const long long aBase = kBase + actHalfOff;
                 AccT x0, x1;
                 qmmLoadAct2<ActT, AccT>(act + aBase, x0, x1);
-                AccT bs = static_cast<AccT>(sc0) * (
+                acc += ds0 * (
                     static_cast<AccT>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32) * x0 +
                     static_cast<AccT>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32) * x1);
                 qmmLoadAct2<ActT, AccT>(act + aBase + 32, x0, x1);
-                bs += static_cast<AccT>(sc1) * (
+                acc += ds1 * (
                     static_cast<AccT>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32) * x0 +
                     static_cast<AccT>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32) * x1);
                 qmmLoadAct2<ActT, AccT>(act + aBase + 64, x0, x1);
-                bs += static_cast<AccT>(sc2) * (
+                acc += ds2 * (
                     static_cast<AccT>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32) * x0 +
                     static_cast<AccT>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32) * x1);
                 qmmLoadAct2<ActT, AccT>(act + aBase + 96, x0, x1);
-                bs += static_cast<AccT>(sc3) * (
+                acc += ds3 * (
                     static_cast<AccT>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32) * x0 +
                     static_cast<AccT>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32) * x1);
-                acc += d * bs;
             };
 
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
+            AccT acc2 = static_cast<AccT>(0);
+            AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
-            for (; b + 1 < numBlocks; b += 2) {
+            for (; b + 3 < numBlocks; b += 4) {
                 const uint8_t* blk0 = wRow + b * 210;
                 const uint8_t* blk1 = blk0 + 210;
+                const uint8_t* blk2 = blk0 + 420;
+                const uint8_t* blk3 = blk0 + 630;
                 const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
                 const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
                 const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
                 const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
                 const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
                 const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
+                const uint16_t ql0_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql0Off));
+                const uint16_t ql1_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql1Off));
+                const uint16_t qh_2  = __ldg(reinterpret_cast<const uint16_t*>(blk2 + qhOff));
+                const uint16_t ql0_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql0Off));
+                const uint16_t ql1_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql1Off));
+                const uint16_t qh_3  = __ldg(reinterpret_cast<const uint16_t*>(blk3 + qhOff));
 
-                AccT d0, d1;
+                AccT d0, d1, d2, d3;
                 int s0_0, s0_1, s0_2, s0_3, s1_0, s1_1, s1_2, s1_3;
+                int s2_0, s2_1, s2_2, s2_3, s3_0, s3_1, s3_2, s3_3;
                 qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d0, s0_0, s0_1, s0_2, s0_3);
                 qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d1, s1_0, s1_1, s1_2, s1_3);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk2, laneId, halfIdx, isHalf, d2, s2_0, s2_1, s2_2, s2_3);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk3, laneId, halfIdx, isHalf, d3, s3_0, s3_1, s3_2, s3_3);
 
                 const long long kBase = b * 256;
                 accumQ6Block(d0, s0_0, s0_1, s0_2, s0_3, ql0_0, ql1_0, qh_0, kBase, acc0);
                 accumQ6Block(d1, s1_0, s1_1, s1_2, s1_3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
+                accumQ6Block(d2, s2_0, s2_1, s2_2, s2_3, ql0_2, ql1_2, qh_2, kBase + 512, acc2);
+                accumQ6Block(d3, s3_0, s3_1, s3_2, s3_3, ql0_3, ql1_3, qh_3, kBase + 768, acc3);
             }
-            if (b < numBlocks) {
+            for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 210;
                 const uint16_t ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
                 const uint16_t ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
@@ -1065,7 +1083,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
                 qmmLoadQ6KBlockMetaHalf<AccT>(blk, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
                 accumQ6Block(d, s0, s1, s2, s3, ql0, ql1, qh, b * 256, acc0);
             }
-            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
+            const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
             if (laneId == 0) {
                 out[n] = static_cast<OutT>(sum);
             }
@@ -2037,22 +2055,65 @@ SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
 
         const float invScale = sInvScale;
         uint8_t* dstRow = wFp8Out + n * K;
-        for (LongType b = warp; b < numBlocks; b += numWarps) {
-            const uint8_t* blk = wRow + b * 210;
-            kernelspec::ggml::ScalarAccess access{blk};
-            const float dScaled = static_cast<float>(access.half(208)) * invScale;
-            uint8_t* dstBlk = dstRow + (b << 8);
-            #pragma unroll
-            for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
-                const uint8_t ql0 = blk[halfIdx * 64 + lane];
-                const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
-                const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
-                const int scBase  = 192 + halfIdx * 8 + is;
-                uint8_t* hDst = dstBlk + halfIdx * 128 + lane;
-                hDst[0]  = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase]))     * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
-                hDst[32] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 2])) * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
-                hDst[64] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 4])) * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
-                hDst[96] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 6])) * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
+        const bool vecAligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(wFp8Out) & 1u) == 0u);
+        if (vecAligned2) {
+            const int halfIdx = lane >> 4;
+            const int isHalf  = (lane >> 3) & 1;
+            const int l0      = (lane & 15) * 2;
+            const int ql0Off  = halfIdx * 64 + l0;
+            const int ql1Off  = ql0Off + 32;
+            const int qhOff   = 128 + halfIdx * 32 + l0;
+            for (LongType b = warp; b < numBlocks; b += numWarps) {
+                const uint8_t* blk = wRow + b * 210;
+                const uint16_t ql0p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
+                const uint16_t ql1p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
+                const uint16_t qhp  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
+                float d;
+                int sc0, sc1, sc2, sc3;
+                qmmLoadQ6KBlockMetaHalf<float>(blk, lane, halfIdx, isHalf, d, sc0, sc1, sc2, sc3);
+                const float dScaled = d * invScale;
+                const float ds0 = dScaled * static_cast<float>(sc0);
+                const float ds1 = dScaled * static_cast<float>(sc1);
+                const float ds2 = dScaled * static_cast<float>(sc2);
+                const float ds3 = dScaled * static_cast<float>(sc3);
+
+                const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
+                const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
+                const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
+
+                uint16_t* hDst16 = reinterpret_cast<uint16_t*>(dstRow + (b << 8) + halfIdx * 128 + l0);
+                hDst16[0] = ggmlFloat2ToE4m3x2(
+                    ds0 * static_cast<float>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32),
+                    ds0 * static_cast<float>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32));
+                hDst16[16] = ggmlFloat2ToE4m3x2(
+                    ds1 * static_cast<float>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32),
+                    ds1 * static_cast<float>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32));
+                hDst16[32] = ggmlFloat2ToE4m3x2(
+                    ds2 * static_cast<float>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32),
+                    ds2 * static_cast<float>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32));
+                hDst16[48] = ggmlFloat2ToE4m3x2(
+                    ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
+                    ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
+            }
+        } else {
+            for (LongType b = warp; b < numBlocks; b += numWarps) {
+                const uint8_t* blk = wRow + b * 210;
+                kernelspec::ggml::ScalarAccess access{blk};
+                const float dScaled = static_cast<float>(access.half(208)) * invScale;
+                uint8_t* dstBlk = dstRow + (b << 8);
+                #pragma unroll
+                for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
+                    const uint8_t ql0 = blk[halfIdx * 64 + lane];
+                    const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
+                    const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
+                    const int scBase  = 192 + halfIdx * 8 + is;
+                    uint8_t* hDst = dstBlk + halfIdx * 128 + lane;
+                    hDst[0]  = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase]))     * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32));
+                    hDst[32] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 2])) * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32));
+                    hDst[64] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 4])) * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32));
+                    hDst[96] = ggmlFloatToE4m3(dScaled * static_cast<float>(static_cast<int8_t>(blk[scBase + 6])) * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32));
+                }
             }
         }
         __syncthreads();
@@ -2060,8 +2121,10 @@ SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
 }
 
 // 1 block (256 threads) per token row m: quantize dense activations to FP8 E4M3 + per-row scale.
+// For 16B-aligned FP16/BF16 rows with K <= 8192 (16 KiB), caches the uint4 row in shared memory
+// during Pass 1 so Pass 2 performs zero DRAM re-reads.
 template <typename ActT>
-SD_KERNEL static void ggmlQuantizeActToFp8PerRowKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel(
     const ActT* __restrict__ act,
     uint8_t* __restrict__ actFp8Out,
     float* __restrict__ xRowScaleOut,
@@ -2073,14 +2136,68 @@ SD_KERNEL static void ggmlQuantizeActToFp8PerRowKernel(
     const int numWarps = static_cast<int>(blockDim.x) >> 5;
     __shared__ float warpMax[8];
     __shared__ float sInvScale;
+    constexpr LongType kMaxCachedVecs = 1024;  // 1024 * 16B = 16 KiB (covers K <= 8192 FP16/BF16)
+    __shared__ uint4 sRowCache[kMaxCachedVecs];
 
     for (LongType m = static_cast<LongType>(blockIdx.x); m < M; m += static_cast<LongType>(gridDim.x)) {
         const ActT* srcRow = act + m * K;
+        uint8_t* dstRow = actFp8Out + m * K;
         float localMax = 0.0f;
-        for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
-            const float a = fabsf(static_cast<float>(srcRow[k]));
-            if (isfinite(a) && a > localMax) localMax = a;
+
+        bool vecFast = false;
+        if constexpr (std::is_same<ActT, float16>::value || std::is_same<ActT, bfloat16>::value) {
+            vecFast = ((reinterpret_cast<uintptr_t>(srcRow) & 15u) == 0u) && ((K & 7) == 0);
         }
+
+        const LongType vecs = K >> 3;
+        const bool useSmemCache = vecFast && (vecs <= kMaxCachedVecs);
+
+        if constexpr (std::is_same<ActT, float16>::value || std::is_same<ActT, bfloat16>::value) {
+            if (vecFast) {
+                const auto* srcVec = reinterpret_cast<const uint4*>(srcRow);
+                for (LongType i = tid; i < vecs; i += static_cast<int>(blockDim.x)) {
+                    const uint4 raw = __ldg(srcVec + i);
+                    if (useSmemCache) sRowCache[i] = raw;
+                    float f0, f1, f2, f3, f4, f5, f6, f7;
+                    if constexpr (std::is_same<ActT, float16>::value) {
+                        const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                        const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                        const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                        const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                        f0 = fabsf(a01.x); f1 = fabsf(a01.y); f2 = fabsf(a23.x); f3 = fabsf(a23.y);
+                        f4 = fabsf(a45.x); f5 = fabsf(a45.y); f6 = fabsf(a67.x); f7 = fabsf(a67.y);
+                    } else {
+                        f0 = fabsf(__uint_as_float((raw.x & 0xFFFFu) << 16));
+                        f1 = fabsf(__uint_as_float(raw.x & 0xFFFF0000u));
+                        f2 = fabsf(__uint_as_float((raw.y & 0xFFFFu) << 16));
+                        f3 = fabsf(__uint_as_float(raw.y & 0xFFFF0000u));
+                        f4 = fabsf(__uint_as_float((raw.z & 0xFFFFu) << 16));
+                        f5 = fabsf(__uint_as_float(raw.z & 0xFFFF0000u));
+                        f6 = fabsf(__uint_as_float((raw.w & 0xFFFFu) << 16));
+                        f7 = fabsf(__uint_as_float(raw.w & 0xFFFF0000u));
+                    }
+                    if (isfinite(f0) && f0 > localMax) localMax = f0;
+                    if (isfinite(f1) && f1 > localMax) localMax = f1;
+                    if (isfinite(f2) && f2 > localMax) localMax = f2;
+                    if (isfinite(f3) && f3 > localMax) localMax = f3;
+                    if (isfinite(f4) && f4 > localMax) localMax = f4;
+                    if (isfinite(f5) && f5 > localMax) localMax = f5;
+                    if (isfinite(f6) && f6 > localMax) localMax = f6;
+                    if (isfinite(f7) && f7 > localMax) localMax = f7;
+                }
+            } else {
+                for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
+                    const float a = fabsf(static_cast<float>(srcRow[k]));
+                    if (isfinite(a) && a > localMax) localMax = a;
+                }
+            }
+        } else {
+            for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
+                const float a = fabsf(static_cast<float>(srcRow[k]));
+                if (isfinite(a) && a > localMax) localMax = a;
+            }
+        }
+
         #pragma unroll
         for (int offset = 16; offset > 0; offset >>= 1) {
             const float other = __shfl_down_sync(0xffffffffu, localMax, offset);
@@ -2104,14 +2221,12 @@ SD_KERNEL static void ggmlQuantizeActToFp8PerRowKernel(
         __syncthreads();
 
         const float invScale = sInvScale;
-        uint8_t* dstRow = actFp8Out + m * K;
         if constexpr (std::is_same<ActT, float16>::value || std::is_same<ActT, bfloat16>::value) {
-            if (((reinterpret_cast<uintptr_t>(srcRow) & 15u) == 0u) && ((K & 7) == 0)) {
+            if (vecFast) {
                 const auto* srcVec = reinterpret_cast<const uint4*>(srcRow);
                 auto* dstVec = reinterpret_cast<uint2*>(dstRow);
-                const LongType vecs = K >> 3;
                 for (LongType i = tid; i < vecs; i += static_cast<int>(blockDim.x)) {
-                    const uint4 raw = __ldg(srcVec + i);
+                    const uint4 raw = useSmemCache ? sRowCache[i] : __ldg(srcVec + i);
                     float f0, f1, f2, f3, f4, f5, f6, f7;
                     if constexpr (std::is_same<ActT, float16>::value) {
                         const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
