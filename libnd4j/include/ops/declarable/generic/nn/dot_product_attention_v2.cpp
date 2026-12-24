@@ -1010,6 +1010,9 @@ DECLARE_TYPES(dot_product_attention_v2) {
       // the V2 scale caches (9/10) are written in place at cache_position.
       // Below width 8, input 5 is a plain attention bias and nothing is mutated.
       ->setInPlaceWrittenInputs({5, 6, 9, 10}, 8)
+      // Overwriting rows [cache_position .. cache_position + seqLen) is idempotent
+      // across pre-capture warmup + delivery replay (never reads pre-overwrite rows).
+      ->setIdempotentInPlaceWrittenInputs({5, 6, 9, 10}, 8)
       // Same KV/scale-cache writes, declared separately for
       // writesCallerOwnedAttentionState's cross-device-homing exclusion
       // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.

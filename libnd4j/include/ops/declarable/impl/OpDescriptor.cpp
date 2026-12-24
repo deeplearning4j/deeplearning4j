@@ -606,6 +606,26 @@ bool OpDescriptor::hasInPlaceWrittenInputs() const {
   return !_inPlaceWrittenInputs.empty();
 }
 
+OpDescriptor* OpDescriptor::setIdempotentInPlaceWrittenInputs(const std::initializer_list<int>& indices,
+                                                              int minWiredInputs, int groupStride) {
+  _idempotentInPlaceWrittenInputs.assign(indices.begin(), indices.end());
+  _idempotentInPlaceWrittenMinInputs = minWiredInputs < 0 ? 0 : minWiredInputs;
+  _idempotentInPlaceWrittenGroupStride = groupStride < 0 ? 0 : groupStride;
+  return this;
+}
+
+bool OpDescriptor::writesInputIdempotently(int index, int wiredInputs) const {
+  if (_idempotentInPlaceWrittenInputs.empty() || index < 0 || wiredInputs < _idempotentInPlaceWrittenMinInputs ||
+      index >= wiredInputs)
+    return false;
+  const int position =
+      _idempotentInPlaceWrittenGroupStride > 0 ? index % _idempotentInPlaceWrittenGroupStride : index;
+  for (int written : _idempotentInPlaceWrittenInputs) {
+    if (written == position) return true;
+  }
+  return false;
+}
+
 OpDescriptor* OpDescriptor::addCallerOwnedStateWrite(int minInputs, std::initializer_list<int> inputs) {
   _callerOwnedStateWrites.push_back({minInputs < 0 ? 0 : minInputs, std::vector<int>(inputs.begin(), inputs.end())});
   return this;

@@ -356,6 +356,15 @@ class SD_LIB_EXPORT OpDescriptor {
   int _inPlaceWrittenMinInputs = 0;
   int _inPlaceWrittenGroupStride = 0;
 
+  // Subset of in-place written inputs whose write unconditionally overwrites an
+  // indexed slice (e.g. KV cache rows at cache_position or paged KV block slots)
+  // without reading the pre-overwrite values of that slice, so re-executing the
+  // same invocation on the same buffer after pre-capture warmup is idempotent
+  // and does not require a full-buffer GPU backup copy during CUDA graph capture.
+  std::vector<int> _idempotentInPlaceWrittenInputs;
+  int _idempotentInPlaceWrittenMinInputs = 0;
+  int _idempotentInPlaceWrittenGroupStride = 0;
+
   // Inputs that receive caller-owned, cross-device-sensitive state writes
   // (KV-cache tensors a kernel writes directly into the caller's own buffer
   // address, e.g. onnx_multi_head_attention's past_key/past_value), once the
@@ -544,6 +553,9 @@ class SD_LIB_EXPORT OpDescriptor {
                                         int groupStride = 0);
   bool writesInputInPlace(int index, int wiredInputs) const;
   bool hasInPlaceWrittenInputs() const;
+  OpDescriptor* setIdempotentInPlaceWrittenInputs(const std::initializer_list<int>& indices, int minWiredInputs,
+                                                  int groupStride = 0);
+  bool writesInputIdempotently(int index, int wiredInputs) const;
 
   // Declares that inputs in `inputs` receive caller-owned, cross-device state
   // writes (e.g. KV-cache tensors written at cache_position) once the op is

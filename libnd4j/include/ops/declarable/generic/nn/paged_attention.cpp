@@ -259,7 +259,8 @@ DECLARE_TYPES(paged_kv_append) {
       // Output 0 is the updated key pool (declared a view of input 0). The
       // value pool is a separate indexed side effect and must be visible to
       // DSP alias/replay ownership tracking.
-      ->setInPlaceWrittenInputs({1}, 6);
+      ->setInPlaceWrittenInputs({1}, 6)
+      ->setIdempotentInPlaceWrittenInputs({1}, 6);
 }
 
 DECLARE_SHAPE_FN(paged_kv_append) {

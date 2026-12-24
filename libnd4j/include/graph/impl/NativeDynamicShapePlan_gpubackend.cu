@@ -5878,15 +5878,60 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           NDArray* external = externalArrays[extIdx];
           if (!externalInputWrittenInPlace_[extIdx] || external == nullptr || external->isEmpty()) continue;
           bool writtenBySegment = false;
+          bool allWritersIdempotent = true;
+          int firstWriterInSegment = seg.def.endSlot + 1;
           if (extIdx < static_cast<int>(externalInPlaceWriterSlots_.size())) {
             for (const int writer : externalInPlaceWriterSlots_[extIdx]) {
               if (writer >= seg.def.startSlot && writer <= seg.def.endSlot) {
                 writtenBySegment = true;
-                break;
+                if (writer < firstWriterInSegment) firstWriterInSegment = writer;
+                const auto& wSlot = slots_[writer];
+                auto* desc = wSlot.ident.op != nullptr ? wSlot.ident.op->getOpDescriptor() : nullptr;
+                if (desc == nullptr || wSlot.wiring.inputSourceIndices == nullptr) {
+                  allWritersIdempotent = false;
+                } else {
+                  const int targetSource = -(extIdx + 1);
+                  bool matchedDirect = false;
+                  bool writerOk = true;
+                  for (int j = 0; j < wSlot.wiring.numInputs; ++j) {
+                    if (!desc->mayWriteInput(j, wSlot.wiring.numInputs, wSlot.args.iArgs, wSlot.args.numIArgs)) continue;
+                    if (wSlot.wiring.inputSourceIndices[j] == targetSource) {
+                      matchedDirect = true;
+                      if (!desc->writesInputIdempotently(j, wSlot.wiring.numInputs)) {
+                        writerOk = false;
+                        break;
+                      }
+                    }
+                  }
+                  if (!matchedDirect) {
+                    for (int j = 0; j < wSlot.wiring.numInputs; ++j) {
+                      if (desc->mayWriteInput(j, wSlot.wiring.numInputs, wSlot.args.iArgs, wSlot.args.numIArgs) &&
+                          !desc->writesInputIdempotently(j, wSlot.wiring.numInputs)) {
+                        writerOk = false;
+                        break;
+                      }
+                    }
+                  }
+                  if (!writerOk) allWritersIdempotent = false;
+                }
               }
             }
           }
           if (!writtenBySegment) continue;
+          if (allWritersIdempotent && extIdx < static_cast<int>(externalStorageAccessorSlots_.size())) {
+            for (const int accessor : externalStorageAccessorSlots_[extIdx]) {
+              if (accessor >= seg.def.startSlot && accessor < firstWriterInSegment) {
+                allWritersIdempotent = false;
+                break;
+              }
+            }
+          }
+          if (allWritersIdempotent) {
+            DSP_DIAG(MEMORY, "CAPTURE_LIVE_EXTERNAL: seg[%d-%d] ext=%d bytes=%lld snapshot=0 (idempotent_overwrite)",
+                     seg.def.startSlot, seg.def.endSlot, extIdx,
+                     (long long)(external->lengthOf() * external->sizeOfT()));
+            continue;
+          }
           DSP_DIAG(MEMORY, "CAPTURE_LIVE_EXTERNAL: seg[%d-%d] ext=%d bytes=%lld snapshot=1",
                    seg.def.startSlot, seg.def.endSlot, extIdx,
                    (long long)(external->lengthOf() * external->sizeOfT()));

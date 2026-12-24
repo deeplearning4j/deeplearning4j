@@ -134,6 +134,7 @@ DECLARE_TYPES(kv_scatter) {
   // written in place: batched mode scatters into it directly and single-pair
   // mode writes output 0, which aliases input 0 (ARRAY_COPY_OFFSET_INPUT_0).
   getOpDescriptor()->setInPlaceWrittenInputs({0}, 2, 2);
+  getOpDescriptor()->setIdempotentInPlaceWrittenInputs({0}, 2, 2);
 }
 
 DECLARE_SHAPE_FN(kv_scatter) {
@@ -288,6 +289,9 @@ DECLARE_TYPES(kv_scatter_dynamic) {
   // Group position 0 (the static cache) is written by a scatter, group
   // position 2 (the shared position scalar) by an advance.
   getOpDescriptor()->setInPlaceWrittenInputs({0, 2}, 3, 3);
+  // Only the static cache write (position 0) is an idempotent overwrite; the
+  // position scalar (position 2) advances in place and must still be snapshotted.
+  getOpDescriptor()->setIdempotentInPlaceWrittenInputs({0}, 3, 3);
 }
 
 DECLARE_SHAPE_FN(kv_scatter_dynamic) {

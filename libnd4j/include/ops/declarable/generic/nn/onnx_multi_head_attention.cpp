@@ -844,6 +844,7 @@ DECLARE_TYPES(onnx_multi_head_attention) {
       // In-place KV mode (cache_position input 6 wired): past_key/past_value are
       // written at cache_position directly in their persistent buffers.
       ->setInPlaceWrittenInputs({4, 5}, 7)
+      ->setIdempotentInPlaceWrittenInputs({4, 5}, 7)
       // Same past_key/past_value write, declared separately for
       // writesCallerOwnedAttentionState's cross-device-homing exclusion
       // (AttentionWriteContract.cpp) -- see OpDescriptor::addCallerOwnedStateWrite.
