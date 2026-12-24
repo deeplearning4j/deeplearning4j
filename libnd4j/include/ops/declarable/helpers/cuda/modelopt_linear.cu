@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <stdexcept>
@@ -574,6 +575,14 @@ static bool modelOptLtEligible(NDArray* x, NDArray* w, NDArray* z) {
          reinterpret_cast<uintptr_t>(z->specialBuffer()) % kModelOptLtAlignment == 0;
 }
 
+struct ModelOptPrefillScratch {
+  void* ptr;
+  size_t bytes;
+};
+
+static ModelOptPrefillScratch acquireModelOptPrefillScratch(cudaStream_t stream, const cudaDeviceProp& prop,
+                                                            bool capturing);
+
 // Z = (inputScale * weightScale) * Q(X) . W^T. Each Q(x) * w product is exact
 // in FP32 and the scale product multiplies each output's sum once; the
 // library owns the FP32 accumulation order. The native kernels multiply the
@@ -582,7 +591,8 @@ static bool modelOptLtEligible(NDArray* x, NDArray* w, NDArray* z) {
 // false when cuBLASLt has no algorithm for the problem.
 template <typename Format>
 static bool modelOptLinearLt(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
-                             NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop) {
+                             NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop,
+                             bool capturing) {
   using Operand = typename Format::Activation;
   static_assert(std::is_same<Operand, typename Format::Weight>::value, "cuBLASLt multiplies operands of one type");
   static_assert(std::is_same<typename Format::Scale, float>::value &&
@@ -590,8 +600,26 @@ static bool modelOptLinearLt(LaunchContext* context, NDArray* x, NDArray* w, NDA
                 "cuBLASLt takes FP32 scale pointers");
   const LongType depth = x->sizeAt(-1);
   const LongType rows = x->lengthOf() / depth;
-  PointersManager manager(context, "modelOptLinearLt");
-  auto* quantized = static_cast<Operand*>(manager.allocateDevMem(rows * depth * sizeof(Operand)));
+  const size_t quantBytes = static_cast<size_t>(rows) * static_cast<size_t>(depth) * sizeof(Operand);
+  auto* stream = context->getCudaStream();
+  Operand* quantized = nullptr;
+  std::unique_ptr<PointersManager> fallbackManager;
+  if (stream != nullptr) {
+    const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
+    // Preserve the trailing 256 bytes of the shared per-stream slab (stores the zeroed 16B beta scalar).
+    if (slab.ptr != nullptr && slab.bytes > 256ULL && quantBytes <= slab.bytes - 256ULL) {
+      quantized = static_cast<Operand*>(slab.ptr);
+    }
+  }
+  if (quantized == nullptr) {
+    if (capturing) {
+      // Never bump-allocate ephemeral multi-MB activation scratch from the persistent CUDA Graph
+      // capture workspace: across dozens of layers in a merged segment that exhausts the arena.
+      return false;
+    }
+    fallbackManager.reset(new PointersManager(context, "modelOptLinearLt"));
+    quantized = static_cast<Operand*>(fallbackManager->allocateDevMem(quantBytes));
+  }
   const dim3 dims = modelOptLaunchDims("modelopt_fp8_quantize", prop);
   if (x->dataType() == DataType::FLOAT8) {
     modelOptQuantize_<float8_e4m3>(Format{}, context, x, quantized, scale, secondScale, dims);
@@ -646,11 +674,6 @@ static constexpr size_t kModelOptPrefillScratchMinBytes = 32ULL * 1024 * 1024;
 static constexpr size_t kModelOptPrefillScratchMidBytes = 64ULL * 1024 * 1024;
 static constexpr size_t kModelOptPrefillScratchLargeBytes = 192ULL * 1024 * 1024;
 static constexpr LongType kModelOptPrefillStripAlign = 16;
-
-struct ModelOptPrefillScratch {
-  void* ptr;
-  size_t bytes;
-};
 
 struct ModelOptPrefillScratchKey {
   int deviceId;
@@ -2326,7 +2349,7 @@ void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w, NDArray* sca
   if constexpr (Route::kScaledGemm) {
     if (allowTensorCores && !weightOnly) {
       const bool eligible = modelOptLtEligible<Format>(x, w, z);
-      scaledGemm = eligible && modelOptLinearLt<Format>(context, x, w, scale, secondScale, z, prop);
+      scaledGemm = eligible && modelOptLinearLt<Format>(context, x, w, scale, secondScale, z, prop, capturing);
       if (!scaledGemm) {
         const LongType depthBytes = depth * static_cast<LongType>(sizeof(typename Format::Activation));
         DSP_DIAG(FALLBACK,
