@@ -672,18 +672,35 @@ bool rowMayHaveHostRuntimeGuard(const kernelspec::KernelSpec* row) {
   return false;
 }
 
-bool isDenseNarrowDynamicTemplateOperand(const kernelspec::SlotOperand& op, LongType& outTotalRows) {
-  if (op.shape.empty() || op.order != 'c' || op.flaggedEmpty ||
+bool isDenseNarrowDynamicTemplateOperand(const kernelspec::SlotOperand& op,
+                                         bool allowStridedPositiveSlice,
+                                         LongType& outTotalRows) {
+  if (op.shape.empty() || (op.order != 'c' && op.shape.size() > 1u) || op.flaggedEmpty ||
       op.quantFormat != kernelspec::QuantFormat::NONE ||
-      !op.values.empty() || op.valuesKnown || op.valuesKeyed || op.valuesPending || op.keyedRangeKnown ||
+      op.valuesKeyed || op.valuesPending || op.keyedRangeKnown ||
+      op.values.size() > 64u ||
+      ((!op.values.empty() || op.valuesKnown) && op.inputRole != sd::ops::InputRole::DATA) ||
       op.strides.size() != op.shape.size()) {
     return false;
   }
   LongType running = 1;
+  LongType maxOffset = 0;
   for (size_t d = op.shape.size(); d-- > 0;) {
     const LongType ext = op.shape[d];
     if (ext <= 0) return false;
-    if (ext > 1 && op.strides[d] != running) return false;
+    const LongType st = op.strides[d];
+    if (ext > 1) {
+      if (allowStridedPositiveSlice) {
+        if (st <= 0) return false;
+        if (d + 1 == op.shape.size() && st != 1) return false;
+        if (st < running) return false;
+        const LongType span = ext - 1;
+        if (st > (static_cast<LongType>(std::numeric_limits<int32_t>::max()) - maxOffset) / span) return false;
+        maxOffset += span * st;
+      } else {
+        if (st != running) return false;
+      }
+    }
     if (ext > 0 && running > static_cast<LongType>(std::numeric_limits<int32_t>::max()) / ext) return false;
     running *= ext;
   }
@@ -701,11 +718,12 @@ bool canUseDynamicExtentTemplate(const kernelspec::SlotDescriptor& described, Lo
   for (uint8_t opt : described.optionalOutputs) {
     if (opt != 0) return false;
   }
+  const bool allowStridedInput = (described.opName == "conv1d" || described.opName == "deconv2d");
   LongType dummy = 0;
   for (const auto& inp : described.inputs) {
-    if (!isDenseNarrowDynamicTemplateOperand(inp, dummy)) return false;
+    if (!isDenseNarrowDynamicTemplateOperand(inp, allowStridedInput, dummy)) return false;
   }
-  return isDenseNarrowDynamicTemplateOperand(described.outputs[0], outTotalRows);
+  return isDenseNarrowDynamicTemplateOperand(described.outputs[0], /*allowStridedPositiveSlice=*/false, outTotalRows);
 }
 
 void normalizeSizeOneStridesC(kernelspec::SlotOperand& op) {
@@ -780,6 +798,7 @@ struct CachedDynamicExtentTemplate {
   kernelspec::KernelStages stages;
   kernelspec::DispatchKernel kernel;
   bool hasCanonical = false;
+  int convTileTier = -1;
   kernelspec::SlotDescriptor canonicalSlot;
   std::string canonicalEncodedSlot;
 };
@@ -787,12 +806,146 @@ struct CachedDynamicExtentTemplate {
 struct DynamicExtentTemplateCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
-  std::unordered_map<std::string, std::shared_ptr<const CachedDynamicExtentTemplate>> entries;
+  std::unordered_map<std::string, std::vector<std::shared_ptr<const CachedDynamicExtentTemplate>>> entries;
 };
 
 DynamicExtentTemplateCache& dynamicExtentTemplateCache() {
   static auto* cache = new DynamicExtentTemplateCache();
   return *cache;
+}
+
+bool computeConvCanonicalTileTier(const kernelspec::ConvolutionContract& c,
+                                  const kernelspec::DeviceProfile& device,
+                                  const kernelspec::SlotDescriptor& slot,
+                                  bool hasDeconv1dRuntimeSP,
+                                  int& outTier) {
+  outTier = -1;
+  if (!c.supported() || !c.bindings.supported() || c.temporalHistory || c.activation != 0 ||
+      c.padMode != kernelspec::ConvPadMode::VALID || slot.outputs.empty()) {
+    return false;
+  }
+  const int spatial = static_cast<int>(c.rank);
+  const size_t rank = static_cast<size_t>(2 + spatial);
+  if (c.bindings.data < 0 || static_cast<size_t>(c.bindings.data) >= slot.inputs.size() ||
+      c.bindings.weights < 0 || static_cast<size_t>(c.bindings.weights) >= slot.inputs.size() ||
+      c.wFormat < 0 || c.wFormat > 2) {
+    return false;
+  }
+  const auto& xOp = slot.inputs[static_cast<size_t>(c.bindings.data)];
+  const auto& wOp = slot.inputs[static_cast<size_t>(c.bindings.weights)];
+  const auto& yOp = slot.outputs[0];
+  if (xOp.shape.size() != rank || wOp.shape.size() != rank || yOp.shape.size() != rank) return false;
+  const bool narrowSubgroupGpu =
+      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+      (!device.subgroups && device.subgroupSize == 0);
+  const size_t cAxis = c.isNCHW ? 1u : (rank - 1u);
+  const size_t spAxis0 = c.isNCHW ? 2u : 1u;
+  const LongType origBatch = yOp.shape[0];
+  const LongType origYChannels = yOp.shape[cAxis];
+  if (c.expansion == kernelspec::ConvolutionExpansion::CONV_IM2COL_GEMM &&
+      spatial == 1 && c.stride[0] >= 1) {
+    const LongType origOutW = yOp.shape[spAxis0];
+    const bool useBigConv1dTile =
+        !narrowSubgroupGpu && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
+        origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 96;
+    const LongType tiles32x64 =
+        (origBatch > 0 && origYChannels >= 32 && origOutW >= 64)
+            ? (origBatch * ((origYChannels + 31) / 32) * ((origOutW + 63) / 64))
+            : 0;
+    const bool useWideMidConv1dTile =
+        !useBigConv1dTile && !narrowSubgroupGpu &&
+        ((tiles32x64 >= 96 && tiles32x64 <= 128) || tiles32x64 >= 224);
+    const bool useMid32Conv1dTile =
+        !useBigConv1dTile && !useWideMidConv1dTile && !narrowSubgroupGpu &&
+        origBatch > 0 && origYChannels >= 32 && origOutW >= 32 &&
+        origBatch * ((origYChannels + 31) / 32) * ((origOutW + 31) / 32) >= 96;
+    outTier = useBigConv1dTile ? 3 : (useWideMidConv1dTile ? 2 : (useMid32Conv1dTile ? 1 : 0));
+    return true;
+  }
+  if (c.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM &&
+      spatial == 2 && c.kernel[0] == 1 && c.stride[0] == 1 && c.dilation[0] == 1 &&
+      c.padBefore[0] == 0 && c.dilation[1] == 1 && (hasDeconv1dRuntimeSP || c.stride[1] > 1) &&
+      c.padBefore[1] >= 0 && c.stride[1] >= 1) {
+    const LongType origOutH = yOp.shape[spAxis0];
+    const LongType origOutW2 = yOp.shape[spAxis0 + 1];
+    const LongType origSW = c.stride[1];
+    const LongType origQCount = (origOutW2 > 0 && origSW > 0) ? ((origOutW2 + origSW - 1) / origSW) : 0;
+    const LongType deconvTiles64 =
+        (origBatch > 0 && origOutH > 0 && origSW > 0 && origYChannels >= 64 && origQCount >= 64)
+            ? (origBatch * origOutH * origSW * ((origYChannels + 63) / 64) * ((origQCount + 63) / 64))
+            : 0;
+    outTier = (!narrowSubgroupGpu && deconvTiles64 >= 128) ? 1 : 0;
+    return true;
+  }
+  return false;
+}
+
+bool matchConvDynamicTemplate(const CachedDynamicExtentTemplate& tmpl,
+                              const kernelspec::SlotDescriptor& described) {
+  const auto& dd = tmpl.describedDispatch;
+  if (dd.kind != kernelspec::RowProgramKind::CONVOLUTION) return false;
+  const kernelspec::ConvolutionContract& c = dd.convolution;
+  const kernelspec::ConvolutionBindings& b = c.bindings;
+  const int spatial = static_cast<int>(c.rank);
+  const size_t rank = static_cast<size_t>(2 + spatial);
+  if (b.data < 0 || static_cast<size_t>(b.data) >= described.inputs.size() ||
+      b.weights < 0 || static_cast<size_t>(b.weights) >= described.inputs.size() ||
+      described.outputs.size() != 1u) {
+    return false;
+  }
+  const auto& xOp = described.inputs[static_cast<size_t>(b.data)];
+  const auto& wOp = described.inputs[static_cast<size_t>(b.weights)];
+  const auto& yOp = described.outputs[0];
+  if (xOp.shape.size() != rank || wOp.shape.size() != rank || yOp.shape.size() != rank) return false;
+  if (xOp.shape[0] != yOp.shape[0]) return false;
+  const size_t cAxis = c.isNCHW ? 1u : (rank - 1u);
+  const size_t spAxis0 = c.isNCHW ? 2u : 1u;
+  size_t wTapAxis[2] = {0, 0};
+  size_t wInAxis = 0, wOutAxis = 0;
+  if (c.wFormat == 0) {
+    for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(dim);
+    wInAxis = static_cast<size_t>(spatial);
+    wOutAxis = static_cast<size_t>(spatial + 1);
+  } else if (c.wFormat == 1) {
+    wOutAxis = 0;
+    wInAxis = 1;
+    for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(2 + dim);
+  } else {
+    wOutAxis = 0;
+    for (int dim = 0; dim < spatial; ++dim) wTapAxis[dim] = static_cast<size_t>(1 + dim);
+    wInAxis = static_cast<size_t>(spatial + 1);
+  }
+  const bool isDeconv = c.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM;
+  if (isDeconv) {
+    if (wOp.shape[wOutAxis] != xOp.shape[cAxis] || wOp.shape[wInAxis] != yOp.shape[cAxis]) return false;
+  } else {
+    if (wOp.shape[wInAxis] != xOp.shape[cAxis] || wOp.shape[wOutAxis] != yOp.shape[cAxis]) return false;
+  }
+  for (int dim = 0; dim < spatial; ++dim) {
+    if (wOp.shape[wTapAxis[dim]] != c.kernel[dim]) return false;
+  }
+  if (c.hasBias) {
+    if (b.bias < 0 || static_cast<size_t>(b.bias) >= described.inputs.size()) return false;
+    const auto& biasOp = described.inputs[static_cast<size_t>(b.bias)];
+    if (biasOp.shape.size() != 1u || biasOp.shape[0] != yOp.shape[cAxis]) return false;
+  }
+  if (!isDeconv) {
+    const LongType effK = (c.kernel[0] - 1) * c.dilation[0] + 1;
+    const LongType num = xOp.shape[spAxis0] + c.padBefore[0] + c.padAfter[0] - effK;
+    if (num < 0 || num / c.stride[0] + 1 != yOp.shape[spAxis0]) return false;
+  } else {
+    if (xOp.shape[spAxis0] != yOp.shape[spAxis0]) return false;
+    const LongType expectedOutW = (xOp.shape[spAxis0 + 1] - 1) * c.stride[1] + c.kernel[1] - 2 * c.padBefore[1];
+    if (expectedOutW != yOp.shape[spAxis0 + 1]) return false;
+  }
+  const bool hasDeconv1dRuntimeSP =
+      isDeconv && spatial == 2 && dd.shapeTableIArgs.size() == 2u &&
+      dd.shapeTableIArgs[0] == 3 && dd.shapeTableIArgs[1] == 5;
+  int liveTier = -1;
+  if (!computeConvCanonicalTileTier(c, described.device, described, hasDeconv1dRuntimeSP, liveTier)) {
+    return false;
+  }
+  return liveTier == tmpl.convTileTier;
 }
 
 struct CachedRecordOpDispatch {
@@ -916,6 +1069,128 @@ void registerPrepackDispatch(const VulkanSegmentRecorder* rec,
   st.items.push_back(item);
   st.persistentBytes += addedBytes;
   gActivePrepackRecorders.store(states.size(), std::memory_order_release);
+}
+
+// Wave 124: Device-scoped coherent persistent weight pre-pack cache for eager mode
+// (conv1d:w_pack / deconv2d:w_pack). Keyed on (device, stream, DataBuffer, specialToken,
+// generation, writeTick, weight geometry/strides, wFormat, isDeconv, bytes) so frozen
+// model weights in dynamic-shape eager segments (e.g. Piper Vocoder seg=[3599-3945])
+// pack ONCE across sentences and skip w_pack + unlock conv1d:packed for kW=1 / small-oW.
+struct EagerWPackKey {
+  VkDevice logicalDevice = VK_NULL_HANDLE;
+  const VulkanExecutionStream* stream = nullptr;
+  const DataBuffer* dataBuffer = nullptr;
+  void* specialToken = nullptr;
+  uint64_t generation = 0;
+  LongType writeTick = -1;
+  uint8_t isDeconv = 0;
+  int32_t wFormat = 0;
+  int32_t wType = 0;
+  int64_t oC = 0;
+  int64_t iC = 0;
+  int64_t kW = 0;
+  int64_t wStrides[4] = {0, 0, 0, 0};
+  VkDeviceSize wPackBytes = 0;
+
+  bool operator==(const EagerWPackKey& o) const {
+    return logicalDevice == o.logicalDevice && stream == o.stream &&
+           dataBuffer == o.dataBuffer && specialToken == o.specialToken &&
+           generation == o.generation && writeTick == o.writeTick &&
+           isDeconv == o.isDeconv && wFormat == o.wFormat && wType == o.wType &&
+           oC == o.oC && iC == o.iC && kW == o.kW &&
+           wStrides[0] == o.wStrides[0] && wStrides[1] == o.wStrides[1] &&
+           wStrides[2] == o.wStrides[2] && wStrides[3] == o.wStrides[3] &&
+           wPackBytes == o.wPackBytes;
+  }
+};
+
+struct EagerWPackEntry {
+  EagerWPackKey key;
+  std::shared_ptr<VulkanSharedScratchEntry> scratch;
+  const VulkanSegmentRecorder* pendingRecorder = nullptr;
+  bool committed = false;
+  uint64_t lastUsedSeq = 0;
+};
+
+struct EagerWPackCacheState {
+  std::mutex mutex;
+  std::unordered_map<VkDevice, std::vector<EagerWPackEntry>> byDevice;
+  uint64_t seq = 0;
+};
+
+EagerWPackCacheState& eagerWPackCache() {
+  static auto* cache = new EagerWPackCacheState();
+  return *cache;
+}
+
+std::atomic<size_t> gPendingEagerWPackCount{0};
+
+void commitPendingEagerWPackForRecorder(const VulkanSegmentRecorder* rec) {
+  if (rec == nullptr || gPendingEagerWPackCount.load(std::memory_order_acquire) == 0) return;
+  auto& cache = eagerWPackCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  size_t remainingPending = 0;
+  for (auto& kv : cache.byDevice) {
+    for (auto& e : kv.second) {
+      if (e.pendingRecorder == rec) {
+        e.pendingRecorder = nullptr;
+        e.committed = true;
+      } else if (e.pendingRecorder != nullptr) {
+        ++remainingPending;
+      }
+    }
+  }
+  gPendingEagerWPackCount.store(remainingPending, std::memory_order_release);
+}
+
+void abortPendingEagerWPackForRecorder(const VulkanSegmentRecorder* rec) {
+  if (rec == nullptr || gPendingEagerWPackCount.load(std::memory_order_acquire) == 0) return;
+  std::vector<std::shared_ptr<VulkanSharedScratchEntry>> retired;
+  {
+    auto& cache = eagerWPackCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    size_t remainingPending = 0;
+    for (auto& kv : cache.byDevice) {
+      auto& vec = kv.second;
+      for (size_t i = 0; i < vec.size();) {
+        if (vec[i].pendingRecorder == rec) {
+          retired.push_back(std::move(vec[i].scratch));
+          vec[i] = std::move(vec.back());
+          vec.pop_back();
+        } else {
+          if (vec[i].pendingRecorder != nullptr) ++remainingPending;
+          ++i;
+        }
+      }
+    }
+    gPendingEagerWPackCount.store(remainingPending, std::memory_order_release);
+  }
+  retired.clear();
+}
+
+void drainEagerWPackForDevice(VkDevice dev) {
+  if (dev == VK_NULL_HANDLE) return;
+  std::vector<std::shared_ptr<VulkanSharedScratchEntry>> retired;
+  {
+    auto& cache = eagerWPackCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.byDevice.find(dev);
+    if (it != cache.byDevice.end()) {
+      retired.reserve(it->second.size());
+      for (auto& e : it->second) {
+        retired.push_back(std::move(e.scratch));
+      }
+      cache.byDevice.erase(it);
+    }
+    size_t remainingPending = 0;
+    for (const auto& kv : cache.byDevice) {
+      for (const auto& e : kv.second) {
+        if (e.pendingRecorder != nullptr) ++remainingPending;
+      }
+    }
+    gPendingEagerWPackCount.store(remainingPending, std::memory_order_release);
+  }
+  retired.clear();
 }
 
 struct RecorderPhaseTimingStats {
@@ -1260,6 +1535,7 @@ void vulkanSegmentRecorderDrainDescriptorPools(VkDevice dev) {
     }
   }
   retiredScratch.clear();
+  drainEagerWPackForDevice(dev);
 }
 
 SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches() {
@@ -1285,6 +1561,11 @@ SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches() {
   }
   {
     auto& cache = recordOpDispatchCache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    cache.entries.clear();
+  }
+  {
+    auto& cache = dynamicExtentTemplateCache();
     std::lock_guard<std::mutex> lock(cache.mutex);
     cache.entries.clear();
   }
@@ -1467,6 +1748,7 @@ VulkanSegmentRecorder::VulkanSegmentRecorder(
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
   clearPrepackStateForRecorder(this);
+  abortPendingEagerWPackForRecorder(this);
   if (tlsVulkanWavefront.recorder == this) {
     tlsVulkanWavefront = VulkanWavefrontState{};
   }
@@ -1496,6 +1778,7 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   clearEvidenceDedupIfMatch(this);
   clearRecorderFastStateIfMatch(this);
   clearPrepackStateForRecorder(this);
+  abortPendingEagerWPackForRecorder(this);
   if (tlsVulkanWavefront.recorder == this) {
     tlsVulkanWavefront = VulkanWavefrontState{};
   }
@@ -4252,7 +4535,20 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         tCache.oracleStamp = dispatchOracleStamp;
       } else {
         auto it = tCache.entries.find(dynTemplateKey);
-        if (it != tCache.entries.end()) tmpl = it->second;
+        if (it != tCache.entries.end()) {
+          for (const auto& cand : it->second) {
+            if (!cand) continue;
+            if (cand->describedDispatch.kind == kernelspec::RowProgramKind::CONVOLUTION) {
+              if (matchConvDynamicTemplate(*cand, described)) {
+                tmpl = cand;
+                break;
+              }
+            } else {
+              tmpl = cand;
+              break;
+            }
+          }
+        }
       }
     }
     if (tmpl) {
@@ -5506,20 +5802,38 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           cref.canonicalStages.push_back(std::move(ce));
         }
       }
+      int storeConvTileTier = -1;
+      const bool storeConvOk =
+          describedDispatch.kind == kernelspec::RowProgramKind::CONVOLUTION &&
+          computeConvCanonicalTileTier(
+              describedDispatch.convolution, described.device, described,
+              describedDispatch.convolution.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM &&
+                  describedDispatch.shapeTableIArgs.size() == 2u &&
+                  describedDispatch.shapeTableIArgs[0] == 3 &&
+                  describedDispatch.shapeTableIArgs[1] == 5,
+              storeConvTileTier);
+      const bool storeKindOk =
+          ((describedDispatch.kind == kernelspec::RowProgramKind::MAP &&
+            describedDispatch.shapeTableIArgs.empty() &&
+            describedDispatch.mapReadsShapeTableExtents && describedDispatch.map.admitted() &&
+            !describedDispatch.map.indexRead.present && describedDispatch.map.outputs.size() == 1u) ||
+           (describedDispatch.kind == kernelspec::RowProgramKind::FILL &&
+            describedDispatch.shapeTableIArgs.empty() &&
+            describedDispatch.fill.ok() && describedDispatch.fill.hasDefinedValue) ||
+           (describedDispatch.kind == kernelspec::RowProgramKind::CAST &&
+            describedDispatch.shapeTableIArgs.empty() &&
+            describedDispatch.castPairs.size() == 1u) ||
+           storeConvOk);
       if (s == 0 && allBackingNarrow && useCanonicalCarrier && canUseDynTemplate &&
           !dynTemplateKey.empty() && !activeRecordDispatch.hasDynamicCanonical &&
           describedDispatch.hasProgram() && describedDispatch.kernelStatusCode == 0 &&
           describedDispatch.randomDrawCount == 0 && describedDispatch.shiftedReads.empty() &&
-          describedDispatch.integralScalarSources.empty() && describedDispatch.shapeTableIArgs.empty() &&
+          describedDispatch.integralScalarSources.empty() &&
           stages.stages.size() == 1u && stages.stages[0].lanes == 0 && stages.stages[0].scratch.empty() &&
           !stages.stages[0].rowExtents.empty() && kernel.shapeTableInput >= 0 &&
           kernel.statusRecordInput < 0 && kernel.outputs.size() == 1u &&
           kernel.inputs.size() == described.inputs.size() + describedDispatch.runtimeState.size() &&
-          ((describedDispatch.kind == kernelspec::RowProgramKind::MAP &&
-            describedDispatch.mapReadsShapeTableExtents && describedDispatch.map.admitted() &&
-            !describedDispatch.map.indexRead.present && describedDispatch.map.outputs.size() == 1u) ||
-           (describedDispatch.kind == kernelspec::RowProgramKind::FILL &&
-            describedDispatch.fill.ok() && describedDispatch.fill.hasDefinedValue))) {
+          storeKindOk) {
         bool stateOk = true;
         for (size_t rs = 0; rs < describedDispatch.runtimeState.size(); ++rs) {
           const auto rc = kernelspec::runtimeStateContent(describedDispatch, rs);
@@ -5537,13 +5851,24 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           tmpl->stages = stages;
           tmpl->kernel = kernel;
           tmpl->hasCanonical = true;
+          tmpl->convTileTier = storeConvTileTier;
           tmpl->canonicalSlot = carrierSlot;
           tmpl->canonicalEncodedSlot = carrierEncodedSlot;
           auto& tCache = dynamicExtentTemplateCache();
           std::lock_guard<std::mutex> lock(tCache.mutex);
           if (tCache.oracleStamp == dispatchOracleStamp) {
             if (tCache.entries.size() >= kMaxCarriedDispatchCacheEntries) tCache.entries.clear();
-            tCache.entries.emplace(dynTemplateKey, std::move(tmpl));
+            auto& bucket = tCache.entries[dynTemplateKey];
+            bool dup = false;
+            for (const auto& existing : bucket) {
+              if (existing && existing->convTileTier == storeConvTileTier) {
+                dup = true;
+                break;
+              }
+            }
+            if (!dup && bucket.size() < 4u) {
+              bucket.push_back(std::move(tmpl));
+            }
           }
         }
       }
@@ -5685,9 +6010,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       const size_t numDirectStages = useStepRecur ? 2u : 3u;
       for (size_t mi = 0; mi < numDirectStages; ++mi) {
         const LstmMicroStage& ms = preStages[mi];
-        const std::string msMod = useCanonicalCarrier
-            ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
-            : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+        std::shared_ptr<const std::string> msModPtr;
+        std::string msModStorage;
+        if (useCanonicalCarrier) {
+          msModPtr = cachedCanonicalCarrierMlir(extCarrierTypes, carrierEncodedSlot, ms.stageCode);
+        } else {
+          msModStorage = vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+        }
+        const std::string& msMod = useCanonicalCarrier ? *msModPtr : msModStorage;
         if (msMod.empty()) return fail("lstm micro-stage " + std::string(ms.suffix) + " has empty carrier");
         const std::string msLabel = std::string("stage 0 ") + ms.suffix;
         const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
@@ -5790,17 +6120,17 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     // steady-state replay cost, unlocking small-oW decoder/flow layers too); otherwise falls back to
     // inline w_pack on L2-hot reusable scratch gated by oW reuse ratio.
     int64_t convWPackElems = 0, convWPackGridX = 0, convPackedGridX = 0;
-    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1) {
+    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1 &&
+        describedDispatch.kind == kernelspec::RowProgramKind::CONVOLUTION) {
       const size_t wArgIdx = static_cast<size_t>(describedDispatch.convolution.bindings.weights);
+      const bool isEagerCapture = vulkanIsEagerCaptureHint();
       size_t wBindingIndex = SIZE_MAX;
-      if (!vulkanIsEagerCaptureHint() && wArgIdx < arguments.size()) {
-        const OperandBinding* wOp = arguments[wArgIdx];
-        if (wOp != nullptr && !wOp->writtenBySegment && wOp->dataBuffer != nullptr) {
-          for (size_t bi = 0; bi < bindings_.size(); ++bi) {
-            if (&bindings_[bi] == wOp) {
-              wBindingIndex = bi;
-              break;
-            }
+      const OperandBinding* wOp = (wArgIdx < arguments.size()) ? arguments[wArgIdx] : nullptr;
+      if (!isEagerCapture && wOp != nullptr && !wOp->writtenBySegment && wOp->dataBuffer != nullptr) {
+        for (size_t bi = 0; bi < bindings_.size(); ++bi) {
+          if (&bindings_[bi] == wOp) {
+            wBindingIndex = bi;
+            break;
           }
         }
       }
@@ -5811,7 +6141,11 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           narrowSubgroupDev ? (48ULL << 20) : (256ULL << 20);
       const size_t curPersistentBytes = (wBindingIndex != SIZE_MAX) ? getPrepackPersistentBytes(this) : 0u;
       bool usePersistentWPack = false;
+      bool useEagerCachedWPack = false;
+      bool skipWPackStage = false;
       bool admitConvWPack = false;
+      std::shared_ptr<VulkanSharedScratchEntry> eagerWPackScratch;
+      EagerWPackKey eagerWPackKey{};
       if (wBindingIndex != SIZE_MAX &&
           planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device, /*persistentPrepack=*/true,
                                        convWPackElems, convWPackGridX, convPackedGridX)) {
@@ -5819,6 +6153,157 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         if (curPersistentBytes + needBytes <= maxPersistentPrepackBytes) {
           usePersistentWPack = true;
           admitConvWPack = true;
+        }
+      }
+      if (!admitConvWPack && isEagerCapture && wOp != nullptr && !wOp->writtenBySegment &&
+          wOp->dataBuffer != nullptr && wOp->specialToken != nullptr && wOp->generation != 0 &&
+          wArgIdx < argumentOffsetSources.size() &&
+          argumentOffsetSources[wArgIdx].currentElementOffset == 0 &&
+          handle_->getDevice() != VK_NULL_HANDLE &&
+          planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device, /*persistentPrepack=*/true,
+                                       convWPackElems, convWPackGridX, convPackedGridX)) {
+        const VkDeviceSize needBytes = static_cast<VkDeviceSize>(convWPackElems) * sizeof(float);
+        const VkDeviceSize maxSingleBytes = narrowSubgroupDev ? (16ULL << 20) : (64ULL << 20);
+        const kernelspec::ConvolutionContract& cc = describedDispatch.convolution;
+        const bool isDeconvOp = cc.expansion == kernelspec::ConvolutionExpansion::DECONV_GEMM_COL2IM;
+        const size_t cAxis = cc.isNCHW ? 1u : (isDeconvOp ? 3u : 2u);
+        const auto& xSlotOp = describedDispatch.slot.inputs[static_cast<size_t>(cc.bindings.data)];
+        const auto& wSlotOp = describedDispatch.slot.inputs[wArgIdx];
+        const auto& ySlotOp = describedDispatch.slot.outputs[0];
+        if (needBytes > 0 && needBytes <= maxSingleBytes && wSlotOp.strides.size() <= 4u &&
+            xSlotOp.shape.size() > cAxis && ySlotOp.shape.size() > cAxis) {
+          VulkanExecutionStream* curStream = VulkanExecutionStream::currentOrDefault(handle_->getDeviceId());
+          if (curStream != nullptr) {
+            eagerWPackKey.logicalDevice = handle_->getDevice();
+            eagerWPackKey.stream = curStream;
+            eagerWPackKey.dataBuffer = wOp->dataBuffer;
+            eagerWPackKey.specialToken = wOp->specialToken;
+            eagerWPackKey.generation = wOp->generation;
+            eagerWPackKey.writeTick = wOp->dataBuffer->lastWriteTick();
+            eagerWPackKey.isDeconv = isDeconvOp ? 1u : 0u;
+            eagerWPackKey.wFormat = cc.wFormat;
+            eagerWPackKey.wType = static_cast<int32_t>(wSlotOp.type);
+            eagerWPackKey.oC = ySlotOp.shape[cAxis];
+            eagerWPackKey.iC = xSlotOp.shape[cAxis];
+            eagerWPackKey.kW = isDeconvOp ? cc.kernel[1] : cc.kernel[0];
+            for (size_t d = 0; d < wSlotOp.strides.size(); ++d) {
+              eagerWPackKey.wStrides[d] = wSlotOp.strides[d];
+            }
+            eagerWPackKey.wPackBytes = needBytes;
+
+            VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
+            const VkDevice dev = handle_->getDevice();
+            const int deviceId = handle_->getDeviceId();
+            {
+              auto& cache = eagerWPackCache();
+              std::lock_guard<std::mutex> lock(cache.mutex);
+              auto it = cache.byDevice.find(dev);
+              if (it != cache.byDevice.end()) {
+                for (auto& entry : it->second) {
+                  if ((entry.committed || entry.pendingRecorder == this) &&
+                      entry.key == eagerWPackKey && entry.scratch) {
+                    VulkanAllocRecord rec{};
+                    if (pool.queryRecord(entry.scratch->specialToken, rec) &&
+                        rec.generation == entry.scratch->generation &&
+                        rec.buffer == entry.scratch->buffer &&
+                        rec.buffer != VK_NULL_HANDLE &&
+                        rec.logicalDevice == dev &&
+                        rec.deviceId == deviceId &&
+                        rec.logicalSize >= needBytes) {
+                      entry.lastUsedSeq = ++cache.seq;
+                      eagerWPackScratch = entry.scratch;
+                      skipWPackStage = true;
+                      useEagerCachedWPack = true;
+                      admitConvWPack = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            if (!admitConvWPack) {
+              // Miss: prune dead source weights, enforce per-device LRU byte budget, and allocate persistent entry.
+              const VkDeviceSize maxTotalBytes = narrowSubgroupDev ? (48ULL << 20) : (192ULL << 20);
+              std::vector<std::shared_ptr<VulkanSharedScratchEntry>> evicted;
+              {
+                auto& cache = eagerWPackCache();
+                std::lock_guard<std::mutex> lock(cache.mutex);
+                auto& vec = cache.byDevice[dev];
+                VkDeviceSize totalBytes = 0;
+                for (size_t i = 0; i < vec.size();) {
+                  VulkanAllocRecord srcRec{};
+                  const bool srcAlive =
+                      vec[i].key.specialToken != nullptr &&
+                      pool.queryRecord(vec[i].key.specialToken, srcRec) &&
+                      srcRec.generation == vec[i].key.generation &&
+                      srcRec.logicalDevice == dev;
+                  if (!srcAlive && vec[i].pendingRecorder == nullptr) {
+                    evicted.push_back(std::move(vec[i].scratch));
+                    vec[i] = std::move(vec.back());
+                    vec.pop_back();
+                  } else {
+                    totalBytes += vec[i].key.wPackBytes;
+                    ++i;
+                  }
+                }
+                while (totalBytes + needBytes > maxTotalBytes) {
+                  size_t victim = SIZE_MAX;
+                  uint64_t oldestSeq = UINT64_MAX;
+                  for (size_t i = 0; i < vec.size(); ++i) {
+                    if (vec[i].committed && vec[i].pendingRecorder == nullptr &&
+                        vec[i].lastUsedSeq < oldestSeq) {
+                      oldestSeq = vec[i].lastUsedSeq;
+                      victim = i;
+                    }
+                  }
+                  if (victim == SIZE_MAX) break;
+                  totalBytes -= vec[victim].key.wPackBytes;
+                  evicted.push_back(std::move(vec[victim].scratch));
+                  vec[victim] = std::move(vec.back());
+                  vec.pop_back();
+                }
+              }
+              evicted.clear();
+
+              void* token = nullptr;
+              try {
+                token = pool.allocate(deviceId, needBytes);
+              } catch (const std::exception&) {
+                token = nullptr;
+              }
+              VulkanAllocRecord freshRec{};
+              if (token != nullptr && pool.queryRecord(token, freshRec) &&
+                  freshRec.buffer != VK_NULL_HANDLE &&
+                  freshRec.logicalDevice == dev &&
+                  freshRec.deviceId == deviceId &&
+                  freshRec.logicalSize >= needBytes) {
+                auto fresh = std::make_shared<VulkanSharedScratchEntry>();
+                fresh->logicalDevice = dev;
+                fresh->deviceId = deviceId;
+                fresh->specialToken = token;
+                fresh->generation = freshRec.generation;
+                fresh->buffer = freshRec.buffer;
+                fresh->capacityBytes = freshRec.logicalSize;
+                eagerWPackScratch = fresh;
+                {
+                  auto& cache = eagerWPackCache();
+                  std::lock_guard<std::mutex> lock(cache.mutex);
+                  EagerWPackEntry ne;
+                  ne.key = eagerWPackKey;
+                  ne.scratch = std::move(fresh);
+                  ne.pendingRecorder = this;
+                  ne.committed = false;
+                  ne.lastUsedSeq = ++cache.seq;
+                  cache.byDevice[dev].push_back(std::move(ne));
+                  gPendingEagerWPackCount.fetch_add(1, std::memory_order_release);
+                }
+                useEagerCachedWPack = true;
+                admitConvWPack = true;
+              } else if (token != nullptr) {
+                pool.freeImmediate(token);
+              }
+            }
+          }
         }
       }
       if (!admitConvWPack &&
@@ -5829,9 +6314,25 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       if (admitConvWPack) {
         scratchBindings_.reserve(scratchBindings_.size() + 1);
         const VkDeviceSize wPackBytes = static_cast<VkDeviceSize>(convWPackElems) * sizeof(float);
-        const int wPackIdx = usePersistentWPack
-            ? allocateScratchBuffer(wPackBytes, /*readBeforeWrite=*/false)
-            : allocateReusableScratchBuffer(/*slotIndex=*/0, wPackBytes, /*readBeforeWrite=*/false);
+        int wPackIdx = -1;
+        if (useEagerCachedWPack && eagerWPackScratch) {
+          scratchBindings_.emplace_back();
+          wPackIdx = static_cast<int>(scratchBindings_.size() - 1);
+          OperandBinding& resolved = scratchBindings_[static_cast<size_t>(wPackIdx)];
+          resolved.specialToken = eagerWPackScratch->specialToken;
+          resolved.generation = eagerWPackScratch->generation;
+          resolved.buffer = eagerWPackScratch->buffer;
+          resolved.bytes = wPackBytes;
+          resolved.exactLenBytes = wPackBytes;
+          resolved.readBeforeWrite = skipWPackStage;
+          resolved.writtenBySegment = !skipWPackStage;
+          resolved.ownsAllocation = false;
+          sharedScratchRefs_.push_back(std::move(eagerWPackScratch));
+        } else {
+          wPackIdx = usePersistentWPack
+              ? allocateScratchBuffer(wPackBytes, /*readBeforeWrite=*/false)
+              : allocateReusableScratchBuffer(/*slotIndex=*/0, wPackBytes, /*readBeforeWrite=*/false);
+        }
         if (wPackIdx < 0) return fail("conv1d wPack scratch allocation failed: " + lastRecordFailureReason_);
 
         std::vector<OperandBinding*> extOperands = operands;
@@ -5892,10 +6393,17 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             {100u, "w_pack", convWPackGridX, &wPackWrites, &wPackReads, usePersistentWPack},
             {101u, "packed", convPackedGridX, &convWrites, &convReads, false},
         };
-        for (const ConvMicroStage& ms : microStages) {
-          const std::string msMod = useCanonicalCarrier
-              ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
-              : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+        const size_t firstMicroStage = skipWPackStage ? 1u : 0u;
+        for (size_t msi = firstMicroStage; msi < 2u; ++msi) {
+          const ConvMicroStage& ms = microStages[msi];
+          std::shared_ptr<const std::string> msModPtr;
+          std::string msModStorage;
+          if (useCanonicalCarrier) {
+            msModPtr = cachedCanonicalCarrierMlir(extCarrierTypes, carrierEncodedSlot, ms.stageCode);
+          } else {
+            msModStorage = vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+          }
+          const std::string& msMod = useCanonicalCarrier ? *msModPtr : msModStorage;
           if (msMod.empty()) return fail("conv1d micro-stage " + std::string(ms.suffix) + " has empty carrier");
           const std::string msLabel = std::string("stage 0 ") + ms.suffix;
           const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
@@ -5907,8 +6415,12 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             tlsPrepackCaptureTarget_ = &prepackItem;
           }
           VulkanResolvedPipeline compiled;
+          const auto tStage0 = timingDiag ? RecClock::now() : RecClock::time_point{};
           const bool ok = recordCarrierStageDispatch(
               msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
+          if (timingDiag) {
+            opStageUs += std::chrono::duration<double, std::micro>(RecClock::now() - tStage0).count();
+          }
           tlsPrepackCaptureTarget_ = nullptr;
           declaredDispatchWrites_ = nullptr;
           tlsDeclaredDispatchReads_ = nullptr;
@@ -7679,6 +8191,7 @@ std::function<void()> VulkanSegmentRecorder::replaySuccessCallback() {
 }
 
 void VulkanSegmentRecorder::markReplayOutputs() {
+  commitPendingEagerWPackForRecorder(this);
   for (auto& binding : bindings_) {
     if (binding.writtenBySegment && binding.dataBuffer != nullptr) {
       binding.dataBuffer->writeSpecial();

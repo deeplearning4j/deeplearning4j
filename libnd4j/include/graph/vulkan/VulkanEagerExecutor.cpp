@@ -944,6 +944,41 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       syncInputToHost(1);
       slot.wiring.inputSourceTypes[1] = SOURCE_CONSTANT;
     }
+    // Wave 124: Value-independent DATA operands (e.g. CONVOLUTION/MATMUL/NORM/CAST/IDENTITY weights &
+    // biases, and floating-point per-element DATA inputs) are never folded as host literals by
+    // dispatchSlot. Marking them SOURCE_PLACEHOLDER before describeEager() avoids copying up to
+    // kMaxDescribedValues (65,536) weight floats into std::vector<double> per call and keeps
+    // SlotDescriptor value-free so recordOpDispatchCache / dynamicExtentTemplateCache hit 100%.
+    if (slot.wiring.inputSourceTypes != nullptr) {
+      const bool valueIndependentDataCategory =
+          eagerSpec->category == kernelspec::KernelCategory::CONVOLUTION ||
+          eagerSpec->category == kernelspec::KernelCategory::MATMUL ||
+          eagerSpec->category == kernelspec::KernelCategory::NORMALIZATION ||
+          eagerSpec->category == kernelspec::KernelCategory::CAST ||
+          eagerSpec->category == kernelspec::KernelCategory::IDENTITY;
+      const bool valueIndependentFloatPerElem =
+          kernelspec::isPerElementCategory(eagerSpec->category) &&
+          eagerSpec->name != "polygamma" &&
+          !kernelspec::isGradientMap(*eagerSpec);
+      if (valueIndependentDataCategory || valueIndependentFloatPerElem) {
+        const auto* desc = slot.ident.op != nullptr ? slot.ident.op->getOpDescriptor() : nullptr;
+        for (int i = 0; i < numInputs; ++i) {
+          if (inputData[i] == nullptr || inputData[i]->isEmpty()) continue;
+          if (desc != nullptr) {
+            const bool shapeValue =
+                desc->declaresShapeValueInputs() &&
+                desc->usesInputValuesForShape(i, numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs);
+            const bool controlInput =
+                desc->inputRole(i, numInputs, slot.args.numIArgs, slot.args.bArgs, slot.args.numBArgs) !=
+                sd::ops::InputRole::DATA;
+            if (shapeValue || controlInput) continue;
+          }
+          if (valueIndependentDataCategory || DataTypeUtils::isR(inputData[i]->dataType())) {
+            slot.wiring.inputSourceTypes[i] = SOURCE_PLACEHOLDER;
+          }
+        }
+      }
+    }
   }
   const kernelspec::DeviceProfile device = kernelspec::restrictDeviceProfile(deviceContext.profile());
   const kernelspec::SlotDescriptor described = kernelspec::describeEager(device, call);
